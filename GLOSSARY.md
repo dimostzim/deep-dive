@@ -1,0 +1,59 @@
+# Deep Dive
+
+A prototype tool for one scientist. The user uploads sources, and the tool shows what it finds in them as cards on a visual board.
+
+## Language
+
+**Source**:
+Anything the user uploads, such as a paper or a data file.
+_Avoid_: Input, document, data, file, thing
+
+**Card**:
+One item on the board.
+_Avoid_: Tile, pin, widget, result
+
+**Board**:
+A set of cards.
+_Avoid_: View, dashboard, feed
+
+**Interest profile**:
+A statement of what the user cares about on one board, kept by the tool and editable by the user.
+_Avoid_: Memory, preferences, user model
+
+**Run**:
+One pass in which the tool updates the interest profile, the card order and the cards of a board.
+_Avoid_: Refresh, update, pass, iteration
+
+**Card record**:
+What is kept about where a card came from and how it was made.
+_Avoid_: Provenance, metadata, trace, details
+
+**Agent program**:
+A program installed on the user's machine that, given an instruction, reads files, runs code and writes files by itself.
+_Avoid_: Provider, LLM, model, AI, engine
+
+## Card kinds
+
+**Extracted card**:
+A card lifted from a source, such as a figure, a table or a piece of code.
+_Avoid_: Figure card, quote card
+
+**Computed card**:
+A card showing a new result calculated from the user's data files.
+_Avoid_: Analysis card, result card
+
+**Insight card**:
+A card stating what the model concludes from connecting sources or cards, including that no connection exists.
+_Avoid_: Association, finding, link card
+
+**Suggestion card**:
+A card proposing something not yet on the board, either a paper to add as a source or an analysis to run, with the reason.
+_Avoid_: Recommendation, idea card
+
+## Card states
+
+**Pinned**:
+A card the user fixed at the top of the board.
+
+**New**:
+A card created in the last run.
