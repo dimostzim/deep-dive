@@ -12,10 +12,14 @@ export function BoardView({ boardId, theme }: { boardId: string; theme: Theme })
     return () => events.close();
   }, [boardId]);
 
+  // The cards stay in the page in the order of their ids, because a frame that moves in the page
+  // loads its card again; each card takes its place on the board from its position in the board.
+  const cardsById = [...(board?.cards ?? [])].sort((a, b) => a.id.localeCompare(b.id));
+  const positions = new Map(board?.cards.map((card, position) => [card.id, position]));
   return (
     <div className="board" style={{ gridAutoRows: GRID_ROW_HEIGHT, columnGap: GRID_GAP }}>
-      {board?.cards.map((card) => (
-        <CardFrame key={card.id} boardId={boardId} card={card} theme={theme} />
+      {cardsById.map((card) => (
+        <CardFrame key={card.id} boardId={boardId} card={card} position={positions.get(card.id)!} theme={theme} />
       ))}
     </div>
   );

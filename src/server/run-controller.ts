@@ -14,7 +14,7 @@ interface BoardRun {
 
 export class RunController {
   readonly agentProgram: AgentProgram;
-  /** Emits BOARD_CHANGED with the board id when a run starts or ends. */
+  /** Emits BOARD_CHANGED with the board id when a run starts or ends; the server also emits it when the user acts on a card. */
   readonly events = new EventEmitter();
   private readonly runs = new Map<string, BoardRun>();
 

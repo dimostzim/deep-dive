@@ -1,6 +1,6 @@
 // Calls from the window to the built-in server.
 
-import type { BoardReport, BoardSummary, CreateBoardRequest, Settings } from "../shared/api.ts";
+import type { BoardReport, BoardSummary, CardAction, CreateBoardRequest, Settings } from "../shared/api.ts";
 
 async function requestJson<T>(urlPath: string, init: RequestInit = {}): Promise<T> {
   const response = await fetch(urlPath, init);
@@ -18,3 +18,8 @@ export const writeSettings = (settings: Settings) =>
 export const listBoards = () => requestJson<BoardSummary[]>("/api/boards");
 export const createBoard = (request: CreateBoardRequest) =>
   requestJson<BoardReport>("/api/boards", { method: "POST", body: JSON.stringify(request) });
+export const sendCardAction = (boardId: string, cardId: string, action: CardAction) =>
+  requestJson<BoardReport>(`${boardPath(boardId)}/cards/${encodeURIComponent(cardId)}/actions`, {
+    method: "POST",
+    body: JSON.stringify({ action }),
+  });

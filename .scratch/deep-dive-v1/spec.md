@@ -15,7 +15,7 @@ Deep Dive is a desktop app for the Mac. The user creates a board and drops sourc
 Boards and sources
 
 1. As a scientist, I want the app to open on a list of my boards, so that I can return to a project.
-2. As a scientist, I want to create a board by giving it a name and dropping files, so that starting a project takes one step.
+2. As a scientist, I want to create a board by giving it a name and either dropping files or choosing them with an upload button, so that starting a project takes one step.
 3. As a scientist, I want to write one optional line about what I am looking for when I create a board, so that the first run is directed at my question.
 4. As a scientist, I want the agent program to work out the topic from the sources when I leave that line empty, so that I can start without a question.
 5. As a scientist, I want to drop any type of file on the board, so that I do not have to convert my data first.
@@ -59,7 +59,7 @@ Looking at one card
 
 Interaction and order
 
-37. As a scientist, I want to give a card a thumbs up, so that the tool learns what interests me.
+37. As a scientist, I want to give a card a thumbs up and to take it back with a second click, so that the tool learns what interests me and a mistaken click can be undone.
 38. As a scientist, I want a thumbs down to remove a card from the board, so that I do not see it again.
 39. As a scientist, I want a removed card to stay removed in later runs, so that the agent program does not make it again.
 40. As a scientist, I want to bring a removed card back by asking in a prompt, so that a mistake can be undone.
@@ -98,7 +98,7 @@ Agent program and model
 
 Safety
 
-64. As a scientist, I want the agent program to read and write only inside the board folder, so that a source with hidden instructions cannot damage my other files.
+64. As a scientist, I want the agent program to write only inside the board folder, so that a source with hidden instructions cannot damage my other files.
 65. As a scientist, I want each board to have its own conda environment inside its folder, so that the packages of one board cannot break another board or my own environments.
 66. As a scientist, I want a run to proceed without asking my permission for each step, so that I can leave it working.
 
@@ -190,6 +190,7 @@ A good test here drives the app from outside and checks what the user would see 
 - Removing a source, and any list of sources or of removed cards in the window.
 - A "Rising" label, a confidence label, and tracking of scrolling.
 - An agent program that keeps working in the background between runs.
+- Limiting what the agent program can read. In v1 only writes are limited to the board folder, because Codex cannot limit reading in the mode it needs. A source with hidden instructions could therefore make the agent program read other files on the Mac and, since it has web access, send them out. This is a known limit of v1.
 
 ## Further Notes
 

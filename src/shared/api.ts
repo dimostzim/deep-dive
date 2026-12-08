@@ -23,13 +23,24 @@ export type CardWidth = 1 | 2 | 3;
 export interface CardView {
   id: string;
   width: CardWidth;
+  pinned: boolean;
+  /** The user has given the card a thumbs up. */
+  thumbsUp: boolean;
+}
+
+/** What the user can do to one card; each is written to the board's log of interactions. */
+export const CARD_ACTIONS = ["thumbs-up", "withdraw-thumbs-up", "thumbs-down", "pin", "unpin"] as const;
+export type CardAction = (typeof CARD_ACTIONS)[number];
+
+export interface CardActionRequest {
+  action: CardAction;
 }
 
 export interface BoardReport {
   id: string;
   name: string;
   running: boolean;
-  /** The cards that are shown, from most important to least important. */
+  /** The cards that are shown: the pinned cards, most recently pinned first, then the others in the card order. */
   cards: CardView[];
 }
 

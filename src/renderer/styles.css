@@ -262,6 +262,7 @@ button {
 }
 
 .card {
+  position: relative;
   overflow: hidden;
   background: var(--surface);
   border: 1px solid var(--border);
@@ -276,4 +277,48 @@ button {
   display: block;
   width: 100%;
   border: 0;
+}
+
+/* The actions show while the pointer or the keyboard focus is on them; a given thumbs up or pin stays visible. */
+.card-actions {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: flex;
+  opacity: 0;
+  pointer-events: none;
+  gap: 2px;
+  padding: 2px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+}
+
+.card:hover .card-actions,
+.card-actions:has(:focus-visible),
+.card-actions:has(.active) {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.card:not(:hover) .card-actions:has(.active):not(:has(:focus-visible)) button:not(.active) {
+  display: none;
+}
+
+.card-actions button {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 5px;
+  color: var(--muted);
+}
+
+.card-actions button:hover {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.card-actions button.active {
+  color: var(--accent);
 }

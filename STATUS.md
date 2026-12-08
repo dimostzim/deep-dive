@@ -16,10 +16,10 @@ The user's thread orchestrates. It was asked for on 2026-12-08.
 
 | Ticket | Blocked by | State |
 | --- | --- | --- |
-| 01 First test of driving the three agent programs | none | built (head `119dbbd`), in review round 1 of 2; Codex run checks wait for its usage limit to lift at 22:21 on 2026-12-08; worktree `/Users/nucleotaid/.t3/worktrees/deep-dive/t3-434ed8ce-456694c7b1bd02d7` |
+| 01 First test of driving the three agent programs | none | review round 1 gave 10 must-fix and 4 optional findings, being fixed since 2026-12-08 (task `node:delegated-task:command%3Amcp%3A8ff10ad8-c5ed-4540-9c02-fbc3414dbe04%3Athread-send%3Adeepdive-t01-feedback-r1`); Codex runs wait for 22:21; review round 2 follows; worktree `/Users/nucleotaid/.t3/worktrees/deep-dive/t3-434ed8ce-456694c7b1bd02d7` |
 | 02 A board filled by a fake agent program | none | done, merged into `main` on 2026-12-08 after two review rounds |
-| 03 Thumbs up, thumbs down and pin | 02 | being built since 2026-12-08, branch `ticket/03-thumbs-up-thumbs-down-and-pin` |
-| 04 What the user sees during a run | 02 | being built since 2026-12-08, branch `ticket/04-what-the-user-sees-during-a-run` |
+| 03 Thumbs up, thumbs down and pin | 02 | done, merged into `main` on 2026-12-08 after two review rounds |
+| 04 What the user sees during a run | 02 | built (head `e7b2740`), in review round 1 of 2; worktree `/Users/nucleotaid/.t3/worktrees/deep-dive/t3-9bf1ccba-0c68f28a9cdf83db` |
 | 05 Prompt box and interest profile | 04 | blocked |
 | 06 Enlarged card | 05 | blocked |
 | 07 Adding sources to an existing board | 04 | blocked |
@@ -41,6 +41,10 @@ The user's thread orchestrates. It was asked for on 2026-12-08.
 - Ticket 02, implementing subagent thread: `thread:delegated-task:command%3Amcp%3Ad2882b6b-2794-4d34-9dac-17fd1d51842e%3Adelegate-task%3Adeepdive-ticket-02-impl`
 - Ticket 01, reviewers: Neon `thread:mcp:fc76427a-769d-4b59-991d-9c47666232e3:deepdive-ticket-01-duo-r1:0`, Fable `thread:mcp:fc76427a-769d-4b59-991d-9c47666232e3:deepdive-ticket-01-duo-r1:1`
 - Ticket 01, implementing subagent thread: `thread:delegated-task:command%3Amcp%3Ad2882b6b-2794-4d34-9dac-17fd1d51842e%3Adelegate-task%3Adeepdive-ticket-01-impl`
+- Ticket 03, implementing subagent thread: `thread:delegated-task:command%3Amcp%3Ae93758b6-680c-4be1-9c78-a3d65d3e74ac%3Adelegate-task%3Adeepdive-ticket-03-impl`
+- Ticket 04, implementing subagent thread: `thread:delegated-task:command%3Amcp%3Ae93758b6-680c-4be1-9c78-a3d65d3e74ac%3Adelegate-task%3Adeepdive-ticket-04-impl`
+- Ticket 03, reviewers: Neon `thread:mcp:8ff10ad8-c5ed-4540-9c02-fbc3414dbe04:deepdive-ticket-03-duo-r1:0`, Fable `thread:mcp:8ff10ad8-c5ed-4540-9c02-fbc3414dbe04:deepdive-ticket-03-duo-r1:1`
+- Ticket 04, reviewers: Neon `thread:mcp:88a7bd28-189a-4794-abb2-db384880d5cc:deepdive-ticket-04-duo-r1:0`, Fable `thread:mcp:88a7bd28-189a-4794-abb2-db384880d5cc:deepdive-ticket-04-duo-r1:1`
 - Models: implementing subagents `claudeAgent` / `claude-opus-5-5` / effort high; reviewers `antigravity` / `gemini-4-neon` / thought_level high and `claudeAgent` / `claude-fable-5-2` / effort high.
 
 ## Decisions
@@ -53,6 +57,13 @@ The user's thread orchestrates. It was asked for on 2026-12-08.
 - Antigravity is installed as `agy` in ticket 13 and its path is a setting; T3 Code's own copy is not used. Reason: the path of T3 Code's copy changes when T3 Code updates it. The ticket 01 subagent recommended this; the orchestrator accepted it on 2026-12-08.
 - A card is one self-contained file: the app's frame blocks every load from outside the card, so a card carries its plotting code, images and fonts inside its own file, and links in a card lead nowhere until ticket 10 decides what a link does. This came out of the review of ticket 02 on 2026-12-08.
 - The two optional findings of ticket 02's review round 2 (stop clicks on `area` links too; commit the lock file that `npm install` writes) were applied by the orchestrator at the merge. Reason: they are two-line changes.
+- Antigravity stays in v1 although a file planted in the board folder (`.agents/hooks.json`) makes it run commands outside its sandbox: the app refuses an Antigravity run while such a folder is in the board folder, unless ticket 01 finds a setting that closes it. Both reviewers of ticket 01 recommended this; the orchestrator accepted it on 2026-12-08.
+- Runs leave out the user's own setup for all three agent programs, as far as each allows. Both reviewers of ticket 01 recommended this; the orchestrator accepted it on 2026-12-08.
+- The form for a new board gets an upload button that opens a file chooser, besides the drop area. The user asked for this on 2026-12-08; it is part of ticket 07, which builds the file chooser for the "+" button.
+- In v1 only writes are limited to the board folder; reading outside it is a known limit, written into the spec. Both reviewers of ticket 01 recommended this, and the user agreed on 2026-12-08.
+- A thumbs up can be taken back with a second click, which writes a line to the log of interactions. Both reviewers of ticket 03 recommended this; the orchestrator accepted it on 2026-12-08 and had it built in ticket 03 instead of a follow-up ticket.
+- Agents that start the app to check their work give it its own data folder, so the user's settings file is not touched. Reason: the reviewers of ticket 03 found that file written during the evening's checks.
+- No agent clicks, types, moves the pointer or takes screenshots on the desktop, or brings an app window to the front; the window is checked through the app's own page in a headless or preview browser. Reason: on 2026-12-08 a click from the ticket 03 subagent landed on the user's screen during a full-screen video.
 - No pull requests are opened. Reason: the user asked for commits and pushes, not for pull requests.
 - The implementing subagents skip the `code-review` step of the `implement` skill. Reason: the user set the review to be the duo of two reviewers.
 - The duo for round 2 of a ticket uses the same two reviewer threads as round 1. Reason: the reviewers already hold the context of round 1.
@@ -71,4 +82,4 @@ The user chose these on 2026-12-08. They stay in `/Users/nucleotaid/Desktop` and
 
 ## Waiting on the user
 
-- Nothing. The Antigravity account check that stopped the Neon reviewers from 21:02 on 2026-12-08 was cleared by the user at about 21:25; both Neon reviewers were restarted.
+- Nothing.

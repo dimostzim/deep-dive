@@ -2,15 +2,17 @@
 // from that folder, so a board survives a restart and can be copied without the app.
 
 import { constants } from "node:fs";
-import { copyFile, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, copyFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { BoardReport, BoardSummary, CardView, CardWidth, CreateBoardRequest } from "../shared/api.ts";
+import type { BoardReport, BoardSummary, CardAction, CardView, CardWidth, CreateBoardRequest } from "../shared/api.ts";
 
 export const BOARD_FILE = "board.json";
 export const SOURCES_FOLDER = "sources";
 export const CARDS_FOLDER = "cards";
 export const CARD_ORDER_FILE = "card-order.json";
 export const INTEREST_PROFILE_FILE = "interest-profile.md";
+export const INTERACTION_LOG_FILE = "interaction-log.jsonl";
+export const REMOVED_CARDS_FILE = "removed-cards.json";
 const CARD_FILE_EXTENSION = ".html";
 const CARD_RECORD_EXTENSION = ".json";
 const CARD_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
@@ -25,6 +27,13 @@ const MAX_FOLDER_NAME_BYTES = 200;
 interface BoardFile {
   name: string;
   createdAt: string;
+}
+
+/** One line of the log of interactions. */
+interface CardInteraction {
+  time: string;
+  action: CardAction;
+  cardId: string;
 }
 
 interface CardRecordBase {
@@ -56,6 +65,8 @@ export function cardRecordPath(boardFolder: string, cardId: string): string {
 
 export class BoardStore {
   readonly boardsFolder: string;
+  /** The user's actions are recorded one after another, so that two quick actions cannot overwrite each other. */
+  private recording: Promise<void> = Promise.resolve();
 
   constructor(boardsFolder: string) {
     this.boardsFolder = boardsFolder;
@@ -125,9 +136,42 @@ export class BoardStore {
 
   /** Returns the HTML of a card that is shown; a card that is not shown is not served. */
   async readCardHtml(boardId: string, cardId: string): Promise<string> {
-    const card = await readShownCard(await this.boardFolder(boardId), cardId);
+    const boardFolder = await this.boardFolder(boardId);
+    const card = await readShownCard(boardFolder, cardId, await readRemovedCards(boardFolder));
     if (card === undefined) throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
     return card.html;
+  }
+
+  /**
+   * Writes the action on a shown card to the board's log of interactions at once, unless it changes
+   * nothing, such as a pin on a pinned card. A thumbs down also adds the card to the list of removed
+   * cards; the files of a removed card are kept.
+   */
+  async recordCardAction(boardId: string, cardId: string, action: CardAction): Promise<void> {
+    const boardFolder = await this.boardFolder(boardId);
+    const recorded = this.recording.then(async () => {
+      const removedCardIds = await readRemovedCards(boardFolder);
+      if ((await readShownCard(boardFolder, cardId, removedCardIds)) === undefined) {
+        throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
+      }
+      const logText = await readInteractionLog(boardFolder);
+      const { pinnedCardIds, thumbsUpCardIds } = findPinnedAndThumbsUpCards(logText, boardFolder);
+      const changesNothing =
+        (action === "thumbs-up" && thumbsUpCardIds.has(cardId)) ||
+        (action === "withdraw-thumbs-up" && !thumbsUpCardIds.has(cardId)) ||
+        (action === "pin" && pinnedCardIds.includes(cardId)) ||
+        (action === "unpin" && !pinnedCardIds.includes(cardId));
+      if (changesNothing) return;
+
+      const interaction: CardInteraction = { time: new Date().toISOString(), action, cardId };
+      // A last line without a line break, from an interrupted write or an edit by hand, keeps its own line.
+      const lineBreak = logText === "" || logText.endsWith("\n") ? "" : "\n";
+      await appendFile(path.join(boardFolder, INTERACTION_LOG_FILE), lineBreak + JSON.stringify(interaction) + "\n");
+      if (action === "thumbs-down") await writeRemovedCards(boardFolder, [...removedCardIds, cardId]);
+    });
+    // A refused action has already been reported to its caller and does not hold up the next one.
+    this.recording = recorded.catch(() => {});
+    return recorded;
   }
 
   private async makeBoardFolder(folderName: string): Promise<string> {
@@ -156,34 +200,46 @@ async function validateSourcePaths(sourcePaths: string[]): Promise<void> {
   }
 }
 
-/** Returns the cards that are shown, in the card order. Shown cards missing from the card order follow it, by id. */
+/**
+ * Returns the cards that are shown: the pinned cards, most recently pinned first, then the others in
+ * the card order. Shown cards missing from the card order follow it, by id.
+ */
 async function readShownCards(boardFolder: string): Promise<CardView[]> {
   const cardIds = (await readdir(path.join(boardFolder, CARDS_FOLDER)))
     .filter((fileName) => fileName.endsWith(CARD_FILE_EXTENSION))
     .map((fileName) => fileName.slice(0, -CARD_FILE_EXTENSION.length))
     .sort();
   const order = await readCardOrder(boardFolder);
-  const orderedIds = new Set([...order.filter((cardId) => cardIds.includes(cardId)), ...cardIds]);
+  const { pinnedCardIds, thumbsUpCardIds } = findPinnedAndThumbsUpCards(await readInteractionLog(boardFolder), boardFolder);
+  const removedCardIds = await readRemovedCards(boardFolder);
+  const orderedIds = new Set([...pinnedCardIds, ...order, ...cardIds].filter((cardId) => cardIds.includes(cardId)));
 
   const cards: CardView[] = [];
   for (const cardId of orderedIds) {
-    const card = await readShownCard(boardFolder, cardId);
-    if (card !== undefined) cards.push({ id: cardId, width: card.width });
+    const card = await readShownCard(boardFolder, cardId, removedCardIds);
+    if (card !== undefined) {
+      cards.push({ id: cardId, width: card.width, pinned: pinnedCardIds.includes(cardId), thumbsUp: thumbsUpCardIds.has(cardId) });
+    }
   }
   return cards;
 }
 
 /**
  * The one place that decides whether a card is shown: it needs a card file, a card record that is
- * a JSON object, and a width of 1, 2 or 3 columns. Returns undefined for a card that is not shown.
+ * a JSON object, and a width of 1, 2 or 3 columns, and it must not be in the list of removed cards.
+ * Returns undefined for a card that is not shown.
  */
-async function readShownCard(boardFolder: string, cardId: string): Promise<{ width: CardWidth; html: string } | undefined> {
-  if (!CARD_ID_PATTERN.test(cardId)) return undefined;
+async function readShownCard(
+  boardFolder: string,
+  cardId: string,
+  removedCardIds: string[],
+): Promise<{ width: CardWidth; html: string } | undefined> {
+  if (!CARD_ID_PATTERN.test(cardId) || removedCardIds.includes(cardId)) return undefined;
   const html = await readTextFile(cardFilePath(boardFolder, cardId));
   const recordText = await readTextFile(cardRecordPath(boardFolder, cardId));
   if (html === undefined || recordText === undefined) return undefined;
   const record = parseJson(recordText);
-  if (typeof record !== "object" || record === null || Array.isArray(record)) return undefined;
+  if (!isJsonObject(record)) return undefined;
 
   const widthText = readMetaContent(html, CARD_WIDTH_META_NAME);
   const width = widthText === undefined ? 1 : CARD_WIDTHS.find((width) => String(width) === widthText.trim());
@@ -199,11 +255,67 @@ async function readCardOrder(boardFolder: string): Promise<string[]> {
   const orderText = await readTextFile(path.join(boardFolder, CARD_ORDER_FILE));
   if (orderText === undefined) return [];
   const order = parseJson(orderText);
-  if (!Array.isArray(order) || !order.every((cardId) => typeof cardId === "string")) {
+  if (!isCardIdList(order)) {
     console.warn(`The ${CARD_ORDER_FILE} in "${boardFolder}" is not a JSON list of card ids; the cards follow by id.`);
     return [];
   }
   return order;
+}
+
+/**
+ * Reads the list of removed cards. The server adds to it, and a run may take a card out of it to bring
+ * the card back; a list that cannot be read is an error, so that removed cards never come back by accident.
+ */
+async function readRemovedCards(boardFolder: string): Promise<string[]> {
+  const removedText = await readTextFile(path.join(boardFolder, REMOVED_CARDS_FILE));
+  if (removedText === undefined) return [];
+  const removed = parseJson(removedText);
+  if (!isCardIdList(removed)) throw new Error(`The ${REMOVED_CARDS_FILE} in "${boardFolder}" is not a JSON list of card ids.`);
+  return removed;
+}
+
+async function writeRemovedCards(boardFolder: string, cardIds: string[]): Promise<void> {
+  const removedPath = path.join(boardFolder, REMOVED_CARDS_FILE);
+  // Written whole and then renamed, so that an interrupted write cannot leave a broken list.
+  await writeFile(removedPath + ".tmp", JSON.stringify(cardIds, null, 2) + "\n");
+  await rename(removedPath + ".tmp", removedPath);
+}
+
+async function readInteractionLog(boardFolder: string): Promise<string> {
+  return (await readTextFile(path.join(boardFolder, INTERACTION_LOG_FILE))) ?? "";
+}
+
+/**
+ * Replays the log of interactions into the pinned cards, most recently pinned first, and the cards
+ * with a thumbs up. A thumbs down takes away the card's pin and thumbs up, so a card brought back
+ * starts without them.
+ */
+function findPinnedAndThumbsUpCards(logText: string, boardFolder: string): { pinnedCardIds: string[]; thumbsUpCardIds: Set<string> } {
+  let pinnedCardIds: string[] = [];
+  const thumbsUpCardIds = new Set<string>();
+  for (const line of logText.split("\n").filter((line) => line !== "")) {
+    const interaction = parseJson(line);
+    if (!isJsonObject(interaction)) {
+      console.warn(`A line of the ${INTERACTION_LOG_FILE} in "${boardFolder}" is not a JSON object and is left out: ${line}`);
+      continue;
+    }
+    const { action, cardId } = interaction as Partial<CardInteraction>;
+    // A line about no card changes no pin and no thumbs up.
+    if (typeof cardId !== "string") continue;
+    if (action === "pin") pinnedCardIds = [cardId, ...pinnedCardIds.filter((pinnedId) => pinnedId !== cardId)];
+    if (action === "unpin" || action === "thumbs-down") pinnedCardIds = pinnedCardIds.filter((pinnedId) => pinnedId !== cardId);
+    if (action === "thumbs-up") thumbsUpCardIds.add(cardId);
+    if (action === "withdraw-thumbs-up" || action === "thumbs-down") thumbsUpCardIds.delete(cardId);
+  }
+  return { pinnedCardIds, thumbsUpCardIds };
+}
+
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isCardIdList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((cardId) => typeof cardId === "string");
 }
 
 /** Returns the content of the first meta tag with this name, with its attributes in any order. */

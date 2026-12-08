@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { CARD_HEIGHT_MESSAGE, CARD_THEME_MESSAGE, type CardView, type Theme } from "../shared/api.ts";
 import { boardPath } from "./api.ts";
+import { CardActions } from "./CardActions.tsx";
 
 // The board grid has rows of this height; a card spans as many as its content needs.
 export const GRID_ROW_HEIGHT = 8;
@@ -10,7 +11,7 @@ const DEFAULT_CARD_HEIGHT = 240;
 const MAX_CARD_HEIGHT = 1200;
 
 /** One card, in a frame that runs the card's scripts in an opaque origin, apart from the app and other cards. */
-export function CardFrame({ boardId, card, theme }: { boardId: string; card: CardView; theme: Theme }) {
+export function CardFrame({ boardId, card, position, theme }: { boardId: string; card: CardView; position: number; theme: Theme }) {
   const frame = useRef<HTMLIFrameElement>(null);
   const [height, setHeight] = useState(DEFAULT_CARD_HEIGHT);
   // The first theme rides in the fragment; changing the address later would reload the card.
@@ -30,7 +31,8 @@ export function CardFrame({ boardId, card, theme }: { boardId: string; card: Car
 
   const rows = Math.ceil((height + 2 * CARD_BORDER + GRID_GAP) / GRID_ROW_HEIGHT);
   return (
-    <div className={`card width-${card.width}`} style={{ gridRowEnd: `span ${rows}` }}>
+    <div className={`card width-${card.width}`} style={{ gridRowEnd: `span ${rows}`, order: position }}>
+      <CardActions boardId={boardId} card={card} />
       <iframe ref={frame} src={source} sandbox="allow-scripts" title={card.id} height={height} onLoad={postTheme} />
     </div>
   );

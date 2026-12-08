@@ -28,9 +28,12 @@ A board is one folder, and the app reads the board from that folder alone:
   cards/<card-id>.html  a card: a self-contained HTML page
   cards/<card-id>.json  its card record
   card-order.json       card ids, from most important to least important
+  interaction-log.jsonl the log of interactions: one JSON object per line, such as
+                        {"time": "2026-12-08T20:15:00.000Z", "action": "pin", "cardId": "growth-curves"}
+  removed-cards.json    the list of removed cards: card ids the user gave a thumbs down
 ```
 
-A card is shown only when it has a card record that is a JSON object. A card file asks for its width in board columns (1, 2 or 3) with `<meta name="card-width" content="2">`; its height follows its content. A card is self-contained: it runs its own inline scripts and styles and loads nothing, so its images, fonts and plotting code are inside the card file, and links in a card lead nowhere.
+A card is shown only when it has a card record that is a JSON object and is not in the list of removed cards; the files of a removed card are kept. The actions in the log of interactions are `thumbs-up`, `withdraw-thumbs-up`, `thumbs-down`, `pin` and `unpin`; an action that changes nothing, such as a pin on a pinned card, is not written, and a thumbs down also takes away the card's pin and thumbs up. Pinned cards come first on the board, the most recently pinned on top, and then the other cards follow the card order. A card file asks for its width in board columns (1, 2 or 3) with `<meta name="card-width" content="2">`; its height follows its content. A card is self-contained: it runs its own inline scripts and styles and loads nothing, so its images, fonts and plotting code are inside the card file, and links in a card lead nowhere.
 
 ## Layout
 

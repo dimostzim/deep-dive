@@ -7,7 +7,7 @@ import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { json } from "node:stream/consumers";
 import type { AgentProgram } from "../agent-programs/agent-program.ts";
-import type { BoardReport, CreateBoardRequest } from "../shared/api.ts";
+import { CARD_ACTIONS, type BoardReport, type CardAction, type CardActionRequest, type CreateBoardRequest } from "../shared/api.ts";
 import { BoardNotFound, BoardStore, InvalidBoardRequest } from "./board-store.ts";
 import { addCardBridge, CARD_CONTENT_SECURITY_POLICY } from "./card-page.ts";
 import { BOARD_CHANGED, RunController } from "./run-controller.ts";
@@ -96,8 +96,14 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       return sendJson(response, await readBoard(boardId), 201);
     }
 
-    const [, section, boardId, item, cardId] = parts;
-    if (section !== "boards" || boardId === undefined || method !== "GET") throw new RequestError(404, "Not found.");
+    const [, section, boardId, item, cardId, cardItem] = parts;
+    if (section !== "boards" || boardId === undefined) throw new RequestError(404, "Not found.");
+    if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "actions") {
+      await store.recordCardAction(boardId, cardId, parseCardActionRequest(await readJsonBody(request)).action);
+      runs.events.emit(BOARD_CHANGED, boardId);
+      return sendJson(response, await readBoard(boardId));
+    }
+    if (method !== "GET") throw new RequestError(404, "Not found.");
     if (parts.length === 3) return sendJson(response, await readBoard(boardId));
     if (parts.length === 4 && item === "events") return sendBoardEvents(request, response, boardId);
     if (parts.length === 5 && item === "cards" && cardId !== undefined) {
@@ -188,6 +194,12 @@ function parseCreateBoardRequest(body: unknown): CreateBoardRequest {
     request.sourcePaths.every((sourcePath) => typeof sourcePath === "string");
   if (!isValid) throw new RequestError(400, "A new board needs a name, source paths and an interest line.");
   return request as CreateBoardRequest;
+}
+
+function parseCardActionRequest(body: unknown): CardActionRequest {
+  const action = (body as Partial<CardActionRequest> | null)?.action;
+  if (!CARD_ACTIONS.includes(action as CardAction)) throw new RequestError(400, `A card action is one of: ${CARD_ACTIONS.join(", ")}.`);
+  return { action: action as CardAction };
 }
 
 function errorStatus(error: unknown): number {

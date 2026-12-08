@@ -3,16 +3,17 @@
 // has its own boards folder and server.
 
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { FakeAgentProgram, type FakeCard } from "../src/agent-programs/fake-agent-program.ts";
+import { FAKE_MODEL, FakeAgentProgram, type FakeCard } from "../src/agent-programs/fake-agent-program.ts";
 import type { CardRecord } from "../src/server/board-store.ts";
+import { RUN_INSTRUCTION } from "../src/server/run-instruction.ts";
 import { startServer, type RunningServer } from "../src/server/server.ts";
-import type { BoardReport, BoardSummary, CreateBoardRequest } from "../src/shared/api.ts";
+import type { BoardReport, BoardSummary, CardAction, CardView, CreateBoardRequest } from "../src/shared/api.ts";
 
 const RENDERER_FOLDER = fileURLToPath(new URL("../src/renderer", import.meta.url));
 
@@ -38,9 +39,9 @@ const CARDS: FakeCard[] = [
   card("figure", "<meta content='2' name=card-width>"),
 ];
 const SHOWN_CARDS = [
-  { id: "wide-table", width: 3 },
-  { id: "plain", width: 1 },
-  { id: "figure", width: 2 },
+  { id: "wide-table", width: 3, pinned: false, thumbsUp: false },
+  { id: "plain", width: 1, pinned: false, thumbsUp: false },
+  { id: "figure", width: 2, pinned: false, thumbsUp: false },
 ];
 
 class App {
@@ -108,8 +109,8 @@ class App {
     return this.waitForRunEnd(((await response.json()) as BoardReport).id);
   }
 
-  /** Reads the board's event stream until it reports that no run is going. */
-  async waitForRunEnd(boardId: string): Promise<BoardReport> {
+  /** Yields each board the board's event stream reports; leaving the loop cancels the stream. */
+  async *readBoardEvents(boardId: string): AsyncGenerator<BoardReport> {
     const response = await this.request(`/api/boards/${encodeURIComponent(boardId)}/events`);
     assert.ok(response.body);
     const decoder = new TextDecoder();
@@ -117,11 +118,16 @@ class App {
     for await (const chunk of response.body) {
       buffer += decoder.decode(chunk, { stream: true });
       for (let end = buffer.indexOf("\n\n"); end !== -1; end = buffer.indexOf("\n\n")) {
-        const board = JSON.parse(buffer.slice("data: ".length, end)) as BoardReport;
+        yield JSON.parse(buffer.slice("data: ".length, end)) as BoardReport;
         buffer = buffer.slice(end + 2);
-        // Leaving the loop cancels the stream.
-        if (!board.running) return board;
       }
+    }
+  }
+
+  /** Reads the board's event stream until it reports that no run is going. */
+  async waitForRunEnd(boardId: string): Promise<BoardReport> {
+    for await (const board of this.readBoardEvents(boardId)) {
+      if (!board.running) return board;
     }
     throw new Error("The event stream ended during a run.");
   }
@@ -132,6 +138,40 @@ class App {
 
   shownCardIds(boardId: string): Promise<string[]> {
     return this.json<BoardReport>(`/api/boards/${encodeURIComponent(boardId)}`).then((board) => board.cards.map((c) => c.id));
+  }
+
+  sendCardAction(boardId: string, cardId: string, action: CardAction): Promise<Response> {
+    const urlPath = `/api/boards/${encodeURIComponent(boardId)}/cards/${encodeURIComponent(cardId)}/actions`;
+    return this.request(urlPath, { method: "POST", body: JSON.stringify({ action }) });
+  }
+
+  /** Sends a card action and returns the board the server reports afterwards. */
+  async actOnCard(boardId: string, cardId: string, action: CardAction): Promise<BoardReport> {
+    const response = await this.sendCardAction(boardId, cardId, action);
+    assert.equal(response.status, 200, await response.clone().text());
+    return (await response.json()) as BoardReport;
+  }
+
+  /**
+   * A later run, in which the fake agent program writes all its cards and its card order again; the
+   * window has no way yet to start one on an existing board.
+   */
+  async runAgainOnBoardFolder(boardId: string): Promise<void> {
+    const request = { boardFolder: path.join(this.boardsFolder, boardId), instruction: RUN_INSTRUCTION, model: FAKE_MODEL.name, effort: FAKE_MODEL.efforts[0]! };
+    await new FakeAgentProgram(CARDS).startRun(request).done;
+  }
+
+  interactionLogPath(boardId: string): string {
+    return path.join(this.boardsFolder, boardId, "interaction-log.jsonl");
+  }
+
+  async readInteractionLog(boardId: string): Promise<{ time: string; action: string; cardId: string }[]> {
+    const logText = await readFile(this.interactionLogPath(boardId), "utf8");
+    return logText.trimEnd().split("\n").map((line) => JSON.parse(line));
+  }
+
+  removedCardsPath(boardId: string): string {
+    return path.join(this.boardsFolder, boardId, "removed-cards.json");
   }
 }
 
@@ -259,6 +299,143 @@ describe("server with the fake agent program", () => {
     const reportsAfter = await Promise.all(boardsBefore.map((b) => app.json<BoardReport>(`/api/boards/${b.id}`)));
     assert.deepEqual(reportsAfter, reportsBefore);
     assert.deepEqual(reportsAfter.map((r) => [r.name, r.cards]), [["Second", SHOWN_CARDS], ["First", SHOWN_CARDS]]);
+  });
+
+  test("each card action is written to the log of interactions at once", async () => {
+    const board = await app.createBoardAndRun("Log");
+    const actions: [string, CardAction][] = [
+      ["plain", "thumbs-up"],
+      ["plain", "withdraw-thumbs-up"],
+      ["figure", "pin"],
+      ["figure", "unpin"],
+      ["wide-table", "thumbs-down"],
+    ];
+    for (const [count, [cardId, action]] of actions.entries()) {
+      const before = new Date().toISOString();
+      await app.actOnCard(board.id, cardId, action);
+      const log = await app.readInteractionLog(board.id);
+      assert.equal(log.length, count + 1);
+      assert.deepEqual({ action: log.at(-1)!.action, cardId: log.at(-1)!.cardId }, { action, cardId });
+      assert.ok(log.at(-1)!.time >= before);
+    }
+  });
+
+  test("a card action that changes nothing is not written to the log of interactions", async () => {
+    const board = await app.createBoardAndRun("No change");
+    await app.actOnCard(board.id, "plain", "thumbs-up");
+    await app.actOnCard(board.id, "figure", "pin");
+    const before = await app.json<BoardReport>(`/api/boards/${board.id}`);
+    const unchanged: [string, CardAction][] = [["plain", "thumbs-up"], ["figure", "withdraw-thumbs-up"], ["figure", "pin"], ["plain", "unpin"]];
+    for (const [cardId, action] of unchanged) {
+      assert.deepEqual(await app.actOnCard(board.id, cardId, action), before, `${action} on ${cardId}`);
+    }
+    assert.deepEqual((await app.readInteractionLog(board.id)).map((entry) => entry.action), ["thumbs-up", "pin"]);
+  });
+
+  test("the board's event stream reports the board after each card action", { timeout: 5000 }, async () => {
+    const board = await app.createBoardAndRun("Events");
+    const events = app.readBoardEvents(board.id);
+    assert.deepEqual((await events.next()).value?.cards, SHOWN_CARDS);
+    await app.actOnCard(board.id, "figure", "pin");
+    assert.deepEqual((await events.next()).value?.cards.map((c: CardView) => [c.id, c.pinned]), [["figure", true], ["wide-table", false], ["plain", false]]);
+    await app.actOnCard(board.id, "plain", "thumbs-up");
+    assert.equal((await events.next()).value?.cards.find((c: CardView) => c.id === "plain")?.thumbsUp, true);
+    await app.actOnCard(board.id, "wide-table", "thumbs-down");
+    assert.deepEqual((await events.next()).value?.cards.map((c: CardView) => c.id), ["figure", "plain"]);
+    await events.return(undefined);
+  });
+
+  test("a pinned card moves to the top at once, stays on top after a later run and a restart, and can be unpinned", async () => {
+    const board = await app.createBoardAndRun("Pins");
+    const pinned = await app.actOnCard(board.id, "figure", "pin");
+    assert.deepEqual(pinned.cards.map((c) => [c.id, c.pinned]), [["figure", true], ["wide-table", false], ["plain", false]]);
+    assert.deepEqual((await app.actOnCard(board.id, "plain", "pin")).cards.map((c) => c.id), ["plain", "figure", "wide-table"]);
+
+    // The later run writes a card order with the pinned cards last.
+    await app.runAgainOnBoardFolder(board.id);
+    assert.deepEqual(await app.shownCardIds(board.id), ["plain", "figure", "wide-table"]);
+    await app.restart();
+    assert.deepEqual(await app.shownCardIds(board.id), ["plain", "figure", "wide-table"]);
+
+    const unpinned = await app.actOnCard(board.id, "plain", "unpin");
+    assert.deepEqual(unpinned.cards.map((c) => [c.id, c.pinned]), [["figure", true], ["wide-table", false], ["plain", false]]);
+  });
+
+  test("a thumbs up is shown on the card, does not move it, and is kept after a restart", async () => {
+    const board = await app.createBoardAndRun("Thumbs up");
+    const reported = await app.actOnCard(board.id, "figure", "thumbs-up");
+    assert.deepEqual(reported.cards, SHOWN_CARDS.map((c) => (c.id === "figure" ? { ...c, thumbsUp: true } : c)));
+    await app.restart();
+    assert.deepEqual((await app.json<BoardReport>(`/api/boards/${board.id}`)).cards, reported.cards);
+  });
+
+  test("a withdrawn thumbs up is no longer shown on the card, does not move it, and stays withdrawn after a restart", async () => {
+    const board = await app.createBoardAndRun("Withdrawn");
+    await app.actOnCard(board.id, "figure", "thumbs-up");
+    assert.deepEqual((await app.actOnCard(board.id, "figure", "withdraw-thumbs-up")).cards, SHOWN_CARDS);
+    await app.restart();
+    assert.deepEqual((await app.json<BoardReport>(`/api/boards/${board.id}`)).cards, SHOWN_CARDS);
+  });
+
+  test("a thumbs down removes the card at once, the card stays removed after a later run and a restart, and its files are kept", async () => {
+    const board = await app.createBoardAndRun("Thumbs down");
+    const cardFile = path.join(app.cardsFolder(board.id), "wide-table.html");
+    const cardRecordFile = path.join(app.cardsFolder(board.id), "wide-table.json");
+    const filesBefore = [await readFile(cardFile, "utf8"), await readFile(cardRecordFile, "utf8")];
+    const removed = await app.actOnCard(board.id, "wide-table", "thumbs-down");
+    assert.deepEqual(removed.cards.map((c) => c.id), ["plain", "figure"]);
+    assert.deepEqual(JSON.parse(await readFile(app.removedCardsPath(board.id), "utf8")), ["wide-table"]);
+    assert.deepEqual([await readFile(cardFile, "utf8"), await readFile(cardRecordFile, "utf8")], filesBefore);
+
+    // The later run writes the removed card again, first in its card order.
+    await app.runAgainOnBoardFolder(board.id);
+    assert.deepEqual(await app.shownCardIds(board.id), ["plain", "figure"]);
+    await app.restart();
+    assert.deepEqual(await app.shownCardIds(board.id), ["plain", "figure"]);
+    assert.equal((await app.request(`/api/boards/${board.id}/cards/wide-table`)).status, 404);
+    assert.deepEqual([await readFile(cardFile, "utf8"), await readFile(cardRecordFile, "utf8")], filesBefore);
+  });
+
+  test("a card brought back after a thumbs down has lost its pin and thumbs up", async () => {
+    const board = await app.createBoardAndRun("Brought back");
+    await app.actOnCard(board.id, "figure", "pin");
+    await app.actOnCard(board.id, "figure", "thumbs-up");
+    await app.actOnCard(board.id, "figure", "thumbs-down");
+    // A run brings a card back by taking it out of the list of removed cards.
+    await writeFile(app.removedCardsPath(board.id), "[]");
+    assert.deepEqual((await app.json<BoardReport>(`/api/boards/${board.id}`)).cards, SHOWN_CARDS);
+  });
+
+  test("a line of the log of interactions that is not a JSON object is left out, and the lines around it still count", async () => {
+    const board = await app.createBoardAndRun("Broken log");
+    await app.actOnCard(board.id, "figure", "pin");
+    // A broken line in the middle, and a last line cut off without a line break.
+    await appendFile(app.interactionLogPath(board.id), 'not json\n{"time":"2026-12-08T20:00:00.000Z","action":"thumbs-up","cardId":"plain"}\n{"time":"2026-12-');
+    const reported = await app.json<BoardReport>(`/api/boards/${board.id}`);
+    assert.deepEqual(reported.cards.map((c) => [c.id, c.pinned, c.thumbsUp]), [["figure", true, false], ["wide-table", false, false], ["plain", false, true]]);
+
+    await app.actOnCard(board.id, "wide-table", "pin");
+    assert.deepEqual(await app.shownCardIds(board.id), ["wide-table", "figure", "plain"]);
+    const lastLine = (await readFile(app.interactionLogPath(board.id), "utf8")).trimEnd().split("\n").at(-1)!;
+    assert.deepEqual(JSON.parse(lastLine).action, "pin");
+  });
+
+  test("two thumbs down sent together both remove their cards", async () => {
+    const board = await app.createBoardAndRun("Together");
+    await Promise.all([app.actOnCard(board.id, "plain", "thumbs-down"), app.actOnCard(board.id, "figure", "thumbs-down")]);
+    assert.deepEqual(await app.shownCardIds(board.id), ["wide-table"]);
+    assert.deepEqual(JSON.parse(await readFile(app.removedCardsPath(board.id), "utf8")).sort(), ["figure", "plain"]);
+  });
+
+  test("an action on a card that is not shown, or an unknown action, is refused and not written to the log", async () => {
+    const board = await app.createBoardAndRun("Refused actions");
+    await app.actOnCard(board.id, "plain", "thumbs-down");
+    for (const cardId of ["plain", "no-record", "missing", "../board"]) {
+      assert.equal((await app.sendCardAction(board.id, cardId, "pin")).status, 404, cardId);
+    }
+    assert.equal((await app.sendCardAction(board.id, "figure", "star" as CardAction)).status, 400);
+    assert.equal((await app.sendCardAction("missing", "figure", "pin")).status, 404);
+    assert.deepEqual((await app.readInteractionLog(board.id)).map((entry) => entry.action), ["thumbs-down"]);
   });
 
   test("a card is served in a sandbox that runs its inline scripts and loads nothing", async () => {
