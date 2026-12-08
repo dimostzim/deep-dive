@@ -17,23 +17,23 @@ The user's thread orchestrates. It was asked for on 2026-12-08.
 The user asked on 2026-12-08 to stop all agents when about 3% of Claude's 5-hour session limit is left, and to continue after the limit resets.
 
 - Read the limit, at no cost: `bash /private/tmp/claude-501/-Users-nucleotaid-Projects-deep-dive/13a0ea09-254e-43f1-87ed-6e90e52ea1ac/scratchpad/usage-probe/claude-session-used.sh` prints the percentage used and the reset time. If the script is gone, the command inside it is `claude --safe-mode -p "/usage" --output-format json`.
-- A background watcher (`watch-claude-session.sh 95` in the same folder) wakes the orchestrator when 95% is used. It lasts at most 2 hours and must be started again after that.
-- At 95% used: cancel every running implementing subagent with `task_cancel`, interrupt every running reviewer thread, write here which tickets were stopped at which step, and set a wake-up for a few minutes after the reset time.
+- A background watcher (`watch-claude-session.sh 92` in the same folder, checking every minute) wakes the orchestrator when 92% is used. It lasts at most 2 hours and must be started again after that. Last started at 00:48 on 2026-12-09.
+- At 92% used: cancel every running implementing subagent with `task_cancel`, interrupt every running reviewer thread, write here which tickets were stopped at which step, and set a wake-up for a few minutes after the reset time.
 - After the reset: send each stopped thread its last instruction again, and start the watcher again.
-- At 21:58 on 2026-12-08, 74% was used; the reset is at 00:39 on 2026-12-09.
+- First stop: 22:31 on 2026-12-08 at 94% used; work continued at 00:46 on 2026-12-09 after the reset. The current window resets at 05:39 on 2026-12-09.
 
 ## Tickets
 
 | Ticket | Blocked by | State |
 | --- | --- | --- |
-| 01 First test of driving the three agent programs | none | review round 1 gave 10 must-fix and 4 optional findings, being fixed since 2026-12-08 (task `node:delegated-task:command%3Amcp%3A8ff10ad8-c5ed-4540-9c02-fbc3414dbe04%3Athread-send%3Adeepdive-t01-feedback-r1`); Codex runs wait for 22:21; review round 2 follows; worktree `/Users/nucleotaid/.t3/worktrees/deep-dive/t3-434ed8ce-456694c7b1bd02d7` |
+| 01 First test of driving the three agent programs | none | done, merged into `main` on 2026-12-09 after two review rounds; the note is `spikes/agent-programs/NOTE.md` |
 | 02 A board filled by a fake agent program | none | done, merged into `main` on 2026-12-08 after two review rounds |
 | 03 Thumbs up, thumbs down and pin | 02 | done, merged into `main` on 2026-12-08 after two review rounds |
 | 04 What the user sees during a run | 02 | done, merged into `main` on 2026-12-08 after two review rounds |
-| 05 Prompt box and interest profile | 04 | being built since 2026-12-08, branch `ticket/05-prompt-box-and-interest-profile` |
+| 05 Prompt box and interest profile | 04 | built (head `e3421aa`); in review round 1 of 2 since 00:52 on 2026-12-09; worktree `/Users/nucleotaid/.t3/worktrees/deep-dive/t3-3f8271fa-30ebdc3420e33236` |
 | 06 Enlarged card | 05 | blocked |
-| 07 Adding sources to an existing board | 04 | being built since 2026-12-08, branch `ticket/07-adding-sources-to-an-existing-board` |
-| 08 A real run with Claude Code | 01, 02 | blocked by 01 |
+| 07 Adding sources to an existing board | 04 | built (head `76950a2`, on `main` at `c2d9878`; must be rebased after ticket 05 is merged, keeping ticket 05's run-request code); in review round 1 of 2 since 01:05 on 2026-12-09; worktree `/Users/nucleotaid/.t3/worktrees/deep-dive/t3-2b0d11b0-cee830153ca22952` |
+| 08 A real run with Claude Code | 01, 02 | being built since 2026-12-09, branch `ticket/08-a-real-run-with-claude-code` |
 | 09 Computed cards and the board's conda environment | 08 | blocked |
 | 10 Suggestion cards | 09 | blocked |
 | 11 Later runs follow the interest profile | 03, 05, 08 | blocked |
@@ -55,6 +55,10 @@ The user asked on 2026-12-08 to stop all agents when about 3% of Claude's 5-hour
 - Ticket 04, implementing subagent thread: `thread:delegated-task:command%3Amcp%3Ae93758b6-680c-4be1-9c78-a3d65d3e74ac%3Adelegate-task%3Adeepdive-ticket-04-impl`
 - Ticket 03, reviewers: Neon `thread:mcp:8ff10ad8-c5ed-4540-9c02-fbc3414dbe04:deepdive-ticket-03-duo-r1:0`, Fable `thread:mcp:8ff10ad8-c5ed-4540-9c02-fbc3414dbe04:deepdive-ticket-03-duo-r1:1`
 - Ticket 04, reviewers: Neon `thread:mcp:88a7bd28-189a-4794-abb2-db384880d5cc:deepdive-ticket-04-duo-r1:0`, Fable `thread:mcp:88a7bd28-189a-4794-abb2-db384880d5cc:deepdive-ticket-04-duo-r1:1`
+- Ticket 05, implementing subagent: task `node:delegated-task:command%3Amcp%3A98ab1315-bf38-4ed4-84eb-5a39b0f8a211%3Adelegate-task%3Adeepdive-ticket-05-impl`, thread `thread:delegated-task:command%3Amcp%3A98ab1315-bf38-4ed4-84eb-5a39b0f8a211%3Adelegate-task%3Adeepdive-ticket-05-impl`
+- Ticket 07, implementing subagent: task `node:delegated-task:command%3Amcp%3A98ab1315-bf38-4ed4-84eb-5a39b0f8a211%3Adelegate-task%3Adeepdive-ticket-07-impl`, thread `thread:delegated-task:command%3Amcp%3A98ab1315-bf38-4ed4-84eb-5a39b0f8a211%3Adelegate-task%3Adeepdive-ticket-07-impl`
+- Ticket 05, reviewers: Neon `thread:mcp:4dd62294-2be6-4493-87d2-251b9f13a853:deepdive-ticket-05-duo-r1:0`, Fable `thread:mcp:4dd62294-2be6-4493-87d2-251b9f13a853:deepdive-ticket-05-duo-r1:1`
+- Ticket 07, reviewers: Neon `thread:mcp:4dd62294-2be6-4493-87d2-251b9f13a853:deepdive-ticket-07-duo-r1:0`, Fable `thread:mcp:4dd62294-2be6-4493-87d2-251b9f13a853:deepdive-ticket-07-duo-r1:1`
 - Models: implementing subagents `claudeAgent` / `claude-opus-5-5` / effort high; reviewers `antigravity` / `gemini-4-neon` / thought_level high and `claudeAgent` / `claude-fable-5-2` / effort high.
 
 ## Decisions
@@ -76,6 +80,9 @@ The user asked on 2026-12-08 to stop all agents when about 3% of Claude's 5-hour
 - No agent starts the Electron app, clicks, types, moves the pointer or takes screenshots on the desktop; the window is checked by starting the server alone and loading its page in a headless browser. (Made stricter at 22:10 on 2026-12-08: an Electron window started in the background by the ticket 04 subagent still came to the front for about 5 seconds.) Reason: on 2026-12-08 a click from the ticket 03 subagent landed on the user's screen during a full-screen video.
 - Notes from the review of ticket 04 for later tickets: the connection of ticket 08 must make `stop()` end in bounded time, or the app cannot quit; a card file that changes after the card is shown is not loaded again (tickets 08 and 11); the card watcher does not watch `removed-cards.json` (ticket 11); a failed run looks like a finished run until ticket 07 reports the end of a run on the status line.
 - Tickets 05 and 07 are built at the same time and both need "start a run, or wait if a run is going". Both are given one contract for it: the run controller has one request for a run per board; during a run it remembers only that one more run is wanted and starts it when the current run ends; what the run is for (the prompt, the new sources) is already in the board folder. Reason: one shared rule avoids two different waiting mechanisms that would have to be merged.
+- Claude Code's shell keeps write access to `/private/tmp/claude-501` in v1, which is stated as a limit. Reason: closing it makes every shell command end with exit code 1, which would break computed cards. The ticket 01 subagent recommended this; the orchestrator accepted it on 2026-12-08.
+- Codex still loads the user's `~/.codex/AGENTS.md` and skills in a run; this is a known limit of v1. Reason: the only way around it handles the user's credential file. The ticket 01 subagent recommended this; the orchestrator accepted it on 2026-12-08.
+- Known limit from ticket 01: a process that the agent program starts in a session of its own survives "Stop" in all three agent programs.
 - No pull requests are opened. Reason: the user asked for commits and pushes, not for pull requests.
 - The implementing subagents skip the `code-review` step of the `implement` skill. Reason: the user set the review to be the duo of two reviewers.
 - The duo for round 2 of a ticket uses the same two reviewer threads as round 1. Reason: the reviewers already hold the context of round 1.
