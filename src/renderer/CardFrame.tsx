@@ -9,6 +9,8 @@ export const GRID_GAP = 16;
 const CARD_BORDER = 1;
 const DEFAULT_CARD_HEIGHT = 240;
 const MAX_CARD_HEIGHT = 1200;
+// A New card has a strip above its content for the "New" label, so that the label covers nothing of the card.
+const NEW_STRIP_HEIGHT = 24;
 
 /** One card, in a frame that runs the card's scripts in an opaque origin, apart from the app and other cards. */
 export function CardFrame({ boardId, card, position, theme }: { boardId: string; card: CardView; position: number; theme: Theme }) {
@@ -29,10 +31,15 @@ export function CardFrame({ boardId, card, position, theme }: { boardId: string;
   const postTheme = () => frame.current?.contentWindow?.postMessage({ type: CARD_THEME_MESSAGE, theme }, "*");
   useEffect(postTheme, [theme]);
 
-  const rows = Math.ceil((height + 2 * CARD_BORDER + GRID_GAP) / GRID_ROW_HEIGHT);
+  const rows = Math.ceil((height + (card.isNew ? NEW_STRIP_HEIGHT : 0) + 2 * CARD_BORDER + GRID_GAP) / GRID_ROW_HEIGHT);
   return (
     <div className={`card width-${card.width}`} style={{ gridRowEnd: `span ${rows}`, order: position }}>
       <CardActions boardId={boardId} card={card} />
+      {card.isNew && (
+        <div className="new-strip" style={{ height: NEW_STRIP_HEIGHT }}>
+          <span className="new-label">New</span>
+        </div>
+      )}
       <iframe ref={frame} src={source} sandbox="allow-scripts" title={card.id} height={height} onLoad={postTheme} />
     </div>
   );

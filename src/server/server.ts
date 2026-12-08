@@ -10,7 +10,7 @@ import type { AgentProgram } from "../agent-programs/agent-program.ts";
 import { CARD_ACTIONS, type BoardReport, type CardAction, type CardActionRequest, type CreateBoardRequest } from "../shared/api.ts";
 import { BoardNotFound, BoardStore, InvalidBoardRequest } from "./board-store.ts";
 import { addCardBridge, CARD_CONTENT_SECURITY_POLICY } from "./card-page.ts";
-import { BOARD_CHANGED, RunController } from "./run-controller.ts";
+import { BOARD_CHANGED, RunAlreadyGoing, RunController } from "./run-controller.ts";
 import { InvalidSettings, readSettings, writeSettings } from "./settings-store.ts";
 
 export interface ServerOptions {
@@ -19,6 +19,8 @@ export interface ServerOptions {
   /** Folder holding the built window: index.html, app.js and app.css. */
   rendererFolder: string;
   agentProgram: AgentProgram;
+  /** How often the cards of a board are checked for changes during a run. */
+  cardCheckIntervalMs: number;
 }
 
 export interface RunningServer {
@@ -46,13 +48,13 @@ class RequestError extends Error {
 
 export async function startServer(options: ServerOptions): Promise<RunningServer> {
   const store = new BoardStore(options.boardsFolder);
-  const runs = new RunController(options.agentProgram);
+  const runs = new RunController(options.agentProgram, options.cardCheckIntervalMs);
   const server = createServer();
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const host = `127.0.0.1:${(server.address() as AddressInfo).port}`;
   const appOrigin = `http://${host}`;
 
-  const readBoard = (boardId: string): Promise<BoardReport> => store.readBoard(boardId, runs.isRunning(boardId));
+  const readBoard = (boardId: string): Promise<BoardReport> => store.readBoard(boardId, runs.readRunReport(boardId));
 
   async function route(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const url = new URL(request.url ?? "/", appOrigin);
@@ -92,7 +94,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     if (url.pathname === "/api/boards" && method === "GET") return sendJson(response, await store.listBoards());
     if (url.pathname === "/api/boards" && method === "POST") {
       const boardId = await store.createBoard(parseCreateBoardRequest(await readJsonBody(request)));
-      runs.startRun(boardId, await store.boardFolder(boardId));
+      await runs.startRun(boardId, await store.boardFolder(boardId));
       return sendJson(response, await readBoard(boardId), 201);
     }
 
@@ -101,6 +103,16 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "actions") {
       await store.recordCardAction(boardId, cardId, parseCardActionRequest(await readJsonBody(request)).action);
       runs.events.emit(BOARD_CHANGED, boardId);
+      return sendJson(response, await readBoard(boardId));
+    }
+    // The run going on a board: POST starts one ("Update board"), DELETE stops it ("Stop").
+    if (parts.length === 4 && item === "run" && method === "POST") {
+      await runs.startRun(boardId, await store.boardFolder(boardId));
+      return sendJson(response, await readBoard(boardId), 201);
+    }
+    if (parts.length === 4 && item === "run" && method === "DELETE") {
+      await store.boardFolder(boardId);
+      await runs.stopRun(boardId);
       return sendJson(response, await readBoard(boardId));
     }
     if (method !== "GET") throw new RequestError(404, "Not found.");
@@ -122,12 +134,27 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
 
   /** Streams the board as server-sent events: once at once, then each time it changes. */
   async function sendBoardEvents(request: IncomingMessage, response: ServerResponse, boardId: string): Promise<void> {
+    let isClosed = false;
+    const onBoardChanged = (changedBoardId: string) => {
+      if (changedBoardId === boardId) sendBoard();
+    };
+    request.on("close", () => {
+      isClosed = true;
+      runs.events.off(BOARD_CHANGED, onBoardChanged);
+    });
     await store.boardFolder(boardId);
+    if (isClosed) return;
     response.writeHead(200, { ...API_HEADERS, "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
     let sending = Promise.resolve();
+    let isSendWaiting = false;
     const sendBoard = () => {
+      // A change that comes while a send waits to start is in what that send reads.
+      if (isSendWaiting) return;
+      isSendWaiting = true;
       sending = sending
         .then(async () => {
+          isSendWaiting = false;
+          if (isClosed) return;
           response.write(`data: ${JSON.stringify(await readBoard(boardId))}\n\n`);
         })
         .catch((error: unknown) => {
@@ -135,11 +162,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
           response.destroy();
         });
     };
-    const onBoardChanged = (changedBoardId: string) => {
-      if (changedBoardId === boardId) sendBoard();
-    };
     runs.events.on(BOARD_CHANGED, onBoardChanged);
-    request.on("close", () => runs.events.off(BOARD_CHANGED, onBoardChanged));
     sendBoard();
   }
 
@@ -206,6 +229,7 @@ function errorStatus(error: unknown): number {
   if (error instanceof RequestError) return error.status;
   if (error instanceof InvalidBoardRequest || error instanceof InvalidSettings) return 400;
   if (error instanceof BoardNotFound) return 404;
+  if (error instanceof RunAlreadyGoing) return 409;
   return 500;
 }
 

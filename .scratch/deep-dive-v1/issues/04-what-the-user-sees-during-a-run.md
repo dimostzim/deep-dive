@@ -4,15 +4,15 @@
 
 **Blocked by:** 02 (A board filled by a fake agent program)
 
-**Status:** ready
+**Status:** done
 
 **Implement with:** `implement`
 
-- [ ] During a run, each card appears on the board when its card file and card record are complete, not at the end of the run.
-- [ ] A status line shows what the agent program reports it is doing, and the elapsed time.
-- [ ] A "Stop" button ends the run. The cards finished before the stop stay, and the board is readable afterwards.
-- [ ] A run has no time limit.
-- [ ] An "Update board" button starts a run without a prompt.
-- [ ] Cards made in the last run carry a "New" label, and the label is gone from them after the next run.
-- [ ] Thumbs and pins given during a run are recorded at once.
-- [ ] The fake agent program can write its cards with pauses and can report progress, so that the main tests cover: cards one by one, stopping, and the "New" label.
+- [x] During a run, each card appears on the board when its card file and card record are complete, not at the end of the run.
+- [x] A status line shows what the agent program reports it is doing, and the elapsed time.
+- [x] A "Stop" button ends the run. The cards finished before the stop stay, and the board is readable afterwards.
+- [x] A run has no time limit.
+- [x] An "Update board" button starts a run without a prompt.
+- [x] Cards made in the last run carry a "New" label, and the label is gone from them after the next run.
+- [x] Thumbs and pins given during a run are recorded at once.
+- [x] The fake agent program can write its cards with pauses and can report progress, so that the main tests cover: cards one by one, stopping, and the "New" label.

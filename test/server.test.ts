@@ -9,13 +9,14 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { FAKE_MODEL, FakeAgentProgram, type FakeCard } from "../src/agent-programs/fake-agent-program.ts";
+import { FakeAgentProgram, type FakeCard, type FakePause } from "../src/agent-programs/fake-agent-program.ts";
 import type { CardRecord } from "../src/server/board-store.ts";
-import { RUN_INSTRUCTION } from "../src/server/run-instruction.ts";
 import { startServer, type RunningServer } from "../src/server/server.ts";
 import type { BoardReport, BoardSummary, CardAction, CardView, CreateBoardRequest } from "../src/shared/api.ts";
 
 const RENDERER_FOLDER = fileURLToPath(new URL("../src/renderer", import.meta.url));
+// Short, so that a card that is finished during a run reaches the test without a noticeable wait.
+const CARD_CHECK_INTERVAL_MS = 5;
 
 const RECORD: CardRecord = {
   kind: "insight",
@@ -38,28 +39,78 @@ const CARDS: FakeCard[] = [
   card("plain", ""),
   card("figure", "<meta content='2' name=card-width>"),
 ];
+// As shown after the first run, in which all cards are New.
 const SHOWN_CARDS = [
-  { id: "wide-table", width: 3, pinned: false, thumbsUp: false },
-  { id: "plain", width: 1, pinned: false, thumbsUp: false },
-  { id: "figure", width: 2, pinned: false, thumbsUp: false },
+  { id: "wide-table", width: 3, pinned: false, thumbsUp: false, isNew: true },
+  { id: "plain", width: 1, pinned: false, thumbsUp: false, isNew: true },
+  { id: "figure", width: 2, pinned: false, thumbsUp: false, isNew: true },
 ];
+const NOT_NEW_CARDS = SHOWN_CARDS.map((c) => ({ ...c, isNew: false }));
+
+/** Holds the fake agent program at each of its pauses until the test lets it go on, so that no test waits for real. */
+class Pauses {
+  private isHolding = true;
+  private release = () => {};
+  private markHeld = () => {};
+  private held = this.expectHold();
+
+  readonly pause: FakePause = () => {
+    if (!this.isHolding) return Promise.resolve();
+    this.markHeld();
+    return new Promise((resolve) => (this.release = resolve));
+  };
+
+  /** Waits until the fake agent program is held at a pause. */
+  waitUntilHeld(): Promise<void> {
+    return this.held;
+  }
+
+  /** Waits until the fake agent program is held, lets it go on past this many pauses, and waits until it is held at the next one. */
+  async goOn(pauseCount = 1): Promise<void> {
+    for (let count = 0; count < pauseCount; count++) {
+      await this.held;
+      this.held = this.expectHold();
+      this.release();
+      await this.held;
+    }
+  }
+
+  /** Lets the fake agent program go on without pausing from now on. */
+  letGo(): void {
+    this.isHolding = false;
+    this.release();
+  }
+
+  /** Holds the fake agent program again from its next pause on. */
+  holdAgain(): void {
+    this.isHolding = true;
+    this.held = this.expectHold();
+  }
+
+  private expectHold(): Promise<void> {
+    return new Promise((resolve) => (this.markHeld = resolve));
+  }
+}
 
 class App {
   readonly folder: string;
   readonly boardsFolder: string;
   readonly settingsFile: string;
   readonly droppedFiles: string[];
+  readonly agentProgram: FakeAgentProgram;
   server: RunningServer | undefined;
 
-  constructor(folder: string) {
+  constructor(folder: string, pause: FakePause | undefined) {
     this.folder = folder;
+    this.agentProgram = new FakeAgentProgram(CARDS, pause);
     this.boardsFolder = path.join(folder, "boards");
     this.settingsFile = path.join(folder, "settings.json");
     this.droppedFiles = [path.join(folder, "dropped", "paper.pdf"), path.join(folder, "dropped", "growth.csv")];
   }
 
-  static async start(): Promise<App> {
-    const app = new App(await mkdtemp(path.join(tmpdir(), "deep-dive-test-")));
+  /** Starts the app; with `pause`, the fake agent program awaits it after each card file and card record. */
+  static async start(pause?: FakePause): Promise<App> {
+    const app = new App(await mkdtemp(path.join(tmpdir(), "deep-dive-test-")), pause);
     await mkdir(app.boardsFolder);
     await mkdir(path.dirname(app.droppedFiles[0]!));
     await writeFile(app.droppedFiles[0]!, "%PDF-1.4 fake");
@@ -73,7 +124,8 @@ class App {
       boardsFolder: this.boardsFolder,
       settingsFile: this.settingsFile,
       rendererFolder: RENDERER_FOLDER,
-      agentProgram: new FakeAgentProgram(CARDS),
+      agentProgram: this.agentProgram,
+      cardCheckIntervalMs: CARD_CHECK_INTERVAL_MS,
     });
   }
 
@@ -126,18 +178,48 @@ class App {
 
   /** Reads the board's event stream until it reports that no run is going. */
   async waitForRunEnd(boardId: string): Promise<BoardReport> {
-    for await (const board of this.readBoardEvents(boardId)) {
-      if (!board.running) return board;
+    const events = this.readBoardEvents(boardId);
+    try {
+      return await this.waitForBoard(events, (board) => board.run === null);
+    } finally {
+      await events.return(undefined);
     }
-    throw new Error("The event stream ended during a run.");
+  }
+
+  /** Reads the event stream until it reports a board for which `isAwaited` is true; the stream stays open. */
+  async waitForBoard(events: AsyncGenerator<BoardReport>, isAwaited: (board: BoardReport) => boolean): Promise<BoardReport> {
+    for (let next = await events.next(); !next.done; next = await events.next()) {
+      if (isAwaited(next.value)) return next.value;
+    }
+    throw new Error("The event stream ended before the awaited board.");
   }
 
   cardsFolder(boardId: string): string {
     return path.join(this.boardsFolder, boardId, "cards");
   }
 
+  readBoard(boardId: string): Promise<BoardReport> {
+    return this.json<BoardReport>(`/api/boards/${encodeURIComponent(boardId)}`);
+  }
+
   shownCardIds(boardId: string): Promise<string[]> {
-    return this.json<BoardReport>(`/api/boards/${encodeURIComponent(boardId)}`).then((board) => board.cards.map((c) => c.id));
+    return this.readBoard(boardId).then((board) => board.cards.map((c) => c.id));
+  }
+
+  /** Presses "Update board". */
+  startRun(boardId: string): Promise<Response> {
+    return this.request(`/api/boards/${encodeURIComponent(boardId)}/run`, { method: "POST" });
+  }
+
+  /** Presses "Update board" and waits until the run has ended. */
+  async updateBoard(boardId: string): Promise<BoardReport> {
+    assert.equal((await this.startRun(boardId)).status, 201);
+    return this.waitForRunEnd(boardId);
+  }
+
+  /** Presses "Stop". */
+  stopRun(boardId: string): Promise<BoardReport> {
+    return this.json<BoardReport>(`/api/boards/${encodeURIComponent(boardId)}/run`, { method: "DELETE" });
   }
 
   sendCardAction(boardId: string, cardId: string, action: CardAction): Promise<Response> {
@@ -150,15 +232,6 @@ class App {
     const response = await this.sendCardAction(boardId, cardId, action);
     assert.equal(response.status, 200, await response.clone().text());
     return (await response.json()) as BoardReport;
-  }
-
-  /**
-   * A later run, in which the fake agent program writes all its cards and its card order again; the
-   * window has no way yet to start one on an existing board.
-   */
-  async runAgainOnBoardFolder(boardId: string): Promise<void> {
-    const request = { boardFolder: path.join(this.boardsFolder, boardId), instruction: RUN_INSTRUCTION, model: FAKE_MODEL.name, effort: FAKE_MODEL.efforts[0]! };
-    await new FakeAgentProgram(CARDS).startRun(request).done;
   }
 
   interactionLogPath(boardId: string): string {
@@ -235,7 +308,7 @@ describe("server with the fake agent program", () => {
 
   test("a run writes card files, card records and a card order, and the board shows the cards in that order with their widths", async () => {
     const created = (await (await app.createBoard({ name: "Run", sourcePaths: app.droppedFiles, interestLine: "" })).json()) as BoardReport;
-    assert.equal(created.running, true);
+    assert.notEqual(created.run, null);
     const board = await app.waitForRunEnd(created.id);
 
     assert.deepEqual(board.cards, SHOWN_CARDS);
@@ -269,6 +342,25 @@ describe("server with the fake agent program", () => {
       await writeFile(path.join(app.cardsFolder(board.id), "no-record.json"), JSON.stringify(RECORD));
       assert.deepEqual(await app.shownCardIds(board.id), ["wide-table", "no-record", "plain", "figure"]);
       assert.equal((await app.request(`/api/boards/${board.id}/cards/no-record`)).status, 200);
+    });
+  }
+
+  const incompleteCardFiles: [string, string][] = [
+    ["empty", ""],
+    ["cut off before its closing html tag", '<!doctype html><html><head></head><body>half'],
+    ["cut off inside a script that holds the closing html tag", '<!doctype html><html><body><script>const end = "</html>";'],
+  ];
+  for (const [state, cardFileText] of incompleteCardFiles) {
+    test(`a card whose card file is ${state} is neither shown nor served, and is shown once its card file is complete`, async () => {
+      const board = await app.createBoardAndRun("Card file");
+      await writeFile(path.join(app.cardsFolder(board.id), "half.json"), JSON.stringify(RECORD));
+      await writeFile(path.join(app.cardsFolder(board.id), "half.html"), cardFileText);
+      assert.ok(!(await app.shownCardIds(board.id)).includes("half"));
+      assert.equal((await app.request(`/api/boards/${board.id}/cards/half`)).status, 404);
+
+      await writeFile(path.join(app.cardsFolder(board.id), "half.html"), card("half", "").html + "\n");
+      assert.deepEqual(await app.shownCardIds(board.id), ["wide-table", "plain", "figure", "half"]);
+      assert.equal((await app.request(`/api/boards/${board.id}/cards/half`)).status, 200);
     });
   }
 
@@ -352,7 +444,7 @@ describe("server with the fake agent program", () => {
     assert.deepEqual((await app.actOnCard(board.id, "plain", "pin")).cards.map((c) => c.id), ["plain", "figure", "wide-table"]);
 
     // The later run writes a card order with the pinned cards last.
-    await app.runAgainOnBoardFolder(board.id);
+    await app.updateBoard(board.id);
     assert.deepEqual(await app.shownCardIds(board.id), ["plain", "figure", "wide-table"]);
     await app.restart();
     assert.deepEqual(await app.shownCardIds(board.id), ["plain", "figure", "wide-table"]);
@@ -388,7 +480,7 @@ describe("server with the fake agent program", () => {
     assert.deepEqual([await readFile(cardFile, "utf8"), await readFile(cardRecordFile, "utf8")], filesBefore);
 
     // The later run writes the removed card again, first in its card order.
-    await app.runAgainOnBoardFolder(board.id);
+    await app.updateBoard(board.id);
     assert.deepEqual(await app.shownCardIds(board.id), ["plain", "figure"]);
     await app.restart();
     assert.deepEqual(await app.shownCardIds(board.id), ["plain", "figure"]);
@@ -489,5 +581,159 @@ describe("server with the fake agent program", () => {
 
     await writeFile(app.settingsFile, '{"theme": "blue"}');
     assert.equal(await pageTheme(), "dark");
+  });
+
+  test("New marks the cards made in the last run, moves to the next run's cards, and is read back after a restart", async () => {
+    const first = await app.createBoardAndRun("New");
+    assert.deepEqual(first.cards, SHOWN_CARDS);
+
+    app.agentProgram.cards = [card("later", "")];
+    const second = await app.updateBoard(first.id);
+    // The new card order lists only "later"; the cards it leaves out follow by id.
+    const newCards = [{ id: "later", width: 1, pinned: false, thumbsUp: false, isNew: true }, ...[...NOT_NEW_CARDS].reverse()];
+    assert.deepEqual(second.cards, newCards);
+    const cardsBefore = JSON.parse(await readFile(path.join(app.boardsFolder, first.id, "cards-before-last-run.json"), "utf8"));
+    assert.deepEqual(cardsBefore, SHOWN_CARDS.map((c) => c.id));
+
+    await app.restart();
+    assert.deepEqual((await app.readBoard(first.id)).cards, newCards);
+  });
+
+  test("a run that cannot record the cards before it is refused, starts nothing, and the next run works", async () => {
+    const board = await app.createBoardAndRun("Unrecorded");
+    // A folder in the place of the file that is renamed into the list makes writing the list fail.
+    const blocker = path.join(app.boardsFolder, board.id, "cards-before-last-run.json.tmp");
+    await mkdir(blocker);
+    assert.equal((await app.startRun(board.id)).status, 500);
+    assert.deepEqual(await app.readBoard(board.id), { ...board, run: null });
+    await rm(blocker, { recursive: true });
+    assert.deepEqual((await app.updateBoard(board.id)).cards, NOT_NEW_CARDS);
+  });
+
+  test("a board folder without a list of the cards before the last run shows no card as New", async () => {
+    const board = await app.createBoardAndRun("Before");
+    await rm(path.join(app.boardsFolder, board.id, "cards-before-last-run.json"));
+    assert.deepEqual((await app.readBoard(board.id)).cards, NOT_NEW_CARDS);
+  });
+});
+
+describe("server with a fake agent program that pauses", () => {
+  let app: App;
+  let pauses: Pauses;
+
+  beforeEach(async () => {
+    pauses = new Pauses();
+    app = await App.start(pauses.pause);
+  });
+
+  afterEach(async () => {
+    pauses.letGo();
+    await app.stop();
+  });
+
+  async function createHeldBoard(name: string): Promise<BoardReport> {
+    const response = await app.createBoard({ name, sourcePaths: app.droppedFiles, interestLine: "" });
+    assert.equal(response.status, 201);
+    await pauses.waitUntilHeld();
+    return (await response.json()) as BoardReport;
+  }
+
+  test("during a run each card appears once its card file and card record are complete, and the status line follows the agent program", async () => {
+    const startedBefore = Date.now();
+    const created = await createHeldBoard("Cards");
+    // The fake agent program has written the first card file, but not its card record.
+    assert.ok((await readdir(app.cardsFolder(created.id))).includes("wide-table.html"));
+    const events = app.readBoardEvents(created.id);
+    const halfWritten = (await events.next()).value as BoardReport;
+    assert.deepEqual(halfWritten.cards, []);
+    assert.deepEqual(await app.readBoard(created.id), halfWritten);
+    assert.equal(halfWritten.run?.progress, "Writing card wide-table");
+    const startedAt = Date.parse(halfWritten.run.startedAt);
+    assert.ok(startedBefore <= startedAt && startedAt <= Date.now());
+
+    // The fake agent program reports no progress between a card record and the next pause, so the
+    // open stream must bring each card by itself; the card check's first report can bring at most one.
+    await pauses.goOn();
+    const firstCard = await app.waitForBoard(events, (board) => board.cards.length > 0);
+    assert.deepEqual(firstCard.cards, [SHOWN_CARDS[0]]);
+    assert.notEqual(firstCard.run, null);
+
+    // Past the card without a card record, to the card file of "plain". The board read for its
+    // progress report has to be through before the card record is written, so that it cannot bring the card.
+    await pauses.goOn(3);
+    const plainStarted = await app.waitForBoard(events, (board) => board.run?.progress === "Writing card plain");
+    assert.deepEqual(plainStarted.cards.map((c) => c.id), ["wide-table"]);
+    await pauses.goOn();
+    const twoCards = await app.waitForBoard(events, (board) => board.cards.length > 1);
+    // No card order is written yet, so the cards follow by id.
+    assert.deepEqual(twoCards.cards.map((c) => c.id), ["plain", "wide-table"]);
+    assert.equal(twoCards.run?.progress, "Writing card plain");
+    await events.return(undefined);
+
+    pauses.letGo();
+    assert.deepEqual((await app.waitForRunEnd(created.id)).cards, SHOWN_CARDS);
+  });
+
+  test("thumbs and pins given during a run are written to the log of interactions and shown at once, and the run then ends normally", async () => {
+    const created = await createHeldBoard("Busy");
+    // Held after the card record of "plain".
+    await pauses.goOn(5);
+    const actions: [string, CardAction, (board: BoardReport) => unknown, unknown][] = [
+      ["plain", "thumbs-up", (board) => board.cards.map((c) => [c.id, c.thumbsUp]), [["plain", true], ["wide-table", false]]],
+      ["plain", "pin", (board) => board.cards.map((c) => [c.id, c.pinned]), [["plain", true], ["wide-table", false]]],
+      ["wide-table", "thumbs-down", (board) => board.cards.map((c) => c.id), ["plain"]],
+    ];
+    for (const [count, [cardId, action, readShown, shown]] of actions.entries()) {
+      const board = await app.actOnCard(created.id, cardId, action);
+      assert.deepEqual(readShown(board), shown, action);
+      assert.notEqual(board.run, null);
+      assert.deepEqual((await app.readInteractionLog(created.id)).map((entry) => [entry.action, entry.cardId]).at(-1), [action, cardId]);
+      assert.equal((await app.readInteractionLog(created.id)).length, count + 1);
+    }
+
+    pauses.letGo();
+    const ended = await app.waitForRunEnd(created.id);
+    assert.deepEqual(ended.cards, [
+      { id: "plain", width: 1, pinned: true, thumbsUp: true, isNew: true },
+      { id: "figure", width: 2, pinned: false, thumbsUp: false, isNew: true },
+    ]);
+    assert.deepEqual(JSON.parse(await readFile(path.join(app.boardsFolder, created.id, "card-order.json"), "utf8")), CARDS.map((c) => c.id));
+  });
+
+  test("Stop ends the run, the cards finished before it stay, and the board is readable and runs again afterwards", async () => {
+    const created = await createHeldBoard("Stop");
+    // Held after the card record of "plain", before the card file of "figure".
+    await pauses.goOn(5);
+    const stopped = await app.stopRun(created.id);
+    assert.equal(stopped.run, null);
+    assert.deepEqual(stopped.cards, [SHOWN_CARDS[1], SHOWN_CARDS[0]]);
+    assert.ok(!(await readdir(app.cardsFolder(created.id))).includes("figure.html"));
+    assert.equal((await app.request(`/api/boards/${created.id}/cards/plain`)).status, 200);
+    assert.deepEqual(await app.readBoard(created.id), stopped);
+    assert.deepEqual(await app.stopRun(created.id), stopped);
+
+    pauses.letGo();
+    const rerun = await app.updateBoard(created.id);
+    assert.deepEqual(rerun.cards, SHOWN_CARDS.map((c) => ({ ...c, isNew: c.id === "figure" })));
+  });
+
+  test("Update board starts a run without a prompt, and a second one while it is going is refused", async () => {
+    const created = await createHeldBoard("Update");
+    assert.equal((await app.startRun(created.id)).status, 409);
+    pauses.letGo();
+    assert.deepEqual((await app.waitForRunEnd(created.id)).cards, SHOWN_CARDS);
+
+    pauses.holdAgain();
+    const response = await app.startRun(created.id);
+    assert.equal(response.status, 201);
+    const started = (await response.json()) as BoardReport;
+    assert.notEqual(started.run, null);
+    // The cards of the previous run are no longer New as soon as the new run has started.
+    assert.deepEqual(started.cards, NOT_NEW_CARDS);
+    await pauses.waitUntilHeld();
+    assert.equal((await app.startRun(created.id)).status, 409);
+    pauses.letGo();
+    assert.deepEqual((await app.waitForRunEnd(created.id)).cards, NOT_NEW_CARDS);
+    assert.equal((await app.startRun("No such board")).status, 404);
   });
 });

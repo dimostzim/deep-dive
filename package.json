@@ -11,7 +11,7 @@
   "scripts": {
     "build": "node scripts/build.ts",
     "start": "node scripts/build.ts && electron .",
-    "test": "node --test \"test/**/*.test.ts\"",
+    "test": "node --test --test-timeout=30000 \"test/**/*.test.ts\"",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

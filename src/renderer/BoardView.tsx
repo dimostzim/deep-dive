@@ -1,9 +1,11 @@
 import { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import type { BoardReport, Theme } from "../shared/api.ts";
 import { boardPath } from "./api.ts";
 import { CardFrame, GRID_GAP, GRID_ROW_HEIGHT } from "./CardFrame.tsx";
+import { RunBar } from "./RunBar.tsx";
 
-export function BoardView({ boardId, theme }: { boardId: string; theme: Theme }) {
+export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; theme: Theme; runBarSlot: HTMLElement | null }) {
   const [board, setBoard] = useState<BoardReport>();
 
   useEffect(() => {
@@ -21,6 +23,7 @@ export function BoardView({ boardId, theme }: { boardId: string; theme: Theme })
       {cardsById.map((card) => (
         <CardFrame key={card.id} boardId={boardId} card={card} position={positions.get(card.id)!} theme={theme} />
       ))}
+      {board !== undefined && runBarSlot !== null && createPortal(<RunBar board={board} />, runBarSlot)}
     </div>
   );
 }

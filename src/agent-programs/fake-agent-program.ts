@@ -12,41 +12,61 @@ export interface FakeCard {
   record: CardRecord | undefined;
 }
 
+/** Awaited after each card file and each card record the fake agent program writes. */
+export type FakePause = () => Promise<void>;
+
 export const FAKE_AGENT_PROGRAM_NAME = "fake agent program";
 export const FAKE_MODEL: AgentModel = { name: "fake-model", efforts: ["none"] };
 
 export class FakeAgentProgram implements AgentProgram {
   readonly name = FAKE_AGENT_PROGRAM_NAME;
-  readonly cards: FakeCard[];
+  /** The cards the next run writes. */
+  cards: FakeCard[];
+  readonly pause: FakePause;
 
-  constructor(cards: FakeCard[]) {
+  constructor(cards: FakeCard[], pause: FakePause = async () => {}) {
     this.cards = cards;
+    this.pause = pause;
   }
 
   async listModels(): Promise<AgentModel[]> {
     return [FAKE_MODEL];
   }
 
-  /** Writes every card file and card record, then the card order, which lists all cards in the given order. */
-  startRun(request: RunRequest): AgentRun {
+  /**
+   * Writes every card file and card record, pausing after each, then the card order, which lists all
+   * cards in the given order. A stop ends the run at once, also during a pause.
+   */
+  startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
+    const cards = this.cards;
     let stopped = false;
+    let endPause = () => {};
+    const stopping = new Promise<void>((resolve) => (endPause = resolve));
+    const pauseUntilStopped = async () => {
+      await Promise.race([this.pause(), stopping]);
+      return !stopped;
+    };
     const done = (async () => {
-      for (const card of this.cards) {
-        if (stopped) return;
+      for (const card of cards) {
+        reportProgress(`Writing card ${card.id}`);
         await writeFile(cardFilePath(request.boardFolder, card.id), card.html);
+        if (!(await pauseUntilStopped())) return;
         if (card.record !== undefined) {
           await writeFile(cardRecordPath(request.boardFolder, card.id), JSON.stringify(card.record, null, 2) + "\n");
         }
+        if (!(await pauseUntilStopped())) return;
       }
-      if (stopped) return;
-      const order = this.cards.map((card) => card.id);
+      reportProgress("Writing the card order");
+      const order = cards.map((card) => card.id);
       await writeFile(path.join(request.boardFolder, CARD_ORDER_FILE), JSON.stringify(order, null, 2) + "\n");
     })();
     return {
       done,
       stop: async () => {
         stopped = true;
-        await done;
+        endPause();
+        // A failed run is reported by `done`.
+        await done.catch(() => {});
       },
     };
   }

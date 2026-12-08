@@ -12,6 +12,16 @@ The user's thread orchestrates. It was asked for on 2026-12-08.
 4. The orchestrator checks the tests, merges the branch into `main` as one commit, sets the ticket to `done`, and pushes to GitHub.
 5. When all tickets are done, the same two reviewer models review the whole repository as a duo, for up to 3 rounds.
 
+## Claude's 5-hour usage limit
+
+The user asked on 2026-12-08 to stop all agents when about 3% of Claude's 5-hour session limit is left, and to continue after the limit resets.
+
+- Read the limit, at no cost: `bash /private/tmp/claude-501/-Users-nucleotaid-Projects-deep-dive/13a0ea09-254e-43f1-87ed-6e90e52ea1ac/scratchpad/usage-probe/claude-session-used.sh` prints the percentage used and the reset time. If the script is gone, the command inside it is `claude --safe-mode -p "/usage" --output-format json`.
+- A background watcher (`watch-claude-session.sh 95` in the same folder) wakes the orchestrator when 95% is used. It lasts at most 2 hours and must be started again after that.
+- At 95% used: cancel every running implementing subagent with `task_cancel`, interrupt every running reviewer thread, write here which tickets were stopped at which step, and set a wake-up for a few minutes after the reset time.
+- After the reset: send each stopped thread its last instruction again, and start the watcher again.
+- At 21:58 on 2026-12-08, 74% was used; the reset is at 00:39 on 2026-12-09.
+
 ## Tickets
 
 | Ticket | Blocked by | State |
@@ -19,10 +29,10 @@ The user's thread orchestrates. It was asked for on 2026-12-08.
 | 01 First test of driving the three agent programs | none | review round 1 gave 10 must-fix and 4 optional findings, being fixed since 2026-12-08 (task `node:delegated-task:command%3Amcp%3A8ff10ad8-c5ed-4540-9c02-fbc3414dbe04%3Athread-send%3Adeepdive-t01-feedback-r1`); Codex runs wait for 22:21; review round 2 follows; worktree `/Users/nucleotaid/.t3/worktrees/deep-dive/t3-434ed8ce-456694c7b1bd02d7` |
 | 02 A board filled by a fake agent program | none | done, merged into `main` on 2026-12-08 after two review rounds |
 | 03 Thumbs up, thumbs down and pin | 02 | done, merged into `main` on 2026-12-08 after two review rounds |
-| 04 What the user sees during a run | 02 | built (head `e7b2740`), in review round 1 of 2; worktree `/Users/nucleotaid/.t3/worktrees/deep-dive/t3-9bf1ccba-0c68f28a9cdf83db` |
-| 05 Prompt box and interest profile | 04 | blocked |
+| 04 What the user sees during a run | 02 | done, merged into `main` on 2026-12-08 after two review rounds |
+| 05 Prompt box and interest profile | 04 | being built since 2026-12-08, branch `ticket/05-prompt-box-and-interest-profile` |
 | 06 Enlarged card | 05 | blocked |
-| 07 Adding sources to an existing board | 04 | blocked |
+| 07 Adding sources to an existing board | 04 | being built since 2026-12-08, branch `ticket/07-adding-sources-to-an-existing-board` |
 | 08 A real run with Claude Code | 01, 02 | blocked by 01 |
 | 09 Computed cards and the board's conda environment | 08 | blocked |
 | 10 Suggestion cards | 09 | blocked |
@@ -63,7 +73,9 @@ The user's thread orchestrates. It was asked for on 2026-12-08.
 - In v1 only writes are limited to the board folder; reading outside it is a known limit, written into the spec. Both reviewers of ticket 01 recommended this, and the user agreed on 2026-12-08.
 - A thumbs up can be taken back with a second click, which writes a line to the log of interactions. Both reviewers of ticket 03 recommended this; the orchestrator accepted it on 2026-12-08 and had it built in ticket 03 instead of a follow-up ticket.
 - Agents that start the app to check their work give it its own data folder, so the user's settings file is not touched. Reason: the reviewers of ticket 03 found that file written during the evening's checks.
-- No agent clicks, types, moves the pointer or takes screenshots on the desktop, or brings an app window to the front; the window is checked through the app's own page in a headless or preview browser. Reason: on 2026-12-08 a click from the ticket 03 subagent landed on the user's screen during a full-screen video.
+- No agent starts the Electron app, clicks, types, moves the pointer or takes screenshots on the desktop; the window is checked by starting the server alone and loading its page in a headless browser. (Made stricter at 22:10 on 2026-12-08: an Electron window started in the background by the ticket 04 subagent still came to the front for about 5 seconds.) Reason: on 2026-12-08 a click from the ticket 03 subagent landed on the user's screen during a full-screen video.
+- Notes from the review of ticket 04 for later tickets: the connection of ticket 08 must make `stop()` end in bounded time, or the app cannot quit; a card file that changes after the card is shown is not loaded again (tickets 08 and 11); the card watcher does not watch `removed-cards.json` (ticket 11); a failed run looks like a finished run until ticket 07 reports the end of a run on the status line.
+- Tickets 05 and 07 are built at the same time and both need "start a run, or wait if a run is going". Both are given one contract for it: the run controller has one request for a run per board; during a run it remembers only that one more run is wanted and starts it when the current run ends; what the run is for (the prompt, the new sources) is already in the board folder. Reason: one shared rule avoids two different waiting mechanisms that would have to be merged.
 - No pull requests are opened. Reason: the user asked for commits and pushes, not for pull requests.
 - The implementing subagents skip the `code-review` step of the `implement` skill. Reason: the user set the review to be the duo of two reviewers.
 - The duo for round 2 of a ticket uses the same two reviewer threads as round 1. Reason: the reviewers already hold the context of round 1.

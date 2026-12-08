@@ -4,6 +4,7 @@ import { app, BrowserWindow } from "electron";
 import { mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
+import { setTimeout } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { FakeAgentProgram } from "../agent-programs/fake-agent-program.ts";
 import { FIXED_CARDS } from "../agent-programs/fake-cards.ts";
@@ -12,6 +13,9 @@ import { readSettings } from "../server/settings-store.ts";
 
 // The window paints this colour before its page loads; it matches the page background.
 const WINDOW_BACKGROUNDS = { dark: "#0e0f11", light: "#f7f6f2" };
+// The fake agent program pauses this long after each file, so that its cards appear one by one.
+const FAKE_PAUSE_MS = 800;
+const CARD_CHECK_INTERVAL_MS = 500;
 
 const { values: commandLine } = parseArgs({
   args: process.argv.slice(app.isPackaged ? 1 : 2),
@@ -27,7 +31,8 @@ async function openWindow(): Promise<void> {
     boardsFolder,
     settingsFile,
     rendererFolder: path.join(app.getAppPath(), "dist", "renderer"),
-    agentProgram: new FakeAgentProgram(FIXED_CARDS),
+    agentProgram: new FakeAgentProgram(FIXED_CARDS, () => setTimeout(FAKE_PAUSE_MS)),
+    cardCheckIntervalMs: CARD_CHECK_INTERVAL_MS,
   });
   const window = new BrowserWindow({
     width: 1280,
@@ -47,7 +52,20 @@ async function openWindow(): Promise<void> {
     if (event.isMainFrame || new URL(event.url).origin !== serverOrigin) event.preventDefault();
   });
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
-  window.on("closed", () => void server.close());
+  // Quitting waits until the runs are stopped and the server is closed, so that no agent program is left writing in a board folder.
+  let closing: Promise<void> | undefined;
+  let isServerClosed = false;
+  app.on("will-quit", (event) => {
+    if (isServerClosed) return;
+    event.preventDefault();
+    closing ??= server
+      .close()
+      .catch((error: unknown) => console.error("Closing the server failed:", error))
+      .finally(() => {
+        isServerClosed = true;
+        app.quit();
+      });
+  });
   await window.loadURL(server.url);
 }
 

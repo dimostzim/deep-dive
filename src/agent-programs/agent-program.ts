@@ -16,6 +16,10 @@ export interface RunRequest {
 export interface AgentRun {
   /** Resolves when the agent program has finished or was stopped, and rejects when it failed. */
   done: Promise<void>;
+  /**
+   * Ends the run and resolves once the agent program has ended. It may be called more than once, also
+   * after the run has ended, and rejects only when the agent program cannot be stopped, not because the run failed.
+   */
   stop(): Promise<void>;
 }
 

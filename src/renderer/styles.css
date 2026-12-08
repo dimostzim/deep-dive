@@ -322,3 +322,98 @@ button {
 .card-actions button.active {
   color: var(--accent);
 }
+
+.new-strip {
+  display: flex;
+  align-items: flex-end;
+  padding: 0 12px;
+}
+
+.new-label {
+  padding: 0 6px;
+  border-radius: 4px;
+  background: var(--accent-strong);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 17px;
+}
+
+/* The run bar sits in the top bar, so it never covers a card. */
+.run-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  margin-left: auto;
+}
+
+.run-bar + .theme-toggle {
+  margin-left: 0;
+}
+
+.run-bar .error {
+  overflow: hidden;
+  max-width: 30vw;
+  font-size: 12px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.run-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.run-progress {
+  overflow: hidden;
+  max-width: 40vw;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.run-elapsed {
+  flex: none;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.run-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: run-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes run-pulse {
+  50% {
+    opacity: 0.3;
+  }
+}
+
+.run-button {
+  flex: none;
+  white-space: nowrap;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  font-size: 12px;
+}
+
+.run-button:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.run-button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}

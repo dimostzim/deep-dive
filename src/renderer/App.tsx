@@ -7,6 +7,8 @@ import { BoardView } from "./BoardView.tsx";
 export function App({ initialTheme }: { initialTheme: Theme }) {
   const [theme, setTheme] = useState(initialTheme);
   const [board, setBoard] = useState<{ id: string; name: string }>();
+  // The open board puts its run bar in this place in the top bar.
+  const [runBarSlot, setRunBarSlot] = useState<HTMLDivElement | null>(null);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -32,6 +34,7 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
               Boards
             </button>
             <span className="board-name">{board.name}</span>
+            <div className="run-bar" ref={setRunBarSlot} />
           </>
         )}
         <button
@@ -47,7 +50,7 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
         {board === undefined ? (
           <BoardList onOpen={setBoard} />
         ) : (
-          <BoardView boardId={board.id} theme={theme} />
+          <BoardView boardId={board.id} theme={theme} runBarSlot={runBarSlot} />
         )}
       </main>
     </>

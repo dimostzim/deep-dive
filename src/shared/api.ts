@@ -26,6 +26,16 @@ export interface CardView {
   pinned: boolean;
   /** The user has given the card a thumbs up. */
   thumbsUp: boolean;
+  /** Made in the last run. */
+  isNew: boolean;
+}
+
+/** A run that is going. */
+export interface RunReport {
+  /** When the run started, as an ISO date. */
+  startedAt: string;
+  /** What the agent program last reported it is doing. */
+  progress: string;
 }
 
 /** What the user can do to one card; each is written to the board's log of interactions. */
@@ -39,7 +49,8 @@ export interface CardActionRequest {
 export interface BoardReport {
   id: string;
   name: string;
-  running: boolean;
+  /** The run that is going on the board, or null when none is. */
+  run: RunReport | null;
   /** The cards that are shown: the pinned cards, most recently pinned first, then the others in the card order. */
   cards: CardView[];
 }

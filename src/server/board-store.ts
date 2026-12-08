@@ -4,7 +4,7 @@
 import { constants } from "node:fs";
 import { appendFile, copyFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { BoardReport, BoardSummary, CardAction, CardView, CardWidth, CreateBoardRequest } from "../shared/api.ts";
+import type { BoardReport, BoardSummary, CardAction, CardView, CardWidth, CreateBoardRequest, RunReport } from "../shared/api.ts";
 
 export const BOARD_FILE = "board.json";
 export const SOURCES_FOLDER = "sources";
@@ -13,9 +13,13 @@ export const CARD_ORDER_FILE = "card-order.json";
 export const INTEREST_PROFILE_FILE = "interest-profile.md";
 export const INTERACTION_LOG_FILE = "interaction-log.jsonl";
 export const REMOVED_CARDS_FILE = "removed-cards.json";
+/** The cards shown when the last run started; the cards shown now that it does not list are New. */
+export const CARDS_BEFORE_LAST_RUN_FILE = "cards-before-last-run.json";
 const CARD_FILE_EXTENSION = ".html";
 const CARD_RECORD_EXTENSION = ".json";
 const CARD_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+/** A card file is complete when it ends with its closing html tag; one still being written does not. */
+const CARD_FILE_END_PATTERN = /<\/html>\s*$/i;
 /** A card file asks for its width with `<meta name="card-width" content="2">`; without it a card is 1 column wide. */
 const CARD_WIDTH_META_NAME = "card-width";
 const CARD_WIDTHS: readonly CardWidth[] = [1, 2, 3];
@@ -61,6 +65,42 @@ export function cardFilePath(boardFolder: string, cardId: string): string {
 
 export function cardRecordPath(boardFolder: string, cardId: string): string {
   return path.join(boardFolder, CARDS_FOLDER, cardId + CARD_RECORD_EXTENSION);
+}
+
+/** Records the cards shown now as the cards before the run that is starting, so that the cards this run makes are New. */
+export async function writeCardsBeforeRun(boardFolder: string): Promise<void> {
+  const cardIds = (await readShownCards(boardFolder)).map((card) => card.id);
+  await writeFileWhole(path.join(boardFolder, CARDS_BEFORE_LAST_RUN_FILE), JSON.stringify(cardIds, null, 2) + "\n");
+}
+
+/**
+ * Checks the card files, card records and card order every `intervalMs`, and calls `onChange` at the
+ * first check and whenever they changed since the last one, until the returned function is called.
+ */
+export function watchCards(boardFolder: string, intervalMs: number, onChange: () => void): () => void {
+  // File events on the Mac now and then brought no event for a finished card record; checking
+  // sizes and change times does not miss one.
+  let isWatching = true;
+  let lastState: string | undefined;
+  let isChecking = false;
+  const check = async () => {
+    if (isChecking) return;
+    isChecking = true;
+    try {
+      const state = await readCardsState(boardFolder);
+      if (isWatching && state !== lastState) onChange();
+      lastState = state;
+    } finally {
+      isChecking = false;
+    }
+  };
+  const timer = setInterval(() => {
+    check().catch((error: unknown) => console.error(`Checking the cards in "${boardFolder}" failed:`, error));
+  }, intervalMs);
+  return () => {
+    isWatching = false;
+    clearInterval(timer);
+  };
 }
 
 export class BoardStore {
@@ -127,11 +167,11 @@ export class BoardStore {
     return boardFolder;
   }
 
-  async readBoard(boardId: string, running: boolean): Promise<BoardReport> {
+  async readBoard(boardId: string, run: RunReport | null): Promise<BoardReport> {
     const boardFolder = await this.boardFolder(boardId);
     const board = await readBoardFile(boardFolder);
     if (board === undefined) throw new BoardNotFound(`The ${BOARD_FILE} of board "${boardId}" cannot be read.`);
-    return { id: boardId, name: board.name, running, cards: await readShownCards(boardFolder) };
+    return { id: boardId, name: board.name, run, cards: await readShownCards(boardFolder) };
   }
 
   /** Returns the HTML of a card that is shown; a card that is not shown is not served. */
@@ -202,14 +242,16 @@ async function validateSourcePaths(sourcePaths: string[]): Promise<void> {
 
 /**
  * Returns the cards that are shown: the pinned cards, most recently pinned first, then the others in
- * the card order. Shown cards missing from the card order follow it, by id.
+ * the card order. Shown cards missing from the card order follow it, by id. Without a list of the
+ * cards before the last run, no card is New.
  */
 async function readShownCards(boardFolder: string): Promise<CardView[]> {
   const cardIds = (await readdir(path.join(boardFolder, CARDS_FOLDER)))
     .filter((fileName) => fileName.endsWith(CARD_FILE_EXTENSION))
     .map((fileName) => fileName.slice(0, -CARD_FILE_EXTENSION.length))
     .sort();
-  const order = await readCardOrder(boardFolder);
+  const order = (await readCardIdList(boardFolder, CARD_ORDER_FILE)) ?? [];
+  const cardsBeforeLastRun = await readCardIdList(boardFolder, CARDS_BEFORE_LAST_RUN_FILE);
   const { pinnedCardIds, thumbsUpCardIds } = findPinnedAndThumbsUpCards(await readInteractionLog(boardFolder), boardFolder);
   const removedCardIds = await readRemovedCards(boardFolder);
   const orderedIds = new Set([...pinnedCardIds, ...order, ...cardIds].filter((cardId) => cardIds.includes(cardId)));
@@ -218,15 +260,22 @@ async function readShownCards(boardFolder: string): Promise<CardView[]> {
   for (const cardId of orderedIds) {
     const card = await readShownCard(boardFolder, cardId, removedCardIds);
     if (card !== undefined) {
-      cards.push({ id: cardId, width: card.width, pinned: pinnedCardIds.includes(cardId), thumbsUp: thumbsUpCardIds.has(cardId) });
+      cards.push({
+        id: cardId,
+        width: card.width,
+        pinned: pinnedCardIds.includes(cardId),
+        thumbsUp: thumbsUpCardIds.has(cardId),
+        isNew: cardsBeforeLastRun !== undefined && !cardsBeforeLastRun.includes(cardId),
+      });
     }
   }
   return cards;
 }
 
 /**
- * The one place that decides whether a card is shown: it needs a card file, a card record that is
- * a JSON object, and a width of 1, 2 or 3 columns, and it must not be in the list of removed cards.
+ * The one place that decides whether a card is shown: it needs a card file that ends with </html>, a
+ * card record that is a JSON object, and a width of 1, 2 or 3 columns, and it must not be in the list
+ * of removed cards.
  * Returns undefined for a card that is not shown.
  */
 async function readShownCard(
@@ -237,7 +286,7 @@ async function readShownCard(
   if (!CARD_ID_PATTERN.test(cardId) || removedCardIds.includes(cardId)) return undefined;
   const html = await readTextFile(cardFilePath(boardFolder, cardId));
   const recordText = await readTextFile(cardRecordPath(boardFolder, cardId));
-  if (html === undefined || recordText === undefined) return undefined;
+  if (html === undefined || recordText === undefined || !CARD_FILE_END_PATTERN.test(html)) return undefined;
   const record = parseJson(recordText);
   if (!isJsonObject(record)) return undefined;
 
@@ -250,16 +299,35 @@ async function readShownCard(
   return { width, html };
 }
 
-/** Reads the card order; one that is not a JSON list of card ids counts as no card order. */
-async function readCardOrder(boardFolder: string): Promise<string[]> {
-  const orderText = await readTextFile(path.join(boardFolder, CARD_ORDER_FILE));
-  if (orderText === undefined) return [];
-  const order = parseJson(orderText);
-  if (!isCardIdList(order)) {
-    console.warn(`The ${CARD_ORDER_FILE} in "${boardFolder}" is not a JSON list of card ids; the cards follow by id.`);
-    return [];
+/** Returns the size and change time of the card order and of every file in the cards folder, as one text. */
+async function readCardsState(boardFolder: string): Promise<string> {
+  const cardsFolder = path.join(boardFolder, CARDS_FOLDER);
+  const cardFileNames = (await readdir(cardsFolder)).sort();
+  const filePaths = [path.join(boardFolder, CARD_ORDER_FILE), ...cardFileNames.map((name) => path.join(cardsFolder, name))];
+  const fileStates = await Promise.all(
+    filePaths.map(async (filePath) => {
+      try {
+        const { size, mtimeMs } = await stat(filePath);
+        return `${filePath} ${size} ${mtimeMs}`;
+      } catch (error) {
+        if (isMissingFileError(error)) return `${filePath} missing`;
+        throw error;
+      }
+    }),
+  );
+  return fileStates.join("\n");
+}
+
+/** Reads a file that holds a JSON list of card ids; one that is missing, or is not such a list, counts as missing. */
+async function readCardIdList(boardFolder: string, fileName: string): Promise<string[] | undefined> {
+  const listText = await readTextFile(path.join(boardFolder, fileName));
+  if (listText === undefined) return undefined;
+  const cardIds = parseJson(listText);
+  if (!isCardIdList(cardIds)) {
+    console.warn(`The ${fileName} in "${boardFolder}" is not a JSON list of card ids; it counts as missing.`);
+    return undefined;
   }
-  return order;
+  return cardIds;
 }
 
 /**
@@ -275,10 +343,13 @@ async function readRemovedCards(boardFolder: string): Promise<string[]> {
 }
 
 async function writeRemovedCards(boardFolder: string, cardIds: string[]): Promise<void> {
-  const removedPath = path.join(boardFolder, REMOVED_CARDS_FILE);
-  // Written whole and then renamed, so that an interrupted write cannot leave a broken list.
-  await writeFile(removedPath + ".tmp", JSON.stringify(cardIds, null, 2) + "\n");
-  await rename(removedPath + ".tmp", removedPath);
+  await writeFileWhole(path.join(boardFolder, REMOVED_CARDS_FILE), JSON.stringify(cardIds, null, 2) + "\n");
+}
+
+/** Writes the file whole and then renames it into place, so that no read and no interrupted write meets half a file. */
+async function writeFileWhole(filePath: string, text: string): Promise<void> {
+  await writeFile(filePath + ".tmp", text);
+  await rename(filePath + ".tmp", filePath);
 }
 
 async function readInteractionLog(boardFolder: string): Promise<string> {
