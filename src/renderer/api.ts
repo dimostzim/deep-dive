@@ -1,0 +1,20 @@
+// Calls from the window to the built-in server.
+
+import type { BoardReport, BoardSummary, CreateBoardRequest, Settings } from "../shared/api.ts";
+
+async function requestJson<T>(urlPath: string, init: RequestInit = {}): Promise<T> {
+  const response = await fetch(urlPath, init);
+  const body = await response.json();
+  if (!response.ok) throw new Error(body.error);
+  return body as T;
+}
+
+export function boardPath(boardId: string): string {
+  return `/api/boards/${encodeURIComponent(boardId)}`;
+}
+
+export const writeSettings = (settings: Settings) =>
+  requestJson<Settings>("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+export const listBoards = () => requestJson<BoardSummary[]>("/api/boards");
+export const createBoard = (request: CreateBoardRequest) =>
+  requestJson<BoardReport>("/api/boards", { method: "POST", body: JSON.stringify(request) });

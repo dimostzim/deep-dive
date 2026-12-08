@@ -1,0 +1,37 @@
+import { useEffect, useRef, useState } from "react";
+import { CARD_HEIGHT_MESSAGE, CARD_THEME_MESSAGE, type CardView, type Theme } from "../shared/api.ts";
+import { boardPath } from "./api.ts";
+
+// The board grid has rows of this height; a card spans as many as its content needs.
+export const GRID_ROW_HEIGHT = 8;
+export const GRID_GAP = 16;
+const CARD_BORDER = 1;
+const DEFAULT_CARD_HEIGHT = 240;
+const MAX_CARD_HEIGHT = 1200;
+
+/** One card, in a frame that runs the card's scripts in an opaque origin, apart from the app and other cards. */
+export function CardFrame({ boardId, card, theme }: { boardId: string; card: CardView; theme: Theme }) {
+  const frame = useRef<HTMLIFrameElement>(null);
+  const [height, setHeight] = useState(DEFAULT_CARD_HEIGHT);
+  // The first theme rides in the fragment; changing the address later would reload the card.
+  const [source] = useState(() => `${boardPath(boardId)}/cards/${encodeURIComponent(card.id)}#theme=${theme}`);
+
+  useEffect(() => {
+    function onMessage(event: MessageEvent) {
+      if (event.source !== frame.current?.contentWindow || event.data?.type !== CARD_HEIGHT_MESSAGE) return;
+      if (Number.isFinite(event.data.height)) setHeight(Math.min(MAX_CARD_HEIGHT, Math.max(0, event.data.height)));
+    }
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, []);
+
+  const postTheme = () => frame.current?.contentWindow?.postMessage({ type: CARD_THEME_MESSAGE, theme }, "*");
+  useEffect(postTheme, [theme]);
+
+  const rows = Math.ceil((height + 2 * CARD_BORDER + GRID_GAP) / GRID_ROW_HEIGHT);
+  return (
+    <div className={`card width-${card.width}`} style={{ gridRowEnd: `span ${rows}` }}>
+      <iframe ref={frame} src={source} sandbox="allow-scripts" title={card.id} height={height} onLoad={postTheme} />
+    </div>
+  );
+}

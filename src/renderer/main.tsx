@@ -1,0 +1,13 @@
+import { createRoot } from "react-dom/client";
+import type { Theme } from "../shared/api.ts";
+import { App } from "./App.tsx";
+import "./styles.css";
+
+// A file dropped outside a drop zone would otherwise replace the app with the file.
+for (const eventName of ["dragover", "drop"]) {
+  window.addEventListener(eventName, (event) => event.preventDefault());
+}
+
+// The server writes the chosen theme into the page, so the first paint is already in that theme.
+const initialTheme = document.documentElement.dataset.theme as Theme;
+createRoot(document.getElementById("root")!).render(<App initialTheme={initialTheme} />);

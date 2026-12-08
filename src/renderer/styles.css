@@ -1,0 +1,279 @@
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --background: #0e0f11;
+  --surface: #16181c;
+  --surface-hover: #1c1f24;
+  --border: #262a31;
+  --text: #e4e7ec;
+  --muted: #8b94a3;
+  --accent: #4c8dff;
+  --accent-strong: #2f74f0;
+  --accent-soft: rgba(76, 141, 255, 0.14);
+  --error: #ff8a8a;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --background: #f7f6f2;
+  --surface: #ffffff;
+  --surface-hover: #f0efea;
+  --border: #e2e0da;
+  --text: #1c1f24;
+  --muted: #646b76;
+  --accent: #1f5fcc;
+  --accent-strong: #1a52b3;
+  --accent-soft: rgba(31, 95, 204, 0.1);
+  --error: #b3261e;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--background);
+  color: var(--text);
+  font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+code,
+pre {
+  font-family: ui-monospace, "SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
+}
+
+button,
+input {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+  background: none;
+  border: none;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+/* The top bar is where the window is dragged; it leaves room for the window buttons. */
+.top-bar {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 44px;
+  padding: 0 12px 0 84px;
+  background: var(--background);
+  border-bottom: 1px solid var(--border);
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+.top-bar button {
+  -webkit-app-region: no-drag;
+}
+
+.app-name,
+.board-name {
+  font-weight: 600;
+}
+
+.back {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px 4px 4px;
+  border-radius: 6px;
+  color: var(--muted);
+}
+
+.back:hover {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.theme-toggle {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  margin-left: auto;
+  border-radius: 6px;
+  color: var(--muted);
+}
+
+.theme-toggle:hover {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.board-list {
+  max-width: 560px;
+  margin: 0 auto;
+  padding: 40px 24px;
+}
+
+.board-list h1 {
+  margin: 0 0 12px;
+  font-size: 20px;
+  font-weight: 600;
+}
+
+.board-list h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.boards {
+  margin: 0 0 32px;
+  padding: 0;
+  list-style: none;
+}
+
+.boards button {
+  width: 100%;
+  padding: 9px 12px;
+  border-radius: 8px;
+  text-align: left;
+}
+
+.boards button:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.new-board {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.new-board input {
+  padding: 8px 10px;
+  background: var(--background);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.new-board input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.drop-zone {
+  display: grid;
+  place-items: center;
+  min-height: 96px;
+  padding: 12px;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+}
+
+.drop-zone.drag-over {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.drop-zone ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  text-align: center;
+}
+
+.remove {
+  margin-left: 6px;
+  padding: 0 5px;
+  border-radius: 4px;
+  color: var(--muted);
+}
+
+.remove:hover {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.error {
+  margin: 0;
+  color: var(--error);
+}
+
+.primary {
+  align-self: flex-end;
+  padding: 7px 14px;
+  border-radius: 6px;
+  background: var(--accent-strong);
+  color: #ffffff;
+  font-weight: 500;
+}
+
+.primary:hover {
+  background: var(--accent);
+}
+
+.primary:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* Cards keep the card order: each takes the next free place, left to right, top to bottom. */
+.board {
+  --columns: 1;
+  display: grid;
+  grid-template-columns: repeat(var(--columns), minmax(0, 1fr));
+  align-items: start;
+  padding: 20px 24px 48px;
+}
+
+@media (min-width: 760px) {
+  .board {
+    --columns: 2;
+  }
+  .card.width-2,
+  .card.width-3 {
+    grid-column: span 2;
+  }
+}
+
+@media (min-width: 1140px) {
+  .board {
+    --columns: 3;
+  }
+  .card.width-3 {
+    grid-column: span 3;
+  }
+}
+
+.card {
+  overflow: hidden;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.card:hover {
+  border-color: var(--accent);
+}
+
+.card iframe {
+  display: block;
+  width: 100%;
+  border: 0;
+}

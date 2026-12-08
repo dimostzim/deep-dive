@@ -1,0 +1,29 @@
+{
+  "name": "deep-dive",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A desktop app that fills a board of cards from a scientist's sources.",
+  "type": "module",
+  "main": "dist/main.cjs",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "node scripts/build.ts",
+    "start": "node scripts/build.ts && electron .",
+    "test": "node --test \"test/**/*.test.ts\"",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "electron": "45.6.1",
+    "esbuild": "0.28.2",
+    "typescript": "7.0.2"
+  }
+}
