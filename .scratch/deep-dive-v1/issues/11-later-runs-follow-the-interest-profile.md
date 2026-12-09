@@ -4,16 +4,16 @@
 
 **Blocked by:** 03 (Thumbs up, thumbs down and pin), 05 (Prompt box and interest profile), 08 (A real run with Claude Code: extracted cards and insight cards)
 
-**Status:** ready
+**Status:** done
 
 **Implement with:** `implement`
 
-- [ ] In each run the agent program reads the interest profile, the list of cards, the list of removed cards and the log of the user's prompts, thumbs and pins from the board folder.
-- [ ] The agent program rewrites the interest profile from them and keeps the user's own edits of the interest profile.
-- [ ] The agent program writes a new card order from most important to least important. Pinned cards stay on top.
-- [ ] Cards that become less important move down and stay on the board.
-- [ ] The agent program adds cards that fit the interest profile and may change the size of existing cards.
-- [ ] The agent program does not make a removed card again.
-- [ ] When the user asks in a prompt for a removed card, the card comes back.
-- [ ] A prompt sent from an enlarged card leads to cards about that card.
-- [ ] Checked by hand on a real board: after two prompts in a row, the order has visibly changed and cards have been added.
+- [x] In each run the agent program reads the interest profile, the list of cards, the list of removed cards and the log of the user's prompts, thumbs and pins from the board folder.
+- [x] The agent program rewrites the interest profile from them and keeps the user's own edits of the interest profile.
+- [x] The agent program writes a new card order from most important to least important. Pinned cards stay on top.
+- [x] Cards that become less important move down and stay on the board.
+- [x] The agent program adds cards that fit the interest profile and may change the size of existing cards.
+- [x] The agent program does not make a removed card again.
+- [x] When the user asks in a prompt for a removed card, the card comes back.
+- [x] A prompt sent from an enlarged card leads to cards about that card.
+- [x] Checked by hand on a real board: after two prompts in a row, the order has visibly changed and cards have been added.

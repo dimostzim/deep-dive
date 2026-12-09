@@ -62,7 +62,7 @@ class RequestError extends Error {
 export async function startServer(options: ServerOptions): Promise<RunningServer> {
   const store = new BoardStore(options.boardsFolder);
   await store.removeUnfinishedSourceCopies();
-  const runs = new RunController(options.agentProgram, options.cardCheckIntervalMs);
+  const runs = new RunController(store, options.agentProgram, options.cardCheckIntervalMs);
   const server = createServer();
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const host = `127.0.0.1:${(server.address() as AddressInfo).port}`;

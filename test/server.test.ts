@@ -53,6 +53,11 @@ const SHOWN_CARDS = [
 ];
 const NOT_NEW_CARDS = SHOWN_CARDS.map((c) => ({ ...c, isNew: false }));
 
+/** The shown cards of the board without their versions, which are hashes of the card files. */
+function cardsOf(board: BoardReport): Omit<CardView, "version">[] {
+  return board.cards.map(({ version, ...shownCard }) => shownCard);
+}
+
 /** Holds the fake agent program at each of its pauses until the test lets it go on, so that no test waits for real. */
 class Pauses {
   private isHolding = true;
@@ -107,6 +112,17 @@ function countRuns(agentProgram: FakeAgentProgram): () => number {
     return startRun(...args);
   };
   return () => runCount;
+}
+
+/** Keeps the instruction of each run the fake agent program starts from now on. */
+function keepInstructions(agentProgram: FakeAgentProgram): string[] {
+  const instructions: string[] = [];
+  const startRun = agentProgram.startRun.bind(agentProgram);
+  agentProgram.startRun = (request, reportProgress) => {
+    instructions.push(request.instruction);
+    return startRun(request, reportProgress);
+  };
+  return instructions;
 }
 
 class App {
@@ -387,7 +403,7 @@ describe("server with the fake agent program", () => {
     assert.notEqual(created.run, null);
     const board = await app.waitForRunEnd(created.id);
 
-    assert.deepEqual(board.cards, SHOWN_CARDS);
+    assert.deepEqual(cardsOf(board), SHOWN_CARDS);
     assert.deepEqual(await app.json<BoardReport>(`/api/boards/${board.id}`), board);
     assert.deepEqual(JSON.parse(await readFile(path.join(app.boardsFolder, board.id, "card-order.json"), "utf8")), CARDS.map((c) => c.id));
     assert.deepEqual(JSON.parse(await readFile(path.join(app.cardsFolder(board.id), "figure.json"), "utf8")), RECORD);
@@ -533,7 +549,7 @@ describe("server with the fake agent program", () => {
     assert.deepEqual(await app.json<BoardSummary[]>("/api/boards"), boardsBefore);
     const reportsAfter = await Promise.all(boardsBefore.map((b) => app.json<BoardReport>(`/api/boards/${b.id}`)));
     assert.deepEqual(reportsAfter, reportsBefore);
-    assert.deepEqual(reportsAfter.map((r) => [r.name, r.cards]), [["Second", SHOWN_CARDS], ["First", SHOWN_CARDS]]);
+    assert.deepEqual(reportsAfter.map((r) => [r.name, cardsOf(r)]), [["Second", SHOWN_CARDS], ["First", SHOWN_CARDS]]);
   });
 
   test("each card action is written to the log of interactions at once", async () => {
@@ -570,7 +586,7 @@ describe("server with the fake agent program", () => {
   test("the board's event stream reports the board after each card action", { timeout: 5000 }, async () => {
     const board = await app.createBoardAndRun("Events");
     const events = app.readBoardEvents(board.id);
-    assert.deepEqual((await events.next()).value?.cards, SHOWN_CARDS);
+    assert.deepEqual(cardsOf((await events.next()).value!), SHOWN_CARDS);
     await app.actOnCard(board.id, "figure", "pin");
     assert.deepEqual((await events.next()).value?.cards.map((c: CardView) => [c.id, c.pinned]), [["figure", true], ["wide-table", false], ["plain", false]]);
     await app.actOnCard(board.id, "plain", "thumbs-up");
@@ -599,7 +615,7 @@ describe("server with the fake agent program", () => {
   test("a thumbs up is shown on the card, does not move it, and is kept after a restart", async () => {
     const board = await app.createBoardAndRun("Thumbs up");
     const reported = await app.actOnCard(board.id, "figure", "thumbs-up");
-    assert.deepEqual(reported.cards, SHOWN_CARDS.map((c) => (c.id === "figure" ? { ...c, thumbsUp: true } : c)));
+    assert.deepEqual(cardsOf(reported), SHOWN_CARDS.map((c) => (c.id === "figure" ? { ...c, thumbsUp: true } : c)));
     await app.restart();
     assert.deepEqual((await app.json<BoardReport>(`/api/boards/${board.id}`)).cards, reported.cards);
   });
@@ -607,9 +623,9 @@ describe("server with the fake agent program", () => {
   test("a withdrawn thumbs up is no longer shown on the card, does not move it, and stays withdrawn after a restart", async () => {
     const board = await app.createBoardAndRun("Withdrawn");
     await app.actOnCard(board.id, "figure", "thumbs-up");
-    assert.deepEqual((await app.actOnCard(board.id, "figure", "withdraw-thumbs-up")).cards, SHOWN_CARDS);
+    assert.deepEqual(cardsOf(await app.actOnCard(board.id, "figure", "withdraw-thumbs-up")), SHOWN_CARDS);
     await app.restart();
-    assert.deepEqual((await app.json<BoardReport>(`/api/boards/${board.id}`)).cards, SHOWN_CARDS);
+    assert.deepEqual(cardsOf(await app.json<BoardReport>(`/api/boards/${board.id}`)), SHOWN_CARDS);
   });
 
   test("a thumbs down removes the card at once, the card stays removed after a later run and a restart, and its files are kept", async () => {
@@ -636,9 +652,9 @@ describe("server with the fake agent program", () => {
     await app.actOnCard(board.id, "figure", "pin");
     await app.actOnCard(board.id, "figure", "thumbs-up");
     await app.actOnCard(board.id, "figure", "thumbs-down");
-    // A run brings a card back by taking it out of the list of removed cards.
+    // Taking a card out of the list of removed cards brings it back.
     await writeFile(app.removedCardsPath(board.id), "[]");
-    assert.deepEqual((await app.json<BoardReport>(`/api/boards/${board.id}`)).cards, SHOWN_CARDS);
+    assert.deepEqual(cardsOf(await app.json<BoardReport>(`/api/boards/${board.id}`)), SHOWN_CARDS);
   });
 
   test("a line of the log of interactions that is not a JSON object is left out, and the lines around it still count", async () => {
@@ -728,24 +744,44 @@ describe("server with the fake agent program", () => {
 
   test("New marks the cards made in the last run, moves to the next run's cards, and is read back after a restart", async () => {
     const first = await app.createBoardAndRun("New");
-    assert.deepEqual(first.cards, SHOWN_CARDS);
+    assert.deepEqual(cardsOf(first), SHOWN_CARDS);
 
     app.agentProgram.cards = [card("later", "")];
     const second = await app.updateBoard(first.id);
     // The new card order lists only "later"; the cards it leaves out follow by id.
     const newCards = [{ id: "later", width: 1, pinned: false, thumbsUp: false, isNew: true }, ...[...NOT_NEW_CARDS].reverse()];
-    assert.deepEqual(second.cards, newCards);
+    assert.deepEqual(cardsOf(second), newCards);
     const cardsBefore = JSON.parse(await readFile(path.join(app.boardsFolder, first.id, "cards-before-last-run.json"), "utf8"));
     assert.deepEqual(cardsBefore, SHOWN_CARDS.map((c) => c.id));
 
     await app.restart();
-    assert.deepEqual((await app.readBoard(first.id)).cards, newCards);
+    assert.deepEqual(cardsOf(await app.readBoard(first.id)), newCards);
+  });
+
+  test("a card brought back and then removed again stays removed when the next run fails while it is prepared", async () => {
+    const board = await app.createBoardAndRun("Not prepared");
+    await app.actOnCard(board.id, "plain", "thumbs-down");
+    app.agentProgram.cardsBroughtBack = ["plain"];
+    assert.ok((await app.updateBoard(board.id)).cards.some((c) => c.id === "plain"));
+    app.agentProgram.cardsBroughtBack = [];
+    await app.actOnCard(board.id, "plain", "thumbs-down");
+
+    // As left by a run that the app did not see end; a folder in the place of the list of unread sources
+    // makes preparing the next run fail.
+    const boardFolder = path.join(app.boardsFolder, board.id);
+    await writeFile(path.join(boardFolder, "cards-to-bring-back.json"), '["plain"]\n');
+    await mkdir(path.join(boardFolder, "unread-sources.json"));
+    assert.equal((await app.startRun(board.id)).status, 500);
+    const refused = await app.readBoard(board.id);
+    assert.equal(refused.run, null);
+    assert.ok(!refused.cards.some((c) => c.id === "plain"));
+    assert.deepEqual(JSON.parse(await readFile(app.removedCardsPath(board.id), "utf8")), ["plain"]);
   });
 
   test("a run that cannot record the cards before it is refused, starts nothing, and the next run works", async () => {
     const board = await app.createBoardAndRun("Unrecorded");
     // A folder in the place of the file that is renamed into the list makes writing the list fail.
-    const blocker = path.join(app.boardsFolder, board.id, "cards-before-last-run.json.tmp");
+    const blocker = path.join(app.boardsFolder, board.id, "cards-before-last-run.json.app-tmp");
     await mkdir(blocker);
     assert.equal((await app.startRun(board.id)).status, 500);
     const refused = await app.readBoard(board.id);
@@ -753,13 +789,13 @@ describe("server with the fake agent program", () => {
     assert.deepEqual(refused, { ...board, run: null, endOfRunMessage: refused.endOfRunMessage });
     await rm(blocker, { recursive: true });
     const next = await app.updateBoard(board.id);
-    assert.deepEqual([next.cards, next.endOfRunMessage], [NOT_NEW_CARDS, null]);
+    assert.deepEqual([cardsOf(next), next.endOfRunMessage], [NOT_NEW_CARDS, null]);
   });
 
   test("a board folder without a list of the cards before the last run shows no card as New", async () => {
     const board = await app.createBoardAndRun("Before");
     await rm(path.join(app.boardsFolder, board.id, "cards-before-last-run.json"));
-    assert.deepEqual((await app.readBoard(board.id)).cards, NOT_NEW_CARDS);
+    assert.deepEqual(cardsOf(await app.readBoard(board.id)), NOT_NEW_CARDS);
   });
 
   test("a prompt is written to the log of interactions at once and starts a run, which rewrites the interest profile", async () => {
@@ -776,7 +812,7 @@ describe("server with the fake agent program", () => {
     const ended = await app.waitForRunEnd(board.id);
     assert.equal(ended.interestProfile, "why is strain C slow?\n");
     assert.equal(await app.readInterestProfile(board.id), ended.interestProfile);
-    assert.deepEqual(ended.cards, NOT_NEW_CARDS);
+    assert.deepEqual(cardsOf(ended), NOT_NEW_CARDS);
   });
 
   test("a prompt without text, or for a board that does not exist, is refused and starts no run", async () => {
@@ -814,6 +850,72 @@ describe("server with the fake agent program", () => {
     assert.equal((await app.writeInterestProfile(board.id, 1)).status, 400);
     assert.equal((await app.writeInterestProfile("missing", "x")).status, 404);
     assert.equal(await app.readInterestProfile(board.id), text + "\ncompare strains\n");
+  });
+
+  test("a later run is told exactly which lines of the log of interactions and which sources are new since the last finished run", async () => {
+    const instructions = keepInstructions(app.agentProgram);
+    const board = await app.createBoardAndRun("New lines");
+    await app.actOnCard(board.id, "figure", "pin");
+    await app.actOnCard(board.id, "plain", "thumbs-up");
+    await app.updateBoard(board.id);
+    assert.equal((await app.sendPrompt(board.id, "compare the strains")).status, 201);
+    await app.waitForRunEnd(board.id);
+    await app.addSourcesAndRun(board.id, [await app.writeUserFile("notes.txt", "lag phases")]);
+    const later = "belong to the next run; leave them\\.";
+    const laterSources = `Sources that appear in sources/ while you work ${later}`;
+    const expected = [
+      [`^The log had no lines when this run started, so no line is new\\. Lines that appear while you work ${later}$`, `^No run has finished on this board before, so every source is new: "growth\\.csv", "paper\\.pdf"\\. ${laterSources}$`],
+      [`^Every line of the log is new: lines 1 to 2\\. Lines after line 2 that appear while you work ${later}$`, `^No source was added since the last finished run started\\. ${laterSources}$`],
+      ["^Lines 1 to 2 of the log were there when the last finished run started; line 3 is new\\. Lines after line 3 ", "^No source was added"],
+      ["^No line of the log is new: its 3 lines were there when the last finished run started\\. ", `^These sources in sources/ were added since the last finished run started: "notes\\.txt"\\. ${laterSources}$`],
+    ];
+    assert.equal(instructions.length, expected.length);
+    for (const [index, [lines, sources]] of expected.entries()) {
+      assert.match(instructions[index]!, new RegExp(lines!, "m"), `run ${index + 1}`);
+      assert.match(instructions[index]!, new RegExp(sources!, "m"), `run ${index + 1}`);
+    }
+    const lastFinishedRun = JSON.parse(await readFile(path.join(app.boardsFolder, board.id, "last-finished-run.json"), "utf8"));
+    assert.deepEqual(lastFinishedRun, { interactionLogLines: 3, sources: ["growth.csv", "notes.txt", "paper.pdf"] });
+  });
+
+  for (const [kind, lastFinishedRun] of [
+    ["a count larger than the log", '{"interactionLogLines": 10, "sources": ["paper.pdf"]}'],
+    ["not a count", '{"interactionLogLines": "three", "sources": []}'],
+  ] as const) {
+    test(`a record of the last finished run that holds ${kind} makes every line of the log of interactions new`, async () => {
+      const instructions = keepInstructions(app.agentProgram);
+      const board = await app.createBoardAndRun(`Record with ${kind}`);
+      await app.actOnCard(board.id, "figure", "pin");
+      await app.actOnCard(board.id, "plain", "thumbs-up");
+      await writeFile(path.join(app.boardsFolder, board.id, "last-finished-run.json"), lastFinishedRun);
+      await app.updateBoard(board.id);
+      assert.match(instructions[1]!, /^Every line of the log is new: lines 1 to 2\. /m);
+    });
+  }
+
+  test("a later run's card order, width change and added card are shown with pinned cards on top, and removed or missing cards in the order do no harm", async () => {
+    const first = await app.createBoardAndRun("Later run");
+    await app.actOnCard(first.id, "plain", "pin");
+    await app.actOnCard(first.id, "wide-table", "thumbs-down");
+    const versions = new Map(first.cards.map((c) => [c.id, c.version]));
+
+    // The later run makes "figure" one column wide, adds "added", and writes the pinned card last and
+    // the removed card, a card that does not exist and an id that is no card id into its card order.
+    // It also writes the card file of "plain" again, unchanged, which keeps its version.
+    const narrowFigure = card("figure", '<meta name="card-width" content="1">');
+    app.agentProgram.cards = [narrowFigure, card("added", ""), card("plain", "")];
+    app.agentProgram.cardOrder = ["wide-table", "missing", "added", "../board.json", "figure", "plain"];
+    const later = await app.updateBoard(first.id);
+    assert.deepEqual(cardsOf(later), [
+      { id: "plain", width: 1, pinned: true, thumbsUp: false, isNew: false },
+      { id: "added", width: 1, pinned: false, thumbsUp: false, isNew: true },
+      { id: "figure", width: 1, pinned: false, thumbsUp: false, isNew: false },
+    ]);
+    const laterVersions = new Map(later.cards.map((c) => [c.id, c.version]));
+    assert.notEqual(laterVersions.get("figure"), versions.get("figure"));
+    assert.equal(laterVersions.get("plain"), versions.get("plain"));
+    assert.match(await (await app.request(`/api/boards/${first.id}/cards/figure`)).text(), /<meta name="card-width" content="1">/);
+    assert.equal(later.endOfRunMessage, null);
   });
 
   test("a source with the same name as an existing source does not overwrite it, and gets a number", async () => {
@@ -919,7 +1021,7 @@ describe("server with the fake agent program", () => {
     const board = await app.createBoardAndRun("Unread");
     const message = '"paper.pdf" could not be read: the file is encrypted.\n"growth.csv" could not be read: It is empty.';
     assert.equal(board.endOfRunMessage, message);
-    assert.deepEqual(board.cards, SHOWN_CARDS);
+    assert.deepEqual(cardsOf(board), SHOWN_CARDS);
     assert.equal(await readFile(path.join(app.boardsFolder, board.id, "end-of-run-message.txt"), "utf8"), message + "\n");
     await app.restart();
     assert.equal((await app.readBoard(board.id)).endOfRunMessage, message);
@@ -935,7 +1037,7 @@ describe("server with the fake agent program", () => {
   test("a list of unread sources that is not a JSON list of sources and reasons is left out and does not fail the run", async () => {
     app.agentProgram.unreadSources = [{ source: "paper.pdf" } as UnreadSource];
     const board = await app.createBoardAndRun("Broken unread");
-    assert.deepEqual([board.endOfRunMessage, board.cards], [null, SHOWN_CARDS]);
+    assert.deepEqual([board.endOfRunMessage, cardsOf(board)], [null, SHOWN_CARDS]);
   });
 
   test("a failed run is reported at the end of the run, and the board stays readable", async () => {
@@ -943,7 +1045,7 @@ describe("server with the fake agent program", () => {
     app.agentProgram.listModels = async () => [];
     const failed = await app.updateBoard(board.id);
     assert.equal(failed.endOfRunMessage, "The run failed: fake agent program does not offer the model fake-model.");
-    assert.deepEqual(failed.cards, NOT_NEW_CARDS);
+    assert.deepEqual(cardsOf(failed), NOT_NEW_CARDS);
     await app.restart();
     assert.equal((await app.readBoard(board.id)).endOfRunMessage, failed.endOfRunMessage);
   });
@@ -1162,7 +1264,7 @@ describe("server with a fake agent program that pauses", () => {
     assert.ok((await readdir(app.cardsFolder(created.id))).includes("wide-table.html"));
     const events = app.readBoardEvents(created.id);
     const halfWritten = (await events.next()).value as BoardReport;
-    assert.deepEqual(halfWritten.cards, []);
+    assert.deepEqual(cardsOf(halfWritten), []);
     assert.deepEqual(await app.readBoard(created.id), halfWritten);
     assert.equal(halfWritten.run?.progress, "Writing card wide-table");
     const startedAt = Date.parse(halfWritten.run.startedAt);
@@ -1172,7 +1274,7 @@ describe("server with a fake agent program that pauses", () => {
     // open stream must bring each card by itself; the card check's first report can bring at most one.
     await pauses.goOn();
     const firstCard = await app.waitForBoard(events, (board) => board.cards.length > 0);
-    assert.deepEqual(firstCard.cards, [SHOWN_CARDS[0]]);
+    assert.deepEqual(cardsOf(firstCard), [SHOWN_CARDS[0]]);
     assert.notEqual(firstCard.run, null);
 
     // Past the card without a card record, to the card file of "plain". The board read for its
@@ -1188,7 +1290,7 @@ describe("server with a fake agent program that pauses", () => {
     await events.return(undefined);
 
     pauses.letGo();
-    assert.deepEqual((await app.waitForRunEnd(created.id)).cards, SHOWN_CARDS);
+    assert.deepEqual(cardsOf(await app.waitForRunEnd(created.id)), SHOWN_CARDS);
   });
 
   test("thumbs and pins given during a run are written to the log of interactions and shown at once, and the run then ends normally", async () => {
@@ -1210,7 +1312,7 @@ describe("server with a fake agent program that pauses", () => {
 
     pauses.letGo();
     const ended = await app.waitForRunEnd(created.id);
-    assert.deepEqual(ended.cards, [
+    assert.deepEqual(cardsOf(ended), [
       { id: "plain", width: 1, pinned: true, thumbsUp: true, isNew: true },
       { id: "figure", width: 2, pinned: false, thumbsUp: false, isNew: true },
     ]);
@@ -1223,7 +1325,7 @@ describe("server with a fake agent program that pauses", () => {
     await pauses.goOn(5);
     const stopped = await app.stopRun(created.id);
     assert.equal(stopped.run, null);
-    assert.deepEqual(stopped.cards, [SHOWN_CARDS[1], SHOWN_CARDS[0]]);
+    assert.deepEqual(cardsOf(stopped), [SHOWN_CARDS[1], SHOWN_CARDS[0]]);
     assert.ok(!(await readdir(app.cardsFolder(created.id))).includes("figure.html"));
     assert.equal((await app.request(`/api/boards/${created.id}/cards/plain`)).status, 200);
     assert.deepEqual(await app.readBoard(created.id), stopped);
@@ -1231,14 +1333,14 @@ describe("server with a fake agent program that pauses", () => {
 
     pauses.letGo();
     const rerun = await app.updateBoard(created.id);
-    assert.deepEqual(rerun.cards, SHOWN_CARDS.map((c) => ({ ...c, isNew: c.id === "figure" })));
+    assert.deepEqual(cardsOf(rerun), SHOWN_CARDS.map((c) => ({ ...c, isNew: c.id === "figure" })));
   });
 
   test("Update board starts a run without a prompt, and a second one while it is going is refused", async () => {
     const created = await createHeldBoard("Update");
     assert.equal((await app.startRun(created.id)).status, 409);
     pauses.letGo();
-    assert.deepEqual((await app.waitForRunEnd(created.id)).cards, SHOWN_CARDS);
+    assert.deepEqual(cardsOf(await app.waitForRunEnd(created.id)), SHOWN_CARDS);
 
     pauses.holdAgain();
     const response = await app.startRun(created.id);
@@ -1246,11 +1348,11 @@ describe("server with a fake agent program that pauses", () => {
     const started = (await response.json()) as BoardReport;
     assert.notEqual(started.run, null);
     // The cards of the previous run are no longer New as soon as the new run has started.
-    assert.deepEqual(started.cards, NOT_NEW_CARDS);
+    assert.deepEqual(cardsOf(started), NOT_NEW_CARDS);
     await pauses.waitUntilHeld();
     assert.equal((await app.startRun(created.id)).status, 409);
     pauses.letGo();
-    assert.deepEqual((await app.waitForRunEnd(created.id)).cards, NOT_NEW_CARDS);
+    assert.deepEqual(cardsOf(await app.waitForRunEnd(created.id)), NOT_NEW_CARDS);
     assert.equal((await app.startRun("No such board")).status, 404);
   });
 
@@ -1293,7 +1395,7 @@ describe("server with a fake agent program that pauses", () => {
         // The waiting run has started, and recorded the cards before it, by the time Stop is answered.
         const stopped = await app.stopRun(created.id);
         assert.equal(stopped.run?.isNextRunWaiting, false);
-        assert.deepEqual(stopped.cards, [{ ...SHOWN_CARDS[0], isNew: false }]);
+        assert.deepEqual(cardsOf(stopped), [{ ...SHOWN_CARDS[0], isNew: false }]);
       }
       pauses.letGo();
       const ended = await app.waitForRunEnd(created.id);
@@ -1315,6 +1417,30 @@ describe("server with a fake agent program that pauses", () => {
     const ended = await app.waitForRunEnd(created.id);
     assert.equal(ended.interestProfile, "why is it wide? (about card wide-table)\n");
   });
+
+  for (const ending of ["is stopped", "fails"] as const) {
+    test(`a run that ${ending} leaves the lines of the log of interactions new to the next run`, async () => {
+      const instructions = keepInstructions(app.agentProgram);
+      const created = await createHeldBoard(`New lines after a run that ${ending}`);
+      pauses.letGo();
+      await app.waitForRunEnd(created.id);
+
+      // A card id with a folder in it makes the fake agent program fail when it writes that card file.
+      if (ending === "fails") app.agentProgram.cards = [card("missing-folder/card", "")];
+      pauses.holdAgain();
+      assert.equal((await app.sendPrompt(created.id, "compare the strains")).status, 201);
+      if (ending === "is stopped") {
+        await pauses.waitUntilHeld();
+        await app.stopRun(created.id);
+      }
+      pauses.letGo();
+      await app.waitForRunEnd(created.id);
+      app.agentProgram.cards = CARDS;
+      await app.updateBoard(created.id);
+      assert.equal(instructions.length, 3);
+      assert.match(instructions[2]!, /^Every line of the log is new: line 1\. /m);
+    });
+  }
 
   test("an edit of the interest profile is refused during a run, leaves the interest profile as it was, and is saved after the run", async () => {
     const created = await createHeldBoard("Edit during a run");
@@ -1347,10 +1473,93 @@ describe("server with a fake agent program that pauses", () => {
     assert.equal(runCount, 1);
   });
 
+  test("a removed card that a run asks to bring back is shown as soon as the run has asked", async () => {
+    const created = await createHeldBoard("Brought back during a run");
+    pauses.letGo();
+    await app.waitForRunEnd(created.id);
+    await app.actOnCard(created.id, "plain", "thumbs-down");
+
+    pauses.holdAgain();
+    app.agentProgram.cards = [card("added", "")];
+    app.agentProgram.cardsBroughtBack = ["plain"];
+    const events = app.readBoardEvents(created.id);
+    assert.equal((await app.startRun(created.id)).status, 201);
+    // Held after the card record of "added".
+    await pauses.goOn();
+    const added = await app.waitForBoard(events, (board) => board.cards.some((c) => c.id === "added"));
+    assert.ok(!added.cards.some((c) => c.id === "plain"));
+    // Held after the run asked to bring "plain" back.
+    await pauses.goOn();
+    const broughtBack = await app.waitForBoard(events, (board) => board.cards.some((c) => c.id === "plain"));
+    await events.return(undefined);
+    assert.notEqual(broughtBack.run, null);
+    // It was not shown when the run started, so it carries the "New" label.
+    assert.deepEqual(cardsOf(broughtBack).find((c) => c.id === "plain"), { id: "plain", width: 1, pinned: false, thumbsUp: false, isNew: true });
+    pauses.letGo();
+    await app.waitForRunEnd(created.id);
+    assert.ok(!(await readdir(path.join(app.boardsFolder, created.id))).includes("cards-to-bring-back.json"));
+  });
+
+  test("a card the user removes during a run that brings a card back stays removed, also when it is the card brought back", async () => {
+    const created = await createHeldBoard("Removed during a run");
+    pauses.letGo();
+    await app.waitForRunEnd(created.id);
+    await app.actOnCard(created.id, "plain", "thumbs-down");
+
+    pauses.holdAgain();
+    app.agentProgram.cards = [card("added", "")];
+    app.agentProgram.cardsBroughtBack = ["plain"];
+    const events = app.readBoardEvents(created.id);
+    assert.equal((await app.startRun(created.id)).status, 201);
+    // Held after the run asked to bring "plain" back.
+    await pauses.goOn(2);
+    await app.waitForBoard(events, (board) => board.cards.some((c) => c.id === "plain"));
+    await events.return(undefined);
+    await app.actOnCard(created.id, "figure", "thumbs-down");
+    await app.actOnCard(created.id, "plain", "thumbs-down");
+    pauses.letGo();
+    const ended = await app.waitForRunEnd(created.id);
+    assert.deepEqual(ended.cards.map((c) => c.id), ["added", "wide-table"]);
+    assert.deepEqual(JSON.parse(await readFile(app.removedCardsPath(created.id), "utf8")), ["figure", "plain"]);
+  });
+
+  test("a file of cards to bring back that is not a list of card ids brings nothing back and leaves the board readable", async () => {
+    const created = await createHeldBoard("Wrong cards to bring back");
+    pauses.letGo();
+    await app.waitForRunEnd(created.id);
+    await app.actOnCard(created.id, "plain", "thumbs-down");
+
+    pauses.holdAgain();
+    assert.equal((await app.startRun(created.id)).status, 201);
+    await pauses.waitUntilHeld();
+    // As an agent program that writes the file wrongly does.
+    await writeFile(path.join(app.boardsFolder, created.id, "cards-to-bring-back.json"), '{"cards": ["plain"]}');
+    pauses.letGo();
+    const ended = await app.waitForRunEnd(created.id);
+    assert.deepEqual([ended.cards.map((c) => c.id), ended.endOfRunMessage], [["wide-table", "figure"], null]);
+    assert.deepEqual(JSON.parse(await readFile(app.removedCardsPath(created.id), "utf8")), ["plain"]);
+  });
+
+  test("a prompt sent during a run is the one new line of the waiting run, and not of the run it was sent during", async () => {
+    const instructions = keepInstructions(app.agentProgram);
+    const created = await createHeldBoard("Prompt during a run");
+    assert.equal((await app.sendPrompt(created.id, "compare the strains")).status, 201);
+    const lastFinishedRunPath = path.join(app.boardsFolder, created.id, "last-finished-run.json");
+    // Past the 8 pauses of the first run, to the first pause of the waiting run.
+    await pauses.goOn(8);
+    assert.deepEqual(JSON.parse(await readFile(lastFinishedRunPath, "utf8")), { interactionLogLines: 0, sources: ["growth.csv", "paper.pdf"] });
+    pauses.letGo();
+    await app.waitForRunEnd(created.id);
+    assert.deepEqual(JSON.parse(await readFile(lastFinishedRunPath, "utf8")), { interactionLogLines: 1, sources: ["growth.csv", "paper.pdf"] });
+    assert.equal(instructions.length, 2);
+    assert.match(instructions[0]!, /^The log had no lines when this run started, so no line is new\. /m);
+    assert.match(instructions[1]!, /^Every line of the log is new: line 1\. Lines after line 1 that appear while you work belong to the next run; leave them\.$/m);
+  });
+
   test("the board's event stream reports the interest profile when a run rewrites it", async () => {
     const created = await createHeldBoard("Rewritten");
     const events = app.readBoardEvents(created.id);
-    assert.deepEqual((await events.next()).value?.cards, []);
+    assert.deepEqual(cardsOf((await events.next()).value!), []);
     // Only the card check brings the first card, so the check has seen the files of the run by then.
     await pauses.goOn();
     await app.waitForBoard(events, (board) => board.cards.length > 0);
@@ -1373,7 +1582,7 @@ describe("server with a fake agent program that pauses", () => {
     const added = (await response.json()) as BoardReport;
     assert.notEqual(added.run, null);
     assert.equal(added.run?.isNextRunWaiting, false);
-    assert.deepEqual(added.cards, NOT_NEW_CARDS);
+    assert.deepEqual(cardsOf(added), NOT_NEW_CARDS);
     assert.deepEqual((await readdir(app.sourcesFolder(created.id))).sort(), ["growth.csv", "paper.pdf", "trace.bin"]);
     assert.deepEqual(await readFile(path.join(app.sourcesFolder(created.id), "trace.bin")), bytes);
     pauses.letGo();
@@ -1399,12 +1608,12 @@ describe("server with a fake agent program that pauses", () => {
     assert.notEqual(waitingRunStarted.run, null);
     assert.equal(waitingRunStarted.run?.isNextRunWaiting, false);
     // The cards of the first run are no longer New, so the waiting run has started.
-    assert.deepEqual(waitingRunStarted.cards, NOT_NEW_CARDS);
+    assert.deepEqual(cardsOf(waitingRunStarted), NOT_NEW_CARDS);
     assert.deepEqual((await readdir(app.sourcesFolder(created.id))).sort(), ["first.txt", "growth.csv", "paper.pdf", "second.txt"]);
 
     pauses.letGo();
     const ended = await app.waitForRunEnd(created.id);
-    assert.deepEqual([ended.run, ended.cards], [null, NOT_NEW_CARDS]);
+    assert.deepEqual([ended.run, cardsOf(ended)], [null, NOT_NEW_CARDS]);
   });
 
   const unreadInWaitingRun: [string, UnreadSource[], string][] = [
@@ -1424,7 +1633,7 @@ describe("server with a fake agent program that pauses", () => {
       pauses.letGo();
       const ended = await app.waitForRunEnd(created.id);
       // The cards of the first run are no longer New, so the waiting run has run.
-      assert.deepEqual([ended.cards, ended.endOfRunMessage], [NOT_NEW_CARDS, message]);
+      assert.deepEqual([cardsOf(ended), ended.endOfRunMessage], [NOT_NEW_CARDS, message]);
     });
   }
 
@@ -1439,6 +1648,6 @@ describe("server with a fake agent program that pauses", () => {
 
     pauses.letGo();
     const ended = await app.waitForRunEnd(created.id);
-    assert.deepEqual([ended.run, ended.endOfRunMessage, ended.cards], [null, null, SHOWN_CARDS]);
+    assert.deepEqual([ended.run, ended.endOfRunMessage, cardsOf(ended)], [null, null, SHOWN_CARDS]);
   });
 });

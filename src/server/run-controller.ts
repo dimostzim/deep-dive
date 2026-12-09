@@ -6,12 +6,18 @@ import type { AgentProgram, AgentRun } from "../agent-programs/agent-program.ts"
 import type { RunReport } from "../shared/api.ts";
 import {
   createRunLog,
+  readBoardAtRunStart,
+  readLastFinishedRun,
   readUnreadSources,
+  removeCardsToBringBack,
   removeEndOfRunMessage,
   removeUnreadSources,
+  type BoardAtRunStart,
+  type BoardStore,
   watchRunFiles,
   writeCardsBeforeRun,
   writeEndOfRunMessage,
+  writeLastFinishedRun,
 } from "./board-store.ts";
 import { checkPdfToolsInstalled } from "./pdf-tools.ts";
 import { createRunInstruction } from "./run-instruction.ts";
@@ -25,6 +31,11 @@ interface BoardRun {
   report: RunReport;
   /** Set by a stop, so that a run stopped before its agent program started never starts it. */
   isStopRequested: boolean;
+  /** What the board held when the run took it, and when the last finished run took it; undefined until the run is prepared. */
+  boardAtStart: BoardAtRunStart | undefined;
+  lastFinishedRun: BoardAtRunStart | undefined;
+  /** The removed cards this run has brought back so far. */
+  broughtBackCardIds: Set<string>;
   /** The agent program's run; undefined when the run was stopped before the agent program started. */
   agentRun: Promise<AgentRun | undefined>;
   /** Resolves when the run has ended, however it ended. */
@@ -32,6 +43,8 @@ interface BoardRun {
 }
 
 export class RunController {
+  /** Takes the cards a run brings back out of the list of removed cards, in order with the user's actions. */
+  readonly store: BoardStore;
   readonly agentProgram: AgentProgram;
   /** How often the cards, card order and interest profile of a board are checked for changes during a run. */
   readonly cardCheckIntervalMs: number;
@@ -45,7 +58,8 @@ export class RunController {
   /** Set once the runs are being stopped for good; no run starts after that. */
   private isClosing = false;
 
-  constructor(agentProgram: AgentProgram, cardCheckIntervalMs: number) {
+  constructor(store: BoardStore, agentProgram: AgentProgram, cardCheckIntervalMs: number) {
+    this.store = store;
     this.agentProgram = agentProgram;
     this.cardCheckIntervalMs = cardCheckIntervalMs;
   }
@@ -102,15 +116,34 @@ export class RunController {
       report.progress = message;
       emitBoardChanged();
     };
+    const boardRun: BoardRun = {
+      report,
+      isStopRequested: false,
+      boardAtStart: undefined,
+      lastFinishedRun: undefined,
+      broughtBackCardIds: new Set(),
+      agentRun: Promise.resolve(undefined),
+      ended: Promise.resolve(),
+    };
+    const bringBackCards = () =>
+      this.store
+        .bringBackCards(boardFolder, boardRun.broughtBackCardIds)
+        .catch((error: unknown) => console.error(`Bringing back the cards that the run on board "${boardId}" asked for failed:`, error));
+    let isPrepared = false;
     const prepared = (async () => {
+      // Read when the run takes the board, so that what comes during the checks before the agent program starts is new to the next run.
+      boardRun.boardAtStart = await readBoardAtRunStart(boardFolder);
+      boardRun.lastFinishedRun = await readLastFinishedRun(boardFolder);
       if (earlierUnreadSentences === undefined) await removeEndOfRunMessage(boardFolder);
       await removeUnreadSources(boardFolder);
+      // Also removed here, for a run that the app did not see end.
+      await removeCardsToBringBack(boardFolder);
       await writeCardsBeforeRun(boardFolder);
+      isPrepared = true;
     })();
     let stopWatching = () => {};
-    const boardRun: BoardRun = { report, isStopRequested: false, agentRun: Promise.resolve(undefined), ended: Promise.resolve() };
     boardRun.agentRun = prepared.then(() => {
-      stopWatching = watchRunFiles(boardFolder, this.cardCheckIntervalMs, emitBoardChanged);
+      stopWatching = watchRunFiles(boardFolder, this.cardCheckIntervalMs, () => void bringBackCards().then(emitBoardChanged));
       return this.startAgentRun(boardRun, boardFolder, reportProgress);
     });
     let unreadSentences = earlierUnreadSentences ?? [];
@@ -126,14 +159,24 @@ export class RunController {
       .then(async (failure) => {
         hasEnded = true;
         stopWatching();
+        // A run that was not prepared did not remove the file of an earlier run, which must bring nothing back.
+        // Nothing reads the file after it is removed: the check of the run's files has stopped, and its last
+        // bring-back is ahead of this one in the store's queue.
+        if (isPrepared) {
+          await bringBackCards();
+          await removeCardsToBringBack(boardFolder);
+        }
         const unreadSources = await readUnreadSources(boardFolder);
         const ownUnreadSentences = unreadSources.map(({ source, reason }) => makeSentence(`"${source}" could not be read`, reason));
         unreadSentences = [...new Set([...unreadSentences, ...ownUnreadSentences])];
         const sentences = failure === undefined ? unreadSentences : [failure, ...unreadSentences];
         if (sentences.length > 0) await writeEndOfRunMessage(boardFolder, sentences.join("\n"));
         else await removeEndOfRunMessage(boardFolder);
+        // A stopped or failed run may not have followed what the user did, so the next run takes it as new.
+        // A run that was not stopped and did not fail has been prepared and has run its agent program.
+        if (failure === undefined && !boardRun.isStopRequested) await writeLastFinishedRun(boardFolder, boardRun.boardAtStart!);
       })
-      .catch((error: unknown) => console.error(`Writing the end-of-run message of board "${boardId}" failed:`, error))
+      .catch((error: unknown) => console.error(`Recording the end of the run on board "${boardId}" failed:`, error))
       .finally(async () => {
         this.runs.delete(boardId);
         // The waiting run takes the board at once and reports it once the cards before it are recorded.
@@ -184,7 +227,7 @@ export class RunController {
     if (boardRun.isStopRequested) return undefined;
     const runLogFile = await createRunLog(boardFolder, boardRun.report.startedAt);
     if (boardRun.isStopRequested) return undefined;
-    const instruction = createRunInstruction(name, new Date(boardRun.report.startedAt));
+    const instruction = createRunInstruction(name, new Date(boardRun.report.startedAt), boardRun.boardAtStart!, boardRun.lastFinishedRun);
     return this.agentProgram.startRun({ boardFolder, instruction, model, effort, runLogFile }, reportProgress);
   }
 }

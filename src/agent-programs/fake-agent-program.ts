@@ -1,11 +1,12 @@
 // An agent program that writes fixed cards, so that the app and its tests run without a real one.
 
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   CARD_ORDER_FILE,
   cardFilePath,
   cardRecordPath,
+  CARDS_TO_BRING_BACK_FILE,
   INTEREST_PROFILE_FILE,
   readPrompts,
   UNREAD_SOURCES_FILE,
@@ -34,6 +35,10 @@ export class FakeAgentProgram implements AgentProgram {
   cards: FakeCard[];
   /** The sources the next run reports it could not read, before it writes its cards. */
   unreadSources: UnreadSource[] = [];
+  /** The removed cards the next run asks to bring back, after it writes its cards. */
+  cardsBroughtBack: string[] = [];
+  /** The card order the next run writes; when undefined, the ids of its cards in their order. */
+  cardOrder: string[] | undefined;
   readonly pause: FakePause;
 
   constructor(cards: FakeCard[], pause: FakePause = async () => {}) {
@@ -48,12 +53,12 @@ export class FakeAgentProgram implements AgentProgram {
   /**
    * Rewrites the interest profile by adding each prompt of the log of interactions that is not yet a line
    * of it, a prompt about a card as "<prompt> (about card <card id>)", reports the unread sources, writes
-   * every card file and card record, pausing after each, then the card order, which lists all cards in the
-   * given order. A stop ends the run at once, also during a pause.
+   * every card file and card record, pausing after each, asks to bring back the removed cards it is to
+   * bring back and pauses, then writes the card order. A stop ends the run at once, also during a pause.
    */
   startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
-    const cards = this.cards;
-    const unreadSources = this.unreadSources;
+    const { cards, unreadSources, cardsBroughtBack } = this;
+    const order = this.cardOrder ?? cards.map((card) => card.id);
     let stopped = false;
     let endPause = () => {};
     const stopping = new Promise<void>((resolve) => (endPause = resolve));
@@ -75,8 +80,11 @@ export class FakeAgentProgram implements AgentProgram {
         }
         if (!(await pauseUntilStopped())) return;
       }
+      if (cardsBroughtBack.length > 0) {
+        await bringBackCards(request.boardFolder, cardsBroughtBack);
+        if (!(await pauseUntilStopped())) return;
+      }
       reportProgress("Writing the card order");
-      const order = cards.map((card) => card.id);
       await writeFile(path.join(request.boardFolder, CARD_ORDER_FILE), JSON.stringify(order, null, 2) + "\n");
     })();
     return {
@@ -89,6 +97,13 @@ export class FakeAgentProgram implements AgentProgram {
       },
     };
   }
+}
+
+/** Asks the app to bring the removed cards back, writing the file under a temporary name first, as the run instruction asks. */
+async function bringBackCards(boardFolder: string, cardIds: string[]): Promise<void> {
+  const cardsToBringBackPath = path.join(boardFolder, CARDS_TO_BRING_BACK_FILE);
+  await writeFile(cardsToBringBackPath + ".tmp", JSON.stringify(cardIds) + "\n");
+  await rename(cardsToBringBackPath + ".tmp", cardsToBringBackPath);
 }
 
 async function rewriteInterestProfile(boardFolder: string, reportProgress: (message: string) => void): Promise<void> {

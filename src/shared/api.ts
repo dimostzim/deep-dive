@@ -27,6 +27,8 @@ export type CardWidth = 1 | 2 | 3;
 export interface CardView {
   id: string;
   width: CardWidth;
+  /** Changes whenever the content of the card file changes, such as when a run changes the card's width, so that the window loads the card again. */
+  version: string;
   pinned: boolean;
   /** The user has given the card a thumbs up. */
   thumbsUp: boolean;

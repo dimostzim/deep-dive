@@ -56,4 +56,4 @@ _Avoid_: Recommendation, idea card
 A card the user fixed at the top of the board.
 
 **New**:
-A card created in the last run.
+A card created, or brought back, in the last run.

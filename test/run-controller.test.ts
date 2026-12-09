@@ -7,6 +7,7 @@ import path from "node:path";
 import { test } from "node:test";
 import type { AgentModel, AgentRun, RunRequest } from "../src/agent-programs/agent-program.ts";
 import { FakeAgentProgram } from "../src/agent-programs/fake-agent-program.ts";
+import { BoardStore } from "../src/server/board-store.ts";
 import { RunController } from "../src/server/run-controller.ts";
 
 /** A fake agent program whose model list waits until the test lets it answer, and which counts its runs. */
@@ -47,7 +48,7 @@ async function makeBoardFolder(): Promise<string> {
 test("a run stopped while its agent program is starting never starts the agent program", async () => {
   const boardFolder = await makeBoardFolder();
   const agentProgram = new SlowStartingAgentProgram();
-  const runs = new RunController(agentProgram, 5);
+  const runs = new RunController(new BoardStore(tmpdir()), agentProgram, 5);
   await runs.startRun("board", boardFolder);
   await agentProgram.modelsAsked;
 
@@ -65,7 +66,7 @@ test("a run stopped while its agent program is starting never starts the agent p
 test("a run stopped while its run log is being made never starts the agent program", async () => {
   const boardFolder = await makeBoardFolder();
   const agentProgram = new SlowStartingAgentProgram();
-  const runs = new RunController(agentProgram, 5);
+  const runs = new RunController(new BoardStore(tmpdir()), agentProgram, 5);
   await runs.startRun("board", boardFolder);
   await agentProgram.modelsAsked;
 

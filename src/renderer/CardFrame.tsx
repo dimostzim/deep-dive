@@ -47,8 +47,11 @@ export function CardFrame({
   const panel = useRef<HTMLDivElement>(null);
   const [height, setHeight] = useState(DEFAULT_CARD_HEIGHT);
   const [boardHeight, setBoardHeight] = useState(DEFAULT_CARD_HEIGHT);
-  // The first theme rides in the fragment; changing the address later would reload the card.
-  const [source] = useState(() => `${cardPath(boardId, card.id)}#theme=${theme}`);
+  // The theme at loading rides in the fragment, and later ones by message. The address changes, which loads
+  // the card again, only when its card file changed, and an enlarged card waits until it is closed.
+  const [loaded, setLoaded] = useState({ version: card.version, theme });
+  if (!isEnlarged && loaded.version !== card.version) setLoaded({ version: card.version, theme });
+  const source = `${cardPath(boardId, card.id)}?version=${encodeURIComponent(loaded.version)}#theme=${loaded.theme}`;
 
   useEffect(() => {
     function onMessage(event: MessageEvent) {

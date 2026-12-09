@@ -1,6 +1,7 @@
 // The board folder format. A board is one folder; everything the app knows about a board is read
 // from that folder, so a board survives a restart and can be copied without the app.
 
+import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { appendFile, copyFile, link, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -19,6 +20,17 @@ export const REMOVED_CARDS_FILE = "removed-cards.json";
 export const CARDS_BEFORE_LAST_RUN_FILE = "cards-before-last-run.json";
 /** What the last run reported at its end, as plain text, one sentence per line; missing when it reported nothing. */
 export const END_OF_RUN_MESSAGE_FILE = "end-of-run-message.txt";
+/**
+ * How many lines the log of interactions had, and which sources the board had, when the last run that
+ * finished, neither stopped nor failed, took the board, as {"interactionLogLines": 12, "sources": ["paper.pdf"]};
+ * the lines and sources after them are new to the next run.
+ */
+export const LAST_FINISHED_RUN_FILE = "last-finished-run.json";
+/**
+ * Written by the agent program: the removed cards that a prompt asked to bring back, as a JSON list of card
+ * ids. The server takes them out of the list of removed cards, which only the server writes.
+ */
+export const CARDS_TO_BRING_BACK_FILE = "cards-to-bring-back.json";
 /** The sources the agent program could not read in the run that is going or ended last: a JSON list of {"source", "reason"}. */
 export const UNREAD_SOURCES_FILE = "unread-sources.json";
 /** Added files are copied into a hidden folder of this name first, so that the sources folder never holds a half-copied file. */
@@ -28,6 +40,8 @@ export const RUN_LOGS_FOLDER = "run-logs";
 /** The agent program's working files, such as rendered pages. */
 export const WORK_FOLDER = "work";
 const CARD_FILE_EXTENSION = ".html";
+/** Added to the name of a file the app writes whole, while it is written. */
+const APP_TEMPORARY_EXTENSION = ".app-tmp";
 const CARD_RECORD_EXTENSION = ".json";
 const CARD_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 /** A card file is complete when it ends with its closing html tag; one still being written does not. */
@@ -46,6 +60,13 @@ interface BoardFile {
   createdAt: string;
 }
 
+/** What the board held when a run took it, kept for the next run once the run has finished. */
+export interface BoardAtRunStart {
+  interactionLogLines: number;
+  /** The file names in the sources folder. */
+  sources: string[];
+}
+
 /** A source the agent program could not read, with the reason, as the agent program writes it. */
 export interface UnreadSource {
   source: string;
@@ -54,8 +75,10 @@ export interface UnreadSource {
 
 /** What is kept about a card file between board reads, so that a card file is read again only when it changed. */
 interface CardFileCheck {
-  /** The size and change time of the card file when it was read. */
+  /** The stamp of the card file when it was read. */
   stamp: string;
+  /** A hash of the card file's content, so that a card file written again unchanged keeps its version; undefined while it is not complete. */
+  version: string | undefined;
   isComplete: boolean;
   widthText: string | undefined;
   leadPicture: LeadPicture;
@@ -89,6 +112,8 @@ export interface Prompt {
 
 interface ShownCard {
   width: CardWidth;
+  /** A hash of the card file's content. */
+  version: string;
   record: Record<string, unknown>;
 }
 
@@ -121,6 +146,10 @@ export async function removeUnreadSources(boardFolder: string): Promise<void> {
   await rm(path.join(boardFolder, UNREAD_SOURCES_FILE), { force: true });
 }
 
+export async function removeCardsToBringBack(boardFolder: string): Promise<void> {
+  await rm(path.join(boardFolder, CARDS_TO_BRING_BACK_FILE), { force: true });
+}
+
 /** Reads the sources the agent program could not read; a missing file means none, and one that is not such a list is left out. */
 export async function readUnreadSources(boardFolder: string): Promise<UnreadSource[]> {
   const unreadText = await readTextFile(path.join(boardFolder, UNREAD_SOURCES_FILE));
@@ -143,13 +172,48 @@ export async function createRunLog(boardFolder: string, startedAt: string): Prom
   return runLogFile;
 }
 
+/** Reads what a later run needs to tell what is new: the number of lines of the log of interactions and the sources. */
+export async function readBoardAtRunStart(boardFolder: string): Promise<BoardAtRunStart> {
+  const lines = (await readInteractionLog(boardFolder)).split("\n");
+  const interactionLogLines = lines.at(-1) === "" ? lines.length - 1 : lines.length;
+  const sources = (await readdir(path.join(boardFolder, SOURCES_FOLDER), { withFileTypes: true }))
+    .filter((entry) => entry.isFile())
+    .map((entry) => entry.name)
+    .sort();
+  return { interactionLogLines, sources };
+}
+
+/** Reads what the board held when the last finished run took it; undefined when no run has finished on the board, or when the file does not hold it. */
+export async function readLastFinishedRun(boardFolder: string): Promise<BoardAtRunStart | undefined> {
+  const lastRunText = await readTextFile(path.join(boardFolder, LAST_FINISHED_RUN_FILE));
+  if (lastRunText === undefined) return undefined;
+  const lastRun = parseJson(lastRunText);
+  const isLastRun =
+    isJsonObject(lastRun) &&
+    Number.isInteger(lastRun.interactionLogLines) &&
+    (lastRun.interactionLogLines as number) >= 0 &&
+    Array.isArray(lastRun.sources) &&
+    lastRun.sources.every((source) => typeof source === "string");
+  if (!isLastRun) {
+    console.warn(`The ${LAST_FINISHED_RUN_FILE} in "${boardFolder}" does not hold a count of lines and a list of sources; it counts as missing.`);
+    return undefined;
+  }
+  return { interactionLogLines: lastRun.interactionLogLines as number, sources: lastRun.sources as string[] };
+}
+
+/** Records what the board held when the run that has just finished took it. */
+export async function writeLastFinishedRun(boardFolder: string, lastRun: BoardAtRunStart): Promise<void> {
+  await writeFileWhole(path.join(boardFolder, LAST_FINISHED_RUN_FILE), JSON.stringify(lastRun, null, 2) + "\n");
+}
+
 /**
- * Checks the card files, card records, card order and interest profile every `intervalMs`, and calls
- * `onChange` at the first check and whenever they changed since the last one, until the returned function is called.
+ * Checks the card files, card records, card order, interest profile and file of cards to bring back every
+ * `intervalMs`, and calls `onChange` at the first check and whenever they changed since the last one,
+ * until the returned function is called.
  */
 export function watchRunFiles(boardFolder: string, intervalMs: number, onChange: () => void): () => void {
   // File events on the Mac now and then brought no event for a finished card record; checking
-  // sizes and change times does not miss one.
+  // the stamps of the files does not miss one.
   let isWatching = true;
   let lastState: string | undefined;
   let isChecking = false;
@@ -364,6 +428,24 @@ export class BoardStore {
     return card;
   }
 
+  /**
+   * Takes the cards that the run going in the board folder asked to bring back out of the list of removed
+   * cards, in order with the user's actions. A card in `broughtBackCardIds`, the cards this run has brought
+   * back so far, is not taken out again, so that a card the user removes again during the run stays removed;
+   * the cards taken out now are added to it. A file of cards to bring back that is not a list of card ids is left out.
+   */
+  bringBackCards(boardFolder: string, broughtBackCardIds: Set<string>): Promise<void> {
+    return this.recordInOrder(async () => {
+      const cardIds = (await readCardIdList(boardFolder, CARDS_TO_BRING_BACK_FILE)) ?? [];
+      const newCardIds = cardIds.filter((cardId) => !broughtBackCardIds.has(cardId));
+      if (newCardIds.length === 0) return;
+      const removedCardIds = await readRemovedCards(boardFolder);
+      const keptCardIds = removedCardIds.filter((cardId) => !newCardIds.includes(cardId));
+      if (keptCardIds.length < removedCardIds.length) await writeRemovedCards(boardFolder, keptCardIds);
+      for (const cardId of newCardIds) broughtBackCardIds.add(cardId);
+    });
+  }
+
   /** Records an action of the user after the actions sent before it. */
   private recordInOrder(record: () => Promise<void>): Promise<void> {
     const recorded = this.recording.then(record);
@@ -488,7 +570,8 @@ async function readShownCards(boardFolder: string): Promise<CardView[]> {
   const cardsBeforeLastRun = await readCardIdList(boardFolder, CARDS_BEFORE_LAST_RUN_FILE);
   const { pinnedCardIds, thumbsUpCardIds } = findPinnedAndThumbsUpCards(await readInteractionLog(boardFolder), boardFolder);
   const removedCardIds = await readRemovedCards(boardFolder);
-  const orderedIds = new Set([...pinnedCardIds, ...order, ...cardIds].filter((cardId) => cardIds.includes(cardId)));
+  const cardIdSet = new Set(cardIds);
+  const orderedIds = new Set([...pinnedCardIds, ...order, ...cardIds].filter((cardId) => cardIdSet.has(cardId)));
 
   const cards: CardView[] = [];
   for (const cardId of orderedIds) {
@@ -497,6 +580,7 @@ async function readShownCards(boardFolder: string): Promise<CardView[]> {
       cards.push({
         id: cardId,
         width: card.width,
+        version: card.version,
         pinned: pinnedCardIds.includes(cardId),
         thumbsUp: thumbsUpCardIds.has(cardId),
         isNew: cardsBeforeLastRun !== undefined && !cardsBeforeLastRun.includes(cardId),
@@ -523,8 +607,8 @@ async function readCardContext(boardFolder: string): Promise<CardContext> {
 /**
  * The one place that decides whether a card is shown: it needs a card file that ends with </html>, a
  * card record that is a JSON object, and a width of 1, 2 or 3 columns, it must pass the card checker,
- * and it must not be in the list of removed cards. The card file is read again only when its size or
- * change time changed, and why a card is not shown is logged only when that changes.
+ * and it must not be in the list of removed cards. The card file is read again only when its stamp (size,
+ * change times and inode) changed, and why a card is not shown is logged only when that changes.
  * Returns undefined for a card that is not shown.
  */
 async function readShownCard(boardFolder: string, cardId: string, removedCardIds: string[], context: CardContext): Promise<ShownCard | undefined> {
@@ -540,19 +624,13 @@ async function readShownCard(boardFolder: string, cardId: string, removedCardIds
     width === undefined ? `it asks for width "${check.widthText}", not 1, 2 or 3` : await findCardProblem(context, check.leadPicture, record);
   if (problem !== undefined && problem !== check.lastProblem) console.warn(`The card "${cardId}" in "${boardFolder}" is not shown: ${problem}.`);
   check.lastProblem = problem;
-  return problem === undefined ? { width: width!, record } : undefined;
+  return problem === undefined ? { width: width!, version: check.version!, record } : undefined;
 }
 
 /** Returns what is known about the card file, reading it only when it changed since the last read; undefined when it is missing. */
 async function readCardFileCheck(filePath: string): Promise<CardFileCheck | undefined> {
-  let stamp: string;
-  try {
-    const { size, mtimeMs } = await stat(filePath);
-    stamp = `${size} ${mtimeMs}`;
-  } catch (error) {
-    if (isMissingFileError(error)) return undefined;
-    throw error;
-  }
+  const stamp = await readFileStamp(filePath);
+  if (stamp === undefined) return undefined;
   const known = cardFileChecks.get(filePath);
   if (known?.stamp === stamp) return known;
   const html = await readTextFile(filePath);
@@ -560,6 +638,7 @@ async function readCardFileCheck(filePath: string): Promise<CardFileCheck | unde
   const isComplete = CARD_FILE_END_PATTERN.test(html);
   const check: CardFileCheck = {
     stamp,
+    version: isComplete ? createHash("sha256").update(html).digest("base64url") : undefined,
     isComplete,
     widthText: readMetaContent(html, CARD_WIDTH_META_NAME),
     leadPicture: isComplete ? readLeadPicture(html) : undefined,
@@ -569,27 +648,35 @@ async function readCardFileCheck(filePath: string): Promise<CardFileCheck | unde
   return check;
 }
 
-/** Returns the size and change time of the card order, the interest profile and every file in the cards folder, as one text. */
+/**
+ * Returns the stamps of the card order, the interest profile, the file of cards to bring back and every
+ * file in the cards folder, as one text.
+ */
 async function readRunFilesState(boardFolder: string): Promise<string> {
   const cardsFolder = path.join(boardFolder, CARDS_FOLDER);
   const cardFileNames = (await readdir(cardsFolder)).sort();
   const filePaths = [
     path.join(boardFolder, CARD_ORDER_FILE),
     path.join(boardFolder, INTEREST_PROFILE_FILE),
+    path.join(boardFolder, CARDS_TO_BRING_BACK_FILE),
     ...cardFileNames.map((name) => path.join(cardsFolder, name)),
   ];
-  const fileStates = await Promise.all(
-    filePaths.map(async (filePath) => {
-      try {
-        const { size, mtimeMs } = await stat(filePath);
-        return `${filePath} ${size} ${mtimeMs}`;
-      } catch (error) {
-        if (isMissingFileError(error)) return `${filePath} missing`;
-        throw error;
-      }
-    }),
-  );
-  return fileStates.join("\n");
+  const stamps = await Promise.all(filePaths.map(async (filePath) => `${filePath} ${(await readFileStamp(filePath)) ?? "missing"}`));
+  return stamps.join("\n");
+}
+
+/**
+ * Returns the size, change times and inode of a file, which change when the file is written or replaced, also
+ * by a write of the same size within the disk clock's tick that a rename brings; undefined when it is missing.
+ */
+async function readFileStamp(filePath: string): Promise<string | undefined> {
+  try {
+    const { size, mtimeMs, ctimeMs, ino } = await stat(filePath);
+    return `${size} ${mtimeMs} ${ctimeMs} ${ino}`;
+  } catch (error) {
+    if (isMissingFileError(error)) return undefined;
+    throw error;
+  }
 }
 
 /** Reads a file that holds a JSON list of card ids; one that is missing, or is not such a list, counts as missing. */
@@ -605,8 +692,9 @@ async function readCardIdList(boardFolder: string, fileName: string): Promise<st
 }
 
 /**
- * Reads the list of removed cards. The server adds to it, and a run may take a card out of it to bring
- * the card back; a list that cannot be read is an error, so that removed cards never come back by accident.
+ * Reads the list of removed cards, which only the server writes: it adds a card at a thumbs down and takes
+ * out the cards a run brings back. A list that cannot be read is an error, so that removed cards never come
+ * back by accident.
  */
 async function readRemovedCards(boardFolder: string): Promise<string[]> {
   const removedText = await readTextFile(path.join(boardFolder, REMOVED_CARDS_FILE));
@@ -620,10 +708,14 @@ async function writeRemovedCards(boardFolder: string, cardIds: string[]): Promis
   await writeFileWhole(path.join(boardFolder, REMOVED_CARDS_FILE), JSON.stringify(cardIds, null, 2) + "\n");
 }
 
-/** Writes the file whole and then renames it into place, so that no read and no interrupted write meets half a file. */
+/**
+ * Writes the file whole and then renames it into place, so that no read and no interrupted write meets half a
+ * file. The temporary name is the app's own, so that it never meets a temporary file of the agent program.
+ */
 async function writeFileWhole(filePath: string, text: string): Promise<void> {
-  await writeFile(filePath + ".tmp", text);
-  await rename(filePath + ".tmp", filePath);
+  const temporaryPath = filePath + APP_TEMPORARY_EXTENSION;
+  await writeFile(temporaryPath, text);
+  await rename(temporaryPath, filePath);
 }
 
 async function readInteractionLog(boardFolder: string): Promise<string> {
