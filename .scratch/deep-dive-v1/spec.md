@@ -104,6 +104,8 @@ Safety
 67. As a scientist, I want a long analysis that I start from a suggestion card to work in the background, with its state shown on the card, so that the board keeps answering my prompts while it works.
 68. As a scientist, I want several long analyses of one board to work at the same time, so that I do not wait for one before I start the next.
 69. As a scientist, I want a counter at the top right that shows how many analyses are working and leads me to their cards, so that I see their state without a list beside the board.
+70. As a scientist, I want to install an agent program and sign in to it from the picker, so that I need no terminal to get started.
+71. As a scientist, I want to run Deep Dive on Linux as on the Mac, so that I can use it on a workstation.
 
 ## Implementation Decisions
 
@@ -189,7 +191,8 @@ A good test here drives the app from outside and checks what the user would see 
 - A button to re-run a computed card.
 - Analyses on the biogemt nodes. Everything lives in the board folder on the Mac.
 - More than one user, accounts.
-- Windows and Linux.
+- Windows. (Linux is planned after v1, as ticket 18.)
+- Running the agent programs with sessions kept open, as T3 Code does; every run starts each agent program afresh.
 - Agent programs other than Claude Code, Codex and Antigravity, and model APIs with keys.
 - Removing a source, and any list of sources or of removed cards in the window.
 - A "Rising" label, a confidence label, and tracking of scrolling.

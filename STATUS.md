@@ -56,6 +56,8 @@ After the reset, in this order: read the usage; send each of the two threads "co
 | 14 Figure style in computed cards, and cards that fill the board | 09 | blocked |
 | 15 The done test | 03 to 14 | blocked |
 | 16 Long analyses in the background | 15 | blocked; added on 2026-12-09 at the user's wish, built after the done test |
+| 17 Install and sign in from the picker | 15 | blocked; added on 2026-12-09 at the user's wish, modelled on T3 Code, built after the done test |
+| 18 Run on Linux | 17 | blocked; added on 2026-12-09 at the user's wish; the whole-project review lists every Mac-only spot for it |
 
 ## Threads
 
@@ -140,6 +142,8 @@ After the reset, in this order: read the usage; send each of the two threads "co
 - Limits found in ticket 09's switch to uv, for the reviewers and the user: a board name with a double quote breaks every Codex run (a defect of Codex 0.172.0's sandbox profile); nothing trims the shared package cache in v1; the app pins uv 0.11.16 and Python 3.12 for every board.
 - The Gemini quota that the Neon reviewer runs on was nearly used up on 2026-12-09 at 12:25 (weekly limit 11% left, reset on 2026-12-13 at 02:18; one Neon review round costs several percent). The user agreed at 12:30 to the orchestrator's recommendation: until the reset, the second reviewer beside Fable is the newest GPT model on Codex at high effort, which is GPT-6.2-Astra (Codex's own description: its most capable model). The Neon quota that is left goes to ticket 09, whose round 2 Neon had already started; if Neon runs out there, GPT-6.2-Astra takes its place in a new duo for that ticket. Read the Gemini limits with `agy usage` (no model call).
 - Claude Code also gets a short note in the picker, since its shell can also write to `/private/tmp/claude-<uid>`. Ticket 13's subagent recommended it; the user agreed on 2026-12-09. It is built with the review fixes of ticket 13.
+- Decided by the user on 2026-12-09 at 13:10, on the orchestrator's recommendations: install and sign-in buttons in the picker, modelled on T3 Code, are ticket 17 after the done test; Linux is ticket 18 after that, and the whole-project review lists every Mac-only spot; the agent programs are not run with sessions kept open as T3 Code does. What T3 Code does, read from its source on 2026-12-09: it uses `claude`, `codex` and `agy` from the PATH; when one is missing its Setup runs the maker's install script (for Antigravity also its own download, checked against a SHA-512 from a manifest); sign-in is checked with `claude auth status --json`, a short-lived `codex app-server` (`account/read`), or an ACP session, and started with `claude auth login`, `account/login/start`, or `agy acp --login`; models come from a bundled manifest plus what each program reports.
+- GPT-6.2-Astra stays the second reviewer of new duos until the Gemini quota resets on 2026-12-13, and Neon finishes ticket 09; the user confirmed this on 2026-12-09 at 13:10 ("sure yes to all").
 - No pull requests are opened. Reason: the user asked for commits and pushes, not for pull requests.
 - The implementing subagents skip the `code-review` step of the `implement` skill. Reason: the user set the review to be the duo of two reviewers.
 - The duo for round 2 of a ticket uses the same two reviewer threads as round 1. Reason: the reviewers already hold the context of round 1.
@@ -158,12 +162,6 @@ The user chose these on 2026-12-08. They stay in `/Users/nucleotaid/Desktop` and
 
 ## Waiting on the user
 
-- Asked at 12:33 on 2026-12-09, after the user asked why Deep Dive does not install and sign in as T3 Code does and said the app should run on Linux eventually (not blocking; nothing is built for these until the user answers):
-  1. Install and sign-in buttons in the picker, modelled on T3 Code (the vendor's official install script; the program's own login; no credentials stored)? The orchestrator recommends yes, as a new ticket 17 after the done test.
-  2. Linux? The orchestrator recommends a new ticket 18 after ticket 17, and asking the whole-project review to list every Mac-only spot.
-  3. Run the agent programs as T3 Code does, with sessions kept open (Claude's SDK, `codex app-server`, `agy acp`)? The orchestrator recommends no for now.
-  What T3 Code does, read from its source on 2026-12-09: it uses `claude`, `codex` and `agy` from the PATH; when one is missing its Setup runs the vendor's install script (for Antigravity also its own download, checked against a SHA-512 from a manifest); sign-in is checked with `claude auth status --json`, a short-lived `codex app-server` (`account/read`), or an ACP session, and started with `claude auth login`, `account/login/start`, or `agy acp --login`; models come from a bundled manifest plus what each program reports.
-- The user also asked why GPT-6.2-Astra reviews ticket 13 while Neon still has quota; the orchestrator explained and continues with Neon on ticket 09 and Astra on new reviews unless the user says otherwise.
 
 
 
