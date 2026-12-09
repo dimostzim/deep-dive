@@ -17,6 +17,8 @@
 - [ ] No coloured text. Keys are used instead, and text contrast is above 4.5:1.
 - [ ] Images carry scale bars, never magnification factors.
 - [ ] A figure is laid out at 89 mm or 183 mm wide and at most 170 mm high, and is scaled as a whole to the card.
+- [ ] The figure rules set the style of a figure, not the size of a card: a card can have any width in columns and any height that fits its content.
+- [ ] The cards fill the width of the board like a pinboard: on a board with three columns, no column of a row stays empty while a card further down fits into it, and a run does not make every card the same width. A card may stand a little higher than its place in the card order when it fills a gap. Pinned cards still stay on top.
 - [ ] A figure is drawn on a light background in both light and dark mode, as the crops in extracted cards are.
 - [ ] An extracted card is never restyled.
 - [ ] The card checker rejects a computed card whose figure does not use the shared figure style.

@@ -42,7 +42,7 @@ Cards
 23. As a scientist, I want an analysis that is expected to take under 10 minutes and uses only files in the board folder to be run without asking, so that quick results simply appear.
 24. As a scientist, I want every card to lead with a picture, so that the board stays visual.
 25. As a scientist, I want all cards to share one style, so that the board reads as one thing.
-26. As a scientist, I want the size of each card to fit its content, so that a wide table and a short statement each look right.
+26. As a scientist, I want the size of each card to fit its content, so that a wide table and a short statement each look right, and I want the cards to fill the width of the board like a pinboard, so that no part of the board stays empty.
 27. As a scientist, I want the agent program to decide how many cards to make from the amount of sources, so that a small board is not padded and a large board is not flooded.
 28. As a scientist, I want interactive cards with tooltips and zoom, so that I can read values off a plot.
 
@@ -148,9 +148,10 @@ Cards
   - no coloured text, keys instead, and text contrast above 4.5:1;
   - scale bars on images, never magnification factors.
 - The figure is laid out at the Nature widths (89 mm for one column, 183 mm for two columns, at most 170 mm high) and scaled as a whole to the card, so the text keeps its proportion to the figure.
+- The Nature specifications set the style of a figure, not the size of a card. Cards can have different sizes, and the cards fill the width of the board.
 - The figure is drawn on a light background in both light and dark mode, as the crops in extracted cards are.
 - An extracted card is never restyled.
-- An extracted card is a crop of the original page. A figure is recreated only from a data file in the board folder, and the result is a computed card whose card record points at the original figure.
+- An extracted card is a crop of the original page. The card record of an extracted card of a figure or a table holds the caption, copied word for word from the source; when the card is one panel of a figure with several panels, it holds the part of the caption about that panel. The enlarged card shows the caption. A figure is recreated only from a data file in the board folder, and the result is a computed card whose card record points at the original figure.
 - Every card has one follow-up question, written when the card is made, which fills the prompt box of the enlarged card.
 - The card record holds the agent program, the model and the date for every card, and per kind: for an extracted card the source, page and figure or table number; for a computed card the code, input files and package versions; for an insight card the cards it rests on and the reasoning in a few sentences; for a suggestion card the reason and the link.
 - Insight cards get no automatic second check.
