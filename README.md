@@ -2,19 +2,28 @@
 
 A desktop app for the Mac. The user creates a board and drops sources on it; an agent program installed on the machine reads the sources and fills the board with cards. Terms are defined in [GLOSSARY.md](GLOSSARY.md), and the plan for v1 is in [.scratch/deep-dive-v1/spec.md](.scratch/deep-dive-v1/spec.md).
 
-For now the app runs a fake agent program, which writes a fixed set of cards one by one, with a short pause after each file, and rewrites the interest profile by adding each prompt from the log of interactions that is not yet a line of it.
+The app runs Claude Code as its agent program, with the model `sonnet` and the effort level `medium`; a picker for the agent program, the model and the effort comes later. In a run, Claude Code makes extracted cards, which are crops of the pages of the PDF sources, and insight cards, which rest on other cards. For development, the app can run a fake agent program instead, which writes a fixed set of cards one by one, with a short pause after each file, and rewrites the interest profile by adding each prompt from the log of interactions that is not yet a line of it. Its extracted card is shown only on a board with a source named `paper.pdf`.
 
 ## Install, test and start
 
-Needs Node.js 24 or later, which runs the TypeScript tests directly (tested with Node.js 26.7).
+Needs Node.js 24 or later, which runs the TypeScript tests directly (tested with Node.js 26.7), and poppler, whose `pdftoppm` the agent program uses to render and crop the pages of a PDF and whose `pdfinfo` the app uses to count them. A run needs Claude Code installed as `claude` and signed in (tested with Claude Code 2.1.331).
 
 ```
+brew install poppler
 npm install
 npm test
 npm start
 ```
 
-`npm start` builds the app into `dist/` and opens the window. Boards are kept in `~/Deep Dive`; `npm start -- --boards-folder=/path/to/folder` uses another folder. `npm run typecheck` checks the types.
+`npm start` builds the app into `dist/` and opens the window. Boards are kept in `~/Deep Dive`; `npm start -- --boards-folder=/path/to/folder` uses another folder, and `npm start -- --fake-agent-program` runs the fake agent program instead of Claude Code. The app finds `claude`, `pdftoppm` and `pdfinfo` on the PATH and in `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. A run fails at its start, with the reason, when Claude Code is not installed or not signed in, or when poppler is not installed. `npm run typecheck` checks the types.
+
+`node scripts/start-server.ts --boards-folder=/path/to/folder` starts the built-in server alone, without the window, and prints its address for a browser (after `npm run build`; add `--fake-agent-program` for the fake agent program).
+
+`npm run real-run-test -- --runs-folder=/path/to/folder` is the real-run test, which is started by hand and is not part of `npm test`: it makes a board from a short PDF with invented content ([test/tiny-paper.ts](test/tiny-paper.ts)) in a new folder inside the given folder, lets Claude Code fill it, and checks that the run finishes and that every card it wrote passes the card checker. It uses the Claude Code subscription and takes a few minutes; `--model` and `--effort` choose another model and effort level, and `--no-effort` a model that has no effort levels. Ctrl-C or SIGTERM stops the run.
+
+## Claude Code in a run
+
+Every run starts a fresh session of Claude Code in the board folder (`claude --print`, with the session not saved), which reads the board's memory from the files of the board folder. The run follows only the run instruction ([src/server/run-instruction.ts](src/server/run-instruction.ts)): the user's own Claude Code setup (CLAUDE.md, skills, hooks, MCP servers and settings files) is left out, and so are files of these kinds in the board folder: with Claude Code 2.1.331, a run started in a folder holding `AGENTS.md`, `CLAUDE.md`, `CLAUDE.local.md`, `.claude/` (CLAUDE.md, settings with a hook, a skill, a command, an agent) and `.mcp.json` loaded none of them, and an `AGENTS.md` in `sources/` was not loaded when the run read a file there. The run instruction names the agent program and the date that the card records hold. Claude Code may write only inside the board folder, may use the web, and does not ask for approval of each step; a run is refused when Claude Code does not report its sandbox as on before it works. When Claude Code ends, the processes it left in its process group are killed. A run that fails or is refused leaves its reason in the end-of-run message. Known limits: Claude Code may read files outside the board folder, and its shell may write in `/private/tmp/claude-<uid>`, Claude Code's own temporary folder. How this was tested is in [spikes/agent-programs/NOTE.md](spikes/agent-programs/NOTE.md).
 
 ## Board folder
 
@@ -36,9 +45,12 @@ A board is one folder, and the app reads the board from that folder alone:
   unread-sources.json          written by the agent program: the sources it could not read, as
                                [{"source": "paper.pdf", "reason": "the file is encrypted"}]
   end-of-run-message.txt       what the last run reported at its end, one sentence per line: why it failed, and which sources it could not read
+  run-logs/<start>.jsonl       per run, what the agent program printed
+  work/                 the agent program's working files, such as rendered pages
+  .claude/, .claude-tmp/       Claude Code's own files and its temporary folder
 ```
 
-A card is shown only when its card file ends with `</html>`, it has a card record that is a JSON object, and it is not in the list of removed cards; the files of a removed card are kept. During a run a card appears as soon as this is true. A shown card that `cards-before-last-run.json` does not list was made in the last run and carries the "New" label. The actions on a card in the log of interactions are `thumbs-up`, `withdraw-thumbs-up`, `thumbs-down`, `pin` and `unpin`; an action that changes nothing, such as a pin on a pinned card, is not written, and a thumbs down also takes away the card's pin and thumbs up. Pinned cards come first on the board, the most recently pinned on top, and then the other cards follow the card order. A prompt from the prompt box is written to the log of interactions as a `prompt` line and starts a run. A prompt sent during a run waits: the prompts sent during one run lead to one more run, which starts when the current run ends, also when it was stopped or failed, and reads them all from the log. A card file asks for its width in board columns (1, 2 or 3) with `<meta name="card-width" content="2">`; its height follows its content. A card is self-contained: it runs its own inline scripts and styles and loads nothing, so its images, fonts and plotting code are inside the card file, and links in a card lead nowhere.
+A card is shown only when its card file ends with `</html>`, it has a card record that is a JSON object, it passes the card checker, and it is not in the list of removed cards; the files of a removed card are kept. The card checker ([src/server/card-checker.ts](src/server/card-checker.ts)) shows a card only when its card record has the fields of its card kind, the card leads with a picture (an `<img>` whose address is an image `data:` address, an `<svg>` or a `<canvas>`, before any text), an extracted card leads with an image (its crop) and its card record names a PDF file in `sources/` (not a link) and a page that exists in it, and an insight card rests on at least one card that has a card file. A card file is read again only when its size or change time changed, and the reason a card is not shown is logged when it changes. During a run a card appears as soon as this is true. A shown card that `cards-before-last-run.json` does not list was made in the last run and carries the "New" label. The actions on a card in the log of interactions are `thumbs-up`, `withdraw-thumbs-up`, `thumbs-down`, `pin` and `unpin`; an action that changes nothing, such as a pin on a pinned card, is not written, and a thumbs down also takes away the card's pin and thumbs up. Pinned cards come first on the board, the most recently pinned on top, and then the other cards follow the card order. A prompt from the prompt box is written to the log of interactions as a `prompt` line and starts a run. A prompt sent during a run waits: the prompts sent during one run lead to one more run, which starts when the current run ends, also when it was stopped or failed, and reads them all from the log. A card file asks for its width in board columns (1, 2 or 3) with `<meta name="card-width" content="2">`; its height follows its content. A card is self-contained: it runs its own inline scripts and styles and loads nothing, so its images, fonts and plotting code are inside the card file, and links in a card lead nowhere.
 
 Files dropped on an open board or chosen with its "+" button are copied into `sources/` and start a run; during a run they lead to the one waiting run, as a prompt does. Added files are copied into a hidden folder `.sources-being-copied-*` in the board folder first and put into `sources/` only when every one of them is copied; such a folder left by an add that the app did not finish is removed when the app starts. Sources are never removed. The end-of-run message is shown on the status line after the run, whole when clicked, and is removed when the next run starts; a waiting run keeps the sentences about the sources the runs before it could not read and puts them into its own end-of-run message.
 
@@ -46,7 +58,7 @@ Files dropped on an open board or chosen with its "+" button are copied into `so
 
 - `src/main/` the Electron window and its preload script.
 - `src/server/` the built-in server: the board store, the run controller, the run instruction, how cards are served, and the app settings.
-- `src/agent-programs/` the interface every agent program is driven through, and the fake agent program.
+- `src/agent-programs/` the interface every agent program is driven through, the connection to Claude Code, and the fake agent program.
 - `src/renderer/` the window's page (React).
 - `src/shared/` what the server and the window send each other.
-- `test/` the main tests, which drive the server with the fake agent program.
+- `test/` the main tests, which drive the server with the fake agent program, tests of the connection to Claude Code with a program that stands in for it, and the real-run test.

@@ -12,7 +12,7 @@ import {
   type CardRecord,
   type UnreadSource,
 } from "../server/board-store.ts";
-import type { AgentModel, AgentProgram, AgentRun, RunRequest } from "./agent-program.ts";
+import type { AgentModel, AgentProgram, AgentRun, ModelChoice, RunRequest } from "./agent-program.ts";
 
 export interface FakeCard {
   id: string;
@@ -29,6 +29,7 @@ export const FAKE_MODEL: AgentModel = { name: "fake-model", efforts: ["none"] };
 
 export class FakeAgentProgram implements AgentProgram {
   readonly name = FAKE_AGENT_PROGRAM_NAME;
+  readonly defaultChoice: ModelChoice = { model: FAKE_MODEL.name, effort: "none" };
   /** The cards the next run writes. */
   cards: FakeCard[];
   /** The sources the next run reports it could not read, before it writes its cards. */

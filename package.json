@@ -12,9 +12,11 @@
     "build": "node scripts/build.ts",
     "start": "node scripts/build.ts && electron .",
     "test": "node --test --test-timeout=30000 \"test/**/*.test.ts\"",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "real-run-test": "node test/real-run-claude-code.ts"
   },
   "dependencies": {
+    "parse5": "8.1.1",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },
@@ -24,6 +26,7 @@
     "@types/react-dom": "19.3.0",
     "electron": "45.6.1",
     "esbuild": "0.28.2",
+    "pdf-lib": "1.17.1",
     "typescript": "7.0.2"
   }
 }

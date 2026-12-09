@@ -1,0 +1,82 @@
+// Tests of the run controller that need an agent program which is slow to start.
+
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import type { AgentModel, AgentRun, RunRequest } from "../src/agent-programs/agent-program.ts";
+import { FakeAgentProgram } from "../src/agent-programs/fake-agent-program.ts";
+import { RunController } from "../src/server/run-controller.ts";
+
+/** A fake agent program whose model list waits until the test lets it answer, and which counts its runs. */
+class SlowStartingAgentProgram extends FakeAgentProgram {
+  startCount = 0;
+  readonly modelsAsked: Promise<void>;
+  private markAsked = () => {};
+  private answer = () => {};
+
+  constructor() {
+    super([{ id: "card", html: "<!doctype html><html><body><svg></svg></body></html>", record: undefined }]);
+    this.modelsAsked = new Promise((resolve) => (this.markAsked = resolve));
+  }
+
+  override async listModels(): Promise<AgentModel[]> {
+    this.markAsked();
+    await new Promise<void>((resolve) => (this.answer = resolve));
+    return super.listModels();
+  }
+
+  override startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
+    this.startCount++;
+    return super.startRun(request, reportProgress);
+  }
+
+  answerModels(): void {
+    this.answer();
+  }
+}
+
+async function makeBoardFolder(): Promise<string> {
+  const boardFolder = await mkdtemp(path.join(tmpdir(), "deep-dive-run-controller-"));
+  await mkdir(path.join(boardFolder, "cards"));
+  await mkdir(path.join(boardFolder, "sources"));
+  return boardFolder;
+}
+
+test("a run stopped while its agent program is starting never starts the agent program", async () => {
+  const boardFolder = await makeBoardFolder();
+  const agentProgram = new SlowStartingAgentProgram();
+  const runs = new RunController(agentProgram, 5);
+  await runs.startRun("board", boardFolder);
+  await agentProgram.modelsAsked;
+
+  const stopped = runs.stopRun("board");
+  agentProgram.answerModels();
+  await stopped;
+  assert.equal(agentProgram.startCount, 0);
+  assert.equal(runs.isRunning("board"), false);
+  assert.deepEqual(await readdir(path.join(boardFolder, "cards")), []);
+  // Stopped before the run log was made, so it leaves none.
+  assert.deepEqual(await readdir(boardFolder), ["cards", "cards-before-last-run.json", "sources"]);
+  await rm(boardFolder, { recursive: true, force: true });
+});
+
+test("a run stopped while its run log is being made never starts the agent program", async () => {
+  const boardFolder = await makeBoardFolder();
+  const agentProgram = new SlowStartingAgentProgram();
+  const runs = new RunController(agentProgram, 5);
+  await runs.startRun("board", boardFolder);
+  await agentProgram.modelsAsked;
+
+  agentProgram.answerModels();
+  // Every waiting continuation runs before any file operation ends, so after these turns the run has
+  // passed the model check and is waiting for its run log to be made.
+  for (let turn = 0; turn < 50; turn++) await Promise.resolve();
+  await runs.stopRun("board");
+  assert.equal(agentProgram.startCount, 0);
+  assert.equal(runs.isRunning("board"), false);
+  // The run log exists, so the stop came while it was being made.
+  assert.equal((await readdir(path.join(boardFolder, "run-logs"))).length, 1);
+  await rm(boardFolder, { recursive: true, force: true });
+});

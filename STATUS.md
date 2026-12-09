@@ -31,13 +31,13 @@ The user asked on 2026-12-08 to stop all agents when about 3% of Claude's 5-hour
 | 03 Thumbs up, thumbs down and pin | 02 | done, merged into `main` on 2026-12-08 after two review rounds |
 | 04 What the user sees during a run | 02 | done, merged into `main` on 2026-12-08 after two review rounds |
 | 05 Prompt box and interest profile | 04 | done, merged into `main` on 2026-12-09 after two review rounds |
-| 06 Enlarged card | 05 | built (head `a91624d`, on `45c8c15`); in review round 1 of 2 since 2026-12-09; must be rebased onto ticket 07 once that is merged (conflicts expected in 7 files); worktree `/Users/nucleotaid/.t3/worktrees/deep-dive/t3-60d78e46-b9d21dcb2fd65d3f` |
+| 06 Enlarged card | 05 | round 1 feedback fixed (head `47c773a`, rebased on `e0fe68f`); in review round 2 of 2 since 01:50 on 2026-12-09; worktree `/Users/nucleotaid/.t3/worktrees/deep-dive/t3-60d78e46-b9d21dcb2fd65d3f` |
 | 07 Adding sources to an existing board | 04 | done, merged into `main` on 2026-12-09 after two review rounds; the file chooser and a real drag from Finder were never run in the real app |
-| 08 A real run with Claude Code | 01, 02 | built (head `d3666d2`, on `45c8c15`); in review round 1 of 2 since 2026-12-09; still to do at its rebase after ticket 07 is merged: connect a real run's failure, refusal and unread sources to the end-of-run message; worktree `/Users/nucleotaid/.t3/worktrees/deep-dive/t3-ecdb031a-ead791e203871f29`; real-run folders in `/Users/nucleotaid/deep-dive-real-runs/` |
-| 09 Computed cards and the board's conda environment | 08 | blocked |
+| 08 A real run with Claude Code | 01, 02 | done, merged into `main` on 2026-12-09 after two review rounds; 5 real runs of Claude Code were used; quitting on a signal and finding `pdftoppm` from the Finder were never run in the real app |
+| 09 Computed cards and the board's conda environment | 08 | unblocked on 2026-12-09, not started yet (waiting for the usage limit to reset at 05:40) |
 | 10 Suggestion cards | 09 | blocked |
-| 11 Later runs follow the interest profile | 03, 05, 08 | blocked |
-| 12 Picker, with Codex as the second agent program | 01, 08 | blocked |
+| 11 Later runs follow the interest profile | 03, 05, 08 | unblocked on 2026-12-09, not started yet (waiting for the usage limit to reset at 05:40) |
+| 12 Picker, with Codex as the second agent program | 01, 08 | unblocked on 2026-12-09, not started yet (waiting for the usage limit to reset at 05:40) |
 | 13 Antigravity as the third agent program | 12 | blocked |
 | 14 Figure style in computed cards | 09 | blocked |
 | 15 The done test | 03 to 14 | blocked |
@@ -93,6 +93,10 @@ The user asked on 2026-12-08 to stop all agents when about 3% of Claude's 5-hour
 - Defaults chosen in ticket 08 by its subagent: Claude Code's Sonnet at effort medium as the default model until the picker exists; poppler (`brew install poppler`) for rendering PDF pages. The orchestrator let these stand on 2026-12-09.
 - Open point seen by the orchestrator in the first real board: all cards were two columns wide and stacked, leaving a third of the board empty. To raise in the whole-project review or with the figure style (ticket 14): the board should fill its width like a pinboard.
 - The fields of the card record are defined once, in `src/shared/card-record.ts` (ticket 06): every card `kind`, `agentProgram`, `model`, `date`, `followUpQuestion`; extracted `source`, `page`, `figure`; computed `code`, `inputFiles`, `packageVersions`; insight `restsOn`, `reasoning`; suggestion `reason`, `link`. Ticket 08's card checker uses the same names and must import from that file at its rebase.
+- The crop of an extracted card does not include the caption of the figure or table. Both reviewers of ticket 08 recommended this; the orchestrator accepted it on 2026-12-09 for the user, who can change it (it is one sentence in the run instruction).
+- Notes from the review of ticket 08 for later tickets: ticket 09 must make a computed card lead with an explicit `<svg>` or `<canvas>` (a plotting library that draws into an empty `<div>` fails the card checker) or extend the checker; ticket 10 must let a suggestion card for an analysis have no `link`; ticket 12 should keep the display name Claude Code gives for each model.
+- Cards on the board do not react to the pointer until they are enlarged; tooltips and zoom work only in the enlarged card. Reason: the window gets no event for a click inside a card's frame, so any way to keep tooltips on the board lets a card enlarge itself and keep itself enlarged. Both reviewers of ticket 06 recommended this; the orchestrator accepted it on 2026-12-09 for the user.
+- The window takes the keyboard focus back from any card frame that is not enlarged (a card could interrupt typing in the prompt box since ticket 02). Both reviewers of ticket 06 suggested a follow-up; the orchestrator had it built in ticket 06.
 - No pull requests are opened. Reason: the user asked for commits and pushes, not for pull requests.
 - The implementing subagents skip the `code-review` step of the `implement` skill. Reason: the user set the review to be the duo of two reviewers.
 - The duo for round 2 of a ticket uses the same two reviewer threads as round 1. Reason: the reviewers already hold the context of round 1.
@@ -111,4 +115,7 @@ The user chose these on 2026-12-08. They stay in `/Users/nucleotaid/Desktop` and
 
 ## Waiting on the user
 
-- Not blocking: three things can only be checked by a person in the real app, because agents may not start it. After ticket 07 is merged: choose a file with "+" on a board; choose a file with "Upload files" in the new-board form; drag a file from Finder straight onto a card (the cover should come up and the drop should add the source). Also untested in the real app: the top bar as the part to drag the window by, closing the window during a run, and whether a run started from the Finder finds `pdftoppm`.
+- Not blocking: things that can only be checked by a person in the real app, because agents may not start it. Start it with `npm start -- --boards-folder=/Users/nucleotaid/deep-dive-test-boards` in `/Users/nucleotaid/Projects/deep-dive`.
+  - From ticket 07 (in `main`): choose a file with "+" on a board; choose a file with "Upload files" in the new-board form; drag a file from Finder straight onto a card (the cover should come up and the drop should add the source).
+  - From ticket 06 (once merged): the button "Open at page N" on an extracted card should open the PDF in a viewer window at that page, and a link inside the PDF should lead nowhere.
+  - Also never run in the real app: the top bar as the part to drag the window by; closing the window during a run; whether a run started from the Finder finds `pdftoppm`.

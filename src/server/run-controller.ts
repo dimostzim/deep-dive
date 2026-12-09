@@ -5,6 +5,7 @@ import { EventEmitter } from "node:events";
 import type { AgentProgram, AgentRun } from "../agent-programs/agent-program.ts";
 import type { RunReport } from "../shared/api.ts";
 import {
+  createRunLog,
   readUnreadSources,
   removeEndOfRunMessage,
   removeUnreadSources,
@@ -12,7 +13,8 @@ import {
   writeCardsBeforeRun,
   writeEndOfRunMessage,
 } from "./board-store.ts";
-import { RUN_INSTRUCTION } from "./run-instruction.ts";
+import { checkPdfToolsInstalled } from "./pdf-tools.ts";
+import { createRunInstruction } from "./run-instruction.ts";
 
 export const BOARD_CHANGED = "board-changed";
 const FIRST_PROGRESS = "Starting the agent program";
@@ -21,7 +23,10 @@ export class RunAlreadyGoing extends Error {}
 
 interface BoardRun {
   report: RunReport;
-  agentRun: Promise<AgentRun>;
+  /** Set by a stop, so that a run stopped before its agent program started never starts it. */
+  isStopRequested: boolean;
+  /** The agent program's run; undefined when the run was stopped before the agent program started. */
+  agentRun: Promise<AgentRun | undefined>;
   /** Resolves when the run has ended, however it ended. */
   ended: Promise<void>;
 }
@@ -90,7 +95,10 @@ export class RunController {
     if (this.isRunning(boardId)) throw new RunAlreadyGoing(`A run is already going on board "${boardId}".`);
     const report: RunReport = { startedAt: new Date().toISOString(), progress: FIRST_PROGRESS, isNextRunWaiting: false };
     const emitBoardChanged = () => this.events.emit(BOARD_CHANGED, boardId);
+    let hasEnded = false;
     const reportProgress = (message: string) => {
+      // Progress that comes after the run has ended belongs to no run.
+      if (hasEnded) return;
       report.progress = message;
       emitBoardChanged();
     };
@@ -100,13 +108,14 @@ export class RunController {
       await writeCardsBeforeRun(boardFolder);
     })();
     let stopWatching = () => {};
-    const agentRun = prepared.then(() => {
+    const boardRun: BoardRun = { report, isStopRequested: false, agentRun: Promise.resolve(undefined), ended: Promise.resolve() };
+    boardRun.agentRun = prepared.then(() => {
       stopWatching = watchRunFiles(boardFolder, this.cardCheckIntervalMs, emitBoardChanged);
-      return this.startAgentRun(boardFolder, reportProgress);
+      return this.startAgentRun(boardRun, boardFolder, reportProgress);
     });
     let unreadSentences = earlierUnreadSentences ?? [];
-    const ended = agentRun
-      .then((run) => run.done)
+    boardRun.ended = boardRun.agentRun
+      .then((run) => run?.done)
       .then(
         () => undefined,
         (error: unknown) => {
@@ -115,6 +124,7 @@ export class RunController {
         },
       )
       .then(async (failure) => {
+        hasEnded = true;
         stopWatching();
         const unreadSources = await readUnreadSources(boardFolder);
         const ownUnreadSentences = unreadSources.map(({ source, reason }) => makeSentence(`"${source}" could not be read`, reason));
@@ -134,10 +144,10 @@ export class RunController {
           emitBoardChanged();
         }
       });
-    this.runs.set(boardId, { report, agentRun, ended });
+    this.runs.set(boardId, boardRun);
     // A run that cannot start has ended, and left its end-of-run message, before the caller hears of it.
     await prepared.catch(async (error: unknown) => {
-      await ended;
+      await boardRun.ended;
       throw error;
     });
     emitBoardChanged();
@@ -155,21 +165,36 @@ export class RunController {
     await Promise.all([...this.runs.values()].map(stopBoardRun));
   }
 
-  /** Uses the first model and effort level the agent program offers. */
-  private async startAgentRun(boardFolder: string, reportProgress: (message: string) => void): Promise<AgentRun> {
-    const [model] = await this.agentProgram.listModels();
-    if (model === undefined) throw new Error(`${this.agentProgram.name} offers no model.`);
-    const effort = model.efforts[0];
-    if (effort === undefined) throw new Error(`${this.agentProgram.name} offers no effort level for ${model.name}.`);
-    return this.agentProgram.startRun({ boardFolder, instruction: RUN_INSTRUCTION, model: model.name, effort }, reportProgress);
+  /**
+   * Starts the agent program with its default model and effort level, after checking that it offers them
+   * and that the PDF tools the run instruction names are installed. Starts nothing when the run was
+   * stopped in the meantime.
+   */
+  private async startAgentRun(boardRun: BoardRun, boardFolder: string, reportProgress: (message: string) => void): Promise<AgentRun | undefined> {
+    await checkPdfToolsInstalled();
+    const { name, defaultChoice } = this.agentProgram;
+    const { model, effort } = defaultChoice;
+    const offered = (await this.agentProgram.listModels()).find((candidate) => candidate.name === model);
+    if (offered === undefined) throw new Error(`${name} does not offer the model ${model}.`);
+    if (effort === undefined ? offered.efforts.length > 0 : !offered.efforts.includes(effort)) {
+      throw new Error(`${name} offers the effort levels [${offered.efforts.join(", ")}] for ${model}, not ${effort ?? "none"}.`);
+    }
+    // Checked before the run log is made, so that a run stopped earlier leaves none, and again after it,
+    // with no wait before the start, so that a stop while it is made starts nothing either.
+    if (boardRun.isStopRequested) return undefined;
+    const runLogFile = await createRunLog(boardFolder, boardRun.report.startedAt);
+    if (boardRun.isStopRequested) return undefined;
+    const instruction = createRunInstruction(name, new Date(boardRun.report.startedAt));
+    return this.agentProgram.startRun({ boardFolder, instruction, model, effort, runLogFile }, reportProgress);
   }
 }
 
-async function stopBoardRun({ agentRun, ended }: BoardRun): Promise<void> {
+async function stopBoardRun(boardRun: BoardRun): Promise<void> {
+  boardRun.isStopRequested = true;
   // A run whose agent program did not start has already been reported where it ended.
-  const run = await agentRun.catch(() => undefined);
+  const run = await boardRun.agentRun.catch(() => undefined);
   await run?.stop();
-  await ended;
+  await boardRun.ended;
 }
 
 /** Makes one line of the end-of-run message, as "The run failed: no model offered." or, without a reason, "The run failed." */

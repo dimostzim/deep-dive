@@ -4,26 +4,34 @@ import { app, BrowserWindow, dialog } from "electron";
 import { mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
-import { setTimeout } from "node:timers/promises";
 import { parseArgs } from "node:util";
-import { FakeAgentProgram } from "../agent-programs/fake-agent-program.ts";
-import { FIXED_CARDS } from "../agent-programs/fake-cards.ts";
+import { createAppAgentProgram } from "../agent-programs/app-agent-program.ts";
 import { startServer } from "../server/server.ts";
 import { readSettings } from "../server/settings-store.ts";
 import { CHOOSE_FILES_CHANNEL } from "./ipc-channels.ts";
 
 // The window paints this colour before its page loads; it matches the page background.
 const WINDOW_BACKGROUNDS = { dark: "#0e0f11", light: "#f7f6f2" };
-// The fake agent program pauses this long after each file, so that its cards appear one by one.
-const FAKE_PAUSE_MS = 800;
 const CARD_CHECK_INTERVAL_MS = 500;
+/**
+ * Where Claude Code and poppler are installed by their installer and by Homebrew. An app started from the
+ * Finder gets a PATH without them; the agent program's shell commands inherit this PATH.
+ */
+const INSTALL_FOLDERS = [path.join(homedir(), ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin"];
 
 const { values: commandLine } = parseArgs({
   args: process.argv.slice(app.isPackaged ? 1 : 2),
-  options: { "boards-folder": { type: "string", default: path.join(homedir(), "Deep Dive") } },
+  options: {
+    "boards-folder": { type: "string", default: path.join(homedir(), "Deep Dive") },
+    // Runs the fake agent program instead of Claude Code, for development.
+    "fake-agent-program": { type: "boolean", default: false },
+  },
   strict: false,
 });
 const boardsFolder = path.resolve(String(commandLine["boards-folder"]));
+// An empty entry would mean the current folder.
+const pathFolders = (process.env.PATH ?? "").split(path.delimiter).filter((folder) => folder !== "");
+process.env.PATH = [...pathFolders, ...INSTALL_FOLDERS.filter((folder) => !pathFolders.includes(folder))].join(path.delimiter);
 
 async function openWindow(): Promise<void> {
   await mkdir(boardsFolder, { recursive: true });
@@ -32,7 +40,7 @@ async function openWindow(): Promise<void> {
     boardsFolder,
     settingsFile,
     rendererFolder: path.join(app.getAppPath(), "dist", "renderer"),
-    agentProgram: new FakeAgentProgram(FIXED_CARDS, () => setTimeout(FAKE_PAUSE_MS)),
+    agentProgram: createAppAgentProgram(commandLine["fake-agent-program"] === true),
     cardCheckIntervalMs: CARD_CHECK_INTERVAL_MS,
   });
   const window = new BrowserWindow({
@@ -85,6 +93,9 @@ async function openWindow(): Promise<void> {
 }
 
 app.on("window-all-closed", () => app.quit());
+// A signal quits the app the same way as the menu does, through will-quit, which stops the runs first;
+// this does not rely on what Electron does with a signal by default.
+for (const signal of ["SIGINT", "SIGTERM"] as const) process.on(signal, () => app.quit());
 app.whenReady().then(openWindow).catch((error: unknown) => {
   console.error("Deep Dive could not start:", error);
   app.exit(1);

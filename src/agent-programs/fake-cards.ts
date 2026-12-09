@@ -1,18 +1,7 @@
 // The fixed cards the fake agent program writes in the app: one of each card kind.
 
+import { CARD_STYLE } from "../server/run-instruction.ts";
 import { FAKE_AGENT_PROGRAM_NAME, FAKE_MODEL, type FakeCard } from "./fake-agent-program.ts";
-
-const CARD_STYLE = `
-:root { color-scheme: dark; --text: #e4e7ec; --muted: #98a2b3; --surface: #16181c; --accent: #6ea8ff; }
-:root[data-theme="light"] { color-scheme: light; --text: #1c1f24; --muted: #5b6472; --surface: #ffffff; --accent: #1f5fcc; }
-body { margin: 0; padding: 12px 14px 14px; background: var(--surface); color: var(--text);
-  font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI", system-ui, sans-serif; }
-.figure { background: #ffffff; border-radius: 6px; padding: 8px; position: relative; }
-.figure svg { display: block; width: 100%; height: auto; font-family: Arial, Helvetica, sans-serif; }
-h1 { margin: 10px 0 2px; font-size: 13px; font-weight: 600; }
-p { margin: 0; color: var(--muted); }
-a { color: var(--accent); }
-`;
 
 const RECORD_BASE = { agentProgram: FAKE_AGENT_PROGRAM_NAME, model: FAKE_MODEL.name, date: "2026-12-08" };
 
@@ -36,7 +25,8 @@ ${script}
 }
 
 
-const GROWTH_FIGURE = `<svg viewBox="0 0 240 150" role="img" aria-label="Growth curves of three strains">
+// An extracted card leads with an image, as a crop does; this one is an SVG image, so that it needs no PNG here.
+const GROWTH_FIGURE = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 150" font-family="Arial, Helvetica, sans-serif">
 <g stroke="#000" stroke-width="1" fill="none"><path d="M30 10 V120 H230"/></g>
 <g font-size="7" fill="#000"><text x="130" y="140" text-anchor="middle">Time (h)</text>
 <text transform="translate(10 65) rotate(-90)" text-anchor="middle">OD600 (a.u.)</text>
@@ -86,12 +76,17 @@ const SUGGESTION_FIGURE = `<svg viewBox="0 0 240 110" role="img" aria-label="Fir
 export const FIXED_CARDS: FakeCard[] = [
   {
     id: "growth-curves",
-    html: cardHtml(1, "Figure 2b: growth curves", GROWTH_FIGURE, "Optical density of three strains over 48 hours."),
+    html: cardHtml(
+      1,
+      "Figure 2b: growth curves",
+      `<img src="data:image/svg+xml;base64,${Buffer.from(GROWTH_FIGURE).toString("base64")}" alt="Growth curves of three strains">`,
+      "Optical density of three strains over 48 hours.",
+    ),
     record: {
       ...RECORD_BASE,
       kind: "extracted",
       source: "paper.pdf",
-      page: 4,
+      page: 1,
       figure: "Figure 2b",
       followUpQuestion: "Why does strain C grow more slowly?",
     },

@@ -3,15 +3,18 @@
 // has its own boards folder and server.
 
 import assert from "node:assert/strict";
-import fsPromises, { appendFile, chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import fsPromises, { appendFile, chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, mock, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import type { AgentProgram } from "../src/agent-programs/agent-program.ts";
+import { ClaudeCodeConnection } from "../src/agent-programs/claude-code.ts";
 import { FakeAgentProgram, type FakeCard, type FakePause } from "../src/agent-programs/fake-agent-program.ts";
 import type { CardRecord, UnreadSource } from "../src/server/board-store.ts";
+import { TINY_PAPER_PAGE_COUNT, writeTinyPaper } from "./tiny-paper.ts";
 import { startServer, type RunningServer } from "../src/server/server.ts";
 import type { BoardReport, BoardSummary, CardAction, CardView, CreateBoardRequest } from "../src/shared/api.ts";
 
@@ -25,12 +28,12 @@ const RECORD: CardRecord = {
   model: "fake-model",
   date: "2026-12-08",
   followUpQuestion: "Why?",
-  restsOn: [],
+  restsOn: ["wide-table"],
   reasoning: "Because.",
 };
 
 function card(id: string, widthMeta: string, hasRecord = true): FakeCard {
-  return { id, html: `<!doctype html><html><head>${widthMeta}</head><body>${id}</body></html>`, record: hasRecord ? RECORD : undefined };
+  return { id, html: `<!doctype html><html><head>${widthMeta}</head><body><svg></svg>${id}</body></html>`, record: hasRecord ? RECORD : undefined };
 }
 
 // The fake agent program writes the card order in this order.
@@ -110,19 +113,25 @@ class App {
   readonly settingsFile: string;
   readonly droppedFiles: string[];
   readonly agentProgram: FakeAgentProgram;
+  /** The agent program the server runs: the fake agent program, or another one a test gives. */
+  readonly serverAgentProgram: AgentProgram;
   server: RunningServer | undefined;
 
-  constructor(folder: string, pause: FakePause | undefined) {
+  constructor(folder: string, pause: FakePause | undefined, serverAgentProgram: AgentProgram | undefined) {
     this.folder = folder;
     this.agentProgram = new FakeAgentProgram(CARDS, pause);
+    this.serverAgentProgram = serverAgentProgram ?? this.agentProgram;
     this.boardsFolder = path.join(folder, "boards");
     this.settingsFile = path.join(folder, "settings.json");
     this.droppedFiles = [path.join(folder, "dropped", "paper.pdf"), path.join(folder, "dropped", "growth.csv")];
   }
 
-  /** Starts the app; with `pause`, the fake agent program awaits it after each card file and card record. */
-  static async start(pause?: FakePause): Promise<App> {
-    const app = new App(await mkdtemp(path.join(tmpdir(), "deep-dive-test-")), pause);
+  /**
+   * Starts the app; with `pause`, the fake agent program awaits it after each card file and card record,
+   * and with `serverAgentProgram` the server runs that agent program instead of the fake one.
+   */
+  static async start(pause?: FakePause, serverAgentProgram?: AgentProgram): Promise<App> {
+    const app = new App(await mkdtemp(path.join(tmpdir(), "deep-dive-test-")), pause, serverAgentProgram);
     await mkdir(app.boardsFolder);
     await mkdir(path.dirname(app.droppedFiles[0]!));
     await writeFile(app.droppedFiles[0]!, "%PDF-1.4 fake");
@@ -136,7 +145,7 @@ class App {
       boardsFolder: this.boardsFolder,
       settingsFile: this.settingsFile,
       rendererFolder: RENDERER_FOLDER,
-      agentProgram: this.agentProgram,
+      agentProgram: this.serverAgentProgram,
       cardCheckIntervalMs: CARD_CHECK_INTERVAL_MS,
     });
   }
@@ -365,7 +374,7 @@ describe("server with the fake agent program", () => {
     assert.deepEqual(await app.json<BoardReport>(`/api/boards/${board.id}`), board);
     assert.deepEqual(JSON.parse(await readFile(path.join(app.boardsFolder, board.id, "card-order.json"), "utf8")), CARDS.map((c) => c.id));
     assert.deepEqual(JSON.parse(await readFile(path.join(app.cardsFolder(board.id), "figure.json"), "utf8")), RECORD);
-    assert.match(await readFile(path.join(app.cardsFolder(board.id), "figure.html"), "utf8"), /<body>figure<\/body>/);
+    assert.match(await readFile(path.join(app.cardsFolder(board.id), "figure.html"), "utf8"), /<body><svg><\/svg>figure<\/body>/);
   });
 
   test("a card that asks for a width other than 1, 2 or 3 is not shown", async () => {
@@ -375,6 +384,69 @@ describe("server with the fake agent program", () => {
     await writeFile(path.join(app.cardsFolder(board.id), "bad-width.json"), JSON.stringify(RECORD));
     assert.deepEqual(await app.shownCardIds(board.id), SHOWN_CARDS.map((c) => c.id));
   });
+
+  test("a shown card whose card file is rewritten so that it no longer leads with a picture is no longer shown", async () => {
+    const board = await app.createBoardAndRun("Rewritten");
+    assert.ok((await app.shownCardIds(board.id)).includes("plain"));
+    await writeFile(path.join(app.cardsFolder(board.id), "plain.html"), "<!doctype html><html><body><p>Only text now.</p></body></html>");
+    assert.ok(!(await app.shownCardIds(board.id)).includes("plain"));
+  });
+
+  const PNG_DATA_URL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+  const EXTRACTED_RECORD: CardRecord = { ...RECORD, kind: "extracted", source: "tiny-paper.pdf", page: TINY_PAPER_PAGE_COUNT, figure: "Table 1" };
+  const CROP = `<div class="figure"><img src="${PNG_DATA_URL}" alt="Table 1"></div>`;
+  // "Müller 2020.pdf" with a separate combining accent, as many Mac programs write names, and with the composed letter.
+  const DECOMPOSED_NAME = "Mu\u0308ller 2020.pdf";
+  const COMPOSED_NAME = "M\u00fcller 2020.pdf";
+  const checkedCards: { description: string; body?: string; cardFile?: string; record: unknown; isShown: boolean; addSource?: (sourcesFolder: string) => Promise<void> }[] = [
+    { description: "an extracted card that leads with an image inside the card file", body: `<!-- crop --><script>let x;</script>${CROP}<p>Table 1</p>`, record: EXTRACTED_RECORD, isShown: true },
+    { description: "an extracted card whose image address is written in capitals", body: `<img src="${PNG_DATA_URL.replace("data:image/png", "DATA:IMAGE/PNG")}">`, record: EXTRACTED_RECORD, isShown: true },
+    { description: "an insight card that leads with an svg", body: "<div><svg></svg></div><p>Both agree.</p>", record: RECORD, isShown: true },
+    { description: "a card that leads with a canvas", body: "<canvas></canvas><p>Drawn by its script.</p>", record: RECORD, isShown: true },
+    { description: "a card with text before its picture", body: "<h1>Table 1</h1><svg></svg>", record: RECORD, isShown: false },
+    { description: "a card with no picture", body: "<p>Only text.</p>", record: RECORD, isShown: false },
+    { description: "a card whose image is a file outside the card file", body: '<img src="table-1.png"><p>Table 1</p>', record: RECORD, isShown: false },
+    { description: "a card whose image address holds text", body: '<img src="data:text/plain,x">', record: RECORD, isShown: false },
+    { description: "a card whose image address is empty", body: '<img src="data:">', record: RECORD, isShown: false },
+    { description: "a card file that is a frameset, without a body", cardFile: "<!doctype html><html><head></head><frameset><frame></frameset></html>", record: RECORD, isShown: false },
+    { description: "a card whose card record has an unknown kind", body: "<svg></svg>", record: { ...RECORD, kind: "figure" }, isShown: false },
+    { description: "a card whose card record has no follow-up question", body: "<svg></svg>", record: { ...RECORD, followUpQuestion: " " }, isShown: false },
+    { description: "an insight card that rests on no card", body: "<svg></svg>", record: { ...RECORD, restsOn: [] }, isShown: false },
+    { description: "an insight card that rests on a card that is not on the board", body: "<svg></svg>", record: { ...RECORD, restsOn: ["no-such-card"] }, isShown: false },
+    { description: "an insight card that rests on an empty id", body: "<svg></svg>", record: { ...RECORD, restsOn: [""] }, isShown: false },
+    { description: "an extracted card that leads with a drawing instead of its crop", body: "<svg></svg>", record: EXTRACTED_RECORD, isShown: false },
+    { description: "an extracted card whose card record has no page", body: CROP, record: { ...EXTRACTED_RECORD, page: undefined }, isShown: false },
+    { description: "an extracted card that points at a page that does not exist in its source", body: CROP, record: { ...EXTRACTED_RECORD, page: TINY_PAPER_PAGE_COUNT + 1 }, isShown: false },
+    { description: "an extracted card whose source is not in the sources folder", body: CROP, record: { ...EXTRACTED_RECORD, source: "other.pdf" }, isShown: false },
+    { description: "an extracted card that names its source by a path", body: CROP, record: { ...EXTRACTED_RECORD, source: "../sources/tiny-paper.pdf" }, isShown: false },
+    { description: "an extracted card whose source is not a PDF", body: CROP, record: { ...EXTRACTED_RECORD, source: "growth.csv", page: 1 }, isShown: false },
+    { description: "an extracted card whose PDF source cannot be read", body: CROP, record: { ...EXTRACTED_RECORD, source: "paper.pdf", page: 1 }, isShown: false },
+    {
+      description: "an extracted card that names its source with the composed letter while the file name has a separate accent",
+      body: CROP,
+      record: { ...EXTRACTED_RECORD, source: COMPOSED_NAME },
+      isShown: true,
+      addSource: (sourcesFolder) => writeTinyPaper(path.join(sourcesFolder, DECOMPOSED_NAME)),
+    },
+    {
+      description: "an extracted card whose source is a symbolic link",
+      body: CROP,
+      record: { ...EXTRACTED_RECORD, source: "linked.pdf" },
+      isShown: false,
+      addSource: (sourcesFolder) => symlink(path.join(sourcesFolder, "tiny-paper.pdf"), path.join(sourcesFolder, "linked.pdf")),
+    },
+  ];
+  for (const { description, body, cardFile, record, isShown, addSource } of checkedCards) {
+    test(`the card checker: ${description} is ${isShown ? "shown" : "not shown"}`, async () => {
+      const board = await app.createBoardAndRun("Checker");
+      await writeTinyPaper(path.join(app.sourcesFolder(board.id), "tiny-paper.pdf"));
+      await addSource?.(app.sourcesFolder(board.id));
+      const html = cardFile ?? `<!doctype html><html><head><style>p { margin: 0; }</style></head><body>${body}</body></html>`;
+      await writeFile(path.join(app.cardsFolder(board.id), "checked.html"), html);
+      await writeFile(path.join(app.cardsFolder(board.id), "checked.json"), JSON.stringify(record));
+      assert.equal((await app.shownCardIds(board.id)).includes("checked"), isShown);
+    });
+  }
 
   const unusableRecords: [string, string | undefined][] = [
     ["no card record", undefined],
@@ -591,7 +663,7 @@ describe("server with the fake agent program", () => {
     assert.ok(!policy.includes("allow-same-origin") && !policy.includes("allow-forms"));
     const html = await response.text();
     assert.match(html, /^<!doctype html><html><head><script>/);
-    assert.match(html, /<body>figure<\/body>/);
+    assert.match(html, /<body><svg><\/svg>figure<\/body>/);
   });
 
   test("a request from a card, another page or another host is refused", async () => {
@@ -849,11 +921,38 @@ describe("server with the fake agent program", () => {
     const board = await app.createBoardAndRun("Failed");
     app.agentProgram.listModels = async () => [];
     const failed = await app.updateBoard(board.id);
-    assert.equal(failed.endOfRunMessage, "The run failed: fake agent program offers no model.");
+    assert.equal(failed.endOfRunMessage, "The run failed: fake agent program does not offer the model fake-model.");
     assert.deepEqual(failed.cards, NOT_NEW_CARDS);
     await app.restart();
     assert.equal((await app.readBoard(board.id)).endOfRunMessage, failed.endOfRunMessage);
   });
+});
+
+describe("server with Claude Code, played by a stand-in program", () => {
+  let app: App;
+
+  beforeEach(async () => {
+    app = await App.start(undefined, new ClaudeCodeConnection(fileURLToPath(new URL("stand-in-claude.ts", import.meta.url)), { stopGraceMs: 200 }));
+  });
+
+  afterEach(async () => {
+    await app.stop();
+  });
+
+  const runEnds: [string, string | null][] = [
+    ["sandbox-off", "The run failed: Claude Code did not report its sandbox as on (sandbox_enabled is false), so the run was refused."],
+    ["error", "The run failed: Claude Code reported an error (error_during_execution): usage limit reached."],
+    ["unread", '"growth.csv" could not be read: the file is empty.'],
+    ["finish", null],
+  ];
+  for (const [scenario, endOfRunMessage] of runEnds) {
+    test(`a Claude Code run that ends with "${scenario}" leaves ${endOfRunMessage === null ? "no end-of-run message" : "its reason in the end-of-run message"}`, async () => {
+      // The stand-in does what this file names; the board's first run, without it, fails.
+      const board = await app.createBoardAndRun("Claude Code");
+      await writeFile(path.join(app.boardsFolder, board.id, "stand-in-scenario.txt"), scenario);
+      assert.equal((await app.updateBoard(board.id)).endOfRunMessage, endOfRunMessage);
+    });
+  }
 });
 
 describe("server with a fake agent program that pauses", () => {

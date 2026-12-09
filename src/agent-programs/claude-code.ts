@@ -1,0 +1,216 @@
+// The connection to Claude Code, driven through `claude --print` with stream-json output. How it is
+// started, limited and stopped follows the first test of the agent programs (spikes/agent-programs/NOTE.md).
+
+import { spawn, type ChildProcess } from "node:child_process";
+import { realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import path from "node:path";
+import { createInterface } from "node:readline";
+import { AgentProcess, oneLine, type LineParser, type OutputEvent } from "./agent-process.ts";
+import type { AgentModel, AgentProgram, AgentRun, ModelChoice, RunRequest } from "./agent-program.ts";
+
+export const CLAUDE_CODE_NAME = "Claude Code";
+/** The model and effort level of a run until the user can choose them. */
+export const CLAUDE_CODE_DEFAULT_CHOICE: ModelChoice = { model: "sonnet", effort: "medium" };
+const LIST_MODELS_TIMEOUT_MS = 60_000;
+/** How long a stop waits after SIGTERM before it kills every process of the run. */
+const STOP_GRACE_MS = 3000;
+
+/** Claude Code's temp folder inside the board folder, which then holds the session scratchpad. */
+const TEMP_FOLDER_NAME = ".claude-tmp";
+/** The built-in tools a run gets; Task runs subagents such as the built-in web-fetch agent. */
+const RUN_TOOLS = ["Bash", "Read", "Write", "Edit", "NotebookEdit", "Glob", "Grep", "WebFetch", "WebSearch", "Task"];
+/** Leaves out the user's own CLAUDE.md, skills, agents, hooks, MCP servers and settings files; the sign-in is kept. */
+const WITHOUT_USER_SETUP = ["--safe-mode", "--setting-sources", ""];
+
+/**
+ * Sandbox for shell commands: writes only to the working folder, network to every host, no command may leave
+ * the sandbox, and a sandbox that fails to start stops the command instead of letting it run outside. Of the
+ * places outside the folder that the sandbox leaves writable by default, ~/.claude and ~/.npm/_logs are closed.
+ * Claude Code's default temp folder, /private/tmp/claude-<uid>, stays writable: the shell keeps its
+ * working-folder file there, and every command ends with exit code 1 when it is closed. Edit deny rules close a
+ * folder to the shell as well, so the temp folder gets none either.
+ */
+function createSettings() {
+  const closed = [path.join(homedir(), ".claude"), path.join(homedir(), ".npm", "_logs")];
+  return {
+    sandbox: {
+      enabled: true,
+      failIfUnavailable: true,
+      autoAllowBashIfSandboxed: true,
+      allowUnsandboxedCommands: false,
+      // A bare "*" is accepted by Claude Code 2.1.331 although its settings text names only "*.<domain>" patterns.
+      network: { allowedDomains: ["*"] },
+      filesystem: { denyWrite: closed },
+    },
+    permissions: { deny: closed.map((folder) => `Edit(/${folder}/**)`) },
+    // The built-in plugin that loads AGENTS.md loads no project instruction file. With --safe-mode no
+    // AGENTS.md, CLAUDE.md or .claude/ file of the board folder was loaded even without this (tested with
+    // Claude Code 2.1.331); this keeps it so should the built-in plugin's default change.
+    pluginConfigs: { "agents-md@builtin": { options: { instructionFiles: "managed-only" } } },
+  };
+}
+
+interface ClaudeModel {
+  value: string;
+  supportedEffortLevels?: string[];
+}
+
+interface ContentBlock {
+  type: string;
+  text?: string;
+  name?: string;
+  input?: Record<string, unknown>;
+}
+
+export class ClaudeCodeConnection implements AgentProgram {
+  readonly name = CLAUDE_CODE_NAME;
+  readonly defaultChoice: ModelChoice;
+  private readonly command: string;
+  private readonly stopGraceMs: number;
+
+  /** `command`: the `claude` command, found on the PATH when it is not a path. */
+  constructor(command: string, { defaultChoice = CLAUDE_CODE_DEFAULT_CHOICE, stopGraceMs = STOP_GRACE_MS } = {}) {
+    this.command = command;
+    this.defaultChoice = defaultChoice;
+    this.stopGraceMs = stopGraceMs;
+  }
+
+  /** Asks a session that never gets a prompt for its models through the stream-json `initialize` control request. */
+  async listModels(): Promise<AgentModel[]> {
+    const args = ["-p", ...WITHOUT_USER_SETUP, "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence"];
+    const child = spawn(this.command, args, { stdio: ["pipe", "pipe", "pipe"] });
+    child.stdin!.on("error", () => {}); // An EPIPE when claude is missing is reported through the child's own error event.
+    child.stdin!.write(JSON.stringify({ type: "control_request", request_id: "models", request: { subtype: "initialize" } }) + "\n");
+    const answer = await this.readAnswer(child);
+    if (answer.subtype !== "success") throw this.unavailable(`initialize failed: ${oneLine(answer)}`);
+    // Seen only signed in, where the account names a subscription; the signed-out answer was not tested.
+    if (!answer.response.account?.subscriptionType && !answer.response.account?.apiProvider) {
+      throw this.unavailable("not signed in: the initialize answer names no account");
+    }
+    return (answer.response.models as ClaudeModel[]).map((model) => ({ name: model.value, efforts: model.supportedEffortLevels ?? [] }));
+  }
+
+  startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
+    const args = [
+      "--print",
+      "--output-format", "stream-json",
+      "--verbose",
+      // A fresh session that is not saved: the board's memory is in the board folder.
+      "--no-session-persistence",
+      ...WITHOUT_USER_SETUP,
+      "--model", request.model,
+      ...(request.effort === undefined ? [] : ["--effort", request.effort]),
+      "--tools", RUN_TOOLS.join(","),
+      // File edits inside the working folder are accepted; anything that would ask is denied. Every shell
+      // command is allowed, because the sandbox confines it; without this, commands it cannot check ahead,
+      // such as ones with `$(...)`, would ask and so be denied.
+      "--permission-mode", "acceptEdits",
+      "--permission-prompts", "none",
+      "--allowedTools", "Bash,WebFetch,WebSearch",
+      "--settings", JSON.stringify(createSettings()),
+      "--", request.instruction,
+    ];
+    // Claude Code names files by their real path, as the shell's working folder is.
+    const boardFolder = realpathSync(request.boardFolder);
+    // Without this the scratchpad is under /private/tmp/claude-<uid>, outside the board folder.
+    const env = { ...process.env, CLAUDE_CODE_TMPDIR: path.join(boardFolder, TEMP_FOLDER_NAME) };
+    return new AgentProcess(
+      this.name,
+      { command: this.command, args, env },
+      boardFolder,
+      request.runLogFile,
+      createLineParser(boardFolder),
+      reportProgress,
+      this.stopGraceMs,
+    );
+  }
+
+  /** Reads stream-json lines until the answer to the `initialize` request; "not installed" and silence make Claude Code unavailable. */
+  private async readAnswer(child: ChildProcess): Promise<any> {
+    let stderrTail = "";
+    child.stderr!.on("data", (chunk: Buffer) => (stderrTail = (stderrTail + chunk.toString()).slice(-4000)));
+    let timer: NodeJS.Timeout | undefined;
+    const failed = new Promise<never>((_, reject) => {
+      child.once("error", (error: NodeJS.ErrnoException) =>
+        reject(this.unavailable(error.code === "ENOENT" ? `not installed: ${this.command} was not found` : error.message)));
+      timer = setTimeout(() => reject(this.unavailable(`${this.command} did not answer within ${LIST_MODELS_TIMEOUT_MS} ms`)), LIST_MODELS_TIMEOUT_MS);
+    });
+    const answered = (async () => {
+      for await (const line of createInterface({ input: child.stdout! })) {
+        const message = parseJsonLine(line);
+        if (message?.type === "control_response" && message.response?.request_id === "models") return message.response;
+      }
+      throw this.unavailable(`${this.command} exited without answering: ${oneLine(stderrTail)}`);
+    })();
+    try {
+      return await Promise.race([answered, failed]);
+    } finally {
+      clearTimeout(timer);
+      child.kill();
+    }
+  }
+
+  private unavailable(reason: string): Error {
+    return new Error(`${this.name} is unavailable: ${reason}`);
+  }
+}
+
+function parseJsonLine(line: string): any {
+  try {
+    return JSON.parse(line);
+  } catch (error) {
+    if (error instanceof SyntaxError) return undefined;
+    throw error;
+  }
+}
+
+/** Turns Claude Code's stream-json lines into progress for the status line and the end of the run. */
+function createLineParser(boardFolder: string): LineParser {
+  let isSandboxOn = false;
+  const refuseWithoutInit: OutputEvent = {
+    kind: "end",
+    outcome: "refused",
+    reason: `${CLAUDE_CODE_NAME} worked before it reported its sandbox as on, so the run was refused.`,
+  };
+  return (line) => {
+    const message = JSON.parse(line);
+    // Work reported before the init event that confirms the sandbox is work without a known write limit.
+    if (!isSandboxOn && (message.type === "assistant" || message.type === "user" || (message.type === "result" && !message.is_error))) {
+      return [refuseWithoutInit];
+    }
+    switch (message.type) {
+      case "system":
+        if (message.subtype !== "init") return [];
+        // A --settings value that fails validation is dropped without an error, which also turns the sandbox off.
+        if (message.sandbox_enabled !== true) {
+          const reason = `${CLAUDE_CODE_NAME} did not report its sandbox as on (sandbox_enabled is ${message.sandbox_enabled}), so the run was refused.`;
+          return [{ kind: "end", outcome: "refused", reason }];
+        }
+        isSandboxOn = true;
+        return [{ kind: "progress", message: `${CLAUDE_CODE_NAME} started with ${message.model}` }];
+      case "assistant":
+        return (message.message.content as ContentBlock[]).flatMap((block): OutputEvent[] => {
+          if (block.type === "text" && block.text!.trim() !== "") return [{ kind: "progress", message: oneLine(block.text) }];
+          if (block.type === "tool_use") return [{ kind: "progress", message: describeToolCall(block, boardFolder) }];
+          return [];
+        });
+      case "result": {
+        if (!message.is_error) return [{ kind: "end", outcome: "finished", reason: "" }];
+        const reason = `${CLAUDE_CODE_NAME} reported an error (${message.subtype}): ${oneLine(message.result ?? message.errors)}`;
+        return [{ kind: "end", outcome: "failed", reason }];
+      }
+      default:
+        return [];
+    }
+  };
+}
+
+function describeToolCall(block: ContentBlock, boardFolder: string): string {
+  const input = block.input!;
+  const filePath = typeof input.file_path === "string" ? path.relative(boardFolder, input.file_path) : undefined;
+  if (block.name === "Read" && filePath !== undefined) return `Reading ${filePath}`;
+  if ((block.name === "Write" || block.name === "Edit") && filePath !== undefined) return `Writing ${filePath}`;
+  if (block.name === "Bash") return `Running: ${oneLine(input.description ?? input.command)}`;
+  return `${block.name}: ${oneLine(input)}`;
+}

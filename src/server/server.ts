@@ -207,14 +207,19 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     });
   });
 
+  let closing: Promise<void> | undefined;
   return {
     url: `${appOrigin}/`,
-    close: async () => {
-      await runs.stopRuns();
-      await new Promise<void>((resolve, reject) => {
-        server.close((error) => (error ? reject(error) : resolve()));
-        server.closeAllConnections();
-      });
+    // A second close, as from a signal during the first, waits for the first.
+    close: () => {
+      closing ??= (async () => {
+        await runs.stopRuns();
+        await new Promise<void>((resolve, reject) => {
+          server.close((error) => (error ? reject(error) : resolve()));
+          server.closeAllConnections();
+        });
+      })();
+      return closing;
     },
   };
 }
