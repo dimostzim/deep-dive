@@ -1,3 +1,4 @@
+import { ChevronRight, FileUp, LayoutGrid, Upload, X } from "lucide-react";
 import { useEffect, useRef, useState, type DragEvent, type FormEvent } from "react";
 import type { BoardSummary } from "../shared/api.ts";
 import { createBoard, listBoards } from "./api.ts";
@@ -61,14 +62,20 @@ export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void })
   return (
     <div className="board-list">
       <h1>Boards</h1>
-      {boards !== undefined && boards.length === 0 && <p className="muted">No boards yet.</p>}
-      <ul className="boards">
-        {boards?.map((board) => (
-          <li key={board.id}>
-            <button onClick={() => onOpen(board)}>{board.name}</button>
-          </li>
-        ))}
-      </ul>
+      {boards !== undefined && boards.length === 0 && <p className="muted empty-boards">No boards yet.</p>}
+      {boards !== undefined && boards.length > 0 && (
+        <ul className="boards">
+          {boards.map((board) => (
+            <li key={board.id}>
+              <button onClick={() => onOpen(board)}>
+                <LayoutGrid size={14} strokeWidth={1.75} className="board-item-icon" aria-hidden="true" />
+                <span className="board-item-name">{board.name}</span>
+                <ChevronRight size={14} strokeWidth={1.75} className="board-item-chevron" aria-hidden="true" />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
 
       <form className="new-board" onSubmit={submit}>
         <h2>New board</h2>
@@ -83,16 +90,19 @@ export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void })
           onDrop={dropFiles}
         >
           {sourcePaths.length === 0 ? (
-            <span className="muted">Drop papers and data files here</span>
+            <div className="drop-zone-empty">
+              <FileUp size={18} strokeWidth={1.6} aria-hidden="true" />
+              <span className="muted">Drop papers and data files here</span>
+            </div>
           ) : (
-            <ul>
+            <ul className="file-chips">
               {sourcePaths.map((sourcePath) => {
                 const fileName = sourcePath.split("/").pop();
                 return (
-                  <li key={sourcePath} title={sourcePath}>
-                    {fileName}
+                  <li key={sourcePath} title={sourcePath} className="file-chip">
+                    <span className="file-chip-name">{fileName}</span>
                     <button type="button" className="remove" onClick={() => removeSource(sourcePath)} aria-label={`Remove ${fileName}`}>
-                      ×
+                      <X size={12} strokeWidth={2} aria-hidden="true" />
                     </button>
                   </li>
                 );
@@ -100,7 +110,8 @@ export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void })
             </ul>
           )}
           <button type="button" className="upload" onClick={chooseFiles}>
-            Upload files
+            <Upload size={12} strokeWidth={1.9} aria-hidden="true" />
+            <span>Upload files</span>
           </button>
         </div>
         <input
@@ -111,7 +122,7 @@ export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void })
         />
         {error !== undefined && <p className="error">{error}</p>}
         <button className="primary" type="submit" disabled={isCreating || name.trim() === "" || sourcePaths.length === 0}>
-          Create board
+          {isCreating ? "Creating…" : "Create board"}
         </button>
       </form>
     </div>

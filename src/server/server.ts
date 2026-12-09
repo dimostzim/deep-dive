@@ -1,7 +1,7 @@
 // The built-in local server. The window sends the user's actions here and reads boards from here;
 // the board folders hold all board state.
 
-import { readFile } from "node:fs/promises";
+import { lstat, readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
@@ -68,6 +68,10 @@ const RENDERER_FILES: Record<string, { file: string; type: string }> = {
   "/app.js": { file: "app.js", type: "text/javascript; charset=utf-8" },
   "/app.css": { file: "app.css", type: "text/css; charset=utf-8" },
 };
+const RENDERER_ASSET_TYPES: Record<string, string> = {
+  ".woff2": "font/woff2",
+};
+const SAFE_ASSET_NAME = /^[A-Za-z0-9._-]+$/;
 const APP_CONTENT_SECURITY_POLICY = "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'";
 const API_HEADERS = { "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "frame-ancestors 'none'" };
 /** Stands in index.html for the theme, so that the window paints in the chosen theme from the start. */
@@ -133,6 +137,28 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       response.writeHead(200, { "Content-Type": rendererFile.type, "X-Content-Type-Options": "nosniff" });
       response.end(body);
       return;
+    }
+    if (method === "GET" && parts.length === 2 && parts[0] === "assets" && parts[1] !== undefined) {
+      const assetName = parts[1];
+      const assetType = RENDERER_ASSET_TYPES[path.extname(assetName).toLowerCase()];
+      if (!SAFE_ASSET_NAME.test(assetName) || assetName.includes("..") || assetType === undefined) {
+        throw new RequestError(404, "Not found.");
+      }
+      try {
+        const assetPath = path.join(options.rendererFolder, "assets", assetName);
+        if (!(await lstat(assetPath)).isFile()) throw new RequestError(404, "Not found.");
+        const body = await readFile(assetPath);
+        response.writeHead(200, {
+          "Content-Type": assetType,
+          "X-Content-Type-Options": "nosniff",
+          "Cache-Control": "public, max-age=31536000, immutable",
+        });
+        response.end(body);
+        return;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new RequestError(404, "Not found.");
+        throw error;
+      }
     }
     if (parts[0] !== "api") throw new RequestError(404, "Not found.");
 

@@ -1,8 +1,18 @@
-import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
-import { CARD_CLOSE_MESSAGE, CARD_ENLARGED_MESSAGE, CARD_HEIGHT_MESSAGE, CARD_THEME_MESSAGE, type CardView, type Theme } from "../shared/api.ts";
+import { X } from "lucide-react";
+import { memo, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import {
+  CARD_CLOSE_MESSAGE,
+  CARD_ENLARGED_MESSAGE,
+  CARD_HEIGHT_MESSAGE,
+  CARD_THEME_MESSAGE,
+  type CardAction,
+  type CardView,
+  type Theme,
+} from "../shared/api.ts";
 import { cardPath } from "./api.ts";
 import type { CardPlacement } from "./board-layout.ts";
 import { CardActions } from "./CardActions.tsx";
+import { areCardPlacementsEqual, areCardViewsEqual } from "./optimistic-board.ts";
 import { SuggestionBar } from "./SuggestionBar.tsx";
 
 // The board grid has rows of this height; a card spans as many as its content needs.
@@ -21,26 +31,7 @@ export function calculateCardRows(boardHeight: number, footerHeight: number, isN
   return Math.ceil(((isStopped ? STOPPED_NOTICE_HEIGHT : boardHeight) + (isNew ? NEW_STRIP_HEIGHT : 0) + footerHeight + 2 * CARD_BORDER + GRID_GAP) / GRID_ROW_HEIGHT);
 }
 
-/**
- * One card, in a frame that runs the card's scripts in an opaque origin, apart from the app and other cards.
- * Enlarged, the card floats over the board with `children` below it; its frame stays where it is in the
- * page, so that the card is not loaded again, and its place on the board is kept. A stopped card, one that
- * kept taking the keyboard focus, has no frame, so its script no longer runs, and a notice in its place.
- */
-export function CardFrame({
-  boardId,
-  card,
-  placement,
-  theme,
-  isEnlarged,
-  isStopped,
-  isHighlighted = false,
-  onBoardHeightChange,
-  onEnlarge,
-  onClose,
-  onShowAgain,
-  children,
-}: {
+interface CardFrameProps {
   boardId: string;
   card: CardView;
   placement: CardPlacement;
@@ -49,11 +40,34 @@ export function CardFrame({
   isStopped: boolean;
   isHighlighted?: boolean;
   onBoardHeightChange: (cardId: string, contentHeight: number, footerHeight: number) => void;
-  onEnlarge: () => void;
+  onCardAction: (cardId: string, action: CardAction) => void;
+  onEnlarge: (cardId: string) => void;
   onClose: () => void;
-  onShowAgain: () => void;
+  onShowAgain: (cardId: string) => void;
   children: ReactNode;
-}) {
+}
+
+/**
+ * One card, in a frame that runs the card's scripts in an opaque origin, apart from the app and other cards.
+ * Enlarged, the card floats over the board with `children` below it; its frame stays where it is in the
+ * page, so that the card is not loaded again, and its place on the board is kept. A stopped card, one that
+ * kept taking the keyboard focus, has no frame, so its script no longer runs, and a notice in its place.
+ */
+function CardFrameInner({
+  boardId,
+  card,
+  placement,
+  theme,
+  isEnlarged,
+  isStopped,
+  isHighlighted = false,
+  onBoardHeightChange,
+  onCardAction,
+  onEnlarge,
+  onClose,
+  onShowAgain,
+  children,
+}: CardFrameProps) {
   const frame = useRef<HTMLIFrameElement>(null);
   const panel = useRef<HTMLDivElement>(null);
   const footer = useRef<HTMLDivElement>(null);
@@ -123,7 +137,7 @@ export function CardFrame({
 
   /** A click anywhere on a card on the board enlarges it, since its frame lets the pointer through to the card. */
   function enlargeOnClick(event: MouseEvent) {
-    if (!isEnlarged && !isStopped && !(event.target as Element).closest("button, .suggestion-bar")) onEnlarge();
+    if (!isEnlarged && !isStopped && !(event.target as Element).closest("button, .suggestion-bar")) onEnlarge(card.id);
   }
 
   return (
@@ -137,10 +151,10 @@ export function CardFrame({
       onClick={enlargeOnClick}
     >
       <div ref={panel} className={isEnlarged ? "card-panel enlarged" : "card-panel"} tabIndex={-1} aria-modal={isEnlarged || undefined} role={isEnlarged ? "dialog" : undefined}>
-        <CardActions boardId={boardId} card={card} />
+        <CardActions card={card} onAction={onCardAction} />
         {isEnlarged && (
           <button className="close-card" onClick={onClose} aria-label="Close the enlarged card" title="Close">
-            ×
+            <X size={15} strokeWidth={1.85} aria-hidden="true" />
           </button>
         )}
         {card.isNew && (
@@ -152,7 +166,7 @@ export function CardFrame({
         {isStopped ? (
           <div className="stopped-card" style={{ height: STOPPED_NOTICE_HEIGHT }}>
             <p>This card kept taking the keyboard focus from the window, so it is not shown.</p>
-            <button className="secondary" onClick={onShowAgain}>
+            <button className="secondary" onClick={() => onShowAgain(card.id)}>
               Show the card again
             </button>
           </div>
@@ -178,3 +192,27 @@ export function CardFrame({
     </div>
   );
 }
+
+function areCardFramePropsEqual(prev: CardFrameProps, next: CardFrameProps): boolean {
+  if (
+    prev.boardId !== next.boardId ||
+    prev.theme !== next.theme ||
+    prev.isEnlarged !== next.isEnlarged ||
+    prev.isStopped !== next.isStopped ||
+    prev.isHighlighted !== next.isHighlighted ||
+    prev.onBoardHeightChange !== next.onBoardHeightChange ||
+    prev.onCardAction !== next.onCardAction ||
+    prev.onEnlarge !== next.onEnlarge ||
+    prev.onClose !== next.onClose ||
+    prev.onShowAgain !== next.onShowAgain
+  ) {
+    return false;
+  }
+  if (!areCardViewsEqual(prev.card, next.card)) return false;
+  if (!areCardPlacementsEqual(prev.placement, next.placement)) return false;
+  // When neither is enlarged, children is false/null; when enlarged, re-render so EnlargedCardDetails stays fresh.
+  if (prev.isEnlarged || next.isEnlarged) return prev.children === next.children;
+  return true;
+}
+
+export const CardFrame = memo(CardFrameInner, areCardFramePropsEqual);

@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
+import { FileUp, Plus } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import { createPortal } from "react-dom";
-import { CARD_DRAG_MESSAGE, type BoardReport, type Theme } from "../shared/api.ts";
-import { addSources, boardPath } from "./api.ts";
+import { CARD_DRAG_MESSAGE, type BoardReport, type CardAction, type Theme } from "../shared/api.ts";
+import { addSources, boardPath, sendCardAction, sendPrompt } from "./api.ts";
 import {
   countBoardColumns,
   FOUR_COLUMN_MIN_WIDTH,
@@ -12,8 +13,9 @@ import {
 } from "./board-layout.ts";
 import { calculateCardRows, CardFrame, DEFAULT_CARD_HEIGHT, GRID_GAP, GRID_ROW_HEIGHT } from "./CardFrame.tsx";
 import { readDroppedFiles } from "./dropped-files.ts";
-import { MessageButton } from "./MessageButton.tsx";
 import { EnlargedCardDetails } from "./EnlargedCardDetails.tsx";
+import { MessageButton } from "./MessageButton.tsx";
+import { applyOptimisticBoardState, type PendingCardAction, type PendingPromptState } from "./optimistic-board.ts";
 import { PromptBox } from "./PromptBox.tsx";
 import { RunBar } from "./RunBar.tsx";
 
@@ -23,8 +25,16 @@ const FOCUS_TAKINGS_TO_STOP_CARD = 3;
 const FOCUS_TAKINGS_SPAN_MS = 10_000;
 
 export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; theme: Theme; runBarSlot: HTMLElement | null }) {
-  const [board, setBoard] = useState<BoardReport>();
+  const [serverBoard, setServerBoard] = useState<BoardReport>();
+  const [pendingCardActions, setPendingCardActions] = useState<PendingCardAction[]>([]);
+  const [pendingPrompt, setPendingPrompt] = useState<PendingPromptState>();
+  const [actionError, setActionError] = useState<string>();
+  const nextOpIdRef = useRef(0);
+  const lastSettledOpIdRef = useRef(0);
+  const serverRunStartedAtRef = useRef<string | null>(null);
+  serverRunStartedAtRef.current = serverBoard?.run?.startedAt ?? null;
   const boardElement = useRef<HTMLDivElement>(null);
+  const returnFocusRef = useRef<HTMLElement | null>(null);
   // While files are dragged over the window, a cover over the whole window takes the drop.
   const [isDragOver, setIsDragOver] = useState(false);
   // A drag over a card reaches only the card's frame, so when a card tells of files dragged into it, the
@@ -40,16 +50,35 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
   const [highlightedCardId, setHighlightedCardId] = useState<string>();
   const highlightTimerRef = useRef<number | undefined>(undefined);
   const lastScrolledAnalysisRef = useRef<string | undefined>(undefined);
+
+  const board = useMemo(
+    () => applyOptimisticBoardState(serverBoard, pendingCardActions, pendingPrompt),
+    [serverBoard, pendingCardActions, pendingPrompt],
+  );
   const enlargedCard = board?.cards.find((card) => card.id === enlargedCardId);
+  const isPendingPromptStart = pendingPrompt !== undefined && serverBoard?.run === null;
 
   useEffect(() => {
+    setServerBoard(undefined);
+    setPendingCardActions([]);
+    setPendingPrompt(undefined);
+    setActionError(undefined);
+    setEnlargedCardId(undefined);
+    setStoppedCardIds(new Set());
     setCardHeights(new Map());
     setHighlightedCardId(undefined);
     lastScrolledAnalysisRef.current = undefined;
+    lastSettledOpIdRef.current = 0;
     window.clearTimeout(highlightTimerRef.current);
   }, [boardId]);
 
   useEffect(() => () => window.clearTimeout(highlightTimerRef.current), []);
+
+  useEffect(() => {
+    if (actionError === undefined) return;
+    const timer = window.setTimeout(() => setActionError(undefined), 8000);
+    return () => window.clearTimeout(timer);
+  }, [actionError]);
 
   useEffect(() => {
     const twoColumns = window.matchMedia(`(min-width: ${TWO_COLUMN_MIN_WIDTH}px)`);
@@ -77,16 +106,84 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
     });
   }, []);
 
+  const handleCardAction = useCallback(
+    (cardId: string, action: CardAction) => {
+      const opId = ++nextOpIdRef.current;
+      setActionError(undefined);
+      setPendingCardActions((current) => [...current, { opId, cardId, action }]);
+      sendCardAction(boardId, cardId, action).then(
+        (updatedBoard) => {
+          setPendingCardActions((current) => current.filter((item) => !(item.cardId === cardId && item.opId <= opId)));
+          setActionError(undefined);
+          if (opId > lastSettledOpIdRef.current) {
+            lastSettledOpIdRef.current = opId;
+            setServerBoard(updatedBoard);
+          }
+        },
+        (error: Error) => {
+          console.error(`The ${action} on card "${cardId}" failed:`, error.message);
+          setPendingCardActions((current) => current.filter((item) => item.opId !== opId));
+          setActionError(error.message);
+        },
+      );
+    },
+    [boardId],
+  );
+
+  const handleSendPrompt = useCallback(
+    async (text: string, cardId?: string) => {
+      const opId = ++nextOpIdRef.current;
+      setPendingPrompt({ opId, startedAt: new Date().toISOString(), runStartedAtOnSubmit: serverRunStartedAtRef.current });
+      try {
+        const updatedBoard = await sendPrompt(boardId, cardId === undefined ? { text } : { text, cardId });
+        setPendingPrompt((current) => (current?.opId === opId ? undefined : current));
+        setServerBoard(updatedBoard);
+        return updatedBoard;
+      } catch (error) {
+        setPendingPrompt((current) => (current?.opId === opId ? undefined : current));
+        throw error;
+      }
+    },
+    [boardId],
+  );
+
+  const handleEnlarge = useCallback((cardId: string) => {
+    const active = document.activeElement;
+    returnFocusRef.current =
+      active instanceof HTMLElement && active !== document.body && !(active instanceof HTMLIFrameElement) ? active : null;
+    setEnlargedCardId(cardId);
+  }, []);
+
+  const handleCloseEnlarged = useCallback(() => {
+    setEnlargedCardId(undefined);
+    const previous = returnFocusRef.current;
+    returnFocusRef.current = null;
+    if (previous !== null && previous.isConnected) {
+      queueMicrotask(() => {
+        if (previous.isConnected) previous.focus({ preventScroll: true });
+      });
+    }
+  }, []);
+
+  const handleShowAgain = useCallback((cardId: string) => {
+    setStoppedCardIds((current) => {
+      if (!current.has(cardId)) return current;
+      const shown = new Set(current);
+      shown.delete(cardId);
+      return shown;
+    });
+  }, []);
+
   useEffect(() => {
     const events = new EventSource(`${boardPath(boardId)}/events`);
-    events.onmessage = (event) => setBoard(JSON.parse(event.data));
+    events.onmessage = (event) => setServerBoard(JSON.parse(event.data));
     return () => events.close();
   }, [boardId]);
 
   // A refused or failed add is reported until the run after it has ended.
   useEffect(() => {
-    if (board?.run === null) setAddSourcesError(undefined);
-  }, [board?.run?.startedAt]);
+    if (serverBoard?.run === null) setAddSourcesError(undefined);
+  }, [serverBoard?.run?.startedAt]);
 
   // A drag brings no pointer moves or presses, so these, a drop and a drag leaving the window mean that no files are being dragged.
   function endDrag() {
@@ -191,11 +288,11 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
     if (!isCardEnlarged) return;
     const onKeyDown = (event: KeyboardEvent) => {
       // An Escape that closed something inside the window first, such as the picker's list, leaves the card enlarged.
-      if (event.key === "Escape" && !event.defaultPrevented) setEnlargedCardId(undefined);
+      if (event.key === "Escape" && !event.defaultPrevented) handleCloseEnlarged();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isCardEnlarged]);
+  }, [isCardEnlarged, handleCloseEnlarged]);
 
   // The cards stay in the page in the order of their ids, because a frame that moves in the page
   // loads its card again; each card takes its place on the board from pinboard packing.
@@ -209,18 +306,23 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
   ).length;
   const waitingAnalysisCount = activeAnalysisCards.length - runningAnalysisCount;
   const analysisCounterLabel = formatAnalysisCounterLabel(runningAnalysisCount, waitingAnalysisCount);
-  const cardsById = [...orderedCards].sort((a, b) => a.id.localeCompare(b.id));
-  const placements = placeBoardCards(
-    orderedCards.map((card) => {
-      const measured = cardHeights.get(card.id);
-      return {
-        id: card.id,
-        width: card.width,
-        pinned: card.pinned,
-        rows: calculateCardRows(measured?.content ?? DEFAULT_CARD_HEIGHT, measured?.footer ?? 0, card.isNew, stoppedCardIds.has(card.id)),
-      };
-    }),
-    columns,
+
+  const cardsById = useMemo(() => [...orderedCards].sort((a, b) => a.id.localeCompare(b.id)), [orderedCards]);
+  const placements = useMemo(
+    () =>
+      placeBoardCards(
+        orderedCards.map((card) => {
+          const measured = cardHeights.get(card.id);
+          return {
+            id: card.id,
+            width: card.width,
+            pinned: card.pinned,
+            rows: calculateCardRows(measured?.content ?? DEFAULT_CARD_HEIGHT, measured?.footer ?? 0, card.isNew, stoppedCardIds.has(card.id)),
+          };
+        }),
+        columns,
+      ),
+    [orderedCards, cardHeights, stoppedCardIds, columns],
   );
 
   function scrollToActiveAnalysis() {
@@ -255,20 +357,17 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
           isStopped={stoppedCardIds.has(card.id)}
           isHighlighted={card.id === highlightedCardId}
           onBoardHeightChange={handleBoardHeightChange}
-          onEnlarge={() => setEnlargedCardId(card.id)}
-          onClose={() => setEnlargedCardId(undefined)}
-          onShowAgain={() =>
-            setStoppedCardIds((current) => {
-              const shown = new Set(current);
-              shown.delete(card.id);
-              return shown;
-            })
-          }
+          onCardAction={handleCardAction}
+          onEnlarge={handleEnlarge}
+          onClose={handleCloseEnlarged}
+          onShowAgain={handleShowAgain}
         >
-          {card.id === enlargedCard?.id && <EnlargedCardDetails board={board!} cardId={card.id} onOpenCard={setEnlargedCardId} />}
+          {card.id === enlargedCard?.id && (
+            <EnlargedCardDetails board={board!} cardId={card.id} onOpenCard={handleEnlarge} onSendPrompt={handleSendPrompt} />
+          )}
         </CardFrame>
       ))}
-      {isCardEnlarged && <div className="enlarged-backdrop" onClick={() => setEnlargedCardId(undefined)} />}
+      {isCardEnlarged && <div className="enlarged-backdrop" onClick={handleCloseEnlarged} />}
       {isDragOver && (
         <div
           className="drop-cover"
@@ -276,7 +375,10 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
           onDragLeave={endDrag}
           onDrop={dropFiles}
         >
-          <span>Drop files to add them as sources</span>
+          <div className="drop-cover-inner">
+            <FileUp size={24} strokeWidth={1.6} aria-hidden="true" />
+            <span>Drop files to add them as sources</span>
+          </div>
         </div>
       )}
       {board !== undefined &&
@@ -284,6 +386,7 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
         createPortal(
           <>
             {addSourcesError !== undefined && <MessageButton key={addSourcesError} message={addSourcesError} />}
+            {actionError !== undefined && <MessageButton key={`action:${actionError}`} message={actionError} />}
             {activeAnalysisCardIds.length > 0 && (
               <button
                 className="analysis-counter"
@@ -294,16 +397,14 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
                 <span>{analysisCounterLabel}</span>
               </button>
             )}
-            <RunBar board={board} />
+            <RunBar board={board} isPendingStart={isPendingPromptStart} />
             <button className="add-sources" onClick={chooseFiles} aria-label="Add sources" title="Add sources">
-              <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
-                <path d="M8 3v10M3 8h10" />
-              </svg>
+              <Plus size={15} strokeWidth={1.85} aria-hidden="true" />
             </button>
           </>,
           runBarSlot,
         )}
-      {board !== undefined && <PromptBox board={board} onBoardSaved={setBoard} />}
+      {board !== undefined && <PromptBox board={board} onBoardSaved={setServerBoard} onSendPrompt={handleSendPrompt} />}
     </div>
   );
 }

@@ -1,7 +1,8 @@
+import { ChevronRight, ExternalLink } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { BoardReport, CardRecordReport } from "../shared/api.ts";
 import { findSourcePage, isPdfFileName, nameFigure, parseHttpUrl, readCardRecordFields, type CardRecordField } from "../shared/card-record.ts";
-import { openSourcePage, openSuggestionLink, readCardRecord, sendPrompt } from "./api.ts";
+import { openSourcePage, openSuggestionLink, readCardRecord } from "./api.ts";
 import { PromptForm } from "./PromptForm.tsx";
 
 // The fields of the card record in the order the full card record shows them; fields the app does not know follow.
@@ -32,7 +33,17 @@ const FIELD_LABELS: Record<CardRecordField, string> = {
  * of a recreated figure, the cards an insight card rests on, and a prompt box that holds the card's
  * follow-up question.
  */
-export function EnlargedCardDetails({ board, cardId, onOpenCard }: { board: BoardReport; cardId: string; onOpenCard: (cardId: string) => void }) {
+export function EnlargedCardDetails({
+  board,
+  cardId,
+  onOpenCard,
+  onSendPrompt,
+}: {
+  board: BoardReport;
+  cardId: string;
+  onOpenCard: (cardId: string) => void;
+  onSendPrompt: (text: string, cardId: string) => Promise<unknown>;
+}) {
   const [report, setReport] = useState<CardRecordReport>();
   const [isRecordOpen, setIsRecordOpen] = useState(false);
   const [error, setError] = useState<string>();
@@ -57,7 +68,8 @@ export function EnlargedCardDetails({ board, cardId, onOpenCard }: { board: Boar
           aria-expanded={isRecordOpen}
           title={isRecordOpen ? "Hide the card record" : "Show the card record"}
         >
-          {report.lineOfOrigin}
+          <ChevronRight size={13} strokeWidth={1.9} className="origin-chevron" aria-hidden="true" />
+          <span>{report.lineOfOrigin}</span>
         </button>
         {sourcePage !== undefined && isPdfFileName(sourcePage.source) && (
           <button
@@ -68,7 +80,8 @@ export function EnlargedCardDetails({ board, cardId, onOpenCard }: { board: Boar
             }}
             title={`Open ${sourcePage.source} at page ${sourcePage.page}`}
           >
-            {fields.kind === "computed" ? `Open the original figure at page ${sourcePage.page}` : `Open at page ${sourcePage.page}`}
+            <ExternalLink size={12} strokeWidth={1.85} aria-hidden="true" />
+            <span>{fields.kind === "computed" ? `Open the original figure at page ${sourcePage.page}` : `Open at page ${sourcePage.page}`}</span>
           </button>
         )}
       </div>
@@ -106,7 +119,7 @@ export function EnlargedCardDetails({ board, cardId, onOpenCard }: { board: Boar
         initialText={fields.followUpQuestion}
         placeholder={board.run === null ? "Prompt about this card" : "Prompt about this card (waits for the run)"}
         label="Prompt about this card"
-        send={(text) => sendPrompt(board.id, { text, cardId })}
+        send={(text) => onSendPrompt(text, cardId)}
         onError={setError}
       />
       {error !== undefined && <p className="error">{error}</p>}
@@ -136,7 +149,8 @@ function RecordValue({ field, value, onOpenLink }: { field: string; value: unkno
   if (field === "link" && onOpenLink !== undefined && parseHttpUrl(value) !== undefined) {
     return (
       <button className="record-link" onClick={onOpenLink} title={value as string}>
-        {value as string}
+        <span>{value as string}</span>
+        <ExternalLink size={11} strokeWidth={1.85} aria-hidden="true" />
       </button>
     );
   }

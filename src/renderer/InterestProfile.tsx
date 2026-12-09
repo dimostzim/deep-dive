@@ -1,3 +1,4 @@
+import { X } from "lucide-react";
 import { useRef, useState } from "react";
 import type { BoardReport } from "../shared/api.ts";
 import { writeInterestProfile } from "./api.ts";
@@ -51,7 +52,7 @@ export function InterestProfile({
       <header>
         <h2>Interest profile</h2>
         <button className="close" onClick={onClose} aria-label="Close the interest profile" title="Close">
-          ×
+          <X size={14} strokeWidth={1.85} aria-hidden="true" />
         </button>
       </header>
       <textarea

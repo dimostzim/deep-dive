@@ -14,7 +14,7 @@ import { parseHttpUrl } from "../shared/card-record.ts";
 import { CHOOSE_FILES_CHANNEL } from "./ipc-channels.ts";
 
 // The window paints this colour before its page loads; it matches the page background.
-const WINDOW_BACKGROUNDS = { dark: "#0e0f11", light: "#f7f6f2" };
+const WINDOW_BACKGROUNDS = { dark: "#0a0a0a", light: "#fcfcfc" };
 const CARD_CHECK_INTERVAL_MS = 500;
 
 const { values: commandLine } = parseArgs({

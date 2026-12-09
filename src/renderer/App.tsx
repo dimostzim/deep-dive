@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { ChevronLeft, Moon, Sun } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import type { Theme } from "../shared/api.ts";
 import { writeSettings } from "./api.ts";
 import { BoardList } from "./BoardList.tsx";
@@ -9,15 +10,30 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
   const [board, setBoard] = useState<{ id: string; name: string }>();
   // The open board puts its run bar in this place in the top bar.
   const [runBarSlot, setRunBarSlot] = useState<HTMLDivElement | null>(null);
+  const themeToggleSeqRef = useRef(0);
+  const lastSavedThemeRef = useRef<Theme>(initialTheme);
+  const lastSavedSeqRef = useRef(0);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
   }, [theme]);
 
   function toggleTheme() {
-    const nextTheme = theme === "dark" ? "light" : "dark";
+    const nextTheme: Theme = theme === "dark" ? "light" : "dark";
+    const toggleSeq = ++themeToggleSeqRef.current;
     setTheme(nextTheme);
-    void writeSettings({ theme: nextTheme });
+    writeSettings({ theme: nextTheme }).then(
+      () => {
+        if (toggleSeq > lastSavedSeqRef.current) {
+          lastSavedSeqRef.current = toggleSeq;
+          lastSavedThemeRef.current = nextTheme;
+        }
+      },
+      (error: Error) => {
+        console.error("Saving theme failed:", error.message);
+        if (themeToggleSeqRef.current === toggleSeq) setTheme(lastSavedThemeRef.current);
+      },
+    );
   }
 
   return (
@@ -28,11 +44,10 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
         ) : (
           <>
             <button className="back" onClick={() => setBoard(undefined)} aria-label="Back to the boards">
-              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
-                <path d="M10 3 5 8l5 5" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-              </svg>
-              Boards
+              <ChevronLeft size={14} strokeWidth={1.85} aria-hidden="true" />
+              <span>Boards</span>
             </button>
+            <span className="topbar-sep" aria-hidden="true">/</span>
             <span className="board-name">{board.name}</span>
             <div className="run-bar" ref={setRunBarSlot} />
           </>
@@ -43,7 +58,7 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
           aria-label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
           title={theme === "dark" ? "Light mode" : "Dark mode"}
         >
-          {theme === "dark" ? <SunIcon /> : <MoonIcon />}
+          {theme === "dark" ? <Sun size={15} strokeWidth={1.75} aria-hidden="true" /> : <Moon size={15} strokeWidth={1.75} aria-hidden="true" />}
         </button>
       </header>
       <main>
@@ -54,22 +69,5 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
         )}
       </main>
     </>
-  );
-}
-
-function SunIcon() {
-  return (
-    <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round">
-      <circle cx="8" cy="8" r="3" />
-      <path d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1 1M11.6 11.6l1 1M3.4 12.6l1-1M11.6 4.4l1-1" />
-    </svg>
-  );
-}
-
-function MoonIcon() {
-  return (
-    <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round">
-      <path d="M13.5 9.5A5.5 5.5 0 0 1 6.5 2.5a5.5 5.5 0 1 0 7 7Z" />
-    </svg>
   );
 }

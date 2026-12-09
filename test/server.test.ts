@@ -25,7 +25,7 @@ import { inspectCardHtml } from "../src/server/card-checker.ts";
 import { buildStyledSvg, CARD_STYLE, FIGURE_STYLE_ID, FIGURE_STYLE_LIB_FOLDER, FIGURE_STYLE_MODULE, WONG_PALETTE } from "../src/server/figure-style.ts";
 import type { PaperDownloadOptions } from "../src/server/paper-download.ts";
 import { defaultUserDataParent, findSystemCommand, uvInstallHint } from "../src/server/platform.ts";
-import { buildSandboxedCommand, FIGURE_STYLE_PATH, supportsFileCloning, type UvDownload } from "../src/server/python-environment.ts";
+import { buildSandboxedCommand, FIGURE_STYLE_PATH, pinUvDownload, supportsFileCloning, type UvDownload } from "../src/server/python-environment.ts";
 import type { CardRecord } from "../src/shared/card-record.ts";
 import { countProcessesRunning, writeStandInVariant } from "./stand-in-helpers.ts";
 import { TOKEN_MARKER } from "./stand-in-links.ts";
@@ -4776,6 +4776,67 @@ describe("background analysis durable pending state and conversion failures", ()
       assert.ok(finished.cards.some((c) => c.id === `${cardB}-result`));
     } finally {
       await events.return(undefined);
+    }
+  });
+});
+
+describe("renderer bundled asset serving", () => {
+  test("serves bundled .woff2 font assets and rejects traversal, unknown extensions, symlinks, and directories", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "deep-dive-assets-test-"));
+    const boardsFolder = path.join(root, "boards");
+    const dataFolder = path.join(root, "data");
+    const rendererFolder = path.join(root, "renderer");
+    const assetsFolder = path.join(rendererFolder, "assets");
+    const outsideFile = path.join(root, "outside.woff2");
+    await Promise.all([
+      mkdir(boardsFolder, { recursive: true }),
+      mkdir(dataFolder, { recursive: true }),
+      mkdir(assetsFolder, { recursive: true }),
+      mkdir(path.join(assetsFolder, "subdir.woff2"), { recursive: true }),
+    ]);
+    await writeFile(path.join(rendererFolder, "index.html"), '<html data-theme="{{theme}}"></html>');
+    await writeFile(path.join(assetsFolder, "inter-latin-test.woff2"), Buffer.from("wOF2test"));
+    await writeFile(path.join(assetsFolder, "secret.txt"), "nope");
+    await writeFile(outsideFile, Buffer.from("secret-outside"));
+    await symlink(outsideFile, path.join(assetsFolder, "linked.woff2"));
+
+    const server = await startServer({
+      boardsFolder,
+      settingsFile: path.join(root, "settings.json"),
+      rendererFolder,
+      agentPrograms: [new FakeAgentProgram([])],
+      cardCheckIntervalMs: 50,
+      openSourcePage: async () => {},
+      openExternalLink: async () => {},
+      openSignInLink: async () => {},
+      uvSetup: { uvFolders: [], dataFolder, uvDownload: pinUvDownload() },
+    });
+
+    try {
+      const ok = await fetch(new URL("/assets/inter-latin-test.woff2", server.url));
+      assert.equal(ok.status, 200);
+      assert.equal(ok.headers.get("content-type"), "font/woff2");
+      assert.equal(ok.headers.get("x-content-type-options"), "nosniff");
+      assert.match(ok.headers.get("cache-control") ?? "", /immutable/);
+      assert.equal(await ok.text(), "wOF2test");
+
+      const missing = await fetch(new URL("/assets/does-not-exist.woff2", server.url));
+      assert.equal(missing.status, 404);
+
+      const badExt = await fetch(new URL("/assets/secret.txt", server.url));
+      assert.equal(badExt.status, 404);
+
+      const traversal = await fetch(new URL("/assets/..%2Findex.html", server.url));
+      assert.equal(traversal.status, 404);
+
+      const symlinkResp = await fetch(new URL("/assets/linked.woff2", server.url));
+      assert.equal(symlinkResp.status, 404);
+
+      const dirResp = await fetch(new URL("/assets/subdir.woff2", server.url));
+      assert.equal(dirResp.status, 404);
+    } finally {
+      await server.close();
+      await rm(root, { recursive: true, force: true });
     }
   });
 });

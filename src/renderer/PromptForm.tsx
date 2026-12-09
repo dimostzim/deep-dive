@@ -1,6 +1,7 @@
+import { ArrowUp } from "lucide-react";
 import { useRef, useState, type FormEvent } from "react";
 
-/** A one-line prompt with its send button; the text is cleared once the prompt is sent. */
+/** A one-line prompt with its send button; clears optimistically on submit and restores the text on error. */
 export function PromptForm({
   className,
   initialText = "",
@@ -26,11 +27,12 @@ export function PromptForm({
     isSendingRef.current = true;
     onError(undefined);
     const sentText = text;
+    // Clear immediately for instant feedback; on failure the sent text comes back, in front of anything typed meanwhile.
+    setText("");
     try {
       await send(sentText);
-      // Text typed while the prompt was being sent stays.
-      setText((current) => (current === sentText ? "" : current));
     } catch (error) {
+      setText((current) => (current === "" ? sentText : `${sentText} ${current}`));
       onError((error as Error).message);
     } finally {
       isSendingRef.current = false;
@@ -41,16 +43,8 @@ export function PromptForm({
     <form className={className} onSubmit={submit}>
       <input value={text} onChange={(event) => setText(event.target.value)} placeholder={placeholder} aria-label={label} />
       <button type="submit" disabled={text.trim() === ""} aria-label="Send the prompt" title="Send the prompt">
-        <SendIcon />
+        <ArrowUp size={14} strokeWidth={2.1} aria-hidden="true" />
       </button>
     </form>
-  );
-}
-
-function SendIcon() {
-  return (
-    <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M8 13V3M3.5 7.5 8 3l4.5 4.5" />
-    </svg>
   );
 }

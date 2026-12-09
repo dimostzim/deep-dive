@@ -1,3 +1,4 @@
+import { AlertCircle, Check, ChevronUp, Download, Loader2, LogIn } from "lucide-react";
 import { useEffect, useRef, useState, type FocusEvent, type FormEvent, type KeyboardEvent } from "react";
 import type { AgentModel } from "../agent-programs/agent-program.ts";
 import type {
@@ -36,6 +37,8 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
   const [isOpen, setIsOpen] = useState(false);
   const [listingError, setListingError] = useState<string>();
   const [choiceError, setChoiceError] = useState<string>();
+  const [pendingChoice, setPendingChoice] = useState<{ opId: number; choice: AgentProgramChoice }>();
+  const choiceOpIdRef = useRef(0);
   const [setups, setSetups] = useState<Record<string, AgentProgramSetupReport>>({});
   const [codeInputs, setCodeInputs] = useState<Record<string, string>>({});
   const [codeErrors, setCodeErrors] = useState<Record<string, string>>({});
@@ -53,10 +56,15 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
   const newestListing = useRef(0);
   // Set when the list opens; the focus and the scroll go to the chosen model once the list holds models.
   const isFocusWaiting = useRef(false);
-  const choice = board.agentProgramChoice;
+  const choice = pendingChoice?.choice ?? board.agentProgramChoice;
   const chosenModel = reports?.find((report) => report.name === choice.agentProgram)?.models.find((model) => model.name === choice.model);
   const problem = findChoiceProblem(choice, reports);
   const isSetupActive = Object.values(setups).some((setup) => isActiveSetupPhase(setup.phase));
+
+  useEffect(() => {
+    setPendingChoice(undefined);
+    setChoiceError(undefined);
+  }, [board.id]);
 
   function readReports() {
     const listing = ++newestListing.current;
@@ -185,11 +193,20 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
   }
 
   async function choose(nextChoice: AgentProgramChoice) {
+    const opId = ++choiceOpIdRef.current;
     setChoiceError(undefined);
+    setPendingChoice({ opId, choice: nextChoice });
     try {
-      onBoardSaved(await writeAgentProgramChoice(board.id, nextChoice));
+      const updated = await writeAgentProgramChoice(board.id, nextChoice);
+      if (choiceOpIdRef.current === opId) {
+        setPendingChoice(undefined);
+        onBoardSaved(updated);
+      }
     } catch (error) {
-      setChoiceError((error as Error).message);
+      if (choiceOpIdRef.current === opId) {
+        setPendingChoice(undefined);
+        setChoiceError((error as Error).message);
+      }
     }
   }
 
@@ -424,9 +441,9 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
         aria-label={`Agent program, model and effort: ${label}`}
         title={problem === undefined ? label : `${label}: ${problem}`}
       >
-        {problem !== undefined && <span className="picker-warning" aria-hidden="true">!</span>}
+        {problem !== undefined && <AlertCircle size={13} strokeWidth={2} className="picker-warning-icon" aria-hidden="true" />}
         <span className="picker-label">{label}</span>
-        <ChevronIcon />
+        <ChevronUp size={13} strokeWidth={1.85} className={isOpen ? "picker-chevron open" : "picker-chevron"} aria-hidden="true" />
       </button>
       {isOpen && (
         // Focusable, so that a click on its text keeps the focus inside the picker.
@@ -440,7 +457,10 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
               const isRunningHere = setup !== undefined && isActiveSetupPhase(setup.phase);
               return (
                 <section key={report.name} aria-label={report.name}>
-                  <h3>{report.name}</h3>
+                  <div className="picker-section-header">
+                    <h3>{report.name}</h3>
+                    {report.unavailableReason === null && <span className="picker-badge picker-badge--ready">Ready</span>}
+                  </div>
                   {report.limitNote !== null && <p className="picker-note">{report.limitNote}</p>}
                   {report.unavailableReason !== null ? (
                     <div className="picker-unavailable-block">
@@ -448,7 +468,7 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
                       {isRunningHere ? (
                         <div className="picker-setup" aria-live="polite">
                           <div className="picker-setup-status">
-                            <span className="run-dot" aria-hidden="true" />
+                            <Loader2 size={13} strokeWidth={2} className="spin picker-spinner" aria-hidden="true" />
                             <span>{setup.message}</span>
                           </div>
                           {setup.phase === "waiting-for-code" && (
@@ -496,7 +516,12 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
                                 className="picker-action"
                                 onClick={() => void beginSetup(report.name, report.setupAction!)}
                               >
-                                {report.setupAction === "install" ? "Install" : "Sign in"}
+                                {report.setupAction === "install" ? (
+                                  <Download size={12} strokeWidth={1.9} aria-hidden="true" />
+                                ) : (
+                                  <LogIn size={12} strokeWidth={1.9} aria-hidden="true" />
+                                )}
+                                <span>{report.setupAction === "install" ? "Install" : "Sign in"}</span>
                               </button>
                             </div>
                           )}
@@ -515,8 +540,8 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
                               className={isChosen ? "picker-option chosen" : "picker-option"}
                               onClick={() => chooseModel(report, model)}
                             >
-                              {model.displayName}
-                              {isChosen && <CheckIcon />}
+                              <span>{model.displayName}</span>
+                              {isChosen && <Check size={14} strokeWidth={2.1} aria-hidden="true" />}
                             </button>
                           </li>
                         );
@@ -581,20 +606,4 @@ function findChoiceProblem(choice: AgentProgramChoice, reports: AgentProgramRepo
   if (choice.effort === undefined && model.efforts.length > 0) return `${model.displayName} needs an effort level`;
   if (choice.effort !== undefined && !model.efforts.includes(choice.effort)) return `${model.displayName} does not offer the effort level ${choice.effort}`;
   return undefined;
-}
-
-function ChevronIcon() {
-  return (
-    <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M4.5 10 8 6.5l3.5 3.5" />
-    </svg>
-  );
-}
-
-function CheckIcon() {
-  return (
-    <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
-      <path d="m3.5 8.5 3 3 6-7" />
-    </svg>
-  );
 }

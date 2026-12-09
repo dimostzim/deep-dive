@@ -66,6 +66,9 @@ export type AddSuggestedPaperResponse =
   | { status: "added"; sourceName: string; board: BoardReport }
   | { status: "needs-file"; reason: string };
 
+/** Progress text shown when a run starts before the agent program reports its own progress. */
+export const FIRST_PROGRESS = "Starting the agent program";
+
 /** A run that is going. */
 export interface RunReport {
   /** When the run started, as an ISO date. */

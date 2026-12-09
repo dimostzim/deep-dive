@@ -1,3 +1,4 @@
+import { AlertCircle, ExternalLink, Loader2, Play, Plus, Square } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { AnalysisState, SuggestionCardInfo } from "../shared/api.ts";
 import { addSources, addSuggestedPaper, openSuggestionLink, runSuggestedAnalysis, stopSuggestedAnalysis } from "./api.ts";
@@ -92,22 +93,26 @@ export function SuggestionBar({ boardId, cardId, suggestion }: { boardId: string
               title={suggestion.link}
               aria-label={`Open ${suggestion.link}`}
             >
-              {formatLinkLabel(suggestion.link)}
+              <ExternalLink size={12} strokeWidth={1.85} aria-hidden="true" />
+              <span>{formatLinkLabel(suggestion.link)}</span>
             </button>
             <button className="suggestion-action" onClick={addPaper} disabled={isBusy}>
-              {isBusy ? "Adding…" : "Add as source"}
+              {isBusy ? <Loader2 size={12} strokeWidth={2} className="spin" aria-hidden="true" /> : <Plus size={12} strokeWidth={2} aria-hidden="true" />}
+              <span>{isBusy ? "Adding…" : "Add as source"}</span>
             </button>
           </>
         ) : (
           <>
             <AnalysisStateLabel analysis={suggestion.analysis} />
             {isAnalysisActive ? (
-              <button className="suggestion-action" onClick={stopAnalysis} disabled={isBusy}>
-                {isBusy ? "Stopping…" : "Stop"}
+              <button className="suggestion-action suggestion-action--stop" onClick={stopAnalysis} disabled={isBusy}>
+                {isBusy ? <Loader2 size={11} strokeWidth={2} className="spin" aria-hidden="true" /> : <Square size={10} strokeWidth={2} fill="currentColor" aria-hidden="true" />}
+                <span>{isBusy ? "Stopping…" : "Stop"}</span>
               </button>
             ) : isWaitingForResultCard ? null : (
               <button className="suggestion-action" onClick={runAnalysis} disabled={isBusy}>
-                {isBusy ? "Starting…" : "Run"}
+                {isBusy ? <Loader2 size={11} strokeWidth={2} className="spin" aria-hidden="true" /> : <Play size={11} strokeWidth={2} fill="currentColor" aria-hidden="true" />}
+                <span>{isBusy ? "Starting…" : "Run"}</span>
               </button>
             )}
           </>
@@ -137,9 +142,19 @@ function AnalysisStateLabel({ analysis }: { analysis: AnalysisState }) {
         </span>
       );
     case "waiting-for-result-card":
-      return <span className="analysis-state analysis-state--waiting-for-result-card">Waiting for result card</span>;
+      return (
+        <span className="analysis-state analysis-state--waiting-for-result-card">
+          <Loader2 size={11} strokeWidth={2} className="spin" aria-hidden="true" />
+          <span>Waiting for result card</span>
+        </span>
+      );
     case "failed":
-      return <span className="analysis-state analysis-state--failed">Failed</span>;
+      return (
+        <span className="analysis-state analysis-state--failed">
+          <AlertCircle size={12} strokeWidth={2} aria-hidden="true" />
+          <span>Failed</span>
+        </span>
+      );
   }
 }
 

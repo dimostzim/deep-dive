@@ -1,3 +1,4 @@
+import "@fontsource-variable/inter";
 import { createRoot } from "react-dom/client";
 import type { Theme } from "../shared/api.ts";
 import { App } from "./App.tsx";

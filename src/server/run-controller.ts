@@ -4,7 +4,7 @@
 import { EventEmitter } from "node:events";
 import path from "node:path";
 import { RunCutShort, type AgentModel, type AgentProgram, type AgentRun } from "../agent-programs/agent-program.ts";
-import type { AgentProgramChoice, RunReport } from "../shared/api.ts";
+import { FIRST_PROGRESS, type AgentProgramChoice, type RunReport } from "../shared/api.ts";
 import {
   createRunLog,
   readBoardAtRunStart,
@@ -31,7 +31,6 @@ import {
 import { createRunInstruction } from "./run-instruction.ts";
 
 export const BOARD_CHANGED = "board-changed";
-const FIRST_PROGRESS = "Starting the agent program";
 
 export class RunAlreadyGoing extends Error {}
 

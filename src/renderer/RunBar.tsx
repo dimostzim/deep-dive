@@ -1,3 +1,4 @@
+import { RefreshCw, Square } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { BoardReport } from "../shared/api.ts";
 import { startRun, stopRun } from "./api.ts";
@@ -7,7 +8,7 @@ import { MessageButton } from "./MessageButton.tsx";
  * During a run: what the agent program is doing, the elapsed time, whether a next run waits, and "Stop".
  * Otherwise: what the last run reported at its end, and "Update board".
  */
-export function RunBar({ board }: { board: BoardReport }) {
+export function RunBar({ board, isPendingStart = false }: { board: BoardReport; isPendingStart?: boolean }) {
   const [isSending, setIsSending] = useState(false);
   // Blocks a second click that arrives before the disabled button is rendered.
   const isSendingRef = useRef(false);
@@ -38,7 +39,8 @@ export function RunBar({ board }: { board: BoardReport }) {
         <>
           {board.endOfRunMessage !== null && <MessageButton key={board.endOfRunMessage} message={board.endOfRunMessage} />}
           <button className="run-button" onClick={() => send(startRun)} disabled={isSending}>
-            Update board
+            <RefreshCw size={12} strokeWidth={1.9} className={isSending ? "spin" : undefined} aria-hidden="true" />
+            <span>Update board</span>
           </button>
         </>
       ) : (
@@ -49,8 +51,9 @@ export function RunBar({ board }: { board: BoardReport }) {
             <ElapsedTime since={board.run.startedAt} />
             {board.run.isNextRunWaiting && <span className="run-waiting">Next run waits</span>}
           </span>
-          <button className="run-button" onClick={() => send(stopRun)} disabled={isSending}>
-            Stop
+          <button className="run-button run-button--stop" onClick={() => send(stopRun)} disabled={isSending || isPendingStart}>
+            <Square size={10} strokeWidth={2} fill="currentColor" aria-hidden="true" />
+            <span>Stop</span>
           </button>
         </>
       )}
