@@ -34,8 +34,18 @@ export interface AddSourcesRequest {
 export const CARD_WIDTHS = [1, 2, 3, 4] as const;
 export type CardWidth = (typeof CARD_WIDTHS)[number];
 
-/** What the window needs to show a suggestion card's action bar: a paper link with "Add as source", or an analysis with "Run". */
-export type SuggestionCardInfo = { kind: "paper"; link: string } | { kind: "analysis" };
+/** The state of a background analysis started from an analysis suggestion card. */
+export type AnalysisState =
+  | { status: "not-started" }
+  | { status: "waiting" }
+  | { status: "running"; startedAt: string }
+  | { status: "waiting-for-result-card" }
+  | { status: "failed"; reason: string };
+
+/** What the window needs to show a suggestion card's action bar: a paper link with "Add as source", or an analysis with its state and "Run"/"Stop". */
+export type SuggestionCardInfo =
+  | { kind: "paper"; link: string }
+  | { kind: "analysis"; analysis: AnalysisState };
 
 export interface CardView {
   id: string;

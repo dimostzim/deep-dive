@@ -58,18 +58,19 @@ export function RunBar({ board }: { board: BoardReport }) {
   );
 }
 
-function ElapsedTime({ since }: { since: string }) {
+export function ElapsedTime({ since, className = "run-elapsed" }: { since: string; className?: string }) {
   const [now, setNow] = useState(Date.now);
 
   useEffect(() => {
+    setNow(Date.now());
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, []);
+  }, [since]);
 
   const seconds = Math.max(0, Math.floor((now - Date.parse(since)) / 1000));
   const hours = Math.floor(seconds / 3600);
   const minutes = Math.floor(seconds / 60) % 60;
   const secondsText = String(seconds % 60).padStart(2, "0");
   const text = hours === 0 ? `${minutes}:${secondsText}` : `${hours}:${String(minutes).padStart(2, "0")}:${secondsText}`;
-  return <span className="run-elapsed">{text}</span>;
+  return <span className={className}>{text}</span>;
 }

@@ -178,6 +178,19 @@ export const FIXED_CARDS: FakeCard[] = [
       ...RECORD_BASE,
       kind: "suggestion",
       reason: "Estimates 95% confidence intervals for each strain's lag phase with 10,000 bootstrap fits on growth.csv.",
+      code: `import csv, json, pathlib
+
+out_dir = pathlib.Path("work/analyses/bootstrap-growth-fit")
+out_dir.mkdir(parents=True, exist_ok=True)
+rows = []
+csv_path = pathlib.Path("sources/growth.csv")
+if csv_path.exists():
+    with csv_path.open(newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+summary = {"rows": len(rows), "strains": {"A": [1.3, 1.5, 1.7], "B": [1.8, 2.0, 2.3], "C": [3.1, 3.5, 3.9]}}
+(out_dir / "bootstrap_summary.json").write_text(json.dumps(summary, indent=2) + "\\n", encoding="utf-8")
+print(json.dumps(summary))
+`,
       followUpQuestion: "How wide is the confidence interval for strain C?",
     },
   },

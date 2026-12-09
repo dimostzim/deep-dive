@@ -37,11 +37,19 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
   const [stoppedCardIds, setStoppedCardIds] = useState<ReadonlySet<string>>(new Set());
   const [columns, setColumns] = useState<BoardColumns>(() => countBoardColumns(window.innerWidth));
   const [cardHeights, setCardHeights] = useState<ReadonlyMap<string, { content: number; footer: number }>>(new Map());
+  const [highlightedCardId, setHighlightedCardId] = useState<string>();
+  const highlightTimerRef = useRef<number | undefined>(undefined);
+  const lastScrolledAnalysisRef = useRef<string | undefined>(undefined);
   const enlargedCard = board?.cards.find((card) => card.id === enlargedCardId);
 
   useEffect(() => {
     setCardHeights(new Map());
+    setHighlightedCardId(undefined);
+    lastScrolledAnalysisRef.current = undefined;
+    window.clearTimeout(highlightTimerRef.current);
   }, [boardId]);
+
+  useEffect(() => () => window.clearTimeout(highlightTimerRef.current), []);
 
   useEffect(() => {
     const twoColumns = window.matchMedia(`(min-width: ${TWO_COLUMN_MIN_WIDTH}px)`);
@@ -192,6 +200,15 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
   // The cards stay in the page in the order of their ids, because a frame that moves in the page
   // loads its card again; each card takes its place on the board from pinboard packing.
   const orderedCards = board?.cards ?? [];
+  const activeAnalysisCards = orderedCards.filter(
+    (card) => card.suggestion?.kind === "analysis" && (card.suggestion.analysis.status === "running" || card.suggestion.analysis.status === "waiting"),
+  );
+  const activeAnalysisCardIds = activeAnalysisCards.map((card) => card.id);
+  const runningAnalysisCount = activeAnalysisCards.filter(
+    (card) => card.suggestion?.kind === "analysis" && card.suggestion.analysis.status === "running",
+  ).length;
+  const waitingAnalysisCount = activeAnalysisCards.length - runningAnalysisCount;
+  const analysisCounterLabel = formatAnalysisCounterLabel(runningAnalysisCount, waitingAnalysisCount);
   const cardsById = [...orderedCards].sort((a, b) => a.id.localeCompare(b.id));
   const placements = placeBoardCards(
     orderedCards.map((card) => {
@@ -205,6 +222,22 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
     }),
     columns,
   );
+
+  function scrollToActiveAnalysis() {
+    if (activeAnalysisCardIds.length === 0) return;
+    setEnlargedCardId(undefined);
+    const currentIndex =
+      lastScrolledAnalysisRef.current === undefined ? -1 : activeAnalysisCardIds.indexOf(lastScrolledAnalysisRef.current);
+    const nextIndex = currentIndex === -1 ? 0 : (currentIndex + 1) % activeAnalysisCardIds.length;
+    const targetId = activeAnalysisCardIds[nextIndex]!;
+    lastScrolledAnalysisRef.current = targetId;
+    const targetElement = boardElement.current?.querySelector<HTMLElement>(`.card[data-card-id="${CSS.escape(targetId)}"]`);
+    targetElement?.scrollIntoView({ behavior: "smooth", block: "center" });
+    setHighlightedCardId(targetId);
+    window.clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = window.setTimeout(() => setHighlightedCardId(undefined), 1500);
+  }
+
   return (
     <div
       ref={boardElement}
@@ -220,6 +253,7 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
           theme={theme}
           isEnlarged={card.id === enlargedCard?.id}
           isStopped={stoppedCardIds.has(card.id)}
+          isHighlighted={card.id === highlightedCardId}
           onBoardHeightChange={handleBoardHeightChange}
           onEnlarge={() => setEnlargedCardId(card.id)}
           onClose={() => setEnlargedCardId(undefined)}
@@ -250,6 +284,16 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
         createPortal(
           <>
             {addSourcesError !== undefined && <MessageButton key={addSourcesError} message={addSourcesError} />}
+            {activeAnalysisCardIds.length > 0 && (
+              <button
+                className="analysis-counter"
+                onClick={scrollToActiveAnalysis}
+                title={activeAnalysisCardIds.length === 1 ? "Scroll to running analysis" : "Scroll to running analyses"}
+              >
+                <span className="run-dot" aria-hidden="true" />
+                <span>{analysisCounterLabel}</span>
+              </button>
+            )}
             <RunBar board={board} />
             <button className="add-sources" onClick={chooseFiles} aria-label="Add sources" title="Add sources">
               <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
@@ -262,4 +306,11 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
       {board !== undefined && <PromptBox board={board} onBoardSaved={setBoard} />}
     </div>
   );
+}
+
+function formatAnalysisCounterLabel(runningCount: number, waitingCount: number): string {
+  const runningLabel = `${runningCount} ${runningCount === 1 ? "analysis" : "analyses"} running`;
+  if (waitingCount === 0) return runningLabel;
+  if (runningCount === 0) return `${waitingCount} ${waitingCount === 1 ? "analysis" : "analyses"} waiting`;
+  return `${runningLabel}, ${waitingCount} waiting`;
 }

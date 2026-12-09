@@ -57,6 +57,10 @@ interface SuggestionFields {
   reason: string;
   /** The paper's web address (http or https) for a suggested paper; absent for a suggested analysis. */
   link?: string;
+  /** For a suggested analysis: runnable Python code executed in the board's Python environment when the user presses "Run". */
+  code?: string;
+  /** For a suggested analysis: optional list of Python packages to install into the board's Python environment before running `code`. */
+  packages?: string[];
 }
 
 export type CardRecord = Omit<CommonFields, "kind"> &
@@ -85,6 +89,8 @@ const TEXT_LIST: FieldCheck = { type: "list of texts", hasType: (value) => Array
 const NON_EMPTY_TEXT_LIST: FieldCheck = { type: "non-empty list of texts", hasType: (value) => TEXT_LIST.hasType(value) && (value as unknown[]).length > 0 };
 // A field that a card record may leave out; when it is there, it is a text.
 const TEXT_IF_PRESENT: FieldCheck = { type: "text, when it is there", hasType: (value) => value === undefined || isText(value) };
+// A list field that a card record may leave out; when it is there, it is a list of texts.
+const TEXT_LIST_IF_PRESENT: FieldCheck = { type: "list of texts, when it is there", hasType: (value) => value === undefined || TEXT_LIST.hasType(value) };
 /** Parses an http or https address with a host and no credentials or whitespace; undefined otherwise. */
 export function parseHttpUrl(value: unknown): URL | undefined {
   if (typeof value !== "string" || value === "" || value !== value.trim() || /\s/.test(value)) return undefined;
@@ -141,15 +147,15 @@ export const KIND_FIELD_CHECKS: {
   extracted: { source: TEXT, page: PAGE_NUMBER, figure: TEXT, caption: TEXT_IF_PRESENT },
   computed: { code: TEXT, inputFiles: NON_EMPTY_TEXT_LIST, packageVersions: NON_EMPTY_TEXT_MAP, originalFigure: ORIGINAL_FIGURE_IF_PRESENT },
   insight: { restsOn: NON_EMPTY_TEXT_LIST, reasoning: TEXT },
-  suggestion: { reason: TEXT, link: HTTP_LINK_IF_PRESENT },
+  suggestion: { reason: TEXT, link: HTTP_LINK_IF_PRESENT, code: TEXT_IF_PRESENT, packages: TEXT_LIST_IF_PRESENT },
 };
 
 const FIELD_CHECKS: Record<Exclude<CardRecordField, "kind">, FieldCheck> = {
   ...COMMON_FIELD_CHECKS,
   ...KIND_FIELD_CHECKS.extracted,
+  ...KIND_FIELD_CHECKS.suggestion,
   ...KIND_FIELD_CHECKS.computed,
   ...KIND_FIELD_CHECKS.insight,
-  ...KIND_FIELD_CHECKS.suggestion,
 };
 
 /** Says whether a source is a PDF file, by its name. */
@@ -171,7 +177,9 @@ export function findSourcePage(fields: CardRecordFields): { source: string; page
 
 /** Returns the fields of a card record that have their type; an agent program may leave a field out or write it wrongly. */
 export function readCardRecordFields(record: Record<string, unknown>): CardRecordFields {
-  const fields = Object.entries(FIELD_CHECKS).filter(([field, check]) => Object.hasOwn(record, field) && check.hasType(record[field]));
+  const fields = Object.entries(FIELD_CHECKS).filter(
+    ([field, check]) => Object.hasOwn(record, field) && record[field] !== undefined && check.hasType(record[field]),
+  );
   const kind = isCardKind(record.kind) ? { kind: record.kind } : {};
   return { ...Object.fromEntries(fields.map(([field]) => [field, record[field]])), ...kind };
 }

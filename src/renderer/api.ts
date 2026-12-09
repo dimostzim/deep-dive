@@ -76,6 +76,8 @@ export const addSuggestedPaper = (boardId: string, cardId: string) =>
   requestJson<AddSuggestedPaperResponse>(`${cardPath(boardId, cardId)}/add-source`, { method: "POST" });
 export const runSuggestedAnalysis = (boardId: string, cardId: string) =>
   requestJson<BoardReport>(`${cardPath(boardId, cardId)}/run`, { method: "POST" });
+export const stopSuggestedAnalysis = (boardId: string, cardId: string) =>
+  requestJson<BoardReport>(`${cardPath(boardId, cardId)}/run`, { method: "DELETE" });
 export const sendPrompt = (boardId: string, prompt: PromptRequest) =>
   requestJson<BoardReport>(`${boardPath(boardId)}/prompts`, { method: "POST", body: JSON.stringify(prompt) });
 export const writeInterestProfile = (boardId: string, text: string) =>

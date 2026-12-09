@@ -1,16 +1,24 @@
-import { useState } from "react";
-import type { SuggestionCardInfo } from "../shared/api.ts";
-import { addSources, addSuggestedPaper, openSuggestionLink, runSuggestedAnalysis } from "./api.ts";
+import { useEffect, useState } from "react";
+import type { AnalysisState, SuggestionCardInfo } from "../shared/api.ts";
+import { addSources, addSuggestedPaper, openSuggestionLink, runSuggestedAnalysis, stopSuggestedAnalysis } from "./api.ts";
+import { ElapsedTime } from "./RunBar.tsx";
 
 /**
  * The app-owned action bar at the bottom of a suggestion card, shown both on the board and when enlarged.
  * A suggested paper shows its validated link and "Add as source" (which downloads an open-access PDF or
- * opens the file chooser); a suggested analysis shows "Run".
+ * opens the file chooser); a suggested analysis shows its background analysis state label ("Not started",
+ * "Waiting", "Running" with elapsed time, "Waiting for result card", or "Failed" with the reason) and
+ * "Run" or "Stop" (no button while waiting for its result card).
  */
 export function SuggestionBar({ boardId, cardId, suggestion }: { boardId: string; cardId: string; suggestion: SuggestionCardInfo }) {
   const [isBusy, setIsBusy] = useState(false);
   const [status, setStatus] = useState<string>();
   const [error, setError] = useState<string>();
+
+  const analysisStatus = suggestion.kind === "analysis" ? suggestion.analysis.status : undefined;
+  useEffect(() => {
+    setError(undefined);
+  }, [analysisStatus]);
 
   async function addPaper() {
     setIsBusy(true);
@@ -43,11 +51,21 @@ export function SuggestionBar({ boardId, cardId, suggestion }: { boardId: string
 
   async function runAnalysis() {
     setIsBusy(true);
-    setStatus(undefined);
     setError(undefined);
     try {
-      const board = await runSuggestedAnalysis(boardId, cardId);
-      setStatus(board.run?.isNextRunWaiting ? "Queued for the next run" : "Started");
+      await runSuggestedAnalysis(boardId, cardId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsBusy(false);
+    }
+  }
+
+  async function stopAnalysis() {
+    setIsBusy(true);
+    setError(undefined);
+    try {
+      await stopSuggestedAnalysis(boardId, cardId);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -59,6 +77,9 @@ export function SuggestionBar({ boardId, cardId, suggestion }: { boardId: string
     setError(undefined);
     openSuggestionLink(boardId, cardId).catch((err: Error) => setError(err.message));
   }
+
+  const isAnalysisActive = suggestion.kind === "analysis" && (suggestion.analysis.status === "running" || suggestion.analysis.status === "waiting");
+  const isWaitingForResultCard = suggestion.kind === "analysis" && suggestion.analysis.status === "waiting-for-result-card";
 
   return (
     <div className="suggestion-bar">
@@ -78,15 +99,48 @@ export function SuggestionBar({ boardId, cardId, suggestion }: { boardId: string
             </button>
           </>
         ) : (
-          <button className="suggestion-action" onClick={runAnalysis} disabled={isBusy}>
-            {isBusy ? "Starting…" : "Run"}
-          </button>
+          <>
+            <AnalysisStateLabel analysis={suggestion.analysis} />
+            {isAnalysisActive ? (
+              <button className="suggestion-action" onClick={stopAnalysis} disabled={isBusy}>
+                {isBusy ? "Stopping…" : "Stop"}
+              </button>
+            ) : isWaitingForResultCard ? null : (
+              <button className="suggestion-action" onClick={runAnalysis} disabled={isBusy}>
+                {isBusy ? "Starting…" : "Run"}
+              </button>
+            )}
+          </>
         )}
       </div>
+      {suggestion.kind === "analysis" && suggestion.analysis.status === "failed" && (
+        <p className="suggestion-status error">{suggestion.analysis.reason}</p>
+      )}
       {status !== undefined && <p className="suggestion-status muted">{status}</p>}
       {error !== undefined && <p className="suggestion-status error">{error}</p>}
     </div>
   );
+}
+
+function AnalysisStateLabel({ analysis }: { analysis: AnalysisState }) {
+  switch (analysis.status) {
+    case "not-started":
+      return <span className="analysis-state analysis-state--not-started">Not started</span>;
+    case "waiting":
+      return <span className="analysis-state analysis-state--waiting">Waiting</span>;
+    case "running":
+      return (
+        <span className="analysis-state analysis-state--running">
+          <span className="run-dot" aria-hidden="true" />
+          <span>Running</span>
+          <ElapsedTime since={analysis.startedAt} className="analysis-elapsed" />
+        </span>
+      );
+    case "waiting-for-result-card":
+      return <span className="analysis-state analysis-state--waiting-for-result-card">Waiting for result card</span>;
+    case "failed":
+      return <span className="analysis-state analysis-state--failed">Failed</span>;
+  }
 }
 
 function formatLinkLabel(link: string): string {

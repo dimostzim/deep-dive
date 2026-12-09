@@ -26,12 +26,13 @@ import {
   type StartAgentProgramSetupRequest,
   type SubmitAgentProgramSetupCodeRequest,
 } from "../shared/api.ts";
+import { AnalysisAlreadyRunning, AnalysisController } from "./analysis-controller.ts";
 import { BoardNotFound, BoardStore, InvalidBoardRequest, isAgentProgramChoice } from "./board-store.ts";
 import { addCardBridge, addFigureScript, CARD_CONTENT_SECURITY_POLICY } from "./card-page.ts";
 import { writeLineOfOrigin } from "./line-of-origin.ts";
 import { DEFAULT_PAPER_DOWNLOAD, downloadSuggestedPaper, type PaperDownloadOptions } from "./paper-download.ts";
 import { BOARD_CHANGED, RunAlreadyGoing, RunController } from "./run-controller.ts";
-import type { UvSetup } from "./python-environment.ts";
+import { BoardPythonManager, type UvSetup } from "./python-environment.ts";
 import { InvalidSettings, SettingsStore } from "./settings-store.ts";
 import { isTerminalSetupPhase, SETUP_CHANGED, SetupBadRequest, SetupConflict, SetupController, SetupNotFound } from "./setup-controller.ts";
 
@@ -87,7 +88,13 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
   const store = new BoardStore(options.boardsFolder, { agentProgram: firstAgentProgram!.name, ...firstAgentProgram!.defaultChoice });
   const settings = new SettingsStore(options.settingsFile);
   await store.removeUnfinishedSourceCopies();
-  const runs = new RunController(store, options.agentPrograms, options.cardCheckIntervalMs, options.uvSetup);
+  const python = new BoardPythonManager(options.uvSetup);
+  await python.clearStaleActiveGuards();
+  let analyses!: AnalysisController;
+  const runs = new RunController(store, options.agentPrograms, options.cardCheckIntervalMs, options.uvSetup, python, (boardId) =>
+    analyses.hasActiveAnalysis(boardId),
+  );
+  analyses = new AnalysisController(store, runs, python);
   const setup = new SetupController(options.agentPrograms, options.openSignInLink, options.setupAttachGraceMs);
   const closingController = new AbortController();
   const server = createServer();
@@ -95,7 +102,8 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
   const host = `127.0.0.1:${(server.address() as AddressInfo).port}`;
   const appOrigin = `http://${host}`;
 
-  const readBoard = (boardId: string): Promise<BoardReport> => store.readBoard(boardId, runs.readRunReport(boardId));
+  const readBoard = (boardId: string): Promise<BoardReport> =>
+    store.readBoard(boardId, runs.readRunReport(boardId), analyses.readBoardStates(boardId));
 
   async function route(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const url = new URL(request.url ?? "/", appOrigin);
@@ -165,7 +173,9 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     const [, section, boardId, item, cardId, cardItem] = parts;
     if (section !== "boards" || boardId === undefined) throw new RequestError(404, "Not found.");
     if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "actions") {
-      await store.recordCardAction(boardId, cardId, parseCardActionRequest(await readJsonBody(request)).action);
+      const action = parseCardActionRequest(await readJsonBody(request)).action;
+      await store.recordCardAction(boardId, cardId, action);
+      if (action === "thumbs-down") await analyses.stopAnalysis(boardId, cardId);
       runs.events.emit(BOARD_CHANGED, boardId);
       return sendJson(response, await readBoard(boardId));
     }
@@ -216,11 +226,19 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       const result: AddSuggestedPaperResponse = { status: "added", sourceName, board: await readBoard(boardId) };
       return sendJson(response, result, 201);
     }
-    // "Run" on an analysis suggestion card: records the request in the interaction log and starts or queues a run.
+    // "Run" / "Stop" on an analysis suggestion card: runs the analysis in the background in the board's Python
+    // environment outside any board run, or stops a working/waiting analysis.
     if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "run") {
-      await store.recordRunAnalysis(boardId, cardId);
-      await runs.requestRun(boardId, await store.boardFolder(boardId));
+      if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
+      const { boardFolder, code, packages, durableState } = await store.readAnalysisSuggestion(boardId, cardId);
+      if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
+      analyses.startAnalysis(boardId, boardFolder, cardId, code, packages, durableState);
       return sendJson(response, await readBoard(boardId), 201);
+    }
+    if (method === "DELETE" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "run") {
+      await store.boardFolder(boardId);
+      await analyses.stopAnalysis(boardId, cardId);
+      return sendJson(response, await readBoard(boardId));
     }
     // Sources dropped on the board or chosen with "+": they start a run, or one more run when a run is going.
     if (parts.length === 4 && item === "sources" && method === "POST") {
@@ -370,7 +388,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     close: () => {
       closing ??= (async () => {
         closingController.abort();
-        await Promise.all([runs.stopRuns(), setup.cancelAll()]);
+        await Promise.all([analyses.stopAll(), runs.stopRuns(), setup.cancelAll()]);
         await new Promise<void>((resolve, reject) => {
           server.close((error) => (error ? reject(error) : resolve()));
           server.closeAllConnections();
@@ -505,7 +523,7 @@ function errorStatus(error: unknown): number {
   if (error instanceof RequestError) return error.status;
   if (error instanceof InvalidBoardRequest || error instanceof InvalidSettings || error instanceof SetupBadRequest) return 400;
   if (error instanceof BoardNotFound || error instanceof SetupNotFound) return 404;
-  if (error instanceof RunAlreadyGoing || error instanceof SetupConflict) return 409;
+  if (error instanceof RunAlreadyGoing || error instanceof AnalysisAlreadyRunning || error instanceof SetupConflict) return 409;
   return 500;
 }
 

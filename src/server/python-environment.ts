@@ -9,11 +9,11 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { access, chmod, lstat, mkdir, mkdtemp, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { access, chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { readCardRecordFields } from "../shared/card-record.ts";
-import { makeRealFolder, writeFileWhole } from "./board-store.ts";
+import { makeRealFolder, verifyConfinedPath, writeFileWhole } from "./board-store.ts";
 import { createFigureStylePythonModule, FIGURE_STYLE_LIB_FOLDER, FIGURE_STYLE_MODULE } from "./figure-style.ts";
 
 /** The folder of the board folder that holds the board's Python environment, its temporary folder and the board's commands. */
@@ -39,9 +39,21 @@ const PACKAGE_NAME_PATTERN = /^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$/;
 const PACKAGE_VERSION_PATTERN = /^[a-z0-9][a-z0-9.!+_-]*$/i;
 const INSTALL_HINT = "Installing it with `brew install uv` also works.";
 /** Lets a command write only into the board folder, the package cache folder and devices such as /dev/null; it does not stop other actions. */
-const TRIM_SANDBOX_PROFILE = `(version 1)
+export const WRITE_SANDBOX_PROFILE = `(version 1)
 (allow default)
 (deny file-write* (require-not (require-any (subpath (param "BOARD")) (subpath (param "CACHE")) (subpath "/dev"))))`;
+
+/**
+ * Write boundary plus OS-backed process-group confinement for background analysis scripts:
+ * denies macOS SYS_setpgid (82) and SYS_setsid (147) so normal child processes stay in the
+ * analysis's process group and are reaped on exit, Stop, or shutdown, while keeping posix_spawn
+ * allowed so os.system and runtime C compilation (e.g. PyMC, Stan, make) work normally.
+ */
+export const ANALYSIS_SANDBOX_PROFILE = `${WRITE_SANDBOX_PROFILE}
+(deny syscall-unix (syscall-number 82 147))`;
+
+/** Subfolder inside the read-only Pythons folder holding per-board active-analysis guard files that neither runs nor analyses can modify. */
+const ACTIVE_ANALYSES_GUARD_FOLDER = ".active-analyses";
 
 /** Where the app downloads its own copy of uv from, when it finds none on the machine. */
 export interface UvDownload {
@@ -213,9 +225,16 @@ export async function writeBoardCommands(boardFolder: string, uv: string, dataFo
   const pythonsFolder = await makeRealFolder(dataFolder, PYTHONS_FOLDER_NAME);
   const pythonFolder = await makeRealFolder(boardFolder, PYTHON_FOLDER);
   const libFolder = await makeRealFolder(pythonFolder, FIGURE_STYLE_LIB_FOLDER);
-  await writeFileWhole(path.join(boardFolder, UV_COMMAND), createUvCommandScript(uv, packageCacheFolder, pythonsFolder), 0o755);
+  const activeGuardFile = activeAnalysisGuardPath(await realpath(pythonsFolder), await realpath(boardFolder));
+  await writeFileWhole(path.join(boardFolder, UV_COMMAND), createUvCommandScript(uv, packageCacheFolder, pythonsFolder, activeGuardFile), 0o755);
   await writeFileWhole(path.join(boardFolder, PYTHON_COMMAND), createPythonCommandScript(), 0o755);
   await writeFileWhole(path.join(libFolder, `${FIGURE_STYLE_MODULE}.py`), createFigureStylePythonModule());
+}
+
+/** Path of the app-owned, read-only guard file indicating that at least one background analysis is using this board's python/env. */
+function activeAnalysisGuardPath(realPythonsFolder: string, realBoardFolder: string): string {
+  const key = createHash("sha256").update(realBoardFolder).digest("hex");
+  return path.join(realPythonsFolder, ACTIVE_ANALYSES_GUARD_FOLDER, key);
 }
 
 /** The variables that a command of the app keeps from the shell that started it: the PATH, the language and the proxy settings. */
@@ -244,22 +263,32 @@ export HOME="$folder/tmp" TMPDIR="$folder/tmp"
 `;
 }
 
-function createUvCommandScript(uv: string, packageCacheFolder: string, pythonsFolder: string): string {
+function createUvCommandScript(uv: string, packageCacheFolder: string, pythonsFolder: string, activeGuardFile: string): string {
   const environment = `"$folder/env"`;
   return `${createCommandStart("The board's uv command")}export UV_NO_CONFIG=1 UV_MANAGED_PYTHON=1 UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=clone
 export UV_CACHE_DIR=${quoteForShell(path.join(packageCacheFolder, "uv"))} UV_PYTHON_INSTALL_DIR=${quoteForShell(pythonsFolder)}
 uv=${quoteForShell(uv)}
+active_guard=${quoteForShell(activeGuardFile)}
 refuse() { printf '%s\\n' "The board's uv command $1" >&2; exit 2; }
 case "$1" in
   --version) exec "$uv" --version ;;
   venv)
-    if [ $# -eq 1 ]; then exec "$uv" venv ${environment} --python ${PYTHON_VERSION}; fi
-    if [ $# -eq 2 ] && [ "$2" = --clear ]; then exec "$uv" venv --clear ${environment} --python ${PYTHON_VERSION}; fi
+    if [ $# -eq 1 ]; then
+      if [ -f "$active_guard" ] && [ -e ${environment} ]; then refuse "refuses venv while a background analysis is running on this board."; fi
+      exec "$uv" venv ${environment} --python ${PYTHON_VERSION}
+    fi
+    if [ $# -eq 2 ] && [ "$2" = --clear ]; then
+      if [ -f "$active_guard" ]; then refuse "refuses venv --clear while a background analysis is running on this board."; fi
+      exec "$uv" venv --clear ${environment} --python ${PYTHON_VERSION}
+    fi
     refuse "takes no argument for venv besides --clear: it always makes the board's Python environment, ${PYTHON_ENVIRONMENT}." ;;
   pip)
     case "$2" in install|uninstall|list|show|freeze|check|tree) ;; *) refuse "runs only uv pip install, uninstall, list, show, freeze, check and tree." ;; esac
     subcommand=$2
     shift 2
+    if [ "$subcommand" = uninstall ] && [ -f "$active_guard" ]; then
+      refuse "refuses pip uninstall while a background analysis is running on this board."
+    fi
     # Everything after -- is a package for uv, so the options end there.
     for argument in "$@"; do
       case "$argument" in
@@ -270,7 +299,24 @@ case "$1" in
           refuse "does not take $argument: it works on the board's Python environment only." ;;
         -[!-]?*) refuse "does not take $argument: write each short option by itself, and its value as the next argument." ;;
       esac
+      if [ "$subcommand" = install ] && [ -f "$active_guard" ]; then
+        case "$argument" in
+          --upgrade|-U|--reinstall|--force-reinstall|-P|--upgrade-package|--upgrade-package=*|--reinstall-package|--reinstall-package=*|--exact)
+            refuse "refuses $argument while a background analysis is running on this board." ;;
+        esac
+      fi
     done
+    if [ "$subcommand" = install ] && [ -f "$active_guard" ] && [ -x ${environment}/bin/python ]; then
+      constraints=$(mktemp "$folder/tmp/active-constraints.XXXXXX") || exit 1
+      if ! "$uv" pip freeze --python ${environment}/bin/python > "$constraints"; then
+        rm -f "$constraints"
+        exit 1
+      fi
+      "$uv" pip install --python ${environment}/bin/python --constraint "$constraints" "$@"
+      status=$?
+      rm -f "$constraints"
+      exit $status
+    fi
     exec "$uv" pip "$subcommand" --python ${environment}/bin/python "$@" ;;
   *) refuse "runs only uv venv, uv venv --clear and uv pip." ;;
 esac
@@ -291,10 +337,377 @@ exec "$folder/env/bin/python" "$@"
 `;
 }
 
-/** How long an aborted restoration command waits after SIGTERM before its process group is killed with SIGKILL. */
+/** How long an aborted command waits after SIGTERM before its process group is killed with SIGKILL. */
 const ABORT_KILL_GRACE_MS = 500;
-/** How long the stderr pipe may stay open after the restoration process has exited, held by a stray child. */
+/** How long output pipes may stay open after the process has exited, held by a stray child. */
 const ABORT_PIPE_GRACE_MS = 200;
+/** How long we poll for the process group to disappear after SIGKILL so no survivor remains on return. */
+const GROUP_REAP_TIMEOUT_MS = 500;
+/** Maximum stdout and stderr characters kept from a background analysis run. */
+const MAX_ANALYSIS_STDOUT_CHARS = 64 * 1024;
+const MAX_ANALYSIS_STDERR_CHARS = 16 * 1024;
+const MAX_ERROR_LINE_CHARS = 240;
+
+export interface AnalysisExecutionOutput {
+  stdout: string;
+  stderr: string;
+}
+
+/**
+ * Validates and normalizes the optional `packages` list of an analysis suggestion card record: each item
+ * is a Python package name or `name==version` (leaving out "python" itself). Throws a plain Error when any
+ * entry is not a valid package specification.
+ */
+export function validateAnalysisPackages(packages: readonly string[]): string[] {
+  const normalized: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of packages) {
+    const trimmed = raw.trim();
+    const parts = trimmed.split("==");
+    if (parts.length > 2) throw new Error(`"${raw}" is not a valid Python package specification.`);
+    const name = parts[0]!.toLowerCase();
+    const version = parts[1];
+    if (name === "python") continue;
+    if (!PACKAGE_NAME_PATTERN.test(name) || (version !== undefined && !PACKAGE_VERSION_PATTERN.test(version))) {
+      throw new Error(`"${raw}" is not a valid Python package specification.`);
+    }
+    const spec = version === undefined ? name : `${name}==${version}`;
+    if (!seen.has(spec)) {
+      seen.add(spec);
+      normalized.push(spec);
+    }
+  }
+  return normalized;
+}
+
+/** Extracts a concise single-line error reason from stderr (preferring the last non-empty line, such as a Python exception), falling back to `fallback`. */
+export function extractOneLineError(stderr: string, fallback: string): string {
+  const lines = stderr
+    .split(/\r?\n/)
+    .map((line) => line.replace(/\s+/g, " ").trim())
+    .filter((line) => line !== "");
+  const chosen = lines.at(-1) ?? fallback.replace(/\s+/g, " ").trim();
+  return chosen.length > MAX_ERROR_LINE_CHARS ? chosen.slice(0, MAX_ERROR_LINE_CHARS) + "…" : chosen;
+}
+
+/**
+ * Coordinates uv discovery/download, shared Python installation, per-board Python environment mutations,
+ * and sandboxed background analysis execution so board runs and concurrent background analyses never
+ * race on `python/env`.
+ */
+export class BoardPythonManager {
+  readonly uvSetup: UvSetup;
+  readonly packageCacheFolder: string;
+  readonly pythonsFolder: string;
+  private uvInstall: { installing: Promise<string>; download: AbortController; waitingCount: number } | undefined;
+  private pythonInstall: { installing: Promise<void>; abort: AbortController; waitingCount: number } | undefined;
+  /** Short per-board lock strictly for writing `python/uv`, `python/python`, and `figure_style.py` so runs never wait on slow package installs. */
+  private readonly boardCommandLocks = new Map<string, Promise<void>>();
+  /** Per-board lock strictly for `venv`, `pip install`, and `trim` mutations on `python/env`. */
+  private readonly boardEnvLocks = new Map<string, Promise<void>>();
+  /** Reference count of active background analysis leases per resolved board folder, backing the read-only guard file. */
+  private readonly activeEnvLeases = new Map<string, number>();
+
+  constructor(uvSetup: UvSetup) {
+    this.uvSetup = uvSetup;
+    this.packageCacheFolder = path.join(uvSetup.dataFolder, PACKAGE_CACHE_FOLDER_NAME);
+    this.pythonsFolder = path.join(uvSetup.dataFolder, PYTHONS_FOLDER_NAME);
+  }
+
+  /**
+   * Returns the uv found on the PATH or the app's own copy, downloading it first when missing; returns
+   * undefined when `signal` aborts while waiting. Concurrent callers share one download, which aborts only
+   * when every waiter has aborted.
+   */
+  async ensureUv(signal: AbortSignal, onDownload?: () => void): Promise<string | undefined> {
+    const { uvFolders, dataFolder, uvDownload } = this.uvSetup;
+    const uv = await findUv([...uvFolders, path.join(dataFolder, nameUvCopyFolder(uvDownload))]);
+    if (uv !== undefined) return uv;
+    if (signal.aborted) return undefined;
+    onDownload?.();
+    if (this.uvInstall === undefined) {
+      const download = new AbortController();
+      const install = {
+        installing: installUv(dataFolder, uvDownload, download.signal).finally(() => {
+          if (this.uvInstall === install) this.uvInstall = undefined;
+        }),
+        download,
+        waitingCount: 0,
+      };
+      // A download that every waiting caller left is not waited for, and its end is reported to no one.
+      install.installing.catch(() => {});
+      this.uvInstall = install;
+    }
+    const install = this.uvInstall;
+    install.waitingCount++;
+    try {
+      const stopped = new Promise<undefined>((resolve) => signal.addEventListener("abort", () => resolve(undefined), { once: true }));
+      return signal.aborted ? undefined : await Promise.race([install.installing, stopped]);
+    } finally {
+      install.waitingCount--;
+      if (install.waitingCount === 0 && signal.aborted) {
+        if (this.uvInstall === install) this.uvInstall = undefined;
+        install.download.abort();
+      }
+    }
+  }
+
+  /**
+   * Ensures Python ${PYTHON_VERSION} is installed into the app's read-only Pythons folder. Concurrent
+   * callers share one installation so two runs or analyses never race on `<dataFolder>/python`.
+   */
+  async ensurePython(uv: string, signal: AbortSignal, onInstall?: () => void): Promise<void> {
+    if (signal.aborted) throw abortError(signal);
+    if (await lacksPython(this.uvSetup.dataFolder)) onInstall?.();
+    if (this.pythonInstall === undefined) {
+      const abort = new AbortController();
+      const install = {
+        installing: installPython(uv, this.uvSetup.dataFolder, abort.signal).finally(() => {
+          if (this.pythonInstall === install) this.pythonInstall = undefined;
+        }),
+        abort,
+        waitingCount: 0,
+      };
+      install.installing.catch(() => {});
+      this.pythonInstall = install;
+    }
+    const install = this.pythonInstall;
+    install.waitingCount++;
+    try {
+      await waitWithAbort(install.installing, signal);
+    } finally {
+      install.waitingCount--;
+      if (install.waitingCount === 0 && signal.aborted) {
+        if (this.pythonInstall === install) this.pythonInstall = undefined;
+        install.abort.abort();
+      }
+    }
+  }
+
+  /**
+   * Removes stale active-analysis guard files left in `<dataFolder>/python/.active-analyses` by a
+   * crashed server whose PID is no longer alive.
+   */
+  async clearStaleActiveGuards(): Promise<void> {
+    const guardDir = path.join(this.pythonsFolder, ACTIVE_ANALYSES_GUARD_FOLDER);
+    const names = await readdir(guardDir).catch(() => []);
+    for (const name of names) {
+      const filePath = path.join(guardDir, name);
+      const text = await readFile(filePath, "utf8").catch(() => "");
+      const pid = Number(text.trim());
+      const alive = Number.isInteger(pid) && pid > 0 && isProcessAlive(pid);
+      if (!alive) await rm(filePath, { force: true }).catch(() => {});
+    }
+  }
+
+  /**
+   * Writes the board's `python/uv`, `python/python` and `python/lib/figure_style.py` commands under the
+   * short per-board command lock so concurrent runs never wait for an analysis's slow `uv pip install`.
+   */
+  async writeCommands(boardFolder: string, uv: string, signal: AbortSignal): Promise<void> {
+    await this.withKeyedLock(this.boardCommandLocks, boardFolder, signal, () => writeBoardCommands(boardFolder, uv, this.uvSetup.dataFolder));
+  }
+
+  /**
+   * Trims `python/env` to the packages of the board's computed cards when no background analysis is active
+   * on the board. Skipping the trim while an analysis is active ensures `uv venv --clear` never destroys
+   * `python/env` out from under a working background analysis.
+   */
+  async trimForRun(
+    boardFolder: string,
+    records: Record<string, unknown>[],
+    signal: AbortSignal,
+    hasActiveAnalysis: () => boolean,
+    onTrimStart?: () => void,
+  ): Promise<void> {
+    if (hasActiveAnalysis()) return;
+    await this.withKeyedLock(this.boardEnvLocks, boardFolder, signal, async () => {
+      if (hasActiveAnalysis()) return;
+      await trimPythonEnvironment(boardFolder, this.uvSetup.dataFolder, records, signal, onTrimStart);
+    });
+  }
+
+  /**
+   * Prepares the board's Python environment for a background analysis: ensures uv, Python 3.12, the
+   * board's commands, `python/env` (creating it if missing), and any requested packages inside the macOS
+   * write sandbox. Acquires and returns an idempotent lease release function while still holding the
+   * per-board environment lock, writing the read-only guard file in `<dataFolder>/python/.active-analyses`
+   * so neither agent runs nor other analyses can clear `python/env` or alter versions in use.
+   */
+  async prepareForAnalysis(boardFolder: string, packages: readonly string[], signal: AbortSignal): Promise<() => Promise<void>> {
+    const uv = await this.ensureUv(signal);
+    if (uv === undefined) throw abortError(signal);
+    await this.ensurePython(uv, signal);
+    if (signal.aborted) throw abortError(signal);
+    await this.writeCommands(boardFolder, uv, signal);
+    return this.withKeyedLock(this.boardEnvLocks, boardFolder, signal, async () => {
+      const realBoardFolder = await realpath(boardFolder);
+      const realCacheFolder = await realpath(this.packageCacheFolder);
+      const sandboxArgs = ["-p", WRITE_SANDBOX_PROFILE, "-D", `BOARD=${realBoardFolder}`, "-D", `CACHE=${realCacheFolder}`, path.join(realBoardFolder, UV_COMMAND)];
+      const hasEnv = (await lstat(path.join(realBoardFolder, PYTHON_ENVIRONMENT, "pyvenv.cfg")).catch(() => undefined)) !== undefined;
+      if (!hasEnv) {
+        await runCommandWithAbort("/usr/bin/sandbox-exec", [...sandboxArgs, "venv"], realBoardFolder, signal);
+      }
+      if (packages.length > 0) {
+        try {
+          await runCommandWithAbort("/usr/bin/sandbox-exec", [...sandboxArgs, "pip", "install", "--quiet", "--", ...packages], realBoardFolder, signal);
+        } catch (error) {
+          if (!signal.aborted && (this.activeEnvLeases.get(realBoardFolder) ?? 0) > 0) {
+            const raw = error instanceof Error ? error.message : String(error);
+            if (/unsatisfiable|incompatible|conflict|constraint/i.test(raw)) {
+              throw new Error(`Packages conflict with a background analysis currently running on this board (${raw})`);
+            }
+          }
+          throw error;
+        }
+      }
+      return this.acquireAnalysisEnvLease(realBoardFolder);
+    });
+  }
+
+  /**
+   * Captures a manifest of Python and all packages installed in `python/env` while the environment is
+   * protected by the analysis's active lease, before any later trim can alter it.
+   */
+  async readEnvironmentManifest(boardFolder: string, signal: AbortSignal): Promise<Record<string, string>> {
+    if (signal.aborted) throw abortError(signal);
+    const realBoardFolder = await realpath(boardFolder);
+    const realCacheFolder = await realpath(this.packageCacheFolder);
+    let pythonVersion = await readPyvenvPythonVersion(realBoardFolder);
+    if (pythonVersion === undefined) {
+      const versionOutput = await runCommandWithAbort(
+        "/usr/bin/sandbox-exec",
+        [
+          "-p",
+          ANALYSIS_SANDBOX_PROFILE,
+          "-D",
+          `BOARD=${realBoardFolder}`,
+          "-D",
+          `CACHE=${realCacheFolder}`,
+          path.join(realBoardFolder, PYTHON_COMMAND),
+          "-c",
+          "import platform; print(platform.python_version())",
+        ],
+        realBoardFolder,
+        signal,
+        { captureStdoutChars: 128, captureStderrChars: 1024, singleLineError: true },
+      ).catch(() => ({ stdout: "", stderr: "" }));
+      const line = versionOutput.stdout.trim().split(/\r?\n/)[0]?.trim();
+      pythonVersion = line && PACKAGE_VERSION_PATTERN.test(line) ? line : PYTHON_VERSION;
+    }
+    const listOutput = await runCommandWithAbort(
+      "/usr/bin/sandbox-exec",
+      [
+        "-p",
+        WRITE_SANDBOX_PROFILE,
+        "-D",
+        `BOARD=${realBoardFolder}`,
+        "-D",
+        `CACHE=${realCacheFolder}`,
+        path.join(realBoardFolder, UV_COMMAND),
+        "pip",
+        "list",
+        "--format",
+        "json",
+      ],
+      realBoardFolder,
+      signal,
+      { captureStdoutChars: MAX_ANALYSIS_STDOUT_CHARS, captureStderrChars: MAX_ANALYSIS_STDERR_CHARS, singleLineError: true },
+    ).catch(() => ({ stdout: "[]", stderr: "" }));
+
+    const packages = new Map<string, string>();
+    try {
+      const parsed = JSON.parse(listOutput.stdout) as unknown;
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (typeof item !== "object" || item === null) continue;
+          const { name, version } = item as { name?: unknown; version?: unknown };
+          if (typeof name === "string" && typeof version === "string" && name.trim() !== "" && version.trim() !== "") {
+            const key = name.trim().toLowerCase();
+            if (key !== "python") packages.set(key, version.trim());
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed JSON from a custom uv; Python version is still recorded.
+    }
+    return {
+      python: pythonVersion,
+      ...Object.fromEntries([...packages].sort(([a], [b]) => a.localeCompare(b))),
+    };
+  }
+
+  /**
+   * Executes an analysis Python script in the board's Python environment (`python/python`) inside the
+   * macOS write + process-group sandbox (writes allowed only inside the board folder, package cache
+   * folder, and `/dev`; subprocesses cannot detach into another process group or session).
+   */
+  async runAnalysisScript(boardFolder: string, scriptRelativePath: string, signal: AbortSignal): Promise<AnalysisExecutionOutput> {
+    if (signal.aborted) throw abortError(signal);
+    const realBoardFolder = await realpath(boardFolder);
+    const realCacheFolder = await realpath(this.packageCacheFolder);
+    const args = [
+      "-p",
+      ANALYSIS_SANDBOX_PROFILE,
+      "-D",
+      `BOARD=${realBoardFolder}`,
+      "-D",
+      `CACHE=${realCacheFolder}`,
+      path.join(realBoardFolder, PYTHON_COMMAND),
+      scriptRelativePath,
+    ];
+    return runCommandWithAbort("/usr/bin/sandbox-exec", args, realBoardFolder, signal, {
+      captureStdoutChars: MAX_ANALYSIS_STDOUT_CHARS,
+      captureStderrChars: MAX_ANALYSIS_STDERR_CHARS,
+      singleLineError: true,
+    });
+  }
+
+  private async acquireAnalysisEnvLease(realBoardFolder: string): Promise<() => Promise<void>> {
+    const realPythonsFolder = await realpath(await makeRealFolder(this.uvSetup.dataFolder, PYTHONS_FOLDER_NAME));
+    const guardDir = await makeRealFolder(realPythonsFolder, ACTIVE_ANALYSES_GUARD_FOLDER);
+    const guardFile = activeAnalysisGuardPath(realPythonsFolder, realBoardFolder);
+    const nextCount = (this.activeEnvLeases.get(realBoardFolder) ?? 0) + 1;
+    this.activeEnvLeases.set(realBoardFolder, nextCount);
+    if (nextCount === 1) {
+      await mkdir(guardDir, { recursive: true });
+      await writeFileWhole(guardFile, `${process.pid}\n`);
+    }
+    let released = false;
+    return async () => {
+      if (released) return;
+      released = true;
+      const remaining = (this.activeEnvLeases.get(realBoardFolder) ?? 1) - 1;
+      if (remaining <= 0) {
+        this.activeEnvLeases.delete(realBoardFolder);
+        await rm(guardFile, { force: true }).catch(() => {});
+      } else {
+        this.activeEnvLeases.set(realBoardFolder, remaining);
+      }
+    };
+  }
+
+  /** Serializes operations on one board key in `lockMap` while allowing waiting callers to abort immediately. */
+  private async withKeyedLock<T>(lockMap: Map<string, Promise<void>>, boardFolder: string, signal: AbortSignal, action: () => Promise<T>): Promise<T> {
+    if (signal.aborted) throw abortError(signal);
+    const key = path.resolve(boardFolder);
+    const previous = lockMap.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => (release = resolve));
+    const queued = previous.then(() => current);
+    lockMap.set(key, queued);
+    void queued.finally(() => {
+      if (lockMap.get(key) === queued) lockMap.delete(key);
+    });
+    try {
+      await waitWithAbort(previous, signal);
+      if (signal.aborted) throw abortError(signal);
+      return await action();
+    } finally {
+      release();
+    }
+  }
+}
 
 /**
  * Brings the board's Python environment, if it exists, to exactly the packages that the computed cards
@@ -322,7 +735,7 @@ export async function trimPythonEnvironment(
   onStart?.();
   const realBoardFolder = await realpath(boardFolder);
   const realCacheFolder = await realpath(path.join(dataFolder, PACKAGE_CACHE_FOLDER_NAME));
-  const sandboxArgs = ["-p", TRIM_SANDBOX_PROFILE, "-D", `BOARD=${realBoardFolder}`, "-D", `CACHE=${realCacheFolder}`, path.join(realBoardFolder, UV_COMMAND)];
+  const sandboxArgs = ["-p", WRITE_SANDBOX_PROFILE, "-D", `BOARD=${realBoardFolder}`, "-D", `CACHE=${realCacheFolder}`, path.join(realBoardFolder, UV_COMMAND)];
   const runUv = (args: string[]) => runCommandWithAbort("/usr/bin/sandbox-exec", [...sandboxArgs, ...args], realBoardFolder, signal);
   const versions = listRecordedVersions(records);
   const pinned = [...versions].map(([name, recorded]) => (recorded.size === 1 ? `${name}==${[...recorded][0]}` : name));
@@ -347,23 +760,63 @@ function abortError(signal: AbortSignal): unknown {
   return signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
 }
 
+async function waitWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) throw abortError(signal);
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(abortError(signal));
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([promise, aborted]);
+  } finally {
+    if (onAbort !== undefined) signal.removeEventListener("abort", onAbort);
+  }
+}
+
+interface CommandRunOptions {
+  captureStdoutChars?: number;
+  captureStderrChars?: number;
+  singleLineError?: boolean;
+}
+
 /**
- * Runs a command in its own process group so that aborting `signal` terminates the command together with
- * any child processes it started, and resolves or rejects only once the process has ended.
+ * Runs a command in its own process group so that aborting `signal` or normal exit terminates every
+ * process in the group and waits until the group is reaped, resolving or rejecting only once no child remains.
  */
-function runCommandWithAbort(command: string, args: string[], cwd: string, signal: AbortSignal): Promise<void> {
+function runCommandWithAbort(
+  command: string,
+  args: string[],
+  cwd: string,
+  signal: AbortSignal,
+  options: CommandRunOptions = {},
+): Promise<AnalysisExecutionOutput> {
   if (signal.aborted) return Promise.reject(abortError(signal));
+  const captureStdout = options.captureStdoutChars !== undefined && options.captureStdoutChars > 0;
+  const maxStdoutChars = options.captureStdoutChars ?? 0;
+  const maxStderrChars = options.captureStderrChars ?? MAX_ANALYSIS_STDERR_CHARS;
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { cwd, detached: true, stdio: ["ignore", "ignore", "pipe"] });
+    const child = spawn(command, args, { cwd, detached: true, stdio: ["ignore", captureStdout ? "pipe" : "ignore", "pipe"] });
+    const groupPid = child.pid;
+    let stdout = "";
     let stderr = "";
+    if (captureStdout && child.stdout !== null) {
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (chunk: string) => {
+        if (stdout.length < maxStdoutChars) stdout = (stdout + chunk).slice(0, maxStdoutChars);
+      });
+    }
     child.stderr!.setEncoding("utf8");
-    child.stderr!.on("data", (chunk: string) => (stderr += chunk));
+    child.stderr!.on("data", (chunk: string) => {
+      // Keep the tail of stderr so a Python traceback's final exception line is always preserved.
+      stderr = (stderr + chunk).slice(-maxStderrChars);
+    });
     let killTimer: NodeJS.Timeout | undefined;
     let pipeTimer: NodeJS.Timeout | undefined;
     const killGroup = (sig: NodeJS.Signals) => {
-      if (child.pid === undefined) return;
+      if (groupPid === undefined) return;
       try {
-        process.kill(-child.pid, sig);
+        process.kill(-groupPid, sig);
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
         if (code !== "ESRCH" && code !== "EPERM") throw error;
@@ -382,9 +835,12 @@ function runCommandWithAbort(command: string, args: string[], cwd: string, signa
     signal.addEventListener("abort", onAbort, { once: true });
     child.once("exit", () => {
       clearTimeout(killTimer);
-      // Reap any child left in the group (such as a shell child started before exit) so no orphan survives.
+      // Reap every remaining child in the process group on both normal exit and abort.
       killGroup("SIGKILL");
-      pipeTimer = setTimeout(() => child.stderr!.destroy(), ABORT_PIPE_GRACE_MS);
+      pipeTimer = setTimeout(() => {
+        child.stdout?.destroy();
+        child.stderr!.destroy();
+      }, ABORT_PIPE_GRACE_MS);
       pipeTimer.unref();
     });
     child.once("error", (error) => {
@@ -393,13 +849,51 @@ function runCommandWithAbort(command: string, args: string[], cwd: string, signa
     });
     child.once("close", (code, exitSignal) => {
       cleanup();
-      if (signal.aborted) return reject(abortError(signal));
-      if (code === 0) return resolve();
-      // uv says on stderr why it failed; without stderr fall back to the exit code or signal.
-      const reason = stderr.trim();
-      reject(new Error(reason !== "" ? reason : `${command} exited with code ${code}${exitSignal ? ` (signal ${exitSignal})` : ""}`));
+      const finish = async () => {
+        if (groupPid !== undefined) {
+          killGroup("SIGKILL");
+          await waitForGroupExit(groupPid, GROUP_REAP_TIMEOUT_MS);
+        }
+        if (signal.aborted) return reject(abortError(signal));
+        if (code === 0) return resolve({ stdout, stderr });
+        const fallback = `${command} exited with code ${code}${exitSignal ? ` (signal ${exitSignal})` : ""}`;
+        const reason = options.singleLineError ? extractOneLineError(stderr, fallback) : stderr.trim() || fallback;
+        reject(new Error(reason));
+      };
+      void finish();
     });
   });
+}
+
+async function waitForGroupExit(groupPid: number, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      process.kill(-groupPid, 0);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ESRCH" || code === "EPERM") return;
+      throw error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+async function readPyvenvPythonVersion(realBoardFolder: string): Promise<string | undefined> {
+  const cfgPath = await verifyConfinedPath(realBoardFolder, path.join(PYTHON_ENVIRONMENT, "pyvenv.cfg"));
+  if (cfgPath === undefined) return undefined;
+  const text = await readFile(cfgPath, "utf8").catch(() => "");
+  const match = /^(?:version_info|version)\s*=\s*([0-9]+\.[0-9]+(?:\.[0-9]+)?)/m.exec(text);
+  return match?.[1];
 }
 
 /**

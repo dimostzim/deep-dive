@@ -15,6 +15,7 @@ const FIELD_LABELS: Record<CardRecordField, string> = {
   figure: "Figure or table",
   caption: "Caption",
   code: "Code",
+  packages: "Packages",
   inputFiles: "Input files",
   packageVersions: "Package versions",
   originalFigure: "Original figure",

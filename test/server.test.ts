@@ -387,6 +387,11 @@ class App {
     return this.request(`/api/boards/${encodeURIComponent(boardId)}/cards/${encodeURIComponent(cardId)}/run`, { method: "POST" });
   }
 
+  /** Presses "Stop" on a running or waiting analysis suggestion card. */
+  stopSuggestedAnalysis(boardId: string, cardId: string): Promise<Response> {
+    return this.request(`/api/boards/${encodeURIComponent(boardId)}/cards/${encodeURIComponent(cardId)}/run`, { method: "DELETE" });
+  }
+
   /** Chooses the agent program, model and effort level in the picker. */
   chooseAgentProgram(boardId: string, choice: unknown): Promise<Response> {
     return this.request(`/api/boards/${encodeURIComponent(boardId)}/agent-program-choice`, { method: "PUT", body: JSON.stringify(choice) });
@@ -417,7 +422,7 @@ class App {
     return path.join(this.boardsFolder, boardId, "interaction-log.jsonl");
   }
 
-  async readInteractionLog(boardId: string): Promise<{ time: string; action: string; cardId?: string; text?: string }[]> {
+  async readInteractionLog(boardId: string): Promise<{ time: string; action: string; cardId?: string; text?: string; resultFile?: string }[]> {
     const logText = await readFile(this.interactionLogPath(boardId), "utf8");
     return logText.trimEnd().split("\n").map((line) => JSON.parse(line));
   }
@@ -931,6 +936,11 @@ describe("server with the fake agent program", () => {
     { description: "a paper suggestion card that leads with a fetched key figure image", body: CROP, record: PAPER_SUGGESTION_RECORD, isShown: true },
     { description: "a paper suggestion card that leads with an svg and has an http link", body: "<svg></svg>", record: { ...PAPER_SUGGESTION_RECORD, link: "http://example.org/paper" }, isShown: true },
     { description: "an analysis suggestion card without a link that leads with an svg", body: "<svg></svg>", record: ANALYSIS_SUGGESTION_RECORD, isShown: true },
+    { description: "an analysis suggestion card with runnable code and packages", body: "<svg></svg>", record: { ...ANALYSIS_SUGGESTION_RECORD, code: "print(1)", packages: ["numpy"] }, isShown: true },
+    { description: "an analysis suggestion card with blank code", body: "<svg></svg>", record: { ...ANALYSIS_SUGGESTION_RECORD, code: "   " }, isShown: false },
+    { description: "an analysis suggestion card with an empty package entry", body: "<svg></svg>", record: { ...ANALYSIS_SUGGESTION_RECORD, code: "print(1)", packages: [""] }, isShown: false },
+    { description: "a paper suggestion card that also carries analysis code", body: "<svg></svg>", record: { ...PAPER_SUGGESTION_RECORD, code: "print(1)" }, isShown: false },
+    { description: "a paper suggestion card that also carries analysis packages", body: "<svg></svg>", record: { ...PAPER_SUGGESTION_RECORD, packages: ["numpy"] }, isShown: false },
     { description: "a suggestion card without a reason", body: "<svg></svg>", record: { ...ANALYSIS_SUGGESTION_RECORD, reason: undefined }, isShown: false },
     { description: "a suggestion card with a blank reason", body: "<svg></svg>", record: { ...ANALYSIS_SUGGESTION_RECORD, reason: "  " }, isShown: false },
     { description: "a suggestion card with an empty link", body: "<svg></svg>", record: { ...PAPER_SUGGESTION_RECORD, link: "" }, isShown: false },
@@ -2401,7 +2411,7 @@ describe("server with the fake agent program", () => {
     const board = await createFixedCardsBoard("Suggestion info");
     const byId = new Map((await app.readBoard(board.id)).cards.map((c) => [c.id, c]));
     assert.deepEqual(byId.get("lag-phase-paper")?.suggestion, { kind: "paper", link: "https://example.org/lag-phase" });
-    assert.deepEqual(byId.get("bootstrap-growth-fit")?.suggestion, { kind: "analysis" });
+    assert.deepEqual(byId.get("bootstrap-growth-fit")?.suggestion, { kind: "analysis", analysis: { status: "not-started" } });
     for (const cardId of ["growth-curves", "doubling-times", "doubling-matches-figure"]) {
       assert.equal(Object.hasOwn(byId.get(cardId)!, "suggestion"), false, cardId);
     }
@@ -2421,35 +2431,45 @@ describe("server with the fake agent program", () => {
     assert.deepEqual(app.openedExternalLinks, ["https://example.org/lag-phase"]);
   });
 
-  test("Run on an analysis suggestion card records run-analysis, starts a run, and produces a computed card", async () => {
+  test("Run on an analysis suggestion card runs in the background, triggers a run when done, and replaces the suggestion card with a New computed card", async () => {
     const instructions = keepInstructions(app.agentProgram);
     const board = await createFixedCardsBoard("Run analysis");
-    const before = new Date().toISOString();
-    const response = await app.runSuggestedAnalysis(board.id, "bootstrap-growth-fit");
-    assert.equal(response.status, 201);
-    assert.notEqual(((await response.json()) as BoardReport).run, null);
+    const events = app.readBoardEvents(board.id);
+    try {
+      const before = new Date().toISOString();
+      const response = await app.runSuggestedAnalysis(board.id, "bootstrap-growth-fit");
+      assert.equal(response.status, 201);
+      const started = (await response.json()) as BoardReport;
+      // Starting a background analysis does not start a board run.
+      assert.equal(started.run, null);
+      const startedSuggestion = started.cards.find((c) => c.id === "bootstrap-growth-fit")?.suggestion;
+      assert.equal(startedSuggestion?.kind, "analysis");
+      assert.equal(startedSuggestion.analysis.status, "running");
 
-    const log = await app.readInteractionLog(board.id);
-    assert.deepEqual(log.map(({ action, cardId }) => ({ action, cardId })), [{ action: "run-analysis", cardId: "bootstrap-growth-fit" }]);
-    assert.ok(log[0]!.time >= before);
+      const ended = await app.waitForBoard(events, (b) => b.run === null && b.cards.some((c) => c.id === "bootstrap-growth-fit-result"));
+      const log = await app.readInteractionLog(board.id);
+      assert.deepEqual(log.map(({ action, cardId }) => ({ action, cardId })), [{ action: "analysis-finished", cardId: "bootstrap-growth-fit" }]);
+      assert.ok(log[0]!.time >= before);
+      assert.equal(log[0]!.resultFile, "work/analyses/bootstrap-growth-fit/result.json");
 
-    const ended = await app.waitForRunEnd(board.id);
-    assert.equal(ended.cards[0]?.id, "bootstrap-growth-fit-result");
-    assert.equal(ended.cards[0]?.isNew, true);
-    const record = (await (await app.readCardRecord(board.id, "bootstrap-growth-fit-result")).json()) as CardRecordReport;
-    assert.equal(record.record.kind, "computed");
-    assert.equal(record.lineOfOrigin, "Computed from growth.csv");
-    assert.match(instructions[1]!, /^Every line of the log is new: line 1\./m);
-    assert.match(instructions[1]!, /"run-analysis"/);
+      // The computed card replaces the suggestion card in place and carries "New".
+      assert.ok(!ended.cards.some((c) => c.id === "bootstrap-growth-fit"));
+      const resultCard = ended.cards.find((c) => c.id === "bootstrap-growth-fit-result");
+      assert.ok(resultCard !== undefined);
+      assert.equal(resultCard.isNew, true);
+      const record = (await (await app.readCardRecord(board.id, "bootstrap-growth-fit-result")).json()) as CardRecordReport;
+      assert.equal(record.record.kind, "computed");
+      assert.equal(record.lineOfOrigin, "Computed from growth.csv");
+      assert.match(instructions[1]!, /^Every line of the log is new: line 1\./m);
+      assert.match(instructions[1]!, /"analysis-finished"/);
 
-    // A later run with no new run-analysis request does not keep prioritizing the old request,
-    // whereas pressing Run again prioritizes its result card again.
-    const later = await app.updateBoard(board.id);
-    assert.equal(later.cards[0]?.id, "growth-curves");
-    assert.ok(later.cards.some((c) => c.id === "bootstrap-growth-fit-result"));
-    assert.equal((await app.runSuggestedAnalysis(board.id, "bootstrap-growth-fit")).status, 201);
-    const rerun = await app.waitForRunEnd(board.id);
-    assert.equal(rerun.cards[0]?.id, "bootstrap-growth-fit-result");
+      // A later Update board keeps the computed card (no longer New) and does not resurrect the replaced suggestion card.
+      const later = await app.updateBoard(board.id);
+      assert.ok(!later.cards.some((c) => c.id === "bootstrap-growth-fit"));
+      assert.equal(later.cards.find((c) => c.id === "bootstrap-growth-fit-result")?.isNew, false);
+    } finally {
+      await events.return(undefined);
+    }
   });
 
   test("Run is refused on non-analysis cards, removed cards, and cross-site requests, and writes nothing to the log", async () => {
@@ -3765,7 +3785,7 @@ describe("server with a fake agent program that pauses", () => {
     assert.deepEqual([ended.run, ended.endOfRunMessage, cardsOf(ended)], [null, null, SHOWN_CARDS]);
   });
 
-  test("Add as source and Run during an active run queue one waiting run that sees both the downloaded PDF and the run-analysis action", async () => {
+  test("Add as source and Run during an active run finish cleanly so the waiting run sees both the downloaded PDF and the finished background analysis", async () => {
     const pdfFile = path.join(app.folder, "queued-paper.pdf");
     await writeTinyPaper(pdfFile);
     const pdfBytes = await readFile(pdfFile);
@@ -3799,19 +3819,943 @@ describe("server with a fake agent program that pauses", () => {
       assert.equal(addedBody.sourceName, "queued-paper.pdf");
       assert.equal(addedBody.board.run?.isNextRunWaiting, true);
 
-      const runResponse = await app.runSuggestedAnalysis(board.id, "bootstrap-growth-fit");
-      assert.equal(runResponse.status, 201);
-      assert.equal(((await runResponse.json()) as BoardReport).run?.isNextRunWaiting, true);
+      const events = app.readBoardEvents(board.id);
+      try {
+        const runResponse = await app.runSuggestedAnalysis(board.id, "bootstrap-growth-fit");
+        assert.equal(runResponse.status, 201);
+        // Wait for the background analysis to finish and record analysis-finished while the board run is still held.
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline) {
+          const log = await app.readInteractionLog(board.id).catch(() => []);
+          if (log.some((entry) => entry.action === "analysis-finished" && entry.cardId === "bootstrap-growth-fit")) break;
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
 
-      // Let the held run and the waiting run finish.
-      pauses.letGo();
-      const ended = await app.waitForRunEnd(board.id);
-      assert.ok((await readdir(app.sourcesFolder(board.id))).includes("queued-paper.pdf"));
-      assert.equal(ended.cards[0]?.id, "bootstrap-growth-fit-result");
-      assert.equal(ended.cards[0]?.isNew, true);
+        // Let the held run and the waiting run finish.
+        pauses.letGo();
+        const ended = await app.waitForBoard(events, (b) => b.run === null && b.cards.some((c) => c.id === "bootstrap-growth-fit-result"));
+        assert.ok((await readdir(app.sourcesFolder(board.id))).includes("queued-paper.pdf"));
+        assert.ok(!ended.cards.some((c) => c.id === "bootstrap-growth-fit"));
+        assert.deepEqual(ended.cards.map((c) => c.id), ["lag-phase-paper", "bootstrap-growth-fit-result"]);
+        assert.equal(ended.cards[1]?.isNew, true);
+      } finally {
+        await events.return(undefined);
+      }
     } finally {
       remote.closeAllConnections();
       await new Promise((resolve) => remote.close(resolve));
+    }
+  });
+});
+
+describe("background analyses from suggestion cards", () => {
+  let app: App;
+
+  beforeEach(async () => {
+    app = await App.start();
+    const uvFolder = await mkdtemp(path.join(app.folder, "python-stand-in-uv-"));
+    const uvSource = await readFile(path.join(STAND_IN_UV_FOLDER, "uv"), "utf8");
+    await writeFile(path.join(uvFolder, "real-python"), `#!/bin/sh\nexec /usr/bin/env python3 "$@"\n`, { mode: 0o755 });
+    await writeFile(
+      path.join(uvFolder, "uv"),
+      uvSource.replace(`"$(dirname "$0")/stand-in-python"`, `"$(dirname "$0")/real-python"`),
+      { mode: 0o755 },
+    );
+    app.uvFolders = [uvFolder];
+    await app.restart();
+  });
+
+  afterEach(async () => {
+    await app.stop();
+  });
+
+  function analysisSuggestionCard(id: string, code: string, packages?: string[]): FakeCard {
+    return {
+      id,
+      html: `<!doctype html><html><head><meta name="card-width" content="1"></head><body><svg viewBox="0 0 100 60"></svg><h1>${id}</h1><p>Suggested analysis ${id}.</p></body></html>`,
+      record: {
+        kind: "suggestion",
+        agentProgram: "fake agent program",
+        model: "fake-model",
+        date: "2026-12-08",
+        reason: `Run ${id}.`,
+        code,
+        ...(packages === undefined ? {} : { packages }),
+        followUpQuestion: `What does ${id} show?`,
+      },
+    };
+  }
+
+  /** Python code that writes a ready file, waits until a gate file appears, then writes an output file and prints JSON. */
+  function gatedPythonCode(cardId: string): string {
+    return [
+      "import json, pathlib, time",
+      `ready = pathlib.Path("work/ready-${cardId}")`,
+      `gate = pathlib.Path("work/go-${cardId}")`,
+      "ready.parent.mkdir(parents=True, exist_ok=True)",
+      'ready.write_text("ready\\n", encoding="utf-8")',
+      "while not gate.exists():",
+      "    time.sleep(0.02)",
+      `out = pathlib.Path("work/analyses/${cardId}/summary.json")`,
+      'out.write_text(json.dumps({"card": ' + JSON.stringify(cardId) + ', "ok": True}) + "\\n", encoding="utf-8")',
+      `print("done:${cardId}")`,
+    ].join("\n") + "\n";
+  }
+
+  function analysisStatusOf(board: BoardReport, cardId: string) {
+    const suggestion = board.cards.find((c) => c.id === cardId)?.suggestion;
+    assert.equal(suggestion?.kind, "analysis", `expected ${cardId} to be an analysis suggestion card`);
+    return suggestion.analysis;
+  }
+
+  async function waitForFile(filePath: string, timeoutMs = 5000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (await stat(filePath).then(() => true, () => false)) return;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assert.fail(`timed out waiting for ${filePath}`);
+  }
+
+  async function readAllFailedAnalysisLogs(boardId: string): Promise<FailedAnalysis[]> {
+    const logsFolder = path.join(app.boardsFolder, boardId, "run-logs");
+    const files = (await readdir(logsFolder).catch(() => [])).filter((f) => f.endsWith(".jsonl")).sort();
+    const failed: FailedAnalysis[] = [];
+    for (const file of files) {
+      const content = await readFile(path.join(logsFolder, file), "utf8");
+      for (const line of content.split("\n").filter(Boolean)) {
+        const parsed = JSON.parse(line) as Partial<FailedAnalysis>;
+        if (typeof parsed.failedAnalysis === "string" && typeof parsed.error === "string") {
+          failed.push({ failedAnalysis: parsed.failedAnalysis, error: parsed.error });
+        }
+      }
+    }
+    return failed;
+  }
+
+  test("an analysis works in the background while a board run starts and ends without destroying python/env, then turns into a New computed card replacing the suggestion card", async () => {
+    const cardId = "long-analysis";
+    app.agentProgram.cards = [CARDS[0]!, analysisSuggestionCard(cardId, gatedPythonCode(cardId))];
+    const board = await app.createBoardAndRun("Concurrent run");
+    const boardFolder = path.join(app.boardsFolder, board.id);
+    assert.deepEqual(analysisStatusOf(board, cardId), { status: "not-started" });
+
+    const events = app.readBoardEvents(board.id);
+    try {
+      const runRes = await app.runSuggestedAnalysis(board.id, cardId);
+      assert.equal(runRes.status, 201);
+      const started = (await runRes.json()) as BoardReport;
+      assert.equal(started.run, null);
+      assert.equal(analysisStatusOf(started, cardId).status, "running");
+
+      // Wait until the Python script is actively executing inside python/env.
+      await waitForFile(path.join(boardFolder, `work/ready-${cardId}`));
+      // Clear uv call log so we can verify trimPythonEnvironment does NOT run `venv --clear` during the concurrent board run.
+      const callsFile = path.join(boardFolder, "python", "tmp", "stand-in-uv-calls.txt");
+      await rm(callsFile, { force: true });
+
+      // Start and finish a full board run via a user prompt while the background analysis is still working.
+      assert.equal((await app.sendPrompt(board.id, "focus on strain C")).status, 201);
+      const afterPromptRun = await app.waitForRunEnd(board.id);
+      assert.equal(afterPromptRun.interestProfile, "focus on strain C\n");
+      assert.equal(afterPromptRun.endOfRunMessage, null);
+      assert.equal(analysisStatusOf(afterPromptRun, cardId).status, "running");
+      // trimPythonEnvironment must not have called `venv --clear` while the background analysis was active.
+      const uvCallsDuringAnalysis = (await readFile(callsFile, "utf8").catch(() => "")).trim();
+      assert.equal(uvCallsDuringAnalysis, "");
+
+      // Release the background analysis and wait for the triggered board run to replace the suggestion card.
+      await writeFile(path.join(boardFolder, `work/go-${cardId}`), "go\n");
+      const finished = await app.waitForBoard(events, (b) => b.run === null && b.cards.some((c) => c.id === `${cardId}-result`));
+      assert.ok(!finished.cards.some((c) => c.id === cardId));
+      assert.deepEqual(finished.cards.map((c) => c.id), ["wide-table", `${cardId}-result`]);
+      assert.equal(finished.cards[1]?.isNew, true);
+
+      const resultJson = JSON.parse(await readFile(path.join(boardFolder, `work/analyses/${cardId}/result.json`), "utf8")) as {
+        cardId: string;
+        stdout: string;
+        outputFiles: string[];
+      };
+      assert.equal(resultJson.cardId, cardId);
+      assert.match(resultJson.stdout, new RegExp(`done:${cardId}`));
+      assert.deepEqual(resultJson.outputFiles, [`work/analyses/${cardId}/summary.json`]);
+
+      // Once no background analysis is active, a later board run trims python/env normally again.
+      await rm(callsFile, { force: true });
+      await app.updateBoard(board.id);
+      const uvCallsAfter = (await readFile(callsFile, "utf8").catch(() => "")).trim();
+      assert.match(uvCallsAfter, /venv --clear /);
+    } finally {
+      await events.return(undefined);
+    }
+  });
+
+  test("up to 3 analyses work at the same time on one board; a 4th and 5th wait in FIFO order and start automatically as slots free", async () => {
+    const ids = ["a1", "a2", "a3", "a4", "a5"];
+    app.agentProgram.cards = ids.map((id) => analysisSuggestionCard(id, gatedPythonCode(id)));
+    const board = await app.createBoardAndRun("Concurrency limit");
+    const boardFolder = path.join(app.boardsFolder, board.id);
+    const events = app.readBoardEvents(board.id);
+    try {
+      for (const id of ids) {
+        assert.equal((await app.runSuggestedAnalysis(board.id, id)).status, 201);
+      }
+      // Starting an already-running or already-waiting analysis is refused with 409.
+      assert.equal((await app.runSuggestedAnalysis(board.id, "a1")).status, 409);
+      assert.equal((await app.runSuggestedAnalysis(board.id, "a4")).status, 409);
+
+      const state1 = await app.readBoard(board.id);
+      assert.equal(state1.run, null);
+      assert.equal(analysisStatusOf(state1, "a1").status, "running");
+      assert.equal(analysisStatusOf(state1, "a2").status, "running");
+      assert.equal(analysisStatusOf(state1, "a3").status, "running");
+      assert.deepEqual(analysisStatusOf(state1, "a4"), { status: "waiting" });
+      assert.deepEqual(analysisStatusOf(state1, "a5"), { status: "waiting" });
+
+      // Wait until the first three are actively running, and verify a4/a5 have not started yet.
+      await Promise.all(["a1", "a2", "a3"].map((id) => waitForFile(path.join(boardFolder, `work/ready-${id}`))));
+      assert.equal(await stat(path.join(boardFolder, "work/ready-a4")).then(() => true, () => false), false);
+
+      // Finish a2: a4 (FIFO) starts automatically while a5 keeps waiting.
+      await writeFile(path.join(boardFolder, "work/go-a2"), "go\n");
+      await waitForFile(path.join(boardFolder, "work/ready-a4"));
+      const state2 = await app.waitForBoard(events, (b) => b.cards.some((c) => c.id === "a2-result") && b.run === null);
+      assert.ok(!state2.cards.some((c) => c.id === "a2"));
+      assert.equal(state2.cards.find((c) => c.id === "a2-result")?.isNew, true);
+      assert.equal(analysisStatusOf(state2, "a1").status, "running");
+      assert.equal(analysisStatusOf(state2, "a3").status, "running");
+      assert.equal(analysisStatusOf(state2, "a4").status, "running");
+      assert.deepEqual(analysisStatusOf(state2, "a5"), { status: "waiting" });
+
+      // Finish a1: a5 starts automatically.
+      await writeFile(path.join(boardFolder, "work/go-a1"), "go\n");
+      await waitForFile(path.join(boardFolder, "work/ready-a5"));
+
+      // Finish the remaining three analyses and wait until all five are replaced by computed cards.
+      for (const id of ["a3", "a4", "a5"]) await writeFile(path.join(boardFolder, `work/go-${id}`), "go\n");
+      const allDone = await app.waitForBoard(
+        events,
+        (b) => b.run === null && ids.every((id) => b.cards.some((c) => c.id === `${id}-result`) && !b.cards.some((c) => c.id === id)),
+      );
+      assert.deepEqual(allDone.cards.map((c) => c.id), ids.map((id) => `${id}-result`));
+    } finally {
+      await events.return(undefined);
+    }
+  });
+
+  test("a failed analysis makes no card, writes a failedAnalysis line to run-logs, shows Failed with the reason, and can be re-run", async () => {
+    const failingCode = [
+      "import pathlib",
+      'if not pathlib.Path("work/allow-success").exists():',
+      '    raise ValueError("missing column od600 in growth.csv")',
+      'print("recovered")',
+    ].join("\n") + "\n";
+    app.agentProgram.cards = [
+      analysisSuggestionCard("bad-fit", failingCode),
+      analysisSuggestionCard("missing-pkg", "print(1)\n", ["unavailable-package"]),
+    ];
+    const board = await app.createBoardAndRun("Failed background analysis");
+    const boardFolder = path.join(app.boardsFolder, board.id);
+    const logsFolder = path.join(boardFolder, "run-logs");
+    const initialLogFiles = (await readdir(logsFolder)).filter((f) => f.endsWith(".jsonl")).sort();
+    assert.equal(initialLogFiles.length, 1);
+    const initialRunLogContent = await readFile(path.join(logsFolder, initialLogFiles[0]!), "utf8");
+    const runCount = countRuns(app.agentProgram);
+    const events = app.readBoardEvents(board.id);
+    try {
+      assert.equal((await app.runSuggestedAnalysis(board.id, "bad-fit")).status, 201);
+      const afterFail = await app.waitForBoard(events, (b) => analysisStatusOf(b, "bad-fit").status === "failed");
+      assert.deepEqual(analysisStatusOf(afterFail, "bad-fit"), {
+        status: "failed",
+        reason: "ValueError: missing column od600 in growth.csv",
+      });
+      assert.equal(runCount(), 0);
+      assert.ok(!afterFail.cards.some((c) => c.id === "bad-fit-result"));
+      assert.deepEqual(await readAllFailedAnalysisLogs(board.id), [
+        { failedAnalysis: "bad-fit", error: "ValueError: missing column od600 in growth.csv" },
+      ]);
+      // Item #8: background analysis failure writes its own run-logs file without mutating earlier run logs.
+      assert.equal(await readFile(path.join(logsFolder, initialLogFiles[0]!), "utf8"), initialRunLogContent);
+      const afterFailLogFiles = (await readdir(logsFolder)).filter((f) => f.endsWith(".jsonl")).sort();
+      assert.ok(afterFailLogFiles.some((f) => f.includes("-analysis-bad-fit.jsonl")), `expected separate analysis log in ${afterFailLogFiles}`);
+
+      // A package installation failure during setup also marks the card Failed and logs failedAnalysis.
+      assert.equal((await app.runSuggestedAnalysis(board.id, "missing-pkg")).status, 201);
+      const afterPkgFail = await app.waitForBoard(events, (b) => analysisStatusOf(b, "missing-pkg").status === "failed");
+      const pkgStatus = analysisStatusOf(afterPkgFail, "missing-pkg");
+      assert.equal(pkgStatus.status, "failed");
+      assert.match(pkgStatus.reason, /unavailable-package was not found/);
+      assert.equal((await readAllFailedAnalysisLogs(board.id)).length, 2);
+      assert.equal(await readFile(path.join(logsFolder, initialLogFiles[0]!), "utf8"), initialRunLogContent);
+      const afterPkgLogFiles = (await readdir(logsFolder)).filter((f) => f.endsWith(".jsonl")).sort();
+      assert.ok(afterPkgLogFiles.some((f) => f.includes("-analysis-missing-pkg.jsonl")));
+
+      // Re-running a failed analysis after fixing the data succeeds and replaces the suggestion card.
+      await mkdir(path.join(boardFolder, "work"), { recursive: true });
+      await writeFile(path.join(boardFolder, "work/allow-success"), "ok\n");
+      assert.equal((await app.runSuggestedAnalysis(board.id, "bad-fit")).status, 201);
+      const recovered = await app.waitForBoard(events, (b) => b.run === null && b.cards.some((c) => c.id === "bad-fit-result"));
+      assert.ok(!recovered.cards.some((c) => c.id === "bad-fit"));
+      assert.equal(recovered.cards.find((c) => c.id === "bad-fit-result")?.isNew, true);
+    } finally {
+      await events.return(undefined);
+    }
+  });
+
+  test("stopping a running or waiting analysis kills its process group, resets to Not started with no failure log, and starts the next waiting analysis", async () => {
+    const childSpawningCode = (cardId: string, sleepSeconds: number) =>
+      [
+        "import pathlib, subprocess, time",
+        `proc = subprocess.Popen(["sleep", "${sleepSeconds}"])`,
+        `ready = pathlib.Path("work/ready-${cardId}")`,
+        "ready.parent.mkdir(parents=True, exist_ok=True)",
+        'ready.write_text("ready\\n", encoding="utf-8")',
+        "proc.wait()",
+      ].join("\n") + "\n";
+
+    app.agentProgram.cards = [
+      analysisSuggestionCard("s1", childSpawningCode("s1", 3721)),
+      analysisSuggestionCard("s2", childSpawningCode("s2", 3722)),
+      analysisSuggestionCard("s3", gatedPythonCode("s3")),
+      analysisSuggestionCard("s4", gatedPythonCode("s4")),
+    ];
+    const board = await app.createBoardAndRun("Stop analyses");
+    const boardFolder = path.join(app.boardsFolder, board.id);
+    for (const id of ["s1", "s2", "s3", "s4"]) {
+      assert.equal((await app.runSuggestedAnalysis(board.id, id)).status, 201);
+    }
+    await Promise.all(["s1", "s2", "s3"].map((id) => waitForFile(path.join(boardFolder, `work/ready-${id}`))));
+    assert.ok(countProcessesRunning("sleep 3721") > 0);
+    assert.ok(countProcessesRunning("sleep 3722") > 0);
+    assert.deepEqual(analysisStatusOf(await app.readBoard(board.id), "s4"), { status: "waiting" });
+
+    // Cross-site DELETE is refused.
+    const fromCard = { method: "DELETE", headers: { "sec-fetch-site": "cross-site" } };
+    assert.equal((await app.request(`/api/boards/${board.id}/cards/s1/run`, fromCard)).status, 403);
+
+    // Stopping a waiting analysis cancels it immediately.
+    const stopWaiting = await app.stopSuggestedAnalysis(board.id, "s4");
+    assert.equal(stopWaiting.status, 200);
+    assert.deepEqual(analysisStatusOf((await stopWaiting.json()) as BoardReport, "s4"), { status: "not-started" });
+
+    // Re-queue s4 so it waits behind s1..s3, then stop s1 while running and verify SSE emits the transition.
+    assert.equal((await app.runSuggestedAnalysis(board.id, "s4")).status, 201);
+    assert.deepEqual(analysisStatusOf(await app.readBoard(board.id), "s4"), { status: "waiting" });
+
+    const events = app.readBoardEvents(board.id);
+    try {
+      await app.waitForBoard(events, (b) => analysisStatusOf(b, "s1").status === "running");
+      const startedStop = Date.now();
+      const stopRunning = await app.stopSuggestedAnalysis(board.id, "s1");
+      assert.equal(stopRunning.status, 200);
+      assert.ok(Date.now() - startedStop < 3000, `stopping s1 took ${Date.now() - startedStop} ms`);
+      const afterStopS1 = (await stopRunning.json()) as BoardReport;
+      assert.deepEqual(analysisStatusOf(afterStopS1, "s1"), { status: "not-started" });
+      assert.equal(analysisStatusOf(afterStopS1, "s4").status, "running");
+      const streamedStop = await app.waitForBoard(
+        events,
+        (b) => analysisStatusOf(b, "s1").status === "not-started" && analysisStatusOf(b, "s4").status === "running",
+      );
+      assert.deepEqual(analysisStatusOf(streamedStop, "s1"), { status: "not-started" });
+      assert.equal(countProcessesRunning("sleep 3721"), 0);
+      assert.deepEqual(await readAllFailedAnalysisLogs(board.id), []);
+    } finally {
+      await events.return(undefined);
+    }
+
+    // Giving thumbs-down to a running analysis also stops its process group cleanly.
+    await app.actOnCard(board.id, "s2", "thumbs-down");
+    assert.equal(countProcessesRunning("sleep 3722"), 0);
+
+    // Stopping an already idle card is idempotent.
+    assert.equal((await app.stopSuggestedAnalysis(board.id, "s1")).status, 200);
+    // Clean up remaining active analyses.
+    await app.stopSuggestedAnalysis(board.id, "s3");
+    await app.stopSuggestedAnalysis(board.id, "s4");
+  });
+
+  test("closing the server stops all running and waiting analyses with no orphan processes, and reopening shows Not started", async () => {
+    const childSpawningCode = (cardId: string, sleepSeconds: number) =>
+      [
+        "import pathlib, subprocess",
+        `proc = subprocess.Popen(["sleep", "${sleepSeconds}"])`,
+        `ready = pathlib.Path("work/ready-${cardId}")`,
+        "ready.parent.mkdir(parents=True, exist_ok=True)",
+        'ready.write_text("ready\\n", encoding="utf-8")',
+        "proc.wait()",
+      ].join("\n") + "\n";
+
+    app.agentProgram.cards = [
+      analysisSuggestionCard("c1", childSpawningCode("c1", 3723)),
+      analysisSuggestionCard("c2", childSpawningCode("c2", 3724)),
+      analysisSuggestionCard("c3", gatedPythonCode("c3")),
+      analysisSuggestionCard("c4", gatedPythonCode("c4")),
+    ];
+    const board = await app.createBoardAndRun("Close stops analyses");
+    const boardFolder = path.join(app.boardsFolder, board.id);
+    for (const id of ["c1", "c2", "c3", "c4"]) {
+      assert.equal((await app.runSuggestedAnalysis(board.id, id)).status, 201);
+    }
+    await Promise.all(["c1", "c2", "c3"].map((id) => waitForFile(path.join(boardFolder, `work/ready-${id}`))));
+    assert.ok(countProcessesRunning("sleep 3723") > 0);
+    assert.ok(countProcessesRunning("sleep 3724") > 0);
+
+    const closeStart = Date.now();
+    await app.restart();
+    assert.ok(Date.now() - closeStart < 3000, `closing and restarting took ${Date.now() - closeStart} ms`);
+    assert.equal(countProcessesRunning("sleep 3723"), 0);
+    assert.equal(countProcessesRunning("sleep 3724"), 0);
+
+    const reopened = await app.readBoard(board.id);
+    for (const id of ["c1", "c2", "c3", "c4"]) {
+      assert.deepEqual(analysisStatusOf(reopened, id), { status: "not-started" });
+    }
+    assert.deepEqual(await readAllFailedAnalysisLogs(board.id), []);
+  });
+
+  test("sandbox blocks writes outside the board folder and to the app Pythons folder, while allowing writes in the board folder and package cache", async () => {
+    const outsideTarget = path.join(app.folder, "outside-escape.txt");
+    const pythonsTarget = path.join(app.dataFolder, "python", "python-escape.txt");
+    const cacheTarget = path.join(app.packageCacheFolder, "cache-allowed.txt");
+
+    const writeCode = (targetPath: string) =>
+      `import pathlib\npathlib.Path(${JSON.stringify(targetPath)}).write_text("x\\n", encoding="utf-8")\n`;
+    const allowedCode = [
+      "import pathlib",
+      `pathlib.Path(${JSON.stringify(cacheTarget)}).write_text("cached\\n", encoding="utf-8")`,
+      'pathlib.Path("work/analyses/allowed-write/board-ok.txt").write_text("ok\\n", encoding="utf-8")',
+      'print("sandbox ok")',
+    ].join("\n") + "\n";
+
+    app.agentProgram.cards = [
+      analysisSuggestionCard("escape-outside", writeCode(outsideTarget)),
+      analysisSuggestionCard("escape-pythons", writeCode(pythonsTarget)),
+      analysisSuggestionCard("allowed-write", allowedCode),
+    ];
+    const board = await app.createBoardAndRun("Sandbox boundary");
+    const events = app.readBoardEvents(board.id);
+    try {
+      assert.equal((await app.runSuggestedAnalysis(board.id, "escape-outside")).status, 201);
+      const afterOutside = await app.waitForBoard(events, (b) => analysisStatusOf(b, "escape-outside").status === "failed");
+      const outsideStatus = analysisStatusOf(afterOutside, "escape-outside");
+      assert.equal(outsideStatus.status, "failed");
+      assert.match(outsideStatus.reason, /PermissionError|Operation not permitted/i);
+      assert.equal(await stat(outsideTarget).then(() => true, () => false), false);
+
+      assert.equal((await app.runSuggestedAnalysis(board.id, "escape-pythons")).status, 201);
+      const afterPythons = await app.waitForBoard(events, (b) => analysisStatusOf(b, "escape-pythons").status === "failed");
+      const pythonsStatus = analysisStatusOf(afterPythons, "escape-pythons");
+      assert.equal(pythonsStatus.status, "failed");
+      assert.match(pythonsStatus.reason, /PermissionError|Operation not permitted/i);
+      assert.equal(await stat(pythonsTarget).then(() => true, () => false), false);
+
+      assert.equal((await app.runSuggestedAnalysis(board.id, "allowed-write")).status, 201);
+      const afterAllowed = await app.waitForBoard(events, (b) => b.run === null && b.cards.some((c) => c.id === "allowed-write-result"));
+      assert.ok(!afterAllowed.cards.some((c) => c.id === "allowed-write"));
+      assert.equal(await readFile(cacheTarget, "utf8"), "cached\n");
+      assert.equal(await readFile(path.join(app.boardsFolder, board.id, "work/analyses/allowed-write/board-ok.txt"), "utf8"), "ok\n");
+    } finally {
+      await events.return(undefined);
+    }
+  });
+
+  test("an older analysis suggestion card without code and an analysis with unsafe package specs are refused with 400", async () => {
+    const noCodeCard: FakeCard = {
+      id: "legacy-analysis",
+      html: `<!doctype html><html><head><meta name="card-width" content="1"></head><body><svg viewBox="0 0 100 60"></svg><h1>Legacy</h1><p>No code.</p></body></html>`,
+      record: {
+        kind: "suggestion",
+        agentProgram: "fake agent program",
+        model: "fake-model",
+        date: "2026-12-08",
+        reason: "Older suggestion card without runnable code.",
+        followUpQuestion: "Why?",
+      },
+    };
+    const unsafePkgCard = analysisSuggestionCard("unsafe-pkg", "print(1)\n", ["-r/etc/hosts"]);
+    app.agentProgram.cards = [noCodeCard, unsafePkgCard];
+    const board = await app.createBoardAndRun("Validation");
+    assert.deepEqual(analysisStatusOf(board, "legacy-analysis"), { status: "not-started" });
+
+    const noCodeRes = await app.runSuggestedAnalysis(board.id, "legacy-analysis");
+    assert.equal(noCodeRes.status, 400);
+    assert.match(((await noCodeRes.json()) as { error: string }).error, /no Python code/i);
+
+    const unsafeRes = await app.runSuggestedAnalysis(board.id, "unsafe-pkg");
+    assert.equal(unsafeRes.status, 400);
+    assert.match(((await unsafeRes.json()) as { error: string }).error, /not a valid Python package/i);
+  });
+
+  test("symlink replacement on work/analyses or run-logs before or after an analysis never reads, writes, or deletes outside the board folder", async () => {
+    const outsideDir = await mkdtemp(path.join(app.folder, "outside-confinement-"));
+    const sentinel = path.join(outsideDir, "sentinel.txt");
+    await writeFile(sentinel, "do-not-touch\n");
+
+    const swapAfterCode = [
+      "import os, pathlib, shutil",
+      'target = pathlib.Path("work/analyses/swap-after")',
+      "shutil.rmtree(target)",
+      `os.symlink(${JSON.stringify(outsideDir)}, target)`,
+      'print("swapped")',
+    ].join("\n") + "\n";
+
+    const linkOutputCode = [
+      "import os, pathlib",
+      'pathlib.Path("work/analyses/link-output/real.txt").write_text("ok\\n", encoding="utf-8")',
+      `os.symlink(${JSON.stringify(sentinel)}, "work/analyses/link-output/escaped.txt")`,
+      'print("linked")',
+    ].join("\n") + "\n";
+
+    app.agentProgram.cards = [
+      analysisSuggestionCard("pre-symlink", 'print("should not run")\n'),
+      analysisSuggestionCard("swap-after", swapAfterCode),
+      analysisSuggestionCard("link-output", linkOutputCode),
+      analysisSuggestionCard("log-symlink", 'raise RuntimeError("boom")\n'),
+    ];
+    const board = await app.createBoardAndRun("Symlink confinement");
+    const boardFolder = path.join(app.boardsFolder, board.id);
+    const events = app.readBoardEvents(board.id);
+    try {
+      // (a) Symlink placed at work/analyses/pre-symlink BEFORE analysis starts.
+      await mkdir(path.join(boardFolder, "work", "analyses"), { recursive: true });
+      await symlink(outsideDir, path.join(boardFolder, "work", "analyses", "pre-symlink"));
+      assert.equal((await app.runSuggestedAnalysis(board.id, "pre-symlink")).status, 201);
+      const afterPre = await app.waitForBoard(events, (b) => analysisStatusOf(b, "pre-symlink").status === "failed");
+      assert.equal(analysisStatusOf(afterPre, "pre-symlink").status, "failed");
+      assert.equal(await readFile(sentinel, "utf8"), "do-not-touch\n");
+      assert.deepEqual(await readdir(outsideDir), ["sentinel.txt"]);
+
+      // (b) Analysis replaces its own output folder with a symlink to outsideDir before exiting 0.
+      assert.equal((await app.runSuggestedAnalysis(board.id, "swap-after")).status, 201);
+      const afterSwap = await app.waitForBoard(events, (b) => analysisStatusOf(b, "swap-after").status === "failed");
+      assert.equal(analysisStatusOf(afterSwap, "swap-after").status, "failed");
+      assert.equal(await readFile(sentinel, "utf8"), "do-not-touch\n");
+      assert.deepEqual(await readdir(outsideDir), ["sentinel.txt"]);
+
+      // (c) Symlinked file inside work/analyses/link-output is skipped by listConfinedFiles while real outputs succeed.
+      assert.equal((await app.runSuggestedAnalysis(board.id, "link-output")).status, 201);
+      await app.waitForBoard(events, (b) => b.run === null && b.cards.some((c) => c.id === "link-output-result"));
+      const linkResult = JSON.parse(await readFile(path.join(boardFolder, "work/analyses/link-output/result.json"), "utf8")) as {
+        outputFiles: string[];
+      };
+      assert.deepEqual(linkResult.outputFiles, ["work/analyses/link-output/real.txt"]);
+
+      // (d) Symlink placed at run-logs/ refuses to write failure logs outside the board folder.
+      await rm(path.join(boardFolder, "run-logs"), { recursive: true, force: true });
+      await symlink(outsideDir, path.join(boardFolder, "run-logs"));
+      assert.equal((await app.runSuggestedAnalysis(board.id, "log-symlink")).status, 201);
+      const afterLogSymlink = await app.waitForBoard(events, (b) => analysisStatusOf(b, "log-symlink").status === "failed");
+      assert.equal(analysisStatusOf(afterLogSymlink, "log-symlink").status, "failed");
+      assert.deepEqual(await readdir(outsideDir), ["sentinel.txt"]);
+    } finally {
+      await events.return(undefined);
+    }
+  });
+
+  test("analysis subprocesses cannot escape via setsid or setpgid, os.system still works, and lingering children are reaped on normal exit and Stop", async () => {
+    const detachCheckCode = [
+      "import os, subprocess, sys",
+      "def expect_eperm(name, fn):",
+      "    try:",
+      "        fn()",
+      "    except PermissionError:",
+      "        return",
+      '    raise AssertionError(f"{name} unexpectedly succeeded")',
+      'expect_eperm("setsid", os.setsid)',
+      'expect_eperm("setpgid", lambda: os.setpgid(0, 0))',
+      'expect_eperm("start_new_session", lambda: subprocess.Popen(["/bin/echo", "x"], start_new_session=True))',
+      'assert os.system("true") == 0',
+      'r = subprocess.run(["/bin/echo", "normal-ok"], capture_output=True, text=True, check=True)',
+      'assert r.stdout.strip() == "normal-ok"',
+      'subprocess.Popen(["sleep", "3725"])',
+      'print("detach-confined-ok")',
+    ].join("\n") + "\n";
+
+    const stubbornChildCode = [
+      "import os, pathlib, signal, subprocess",
+      "signal.signal(signal.SIGTERM, signal.SIG_IGN)",
+      'p = subprocess.Popen(["sleep", "3726"])',
+      'pathlib.Path("work/ready-stubborn").parent.mkdir(parents=True, exist_ok=True)',
+      'pathlib.Path("work/ready-stubborn").write_text("ready\\n", encoding="utf-8")',
+      "p.wait()",
+    ].join("\n") + "\n";
+
+    app.agentProgram.cards = [
+      analysisSuggestionCard("detach-check", detachCheckCode),
+      analysisSuggestionCard("stubborn", stubbornChildCode),
+    ];
+    const board = await app.createBoardAndRun("Process lifetime");
+    const boardFolder = path.join(app.boardsFolder, board.id);
+    const events = app.readBoardEvents(board.id);
+    try {
+      // Normal exit: setsid/setpgid/posix_spawn are blocked by kernel sandbox, and lingering sleep 3725 is reaped on exit.
+      assert.equal((await app.runSuggestedAnalysis(board.id, "detach-check")).status, 201);
+      const afterDetach = await app.waitForBoard(events, (b) => b.run === null && b.cards.some((c) => c.id === "detach-check-result"));
+      assert.ok(!afterDetach.cards.some((c) => c.id === "detach-check"));
+      assert.equal(countProcessesRunning("sleep 3725"), 0);
+
+      // Stubborn SIGTERM-ignoring process + child: Stop kills the whole process group with SIGKILL.
+      assert.equal((await app.runSuggestedAnalysis(board.id, "stubborn")).status, 201);
+      await waitForFile(path.join(boardFolder, "work/ready-stubborn"));
+      assert.ok(countProcessesRunning("sleep 3726") > 0);
+      assert.equal((await app.stopSuggestedAnalysis(board.id, "stubborn")).status, 200);
+      assert.equal(countProcessesRunning("sleep 3726"), 0);
+    } finally {
+      await events.return(undefined);
+    }
+  });
+
+  test("python/env is protected against venv --clear, pip uninstall, and conflicting installs while a background analysis works, and result.json records environmentVersions", async () => {
+    const guardDir = path.join(app.dataFolder, "python", ".active-analyses");
+    const analysisACode = [
+      "import pathlib, time",
+      `guard_dir = pathlib.Path(${JSON.stringify(guardDir)})`,
+      "guards = list(guard_dir.iterdir())",
+      "assert len(guards) >= 1, 'expected active analysis guard file'",
+      "try:",
+      "    guards[0].unlink()",
+      "    raise AssertionError('analysis unexpectedly deleted active guard file')",
+      "except PermissionError:",
+      "    pass",
+      'pathlib.Path("work/ready-env-a").parent.mkdir(parents=True, exist_ok=True)',
+      'pathlib.Path("work/ready-env-a").write_text("ready\\n", encoding="utf-8")',
+      'while not pathlib.Path("work/go-env-a").exists():',
+      "    time.sleep(0.02)",
+      'print("env-a-done")',
+    ].join("\n") + "\n";
+
+    const instructions = keepInstructions(app.agentProgram);
+    app.agentProgram.cards = [
+      analysisSuggestionCard("env-a", analysisACode, ["numpy==2.5.5"]),
+      analysisSuggestionCard("env-conflict", 'print("should-not-run")\n', ["numpy==1.26.0"]),
+      analysisSuggestionCard("env-compat", 'print("compat-ok")\n', ["scipy==1.14.0"]),
+    ];
+    const board = await app.createBoardAndRun("Env protection");
+    const boardFolder = path.join(app.boardsFolder, board.id);
+    assert.match(instructions[0]!, /While any background analysis is working on this board/);
+    assert.match(instructions[0]!, /environmentVersions/);
+
+    const events = app.readBoardEvents(board.id);
+    try {
+      // Start analysis A with numpy==2.5.5 and wait until it is executing inside python/env.
+      assert.equal((await app.runSuggestedAnalysis(board.id, "env-a")).status, 201);
+      await waitForFile(path.join(boardFolder, "work/ready-env-a"));
+
+      // Simulate an agent run trying to destroy or mutate python/env via python/uv.
+      const boardUv = path.join(boardFolder, "python", "uv");
+      for (const badArgs of [
+        ["venv", "--clear"],
+        ["venv"],
+        ["pip", "uninstall", "numpy"],
+        ["pip", "install", "--upgrade", "numpy"],
+        ["pip", "install", "--reinstall", "numpy"],
+        ["pip", "install", "--exact", "numpy"],
+        ["pip", "install", "numpy==1.26.0"],
+      ]) {
+        const result = await promisify(execFile)(boardUv, badArgs, { cwd: boardFolder }).then(
+          () => ({ code: 0, stderr: "" }),
+          (err: NodeJS.ErrnoException & { code?: number; stderr?: string }) => ({ code: err.code ?? 1, stderr: String(err.stderr ?? "") }),
+        );
+        assert.notEqual(result.code, 0, `expected python/uv ${badArgs.join(" ")} to fail while env-a is active`);
+      }
+
+      // A second background analysis requesting a conflicting version of numpy fails while numpy==2.5.5 stays intact.
+      assert.equal((await app.runSuggestedAnalysis(board.id, "env-conflict")).status, 201);
+      const afterConflict = await app.waitForBoard(events, (b) => analysisStatusOf(b, "env-conflict").status === "failed");
+      const conflictState = analysisStatusOf(afterConflict, "env-conflict");
+      assert.equal(conflictState.status, "failed");
+      assert.match(conflictState.reason, /constraint|conflict/i);
+
+      // An additive compatible package install succeeds concurrently alongside env-a.
+      assert.equal((await app.runSuggestedAnalysis(board.id, "env-compat")).status, 201);
+      await app.waitForBoard(events, (b) => b.run === null && b.cards.some((c) => c.id === "env-compat-result"));
+      const installed = await readFile(path.join(boardFolder, "python", "env", "installed-packages.txt"), "utf8");
+      assert.match(installed, /^numpy==2\.5\.5$/m);
+      assert.match(installed, /^scipy==1\.14\.0$/m);
+
+      // Release env-a; result.json captures environmentVersions (Item #6) and guard is removed after completion.
+      await writeFile(path.join(boardFolder, "work/go-env-a"), "go\n");
+      await app.waitForBoard(events, (b) => b.run === null && b.cards.some((c) => c.id === "env-a-result"));
+
+      const resultJson = JSON.parse(await readFile(path.join(boardFolder, "work/analyses/env-a/result.json"), "utf8")) as {
+        environmentVersions: Record<string, string>;
+      };
+      assert.match(resultJson.environmentVersions.python ?? "", /^3\./);
+      assert.equal(resultJson.environmentVersions.numpy, "2.5.5");
+      assert.equal(resultJson.environmentVersions.scipy, "1.14.0");
+      const cardRecord = JSON.parse(await readFile(path.join(boardFolder, "cards/env-a-result.json"), "utf8")) as {
+        packageVersions: Record<string, string>;
+      };
+      assert.equal(cardRecord.packageVersions.numpy, "2.5.5");
+
+      // After all analyses finish, active guard file is gone and python/uv venv --clear works again.
+      const remainingGuards = (await readdir(guardDir).catch(() => [])).length;
+      assert.equal(remainingGuards, 0);
+      await promisify(execFile)(boardUv, ["venv", "--clear"], { cwd: boardFolder });
+    } finally {
+      await events.return(undefined);
+    }
+  });
+
+  test("a board run finishes promptly while a background analysis is blocked in a slow package install", async () => {
+    app.agentProgram.cards = [
+      CARDS[0]!,
+      analysisSuggestionCard("slow-install", 'print("done")\n', ["stalled-package-8"]),
+    ];
+    const board = await app.createBoardAndRun("No wait on pip install");
+    assert.equal((await app.runSuggestedAnalysis(board.id, "slow-install")).status, 201);
+    // Give prepareForAnalysis a moment to enter `uv pip install stalled-package-8`.
+    await new Promise((resolve) => setTimeout(resolve, 250));
+
+    const promptStart = Date.now();
+    assert.equal((await app.sendPrompt(board.id, "fast prompt during install")).status, 201);
+    const afterPrompt = await app.waitForRunEnd(board.id);
+    const elapsedMs = Date.now() - promptStart;
+    assert.equal(afterPrompt.interestProfile, "fast prompt during install\n");
+    assert.ok(elapsedMs < 3000, `board run waited ${elapsedMs} ms during slow package install`);
+
+    // Clean up the stalled analysis immediately.
+    assert.equal((await app.stopSuggestedAnalysis(board.id, "slow-install")).status, 200);
+  });
+
+  test("case-mismatched card ids are rejected, removing or changing a card stops or drops its analysis, and FakeAgentProgram enforces log bounds and path containment", async () => {
+    app.agentProgram.cards = [
+      analysisSuggestionCard("slow-a", gatedPythonCode("slow-a")),
+      analysisSuggestionCard("edit-code", gatedPythonCode("edit-code")),
+      analysisSuggestionCard("slot-3", gatedPythonCode("slot-3")),
+      analysisSuggestionCard("wait-drop", gatedPythonCode("wait-drop")),
+    ];
+    const board = await app.createBoardAndRun("Live validation");
+    const boardFolder = path.join(app.boardsFolder, board.id);
+    const events = app.readBoardEvents(board.id);
+    try {
+      // Exact case-sensitive card id check (APFS case-insensitivity must not allow SLOW-A to duplicate slow-a).
+      assert.equal((await app.runSuggestedAnalysis(board.id, "SLOW-A")).status, 404);
+
+      for (const id of ["slow-a", "edit-code", "slot-3", "wait-drop"]) {
+        assert.equal((await app.runSuggestedAnalysis(board.id, id)).status, 201);
+      }
+      await Promise.all(["slow-a", "edit-code", "slot-3"].map((id) => waitForFile(path.join(boardFolder, `work/ready-${id}`))));
+      assert.deepEqual(analysisStatusOf(await app.readBoard(board.id), "wait-drop"), { status: "waiting" });
+
+      // Remove wait-drop's files before it gets a slot, and mutate edit-code's code while it runs.
+      await rm(path.join(boardFolder, "cards/wait-drop.html"), { force: true });
+      await rm(path.join(boardFolder, "cards/wait-drop.json"), { force: true });
+      const editRecordPath = path.join(boardFolder, "cards/edit-code.json");
+      const editRecord = JSON.parse(await readFile(editRecordPath, "utf8")) as Record<string, unknown>;
+      editRecord.code = 'print("different code")\n';
+      await writeFile(editRecordPath, JSON.stringify(editRecord, null, 2) + "\n");
+
+      // Have a board run remove slow-a (simulating replacement by a board run, not thumbs-down) -> reconciler stops slow-a!
+      app.agentProgram.cards = [
+        analysisSuggestionCard("edit-code", 'print("different code")\n'),
+        analysisSuggestionCard("slot-3", gatedPythonCode("slot-3")),
+      ];
+      await rm(path.join(boardFolder, "cards/slow-a.html"), { force: true });
+      await rm(path.join(boardFolder, "cards/slow-a.json"), { force: true });
+      await app.updateBoard(board.id);
+
+      // wait-drop must never have started after slow-a was stopped/dropped.
+      assert.equal(await stat(path.join(boardFolder, "work/ready-wait-drop")).then(() => true, () => false), false);
+
+      // Finish edit-code: because its code changed, analysis-finished must NOT be recorded for it.
+      await writeFile(path.join(boardFolder, "work/go-edit-code"), "go\n");
+      await app.waitForBoard(events, (b) => analysisStatusOf(b, "edit-code").status === "not-started");
+      const logAfter = await app.readInteractionLog(board.id).catch(() => []);
+      assert.ok(!logAfter.some((entry) => entry.action === "analysis-finished" && entry.cardId === "edit-code"));
+      assert.ok(!logAfter.some((entry) => entry.action === "analysis-finished" && entry.cardId === "slow-a"));
+
+      // Item #12: FakeAgentProgram ignores tampered analysis-finished entries pointing outside work/analyses/<id>/.
+      const outsideSecret = path.join(app.folder, "outside-secret.json");
+      await writeFile(outsideSecret, JSON.stringify({ stdout: "LEAKED_SECRET" }));
+      await appendFile(
+        path.join(boardFolder, "interaction-log.jsonl"),
+        JSON.stringify({ time: new Date().toISOString(), action: "analysis-finished", cardId: "../escape", resultFile: "../outside-secret.json" }) +
+          "\n" +
+          JSON.stringify({ time: new Date().toISOString(), action: "analysis-finished", cardId: "edit-code", resultFile: "../outside-secret.json" }) +
+          "\n",
+      );
+      await mkdir(path.join(boardFolder, "work/analyses/edit-code"), { recursive: true });
+      await rm(path.join(boardFolder, "work/analyses/edit-code/result.json"), { force: true });
+      await symlink(outsideSecret, path.join(boardFolder, "work/analyses/edit-code/result.json"));
+      await appendFile(
+        path.join(boardFolder, "interaction-log.jsonl"),
+        JSON.stringify({ time: new Date().toISOString(), action: "analysis-finished", cardId: "edit-code", resultFile: "work/analyses/edit-code/result.json" }) + "\n",
+      );
+      const afterTamper = await app.updateBoard(board.id);
+      assert.ok(!afterTamper.cards.some((c) => c.id === "edit-code-result"));
+      assert.ok(!afterTamper.cards.some((c) => c.id === "../escape-result"));
+
+      await app.stopSuggestedAnalysis(board.id, "slot-3");
+    } finally {
+      await events.return(undefined);
+    }
+  });
+});
+
+describe("background analysis durable pending state and conversion failures", () => {
+  let app: App;
+  let pauses: Pauses;
+
+  beforeEach(async () => {
+    pauses = new Pauses();
+    app = await App.start(pauses.pause);
+    const uvFolder = await mkdtemp(path.join(app.folder, "python-stand-in-uv-"));
+    const uvSource = await readFile(path.join(STAND_IN_UV_FOLDER, "uv"), "utf8");
+    await writeFile(path.join(uvFolder, "real-python"), `#!/bin/sh\nexec /usr/bin/env python3 "$@"\n`, { mode: 0o755 });
+    await writeFile(
+      path.join(uvFolder, "uv"),
+      uvSource.replace(`"$(dirname "$0")/stand-in-python"`, `"$(dirname "$0")/real-python"`),
+      { mode: 0o755 },
+    );
+    app.uvFolders = [uvFolder];
+    await app.restart();
+  });
+
+  afterEach(async () => {
+    pauses.letGo();
+    await app.stop();
+  });
+
+  function suggestionCard(id: string, code: string): FakeCard {
+    return {
+      id,
+      html: `<!doctype html><html><head><meta name="card-width" content="1"></head><body><svg viewBox="0 0 100 60"></svg><h1>${id}</h1><p>Suggested analysis ${id}.</p></body></html>`,
+      record: {
+        kind: "suggestion",
+        agentProgram: "fake agent program",
+        model: "fake-model",
+        date: "2026-12-08",
+        reason: `Run ${id}.`,
+        code,
+        followUpQuestion: `What does ${id} show?`,
+      },
+    };
+  }
+
+  function analysisStatusOf(board: BoardReport, cardId: string) {
+    const suggestion = board.cards.find((c) => c.id === cardId)?.suggestion;
+    assert.equal(suggestion?.kind, "analysis", `expected ${cardId} to be an analysis suggestion card`);
+    return suggestion.analysis;
+  }
+
+  test("finished analysis stays Waiting for result card across stopped runs and restart, refuses Run with 409, and transitions to Failed if a run makes no card", async () => {
+    const cardId = "pending-fit";
+    const fastCode = [
+      "import pathlib",
+      `pathlib.Path("work/analyses/${cardId}/out.txt").write_text("precious-output\\n", encoding="utf-8")`,
+      'print("fit-complete")',
+    ].join("\n") + "\n";
+
+    app.agentProgram.cards = [CARDS[0]!, suggestionCard(cardId, fastCode)];
+    pauses.letGo();
+    const board = await app.createBoardAndRun("Durable pending");
+    const boardFolder = path.join(app.boardsFolder, board.id);
+    const events = app.readBoardEvents(board.id);
+    try {
+      // Hold the conversion run so we can inspect Waiting for result card.
+      pauses.holdAgain();
+      assert.equal((await app.runSuggestedAnalysis(board.id, cardId)).status, 201);
+      const pending = await app.waitForBoard(events, (b) => analysisStatusOf(b, cardId).status === "waiting-for-result-card");
+      assert.deepEqual(analysisStatusOf(pending, cardId), { status: "waiting-for-result-card" });
+      await pauses.waitUntilHeld();
+
+      // Re-running while Waiting for result card is refused with 409 and does NOT clear outputs.
+      assert.equal((await app.runSuggestedAnalysis(board.id, cardId)).status, 409);
+      assert.equal(await readFile(path.join(boardFolder, `work/analyses/${cardId}/out.txt`), "utf8"), "precious-output\n");
+
+      // Stopping the conversion run keeps the durable Waiting for result card state.
+      const afterStop = await app.stopRun(board.id);
+      assert.deepEqual(analysisStatusOf(afterStop, cardId), { status: "waiting-for-result-card" });
+
+      // Restarting the server preserves Waiting for result card and still refuses 409.
+      await events.return(undefined);
+      await app.restart();
+      const afterRestart = await app.readBoard(board.id);
+      assert.deepEqual(analysisStatusOf(afterRestart, cardId), { status: "waiting-for-result-card" });
+      assert.equal((await app.runSuggestedAnalysis(board.id, cardId)).status, 409);
+
+      // Decision B1 (no failedAnalysis logged): a successful run that makes no card transitions to Failed with Run enabled.
+      app.agentProgram.analysisCards = { [cardId]: null };
+      pauses.letGo();
+      const afterNoCardRun = await app.updateBoard(board.id);
+      assert.deepEqual(analysisStatusOf(afterNoCardRun, cardId), {
+        status: "failed",
+        reason: "The run made no card from the result",
+      });
+
+      // Decision B1 (with failedAnalysis logged): run again, conversion run logs a specific error and makes no card.
+      app.agentProgram.failedAnalyses = [{ failedAnalysis: cardId, error: "Output matrix was singular" }];
+      const events2 = app.readBoardEvents(board.id);
+      try {
+        assert.equal((await app.runSuggestedAnalysis(board.id, cardId)).status, 201);
+        const afterLoggedFailure = await app.waitForBoard(
+          events2,
+          (b) => b.run === null && analysisStatusOf(b, cardId).status === "failed",
+        );
+        assert.deepEqual(analysisStatusOf(afterLoggedFailure, cardId), {
+          status: "failed",
+          reason: "Output matrix was singular",
+        });
+
+        // Re-running now with normal replacement succeeds and replaces the suggestion card cleanly.
+        app.agentProgram.analysisCards = {};
+        app.agentProgram.failedAnalyses = [];
+        assert.equal((await app.runSuggestedAnalysis(board.id, cardId)).status, 201);
+        const replaced = await app.waitForBoard(events2, (b) => b.run === null && b.cards.some((c) => c.id === `${cardId}-result`));
+        assert.ok(!replaced.cards.some((c) => c.id === cardId));
+      } finally {
+        await events2.return(undefined);
+      }
+    } finally {
+      await events.return(undefined);
+    }
+  });
+
+  test("thumbs-down while Waiting for result card drops the pending result, and FakeAgentProgram respects interactionLogLines upper bound", async () => {
+    const cardA = "drop-pending";
+    const cardB = "late-finish";
+    app.agentProgram.cards = [
+      CARDS[0]!,
+      suggestionCard(cardA, 'print("a-done")\n'),
+      suggestionCard(cardB, 'print("b-done")\n'),
+    ];
+    pauses.letGo();
+    const board = await app.createBoardAndRun("Pending drops and log bounds");
+    const events = app.readBoardEvents(board.id);
+    try {
+      // Start an unrelated board run and hold it at its first pause (so its interactionLogLines snapshot is 0).
+      pauses.holdAgain();
+      assert.equal((await app.startRun(board.id)).status, 201);
+      await pauses.waitUntilHeld();
+
+      // Finish both cardA and cardB while run 1 is held: both enter Waiting for result card after run 1's log snapshot.
+      assert.equal((await app.runSuggestedAnalysis(board.id, cardA)).status, 201);
+      assert.equal((await app.runSuggestedAnalysis(board.id, cardB)).status, 201);
+      await app.waitForBoard(
+        events,
+        (b) => analysisStatusOf(b, cardA).status === "waiting-for-result-card" && analysisStatusOf(b, cardB).status === "waiting-for-result-card",
+      );
+
+      // Give cardA thumbs-down while it is Waiting for result card, before the queued conversion run starts.
+      await app.actOnCard(board.id, cardA, "thumbs-down");
+
+      // Step through run 1 only (6 pauses for 3 cards) until the waiting conversion run starts and hits its first pause:
+      // run 1's interactionLogLines upper bound was 0, so it must NOT have created cardB-result yet.
+      await pauses.goOn(6);
+      const afterRun1 = await app.readBoard(board.id);
+      assert.ok(!afterRun1.cards.some((c) => c.id === `${cardB}-result`));
+      assert.deepEqual(analysisStatusOf(afterRun1, cardB), { status: "waiting-for-result-card" });
+
+      // Release the waiting conversion run: cardA must NOT produce a computed card (was thumbs-downed), while cardB becomes cardB-result.
+      pauses.letGo();
+      const finished = await app.waitForBoard(events, (b) => b.run === null && b.cards.some((c) => c.id === `${cardB}-result`));
+      assert.ok(!finished.cards.some((c) => c.id === `${cardA}-result`));
+      assert.ok(!finished.cards.some((c) => c.id === cardA));
+      assert.ok(!finished.cards.some((c) => c.id === cardB));
+      assert.ok(finished.cards.some((c) => c.id === `${cardB}-result`));
+    } finally {
+      await events.return(undefined);
     }
   });
 });

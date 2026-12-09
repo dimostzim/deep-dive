@@ -34,6 +34,7 @@ export function CardFrame({
   theme,
   isEnlarged,
   isStopped,
+  isHighlighted = false,
   onBoardHeightChange,
   onEnlarge,
   onClose,
@@ -46,6 +47,7 @@ export function CardFrame({
   theme: Theme;
   isEnlarged: boolean;
   isStopped: boolean;
+  isHighlighted?: boolean;
   onBoardHeightChange: (cardId: string, contentHeight: number, footerHeight: number) => void;
   onEnlarge: () => void;
   onClose: () => void;
@@ -126,7 +128,7 @@ export function CardFrame({
 
   return (
     <div
-      className={`card width-${card.width}`}
+      className={isHighlighted ? `card width-${card.width} card-highlight` : `card width-${card.width}`}
       data-card-id={card.id}
       style={{
         gridColumn: `${placement.column} / span ${placement.span}`,

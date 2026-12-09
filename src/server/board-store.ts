@@ -1,13 +1,14 @@
 // The board folder format. A board is one folder; everything the app knows about a board is read
 // from that folder, so a board survives a restart and can be copied without the app.
 
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
-import { appendFile, copyFile, link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, copyFile, link, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   CARD_WIDTHS,
   type AgentProgramChoice,
+  type AnalysisState,
   type BoardReport,
   type BoardSummary,
   type CardAction,
@@ -19,6 +20,7 @@ import {
 } from "../shared/api.ts";
 import { findSourcePage, isPdfFileName, parseHttpUrl, readCardRecordFields } from "../shared/card-record.ts";
 import { findCardProblem, inspectCardHtml, type CardContext, type CardHtmlCheck } from "./card-checker.ts";
+import { validateAnalysisPackages } from "./python-environment.ts";
 
 export const BOARD_FILE = "board.json";
 export const SOURCES_FOLDER = "sources";
@@ -52,6 +54,8 @@ export const AGENT_PROGRAM_CHOICE_FILE = "agent-program-choice.json";
 export const RUN_LOGS_FOLDER = "run-logs";
 /** The agent program's working files, such as rendered pages. */
 export const WORK_FOLDER = "work";
+/** Working folder for background analyses started from analysis suggestion cards, one subfolder per card id. */
+export const ANALYSES_WORK_FOLDER = `${WORK_FOLDER}/analyses`;
 const CARD_FILE_EXTENSION = ".html";
 /** Added to the name of a file the app writes whole, while it is written. */
 const APP_TEMPORARY_EXTENSION = ".app-tmp";
@@ -119,12 +123,32 @@ interface PromptInteraction {
   cardId?: string;
 }
 
-/** A line of the log of interactions recording that the user pressed "Run" on an analysis suggestion card. */
-interface RunAnalysisInteraction {
+/** A line of the log of interactions recording that a background analysis finished and its result is ready for a computed card. */
+interface AnalysisFinishedInteraction {
   time: string;
-  action: "run-analysis";
+  action: "analysis-finished";
   cardId: string;
+  resultFile: string;
 }
+
+/** A finished background analysis entry read from the board's interaction log. */
+export interface FinishedAnalysisRecord {
+  cardId: string;
+  resultFile: string;
+  /** 1-based line number in interaction-log.jsonl. */
+  lineNumber: number;
+  time: string;
+}
+
+/** Durable state derived from disk for a shown analysis suggestion card that has a logged analysis-finished line. */
+export type DurableAnalysisState =
+  | { status: "waiting-for-result-card"; lineNumber: number; resultFile: string }
+  | { status: "conversion-failed"; lineNumber: number; reason: string };
+
+/** In-memory analysis state provided by AnalysisController when reading a board. */
+export type LiveAnalysisState =
+  | Exclude<AnalysisState, { status: "waiting-for-result-card" }>
+  | { status: "dismissed"; afterLogLine: number };
 
 /** A prompt in the log of interactions; `cardId` is the card it is about, if any. */
 export interface Prompt {
@@ -141,6 +165,10 @@ interface ShownCard {
 
 export class InvalidBoardRequest extends Error {}
 export class BoardNotFound extends Error {}
+
+export function isValidCardId(cardId: string): boolean {
+  return CARD_ID_PATTERN.test(cardId);
+}
 
 export function cardFilePath(boardFolder: string, cardId: string): string {
   return path.join(boardFolder, CARDS_FOLDER, cardId + CARD_FILE_EXTENSION);
@@ -213,11 +241,43 @@ export function isAgentProgramChoice(value: unknown): value is AgentProgramChoic
 
 /** Creates the empty log of the run that starts at `startedAt` and returns its path. */
 export async function createRunLog(boardFolder: string, startedAt: string): Promise<string> {
-  const runLogsFolder = path.join(boardFolder, RUN_LOGS_FOLDER);
-  await mkdir(runLogsFolder, { recursive: true });
+  const runLogsFolder = await makeRealFolder(boardFolder, RUN_LOGS_FOLDER);
   const runLogFile = path.join(runLogsFolder, startedAt.replace(/[:.]/g, "-") + ".jsonl");
   await writeFile(runLogFile, "", { flag: "wx" });
   return runLogFile;
+}
+
+/**
+ * Writes a FailedAnalysis JSON line for a failed background analysis into its own file under `run-logs/`
+ * (`run-logs/<timestamp>-analysis-<cardId>.jsonl`), created exclusively with O_NOFOLLOW inside the
+ * verified board folder so it never writes into an unrelated run's log or follows a planted symlink.
+ */
+export async function writeFailedAnalysisLog(boardFolder: string, cardId: string, entry: FailedAnalysis): Promise<string> {
+  const runLogsFolder = await ensureConfinedFolder(boardFolder, [RUN_LOGS_FOLDER]);
+  const safeCardId = isValidCardId(cardId) ? cardId : "analysis";
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const payload = JSON.stringify(entry) + "\n";
+  for (let suffix = 0; ; suffix++) {
+    const fileName = suffix === 0 ? `${stamp}-analysis-${safeCardId}.jsonl` : `${stamp}-analysis-${safeCardId}-${suffix}.jsonl`;
+    const candidate = path.join(runLogsFolder, fileName);
+    let handle: Awaited<ReturnType<typeof open>> | undefined;
+    try {
+      handle = await open(candidate, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o644);
+      // Re-verify parent confinement after opening so a concurrently swapped ancestor cannot redirect writes.
+      if ((await realpath(runLogsFolder)) !== runLogsFolder || !(await handle.stat()).isFile()) {
+        await handle.close();
+        await unlink(candidate).catch(() => {});
+        throw new NotARealFolder(`"${runLogsFolder}" could not be verified inside "${boardFolder}".`);
+      }
+      await handle.writeFile(payload, "utf8");
+      await handle.close();
+      return candidate;
+    } catch (error) {
+      await handle?.close().catch(() => {});
+      if (hasErrorCode(error, "EEXIST")) continue;
+      throw error;
+    }
+  }
 }
 
 /** Reads what a later run needs to tell what is new: the number of lines of the log of interactions and the sources. */
@@ -310,22 +370,94 @@ export async function readPrompts(boardFolder: string): Promise<Prompt[]> {
 }
 
 /**
- * Returns the card ids of every "run-analysis" request in the board's log of interactions after
- * `afterLine` (0-based count of earlier lines), oldest first. When `afterLine` exceeds the log's length
- * (the log was shortened by hand), every line counts as new.
+ * Returns every valid "analysis-finished" record in the board's log of interactions in the 0-based slice
+ * `[afterLine, upToLine)` (matching the run instruction's range). Entries with invalid card ids or
+ * result paths outside `work/analyses/<cardId>/` are ignored.
  */
-export async function readRequestedAnalyses(boardFolder: string, afterLine = 0): Promise<string[]> {
-  const rawLines = (await readInteractionLog(boardFolder)).split("\n");
-  const lines = rawLines.at(-1) === "" ? rawLines.slice(0, -1) : rawLines;
-  const start = afterLine > 0 && afterLine <= lines.length ? afterLine : 0;
-  return lines
-    .slice(start)
-    .map(parseJson)
-    .flatMap((interaction) =>
-      isJsonObject(interaction) && interaction.action === "run-analysis" && typeof interaction.cardId === "string"
-        ? [interaction.cardId]
-        : [],
-    );
+export async function readFinishedAnalyses(boardFolder: string, afterLine = 0, upToLine?: number): Promise<FinishedAnalysisRecord[]> {
+  const lines = splitLogLines(await readInteractionLog(boardFolder));
+  const end = upToLine === undefined ? lines.length : Math.min(Math.max(0, upToLine), lines.length);
+  const start = afterLine > 0 && afterLine <= end ? afterLine : 0;
+  const entries: FinishedAnalysisRecord[] = [];
+  for (let index = start; index < end; index++) {
+    const interaction = parseJson(lines[index]!);
+    if (
+      !isJsonObject(interaction) ||
+      interaction.action !== "analysis-finished" ||
+      typeof interaction.cardId !== "string" ||
+      typeof interaction.resultFile !== "string" ||
+      !isValidCardId(interaction.cardId) ||
+      !isCleanRelativePathInside(interaction.resultFile, [WORK_FOLDER, "analyses", interaction.cardId])
+    ) {
+      continue;
+    }
+    entries.push({
+      cardId: interaction.cardId,
+      resultFile: interaction.resultFile,
+      lineNumber: index + 1,
+      time: typeof interaction.time === "string" ? interaction.time : "",
+    });
+  }
+  return entries;
+}
+
+/** Reads the durable analysis states (pending result card, or failed conversion after a successful run) for currently shown cards. */
+export async function readDurableAnalysisStates(
+  boardFolder: string,
+  shownCardIds: ReadonlySet<string>,
+): Promise<Map<string, DurableAnalysisState>> {
+  const lines = splitLogLines(await readInteractionLog(boardFolder));
+  const latestByCard = new Map<string, FinishedAnalysisRecord>();
+  for (let index = 0; index < lines.length; index++) {
+    const interaction = parseJson(lines[index]!);
+    if (
+      !isJsonObject(interaction) ||
+      interaction.action !== "analysis-finished" ||
+      typeof interaction.cardId !== "string" ||
+      typeof interaction.resultFile !== "string" ||
+      !shownCardIds.has(interaction.cardId) ||
+      !isValidCardId(interaction.cardId) ||
+      !isCleanRelativePathInside(interaction.resultFile, [WORK_FOLDER, "analyses", interaction.cardId])
+    ) {
+      continue;
+    }
+    latestByCard.set(interaction.cardId, {
+      cardId: interaction.cardId,
+      resultFile: interaction.resultFile,
+      lineNumber: index + 1,
+      time: typeof interaction.time === "string" ? interaction.time : "",
+    });
+  }
+  const states = new Map<string, DurableAnalysisState>();
+  if (latestByCard.size === 0) return states;
+
+  const lastFinishedRun = await readLastFinishedRun(boardFolder);
+  const lastFinishedLines =
+    lastFinishedRun === undefined || lastFinishedRun.interactionLogLines > lines.length ? 0 : lastFinishedRun.interactionLogLines;
+  const conversionFailedCandidates = new Map<string, FinishedAnalysisRecord>();
+  for (const [cardId, record] of latestByCard) {
+    if (record.lineNumber > lastFinishedLines) {
+      states.set(cardId, { status: "waiting-for-result-card", lineNumber: record.lineNumber, resultFile: record.resultFile });
+    } else {
+      conversionFailedCandidates.set(cardId, record);
+    }
+  }
+  if (conversionFailedCandidates.size > 0) {
+    const loggedReasons = await readRunConversionFailureReasons(boardFolder, conversionFailedCandidates);
+    for (const [cardId, record] of conversionFailedCandidates) {
+      states.set(cardId, {
+        status: "conversion-failed",
+        lineNumber: record.lineNumber,
+        reason: loggedReasons.get(cardId) ?? "The run made no card from the result",
+      });
+    }
+  }
+  return states;
+}
+
+/** Reads the card ids currently listed in `removed-cards.json`. */
+export async function readRemovedCardIds(boardFolder: string): Promise<string[]> {
+  return readRemovedCards(boardFolder);
 }
 
 export class BoardStore {
@@ -433,7 +565,7 @@ export class BoardStore {
     return boardFolder;
   }
 
-  async readBoard(boardId: string, run: RunReport | null): Promise<BoardReport> {
+  async readBoard(boardId: string, run: RunReport | null, analysisStates: ReadonlyMap<string, LiveAnalysisState> = new Map()): Promise<BoardReport> {
     const boardFolder = await this.boardFolder(boardId);
     const board = await readBoardFile(boardFolder);
     if (board === undefined) throw new BoardNotFound(`The ${BOARD_FILE} of board "${boardId}" cannot be read.`);
@@ -441,7 +573,7 @@ export class BoardStore {
     const interestProfile = (await readTextFile(path.join(boardFolder, INTEREST_PROFILE_FILE))) ?? "";
     const endOfRunMessage = (await readTextFile(path.join(boardFolder, END_OF_RUN_MESSAGE_FILE)))?.trimEnd() || null;
     const agentProgramChoice = await readAgentProgramChoice(boardFolder, this.defaultAgentProgramChoice);
-    return { id: boardId, name: board.name, interestProfile, agentProgramChoice, run, endOfRunMessage, cards: await readShownCards(boardFolder) };
+    return { id: boardId, name: board.name, interestProfile, agentProgramChoice, run, endOfRunMessage, cards: await readShownCards(boardFolder, analysisStates) };
   }
 
   /** Returns the HTML of a card that is shown; a card that is not shown is not served. */
@@ -489,19 +621,78 @@ export class BoardStore {
     return url.href;
   }
 
-  /** Records that the user pressed "Run" on a shown analysis suggestion card, in the board's log of interactions. */
-  async recordRunAnalysis(boardId: string, cardId: string): Promise<void> {
+  /**
+   * Validates that `cardId` is an exact, currently shown analysis suggestion card with runnable Python code
+   * and valid optional packages, returning its board folder, code, packages, and durable state if any.
+   */
+  async readAnalysisSuggestion(
+    boardId: string,
+    cardId: string,
+  ): Promise<{ boardFolder: string; code: string; packages: string[]; durableState: DurableAnalysisState | undefined }> {
     const boardFolder = await this.boardFolder(boardId);
-    return this.recordInOrder(async () => {
-      const card = await readShownCard(boardFolder, cardId, await readRemovedCards(boardFolder), await readCardContext(boardFolder));
-      if (card === undefined) throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
+    const context = await readCardContext(boardFolder);
+    const card = await readShownCard(boardFolder, cardId, await readRemovedCards(boardFolder), context);
+    if (card === undefined) throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
+    const fields = readCardRecordFields(card.record);
+    if (fields.kind !== "suggestion" || fields.link !== undefined) {
+      throw new InvalidBoardRequest(`The card "${cardId}" is not a suggested analysis.`);
+    }
+    if (fields.code === undefined) {
+      throw new InvalidBoardRequest(`The suggested analysis "${cardId}" has no Python code in its card record.`);
+    }
+    let packages: string[];
+    try {
+      packages = fields.packages === undefined ? [] : validateAnalysisPackages(fields.packages);
+    } catch (error) {
+      throw new InvalidBoardRequest(error instanceof Error ? error.message : String(error));
+    }
+    const durableStates = await readDurableAnalysisStates(boardFolder, new Set([cardId]));
+    return { boardFolder, code: fields.code, packages, durableState: durableStates.get(cardId) };
+  }
+
+  /** Returns the current runnable `code` for each shown analysis suggestion card on `boardId` (exact card ids). */
+  async readShownAnalysisCodes(boardId: string): Promise<Map<string, string>> {
+    const boardFolder = await this.boardFolder(boardId);
+    const context = await readCardContext(boardFolder);
+    const removedCardIds = await readRemovedCards(boardFolder);
+    const codes = new Map<string, string>();
+    for (const cardId of context.cardIds) {
+      const card = await readShownCard(boardFolder, cardId, removedCardIds, context);
+      if (card === undefined) continue;
       const fields = readCardRecordFields(card.record);
-      if (fields.kind !== "suggestion" || fields.link !== undefined) {
-        throw new InvalidBoardRequest(`The card "${cardId}" is not a suggested analysis.`);
+      if (fields.kind === "suggestion" && fields.link === undefined && fields.code !== undefined) {
+        codes.set(cardId, fields.code);
       }
-      const interaction: RunAnalysisInteraction = { time: new Date().toISOString(), action: "run-analysis", cardId };
+    }
+    return codes;
+  }
+
+  /** Returns the current durable analysis state for a shown card, or undefined if none. */
+  async readCardDurableAnalysisState(boardId: string, cardId: string): Promise<DurableAnalysisState | undefined> {
+    const boardFolder = await this.boardFolder(boardId);
+    const durable = await readDurableAnalysisStates(boardFolder, new Set([cardId]));
+    return durable.get(cardId);
+  }
+
+  /**
+   * Records in the board's log of interactions that a background analysis finished with its result at `resultFile`,
+   * ONLY if `cardId` is still shown on the board as an analysis suggestion with the exact same `expectedCode`.
+   * Returns whether the line was recorded.
+   */
+  async recordAnalysisFinishedIfUnchanged(boardId: string, cardId: string, expectedCode: string, resultFile: string): Promise<boolean> {
+    const boardFolder = await this.boardFolder(boardId);
+    let recorded = false;
+    await this.recordInOrder(async () => {
+      const context = await readCardContext(boardFolder);
+      const card = await readShownCard(boardFolder, cardId, await readRemovedCards(boardFolder), context);
+      if (card === undefined) return;
+      const fields = readCardRecordFields(card.record);
+      if (fields.kind !== "suggestion" || fields.link !== undefined || fields.code !== expectedCode) return;
+      const interaction: AnalysisFinishedInteraction = { time: new Date().toISOString(), action: "analysis-finished", cardId, resultFile };
       await appendToInteractionLog(boardFolder, await readInteractionLog(boardFolder), interaction);
+      recorded = true;
     });
+    return recorded;
   }
 
   /**
@@ -701,7 +892,7 @@ function makeSourceName(fileName: string, copy: number): string {
  * the card order. Shown cards missing from the card order follow it, by id. Without a list of the
  * cards before the last run, no card is New.
  */
-async function readShownCards(boardFolder: string): Promise<CardView[]> {
+async function readShownCards(boardFolder: string, analysisStates: ReadonlyMap<string, LiveAnalysisState> = new Map()): Promise<CardView[]> {
   const context = await readCardContext(boardFolder);
   const cardIds = context.cardIds;
   const order = (await readCardIdList(boardFolder, CARD_ORDER_FILE)) ?? [];
@@ -711,29 +902,48 @@ async function readShownCards(boardFolder: string): Promise<CardView[]> {
   const cardIdSet = new Set(cardIds);
   const orderedIds = new Set([...pinnedCardIds, ...order, ...cardIds].filter((cardId) => cardIdSet.has(cardId)));
 
-  const cards: CardView[] = [];
+  const shownEntries: { cardId: string; card: ShownCard }[] = [];
   for (const cardId of orderedIds) {
     const card = await readShownCard(boardFolder, cardId, removedCardIds, context);
-    if (card !== undefined) {
-      const suggestion = readSuggestionInfo(card.record);
-      cards.push({
-        id: cardId,
-        width: card.width,
-        version: card.version,
-        pinned: pinnedCardIds.includes(cardId),
-        thumbsUp: thumbsUpCardIds.has(cardId),
-        isNew: cardsBeforeLastRun !== undefined && !cardsBeforeLastRun.includes(cardId),
-        ...(suggestion === undefined ? {} : { suggestion }),
-      });
-    }
+    if (card !== undefined) shownEntries.push({ cardId, card });
+  }
+  const durableStates = await readDurableAnalysisStates(boardFolder, new Set(shownEntries.map((entry) => entry.cardId)));
+
+  const cards: CardView[] = [];
+  for (const { cardId, card } of shownEntries) {
+    const suggestion = readSuggestionInfo(card.record, analysisStates.get(cardId), durableStates.get(cardId));
+    cards.push({
+      id: cardId,
+      width: card.width,
+      version: card.version,
+      pinned: pinnedCardIds.includes(cardId),
+      thumbsUp: thumbsUpCardIds.has(cardId),
+      isNew: cardsBeforeLastRun !== undefined && !cardsBeforeLastRun.includes(cardId),
+      ...(suggestion === undefined ? {} : { suggestion }),
+    });
   }
   return cards;
 }
 
-function readSuggestionInfo(record: Record<string, unknown>): SuggestionCardInfo | undefined {
+function readSuggestionInfo(
+  record: Record<string, unknown>,
+  liveState?: LiveAnalysisState,
+  durableState?: DurableAnalysisState,
+): SuggestionCardInfo | undefined {
   const fields = readCardRecordFields(record);
   if (fields.kind !== "suggestion") return undefined;
-  return fields.link === undefined ? { kind: "analysis" } : { kind: "paper", link: fields.link };
+  if (fields.link !== undefined) return { kind: "paper", link: fields.link };
+  return { kind: "analysis", analysis: resolveAnalysisState(liveState, durableState) };
+}
+
+function resolveAnalysisState(liveState?: LiveAnalysisState, durableState?: DurableAnalysisState): AnalysisState {
+  if (durableState?.status === "waiting-for-result-card") return { status: "waiting-for-result-card" };
+  if (liveState !== undefined && liveState.status !== "dismissed") return liveState;
+  if (durableState?.status === "conversion-failed") {
+    if (liveState?.status === "dismissed" && liveState.afterLogLine === durableState.lineNumber) return { status: "not-started" };
+    return { status: "failed", reason: durableState.reason };
+  }
+  return { status: "not-started" };
 }
 
 /** Lists the card files and the sources of the board, once per board read. */
@@ -758,7 +968,8 @@ async function readCardContext(boardFolder: string): Promise<CardContext> {
  * Returns undefined for a card that is not shown.
  */
 async function readShownCard(boardFolder: string, cardId: string, removedCardIds: string[], context: CardContext): Promise<ShownCard | undefined> {
-  if (!CARD_ID_PATTERN.test(cardId) || removedCardIds.includes(cardId)) return undefined;
+  // Exact match against context.cardIds prevents case-insensitive APFS lookups (e.g. "SLOW-A" matching "slow-a").
+  if (!CARD_ID_PATTERN.test(cardId) || !context.cardIds.includes(cardId) || removedCardIds.includes(cardId)) return undefined;
   const check = await readCardFileCheck(cardFilePath(boardFolder, cardId));
   const recordText = await readTextFile(cardRecordPath(boardFolder, cardId));
   if (check === undefined || recordText === undefined || !check.isComplete) return undefined;
@@ -885,12 +1096,210 @@ export async function makeRealFolder(parentFolder: string, name: string): Promis
   return folder;
 }
 
+/**
+ * Ensures each directory segment in `segments` exists as a real directory (never a symlink) strictly inside
+ * `realpath(rootFolder)`, verifying every ancestor after creation and returning the resolved directory path.
+ */
+export async function ensureConfinedFolder(rootFolder: string, segments: readonly string[]): Promise<string> {
+  let current = await realpath(rootFolder);
+  for (const segment of segments) {
+    if (!isSafePathSegment(segment)) throw new NotARealFolder(`"${segment}" is not a valid folder name.`);
+    const next = path.join(current, segment);
+    await mkdir(next).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "EEXIST") throw error;
+    });
+    const stats = await lstat(next);
+    if (stats.isSymbolicLink() || !stats.isDirectory()) {
+      throw new NotARealFolder(`"${next}" is not a real folder, so it is not used.`);
+    }
+    const resolved = await realpath(next);
+    if (resolved !== next) {
+      throw new NotARealFolder(`"${next}" resolves outside "${current}", so it is not used.`);
+    }
+    current = resolved;
+  }
+  return current;
+}
+
+/**
+ * Verifies that `relativePath` exists under `rootFolder` with zero symlinks in any path component and
+ * resolves strictly inside `realpath(rootFolder)` (and under `expectedPrefixSegments` when given).
+ * Returns the verified resolved path, or undefined if missing, invalid, or escaping confinement.
+ */
+export async function verifyConfinedPath(
+  rootFolder: string,
+  relativePath: string,
+  expectedPrefixSegments: readonly string[] = [],
+): Promise<string | undefined> {
+  if (!isCleanRelativePathInside(relativePath, expectedPrefixSegments)) return undefined;
+  const realRoot = await realpath(rootFolder).catch(() => undefined);
+  if (realRoot === undefined) return undefined;
+  const segments = relativePath.split("/");
+  let current = realRoot;
+  for (let index = 0; index < segments.length; index++) {
+    const next = path.join(current, segments[index]!);
+    const stats = await lstat(next).catch(() => undefined);
+    if (stats === undefined || stats.isSymbolicLink()) return undefined;
+    if (index < segments.length - 1 && !stats.isDirectory()) return undefined;
+    const resolved = await realpath(next).catch(() => undefined);
+    if (resolved !== next) return undefined;
+    current = resolved;
+  }
+  return current;
+}
+
+/**
+ * Atomically writes `fileName` inside `folderSegments` under `rootFolder`, re-verifying every ancestor
+ * folder at write and publish time and opening the temporary file with O_CREAT | O_EXCL | O_NOFOLLOW.
+ */
+export async function writeConfinedFile(
+  rootFolder: string,
+  folderSegments: readonly string[],
+  fileName: string,
+  text: string,
+  mode = 0o644,
+): Promise<string> {
+  if (!isSafePathSegment(fileName)) throw new NotARealFolder(`"${fileName}" is not a valid file name.`);
+  const dir = await ensureConfinedFolder(rootFolder, folderSegments);
+  const tmpName = `${fileName}.${process.pid}.${randomBytes(6).toString("hex")}${APP_TEMPORARY_EXTENSION}`;
+  const tmpPath = path.join(dir, tmpName);
+  const targetPath = path.join(dir, fileName);
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(tmpPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, mode);
+    if ((await realpath(dir)) !== dir) throw new NotARealFolder(`"${dir}" changed while writing "${fileName}".`);
+    await handle.writeFile(text, "utf8");
+    await handle.close();
+    handle = undefined;
+    // Re-verify the whole ancestor chain immediately before publishing.
+    const verifiedDir = await ensureConfinedFolder(rootFolder, folderSegments);
+    if (verifiedDir !== dir) throw new NotARealFolder(`"${dir}" changed before publishing "${fileName}".`);
+    const existing = await lstat(targetPath).catch(() => undefined);
+    if (existing !== undefined && existing.isDirectory()) {
+      throw new NotARealFolder(`"${targetPath}" is a folder in the place of "${fileName}".`);
+    }
+    await rename(tmpPath, targetPath);
+    return targetPath;
+  } catch (error) {
+    await handle?.close().catch(() => {});
+    await unlink(tmpPath).catch(() => {});
+    throw error;
+  }
+}
+
+/** Safely removes all entries inside a confined folder without ever following symlinks. */
+export async function clearConfinedFolder(rootFolder: string, folderSegments: readonly string[]): Promise<void> {
+  const dir = await ensureConfinedFolder(rootFolder, folderSegments);
+  async function clearDir(currentDir: string): Promise<void> {
+    if ((await realpath(currentDir)) !== currentDir) {
+      throw new NotARealFolder(`"${currentDir}" changed while clearing.`);
+    }
+    for (const entry of await readdir(currentDir, { withFileTypes: true })) {
+      const entryPath = path.join(currentDir, entry.name);
+      const stats = await lstat(entryPath).catch(() => undefined);
+      if (stats === undefined) continue;
+      if ((await realpath(currentDir)) !== currentDir) {
+        throw new NotARealFolder(`"${currentDir}" changed while clearing.`);
+      }
+      if (stats.isSymbolicLink() || !stats.isDirectory()) {
+        await unlink(entryPath);
+      } else {
+        await clearDir(entryPath);
+        await rmdir(entryPath);
+      }
+    }
+  }
+  await clearDir(dir);
+}
+
+/** Lists all regular files inside a confined folder (relative to `rootFolder`), skipping any symlinks and verifying confinement at every step. */
+export async function listConfinedFiles(
+  rootFolder: string,
+  folderSegments: readonly string[],
+  excludeRootNames: ReadonlySet<string> = new Set(),
+): Promise<string[]> {
+  const realRoot = await realpath(rootFolder);
+  const dir = await ensureConfinedFolder(rootFolder, folderSegments);
+  const files: string[] = [];
+  async function walk(currentDir: string, isRoot: boolean): Promise<void> {
+    if ((await realpath(currentDir)) !== currentDir) {
+      throw new NotARealFolder(`"${currentDir}" changed while listing outputs.`);
+    }
+    for (const entry of await readdir(currentDir, { withFileTypes: true })) {
+      if (isRoot && excludeRootNames.has(entry.name)) continue;
+      const entryPath = path.join(currentDir, entry.name);
+      const stats = await lstat(entryPath).catch(() => undefined);
+      if (stats === undefined || stats.isSymbolicLink()) continue;
+      const resolved = await realpath(entryPath).catch(() => undefined);
+      if (resolved !== entryPath || !resolved.startsWith(dir + path.sep)) continue;
+      if (stats.isDirectory()) {
+        await walk(resolved, false);
+      } else if (stats.isFile()) {
+        files.push(path.relative(realRoot, resolved));
+      }
+    }
+  }
+  await walk(dir, true);
+  return files.sort();
+}
+
+function isSafePathSegment(segment: string): boolean {
+  return segment !== "" && segment !== "." && segment !== ".." && !/[/\\]/.test(segment);
+}
+
+function isCleanRelativePathInside(relativePath: string, expectedPrefixSegments: readonly string[]): boolean {
+  if (relativePath === "" || relativePath.startsWith("/") || relativePath.includes("\\")) return false;
+  const segments = relativePath.split("/");
+  if (segments.length <= expectedPrefixSegments.length || !segments.every(isSafePathSegment)) return false;
+  return expectedPrefixSegments.every((prefix, index) => segments[index] === prefix);
+}
+
+function splitLogLines(text: string): string[] {
+  const raw = text.split("\n");
+  return raw.at(-1) === "" ? raw.slice(0, -1) : raw;
+}
+
+/** Reads `failedAnalysis` entries from board run logs (excluding standalone background-analysis failure logs) for candidates whose run finished without replacing their suggestion card. */
+async function readRunConversionFailureReasons(
+  boardFolder: string,
+  candidates: ReadonlyMap<string, FinishedAnalysisRecord>,
+): Promise<Map<string, string>> {
+  const reasons = new Map<string, string>();
+  const runLogsFolder = await verifyConfinedPath(boardFolder, RUN_LOGS_FOLDER);
+  if (runLogsFolder === undefined) return reasons;
+  const names = (await readdir(runLogsFolder).catch(() => []))
+    .filter((name) => name.endsWith(".jsonl") && !name.includes("-analysis-"))
+    .sort();
+  for (let index = names.length - 1; index >= 0 && reasons.size < candidates.size; index--) {
+    const fileName = names[index]!;
+    const filePath = await verifyConfinedPath(boardFolder, `${RUN_LOGS_FOLDER}/${fileName}`, [RUN_LOGS_FOLDER]);
+    if (filePath === undefined) continue;
+    const text = await readTextFile(filePath);
+    if (text === undefined) continue;
+    const lines = splitLogLines(text);
+    for (let lineIdx = lines.length - 1; lineIdx >= 0; lineIdx--) {
+      const parsed = parseJson(lines[lineIdx]!);
+      if (!isJsonObject(parsed) || typeof parsed.failedAnalysis !== "string" || typeof parsed.error !== "string") continue;
+      const candidate = candidates.get(parsed.failedAnalysis);
+      if (candidate === undefined || reasons.has(parsed.failedAnalysis)) continue;
+      const minLogPrefix = candidate.time.replace(/[:.]/g, "-");
+      if (minLogPrefix !== "" && fileName < minLogPrefix) continue;
+      reasons.set(parsed.failedAnalysis, parsed.error);
+    }
+  }
+  return reasons;
+}
+
 async function readInteractionLog(boardFolder: string): Promise<string> {
   return (await readTextFile(path.join(boardFolder, INTERACTION_LOG_FILE))) ?? "";
 }
 
 /** Appends one line to the log of interactions, whose text now is `logText`. */
-async function appendToInteractionLog(boardFolder: string, logText: string, interaction: CardInteraction | PromptInteraction | RunAnalysisInteraction): Promise<void> {
+async function appendToInteractionLog(
+  boardFolder: string,
+  logText: string,
+  interaction: CardInteraction | PromptInteraction | AnalysisFinishedInteraction,
+): Promise<void> {
   // A last line without a line break, from an interrupted write or an edit by hand, keeps its own line.
   const lineBreak = logText === "" || logText.endsWith("\n") ? "" : "\n";
   await appendFile(path.join(boardFolder, INTERACTION_LOG_FILE), lineBreak + JSON.stringify(interaction) + "\n");

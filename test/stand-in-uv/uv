@@ -1,9 +1,56 @@
 #!/bin/sh
 # Stands in for uv in the tests: prints the variables that could steer uv, then its arguments, one per line,
 # and adds its arguments as one line to stand-in-uv-calls.txt in its temporary folder. "venv" makes a
-# stand-in environment, whose Python prints what it gets in the same way. It fails for an argument that
-# names "unavailable-package" or the version 9.9.9. "--version" prints only its version, as uv does.
+# stand-in environment, whose Python prints what it gets in the same way. "pip freeze" and "pip list --format json"
+# report packages recorded by earlier "pip install" calls in that environment; "--constraint <file>" rejects
+# version conflicts against pinned packages in <file>. It fails for an argument that names "unavailable-package"
+# or the version 9.9.9. "--version" prints only its version, as uv does.
 if [ "$1" = --version ]; then echo "uv 0.11.16 (stand-in)"; exit 0; fi
+
+# Locate the target environment directory when --python <env>/bin/python is given.
+env_dir=""
+constraint_file=""
+next_is=""
+for argument in "$@"; do
+  case "$next_is" in
+    python) env_dir=${argument%/bin/python}; next_is=""; continue ;;
+    constraint) constraint_file=$argument; next_is=""; continue ;;
+  esac
+  case "$argument" in
+    --python) next_is=python ;;
+    --constraint|-c) next_is=constraint ;;
+    --constraint=*) constraint_file=${argument#--constraint=} ;;
+  esac
+done
+
+if [ "$1" = pip ] && [ "$2" = freeze ]; then
+  if [ -n "$env_dir" ] && [ -f "$env_dir/installed-packages.txt" ]; then
+    cat "$env_dir/installed-packages.txt"
+  fi
+  exit 0
+fi
+
+if [ "$1" = pip ] && [ "$2" = list ]; then
+  has_json=0
+  for argument in "$@"; do
+    if [ "$argument" = json ]; then has_json=1; fi
+  done
+  if [ "$has_json" = 1 ]; then
+    printf '['
+    first=1
+    if [ -n "$env_dir" ] && [ -f "$env_dir/installed-packages.txt" ]; then
+      while IFS='=' read -r pkg _eq ver; do
+        [ -z "$pkg" ] && continue
+        if [ "$first" = 0 ]; then printf ','; fi
+        first=0
+        printf '{"name":"%s","version":"%s"}' "$pkg" "$ver"
+      done < "$env_dir/installed-packages.txt"
+    fi
+    printf ']\n'
+    exit 0
+  fi
+fi
+
 for name in HOME TMPDIR VIRTUAL_ENV CONDA_PREFIX PYTHONPATH PYTHONHOME XDG_CONFIG_HOME UV_INDEX_URL UV_CACHE_DIR UV_PYTHON_INSTALL_DIR UV_PYTHON_DOWNLOADS UV_NO_CONFIG UV_MANAGED_PYTHON UV_LINK_MODE HTTPS_PROXY; do
   printf '%s=%s\n' "$name" "$(printenv "$name")"
 done
@@ -18,6 +65,70 @@ for argument in "$@"; do
       ;;
   esac
 done
+
+if [ "$1" = pip ] && [ "$2" = install ] && [ -n "$env_dir" ]; then
+  # Collect requested package arguments (skipping options and their values).
+  packages=""
+  after_dash=0
+  skip_next=0
+  i=0
+  for argument in "$@"; do
+    i=$((i + 1))
+    [ "$i" -le 2 ] && continue
+    if [ "$skip_next" = 1 ]; then skip_next=0; continue; fi
+    if [ "$after_dash" = 0 ]; then
+      case "$argument" in
+        --) after_dash=1; continue ;;
+        --python|--constraint|-c|--only-binary|-r|--requirement) skip_next=1; continue ;;
+        -*) continue ;;
+      esac
+    fi
+    packages="$packages $argument"
+  done
+  # Check requested packages against constraint file if supplied.
+  if [ -n "$constraint_file" ] && [ -f "$constraint_file" ]; then
+    for spec in $packages; do
+      case "$spec" in
+        *==*)
+          req_name=$(printf '%s' "${spec%%==*}" | tr '[:upper:]' '[:lower:]')
+          req_ver=${spec#*==}
+          while IFS='=' read -r c_pkg _eq c_ver; do
+            [ -z "$c_pkg" ] && continue
+            if [ "$c_pkg" = "$req_name" ] && [ "$c_ver" != "$req_ver" ]; then
+              echo "error: cannot install $req_name==$req_ver because $c_pkg==$c_ver is required by active constraint" >&2
+              exit 1
+            fi
+          done < "$constraint_file"
+          ;;
+      esac
+    done
+  fi
+  # Record installed packages in the stand-in environment.
+  if [ -d "$env_dir" ]; then
+    pkg_file="$env_dir/installed-packages.txt"
+    touch "$pkg_file"
+    for spec in $packages; do
+      case "$spec" in
+        *==*)
+          pkg_name=$(printf '%s' "${spec%%==*}" | tr '[:upper:]' '[:lower:]')
+          pkg_ver=${spec#*==}
+          ;;
+        *)
+          pkg_name=$(printf '%s' "$spec" | tr '[:upper:]' '[:lower:]')
+          pkg_ver="1.0.0"
+          ;;
+      esac
+      case "$pkg_name" in
+        [a-z0-9]*)
+          grep -v "^${pkg_name}==" "$pkg_file" > "$pkg_file.tmp" 2>/dev/null || true
+          printf '%s==%s\n' "$pkg_name" "$pkg_ver" >> "$pkg_file.tmp"
+          mv "$pkg_file.tmp" "$pkg_file"
+          ;;
+      esac
+    done
+  fi
+fi
+
 if [ "$1" = venv ]; then
   for argument in "$@"; do case "$argument" in */env) environment=$argument ;; esac; done
   rm -rf "$environment" && mkdir -p "$environment/bin" || exit 1

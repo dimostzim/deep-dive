@@ -161,6 +161,9 @@ export async function findCardProblem(context: CardContext, htmlCheck: CardHtmlC
     const missing = (record.restsOn as string[]).filter((cardId) => !context.cardIds.includes(cardId));
     if (missing.length > 0) return `its card record rests on cards that are not on the board: ${missing.join(", ")}`;
   }
+  if (record.kind === "suggestion" && record.link !== undefined && (record.code !== undefined || record.packages !== undefined)) {
+    return "its card record mixes a paper suggestion link with analysis code or packages";
+  }
   return undefined;
 }
 

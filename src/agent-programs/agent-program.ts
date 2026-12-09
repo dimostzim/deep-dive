@@ -29,6 +29,8 @@ export interface RunRequest {
   pythonsFolder: string;
   /** The uv program that the board's uv command runs, read-only. */
   uvPath: string;
+  /** Number of lines in interaction-log.jsonl when this run started, matching the run instruction's upper bound. */
+  interactionLogLines?: number;
 }
 
 export interface AgentRun {

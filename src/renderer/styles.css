@@ -305,6 +305,11 @@ button {
   border-color: var(--accent);
 }
 
+.card.card-highlight {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
 .card iframe {
   display: block;
   width: 100%;
@@ -746,6 +751,67 @@ button {
   margin: 0;
   font-size: 12px;
   overflow-wrap: anywhere;
+}
+
+.analysis-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: auto;
+  padding: 2px 8px;
+  border-radius: 5px;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.analysis-state--not-started {
+  background: var(--surface-hover);
+  color: var(--muted);
+}
+
+.analysis-state--waiting {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.analysis-state--running {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.analysis-state--waiting-for-result-card {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.analysis-state--failed {
+  background: color-mix(in srgb, var(--error) 14%, transparent);
+  color: var(--error);
+}
+
+.analysis-elapsed {
+  font-variant-numeric: tabular-nums;
+}
+
+.analysis-counter {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.analysis-counter:hover {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
 }
 
 .run-waiting {
