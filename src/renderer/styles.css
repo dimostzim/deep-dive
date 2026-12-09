@@ -326,7 +326,8 @@ button {
   align-items: flex-start;
   justify-content: center;
   gap: 8px;
-  padding: 0 14px;
+  /* The top padding keeps the notice clear of the card actions at the top right. */
+  padding: 40px 14px 12px;
   color: var(--muted);
   font-size: 12px;
   cursor: default;
@@ -422,6 +423,7 @@ button {
   max-height: 9em;
   margin: 0;
   overflow-y: auto;
+  overflow-wrap: anywhere;
   color: var(--text);
   line-height: 1.5;
 }

@@ -121,7 +121,7 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
         if (!(focused instanceof HTMLIFrameElement) || !focused.inert) return;
         focused.blur();
         window.focus();
-        if (lastFocused?.isConnected) lastFocused.focus();
+        if (lastFocused?.isConnected) lastFocused.focus({ preventScroll: true });
         countFocusTaking(focused.dataset.cardId!);
       }, 0);
     };

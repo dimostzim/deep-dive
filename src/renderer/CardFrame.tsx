@@ -66,10 +66,15 @@ export function CardFrame({
   }, [isEnlarged, onClose]);
 
   // The keyboard focus goes to the enlarged card, so that Escape reaches the window. A card that grew while
-  // enlarged, at a height that does not depend on its width, reports no new height when closed.
+  // enlarged, at a height that does not depend on its width, reports no new height when closed. A card closed
+  // with Escape pressed inside it still holds the keyboard focus, so the focus is taken out of its frame.
   useEffect(() => {
-    if (isEnlarged) panel.current?.focus();
-    else setBoardHeight(height);
+    if (isEnlarged) {
+      panel.current?.focus();
+      return;
+    }
+    setBoardHeight(height);
+    if (frame.current !== null && document.activeElement === frame.current) frame.current.blur();
   }, [isEnlarged]);
 
   const postTheme = () => frame.current?.contentWindow?.postMessage({ type: CARD_THEME_MESSAGE, theme }, "*");
