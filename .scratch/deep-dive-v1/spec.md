@@ -99,7 +99,7 @@ Agent program and model
 Safety
 
 64. As a scientist, I want the agent program to write only inside the board folder, so that a source with hidden instructions cannot damage my other files.
-65. As a scientist, I want each board to have its own conda environment inside its folder, so that the packages of one board cannot break another board or my own environments.
+65. As a scientist, I want each board to have its own Python environment inside its folder, made with uv, so that the packages of one board cannot break another board or my own environments, and so that the first analysis starts within seconds.
 66. As a scientist, I want a run to proceed without asking my permission for each step, so that I can leave it working.
 
 ## Implementation Decisions
@@ -112,7 +112,7 @@ Shape of the app
 
 Board folder
 
-- A board is one folder. It holds the sources, one HTML file per card, one card record per card, the interest profile, a log of the user's prompts, thumbs and pins, the list of removed cards, the card order, a log per run, and the board's conda environment.
+- A board is one folder. It holds the sources, one HTML file per card, one card record per card, the interest profile, a log of the user's prompts, thumbs and pins, the list of removed cards, the card order, a log per run, and the board's Python environment.
 - The board folder is the only place where a board's state lives. The server reads the board from the folder and writes the user's actions to it.
 - The files of a removed card are kept in the board folder.
 
@@ -133,7 +133,7 @@ Runs
 - The agent program may search the web during a run and may download a suggested paper into the board folder when the user presses "Add as source".
 - An analysis is run without asking when the agent program expects it to finish in under 10 minutes using only files in the board folder. Any other analysis becomes a suggestion card with a "Run" button.
 - The agent program runs with write access limited to the board folder, with free web access, and without step-by-step approval. Each connection maps this to the agent program's own permission settings.
-- The agent program installs missing packages into the board's conda environment and writes the package versions into the card record of each computed card.
+- The agent program installs missing packages into the board's Python environment and writes the package versions into the card record of each computed card. The environment is made with uv. The packages that uv downloads are kept in one cache folder of the app, shared by all boards; this folder is the only place outside the board folder that a run may write to. Packages that no computed card on the board uses any more are removed from the environment.
 
 Cards
 

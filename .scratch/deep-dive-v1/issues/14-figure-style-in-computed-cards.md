@@ -2,13 +2,13 @@
 
 **What to build:** Every figure that the agent program draws follows the Nature figure specifications (https://research-figure-guide.nature.com/figures/preparing-figures-our-specifications/ and its page on building figure panels), so that the board reads as one thing and the figures are close to publishable.
 
-**Blocked by:** 09 (Computed cards and the board's conda environment)
+**Blocked by:** 09 (Computed cards and the board's Python environment)
 
 **Status:** ready
 
 **Implement with:** `implement`
 
-- [ ] The run instruction carries the figure rules, and a shared figure style is available in the board's conda environment so that the agent program does not restate the rules in every analysis.
+- [ ] The run instruction carries the figure rules, and a shared figure style is available in the board's Python environment so that the agent program does not restate the rules in every analysis.
 - [ ] Text is sans-serif, in Arial or Helvetica, 5 to 7 pt. Panel labels are 8 pt, bold, upright and lowercase (a, b, c).
 - [ ] Colours come from the palette of Wong (2011): black #000000, orange #e69f00, sky blue #56b4e9, bluish green #009e73, yellow #f0e442, blue #0072b2, vermillion #d55e00, reddish purple #cc79a7.
 - [ ] No red and green combinations and no rainbow scales.

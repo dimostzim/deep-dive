@@ -2,7 +2,7 @@
 
 **What to build:** The agent program proposes things that are not yet on the board: a paper to add as a source, or an analysis to run. Quick analyses are run without asking.
 
-**Blocked by:** 09 (Computed cards and the board's conda environment)
+**Blocked by:** 09 (Computed cards and the board's Python environment)
 
 **Status:** ready
 
