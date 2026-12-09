@@ -11,11 +11,14 @@ const DEFAULT_CARD_HEIGHT = 240;
 const MAX_CARD_HEIGHT = 1200;
 // A New card has a strip above its content for the "New" label, so that the label covers nothing of the card.
 const NEW_STRIP_HEIGHT = 24;
+// The notice in the place of a card that kept taking the keyboard focus.
+const STOPPED_NOTICE_HEIGHT = 96;
 
 /**
  * One card, in a frame that runs the card's scripts in an opaque origin, apart from the app and other cards.
  * Enlarged, the card floats over the board with `children` below it; its frame stays where it is in the
- * page, so that the card is not loaded again, and its place on the board is kept.
+ * page, so that the card is not loaded again, and its place on the board is kept. A stopped card, one that
+ * kept taking the keyboard focus, has no frame, so its script no longer runs, and a notice in its place.
  */
 export function CardFrame({
   boardId,
@@ -23,8 +26,10 @@ export function CardFrame({
   position,
   theme,
   isEnlarged,
+  isStopped,
   onEnlarge,
   onClose,
+  onShowAgain,
   children,
 }: {
   boardId: string;
@@ -32,8 +37,10 @@ export function CardFrame({
   position: number;
   theme: Theme;
   isEnlarged: boolean;
+  isStopped: boolean;
   onEnlarge: () => void;
   onClose: () => void;
+  onShowAgain: () => void;
   children: ReactNode;
 }) {
   const frame = useRef<HTMLIFrameElement>(null);
@@ -70,10 +77,10 @@ export function CardFrame({
 
   /** A click anywhere on a card on the board enlarges it, since its frame lets the pointer through to the card. */
   function enlargeOnClick(event: MouseEvent) {
-    if (!isEnlarged && !(event.target as Element).closest("button")) onEnlarge();
+    if (!isEnlarged && !isStopped && !(event.target as Element).closest("button")) onEnlarge();
   }
 
-  const rows = Math.ceil((boardHeight + (card.isNew ? NEW_STRIP_HEIGHT : 0) + 2 * CARD_BORDER + GRID_GAP) / GRID_ROW_HEIGHT);
+  const rows = Math.ceil(((isStopped ? STOPPED_NOTICE_HEIGHT : boardHeight) + (card.isNew ? NEW_STRIP_HEIGHT : 0) + 2 * CARD_BORDER + GRID_GAP) / GRID_ROW_HEIGHT);
   return (
     <div className={`card width-${card.width}`} style={{ gridRowEnd: `span ${rows}`, order: position }} onClick={enlargeOnClick}>
       <div ref={panel} className={isEnlarged ? "card-panel enlarged" : "card-panel"} tabIndex={-1} aria-modal={isEnlarged || undefined} role={isEnlarged ? "dialog" : undefined}>
@@ -89,7 +96,25 @@ export function CardFrame({
           </div>
         )}
         {/* On the board, a card does not get the pointer, so it has no say in being enlarged; the board takes back the keyboard focus that its script takes. */}
-        <iframe ref={frame} src={source} sandbox="allow-scripts" title={card.id} height={height} onLoad={postTheme} inert={!isEnlarged} />
+        {isStopped ? (
+          <div className="stopped-card" style={{ height: STOPPED_NOTICE_HEIGHT }}>
+            <p>This card kept taking the keyboard focus from the window, so it is not shown.</p>
+            <button className="secondary" onClick={onShowAgain}>
+              Show the card again
+            </button>
+          </div>
+        ) : (
+          <iframe
+            ref={frame}
+            src={source}
+            sandbox="allow-scripts"
+            title={card.id}
+            data-card-id={card.id}
+            height={height}
+            onLoad={postTheme}
+            inert={!isEnlarged}
+          />
+        )}
         {children}
       </div>
     </div>

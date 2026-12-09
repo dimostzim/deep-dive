@@ -9,6 +9,11 @@ import { EnlargedCardDetails } from "./EnlargedCardDetails.tsx";
 import { PromptBox } from "./PromptBox.tsx";
 import { RunBar } from "./RunBar.tsx";
 
+// A card on the board that takes the keyboard focus this many times within this time is no longer shown:
+// a card may take it once or twice by accident, while one that takes it in a loop would keep catching keys.
+const FOCUS_TAKINGS_TO_STOP_CARD = 3;
+const FOCUS_TAKINGS_SPAN_MS = 10_000;
+
 export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; theme: Theme; runBarSlot: HTMLElement | null }) {
   const [board, setBoard] = useState<BoardReport>();
   const boardElement = useRef<HTMLDivElement>(null);
@@ -20,6 +25,8 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
   const [areFramesLettingDragsThrough, setAreFramesLettingDragsThrough] = useState(false);
   const [addSourcesError, setAddSourcesError] = useState<string>();
   const [enlargedCardId, setEnlargedCardId] = useState<string>();
+  // The cards that kept taking the keyboard focus, while the board is open; their frames are removed from the page.
+  const [stoppedCardIds, setStoppedCardIds] = useState<ReadonlySet<string>>(new Set());
   const enlargedCard = board?.cards.find((card) => card.id === enlargedCardId);
 
   useEffect(() => {
@@ -90,9 +97,20 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
   }
 
   // A card frame on the board can still take the keyboard focus with its script, inert as it is; the window
-  // gives the focus back to where it was, so that keys typed into the window stay there.
+  // gives the focus back to where it was, so that keys typed into the window stay there, and stops showing
+  // a card that keeps taking it.
   useEffect(() => {
     let lastFocused: HTMLElement | undefined;
+    const focusTakings = new Map<string, number[]>();
+    const countFocusTaking = (cardId: string) => {
+      const now = Date.now();
+      const takings = [...(focusTakings.get(cardId) ?? []), now].filter((time) => now - time < FOCUS_TAKINGS_SPAN_MS);
+      focusTakings.set(cardId, takings);
+      if (takings.length < FOCUS_TAKINGS_TO_STOP_CARD) return;
+      // A card shown again is counted from zero.
+      focusTakings.delete(cardId);
+      setStoppedCardIds((current) => new Set(current).add(cardId));
+    };
     const onFocusIn = (event: FocusEvent) => {
       if (!(event.target instanceof HTMLIFrameElement)) lastFocused = event.target as HTMLElement;
     };
@@ -104,6 +122,7 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
         focused.blur();
         window.focus();
         if (lastFocused?.isConnected) lastFocused.focus();
+        countFocusTaking(focused.dataset.cardId!);
       }, 0);
     };
     document.addEventListener("focusin", onFocusIn);
@@ -147,8 +166,16 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
           position={positions.get(card.id)!}
           theme={theme}
           isEnlarged={card.id === enlargedCard?.id}
+          isStopped={stoppedCardIds.has(card.id)}
           onEnlarge={() => setEnlargedCardId(card.id)}
           onClose={() => setEnlargedCardId(undefined)}
+          onShowAgain={() =>
+            setStoppedCardIds((current) => {
+              const shown = new Set(current);
+              shown.delete(card.id);
+              return shown;
+            })
+          }
         >
           {card.id === enlargedCard?.id && <EnlargedCardDetails board={board!} cardId={card.id} onOpenCard={setEnlargedCardId} />}
         </CardFrame>
