@@ -20,22 +20,20 @@ The user asked on 2026-12-08 to stop all agents when about 3% of Claude's 5-hour
 - A background watcher (`watch-claude-session.sh 94 30` in the same folder: threshold 94% used, checked every 30 seconds) wakes the orchestrator at 94% used, so that the agents are stopped with 3 to 5% left (the user asked for this margin on 2026-12-09; before that the threshold was 92). It lasts at most 2 hours and must be started again after that. Last started at 09:42 on 2026-12-09. After a stop, start it again as `watch-claude-session.sh 101 60`: it then ends with `USAGE-RESET` when the limit has reset, which wakes the orchestrator.
 - At 94% used: cancel every running implementing subagent with `task_cancel`, interrupt every running reviewer thread, write here which tickets were stopped at which step, and set a wake-up for a few minutes after the reset time.
 - After the reset: send each stopped thread its last instruction again, and start the watcher again.
-- Third stop: 09:52 on 2026-12-09 at 94% used. First stop: 22:31 on 2026-12-08 at 94% used; work continued at 00:46 on 2026-12-09 after the reset. Second pause: 01:58 on 2026-12-09 at 88% used; work continued at 08:44 (the wake-up set for 05:46 failed). The current window resets at 10:59 on 2026-12-09.
+- Fourth stop: 13:05 on 2026-12-09 at 93% used. Third stop: 09:52 on 2026-12-09 at 94% used. First stop: 22:31 on 2026-12-08 at 94% used; work continued at 00:46 on 2026-12-09 after the reset. Second pause: 01:58 on 2026-12-09 at 88% used; work continued at 08:44 (the wake-up set for 05:46 failed). The current window resets at 10:59 on 2026-12-09.
 
-## Continued after the third stop
+## Stopped for the usage limit (fourth stop)
 
-The agents were stopped at 09:52 on 2026-12-09 at 94% used. The limit reset at 10:59; the background watcher reported it at 11:04 (the scheduled task for 11:07 was switched off, since it was no longer needed). At 11:05 the orchestrator sent tickets 09, 11 and 12 their instruction to continue and started the watcher again (`watch-claude-session.sh 94 30`, lasts 2 hours, so until 13:05). The current window resets at 15:59. The user is away for some hours and asked the orchestrator to keep the build going.
+At 13:05 on 2026-12-09 Claude's 5-hour limit stood at 93% used (the watcher had just reached its 2-hour end, and the orchestrator read the usage itself), and the orchestrator cancelled the two working subagents. No reviewer thread was running. The limit resets at 15:59. Two things wake the orchestrator: a background wait that ends at about 15:00 (after it, start a second wait that ends when the usage has dropped: `watch-claude-session.sh 101 60`, which ends with `USAGE-RESET`), and a scheduled task at 16:05. The Gemini watcher is stopped during the pause; Gemini stood at 10% of the week and 15% of the five hours left (the five-hour limit resets at 14:20).
 
-Running since 11:05, each in its implementing subagent's thread:
+Where each one stopped (all work is committed on its branch, no uncommitted files):
 
-| Ticket | Doing | Task |
-| --- | --- | --- |
-| 09 | the fixes of review round 2 (9 must-fix), then round 3 | `node:delegated-task:command%3Amcp%3Af6be9988-da18-432b-930e-fb23419099b3%3Athread-send%3Adeepdive-ticket-09-r2-feedback` |
-| 13 | reported at 12:22; in review round 1 since 12:32 | reviewer threads of ticket 13 |
-| 11 | merged at 11:26 | done |
-| 12 | merged at 11:42 | done |
+| Ticket | Stopped in | Branch head at the stop | Instruction to send again |
+| --- | --- | --- | --- |
+| 09 | the fixes of review round 2 (9 must-fix, 5 optional); by its commits most are done, the two real runs and the report are still owed | `160f2a4` | continue the fixes of `/Users/nucleotaid/deep-dive-review-fable/reports/ticket-09-round-2-report.md`; then one real run of Codex (GPT-6-Luna, low) and one of Claude Code (Haiku, low); rebase onto `main`; report |
+| 13 | the fixes of review round 1 (6 must-fix, 2 optional); by its commits all are done, its 50-fold test loop was running, the report is still owed | `1e5b22d` | finish the checks of `/Users/nucleotaid/deep-dive-review-fable/reports/ticket-13-round-1-report.md`; rebase onto `main`; report |
 
-As each reports: round 2 with the same two reviewer threads of that ticket (`t3_thread_send`, mode queue, to both); after round 2 the last fixes, the merge as one commit, the ticket set to done, commit and push; ticket 09 gets a round 3 if round 2 finds must-fix defects in the uv parts. Tickets 10 and 14 start when 09 is merged, ticket 13 when 12 is merged. Whichever of 09, 11, 12 is merged later rebases onto the earlier ones. At the next stop for the limit: cancel the tasks above (or their successors), write here where each stopped, start `watch-claude-session.sh 101 60` to be woken at the reset.
+After the reset, in this order: read the usage; send each of the two threads "continue" with the line above (`t3_thread_send`, mode auto, to the implementing subagent threads listed under "Threads"); watch the usage (a background wait that ends by itself, since a watcher at its 2-hour end is not to be started again as it was: use waits of under 2 hours that end at 94% used). Then, as each reports: ticket 09 goes to round 3 with its two reviewer threads (Neon and Fable; start `watch-gemini.sh 4 60` for the time Neon works, and if Neon has no quota, a new duo of GPT-6.2-Astra and Fable); ticket 13 goes to round 2 with its two reviewer threads (GPT-6.2-Astra and Fable). After the last round of each: the last fixes, the merge as one commit, the ticket set to done, commit and push. Tickets 10 and 14 start when 09 is merged. Whichever of 09 and 13 is merged second rebases and adds its line for the package cache folder.
 
 ## Tickets
 
@@ -54,7 +52,7 @@ As each reports: round 2 with the same two reviewer threads of that ticket (`t3_
 | 10 Suggestion cards | 09 | blocked |
 | 11 Later runs follow the interest profile | 03, 05, 08 | done, merged into `main` on 2026-12-09 after two review rounds (163 tests); 9 real runs of Claude Code by the subagent and 3 by the reviewers; a real change of a card's width and a real added source were each seen once, by the reviewers |
 | 12 Picker, with Codex as the second agent program | 01, 08 | done, merged into `main` on 2026-12-09 after two review rounds (204 tests); 2 real runs of Codex and 1 of Claude Code by the subagent, 2 real runs of Codex by the reviewers; a stop during a shell command of a real Codex was never made, and nothing was checked in the real app |
-| 13 Antigravity as the third agent program | 12 | implementing subagent reported at 12:22 on 2026-12-09 (4 real runs of Antigravity, 1 of Claude Code, 236 tests); review round 1 of 2 started at 12:32 with GPT-6.2-Astra (Codex, effort high) and Fable (brief in `/Users/nucleotaid/deep-dive-review-fable/briefs/ticket-13-review-round-1.md`); head `4e4cc41` on `b573ba5`; worktree `/Users/nucleotaid/.t3/worktrees/deep-dive/t3-4e83e5dc-b49a1a0de475b4de`; run folders in `/Users/nucleotaid/deep-dive-ticket-13-runs/` |
+| 13 Antigravity as the third agent program | 12 | review round 1 (GPT-6.2-Astra and Fable) gave 6 must-fix and 2 optional findings (report in `/Users/nucleotaid/deep-dive-review-fable/reports/ticket-13-round-1-report.md`), sent to the implementing subagent at 12:46 on 2026-12-09 (task `node:delegated-task:command%3Amcp%3Af6be9988-da18-432b-930e-fb23419099b3%3Athread-send%3Adeepdive-ticket-13-r1-feedback`); then round 2 with the same two reviewer threads; the reviewers made 1 real run of Antigravity (web access, write limits and a real Stop checked on 1.5.27); worktree `/Users/nucleotaid/.t3/worktrees/deep-dive/t3-4e83e5dc-b49a1a0de475b4de` |
 | 14 Figure style in computed cards, and cards that fill the board | 09 | blocked |
 | 15 The done test | 03 to 14 | blocked |
 | 16 Long analyses in the background | 15 | blocked; added on 2026-12-09 at the user's wish, built after the done test |
