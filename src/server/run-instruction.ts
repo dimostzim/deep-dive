@@ -13,22 +13,16 @@ import {
   type BoardAtRunStart,
   type FailedAnalysis,
 } from "./board-store.ts";
-import { PYTHON_COMMAND, PYTHON_ENVIRONMENT, PYTHON_FOLDER, UV_COMMAND } from "./python-environment.ts";
+import {
+  CARD_STYLE,
+  DOUBLE_COLUMN_MM,
+  FIGURE_STYLE_MODULE,
+  MAX_HEIGHT_MM,
+  SINGLE_COLUMN_MM,
+} from "./figure-style.ts";
+import { FIGURE_STYLE_PATH, PYTHON_COMMAND, PYTHON_ENVIRONMENT, PYTHON_FOLDER, UV_COMMAND } from "./python-environment.ts";
 
-/** The one style of every card. The window sets data-theme="light" on the card's root in light mode. */
-export const CARD_STYLE = `
-:root { color-scheme: dark; --text: #e4e7ec; --muted: #98a2b3; --surface: #16181c; --accent: #6ea8ff; }
-:root[data-theme="light"] { color-scheme: light; --text: #1c1f24; --muted: #5b6472; --surface: #ffffff; --accent: #1f5fcc; }
-body { margin: 0; padding: 12px 14px 14px; background: var(--surface); color: var(--text);
-  font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI", system-ui, sans-serif; }
-.figure { background: #ffffff; border-radius: 6px; padding: 8px; position: relative; }
-.figure svg, .figure img { display: block; width: 100%; height: auto; font-family: Arial, Helvetica, sans-serif; }
-.figure.row { display: flex; gap: 8px; align-items: center; }
-.figure.row img { width: auto; min-width: 0; flex: 1 1 0; max-height: 160px; object-fit: contain; }
-h1 { margin: 10px 0 2px; font-size: 13px; font-weight: 600; }
-p { margin: 0; color: var(--muted); }
-a { color: var(--accent); }
-`;
+export { CARD_STYLE };
 
 
 /**
@@ -91,7 +85,7 @@ Decide how many cards, including suggestion cards, to make from the amount of so
 - The card file is ${CARDS_FOLDER}/<card-id>.html. A card id is made of lowercase letters, digits and hyphens.
 - The card file is self-contained: it loads nothing, so an image is inside it as a data: address (a base64 PNG), and its style and scripts are inline. Links in a card lead nowhere.
 - The card leads with its picture: the first thing in <body> is <div class="figure">, before any text. In an extracted card it holds the crop as an <img>. In a computed card it holds the figure as an <svg>. In an insight card, the small versions of its cards stand side by side as <img> elements in <div class="figure row">. In a suggestion card for a paper it holds the paper's key figure as an <img> when one could be fetched, or an <svg>; in a suggestion card for an analysis it holds an <svg>. Below the picture comes a title of one line in <h1> and at most two sentences in <p>.
-- The board has three columns. The card asks for its width in columns with <meta name="card-width" content="N">, where N is 1, 2 or 3. Choose the smallest width at which its content is easy to read: 1 for most figures, small tables and insight cards, 2 or 3 only for a wide figure or a table with many columns.
+- The board has three columns and packs cards like a pinboard so narrower cards fill gaps beside wider ones. Each card asks for its width in columns with <meta name="card-width" content="N">, where N is 1, 2 or 3, and its height follows its content. The Nature figure widths (${SINGLE_COLUMN_MM} mm and ${DOUBLE_COLUMN_MM} mm) set the proportions of a computed figure rather than forcing a fixed card size: any card may ask for width 1, 2 or 3 when its content calls for it. By default, put a single-panel computed figure (${SINGLE_COLUMN_MM} mm), single-panel crop, small table or concise insight in a width-1 card; use width 2 (and ${DOUBLE_COLUMN_MM} mm for a computed figure) when panels must be read side by side, or for a wide extracted figure, comparison or multi-column table; use width 3 only for a full-width figure or very wide table. Mix widths across the board so rows of three columns fill instead of leaving column 3 empty, and do not give every card the same width.
 - Every card has this style element in its <head>:
 <style>${CARD_STYLE}</style>
 - The card file ends with </html>. Write the card file completely first, and its card record ${CARDS_FOLDER}/<card-id>.json after it: the card appears on the board as soon as both are complete. Write each card as soon as it is finished, and an insight card after the cards it rests on.
@@ -111,7 +105,7 @@ An extracted card's record also has:
 A computed card's record also has:
 - "code": the whole code that read the input files and calculated the result, as one text
 - "inputFiles": a list of the file names in ${SOURCES_FOLDER}/ of the data files the code read, at least one; a PDF is not a data file
-- "packageVersions": {"<package>": "<version>"} for python and every package the code imported, with the names and versions that \`${UV_COMMAND} pip list\` reports
+- "packageVersions": {"<package>": "<version>"} for python and every installed package the code imported, with the names and versions that \`${UV_COMMAND} pip list\` reports (leave out Python's standard library and the board's built-in ${FIGURE_STYLE_MODULE} module)
 - "originalFigure", only when the card recreates a figure of a paper, which is then reachable from the card: {"source": "<the PDF in ${SOURCES_FOLDER}/>", "page": <its page>, "figure": "<the figure as the source names it>"}, as an extracted card's record names them
 An insight card's record also has:
 - "restsOn": a list of the ids of the cards on the board it rests on, at least one
@@ -131,7 +125,18 @@ The board's Python environment, ${PYTHON_ENVIRONMENT}/, holds the packages of th
 - \`${UV_COMMAND} pip install <packages>\` installs missing packages into it; \`${UV_COMMAND} pip list\` lists them.
 - \`${PYTHON_COMMAND} <script>\` runs the code of an analysis with its Python; run a program that a package brings as \`${PYTHON_COMMAND} -m <module>\`. Use \`${PYTHON_COMMAND}\` for every Python command, also for a helper that writes a file. Keep the code of an analysis and its other files in ${WORK_FOLDER}/.
 - When a package cannot be installed because it conflicts with packages already in the environment, create the environment again with \`${UV_COMMAND} venv --clear\` and install the packages the new analysis needs together with those that the computed cards on the board list in their packageVersions, by name and without versions. When that cannot be solved either, install only the packages of the new analysis: a computed card is finished and is never run again.
-The figure of a computed card is an <svg> element with a viewBox, written into the card file with the numbers of the result. Draw it directly as SVG elements; use no plotting library and no picture of a plot. Give every mark that stands for values, such as a point or a bar, a data-tip attribute that states them, such as data-tip="Strain A, 4 h: OD600 0.82", or put it on a <g> around several marks. The app adds a script to every computed card that shows the data-tip of the mark under the pointer and lets the user zoom and move the figure; write no script of your own for that.
+The figure of a computed card is an <svg> element built with the shared Nature figure style module \`${FIGURE_STYLE_MODULE}\` (at ${FIGURE_STYLE_PATH}, automatically importable with \`import ${FIGURE_STYLE_MODULE}\` from \`${PYTHON_COMMAND}\`, using only the standard library). \`${FIGURE_STYLE_MODULE}\` is the one supported way to draw a computed figure; the card checker rejects a computed card whose figure does not use it. Draw directly as SVG elements; use no plotting library (such as Matplotlib) and no picture of a plot. Give every mark that stands for values, such as a point or a bar, a data-tip attribute that states them, such as data-tip="Strain A, 4 h: OD600 0.82", or put it on a <g> around several marks. The app adds a script to every computed card that shows the data-tip of the mark under the pointer and lets the user zoom and move the figure; write no script of your own for that.
+
+# Figure style for computed cards (Nature specifications)
+Every computed card figure follows these rules (already encoded in \`${FIGURE_STYLE_MODULE}\`; do not restate the CSS or palette in every script):
+- Layout: draw one panel at ${SINGLE_COLUMN_MM} mm in a width-1 card by default, and use ${DOUBLE_COLUMN_MM} mm in a width-2 card only when panels must be read side by side: \`fig = ${FIGURE_STYLE_MODULE}.Figure(width_mm=${SINGLE_COLUMN_MM} or ${DOUBLE_COLUMN_MM}, height_mm=<= ${MAX_HEIGHT_MM}, aria_label="...")\`. 1 SVG user unit equals 1 pt at the Nature width, and the figure scales as a whole to the card.
+- Background: drawn on a light (#ffffff) background in both light and dark mode, as crops in extracted cards are. Extracted cards are never restyled.
+- Text: Arial or Helvetica sans-serif, 5 to 7 pt (\`fig.text(...)\`, \`fig.axes(...)\`); panel labels 8 pt bold upright lowercase a, b, c (\`fig.panel_label("a", x, y)\`). All figure text is black (#000000, contrast > 4.5:1): never use coloured text; use keys (\`fig.legend(...)\`) instead.
+- Colours: use only the Wong (2011) palette from \`${FIGURE_STYLE_MODULE}.PALETTE\` or \`${FIGURE_STYLE_MODULE}.colour(i)\` (black #000000, orange #e69f00, sky blue #56b4e9, bluish green #009e73, yellow #f0e442, blue #0072b2, vermillion #d55e00, reddish purple #cc79a7) plus #ffffff for the background or hollow marks. No red and green combinations and no rainbow or multi-hue scales. For neutral or secondary marks, use black (\`${FIGURE_STYLE_MODULE}.NEUTRAL_COLOUR\`) with opacity (such as \`${FIGURE_STYLE_MODULE}.NEUTRAL_OPACITY\`), never grey hex codes. For continuous scales (heatmaps, densities), use one Wong hue with \`fill_opacity\` via \`${FIGURE_STYLE_MODULE}.continuous_fill(value, vmin, vmax, hue=...)\`.
+- Cleanliness: no background gridlines, drop shadows, filters, patterns, embedded HTML or decorative elements; separate groups with solid colours.
+- Marks, axes and images: draw axis lines and tick marks with \`fig.axes(left, top, right, bottom, x_ticks, y_ticks, x_label, y_label)\` and put units in parentheses in axis labels (e.g. "Time (h)"). Draw data marks with \`fig.bar(...)\`, \`fig.point(...)\`, \`fig.line(...)\` and \`fig.error_bar(...)\` (each checks colours and escapes \`tip=\` into \`data-tip\`), or \`fig.add(...)\` for custom SVG (write characters such as ° and µ directly as UTF-8, not as HTML entities such as &deg;, because SVG is validated as XML). Put scale bars on images with \`fig.scale_bar(x, y, length_pt, label)\`, never magnification factors.
+- Writing and inspecting: \`${FIGURE_STYLE_MODULE}.write_card_html("${CARDS_FOLDER}/<card-id>.html", title, summary, fig, card_width=N)\` validates the figure against the style rules (raising \`ValueError\` with the exact reason if anything fails) and writes the complete card file; \`${FIGURE_STYLE_MODULE}.linear_scale(d0, d1, r0, r1)\` maps data to coordinates. When \`rsvg-convert\` is available, \`${FIGURE_STYLE_MODULE}.render_preview(fig, "${WORK_FOLDER}/<card-id>.png")\` renders a PNG so you can look at the figure and fix clipped or overlapping labels before finishing the card.
+
 For a table with thousands of rows, show a summary, such as bins, a density or quantiles, where it shows the result as well; when you draw more than about 2,000 single marks, give them no data-tip. Cards on the board do not react to the pointer, so the figure must also read well without it: label the axes with their units and write the values that matter on the figure.
 An analysis that fails, and that you give up, makes no card: write no card file and no card record for it, and append one line to the run's log, ${runLogFile}, with a shell command such as \`echo '${JSON.stringify({ failedAnalysis: "<what the analysis was for>", error: "<the error in one line>" } satisfies FailedAnalysis)}' >> ${runLogFile}\`. The line is one JSON object on one line; write each single quote in it as \\u0027, so that the shell's quotes hold. Never rewrite the run's log, which the app writes too.
 

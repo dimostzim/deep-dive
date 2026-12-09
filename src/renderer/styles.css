@@ -265,7 +265,7 @@ button {
   cursor: default;
 }
 
-/* Cards keep the card order: each takes the next free place, left to right, top to bottom. */
+/* Cards pack like a pinboard: narrower cards fill gaps beside wider ones, while pinned cards stay on top. */
 .board {
   --columns: 1;
   display: grid;
@@ -279,18 +279,11 @@ button {
   .board {
     --columns: 2;
   }
-  .card.width-2,
-  .card.width-3 {
-    grid-column: span 2;
-  }
 }
 
 @media (min-width: 1140px) {
   .board {
     --columns: 3;
-  }
-  .card.width-3 {
-    grid-column: span 3;
   }
 }
 

@@ -7,7 +7,7 @@ import { appendFile, copyFile, link, lstat, mkdir, mkdtemp, readdir, readFile, r
 import path from "node:path";
 import type { AgentProgramChoice, BoardReport, BoardSummary, CardAction, CardView, CardWidth, CreateBoardRequest, RunReport, SuggestionCardInfo } from "../shared/api.ts";
 import { findSourcePage, isPdfFileName, parseHttpUrl, readCardRecordFields } from "../shared/card-record.ts";
-import { findCardProblem, readLeadPicture, type CardContext, type LeadPicture } from "./card-checker.ts";
+import { findCardProblem, inspectCardHtml, type CardContext, type CardHtmlCheck } from "./card-checker.ts";
 
 export const BOARD_FILE = "board.json";
 export const SOURCES_FOLDER = "sources";
@@ -91,7 +91,7 @@ interface CardFileCheck {
   version: string | undefined;
   isComplete: boolean;
   widthText: string | undefined;
-  leadPicture: LeadPicture;
+  htmlCheck: CardHtmlCheck;
   /** Why the card was not shown at the last board read; a warning is logged only when this changes. */
   lastProblem: string | undefined;
 }
@@ -762,7 +762,7 @@ async function readShownCard(boardFolder: string, cardId: string, removedCardIds
 
   const width = check.widthText === undefined ? 1 : CARD_WIDTHS.find((width) => String(width) === check.widthText!.trim());
   const problem =
-    width === undefined ? `it asks for width "${check.widthText}", not 1, 2 or 3` : await findCardProblem(context, check.leadPicture, record);
+    width === undefined ? `it asks for width "${check.widthText}", not 1, 2 or 3` : await findCardProblem(context, check.htmlCheck, record);
   if (problem !== undefined && problem !== check.lastProblem) console.warn(`The card "${cardId}" in "${boardFolder}" is not shown: ${problem}.`);
   check.lastProblem = problem;
   return problem === undefined ? { width: width!, version: check.version!, record } : undefined;
@@ -782,7 +782,7 @@ async function readCardFileCheck(filePath: string): Promise<CardFileCheck | unde
     version: isComplete ? createHash("sha256").update(html).digest("base64url") : undefined,
     isComplete,
     widthText: readMetaContent(html, CARD_WIDTH_META_NAME),
-    leadPicture: isComplete ? readLeadPicture(html) : undefined,
+    htmlCheck: isComplete ? inspectCardHtml(html) : { leadPicture: undefined, figureStyleProblem: undefined },
     lastProblem: known?.lastProblem,
   };
   cardFileChecks.set(filePath, check);

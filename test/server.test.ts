@@ -21,8 +21,10 @@ import { CODEX_DEFAULT_CHOICE, CodexConnection } from "../src/agent-programs/cod
 import { FakeAgentProgram, type FakeCard, type FakePause } from "../src/agent-programs/fake-agent-program.ts";
 import { FIXED_ANALYSIS_CARDS, FIXED_CARDS } from "../src/agent-programs/fake-cards.ts";
 import type { FailedAnalysis, UnreadSource } from "../src/server/board-store.ts";
+import { inspectCardHtml } from "../src/server/card-checker.ts";
+import { buildStyledSvg, CARD_STYLE, FIGURE_STYLE_ID, FIGURE_STYLE_LIB_FOLDER, FIGURE_STYLE_MODULE, WONG_PALETTE } from "../src/server/figure-style.ts";
 import type { PaperDownloadOptions } from "../src/server/paper-download.ts";
-import type { UvDownload } from "../src/server/python-environment.ts";
+import { FIGURE_STYLE_PATH, type UvDownload } from "../src/server/python-environment.ts";
 import type { CardRecord } from "../src/shared/card-record.ts";
 import { countProcessesRunning, writeStandInVariant } from "./stand-in-helpers.ts";
 import { TOKEN_MARKER } from "./stand-in-links.ts";
@@ -540,11 +542,34 @@ describe("server with the fake agent program", () => {
     followUpQuestion: RECORD.followUpQuestion,
     reason: "Bootstrap 10,000 fits to estimate lag-phase confidence intervals.",
   };
+  const STYLED_PLOT = buildStyledSvg(
+    89,
+    60,
+    "Doubling time",
+    `<path class="axis" d="M 32 10 V 140 H 240"/>
+<rect x="60" y="60" width="30" height="80" fill="${WONG_PALETTE.blue}" data-tip="A: 42 min"/>
+<text class="axis-label" x="136" y="160" text-anchor="middle">Strain</text>`,
+  );
+  const STYLED_DOUBLE_PANEL = buildStyledSvg(
+    183,
+    90,
+    "Two-panel figure",
+    `<text class="panel-label" x="6" y="12">a</text>
+<text class="panel-label" x="266" y="12">b</text>
+<path class="axis" d="M 36 20 V 210 H 244"/>
+<rect x="60" y="100" width="40" height="110" fill="${WONG_PALETTE.vermillion}" fill-opacity="0.7" data-tip="A: 42"/>
+<circle cx="160" cy="90" r="4" fill="${WONG_PALETTE.bluish_green}" stroke="${WONG_PALETTE.black}" stroke-width="0.6" data-tip="B: 51"/>
+<line x1="300" y1="200" x2="350" y2="200" stroke="${WONG_PALETTE.black}" stroke-width="1.5"/>
+<text x="325" y="196" text-anchor="middle" font-size="6">10 µm</text>`,
+  );
+  const RED_GREEN_SERIF_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 80"><rect width="120" height="80" fill="#ff0000"/><text x="10" y="40" font-family="Times New Roman, serif" font-size="18" fill="#00ff00">Original</text></svg>`;
+  const EXTRACTED_RED_GREEN_CROP = `<div class="figure"><img src="data:image/svg+xml;base64,${Buffer.from(RED_GREEN_SERIF_SVG).toString("base64")}" alt="Original figure"></div>`;
   // "Müller 2020.pdf" with a separate combining accent, as many Mac programs write names, and with the composed letter.
   const DECOMPOSED_NAME = "Mu\u0308ller 2020.pdf";
   const COMPOSED_NAME = "M\u00fcller 2020.pdf";
   const checkedCards: { description: string; body?: string; cardFile?: string; record: unknown; isShown: boolean; addSource?: (sourcesFolder: string) => Promise<void> }[] = [
     { description: "an extracted card that leads with an image inside the card file", body: `<!-- crop --><script>let x;</script>${CROP}<p>Table 1</p>`, record: EXTRACTED_RECORD, isShown: true },
+    { description: "an extracted card with non-Nature colours and serif font is never restyled or rejected", body: EXTRACTED_RED_GREEN_CROP, record: EXTRACTED_RECORD, isShown: true },
     { description: "an extracted card whose card record has a caption", body: CROP, record: { ...EXTRACTED_RECORD, caption: "Table 1. Growth parameters of the three strains at 30 °C." }, isShown: true },
     { description: "an extracted card whose card record has no caption, as one of a piece of code", body: CROP, record: { ...EXTRACTED_RECORD, figure: "Listing of the fit" }, isShown: true },
     { description: "an extracted card whose card record has an empty caption", body: CROP, record: { ...EXTRACTED_RECORD, caption: " " }, isShown: false },
@@ -563,19 +588,290 @@ describe("server with the fake agent program", () => {
     { description: "an insight card that rests on no card", body: "<svg></svg>", record: { ...RECORD, restsOn: [] }, isShown: false },
     { description: "an insight card that rests on a card that is not on the board", body: "<svg></svg>", record: { ...RECORD, restsOn: ["no-such-card"] }, isShown: false },
     { description: "an insight card that rests on an empty id", body: "<svg></svg>", record: { ...RECORD, restsOn: [""] }, isShown: false },
-    { description: "a computed card that leads with an svg and names a data file among the sources", body: '<div class="figure"><svg viewBox="0 0 10 10"></svg></div>', record: COMPUTED_RECORD, isShown: true },
-    { description: "a computed card that names no input file", body: "<svg></svg>", record: { ...COMPUTED_RECORD, inputFiles: [] }, isShown: false },
-    { description: "a computed card whose input file is not in the sources folder", body: "<svg></svg>", record: { ...COMPUTED_RECORD, inputFiles: ["other.csv"] }, isShown: false },
-    { description: "a computed card whose input file is a PDF", body: "<svg></svg>", record: { ...COMPUTED_RECORD, inputFiles: ["tiny-paper.pdf"] }, isShown: false },
-    { description: "a computed card without package versions", body: "<svg></svg>", record: { ...COMPUTED_RECORD, packageVersions: undefined }, isShown: false },
-    { description: "a computed card with an empty map of package versions", body: "<svg></svg>", record: { ...COMPUTED_RECORD, packageVersions: {} }, isShown: false },
-    { description: "a computed card whose package versions name a blank package", body: "<svg></svg>", record: { ...COMPUTED_RECORD, packageVersions: { " ": "1.0" } }, isShown: false },
+    { description: "a computed card that uses the shared 89 mm Nature figure style", body: `<div class="figure">${STYLED_PLOT}</div>`, record: COMPUTED_RECORD, isShown: true },
+    { description: "a computed card that uses the shared 183 mm Nature figure style with panel labels", body: `<div class="figure">${STYLED_DOUBLE_PANEL}</div>`, record: COMPUTED_RECORD, isShown: true },
+    { description: "a computed card whose svg does not use the shared figure style", body: '<div class="figure"><svg viewBox="0 0 10 10"></svg></div>', record: COMPUTED_RECORD, isShown: false },
+    { description: "a computed card with an unknown figure style marker", body: `<div class="figure">${STYLED_PLOT.replace(FIGURE_STYLE_ID, "other-style")}</div>`, record: COMPUTED_RECORD, isShown: false },
+    { description: "a computed card that leads with a canvas instead of a styled svg", body: "<canvas></canvas>", record: COMPUTED_RECORD, isShown: false },
+    { description: "a computed card laid out at a non-Nature width", body: `<div class="figure">${STYLED_PLOT.replace("0 0 252.28 170.08", "0 0 400 170")}</div>`, record: COMPUTED_RECORD, isShown: false },
+    { description: "a computed card taller than 170 mm", body: `<div class="figure">${buildStyledSvg(89, 175, "Too tall", "")}</div>`, record: COMPUTED_RECORD, isShown: false },
+    { description: "a computed card without a light background rect", body: `<div class="figure">${STYLED_PLOT.replace(/<rect class="figure-background"[^>]*\/>/, "")}</div>`, record: COMPUTED_RECORD, isShown: false },
+    { description: "a computed card with a dark background rect", body: `<div class="figure">${STYLED_PLOT.replace('fill="#ffffff"', 'fill="#000000"')}</div>`, record: COMPUTED_RECORD, isShown: false },
+    { description: "a computed card with a serif font family", body: `<div class="figure">${buildStyledSvg(89, 60, "Serif", '<text x="20" y="20" font-family="Times New Roman, serif">hi</text>')}</div>`, record: COMPUTED_RECORD, isShown: false },
+    { description: "a computed card with text smaller than 5 pt", body: `<div class="figure">${buildStyledSvg(89, 60, "Tiny text", '<text x="20" y="20" font-size="4">tiny</text>')}</div>`, record: COMPUTED_RECORD, isShown: false },
+    { description: "a computed card with text larger than 7 pt", body: `<div class="figure">${buildStyledSvg(89, 60, "Large text", '<text x="20" y="20" font-size="9">big</text>')}</div>`, record: COMPUTED_RECORD, isShown: false },
+    { description: "a computed card with an uppercase panel label", body: `<div class="figure">${buildStyledSvg(89, 60, "Upper panel", '<text class="panel-label" x="6" y="12">A</text>')}</div>`, record: COMPUTED_RECORD, isShown: false },
+    { description: "a computed card with an italic panel label", body: `<div class="figure">${buildStyledSvg(89, 60, "Italic panel", '<text class="panel-label" x="6" y="12" font-style="italic">a</text>')}</div>`, record: COMPUTED_RECORD, isShown: false },
+    { description: "a computed card with a non-bold panel label", body: `<div class="figure">${buildStyledSvg(89, 60, "Regular panel", '<text class="panel-label" x="6" y="12" font-weight="400">a</text>')}</div>`, record: COMPUTED_RECORD, isShown: false },
+    { description: "a computed card with a wrong-size panel label", body: `<div class="figure">${buildStyledSvg(89, 60, "Small panel", '<text class="panel-label" x="6" y="12" font-size="6">a</text>')}</div>`, record: COMPUTED_RECORD, isShown: false },
+    { description: "a computed card with coloured text", body: `<div class="figure">${buildStyledSvg(89, 60, "Coloured text", `<text x="20" y="20" fill="${WONG_PALETTE.blue}">Strain A</text>`)}</div>`, record: COMPUTED_RECORD, isShown: false },
+    { description: "a computed card with low-contrast text", body: `<div class="figure">${buildStyledSvg(89, 60, "Faint text", '<text x="20" y="20" opacity="0.3">Strain A</text>')}</div>`, record: COMPUTED_RECORD, isShown: false },
+    { description: "a computed card with a non-Wong red colour", body: `<div class="figure">${buildStyledSvg(89, 60, "Red bar", '<rect x="20" y="20" width="20" height="40" fill="#ff0000"/>')}</div>`, record: COMPUTED_RECORD, isShown: false },
+    { description: "a computed card with a non-Wong grey colour", body: `<div class="figure">${buildStyledSvg(89, 60, "Grey line", '<line x1="20" y1="40" x2="200" y2="40" stroke="#dddddd"/>')}</div>`, record: COMPUTED_RECORD, isShown: false },
+    { description: "a computed card with a drop shadow filter", body: `<div class="figure">${buildStyledSvg(89, 60, "Shadow", '<defs><filter id="s"><feDropShadow dx="1" dy="1" stdDeviation="1"/></filter></defs><rect x="20" y="20" width="20" height="20" fill="#0072b2" filter="url(#s)"/>')}</div>`, record: COMPUTED_RECORD, isShown: false },
+    { description: "a computed card with a pattern fill", body: `<div class="figure">${buildStyledSvg(89, 60, "Pattern", '<defs><pattern id="p" width="4" height="4" patternUnits="userSpaceOnUse"><path d="M0 0 L4 4" stroke="#000000"/></pattern></defs><rect x="20" y="20" width="20" height="20" fill="url(#p)"/>')}</div>`, record: COMPUTED_RECORD, isShown: false },
+    { description: "a computed card with inline drop-shadow CSS", body: `<div class="figure">${buildStyledSvg(89, 60, "Inline shadow", '<rect x="20" y="20" width="20" height="20" fill="#0072b2" style="filter: drop-shadow(1px 1px 1px #000000)"/>')}</div>`, record: COMPUTED_RECORD, isShown: false },
+    // Round 1 finding 1 (holes a-f)
+    {
+      description: "hole a: a computed card with the style marker but without the shared figure stylesheet",
+      body: `<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" data-figure-style="${FIGURE_STYLE_ID}" viewBox="0 0 252.28 170" font-family="Arial"><rect width="252.28" height="170" fill="#ffffff"/><text x="10" y="20">t</text></svg></div>`,
+      record: COMPUTED_RECORD,
+      isShown: false,
+    },
+    {
+      description: "hole b: a computed card using the inline font shorthand on text",
+      body: `<div class="figure">${buildStyledSvg(89, 60, "Font shorthand inline", `<text x="20" y="20" style="font: 20px 'Comic Sans MS'">hi</text>`)}</div>`,
+      record: COMPUTED_RECORD,
+      isShown: false,
+    },
+    {
+      description: "hole b: a computed card using the font shorthand in an added svg stylesheet",
+      body: `<div class="figure">${buildStyledSvg(89, 60, "Font shorthand css", '<style>text { font: 20px Times; }</style><text x="20" y="20">hi</text>')}</div>`,
+      record: COMPUTED_RECORD,
+      isShown: false,
+    },
+    {
+      description: "hole b: a computed card using !important in figure CSS",
+      body: `<div class="figure">${buildStyledSvg(89, 60, "Important css", '<style>text { fill: #000000 !important; }</style><text x="20" y="20">hi</text>')}</div>`,
+      record: COMPUTED_RECORD,
+      isShown: false,
+    },
+    {
+      description: "hole c: a computed card whose text is coloured by a class rule in an added svg stylesheet",
+      body: `<div class="figure">${buildStyledSvg(89, 60, "Class coloured text", `<style>.name { fill: ${WONG_PALETTE.vermillion}; }</style><text class="name" x="20" y="20">Strain A</text>`)}</div>`,
+      record: COMPUTED_RECORD,
+      isShown: false,
+    },
+    {
+      description: "hole c: a computed card whose plotted mark (not text) uses a coloured class rule is still shown",
+      body: `<div class="figure">${buildStyledSvg(89, 60, "Class coloured bar", `<style>.series-a { fill: ${WONG_PALETTE.blue}; }</style><rect class="series-a" x="20" y="20" width="20" height="40"/><text x="20" y="70">Strain A</text>`)}</div>`,
+      record: COMPUTED_RECORD,
+      isShown: true,
+    },
+    {
+      description: "hole d: a computed card whose head stylesheet overrides svg text style",
+      cardFile: `<!doctype html><html><head><style>${CARD_STYLE}</style><style>svg text { fill: #ff0000 !important; font-size: 30px !important; font-family: Times !important; }</style></head><body><div class="figure">${STYLED_PLOT}</div></body></html>`,
+      record: COMPUTED_RECORD,
+      isShown: false,
+    },
+    {
+      description: "hole d: a computed card whose head stylesheet colours a text class without !important",
+      cardFile: `<!doctype html><html><head><style>${CARD_STYLE}</style><style>.name { fill: ${WONG_PALETTE.vermillion}; }</style></head><body><div class="figure">${buildStyledSvg(89, 60, "Head class", '<text class="name" x="20" y="20">Strain A</text>')}</div></body></html>`,
+      record: COMPUTED_RECORD,
+      isShown: false,
+    },
+    {
+      description: "hole d: a computed card with the canonical CARD_STYLE in head is shown",
+      cardFile: `<!doctype html><html><head><style>${CARD_STYLE}</style></head><body><div class="figure">${STYLED_PLOT}</div></body></html>`,
+      record: COMPUTED_RECORD,
+      isShown: true,
+    },
+    {
+      description: "hole e: a computed card whose text sits inside a low-opacity ancestor group",
+      body: `<div class="figure">${buildStyledSvg(89, 60, "Ancestor opacity", '<g opacity="0.2"><text x="20" y="20">Faint</text></g>')}</div>`,
+      record: COMPUTED_RECORD,
+      isShown: false,
+    },
+    {
+      description: "hole e: a computed card whose text sits inside nested groups whose combined opacity drops below contrast threshold",
+      body: `<div class="figure">${buildStyledSvg(89, 60, "Nested opacity", '<g opacity="0.7"><g opacity="0.7"><text x="20" y="20">Faint</text></g></g>')}</div>`,
+      record: COMPUTED_RECORD,
+      isShown: false,
+    },
+    {
+      description: "hole e: a computed card whose text inherits low fill-opacity from an ancestor group",
+      body: `<div class="figure">${buildStyledSvg(89, 60, "Ancestor fill-opacity", '<g fill-opacity="0.3"><text x="20" y="20">Faint</text></g>')}</div>`,
+      record: COMPUTED_RECORD,
+      isShown: false,
+    },
+    {
+      description: "hole e: a computed card with neutral black marks at low opacity (without text) is shown",
+      body: `<div class="figure">${buildStyledSvg(89, 60, "Neutral mark opacity", '<g opacity="0.35"><circle cx="40" cy="40" r="3" fill="#000000"/></g><text x="20" y="20">Visible</text>')}</div>`,
+      record: COMPUTED_RECORD,
+      isShown: true,
+    },
+    {
+      description: "hole f: a computed card whose white background rect has opacity 0",
+      body: `<div class="figure">${STYLED_PLOT.replace('fill="#ffffff"/>', 'fill="#ffffff" opacity="0"/>')}</div>`,
+      record: COMPUTED_RECORD,
+      isShown: false,
+    },
+    {
+      description: "hole f: a computed card whose white background rect has fill-opacity 0",
+      body: `<div class="figure">${STYLED_PLOT.replace('fill="#ffffff"/>', 'fill="#ffffff" fill-opacity="0"/>')}</div>`,
+      record: COMPUTED_RECORD,
+      isShown: false,
+    },
+    {
+      description: "hole f: a computed card whose white background rect has display:none",
+      body: `<div class="figure">${STYLED_PLOT.replace('fill="#ffffff"/>', 'fill="#ffffff" style="display: none"/>')}</div>`,
+      record: COMPUTED_RECORD,
+      isShown: false,
+    },
+    {
+      description: "hole f: a computed card whose white background rect has visibility:hidden",
+      body: `<div class="figure">${STYLED_PLOT.replace('fill="#ffffff"/>', 'fill="#ffffff" visibility="hidden"/>')}</div>`,
+      record: COMPUTED_RECORD,
+      isShown: false,
+    },
+    {
+      description: "hole f: a computed card whose white background rect is shifted with a transform",
+      body: `<div class="figure">${STYLED_PLOT.replace('fill="#ffffff"/>', 'fill="#ffffff" transform="translate(500)"/>')}</div>`,
+      record: COMPUTED_RECORD,
+      isShown: false,
+    },
+    // Round 1 optional items 2 & 3
+    {
+      description: "item 2: a computed card with text inside a scale transform",
+      body: `<div class="figure">${buildStyledSvg(89, 60, "Scaled text", '<g transform="scale(4)"><text x="10" y="10">Big</text></g>')}</div>`,
+      record: COMPUTED_RECORD,
+      isShown: false,
+    },
+    {
+      description: "item 2: a computed card with text inside a matrix transform",
+      body: `<div class="figure">${buildStyledSvg(89, 60, "Matrix text", '<text transform="matrix(2 0 0 2 0 0)" x="10" y="10">Big</text>')}</div>`,
+      record: COMPUTED_RECORD,
+      isShown: false,
+    },
+    {
+      description: "item 2: a computed card with a nested svg carrying a viewBox",
+      body: `<div class="figure">${buildStyledSvg(89, 60, "Nested viewBox", '<svg viewBox="0 0 10 10" width="252" height="170"><text x="1" y="5">Big</text></svg>')}</div>`,
+      record: COMPUTED_RECORD,
+      isShown: false,
+    },
+    {
+      description: "item 3: a computed card with embedded HTML via foreignObject",
+      body: `<div class="figure">${buildStyledSvg(89, 60, "Foreign object", '<foreignObject x="0" y="0" width="100" height="40"><div>HTML</div></foreignObject>')}</div>`,
+      record: COMPUTED_RECORD,
+      isShown: false,
+    },
+    {
+      description: "item 3: a computed card with a rainbow-like multi-hue Wong gradient",
+      body: `<div class="figure">${buildStyledSvg(89, 60, "Multi-hue gradient", `<defs><linearGradient id="g"><stop offset="0%" stop-color="${WONG_PALETTE.blue}"/><stop offset="50%" stop-color="${WONG_PALETTE.yellow}"/><stop offset="100%" stop-color="${WONG_PALETTE.vermillion}"/></linearGradient></defs><rect x="20" y="20" width="100" height="20" fill="url(#g)"/>`)}</div>`,
+      record: COMPUTED_RECORD,
+      isShown: false,
+    },
+    {
+      description: "item 3: a computed card with a single-hue Wong gradient plus white is shown",
+      body: `<div class="figure">${buildStyledSvg(89, 60, "Single-hue gradient", `<defs><linearGradient id="g"><stop offset="0%" stop-color="#ffffff"/><stop offset="100%" stop-color="${WONG_PALETTE.blue}"/></linearGradient></defs><rect x="20" y="20" width="100" height="20" fill="url(#g)"/>`)}</div>`,
+      record: COMPUTED_RECORD,
+      isShown: true,
+    },
+    // Round 2 fixes: selector scoping, attribute selectors, CARD_STYLE whitespace, visibility & hardening
+    {
+      description: "round 2 item 1: a computed card whose attribute selector colours a plotted mark (not text or background) is shown",
+      body: `<div class="figure">${buildStyledSvg(89, 60, "Attr coloured mark", `<style>[data-series="a"] { fill: ${WONG_PALETTE.blue}; } [data-highlight] { stroke: ${WONG_PALETTE.orange}; }</style><circle data-series="a" data-highlight="1" cx="40" cy="40" r="3"/><text x="20" y="70">Strain A</text>`)}</div>`,
+      record: COMPUTED_RECORD,
+      isShown: true,
+    },
+    {
+      description: "round 2 item 1: a computed card whose attribute selector colours text with a non-black fill is rejected",
+      body: `<div class="figure">${buildStyledSvg(89, 60, "Attr coloured text", `<style>[data-series="a"] { fill: ${WONG_PALETTE.vermillion}; }</style><text data-series="a" x="20" y="20">Strain A</text>`)}</div>`,
+      record: COMPUTED_RECORD,
+      isShown: false,
+    },
+    {
+      description: "round 2 item 1: a computed card with unrelated caption rules outside the lead svg is shown",
+      cardFile: `<!doctype html><html><head><style>${CARD_STYLE}</style><style>h1 { font-size: 13px; color: #1c1f24; } .note { font-size: 11px; color: #5b6472; }</style></head><body><div class="figure">${STYLED_PLOT}</div><h1>Growth</h1><p class="note">Caption text.</p></body></html>`,
+      record: COMPUTED_RECORD,
+      isShown: true,
+    },
+    {
+      description: "round 2 item 1: a computed card with re-indented CARD_STYLE in head is shown",
+      cardFile: `<!doctype html><html><head><style>\n${CARD_STYLE.split("\n").map((line) => `    ${line}`).join("\n")}\n</style></head><body><div class="figure">${STYLED_PLOT}</div></body></html>`,
+      record: COMPUTED_RECORD,
+      isShown: true,
+    },
+    {
+      description: "round 2 item 1: a computed card with an unsupported pseudo-class selector in figure CSS is rejected",
+      body: `<div class="figure">${buildStyledSvg(89, 60, "Unsupported pseudo selector", '<style>:is(text) { fill: #d55e00; }</style><text x="20" y="20">Strain A</text>')}</div>`,
+      record: COMPUTED_RECORD,
+      isShown: false,
+    },
+    {
+      description: "round 2 item 1: a computed card with an unsupported substring attribute selector in figure CSS is rejected",
+      body: `<div class="figure">${buildStyledSvg(89, 60, "Unsupported attr selector", `<style>[data-series^="a"] { fill: ${WONG_PALETTE.blue}; }</style><circle data-series="a1" cx="40" cy="40" r="3"/>`)}</div>`,
+      record: COMPUTED_RECORD,
+      isShown: false,
+    },
+    {
+      description: "round 2 visibility: a computed card whose text multiplies rgba fill alpha with opacity below 0.55 is rejected",
+      body: `<div class="figure">${buildStyledSvg(89, 60, "Alpha times opacity", '<text x="20" y="20" fill="rgba(0,0,0,0.6)" opacity="0.6">Faint</text>')}</div>`,
+      record: COMPUTED_RECORD,
+      isShown: false,
+    },
+    {
+      description: "round 2 visibility: a computed card whose tspan inherits rgba fill alpha and lowers opacity below 0.55 is rejected",
+      body: `<div class="figure">${buildStyledSvg(89, 60, "Inherited alpha times opacity", '<text x="20" y="20" fill="rgba(0,0,0,0.6)"><tspan opacity="0.6">Faint</tspan></text>')}</div>`,
+      record: COMPUTED_RECORD,
+      isShown: false,
+    },
+    {
+      description: "round 2 visibility: a computed card whose lead svg is hidden with display: none is rejected",
+      body: `<div class="figure">${STYLED_PLOT.replace("<svg ", '<svg style="display: none" ')}</div>`,
+      record: COMPUTED_RECORD,
+      isShown: false,
+    },
+    {
+      description: "round 2 visibility: a computed card whose lead svg is hidden with visibility: hidden is rejected",
+      body: `<div class="figure">${STYLED_PLOT.replace("<svg ", '<svg visibility="hidden" ')}</div>`,
+      record: COMPUTED_RECORD,
+      isShown: false,
+    },
+    {
+      description: "round 2 hardening: a computed card with a CSS comment inside an inline style attribute hiding font shorthand is rejected",
+      body: `<div class="figure">${buildStyledSvg(89, 60, "Inline comment", '<text x="20" y="20" style="/* c */ font: 20px Times">Big</text>')}</div>`,
+      record: COMPUTED_RECORD,
+      isShown: false,
+    },
+    {
+      description: "round 2 hardening: a computed card whose background rect overrides width via CSS is rejected",
+      body: `<div class="figure">${STYLED_PLOT.replace('fill="#ffffff"/>', 'fill="#ffffff" style="width: 0"/>')}</div>`,
+      record: COMPUTED_RECORD,
+      isShown: false,
+    },
+    {
+      description: "round 2 hardening: a computed card whose canonical first style is disabled via media attribute is rejected",
+      body: `<div class="figure">${STYLED_PLOT.replace("<style>", '<style media="not all">')}</div>`,
+      record: COMPUTED_RECORD,
+      isShown: false,
+    },
+    {
+      description: "round 2 hardening: a computed card using @keyframes in figure CSS is rejected",
+      body: `<div class="figure">${buildStyledSvg(89, 60, "Keyframes", '<style>@keyframes pulse { from { opacity: 1; } to { opacity: 0.2; } }</style><circle cx="40" cy="40" r="3" fill="#0072b2"/>')}</div>`,
+      record: COMPUTED_RECORD,
+      isShown: false,
+    },
+    {
+      description: "round 2 hardening: a computed card using animation in figure CSS is rejected",
+      body: `<div class="figure">${buildStyledSvg(89, 60, "Animation", '<circle cx="40" cy="40" r="3" fill="#0072b2" style="animation: fade 2s infinite"/>')}</div>`,
+      record: COMPUTED_RECORD,
+      isShown: false,
+    },
+    {
+      description: "round 2 hardening: a computed card scaling a use element with scale transform is rejected",
+      body: `<div class="figure">${buildStyledSvg(89, 60, "Scaled use", '<defs><text id="t" x="10" y="10">Big</text></defs><use href="#t" transform="scale(4)"/>')}</div>`,
+      record: COMPUTED_RECORD,
+      isShown: false,
+    },
+    {
+      description: "round 2 hardening: a computed card containing a symbol with a viewBox is rejected",
+      body: `<div class="figure">${buildStyledSvg(89, 60, "Symbol viewBox", '<defs><symbol id="s" viewBox="0 0 10 10"><text x="1" y="5">Big</text></symbol></defs><use href="#s" width="100" height="100"/>')}</div>`,
+      record: COMPUTED_RECORD,
+      isShown: false,
+    },
+    { description: "a computed card that names no input file", body: STYLED_PLOT, record: { ...COMPUTED_RECORD, inputFiles: [] }, isShown: false },
+    { description: "a computed card whose input file is not in the sources folder", body: STYLED_PLOT, record: { ...COMPUTED_RECORD, inputFiles: ["other.csv"] }, isShown: false },
+    { description: "a computed card whose input file is a PDF", body: STYLED_PLOT, record: { ...COMPUTED_RECORD, inputFiles: ["tiny-paper.pdf"] }, isShown: false },
+    { description: "a computed card without package versions", body: STYLED_PLOT, record: { ...COMPUTED_RECORD, packageVersions: undefined }, isShown: false },
+    { description: "a computed card with an empty map of package versions", body: STYLED_PLOT, record: { ...COMPUTED_RECORD, packageVersions: {} }, isShown: false },
+    { description: "a computed card whose package versions name a blank package", body: STYLED_PLOT, record: { ...COMPUTED_RECORD, packageVersions: { " ": "1.0" } }, isShown: false },
     { description: "a computed card that leads with an image of a plot instead of a drawing", body: CROP, record: COMPUTED_RECORD, isShown: false },
     { description: "a computed card that leads with an empty element for a plotting library", body: '<div id="plot"></div><script>draw();</script>', record: COMPUTED_RECORD, isShown: false },
-    { description: "a computed card that recreates a figure on a page of a PDF source", body: "<svg></svg>", record: RECREATED_RECORD, isShown: true },
-    { description: "a computed card whose original figure has no page", body: "<svg></svg>", record: { ...RECREATED_RECORD, originalFigure: { source: "tiny-paper.pdf", figure: "Figure 1" } }, isShown: false },
-    { description: "a computed card whose original figure is on a page that does not exist", body: "<svg></svg>", record: { ...RECREATED_RECORD, originalFigure: { source: "tiny-paper.pdf", page: TINY_PAPER_PAGE_COUNT + 1, figure: "Figure 1" } }, isShown: false },
-    { description: "a computed card whose original figure is in a source that is not a PDF", body: "<svg></svg>", record: { ...RECREATED_RECORD, originalFigure: { source: "growth.csv", page: 1, figure: "Figure 1" } }, isShown: false },
+    { description: "a computed card that recreates a figure on a page of a PDF source", body: `<div class="figure">${STYLED_PLOT}</div>`, record: RECREATED_RECORD, isShown: true },
+    { description: "a computed card whose original figure has no page", body: STYLED_PLOT, record: { ...RECREATED_RECORD, originalFigure: { source: "tiny-paper.pdf", figure: "Figure 1" } }, isShown: false },
+    { description: "a computed card whose original figure is on a page that does not exist", body: STYLED_PLOT, record: { ...RECREATED_RECORD, originalFigure: { source: "tiny-paper.pdf", page: TINY_PAPER_PAGE_COUNT + 1, figure: "Figure 1" } }, isShown: false },
+    { description: "a computed card whose original figure is in a source that is not a PDF", body: STYLED_PLOT, record: { ...RECREATED_RECORD, originalFigure: { source: "growth.csv", page: 1, figure: "Figure 1" } }, isShown: false },
     { description: "an extracted card that leads with a drawing instead of its crop", body: "<svg></svg>", record: EXTRACTED_RECORD, isShown: false },
     { description: "an extracted card whose card record has no page", body: CROP, record: { ...EXTRACTED_RECORD, page: undefined }, isShown: false },
     { description: "an extracted card that points at a page that does not exist in its source", body: CROP, record: { ...EXTRACTED_RECORD, page: TINY_PAPER_PAGE_COUNT + 1 }, isShown: false },
@@ -623,6 +919,14 @@ describe("server with the fake agent program", () => {
       assert.equal((await app.shownCardIds(board.id)).includes("checked"), isShown);
     });
   }
+
+  test("the card checker reports an explicit unsupported selector message for unsupported figure CSS selectors", () => {
+    const pseudoHtml = `<!doctype html><html><head><style>${CARD_STYLE}</style></head><body><div class="figure">${buildStyledSvg(89, 60, "Pseudo", "<style>:is(text) { fill: #d55e00; }</style><text x=\"10\" y=\"10\">hi</text>")}</div></body></html>`;
+    assert.match(inspectCardHtml(pseudoHtml).figureStyleProblem ?? "", /unsupported selector/i);
+
+    const attrPrefixHtml = `<!doctype html><html><head><style>${CARD_STYLE}</style></head><body><div class="figure">${buildStyledSvg(89, 60, "Prefix", `<style>[data-series^="a"] { fill: ${WONG_PALETTE.blue}; }</style><circle data-series="a1" cx="20" cy="20" r="2"/>`)}</div></body></html>`;
+    assert.match(inspectCardHtml(attrPrefixHtml).figureStyleProblem ?? "", /unsupported selector/i);
+  });
 
   const unusableRecords: [string, string | undefined][] = [
     ["no card record", undefined],
@@ -1233,7 +1537,18 @@ describe("server with the fake agent program", () => {
       "pip", "install", "--python", `${pythonFolder}/env/bin/python`, "numpy",
     ]);
     const python = await runBoardCommand(boardFolder, "python", ["-m", "pytest"]);
-    assert.deepEqual(python.lines, [`HOME=${pythonFolder}/tmp`, `TMPDIR=${pythonFolder}/tmp`, ...settings.slice(2, 7), "HTTPS_PROXY=http://proxy.example.org:80", "-m", "pytest"]);
+    assert.deepEqual(python.lines, [
+      `HOME=${pythonFolder}/tmp`,
+      `TMPDIR=${pythonFolder}/tmp`,
+      "VIRTUAL_ENV=",
+      "CONDA_PREFIX=",
+      `PYTHONPATH=${pythonFolder}/${FIGURE_STYLE_LIB_FOLDER}`,
+      "PYTHONHOME=",
+      "XDG_CONFIG_HOME=",
+      "HTTPS_PROXY=http://proxy.example.org:80",
+      "-m",
+      "pytest",
+    ]);
   });
 
   const refusedUvCalls: string[][] = [
@@ -1294,6 +1609,141 @@ describe("server with the fake agent program", () => {
       assert.deepEqual(await readdir(elsewhere), []);
     });
   }
+
+  test("the board's Python command refuses to run when python/lib is a link", async () => {
+    const board = await app.createBoardAndRun("Linked lib");
+    const boardFolder = path.join(app.boardsFolder, board.id);
+    const elsewhere = await mkdtemp(path.join(app.folder, "elsewhere-"));
+    await rm(path.join(boardFolder, "python", FIGURE_STYLE_LIB_FOLDER), { recursive: true, force: true });
+    await symlink(elsewhere, path.join(boardFolder, "python", FIGURE_STYLE_LIB_FOLDER));
+    const { stderr, code } = await runBoardCommand(boardFolder, "python", ["-c", "import figure_style"]);
+    assert.equal(code, 2);
+    assert.match(stderr, /does not run: python\/lib is a link/);
+  });
+
+  test("the shared figure_style module is refreshed before every run, resists planted links, survives environment trimming, and generates cards that pass the card checker", async () => {
+    const board = await createBoardWithEnvironment("Figure style");
+    const boardFolder = path.join(app.boardsFolder, board.id);
+    const stylePath = path.join(boardFolder, FIGURE_STYLE_PATH);
+    const original = await readFile(stylePath, "utf8");
+    assert.match(original, new RegExp(`STYLE_ID = "${FIGURE_STYLE_ID}"`));
+
+    // Tampering with or symlinking figure_style.py is undone before the next run without touching an outside file.
+    const outsideFile = path.join(app.folder, "outside-style.py");
+    await writeFile(outsideFile, "untouched\n");
+    await rm(stylePath);
+    await symlink(outsideFile, stylePath);
+    assert.equal((await app.updateBoard(board.id)).endOfRunMessage, null);
+    assert.equal(await readFile(outsideFile, "utf8"), "untouched\n");
+    assert.ok((await fsPromises.lstat(stylePath)).isFile());
+    assert.equal(await readFile(stylePath, "utf8"), original);
+
+    // Replacing python/lib with a symlink fails the run at its start and writes nothing through the link.
+    const outsideFolder = await mkdtemp(path.join(app.folder, "outside-lib-"));
+    await rm(path.join(boardFolder, "python", FIGURE_STYLE_LIB_FOLDER), { recursive: true });
+    await symlink(outsideFolder, path.join(boardFolder, "python", FIGURE_STYLE_LIB_FOLDER));
+    const linkedRun = await app.updateBoard(board.id);
+    assert.match(linkedRun.endOfRunMessage ?? "", /^The run failed: ".*python\/lib" is not a folder but a link or a file, so it is not used\.$/);
+    assert.deepEqual(await readdir(outsideFolder), []);
+
+    // Restoring python/lib and running a trim (which recreates python/env) keeps figure_style.py intact.
+    await rm(path.join(boardFolder, "python", FIGURE_STYLE_LIB_FOLDER));
+    await writeComputedCard(board.id, "kept", { numpy: "2.5.5" });
+    assert.equal((await app.updateBoard(board.id)).endOfRunMessage, null);
+    assert.equal(await readFile(stylePath, "utf8"), original);
+
+    // Executing figure_style.py with real python3 builds valid 89 mm and 183 mm computed cards using
+    // mark helpers, neutral/continuous-scale helpers, and self-checks that reject invalid SVGs.
+    const script = [
+      `import os`,
+      `import ${FIGURE_STYLE_MODULE} as fs`,
+      `fig = fs.Figure(width_mm=183, height_mm=70, aria_label="Test growth")`,
+      `fig.panel_label("a", 6, 12)`,
+      `sx = fs.linear_scale(0, 10, 40, 240)`,
+      `sy = fs.linear_scale(0, 60, 160, 24)`,
+      `fig.axes(40, 24, 240, 160, [(sx(0), "0"), (sx(10), "10")], [(sy(0), "0"), (sy(60), "60")], "Time (h)", "Doubling time (min)")`,
+      `fig.bar(sx(2), sy(42), 24, sy(0) - sy(42), fill=fs.colour(0), tip='Strain "A" <1>: 42 min')`,
+      `fig.error_bar(sx(2) + 12, sy(45), sy(39), tip="SD ±3 min")`,
+      `fig.line([(sx(0), sy(10)), (sx(5), sy(35)), (sx(10), sy(55))], stroke=fs.PALETTE["orange"], dash="3,2", tip="Trend")`,
+      `fig.point(sx(5), sy(35), r=2.5, fill=fs.NEUTRAL_COLOUR, fill_opacity=fs.NEUTRAL_OPACITY, tip="Background point")`,
+      `hue, alpha = fs.continuous_fill(0.75, 0.0, 1.0, hue=fs.PALETTE["bluish_green"])`,
+      `fig.bar(sx(7), sy(30), 20, 20, fill=hue, fill_opacity=alpha, tip="Density 0.75")`,
+      `fig.bar(sx(8), sy(20), 8, 8, fill=fs.colour(1), tip="")`,
+      `fig.legend([("Strain A", fs.PALETTE["blue"]), ("Strain B", fs.PALETTE["orange"])], 280, 40, style="swatch")`,
+      `fig.scale_bar(280, 140, 40, "10 um", backdrop=True)`,
+      `assert 'data-tip="Strain &quot;A&quot; &lt;1&gt;: 42 min"' in fig.to_svg()`,
+      `assert 'data-tip=""' in fig.to_svg()`,
+      `fs.write_card_html("cards/from-python.html", "From Python", "Built with figure_style.", fig, card_width=2)`,
+      `# Attribute selector matching a mark is allowed in check_svg.`,
+      `mark_attr_svg = fig.to_svg().replace("</svg>", '<style>[data-series="a"] { fill: #0072b2; } [data-hi] { stroke: #e69f00; }</style><circle data-series="a" data-hi="1" cx="40" cy="40" r="3"/></svg>')`,
+      `fs.check_svg(mark_attr_svg)`,
+      `# Unsupported selector raises ValueError with an explicit unsupported selector message.`,
+      `for bad_sel in (':is(text) { fill: #d55e00; }', '[data-series^="a"] { fill: #0072b2; }'):`,
+      `    try:`,
+      `        fs.check_svg(fig.to_svg().replace("</svg>", f"<style>{bad_sel}</style></svg>"))`,
+      `        raise AssertionError(f"expected unsupported selector error for {bad_sel}")`,
+      `    except ValueError as exc:`,
+      `        assert "unsupported selector" in str(exc).lower(), str(exc)`,
+      `# Self-check rejects invalid figures before writing any file.`,
+      `bad_svgs = [`,
+      `    '<svg viewBox="0 0 252.28 170"></svg>',`,
+      `    '<s:svg xmlns:s="http://www.w3.org/2000/svg" data-figure-style="' + fs.STYLE_ID + '" viewBox="0 0 252.28 170"><s:style>' + fs.SVG_STYLE + '</s:style><s:rect x="0" y="0" width="252.28" height="170" fill="#ffffff"/></s:svg>',`,
+      `    fig.to_svg().replace(fs.SVG_STYLE, "text { fill: #000; }"),`,
+      `    fig.to_svg().replace("<style>", '<style media="not all">', 1),`,
+      `    fig.to_svg().replace("</svg>", '<rect x="1" y="1" width="5" height="5" fill="#cccccc"/></svg>'),`,
+      `    fig.to_svg().replace("</svg>", '<style>.c { fill: #d55e00; }</style><text class="c" x="10" y="10">x</text></svg>'),`,
+      `    fig.to_svg().replace("</svg>", '<style>[data-series="a"] { fill: #d55e00; }</style><text data-series="a" x="10" y="10">x</text></svg>'),`,
+      `    fig.to_svg().replace("</svg>", '<g opacity="0.2"><text x="10" y="10">x</text></g></svg>'),`,
+      `    fig.to_svg().replace("</svg>", '<text x="10" y="10" fill="rgba(0,0,0,0.6)" opacity="0.6">x</text></svg>'),`,
+      `    fig.to_svg().replace("</svg>", '<text x="10" y="10" fill="rgba(0,0,0,0.6)"><tspan opacity="0.6">x</tspan></text></svg>'),`,
+      `    fig.to_svg().replace("<svg ", '<svg style="display: none" ', 1),`,
+      `    fig.to_svg().replace("<svg ", '<svg visibility="hidden" ', 1),`,
+      `    fig.to_svg().replace("</svg>", '<g transform="scale(3)"><text x="10" y="10">x</text></g></svg>'),`,
+      `    fig.to_svg().replace("</svg>", '<defs><text id="t" x="10" y="10">x</text></defs><use href="#t" transform="scale(3)"/></svg>'),`,
+      `    fig.to_svg().replace("</svg>", '<svg viewBox="0 0 10 10"><text x="1" y="5">x</text></svg></svg>'),`,
+      `    fig.to_svg().replace("</svg>", '<defs><symbol id="s" viewBox="0 0 10 10"><text x="1" y="5">x</text></symbol></defs></svg>'),`,
+      `    fig.to_svg().replace("</svg>", '<foreignObject width="10" height="10"></foreignObject></svg>'),`,
+      `    fig.to_svg().replace("</svg>", '<defs><linearGradient id="g"><stop stop-color="#0072b2"/><stop stop-color="#d55e00"/></linearGradient></defs></svg>'),`,
+      `    fig.to_svg().replace('fill="#ffffff"/>', 'fill="#ffffff" opacity="0"/>'),`,
+      `    fig.to_svg().replace('fill="#ffffff"/>', 'fill="#ffffff" style="width: 0"/>'),`,
+      `    fig.to_svg().replace("</svg>", '<text x="10" y="10" style="font: 20px Times">x</text></svg>'),`,
+      `    fig.to_svg().replace("</svg>", '<text x="10" y="10" style="/* c */ font: 20px Times">x</text></svg>'),`,
+      `    fig.to_svg().replace("</svg>", '<style>@keyframes pulse { from { opacity: 1; } to { opacity: 0.2; } }</style></svg>'),`,
+      `    fig.to_svg().replace("</svg>", '<circle cx="10" cy="10" r="2" fill="#0072b2" style="animation: fade 1s"/> </svg>'),`,
+      `]`,
+      `for idx, bad_svg in enumerate(bad_svgs):`,
+      `    target = f"cards/rejected-{idx}.html"`,
+      `    try:`,
+      `        fs.write_card_html(target, "Bad", "Should fail.", bad_svg, card_width=1)`,
+      `        raise AssertionError(f"expected ValueError for bad_svgs[{idx}]")`,
+      `    except ValueError:`,
+      `        assert not os.path.exists(target)`,
+      `for bad in [`,
+      `    lambda: fs.Figure(width_mm=100, height_mm=50),`,
+      `    lambda: fs.Figure(width_mm=89, height_mm=180),`,
+      `    lambda: fig.panel_label("A", 6, 12),`,
+      `    lambda: fig.text("too big", 10, 10, size_pt=9),`,
+      `    lambda: fs.check_colour("#ff0000"),`,
+      `    lambda: fig.bar(0, 0, 10, 10, fill="#cccccc"),`,
+      `    lambda: fig.point(10, 10, fill="#ff0000"),`,
+      `    lambda: fig.line([(0, 0)], stroke=fs.PALETTE["blue"]),`,
+      `    lambda: fig.error_bar(10, 10, 20, cap_width=float("nan")),`,
+      `    lambda: fig.error_bar(10, 10, 20, cap_width=float("inf")),`,
+      `    lambda: fs.continuous_fill(0.5, 1.0, 1.0),`,
+      `]:`,
+      `    try:`,
+      `        bad()`,
+      `        raise AssertionError("expected ValueError")`,
+      `    except ValueError:`,
+      `        pass`,
+    ].join("\n");
+    await promisify(execFile)("python3", ["-c", script], {
+      cwd: boardFolder,
+      env: { ...process.env, PYTHONPATH: path.join(boardFolder, "python", FIGURE_STYLE_LIB_FOLDER) },
+    });
+    await writeFile(path.join(app.cardsFolder(board.id), "from-python.json"), JSON.stringify(COMPUTED_RECORD));
+    assert.ok((await app.shownCardIds(board.id)).includes("from-python"));
+  });
 
   test("before the agent program starts, the app installs Python 3.12 into its own Pythons folder, which no run may write", async () => {
     const board = await app.createBoardAndRun("Python");
@@ -1506,7 +1956,7 @@ describe("server with the fake agent program", () => {
 
   /** Adds a computed card whose card record names these package versions to the board. */
   async function writeComputedCard(boardId: string, cardId: string, packageVersions: Record<string, string>): Promise<void> {
-    await writeFile(path.join(app.cardsFolder(boardId), `${cardId}.html`), card(cardId, "").html);
+    await writeFile(path.join(app.cardsFolder(boardId), `${cardId}.html`), `<!doctype html><html><head></head><body><div class="figure">${STYLED_PLOT}</div></body></html>`);
     await writeFile(path.join(app.cardsFolder(boardId), `${cardId}.json`), JSON.stringify({ ...COMPUTED_RECORD, packageVersions }));
   }
 
@@ -1660,15 +2110,13 @@ describe("server with the fake agent program", () => {
       assert.ok(!(await served(cardId)).includes("elementsFromPoint"), cardId);
     }
 
-    const trailingCommentHtml =
-      '<!doctype html><html><body><div class="figure"><svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="20" data-tip="A"/></svg></div></body><!-- </body> --></html>';
+    const trailingCommentHtml = `<!doctype html><html><body><div class="figure">${STYLED_PLOT}</div></body><!-- </body> --></html>`;
     await writeFile(path.join(app.cardsFolder(board.id), "trailing-comment.html"), trailingCommentHtml);
     await writeFile(path.join(app.cardsFolder(board.id), "trailing-comment.json"), JSON.stringify(COMPUTED_RECORD));
     const servedComment = await served("trailing-comment");
     assert.ok(servedComment.includes("</body><!-- </body> --></html><script>"));
 
-    const omittedBodyHtml =
-      '<!doctype html><html><body><div class="figure"><svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="20" data-tip="B"/></svg></div><script>window.__tag = "</body>";</script></html>';
+    const omittedBodyHtml = `<!doctype html><html><body><div class="figure">${STYLED_PLOT}</div><script>window.__tag = "</body>";</script></html>`;
     await writeFile(path.join(app.cardsFolder(board.id), "omitted-body.html"), omittedBodyHtml);
     await writeFile(path.join(app.cardsFolder(board.id), "omitted-body.json"), JSON.stringify(COMPUTED_RECORD));
     const servedOmitted = await served("omitted-body");

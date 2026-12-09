@@ -273,6 +273,7 @@ const failures = [
   linkedEnvironmentFiles.length > 0 && `files of the board's Python environment are links: ${linkedEnvironmentFiles.slice(0, 5).join(", ")}`,
   ...writtenCardIds.filter((id) => !shownCardIds.includes(id)).map((id) => `the card ${id} does not pass the card checker`),
   ...shownCards.filter((card) => card.record.agentProgram !== agentProgram.name).map((card) => `the card record of ${card.id} does not name ${agentProgram.name}`),
+  shownCards.length >= 3 && new Set(shownCards.map((card) => card.width)).size === 1 && `every card has the same width (${shownCards[0]!.width})`,
   interestProfile === "" && "the interest profile is empty",
   !(Array.isArray(cardOrder) && JSON.stringify([...cardOrder].sort()) === JSON.stringify([...shownCardIds].sort())) &&
     "the card order does not list exactly the cards shown",

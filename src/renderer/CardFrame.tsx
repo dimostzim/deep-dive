@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { CARD_CLOSE_MESSAGE, CARD_HEIGHT_MESSAGE, CARD_THEME_MESSAGE, type CardView, type Theme } from "../shared/api.ts";
 import { cardPath } from "./api.ts";
+import type { CardPlacement } from "./board-layout.ts";
 import { CardActions } from "./CardActions.tsx";
 import { SuggestionBar } from "./SuggestionBar.tsx";
 
@@ -8,12 +9,17 @@ import { SuggestionBar } from "./SuggestionBar.tsx";
 export const GRID_ROW_HEIGHT = 8;
 export const GRID_GAP = 16;
 const CARD_BORDER = 1;
-const DEFAULT_CARD_HEIGHT = 240;
+export const DEFAULT_CARD_HEIGHT = 240;
 const MAX_CARD_HEIGHT = 1200;
 // A New card has a strip above its content for the "New" label, so that the label covers nothing of the card.
 const NEW_STRIP_HEIGHT = 24;
 // The notice in the place of a card that kept taking the keyboard focus.
 const STOPPED_NOTICE_HEIGHT = 96;
+
+/** How many board grid rows a card spans on the board, including its border, New strip, suggestion bar and vertical gap. */
+export function calculateCardRows(boardHeight: number, footerHeight: number, isNew: boolean, isStopped: boolean): number {
+  return Math.ceil(((isStopped ? STOPPED_NOTICE_HEIGHT : boardHeight) + (isNew ? NEW_STRIP_HEIGHT : 0) + footerHeight + 2 * CARD_BORDER + GRID_GAP) / GRID_ROW_HEIGHT);
+}
 
 /**
  * One card, in a frame that runs the card's scripts in an opaque origin, apart from the app and other cards.
@@ -24,10 +30,11 @@ const STOPPED_NOTICE_HEIGHT = 96;
 export function CardFrame({
   boardId,
   card,
-  position,
+  placement,
   theme,
   isEnlarged,
   isStopped,
+  onBoardHeightChange,
   onEnlarge,
   onClose,
   onShowAgain,
@@ -35,10 +42,11 @@ export function CardFrame({
 }: {
   boardId: string;
   card: CardView;
-  position: number;
+  placement: CardPlacement;
   theme: Theme;
   isEnlarged: boolean;
   isStopped: boolean;
+  onBoardHeightChange: (cardId: string, contentHeight: number, footerHeight: number) => void;
   onEnlarge: () => void;
   onClose: () => void;
   onShowAgain: () => void;
@@ -48,9 +56,8 @@ export function CardFrame({
   const panel = useRef<HTMLDivElement>(null);
   const footer = useRef<HTMLDivElement>(null);
   const [height, setHeight] = useState(DEFAULT_CARD_HEIGHT);
-  const [boardHeight, setBoardHeight] = useState(DEFAULT_CARD_HEIGHT);
-  const [footerHeight, setFooterHeight] = useState(0);
-  const [boardFooterHeight, setBoardFooterHeight] = useState(0);
+  const heightRef = useRef(DEFAULT_CARD_HEIGHT);
+  const footerHeightRef = useRef(0);
   // The theme at loading rides in the fragment, and later ones by message. The address changes, which loads
   // the card again, only when its card file changed, and an enlarged card waits until it is closed.
   const [loaded, setLoaded] = useState({ version: card.version, theme });
@@ -63,32 +70,33 @@ export function CardFrame({
       const type = event.data?.type;
       if (type === CARD_HEIGHT_MESSAGE && Number.isFinite(event.data.height)) {
         const reportedHeight = Math.min(MAX_CARD_HEIGHT, Math.max(0, event.data.height));
+        heightRef.current = reportedHeight;
         setHeight(reportedHeight);
-        if (!isEnlarged) setBoardHeight(reportedHeight);
+        if (!isEnlarged) onBoardHeightChange(card.id, reportedHeight, footerHeightRef.current);
       }
       if (type === CARD_CLOSE_MESSAGE && isEnlarged) onClose();
     }
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [isEnlarged, onClose]);
+  }, [card.id, isEnlarged, onBoardHeightChange, onClose]);
 
   useEffect(() => {
     const element = footer.current;
     if (element === null) {
-      setFooterHeight(0);
-      setBoardFooterHeight(0);
+      footerHeightRef.current = 0;
+      if (!isEnlarged) onBoardHeightChange(card.id, heightRef.current, 0);
       return;
     }
     const measure = () => {
       const measured = Math.ceil(element.getBoundingClientRect().height);
-      setFooterHeight(measured);
-      if (!isEnlarged) setBoardFooterHeight(measured);
+      footerHeightRef.current = measured;
+      if (!isEnlarged) onBoardHeightChange(card.id, heightRef.current, measured);
     };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(element);
     return () => observer.disconnect();
-  }, [card.suggestion !== undefined, isEnlarged]);
+  }, [card.id, card.suggestion !== undefined, isEnlarged, onBoardHeightChange]);
 
   // The keyboard focus goes to the enlarged card, so that Escape reaches the window. A card that grew while
   // enlarged, at a height that does not depend on its width, reports no new height when closed. A card closed
@@ -98,10 +106,9 @@ export function CardFrame({
       panel.current?.focus();
       return;
     }
-    setBoardHeight(height);
-    setBoardFooterHeight(footerHeight);
+    onBoardHeightChange(card.id, heightRef.current, footerHeightRef.current);
     if (frame.current !== null && document.activeElement === frame.current) frame.current.blur();
-  }, [isEnlarged]);
+  }, [card.id, isEnlarged, onBoardHeightChange]);
 
   const postTheme = () => frame.current?.contentWindow?.postMessage({ type: CARD_THEME_MESSAGE, theme }, "*");
   useEffect(postTheme, [theme]);
@@ -111,9 +118,16 @@ export function CardFrame({
     if (!isEnlarged && !isStopped && !(event.target as Element).closest("button, .suggestion-bar")) onEnlarge();
   }
 
-  const rows = Math.ceil(((isStopped ? STOPPED_NOTICE_HEIGHT : boardHeight) + (card.isNew ? NEW_STRIP_HEIGHT : 0) + boardFooterHeight + 2 * CARD_BORDER + GRID_GAP) / GRID_ROW_HEIGHT);
   return (
-    <div className={`card width-${card.width}`} style={{ gridRowEnd: `span ${rows}`, order: position }} onClick={enlargeOnClick}>
+    <div
+      className={`card width-${card.width}`}
+      data-card-id={card.id}
+      style={{
+        gridColumn: `${placement.column} / span ${placement.span}`,
+        gridRow: `${placement.row} / span ${placement.rowSpan}`,
+      }}
+      onClick={enlargeOnClick}
+    >
       <div ref={panel} className={isEnlarged ? "card-panel enlarged" : "card-panel"} tabIndex={-1} aria-modal={isEnlarged || undefined} role={isEnlarged ? "dialog" : undefined}>
         <CardActions boardId={boardId} card={card} />
         {isEnlarged && (

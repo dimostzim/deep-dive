@@ -1,6 +1,6 @@
 // The fixed cards the fake agent program writes in the app: one of each card kind.
 
-import { CARD_STYLE } from "../server/run-instruction.ts";
+import { buildStyledSvg, CARD_STYLE, WONG_PALETTE } from "../server/figure-style.ts";
 import { FAKE_AGENT_PROGRAM_NAME, FAKE_MODEL, type FakeCard } from "./fake-agent-program.ts";
 
 const RECORD_BASE = { agentProgram: FAKE_AGENT_PROGRAM_NAME, model: FAKE_MODEL.name, date: "2026-12-08" };
@@ -35,15 +35,27 @@ const GROWTH_FIGURE = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 
 <path stroke="#e69f00" d="M30 116 C80 114 110 80 150 55 S205 42 228 40"/>
 <path stroke="#009e73" d="M30 117 C90 116 130 100 170 80 S210 70 228 68"/></g></svg>`;
 
-const DOUBLING_FIGURE = `<svg viewBox="0 0 480 150" role="img" aria-label="Doubling time per strain">
-<g stroke="#000" stroke-width="1" fill="none"><path d="M40 10 V120 H470"/></g>
-<g font-size="7" fill="#000"><text x="255" y="140" text-anchor="middle">Strain</text>
-<text transform="translate(14 65) rotate(-90)" text-anchor="middle">Doubling time (min)</text>
-<text x="115" y="46" text-anchor="middle">42</text><text x="250" y="31" text-anchor="middle">51</text><text x="385" y="16" text-anchor="middle">60</text></g>
-<g>
-<rect x="80" y="50" width="70" height="70" fill="#0072b2" data-tip="Strain A: 42 min"/>
-<rect x="215" y="35" width="70" height="85" fill="#e69f00" data-tip="Strain B: 51 min"/>
-<rect x="350" y="20" width="70" height="100" fill="#009e73" data-tip="Strain C: 60 min"/></g></svg>`;
+const DOUBLING_FIGURE = buildStyledSvg(
+  183,
+  55,
+  "Doubling time per strain",
+  `<path class="axis" d="M 44 12 V 124 H 504"/>
+<line class="tick" x1="41" y1="124" x2="44" y2="124"/><text class="tick-label" x="39" y="126" text-anchor="end">0</text>
+<line class="tick" x1="41" y1="88" x2="44" y2="88"/><text class="tick-label" x="39" y="90" text-anchor="end">20</text>
+<line class="tick" x1="41" y1="52" x2="44" y2="52"/><text class="tick-label" x="39" y="54" text-anchor="end">40</text>
+<line class="tick" x1="41" y1="16" x2="44" y2="16"/><text class="tick-label" x="39" y="18" text-anchor="end">60</text>
+<line class="tick" x1="124" y1="124" x2="124" y2="127"/><text class="tick-label" x="124" y="134" text-anchor="middle">Strain A</text>
+<line class="tick" x1="274" y1="124" x2="274" y2="127"/><text class="tick-label" x="274" y="134" text-anchor="middle">Strain B</text>
+<line class="tick" x1="424" y1="124" x2="424" y2="127"/><text class="tick-label" x="424" y="134" text-anchor="middle">Strain C</text>
+<text class="axis-label" x="274" y="148" text-anchor="middle">Strain</text>
+<text class="axis-label" transform="translate(14 68) rotate(-90)" text-anchor="middle">Doubling time (min)</text>
+<rect x="89" y="48.4" width="70" height="75.6" fill="${WONG_PALETTE.blue}" data-tip="Strain A: 42 min"/>
+<rect x="239" y="32.2" width="70" height="91.8" fill="${WONG_PALETTE.orange}" data-tip="Strain B: 51 min"/>
+<rect x="389" y="16" width="70" height="108" fill="${WONG_PALETTE.bluish_green}" data-tip="Strain C: 60 min"/>
+<text x="124" y="45" text-anchor="middle" font-size="6">42 min</text>
+<text x="274" y="29" text-anchor="middle" font-size="6">51 min</text>
+<text x="424" y="13" text-anchor="middle" font-size="6">60 min</text>`,
+);
 
 const INSIGHT_FIGURE = `<svg viewBox="0 0 240 90" role="img" aria-label="Two cards this insight rests on">
 <rect x="10" y="10" width="100" height="70" fill="none" stroke="#000"/>
@@ -68,14 +80,23 @@ const ANALYSIS_SUGGESTION_FIGURE = `<svg viewBox="0 0 240 110" role="img" aria-l
 <g font-size="7" fill="#000"><text x="126" y="104" text-anchor="middle">Lag phase 95% interval (h)</text>
 <text x="24" y="74" text-anchor="end">A</text><text x="24" y="54" text-anchor="end">B</text><text x="24" y="34" text-anchor="end">C</text></g></svg>`;
 
-const BOOTSTRAP_RESULT_FIGURE = `<svg viewBox="0 0 240 130" role="img" aria-label="Bootstrap 95% confidence intervals for lag phase">
-<g stroke="#000" stroke-width="1" fill="none"><path d="M36 12 V102 H226"/></g>
-<g font-size="7" fill="#000"><text x="131" y="122" text-anchor="middle">Lag phase (h)</text>
-<text x="30" y="84" text-anchor="end">Strain A</text><text x="30" y="58" text-anchor="end">Strain B</text><text x="30" y="32" text-anchor="end">Strain C</text></g>
-<g stroke-width="2">
-<g data-tip="Strain A: 1.5 h (95% CI 1.3–1.7 h)"><line x1="68" y1="81" x2="100" y2="81" stroke="#0072b2"/><circle cx="84" cy="81" r="3.5" fill="#0072b2"/></g>
-<g data-tip="Strain B: 2.0 h (95% CI 1.8–2.3 h)"><line x1="98" y1="55" x2="136" y2="55" stroke="#e69f00"/><circle cx="116" cy="55" r="3.5" fill="#e69f00"/></g>
-<g data-tip="Strain C: 3.5 h (95% CI 3.1–3.9 h)"><line x1="158" y1="29" x2="212" y2="29" stroke="#009e73"/><circle cx="185" cy="29" r="3.5" fill="#009e73"/></g></g></svg>`;
+const BOOTSTRAP_RESULT_FIGURE = buildStyledSvg(
+  89,
+  50,
+  "Bootstrap 95% confidence intervals for lag phase",
+  `<path class="axis" d="M 42 12 V 110 H 238"/>
+<line class="tick" x1="42" y1="110" x2="42" y2="113"/><text class="tick-label" x="42" y="120" text-anchor="middle">0</text>
+<line class="tick" x1="132" y1="110" x2="132" y2="113"/><text class="tick-label" x="132" y="120" text-anchor="middle">2</text>
+<line class="tick" x1="222" y1="110" x2="222" y2="113"/><text class="tick-label" x="222" y="120" text-anchor="middle">4</text>
+<line class="tick" x1="39" y1="88" x2="42" y2="88"/><text class="tick-label" x="37" y="90" text-anchor="end">Strain A</text>
+<line class="tick" x1="39" y1="60" x2="42" y2="60"/><text class="tick-label" x="37" y="62" text-anchor="end">Strain B</text>
+<line class="tick" x1="39" y1="32" x2="42" y2="32"/><text class="tick-label" x="37" y="34" text-anchor="end">Strain C</text>
+<text class="axis-label" x="140" y="134" text-anchor="middle">Lag phase (h)</text>
+<g stroke-width="1.5">
+<g data-tip="Strain A: 1.5 h (95% CI 1.3–1.7 h)"><line x1="100.5" y1="88" x2="118.5" y2="88" stroke="${WONG_PALETTE.blue}"/><circle cx="109.5" cy="88" r="2.8" fill="${WONG_PALETTE.blue}"/></g>
+<g data-tip="Strain B: 2.0 h (95% CI 1.8–2.3 h)"><line x1="123" y1="60" x2="145.5" y2="60" stroke="${WONG_PALETTE.orange}"/><circle cx="132" cy="60" r="2.8" fill="${WONG_PALETTE.orange}"/></g>
+<g data-tip="Strain C: 3.5 h (95% CI 3.1–3.9 h)"><line x1="181.5" y1="32" x2="217.5" y2="32" stroke="${WONG_PALETTE.bluish_green}"/><circle cx="199.5" cy="32" r="2.8" fill="${WONG_PALETTE.bluish_green}"/></g></g>`,
+);
 
 export const FIXED_CARDS: FakeCard[] = [
   {

@@ -14,6 +14,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { readCardRecordFields } from "../shared/card-record.ts";
 import { makeRealFolder, writeFileWhole } from "./board-store.ts";
+import { createFigureStylePythonModule, FIGURE_STYLE_LIB_FOLDER, FIGURE_STYLE_MODULE } from "./figure-style.ts";
 
 /** The folder of the board folder that holds the board's Python environment, its temporary folder and the board's commands. */
 export const PYTHON_FOLDER = "python";
@@ -23,6 +24,8 @@ export const PYTHON_ENVIRONMENT = `${PYTHON_FOLDER}/env`;
 export const UV_COMMAND = `${PYTHON_FOLDER}/uv`;
 /** The board's Python command: the Python of the board's Python environment. */
 export const PYTHON_COMMAND = `${PYTHON_FOLDER}/python`;
+/** The shared figure style module written before every run outside python/env so uv venv --clear keeps it. */
+export const FIGURE_STYLE_PATH = `${PYTHON_FOLDER}/${FIGURE_STYLE_LIB_FOLDER}/${FIGURE_STYLE_MODULE}.py`;
 /** The Python version of every board's Python environment: not the newest, so that most packages have builds for it. */
 export const PYTHON_VERSION = "3.12";
 /** The name of the package cache folder in the app's data folder, beside its settings: runs may write to it. */
@@ -208,9 +211,11 @@ export async function writeBoardCommands(boardFolder: string, uv: string, dataFo
   await mkdir(dataFolder, { recursive: true });
   const packageCacheFolder = await makeRealFolder(dataFolder, PACKAGE_CACHE_FOLDER_NAME);
   const pythonsFolder = await makeRealFolder(dataFolder, PYTHONS_FOLDER_NAME);
-  await makeRealFolder(boardFolder, PYTHON_FOLDER);
+  const pythonFolder = await makeRealFolder(boardFolder, PYTHON_FOLDER);
+  const libFolder = await makeRealFolder(pythonFolder, FIGURE_STYLE_LIB_FOLDER);
   await writeFileWhole(path.join(boardFolder, UV_COMMAND), createUvCommandScript(uv, packageCacheFolder, pythonsFolder), 0o755);
   await writeFileWhole(path.join(boardFolder, PYTHON_COMMAND), createPythonCommandScript(), 0o755);
+  await writeFileWhole(path.join(libFolder, `${FIGURE_STYLE_MODULE}.py`), createFigureStylePythonModule());
 }
 
 /** The variables that a command of the app keeps from the shell that started it: the PATH, the language and the proxy settings. */
@@ -273,7 +278,12 @@ esac
 }
 
 function createPythonCommandScript(): string {
-  return `${createCommandStart("The board's Python command")}if [ ! -x "$folder/env/bin/python" ]; then
+  return `${createCommandStart("The board's Python command")}if [ -L "$folder/${FIGURE_STYLE_LIB_FOLDER}" ]; then
+  printf '%s\\n' "The board's Python command does not run: ${PYTHON_FOLDER}/${FIGURE_STYLE_LIB_FOLDER} is a link, which could lead to another folder." >&2
+  exit 2
+fi
+export PYTHONPATH="$folder/${FIGURE_STYLE_LIB_FOLDER}"
+if [ ! -x "$folder/env/bin/python" ]; then
   printf '%s\\n' "The board's Python environment, ${PYTHON_ENVIRONMENT}, does not exist yet: create it with ${UV_COMMAND} venv." >&2
   exit 2
 fi

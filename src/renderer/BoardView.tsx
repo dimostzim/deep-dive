@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState, type DragEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
 import { createPortal } from "react-dom";
 import { CARD_DRAG_MESSAGE, type BoardReport, type Theme } from "../shared/api.ts";
 import { addSources, boardPath } from "./api.ts";
-import { CardFrame, GRID_GAP, GRID_ROW_HEIGHT } from "./CardFrame.tsx";
+import { countBoardColumns, placeBoardCards, THREE_COLUMN_MIN_WIDTH, TWO_COLUMN_MIN_WIDTH } from "./board-layout.ts";
+import { calculateCardRows, CardFrame, DEFAULT_CARD_HEIGHT, GRID_GAP, GRID_ROW_HEIGHT } from "./CardFrame.tsx";
 import { readDroppedFiles } from "./dropped-files.ts";
 import { MessageButton } from "./MessageButton.tsx";
 import { EnlargedCardDetails } from "./EnlargedCardDetails.tsx";
@@ -27,7 +28,36 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
   const [enlargedCardId, setEnlargedCardId] = useState<string>();
   // The cards that kept taking the keyboard focus, while the board is open; their frames are removed from the page.
   const [stoppedCardIds, setStoppedCardIds] = useState<ReadonlySet<string>>(new Set());
+  const [columns, setColumns] = useState<1 | 2 | 3>(() => countBoardColumns(window.innerWidth));
+  const [cardHeights, setCardHeights] = useState<ReadonlyMap<string, { content: number; footer: number }>>(new Map());
   const enlargedCard = board?.cards.find((card) => card.id === enlargedCardId);
+
+  useEffect(() => {
+    setCardHeights(new Map());
+  }, [boardId]);
+
+  useEffect(() => {
+    const twoColumns = window.matchMedia(`(min-width: ${TWO_COLUMN_MIN_WIDTH}px)`);
+    const threeColumns = window.matchMedia(`(min-width: ${THREE_COLUMN_MIN_WIDTH}px)`);
+    const updateColumns = () => setColumns(threeColumns.matches ? 3 : twoColumns.matches ? 2 : 1);
+    updateColumns();
+    twoColumns.addEventListener("change", updateColumns);
+    threeColumns.addEventListener("change", updateColumns);
+    return () => {
+      twoColumns.removeEventListener("change", updateColumns);
+      threeColumns.removeEventListener("change", updateColumns);
+    };
+  }, []);
+
+  const handleBoardHeightChange = useCallback((cardId: string, content: number, footer: number) => {
+    setCardHeights((current) => {
+      const existing = current.get(cardId);
+      if (existing?.content === content && existing.footer === footer) return current;
+      const updated = new Map(current);
+      updated.set(cardId, { content, footer });
+      return updated;
+    });
+  }, []);
 
   useEffect(() => {
     const events = new EventSource(`${boardPath(boardId)}/events`);
@@ -150,9 +180,21 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
   }, [isCardEnlarged]);
 
   // The cards stay in the page in the order of their ids, because a frame that moves in the page
-  // loads its card again; each card takes its place on the board from its position in the board.
-  const cardsById = [...(board?.cards ?? [])].sort((a, b) => a.id.localeCompare(b.id));
-  const positions = new Map(board?.cards.map((card, position) => [card.id, position]));
+  // loads its card again; each card takes its place on the board from pinboard packing.
+  const orderedCards = board?.cards ?? [];
+  const cardsById = [...orderedCards].sort((a, b) => a.id.localeCompare(b.id));
+  const placements = placeBoardCards(
+    orderedCards.map((card) => {
+      const measured = cardHeights.get(card.id);
+      return {
+        id: card.id,
+        width: card.width,
+        pinned: card.pinned,
+        rows: calculateCardRows(measured?.content ?? DEFAULT_CARD_HEIGHT, measured?.footer ?? 0, card.isNew, stoppedCardIds.has(card.id)),
+      };
+    }),
+    columns,
+  );
   return (
     <div
       ref={boardElement}
@@ -164,10 +206,11 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
           key={card.id}
           boardId={boardId}
           card={card}
-          position={positions.get(card.id)!}
+          placement={placements.get(card.id)!}
           theme={theme}
           isEnlarged={card.id === enlargedCard?.id}
           isStopped={stoppedCardIds.has(card.id)}
+          onBoardHeightChange={handleBoardHeightChange}
           onEnlarge={() => setEnlargedCardId(card.id)}
           onClose={() => setEnlargedCardId(undefined)}
           onShowAgain={() =>
