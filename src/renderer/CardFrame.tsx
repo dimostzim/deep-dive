@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from "react";
-import { CARD_HEIGHT_MESSAGE, CARD_THEME_MESSAGE, type CardView, type Theme } from "../shared/api.ts";
-import { boardPath } from "./api.ts";
+import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { CARD_CLOSE_MESSAGE, CARD_HEIGHT_MESSAGE, CARD_THEME_MESSAGE, type CardView, type Theme } from "../shared/api.ts";
+import { cardPath } from "./api.ts";
 import { CardActions } from "./CardActions.tsx";
 
 // The board grid has rows of this height; a card spans as many as its content needs.
@@ -12,35 +12,86 @@ const MAX_CARD_HEIGHT = 1200;
 // A New card has a strip above its content for the "New" label, so that the label covers nothing of the card.
 const NEW_STRIP_HEIGHT = 24;
 
-/** One card, in a frame that runs the card's scripts in an opaque origin, apart from the app and other cards. */
-export function CardFrame({ boardId, card, position, theme }: { boardId: string; card: CardView; position: number; theme: Theme }) {
+/**
+ * One card, in a frame that runs the card's scripts in an opaque origin, apart from the app and other cards.
+ * Enlarged, the card floats over the board with `children` below it; its frame stays where it is in the
+ * page, so that the card is not loaded again, and its place on the board is kept.
+ */
+export function CardFrame({
+  boardId,
+  card,
+  position,
+  theme,
+  isEnlarged,
+  onEnlarge,
+  onClose,
+  children,
+}: {
+  boardId: string;
+  card: CardView;
+  position: number;
+  theme: Theme;
+  isEnlarged: boolean;
+  onEnlarge: () => void;
+  onClose: () => void;
+  children: ReactNode;
+}) {
   const frame = useRef<HTMLIFrameElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
   const [height, setHeight] = useState(DEFAULT_CARD_HEIGHT);
+  const [boardHeight, setBoardHeight] = useState(DEFAULT_CARD_HEIGHT);
   // The first theme rides in the fragment; changing the address later would reload the card.
-  const [source] = useState(() => `${boardPath(boardId)}/cards/${encodeURIComponent(card.id)}#theme=${theme}`);
+  const [source] = useState(() => `${cardPath(boardId, card.id)}#theme=${theme}`);
 
   useEffect(() => {
     function onMessage(event: MessageEvent) {
-      if (event.source !== frame.current?.contentWindow || event.data?.type !== CARD_HEIGHT_MESSAGE) return;
-      if (Number.isFinite(event.data.height)) setHeight(Math.min(MAX_CARD_HEIGHT, Math.max(0, event.data.height)));
+      if (event.source !== frame.current?.contentWindow) return;
+      const type = event.data?.type;
+      if (type === CARD_HEIGHT_MESSAGE && Number.isFinite(event.data.height)) {
+        const reportedHeight = Math.min(MAX_CARD_HEIGHT, Math.max(0, event.data.height));
+        setHeight(reportedHeight);
+        if (!isEnlarged) setBoardHeight(reportedHeight);
+      }
+      if (type === CARD_CLOSE_MESSAGE && isEnlarged) onClose();
     }
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, []);
+  }, [isEnlarged, onClose]);
+
+  // The keyboard focus goes to the enlarged card, so that Escape reaches the window. A card that grew while
+  // enlarged, at a height that does not depend on its width, reports no new height when closed.
+  useEffect(() => {
+    if (isEnlarged) panel.current?.focus();
+    else setBoardHeight(height);
+  }, [isEnlarged]);
 
   const postTheme = () => frame.current?.contentWindow?.postMessage({ type: CARD_THEME_MESSAGE, theme }, "*");
   useEffect(postTheme, [theme]);
 
-  const rows = Math.ceil((height + (card.isNew ? NEW_STRIP_HEIGHT : 0) + 2 * CARD_BORDER + GRID_GAP) / GRID_ROW_HEIGHT);
+  /** A click anywhere on a card on the board enlarges it, since its frame lets the pointer through to the card. */
+  function enlargeOnClick(event: MouseEvent) {
+    if (!isEnlarged && !(event.target as Element).closest("button")) onEnlarge();
+  }
+
+  const rows = Math.ceil((boardHeight + (card.isNew ? NEW_STRIP_HEIGHT : 0) + 2 * CARD_BORDER + GRID_GAP) / GRID_ROW_HEIGHT);
   return (
-    <div className={`card width-${card.width}`} style={{ gridRowEnd: `span ${rows}`, order: position }}>
-      <CardActions boardId={boardId} card={card} />
-      {card.isNew && (
-        <div className="new-strip" style={{ height: NEW_STRIP_HEIGHT }}>
-          <span className="new-label">New</span>
-        </div>
-      )}
-      <iframe ref={frame} src={source} sandbox="allow-scripts" title={card.id} height={height} onLoad={postTheme} />
+    <div className={`card width-${card.width}`} style={{ gridRowEnd: `span ${rows}`, order: position }} onClick={enlargeOnClick}>
+      <div ref={panel} className={isEnlarged ? "card-panel enlarged" : "card-panel"} tabIndex={-1} aria-modal={isEnlarged || undefined} role={isEnlarged ? "dialog" : undefined}>
+        <CardActions boardId={boardId} card={card} />
+        {isEnlarged && (
+          <button className="close-card" onClick={onClose} aria-label="Close the enlarged card" title="Close">
+            ×
+          </button>
+        )}
+        {card.isNew && (
+          <div className="new-strip" style={{ height: NEW_STRIP_HEIGHT }}>
+            <span className="new-label">New</span>
+          </div>
+        )}
+        {/* On the board, a card does not get the pointer, so it has no say in being enlarged; the board takes back the keyboard focus that its script takes. */}
+        <iframe ref={frame} src={source} sandbox="allow-scripts" title={card.id} height={height} onLoad={postTheme} inert={!isEnlarged} />
+        {children}
+      </div>
     </div>
   );
 }

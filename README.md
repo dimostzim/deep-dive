@@ -2,7 +2,7 @@
 
 A desktop app for the Mac. The user creates a board and drops sources on it; an agent program installed on the machine reads the sources and fills the board with cards. Terms are defined in [GLOSSARY.md](GLOSSARY.md), and the plan for v1 is in [.scratch/deep-dive-v1/spec.md](.scratch/deep-dive-v1/spec.md).
 
-The app runs Claude Code as its agent program, with the model `sonnet` and the effort level `medium`; a picker for the agent program, the model and the effort comes later. In a run, Claude Code makes extracted cards, which are crops of the pages of the PDF sources, and insight cards, which rest on other cards. For development, the app can run a fake agent program instead, which writes a fixed set of cards one by one, with a short pause after each file, and rewrites the interest profile by adding each prompt from the log of interactions that is not yet a line of it. Its extracted card is shown only on a board with a source named `paper.pdf`.
+The app runs Claude Code as its agent program, with the model `sonnet` and the effort level `medium`; a picker for the agent program, the model and the effort comes later. In a run, Claude Code makes extracted cards, which are crops of the pages of the PDF sources, and insight cards, which rest on other cards. For development, the app can run a fake agent program instead, which writes a fixed set of cards one by one, with a short pause after each file, and rewrites the interest profile by adding each prompt from the log of interactions that is not yet a line of it; a prompt sent from an enlarged card becomes the line `<prompt> (about card <card id>)`. Its extracted card is shown only on a board with a source named `paper.pdf`.
 
 ## Install, test and start
 
@@ -40,6 +40,7 @@ A board is one folder, and the app reads the board from that folder alone:
   interaction-log.jsonl the log of interactions: one JSON object per line, such as
                         {"time": "2026-12-08T20:15:00.000Z", "action": "pin", "cardId": "growth-curves"}
                         {"time": "2026-12-08T20:16:00.000Z", "action": "prompt", "text": "compare the lag phases"}
+                        {"time": "2026-12-08T20:17:00.000Z", "action": "prompt", "text": "why is strain C slow?", "cardId": "growth-curves"}
   removed-cards.json    the list of removed cards: card ids the user gave a thumbs down
   cards-before-last-run.json   card ids shown when the last run started
   unread-sources.json          written by the agent program: the sources it could not read, as
@@ -50,9 +51,29 @@ A board is one folder, and the app reads the board from that folder alone:
   .claude/, .claude-tmp/       Claude Code's own files and its temporary folder
 ```
 
-A card is shown only when its card file ends with `</html>`, it has a card record that is a JSON object, it passes the card checker, and it is not in the list of removed cards; the files of a removed card are kept. The card checker ([src/server/card-checker.ts](src/server/card-checker.ts)) shows a card only when its card record has the fields of its card kind, the card leads with a picture (an `<img>` whose address is an image `data:` address, an `<svg>` or a `<canvas>`, before any text), an extracted card leads with an image (its crop) and its card record names a PDF file in `sources/` (not a link) and a page that exists in it, and an insight card rests on at least one card that has a card file. A card file is read again only when its size or change time changed, and the reason a card is not shown is logged when it changes. During a run a card appears as soon as this is true. A shown card that `cards-before-last-run.json` does not list was made in the last run and carries the "New" label. The actions on a card in the log of interactions are `thumbs-up`, `withdraw-thumbs-up`, `thumbs-down`, `pin` and `unpin`; an action that changes nothing, such as a pin on a pinned card, is not written, and a thumbs down also takes away the card's pin and thumbs up. Pinned cards come first on the board, the most recently pinned on top, and then the other cards follow the card order. A prompt from the prompt box is written to the log of interactions as a `prompt` line and starts a run. A prompt sent during a run waits: the prompts sent during one run lead to one more run, which starts when the current run ends, also when it was stopped or failed, and reads them all from the log. A card file asks for its width in board columns (1, 2 or 3) with `<meta name="card-width" content="2">`; its height follows its content. A card is self-contained: it runs its own inline scripts and styles and loads nothing, so its images, fonts and plotting code are inside the card file, and links in a card lead nowhere.
+A card is shown only when its card file ends with `</html>`, it has a card record that is a JSON object, it passes the card checker, and it is not in the list of removed cards; the files of a removed card are kept. The card checker ([src/server/card-checker.ts](src/server/card-checker.ts)) shows a card only when its card record has the fields of its card kind, the card leads with a picture (an `<img>` whose address is an image `data:` address, an `<svg>` or a `<canvas>`, before any text), an extracted card leads with an image (its crop) and its card record names a PDF file in `sources/` (not a link) and a page that exists in it, and an insight card rests on at least one card that has a card file. A card file is read again only when its size or change time changed, and the reason a card is not shown is logged when it changes. During a run a card appears as soon as this is true. A shown card that `cards-before-last-run.json` does not list was made in the last run and carries the "New" label. The actions on a card in the log of interactions are `thumbs-up`, `withdraw-thumbs-up`, `thumbs-down`, `pin` and `unpin`; an action that changes nothing, such as a pin on a pinned card, is not written, and a thumbs down also takes away the card's pin and thumbs up. Pinned cards come first on the board, the most recently pinned on top, and then the other cards follow the card order. A prompt from the prompt box is written to the log of interactions as a `prompt` line and starts a run; a prompt sent from an enlarged card also holds the `cardId` of that card. A prompt sent during a run waits: the prompts sent during one run lead to one more run, which starts when the current run ends, also when it was stopped or failed, and reads them all from the log. A card file asks for its width in board columns (1, 2 or 3) with `<meta name="card-width" content="2">`; its height follows its content. A card is self-contained: it runs its own inline scripts and styles and loads nothing, so its images, fonts and plotting code are inside the card file, and links in a card lead nowhere.
 
 Files dropped on an open board or chosen with its "+" button are copied into `sources/` and start a run; during a run they lead to the one waiting run, as a prompt does. Added files are copied into a hidden folder `.sources-being-copied-*` in the board folder first and put into `sources/` only when every one of them is copied; such a folder left by an add that the app did not finish is removed when the app starts. Sources are never removed. The end-of-run message is shown on the status line after the run, whole when clicked, and is removed when the next run starts; a waiting run keeps the sentences about the sources the runs before it could not read and puts them into its own end-of-run message.
+
+## Card record
+
+A card record `cards/<card-id>.json` is a JSON object; its fields are defined in [src/shared/card-record.ts](src/shared/card-record.ts), which the card checker and the window use. Every card record holds:
+
+- `kind`: `extracted`, `computed`, `insight` or `suggestion`
+- `agentProgram`, `model`: the agent program and the model that made the card
+- `date`: when the card was made
+- `followUpQuestion`: one question about the card, which fills the prompt box of the enlarged card
+
+and, by card kind:
+
+- extracted card: `source`, the file name of the source in `sources/`; `page`, the page in the source, counting from 1; `figure`, the figure or table number as the source names it, such as `"Figure 2b"`
+- computed card: `code`; `inputFiles`, a list of the file names of the data files; `packageVersions`, such as `{"pandas": "2.2.3"}`
+- insight card: `restsOn`, a list of the ids of the cards it rests on, at least one; `reasoning`, in a few sentences
+- suggestion card: `reason`; `link`
+
+A text is not empty, and a list holds no empty text.
+
+[src/agent-programs/fake-cards.ts](src/agent-programs/fake-cards.ts) has a card record of each kind. A click on a card enlarges it. A card on the board does not get the pointer, and the window takes the keyboard focus back from it; its tooltips, zoom and buttons work once it is enlarged. The enlarged card shows one line of origin taken from its card record, such as `Figure 2b, paper.pdf, page 4`, `Computed from growth.csv` or `Rests on 2 cards`, and a click on that line shows the whole card record. An enlarged extracted card whose source is a PDF file in `sources/`, not a link to a file elsewhere, has a button that opens the source at its page, in a window of its own; an enlarged insight card lists the cards it rests on, each of which opens enlarged.
 
 ## Layout
 
@@ -60,5 +81,5 @@ Files dropped on an open board or chosen with its "+" button are copied into `so
 - `src/server/` the built-in server: the board store, the run controller, the run instruction, how cards are served, and the app settings.
 - `src/agent-programs/` the interface every agent program is driven through, the connection to Claude Code, and the fake agent program.
 - `src/renderer/` the window's page (React).
-- `src/shared/` what the server and the window send each other.
+- `src/shared/` what the server and the window send each other, and the fields of the card record.
 - `test/` the main tests, which drive the server with the fake agent program, tests of the connection to Claude Code with a program that stands in for it, and the real-run test.

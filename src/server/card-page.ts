@@ -1,8 +1,8 @@
 // How a card file is served to its frame: in an opaque origin that runs scripts but cannot reach
-// the app or other cards, with a small script that passes the card's height, theme and drags and
-// keeps links from navigating the frame.
+// the app or other cards, with a small script that passes the card's height, theme and drags, asks
+// the window to close the enlarged card on Escape, and keeps links from navigating the frame.
 
-import { CARD_DRAG_MESSAGE, CARD_HEIGHT_MESSAGE, CARD_THEME_MESSAGE } from "../shared/api.ts";
+import { CARD_CLOSE_MESSAGE, CARD_DRAG_MESSAGE, CARD_HEIGHT_MESSAGE, CARD_THEME_MESSAGE } from "../shared/api.ts";
 
 // A card is self-contained: it runs its own inline scripts and styles and loads nothing, not even
 // from the app's server, so its images, fonts and plotting code are inside the card file.
@@ -46,6 +46,10 @@ const CARD_BRIDGE_SCRIPT = `<script>(function () {
   // A link would take the card's frame away from the card, so links in a card lead nowhere.
   document.addEventListener("click", function (event) {
     if (event.target instanceof Element && event.target.closest("a, area")) event.preventDefault();
+  }, true);
+  // Escape in the enlarged card closes it. Listening first, in the capture phase, a card's own listener cannot stop it.
+  addEventListener("keydown", function (event) {
+    if (event.key === "Escape") parent.postMessage({ type: ${JSON.stringify(CARD_CLOSE_MESSAGE)} }, "*");
   }, true);
 })();</script>`;
 

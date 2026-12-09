@@ -54,6 +54,8 @@ export interface CardActionRequest {
 
 export interface PromptRequest {
   text: string;
+  /** The card the prompt is about, when it is sent from an enlarged card. */
+  cardId?: string;
 }
 
 export interface InterestProfileRequest {
@@ -73,9 +75,19 @@ export interface BoardReport {
   cards: CardView[];
 }
 
+/** What the enlarged card shows of its card record. */
+export interface CardRecordReport {
+  /** One line on where the card came from, taken from the card record. */
+  lineOfOrigin: string;
+  /** The card record as it is in the board folder; it may lack fields. */
+  record: Record<string, unknown>;
+}
+
 /** Message a card frame posts to the window when its content height changes. */
 export const CARD_HEIGHT_MESSAGE = "deep-dive:card-height";
 /** Message a card frame posts to the window when files are dragged into it, since the window does not see drags over a card. */
 export const CARD_DRAG_MESSAGE = "deep-dive:card-drag";
+/** Message a card frame posts to the window when the user presses Escape in it, to ask that the enlarged card be closed. */
+export const CARD_CLOSE_MESSAGE = "deep-dive:card-close";
 /** Message the window posts to a card frame when the theme changes. */
 export const CARD_THEME_MESSAGE = "deep-dive:card-theme";

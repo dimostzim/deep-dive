@@ -1,0 +1,124 @@
+import { useEffect, useState } from "react";
+import type { BoardReport, CardRecordReport } from "../shared/api.ts";
+import { isPdfFileName, readCardRecordFields, type CardRecordField } from "../shared/card-record.ts";
+import { openSourcePage, readCardRecord, sendPrompt } from "./api.ts";
+import { PromptForm } from "./PromptForm.tsx";
+
+// The fields of the card record in the order the full card record shows them; fields the app does not know follow.
+const FIELD_LABELS: Record<CardRecordField, string> = {
+  kind: "Card kind",
+  agentProgram: "Agent program",
+  model: "Model",
+  date: "Date",
+  source: "Source",
+  page: "Page",
+  figure: "Figure or table",
+  code: "Code",
+  inputFiles: "Input files",
+  packageVersions: "Package versions",
+  restsOn: "Rests on",
+  reasoning: "Reasoning",
+  reason: "Reason",
+  link: "Link",
+  followUpQuestion: "Follow-up question",
+};
+
+/**
+ * What the enlarged card shows below the card: one line of origin, which opens the full card record, the
+ * button that opens the source of an extracted card, the cards an insight card rests on, and a prompt box
+ * that holds the card's follow-up question.
+ */
+export function EnlargedCardDetails({ board, cardId, onOpenCard }: { board: BoardReport; cardId: string; onOpenCard: (cardId: string) => void }) {
+  const [report, setReport] = useState<CardRecordReport>();
+  const [isRecordOpen, setIsRecordOpen] = useState(false);
+  const [error, setError] = useState<string>();
+
+  useEffect(() => {
+    readCardRecord(board.id, cardId).then(setReport, (error: Error) => setError(error.message));
+  }, [board.id, cardId]);
+
+  if (report === undefined) return <div className="card-details">{error !== undefined && <p className="error">{error}</p>}</div>;
+  const fields = readCardRecordFields(report.record);
+  const hasSourcePage = fields.kind === "extracted" && fields.source !== undefined && isPdfFileName(fields.source) && fields.page !== undefined;
+  const restsOn = fields.kind === "insight" ? [...new Set(fields.restsOn)] : [];
+  const shownCardIds = new Set(board.cards.map((card) => card.id));
+
+  return (
+    <div className="card-details">
+      <div className="origin-row">
+        <button
+          className="line-of-origin"
+          onClick={() => setIsRecordOpen(!isRecordOpen)}
+          aria-expanded={isRecordOpen}
+          title={isRecordOpen ? "Hide the card record" : "Show the card record"}
+        >
+          {report.lineOfOrigin}
+        </button>
+        {hasSourcePage && (
+          <button
+            className="source-page"
+            onClick={() => {
+              setError(undefined);
+              openSourcePage(board.id, cardId).catch((error: Error) => setError(error.message));
+            }}
+            title={`Open ${fields.source} at page ${fields.page}`}
+          >
+            Open at page {fields.page}
+          </button>
+        )}
+      </div>
+      {isRecordOpen && <CardRecordList record={report.record} />}
+      {restsOn.length > 0 && (
+        <div className="rests-on">
+          <span className="muted">Rests on</span>
+          {restsOn.map((restsOnId) =>
+            shownCardIds.has(restsOnId) ? (
+              <button key={restsOnId} onClick={() => onOpenCard(restsOnId)}>
+                {restsOnId}
+              </button>
+            ) : (
+              <span key={restsOnId} className="muted" title="This card is not on the board">
+                {restsOnId}
+              </span>
+            ),
+          )}
+        </div>
+      )}
+      <PromptForm
+        className="prompt-box card-prompt"
+        initialText={fields.followUpQuestion}
+        placeholder={board.run === null ? "Prompt about this card" : "Prompt about this card (waits for the run)"}
+        label="Prompt about this card"
+        send={(text) => sendPrompt(board.id, { text, cardId })}
+        onError={setError}
+      />
+      {error !== undefined && <p className="error">{error}</p>}
+    </div>
+  );
+}
+
+function CardRecordList({ record }: { record: Record<string, unknown> }) {
+  const fields = [...new Set([...Object.keys(FIELD_LABELS), ...Object.keys(record)])].filter((field) => Object.hasOwn(record, field));
+  return (
+    <dl className="card-record">
+      {fields.map((field) => (
+        <div key={field}>
+          <dt>{Object.hasOwn(FIELD_LABELS, field) ? FIELD_LABELS[field as CardRecordField] : field}</dt>
+          <dd>
+            <RecordValue field={field} value={record[field]} />
+          </dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+function RecordValue({ field, value }: { field: string; value: unknown }) {
+  if (typeof value === "string") return field === "code" ? <pre>{value}</pre> : <>{value}</>;
+  if (typeof value === "number" || typeof value === "boolean") return <>{String(value)}</>;
+  if (Array.isArray(value) && value.every((item) => typeof item === "string")) return <>{value.join(", ")}</>;
+  if (typeof value === "object" && value !== null && !Array.isArray(value) && Object.values(value).every((item) => typeof item === "string")) {
+    return <>{Object.entries(value).map(([name, text]) => `${name} ${text}`).join(", ")}</>;
+  }
+  return <pre>{JSON.stringify(value, null, 2)}</pre>;
+}

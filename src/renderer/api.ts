@@ -1,9 +1,19 @@
 // Calls from the window to the built-in server.
 
-import type { AddSourcesRequest, BoardReport, BoardSummary, CardAction, CreateBoardRequest, Settings } from "../shared/api.ts";
+import type {
+  AddSourcesRequest,
+  BoardReport,
+  BoardSummary,
+  CardAction,
+  CardRecordReport,
+  CreateBoardRequest,
+  PromptRequest,
+  Settings,
+} from "../shared/api.ts";
 
 async function requestJson<T>(urlPath: string, init: RequestInit = {}): Promise<T> {
   const response = await fetch(urlPath, init);
+  if (response.status === 204) return undefined as T;
   const body = await response.json();
   if (!response.ok) throw new Error(body.error);
   return body as T;
@@ -11,6 +21,10 @@ async function requestJson<T>(urlPath: string, init: RequestInit = {}): Promise<
 
 export function boardPath(boardId: string): string {
   return `/api/boards/${encodeURIComponent(boardId)}`;
+}
+
+export function cardPath(boardId: string, cardId: string): string {
+  return `${boardPath(boardId)}/cards/${encodeURIComponent(cardId)}`;
 }
 
 export const writeSettings = (settings: Settings) =>
@@ -23,11 +37,11 @@ export const addSources = (boardId: string, request: AddSourcesRequest) =>
 export const startRun = (boardId: string) => requestJson<BoardReport>(`${boardPath(boardId)}/run`, { method: "POST" });
 export const stopRun = (boardId: string) => requestJson<BoardReport>(`${boardPath(boardId)}/run`, { method: "DELETE" });
 export const sendCardAction = (boardId: string, cardId: string, action: CardAction) =>
-  requestJson<BoardReport>(`${boardPath(boardId)}/cards/${encodeURIComponent(cardId)}/actions`, {
-    method: "POST",
-    body: JSON.stringify({ action }),
-  });
-export const sendPrompt = (boardId: string, text: string) =>
-  requestJson<BoardReport>(`${boardPath(boardId)}/prompts`, { method: "POST", body: JSON.stringify({ text }) });
+  requestJson<BoardReport>(`${cardPath(boardId, cardId)}/actions`, { method: "POST", body: JSON.stringify({ action }) });
+export const readCardRecord = (boardId: string, cardId: string) => requestJson<CardRecordReport>(`${cardPath(boardId, cardId)}/record`);
+export const openSourcePage = (boardId: string, cardId: string) =>
+  requestJson<void>(`${cardPath(boardId, cardId)}/source-page`, { method: "POST" });
+export const sendPrompt = (boardId: string, prompt: PromptRequest) =>
+  requestJson<BoardReport>(`${boardPath(boardId)}/prompts`, { method: "POST", body: JSON.stringify(prompt) });
 export const writeInterestProfile = (boardId: string, text: string) =>
   requestJson<BoardReport>(`${boardPath(boardId)}/interest-profile`, { method: "PUT", body: JSON.stringify({ text }) });

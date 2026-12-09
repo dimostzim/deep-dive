@@ -41,6 +41,8 @@ const server = await startServer({
   rendererFolder: path.resolve("dist", "renderer"),
   agentProgram: new ClaudeCodeConnection("claude", { defaultChoice: { model: values.model, effort } }),
   cardCheckIntervalMs: 500,
+  // Without the window, the button of an enlarged extracted card only says what it would open.
+  openSourcePage: async (filePath, page) => console.log(`Open ${filePath} at page ${page}`),
 });
 // A signal stops the run as quitting the app does; the agent program is in a process group of its own and would outlive this script.
 let stoppedBy: NodeJS.Signals | undefined;

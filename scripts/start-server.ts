@@ -27,6 +27,8 @@ const server = await startServer({
   rendererFolder: path.resolve("dist", "renderer"),
   agentProgram: createAppAgentProgram(values["fake-agent-program"]),
   cardCheckIntervalMs: CARD_CHECK_INTERVAL_MS,
+  // Without the window, the button of an enlarged extracted card only says what it would open.
+  openSourcePage: async (filePath, page) => console.log(`Open ${filePath} at page ${page}`),
 });
 console.log(server.url);
 // The runs' agent programs are in process groups of their own and would outlive this script.

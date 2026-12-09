@@ -13,12 +13,14 @@ import {
   type BoardReport,
   type CardAction,
   type CardActionRequest,
+  type CardRecordReport,
   type CreateBoardRequest,
   type InterestProfileRequest,
   type PromptRequest,
 } from "../shared/api.ts";
 import { BoardNotFound, BoardStore, InvalidBoardRequest } from "./board-store.ts";
 import { addCardBridge, CARD_CONTENT_SECURITY_POLICY } from "./card-page.ts";
+import { writeLineOfOrigin } from "./line-of-origin.ts";
 import { BOARD_CHANGED, RunAlreadyGoing, RunController } from "./run-controller.ts";
 import { InvalidSettings, readSettings, writeSettings } from "./settings-store.ts";
 
@@ -30,6 +32,8 @@ export interface ServerOptions {
   agentProgram: AgentProgram;
   /** How often the cards, card order and interest profile of a board are checked for changes during a run. */
   cardCheckIntervalMs: number;
+  /** Shows the user a source file at a page, outside the window. */
+  openSourcePage(filePath: string, page: number): Promise<void>;
 }
 
 export interface RunningServer {
@@ -115,6 +119,14 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       runs.events.emit(BOARD_CHANGED, boardId);
       return sendJson(response, await readBoard(boardId));
     }
+    // The button of an enlarged extracted card: the source at the page its card record names.
+    if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "source-page") {
+      const { filePath, page } = await store.readSourcePage(boardId, cardId);
+      await options.openSourcePage(filePath, page);
+      response.writeHead(204, API_HEADERS);
+      response.end();
+      return;
+    }
     // Sources dropped on the board or chosen with "+": they start a run, or one more run when a run is going.
     if (parts.length === 4 && item === "sources" && method === "POST") {
       await store.addSources(boardId, parseAddSourcesRequest(await readJsonBody(request)).sourcePaths);
@@ -131,9 +143,10 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       await runs.stopRun(boardId);
       return sendJson(response, await readBoard(boardId));
     }
-    // A prompt for the whole board starts a run, or waits until the run that is going ends.
+    // A prompt, for the whole board or from an enlarged card, starts a run, or waits until the run that is going ends.
     if (parts.length === 4 && item === "prompts" && method === "POST") {
-      await store.recordPrompt(boardId, parsePromptRequest(await readJsonBody(request)).text);
+      const prompt = parsePromptRequest(await readJsonBody(request));
+      await store.recordPrompt(boardId, prompt.text, prompt.cardId);
       await runs.requestRun(boardId, await store.boardFolder(boardId));
       return sendJson(response, await readBoard(boardId), 201);
     }
@@ -157,6 +170,11 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       });
       response.end(addCardBridge(cardHtml));
       return;
+    }
+    if (parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "record") {
+      const record = await store.readCardRecord(boardId, cardId);
+      const report: CardRecordReport = { lineOfOrigin: writeLineOfOrigin(record), record };
+      return sendJson(response, report);
     }
     throw new RequestError(404, "Not found.");
   }
@@ -268,9 +286,10 @@ function parseCardActionRequest(body: unknown): CardActionRequest {
 }
 
 function parsePromptRequest(body: unknown): PromptRequest {
-  const text = (body as Partial<PromptRequest> | null)?.text;
-  if (typeof text !== "string") throw new RequestError(400, "A prompt needs text.");
-  return { text };
+  const request = body as Partial<PromptRequest> | null;
+  if (typeof request?.text !== "string") throw new RequestError(400, "A prompt needs text.");
+  if (request.cardId !== undefined && typeof request.cardId !== "string") throw new RequestError(400, "The card of a prompt is named by its card id.");
+  return { text: request.text, cardId: request.cardId };
 }
 
 function parseInterestProfileRequest(body: unknown): InterestProfileRequest {

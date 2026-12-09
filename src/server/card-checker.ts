@@ -4,7 +4,7 @@
 
 import path from "node:path";
 import { parse, type DefaultTreeAdapterTypes } from "parse5";
-import type { CardRecord } from "./board-store.ts";
+import { CARD_KINDS, COMMON_FIELD_CHECKS, isCardKind, KIND_FIELD_CHECKS } from "../shared/card-record.ts";
 import { countPdfPages } from "./pdf-tools.ts";
 
 /** What a card's body shows first: an image inside the card file, a drawing (<svg> or <canvas>), or something else or nothing. */
@@ -19,15 +19,6 @@ export interface CardContext {
   cardIds: string[];
 }
 
-type FieldType = "text" | "page number" | "list of texts" | "non-empty list of texts" | "map of texts";
-
-const COMMON_FIELDS: Record<string, FieldType> = { agentProgram: "text", model: "text", date: "text", followUpQuestion: "text" };
-const KIND_FIELDS: Record<CardRecord["kind"], Record<string, FieldType>> = {
-  extracted: { source: "text", page: "page number", figure: "text" },
-  computed: { code: "text", inputFiles: "list of texts", packageVersions: "map of texts" },
-  insight: { restsOn: "non-empty list of texts", reasoning: "text" },
-  suggestion: { reason: "text", link: "text" },
-};
 /** Elements whose content is not shown as the card's content. */
 const UNSHOWN_ELEMENTS = new Set(["script", "style", "template", "noscript"]);
 /** A card loads nothing, so an image shows only when its address holds an image. */
@@ -65,33 +56,12 @@ export async function findCardProblem(context: CardContext, leadPicture: LeadPic
 
 function findCardRecordProblem(record: Record<string, unknown>): string | undefined {
   const kind = record.kind;
-  if (typeof kind !== "string" || !Object.hasOwn(KIND_FIELDS, kind)) {
-    return `has the kind ${JSON.stringify(kind)}, not one of: ${Object.keys(KIND_FIELDS).join(", ")}`;
-  }
-  const fields = { ...COMMON_FIELDS, ...KIND_FIELDS[kind as CardRecord["kind"]] };
-  for (const [field, type] of Object.entries(fields)) {
-    if (!isOfFieldType(record[field], type)) return `needs ${field} as a ${type}`;
+  if (!isCardKind(kind)) return `has the kind ${JSON.stringify(kind)}, not one of: ${CARD_KINDS.join(", ")}`;
+  const fields = { ...COMMON_FIELD_CHECKS, ...KIND_FIELD_CHECKS[kind] };
+  for (const [field, check] of Object.entries(fields)) {
+    if (!check.hasType(record[field])) return `needs ${field} as a ${check.type}`;
   }
   return undefined;
-}
-
-function isOfFieldType(value: unknown, type: FieldType): boolean {
-  switch (type) {
-    case "text":
-      return isText(value);
-    case "page number":
-      return Number.isInteger(value) && (value as number) >= 1;
-    case "list of texts":
-      return Array.isArray(value) && value.every(isText);
-    case "non-empty list of texts":
-      return Array.isArray(value) && value.length > 0 && value.every(isText);
-    case "map of texts":
-      return typeof value === "object" && value !== null && !Array.isArray(value) && Object.values(value).every(isText);
-  }
-}
-
-function isText(value: unknown): boolean {
-  return typeof value === "string" && value.trim() !== "";
 }
 
 async function findPageProblem(context: CardContext, source: string, page: number): Promise<string | undefined> {

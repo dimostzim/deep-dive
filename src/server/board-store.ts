@@ -2,9 +2,10 @@
 // from that folder, so a board survives a restart and can be copied without the app.
 
 import { constants } from "node:fs";
-import { appendFile, copyFile, link, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, copyFile, link, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { BoardReport, BoardSummary, CardAction, CardView, CardWidth, CreateBoardRequest, RunReport } from "../shared/api.ts";
+import { isPdfFileName, readCardRecordFields } from "../shared/card-record.ts";
 import { findCardProblem, readLeadPicture, type CardContext, type LeadPicture } from "./card-checker.ts";
 
 export const BOARD_FILE = "board.json";
@@ -72,28 +73,24 @@ interface CardInteraction {
   cardId: string;
 }
 
-/** A line of the log of interactions holding a prompt the user sent for the whole board. */
+/** A line of the log of interactions holding a prompt the user sent, for the whole board or, from an enlarged card, about one card. */
 interface PromptInteraction {
   time: string;
   action: "prompt";
   text: string;
+  cardId?: string;
 }
 
-interface CardRecordBase {
-  agentProgram: string;
-  model: string;
-  date: string;
-  followUpQuestion: string;
+/** A prompt in the log of interactions; `cardId` is the card it is about, if any. */
+export interface Prompt {
+  text: string;
+  cardId: string | undefined;
 }
 
-/** What is kept about where a card came from and how it was made, one JSON file per card. */
-export type CardRecord = CardRecordBase &
-  (
-    | { kind: "extracted"; source: string; page: number; figure: string }
-    | { kind: "computed"; code: string; inputFiles: string[]; packageVersions: Record<string, string> }
-    | { kind: "insight"; restsOn: string[]; reasoning: string }
-    | { kind: "suggestion"; reason: string; link: string }
-  );
+interface ShownCard {
+  width: CardWidth;
+  record: Record<string, unknown>;
+}
 
 export class InvalidBoardRequest extends Error {}
 export class BoardNotFound extends Error {}
@@ -176,12 +173,16 @@ export function watchRunFiles(boardFolder: string, intervalMs: number, onChange:
   };
 }
 
-/** Returns the text of every prompt in the board's log of interactions, oldest first; lines that are not JSON objects are left out. */
-export async function readPrompts(boardFolder: string): Promise<string[]> {
+/** Returns every prompt in the board's log of interactions, oldest first; lines that are not JSON objects are left out. */
+export async function readPrompts(boardFolder: string): Promise<Prompt[]> {
   return (await readInteractionLog(boardFolder))
     .split("\n")
     .map(parseJson)
-    .flatMap((interaction) => (isJsonObject(interaction) && interaction.action === "prompt" && typeof interaction.text === "string" ? [interaction.text] : []));
+    .flatMap((interaction) =>
+      isJsonObject(interaction) && interaction.action === "prompt" && typeof interaction.text === "string"
+        ? [{ text: interaction.text, cardId: typeof interaction.cardId === "string" ? interaction.cardId : undefined }]
+        : [],
+    );
 }
 
 export class BoardStore {
@@ -277,10 +278,36 @@ export class BoardStore {
 
   /** Returns the HTML of a card that is shown; a card that is not shown is not served. */
   async readCardHtml(boardId: string, cardId: string): Promise<string> {
-    const boardFolder = await this.boardFolder(boardId);
-    const card = await readShownCard(boardFolder, cardId, await readRemovedCards(boardFolder), await readCardContext(boardFolder));
-    if (card === undefined) throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
-    return await readFile(cardFilePath(boardFolder, cardId), "utf8");
+    await this.readShownCardOfBoard(boardId, cardId);
+    return await readFile(cardFilePath(await this.boardFolder(boardId), cardId), "utf8");
+  }
+
+  /** Returns the card record of a card that is shown, as it is in the board folder. */
+  async readCardRecord(boardId: string, cardId: string): Promise<Record<string, unknown>> {
+    return (await this.readShownCardOfBoard(boardId, cardId)).record;
+  }
+
+  /**
+   * Returns the PDF source and the page that the card record of a shown extracted card names. The source
+   * must be a file in the sources folder itself, not a link to a file elsewhere, since an agent program
+   * that writes in the board folder can also write links.
+   */
+  async readSourcePage(boardId: string, cardId: string): Promise<{ filePath: string; page: number }> {
+    const { kind, source, page } = readCardRecordFields(await this.readCardRecord(boardId, cardId));
+    if (kind !== "extracted" || source === undefined || page === undefined) {
+      throw new InvalidBoardRequest(`The card record of card "${cardId}" names no page of a source.`);
+    }
+    const notFound = new BoardNotFound(`The source "${source}" of card "${cardId}" is not a file in the ${SOURCES_FOLDER} folder of board "${boardId}".`);
+    if (source !== path.basename(source) || source.startsWith(".")) throw notFound;
+    if (!isPdfFileName(source)) throw new InvalidBoardRequest(`The source "${source}" of card "${cardId}" is not a PDF file.`);
+    const filePath = path.join(await realpath(await this.boardFolder(boardId)), SOURCES_FOLDER, source);
+    const realFilePath = await realpath(filePath).catch((error: unknown) => {
+      // A link that points at itself, directly or through others, leads to no file either.
+      if (isMissingFileError(error) || (error instanceof Error && "code" in error && error.code === "ELOOP")) return undefined;
+      throw error;
+    });
+    if (realFilePath !== filePath || !(await isFile(filePath))) throw notFound;
+    return { filePath, page };
   }
 
   /**
@@ -310,13 +337,16 @@ export class BoardStore {
     });
   }
 
-  /** Writes a prompt for the whole board to the board's log of interactions at once. */
-  async recordPrompt(boardId: string, text: string): Promise<void> {
+  /** Writes a prompt to the board's log of interactions at once: for the whole board, or about a shown card. */
+  async recordPrompt(boardId: string, text: string, cardId: string | undefined): Promise<void> {
     const promptText = text.trim();
     if (promptText === "") throw new InvalidBoardRequest("A prompt needs text.");
     const boardFolder = await this.boardFolder(boardId);
     return this.recordInOrder(async () => {
-      const interaction: PromptInteraction = { time: new Date().toISOString(), action: "prompt", text: promptText };
+      if (cardId !== undefined && (await readShownCard(boardFolder, cardId, await readRemovedCards(boardFolder), await readCardContext(boardFolder))) === undefined) {
+        throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
+      }
+      const interaction: PromptInteraction = { time: new Date().toISOString(), action: "prompt", text: promptText, cardId };
       await appendToInteractionLog(boardFolder, await readInteractionLog(boardFolder), interaction);
     });
   }
@@ -325,6 +355,13 @@ export class BoardStore {
   async writeInterestProfile(boardId: string, text: string): Promise<void> {
     const boardFolder = await this.boardFolder(boardId);
     return this.recordInOrder(() => writeFileWhole(path.join(boardFolder, INTEREST_PROFILE_FILE), text));
+  }
+
+  private async readShownCardOfBoard(boardId: string, cardId: string): Promise<ShownCard> {
+    const boardFolder = await this.boardFolder(boardId);
+    const card = await readShownCard(boardFolder, cardId, await readRemovedCards(boardFolder), await readCardContext(boardFolder));
+    if (card === undefined) throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
+    return card;
   }
 
   /** Records an action of the user after the actions sent before it. */
@@ -490,12 +527,7 @@ async function readCardContext(boardFolder: string): Promise<CardContext> {
  * change time changed, and why a card is not shown is logged only when that changes.
  * Returns undefined for a card that is not shown.
  */
-async function readShownCard(
-  boardFolder: string,
-  cardId: string,
-  removedCardIds: string[],
-  context: CardContext,
-): Promise<{ width: CardWidth } | undefined> {
+async function readShownCard(boardFolder: string, cardId: string, removedCardIds: string[], context: CardContext): Promise<ShownCard | undefined> {
   if (!CARD_ID_PATTERN.test(cardId) || removedCardIds.includes(cardId)) return undefined;
   const check = await readCardFileCheck(cardFilePath(boardFolder, cardId));
   const recordText = await readTextFile(cardRecordPath(boardFolder, cardId));
@@ -508,7 +540,7 @@ async function readShownCard(
     width === undefined ? `it asks for width "${check.widthText}", not 1, 2 or 3` : await findCardProblem(context, check.leadPicture, record);
   if (problem !== undefined && problem !== check.lastProblem) console.warn(`The card "${cardId}" in "${boardFolder}" is not shown: ${problem}.`);
   check.lastProblem = problem;
-  return problem === undefined ? { width: width! } : undefined;
+  return problem === undefined ? { width: width!, record } : undefined;
 }
 
 /** Returns what is known about the card file, reading it only when it changed since the last read; undefined when it is missing. */

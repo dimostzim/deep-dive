@@ -70,7 +70,8 @@ button {
 .top-bar {
   position: sticky;
   top: 0;
-  z-index: 1;
+  /* Above the enlarged card, so that the whole message it shows below itself is not covered. */
+  z-index: 5;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -311,6 +312,171 @@ button {
   border: 0;
 }
 
+.card:not(:has(> .card-panel.enlarged)) {
+  cursor: pointer;
+}
+
+.card-panel:focus {
+  outline: none;
+}
+
+/* Over the board, below the top bar; a click on it closes the enlarged card. */
+.enlarged-backdrop {
+  position: fixed;
+  inset: 44px 0 0;
+  z-index: 3;
+  background: color-mix(in srgb, var(--background) 85%, transparent);
+}
+
+/* The enlarged card floats over the board, while its frame stays where it is in the page; a wider card gets more room. */
+.card-panel.enlarged {
+  position: fixed;
+  top: 68px;
+  left: 50%;
+  z-index: 4;
+  width: min(var(--enlarged-width), calc(100vw - 48px));
+  max-height: calc(100vh - 92px);
+  overflow-y: auto;
+  transform: translateX(-50%);
+  background: var(--surface);
+  border: 1px solid var(--accent);
+  border-radius: 12px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.4);
+}
+
+.card.width-1 {
+  --enlarged-width: 640px;
+}
+
+.card.width-2 {
+  --enlarged-width: 900px;
+}
+
+.card.width-3 {
+  --enlarged-width: 1200px;
+}
+
+/* The place the enlarged card keeps on the board stays empty. */
+.card:has(> .card-panel.enlarged) {
+  border-color: transparent;
+  background: none;
+}
+
+.card-panel.enlarged .card-actions {
+  right: 40px;
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.close-card {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 30px;
+  height: 30px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 18px;
+  line-height: 1;
+}
+
+.close-card:hover {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.card-details {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px 14px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+}
+
+.origin-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.line-of-origin {
+  min-width: 0;
+  overflow: hidden;
+  margin-left: -4px;
+  padding: 2px 4px;
+  border-radius: 4px;
+  color: var(--muted);
+  text-align: left;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.line-of-origin:hover,
+.line-of-origin[aria-expanded="true"] {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.card-record {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 14px;
+  margin: 0;
+}
+
+.card-record div {
+  display: contents;
+}
+
+.card-record dt {
+  color: var(--muted);
+}
+
+.card-record dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.card-record pre {
+  margin: 0;
+  padding: 6px 8px;
+  overflow-x: auto;
+  background: var(--background);
+  border-radius: 6px;
+  font-size: 11px;
+  white-space: pre-wrap;
+}
+
+.rests-on {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.rests-on button {
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--accent);
+}
+
+.rests-on button:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.prompt-box.card-prompt {
+  width: 100%;
+  max-width: none;
+  box-shadow: none;
+}
+
 /* The actions show while the pointer or the keyboard focus is on them; a given thumbs up or pin stays visible. */
 .card-actions {
   position: absolute;
@@ -469,7 +635,8 @@ button {
   }
 }
 
-.run-button {
+.run-button,
+.source-page {
   flex: none;
   white-space: nowrap;
   padding: 4px 10px;
@@ -479,7 +646,8 @@ button {
   font-size: 12px;
 }
 
-.run-button:hover {
+.run-button:hover,
+.source-page:hover {
   border-color: var(--accent);
   color: var(--accent);
   background: var(--accent-soft);
@@ -686,8 +854,8 @@ button {
 .drop-cover {
   position: fixed;
   inset: 0;
-  /* Above everything that floats over the board. */
-  z-index: 3;
+  /* Above everything that floats over the board, the enlarged card and the top bar too. */
+  z-index: 6;
   display: grid;
   place-items: center;
   border: 2px dashed var(--accent);

@@ -42,6 +42,7 @@ async function openWindow(): Promise<void> {
     rendererFolder: path.join(app.getAppPath(), "dist", "renderer"),
     agentProgram: createAppAgentProgram(commandLine["fake-agent-program"] === true),
     cardCheckIntervalMs: CARD_CHECK_INTERVAL_MS,
+    openSourcePage,
   });
   const window = new BrowserWindow({
     width: 1280,
@@ -61,6 +62,10 @@ async function openWindow(): Promise<void> {
     if (event.isMainFrame || new URL(event.url).origin !== serverOrigin) event.preventDefault();
   });
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  // The windows that show sources close with the app's window.
+  window.on("closed", () => {
+    for (const other of BrowserWindow.getAllWindows()) other.close();
+  });
   // Only the window's own page opens the file chooser, one at a time: a second ask while it is open gets no files.
   let isChoosingFiles = false;
   window.webContents.ipc.handle(CHOOSE_FILES_CHANNEL, async (event) => {
@@ -90,6 +95,25 @@ async function openWindow(): Promise<void> {
       });
   });
   await window.loadURL(server.url);
+}
+
+/**
+ * Opens the source in a window of its own, in the PDF viewer built into Electron, which goes to the page
+ * named in the address; the Mac's own PDF viewer cannot be told a page. Links in the source lead nowhere.
+ */
+async function openSourcePage(filePath: string, page: number): Promise<void> {
+  const viewer = new BrowserWindow({
+    width: 900,
+    height: 1000,
+    title: path.basename(filePath),
+    webPreferences: { plugins: true, contextIsolation: true, sandbox: true },
+  });
+  viewer.webContents.on("will-navigate", (event) => event.preventDefault());
+  viewer.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  await viewer.loadFile(filePath, { hash: `page=${page}` }).catch((error: unknown) => {
+    viewer.destroy();
+    throw error;
+  });
 }
 
 app.on("window-all-closed", () => app.quit());

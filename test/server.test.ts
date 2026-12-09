@@ -3,7 +3,7 @@
 // has its own boards folder and server.
 
 import assert from "node:assert/strict";
-import fsPromises, { appendFile, chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import fsPromises, { appendFile, chmod, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
@@ -13,10 +13,12 @@ import { fileURLToPath } from "node:url";
 import type { AgentProgram } from "../src/agent-programs/agent-program.ts";
 import { ClaudeCodeConnection } from "../src/agent-programs/claude-code.ts";
 import { FakeAgentProgram, type FakeCard, type FakePause } from "../src/agent-programs/fake-agent-program.ts";
-import type { CardRecord, UnreadSource } from "../src/server/board-store.ts";
+import { FIXED_CARDS } from "../src/agent-programs/fake-cards.ts";
+import type { UnreadSource } from "../src/server/board-store.ts";
+import type { CardRecord } from "../src/shared/card-record.ts";
 import { TINY_PAPER_PAGE_COUNT, writeTinyPaper } from "./tiny-paper.ts";
 import { startServer, type RunningServer } from "../src/server/server.ts";
-import type { BoardReport, BoardSummary, CardAction, CardView, CreateBoardRequest } from "../src/shared/api.ts";
+import type { BoardReport, BoardSummary, CardAction, CardRecordReport, CardView, CreateBoardRequest } from "../src/shared/api.ts";
 
 const RENDERER_FOLDER = fileURLToPath(new URL("../src/renderer", import.meta.url));
 // Short, so that a card that is finished during a run reaches the test without a noticeable wait.
@@ -115,6 +117,8 @@ class App {
   readonly agentProgram: FakeAgentProgram;
   /** The agent program the server runs: the fake agent program, or another one a test gives. */
   readonly serverAgentProgram: AgentProgram;
+  /** The source files and pages the server opened for the user, oldest first. */
+  readonly openedSourcePages: [string, number][] = [];
   server: RunningServer | undefined;
 
   constructor(folder: string, pause: FakePause | undefined, serverAgentProgram: AgentProgram | undefined) {
@@ -147,6 +151,9 @@ class App {
       rendererFolder: RENDERER_FOLDER,
       agentProgram: this.serverAgentProgram,
       cardCheckIntervalMs: CARD_CHECK_INTERVAL_MS,
+      openSourcePage: async (filePath, page) => {
+        this.openedSourcePages.push([filePath, page]);
+      },
     });
   }
 
@@ -267,9 +274,19 @@ class App {
     return this.json<BoardReport>(`/api/boards/${encodeURIComponent(boardId)}/run`, { method: "DELETE" });
   }
 
-  /** Sends a prompt from the prompt box. */
-  sendPrompt(boardId: string, text: unknown): Promise<Response> {
-    return this.request(`/api/boards/${encodeURIComponent(boardId)}/prompts`, { method: "POST", body: JSON.stringify({ text }) });
+  /** Sends a prompt from the prompt box, or, with a card id, from the prompt box of that enlarged card. */
+  sendPrompt(boardId: string, text: unknown, cardId?: unknown): Promise<Response> {
+    return this.request(`/api/boards/${encodeURIComponent(boardId)}/prompts`, { method: "POST", body: JSON.stringify({ text, cardId }) });
+  }
+
+  /** Reads what an enlarged card shows of its card record. */
+  readCardRecord(boardId: string, cardId: string): Promise<Response> {
+    return this.request(`/api/boards/${encodeURIComponent(boardId)}/cards/${encodeURIComponent(cardId)}/record`);
+  }
+
+  /** Presses the button of an enlarged extracted card that opens its source at its page. */
+  openSourcePage(boardId: string, cardId: string): Promise<Response> {
+    return this.request(`/api/boards/${encodeURIComponent(boardId)}/cards/${encodeURIComponent(cardId)}/source-page`, { method: "POST" });
   }
 
   /** Saves the user's edit of the interest profile. */
@@ -926,6 +943,156 @@ describe("server with the fake agent program", () => {
     await app.restart();
     assert.equal((await app.readBoard(board.id)).endOfRunMessage, failed.endOfRunMessage);
   });
+
+  /** Creates a board with the fixed cards of the fake agent program in the app, one of each card kind, whose source paper.pdf is a PDF. */
+  async function createFixedCardsBoard(name: string): Promise<BoardReport> {
+    app.agentProgram.cards = FIXED_CARDS;
+    const board = await app.createBoardAndRun(name);
+    await writeTinyPaper(path.join(app.sourcesFolder(board.id), "paper.pdf"));
+    return board;
+  }
+
+  const linesOfOrigin: [string, string][] = [
+    ["growth-curves", "Figure 2b, paper.pdf, page 1"],
+    ["doubling-times", "Computed from growth.csv"],
+    ["doubling-matches-figure", "Rests on 2 cards"],
+    ["lag-phase-paper", "Suggested: https://example.org/lag-phase"],
+  ];
+  for (const [cardId, lineOfOrigin] of linesOfOrigin) {
+    const record = FIXED_CARDS.find((fixedCard) => fixedCard.id === cardId)!.record!;
+    test(`an enlarged ${record.kind} card shows the line of origin "${lineOfOrigin}" and its full card record`, async () => {
+      const board = await createFixedCardsBoard("Origin");
+      const response = await app.readCardRecord(board.id, cardId);
+      assert.equal(response.status, 200);
+      assert.deepEqual(await response.json(), { lineOfOrigin, record });
+    });
+  }
+
+  const otherLinesOfOrigin: [string, Record<string, unknown>, string][] = [
+    ["a computed card without input files", { ...FIXED_CARDS[1]!.record, inputFiles: [] }, "Made by fake agent program with fake-model on 2026-12-08"],
+    ["an insight card that names a card twice", { ...FIXED_CARDS[2]!.record, restsOn: ["growth-curves", "growth-curves"] }, "Rests on 1 card"],
+  ];
+  for (const [description, record, lineOfOrigin] of otherLinesOfOrigin) {
+    test(`${description} shows the line of origin "${lineOfOrigin}"`, async () => {
+      const board = await createFixedCardsBoard("Other origin");
+      const cardId = FIXED_CARDS.find((fixedCard) => fixedCard.record?.kind === record.kind)!.id;
+      await writeFile(path.join(app.cardsFolder(board.id), `${cardId}.json`), JSON.stringify(record));
+      assert.deepEqual(await (await app.readCardRecord(board.id, cardId)).json(), { lineOfOrigin, record } satisfies CardRecordReport);
+    });
+  }
+
+  test("the card record of a card that is not shown is not served, also of a card whose card record lacks a field", async () => {
+    const board = await app.createBoardAndRun("Not shown");
+    await app.actOnCard(board.id, "plain", "thumbs-down");
+    await writeFile(path.join(app.cardsFolder(board.id), "figure.json"), JSON.stringify({ ...RECORD, reasoning: undefined }));
+    for (const cardId of ["plain", "figure", "no-record", "missing"]) {
+      assert.equal((await app.readCardRecord(board.id, cardId)).status, 404, cardId);
+    }
+  });
+
+  test("the button of an enlarged extracted card opens its source at the page its card record names", async () => {
+    const board = await createFixedCardsBoard("Source page");
+    assert.equal((await app.openSourcePage(board.id, "growth-curves")).status, 204);
+    assert.deepEqual(app.openedSourcePages, [[path.join(await realpath(app.boardsFolder), board.id, "sources", "paper.pdf"), 1]]);
+  });
+
+  // Each case changes the board with the fixed cards, and names the card whose source page is asked for. A card
+  // that the card checker refuses is not shown, which is why most of these answer 404.
+  const extractedRecord = FIXED_CARDS[0]!.record!;
+  const unopenedSourcePages: [string, (app: App, boardFolder: string) => Promise<string>, number][] = [
+    ["a computed card", async () => "doubling-times", 400],
+    ["an extracted card without a page", (app, boardFolder) => writeExtractedRecord(boardFolder, { page: undefined }), 404],
+    ["an extracted card whose source is not in the sources folder", (app, boardFolder) => writeExtractedRecord(boardFolder, { source: "other.pdf" }), 404],
+    ["an extracted card that names its source by a path", (app, boardFolder) => writeExtractedRecord(boardFolder, { source: "../sources/paper.pdf" }), 404],
+    [
+      "an extracted card whose source is a link to a file outside the board folder",
+      async (app, boardFolder) => {
+        const outside = path.join(app.folder, "outside.pdf");
+        await writeTinyPaper(outside);
+        await symlink(outside, path.join(boardFolder, "sources", "outside.pdf"));
+        return writeExtractedRecord(boardFolder, { source: "outside.pdf" });
+      },
+      404,
+    ],
+    [
+      "an extracted card whose source is a link to itself",
+      async (app, boardFolder) => {
+        await symlink("loop.pdf", path.join(boardFolder, "sources", "loop.pdf"));
+        return writeExtractedRecord(boardFolder, { source: "loop.pdf" });
+      },
+      404,
+    ],
+    [
+      "an extracted card whose sources folder is a link",
+      async (app, boardFolder) => {
+        await rename(path.join(boardFolder, "sources"), path.join(boardFolder, "elsewhere"));
+        await symlink(path.join(boardFolder, "elsewhere"), path.join(boardFolder, "sources"));
+        return writeExtractedRecord(boardFolder, {});
+      },
+      404,
+    ],
+    [
+      "an extracted card whose source is a folder",
+      async (app, boardFolder) => {
+        await mkdir(path.join(boardFolder, "sources", "folder.pdf"));
+        return writeExtractedRecord(boardFolder, { source: "folder.pdf" });
+      },
+      404,
+    ],
+    [
+      "an extracted card whose source holds a PDF but is named as an HTML file",
+      async (app, boardFolder) => {
+        await writeTinyPaper(path.join(boardFolder, "sources", "page.html"));
+        return writeExtractedRecord(boardFolder, { source: "page.html" });
+      },
+      400,
+    ],
+    ["an extracted card whose source is a table", (app, boardFolder) => writeExtractedRecord(boardFolder, { source: "growth.csv" }), 404],
+  ];
+  async function writeExtractedRecord(boardFolder: string, change: Record<string, unknown>): Promise<string> {
+    await writeFile(path.join(boardFolder, "cards", "growth-curves.json"), JSON.stringify({ ...extractedRecord, ...change }));
+    return "growth-curves";
+  }
+  for (const [description, prepare, status] of unopenedSourcePages) {
+    test(`the source page of ${description} is not opened`, async () => {
+      const board = await createFixedCardsBoard("No source page");
+      const cardId = await prepare(app, path.join(app.boardsFolder, board.id));
+      assert.equal((await app.openSourcePage(board.id, cardId)).status, status);
+      assert.deepEqual(app.openedSourcePages, []);
+    });
+  }
+
+  test("the source page of a card that is not shown, or asked for by a card, is not opened", async () => {
+    const board = await createFixedCardsBoard("No source page");
+    assert.equal((await app.openSourcePage(board.id, "missing")).status, 404);
+    const fromCard = { method: "POST", headers: { "sec-fetch-site": "cross-site" } };
+    assert.equal((await app.request(`/api/boards/${board.id}/cards/growth-curves/source-page`, fromCard)).status, 403);
+    assert.deepEqual(app.openedSourcePages, []);
+  });
+
+  test("a prompt sent from an enlarged card is written with the card's id and starts a run that names the card", async () => {
+    const board = await app.createBoardAndRun("Card prompt");
+    const response = await app.sendPrompt(board.id, " why is it wide? ", "wide-table");
+    assert.equal(response.status, 201);
+    assert.notEqual(((await response.json()) as BoardReport).run, null);
+    const log = await app.readInteractionLog(board.id);
+    assert.deepEqual(log.map(({ action, text, cardId }) => ({ action, text, cardId })), [{ action: "prompt", text: "why is it wide?", cardId: "wide-table" }]);
+
+    // The fake agent program writes a prompt about a card into the interest profile with the card's id.
+    const ended = await app.waitForRunEnd(board.id);
+    assert.equal(ended.interestProfile, "why is it wide? (about card wide-table)\n");
+  });
+
+  test("a prompt about a card that is not shown, or with a card id that is not text, is refused and starts no run", async () => {
+    const board = await app.createBoardAndRun("Refused card prompt");
+    await app.actOnCard(board.id, "plain", "thumbs-down");
+    for (const cardId of ["plain", "no-record", "missing"]) {
+      assert.equal((await app.sendPrompt(board.id, "why?", cardId)).status, 404, cardId);
+    }
+    assert.equal((await app.sendPrompt(board.id, "why?", 3)).status, 400);
+    assert.equal((await app.readBoard(board.id)).run, null);
+    assert.deepEqual((await app.readInteractionLog(board.id)).map((entry) => entry.action), ["thumbs-down"]);
+  });
 });
 
 describe("server with Claude Code, played by a stand-in program", () => {
@@ -1123,6 +1290,19 @@ describe("server with a fake agent program that pauses", () => {
       assert.deepEqual(ended.cards.map((c) => c.id), SHOWN_CARDS.map((c) => c.id));
     });
   }
+
+  test("a prompt sent from an enlarged card during a run waits, and the run it starts names the card", async () => {
+    const created = await createHeldBoard("Card prompt waits");
+    // Past the card record of "wide-table".
+    await pauses.goOn();
+    const response = await app.sendPrompt(created.id, "why is it wide?", "wide-table");
+    assert.equal(response.status, 201);
+    assert.equal(((await response.json()) as BoardReport).run?.isNextRunWaiting, true);
+    assert.equal(await app.readInterestProfile(created.id), "");
+    pauses.letGo();
+    const ended = await app.waitForRunEnd(created.id);
+    assert.equal(ended.interestProfile, "why is it wide? (about card wide-table)\n");
+  });
 
   test("an edit of the interest profile is refused during a run, leaves the interest profile as it was, and is saved after the run", async () => {
     const created = await createHeldBoard("Edit during a run");

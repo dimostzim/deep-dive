@@ -5,6 +5,7 @@ import { addSources, boardPath } from "./api.ts";
 import { CardFrame, GRID_GAP, GRID_ROW_HEIGHT } from "./CardFrame.tsx";
 import { readDroppedFiles } from "./dropped-files.ts";
 import { MessageButton } from "./MessageButton.tsx";
+import { EnlargedCardDetails } from "./EnlargedCardDetails.tsx";
 import { PromptBox } from "./PromptBox.tsx";
 import { RunBar } from "./RunBar.tsx";
 
@@ -18,6 +19,8 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
   // more than that, so a card that tells of drags without one cannot cover the app.
   const [areFramesLettingDragsThrough, setAreFramesLettingDragsThrough] = useState(false);
   const [addSourcesError, setAddSourcesError] = useState<string>();
+  const [enlargedCardId, setEnlargedCardId] = useState<string>();
+  const enlargedCard = board?.cards.find((card) => card.id === enlargedCardId);
 
   useEffect(() => {
     const events = new EventSource(`${boardPath(boardId)}/events`);
@@ -86,6 +89,46 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
     );
   }
 
+  // A card frame on the board can still take the keyboard focus with its script, inert as it is; the window
+  // gives the focus back to where it was, so that keys typed into the window stay there.
+  useEffect(() => {
+    let lastFocused: HTMLElement | undefined;
+    const onFocusIn = (event: FocusEvent) => {
+      if (!(event.target instanceof HTMLIFrameElement)) lastFocused = event.target as HTMLElement;
+    };
+    const onBlur = () => {
+      // While the blur is handled the focus is not yet in the frame, and keys follow a focus given back only after it.
+      setTimeout(() => {
+        const focused = document.activeElement;
+        if (!(focused instanceof HTMLIFrameElement) || !focused.inert) return;
+        focused.blur();
+        window.focus();
+        if (lastFocused?.isConnected) lastFocused.focus();
+      }, 0);
+    };
+    document.addEventListener("focusin", onFocusIn);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      document.removeEventListener("focusin", onFocusIn);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, []);
+
+  const isCardEnlarged = enlargedCard !== undefined;
+  // A card that is no longer shown, after a thumbs down for example, is closed, so that it does not open by itself when it comes back.
+  useEffect(() => {
+    if (!isCardEnlarged) setEnlargedCardId(undefined);
+  }, [isCardEnlarged]);
+
+  useEffect(() => {
+    if (!isCardEnlarged) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setEnlargedCardId(undefined);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isCardEnlarged]);
+
   // The cards stay in the page in the order of their ids, because a frame that moves in the page
   // loads its card again; each card takes its place on the board from its position in the board.
   const cardsById = [...(board?.cards ?? [])].sort((a, b) => a.id.localeCompare(b.id));
@@ -97,8 +140,20 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
       style={{ gridAutoRows: GRID_ROW_HEIGHT, columnGap: GRID_GAP }}
     >
       {cardsById.map((card) => (
-        <CardFrame key={card.id} boardId={boardId} card={card} position={positions.get(card.id)!} theme={theme} />
+        <CardFrame
+          key={card.id}
+          boardId={boardId}
+          card={card}
+          position={positions.get(card.id)!}
+          theme={theme}
+          isEnlarged={card.id === enlargedCard?.id}
+          onEnlarge={() => setEnlargedCardId(card.id)}
+          onClose={() => setEnlargedCardId(undefined)}
+        >
+          {card.id === enlargedCard?.id && <EnlargedCardDetails board={board!} cardId={card.id} onOpenCard={setEnlargedCardId} />}
+        </CardFrame>
       ))}
+      {isCardEnlarged && <div className="enlarged-backdrop" onClick={() => setEnlargedCardId(undefined)} />}
       {isDragOver && (
         <div
           className="drop-cover"

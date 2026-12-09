@@ -16,11 +16,17 @@ The user's thread orchestrates. It was asked for on 2026-12-08.
 
 The user asked on 2026-12-08 to stop all agents when about 3% of Claude's 5-hour session limit is left, and to continue after the limit resets.
 
-- Read the limit, at no cost: `bash /private/tmp/claude-501/-Users-nucleotaid-Projects-deep-dive/13a0ea09-254e-43f1-87ed-6e90e52ea1ac/scratchpad/usage-probe/claude-session-used.sh` prints the percentage used and the reset time. If the script is gone, the command inside it is `claude --safe-mode -p "/usage" --output-format json`.
-- A background watcher (`watch-claude-session.sh 92` in the same folder, checking every minute) wakes the orchestrator when 92% is used. It lasts at most 2 hours and must be started again after that. Last started at 00:48 on 2026-12-09.
+- Read the limit, at no cost: `bash /private/tmp/claude-501/-Users-nucleotaid-Projects-deep-dive/13a0ea09-254e-43f1-87ed-6e90e52ea1ac/scratchpad/claude-session-used.sh` prints the percentage used and the reset time. If the script is gone, the command inside it is `claude --safe-mode -p "/usage" --output-format json`.
+- A background watcher (`watch-claude-session.sh 92` in the same folder, checking every minute) wakes the orchestrator when 92% is used. It lasts at most 2 hours and must be started again after that. Last started at 08:47 on 2026-12-09.
 - At 92% used: cancel every running implementing subagent with `task_cancel`, interrupt every running reviewer thread, write here which tickets were stopped at which step, and set a wake-up for a few minutes after the reset time.
 - After the reset: send each stopped thread its last instruction again, and start the watcher again.
-- First stop: 22:31 on 2026-12-08 at 94% used; work continued at 00:46 on 2026-12-09 after the reset. The current window resets at 05:39 on 2026-12-09.
+- First stop: 22:31 on 2026-12-08 at 94% used; work continued at 00:46 on 2026-12-09 after the reset. Second pause: 01:58 on 2026-12-09 at 88% used; work continued at 08:44 (the wake-up set for 05:46 failed). The current window resets at 10:59 on 2026-12-09.
+
+## Continued after the second pause
+
+The build was paused at 01:58 on 2026-12-09 at 88% used. The scheduled wake-up at 05:46 failed (T3 Code reports its run as failed), so nothing ran until the user asked for the status at 08:44. At 08:44 the new window stood at 9% used and resets at 10:59. Since then: ticket 06 was sent its last fixes, tickets 09, 11 and 12 were started, and the usage watcher was started at 08:47 (it lasts 2 hours).
+
+Ticket 06 was merged at 09:25 on 2026-12-09 (143 tests pass). Tickets 09, 11 and 12 were told to rebase onto it before they report.
 
 ## Tickets
 
@@ -31,13 +37,13 @@ The user asked on 2026-12-08 to stop all agents when about 3% of Claude's 5-hour
 | 03 Thumbs up, thumbs down and pin | 02 | done, merged into `main` on 2026-12-08 after two review rounds |
 | 04 What the user sees during a run | 02 | done, merged into `main` on 2026-12-08 after two review rounds |
 | 05 Prompt box and interest profile | 04 | done, merged into `main` on 2026-12-09 after two review rounds |
-| 06 Enlarged card | 05 | round 1 feedback fixed (head `47c773a`, rebased on `e0fe68f`); in review round 2 of 2 since 01:50 on 2026-12-09; worktree `/Users/nucleotaid/.t3/worktrees/deep-dive/t3-60d78e46-b9d21dcb2fd65d3f` |
+| 06 Enlarged card | 05 | done, merged into `main` on 2026-12-09 after two review rounds; the PDF viewer window and `inert` in Electron were never run in the real app |
 | 07 Adding sources to an existing board | 04 | done, merged into `main` on 2026-12-09 after two review rounds; the file chooser and a real drag from Finder were never run in the real app |
 | 08 A real run with Claude Code | 01, 02 | done, merged into `main` on 2026-12-09 after two review rounds; 5 real runs of Claude Code were used; quitting on a signal and finding `pdftoppm` from the Finder were never run in the real app |
-| 09 Computed cards and the board's conda environment | 08 | unblocked on 2026-12-09, not started yet (waiting for the usage limit to reset at 05:40) |
+| 09 Computed cards and the board's conda environment | 08 | implementing subagent started at 08:55 on 2026-12-09, branch `ticket/09-computed-cards-and-the-conda-environment` |
 | 10 Suggestion cards | 09 | blocked |
-| 11 Later runs follow the interest profile | 03, 05, 08 | unblocked on 2026-12-09, not started yet (waiting for the usage limit to reset at 05:40) |
-| 12 Picker, with Codex as the second agent program | 01, 08 | unblocked on 2026-12-09, not started yet (waiting for the usage limit to reset at 05:40) |
+| 11 Later runs follow the interest profile | 03, 05, 08 | implementing subagent started at 08:55 on 2026-12-09, branch `ticket/11-later-runs-follow-the-interest-profile` |
+| 12 Picker, with Codex as the second agent program | 01, 08 | implementing subagent started at 08:55 on 2026-12-09, branch `ticket/12-picker-with-codex` |
 | 13 Antigravity as the third agent program | 12 | blocked |
 | 14 Figure style in computed cards | 09 | blocked |
 | 15 The done test | 03 to 14 | blocked |
@@ -63,6 +69,10 @@ The user asked on 2026-12-08 to stop all agents when about 3% of Claude's 5-hour
 - Ticket 06, implementing subagent: task `node:delegated-task:command%3Amcp%3A4dd62294-2be6-4493-87d2-251b9f13a853%3Adelegate-task%3Adeepdive-ticket-06-impl`, thread `thread:delegated-task:command%3Amcp%3A4dd62294-2be6-4493-87d2-251b9f13a853%3Adelegate-task%3Adeepdive-ticket-06-impl`
 - Ticket 08, reviewers: Neon `thread:mcp:4dd62294-2be6-4493-87d2-251b9f13a853:deepdive-ticket-08-duo-r1:0`, Fable `thread:mcp:4dd62294-2be6-4493-87d2-251b9f13a853:deepdive-ticket-08-duo-r1:1`
 - Ticket 06, reviewers: Neon `thread:mcp:4dd62294-2be6-4493-87d2-251b9f13a853:deepdive-ticket-06-duo-r1:0`, Fable `thread:mcp:4dd62294-2be6-4493-87d2-251b9f13a853:deepdive-ticket-06-duo-r1:1`
+- Ticket 06, last fixes: task `node:delegated-task:command%3Amcp%3Af6be9988-da18-432b-930e-fb23419099b3%3Athread-send%3Adeepdive-ticket-06-final-fixes` (same thread as above); the round 2 report is kept in `/Users/nucleotaid/deep-dive-review-fable/reports/ticket-06-round-2-report.md`
+- Ticket 09, implementing subagent: task `node:delegated-task:command%3Amcp%3Af6be9988-da18-432b-930e-fb23419099b3%3Adelegate-task%3Adeepdive-ticket-09-impl`, thread `thread:delegated-task:command%3Amcp%3Af6be9988-da18-432b-930e-fb23419099b3%3Adelegate-task%3Adeepdive-ticket-09-impl`
+- Ticket 11, implementing subagent: task `node:delegated-task:command%3Amcp%3Af6be9988-da18-432b-930e-fb23419099b3%3Adelegate-task%3Adeepdive-ticket-11-impl`, thread `thread:delegated-task:command%3Amcp%3Af6be9988-da18-432b-930e-fb23419099b3%3Adelegate-task%3Adeepdive-ticket-11-impl`
+- Ticket 12, implementing subagent: task `node:delegated-task:command%3Amcp%3Af6be9988-da18-432b-930e-fb23419099b3%3Adelegate-task%3Adeepdive-ticket-12-impl`, thread `thread:delegated-task:command%3Amcp%3Af6be9988-da18-432b-930e-fb23419099b3%3Adelegate-task%3Adeepdive-ticket-12-impl`
 - Models: implementing subagents `claudeAgent` / `claude-opus-5-5` / effort high; reviewers `antigravity` / `gemini-4-neon` / thought_level high and `claudeAgent` / `claude-fable-5-2` / effort high.
 
 ## Decisions
@@ -93,10 +103,12 @@ The user asked on 2026-12-08 to stop all agents when about 3% of Claude's 5-hour
 - Defaults chosen in ticket 08 by its subagent: Claude Code's Sonnet at effort medium as the default model until the picker exists; poppler (`brew install poppler`) for rendering PDF pages. The orchestrator let these stand on 2026-12-09.
 - Open point seen by the orchestrator in the first real board: all cards were two columns wide and stacked, leaving a third of the board empty. To raise in the whole-project review or with the figure style (ticket 14): the board should fill its width like a pinboard.
 - The fields of the card record are defined once, in `src/shared/card-record.ts` (ticket 06): every card `kind`, `agentProgram`, `model`, `date`, `followUpQuestion`; extracted `source`, `page`, `figure`; computed `code`, `inputFiles`, `packageVersions`; insight `restsOn`, `reasoning`; suggestion `reason`, `link`. Ticket 08's card checker uses the same names and must import from that file at its rebase.
+- Where tickets 06 and 08 disagreed, ticket 08's rule holds: a card whose card record lacks a field of its kind is not shown at all, so it cannot be enlarged. The orchestrator set this on 2026-12-09 at ticket 06's rebase.
 - The crop of an extracted card does not include the caption of the figure or table. Both reviewers of ticket 08 recommended this; the orchestrator accepted it on 2026-12-09 for the user, who can change it (it is one sentence in the run instruction).
 - Notes from the review of ticket 08 for later tickets: ticket 09 must make a computed card lead with an explicit `<svg>` or `<canvas>` (a plotting library that draws into an empty `<div>` fails the card checker) or extend the checker; ticket 10 must let a suggestion card for an analysis have no `link`; ticket 12 should keep the display name Claude Code gives for each model.
 - Cards on the board do not react to the pointer until they are enlarged; tooltips and zoom work only in the enlarged card. Reason: the window gets no event for a click inside a card's frame, so any way to keep tooltips on the board lets a card enlarge itself and keep itself enlarged. Both reviewers of ticket 06 recommended this; the orchestrator accepted it on 2026-12-09 for the user.
 - The window takes the keyboard focus back from any card frame that is not enlarged (a card could interrupt typing in the prompt box since ticket 02). Both reviewers of ticket 06 suggested a follow-up; the orchestrator had it built in ticket 06.
+- A card that keeps taking the keyboard focus in a tight loop can still catch some keys; a stronger measure (hiding such a card) is left out of ticket 06 and decided after the first real runs. Both reviewers of ticket 06 recommended this; the orchestrator accepted it on 2026-12-09.
 - No pull requests are opened. Reason: the user asked for commits and pushes, not for pull requests.
 - The implementing subagents skip the `code-review` step of the `implement` skill. Reason: the user set the review to be the duo of two reviewers.
 - The duo for round 2 of a ticket uses the same two reviewer threads as round 1. Reason: the reviewers already hold the context of round 1.
@@ -117,5 +129,5 @@ The user chose these on 2026-12-08. They stay in `/Users/nucleotaid/Desktop` and
 
 - Not blocking: things that can only be checked by a person in the real app, because agents may not start it. Start it with `npm start -- --boards-folder=/Users/nucleotaid/deep-dive-test-boards` in `/Users/nucleotaid/Projects/deep-dive`.
   - From ticket 07 (in `main`): choose a file with "+" on a board; choose a file with "Upload files" in the new-board form; drag a file from Finder straight onto a card (the cover should come up and the drop should add the source).
-  - From ticket 06 (once merged): the button "Open at page N" on an extracted card should open the PDF in a viewer window at that page, and a link inside the PDF should lead nowhere.
+  - From ticket 06 (in `main`): a card on the board should not react to the pointer until it is enlarged; the button "Open at page N" on an extracted card should open the PDF in a viewer window at that page, and a link inside the PDF should lead nowhere.
   - Also never run in the real app: the top bar as the part to drag the window by; closing the window during a run; whether a run started from the Finder finds `pdftoppm`.

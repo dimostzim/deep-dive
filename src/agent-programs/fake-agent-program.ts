@@ -9,9 +9,9 @@ import {
   INTEREST_PROFILE_FILE,
   readPrompts,
   UNREAD_SOURCES_FILE,
-  type CardRecord,
   type UnreadSource,
 } from "../server/board-store.ts";
+import type { CardRecord } from "../shared/card-record.ts";
 import type { AgentModel, AgentProgram, AgentRun, ModelChoice, RunRequest } from "./agent-program.ts";
 
 export interface FakeCard {
@@ -47,8 +47,9 @@ export class FakeAgentProgram implements AgentProgram {
 
   /**
    * Rewrites the interest profile by adding each prompt of the log of interactions that is not yet a line
-   * of it, reports the unread sources, writes every card file and card record, pausing after each, then
-   * the card order, which lists all cards in the given order. A stop ends the run at once, also during a pause.
+   * of it, a prompt about a card as "<prompt> (about card <card id>)", reports the unread sources, writes
+   * every card file and card record, pausing after each, then the card order, which lists all cards in the
+   * given order. A stop ends the run at once, also during a pause.
    */
   startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
     const cards = this.cards;
@@ -98,7 +99,8 @@ async function rewriteInterestProfile(boardFolder: string, reportProgress: (mess
     throw error;
   });
   const lines = new Set(profile.split("\n"));
-  const newPrompts = [...new Set(await readPrompts(boardFolder))].filter((prompt) => !lines.has(prompt));
+  const promptLines = (await readPrompts(boardFolder)).map(({ text, cardId }) => (cardId === undefined ? text : `${text} (about card ${cardId})`));
+  const newPrompts = [...new Set(promptLines)].filter((prompt) => !lines.has(prompt));
   if (newPrompts.length === 0) return;
   reportProgress("Rewriting the interest profile");
   const lineBreak = profile === "" || profile.endsWith("\n") ? "" : "\n";
