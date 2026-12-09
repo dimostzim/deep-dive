@@ -7,13 +7,16 @@ import { chmod, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { AgentRun } from "../src/agent-programs/agent-program.ts";
 
-/** How a stand-in differs from the agent program it stands in for: it is signed out, or its model catalog has another shape. */
-export type StandInVariant = "signed-out" | "changed-catalog";
+/**
+ * How a stand-in differs from the agent program it stands in for: it is signed out, its model catalog has another
+ * shape, or (Antigravity) its account is to be verified, or its listing of models fails with a link in its error.
+ */
+export type StandInVariant = "signed-out" | "changed-catalog" | "unverified" | "failing-catalog";
 
-/** Writes a command into the folder that runs the stand-in as the variant, and returns its path. */
-export async function writeStandInVariant(folder: string, standIn: string, variant: StandInVariant): Promise<string> {
-  const command = path.join(folder, `${variant}-${path.basename(standIn, ".ts")}`);
-  await writeFile(command, `#!/bin/sh\nSTAND_IN_VARIANT=${variant} exec "${standIn}" "$@"\n`);
+/** Writes a command into the folder that runs the stand-in as the variant, and returns its path; `linkForm` picks a link of stand-in-links.ts. */
+export async function writeStandInVariant(folder: string, standIn: string, variant: StandInVariant, linkForm = 0): Promise<string> {
+  const command = path.join(folder, `${variant}-${linkForm}-${path.basename(standIn, ".ts")}`);
+  await writeFile(command, `#!/bin/sh\nSTAND_IN_VARIANT=${variant} STAND_IN_LINK_FORM=${linkForm} exec "${standIn}" "$@"\n`);
   await chmod(command, 0o755);
   return command;
 }

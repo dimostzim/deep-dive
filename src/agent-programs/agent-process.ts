@@ -6,12 +6,19 @@ import { createWriteStream } from "node:fs";
 import { finished } from "node:stream";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
-import { AgentProgramUnavailable, type AgentRun } from "./agent-program.ts";
+import { AgentProgramUnavailable, RunCutShort, type AgentRun } from "./agent-program.ts";
 
 export interface ProcessCommand {
   command: string;
   args: string[];
   env: NodeJS.ProcessEnv;
+  /**
+   * Applied to each line of stdout and of stderr, in order, before it is kept, read or shown, to leave out what
+   * must not be kept, such as a sign-in link; may keep state across lines.
+   */
+  redactOutput?: (text: string) => string;
+  /** Reads a line of stderr, after redactOutput, for an agent program that can report the end of a run there. */
+  parseStderrLine?: LineParser;
 }
 
 export interface CommandOutput {
@@ -23,8 +30,11 @@ export interface CommandOutput {
 /** What one output line of the agent program says. */
 export type OutputEvent =
   | { kind: "progress"; message: string }
-  /** "refused": the agent program started without the expected write limit, and is stopped at once. */
-  | { kind: "end"; outcome: "finished" | "failed" | "refused"; reason: string };
+  /**
+   * "cut short": the agent program ended the run early without failing; "refused": the agent program started
+   * without the expected write limit, and is stopped at once.
+   */
+  | { kind: "end"; outcome: "finished" | "failed" | "cut short" | "refused"; reason: string };
 
 /** Turns one output line of the agent program into events; may keep state across lines. */
 export type LineParser = (line: string) => OutputEvent[];
@@ -80,18 +90,24 @@ export class AgentProcess implements AgentRun {
     let processTreeAtEnd: number[] = [];
 
     this.child.on("error", (error) => (startError = error));
-    this.child.stderr!.on("data", (chunk: Buffer) => {
-      stderrTail = (stderrTail + chunk.toString()).slice(-STDERR_TAIL_BYTES);
+    const redact = command.redactOutput ?? ((text: string) => text);
+    const handleEvent = (event: OutputEvent) => {
+      if (event.kind === "progress" && !this.isStopRequested) reportProgress(event.message);
+      // A refusal stays the end even when the agent program reports its own end while it is killed.
+      if (event.kind === "end" && end?.outcome !== "refused") end = event;
+      if (event.kind === "end" && !this.hasExited) processTreeAtEnd = listDescendants(name, this.child.pid!);
+      if (event.kind === "end" && event.outcome === "refused") this.killAll(processTreeAtEnd);
+    };
+    // Redacted line by line, so that a cut of the tail cannot split what is to be left out.
+    createInterface({ input: this.child.stderr! }).on("line", (stderrLine) => {
+      const line = redact(stderrLine);
+      stderrTail = (stderrTail + line + "\n").slice(-STDERR_TAIL_BYTES);
+      if (command.parseStderrLine !== undefined) parseLineSafely(name, command.parseStderrLine, line).forEach(handleEvent);
     });
-    createInterface({ input: this.child.stdout! }).on("line", (line) => {
+    createInterface({ input: this.child.stdout! }).on("line", (outputLine) => {
+      const line = redact(outputLine);
       log.write(line + "\n");
-      for (const event of parseLineSafely(name, parseLine, line)) {
-        if (event.kind === "progress" && !this.isStopRequested) reportProgress(event.message);
-        // A refusal stays the end even when the agent program reports its own end while it is killed.
-        if (event.kind === "end" && end?.outcome !== "refused") end = event;
-        if (event.kind === "end" && !this.hasExited) processTreeAtEnd = listDescendants(name, this.child.pid!);
-        if (event.kind === "end" && event.outcome === "refused") this.killAll(processTreeAtEnd);
-      }
+      parseLineSafely(name, parseLine, line).forEach(handleEvent);
     });
     this.exited = new Promise((resolve) => this.child.once("exit", () => resolve()));
     void this.exited.then(() => {
@@ -119,6 +135,7 @@ export class AgentProcess implements AgentRun {
       if (this.isStopRequested) return;
       if (end?.outcome === "finished") return;
       if (end?.outcome === "failed") throw new Error(end.reason);
+      if (end?.outcome === "cut short") throw new RunCutShort(end.reason);
       throw new Error(`${name} ended without reporting how the run ended (exit code ${exitCode}, signal ${signal}): ${oneLine(stderrTail)}`);
     });
   }

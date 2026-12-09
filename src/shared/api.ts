@@ -8,6 +8,11 @@ export interface Settings {
   theme: Theme;
   /** The choice made last in the picker, on any board; a new board starts with it when its agent program is available. */
   lastAgentProgramChoice?: AgentProgramChoice;
+  /**
+   * The command of an agent program, by its name, as an absolute path, for one that is not found on the PATH or
+   * in the usual install folders, as {"Antigravity": "/Users/me/bin/agy"}; written only by the user, and read when the app starts.
+   */
+  agentProgramCommands?: Record<string, string>;
 }
 
 export interface BoardSummary {
@@ -83,6 +88,8 @@ export interface AgentProgramReport {
   name: string;
   /** Why the agent program cannot be run now, such as "not installed: codex was not found"; null when it can. */
   unavailableReason: string | null;
+  /** What a run of this agent program can do beyond the limits of a run, for the picker; null when nothing. */
+  limitNote: string | null;
   /** Its models with their effort levels, from low to high; empty when it is unavailable. */
   models: AgentModel[];
   /**

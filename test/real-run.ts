@@ -7,6 +7,7 @@ import { mkdir, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import type { AgentProgram, ModelChoice } from "../src/agent-programs/agent-program.ts";
+import { ANTIGRAVITY_DEFAULT_CHOICE, AntigravityConnection } from "../src/agent-programs/antigravity.ts";
 import { CLAUDE_CODE_DEFAULT_CHOICE, ClaudeCodeConnection } from "../src/agent-programs/claude-code.ts";
 import { CODEX_DEFAULT_CHOICE, CodexConnection } from "../src/agent-programs/codex.ts";
 import { CARD_ORDER_FILE, CARDS_FOLDER, INTEREST_PROFILE_FILE, RUN_LOGS_FOLDER } from "../src/server/board-store.ts";
@@ -19,6 +20,7 @@ const POLL_INTERVAL_MS = 1000;
 const AGENT_PROGRAMS: Record<string, { defaultChoice: ModelChoice; connect: (choice: ModelChoice) => AgentProgram }> = {
   "claude-code": { defaultChoice: CLAUDE_CODE_DEFAULT_CHOICE, connect: (defaultChoice) => new ClaudeCodeConnection("claude", { defaultChoice }) },
   codex: { defaultChoice: CODEX_DEFAULT_CHOICE, connect: (defaultChoice) => new CodexConnection("codex", { defaultChoice }) },
+  antigravity: { defaultChoice: ANTIGRAVITY_DEFAULT_CHOICE, connect: (defaultChoice) => new AntigravityConnection("agy", { defaultChoice }) },
 };
 
 const { values } = parseArgs({

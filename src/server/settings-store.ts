@@ -1,6 +1,7 @@
 // App settings that belong to no board, kept in one JSON file outside the boards folder.
 
 import { readFile } from "node:fs/promises";
+import path from "node:path";
 import type { AgentProgramChoice, Settings } from "../shared/api.ts";
 import { copyAgentProgramChoice, isAgentProgramChoice, writeFileWhole } from "./board-store.ts";
 
@@ -9,8 +10,9 @@ const DEFAULT_SETTINGS: Settings = { theme: "dark" };
 export class InvalidSettings extends Error {}
 
 /**
- * Reads the settings; a missing settings file, or one edited into something else, gives the default settings,
- * and a last choice of the picker that is not valid is left out.
+ * Reads the settings, each by itself: a missing settings file, or one that is not a JSON object, gives the
+ * default settings; a theme that is missing or not valid gives the default theme; a last choice of the picker,
+ * or a command of an agent program, that is not valid is left out, and the other settings are still read.
  */
 export async function readSettings(settingsFile: string): Promise<Settings> {
   let settings: unknown;
@@ -18,17 +20,44 @@ export async function readSettings(settingsFile: string): Promise<Settings> {
     settings = JSON.parse(await readFile(settingsFile, "utf8"));
   } catch (error) {
     if (error instanceof Error && "code" in error && error.code === "ENOENT") return DEFAULT_SETTINGS;
-    if (!(error instanceof SyntaxError)) throw error;
+    if (error instanceof SyntaxError) {
+      console.warn(`The settings file "${settingsFile}" is not valid JSON; the default settings are used.`);
+      return DEFAULT_SETTINGS;
+    }
+    throw error;
   }
-  if (!hasTheme(settings)) {
-    console.warn(`The settings file "${settingsFile}" is not valid; the default settings are used.`);
+  if (typeof settings !== "object" || settings === null || Array.isArray(settings)) {
+    console.warn(`The settings file "${settingsFile}" is not a JSON object; the default settings are used.`);
     return DEFAULT_SETTINGS;
   }
-  const { theme, lastAgentProgramChoice } = settings as Settings;
-  if (lastAgentProgramChoice === undefined) return { theme };
-  if (isAgentProgramChoice(lastAgentProgramChoice)) return { theme, lastAgentProgramChoice: copyAgentProgramChoice(lastAgentProgramChoice) };
-  console.warn(`The last choice of the picker in the settings file "${settingsFile}" is not valid; it is left out.`);
-  return { theme };
+  const { lastAgentProgramChoice, agentProgramCommands } = settings as Record<string, unknown>;
+  const read: Settings = { theme: DEFAULT_SETTINGS.theme };
+  if (hasTheme(settings)) read.theme = settings.theme;
+  else if ("theme" in settings && settings.theme !== undefined) {
+    console.warn(`The theme in the settings file "${settingsFile}" is not valid; the default theme is used.`);
+  }
+  if (isAgentProgramChoice(lastAgentProgramChoice)) read.lastAgentProgramChoice = copyAgentProgramChoice(lastAgentProgramChoice);
+  else if (lastAgentProgramChoice !== undefined) console.warn(`The last choice of the picker in the settings file "${settingsFile}" is not valid; it is left out.`);
+  if (agentProgramCommands !== undefined) {
+    const commands = readAgentProgramCommands(settingsFile, agentProgramCommands);
+    if (commands !== undefined) read.agentProgramCommands = commands;
+  }
+  return read;
+}
+
+/** Keeps each command of an agent program that is valid; a command that is not is left out with a warning. */
+function readAgentProgramCommands(settingsFile: string, commands: unknown): Record<string, string> | undefined {
+  if (typeof commands !== "object" || commands === null || Array.isArray(commands)) {
+    console.warn(`The commands of the agent programs in the settings file "${settingsFile}" are not a JSON object; they are left out.`);
+    return undefined;
+  }
+  const kept: Record<string, string> = {};
+  for (const [agentProgram, command] of Object.entries(commands)) {
+    if (typeof command === "string" && path.isAbsolute(command)) kept[agentProgram] = command;
+    // A relative path would be found from the folder a command is started in, which for a run is the board folder.
+    else console.warn(`The command of ${agentProgram} in the settings file "${settingsFile}" is not an absolute path; it is left out.`);
+  }
+  return Object.keys(kept).length > 0 ? kept : undefined;
 }
 
 /**

@@ -25,7 +25,7 @@ const server = await startServer({
   // Its own settings file, so that the app's settings are not touched.
   settingsFile: path.join(await mkdtemp(path.join(tmpdir(), "deep-dive-server-")), "settings.json"),
   rendererFolder: path.resolve("dist", "renderer"),
-  agentPrograms: createAppAgentPrograms(values["fake-agent-program"]),
+  agentPrograms: createAppAgentPrograms(values["fake-agent-program"], {}),
   cardCheckIntervalMs: CARD_CHECK_INTERVAL_MS,
   // Without the window, the button of an enlarged extracted card only says what it would open.
   openSourcePage: async (filePath, page) => console.log(`Open ${filePath} at page ${page}`),

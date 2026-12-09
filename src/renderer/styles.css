@@ -916,6 +916,13 @@ button {
   font-size: 12px;
 }
 
+.picker-note {
+  margin: 0 8px 4px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
 .picker-list footer {
   display: flex;
   flex-direction: column;

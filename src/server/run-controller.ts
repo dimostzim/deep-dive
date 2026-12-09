@@ -2,7 +2,7 @@
 // listeners when a board changes.
 
 import { EventEmitter } from "node:events";
-import type { AgentModel, AgentProgram, AgentRun } from "../agent-programs/agent-program.ts";
+import { RunCutShort, type AgentModel, type AgentProgram, type AgentRun } from "../agent-programs/agent-program.ts";
 import type { AgentProgramChoice, RunReport } from "../shared/api.ts";
 import {
   createRunLog,
@@ -99,7 +99,7 @@ export class RunController {
   }
 
   /**
-   * Starts a run. A run that fails, or whose agent program could not read a source, leaves an
+   * Starts a run. A run that fails or is cut short, or whose agent program could not read a source, leaves an
    * end-of-run message in the board folder, one sentence per line. A waiting run gets the sentences
    * about the sources that the runs before it could not read: it keeps the end-of-run message until it
    * ends and then puts those sentences into its own. Any other run (`earlierUnreadSentences` undefined)
@@ -156,6 +156,7 @@ export class RunController {
       .then(
         () => undefined,
         (error: unknown) => {
+          if (error instanceof RunCutShort) return makeSentence("The run was cut short", error.message);
           console.error(`The run on board "${boardId}" failed:`, error);
           return makeSentence("The run failed", error instanceof Error ? error.message : String(error));
         },
@@ -176,8 +177,8 @@ export class RunController {
         const sentences = failure === undefined ? unreadSentences : [failure, ...unreadSentences];
         if (sentences.length > 0) await writeEndOfRunMessage(boardFolder, sentences.join("\n"));
         else await removeEndOfRunMessage(boardFolder);
-        // A stopped or failed run may not have followed what the user did, so the next run takes it as new.
-        // A run that was not stopped and did not fail has been prepared and has run its agent program.
+        // A stopped, failed or cut short run may not have followed what the user did, so the next run takes it as new.
+        // A run that was not stopped and did not fail or end early has been prepared and has run its agent program.
         if (failure === undefined && !boardRun.isStopRequested) await writeLastFinishedRun(boardFolder, boardRun.boardAtStart!);
       })
       .catch((error: unknown) => console.error(`Recording the end of the run on board "${boardId}" failed:`, error))

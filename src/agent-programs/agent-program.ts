@@ -26,7 +26,7 @@ export interface RunRequest {
 }
 
 export interface AgentRun {
-  /** Resolves when the agent program has finished or was stopped, and rejects when it failed. */
+  /** Resolves when the agent program has finished or was stopped, and rejects when it failed or cut the run short (RunCutShort). */
   done: Promise<void>;
   /**
    * Ends the run and resolves once the agent program has ended. It may be called more than once, also
@@ -46,8 +46,13 @@ export class AgentProgramUnavailable extends Error {
   }
 }
 
+/** The agent program ended the run early without failing, such as at a step it could not do without the user's approval; what it wrote is kept. */
+export class RunCutShort extends Error {}
+
 export interface AgentProgram {
   name: string;
+  /** What a run of this agent program can do beyond the limits of a run, in a sentence or two for the picker; undefined when nothing. */
+  limitNote?: string;
   /** The model and effort level of a board that has not chosen any. */
   defaultChoice: ModelChoice;
   /** Lists the models and effort levels without starting a run; rejects with AgentProgramUnavailable when the agent program cannot be run. */

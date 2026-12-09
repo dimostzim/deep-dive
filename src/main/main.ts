@@ -14,7 +14,7 @@ import { CHOOSE_FILES_CHANNEL } from "./ipc-channels.ts";
 const WINDOW_BACKGROUNDS = { dark: "#0e0f11", light: "#f7f6f2" };
 const CARD_CHECK_INTERVAL_MS = 500;
 /**
- * Where Claude Code, Codex and poppler are installed by their installers and by Homebrew. An app started from the
+ * Where Claude Code, Codex, Antigravity and poppler are installed by their installers and by Homebrew. An app started from the
  * Finder gets a PATH without them; the agent program's shell commands inherit this PATH.
  */
 const INSTALL_FOLDERS = [path.join(homedir(), ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin"];
@@ -23,7 +23,7 @@ const { values: commandLine } = parseArgs({
   args: process.argv.slice(app.isPackaged ? 1 : 2),
   options: {
     "boards-folder": { type: "string", default: path.join(homedir(), "Deep Dive") },
-    // Runs the fake agent program instead of Claude Code and Codex, for development.
+    // Runs the fake agent program instead of Claude Code, Codex and Antigravity, for development.
     "fake-agent-program": { type: "boolean", default: false },
   },
   strict: false,
@@ -40,7 +40,7 @@ async function openWindow(): Promise<void> {
     boardsFolder,
     settingsFile,
     rendererFolder: path.join(app.getAppPath(), "dist", "renderer"),
-    agentPrograms: createAppAgentPrograms(commandLine["fake-agent-program"] === true),
+    agentPrograms: createAppAgentPrograms(commandLine["fake-agent-program"] === true, (await readSettings(settingsFile)).agentProgramCommands ?? {}),
     cardCheckIntervalMs: CARD_CHECK_INTERVAL_MS,
     openSourcePage,
   });

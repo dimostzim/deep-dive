@@ -319,13 +319,14 @@ async function reportAgentPrograms(agentPrograms: AgentProgram[]): Promise<Agent
   return Promise.all(
     agentPrograms.map(async (agentProgram): Promise<AgentProgramReport> => {
       const { name, defaultChoice } = agentProgram;
+      const limitNote = agentProgram.limitNote ?? null;
       try {
-        return { name, defaultChoice, models: await agentProgram.listModels(), unavailableReason: null };
+        return { name, defaultChoice, limitNote, models: await agentProgram.listModels(), unavailableReason: null };
       } catch (error) {
-        if (error instanceof AgentProgramUnavailable) return { name, defaultChoice, models: [], unavailableReason: error.reason };
+        if (error instanceof AgentProgramUnavailable) return { name, defaultChoice, limitNote, models: [], unavailableReason: error.reason };
         console.error(`Listing the models of ${name} failed:`, error);
         const reason = `its models could not be listed: ${error instanceof Error ? error.message : String(error)}`;
-        return { name, defaultChoice, models: [], unavailableReason: reason };
+        return { name, defaultChoice, limitNote, models: [], unavailableReason: reason };
       }
     }),
   );

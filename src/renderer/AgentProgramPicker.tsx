@@ -6,7 +6,7 @@ import { listAgentPrograms, writeAgentProgramChoice } from "./api.ts";
 /**
  * The picker beside the prompt box: one small button that shows the agent program, the model and the effort
  * level the board's next run uses, and opens the list of them. An agent program that cannot be run now is
- * listed with the reason. The list is read again each time it opens, so that an agent program installed or
+ * listed with the reason, and one whose run can do more than the limits of a run allow with a note that says what. The list is read again each time it opens, so that an agent program installed or
  * signed in meanwhile shows. When the list opens, the focus goes to the chosen model; the arrow keys move
  * between the models, and Escape closes the list and returns the focus to the button.
  */
@@ -149,6 +149,7 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
             {reports?.map((report) => (
               <section key={report.name} aria-label={report.name}>
                 <h3>{report.name}</h3>
+                {report.limitNote !== null && <p className="picker-note">{report.limitNote}</p>}
                 {report.unavailableReason !== null ? (
                   <p className="picker-unavailable">Unavailable: {report.unavailableReason}</p>
                 ) : (

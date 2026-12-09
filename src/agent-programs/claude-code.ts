@@ -68,6 +68,7 @@ interface ContentBlock {
 export class ClaudeCodeConnection implements AgentProgram {
   readonly name = CLAUDE_CODE_NAME;
   readonly defaultChoice: ModelChoice;
+  readonly limitNote = `A run can also write to Claude Code's own temporary folder (/private/tmp/claude-${process.getuid!()}), which Claude Code's other sessions on this Mac also use.`;
   private readonly command: string;
   private readonly stopGraceMs: number;
 

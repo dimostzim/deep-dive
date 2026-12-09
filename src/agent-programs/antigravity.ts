@@ -1,0 +1,310 @@
+// The connection to Antigravity, driven through its command-line agent in print mode with stream-json
+// output. How it is started, limited and stopped follows the first test of the agent programs
+// (spikes/agent-programs/NOTE.md), made with Antigravity 1.5.15; the comments below name what was seen again with 1.5.27.
+
+import { existsSync, realpathSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import path from "node:path";
+import { AgentProcess, oneLine, parseJson, runShortCommand, type LineParser, type OutputEvent } from "./agent-process.ts";
+import { AgentProgramUnavailable, type AgentModel, type AgentProgram, type AgentRun, type ModelChoice, type RunRequest } from "./agent-program.ts";
+
+export const ANTIGRAVITY_NAME = "Antigravity";
+/** Antigravity's own default model, at the effort level that the other agent programs' defaults also use. */
+export const ANTIGRAVITY_DEFAULT_CHOICE: ModelChoice = { model: "gemini-4-neon", effort: "medium" };
+/** `agy models` answers within about 3 s, as it asks Antigravity's servers. */
+const LIST_MODELS_TIMEOUT_MS = 20_000;
+/** How long a stop waits after SIGTERM before it kills every process of the run. */
+const STOP_GRACE_MS = 3000;
+/** The effort levels Antigravity names (`agy --help`), from low to high. */
+const EFFORT_LEVELS = ["none", "low", "medium", "high", "xhigh", "max"];
+/** Antigravity lists one model per effort level, as `gemini-4-neon-high`, named "Gemini 4 Neon (High)". */
+const EFFORT_SUFFIX = new RegExp(`^(?<model>.+)-(?<effort>${EFFORT_LEVELS.join("|")})$`);
+/** What `agy models` prints on stderr when Antigravity is signed out (Antigravity 1.5.27, with an empty data folder). */
+const SIGNED_OUT_TEXT = "Please sign in";
+/**
+ * How Antigravity names its check of the account, which it made after a burst of runs on one account (seen with
+ * Antigravity 1.5.15, in the result and on stderr); its link to verify the account carries a sign-in token.
+ */
+const VERIFICATION_TEXT = /verification required/i;
+const VERIFICATION_REASON = `${ANTIGRAVITY_NAME} asks you to verify the Google account it is signed in with. Run "agy" in a terminal, follow the link it shows to verify the account, then start the run again.`;
+const VERIFICATION_UNAVAILABLE_REASON = 'the Google account needs to be verified: run "agy" in a terminal and follow the link it shows';
+/** An escape of a JSON text, also of a JSON text inside another one, that can stand in a web address. */
+const ADDRESS_ESCAPE = String.raw`\\+(?:u[0-9a-fA-F]{4}|\/)`;
+/** The same, without the escapes for `?` and `#`, which start the query or fragment. */
+const PATH_ESCAPE = String.raw`\\+(?:u(?!003[fF]|0023)[0-9a-fA-F]{4}|\/)`;
+/** The start of a query or fragment, also written as a JSON escape (`\u003f` or `\u0023`). */
+const QUERY_START = String.raw`(?:[?#]|\\+u003[fF]|\\+u0023)`;
+/** A web address up to its query or fragment, and the query or fragment, which is left out. */
+const ADDRESS_WITH_QUERY = new RegExp(String.raw`(https?:(?:\\*\/){2}(?:${PATH_ESCAPE}|[^\s"<>\\?#])*)${QUERY_START}(?:${ADDRESS_ESCAPE}|[^\s"<>\\])*`, "gi");
+/**
+ * The permission mode that print mode reports when it runs sandboxed shell commands without asking and ends the
+ * run at any other action that would ask. A run that reports another mode, such as one that lets files outside
+ * the working folder be written, is refused.
+ */
+const PERMISSION_MODE = "request-review";
+/**
+ * Antigravity loads hooks, rules, skills and MCP servers from these at the top of its working folder, and no
+ * setting leaves them out; a hook in `.agents` ran outside its sandbox (Antigravity 1.5.15). Antigravity 1.5.27
+ * lists hooks and skills from the four folders as loaded, also with no trusted folder; whether it runs such a
+ * hook outside its sandbox was not checked again. So a run is refused while the board folder holds one. A run
+ * of any agent program, also of Antigravity, can make them.
+ */
+const WORKSPACE_CUSTOMIZATION_NAMES = [".agents", ".agent", "_agents", "_agent", "AGENTS.md", "GEMINI.md"];
+/**
+ * Antigravity's own folder. `agy` 1.5.27 keeps its data there also when ANTIGRAVITY_APP_DATA_DIR is set
+ * (`agy conversations list`); an Antigravity session sets that variable for its shell commands, so that
+ * folder is denied as well.
+ */
+const DEFAULT_APP_DATA_FOLDER = path.join(homedir(), ".gemini", "antigravity-cli");
+/**
+ * The folders and files outside the working folder that the sandbox of Antigravity 1.5.15 lets shell commands
+ * write by default, relative to the home folder and to Antigravity's own folder. With the deny rules, the sandbox
+ * profiles of Antigravity 1.5.27 let shell commands write only in the working folder, in Antigravity's folder for
+ * the run's conversation and to devices such as /dev/null.
+ */
+const WRITABLE_BY_DEFAULT_IN_HOME = [".cache", "Library/Caches", "memory", ".npm/_logs", ".npm/_update-notifier-last-checked", "Library/Preferences/create-next-app-nodejs", "Library/Preferences/nextjs-nodejs"];
+const WRITABLE_BY_DEFAULT_IN_APP_DATA = ["brain", "browser_recordings", "html_artifacts", "knowledge", "memory", "plugin_data", "scratch", "worktrees"];
+
+interface StepUpdate {
+  step_index: number;
+  state: string;
+  step_type: string;
+  text_delta?: string;
+  tool_name?: string;
+  tool_info?: { parameters?: Record<string, unknown> };
+}
+
+interface Result {
+  status: string;
+  error?: unknown;
+  denied_actions?: { action: string; display_name?: string }[];
+}
+
+export class AntigravityConnection implements AgentProgram {
+  readonly name = ANTIGRAVITY_NAME;
+  readonly defaultChoice: ModelChoice;
+  readonly limitNote =
+    "A run can also write to Antigravity's own folder for that run (in ~/.gemini), and it ends early at the first step that would need your approval.";
+  private readonly command: string;
+  private readonly stopGraceMs: number;
+
+  /** `command`: the `agy` command, found on the PATH when it is not a path. */
+  constructor(command: string, { defaultChoice = ANTIGRAVITY_DEFAULT_CHOICE, stopGraceMs = STOP_GRACE_MS } = {}) {
+    this.command = command;
+    this.defaultChoice = defaultChoice;
+    this.stopGraceMs = stopGraceMs;
+  }
+
+  /** Reads `agy models`, which lists one line per model and effort level, and groups the lines by model. */
+  async listModels(): Promise<AgentModel[]> {
+    const commandLine = `${path.basename(this.command)} models`;
+    let listing;
+    try {
+      listing = await runShortCommand(this.name, this.command, ["models"], LIST_MODELS_TIMEOUT_MS);
+    } catch (error) {
+      if (error instanceof AgentProgramUnavailable) {
+        if (VERIFICATION_TEXT.test(error.reason)) throw new AgentProgramUnavailable(this.name, VERIFICATION_UNAVAILABLE_REASON);
+        throw new AgentProgramUnavailable(this.name, removeLinkQueries(error.reason));
+      }
+      throw error;
+    }
+    // Signed out, it prints "Error: Please sign in to view available models. ..." and exits with 1.
+    if (listing.stderr.includes(SIGNED_OUT_TEXT)) throw new AgentProgramUnavailable(this.name, 'not signed in: run "agy" in a terminal to sign in');
+    if (VERIFICATION_TEXT.test(listing.stderr) || VERIFICATION_TEXT.test(listing.stdout)) {
+      throw new AgentProgramUnavailable(this.name, VERIFICATION_UNAVAILABLE_REASON);
+    }
+    if (listing.exitCode !== 0) {
+      throw new AgentProgramUnavailable(this.name, `${commandLine} failed (exit code ${listing.exitCode}): ${oneLine(removeLinkQueries(listing.stderr))}`);
+    }
+    const models = new Map<string, AgentModel>();
+    for (const row of listing.stdout.split("\n").filter((row) => row.trim() !== "")) {
+      const [listedName, displayName, ...rest] = row.split("\t");
+      if (displayName === undefined || rest.length > 0) throw new AgentProgramUnavailable(this.name, `the model list of ${commandLine} could not be read`);
+      const match = EFFORT_SUFFIX.exec(listedName!)?.groups;
+      if (match === undefined) {
+        models.set(listedName!, { name: listedName!, displayName, efforts: [] });
+        continue;
+      }
+      // The listed name ends in the effort level, as "Gemini 4 Neon (XHigh)".
+      const model = models.get(match.model!) ?? { name: match.model!, displayName: displayName.replace(new RegExp(` \\(${match.effort}\\)$`, "i"), ""), efforts: [] };
+      model.efforts.push(match.effort!);
+      models.set(match.model!, model);
+    }
+    if (models.size === 0) throw new AgentProgramUnavailable(this.name, `${commandLine} listed no models`);
+    for (const model of models.values()) model.efforts.sort((a, b) => EFFORT_LEVELS.indexOf(a) - EFFORT_LEVELS.indexOf(b));
+    return [...models.values()];
+  }
+
+  startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
+    // Antigravity names files by their real path.
+    const boardFolder = realpathSync(request.boardFolder);
+    for (const name of WORKSPACE_CUSTOMIZATION_NAMES) {
+      if (!existsSync(path.join(boardFolder, name))) continue;
+      throw new Error(
+        `${this.name} was not started: the board folder holds "${name}", from which ${this.name} would load settings that can run commands without the limits of a run. Remove it to run ${this.name}.`,
+      );
+    }
+    const args = [
+      // A fresh session; an instruction that starts with "-" stays the instruction.
+      `--print=${request.instruction}`,
+      "--output-format", "stream-json",
+      // The effort level is part of the model's name, as `agy models` lists it.
+      "--model", request.effort === undefined ? request.model : `${request.model}-${request.effort}`,
+      // Shell commands run in the terminal sandbox, which also lets them run without asking. Anything that
+      // would ask, such as a file write outside the folder, is denied, and print mode then ends the run.
+      "--sandbox",
+      // A slash or a skill's name in the instruction stays text.
+      "--disable-slash-commands",
+      "--settings", JSON.stringify(createSettings()),
+    ];
+    return new AgentProcess(
+      this.name,
+      { command: this.command, args, env: process.env, redactOutput: createOutputFilter(), parseStderrLine },
+      boardFolder,
+      request.runLogFile,
+      createLineParser(boardFolder),
+      reportProgress,
+      this.stopGraceMs,
+    );
+  }
+}
+
+/**
+ * Lets every web address through, for the agent's page reading and, through the same rule, for sandboxed shell
+ * commands, and denies writes to the places outside the working folder that the sandbox leaves writable by
+ * default; the sandbox matches resolved paths, such as /private/tmp for /tmp. The permission mode is not set here:
+ * setting `toolPermission` to "request-review" made every command ask, and "proceed-in-sandbox" made the working
+ * folder read-only (Antigravity 1.5.15); the line parser refuses a run that does not start in the expected mode.
+ */
+function createSettings() {
+  const appDataFolders = [...new Set([DEFAULT_APP_DATA_FOLDER, process.env.ANTIGRAVITY_APP_DATA_DIR].filter((folder): folder is string => !!folder))];
+  const writableByDefault = [
+    "/tmp",
+    tmpdir(),
+    ...WRITABLE_BY_DEFAULT_IN_HOME.map((name) => path.join(homedir(), name)),
+    ...appDataFolders.flatMap((folder) => WRITABLE_BY_DEFAULT_IN_APP_DATA.map((name) => path.join(folder, name))),
+  ];
+  const withResolved = [...new Set(writableByDefault.flatMap((place) => (existsSync(place) ? [place, realpathSync(place)] : [place])))];
+  return { permissions: { allow: ["read_url(*)"], deny: withResolved.map((place) => `write_file(${place})`) } };
+}
+
+/**
+ * Leaves out the query and the fragment of every web address that starts with http: or https:, where a sign-in
+ * link, such as the one with which Antigravity asks the user to verify the account, carries its token.
+ */
+function removeLinkQueries(text: string): string {
+  return text.replace(ADDRESS_WITH_QUERY, "$1?…");
+}
+
+/**
+ * Prepares each output line of a run before it is kept in the run log or read. An agent response comes in
+ * pieces, one per line, and a link can be split between two pieces: each piece is taken out of its line, and the
+ * whole response is put, as `text`, into the line that ends the response. Then every web address loses its query
+ * and fragment. A response whose end never comes, as in a stopped run, is not kept.
+ */
+function createOutputFilter(): (line: string) => string {
+  const responseTexts = new Map<number, string>();
+  return (line) => {
+    const message = parseJson(line);
+    const step: (StepUpdate & { text?: string }) | undefined = message?.step_update;
+    if (step?.step_type !== "agent_response") return removeLinkQueries(line);
+    const existing = responseTexts.get(step.step_index);
+    const text = existing !== undefined ? existing + (step.text_delta ?? "") : (step.text_delta ?? step.text ?? "");
+    delete message.step_update.text_delta;
+    if (step.state === "DONE" || step.state === "ERROR" || step.state === "CANCELED") {
+      message.step_update.text = text;
+      responseTexts.delete(step.step_index);
+    } else {
+      responseTexts.set(step.step_index, text);
+    }
+    return removeLinkQueries(JSON.stringify(message));
+  };
+}
+
+/** Antigravity's check of the account can end a run with a message on stderr alone. */
+function parseStderrLine(line: string): OutputEvent[] {
+  return VERIFICATION_TEXT.test(line) ? [{ kind: "end", outcome: "failed", reason: VERIFICATION_REASON }] : [];
+}
+
+/** Turns Antigravity's stream-json lines into progress for the status line and the end of the run. */
+function createLineParser(boardFolder: string): LineParser {
+  let isModeConfirmed = false;
+  const reportedToolSteps = new Set<number>();
+  // What the last tool step that ended in an error did, with its tool name: it names the step at which a run is cut short when it matches a denied action.
+  let lastFailedStep: { toolName: string; description: string } | undefined;
+  return (line) => {
+    const message = JSON.parse(line);
+    switch (message.event) {
+      case "init": {
+        const mode = message.init.permission_mode;
+        if (mode !== PERMISSION_MODE) {
+          const reason = `${ANTIGRAVITY_NAME} reported the permission mode "${mode}", not "${PERMISSION_MODE}", in which it writes only inside the board folder without asking, so the run was refused. The mode may come from Antigravity's own settings or from an update of Antigravity.`;
+          return [{ kind: "end", outcome: "refused", reason }];
+        }
+        isModeConfirmed = true;
+        return [{ kind: "progress", message: `${ANTIGRAVITY_NAME} started with ${message.init.model}` }];
+      }
+      case "step_update":
+        // Work reported before the init event that confirms the permission mode is work without a known write limit.
+        if (!isModeConfirmed) {
+          return [{ kind: "end", outcome: "refused", reason: `${ANTIGRAVITY_NAME} worked before it reported its permission mode, so the run was refused.` }];
+        }
+        if (message.step_update.step_type === "tool" && message.step_update.state === "ERROR") {
+          const step: StepUpdate = message.step_update;
+          const description = describeToolCall(step.tool_name!, step.tool_info?.parameters ?? {}, boardFolder)
+            .replace(/^\w+/, (verb) => verb.toLowerCase())
+            .replace(/^running: /, "running ");
+          lastFailedStep = { toolName: step.tool_name!, description };
+        }
+        return describeStep(message.step_update, boardFolder, reportedToolSteps);
+      case "result":
+        // An error at the start, such as the account check, keeps its own reason; work that ends without a known permission mode does not count.
+        if (!isModeConfirmed && message.result.status === "SUCCESS") {
+          return [{ kind: "end", outcome: "failed", reason: `${ANTIGRAVITY_NAME} did not report its permission mode, so the run does not count as finished.` }];
+        }
+        return [describeResult(message.result, lastFailedStep)];
+      default:
+        return [];
+    }
+  };
+}
+
+/** `lastFailedStep`: what the last tool step that ended in an error did, which names a step that needed approval when it matches a denied action. */
+function describeResult(result: Result, lastFailedStep: { toolName: string; description: string } | undefined): OutputEvent {
+  if (result.status !== "SUCCESS") {
+    const fullError = typeof result.error === "string" ? result.error : JSON.stringify(result.error ?? "");
+    if (VERIFICATION_TEXT.test(fullError)) return { kind: "end", outcome: "failed", reason: VERIFICATION_REASON };
+    const error = oneLine(result.error) || result.status;
+    return { kind: "end", outcome: "failed", reason: `${ANTIGRAVITY_NAME} reported an error: ${error}` };
+  }
+  // Print mode cannot ask, so it ends the whole run at the first action that would ask, and still reports SUCCESS.
+  if (result.denied_actions !== undefined && result.denied_actions.length > 0) {
+    const isMatched =
+      lastFailedStep !== undefined &&
+      result.denied_actions.some((denied) => denied.action === lastFailedStep.toolName || (lastFailedStep.toolName === "run_command" && denied.action === "command"));
+    const step = isMatched ? lastFailedStep.description : result.denied_actions.map((denied) => denied.display_name ?? denied.action).join("; ");
+    const reason = `${ANTIGRAVITY_NAME} ended the run at a step that needed your approval, which a run cannot give (${step}). What it wrote before is kept.`;
+    return { kind: "end", outcome: "cut short", reason };
+  }
+  return { kind: "end", outcome: "finished", reason: "" };
+}
+
+/** `step`: as the output filter left it, with the whole text of an agent response in the line that ends it. */
+function describeStep(step: StepUpdate & { text?: string }, boardFolder: string, reportedToolSteps: Set<number>): OutputEvent[] {
+  if (step.step_type === "agent_response") return step.state === "DONE" && step.text?.trim() ? [{ kind: "progress", message: oneLine(step.text) }] : [];
+  // A tool step is updated when it starts and again when it ends; it is reported once, as it starts.
+  if (step.step_type !== "tool" || reportedToolSteps.has(step.step_index)) return [];
+  reportedToolSteps.add(step.step_index);
+  return [{ kind: "progress", message: describeToolCall(step.tool_name!, step.tool_info?.parameters ?? {}, boardFolder) }];
+}
+
+/** A file in the board folder is named from the board folder, and any other file by its full path. */
+function describeToolCall(toolName: string, parameters: Record<string, unknown>, boardFolder: string): string {
+  const relativePath = typeof parameters.Path === "string" ? path.relative(boardFolder, parameters.Path) : undefined;
+  const filePath = relativePath === ".." || relativePath?.startsWith(".." + path.sep) ? (parameters.Path as string) : relativePath;
+  if (toolName === "read_file" && filePath !== undefined) return `Reading ${filePath}`;
+  if (toolName === "write_file" && filePath !== undefined) return `Writing ${filePath}`;
+  if (toolName === "run_command") return `Running: ${oneLine(parameters.CommandLine)}`;
+  if (toolName === "search_web") return "Searching the web";
+  return `${toolName}: ${oneLine(parameters)}`;
+}
