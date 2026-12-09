@@ -5,6 +5,8 @@ import type {
   AddSuggestedPaperResponse,
   AgentProgramChoice,
   AgentProgramReport,
+  AgentProgramSetupAction,
+  AgentProgramSetupReport,
   BoardReport,
   BoardSummary,
   CardAction,
@@ -30,9 +32,32 @@ export function cardPath(boardId: string, cardId: string): string {
   return `${boardPath(boardId)}/cards/${encodeURIComponent(cardId)}`;
 }
 
+export function agentProgramSetupEventsPath(agentProgram: string, operationId: string): string {
+  return `/api/agent-programs/${encodeURIComponent(agentProgram)}/setup/${encodeURIComponent(operationId)}/events`;
+}
+
 export const writeSettings = (settings: Settings) =>
   requestJson<Settings>("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
 export const listAgentPrograms = () => requestJson<AgentProgramReport[]>("/api/agent-programs");
+export const startAgentProgramSetup = (agentProgram: string, action: AgentProgramSetupAction) =>
+  requestJson<AgentProgramSetupReport>(`/api/agent-programs/${encodeURIComponent(agentProgram)}/setup`, {
+    method: "POST",
+    body: JSON.stringify({ action }),
+  });
+export const readAgentProgramSetup = (agentProgram: string, operationId: string) =>
+  requestJson<AgentProgramSetupReport>(
+    `/api/agent-programs/${encodeURIComponent(agentProgram)}/setup/${encodeURIComponent(operationId)}`,
+  );
+export const submitAgentProgramSetupCode = (agentProgram: string, operationId: string, code: string) =>
+  requestJson<AgentProgramSetupReport>(
+    `/api/agent-programs/${encodeURIComponent(agentProgram)}/setup/${encodeURIComponent(operationId)}/code`,
+    { method: "POST", body: JSON.stringify({ code }) },
+  );
+export const cancelAgentProgramSetup = (agentProgram: string, operationId: string) =>
+  requestJson<AgentProgramSetupReport>(
+    `/api/agent-programs/${encodeURIComponent(agentProgram)}/setup/${encodeURIComponent(operationId)}`,
+    { method: "DELETE", keepalive: true },
+  );
 export const listBoards = () => requestJson<BoardSummary[]>("/api/boards");
 export const createBoard = (request: CreateBoardRequest) =>
   requestJson<BoardReport>("/api/boards", { method: "POST", body: JSON.stringify(request) });

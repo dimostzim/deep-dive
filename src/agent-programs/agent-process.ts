@@ -176,7 +176,7 @@ export function runShortCommand(agentProgram: string, command: string, args: str
   return new Promise((resolve, reject) => {
     execFile(command, args, { encoding: "utf8", timeout: timeoutMs, maxBuffer: SHORT_COMMAND_MAX_OUTPUT_BYTES }, (error, stdout, stderr) => {
       if (error === null) return resolve({ exitCode: 0, stdout, stderr });
-      if (error.code === "ENOENT") return reject(new AgentProgramUnavailable(agentProgram, `not installed: ${command} was not found`));
+      if (error.code === "ENOENT") return reject(new AgentProgramUnavailable(agentProgram, `not installed: ${command} was not found`, "not-installed"));
       if (error.killed) return reject(new AgentProgramUnavailable(agentProgram, `${command} ${args.join(" ")} did not answer within ${timeoutMs} ms`));
       if (typeof error.code === "number") return resolve({ exitCode: error.code, stdout, stderr });
       // Such as a file that cannot be run, a crash by a signal, or more output than the limit.
@@ -198,7 +198,7 @@ function parseLineSafely(name: string, parseLine: LineParser, line: string): Out
 }
 
 /** Waits for the promise to settle, for at most `ms`; returns whether it settled. */
-async function settlesWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {
+export async function settlesWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {
   const timeout = new AbortController();
   try {
     return await Promise.race([promise.then(() => true, () => true), sleep(ms, false, { signal: timeout.signal })]);
@@ -207,7 +207,7 @@ async function settlesWithin(promise: Promise<unknown>, ms: number): Promise<boo
   }
 }
 
-function killGroup(groupId: number, signal: NodeJS.Signals): void {
+export function killGroup(groupId: number, signal: NodeJS.Signals): void {
   try {
     process.kill(-groupId, signal);
   } catch (error) {
@@ -217,7 +217,7 @@ function killGroup(groupId: number, signal: NodeJS.Signals): void {
   }
 }
 
-function killProcess(pid: number): void {
+export function killProcess(pid: number): void {
   try {
     process.kill(pid, "SIGKILL");
   } catch (error) {
@@ -241,7 +241,7 @@ function listDescendants(name: string, pid: number): number[] {
 }
 
 /** The process and all its descendants, found through parent process ids. */
-function listProcessTree(rootPid: number): number[] {
+export function listProcessTree(rootPid: number): number[] {
   const children = new Map<number, number[]>();
   for (const row of execFileSync("ps", ["-A", "-o", "pid=,ppid="], { encoding: "utf8" }).trim().split("\n")) {
     const [pid, ppid] = row.trim().split(/\s+/).map(Number) as [number, number];

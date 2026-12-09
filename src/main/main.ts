@@ -46,6 +46,7 @@ async function openWindow(): Promise<void> {
     cardCheckIntervalMs: CARD_CHECK_INTERVAL_MS,
     openSourcePage,
     openExternalLink,
+    openSignInLink: openExternalLink,
     uvSetup: { uvFolders: listUvFolders(), dataFolder: app.getPath("userData"), uvDownload: pinUvDownload() },
   });
   const window = new BrowserWindow({
@@ -122,7 +123,7 @@ async function openSourcePage(filePath: string, page: number): Promise<void> {
 
 /** Opens a validated http or https link in the user's default browser. */
 async function openExternalLink(url: string): Promise<void> {
-  if (parseHttpUrl(url) === undefined) throw new Error(`Refused to open a link that is not http or https: ${url}`);
+  if (parseHttpUrl(url) === undefined) throw new Error("Refused to open a link that is not http or https.");
   await shell.openExternal(url);
 }
 

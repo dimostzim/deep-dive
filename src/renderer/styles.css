@@ -900,7 +900,7 @@ button {
   bottom: calc(100% + 8px);
   display: flex;
   flex-direction: column;
-  width: 300px;
+  width: 320px;
   max-width: calc(100vw - 32px);
   /* Below the top bar, above the prompt box. */
   max-height: calc(100vh - 116px);
@@ -962,6 +962,119 @@ button {
   margin: 0 8px 6px;
   color: var(--error);
   font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.picker-unavailable-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-bottom: 4px;
+}
+
+.picker-unavailable-block .picker-unavailable {
+  margin-bottom: 0;
+}
+
+.picker-setup,
+.picker-setup-failure {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0 8px;
+  padding: 8px;
+  background: var(--background);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  font-size: 12px;
+}
+
+.picker-setup-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.picker-setup-error {
+  margin: 0;
+  color: var(--error);
+  font-size: 12px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.picker-manual-command {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11px;
+}
+
+.picker-manual-command code {
+  display: block;
+  padding: 5px 7px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  color: var(--text);
+  font-size: 11px;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.picker-code-form {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.picker-code-form input {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 12px;
+}
+
+.picker-code-form input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.picker-setup-actions {
+  display: flex;
+  gap: 6px;
+  margin: 0 8px;
+}
+
+.picker-setup .picker-setup-actions {
+  margin: 0;
+}
+
+.picker-action {
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  font-size: 12px;
+}
+
+.picker-action:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.picker-action:disabled {
+  opacity: 0.4;
+  cursor: default;
 }
 
 .picker-note {

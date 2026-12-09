@@ -8,11 +8,14 @@ import path from "node:path";
 import { json } from "node:stream/consumers";
 import { AgentProgramUnavailable, type AgentProgram } from "../agent-programs/agent-program.ts";
 import {
+  AGENT_PROGRAM_SETUP_ACTIONS,
   CARD_ACTIONS,
   type AddSourcesRequest,
   type AddSuggestedPaperResponse,
   type AgentProgramChoice,
   type AgentProgramReport,
+  type AgentProgramSetupAction,
+  type AgentProgramSetupReport,
   type BoardReport,
   type CardAction,
   type CardActionRequest,
@@ -20,6 +23,8 @@ import {
   type CreateBoardRequest,
   type InterestProfileRequest,
   type PromptRequest,
+  type StartAgentProgramSetupRequest,
+  type SubmitAgentProgramSetupCodeRequest,
 } from "../shared/api.ts";
 import { BoardNotFound, BoardStore, InvalidBoardRequest, isAgentProgramChoice } from "./board-store.ts";
 import { addCardBridge, addFigureScript, CARD_CONTENT_SECURITY_POLICY } from "./card-page.ts";
@@ -28,6 +33,7 @@ import { DEFAULT_PAPER_DOWNLOAD, downloadSuggestedPaper, type PaperDownloadOptio
 import { BOARD_CHANGED, RunAlreadyGoing, RunController } from "./run-controller.ts";
 import type { UvSetup } from "./python-environment.ts";
 import { InvalidSettings, SettingsStore } from "./settings-store.ts";
+import { isTerminalSetupPhase, SETUP_CHANGED, SetupBadRequest, SetupConflict, SetupController, SetupNotFound } from "./setup-controller.ts";
 
 export interface ServerOptions {
   boardsFolder: string;
@@ -42,8 +48,12 @@ export interface ServerOptions {
   openSourcePage(filePath: string, page: number): Promise<void>;
   /** Opens a paper suggestion's http or https link in the user's default browser. */
   openExternalLink(url: string): Promise<void>;
+  /** Opens a validated sign-in link in the user's default browser; must never log any part of the link. */
+  openSignInLink(url: string): Promise<void>;
   /** Limits for downloading a suggested paper's open-access PDF; defaults to DEFAULT_PAPER_DOWNLOAD. */
   paperDownload?: PaperDownloadOptions;
+  /** Grace period for a picker setup operation to attach its SSE stream before being cancelled. */
+  setupAttachGraceMs?: number;
   /** Where uv is found or put, and the data folder that holds the package cache folder, shared by all boards. */
   uvSetup: UvSetup;
 }
@@ -78,6 +88,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
   const settings = new SettingsStore(options.settingsFile);
   await store.removeUnfinishedSourceCopies();
   const runs = new RunController(store, options.agentPrograms, options.cardCheckIntervalMs, options.uvSetup);
+  const setup = new SetupController(options.agentPrograms, options.openSignInLink, options.setupAttachGraceMs);
   const closingController = new AbortController();
   const server = createServer();
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -122,6 +133,25 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       return sendJson(response, await settings.read());
     }
     if (url.pathname === "/api/agent-programs" && method === "GET") return sendJson(response, await reportAgentPrograms(options.agentPrograms));
+    if (parts[1] === "agent-programs") {
+      const [, , agentProgramName, resource, operationId, subResource] = parts;
+      if (agentProgramName === undefined || resource !== "setup") throw new RequestError(404, "Not found.");
+      if (parts.length === 4 && method === "POST") {
+        const { action } = parseStartSetupRequest(await readJsonBody(request));
+        return sendJson(response, setup.start(agentProgramName, action), 201);
+      }
+      if (operationId === undefined) throw new RequestError(404, "Not found.");
+      if (parts.length === 5 && method === "GET") return sendJson(response, setup.read(agentProgramName, operationId));
+      if (parts.length === 5 && method === "DELETE") return sendJson(response, await setup.cancel(agentProgramName, operationId));
+      if (parts.length === 6 && subResource === "events" && method === "GET") {
+        return sendSetupEvents(request, response, agentProgramName, operationId);
+      }
+      if (parts.length === 6 && subResource === "code" && method === "POST") {
+        const { code } = parseSubmitSetupCodeRequest(await readJsonBody(request));
+        return sendJson(response, await setup.submitCode(agentProgramName, operationId, code));
+      }
+      throw new RequestError(404, "Not found.");
+    }
     if (url.pathname === "/api/boards" && method === "GET") return sendJson(response, await store.listBoards());
     if (url.pathname === "/api/boards" && method === "POST") {
       const boardId = await store.createBoard(parseCreateBoardRequest(await readJsonBody(request)));
@@ -288,6 +318,39 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     sendBoard();
   }
 
+  /** Streams install or sign-in updates as SSE; cancels the operation if the client disconnects mid-flow. */
+  function sendSetupEvents(request: IncomingMessage, response: ServerResponse, agentProgramName: string, operationId: string): void {
+    const initial = setup.attachStream(agentProgramName, operationId);
+    response.writeHead(200, { ...API_HEADERS, "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
+    response.write(`data: ${JSON.stringify(initial)}\n\n`);
+    if (isTerminalSetupPhase(initial.phase)) {
+      setup.detachStream(agentProgramName, operationId);
+      response.end();
+      return;
+    }
+    let isClosed = false;
+    let isTerminal = false;
+    const onSetupChanged = (report: AgentProgramSetupReport) => {
+      if (isClosed || report.operationId !== operationId) return;
+      response.write(`data: ${JSON.stringify(report)}\n\n`);
+      if (isTerminalSetupPhase(report.phase)) {
+        isTerminal = true;
+        cleanup();
+        response.end();
+      }
+    };
+    const cleanup = () => {
+      if (isClosed) return;
+      isClosed = true;
+      setup.events.off(SETUP_CHANGED, onSetupChanged);
+    };
+    request.on("close", () => {
+      cleanup();
+      if (!isTerminal) setup.detachStream(agentProgramName, operationId);
+    });
+    setup.events.on(SETUP_CHANGED, onSetupChanged);
+  }
+
   server.on("request", (request, response) => {
     route(request, response).catch((error: unknown) => {
       const status = errorStatus(error);
@@ -307,7 +370,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     close: () => {
       closing ??= (async () => {
         closingController.abort();
-        await runs.stopRuns();
+        await Promise.all([runs.stopRuns(), setup.cancelAll()]);
         await new Promise<void>((resolve, reject) => {
           server.close((error) => (error ? reject(error) : resolve()));
           server.closeAllConnections();
@@ -378,15 +441,49 @@ async function reportAgentPrograms(agentPrograms: AgentProgram[]): Promise<Agent
       const { name, defaultChoice } = agentProgram;
       const limitNote = agentProgram.limitNote ?? null;
       try {
-        return { name, defaultChoice, limitNote, models: await agentProgram.listModels(), unavailableReason: null };
+        return { name, defaultChoice, limitNote, models: await agentProgram.listModels(), unavailableReason: null, setupAction: null };
       } catch (error) {
-        if (error instanceof AgentProgramUnavailable) return { name, defaultChoice, limitNote, models: [], unavailableReason: error.reason };
+        if (error instanceof AgentProgramUnavailable) {
+          if (error.kind === "not-installed") {
+            if (agentProgram.setup?.startInstall !== undefined) {
+              return { name, defaultChoice, limitNote, models: [], unavailableReason: error.reason, setupAction: "install" };
+            }
+            if (agentProgram.setup !== undefined) {
+              return {
+                name,
+                defaultChoice,
+                limitNote,
+                models: [],
+                unavailableReason: `${error.reason}. Check agentProgramCommands["${name}"] in settings.json.`,
+                setupAction: null,
+              };
+            }
+            return { name, defaultChoice, limitNote, models: [], unavailableReason: error.reason, setupAction: null };
+          }
+          const setupAction: AgentProgramSetupAction | null =
+            agentProgram.setup !== undefined && error.kind === "not-signed-in" ? "sign-in" : null;
+          return { name, defaultChoice, limitNote, models: [], unavailableReason: error.reason, setupAction };
+        }
         console.error(`Listing the models of ${name} failed:`, error);
         const reason = `its models could not be listed: ${error instanceof Error ? error.message : String(error)}`;
-        return { name, defaultChoice, limitNote, models: [], unavailableReason: reason };
+        return { name, defaultChoice, limitNote, models: [], unavailableReason: reason, setupAction: null };
       }
     }),
   );
+}
+
+function parseStartSetupRequest(body: unknown): StartAgentProgramSetupRequest {
+  const action = (body as Partial<StartAgentProgramSetupRequest> | null)?.action;
+  if (!AGENT_PROGRAM_SETUP_ACTIONS.includes(action as AgentProgramSetupAction)) {
+    throw new RequestError(400, `A setup action is one of: ${AGENT_PROGRAM_SETUP_ACTIONS.join(", ")}.`);
+  }
+  return { action: action as AgentProgramSetupAction };
+}
+
+function parseSubmitSetupCodeRequest(body: unknown): SubmitAgentProgramSetupCodeRequest {
+  const code = (body as Partial<SubmitAgentProgramSetupCodeRequest> | null)?.code;
+  if (typeof code !== "string") throw new RequestError(400, "Paste the sign-in code, then try again.");
+  return { code };
 }
 
 /** The model and effort level are checked against what the agent program offers when a run starts. */
@@ -406,9 +503,9 @@ function parseInterestProfileRequest(body: unknown): InterestProfileRequest {
 
 function errorStatus(error: unknown): number {
   if (error instanceof RequestError) return error.status;
-  if (error instanceof InvalidBoardRequest || error instanceof InvalidSettings) return 400;
-  if (error instanceof BoardNotFound) return 404;
-  if (error instanceof RunAlreadyGoing) return 409;
+  if (error instanceof InvalidBoardRequest || error instanceof InvalidSettings || error instanceof SetupBadRequest) return 400;
+  if (error instanceof BoardNotFound || error instanceof SetupNotFound) return 404;
+  if (error instanceof RunAlreadyGoing || error instanceof SetupConflict) return 409;
   return 500;
 }
 

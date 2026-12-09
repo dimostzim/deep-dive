@@ -365,3 +365,30 @@ In every stopped run, the process group and every process of the tree were gone 
 4. Temporary and cache folders for ticket 09: Codex (with its settings) and Antigravity (with the deny rules) block `/tmp` and `$TMPDIR`, and Claude Code's sandbox blocks `/tmp`. Package installs and Python's `tempfile` need a temporary folder, and conda writes its package cache to `~/miniconda3/pkgs`, so ticket 09 should set `TMPDIR` and `CONDA_PKGS_DIRS` to folders inside the board folder (any folder in `TMPDIR` must exist before the run, see Claude Code). Not tested.
 5. Deep Dive must stop every run when it quits, and should look for processes that left the run's process tree (section above).
 6. A check like this one should be repeated after every update of an agent program; `check` exits with 1 on a failed write or stop check.
+
+## Install and sign-in from the picker (ticket 17)
+
+Read from `pingdotgg/t3code` before building ticket 17: `packages/shared/src/vendorCliInstall.ts`, `apps/server/src/provider/VendorCliInstallation.ts`, `ClaudeAuth.ts`, `CodexCliAuth.ts`, `antigravityAuthSupport.ts`, `AntigravityAuth.ts`, `Drivers/AntigravityDriver.ts`, and their test files (`ClaudeAuth.test.ts`, `CodexCliAuth.test.ts`, `testFixtures/codexLoginMockPeer.mjs`). Also checked the local CLI help of `claude auth login --help`, `codex login --help`, `codex app-server --help`, and `agy acp --help`.
+
+### How T3 Code installs and signs in, and how Deep Dive follows it
+
+| Agent program | Official install script (`vendorCliInstall.ts`) | Sign-in flow |
+| --- | --- | --- |
+| Claude Code (`claude`) | `curl -fsSL https://claude.ai/install.sh \| bash` | `claude auth login --claudeai` with a temporary mode-0700 `BROWSER` helper script to capture the validated `claude.ai` / `claude.com` / `anthropic.com` sign-in URL (or the printed `https://` URL on stdout), opened in the user's default browser; supports both localhost callback completion and pasting a one-time code to stdin, then verifies with `claude auth status --json` and `listModels()`. |
+| Codex (`codex`) | `curl -fsSL https://chatgpt.com/codex/install.sh \| CODEX_NON_INTERACTIVE=1 sh` | Short-lived `codex app-server` JSON-RPC session (`initialize`, `initialized`, `account/login/start` with `{"type":"chatgpt"}`), opening the validated `openai.com` / `chatgpt.com` `authUrl` in the user's default browser, waiting for the matching `account/login/completed` notification, confirming with `account/read`, and sending `account/login/cancel` on cancellation, then verifying with `codex login status` and `listModels()`. |
+| Antigravity (`agy`) | `curl -fsSL https://antigravity.google/cli/install.sh \| bash` | `agy acp --login` with `DISPLAY`/`WAYLAND_DISPLAY` unset and a temporary mode-0700 `BROWSER` helper script; validates the `https://accounts.google.com/o/oauth2/auth` (code redirect `https://antigravity.google/oauth-callback`) or `/o/oauth2/v2/auth` (loopback) link, opens it in the user's default browser, validates and writes the pasted code or redirect URL to stdin, then verifies with `agy models`. |
+
+Key differences from T3 Code:
+
+- Deep Dive keeps no separate Antigravity profile directory or managed Antigravity runtime fallback: it runs the maker's install script via `/bin/bash -o pipefail -c` (so a failed download in a pipeline fails with curl's error instead of exiting 0) only when the maker's default command on PATH is used (a missing custom `agentProgramCommands` entry in `settings.json` offers no Install button and names the setting to fix), and runs `agy acp --login` against Antigravity's own default location (showing `agy` as the manual sign-in command on failure).
+- Deep Dive opens validated sign-in links on the server through a dedicated `openSignInLink` callback that never logs any part of the link (in the standalone dev server `scripts/start-server.ts`, it fails plainly without logging the URL). Every line of install or sign-in output is stripped of ANSI escapes, URLs (including `\u002f` escapes, `'`/`>` inside links, and percent-encoded URLs), quoted JSON token/code fields, and any submitted code or callback-URL parts before it can reach a progress or error message. Finished operations retain only their final redacted report and drop the running handle and secret set immediately.
+- Each install or sign-in process runs in its own process group (`detached: true`) and is cancelled on picker close (`DELETE` or SSE disconnect), abandoned start (no SSE stream attached within the grace period), and `server.close()` by signalling the process group and killing every process in its tree.
+
+### What was tested
+
+Real vendor install scripts and real `claude auth login`, `codex login`, and `agy acp --login` commands were not run against the user's installations or accounts. All automated tests ([test/agent-setup.test.ts](../../test/agent-setup.test.ts)) and headless Chromium checks ran against stand-in programs and stand-in installers:
+
+- Redaction of literal and JSON-escaped URLs, query tokens, Bearer/API tokens, ANSI sequences, and pasted codes, plus URL and code validation for all three agent programs.
+- Install success (streaming redacted progress without touching the board status line or board folder, refreshing to available or to `"not signed in"`), install failure (non-zero exit and exit 0 without creating the command, reporting plain reason plus exact manual command), and cancellation mid-install (`DELETE`, SSE disconnect, and `server.close()`) with stubborn child processes in separate process groups.
+- Sign-in success and failure for Claude Code (both code-paste and localhost-callback flows), Codex (`app-server` JSON-RPC including ignoring unrelated `loginId` notifications and sending `account/login/cancel` on cancel), and Antigravity (`agy acp --login` with code validation and mismatched-state rejection), plus `openExternalLink` failure and cancellation mid-sign-in.
+- Headless Chromium UI check of the picker in dark and light mode covering Install progress, Sign in with code-paste input, failure with manual command, and closing the picker mid-flow.

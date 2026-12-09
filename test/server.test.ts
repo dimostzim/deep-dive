@@ -234,6 +234,7 @@ class App {
       openExternalLink: async (url) => {
         this.openedExternalLinks.push(url);
       },
+      openSignInLink: async () => {},
       paperDownload: this.paperDownload,
     });
   }
@@ -2999,8 +3000,8 @@ describe("the agent programs in the picker", () => {
     const claudeCodeLimitNote = `A run can also write to Claude Code's own temporary folder (/private/tmp/claude-${process.getuid!()}), which Claude Code's other sessions on this Mac also use.`;
     try {
       assert.deepEqual(await app.json<AgentProgramReport[]>("/api/agent-programs"), [
-        { name: "Claude Code", defaultChoice: CLAUDE_CODE_DEFAULT_CHOICE, limitNote: claudeCodeLimitNote, models: [], unavailableReason: `not installed: ${path.join(folder, "no-claude")} was not found` },
-        { name: "Codex", defaultChoice: CODEX_DEFAULT_CHOICE, limitNote: null, models: [], unavailableReason: 'not signed in: run "codex login" in a terminal' },
+        { name: "Claude Code", defaultChoice: CLAUDE_CODE_DEFAULT_CHOICE, limitNote: claudeCodeLimitNote, models: [], unavailableReason: `not installed: ${path.join(folder, "no-claude")} was not found. Check agentProgramCommands["Claude Code"] in settings.json.`, setupAction: null },
+        { name: "Codex", defaultChoice: CODEX_DEFAULT_CHOICE, limitNote: null, models: [], unavailableReason: 'not signed in: run "codex login" in a terminal', setupAction: "sign-in" },
         {
           name: "Claude Code",
           defaultChoice: CLAUDE_CODE_DEFAULT_CHOICE,
@@ -3010,9 +3011,10 @@ describe("the agent programs in the picker", () => {
             { name: "old-model", displayName: "Old model", efforts: [] },
           ],
           unavailableReason: null,
+          setupAction: null,
         },
         // The note on what Antigravity cannot limit is listed also while it is unavailable.
-        { name: "Antigravity", defaultChoice: ANTIGRAVITY_DEFAULT_CHOICE, limitNote: antigravityLimitNote, models: [], unavailableReason: 'not signed in: run "agy" in a terminal to sign in' },
+        { name: "Antigravity", defaultChoice: ANTIGRAVITY_DEFAULT_CHOICE, limitNote: antigravityLimitNote, models: [], unavailableReason: 'not signed in: run "agy" in a terminal to sign in', setupAction: "sign-in" },
         {
           name: "Antigravity",
           defaultChoice: ANTIGRAVITY_DEFAULT_CHOICE,
@@ -3023,6 +3025,7 @@ describe("the agent programs in the picker", () => {
             { name: "gemini-small", displayName: "Gemini Small", efforts: ["low"] },
           ],
           unavailableReason: null,
+          setupAction: null,
         },
       ]);
       assert.deepEqual(await app.json<BoardSummary[]>("/api/boards"), []);

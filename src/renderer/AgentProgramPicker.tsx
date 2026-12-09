@@ -1,23 +1,54 @@
-import { useEffect, useRef, useState, type FocusEvent, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type FocusEvent, type FormEvent, type KeyboardEvent } from "react";
 import type { AgentModel } from "../agent-programs/agent-program.ts";
-import type { AgentProgramChoice, AgentProgramReport, BoardReport } from "../shared/api.ts";
-import { listAgentPrograms, writeAgentProgramChoice } from "./api.ts";
+import type {
+  AgentProgramChoice,
+  AgentProgramReport,
+  AgentProgramSetupAction,
+  AgentProgramSetupPhase,
+  AgentProgramSetupReport,
+  BoardReport,
+} from "../shared/api.ts";
+import {
+  agentProgramSetupEventsPath,
+  cancelAgentProgramSetup,
+  listAgentPrograms,
+  readAgentProgramSetup,
+  startAgentProgramSetup,
+  submitAgentProgramSetupCode,
+  writeAgentProgramChoice,
+} from "./api.ts";
+
+function isActiveSetupPhase(phase: AgentProgramSetupPhase): boolean {
+  return phase === "running" || phase === "waiting-for-browser" || phase === "waiting-for-code" || phase === "verifying";
+}
 
 /**
  * The picker beside the prompt box: one small button that shows the agent program, the model and the effort
  * level the board's next run uses, and opens the list of them. An agent program that cannot be run now is
- * listed with the reason, and one whose run can do more than the limits of a run allow with a note that says what. The list is read again each time it opens, so that an agent program installed or
- * signed in meanwhile shows. When the list opens, the focus goes to the chosen model; the arrow keys move
- * between the models, and Escape closes the list and returns the focus to the button.
+ * listed with the reason (and an Install or Sign in button when it is not installed or not signed in), and one
+ * whose run can do more than the limits of a run allow with a note that says what. The list is read again each
+ * time it opens, so that an agent program installed or signed in meanwhile shows. When the list opens, the focus
+ * goes to the chosen model; the arrow keys move between the models, and Escape closes the list and returns the
+ * focus to the button. Closing the picker cancels any install or sign-in in progress.
  */
 export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport; onBoardSaved: (board: BoardReport) => void }) {
   const [reports, setReports] = useState<AgentProgramReport[]>();
   const [isOpen, setIsOpen] = useState(false);
   const [listingError, setListingError] = useState<string>();
   const [choiceError, setChoiceError] = useState<string>();
+  const [setups, setSetups] = useState<Record<string, AgentProgramSetupReport>>({});
+  const [codeInputs, setCodeInputs] = useState<Record<string, string>>({});
+  const [codeErrors, setCodeErrors] = useState<Record<string, string>>({});
+  const [submittingCode, setSubmittingCode] = useState<Record<string, boolean>>({});
   const pickerElement = useRef<HTMLDivElement>(null);
   const buttonElement = useRef<HTMLButtonElement>(null);
   const listElement = useRef<HTMLDivElement>(null);
+  const streamsRef = useRef<Map<string, EventSource>>(new Map());
+  const activeOpsRef = useRef<Map<string, string>>(new Map());
+  // Incremented on close, unmount and pagehide so in-flight start/code/SSE callbacks cancel themselves instead of reviving state.
+  const pickerSessionRef = useRef(0);
+  // Per-program attempt counter so a cancel or retry invalidates any late response from an earlier attempt.
+  const setupAttemptRef = useRef<Map<string, number>>(new Map());
   // Only the answer of the newest listing is shown, as an older one may arrive after it.
   const newestListing = useRef(0);
   // Set when the list opens; the focus and the scroll go to the chosen model once the list holds models.
@@ -25,6 +56,7 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
   const choice = board.agentProgramChoice;
   const chosenModel = reports?.find((report) => report.name === choice.agentProgram)?.models.find((model) => model.name === choice.model);
   const problem = findChoiceProblem(choice, reports);
+  const isSetupActive = Object.values(setups).some((setup) => isActiveSetupPhase(setup.phase));
 
   function readReports() {
     const listing = ++newestListing.current;
@@ -42,6 +74,42 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
 
   useEffect(readReports, []);
 
+  function isCurrentAttempt(agentProgram: string, session: number, attempt: number, operationId?: string): boolean {
+    if (pickerSessionRef.current !== session) return false;
+    if (setupAttemptRef.current.get(agentProgram) !== attempt) return false;
+    if (operationId !== undefined && activeOpsRef.current.get(agentProgram) !== operationId) return false;
+    return true;
+  }
+
+  function closeStream(agentProgram: string) {
+    const stream = streamsRef.current.get(agentProgram);
+    if (stream !== undefined) {
+      stream.close();
+      streamsRef.current.delete(agentProgram);
+    }
+  }
+
+  function cancelAllActiveSetups() {
+    pickerSessionRef.current += 1;
+    setupAttemptRef.current.clear();
+    const entries = [...activeOpsRef.current.entries()];
+    activeOpsRef.current.clear();
+    for (const [agentProgram, operationId] of entries) {
+      closeStream(agentProgram);
+      void cancelAgentProgramSetup(agentProgram, operationId).catch(() => {});
+    }
+    for (const agentProgram of [...streamsRef.current.keys()]) closeStream(agentProgram);
+  }
+
+  useEffect(() => {
+    const onPageHide = () => cancelAllActiveSetups();
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      window.removeEventListener("pagehide", onPageHide);
+      cancelAllActiveSetups();
+    };
+  }, []);
+
   function open() {
     isFocusWaiting.current = true;
     setChoiceError(undefined);
@@ -49,6 +117,11 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
   }
 
   function close(isFocusReturned: boolean) {
+    cancelAllActiveSetups();
+    setSetups({});
+    setCodeInputs({});
+    setCodeErrors({});
+    setSubmittingCode({});
     setIsOpen(false);
     if (isFocusReturned) buttonElement.current?.focus();
   }
@@ -56,18 +129,25 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
   useEffect(() => {
     if (!isOpen) return;
     readReports();
-    // A press outside the picker, or a click into a card's frame (which takes the focus from the window), closes it.
     const onPointerDown = (event: PointerEvent) => {
       if (!pickerElement.current?.contains(event.target as Node)) close(false);
     };
-    const onWindowBlur = () => close(false);
     window.addEventListener("pointerdown", onPointerDown);
-    window.addEventListener("blur", onWindowBlur);
     return () => {
       window.removeEventListener("pointerdown", onPointerDown);
-      window.removeEventListener("blur", onWindowBlur);
     };
   }, [isOpen]);
+
+  // A click into a card's frame takes focus from the window and closes the picker when no setup is running.
+  // While an install or sign-in is active (including before the start request returns), switching to the browser must keep the picker open.
+  useEffect(() => {
+    if (!isOpen || isSetupActive) return;
+    const onWindowBlur = () => close(false);
+    window.addEventListener("blur", onWindowBlur);
+    return () => {
+      window.removeEventListener("blur", onWindowBlur);
+    };
+  }, [isOpen, isSetupActive]);
 
   useEffect(() => {
     if (!isOpen || !isFocusWaiting.current || reports === undefined) return;
@@ -89,6 +169,7 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
       return;
     }
     if (!isOpen || (event.key !== "ArrowDown" && event.key !== "ArrowUp")) return;
+    if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) return;
     event.preventDefault();
     const options = listOptions();
     const index = options.indexOf(document.activeElement as HTMLButtonElement);
@@ -97,9 +178,10 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
     options[nextIndex]?.focus();
   }
 
-  // The list closes when the focus leaves the picker, as by Tab.
+  // The list closes when Tab moves focus to another control outside the picker.
   function onBlur(event: FocusEvent) {
-    if (isOpen && !pickerElement.current?.contains(event.relatedTarget as Node | null)) close(false);
+    const next = event.relatedTarget as Node | null;
+    if (isOpen && next !== null && !pickerElement.current?.contains(next)) close(false);
   }
 
   async function choose(nextChoice: AgentProgramChoice) {
@@ -115,6 +197,213 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
   function chooseModel(report: AgentProgramReport, model: AgentModel) {
     const effort = [choice.effort, report.defaultChoice.effort].find((level) => level !== undefined && model.efforts.includes(level)) ?? model.efforts[0];
     void choose({ agentProgram: report.name, model: model.name, ...(effort === undefined ? {} : { effort }) });
+  }
+
+  function clearCodeState(agentProgram: string) {
+    setCodeInputs((current) => ({ ...current, [agentProgram]: "" }));
+    setCodeErrors((current) => {
+      const next = { ...current };
+      delete next[agentProgram];
+      return next;
+    });
+    setSubmittingCode((current) => ({ ...current, [agentProgram]: false }));
+  }
+
+  async function beginSetup(agentProgram: string, action: AgentProgramSetupAction) {
+    listElement.current?.focus({ preventScroll: true });
+    closeStream(agentProgram);
+    const session = pickerSessionRef.current;
+    const attempt = (setupAttemptRef.current.get(agentProgram) ?? 0) + 1;
+    setupAttemptRef.current.set(agentProgram, attempt);
+    clearCodeState(agentProgram);
+    // Mark pending immediately so window blur does not close the picker and Cancel works before the POST returns.
+    setSetups((current) => ({
+      ...current,
+      [agentProgram]: {
+        operationId: "",
+        agentProgram,
+        action,
+        phase: "running",
+        message: action === "install" ? `Starting ${agentProgram} install…` : `Starting ${agentProgram} sign-in…`,
+        manualCommand: null,
+      },
+    }));
+
+    let initial: AgentProgramSetupReport;
+    try {
+      initial = await startAgentProgramSetup(agentProgram, action);
+    } catch (error) {
+      if (!isCurrentAttempt(agentProgram, session, attempt)) return;
+      setSetups((current) => ({
+        ...current,
+        [agentProgram]: {
+          operationId: "",
+          agentProgram,
+          action,
+          phase: "failed",
+          message: (error as Error).message,
+          manualCommand: null,
+        },
+      }));
+      return;
+    }
+
+    // If the picker closed, unmounted, or this attempt was cancelled while POST was in flight, cancel the late operation.
+    if (!isCurrentAttempt(agentProgram, session, attempt)) {
+      void cancelAgentProgramSetup(agentProgram, initial.operationId).catch(() => {});
+      return;
+    }
+
+    activeOpsRef.current.set(agentProgram, initial.operationId);
+    setSetups((current) => ({ ...current, [agentProgram]: initial }));
+    if (!isActiveSetupPhase(initial.phase)) {
+      activeOpsRef.current.delete(agentProgram);
+      if (initial.phase === "succeeded") {
+        setSetups((current) => {
+          const next = { ...current };
+          delete next[agentProgram];
+          return next;
+        });
+        readReports();
+      }
+      return;
+    }
+
+    const stream = new EventSource(agentProgramSetupEventsPath(agentProgram, initial.operationId));
+    streamsRef.current.set(agentProgram, stream);
+    stream.onmessage = (event) => {
+      const update = JSON.parse(event.data) as AgentProgramSetupReport;
+      if (!isCurrentAttempt(agentProgram, session, attempt, update.operationId)) return;
+      setSetups((current) => {
+        if (update.phase === "succeeded") {
+          const next = { ...current };
+          delete next[agentProgram];
+          return next;
+        }
+        return { ...current, [agentProgram]: update };
+      });
+      if (!isActiveSetupPhase(update.phase)) {
+        closeStream(agentProgram);
+        activeOpsRef.current.delete(agentProgram);
+        clearCodeState(agentProgram);
+        if (update.phase === "succeeded") readReports();
+      }
+    };
+    stream.onerror = () => {
+      if (streamsRef.current.get(agentProgram) !== stream) return;
+      closeStream(agentProgram);
+      if (!isCurrentAttempt(agentProgram, session, attempt, initial.operationId)) return;
+      void (async () => {
+        try {
+          const latest = await readAgentProgramSetup(agentProgram, initial.operationId);
+          if (!isCurrentAttempt(agentProgram, session, attempt, initial.operationId)) return;
+          if (latest.phase === "succeeded") {
+            activeOpsRef.current.delete(agentProgram);
+            clearCodeState(agentProgram);
+            setSetups((current) => {
+              const next = { ...current };
+              delete next[agentProgram];
+              return next;
+            });
+            readReports();
+            return;
+          }
+          if (latest.phase === "failed") {
+            activeOpsRef.current.delete(agentProgram);
+            clearCodeState(agentProgram);
+            setSetups((current) => ({ ...current, [agentProgram]: latest }));
+            return;
+          }
+          // Still active on the server or already cancelled on disconnect: cancel explicitly and allow retry.
+          const finalReport = isActiveSetupPhase(latest.phase)
+            ? await cancelAgentProgramSetup(agentProgram, initial.operationId).catch(() => undefined)
+            : latest;
+          if (!isCurrentAttempt(agentProgram, session, attempt, initial.operationId)) return;
+          activeOpsRef.current.delete(agentProgram);
+          clearCodeState(agentProgram);
+          setSetups((current) => ({
+            ...current,
+            [agentProgram]:
+              finalReport?.phase === "failed"
+                ? finalReport
+                : {
+                    operationId: initial.operationId,
+                    agentProgram,
+                    action,
+                    phase: "failed",
+                    message: "Lost connection to the setup progress stream. Try again.",
+                    manualCommand: null,
+                  },
+          }));
+        } catch {
+          void cancelAgentProgramSetup(agentProgram, initial.operationId).catch(() => {});
+          if (!isCurrentAttempt(agentProgram, session, attempt, initial.operationId)) return;
+          activeOpsRef.current.delete(agentProgram);
+          clearCodeState(agentProgram);
+          setSetups((current) => ({
+            ...current,
+            [agentProgram]: {
+              operationId: initial.operationId,
+              agentProgram,
+              action,
+              phase: "failed",
+              message: "Lost connection to the app server. Try again.",
+              manualCommand: null,
+            },
+          }));
+        }
+      })();
+    };
+  }
+
+  async function cancelSetup(agentProgram: string) {
+    listElement.current?.focus({ preventScroll: true });
+    // Invalidate any in-flight start request so its late response sends DELETE immediately.
+    setupAttemptRef.current.set(agentProgram, (setupAttemptRef.current.get(agentProgram) ?? 0) + 1);
+    const operationId = activeOpsRef.current.get(agentProgram);
+    activeOpsRef.current.delete(agentProgram);
+    closeStream(agentProgram);
+    setSetups((current) => {
+      const next = { ...current };
+      delete next[agentProgram];
+      return next;
+    });
+    clearCodeState(agentProgram);
+    if (operationId !== undefined) void cancelAgentProgramSetup(agentProgram, operationId).catch(() => {});
+  }
+
+  async function submitCode(event: FormEvent, agentProgram: string) {
+    event.preventDefault();
+    const setup = setups[agentProgram];
+    if (setup === undefined || setup.operationId === "" || submittingCode[agentProgram]) return;
+    const session = pickerSessionRef.current;
+    const attempt = setupAttemptRef.current.get(agentProgram);
+    if (attempt === undefined) return;
+    const operationId = setup.operationId;
+    const code = codeInputs[agentProgram] ?? "";
+    setSubmittingCode((current) => ({ ...current, [agentProgram]: true }));
+    setCodeErrors((current) => {
+      const next = { ...current };
+      delete next[agentProgram];
+      return next;
+    });
+    try {
+      const updated = await submitAgentProgramSetupCode(agentProgram, operationId, code);
+      if (!isCurrentAttempt(agentProgram, session, attempt, operationId)) return;
+      setCodeInputs((current) => ({ ...current, [agentProgram]: "" }));
+      setSetups((current) => {
+        const existing = current[agentProgram];
+        if (existing === undefined || existing.operationId !== operationId || !isActiveSetupPhase(existing.phase)) return current;
+        return { ...current, [agentProgram]: updated };
+      });
+    } catch (error) {
+      if (!isCurrentAttempt(agentProgram, session, attempt, operationId)) return;
+      setCodeErrors((current) => ({ ...current, [agentProgram]: (error as Error).message }));
+    } finally {
+      if (isCurrentAttempt(agentProgram, session, attempt, operationId)) {
+        setSubmittingCode((current) => ({ ...current, [agentProgram]: false }));
+      }
+    }
   }
 
   const label = describeChoice(choice, reports);
@@ -146,34 +435,97 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
           {reports === undefined && listingError === undefined && <p className="muted">Looking for the agent programs…</p>}
           {listingError !== undefined && <p className="error">{listingError}</p>}
           <div className="picker-models">
-            {reports?.map((report) => (
-              <section key={report.name} aria-label={report.name}>
-                <h3>{report.name}</h3>
-                {report.limitNote !== null && <p className="picker-note">{report.limitNote}</p>}
-                {report.unavailableReason !== null ? (
-                  <p className="picker-unavailable">Unavailable: {report.unavailableReason}</p>
-                ) : (
-                  <ul>
-                    {report.models.map((model) => {
-                      const isChosen = report.name === choice.agentProgram && model.name === choice.model;
-                      return (
-                        <li key={model.name}>
-                          <button
-                            aria-pressed={isChosen}
-                            tabIndex={isTabStop(report, model, isChosen) ? 0 : -1}
-                            className={isChosen ? "picker-option chosen" : "picker-option"}
-                            onClick={() => chooseModel(report, model)}
-                          >
-                            {model.displayName}
-                            {isChosen && <CheckIcon />}
-                          </button>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                )}
-              </section>
-            ))}
+            {reports?.map((report) => {
+              const setup = setups[report.name];
+              const isRunningHere = setup !== undefined && isActiveSetupPhase(setup.phase);
+              return (
+                <section key={report.name} aria-label={report.name}>
+                  <h3>{report.name}</h3>
+                  {report.limitNote !== null && <p className="picker-note">{report.limitNote}</p>}
+                  {report.unavailableReason !== null ? (
+                    <div className="picker-unavailable-block">
+                      <p className="picker-unavailable">Unavailable: {report.unavailableReason}</p>
+                      {isRunningHere ? (
+                        <div className="picker-setup" aria-live="polite">
+                          <div className="picker-setup-status">
+                            <span className="run-dot" aria-hidden="true" />
+                            <span>{setup.message}</span>
+                          </div>
+                          {setup.phase === "waiting-for-code" && (
+                            <form className="picker-code-form" onSubmit={(event) => void submitCode(event, report.name)}>
+                              <input
+                                type="password"
+                                autoComplete="off"
+                                spellCheck={false}
+                                autoFocus
+                                placeholder="Paste code…"
+                                aria-label={`Sign-in code for ${report.name}`}
+                                value={codeInputs[report.name] ?? ""}
+                                onChange={(event) => setCodeInputs((current) => ({ ...current, [report.name]: event.target.value }))}
+                                disabled={submittingCode[report.name]}
+                              />
+                              <button type="submit" className="picker-action" disabled={submittingCode[report.name]}>
+                                Submit
+                              </button>
+                            </form>
+                          )}
+                          {codeErrors[report.name] !== undefined && <p className="picker-setup-error">{codeErrors[report.name]}</p>}
+                          <div className="picker-setup-actions">
+                            <button type="button" className="picker-action" onClick={() => void cancelSetup(report.name)}>
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <>
+                          {setup?.phase === "failed" && (
+                            <div className="picker-setup-failure" role="alert">
+                              <p className="picker-setup-error">{setup.message}</p>
+                              {setup.manualCommand !== null && (
+                                <div className="picker-manual-command">
+                                  <span className="muted">Run by hand:</span>
+                                  <code>{setup.manualCommand}</code>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                          {report.setupAction !== null && (
+                            <div className="picker-setup-actions">
+                              <button
+                                type="button"
+                                className="picker-action"
+                                onClick={() => void beginSetup(report.name, report.setupAction!)}
+                              >
+                                {report.setupAction === "install" ? "Install" : "Sign in"}
+                              </button>
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  ) : (
+                    <ul>
+                      {report.models.map((model) => {
+                        const isChosen = report.name === choice.agentProgram && model.name === choice.model;
+                        return (
+                          <li key={model.name}>
+                            <button
+                              aria-pressed={isChosen}
+                              tabIndex={isTabStop(report, model, isChosen) ? 0 : -1}
+                              className={isChosen ? "picker-option chosen" : "picker-option"}
+                              onClick={() => chooseModel(report, model)}
+                            >
+                              {model.displayName}
+                              {isChosen && <CheckIcon />}
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </section>
+              );
+            })}
           </div>
           {chosenModel !== undefined && (
             <footer>

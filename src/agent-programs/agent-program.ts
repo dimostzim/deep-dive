@@ -41,15 +41,52 @@ export interface AgentRun {
   stop(): Promise<void>;
 }
 
+/** Why an agent program is unavailable when the picker can fix it directly. */
+export type UnavailableKind = "not-installed" | "not-signed-in";
+
 /** The agent program cannot be run now, such as when it is not installed or not signed in. */
 export class AgentProgramUnavailable extends Error {
   /** Why, in a few words, as "not signed in: Not logged in". */
   readonly reason: string;
+  /** Set when the picker can offer Install or Sign in for this failure. */
+  readonly kind: UnavailableKind | undefined;
 
-  constructor(agentProgram: string, reason: string) {
+  constructor(agentProgram: string, reason: string, kind?: UnavailableKind) {
     super(`${agentProgram} is unavailable: ${reason}`);
     this.reason = reason;
+    this.kind = kind;
   }
+}
+
+/** What an install or sign-in flow reports while it runs; never carries a sign-in link or pasted code. */
+export interface SetupProgressUpdate {
+  phase: "running" | "waiting-for-browser" | "waiting-for-code" | "verifying";
+  message: string;
+}
+
+export interface SetupCallbacks {
+  /** Opens a validated sign-in link in the user's default browser without logging or returning it to the picker. */
+  openSignInLink(url: string): Promise<void>;
+  onUpdate(update: SetupProgressUpdate): void;
+}
+
+export interface RunningSetup {
+  /** Resolves when the install or sign-in process ends cleanly, or rejects with a plain redacted Error. */
+  done: Promise<void>;
+  /** Passes a pasted sign-in code or response to the running sign-in process. Rejects on invalid input without ending the flow. */
+  submitCode?(code: string): Promise<void>;
+  /** Stops the setup process, its process group and descendants, and removes any temporary files. */
+  cancel(): Promise<void>;
+}
+
+/** Installs or signs in to an agent program using its own official installer and sign-in flow. */
+export interface AgentProgramSetup {
+  /** Present only when the agent program uses the maker's default command on PATH (not a custom settings.json command). */
+  readonly manualInstallCommand?: string;
+  readonly manualSignInCommand: string;
+  /** Present only when the agent program uses the maker's default command on PATH (not a custom settings.json command). */
+  startInstall?(callbacks: SetupCallbacks): RunningSetup;
+  startSignIn(callbacks: SetupCallbacks): RunningSetup;
 }
 
 /** The agent program ended the run early without failing, such as at a step it could not do without the user's approval; what it wrote is kept. */
@@ -61,6 +98,8 @@ export interface AgentProgram {
   limitNote?: string;
   /** The model and effort level of a board that has not chosen any. */
   defaultChoice: ModelChoice;
+  /** Present when the picker can install or sign in to this agent program. */
+  setup?: AgentProgramSetup;
   /** Lists the models and effort levels without starting a run; rejects with AgentProgramUnavailable when the agent program cannot be run. */
   listModels(): Promise<AgentModel[]>;
   /**

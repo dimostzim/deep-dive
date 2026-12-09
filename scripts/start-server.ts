@@ -39,6 +39,10 @@ try {
     // Without the window, the button of an enlarged extracted card only says what it would open.
     openSourcePage: async (filePath, page) => console.log(`Open ${filePath} at page ${page}`),
     openExternalLink: async (url) => console.log(`Open ${url}`),
+    // Never logs any part of a sign-in link; without a desktop window, fail plainly so the picker shows the manual command.
+    openSignInLink: async () => {
+      throw new Error("Cannot open a browser from the standalone server. Run the sign-in command in a terminal instead.");
+    },
     uvSetup: { uvFolders: listUvFolders(), dataFolder, uvDownload: pinUvDownload() },
   });
 } catch (error) {

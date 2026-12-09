@@ -7,7 +7,17 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { AgentProcess, oneLine, parseJson, runShortCommand, type LineParser, type OutputEvent } from "./agent-process.ts";
-import { AgentProgramUnavailable, type AgentModel, type AgentProgram, type AgentRun, type ModelChoice, type RunRequest } from "./agent-program.ts";
+import {
+  AgentProgramUnavailable,
+  type AgentModel,
+  type AgentProgram,
+  type AgentProgramSetup,
+  type AgentRun,
+  type ModelChoice,
+  type RunRequest,
+  type UnavailableKind,
+} from "./agent-program.ts";
+import { CLAUDE_CODE_INSTALL_COMMAND, formatManualCommand, startClaudeSignIn, startVendorInstall, type SetupOptions } from "./agent-setup.ts";
 
 export const CLAUDE_CODE_NAME = "Claude Code";
 /** The model and effort level of a board that has not chosen any. */
@@ -70,14 +80,30 @@ export class ClaudeCodeConnection implements AgentProgram {
   readonly name = CLAUDE_CODE_NAME;
   readonly defaultChoice: ModelChoice;
   readonly limitNote = `A run can also write to Claude Code's own temporary folder (/private/tmp/claude-${process.getuid!()}), which Claude Code's other sessions on this Mac also use.`;
+  readonly setup: AgentProgramSetup;
   private readonly command: string;
   private readonly stopGraceMs: number;
 
   /** `command`: the `claude` command, found on the PATH when it is not a path. */
-  constructor(command: string, { defaultChoice = CLAUDE_CODE_DEFAULT_CHOICE, stopGraceMs = STOP_GRACE_MS } = {}) {
+  constructor(
+    command: string,
+    { defaultChoice = CLAUDE_CODE_DEFAULT_CHOICE, stopGraceMs = STOP_GRACE_MS, setup }: { defaultChoice?: ModelChoice; stopGraceMs?: number; setup?: SetupOptions } = {},
+  ) {
     this.command = command;
     this.defaultChoice = defaultChoice;
     this.stopGraceMs = stopGraceMs;
+    const setupOptions: SetupOptions = { stopGraceMs, ...setup };
+    const canInstall = this.command === "claude" || setupOptions.installCommand !== undefined;
+    this.setup = {
+      ...(canInstall
+        ? {
+            manualInstallCommand: setupOptions.installCommand?.displayCommand ?? CLAUDE_CODE_INSTALL_COMMAND,
+            startInstall: (callbacks) => startVendorInstall(this.name, CLAUDE_CODE_INSTALL_COMMAND, callbacks, setupOptions),
+          }
+        : {}),
+      manualSignInCommand: formatManualCommand(this.command, ["auth", "login"]),
+      startSignIn: (callbacks) => startClaudeSignIn(this.name, this.command, callbacks, setupOptions),
+    };
   }
 
   /**
@@ -90,7 +116,7 @@ export class ClaudeCodeConnection implements AgentProgram {
     // still lists models, and its account still names an API provider.
     const status = await runShortCommand(this.name, this.command, ["auth", "status", "--json"], LIST_MODELS_TIMEOUT_MS);
     const loggedIn = parseJson(status.stdout)?.loggedIn;
-    if (loggedIn === false) throw this.unavailable('not signed in: run "claude auth login" in a terminal');
+    if (loggedIn === false) throw this.unavailable('not signed in: run "claude auth login" in a terminal', "not-signed-in");
     if (status.exitCode !== 0 || loggedIn !== true) {
       throw this.unavailable(`claude auth status failed (exit code ${status.exitCode}): ${oneLine(status.stderr)}`);
     }
@@ -151,7 +177,12 @@ export class ClaudeCodeConnection implements AgentProgram {
     let timer: NodeJS.Timeout | undefined;
     const failed = new Promise<never>((_, reject) => {
       child.once("error", (error: NodeJS.ErrnoException) =>
-        reject(this.unavailable(error.code === "ENOENT" ? `not installed: ${this.command} was not found` : error.message)));
+        reject(
+          this.unavailable(
+            error.code === "ENOENT" ? `not installed: ${this.command} was not found` : error.message,
+            error.code === "ENOENT" ? "not-installed" : undefined,
+          ),
+        ));
       timer = setTimeout(() => reject(this.unavailable(`${this.command} did not answer within ${LIST_MODELS_TIMEOUT_MS} ms`)), LIST_MODELS_TIMEOUT_MS);
     });
     const answered = (async () => {
@@ -169,8 +200,8 @@ export class ClaudeCodeConnection implements AgentProgram {
     }
   }
 
-  private unavailable(reason: string): AgentProgramUnavailable {
-    return new AgentProgramUnavailable(this.name, reason);
+  private unavailable(reason: string, kind?: UnavailableKind): AgentProgramUnavailable {
+    return new AgentProgramUnavailable(this.name, reason, kind);
   }
 }
 

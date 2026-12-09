@@ -93,11 +93,38 @@ export interface AgentProgramChoice {
   effort?: string;
 }
 
+/** Setup action the picker can run for an unavailable agent program. */
+export const AGENT_PROGRAM_SETUP_ACTIONS = ["install", "sign-in"] as const;
+export type AgentProgramSetupAction = (typeof AGENT_PROGRAM_SETUP_ACTIONS)[number];
+
+export type AgentProgramSetupPhase = "running" | "waiting-for-browser" | "waiting-for-code" | "verifying" | "succeeded" | "failed" | "cancelled";
+
+export interface StartAgentProgramSetupRequest {
+  action: AgentProgramSetupAction;
+}
+
+export interface SubmitAgentProgramSetupCodeRequest {
+  code: string;
+}
+
+/** Progress or result of installing or signing in to one agent program from the picker; never holds a sign-in link or code. */
+export interface AgentProgramSetupReport {
+  operationId: string;
+  agentProgram: string;
+  action: AgentProgramSetupAction;
+  phase: AgentProgramSetupPhase;
+  message: string;
+  /** Exact command the user can run by hand when install or sign-in fails; null otherwise. */
+  manualCommand: string | null;
+}
+
 /** An agent program as the picker shows it. */
 export interface AgentProgramReport {
   name: string;
   /** Why the agent program cannot be run now, such as "not installed: codex was not found"; null when it can. */
   unavailableReason: string | null;
+  /** Setup action offered in the picker when the agent program is not installed or not signed in; null otherwise. */
+  setupAction: AgentProgramSetupAction | null;
   /** What a run of this agent program can do beyond the limits of a run, for the picker; null when nothing. */
   limitNote: string | null;
   /** Its models with their effort levels, from low to high; empty when it is unavailable. */

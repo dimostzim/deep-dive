@@ -6,7 +6,16 @@ import { existsSync, realpathSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { AgentProcess, oneLine, parseJson, runShortCommand, type LineParser, type OutputEvent } from "./agent-process.ts";
-import { AgentProgramUnavailable, type AgentModel, type AgentProgram, type AgentRun, type ModelChoice, type RunRequest } from "./agent-program.ts";
+import {
+  AgentProgramUnavailable,
+  type AgentModel,
+  type AgentProgram,
+  type AgentProgramSetup,
+  type AgentRun,
+  type ModelChoice,
+  type RunRequest,
+} from "./agent-program.ts";
+import { ANTIGRAVITY_INSTALL_COMMAND, formatManualCommand, startAntigravitySignIn, startVendorInstall, type SetupOptions } from "./agent-setup.ts";
 
 export const ANTIGRAVITY_NAME = "Antigravity";
 /** Antigravity's own default model, at the effort level that the other agent programs' defaults also use. */
@@ -85,14 +94,30 @@ export class AntigravityConnection implements AgentProgram {
   readonly defaultChoice: ModelChoice;
   readonly limitNote =
     "A run can also write to Antigravity's own folder for that run (in ~/.gemini), and it ends early at the first step that would need your approval.";
+  readonly setup: AgentProgramSetup;
   private readonly command: string;
   private readonly stopGraceMs: number;
 
   /** `command`: the `agy` command, found on the PATH when it is not a path. */
-  constructor(command: string, { defaultChoice = ANTIGRAVITY_DEFAULT_CHOICE, stopGraceMs = STOP_GRACE_MS } = {}) {
+  constructor(
+    command: string,
+    { defaultChoice = ANTIGRAVITY_DEFAULT_CHOICE, stopGraceMs = STOP_GRACE_MS, setup }: { defaultChoice?: ModelChoice; stopGraceMs?: number; setup?: SetupOptions } = {},
+  ) {
     this.command = command;
     this.defaultChoice = defaultChoice;
     this.stopGraceMs = stopGraceMs;
+    const setupOptions: SetupOptions = { stopGraceMs, ...setup };
+    const canInstall = this.command === "agy" || setupOptions.installCommand !== undefined;
+    this.setup = {
+      ...(canInstall
+        ? {
+            manualInstallCommand: setupOptions.installCommand?.displayCommand ?? ANTIGRAVITY_INSTALL_COMMAND,
+            startInstall: (callbacks) => startVendorInstall(this.name, ANTIGRAVITY_INSTALL_COMMAND, callbacks, setupOptions),
+          }
+        : {}),
+      manualSignInCommand: formatManualCommand(this.command, []),
+      startSignIn: (callbacks) => startAntigravitySignIn(this.name, this.command, callbacks, setupOptions),
+    };
   }
 
   /** Reads `agy models`, which lists one line per model and effort level, and groups the lines by model. */
@@ -104,12 +129,12 @@ export class AntigravityConnection implements AgentProgram {
     } catch (error) {
       if (error instanceof AgentProgramUnavailable) {
         if (VERIFICATION_TEXT.test(error.reason)) throw new AgentProgramUnavailable(this.name, VERIFICATION_UNAVAILABLE_REASON);
-        throw new AgentProgramUnavailable(this.name, removeLinkQueries(error.reason));
+        throw new AgentProgramUnavailable(this.name, removeLinkQueries(error.reason), error.kind);
       }
       throw error;
     }
     // Signed out, it prints "Error: Please sign in to view available models. ..." and exits with 1.
-    if (listing.stderr.includes(SIGNED_OUT_TEXT)) throw new AgentProgramUnavailable(this.name, 'not signed in: run "agy" in a terminal to sign in');
+    if (listing.stderr.includes(SIGNED_OUT_TEXT)) throw new AgentProgramUnavailable(this.name, 'not signed in: run "agy" in a terminal to sign in', "not-signed-in");
     if (VERIFICATION_TEXT.test(listing.stderr) || VERIFICATION_TEXT.test(listing.stdout)) {
       throw new AgentProgramUnavailable(this.name, VERIFICATION_UNAVAILABLE_REASON);
     }

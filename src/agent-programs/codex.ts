@@ -4,7 +4,16 @@
 import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { AgentProcess, oneLine, parseJson, runShortCommand, type LineParser } from "./agent-process.ts";
-import { AgentProgramUnavailable, type AgentModel, type AgentProgram, type AgentRun, type ModelChoice, type RunRequest } from "./agent-program.ts";
+import {
+  AgentProgramUnavailable,
+  type AgentModel,
+  type AgentProgram,
+  type AgentProgramSetup,
+  type AgentRun,
+  type ModelChoice,
+  type RunRequest,
+} from "./agent-program.ts";
+import { CODEX_INSTALL_COMMAND, formatManualCommand, startCodexSignIn, startVendorInstall, type SetupOptions } from "./agent-setup.ts";
 
 export const CODEX_NAME = "Codex";
 /** Codex's own first model, "Fast, go-to model for coding and everyday work", at the effort level that balances speed and depth. */
@@ -37,14 +46,30 @@ interface CodexItem {
 export class CodexConnection implements AgentProgram {
   readonly name = CODEX_NAME;
   readonly defaultChoice: ModelChoice;
+  readonly setup: AgentProgramSetup;
   private readonly command: string;
   private readonly stopGraceMs: number;
 
   /** `command`: the `codex` command, found on the PATH when it is not a path. */
-  constructor(command: string, { defaultChoice = CODEX_DEFAULT_CHOICE, stopGraceMs = STOP_GRACE_MS } = {}) {
+  constructor(
+    command: string,
+    { defaultChoice = CODEX_DEFAULT_CHOICE, stopGraceMs = STOP_GRACE_MS, setup }: { defaultChoice?: ModelChoice; stopGraceMs?: number; setup?: SetupOptions } = {},
+  ) {
     this.command = command;
     this.defaultChoice = defaultChoice;
     this.stopGraceMs = stopGraceMs;
+    const setupOptions: SetupOptions = { stopGraceMs, ...setup };
+    const canInstall = this.command === "codex" || setupOptions.installCommand !== undefined;
+    this.setup = {
+      ...(canInstall
+        ? {
+            manualInstallCommand: setupOptions.installCommand?.displayCommand ?? CODEX_INSTALL_COMMAND,
+            startInstall: (callbacks) => startVendorInstall(this.name, CODEX_INSTALL_COMMAND, callbacks, setupOptions),
+          }
+        : {}),
+      manualSignInCommand: formatManualCommand(this.command, ["login"]),
+      startSignIn: (callbacks) => startCodexSignIn(this.name, this.command, callbacks, setupOptions),
+    };
   }
 
   /**
@@ -55,7 +80,7 @@ export class CodexConnection implements AgentProgram {
     const status = await runShortCommand(this.name, this.command, ["login", "status"], LIST_MODELS_TIMEOUT_MS);
     // Signed out, it prints "Not logged in" on stderr and exits with 1 (seen with an empty CODEX_HOME).
     const statusText = oneLine(status.stdout + status.stderr);
-    if (statusText === "Not logged in") throw new AgentProgramUnavailable(this.name, 'not signed in: run "codex login" in a terminal');
+    if (statusText === "Not logged in") throw new AgentProgramUnavailable(this.name, 'not signed in: run "codex login" in a terminal', "not-signed-in");
     if (status.exitCode !== 0) throw new AgentProgramUnavailable(this.name, `codex login status failed (exit code ${status.exitCode}): ${statusText}`);
     const catalog = await runShortCommand(this.name, this.command, ["debug", "models"], LIST_MODELS_TIMEOUT_MS);
     if (catalog.exitCode !== 0) {
