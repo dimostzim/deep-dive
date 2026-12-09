@@ -24,4 +24,7 @@ await Promise.all([
     minify: true,
   }),
 ]);
-await copyFile("src/renderer/index.html", "dist/renderer/index.html");
+await Promise.all([
+  copyFile("src/renderer/index.html", "dist/renderer/index.html"),
+  copyFile("assets/packaging/icons/256x256.png", "dist/icon.png"),
+]);

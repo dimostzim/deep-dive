@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>app.deepdive.desktop</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-proprietary</project_license>
+  <name>Deep Dive</name>
+  <summary>Visual research boards built from papers and data files</summary>
+  <developer id="app.deepdive">
+    <name>Deep Dive</name>
+  </developer>
+  <description>
+    <p>
+      Deep Dive is a desktop application for exploring scientific papers and
+      data files on a visual board of extracted, computed, insight, and
+      suggestion cards.
+    </p>
+    <p>
+      Boards are stored as plain folders on disk and updated using Claude Code,
+      Codex, or Antigravity installed on your machine.
+    </p>
+  </description>
+  <launchable type="desktop-id">deep-dive.desktop</launchable>
+  <icon type="stock">deep-dive</icon>
+  <provides>
+    <binary>deep-dive</binary>
+  </provides>
+  <categories>
+    <category>Science</category>
+    <category>Education</category>
+    <category>Utility</category>
+  </categories>
+</component>

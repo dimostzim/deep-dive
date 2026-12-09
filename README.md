@@ -46,6 +46,50 @@ and load it with `sudo apparmor_parser -r /etc/apparmor.d/bwrap`. If `bwrap` is 
 
 `npm run real-run-test -- --runs-folder=/path/to/folder` is the real-run test, which is started by hand and is not part of `npm test`: it makes a board from a short PDF and a small table with invented content ([test/tiny-paper.ts](test/tiny-paper.ts), [test/tiny-table.ts](test/tiny-table.ts)) in a new folder inside the given folder, lets Claude Code fill it, and checks that the run finishes, that every card it wrote passes the card checker, that every card record names the agent program, that at least one card is a computed card, that the board folder holds one Python environment, `python/env`, which has the package versions the computed cards name and whose package files are not links, and that no file changed in the user's uv cache, uv's own Pythons, the user's uv and pip settings, the user's conda files and the site-packages of every `python3` on the PATH. The boards of all real-run tests in one runs folder share one data folder, with the package cache folder, in it. `--agent-program=codex` lets Codex fill it instead, and `--agent-program=antigravity` Antigravity. It uses the subscription of the agent program and takes a few minutes; `--model` and `--effort` choose another model and effort level than the agent program's default, and `--no-effort` a model that has no effort levels. Ctrl-C or SIGTERM stops the run.
 
+## Packaging and installing
+
+Deep Dive can be packaged as a standalone macOS `.dmg` installer and a Linux `.deb` package that bundle Electron and all compiled app files, so a scientist can install and open the app without installing Node.js or running commands from the repository.
+
+### Building packages
+
+Build outputs are written to `release/` (ignored by git). Each packaging command runs `npm run build` and `npm run verify:bundle` (which checks that `dist/main.cjs`, `dist/preload.cjs`, `dist/renderer/*`, and the bundled Inter `.woff2` fonts exist and are non-empty, and that the preload bundle loads only sandbox-safe modules and exposes `window.deepDive`) before invoking `electron-builder`:
+
+```
+npm run dist:mac        # macOS Apple Silicon (arm64) .dmg in release/
+npm run dist:mac:x64    # macOS Intel (x64) .dmg in release/
+npm run dist:linux      # Linux Debian/Ubuntu (amd64) .deb in release/
+npm run dist            # builds the .dmg (on macOS) and the .deb
+```
+
+On macOS, local builds work without Apple Developer credentials: when none of `CSC_LINK`, `CSC_NAME`, `APPLE_ID`, `APPLE_API_KEY`, or `APPLE_KEYCHAIN` are set in the environment, `electron-builder.config.mjs` signs the app bundle ad-hoc (`identity: "-"`, hardened runtime off) so the resulting `.dmg` passes strict `codesign` verification locally. To sign and notarize a release build, supply standard `electron-builder` environment variables outside the repository (`CSC_LINK` and `CSC_KEY_PASSWORD`, or `CSC_NAME`, together with either `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, and `APPLE_TEAM_ID` or `APPLE_API_KEY`, `APPLE_API_KEY_ID`, and `APPLE_API_ISSUER`) before running `npm run dist:mac`. Never commit certificates, passwords, or keys to the repository.
+
+If you update `assets/icon/deep-dive-icon-1024.png` or `assets/packaging/dmg/dmg-background.svg`, regenerate `assets/packaging/icon.icns`, the multi-size Linux PNG icons under `assets/packaging/icons/`, and `assets/packaging/dmg/dmg-background.png` + `dmg-background@2x.png` on macOS with `node scripts/generate-packaging-assets.ts`.
+
+### Installing on macOS
+
+1. Open `Deep-Dive-0.1.0-arm64.dmg` (or `Deep-Dive-0.1.0-x64.dmg` on Intel Macs) and drag **Deep Dive** into **Applications**.
+2. Open **Deep Dive** from **Applications**. For an unsigned local build, macOS Gatekeeper may block the first launch; right-click **Deep Dive** in **Applications** and choose **Open**, or clear the quarantine attribute from a terminal with:
+
+```
+xattr -dr com.apple.quarantine "/Applications/Deep Dive.app"
+```
+
+3. Deep Dive downloads `uv` automatically on first run if none is installed, and reads your login-shell `PATH` (including Homebrew) to find installed agent programs and poppler. To read and crop PDF sources on macOS, install poppler once with `brew install poppler`.
+
+### Installing on Linux (Ubuntu/Debian)
+
+Install the `.deb` package with `apt` so package dependencies are resolved automatically:
+
+```
+sudo apt install ./deep-dive_0.1.0_amd64.deb
+```
+
+The package declares `poppler-utils` in `Depends` (so `pdftoppm` and `pdfinfo` are installed automatically) and lists `curl`, `bubblewrap`, and `socat` in `Recommends`. It installs the application under `/opt/Deep Dive/`, a desktop launcher (`deep-dive.desktop`), application icons, and AppStream metadata (`/usr/share/metainfo/app.deepdive.desktop.metainfo.xml`). Launch Deep Dive from your desktop application menu or by running `deep-dive`. On Ubuntu 24.04 with AppArmor user-namespace restrictions enabled, see the AppArmor profiles for `bwrap`, `agy`, and Electron in **Install, test and start** above.
+
+### Window behavior
+
+Deep Dive keeps a single running instance per user data folder: launching the app again brings the existing window to the front instead of opening a second server on the same boards folder (`--allow-multiple-instances` disables the lock for isolated testing). The window's size, position, and maximized state are saved to `window-state.json` in the app's data folder and restored on the next launch, clamped to visible screens if a monitor was disconnected.
+
 ## Claude Code in a run
 
 Each run starts a 100% fresh Claude Code conversation (`claude --print --input-format stream-json --output-format stream-json --no-session-persistence`, never saved to disk). After a cleanly finished run, the board pre-warms one idle hot-spare process per `(board folder, model, effort, package cache)` waiting on stdin so the next run avoids cold CLI startup; that hot spare serves exactly one run, its entire process group and descendant tree are terminated unconditionally when the run ends (or on Stop, error, refusal, or crash), and switching model, effort or agent program, going idle, or quitting the app closes any idle spare cleanly. Each run reads the board's memory from the files of the board folder and follows only the run instruction ([src/server/run-instruction.ts](src/server/run-instruction.ts)): the user's own Claude Code setup (CLAUDE.md, skills, hooks, MCP servers and settings files) is left out, and so are files of these kinds in the board folder: with Claude Code 2.1.331, a run started in a folder holding `AGENTS.md`, `CLAUDE.md`, `CLAUDE.local.md`, `.claude/` (CLAUDE.md, settings with a hook, a skill, a command, an agent) and `.mcp.json` loaded none of them, and an `AGENTS.md` in `sources/` was not loaded when the run read a file there. The run instruction names the agent program and the date that the card records hold. Claude Code may write only inside the board folder and the package cache folder, may use the web, and does not ask for approval of each step; a run is refused when Claude Code does not report its sandbox as on before it works. A run that fails or is refused leaves its reason in the end-of-run message. Known limits: Claude Code may read files outside the board folder, and its shell may write in `/private/tmp/claude-<uid>` on macOS or `/tmp/claude-<uid>` on Linux, Claude Code's own temporary folder, which its other sessions on the machine also use; the picker says so in a note. On Linux, Claude Code's sandbox requires both `bubblewrap` (`bwrap`) and `socat`; when either is missing, Claude Code refuses to start and the run fails before doing any work. How this was tested is in [spikes/agent-programs/NOTE.md](spikes/agent-programs/NOTE.md).

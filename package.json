@@ -1,8 +1,12 @@
 {
   "name": "deep-dive",
+  "productName": "Deep Dive",
+  "desktopName": "deep-dive.desktop",
   "version": "0.1.0",
   "private": true,
   "description": "A desktop app that fills a board of cards from a scientist's sources.",
+  "author": "Deep Dive <maintainers@deepdive.app>",
+  "homepage": "https://github.com/dimostzim/deep-dive",
   "type": "module",
   "main": "dist/main.cjs",
   "engines": {
@@ -10,6 +14,11 @@
   },
   "scripts": {
     "build": "node scripts/build.ts",
+    "verify:bundle": "node scripts/verify-bundle.ts",
+    "dist:mac": "node scripts/package-app.ts --platform mac --arch arm64",
+    "dist:mac:x64": "node scripts/package-app.ts --platform mac --arch x64",
+    "dist:linux": "node scripts/package-app.ts --platform linux --arch x64",
+    "dist": "node scripts/package-app.ts --platform all",
     "start": "node scripts/build.ts && electron .",
     "test": "node --test --test-timeout=30000 \"test/**/*.test.ts\"",
     "typecheck": "tsc --noEmit",
@@ -26,7 +35,9 @@
     "@types/node": "26.6.11",
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",
+    "acorn": "8.16.0",
     "electron": "45.6.1",
+    "electron-builder": "26.18.0",
     "esbuild": "0.28.2",
     "pdf-lib": "1.17.1",
     "typescript": "7.0.2"
