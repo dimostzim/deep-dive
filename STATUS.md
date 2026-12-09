@@ -64,11 +64,12 @@ At 16:09 on 2026-12-09 the user switched the Opus reviewer from Antigravity back
 | 12 Picker, with Codex as the second agent program | 01, 08 | done, merged into `main` on 2026-12-09 after two review rounds (204 tests); 2 real runs of Codex and 1 of Claude Code by the subagent, 2 real runs of Codex by the reviewers; a stop during a shell command of a real Codex was never made, and nothing was checked in the real app |
 | 13 Antigravity as the third agent program | 12 | done, merged into `main` on 2026-12-09 after two review rounds (255 tests; round 1 report in `/Users/nucleotaid/deep-dive-review-fable/reports/ticket-13-round-1-report.md`, round 2 report in `/Users/nucleotaid/deep-dive-review-fable/reports/ticket-13-round-2-report.md`); the reviewers made 1 real run of Antigravity in round 1 (web access, write limits and a real Stop checked on 1.5.27); no real run was needed for the review fixes |
 | 14 Figure style in computed cards, and cards that fill the board | 09 | done, merged into `main` on 2026-12-09 after two review rounds (441 tests; round 1 report in `/Users/nucleotaid/deep-dive-review-fable/reports/ticket-14-round-1-report.md`, round 2 report in `/Users/nucleotaid/deep-dive-review-fable/reports/ticket-14-round-2-report.md`; 1 real Antigravity run passed in `/Users/nucleotaid/deep-dive-ticket14-tests/real-runs/antigravity-2026-12-09T14-53-37-640Z`) |
-| 15 The done test | 03 to 14, 16 to 19 | blocked; moved after ticket 19 (`.dmg` and `.deb`) on 2026-12-09 at the user's wish so the user tests the packaged app |
-| 16 Long analyses in the background | 10, 14 | starting (Neon, own worktree) |
-| 17 Install and sign in from the picker | 10, 14 | starting (Neon, own worktree; modelled on T3 Code) |
+| 15 The done test | 03 to 14, 16 to 20 | blocked; moved after tickets 19 (`.dmg` and `.deb`) and 20 on 2026-12-09 at the user's wish so the user tests the packaged app |
+| 16 Long analyses in the background | 10, 14 | running (Neon, own worktree; task `node:delegated-task:command%3Amcp%3A8a9dc310-546e-4bfb-a39d-e34b0c79387d%3Adelegate-task%3Adeepdive-ticket-16-impl-neon`) |
+| 17 Install and sign in from the picker | 10, 14 | running (Neon, own worktree; modelled on T3 Code; task `node:delegated-task:command%3Amcp%3A8a9dc310-546e-4bfb-a39d-e34b0c79387d%3Adelegate-task%3Adeepdive-ticket-17-impl-neon`) |
 | 18 Run on Linux | 17 | blocked; added on 2026-12-09 at the user's wish; the whole-project review lists every Mac-only spot for it |
 | 19 Mac `.dmg` and Linux `.deb` packages | 18 | blocked; added on 2026-12-09 at the user's wish |
+| 20 Four-column board grid and card-matched figure sizing | 16 | blocked; added on 2026-12-09 at the user's wish (4-col 25/50/75/100% grid; drop fixed 89/183 mm figure widths while keeping all other Nature style rules) |
 
 ## Threads
 
@@ -163,6 +164,7 @@ At 16:09 on 2026-12-09 the user switched the Opus reviewer from Antigravity back
 - Decided by the user on 2026-12-09 at 16:29 (on review round 1 of tickets 10 and 14):
   - Ticket 14: accept that pre-Ticket-14 computed cards are hidden (no compatibility boundary); update width guidance to default computed cards to 1 panel at 89 mm in a width-1 card and 183 mm / width 2 only when panels must be read side by side; add a light self-check in `figure_style.write_card_html`.
   - Ticket 10: allow a run fulfilling an explicit "Run" analysis request to download specific public data files into `sources/` without overwriting existing files, recording their actual filenames in `inputFiles` (written into `spec.md` and `run-instruction.ts`); keep optional `link` without adding a mandatory `suggests` field.
+- Decided by the user on 2026-12-09 at 17:44: move the desktop board to a 4-column grid (25/50/75/100% widths) and drop the fixed 89 mm / 183 mm print figure widths while keeping all other Nature visual rules and scaling computed SVGs to match the card width so text renders at a consistent readable size; added as ticket 20 (blocked by ticket 16).
 - No pull requests are opened. Reason: the user asked for commits and pushes, not for pull requests.
 - The implementing subagents skip the `code-review` step of the `implement` skill. Reason: the user set the review to be the duo of two reviewers.
 - The duo for round 2 of a ticket uses the same two reviewer threads as round 1. Reason: the reviewers already hold the context of round 1.

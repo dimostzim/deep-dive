@@ -2,7 +2,7 @@
 
 **What to build:** The agreed check that v1 is done, on a real board that the user judges.
 
-**Blocked by:** 03 to 14, 16 to 19 (moved after packaging at the user's wish on 2026-12-09)
+**Blocked by:** 03 to 14, 16 to 20 (moved after packaging and ticket 20 at the user's wish on 2026-12-09)
 
 **Status:** ready
 
