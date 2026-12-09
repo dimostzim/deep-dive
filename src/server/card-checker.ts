@@ -1,10 +1,19 @@
 // The card checker: decides whether a finished card may be shown. A finished card is shown only when its
 // card record is a card record of its card kind, it leads with a picture, and, for an extracted card, its
-// card record points at a page that exists in a PDF source.
+// card record points at a page that exists in a PDF source, and, for a computed card, it leads with a
+// drawing and its card record names data files among the sources and, for a recreated figure, an original
+// figure on a page of a PDF source.
 
 import path from "node:path";
 import { parse, type DefaultTreeAdapterTypes } from "parse5";
-import { CARD_KINDS, COMMON_FIELD_CHECKS, isCardKind, KIND_FIELD_CHECKS } from "../shared/card-record.ts";
+import {
+  CARD_KINDS,
+  COMMON_FIELD_CHECKS,
+  isCardKind,
+  isPdfFileName,
+  KIND_FIELD_CHECKS,
+  type OriginalFigure,
+} from "../shared/card-record.ts";
 import { countPdfPages } from "./pdf-tools.ts";
 
 /** What a card's body shows first: an image inside the card file, a drawing (<svg> or <canvas>), or something else or nothing. */
@@ -47,6 +56,11 @@ export async function findCardProblem(context: CardContext, leadPicture: LeadPic
     const pageProblem = await findPageProblem(context, record.source as string, record.page as number);
     if (pageProblem !== undefined) return `its card record ${pageProblem}`;
   }
+  if (record.kind === "computed") {
+    if (leadPicture !== "drawing") return "it is a computed card that does not lead with a drawing, an <svg> or a <canvas>";
+    const computedProblem = await findComputedCardProblem(context, record);
+    if (computedProblem !== undefined) return `its card record ${computedProblem}`;
+  }
   if (record.kind === "insight") {
     const missing = (record.restsOn as string[]).filter((cardId) => !context.cardIds.includes(cardId));
     if (missing.length > 0) return `its card record rests on cards that are not on the board: ${missing.join(", ")}`;
@@ -62,6 +76,18 @@ function findCardRecordProblem(record: Record<string, unknown>): string | undefi
     if (!check.hasType(record[field])) return `needs ${field} as a ${check.type}`;
   }
   return undefined;
+}
+
+/** A computed card is computed from data files, so a PDF, which holds a paper, is no input file. */
+async function findComputedCardProblem(context: CardContext, record: Record<string, unknown>): Promise<string | undefined> {
+  for (const inputFile of record.inputFiles as string[]) {
+    if (!context.sourceNames.has(inputFile.normalize("NFC"))) return `names the input file "${inputFile}", which is not a file in the sources folder`;
+    if (isPdfFileName(inputFile)) return `names the input file "${inputFile}", which is a PDF, not a data file`;
+  }
+  const originalFigure = record.originalFigure as OriginalFigure | undefined;
+  if (originalFigure === undefined) return undefined;
+  const pageProblem = await findPageProblem(context, originalFigure.source, originalFigure.page);
+  return pageProblem === undefined ? undefined : `has an original figure that ${pageProblem}`;
 }
 
 async function findPageProblem(context: CardContext, source: string, page: number): Promise<string | undefined> {

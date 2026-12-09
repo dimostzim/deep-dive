@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, mock, test } from "node:test";
@@ -22,12 +22,29 @@ const VERIFICATION_REASON =
   'Antigravity asks you to verify the Google account it is signed in with. Run "agy" in a terminal, follow the link it shows to verify the account, then start the run again.';
 
 let boardFolder: string;
+/** Stands in for the app's data folder, outside the board folder: holds the package cache, Pythons and uv copy. */
+let dataFolder: string;
+let packageCacheFolder: string;
+let pythonsFolder: string;
+let uvPath: string;
 let progress: string[];
 let runs: AgentRun[];
 const connection = new AntigravityConnection(STAND_IN, { stopGraceMs: STOP_GRACE_MS });
 
+/** Parent folder outside temporary folders and system caches, matching where the app keeps its data folder. */
+const TEST_DATA_PARENT = path.join(homedir(), "Library", "Application Support");
+
 beforeEach(async () => {
   boardFolder = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-antigravity-")));
+  await mkdir(TEST_DATA_PARENT, { recursive: true });
+  dataFolder = await realpath(await mkdtemp(path.join(TEST_DATA_PARENT, "deep-dive-test-")));
+  packageCacheFolder = path.join(dataFolder, "package-cache");
+  pythonsFolder = path.join(dataFolder, "python");
+  uvPath = path.join(dataFolder, "uv-0.11.16", "uv");
+  await mkdir(packageCacheFolder);
+  await mkdir(pythonsFolder);
+  await mkdir(path.dirname(uvPath));
+  await writeFile(uvPath, "#!/bin/sh\n", { mode: 0o755 });
   progress = [];
   runs = [];
 });
@@ -36,11 +53,22 @@ afterEach(async () => {
   // A failed assertion must not leave a stand-in that ignores SIGTERM running.
   await Promise.all(runs.map((run) => run.stop()));
   await rm(boardFolder, { recursive: true, force: true });
+  await rm(dataFolder, { recursive: true, force: true });
 });
 
 function startRun(instruction: string, request: Partial<RunRequest> = {}): AgentRun {
   const run = connection.startRun(
-    { boardFolder, instruction, model: "gemini-stand-in", effort: "medium", runLogFile: path.join(boardFolder, "run.jsonl"), ...request },
+    {
+      boardFolder,
+      instruction,
+      model: "gemini-stand-in",
+      effort: "medium",
+      runLogFile: path.join(boardFolder, "run.jsonl"),
+      packageCacheFolder,
+      pythonsFolder,
+      uvPath,
+      ...request,
+    },
     (message) => progress.push(message),
   );
   runs.push(run);
@@ -108,16 +136,76 @@ test("a run starts a fresh session in print mode with the sandbox, web reading a
   for (const flag of ["--continue", "--conversation", "--dangerously-skip-permissions", "--mode", "--add-dir"]) assert.ok(!args.includes(flag), flag);
   const settings = JSON.parse(valuesOf("--settings")[0]!);
   assert.deepEqual(Object.keys(settings), ["permissions"]);
-  assert.deepEqual(settings.permissions.allow, ["read_url(*)"]);
+  assert.deepEqual(settings.permissions.allow, [
+    "read_url(*)",
+    `write_file(${packageCacheFolder})`,
+    `read_file(${pythonsFolder})`,
+    `read_file(${uvPath})`,
+  ]);
   const denied: string[] = settings.permissions.deny;
   const defaultAppData = path.join(homedir(), ".gemini", "antigravity-cli");
-  for (const place of ["/tmp", "/private/tmp", path.join(homedir(), ".cache"), path.join(defaultAppData, "brain"), path.join(defaultAppData, "knowledge")]) {
+  for (const place of [
+    "/tmp",
+    "/private/tmp",
+    tmpdir(),
+    await realpath(tmpdir()),
+    path.join(homedir(), ".cache"),
+    path.join(homedir(), "Library", "Caches"),
+    path.join(defaultAppData, "brain"),
+    path.join(defaultAppData, "knowledge"),
+    pythonsFolder,
+    uvPath,
+  ]) {
     assert.ok(denied.includes(`write_file(${place})`), place);
   }
   assert.ok(!denied.some((rule) => rule.includes(boardFolder)));
+  assert.ok(!denied.includes(`write_file(${packageCacheFolder})`));
   const runLog = await readFile(path.join(boardFolder, "run.jsonl"), "utf8");
   assert.match(runLog, /"event":"result"/);
   assert.match(runLog, /a line that is not JSON/);
+});
+
+test("when uv is a symbolic link, both the link and its target are mounted read-only and denied for writes", async () => {
+  const uvLink = path.join(dataFolder, "bin", "uv");
+  await mkdir(path.dirname(uvLink));
+  await symlink(uvPath, uvLink);
+  await withAppDataDir(undefined, () => startRun("finish", { uvPath: uvLink })).done;
+  const args = await readCallArgs();
+  const settings = JSON.parse(args[args.indexOf("--settings") + 1]!);
+  assert.deepEqual(settings.permissions.allow, [
+    "read_url(*)",
+    `write_file(${packageCacheFolder})`,
+    `read_file(${pythonsFolder})`,
+    `read_file(${uvLink})`,
+    `read_file(${uvPath})`,
+  ]);
+  const denied: string[] = settings.permissions.deny;
+  for (const place of [tmpdir(), await realpath(tmpdir()), "/tmp", "/private/tmp", pythonsFolder, uvLink, uvPath]) {
+    assert.ok(denied.includes(`write_file(${place})`), place);
+  }
+  assert.ok(!denied.includes(`write_file(${packageCacheFolder})`));
+});
+
+test("a run is refused, and Antigravity is not started, when the package cache folder overlaps a denied root", async () => {
+  const linkedToTmp = path.join(dataFolder, "linked-cache");
+  await symlink(boardFolder, linkedToTmp);
+  const overlappingCaches = [
+    path.join(tmpdir(), "deep-dive-cache"),
+    path.join("/tmp", "deep-dive-cache"),
+    path.join(homedir(), ".cache", "deep-dive"),
+    path.join(homedir(), "Library", "Caches", "deep-dive"),
+    homedir(),
+    linkedToTmp,
+    pythonsFolder,
+  ];
+  for (const overlapping of overlappingCaches) {
+    assert.throws(
+      () => withAppDataDir(undefined, () => startRun("finish", { packageCacheFolder: overlapping })),
+      /Antigravity was not started: the package cache folder .+ overlaps .+, which Antigravity keeps closed to writes\./,
+      overlapping,
+    );
+  }
+  assert.equal(existsSync(path.join(boardFolder, "stand-in-call.json")), false);
 });
 
 test("when ANTIGRAVITY_APP_DATA_DIR is set, writes are denied under both ~/.gemini/antigravity-cli and ANTIGRAVITY_APP_DATA_DIR", async (t) => {

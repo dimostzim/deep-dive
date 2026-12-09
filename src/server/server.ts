@@ -21,9 +21,10 @@ import {
   type PromptRequest,
 } from "../shared/api.ts";
 import { BoardNotFound, BoardStore, InvalidBoardRequest, isAgentProgramChoice } from "./board-store.ts";
-import { addCardBridge, CARD_CONTENT_SECURITY_POLICY } from "./card-page.ts";
+import { addCardBridge, addFigureScript, CARD_CONTENT_SECURITY_POLICY } from "./card-page.ts";
 import { writeLineOfOrigin } from "./line-of-origin.ts";
 import { BOARD_CHANGED, RunAlreadyGoing, RunController } from "./run-controller.ts";
+import type { UvSetup } from "./python-environment.ts";
 import { InvalidSettings, SettingsStore } from "./settings-store.ts";
 
 export interface ServerOptions {
@@ -37,6 +38,8 @@ export interface ServerOptions {
   cardCheckIntervalMs: number;
   /** Shows the user a source file at a page, outside the window. */
   openSourcePage(filePath: string, page: number): Promise<void>;
+  /** Where uv is found or put, and the data folder that holds the package cache folder, shared by all boards. */
+  uvSetup: UvSetup;
 }
 
 export interface RunningServer {
@@ -68,7 +71,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
   const store = new BoardStore(options.boardsFolder, { agentProgram: firstAgentProgram!.name, ...firstAgentProgram!.defaultChoice });
   const settings = new SettingsStore(options.settingsFile);
   await store.removeUnfinishedSourceCopies();
-  const runs = new RunController(store, options.agentPrograms, options.cardCheckIntervalMs);
+  const runs = new RunController(store, options.agentPrograms, options.cardCheckIntervalMs, options.uvSetup);
   const server = createServer();
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const host = `127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -129,7 +132,8 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       runs.events.emit(BOARD_CHANGED, boardId);
       return sendJson(response, await readBoard(boardId));
     }
-    // The button of an enlarged extracted card: the source at the page its card record names.
+    // The button of an enlarged extracted card, or of a computed card that recreates a figure: the source at
+    // the page its card record names.
     if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "source-page") {
       const { filePath, page } = await store.readSourcePage(boardId, cardId);
       await options.openSourcePage(filePath, page);
@@ -181,13 +185,14 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     if (parts.length === 4 && item === "events") return sendBoardEvents(request, response, boardId);
     if (parts.length === 5 && item === "cards" && cardId !== undefined) {
       const cardHtml = await store.readCardHtml(boardId, cardId);
+      const isComputed = (await store.readCardRecord(boardId, cardId)).kind === "computed";
       response.writeHead(200, {
         "Content-Type": "text/html; charset=utf-8",
         "Content-Security-Policy": CARD_CONTENT_SECURITY_POLICY,
         "X-Content-Type-Options": "nosniff",
         "Cache-Control": "no-store",
       });
-      response.end(addCardBridge(cardHtml));
+      response.end(addCardBridge(isComputed ? addFigureScript(cardHtml) : cardHtml));
       return;
     }
     if (parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "record") {

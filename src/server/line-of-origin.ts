@@ -1,11 +1,11 @@
 // The one line of origin that the enlarged card shows, taken from the card record.
 
-import { readCardRecordFields, type CardRecordFields } from "../shared/card-record.ts";
+import { nameFigure, readCardRecordFields, type CardRecordFields } from "../shared/card-record.ts";
 
 /**
  * Returns where the card came from, by its card kind: the figure, source and page of an extracted card,
- * the data files of a computed card, the number of cards an insight card rests on, and the link or
- * reason of a suggestion card. A card record that lacks these says who made the card instead.
+ * the data files of a computed card and the figure it recreates, the number of cards an insight card rests
+ * on, and the link or reason of a suggestion card. A card record that lacks these says who made the card instead.
  */
 export function writeLineOfOrigin(record: Record<string, unknown>): string {
   const fields = readCardRecordFields(record);
@@ -18,10 +18,15 @@ export function writeLineOfOrigin(record: Record<string, unknown>): string {
 
 function findOriginParts(fields: CardRecordFields): string[] {
   switch (fields.kind) {
-    case "extracted":
-      return [fields.figure, fields.source, fields.page === undefined ? undefined : `page ${fields.page}`].filter((part) => part !== undefined);
-    case "computed":
-      return fields.inputFiles === undefined || fields.inputFiles.length === 0 ? [] : [`Computed from ${fields.inputFiles.join(", ")}`];
+    case "extracted": {
+      const figure = nameFigure(fields);
+      return figure === "" ? [] : [figure];
+    }
+    case "computed": {
+      if (fields.inputFiles === undefined) return [];
+      const computedFrom = `Computed from ${fields.inputFiles.join(", ")}`;
+      return [fields.originalFigure === undefined ? computedFrom : `${computedFrom}, recreating ${nameFigure(fields.originalFigure)}`];
+    }
     case "insight": {
       const cardCount = new Set(fields.restsOn).size;
       return cardCount === 0 ? [] : [`Rests on ${cardCount} ${cardCount === 1 ? "card" : "cards"}`];

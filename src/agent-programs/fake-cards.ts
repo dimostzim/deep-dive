@@ -5,7 +5,7 @@ import { FAKE_AGENT_PROGRAM_NAME, FAKE_MODEL, type FakeCard } from "./fake-agent
 
 const RECORD_BASE = { agentProgram: FAKE_AGENT_PROGRAM_NAME, model: FAKE_MODEL.name, date: "2026-12-08" };
 
-function cardHtml(width: number, title: string, figure: string, text: string, script = ""): string {
+function cardHtml(width: number, title: string, figure: string, text: string): string {
   return `<!doctype html>
 <html>
 <head>
@@ -18,7 +18,6 @@ function cardHtml(width: number, title: string, figure: string, text: string, sc
 <div class="figure">${figure}</div>
 <h1>${title}</h1>
 <p>${text}</p>
-${script}
 </body>
 </html>
 `;
@@ -39,25 +38,12 @@ const GROWTH_FIGURE = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 
 const DOUBLING_FIGURE = `<svg viewBox="0 0 480 150" role="img" aria-label="Doubling time per strain">
 <g stroke="#000" stroke-width="1" fill="none"><path d="M40 10 V120 H470"/></g>
 <g font-size="7" fill="#000"><text x="255" y="140" text-anchor="middle">Strain</text>
-<text transform="translate(14 65) rotate(-90)" text-anchor="middle">Doubling time (min)</text></g>
-<g class="bars">
-<rect x="80" y="50" width="70" height="70" fill="#0072b2" data-label="Strain A: 42 min"/>
-<rect x="215" y="35" width="70" height="85" fill="#e69f00" data-label="Strain B: 51 min"/>
-<rect x="350" y="20" width="70" height="100" fill="#009e73" data-label="Strain C: 60 min"/></g></svg>
-<div id="tip" style="position:absolute;display:none;padding:2px 6px;border-radius:4px;background:#000;color:#fff;font-size:11px"></div>`;
-
-const DOUBLING_SCRIPT = `<script>
-const tip = document.getElementById("tip");
-for (const bar of document.querySelectorAll(".bars rect")) {
-  bar.addEventListener("mousemove", (event) => {
-    tip.textContent = bar.dataset.label;
-    tip.style.display = "block";
-    tip.style.left = event.offsetX + 12 + "px";
-    tip.style.top = event.offsetY - 4 + "px";
-  });
-  bar.addEventListener("mouseleave", () => { tip.style.display = "none"; });
-}
-</script>`;
+<text transform="translate(14 65) rotate(-90)" text-anchor="middle">Doubling time (min)</text>
+<text x="115" y="46" text-anchor="middle">42</text><text x="250" y="31" text-anchor="middle">51</text><text x="385" y="16" text-anchor="middle">60</text></g>
+<g>
+<rect x="80" y="50" width="70" height="70" fill="#0072b2" data-tip="Strain A: 42 min"/>
+<rect x="215" y="35" width="70" height="85" fill="#e69f00" data-tip="Strain B: 51 min"/>
+<rect x="350" y="20" width="70" height="100" fill="#009e73" data-tip="Strain C: 60 min"/></g></svg>`;
 
 const INSIGHT_FIGURE = `<svg viewBox="0 0 240 90" role="img" aria-label="Two cards this insight rests on">
 <rect x="10" y="10" width="100" height="70" fill="none" stroke="#000"/>
@@ -98,8 +84,7 @@ export const FIXED_CARDS: FakeCard[] = [
       2,
       "Doubling time per strain",
       DOUBLING_FIGURE,
-      "Computed from the growth table. Hover a bar to read its value.",
-      DOUBLING_SCRIPT,
+      "Computed from the growth table.",
     ),
     record: {
       ...RECORD_BASE,

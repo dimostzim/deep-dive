@@ -3,28 +3,35 @@
 // has its own boards folder and server.
 
 import assert from "node:assert/strict";
-import fsPromises, { appendFile, chmod, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
-import { request as httpRequest } from "node:http";
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import fsPromises, { appendFile, chmod, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { createServer, request as httpRequest, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { syncBuiltinESMExports } from "node:module";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, mock, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { AgentProgramUnavailable, type AgentModel, type AgentProgram, type RunRequest } from "../src/agent-programs/agent-program.ts";
 import { ANTIGRAVITY_DEFAULT_CHOICE, AntigravityConnection } from "../src/agent-programs/antigravity.ts";
 import { CLAUDE_CODE_DEFAULT_CHOICE, ClaudeCodeConnection } from "../src/agent-programs/claude-code.ts";
 import { CODEX_DEFAULT_CHOICE, CodexConnection } from "../src/agent-programs/codex.ts";
 import { FakeAgentProgram, type FakeCard, type FakePause } from "../src/agent-programs/fake-agent-program.ts";
 import { FIXED_CARDS } from "../src/agent-programs/fake-cards.ts";
-import type { UnreadSource } from "../src/server/board-store.ts";
+import type { FailedAnalysis, UnreadSource } from "../src/server/board-store.ts";
+import type { UvDownload } from "../src/server/python-environment.ts";
 import type { CardRecord } from "../src/shared/card-record.ts";
-import { writeStandInVariant } from "./stand-in-helpers.ts";
+import { countProcessesRunning, writeStandInVariant } from "./stand-in-helpers.ts";
 import { TOKEN_MARKER } from "./stand-in-links.ts";
 import { TINY_PAPER_PAGE_COUNT, writeTinyPaper } from "./tiny-paper.ts";
 import { startServer, type RunningServer } from "../src/server/server.ts";
 import type { AgentProgramReport, BoardReport, BoardSummary, CardAction, CardRecordReport, CardView, CreateBoardRequest } from "../src/shared/api.ts";
 
 const RENDERER_FOLDER = fileURLToPath(new URL("../src/renderer", import.meta.url));
+// Holds a program named uv that only prints and records what it was given, so that no test needs uv.
+const STAND_IN_UV_FOLDER = fileURLToPath(new URL("stand-in-uv", import.meta.url));
 // Short, so that a card that is finished during a run reaches the test without a noticeable wait.
 const CARD_CHECK_INTERVAL_MS = 5;
 
@@ -160,24 +167,45 @@ class App {
   readonly serverAgentPrograms: AgentProgram[];
   /** The source files and pages the server opened for the user, oldest first. */
   readonly openedSourcePages: [string, number][] = [];
+  /** The folders the server searches for uv from its next start on. */
+  uvFolders = [STAND_IN_UV_FOLDER];
+  /** Where the server downloads uv from when it finds none, from its next start on; by default an address that answers nothing. */
+  uvDownload: UvDownload = { version: "0.0.0-test", url: "http://127.0.0.1:9/uv.tar.gz", sha256: "0".repeat(64), archiveMember: "uv-test/uv", timeoutMs: 1000 };
+  /** The app's data folder, whose name holds characters that a shell would read as its own. */
+  readonly dataFolder: string;
+  /** Parent folder created outside tmpdir() for Antigravity tests, removed when the app stops. */
+  private readonly extraDataRoot: string | undefined;
+  readonly packageCacheFolder: string;
   server: RunningServer | undefined;
 
-  constructor(folder: string, pause: FakePause | undefined, serverAgentPrograms: AgentProgram[] | undefined) {
+  constructor(folder: string, pause: FakePause | undefined, serverAgentPrograms: AgentProgram[] | undefined, extraDataRoot?: string) {
     this.folder = folder;
+    this.extraDataRoot = extraDataRoot;
     this.agentProgram = new FakeAgentProgram(CARDS, pause);
     this.serverAgentPrograms = serverAgentPrograms ?? [this.agentProgram];
     this.boardsFolder = path.join(folder, "boards");
     this.settingsFile = path.join(folder, "settings.json");
+    this.dataFolder = path.join(extraDataRoot ?? folder, `data, $USER's "copy"`);
+    this.packageCacheFolder = path.join(this.dataFolder, "package-cache");
     this.droppedFiles = [path.join(folder, "dropped", "paper.pdf"), path.join(folder, "dropped", "growth.csv")];
   }
 
   /**
    * Starts the app; with `pause`, the fake agent program awaits it after each card file and card record,
    * and with `serverAgentPrograms` the server runs these agent programs instead of the fake one.
+   * When Antigravity is among `serverAgentPrograms`, its data folder is placed outside tmpdir() (unless
+   * `keepDataInTmpdir` is set) because Antigravity refuses a package cache folder overlapping a denied root.
    */
-  static async start(pause?: FakePause, serverAgentPrograms?: AgentProgram[]): Promise<App> {
-    const app = new App(await mkdtemp(path.join(tmpdir(), "deep-dive-test-")), pause, serverAgentPrograms);
+  static async start(pause?: FakePause, serverAgentPrograms?: AgentProgram[], { keepDataInTmpdir = false } = {}): Promise<App> {
+    let extraDataRoot: string | undefined;
+    if (!keepDataInTmpdir && serverAgentPrograms?.some((program) => program instanceof AntigravityConnection)) {
+      const parent = path.join(homedir(), "Library", "Application Support");
+      await mkdir(parent, { recursive: true });
+      extraDataRoot = await mkdtemp(path.join(parent, "deep-dive-test-"));
+    }
+    const app = new App(await mkdtemp(path.join(tmpdir(), "deep-dive-test-")), pause, serverAgentPrograms, extraDataRoot);
     await mkdir(app.boardsFolder);
+    await mkdir(app.dataFolder);
     await mkdir(path.dirname(app.droppedFiles[0]!));
     await writeFile(app.droppedFiles[0]!, "%PDF-1.4 fake");
     await writeFile(app.droppedFiles[1]!, "strain,od\nA,0.4\n");
@@ -192,6 +220,7 @@ class App {
       rendererFolder: RENDERER_FOLDER,
       agentPrograms: this.serverAgentPrograms,
       cardCheckIntervalMs: CARD_CHECK_INTERVAL_MS,
+      uvSetup: { uvFolders: this.uvFolders, dataFolder: this.dataFolder, uvDownload: this.uvDownload },
       openSourcePage: async (filePath, page) => {
         this.openedSourcePages.push([filePath, page]);
       },
@@ -206,6 +235,7 @@ class App {
   async stop(): Promise<void> {
     await this.server?.close();
     await rm(this.folder, { recursive: true, force: true });
+    if (this.extraDataRoot !== undefined) await rm(this.extraDataRoot, { recursive: true, force: true });
   }
 
   request(urlPath: string, init: RequestInit = {}): Promise<Response> {
@@ -458,6 +488,17 @@ describe("server with the fake agent program", () => {
   const PNG_DATA_URL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
   const EXTRACTED_RECORD: CardRecord = { ...RECORD, kind: "extracted", source: "tiny-paper.pdf", page: TINY_PAPER_PAGE_COUNT, figure: "Table 1" };
   const CROP = `<div class="figure"><img src="${PNG_DATA_URL}" alt="Table 1"></div>`;
+  const COMPUTED_RECORD: CardRecord = {
+    kind: "computed",
+    agentProgram: RECORD.agentProgram,
+    model: RECORD.model,
+    date: RECORD.date,
+    followUpQuestion: RECORD.followUpQuestion,
+    code: "print(42)",
+    inputFiles: ["growth.csv"],
+    packageVersions: { python: "3.15.2" },
+  };
+  const RECREATED_RECORD: CardRecord = { ...COMPUTED_RECORD, originalFigure: { source: "tiny-paper.pdf", page: 1, figure: "Figure 1" } };
   // "Müller 2020.pdf" with a separate combining accent, as many Mac programs write names, and with the composed letter.
   const DECOMPOSED_NAME = "Mu\u0308ller 2020.pdf";
   const COMPOSED_NAME = "M\u00fcller 2020.pdf";
@@ -481,6 +522,19 @@ describe("server with the fake agent program", () => {
     { description: "an insight card that rests on no card", body: "<svg></svg>", record: { ...RECORD, restsOn: [] }, isShown: false },
     { description: "an insight card that rests on a card that is not on the board", body: "<svg></svg>", record: { ...RECORD, restsOn: ["no-such-card"] }, isShown: false },
     { description: "an insight card that rests on an empty id", body: "<svg></svg>", record: { ...RECORD, restsOn: [""] }, isShown: false },
+    { description: "a computed card that leads with an svg and names a data file among the sources", body: '<div class="figure"><svg viewBox="0 0 10 10"></svg></div>', record: COMPUTED_RECORD, isShown: true },
+    { description: "a computed card that names no input file", body: "<svg></svg>", record: { ...COMPUTED_RECORD, inputFiles: [] }, isShown: false },
+    { description: "a computed card whose input file is not in the sources folder", body: "<svg></svg>", record: { ...COMPUTED_RECORD, inputFiles: ["other.csv"] }, isShown: false },
+    { description: "a computed card whose input file is a PDF", body: "<svg></svg>", record: { ...COMPUTED_RECORD, inputFiles: ["tiny-paper.pdf"] }, isShown: false },
+    { description: "a computed card without package versions", body: "<svg></svg>", record: { ...COMPUTED_RECORD, packageVersions: undefined }, isShown: false },
+    { description: "a computed card with an empty map of package versions", body: "<svg></svg>", record: { ...COMPUTED_RECORD, packageVersions: {} }, isShown: false },
+    { description: "a computed card whose package versions name a blank package", body: "<svg></svg>", record: { ...COMPUTED_RECORD, packageVersions: { " ": "1.0" } }, isShown: false },
+    { description: "a computed card that leads with an image of a plot instead of a drawing", body: CROP, record: COMPUTED_RECORD, isShown: false },
+    { description: "a computed card that leads with an empty element for a plotting library", body: '<div id="plot"></div><script>draw();</script>', record: COMPUTED_RECORD, isShown: false },
+    { description: "a computed card that recreates a figure on a page of a PDF source", body: "<svg></svg>", record: RECREATED_RECORD, isShown: true },
+    { description: "a computed card whose original figure has no page", body: "<svg></svg>", record: { ...RECREATED_RECORD, originalFigure: { source: "tiny-paper.pdf", figure: "Figure 1" } }, isShown: false },
+    { description: "a computed card whose original figure is on a page that does not exist", body: "<svg></svg>", record: { ...RECREATED_RECORD, originalFigure: { source: "tiny-paper.pdf", page: TINY_PAPER_PAGE_COUNT + 1, figure: "Figure 1" } }, isShown: false },
+    { description: "a computed card whose original figure is in a source that is not a PDF", body: "<svg></svg>", record: { ...RECREATED_RECORD, originalFigure: { source: "growth.csv", page: 1, figure: "Figure 1" } }, isShown: false },
     { description: "an extracted card that leads with a drawing instead of its crop", body: "<svg></svg>", record: EXTRACTED_RECORD, isShown: false },
     { description: "an extracted card whose card record has no page", body: CROP, record: { ...EXTRACTED_RECORD, page: undefined }, isShown: false },
     { description: "an extracted card that points at a page that does not exist in its source", body: CROP, record: { ...EXTRACTED_RECORD, page: TINY_PAPER_PAGE_COUNT + 1 }, isShown: false },
@@ -815,7 +869,7 @@ describe("server with the fake agent program", () => {
     await mkdir(blocker);
     assert.equal((await app.startRun(board.id)).status, 500);
     const refused = await app.readBoard(board.id);
-    assert.match(refused.endOfRunMessage ?? "", /^The run failed: EISDIR/);
+    assert.match(refused.endOfRunMessage ?? "", /^The run failed: ".*cards-before-last-run\.json\.app-tmp" is a folder in the place of a file the app writes, so ".*cards-before-last-run\.json" is not written\.$/);
     assert.deepEqual(refused, { ...board, run: null, endOfRunMessage: refused.endOfRunMessage });
     await rm(blocker, { recursive: true });
     const next = await app.updateBoard(board.id);
@@ -1080,6 +1134,458 @@ describe("server with the fake agent program", () => {
     assert.equal((await app.readBoard(board.id)).endOfRunMessage, failed.endOfRunMessage);
   });
 
+  // A board name that a shell would read as its own: a leading dash, a comma, a variable, quotes and spaces.
+  const ODD_BOARD_NAME = `-Tiny, $USER's "board"`;
+  // Variables of the shell that started the app, which must not steer uv or Python in a run.
+  const OUTSIDE_VARIABLES = {
+    VIRTUAL_ENV: "/elsewhere/env",
+    CONDA_PREFIX: "/elsewhere/conda",
+    PYTHONPATH: "/elsewhere/lib",
+    PYTHONHOME: "/elsewhere",
+    XDG_CONFIG_HOME: "/elsewhere/config",
+    UV_INDEX_URL: "https://packages.example.org/simple",
+  };
+
+  /** Runs one of the board's commands, with the variables of an outside shell and a proxy, and returns what it printed and its exit code. */
+  async function runBoardCommand(boardFolder: string, command: "uv" | "python", args: string[]): Promise<{ lines: string[]; stderr: string; code: number }> {
+    const env = { ...process.env, ...OUTSIDE_VARIABLES, HTTPS_PROXY: "http://proxy.example.org:80" };
+    return new Promise((resolve) => {
+      execFile(path.join(boardFolder, "python", command), args, { cwd: boardFolder, env }, (error, stdout, stderr) =>
+        resolve({ lines: stdout.trimEnd().split("\n"), stderr, code: error === null ? 0 : (error.code as number) }));
+    });
+  }
+
+  test("the board's uv command works on the board's Python environment only, with the package cache folder, and without outside settings", async () => {
+    const board = await app.createBoardAndRun(ODD_BOARD_NAME);
+    const boardFolder = await realpath(path.join(app.boardsFolder, board.id));
+    const pythonFolder = path.join(boardFolder, "python");
+    const cacheFolder = await realpath(app.packageCacheFolder);
+    const settings = [
+      `HOME=${pythonFolder}/tmp`,
+      `TMPDIR=${pythonFolder}/tmp`,
+      ...["VIRTUAL_ENV=", "CONDA_PREFIX=", "PYTHONPATH=", "PYTHONHOME=", "XDG_CONFIG_HOME=", "UV_INDEX_URL="],
+      `UV_CACHE_DIR=${path.join(app.packageCacheFolder, "uv")}`,
+      `UV_PYTHON_INSTALL_DIR=${path.join(app.dataFolder, "python")}`,
+      "UV_PYTHON_DOWNLOADS=never",
+      ...["UV_NO_CONFIG=1", "UV_MANAGED_PYTHON=1", "UV_LINK_MODE=clone", "HTTPS_PROXY=http://proxy.example.org:80"],
+    ];
+    assert.ok((await stat(cacheFolder)).isDirectory());
+    assert.deepEqual(await runBoardCommand(boardFolder, "uv", ["venv"]), {
+      lines: [...settings, "venv", `${pythonFolder}/env`, "--python", "3.12"], stderr: "", code: 0,
+    });
+    assert.deepEqual((await runBoardCommand(boardFolder, "uv", ["venv", "--clear"])).lines.slice(settings.length), ["venv", "--clear", `${pythonFolder}/env`, "--python", "3.12"]);
+    assert.deepEqual((await runBoardCommand(boardFolder, "uv", ["pip", "install", "numpy"])).lines.slice(settings.length), [
+      "pip", "install", "--python", `${pythonFolder}/env/bin/python`, "numpy",
+    ]);
+    const python = await runBoardCommand(boardFolder, "python", ["-m", "pytest"]);
+    assert.deepEqual(python.lines, [`HOME=${pythonFolder}/tmp`, `TMPDIR=${pythonFolder}/tmp`, ...settings.slice(2, 7), "HTTPS_PROXY=http://proxy.example.org:80", "-m", "pytest"]);
+  });
+
+  const refusedUvCalls: string[][] = [
+    ["venv", "/elsewhere/env"],
+    ["venv", "--python", "3.14"],
+    ["pip", "install", "--system", "numpy"],
+    ["pip", "install", "--user", "numpy"],
+    ["pip", "install", "--python", "/usr/bin/python3", "numpy"],
+    ["pip", "install", "-p3.13", "numpy"],
+    ["pip", "install", "--target", "/elsewhere", "numpy"],
+    ["pip", "install", "--prefix=/elsewhere", "numpy"],
+    ["pip", "install", "--break-system-packages", "numpy"],
+    ["pip", "install", "--link-mode=symlink", "numpy"],
+    ["pip", "install", "--cache-dir", "/elsewhere", "numpy"],
+    ["pip", "install", "-qt", "/elsewhere", "six"],
+    ["pip", "install", "-vt", "/elsewhere", "six"],
+    ["pip", "uninstall", "-qt", "/elsewhere", "six"],
+    ["pip", "install", "-qp", "/usr/bin/python3", "six"],
+    ["pip", "install", "--directory", "/elsewhere", "six"],
+    ["pip", "install", "--project=/elsewhere", "six"],
+    ["pip", "sync", "requirements.txt"],
+    ["tool", "install", "ruff"],
+    ["python", "install", "3.13"],
+    ["cache", "clean"],
+    ["run", "script.py"],
+  ];
+  for (const args of refusedUvCalls) {
+    test(`the board's uv command refuses "uv ${args.join(" ")}" and does not run uv`, async () => {
+      const board = await app.createBoardAndRun("Refused");
+      const boardFolder = path.join(app.boardsFolder, board.id);
+      const { stderr, code } = await runBoardCommand(boardFolder, "uv", args);
+      assert.equal(code, 2);
+      assert.match(stderr, /^The board's uv command /);
+      assert.deepEqual(await readUvCalls(board.id), []);
+    });
+  }
+
+  test("the board's uv command passes on what follows -- as packages, and short options written one by one", async () => {
+    const board = await app.createBoardAndRun("Allowed");
+    const boardFolder = await realpath(path.join(app.boardsFolder, board.id));
+    const { lines, code } = await runBoardCommand(boardFolder, "uv", ["pip", "install", "-q", "-r", "requirements.txt", "--", "-t"]);
+    assert.equal(code, 0);
+    assert.deepEqual(lines.slice(lines.indexOf("pip")), ["pip", "install", "--python", `${boardFolder}/python/env/bin/python`, "-q", "-r", "requirements.txt", "--", "-t"]);
+  });
+
+  for (const linked of ["env", "tmp"]) {
+    test(`both board commands refuse to run when python/${linked} is a link, and uv does not run`, async () => {
+      const board = await app.createBoardAndRun("Linked " + linked);
+      const boardFolder = path.join(app.boardsFolder, board.id);
+      const elsewhere = await mkdtemp(path.join(app.folder, "elsewhere-"));
+      await rm(path.join(boardFolder, "python", linked), { recursive: true, force: true });
+      await symlink(elsewhere, path.join(boardFolder, "python", linked));
+      for (const [command, args] of [["uv", ["pip", "install", "six"]], ["python", ["-c", "print(1)"]]] as const) {
+        const { stderr, code } = await runBoardCommand(boardFolder, command, [...args]);
+        assert.equal(code, 2);
+        assert.match(stderr, /does not run: python\/env or python\/tmp is a link/);
+      }
+      assert.deepEqual(await readdir(elsewhere), []);
+    });
+  }
+
+  test("before the agent program starts, the app installs Python 3.12 into its own Pythons folder, which no run may write", async () => {
+    const board = await app.createBoardAndRun("Python");
+    const pythonsFolder = path.join(app.dataFolder, "python");
+    const calls = (await readFile(path.join(pythonsFolder, "stand-in-uv-calls.txt"), "utf8")).trim().split("\n");
+    assert.deepEqual([...new Set(calls)], ["python install 3.12 --no-bin"]);
+    assert.ok(board.endOfRunMessage === null);
+  });
+
+  test("the first run makes the app's data folder when it does not exist yet", async () => {
+    await rm(app.dataFolder, { recursive: true });
+    const board = await app.createBoardAndRun("No data folder");
+    assert.equal(board.endOfRunMessage, null);
+    assert.ok((await stat(app.packageCacheFolder)).isDirectory());
+  });
+
+  test("a double quote in a board name becomes a dash in its folder name, and the name keeps it", async () => {
+    const board = await app.createBoardAndRun(`The "best" targets`);
+    assert.equal(board.id, "The -best- targets");
+    assert.equal(JSON.parse(await readFile(path.join(app.boardsFolder, board.id, "board.json"), "utf8")).name, `The "best" targets`);
+  });
+
+  test("a uv on the PATH that cannot be run or is older than 0.8.0 is passed over", async () => {
+    const notRunnable = await mkdtemp(path.join(app.folder, "not-runnable-"));
+    await writeFile(path.join(notRunnable, "uv"), "#!/bin/sh\necho uv 0.11.16\n", { mode: 0o644 });
+    const tooOld = await mkdtemp(path.join(app.folder, "too-old-"));
+    await writeFile(path.join(tooOld, "uv"), "#!/bin/sh\necho uv 0.7.9\n", { mode: 0o755 });
+    app.uvFolders = [notRunnable, tooOld, STAND_IN_UV_FOLDER];
+    await app.restart();
+    const board = await app.createBoardAndRun("Passed over");
+    assert.equal(board.endOfRunMessage, null);
+    assert.match(await readFile(path.join(app.boardsFolder, board.id, "python", "uv"), "utf8"), /stand-in-uv\/uv'$/m);
+  });
+
+  test("the board's commands work when the shell's temporary folder, /tmp and the home folder cannot be written", async () => {
+    const board = await app.createBoardAndRun(ODD_BOARD_NAME);
+    const boardFolder = await realpath(path.join(app.boardsFolder, board.id));
+    const closedFolder = await realpath(await mkdtemp(path.join(app.folder, "closed-")));
+    const profile = `(version 1) (allow default) (deny file-write* (require-not (require-any (subpath (param "BOARD")) (subpath "/dev"))))`;
+    const run = (command: string, args: string[]) =>
+      promisify(execFile)("/usr/bin/sandbox-exec", ["-p", profile, "-D", `BOARD=${boardFolder}`, path.join(boardFolder, "python", command), ...args], {
+        cwd: boardFolder,
+        env: { ...process.env, TMPDIR: closedFolder, HOME: closedFolder },
+      });
+    // The sandbox does close these folders.
+    await assert.rejects(promisify(execFile)("/usr/bin/sandbox-exec", ["-p", profile, "-D", `BOARD=${boardFolder}`, "/usr/bin/touch", "/tmp/deep-dive-closed", `${closedFolder}/x`]));
+    await run("uv", ["venv"]);
+    await run("uv", ["pip", "install", "numpy"]);
+    assert.ok((await run("python", ["-c", "print(1)"])).stdout.includes(`TMPDIR=${boardFolder}/python/tmp`));
+    assert.deepEqual(await readdir(closedFolder), []);
+  });
+
+  test("a link that a run left in place of the board's uv command is replaced, and the file it pointed at is kept", async () => {
+    const board = await app.createBoardAndRun("Planted link");
+    const boardFolder = path.join(app.boardsFolder, board.id);
+    const outsideFile = path.join(app.folder, "outside.txt");
+    await writeFile(outsideFile, "the user's file\n");
+    await rm(path.join(boardFolder, "python", "uv"));
+    await symlink(outsideFile, path.join(boardFolder, "python", "uv"));
+    await symlink(outsideFile, path.join(boardFolder, "python", "uv.app-tmp"));
+    await rm(path.join(boardFolder, "cards-before-last-run.json"));
+    await symlink(outsideFile, path.join(boardFolder, "cards-before-last-run.json"));
+    await symlink(outsideFile, path.join(boardFolder, "cards-before-last-run.json.app-tmp"));
+    assert.equal((await app.updateBoard(board.id)).endOfRunMessage, null);
+    assert.equal(await readFile(outsideFile, "utf8"), "the user's file\n");
+    assert.ok((await fsPromises.lstat(path.join(boardFolder, "python", "uv"))).isFile());
+    assert.ok((await fsPromises.lstat(path.join(boardFolder, "cards-before-last-run.json"))).isFile());
+  });
+
+  test("a run whose board holds a link in place of its python folder fails at its start and writes nothing through the link", async () => {
+    const board = await app.createBoardAndRun("Planted folder");
+    const boardFolder = path.join(app.boardsFolder, board.id);
+    const outsideFolder = await mkdtemp(path.join(app.folder, "outside-"));
+    await rm(path.join(boardFolder, "python"), { recursive: true });
+    await symlink(outsideFolder, path.join(boardFolder, "python"));
+    const ended = await app.updateBoard(board.id);
+    assert.match(ended.endOfRunMessage ?? "", /^The run failed: ".*python" is not a folder but a link or a file, so it is not used\.$/);
+    assert.deepEqual(await readdir(outsideFolder), []);
+  });
+
+  test("a run fails at its start, with the reason, when uv is neither found nor downloaded, and starts no agent program", async () => {
+    app.uvFolders = [path.join(app.folder, "no-uv-here")];
+    await app.restart();
+    const runCount = countRuns(app.agentProgram);
+    const board = await app.createBoardAndRun("No uv");
+    assert.match(
+      board.endOfRunMessage ?? "",
+      /^The run failed: uv was not found, and downloading uv 0\.0\.0-test from http:\/\/127\.0\.0\.1:9\/uv\.tar\.gz failed: .+\. Installing it with `brew install uv` also works\.$/,
+    );
+    assert.equal(runCount(), 0);
+    assert.deepEqual(board.cards, []);
+  });
+
+  test("a folder named uv on the PATH is not taken for uv", async () => {
+    const folderWithFolder = path.join(app.folder, "folder-with-folder");
+    await mkdir(path.join(folderWithFolder, "uv"), { recursive: true });
+    app.uvFolders = [folderWithFolder, STAND_IN_UV_FOLDER];
+    await app.restart();
+    const board = await app.createBoardAndRun("Folder named uv");
+    assert.equal(board.endOfRunMessage, null);
+    assert.match(await readFile(path.join(app.boardsFolder, board.id, "python", "uv"), "utf8"), /stand-in-uv\/uv'$/m);
+  });
+
+  describe("when no uv is found, the app downloads its own copy", () => {
+    let server: Server;
+    let requestCount: number;
+    let archive: Buffer;
+    let answers: boolean;
+
+    beforeEach(async () => {
+      // An archive like uv's own release, holding the stand-in uv.
+      const archiveFolder = await mkdtemp(path.join(app.folder, "archive-"));
+      await mkdir(path.join(archiveFolder, "uv-test"));
+      await fsPromises.copyFile(path.join(STAND_IN_UV_FOLDER, "uv"), path.join(archiveFolder, "uv-test", "uv"));
+      // Mode 644 in the archive checks that installUv sets the executable bit after verifying the checksum.
+      await chmod(path.join(archiveFolder, "uv-test", "uv"), 0o644);
+      await promisify(execFile)("/usr/bin/tar", ["-czf", path.join(archiveFolder, "uv.tar.gz"), "-C", archiveFolder, "uv-test"]);
+      archive = await readFile(path.join(archiveFolder, "uv.tar.gz"));
+      requestCount = 0;
+      answers = true;
+      server = createServer((request, response) => {
+        requestCount++;
+        if (answers) response.end(archive);
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      app.uvFolders = [path.join(app.folder, "no-uv-here")];
+      app.uvDownload = {
+        version: "0.0.0-test",
+        url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/uv.tar.gz`,
+        sha256: createHash("sha256").update(archive).digest("hex"),
+        archiveMember: "uv-test/uv",
+        timeoutMs: 300,
+      };
+    });
+
+    afterEach(async () => {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    });
+
+    const copyPath = () => path.join(app.dataFolder, "uv-0.0.0-test", "uv");
+
+    test("a download with the pinned checksum becomes the app's copy of uv, which later runs use without downloading again", async () => {
+      await app.restart();
+      const board = await app.createBoardAndRun("Download");
+      assert.equal(board.endOfRunMessage, null);
+      assert.ok((await stat(copyPath())).mode & 0o100);
+      assert.ok((await readFile(path.join(app.boardsFolder, board.id, "python", "uv"), "utf8")).includes(`uv-0.0.0-test/uv'`));
+      await app.updateBoard(board.id);
+      assert.equal(requestCount, 1);
+      assert.deepEqual((await readdir(app.dataFolder)).filter((name) => name.startsWith(".")), []);
+    });
+
+    test("a download with another checksum is never made executable or run, and the run fails at its start", async () => {
+      app.uvDownload = { ...app.uvDownload, sha256: "1".repeat(64) };
+      await app.restart();
+      const runCount = countRuns(app.agentProgram);
+      const board = await app.createBoardAndRun("Wrong checksum");
+      assert.equal(
+        board.endOfRunMessage,
+        `The run failed: uv was not found, and downloading uv 0.0.0-test from ${app.uvDownload.url} failed: the download does not have the expected SHA-256. Installing it with \`brew install uv\` also works.`,
+      );
+      assert.equal(runCount(), 0);
+      await assert.rejects(stat(copyPath()));
+      assert.deepEqual((await readdir(app.dataFolder)).filter((name) => name !== "package-cache"), []);
+    });
+
+    /** Starts a run on a new board and waits until its status line says that it downloads uv. */
+    async function startDownloadingRun(name: string): Promise<string> {
+      const created = await app.createBoard({ name, sourcePaths: app.droppedFiles, interestLine: "" });
+      assert.equal(created.status, 201);
+      const boardId = ((await created.json()) as BoardReport).id;
+      while (!(await app.readBoard(boardId)).run?.progress.startsWith("Downloading uv")) await new Promise((resolve) => setTimeout(resolve, 10));
+      return boardId;
+    }
+
+    test("Stop ends a run that waits for a download of uv that gets no answer, and so does closing the app", async () => {
+      answers = false;
+      app.uvDownload = { ...app.uvDownload, timeoutMs: 60_000 };
+      await app.restart();
+      const boardId = await startDownloadingRun("Stop during download");
+      let startedAt = Date.now();
+      const stopped = await app.stopRun(boardId);
+      assert.ok(Date.now() - startedAt < 3000, `the stop took ${Date.now() - startedAt} ms`);
+      assert.equal((await app.waitForRunEnd(boardId)).endOfRunMessage, null);
+      assert.equal(stopped.cards.length, 0);
+      await startDownloadingRun("Close during download");
+      assert.equal(requestCount, 2);
+      startedAt = Date.now();
+      await app.server!.close();
+      app.server = undefined;
+      assert.ok(Date.now() - startedAt < 3000, `closing took ${Date.now() - startedAt} ms`);
+    });
+
+    test("a folder in the place of the app's copy of uv fails the run at its start with a plain reason", async () => {
+      await mkdir(path.join(app.dataFolder, "uv-0.0.0-test", "uv"), { recursive: true });
+      await app.restart();
+      const board = await app.createBoardAndRun("Folder in the way");
+      assert.match(board.endOfRunMessage ?? "", /is a folder or a link, so the program cannot be put there\. Installing it with `brew install uv` also works\.$/);
+    });
+
+    test("a download that gets no answer fails the run at its start after the time limit", async () => {
+      answers = false;
+      await app.restart();
+      const board = await app.createBoardAndRun("No answer");
+      assert.match(board.endOfRunMessage ?? "", /^The run failed: uv was not found, and downloading uv 0\.0\.0-test from .+ failed: .*(timeout|timed out|aborted).*/i);
+      await assert.rejects(stat(copyPath()));
+    });
+  });
+
+  /** Adds a computed card whose card record names these package versions to the board. */
+  async function writeComputedCard(boardId: string, cardId: string, packageVersions: Record<string, string>): Promise<void> {
+    await writeFile(path.join(app.cardsFolder(boardId), `${cardId}.html`), card(cardId, "").html);
+    await writeFile(path.join(app.cardsFolder(boardId), `${cardId}.json`), JSON.stringify({ ...COMPUTED_RECORD, packageVersions }));
+  }
+
+  /** Reads the uv commands the board's uv command was given, one per line, with the board folder's path written as <board>. */
+  async function readUvCalls(boardId: string): Promise<string[]> {
+    const boardFolder = await realpath(path.join(app.boardsFolder, boardId));
+    const callsFile = path.join(boardFolder, "python", "tmp", "stand-in-uv-calls.txt");
+    const calls = (await readFile(callsFile, "utf8").catch(() => "")).split("\n").filter((line) => line !== "");
+    return calls.map((line) => line.replaceAll(boardFolder, "<board>"));
+  }
+
+  /** Creates a board with a Python environment made by the board's uv command and with no uv calls recorded yet. */
+  async function createBoardWithEnvironment(name: string): Promise<BoardReport> {
+    const board = await app.createBoardAndRun(name);
+    await runBoardCommand(path.join(app.boardsFolder, board.id), "uv", ["venv"]);
+    await rm(path.join(app.boardsFolder, board.id, "python", "tmp", "stand-in-uv-calls.txt"));
+    return board;
+  }
+
+  const CLEAR = "venv --clear <board>/python/env --python 3.12";
+  const INSTALL = "pip install --python <board>/python/env/bin/python --quiet --only-binary :all: --";
+
+  test("a run first brings the board's Python environment to the packages of the computed cards on the board, at their recorded versions", async () => {
+    const board = await createBoardWithEnvironment("Trim");
+    await writeComputedCard(board.id, "doubling", { python: "3.12.13", numpy: "2.5.5" });
+    await writeComputedCard(board.id, "fits", { scipy: "1.18.1", Pandas: "3.1.2" });
+    await writeComputedCard(board.id, "older-fits", { pandas: "3.0.0" });
+    await writeComputedCard(board.id, "removed-plot", { matplotlib: "3.10.0" });
+    await app.actOnCard(board.id, "removed-plot", "thumbs-down");
+    const ended = await app.updateBoard(board.id);
+    assert.equal(ended.endOfRunMessage, null);
+    // pandas is recorded at two versions, so uv chooses one; matplotlib's card was removed.
+    assert.deepEqual(await readUvCalls(board.id), [CLEAR, `${INSTALL} numpy==2.5.5 pandas scipy==1.18.1`]);
+  });
+
+  test("when the recorded versions cannot be installed, the packages of the computed cards are installed by name", async () => {
+    const board = await createBoardWithEnvironment("Trim by name");
+    await writeComputedCard(board.id, "doubling", { numpy: "9.9.9", scipy: "1.18.1" });
+    assert.equal((await app.updateBoard(board.id)).endOfRunMessage, null);
+    assert.deepEqual(await readUvCalls(board.id), [CLEAR, `${INSTALL} numpy==9.9.9 scipy==1.18.1`, CLEAR, `${INSTALL} numpy scipy`]);
+  });
+
+  const unsafeRecords: [Record<string, string>, string[]][] = [
+    [{ "-r/etc/hosts": "1.0" }, [CLEAR]],
+    [{ "evilpkg @ file:///elsewhere/evil-pkg": "1.0" }, [CLEAR]],
+    [{ "--index-url=http://127.0.0.1:9/simple": "1", six: "1.17.0" }, [CLEAR, `${INSTALL} six==1.17.0`]],
+    [{ "six @ https://example.org/six-1.17.0-py2.py3-none-any.whl": "1.17.0" }, [CLEAR]],
+    [{ "six; rm -rf x": "1.17.0" }, [CLEAR]],
+    [{ six: "1.17.0; rm -rf x" }, [CLEAR]],
+  ];
+  for (const [packageVersions, calls] of unsafeRecords) {
+    test(`the trim leaves out a package name or version that is not one: ${JSON.stringify(packageVersions)}`, async () => {
+      const board = await createBoardWithEnvironment("Unsafe record");
+      await writeComputedCard(board.id, "unsafe", packageVersions);
+      assert.equal((await app.updateBoard(board.id)).endOfRunMessage, null);
+      assert.deepEqual(await readUvCalls(board.id), calls);
+    });
+  }
+
+  test("a board without a Python environment gets none at the start of a run", async () => {
+    const board = await app.createBoardAndRun("No environment");
+    await writeComputedCard(board.id, "doubling", { numpy: "2.5.5" });
+    await app.updateBoard(board.id);
+    assert.deepEqual(await readUvCalls(board.id), []);
+  });
+
+  test("a Python environment that cannot be brought to the packages of the computed cards is left empty and reported at the end of the run, which goes on", async () => {
+    const board = await createBoardWithEnvironment("Trim fails");
+    await writeComputedCard(board.id, "broken", { "unavailable-package": "1.0" });
+    const runCount = countRuns(app.agentProgram);
+    const ended = await app.updateBoard(board.id);
+    assert.equal(runCount(), 1);
+    assert.equal(
+      ended.endOfRunMessage,
+      "The board's Python environment could not be brought to the packages of its computed cards: error: unavailable-package was not found in the package registry.",
+    );
+    assert.deepEqual(await readUvCalls(board.id), [CLEAR, `${INSTALL} unavailable-package==1.0`, CLEAR, `${INSTALL} unavailable-package`, CLEAR]);
+  });
+
+  test("Stop and closing the app interrupt a stalled package restoration, end its process, and emit no package failure", async () => {
+    const waitForStalledRestore = async (boardId: string, sleepArg: string) => {
+      assert.equal((await app.startRun(boardId)).status, 201);
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const board = await app.readBoard(boardId);
+        if (board.run?.progress === "Restoring the board's Python environment" && countProcessesRunning(`sleep ${sleepArg}`) > 0) return;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.fail(`restoration did not start sleep ${sleepArg} in time`);
+    };
+
+    const board = await createBoardWithEnvironment("Stalled trim");
+    await writeComputedCard(board.id, "slow", { "stalled-package-3711": "1.0" });
+    const runCount = countRuns(app.agentProgram);
+    await waitForStalledRestore(board.id, "3711");
+    let startedAt = Date.now();
+    await app.stopRun(board.id);
+    assert.ok(Date.now() - startedAt < 3000, `the stop took ${Date.now() - startedAt} ms`);
+    assert.equal((await app.waitForRunEnd(board.id)).endOfRunMessage, null);
+    assert.equal(runCount(), 0);
+    // Aborted during the first install: neither the by-name fallback nor the trailing venv --clear ran.
+    assert.deepEqual(await readUvCalls(board.id), [CLEAR, `${INSTALL} stalled-package-3711==1.0`]);
+    assert.equal(countProcessesRunning("sleep 3711"), 0);
+
+    await writeComputedCard(board.id, "slow", { "stalled-package-3712": "1.0" });
+    await waitForStalledRestore(board.id, "3712");
+    startedAt = Date.now();
+    await app.server!.close();
+    app.server = undefined;
+    assert.ok(Date.now() - startedAt < 3000, `closing took ${Date.now() - startedAt} ms`);
+    assert.equal(countProcessesRunning("sleep 3712"), 0);
+  });
+
+  test("an analysis that fails makes no card and is written to the run's log, which the run instruction names", async () => {
+    const failedAnalysis: FailedAnalysis = { failedAnalysis: "Doubling time per strain from growth.csv", error: "ValueError: could not convert string to float: 'n/a'" };
+    app.agentProgram.failedAnalyses = [failedAnalysis];
+    const requests: RunRequest[] = [];
+    const startRun = app.agentProgram.startRun.bind(app.agentProgram);
+    app.agentProgram.startRun = (request, reportProgress) => {
+      requests.push(request);
+      return startRun(request, reportProgress);
+    };
+    const board = await app.createBoardAndRun("Failed analysis");
+    assert.deepEqual(cardsOf(board), SHOWN_CARDS);
+    const boardFolder = path.join(app.boardsFolder, board.id);
+    const runLogs = await readdir(path.join(boardFolder, "run-logs"));
+    assert.equal(runLogs.length, 1);
+    const runLogFile = path.join(boardFolder, "run-logs", runLogs[0]!);
+    assert.deepEqual((await readFile(runLogFile, "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line)), [failedAnalysis]);
+    assert.equal(requests.length, 1);
+    assert.equal(await realpath(requests[0]!.runLogFile), await realpath(runLogFile));
+    assert.ok(requests[0]!.instruction.includes(`>> run-logs/${runLogs[0]}`));
+  });
+
   /** Creates a board with the fixed cards of the fake agent program in the app, one of each card kind, whose source paper.pdf is a PDF. */
   async function createFixedCardsBoard(name: string): Promise<BoardReport> {
     app.agentProgram.cards = FIXED_CARDS;
@@ -1087,6 +1593,29 @@ describe("server with the fake agent program", () => {
     await writeTinyPaper(path.join(app.sourcesFolder(board.id), "paper.pdf"));
     return board;
   }
+
+  test("the app appends the script of the figure at the end of a computed card it serves, independent of closing-tag text, and to no other card", async () => {
+    const board = await createFixedCardsBoard("Figure script");
+    const served = async (cardId: string) => (await app.request(`/api/boards/${board.id}/cards/${cardId}`)).text();
+    const computed = await served("doubling-times");
+    assert.equal(computed.split("elementsFromPoint").length, 2);
+    assert.match(computed, /<\/html>\s*<script>[\s\S]*elementsFromPoint[\s\S]*<\/script>$/);
+    for (const cardId of ["growth-curves", "doubling-matches-figure", "lag-phase-paper"]) assert.ok(!(await served(cardId)).includes("elementsFromPoint"), cardId);
+
+    const trailingCommentHtml =
+      '<!doctype html><html><body><div class="figure"><svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="20" data-tip="A"/></svg></div></body><!-- </body> --></html>';
+    await writeFile(path.join(app.cardsFolder(board.id), "trailing-comment.html"), trailingCommentHtml);
+    await writeFile(path.join(app.cardsFolder(board.id), "trailing-comment.json"), JSON.stringify(COMPUTED_RECORD));
+    const servedComment = await served("trailing-comment");
+    assert.ok(servedComment.includes("</body><!-- </body> --></html><script>"));
+
+    const omittedBodyHtml =
+      '<!doctype html><html><body><div class="figure"><svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="20" data-tip="B"/></svg></div><script>window.__tag = "</body>";</script></html>';
+    await writeFile(path.join(app.cardsFolder(board.id), "omitted-body.html"), omittedBodyHtml);
+    await writeFile(path.join(app.cardsFolder(board.id), "omitted-body.json"), JSON.stringify(COMPUTED_RECORD));
+    const servedOmitted = await served("omitted-body");
+    assert.ok(servedOmitted.includes('window.__tag = "</body>";</script></html><script>'));
+  });
 
   const linesOfOrigin: [string, string][] = [
     ["growth-curves", "Figure 2b, paper.pdf, page 1"],
@@ -1112,8 +1641,13 @@ describe("server with the fake agent program", () => {
     assert.equal(record.caption, fakeRecord.caption);
   });
 
+  const RECREATED_FIGURE = { source: "paper.pdf", page: 1, figure: "Figure 2b" };
   const otherLinesOfOrigin: [string, Record<string, unknown>, string][] = [
-    ["a computed card without input files", { ...FIXED_CARDS[1]!.record, inputFiles: [] }, "Made by fake agent program with fake-model on 2026-12-08"],
+    [
+      "a computed card that recreates a figure",
+      { ...FIXED_CARDS[1]!.record, originalFigure: RECREATED_FIGURE },
+      "Computed from growth.csv, recreating Figure 2b, paper.pdf, page 1",
+    ],
     ["an insight card that names a card twice", { ...FIXED_CARDS[2]!.record, restsOn: ["growth-curves", "growth-curves"] }, "Rests on 1 card"],
   ];
   for (const [description, record, lineOfOrigin] of otherLinesOfOrigin) {
@@ -1140,11 +1674,19 @@ describe("server with the fake agent program", () => {
     assert.deepEqual(app.openedSourcePages, [[path.join(await realpath(app.boardsFolder), board.id, "sources", "paper.pdf"), 1]]);
   });
 
+  test("the button of an enlarged computed card that recreates a figure opens the source at the page of the original figure", async () => {
+    const board = await createFixedCardsBoard("Original figure");
+    const record = { ...FIXED_CARDS[1]!.record, originalFigure: RECREATED_FIGURE };
+    await writeFile(path.join(app.cardsFolder(board.id), "doubling-times.json"), JSON.stringify(record));
+    assert.equal((await app.openSourcePage(board.id, "doubling-times")).status, 204);
+    assert.deepEqual(app.openedSourcePages, [[path.join(await realpath(app.boardsFolder), board.id, "sources", "paper.pdf"), 1]]);
+  });
+
   // Each case changes the board with the fixed cards, and names the card whose source page is asked for. A card
   // that the card checker refuses is not shown, which is why most of these answer 404.
   const extractedRecord = FIXED_CARDS[0]!.record!;
   const unopenedSourcePages: [string, (app: App, boardFolder: string) => Promise<string>, number][] = [
-    ["a computed card", async () => "doubling-times", 400],
+    ["a computed card that recreates no figure", async () => "doubling-times", 400],
     ["an extracted card without a page", (app, boardFolder) => writeExtractedRecord(boardFolder, { page: undefined }), 404],
     ["an extracted card whose source is not in the sources folder", (app, boardFolder) => writeExtractedRecord(boardFolder, { source: "other.pdf" }), 404],
     ["an extracted card that names its source by a path", (app, boardFolder) => writeExtractedRecord(boardFolder, { source: "../sources/paper.pdf" }), 404],
@@ -1403,7 +1945,10 @@ describe("server with two agent programs to choose from", () => {
     // Left out: the date, so that the test does not fail when midnight passes between the runs, and the
     // sentence on which lines of the log are new, which differs from run to run.
     const withoutRunDetails = (instruction: string) =>
-      instruction.replace(/"date": "\d{4}-\d{2}-\d{2}"/, "").replace(/^(Lines \d|Every line of the log).*$/m, "");
+      instruction
+        .replace(/"date": "\d{4}-\d{2}-\d{2}"/, "")
+        .replace(/^(Lines \d|Every line of the log).*$/m, "")
+        .replaceAll(/run-logs\/[^ ]+\.jsonl/g, "");
     assert.equal(withoutRunDetails(secondRequest.instruction.replaceAll(SECOND, FIRST)), withoutRunDetails(firstRequest.instruction));
   });
 
@@ -1680,6 +2225,38 @@ describe("server with Antigravity, played by a stand-in program: refusals, runs 
     assert.equal((await app.sendPrompt(board.id, "compare the lag phases")).status, 201);
     assert.match((await app.waitForRunEnd(board.id)).endOfRunMessage!, /^The run was cut short: /);
     assert.equal(await readFile(path.join(boardFolder, "last-finished-run.json"), "utf8"), lastFinishedRun);
+  });
+
+  test("an Antigravity run gets the package cache folder writable and the Pythons folder and uv program read-only", async () => {
+    const { board, boardFolder } = await createBoardFor("finish");
+    assert.equal((await app.updateBoard(board.id)).endOfRunMessage, null);
+    const call = JSON.parse(await readFile(path.join(boardFolder, "stand-in-call.json"), "utf8"));
+    const settings = JSON.parse(call.args[call.args.indexOf("--settings") + 1]!);
+    const cacheFolder = await realpath(app.packageCacheFolder);
+    const pythonsFolder = await realpath(path.join(app.dataFolder, "python"));
+    const uvProgram = await realpath(path.join(STAND_IN_UV_FOLDER, "uv"));
+    assert.ok(settings.permissions.allow.includes(`write_file(${cacheFolder})`));
+    assert.ok(settings.permissions.allow.includes(`read_file(${pythonsFolder})`));
+    assert.ok(settings.permissions.allow.includes(`read_file(${uvProgram})`));
+    assert.ok(settings.permissions.deny.includes(`write_file(${tmpdir()})`));
+    assert.ok(settings.permissions.deny.includes(`write_file(${await realpath(tmpdir())})`));
+    assert.ok(settings.permissions.deny.includes(`write_file(${pythonsFolder})`));
+    assert.ok(settings.permissions.deny.includes(`write_file(${uvProgram})`));
+    assert.ok(!settings.permissions.deny.includes(`write_file(${cacheFolder})`));
+  });
+
+  test("an Antigravity run is refused when the package cache folder lies inside tmpdir()", async () => {
+    const overlappingApp = await App.start(undefined, [standIns[2]!.create()], { keepDataInTmpdir: true });
+    try {
+      const board = await overlappingApp.createBoardAndRun("Overlapping cache");
+      assert.match(
+        board.endOfRunMessage ?? "",
+        /^The run failed: Antigravity was not started: the package cache folder .+ overlaps .+, which Antigravity keeps closed to writes\./,
+      );
+      await assert.rejects(stat(path.join(overlappingApp.boardsFolder, board.id, "stand-in-call.json")));
+    } finally {
+      await overlappingApp.stop();
+    }
   });
 
   test("the sign-in token of a link to verify the account reaches no file of the board folder", async () => {

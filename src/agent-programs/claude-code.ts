@@ -25,14 +25,15 @@ const RUN_TOOLS = ["Bash", "Read", "Write", "Edit", "NotebookEdit", "Glob", "Gre
 const WITHOUT_USER_SETUP = ["--safe-mode", "--setting-sources", ""];
 
 /**
- * Sandbox for shell commands: writes only to the working folder, network to every host, no command may leave
- * the sandbox, and a sandbox that fails to start stops the command instead of letting it run outside. Of the
+ * Sandbox for shell commands: writes only to the working folder and the package cache folder, network to
+ * every host, no command may leave the sandbox, and a sandbox that fails to start stops the command instead
+ * of letting it run outside. Of the
  * places outside the folder that the sandbox leaves writable by default, ~/.claude and ~/.npm/_logs are closed.
  * Claude Code's default temp folder, /private/tmp/claude-<uid>, stays writable: the shell keeps its
  * working-folder file there, and every command ends with exit code 1 when it is closed. Edit deny rules close a
  * folder to the shell as well, so the temp folder gets none either.
  */
-function createSettings() {
+function createSettings(packageCacheFolder: string) {
   const closed = [path.join(homedir(), ".claude"), path.join(homedir(), ".npm", "_logs")];
   return {
     sandbox: {
@@ -42,7 +43,7 @@ function createSettings() {
       allowUnsandboxedCommands: false,
       // A bare "*" is accepted by Claude Code 2.1.331 although its settings text names only "*.<domain>" patterns.
       network: { allowedDomains: ["*"] },
-      filesystem: { denyWrite: closed },
+      filesystem: { allowWrite: [packageCacheFolder], denyWrite: closed },
     },
     permissions: { deny: closed.map((folder) => `Edit(/${folder}/**)`) },
     // The built-in plugin that loads AGENTS.md loads no project instruction file. With --safe-mode no
@@ -125,7 +126,7 @@ export class ClaudeCodeConnection implements AgentProgram {
       "--permission-mode", "acceptEdits",
       "--permission-prompts", "none",
       "--allowedTools", "Bash,WebFetch,WebSearch",
-      "--settings", JSON.stringify(createSettings()),
+      "--settings", JSON.stringify(createSettings(realpathSync(request.packageCacheFolder))),
       "--", request.instruction,
     ];
     // Claude Code names files by their real path, as the shell's working folder is.

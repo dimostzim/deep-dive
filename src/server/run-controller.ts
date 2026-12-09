@@ -2,6 +2,7 @@
 // listeners when a board changes.
 
 import { EventEmitter } from "node:events";
+import path from "node:path";
 import { RunCutShort, type AgentModel, type AgentProgram, type AgentRun } from "../agent-programs/agent-program.ts";
 import type { AgentProgramChoice, RunReport } from "../shared/api.ts";
 import {
@@ -9,6 +10,7 @@ import {
   readBoardAtRunStart,
   readLastFinishedRun,
   readAgentProgramChoice,
+  readShownCardRecords,
   readUnreadSources,
   removeCardsToBringBack,
   removeEndOfRunMessage,
@@ -21,6 +23,19 @@ import {
   writeLastFinishedRun,
 } from "./board-store.ts";
 import { checkPdfToolsInstalled } from "./pdf-tools.ts";
+import {
+  findUv,
+  installPython,
+  installUv,
+  lacksPython,
+  nameUvCopyFolder,
+  PACKAGE_CACHE_FOLDER_NAME,
+  PYTHON_VERSION,
+  PYTHONS_FOLDER_NAME,
+  trimPythonEnvironment,
+  writeBoardCommands,
+  type UvSetup,
+} from "./python-environment.ts";
 import { createRunInstruction } from "./run-instruction.ts";
 
 export const BOARD_CHANGED = "board-changed";
@@ -32,6 +47,8 @@ interface BoardRun {
   report: RunReport;
   /** Set by a stop, so that a run stopped before its agent program started never starts it. */
   isStopRequested: boolean;
+  /** Aborted by a stop, so that a run waiting for a download stops waiting at once. */
+  stopping: AbortController;
   /** What the board held when the run took it, and when the last finished run took it; undefined until the run is prepared. */
   boardAtStart: BoardAtRunStart | undefined;
   lastFinishedRun: BoardAtRunStart | undefined;
@@ -41,6 +58,8 @@ interface BoardRun {
   agentRun: Promise<AgentRun | undefined>;
   /** Resolves when the run has ended, however it ended. */
   ended: Promise<void>;
+  /** Why the board's Python environment could not be brought to the packages of its computed cards, as a sentence of the end-of-run message. */
+  environmentSentence?: string;
 }
 
 export class RunController {
@@ -50,6 +69,12 @@ export class RunController {
   readonly agentPrograms: AgentProgram[];
   /** How often the cards, card order and interest profile of a board are checked for changes during a run. */
   readonly cardCheckIntervalMs: number;
+  /** Where uv is found or put, and where the package cache folder is. */
+  readonly uvSetup: UvSetup;
+  /** The package cache folder of the app, shared by all boards. */
+  readonly packageCacheFolder: string;
+  /** The Pythons folder of the app, read-only to runs. */
+  readonly pythonsFolder: string;
   /**
    * Emits BOARD_CHANGED with the board id when a run starts, reports progress, changes the cards or the
    * interest profile, gets a run waiting after it, or ends; the server also emits it when the user acts
@@ -59,11 +84,16 @@ export class RunController {
   private readonly runs = new Map<string, BoardRun>();
   /** Set once the runs are being stopped for good; no run starts after that. */
   private isClosing = false;
+  /** The download of the app's own copy of uv while it is going, so that runs that start together download it once. */
+  private uvInstall: { installing: Promise<string>; download: AbortController; waitingRunCount: number } | undefined;
 
-  constructor(store: BoardStore, agentPrograms: AgentProgram[], cardCheckIntervalMs: number) {
+  constructor(store: BoardStore, agentPrograms: AgentProgram[], cardCheckIntervalMs: number, uvSetup: UvSetup) {
     this.store = store;
     this.agentPrograms = agentPrograms;
     this.cardCheckIntervalMs = cardCheckIntervalMs;
+    this.uvSetup = uvSetup;
+    this.packageCacheFolder = path.join(uvSetup.dataFolder, PACKAGE_CACHE_FOLDER_NAME);
+    this.pythonsFolder = path.join(uvSetup.dataFolder, PYTHONS_FOLDER_NAME);
   }
 
   isRunning(boardId: string): boolean {
@@ -121,6 +151,7 @@ export class RunController {
     const boardRun: BoardRun = {
       report,
       isStopRequested: false,
+      stopping: new AbortController(),
       boardAtStart: undefined,
       lastFinishedRun: undefined,
       broughtBackCardIds: new Set(),
@@ -174,7 +205,7 @@ export class RunController {
         const unreadSources = await readUnreadSources(boardFolder);
         const ownUnreadSentences = unreadSources.map(({ source, reason }) => makeSentence(`"${source}" could not be read`, reason));
         unreadSentences = [...new Set([...unreadSentences, ...ownUnreadSentences])];
-        const sentences = failure === undefined ? unreadSentences : [failure, ...unreadSentences];
+        const sentences = [failure, boardRun.environmentSentence, ...unreadSentences].filter((sentence) => sentence !== undefined);
         if (sentences.length > 0) await writeEndOfRunMessage(boardFolder, sentences.join("\n"));
         else await removeEndOfRunMessage(boardFolder);
         // A stopped, failed or cut short run may not have followed what the user did, so the next run takes it as new.
@@ -235,8 +266,10 @@ export class RunController {
 
   /**
    * Starts the agent program, model and effort level that the board chose as the run started, after checking
-   * that the agent program offers them and that the PDF tools the run instruction names are installed.
-   * Starts nothing when the run was stopped in the meantime.
+   * that the agent program offers them and that the PDF tools and uv, which the run instruction names, are
+   * installed, and after bringing the board's Python environment to the packages of its computed cards.
+   * Every run needs uv, also on a board without data files. Starts nothing when the run was stopped in the
+   * meantime.
    */
   private async startAgentRun(
     boardRun: BoardRun,
@@ -245,18 +278,86 @@ export class RunController {
     reportProgress: (message: string) => void,
   ): Promise<AgentRun | undefined> {
     await checkPdfToolsInstalled();
+    const uv = await this.findOrInstallUv(boardRun, reportProgress);
+    if (uv === undefined) return undefined;
+    if (await lacksPython(this.uvSetup.dataFolder)) reportProgress(`Installing Python ${PYTHON_VERSION}, which the board's Python environment needs`);
+    try {
+      await installPython(uv, this.uvSetup.dataFolder, boardRun.stopping.signal);
+    } catch (error) {
+      if (boardRun.isStopRequested) return undefined;
+      throw error;
+    }
     const { agentProgram: name, model, effort } = choice;
     const agentProgram = this.agentPrograms.find((candidate) => candidate.name === name);
     if (agentProgram === undefined) throw new Error(`The board chose the agent program "${name}", which this app does not run.`);
     const problem = findModelChoiceProblem(choice, await agentProgram.listModels());
     if (problem !== undefined) throw new Error(problem);
-    // Checked before the run log is made, so that a run stopped earlier leaves none, and again after it,
-    // with no wait before the start, so that a stop while it is made starts nothing either.
+    // Checked before the run log and the board's uv command are made, so that a run stopped earlier leaves
+    // neither, and again after them, with no wait before the start, so that a stop while they are made starts nothing either.
     if (boardRun.isStopRequested) return undefined;
-    const runLogFile = await createRunLog(boardFolder, boardRun.report.startedAt);
+    const [runLogFile] = await Promise.all([createRunLog(boardFolder, boardRun.report.startedAt), this.prepareUv(boardRun, boardFolder, uv, reportProgress)]);
     if (boardRun.isStopRequested) return undefined;
-    const instruction = createRunInstruction(name, model, new Date(boardRun.report.startedAt), boardRun.boardAtStart!, boardRun.lastFinishedRun);
-    return agentProgram.startRun({ boardFolder, instruction, model, effort, runLogFile }, reportProgress);
+    const instruction = createRunInstruction(name, model, new Date(boardRun.report.startedAt), boardRun.boardAtStart!, boardRun.lastFinishedRun, path.relative(boardFolder, runLogFile));
+    const { packageCacheFolder, pythonsFolder } = this;
+    return agentProgram.startRun({ boardFolder, instruction, model, effort, runLogFile, packageCacheFolder, pythonsFolder, uvPath: uv }, reportProgress);
+  }
+
+  /**
+   * Returns the uv found on the PATH, or else the app's own copy, which it downloads first when it has
+   * none; undefined when the run was stopped while it waited. Runs that start together share one
+   * download, which ends when the last run that waits for it is stopped.
+   */
+  private async findOrInstallUv(boardRun: BoardRun, reportProgress: (message: string) => void): Promise<string | undefined> {
+    const { uvFolders, dataFolder, uvDownload } = this.uvSetup;
+    const uv = await findUv([...uvFolders, path.join(dataFolder, nameUvCopyFolder(uvDownload))]);
+    if (uv !== undefined) return uv;
+    if (boardRun.isStopRequested) return undefined;
+    reportProgress(`Downloading uv ${uvDownload.version}, which the board's Python environment needs`);
+    if (this.uvInstall === undefined) {
+      const download = new AbortController();
+      const install = {
+        installing: installUv(dataFolder, uvDownload, download.signal).finally(() => {
+          if (this.uvInstall === install) this.uvInstall = undefined;
+        }),
+        download,
+        waitingRunCount: 0,
+      };
+      // A download that every waiting run left is not waited for, and its end is reported to no one.
+      install.installing.catch(() => {});
+      this.uvInstall = install;
+    }
+    const install = this.uvInstall;
+    install.waitingRunCount++;
+    try {
+      const stopped = new Promise<undefined>((resolve) => boardRun.stopping.signal.addEventListener("abort", () => resolve(undefined), { once: true }));
+      return boardRun.isStopRequested ? undefined : await Promise.race([install.installing, stopped]);
+    } finally {
+      install.waitingRunCount--;
+      if (install.waitingRunCount === 0 && boardRun.isStopRequested) {
+        if (this.uvInstall === install) this.uvInstall = undefined;
+        install.download.abort();
+      }
+    }
+  }
+
+  /**
+   * Writes the board's commands and brings the board's Python environment to the packages of its
+   * computed cards. A failure of the second does not stop the run: it becomes a sentence of the run's
+   * end-of-run message, and the agent program installs what it needs. A stop cancels the restoration
+   * without recording a failure.
+   */
+  private async prepareUv(boardRun: BoardRun, boardFolder: string, uv: string, reportProgress: (message: string) => void): Promise<void> {
+    await writeBoardCommands(boardFolder, uv, this.uvSetup.dataFolder);
+    try {
+      await trimPythonEnvironment(boardFolder, this.uvSetup.dataFolder, await readShownCardRecords(boardFolder), boardRun.stopping.signal, () =>
+        reportProgress("Restoring the board's Python environment"),
+      );
+    } catch (error) {
+      if (boardRun.isStopRequested) return;
+      console.error(`Trimming the Python environment of "${boardFolder}" failed:`, error);
+      const start = "The board's Python environment could not be brought to the packages of its computed cards";
+      boardRun.environmentSentence = makeSentence(start, (error as Error).message);
+    }
   }
 }
 
@@ -272,6 +373,7 @@ function findModelChoiceProblem({ agentProgram, model, effort }: AgentProgramCho
 
 async function stopBoardRun(boardRun: BoardRun): Promise<void> {
   boardRun.isStopRequested = true;
+  boardRun.stopping.abort();
   // A run whose agent program did not start has already been reported where it ended.
   const run = await boardRun.agentRun.catch(() => undefined);
   await run?.stop();

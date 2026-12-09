@@ -19,12 +19,16 @@ const STOP_GRACE_MS = 200;
 const STOP_BOUND_MS = STOP_GRACE_MS + 2500;
 
 let boardFolder: string;
+/** Stands in for the app's package cache folder, outside the board folder; its name holds characters that TOML and a shell would read as their own. */
+let packageCacheFolder: string;
 let progress: string[];
 let runs: AgentRun[];
 const connection = new CodexConnection(STAND_IN, { stopGraceMs: STOP_GRACE_MS });
 
 beforeEach(async () => {
   boardFolder = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-codex-")));
+  packageCacheFolder = path.join(await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-package-cache-"))), `cache, $USER's "copy"`);
+  await mkdir(packageCacheFolder);
   progress = [];
   runs = [];
 });
@@ -33,11 +37,22 @@ afterEach(async () => {
   // A failed assertion must not leave a stand-in that ignores SIGTERM running.
   await Promise.all(runs.map((run) => run.stop()));
   await rm(boardFolder, { recursive: true, force: true });
+  await rm(path.dirname(packageCacheFolder), { recursive: true, force: true });
 });
 
 function startRun(instruction: string, request: Partial<RunRequest> = {}): AgentRun {
   const run = connection.startRun(
-    { boardFolder, instruction, model: "gpt-stand-in", effort: "medium", runLogFile: path.join(boardFolder, "run.jsonl"), ...request },
+    {
+      boardFolder,
+      instruction,
+      model: "gpt-stand-in",
+      effort: "medium",
+      runLogFile: path.join(boardFolder, "run.jsonl"),
+      packageCacheFolder,
+      pythonsFolder: path.join(boardFolder, "pythons"),
+      uvPath: path.join(boardFolder, "uv"),
+      ...request,
+    },
     (message) => progress.push(message),
   );
   runs.push(run);
@@ -86,11 +101,12 @@ test("a run starts a fresh session limited to the board folder, reports progress
   assert.ok(!args.includes("resume"));
   assert.deepEqual(valuesOf("--cd"), [boardFolder]);
   assert.deepEqual(valuesOf("--model"), ["gpt-stand-in"]);
-  // Writes only to the board folder, the web open, and no approval asked.
+  // Writes only to the board folder and the package cache folder, the web open, and no approval asked.
   assert.deepEqual(valuesOf("--sandbox"), ["workspace-write"]);
   assert.deepEqual(valuesOf("--config"), [
     "project_doc_max_bytes=0",
     'model_reasoning_effort="medium"',
+    `sandbox_workspace_write.writable_roots=["${packageCacheFolder.replaceAll('"', '\\"')}"]`,
     'approval_policy="never"',
     "sandbox_workspace_write.network_access=true",
     "sandbox_workspace_write.exclude_slash_tmp=true",

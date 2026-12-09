@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import type { BoardReport, CardRecordReport } from "../shared/api.ts";
-import { isPdfFileName, readCardRecordFields, type CardRecordField } from "../shared/card-record.ts";
+import { findSourcePage, isPdfFileName, nameFigure, readCardRecordFields, type CardRecordField } from "../shared/card-record.ts";
 import { openSourcePage, readCardRecord, sendPrompt } from "./api.ts";
 import { PromptForm } from "./PromptForm.tsx";
 
@@ -17,6 +17,7 @@ const FIELD_LABELS: Record<CardRecordField, string> = {
   code: "Code",
   inputFiles: "Input files",
   packageVersions: "Package versions",
+  originalFigure: "Original figure",
   restsOn: "Rests on",
   reasoning: "Reasoning",
   reason: "Reason",
@@ -26,8 +27,9 @@ const FIELD_LABELS: Record<CardRecordField, string> = {
 
 /**
  * What the enlarged card shows below the card: the caption of an extracted card, one line of origin, which
- * opens the full card record, the button that opens the source of an extracted card, the cards an insight
- * card rests on, and a prompt box that holds the card's follow-up question.
+ * opens the full card record, the button that opens the source of an extracted card or the original figure
+ * of a recreated figure, the cards an insight card rests on, and a prompt box that holds the card's
+ * follow-up question.
  */
 export function EnlargedCardDetails({ board, cardId, onOpenCard }: { board: BoardReport; cardId: string; onOpenCard: (cardId: string) => void }) {
   const [report, setReport] = useState<CardRecordReport>();
@@ -40,7 +42,7 @@ export function EnlargedCardDetails({ board, cardId, onOpenCard }: { board: Boar
 
   if (report === undefined) return <div className="card-details">{error !== undefined && <p className="error">{error}</p>}</div>;
   const fields = readCardRecordFields(report.record);
-  const hasSourcePage = fields.kind === "extracted" && fields.source !== undefined && isPdfFileName(fields.source) && fields.page !== undefined;
+  const sourcePage = findSourcePage(fields);
   const restsOn = fields.kind === "insight" ? [...new Set(fields.restsOn)] : [];
   const shownCardIds = new Set(board.cards.map((card) => card.id));
 
@@ -56,16 +58,16 @@ export function EnlargedCardDetails({ board, cardId, onOpenCard }: { board: Boar
         >
           {report.lineOfOrigin}
         </button>
-        {hasSourcePage && (
+        {sourcePage !== undefined && isPdfFileName(sourcePage.source) && (
           <button
             className="source-page"
             onClick={() => {
               setError(undefined);
               openSourcePage(board.id, cardId).catch((error: Error) => setError(error.message));
             }}
-            title={`Open ${fields.source} at page ${fields.page}`}
+            title={`Open ${sourcePage.source} at page ${sourcePage.page}`}
           >
-            Open at page {fields.page}
+            {fields.kind === "computed" ? `Open the original figure at page ${sourcePage.page}` : `Open at page ${sourcePage.page}`}
           </button>
         )}
       </div>
@@ -116,6 +118,8 @@ function CardRecordList({ record }: { record: Record<string, unknown> }) {
 }
 
 function RecordValue({ field, value }: { field: string; value: unknown }) {
+  const { originalFigure } = readCardRecordFields({ originalFigure: field === "originalFigure" ? value : undefined });
+  if (originalFigure !== undefined) return <>{nameFigure(originalFigure)}</>;
   if (typeof value === "string") return field === "code" ? <pre>{value}</pre> : <>{value}</>;
   if (typeof value === "number" || typeof value === "boolean") return <>{String(value)}</>;
   if (Array.isArray(value) && value.every((item) => typeof item === "string")) return <>{value.join(", ")}</>;

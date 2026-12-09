@@ -1,6 +1,7 @@
 // How a card file is served to its frame: in an opaque origin that runs scripts but cannot reach
 // the app or other cards, with a small script that passes the card's height, theme and drags, asks
-// the window to close the enlarged card on Escape, and keeps links from navigating the frame.
+// the window to close the enlarged card on Escape, and keeps links from navigating the frame, and, in a
+// computed card, with the script of its figure.
 
 import { CARD_CLOSE_MESSAGE, CARD_DRAG_MESSAGE, CARD_HEIGHT_MESSAGE, CARD_THEME_MESSAGE } from "../shared/api.ts";
 
@@ -58,4 +59,84 @@ export function addCardBridge(cardHtml: string): string {
   const anchor = /<head\b[^>]*>/i.exec(cardHtml) ?? /^\s*<!doctype[^>]*>/i.exec(cardHtml);
   const at = anchor === null ? 0 : anchor.index + anchor[0].length;
   return cardHtml.slice(0, at) + CARD_BRIDGE_SCRIPT + cardHtml.slice(at);
+}
+
+/**
+ * The script of every computed card's figure, the first <svg> of the card. It shows the data-tip of the
+ * mark under the pointer, also when a line is drawn over the mark and when the data-tip is on a <g> around
+ * several marks, keeping the tooltip inside the figure; it zooms the figure on a pinch or a scroll with
+ * Ctrl or Cmd held, while any other scroll scrolls the page around the card; it moves a zoomed figure by
+ * dragging, inside the whole figure; and it shows the figure whole again on a double click.
+ */
+const CARD_FIGURE_SCRIPT = `<script>(() => {
+  const svg = document.querySelector(".figure svg") ?? document.querySelector("svg");
+  if (svg === null || svg.viewBox.baseVal === null || svg.viewBox.baseVal.width === 0) return;
+  const figure = svg.closest(".figure") ?? svg.parentElement;
+  if (getComputedStyle(figure).position === "static") figure.style.position = "relative";
+  svg.style.userSelect = "none";
+  const box = svg.viewBox.baseVal;
+  const whole = { x: box.x, y: box.y, width: box.width, height: box.height };
+  const tip = document.createElement("div");
+  tip.style.cssText = "position: absolute; pointer-events: none; padding: 2px 6px; border-radius: 4px; background: #000000; color: #ffffff; " +
+    "font: 11px/1.4 Arial, Helvetica, sans-serif; white-space: nowrap;";
+  tip.hidden = true;
+  figure.append(tip);
+  let drag = null;
+  const scaleOf = () => box.width / svg.getBoundingClientRect().width;
+  const isZoomed = () => box.width < whole.width * 0.9999;
+  const keepInside = () => {
+    box.x = Math.min(Math.max(box.x, whole.x), whole.x + whole.width - box.width);
+    box.y = Math.min(Math.max(box.y, whole.y), whole.y + whole.height - box.height);
+  };
+  const findMark = (event) => {
+    for (const element of document.elementsFromPoint(event.clientX, event.clientY)) {
+      const mark = element.closest("[data-tip]");
+      if (mark !== null && svg.contains(mark)) return mark;
+    }
+    return null;
+  };
+  const endDrag = () => (drag = null);
+  svg.addEventListener("pointermove", (event) => {
+    if (drag !== null) {
+      box.x = drag.x - (event.clientX - drag.clientX) * scaleOf();
+      box.y = drag.y - (event.clientY - drag.clientY) * scaleOf();
+      keepInside();
+    }
+    const mark = drag === null ? findMark(event) : null;
+    tip.hidden = mark === null;
+    if (mark === null) return;
+    const frame = figure.getBoundingClientRect();
+    tip.textContent = mark.getAttribute("data-tip");
+    const x = event.clientX - frame.left;
+    const y = event.clientY - frame.top;
+    tip.style.left = Math.max(0, Math.min(x + 12, frame.width - tip.offsetWidth)) + "px";
+    tip.style.top = Math.max(0, y + 14 + tip.offsetHeight > frame.height ? y - tip.offsetHeight - 8 : y + 14) + "px";
+  });
+  svg.addEventListener("pointerleave", () => (tip.hidden = true));
+  svg.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0 || !isZoomed()) return;
+    drag = { clientX: event.clientX, clientY: event.clientY, x: box.x, y: box.y };
+    svg.setPointerCapture(event.pointerId);
+  });
+  for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) svg.addEventListener(type, endDrag);
+  svg.addEventListener("wheel", (event) => {
+    if (!event.ctrlKey && !event.metaKey) return;
+    event.preventDefault();
+    const rect = svg.getBoundingClientRect();
+    const factor = Math.min(Math.max(Math.exp(event.deltaY * 0.01), whole.width / 50 / box.width), whole.width / box.width);
+    const pointX = box.x + (event.clientX - rect.left) * scaleOf();
+    const pointY = box.y + (event.clientY - rect.top) * (box.height / rect.height);
+    box.x = pointX - (pointX - box.x) * factor;
+    box.y = pointY - (pointY - box.y) * factor;
+    box.width *= factor;
+    box.height *= factor;
+    if (isZoomed()) keepInside();
+    else Object.assign(box, whole);
+  }, { passive: false });
+  svg.addEventListener("dblclick", () => Object.assign(box, whole));
+})();</script>`;
+
+/** Appends the script of a computed card's figure at the end of the page, independent of any closing-tag text inside comments or strings. */
+export function addFigureScript(cardHtml: string): string {
+  return cardHtml + CARD_FIGURE_SCRIPT;
 }

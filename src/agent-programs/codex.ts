@@ -95,8 +95,10 @@ export class CodexConnection implements AgentProgram {
       "--cd", boardFolder,
       "--model", request.model,
       ...(request.effort === undefined ? [] : ["--config", `model_reasoning_effort="${request.effort}"`]),
-      // Writes only to the working folder (not /tmp or $TMPDIR), network on, no approval asked.
+      // Writes only to the working folder and the package cache folder (not /tmp or $TMPDIR), network on, no
+      // approval asked. A JSON list of texts is also a TOML list of texts.
       "--sandbox", "workspace-write",
+      "--config", `sandbox_workspace_write.writable_roots=${JSON.stringify([realpathSync(request.packageCacheFolder)])}`,
       "--config", 'approval_policy="never"',
       "--config", "sandbox_workspace_write.network_access=true",
       "--config", "sandbox_workspace_write.exclude_slash_tmp=true",

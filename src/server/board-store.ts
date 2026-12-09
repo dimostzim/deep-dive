@@ -3,10 +3,10 @@
 
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { appendFile, copyFile, link, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, copyFile, link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { AgentProgramChoice, BoardReport, BoardSummary, CardAction, CardView, CardWidth, CreateBoardRequest, RunReport } from "../shared/api.ts";
-import { isPdfFileName, readCardRecordFields } from "../shared/card-record.ts";
+import { findSourcePage, isPdfFileName, readCardRecordFields } from "../shared/card-record.ts";
 import { findCardProblem, readLeadPicture, type CardContext, type LeadPicture } from "./card-checker.ts";
 
 export const BOARD_FILE = "board.json";
@@ -73,6 +73,14 @@ export interface BoardAtRunStart {
 export interface UnreadSource {
   source: string;
   reason: string;
+}
+
+/** What the agent program appends to the run's log, as one JSON line, for an analysis that failed and so made no card. */
+export interface FailedAnalysis {
+  /** What the analysis was for. */
+  failedAnalysis: string;
+  /** The error, in one line. */
+  error: string;
 }
 
 /** What is kept about a card file between board reads, so that a card file is read again only when it changed. */
@@ -265,6 +273,18 @@ export function watchRunFiles(boardFolder: string, intervalMs: number, onChange:
   };
 }
 
+/** Returns the card records of the cards shown on the board. */
+export async function readShownCardRecords(boardFolder: string): Promise<Record<string, unknown>[]> {
+  const context = await readCardContext(boardFolder);
+  const removedCardIds = await readRemovedCards(boardFolder);
+  const records: Record<string, unknown>[] = [];
+  for (const cardId of context.cardIds) {
+    const card = await readShownCard(boardFolder, cardId, removedCardIds, context);
+    if (card !== undefined) records.push(card.record);
+  }
+  return records;
+}
+
 /** Returns every prompt in the board's log of interactions, oldest first; lines that are not JSON objects are left out. */
 export async function readPrompts(boardFolder: string): Promise<Prompt[]> {
   return (await readInteractionLog(boardFolder))
@@ -317,7 +337,8 @@ export class BoardStore {
   /** Creates the board folder, copies the dropped or chosen files into it as sources and returns the board id. */
   async createBoard(request: CreateBoardRequest): Promise<string> {
     const name = request.name.trim();
-    const folderName = name.replace(/[/\\:]/g, "-").replace(/^[.\s]+/, "");
+    // Codex 0.172.0 cannot build its sandbox for a folder whose name holds a double quote.
+    const folderName = name.replace(/[/\\:"]/g, "-").replace(/^[.\s]+/, "");
     if (folderName === "") throw new InvalidBoardRequest("A board needs a name.");
     if (Buffer.byteLength(folderName) > MAX_FOLDER_NAME_BYTES) throw new InvalidBoardRequest("The board name is too long.");
     if (request.sourcePaths.length === 0) throw new InvalidBoardRequest("A board needs at least one source.");
@@ -384,15 +405,15 @@ export class BoardStore {
   }
 
   /**
-   * Returns the PDF source and the page that the card record of a shown extracted card names. The source
-   * must be a file in the sources folder itself, not a link to a file elsewhere, since an agent program
-   * that writes in the board folder can also write links.
+   * Returns the PDF source and the page that the card record of a shown extracted card names, or of the
+   * original figure of a shown computed card that recreates one. The source must be a file in the sources
+   * folder itself, not a link to a file elsewhere, since an agent program that writes in the board folder
+   * can also write links.
    */
   async readSourcePage(boardId: string, cardId: string): Promise<{ filePath: string; page: number }> {
-    const { kind, source, page } = readCardRecordFields(await this.readCardRecord(boardId, cardId));
-    if (kind !== "extracted" || source === undefined || page === undefined) {
-      throw new InvalidBoardRequest(`The card record of card "${cardId}" names no page of a source.`);
-    }
+    const sourcePage = findSourcePage(readCardRecordFields(await this.readCardRecord(boardId, cardId)));
+    if (sourcePage === undefined) throw new InvalidBoardRequest(`The card record of card "${cardId}" names no page of a source.`);
+    const { source, page } = sourcePage;
     const notFound = new BoardNotFound(`The source "${source}" of card "${cardId}" is not a file in the ${SOURCES_FOLDER} folder of board "${boardId}".`);
     if (source !== path.basename(source) || source.startsWith(".")) throw notFound;
     if (!isPdfFileName(source)) throw new InvalidBoardRequest(`The source "${source}" of card "${cardId}" is not a PDF file.`);
@@ -748,13 +769,34 @@ async function writeRemovedCards(boardFolder: string, cardIds: string[]): Promis
 }
 
 /**
- * Writes the file whole and then renames it into place, so that no read and no interrupted write meets half a
- * file. The temporary name is the app's own, so that it never meets a temporary file of the agent program.
+ * Writes the file whole under the app's own temporary name and then renames it into place, so that no read
+ * and no interrupted write meets half a file, and the temporary name never meets a temporary file of the
+ * agent program. A link that an agent program left at the file's name or at the temporary name is removed
+ * or replaced, never followed.
  */
-export async function writeFileWhole(filePath: string, text: string): Promise<void> {
+export async function writeFileWhole(filePath: string, text: string, mode = 0o644): Promise<void> {
   const temporaryPath = filePath + APP_TEMPORARY_EXTENSION;
-  await writeFile(temporaryPath, text);
+  await rm(temporaryPath, { force: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ERR_FS_EISDIR") throw new Error(`"${temporaryPath}" is a folder in the place of a file the app writes, so "${filePath}" is not written.`);
+    throw error;
+  });
+  await writeFile(temporaryPath, text, { flag: "wx", mode });
   await rename(temporaryPath, filePath);
+}
+
+export class NotARealFolder extends Error {}
+
+/**
+ * Makes the folder `name` in `parentFolder` unless it exists, and returns its path. Throws NotARealFolder
+ * when something else than a folder, such as a link that an agent program left, has that name.
+ */
+export async function makeRealFolder(parentFolder: string, name: string): Promise<string> {
+  const folder = path.join(parentFolder, name);
+  await mkdir(folder).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "EEXIST") throw error;
+  });
+  if (!(await lstat(folder)).isDirectory()) throw new NotARealFolder(`"${folder}" is not a folder but a link or a file, so it is not used.`);
+  return folder;
 }
 
 async function readInteractionLog(boardFolder: string): Promise<string> {

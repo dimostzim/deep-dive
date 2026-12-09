@@ -1,0 +1,26 @@
+#!/bin/sh
+# Stands in for uv in the tests: prints the variables that could steer uv, then its arguments, one per line,
+# and adds its arguments as one line to stand-in-uv-calls.txt in its temporary folder. "venv" makes a
+# stand-in environment, whose Python prints what it gets in the same way. It fails for an argument that
+# names "unavailable-package" or the version 9.9.9. "--version" prints only its version, as uv does.
+if [ "$1" = --version ]; then echo "uv 0.11.16 (stand-in)"; exit 0; fi
+for name in HOME TMPDIR VIRTUAL_ENV CONDA_PREFIX PYTHONPATH PYTHONHOME XDG_CONFIG_HOME UV_INDEX_URL UV_CACHE_DIR UV_PYTHON_INSTALL_DIR UV_PYTHON_DOWNLOADS UV_NO_CONFIG UV_MANAGED_PYTHON UV_LINK_MODE HTTPS_PROXY; do
+  printf '%s=%s\n' "$name" "$(printenv "$name")"
+done
+printf '%s\n' "$@"
+echo "$*" >> "$TMPDIR/stand-in-uv-calls.txt"
+for argument in "$@"; do
+  case "$argument" in
+    unavailable-package*|*==9.9.9) echo "error: $argument was not found in the package registry" >&2; exit 1 ;;
+    stalled-package-*)
+      duration=${argument#stalled-package-}
+      sleep "${duration%%=*}"
+      ;;
+  esac
+done
+if [ "$1" = venv ]; then
+  for argument in "$@"; do case "$argument" in */env) environment=$argument ;; esac; done
+  rm -rf "$environment" && mkdir -p "$environment/bin" || exit 1
+  printf 'version_info = 3.12.13\n' > "$environment/pyvenv.cfg"
+  cp "$(dirname "$0")/stand-in-python" "$environment/bin/python"
+fi

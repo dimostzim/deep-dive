@@ -18,12 +18,15 @@ const STOP_GRACE_MS = 200;
 const STOP_BOUND_MS = STOP_GRACE_MS + 2500;
 
 let boardFolder: string;
+/** Stands in for the app's package cache folder, outside the board folder. */
+let packageCacheFolder: string;
 let progress: string[];
 let runs: AgentRun[];
 const connection = new ClaudeCodeConnection(STAND_IN, { stopGraceMs: STOP_GRACE_MS });
 
 beforeEach(async () => {
   boardFolder = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-claude-code-")));
+  packageCacheFolder = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-package-cache-")));
   progress = [];
   runs = [];
 });
@@ -32,11 +35,22 @@ afterEach(async () => {
   // A failed assertion must not leave a stand-in that ignores SIGTERM running.
   await Promise.all(runs.map((run) => run.stop()));
   await rm(boardFolder, { recursive: true, force: true });
+  await rm(packageCacheFolder, { recursive: true, force: true });
 });
 
 function startRun(instruction: string, request: Partial<RunRequest> = {}): AgentRun {
   const run = connection.startRun(
-    { boardFolder, instruction, model: "sonnet", effort: "medium", runLogFile: path.join(boardFolder, "run.jsonl"), ...request },
+    {
+      boardFolder,
+      instruction,
+      model: "sonnet",
+      effort: "medium",
+      runLogFile: path.join(boardFolder, "run.jsonl"),
+      packageCacheFolder,
+      pythonsFolder: path.join(boardFolder, "pythons"),
+      uvPath: path.join(boardFolder, "uv"),
+      ...request,
+    },
     (message) => progress.push(message),
   );
   runs.push(run);
@@ -80,14 +94,14 @@ test("a run starts a fresh session limited to the board folder, reports progress
   assert.equal(valueOf("--permission-mode"), "acceptEdits");
   assert.equal(valueOf("--permission-prompts"), "none");
   assert.equal(valueOf("--allowedTools"), "Bash,WebFetch,WebSearch");
-  // The sandbox limits the shell's writes to the folder, with the web open and no way out of the sandbox.
+  // The sandbox limits the shell's writes to the folder and the package cache folder, with the web open and no way out of the sandbox.
   const settings = JSON.parse(valueOf("--settings")!);
   assert.deepEqual(
     { ...settings.sandbox, filesystem: undefined },
     { enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false, network: { allowedDomains: ["*"] }, filesystem: undefined },
   );
   const closed = [path.join(process.env.HOME!, ".claude"), path.join(process.env.HOME!, ".npm", "_logs")];
-  assert.deepEqual(settings.sandbox.filesystem.denyWrite, closed);
+  assert.deepEqual(settings.sandbox.filesystem, { allowWrite: [packageCacheFolder], denyWrite: closed });
   assert.deepEqual(settings.permissions.deny, closed.map((folder) => `Edit(/${folder}/**)`));
   assert.deepEqual(settings.pluginConfigs, { "agents-md@builtin": { options: { instructionFiles: "managed-only" } } });
   assert.equal(temporaryFolder, path.join(boardFolder, ".claude-tmp"));

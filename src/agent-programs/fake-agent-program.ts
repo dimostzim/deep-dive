@@ -1,6 +1,6 @@
 // An agent program that writes fixed cards, so that the app and its tests run without a real one.
 
-import { readFile, rename, writeFile } from "node:fs/promises";
+import { appendFile, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   CARD_ORDER_FILE,
@@ -10,6 +10,7 @@ import {
   INTEREST_PROFILE_FILE,
   readPrompts,
   UNREAD_SOURCES_FILE,
+  type FailedAnalysis,
   type UnreadSource,
 } from "../server/board-store.ts";
 import type { CardRecord } from "../shared/card-record.ts";
@@ -39,6 +40,8 @@ export class FakeAgentProgram implements AgentProgram {
   cardsBroughtBack: string[] = [];
   /** The card order the next run writes; when undefined, the ids of its cards in their order. */
   cardOrder: string[] | undefined;
+  /** The analyses the next run reports as failed in the run's log, after it writes its cards. */
+  failedAnalyses: FailedAnalysis[] = [];
   readonly pause: FakePause;
 
   /** `name`: another name lets a test have two agent programs. */
@@ -56,11 +59,12 @@ export class FakeAgentProgram implements AgentProgram {
    * Rewrites the interest profile by adding each prompt of the log of interactions that is not yet a line
    * of it, a prompt about a card as "<prompt> (about card <card id>)", reports the unread sources, writes
    * every card file and card record, pausing after each, asks to bring back the removed cards it is to
-   * bring back and pauses, then writes the card order. A card record names this agent program and the model
-   * of the run, as the run instruction asks. A stop ends the run at once, also during a pause.
+   * bring back and pauses, reports the failed analyses in the run's log, then writes the card order. A card
+   * record names this agent program and the model of the run, as the run instruction asks. A stop ends the
+   * run at once, also during a pause.
    */
   startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
-    const { cards, unreadSources, cardsBroughtBack } = this;
+    const { cards, unreadSources, cardsBroughtBack, failedAnalyses } = this;
     const order = this.cardOrder ?? cards.map((card) => card.id);
     let stopped = false;
     let endPause = () => {};
@@ -88,6 +92,7 @@ export class FakeAgentProgram implements AgentProgram {
         await bringBackCards(request.boardFolder, cardsBroughtBack);
         if (!(await pauseUntilStopped())) return;
       }
+      for (const failedAnalysis of failedAnalyses) await appendFile(request.runLogFile, JSON.stringify(failedAnalysis) + "\n");
       reportProgress("Writing the card order");
       await writeFile(path.join(request.boardFolder, CARD_ORDER_FILE), JSON.stringify(order, null, 2) + "\n");
     })();

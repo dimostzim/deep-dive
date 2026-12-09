@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { createAppAgentPrograms } from "../agent-programs/app-agent-program.ts";
+import { listUvFolders, pinUvDownload } from "../server/python-environment.ts";
 import { startServer } from "../server/server.ts";
 import { readSettings } from "../server/settings-store.ts";
 import { CHOOSE_FILES_CHANNEL } from "./ipc-channels.ts";
@@ -14,7 +15,7 @@ import { CHOOSE_FILES_CHANNEL } from "./ipc-channels.ts";
 const WINDOW_BACKGROUNDS = { dark: "#0e0f11", light: "#f7f6f2" };
 const CARD_CHECK_INTERVAL_MS = 500;
 /**
- * Where Claude Code, Codex, Antigravity and poppler are installed by their installers and by Homebrew. An app started from the
+ * Where Claude Code, Codex, Antigravity, poppler and uv are installed by their installers and by Homebrew. An app started from the
  * Finder gets a PATH without them; the agent program's shell commands inherit this PATH.
  */
 const INSTALL_FOLDERS = [path.join(homedir(), ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin"];
@@ -43,6 +44,7 @@ async function openWindow(): Promise<void> {
     agentPrograms: createAppAgentPrograms(commandLine["fake-agent-program"] === true, (await readSettings(settingsFile)).agentProgramCommands ?? {}),
     cardCheckIntervalMs: CARD_CHECK_INTERVAL_MS,
     openSourcePage,
+    uvSetup: { uvFolders: listUvFolders(), dataFolder: app.getPath("userData"), uvDownload: pinUvDownload() },
   });
   const window = new BrowserWindow({
     width: 1280,

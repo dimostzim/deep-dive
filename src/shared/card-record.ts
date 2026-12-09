@@ -33,8 +33,17 @@ interface ComputedFields {
   code: string;
   /** The file names of the data files the card was computed from. */
   inputFiles: string[];
-  /** The version of each package the code used, by package name. */
+  /** The version of each package the code used, by package name, at least one. */
   packageVersions: Record<string, string>;
+  /** Only when the card recreates a figure of a paper from a data file: that figure. */
+  originalFigure?: OriginalFigure;
+}
+
+/** A figure in a PDF source, named as the card record of an extracted card names it. */
+export interface OriginalFigure {
+  source: string;
+  page: number;
+  figure: string;
 }
 
 interface InsightFields {
@@ -75,9 +84,20 @@ const TEXT_LIST: FieldCheck = { type: "list of texts", hasType: (value) => Array
 const NON_EMPTY_TEXT_LIST: FieldCheck = { type: "non-empty list of texts", hasType: (value) => TEXT_LIST.hasType(value) && (value as unknown[]).length > 0 };
 // A field that a card record may leave out; when it is there, it is a text.
 const TEXT_IF_PRESENT: FieldCheck = { type: "text, when it is there", hasType: (value) => value === undefined || isText(value) };
-const TEXT_MAP: FieldCheck = {
-  type: "map of texts",
-  hasType: (value) => typeof value === "object" && value !== null && !Array.isArray(value) && Object.values(value).every(isText),
+const NON_EMPTY_TEXT_MAP: FieldCheck = {
+  type: "non-empty map of texts to texts",
+  hasType: (value) =>
+    typeof value === "object" && value !== null && !Array.isArray(value) && Object.keys(value).length > 0 &&
+    Object.entries(value).every(([key, text]) => isText(key) && isText(text)),
+};
+const ORIGINAL_FIGURE_IF_PRESENT: FieldCheck = {
+  type: 'figure of a PDF source, {"source": a text, "page": a page number, "figure": a text}, when it is there',
+  hasType: (value) => {
+    if (value === undefined) return true;
+    if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+    const { source, page, figure } = value as Record<string, unknown>;
+    return TEXT.hasType(source) && PAGE_NUMBER.hasType(page) && TEXT.hasType(figure);
+  },
 };
 
 export function isCardKind(value: unknown): value is CardKind {
@@ -100,7 +120,7 @@ export const KIND_FIELD_CHECKS: {
   suggestion: Record<keyof SuggestionFields, FieldCheck>;
 } = {
   extracted: { source: TEXT, page: PAGE_NUMBER, figure: TEXT, caption: TEXT_IF_PRESENT },
-  computed: { code: TEXT, inputFiles: TEXT_LIST, packageVersions: TEXT_MAP },
+  computed: { code: TEXT, inputFiles: NON_EMPTY_TEXT_LIST, packageVersions: NON_EMPTY_TEXT_MAP, originalFigure: ORIGINAL_FIGURE_IF_PRESENT },
   insight: { restsOn: NON_EMPTY_TEXT_LIST, reasoning: TEXT },
   suggestion: { reason: TEXT, link: TEXT },
 };
@@ -116,6 +136,18 @@ const FIELD_CHECKS: Record<Exclude<CardRecordField, "kind">, FieldCheck> = {
 /** Says whether a source is a PDF file, by its name. */
 export function isPdfFileName(fileName: string): boolean {
   return fileName.toLowerCase().endsWith(".pdf");
+}
+
+/** Names a figure of a PDF source as the line of origin of an extracted card does, such as "Figure 2b, paper.pdf, page 1". */
+export function nameFigure({ figure, source, page }: Partial<OriginalFigure>): string {
+  return [figure, source, page === undefined ? undefined : `page ${page}`].filter((part) => part !== undefined).join(", ");
+}
+
+/** Returns the page of a source that a card record points at: an extracted card's own, or the original figure of a computed card that recreates one. */
+export function findSourcePage(fields: CardRecordFields): { source: string; page: number } | undefined {
+  if (fields.kind === "extracted" && fields.source !== undefined && fields.page !== undefined) return { source: fields.source, page: fields.page };
+  if (fields.kind === "computed" && fields.originalFigure !== undefined) return fields.originalFigure;
+  return undefined;
 }
 
 /** Returns the fields of a card record that have their type; an agent program may leave a field out or write it wrongly. */

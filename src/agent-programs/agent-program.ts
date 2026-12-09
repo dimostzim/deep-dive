@@ -15,7 +15,7 @@ export interface ModelChoice {
 }
 
 export interface RunRequest {
-  /** The agent program reads and writes only inside this folder. */
+  /** The agent program writes only inside this folder and the package cache folder. */
   boardFolder: string;
   instruction: string;
   model: string;
@@ -23,6 +23,12 @@ export interface RunRequest {
   effort?: string;
   /** The file in the board folder that keeps what the agent program printed during the run. */
   runLogFile: string;
+  /** The app's package cache folder, shared by all boards: the one folder outside the board folder that the agent program may write to. */
+  packageCacheFolder: string;
+  /** The app's Pythons folder, which the board's commands read and run from, and no run may write to. */
+  pythonsFolder: string;
+  /** The uv program that the board's uv command runs, read-only. */
+  uvPath: string;
 }
 
 export interface AgentRun {

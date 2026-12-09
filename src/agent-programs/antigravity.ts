@@ -155,7 +155,7 @@ export class AntigravityConnection implements AgentProgram {
       "--sandbox",
       // A slash or a skill's name in the instruction stays text.
       "--disable-slash-commands",
-      "--settings", JSON.stringify(createSettings()),
+      "--settings", JSON.stringify(createSettings(request)),
     ];
     return new AgentProcess(
       this.name,
@@ -171,12 +171,18 @@ export class AntigravityConnection implements AgentProgram {
 
 /**
  * Lets every web address through, for the agent's page reading and, through the same rule, for sandboxed shell
- * commands, and denies writes to the places outside the working folder that the sandbox leaves writable by
- * default; the sandbox matches resolved paths, such as /private/tmp for /tmp. The permission mode is not set here:
+ * commands; opens the app's package cache folder for writing and the app's Pythons folder and uv program
+ * read-only (Antigravity's sandbox denies reads in most of the home folder, including ~/Library/Application Support);
+ * and denies writes to every place outside the working folder that the sandbox leaves writable by default, plus
+ * the read-only Python and uv paths. The sandbox matches resolved paths, such as /private/tmp for /tmp.
+ * Deny rules win over allow rules in Antigravity, so if the package cache folder (or its resolved path) overlaps
+ * any denied root, the run is refused rather than dropping a deny rule. The permission mode is not set here:
  * setting `toolPermission` to "request-review" made every command ask, and "proceed-in-sandbox" made the working
  * folder read-only (Antigravity 1.5.15); the line parser refuses a run that does not start in the expected mode.
  */
-function createSettings() {
+function createSettings(request: Pick<RunRequest, "packageCacheFolder" | "pythonsFolder" | "uvPath">) {
+  const packageCachePlaces = resolvePlaces([request.packageCacheFolder]);
+  const readOnlyPlaces = resolvePlaces([request.pythonsFolder, request.uvPath]);
   const appDataFolders = [...new Set([DEFAULT_APP_DATA_FOLDER, process.env.ANTIGRAVITY_APP_DATA_DIR].filter((folder): folder is string => !!folder))];
   const writableByDefault = [
     "/tmp",
@@ -184,8 +190,34 @@ function createSettings() {
     ...WRITABLE_BY_DEFAULT_IN_HOME.map((name) => path.join(homedir(), name)),
     ...appDataFolders.flatMap((folder) => WRITABLE_BY_DEFAULT_IN_APP_DATA.map((name) => path.join(folder, name))),
   ];
-  const withResolved = [...new Set(writableByDefault.flatMap((place) => (existsSync(place) ? [place, realpathSync(place)] : [place])))];
-  return { permissions: { allow: ["read_url(*)"], deny: withResolved.map((place) => `write_file(${place})`) } };
+  const denied = [...new Set([...resolvePlaces(writableByDefault), ...readOnlyPlaces])];
+  const overlap = denied.find((place) => packageCachePlaces.some((cache) => isSameOrInside(cache, place) || isSameOrInside(place, cache)));
+  if (overlap !== undefined) {
+    throw new Error(
+      `${ANTIGRAVITY_NAME} was not started: the package cache folder "${request.packageCacheFolder}" overlaps "${overlap}", which ${ANTIGRAVITY_NAME} keeps closed to writes. Keep the app's data folder outside temporary folders and system caches.`,
+    );
+  }
+  return {
+    permissions: {
+      allow: [
+        "read_url(*)",
+        ...packageCachePlaces.map((place) => `write_file(${place})`),
+        ...readOnlyPlaces.map((place) => `read_file(${place})`),
+      ],
+      deny: denied.map((place) => `write_file(${place})`),
+    },
+  };
+}
+
+/** Each path with its resolved real path when it exists, without duplicates. */
+function resolvePlaces(places: string[]): string[] {
+  return [...new Set(places.flatMap((place) => (existsSync(place) ? [place, realpathSync(place)] : [place])))];
+}
+
+/** Says whether `child` is the same path as `parent` or lies inside it. */
+function isSameOrInside(child: string, parent: string): boolean {
+  const relative = path.relative(parent, child);
+  return relative === "" || (relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative));
 }
 
 /**

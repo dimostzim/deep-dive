@@ -12,7 +12,7 @@ const TEXT_SIZE = 10.5;
 const LINE_HEIGHT = 14;
 const BLACK = rgb(0, 0, 0);
 const BAR_COLOURS = [rgb(0, 0.447, 0.698), rgb(0.902, 0.624, 0), rgb(0, 0.62, 0.451)];
-const STRAINS = [
+export const STRAINS = [
   { name: "A", doublingMinutes: 42, lagHours: 1.5 },
   { name: "B", doublingMinutes: 51, lagHours: 2.0 },
   { name: "C", doublingMinutes: 60, lagHours: 3.5 },

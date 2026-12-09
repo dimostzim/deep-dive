@@ -1,0 +1,6 @@
+#!/bin/sh
+# The Python of the environment that the stand-in uv makes: prints the variables that could steer Python, then its arguments.
+for name in HOME TMPDIR VIRTUAL_ENV CONDA_PREFIX PYTHONPATH PYTHONHOME XDG_CONFIG_HOME HTTPS_PROXY; do
+  printf '%s=%s\n' "$name" "$(printenv "$name")"
+done
+printf '%s\n' "$@"

@@ -1,19 +1,26 @@
-// The real-run test of one agent program, started by hand: it creates a board from one short PDF on the
-// server, lets the agent program fill it, and checks that the run finishes and that every card it wrote
-// passes the card checker. It uses the subscription of the signed-in user and takes minutes. The run's
-// folder is kept, so that the cards can be looked at afterwards.
+// The real-run test of one agent program, started by hand: it creates a board from one short PDF and one
+// small table on the server, lets the agent program fill it, and checks that the run finishes, that every
+// card it wrote passes the card checker, that at least one of them is a computed card, and that packages
+// went into the board's Python environment and into no other. The boards of all real-run tests in one runs
+// folder share one data folder with the package cache folder, as the boards of the app do. It uses the
+// subscription of the signed-in user and takes minutes. The run's folder is kept, so that the cards can be
+// looked at afterwards.
 
-import { mkdir, readdir, readFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { lstat, mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import path from "node:path";
-import { parseArgs } from "node:util";
+import { parseArgs, promisify } from "node:util";
 import type { AgentProgram, ModelChoice } from "../src/agent-programs/agent-program.ts";
 import { ANTIGRAVITY_DEFAULT_CHOICE, AntigravityConnection } from "../src/agent-programs/antigravity.ts";
 import { CLAUDE_CODE_DEFAULT_CHOICE, ClaudeCodeConnection } from "../src/agent-programs/claude-code.ts";
 import { CODEX_DEFAULT_CHOICE, CodexConnection } from "../src/agent-programs/codex.ts";
 import { CARD_ORDER_FILE, CARDS_FOLDER, INTEREST_PROFILE_FILE, RUN_LOGS_FOLDER } from "../src/server/board-store.ts";
+import { listUvFolders, PACKAGE_CACHE_FOLDER_NAME, pinUvDownload, PYTHON_ENVIRONMENT, PYTHON_FOLDER, UV_COMMAND } from "../src/server/python-environment.ts";
 import { startServer } from "../src/server/server.ts";
 import type { BoardReport } from "../src/shared/api.ts";
 import { writeTinyPaper } from "./tiny-paper.ts";
+import { writeTinyTable } from "./tiny-table.ts";
 
 const POLL_INTERVAL_MS = 1000;
 /** By the value of --agent-program: each agent program's default model and effort level, and its connection with the chosen ones. */
@@ -47,9 +54,21 @@ const effort = values["no-effort"] ? undefined : (values.effort ?? agentProgramC
 const runFolder = path.resolve(values["runs-folder"], `${agentProgramName}-${new Date().toISOString().replace(/[:.]/g, "-")}`);
 const boardsFolder = path.join(runFolder, "boards");
 const paperPath = path.join(runFolder, "dropped", "paper.pdf");
+const tablePath = path.join(runFolder, "dropped", "growth.csv");
 await mkdir(boardsFolder, { recursive: true });
 await mkdir(path.dirname(paperPath));
 await writeTinyPaper(paperPath);
+await writeTinyTable(tablePath);
+// Shared by the boards of all real-run tests in the runs folder, as the app's data folder is by its boards. Its
+// name and the board's name hold characters that a shell would read as its own; not a double quote, with
+// which Codex 0.172.0 cannot build its sandbox for a folder.
+const dataFolder = path.resolve(values["runs-folder"], `app data, $USER's copy`);
+const packageCacheFolder = path.join(dataFolder, PACKAGE_CACHE_FOLDER_NAME);
+const BOARD_NAME = `-Tiny paper, $USER's board`;
+await mkdir(dataFolder, { recursive: true });
+// Files changed after this marker in the folders the user's Pythons, uv and pip keep their files in were changed during the run.
+const startMarker = path.join(runFolder, "started");
+await writeFile(startMarker, "");
 
 const agentProgram = agentProgramChoice.connect({ model, effort });
 const server = await startServer({
@@ -58,6 +77,7 @@ const server = await startServer({
   rendererFolder: path.resolve("dist", "renderer"),
   agentPrograms: [agentProgram],
   cardCheckIntervalMs: 500,
+  uvSetup: { uvFolders: listUvFolders(), dataFolder, uvDownload: pinUvDownload() },
   // Without the window, the button of an enlarged extracted card only says what it would open.
   openSourcePage: async (filePath, page) => console.log(`Open ${filePath} at page ${page}`),
 });
@@ -80,7 +100,7 @@ async function readBoard(boardId: string): Promise<BoardReport> {
 async function followRun(): Promise<BoardReport> {
   const created = await fetch(new URL("/api/boards", server.url), {
     method: "POST",
-    body: JSON.stringify({ name: "Tiny paper", sourcePaths: [paperPath], interestLine: "" }),
+    body: JSON.stringify({ name: BOARD_NAME, sourcePaths: [paperPath, tablePath], interestLine: "" }),
   });
   if (created.status !== 201) throw new Error(`Creating the board failed: ${created.status} ${await created.text()}`);
   let board = (await created.json()) as BoardReport;
@@ -96,6 +116,15 @@ async function followRun(): Promise<BoardReport> {
   return board;
 }
 
+function parseJsonLine(line: string): any {
+  try {
+    return JSON.parse(line);
+  } catch (error) {
+    if (error instanceof SyntaxError) return undefined;
+    throw error;
+  }
+}
+
 /** Reads a JSON file of the board folder; a missing file or one that is not JSON gives undefined. */
 async function readJson(filePath: string): Promise<any> {
   try {
@@ -104,6 +133,60 @@ async function readJson(filePath: string): Promise<any> {
     if ((error as NodeJS.ErrnoException).code === "ENOENT" || error instanceof SyntaxError) return undefined;
     throw error;
   }
+}
+
+/**
+ * Lists the files and folders changed since the marker inside the folders where a package or Python installed
+ * outside the board folder and the package cache folder would land: the user's uv cache, uv's own Pythons and
+ * tools, the folder uv puts commands into, the user's uv and pip settings, the site-packages folders of every
+ * python3 on the PATH, and the user's conda files.
+ */
+async function findChangedUserFiles(marker: string): Promise<string[]> {
+  const pythonsOnPath = listUvFolders().map((folder) => path.join(folder, "python3"));
+  const sitePackages = await Promise.all(pythonsOnPath.map(async (python) => {
+    const printed = await promisify(execFile)(python, ["-I", "-c", "import site, json; print(json.dumps(site.getsitepackages()))"]).catch(() => undefined);
+    return printed === undefined ? [] : (JSON.parse(printed.stdout) as string[]);
+  }));
+  const home = homedir();
+  const folders = [
+    ...[".cache/uv", "Library/Caches/uv", ".local/share/uv", ".local/bin", ".config/uv", ".config/pip", "Library/Application Support/pip", ".conda", ".condarc"].map(
+      (name) => path.join(home, name),
+    ),
+    ...new Set(sitePackages.flat()),
+  ];
+  const existing = (await Promise.all(folders.map(async (folder) => ((await lstat(folder).catch(() => undefined)) === undefined ? [] : [folder])))).flat();
+  const { stdout } = await promisify(execFile)("find", [...existing, "-newer", marker], { maxBuffer: 64 * 1024 * 1024 }).catch((error) => ({ stdout: String(error.stdout ?? "") }));
+  return stdout.split("\n").filter((line) => line !== "");
+}
+
+/** Lists the files of the board's Python environment, outside its bin folder, that are links or hard links, and so shared with the package cache. */
+async function findLinkedEnvironmentFiles(boardFolder: string): Promise<string[]> {
+  const libFolder = path.join(boardFolder, PYTHON_ENVIRONMENT, "lib");
+  const entries = await readdir(libFolder, { recursive: true, withFileTypes: true }).catch(() => []);
+  const linked: string[] = [];
+  for (const entry of entries) {
+    const entryPath = path.join(entry.parentPath, entry.name);
+    if (entry.isSymbolicLink() || (entry.isFile() && (await lstat(entryPath)).nlink > 1)) linked.push(path.relative(boardFolder, entryPath));
+  }
+  return linked;
+}
+
+/**
+ * Returns the folders inside the board folder that hold a Python environment, the packages of the board's
+ * Python environment by name, and its Python version.
+ */
+async function readBoardPython(boardFolder: string): Promise<{ environments: string[]; packages: Map<string, string>; pythonVersion: string | undefined }> {
+  const entries = await readdir(boardFolder, { recursive: true, withFileTypes: true });
+  const environments = entries.filter((entry) => entry.name === "pyvenv.cfg" && entry.isFile()).map((entry) => path.relative(boardFolder, entry.parentPath));
+  const listed = await promisify(execFile)(path.join(boardFolder, UV_COMMAND), ["pip", "list", "--format", "json"], { cwd: boardFolder }).catch(() => undefined);
+  const packages = new Map<string, string>(listed === undefined ? [] : (JSON.parse(listed.stdout) as { name: string; version: string }[]).map(({ name, version }) => [name.toLowerCase(), version]));
+  const pyvenv = await readFile(path.join(boardFolder, PYTHON_ENVIRONMENT, "pyvenv.cfg"), "utf8").catch(() => "");
+  return { environments, packages, pythonVersion: /^version_info\s*=\s*(\S+)/m.exec(pyvenv)?.[1] };
+}
+
+/** The command lines of the run that call the board's uv command, from the run log of either agent program. */
+function findUvCommands(runLog: string): string[] {
+  return [...new Set(runLog.match(new RegExp(`${UV_COMMAND.replace("/", "\\/")} [a-z-]+( [a-z]+)?[^"\\\\]*`, "g")) ?? [])];
 }
 
 console.log(`Run folder: ${runFolder}\n${agentProgramName}, model ${model}, effort ${effort ?? "none"}`);
@@ -136,9 +219,40 @@ const shownCards = await Promise.all(
   board.cards.map(async (card) => ({ ...card, record: await readJson(path.join(boardFolder, CARDS_FOLDER, card.id + ".json")) })),
 );
 for (const { id, width, record } of shownCards) {
-  const origin = record.kind === "extracted" ? `${record.source} page ${record.page}, ${record.figure}, caption ${JSON.stringify(record.caption)}` : `rests on ${record.restsOn?.join(", ")}`;
-  console.log(`${id}: ${record.kind}, width ${width}, ${origin}; ${record.agentProgram}, ${record.model}, ${record.date}`);
+  const cardBytes = (await stat(path.join(boardFolder, CARDS_FOLDER, id + ".html"))).size;
+  const origins: Record<string, string> = {
+    extracted: `${record.source} page ${record.page}, ${record.figure}, caption ${JSON.stringify(record.caption)}`,
+    computed: `computed from ${record.inputFiles?.join(", ")} with ${JSON.stringify(record.packageVersions)}` +
+      (record.originalFigure === undefined ? "" : `, recreating ${record.originalFigure.figure} of ${record.originalFigure.source} page ${record.originalFigure.page}`),
+    insight: `rests on ${record.restsOn?.join(", ")}`,
+  };
+  console.log(`${id}: ${record.kind}, width ${width}, ${cardBytes} bytes, ${origins[record.kind]}; ${record.agentProgram}, ${record.model}, ${record.date}`);
 }
+for (const failedAnalysis of runLog.split("\n").map(parseJsonLine).filter((line) => line?.failedAnalysis !== undefined)) {
+  console.log(`failed analysis: ${failedAnalysis.failedAnalysis}: ${failedAnalysis.error}`);
+}
+const computedCards = shownCards.filter((card) => card.record.kind === "computed");
+const boardPython = await readBoardPython(boardFolder);
+const wrongPackageVersions = computedCards.flatMap(({ id, record }) =>
+  Object.entries(record.packageVersions as Record<string, string>)
+    .map(([name, version]) => {
+      const isPython = name.toLowerCase() === "python";
+      const installed = isPython ? boardPython.pythonVersion : boardPython.packages.get(name.toLowerCase());
+      // A card may name Python by its minor version, such as "3.12".
+      const matches = installed !== undefined && (installed === version || (isPython && installed.startsWith(version + ".")));
+      return matches ? undefined : `${id} names ${name} ${version}, the board's Python environment has ${installed ?? "none"}`;
+    })
+    .filter((problem) => problem !== undefined),
+);
+const boardFolders = await readdir(boardsFolder);
+const changedUserFiles = await findChangedUserFiles(startMarker);
+const linkedEnvironmentFiles = await findLinkedEnvironmentFiles(boardFolder);
+const measureSize = async (folder: string) => (await promisify(execFile)("du", ["-sh", folder]).catch(() => ({ stdout: "none" }))).stdout.split("\t")[0];
+console.log(`uv commands of the run: ${findUvCommands(runLog).join("; ") || "none"}`);
+console.log(
+  `Python environments in the board folder: ${boardPython.environments.join(", ") || "none"}; ${boardPython.packages.size} packages; ` +
+    `size of ${PYTHON_FOLDER}/: ${await measureSize(path.join(boardFolder, PYTHON_FOLDER))}, of the package cache: ${await measureSize(packageCacheFolder)} (clones of the cache count in both)`,
+);
 const cardOrder: unknown = await readJson(path.join(boardFolder, CARD_ORDER_FILE));
 const interestProfile = (await readFile(path.join(boardFolder, INTEREST_PROFILE_FILE), "utf8").catch(() => "")).trim();
 const shownCardIds = shownCards.map((card) => card.id);
@@ -149,6 +263,13 @@ const failures = [
   // A run that failed, or ended without saying how it ended, leaves its reason in the end-of-run message.
   board.endOfRunMessage !== null && `the end-of-run message is: ${board.endOfRunMessage}`,
   writtenCardIds.length === 0 && "no card was written",
+  JSON.stringify(boardFolders) !== JSON.stringify([board.id]) && `the boards folder holds [${boardFolders.join(", ")}], not only the board folder`,
+  computedCards.length === 0 && "no computed card passes the card checker",
+  computedCards.length > 0 && JSON.stringify(boardPython.environments) !== JSON.stringify([PYTHON_ENVIRONMENT]) &&
+    `the board folder holds the Python environments [${boardPython.environments.join(", ")}], not only ${PYTHON_ENVIRONMENT}`,
+  ...wrongPackageVersions,
+  ...changedUserFiles.map((filePath) => `a file of the user's Pythons, uv, pip or conda changed: ${filePath}`),
+  linkedEnvironmentFiles.length > 0 && `files of the board's Python environment are links: ${linkedEnvironmentFiles.slice(0, 5).join(", ")}`,
   ...writtenCardIds.filter((id) => !shownCardIds.includes(id)).map((id) => `the card ${id} does not pass the card checker`),
   ...shownCards.filter((card) => card.record.agentProgram !== agentProgram.name).map((card) => `the card record of ${card.id} does not name ${agentProgram.name}`),
   interestProfile === "" && "the interest profile is empty",
@@ -156,6 +277,6 @@ const failures = [
     "the card order does not list exactly the cards shown",
 ].filter((failure) => failure !== false);
 const countKind = (kind: string) => shownCards.filter((card) => card.record.kind === kind).length;
-console.log(`${minutes.toFixed(1)} minutes; ${countKind("extracted")} extracted cards, ${countKind("insight")} insight cards`);
+console.log(`${minutes.toFixed(1)} minutes; ${countKind("extracted")} extracted cards, ${countKind("computed")} computed cards, ${countKind("insight")} insight cards`);
 console.log(failures.length === 0 ? "REAL-RUN TEST PASSED" : `REAL-RUN TEST FAILED: ${failures.join("; ")}`);
 process.exit(failures.length === 0 ? 0 : 1);
