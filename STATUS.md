@@ -74,7 +74,7 @@ At 16:09 on 2026-12-09 the user switched the Opus reviewer from Antigravity back
 | 22 Warm persistent provider sessions modeled on T3 Code | 18 | done, merged into `main` on 2026-12-09 after two review rounds (537 tests passing on both macOS and Ubuntu 24.04 `biogemt-4`; round 1 report `/Users/nucleotaid/deep-dive-review-fable/reports/ticket-22-round-1-report.md`, round 2 report `/Users/nucleotaid/deep-dive-review-fable/reports/ticket-22-round-2-report.md`; pre-warmed single-run hot spares + revisioned provider status cache) |
 | 23 Full-screen enlarged cards, auto-growing prompt box, and focused multi-panel figures | 20, 21 | running in wave 1 on Gemini 4 Neon (high), reviewed by GPT-6.2-Astra |
 | 24 Two-pane T3 Code-style model picker (providers left, models right) | 17, 21, 22 | running in wave 1 on Gemini 4 Neon (high), reviewed by GPT-6.2-Astra |
-| 25 Thumbs-down feedback popover (remake card vs remove and update memory) | 23 | queued for wave 2 on Gemini 4 Neon (high), reviewed by GPT-6.2-Astra |
+| 25 Thumbs-down feedback popover (remove, send to end, or remake with prompt) | 23 | queued for wave 2 on Gemini 4 Neon (high), reviewed by GPT-6.2-Astra |
 | 26 Parallel analyses and subagent runs with running-processes dropdown | 23, 25 | queued for wave 2 on Gemini 4 Neon (high), reviewed by GPT-6.2-Astra |
 | 27 Add your own custom panel (figure or text card) | 21 | running in wave 1 on Gemini 4 Neon (high), reviewed by GPT-6.2-Astra |
 | 28 Web-search recommendations for external papers and online resources | 26 | queued for wave 2 on Gemini 4 Neon (high), reviewed by GPT-6.2-Astra |
