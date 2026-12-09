@@ -30,9 +30,10 @@ Running since 11:05, each in its implementing subagent's thread:
 
 | Ticket | Doing | Task |
 | --- | --- | --- |
-| 09 | the switch from conda to uv, the fixes of review round 1, the app installing uv when none is found, the rebase onto ticket 11 | `node:delegated-task:command%3Amcp%3Af6be9988-da18-432b-930e-fb23419099b3%3Athread-send%3Adeepdive-ticket-09-main-11` (the newest of its tasks) |
+| 09 | the switch from conda to uv, the fixes of review round 1, the app installing uv when none is found, the rebase onto tickets 11 and 12 with the cache folder opened in Codex's sandbox | `node:delegated-task:command%3Amcp%3Af6be9988-da18-432b-930e-fb23419099b3%3Athread-send%3Adeepdive-ticket-09-main-12` (the newest of its tasks) |
+| 13 | the whole ticket | `node:delegated-task:command%3Amcp%3Af6be9988-da18-432b-930e-fb23419099b3%3Adelegate-task%3Adeepdive-ticket-13-impl`, thread `thread:delegated-task:command%3Amcp%3Af6be9988-da18-432b-930e-fb23419099b3%3Adelegate-task%3Adeepdive-ticket-13-impl` |
 | 11 | merged at 11:26 | done |
-| 12 | merged at 11:45 | done |
+| 12 | merged at 11:42 | done |
 
 As each reports: round 2 with the same two reviewer threads of that ticket (`t3_thread_send`, mode queue, to both); after round 2 the last fixes, the merge as one commit, the ticket set to done, commit and push; ticket 09 gets a round 3 if round 2 finds must-fix defects in the uv parts. Tickets 10 and 14 start when 09 is merged, ticket 13 when 12 is merged. Whichever of 09, 11, 12 is merged later rebases onto the earlier ones. At the next stop for the limit: cancel the tasks above (or their successors), write here where each stopped, start `watch-claude-session.sh 101 60` to be woken at the reset.
 
@@ -53,7 +54,7 @@ As each reports: round 2 with the same two reviewer threads of that ticket (`t3_
 | 10 Suggestion cards | 09 | blocked |
 | 11 Later runs follow the interest profile | 03, 05, 08 | done, merged into `main` on 2026-12-09 after two review rounds (163 tests); 9 real runs of Claude Code by the subagent and 3 by the reviewers; a real change of a card's width and a real added source were each seen once, by the reviewers |
 | 12 Picker, with Codex as the second agent program | 01, 08 | done, merged into `main` on 2026-12-09 after two review rounds (204 tests); 2 real runs of Codex and 1 of Claude Code by the subagent, 2 real runs of Codex by the reviewers; a stop during a shell command of a real Codex was never made, and nothing was checked in the real app |
-| 13 Antigravity as the third agent program | 12 | blocked |
+| 13 Antigravity as the third agent program | 12 | implementing subagent started at 11:47 on 2026-12-09, branch `ticket/13-antigravity`; `agy` 1.5.27 was installed by the orchestrator with `brew install --cask antigravity-cli` |
 | 14 Figure style in computed cards, and cards that fill the board | 09 | blocked |
 | 15 The done test | 03 to 14 | blocked |
 | 16 Long analyses in the background | 15 | blocked; added on 2026-12-09 at the user's wish, built after the done test |
@@ -135,6 +136,7 @@ As each reports: round 2 with the same two reviewer threads of that ticket (`t3_
 - When no uv is found on the machine, the app installs uv itself: it downloads one pinned version from uv's official releases, checks it against a pinned SHA-256, and keeps it in the app's data folder. The user proposed this on 2026-12-09; it is built in ticket 09. It settles the question on which the reviewers of ticket 09 disagreed (a board with only PDFs when uv is missing): every run needs uv, and uv is missing only when it can be neither found nor downloaded.
 - Codex's connection opens the shared package cache folder with `sandbox_workspace_write.writable_roots` (tested by ticket 12's subagent with `codex sandbox`); it is added to the connection by whichever of tickets 09 and 12 is merged second.
 - Choices made in ticket 11 by its subagent and confirmed by the review: "the same card" as a removed card means the same figure, table or piece of code of the same source, or the same conclusion; a card brought back carries "New"; a run asks for a card back through `cards-to-bring-back.json`, and only the app writes `removed-cards.json`; `last-finished-run.json` records the lines of the log and the sources at the start of the last finished run; the interest profile states subjects and questions in about ten lines, and what to leave out only when the user said so.
+- Antigravity's command-line agent was installed on the Mac as `agy` (version 1.5.27) by the orchestrator on 2026-12-09 with `brew install --cask antigravity-cli`, under the user's rule to install missing software with brew. It uses the user's own sign-in in `~/.gemini`. Real runs of Antigravity are kept to 5 in ticket 13, at least 2 minutes apart, because a burst of runs set off the account check on 2026-12-08.
 - No pull requests are opened. Reason: the user asked for commits and pushes, not for pull requests.
 - The implementing subagents skip the `code-review` step of the `implement` skill. Reason: the user set the review to be the duo of two reviewers.
 - The duo for round 2 of a ticket uses the same two reviewer threads as round 1. Reason: the reviewers already hold the context of round 1.
