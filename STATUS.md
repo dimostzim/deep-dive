@@ -31,7 +31,7 @@ Running since 11:05, each in its implementing subagent's thread:
 | Ticket | Doing | Task |
 | --- | --- | --- |
 | 09 | reported at 12:15; in review round 2 since 12:18 | reviewer threads of ticket 09 |
-| 13 | reported at 12:22; waits for its review (held for the Gemini quota) | none running |
+| 13 | reported at 12:22; in review round 1 since 12:32 | reviewer threads of ticket 13 |
 | 11 | merged at 11:26 | done |
 | 12 | merged at 11:42 | done |
 
@@ -54,7 +54,7 @@ As each reports: round 2 with the same two reviewer threads of that ticket (`t3_
 | 10 Suggestion cards | 09 | blocked |
 | 11 Later runs follow the interest profile | 03, 05, 08 | done, merged into `main` on 2026-12-09 after two review rounds (163 tests); 9 real runs of Claude Code by the subagent and 3 by the reviewers; a real change of a card's width and a real added source were each seen once, by the reviewers |
 | 12 Picker, with Codex as the second agent program | 01, 08 | done, merged into `main` on 2026-12-09 after two review rounds (204 tests); 2 real runs of Codex and 1 of Claude Code by the subagent, 2 real runs of Codex by the reviewers; a stop during a shell command of a real Codex was never made, and nothing was checked in the real app |
-| 13 Antigravity as the third agent program | 12 | implementing subagent reported at 12:22 on 2026-12-09 (4 real runs of Antigravity, 1 of Claude Code, 236 tests; two Antigravity runs were less than 2 minutes apart, the verification message did not appear); its review is NOT started: the Neon reviewer's Gemini quota is nearly used up (see "Waiting on the user"); head `4e4cc41` on `b573ba5`; worktree `/Users/nucleotaid/.t3/worktrees/deep-dive/t3-4e83e5dc-b49a1a0de475b4de`; run folders in `/Users/nucleotaid/deep-dive-ticket-13-runs/` |
+| 13 Antigravity as the third agent program | 12 | implementing subagent reported at 12:22 on 2026-12-09 (4 real runs of Antigravity, 1 of Claude Code, 236 tests); review round 1 of 2 started at 12:32 with GPT-6.2-Astra (Codex, effort high) and Fable (brief in `/Users/nucleotaid/deep-dive-review-fable/briefs/ticket-13-review-round-1.md`); head `4e4cc41` on `b573ba5`; worktree `/Users/nucleotaid/.t3/worktrees/deep-dive/t3-4e83e5dc-b49a1a0de475b4de`; run folders in `/Users/nucleotaid/deep-dive-ticket-13-runs/` |
 | 14 Figure style in computed cards, and cards that fill the board | 09 | blocked |
 | 15 The done test | 03 to 14 | blocked |
 | 16 Long analyses in the background | 15 | blocked; added on 2026-12-09 at the user's wish, built after the done test |
@@ -87,7 +87,9 @@ As each reports: round 2 with the same two reviewer threads of that ticket (`t3_
 - Ticket 11, reviewers: Neon `thread:mcp:f6be9988-da18-432b-930e-fb23419099b3:deepdive-ticket-11-duo-r1:0`, Fable `thread:mcp:f6be9988-da18-432b-930e-fb23419099b3:deepdive-ticket-11-duo-r1:1`
 - Ticket 12, reviewers: Neon `thread:mcp:f6be9988-da18-432b-930e-fb23419099b3:deepdive-ticket-12-duo-r1:0`, Fable `thread:mcp:f6be9988-da18-432b-930e-fb23419099b3:deepdive-ticket-12-duo-r1:1`
 - Ticket 09, reviewers: Neon `thread:mcp:f6be9988-da18-432b-930e-fb23419099b3:deepdive-ticket-09-duo-r1:0`, Fable `thread:mcp:f6be9988-da18-432b-930e-fb23419099b3:deepdive-ticket-09-duo-r1:1`
-- Models: implementing subagents `claudeAgent` / `claude-opus-5-5` / effort high; reviewers `antigravity` / `gemini-4-neon` / thought_level high and `claudeAgent` / `claude-fable-5-2` / effort high.
+- Ticket 13, implementing subagent: task `node:delegated-task:command%3Amcp%3Af6be9988-da18-432b-930e-fb23419099b3%3Adelegate-task%3Adeepdive-ticket-13-impl`, thread `thread:delegated-task:command%3Amcp%3Af6be9988-da18-432b-930e-fb23419099b3%3Adelegate-task%3Adeepdive-ticket-13-impl`
+- Ticket 13, reviewers: GPT-6.2-Astra `thread:mcp:f6be9988-da18-432b-930e-fb23419099b3:deepdive-ticket-13-duo-r1:0`, Fable `thread:mcp:f6be9988-da18-432b-930e-fb23419099b3:deepdive-ticket-13-duo-r1:1`
+- Models: implementing subagents `claudeAgent` / `claude-opus-5-5` / effort high; reviewers `antigravity` / `gemini-4-neon` / thought_level high and `claudeAgent` / `claude-fable-5-2` / effort high; from 12:30 on 2026-12-09 until the Gemini quota resets on 2026-12-13, the second reviewer of every NEW duo is `codex` / `gpt-6.2-astra` / reasoningEffort high in place of Neon.
 
 ## Decisions
 
@@ -138,6 +140,8 @@ As each reports: round 2 with the same two reviewer threads of that ticket (`t3_
 - Choices made in ticket 11 by its subagent and confirmed by the review: "the same card" as a removed card means the same figure, table or piece of code of the same source, or the same conclusion; a card brought back carries "New"; a run asks for a card back through `cards-to-bring-back.json`, and only the app writes `removed-cards.json`; `last-finished-run.json` records the lines of the log and the sources at the start of the last finished run; the interest profile states subjects and questions in about ten lines, and what to leave out only when the user said so.
 - Antigravity's command-line agent was installed on the Mac as `agy` (version 1.5.27) by the orchestrator on 2026-12-09 with `brew install --cask antigravity-cli`, under the user's rule to install missing software with brew. It uses the user's own sign-in in `~/.gemini`. Real runs of Antigravity are kept to 5 in ticket 13, at least 2 minutes apart, because a burst of runs set off the account check on 2026-12-08.
 - Limits found in ticket 09's switch to uv, for the reviewers and the user: a board name with a double quote breaks every Codex run (a defect of Codex 0.172.0's sandbox profile); nothing trims the shared package cache in v1; the app pins uv 0.11.16 and Python 3.12 for every board.
+- The Gemini quota that the Neon reviewer runs on was nearly used up on 2026-12-09 at 12:25 (weekly limit 11% left, reset on 2026-12-13 at 02:18; one Neon review round costs several percent). The user agreed at 12:30 to the orchestrator's recommendation: until the reset, the second reviewer beside Fable is the newest GPT model on Codex at high effort, which is GPT-6.2-Astra (Codex's own description: its most capable model). The Neon quota that is left goes to ticket 09, whose round 2 Neon had already started; if Neon runs out there, GPT-6.2-Astra takes its place in a new duo for that ticket. Read the Gemini limits with `agy usage` (no model call).
+- Claude Code also gets a short note in the picker, since its shell can also write to `/private/tmp/claude-<uid>`. Ticket 13's subagent recommended it; the user agreed on 2026-12-09. It is built with the review fixes of ticket 13.
 - No pull requests are opened. Reason: the user asked for commits and pushes, not for pull requests.
 - The implementing subagents skip the `code-review` step of the `implement` skill. Reason: the user set the review to be the duo of two reviewers.
 - The duo for round 2 of a ticket uses the same two reviewer threads as round 1. Reason: the reviewers already hold the context of round 1.
@@ -156,8 +160,6 @@ The user chose these on 2026-12-08. They stay in `/Users/nucleotaid/Desktop` and
 
 ## Waiting on the user
 
-- BLOCKING for reviews, found at 12:25 on 2026-12-09: the Neon reviewer runs on Antigravity's Gemini quota, and that quota is nearly used up. `agy usage` at 12:25: Gemini weekly limit 11% left (resets 2026-12-13 at 02:18 local time), Gemini five-hour limit 19% left (resets 2026-12-09 at 14:20). One Neon review round costs several percent of the weekly limit (it fell from 15.1% to 11% in the first minutes of ticket 09's round 2). So the Neon and Fable duo cannot do the reviews still owed (ticket 09 round 2 and perhaps 3, ticket 13, 10, 14, the whole-project review) before 2026-12-13. The user named the two reviewer models, so the orchestrator does not replace one by itself. Options: (A) wait for the Gemini reset on 2026-12-13 at each review; (B) the user names another second reviewer until then (the orchestrator recommends the newest GPT model on Codex at high effort, so that the two reviewers still come from two makers; Antigravity's separate quota for Claude and GPT models is at 100%); (C) Fable reviews alone. Until the user decides: the Neon quota that is left goes to ticket 09 (round 2 is running); ticket 13's review is held; implementation goes on (tickets 10 and 14 start when 09 is merged). A watcher (`watch-gemini.sh 4 60` in the scratchpad) wakes the orchestrator when 4% or less is left of either Gemini limit.
-- Decision asked by ticket 13's subagent, not blocking: should Claude Code also get a short note in the picker, since its shell can also write to `/private/tmp/claude-<uid>`? The subagent recommends yes; the orchestrator will take that at the review unless the user says otherwise.
 
 
 - Not blocking: things that can only be checked by a person in the real app, because agents may not start it. Start it with `npm start -- --boards-folder=/Users/nucleotaid/deep-dive-test-boards` in `/Users/nucleotaid/Projects/deep-dive`.
