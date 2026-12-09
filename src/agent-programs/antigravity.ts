@@ -15,7 +15,7 @@ import {
   type ModelChoice,
   type RunRequest,
 } from "./agent-program.ts";
-import { ANTIGRAVITY_INSTALL_COMMAND, formatManualCommand, startAntigravitySignIn, startVendorInstall, type SetupOptions } from "./agent-setup.ts";
+import { ANTIGRAVITY_INSTALL_COMMAND, buildAntigravityEnv, formatManualCommand, startAntigravitySignIn, startVendorInstall, type SetupOptions } from "./agent-setup.ts";
 
 export const ANTIGRAVITY_NAME = "Antigravity";
 /** Antigravity's own default model, at the effort level that the other agent programs' defaults also use. */
@@ -60,19 +60,27 @@ const PERMISSION_MODE = "request-review";
  */
 const WORKSPACE_CUSTOMIZATION_NAMES = [".agents", ".agent", "_agents", "_agent", "AGENTS.md", "GEMINI.md"];
 /**
- * Antigravity's own folder. `agy` 1.5.27 keeps its data there also when ANTIGRAVITY_APP_DATA_DIR is set
- * (`agy conversations list`); an Antigravity session sets that variable for its shell commands, so that
- * folder is denied as well.
+ * The folders and files outside the working folder that Antigravity's sandbox leaves writable by default,
+ * relative to the home folder and to Antigravity's own folder. macOS uses ~/Library/Caches and
+ * ~/Library/Preferences/*; Linux uses ~/.cache (and $XDG_CACHE_HOME), ~/.config/* (and $XDG_CONFIG_HOME/*),
+ * plus custom cache env vars if set.
+ * Note: ~/.config itself is NOT denied because Electron keeps userData (and package-cache) under ~/.config/deep-dive on Linux.
  */
-const DEFAULT_APP_DATA_FOLDER = path.join(homedir(), ".gemini", "antigravity-cli");
-/**
- * The folders and files outside the working folder that the sandbox of Antigravity 1.5.15 lets shell commands
- * write by default, relative to the home folder and to Antigravity's own folder. With the deny rules, the sandbox
- * profiles of Antigravity 1.5.27 let shell commands write only in the working folder, in Antigravity's folder for
- * the run's conversation and to devices such as /dev/null.
- */
-const WRITABLE_BY_DEFAULT_IN_HOME = [".cache", "Library/Caches", "memory", ".npm/_logs", ".npm/_update-notifier-last-checked", "Library/Preferences/create-next-app-nodejs", "Library/Preferences/nextjs-nodejs"];
+const WRITABLE_BY_DEFAULT_IN_HOME_COMMON = [".cache", "memory", ".npm/_logs", ".npm/_update-notifier-last-checked"];
+const WRITABLE_BY_DEFAULT_IN_HOME_MACOS = ["Library/Caches", "Library/Preferences/create-next-app-nodejs", "Library/Preferences/nextjs-nodejs"];
+const WRITABLE_BY_DEFAULT_IN_XDG_CONFIG = ["create-next-app-nodejs", "nextjs-nodejs", "configstore"];
+const LINUX_CACHE_ENV_VARS = [
+  "XDG_CACHE_HOME",
+  "PIP_CACHE_DIR",
+  "COREPACK_HOME",
+  "PLAYWRIGHT_BROWSERS_PATH",
+  "GOCACHE",
+  "GRADLE_USER_HOME",
+  "NPM_CONFIG_CACHE",
+] as const;
 const WRITABLE_BY_DEFAULT_IN_APP_DATA = ["brain", "browser_recordings", "html_artifacts", "knowledge", "memory", "plugin_data", "scratch", "worktrees"];
+/** Error substring reported by `agy --sandbox` when its Linux sandbox could not start (e.g. AppArmor userns restriction) and fell back to unsandboxed. */
+const UNSANDBOXED_COMMAND_DENIED = /permission check failed for unsandboxed\b/i;
 
 interface StepUpdate {
   step_index: number;
@@ -80,7 +88,7 @@ interface StepUpdate {
   step_type: string;
   text_delta?: string;
   tool_name?: string;
-  tool_info?: { parameters?: Record<string, unknown> };
+  tool_info?: { parameters?: Record<string, unknown>; error?: { message?: unknown } };
 }
 
 interface Result {
@@ -125,7 +133,7 @@ export class AntigravityConnection implements AgentProgram {
     const commandLine = `${path.basename(this.command)} models`;
     let listing;
     try {
-      listing = await runShortCommand(this.name, this.command, ["models"], LIST_MODELS_TIMEOUT_MS);
+      listing = await runShortCommand(this.name, this.command, ["models"], LIST_MODELS_TIMEOUT_MS, buildAntigravityEnv(process.env));
     } catch (error) {
       if (error instanceof AgentProgramUnavailable) {
         if (VERIFICATION_TEXT.test(error.reason)) throw new AgentProgramUnavailable(this.name, VERIFICATION_UNAVAILABLE_REASON);
@@ -180,11 +188,11 @@ export class AntigravityConnection implements AgentProgram {
       "--sandbox",
       // A slash or a skill's name in the instruction stays text.
       "--disable-slash-commands",
-      "--settings", JSON.stringify(createSettings(request)),
+      "--settings", JSON.stringify(createAntigravitySettings(request)),
     ];
     return new AgentProcess(
       this.name,
-      { command: this.command, args, env: process.env, redactOutput: createOutputFilter(), parseStderrLine },
+      { command: this.command, args, env: buildAntigravityEnv(process.env), redactOutput: createOutputFilter(), parseStderrLine },
       boardFolder,
       request.runLogFile,
       createLineParser(boardFolder),
@@ -205,14 +213,32 @@ export class AntigravityConnection implements AgentProgram {
  * setting `toolPermission` to "request-review" made every command ask, and "proceed-in-sandbox" made the working
  * folder read-only (Antigravity 1.5.15); the line parser refuses a run that does not start in the expected mode.
  */
-function createSettings(request: Pick<RunRequest, "packageCacheFolder" | "pythonsFolder" | "uvPath">) {
+export function createAntigravitySettings(
+  request: Pick<RunRequest, "packageCacheFolder" | "pythonsFolder" | "uvPath">,
+  options: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; home?: string } = {},
+) {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  const home = options.home ?? homedir();
+  const defaultAppDataFolder = path.join(home, ".gemini", "antigravity-cli");
   const packageCachePlaces = resolvePlaces([request.packageCacheFolder]);
   const readOnlyPlaces = resolvePlaces([request.pythonsFolder, request.uvPath]);
-  const appDataFolders = [...new Set([DEFAULT_APP_DATA_FOLDER, process.env.ANTIGRAVITY_APP_DATA_DIR].filter((folder): folder is string => !!folder))];
+  const appDataFolders = [...new Set([defaultAppDataFolder, env.ANTIGRAVITY_APP_DATA_DIR].filter((folder): folder is string => !!folder))];
+  const platformWritableByDefault =
+    platform === "darwin"
+      ? WRITABLE_BY_DEFAULT_IN_HOME_MACOS.map((name) => path.join(home, name))
+      : [
+          ...LINUX_CACHE_ENV_VARS.map((name) => env[name]).filter((value): value is string => value !== undefined && path.isAbsolute(value)),
+          ...WRITABLE_BY_DEFAULT_IN_XDG_CONFIG.map((name) => path.join(home, ".config", name)),
+          ...(env.XDG_CONFIG_HOME !== undefined && path.isAbsolute(env.XDG_CONFIG_HOME)
+            ? WRITABLE_BY_DEFAULT_IN_XDG_CONFIG.map((name) => path.join(env.XDG_CONFIG_HOME!, name))
+            : []),
+        ];
   const writableByDefault = [
     "/tmp",
     tmpdir(),
-    ...WRITABLE_BY_DEFAULT_IN_HOME.map((name) => path.join(homedir(), name)),
+    ...WRITABLE_BY_DEFAULT_IN_HOME_COMMON.map((name) => path.join(home, name)),
+    ...platformWritableByDefault,
     ...appDataFolders.flatMap((folder) => WRITABLE_BY_DEFAULT_IN_APP_DATA.map((name) => path.join(folder, name))),
   ];
   const denied = [...new Set([...resolvePlaces(writableByDefault), ...readOnlyPlaces])];
@@ -308,6 +334,16 @@ function createLineParser(boardFolder: string): LineParser {
         }
         if (message.step_update.step_type === "tool" && message.step_update.state === "ERROR") {
           const step: StepUpdate = message.step_update;
+          const errorMessage = typeof step.tool_info?.error?.message === "string" ? step.tool_info.error.message : "";
+          if (step.tool_name === "run_command" && UNSANDBOXED_COMMAND_DENIED.test(errorMessage)) {
+            return [
+              {
+                kind: "end",
+                outcome: "refused",
+                reason: `${ANTIGRAVITY_NAME}'s terminal sandbox could not start, so its shell command was denied. On Ubuntu 24.04 with AppArmor user-namespace restrictions, add /etc/apparmor.d/agy granting userns to agy and load it with \`sudo apparmor_parser -r /etc/apparmor.d/agy\` (see README.md).`,
+              },
+            ];
+          }
           const description = describeToolCall(step.tool_name!, step.tool_info?.parameters ?? {}, boardFolder)
             .replace(/^\w+/, (verb) => verb.toLowerCase())
             .replace(/^running: /, "running ");

@@ -2,11 +2,12 @@
 // No sign-in link, token or pasted code is ever logged, stored, or returned to the picker.
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { watch as watchDir, type FSWatcher } from "node:fs";
+import { existsSync, watch as watchDir, type FSWatcher } from "node:fs";
 import { chmod, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
-import { killGroup, killProcess, listProcessTree, parseJson, settlesWithin } from "./agent-process.ts";
+import { mergeProgramPath } from "../server/platform.ts";
+import { killGroup, killProcess, parseJson, settlesWithin, snapshotProcessTree, type ProcessTreeSnapshot } from "./agent-process.ts";
 import type { RunningSetup, SetupCallbacks } from "./agent-program.ts";
 
 /** Official maker install scripts, matching T3 Code's vendorCliInstall table. */
@@ -14,7 +15,6 @@ export const CLAUDE_CODE_INSTALL_COMMAND = "curl -fsSL https://claude.ai/install
 export const CODEX_INSTALL_COMMAND = "curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh";
 export const ANTIGRAVITY_INSTALL_COMMAND = "curl -fsSL https://antigravity.google/cli/install.sh | bash";
 
-const INSTALL_FOLDERS = [path.join(homedir(), ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin"];
 const INSTALL_TIMEOUT_MS = 15 * 60_000;
 const SIGN_IN_TIMEOUT_MS = 5 * 60_000;
 const PIPE_CLOSE_GRACE_MS = 500;
@@ -28,6 +28,27 @@ const CODEX_SIGN_IN_HOSTS = /(?:^|\.)(?:openai\.com|chatgpt\.com)$/u;
 const ANTIGRAVITY_CODE_REDIRECT_URI = "https://antigravity.google/oauth-callback";
 const LOCALHOST_REDIRECT_HOST = /^(?:localhost|127\.0\.0\.1|\[::1\])$/i;
 const CODE_PROMPT_PATTERN = /paste\s+(?:the\s+)?code|enter\s+(?:the\s+)?(?:authorization\s+)?code/i;
+const LINUX_CA_BUNDLE_CANDIDATES = [
+  "/etc/ssl/certs/ca-bundle.crt",
+  "/etc/ssl/certs/ca-certificates.crt",
+  "/etc/pki/tls/certs/ca-bundle.crt",
+  "/etc/ssl/cert.pem",
+];
+
+/** Adds Linux CA-bundle discovery (matching T3 Code) and disables background CLI self-updates for `agy`. */
+export function buildAntigravityEnv(baseEnv: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
+  const caBundle =
+    platform === "linux"
+      ? [baseEnv.NIX_SSL_CERT_FILE, ...LINUX_CA_BUNDLE_CANDIDATES].find(
+          (candidate): candidate is string => candidate !== undefined && path.isAbsolute(candidate) && existsSync(candidate),
+        )
+      : undefined;
+  return {
+    ...baseEnv,
+    AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+    ...(caBundle !== undefined && baseEnv.SSL_CERT_FILE === undefined && baseEnv.SSL_CERT_DIR === undefined ? { SSL_CERT_FILE: caBundle } : {}),
+  };
+}
 
 const ANSI_ESCAPE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g;
 // Matches plain and JSON-escaped links (`\/`, `\u002f`) through `'` and `>` so embedded tokens cannot survive.
@@ -209,7 +230,7 @@ export function startVendorInstall(
   const timeoutMs = options.installTimeoutMs ?? INSTALL_TIMEOUT_MS;
   // pipefail ensures a failing `curl` in `curl ... | bash` fails the install with curl's error instead of exiting 0.
   const script = options.installCommand ?? { command: "/bin/bash", args: ["-o", "pipefail", "-c", officialCommand] };
-  const env = options.installEnv ?? withInstallFoldersOnPath(process.env);
+  const env = options.installEnv ?? mergeProgramPath(process.env);
 
   callbacks.onUpdate({ phase: "running", message: `Running the ${name} installer…` });
   const child = spawn(script.command, script.args, {
@@ -673,9 +694,8 @@ export function startAntigravitySignIn(
     // Omit DISPLAY/WAYLAND_DISPLAY and capture $BROWSER so agy prints or hands off the link instead of opening a second tab.
     const { DISPLAY: _display, WAYLAND_DISPLAY: _wayland, ...restEnv } = process.env;
     const env: NodeJS.ProcessEnv = {
-      ...restEnv,
+      ...buildAntigravityEnv(restEnv),
       BROWSER: capture.helperPath,
-      AGY_CLI_DISABLE_AUTO_UPDATE: "true",
       PYTHONUNBUFFERED: "1",
     };
     const child = spawn(command, ["acp", "--login"], {
@@ -858,12 +878,17 @@ function manageProcess(child: ChildProcess, stopGraceMs: number): ManagedProcess
         cancelled = true;
         const pid = child.pid;
         if (pid !== undefined && !hasExited) {
-          const beforeTree = safeProcessTree(pid);
+          const before = safeProcessTreeSnapshot([pid]);
           killGroup(pid, "SIGTERM");
-          const exitedInTime = await settlesWithin(exited, stopGraceMs);
+          await settlesWithin(exited, stopGraceMs);
+          const after = safeProcessTreeSnapshot(before.pids);
           killGroup(pid, "SIGKILL");
-          const allPids = exitedInTime ? beforeTree : [...beforeTree, ...safeProcessTree(pid)];
-          for (const descendant of new Set(allPids)) killProcess(descendant);
+          for (const pgid of new Set([...before.groupLeaders, ...after.groupLeaders])) {
+            if (pgid !== process.pid) killGroup(pgid, "SIGKILL");
+          }
+          for (const descendant of new Set([...before.pids, ...after.pids])) {
+            if (descendant !== process.pid) killProcess(descendant);
+          }
         }
         child.stdin?.destroy();
         child.stdout?.destroy();
@@ -987,17 +1012,11 @@ function hasLocalhostRedirect(url: string): boolean {
   return redirectUrl !== null && redirectUrl.protocol === "http:" && LOCALHOST_REDIRECT_HOST.test(redirectUrl.hostname);
 }
 
-function withInstallFoldersOnPath(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const pathFolders = (baseEnv.PATH ?? "").split(path.delimiter).filter((folder) => folder !== "");
-  const merged = [...pathFolders, ...INSTALL_FOLDERS.filter((folder) => !pathFolders.includes(folder))].join(path.delimiter);
-  return { ...baseEnv, PATH: merged };
-}
-
-function safeProcessTree(pid: number): number[] {
+function safeProcessTreeSnapshot(rootPids: readonly number[]): ProcessTreeSnapshot {
   try {
-    return listProcessTree(pid);
+    return snapshotProcessTree(rootPids);
   } catch {
-    return [pid];
+    return { pids: [...rootPids], groupLeaders: [] };
   }
 }
 

@@ -1,0 +1,142 @@
+// Tests of platform-aware paths, install hints, pinned uv downloads, and OS-backed sandbox command building for macOS and Linux.
+
+import assert from "node:assert/strict";
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import {
+  defaultUserDataParent,
+  listProgramInstallFolders,
+  mergeProgramPath,
+  popplerInstallHint,
+  readLoginShellPath,
+  uvInstallHint,
+} from "../src/server/platform.ts";
+import { buildSandboxedCommand, pinUvDownload, SandboxUnavailableError } from "../src/server/python-environment.ts";
+import { waitUntilGone } from "./stand-in-helpers.ts";
+
+test("pinUvDownload returns official pinned archives and SHA-256 checksums for macOS and Linux architectures", () => {
+  const cases: [NodeJS.Platform, NodeJS.Architecture, string, string][] = [
+    ["darwin", "arm64", "aarch64-apple-darwin", "2b25be1af546be330b340b0a76b99f989daa6d92678fdffb87438e661e9d88fb"],
+    ["darwin", "x64", "x86_64-apple-darwin", "6b91ae3de155f51bd1f5b74814821c79f016a176561f252cd9ddfb976939af2e"],
+    ["linux", "x64", "x86_64-unknown-linux-gnu", "74947fe2c03315cf07e82ab3acc703eddef01aba4d5232a98e4c6825ec116131"],
+    ["linux", "arm64", "aarch64-unknown-linux-gnu", "8c9d0f0ee98166ae6ab198747519ba6f25db29d185bd2ae5960ecebc91a5c22a"],
+  ];
+  for (const [platform, arch, triple, sha256] of cases) {
+    const download = pinUvDownload(platform, arch);
+    assert.equal(download.version, "0.11.16");
+    assert.equal(download.url, `https://github.com/astral-sh/uv/releases/download/0.11.16/uv-${triple}.tar.gz`);
+    assert.equal(download.sha256, sha256);
+    assert.equal(download.archiveMember, `uv-${triple}/uv`);
+  }
+  assert.throws(() => pinUvDownload("win32", "x64"), /No release of uv is pinned for win32\/x64/);
+});
+
+test("listProgramInstallFolders and mergeProgramPath use platform-specific install locations while preserving existing PATH precedence", () => {
+  const macFolders = listProgramInstallFolders("darwin", {}, "/Users/scientist");
+  assert.ok(macFolders.includes("/Users/scientist/.local/bin"));
+  assert.ok(macFolders.includes("/opt/homebrew/bin"));
+  assert.ok(macFolders.includes("/usr/local/bin"));
+
+  const linuxFolders = listProgramInstallFolders("linux", { NVM_BIN: "/home/scientist/.nvm/versions/node/v24.0.0/bin" }, "/home/scientist");
+  assert.ok(linuxFolders.includes("/home/scientist/.local/bin"));
+  assert.ok(linuxFolders.includes("/home/scientist/.nvm/versions/node/v24.0.0/bin"));
+  assert.ok(linuxFolders.includes("/usr/local/bin"));
+  assert.ok(linuxFolders.includes("/usr/bin"));
+  assert.ok(!linuxFolders.includes("/opt/homebrew/bin"));
+
+  const merged = mergeProgramPath({ PATH: "/custom/bin::/usr/bin" }, ["/login/shell/bin"], "linux", "/home/scientist");
+  const entries = merged.PATH!.split(path.delimiter);
+  assert.equal(entries[0], "/custom/bin");
+  assert.equal(entries[1], "/usr/bin");
+  assert.equal(entries[2], "/login/shell/bin");
+  assert.ok(!entries.includes(""));
+  assert.equal(entries.filter((entry) => entry === "/usr/bin").length, 1);
+});
+
+test("defaultUserDataParent and install hints match macOS and Linux conventions", () => {
+  assert.equal(defaultUserDataParent("darwin", {}, "/Users/scientist"), "/Users/scientist/Library/Application Support");
+  assert.equal(defaultUserDataParent("linux", {}, "/home/scientist"), "/home/scientist/.local/share");
+  assert.equal(defaultUserDataParent("linux", { XDG_DATA_HOME: "/data/xdg" }, "/home/scientist"), "/data/xdg");
+  assert.equal(defaultUserDataParent("linux", { XDG_DATA_HOME: "relative/path" }, "/home/scientist"), "/home/scientist/.local/share");
+
+  assert.equal(popplerInstallHint("darwin"), "Install poppler with: brew install poppler");
+  assert.match(popplerInstallHint("linux"), /poppler-utils/);
+  assert.doesNotMatch(popplerInstallHint("linux"), /brew/);
+
+  assert.equal(uvInstallHint("darwin"), "Installing it with `brew install uv` also works.");
+  assert.match(uvInstallHint("linux"), /astral\.sh\/uv\/install\.sh/);
+  assert.doesNotMatch(uvInstallHint("linux"), /brew/);
+});
+
+test("buildSandboxedCommand builds sandbox-exec on macOS, bubblewrap on Linux, and refuses rather than running unsandboxed when bwrap is missing", () => {
+  const macCmd = buildSandboxedCommand("analysis", "/boards/b1", "/data/cache", "/boards/b1/python/python", ["script.py"], { platform: "darwin" });
+  assert.equal(macCmd.command, "/usr/bin/sandbox-exec");
+  assert.equal(macCmd.isBubblewrap, false);
+  assert.ok(macCmd.args.includes("BOARD=/boards/b1"));
+  assert.ok(macCmd.args.includes("CACHE=/data/cache"));
+  assert.deepEqual(macCmd.args.slice(-2), ["/boards/b1/python/python", "script.py"]);
+
+  const linuxCmd = buildSandboxedCommand("analysis", "/boards/b1", "/data/cache", "/boards/b1/python/python", ["script.py"], {
+    platform: "linux",
+    bwrapPath: "/usr/bin/bwrap",
+  });
+  assert.equal(linuxCmd.command, "/usr/bin/bwrap");
+  assert.equal(linuxCmd.isBubblewrap, true);
+  assert.deepEqual(linuxCmd.args, [
+    "--ro-bind", "/", "/",
+    "--dev", "/dev",
+    "--proc", "/proc",
+    "--bind", "/boards/b1", "/boards/b1",
+    "--bind", "/data/cache", "/data/cache",
+    "--unshare-pid",
+    "--die-with-parent",
+    "--chdir", "/boards/b1",
+    "--",
+    "/boards/b1/python/python",
+    "script.py",
+  ]);
+
+  assert.throws(
+    () => buildSandboxedCommand("write", "/boards/b1", "/data/cache", "/boards/b1/python/uv", ["venv"], { platform: "linux", bwrapPath: null }),
+    (error: unknown) => {
+      assert.ok(error instanceof SandboxUnavailableError);
+      assert.match(error.message, /bubblewrap.*bwrap.*not found/i);
+      assert.match(error.message, /apt install bubblewrap/);
+      return true;
+    },
+  );
+
+  assert.throws(
+    () => buildSandboxedCommand("write", "/boards/b1", "/data/cache", "/boards/b1/python/uv", ["venv"], { platform: "win32" }),
+    SandboxUnavailableError,
+  );
+});
+
+test("readLoginShellPath falls back to a POSIX shell if $SHELL rejects -lc, and kills the child process group on timeout", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "deep-dive-shell-test-"));
+  try {
+    // 1. $SHELL rejects -lc (like tcsh/nu) -> falls back to /bin/zsh (macOS) or /bin/bash (Linux) and still reads PATH.
+    const badShell = path.join(dir, "bad-shell");
+    await writeFile(badShell, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    await chmod(badShell, 0o755);
+    const folders = await readLoginShellPath(process.platform, { ...process.env, HOME: dir, SHELL: badShell }, 3000);
+    assert.ok(folders.length > 0);
+    assert.ok(folders.every((folder) => path.isAbsolute(folder)));
+
+    // 2. Hanging $SHELL that spawns a child sleep times out promptly and kills the whole child process group.
+    const marker = String(6800 + (process.pid % 200));
+    const hangingShell = path.join(dir, "hang-shell");
+    await writeFile(hangingShell, `#!/bin/sh\nsleep ${marker} &\nwait\n`, { mode: 0o755 });
+    await chmod(hangingShell, 0o755);
+    const startedAt = Date.now();
+    // Put hangingShell as $SHELL; after it times out, fallback POSIX shell succeeds, and the hanging shell's sleep must be gone.
+    const fallbackFolders = await readLoginShellPath(process.platform, { ...process.env, HOME: dir, SHELL: hangingShell }, 250);
+    assert.ok(Date.now() - startedAt < 4000);
+    assert.ok(fallbackFolders.length > 0);
+    assert.equal(await waitUntilGone(`sleep ${marker}`), 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

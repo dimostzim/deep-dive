@@ -1160,7 +1160,7 @@ def render_preview(figure: Figure | str, png_path: str | Path, scale: float = 2.
     """Renders an SVG figure to PNG with rsvg-convert so a run can inspect it for clipping or overlap."""
     rsvg = shutil.which("rsvg-convert")
     if rsvg is None:
-        for candidate in ("/opt/homebrew/bin/rsvg-convert", "/usr/local/bin/rsvg-convert"):
+        for candidate in ("/opt/homebrew/bin/rsvg-convert", "/usr/local/bin/rsvg-convert", "/usr/bin/rsvg-convert"):
             if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
                 rsvg = candidate
                 break

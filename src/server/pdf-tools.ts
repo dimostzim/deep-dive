@@ -4,9 +4,9 @@
 import { execFile } from "node:child_process";
 import { stat } from "node:fs/promises";
 import { promisify } from "node:util";
+import { popplerInstallHint } from "./platform.ts";
 
 const PDF_TOOLS = ["pdftoppm", "pdfinfo"];
-const INSTALL_HINT = "Install poppler with: brew install poppler";
 
 export class PdfToolsMissing extends Error {}
 
@@ -19,7 +19,7 @@ export async function checkPdfToolsInstalled(): Promise<void> {
     try {
       await promisify(execFile)(tool, ["-v"]);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new PdfToolsMissing(`${tool} was not found. ${INSTALL_HINT}`);
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new PdfToolsMissing(`${tool} was not found. ${popplerInstallHint()}`);
       throw error;
     }
   }
@@ -43,7 +43,7 @@ async function readPageCount(pdfPath: string): Promise<number | undefined> {
   } catch (error) {
     // A failed start has a text code; an exit with an error, such as on a file that is not a PDF, has the exit code.
     const code = (error as { code?: unknown }).code;
-    if (code === "ENOENT") throw new PdfToolsMissing(`pdfinfo was not found. ${INSTALL_HINT}`);
+    if (code === "ENOENT") throw new PdfToolsMissing(`pdfinfo was not found. ${popplerInstallHint()}`);
     if (typeof code === "number") return undefined;
     throw error;
   }

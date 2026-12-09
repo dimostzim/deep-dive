@@ -1,6 +1,6 @@
 // Starts, queues and stops background Python analyses started from analysis suggestion cards.
 // Up to MAX_CONCURRENT_ANALYSES run concurrently per board; further analyses wait in FIFO order.
-// Each analysis runs in the board's Python environment inside a macOS write + process-group sandbox,
+// Each analysis runs in the board's Python environment inside an OS-backed write + process-lifetime sandbox,
 // outside any board run.
 
 import path from "node:path";

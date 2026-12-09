@@ -81,6 +81,13 @@ if (args[0] === "models") {
       tool(1, "ERROR", "write_file", { Path: "/etc/deep-dive-outside.txt" }, { error: { type: "TOOL_ERROR", message: "permission check failed for write_file: user denied permission" } });
       result("SUCCESS", { denied_actions: [{ action: "write_file", display_name: "Edit" }] });
       break;
+    case "sandbox-unavailable":
+      // Observed on Ubuntu 24.04 when AppArmor restricts unprivileged user namespaces for agy.
+      init();
+      tool(1, "ACTIVE", "run_command", { CommandLine: "ls" });
+      tool(1, "ERROR", "run_command", { CommandLine: "ls" }, { error: { type: "TOOL_ERROR", message: 'permission check failed for unsandboxed "ls"' } });
+      result("SUCCESS", { denied_actions: [{ action: "command", display_name: "Bash" }] });
+      break;
     case "cut-short-unrelated-error":
       // An earlier tool error for a different tool must not be named as the step that needed approval.
       init();

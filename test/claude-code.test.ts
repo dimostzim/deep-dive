@@ -8,7 +8,7 @@ import path from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { AgentRun, RunRequest } from "../src/agent-programs/agent-program.ts";
-import { ClaudeCodeConnection } from "../src/agent-programs/claude-code.ts";
+import { claudeCodeLimitNote, ClaudeCodeConnection } from "../src/agent-programs/claude-code.ts";
 import { countProcessesRunning, waitUntilGone, waitUntilRunning, writeStandInVariant } from "./stand-in-helpers.ts";
 
 const STAND_IN = fileURLToPath(new URL("stand-in-claude.ts", import.meta.url));
@@ -167,4 +167,37 @@ test("Stop after a run has finished keeps its end", async () => {
   await run.done;
   await run.stop();
   await run.done;
+});
+
+test("Stop kills a stubborn multi-process tree whose detached child group spawns grandchildren", async () => {
+  const marker = String(6500 + (process.pid % 500));
+  const run = startRun(`ignore-stop-tree ${marker}`);
+  await waitUntilRunning(`sleep ${marker}`, run);
+  const stopStartedAt = Date.now();
+  await run.stop();
+  assert.ok(Date.now() - stopStartedAt < STOP_BOUND_MS, `the stop took ${Date.now() - stopStartedAt} ms`);
+  await run.done;
+  assert.equal(await waitUntilGone(`sleep ${marker}`), 0);
+});
+
+test("sandbox_required_unavailable startup failure (e.g. missing socat on Linux) refuses the run and strips the unsandboxed suggestion", async () => {
+  await assert.rejects(startRun("sandbox-unavailable").done, (error: Error) => {
+    assert.match(error.message, /^Claude Code could not start its sandbox: .*socat not installed/);
+    assert.doesNotMatch(error.message, /failIfUnavailable=false/i);
+    if (process.platform === "linux") {
+      assert.match(error.message, /sudo apt install bubblewrap socat/);
+    }
+    return true;
+  });
+});
+
+test("Claude Code limit note names /private/tmp on macOS and /tmp on Linux", () => {
+  assert.equal(
+    claudeCodeLimitNote("darwin", 501),
+    "A run can also write to Claude Code's own temporary folder (/private/tmp/claude-501), which Claude Code's other sessions on this Mac also use.",
+  );
+  assert.equal(
+    claudeCodeLimitNote("linux", 1005),
+    "A run can also write to Claude Code's own temporary folder (/tmp/claude-1005), which Claude Code's other sessions on this machine also use.",
+  );
 });

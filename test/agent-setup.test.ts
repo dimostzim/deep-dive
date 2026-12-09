@@ -956,7 +956,7 @@ sleep 60
     stopGraceMs: STOP_GRACE_MS,
     setup: { installCommand: { command: installer, args: [] } },
   });
-  const harness = await startHarness([claude], { setupAttachGraceMs: 600 });
+  const harness = await startHarness([claude], { setupAttachGraceMs: 1800 });
 
   const started = await harness.fetchJson<AgentProgramSetupReport>("/api/agent-programs/Claude%20Code/setup", {
     method: "POST",
@@ -967,7 +967,7 @@ sleep 60
 
   // Never attach SSE and never call DELETE: grace timer must cancel and kill the child process.
   let report = started.body;
-  for (let i = 0; i < 60 && report.phase !== "cancelled"; i++) {
+  for (let i = 0; i < 80 && report.phase !== "cancelled"; i++) {
     await new Promise((resolve) => setTimeout(resolve, 50));
     report = (await harness.fetchJson<AgentProgramSetupReport>(`/api/agent-programs/Claude%20Code/setup/${started.body.operationId}`)).body;
   }

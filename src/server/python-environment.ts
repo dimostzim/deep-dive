@@ -7,14 +7,15 @@
 // itself comes from a folder of the app that no run can write, into which the app installs it with uv.
 
 import { execFile, spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
-import { access, chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { access, chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { readCardRecordFields } from "../shared/card-record.ts";
 import { makeRealFolder, verifyConfinedPath, writeFileWhole } from "./board-store.ts";
 import { createFigureStylePythonModule, FIGURE_STYLE_LIB_FOLDER, FIGURE_STYLE_MODULE } from "./figure-style.ts";
+import { bwrapInstallHint, findSystemCommand, mergeProgramPath, uvInstallHint } from "./platform.ts";
 
 /** The folder of the board folder that holds the board's Python environment, its temporary folder and the board's commands. */
 export const PYTHON_FOLDER = "python";
@@ -37,20 +38,97 @@ const LOWEST_UV_VERSION = [0, 8, 0];
 /** A package name as Python packaging writes it, in lower case: nothing that uv could read as an option, a file or an address. */
 const PACKAGE_NAME_PATTERN = /^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$/;
 const PACKAGE_VERSION_PATTERN = /^[a-z0-9][a-z0-9.!+_-]*$/i;
-const INSTALL_HINT = "Installing it with `brew install uv` also works.";
 /** Lets a command write only into the board folder, the package cache folder and devices such as /dev/null; it does not stop other actions. */
 export const WRITE_SANDBOX_PROFILE = `(version 1)
 (allow default)
 (deny file-write* (require-not (require-any (subpath (param "BOARD")) (subpath (param "CACHE")) (subpath "/dev"))))`;
 
 /**
- * Write boundary plus OS-backed process-group confinement for background analysis scripts:
+ * Write boundary plus OS-backed process-group confinement for background analysis scripts on macOS:
  * denies macOS SYS_setpgid (82) and SYS_setsid (147) so normal child processes stay in the
  * analysis's process group and are reaped on exit, Stop, or shutdown, while keeping posix_spawn
  * allowed so os.system and runtime C compilation (e.g. PyMC, Stan, make) work normally.
  */
 export const ANALYSIS_SANDBOX_PROFILE = `${WRITE_SANDBOX_PROFILE}
 (deny syscall-unix (syscall-number 82 147))`;
+
+export type SandboxKind = "write" | "analysis";
+
+export interface SandboxedCommand {
+  command: string;
+  args: string[];
+  isBubblewrap: boolean;
+}
+
+export class SandboxUnavailableError extends Error {}
+
+/**
+ * Wraps `command` and `args` in an OS-backed write sandbox confining writes to `realBoardFolder`,
+ * `realCacheFolder` (when given), and `/dev`: macOS `/usr/bin/sandbox-exec`, or Linux `bwrap`
+ * (bubblewrap) with read-only root `/`, writable bind mounts for the board and cache folders,
+ * and a dedicated PID namespace (`--unshare-pid --die-with-parent`) so all descendants are reaped
+ * on exit, Stop, or shutdown. Refuses with `SandboxUnavailableError` rather than running unsandboxed.
+ */
+export function buildSandboxedCommand(
+  kind: SandboxKind,
+  realBoardFolder: string,
+  realCacheFolder: string | undefined,
+  command: string,
+  args: string[],
+  options: { platform?: NodeJS.Platform; bwrapPath?: string | null } = {},
+): SandboxedCommand {
+  const platform = options.platform ?? process.platform;
+  if (platform === "darwin") {
+    const profile = kind === "analysis" ? ANALYSIS_SANDBOX_PROFILE : WRITE_SANDBOX_PROFILE;
+    return {
+      command: "/usr/bin/sandbox-exec",
+      args: [
+        "-p",
+        profile,
+        "-D",
+        `BOARD=${realBoardFolder}`,
+        "-D",
+        `CACHE=${realCacheFolder ?? realBoardFolder}`,
+        command,
+        ...args,
+      ],
+      isBubblewrap: false,
+    };
+  }
+  if (platform === "linux") {
+    const bwrap =
+      options.bwrapPath === undefined
+        ? findSystemCommand("bwrap", ["/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap"])
+        : (options.bwrapPath ?? undefined);
+    if (bwrap === undefined) {
+      throw new SandboxUnavailableError(
+        `The Linux write sandbox requires bubblewrap (bwrap), which was not found. ${bwrapInstallHint()}`,
+      );
+    }
+    const bwrapArgs = [
+      "--ro-bind",
+      "/",
+      "/",
+      "--dev",
+      "/dev",
+      "--proc",
+      "/proc",
+      "--bind",
+      realBoardFolder,
+      realBoardFolder,
+      ...(realCacheFolder !== undefined && realCacheFolder !== realBoardFolder ? ["--bind", realCacheFolder, realCacheFolder] : []),
+      "--unshare-pid",
+      "--die-with-parent",
+      "--chdir",
+      realBoardFolder,
+      "--",
+      command,
+      ...args,
+    ];
+    return { command: bwrap, args: bwrapArgs, isBubblewrap: true };
+  }
+  throw new SandboxUnavailableError(`No OS-backed write sandbox is available on ${platform}.`);
+}
 
 /** Subfolder inside the read-only Pythons folder holding per-board active-analysis guard files that neither runs nor analyses can modify. */
 const ACTIVE_ANALYSES_GUARD_FOLDER = ".active-analyses";
@@ -70,9 +148,15 @@ export interface UvDownload {
 const UV_VERSION = "0.11.16";
 const UV_DOWNLOAD_TIMEOUT_MS = 120_000;
 /** The archives of uv's official release, with the SHA-256 that the release publishes beside each. */
-const PINNED_UV_ARCHIVES: Partial<Record<NodeJS.Architecture, { platform: string; sha256: string }>> = {
-  arm64: { platform: "aarch64-apple-darwin", sha256: "2b25be1af546be330b340b0a76b99f989daa6d92678fdffb87438e661e9d88fb" },
-  x64: { platform: "x86_64-apple-darwin", sha256: "6b91ae3de155f51bd1f5b74814821c79f016a176561f252cd9ddfb976939af2e" },
+const PINNED_UV_ARCHIVES: Partial<Record<NodeJS.Platform, Partial<Record<NodeJS.Architecture, { platform: string; sha256: string }>>>> = {
+  darwin: {
+    arm64: { platform: "aarch64-apple-darwin", sha256: "2b25be1af546be330b340b0a76b99f989daa6d92678fdffb87438e661e9d88fb" },
+    x64: { platform: "x86_64-apple-darwin", sha256: "6b91ae3de155f51bd1f5b74814821c79f016a176561f252cd9ddfb976939af2e" },
+  },
+  linux: {
+    x64: { platform: "x86_64-unknown-linux-gnu", sha256: "74947fe2c03315cf07e82ab3acc703eddef01aba4d5232a98e4c6825ec116131" },
+    arm64: { platform: "aarch64-unknown-linux-gnu", sha256: "8c9d0f0ee98166ae6ab198747519ba6f25db29d185bd2ae5960ecebc91a5c22a" },
+  },
 };
 
 export class UvMissing extends Error {}
@@ -86,10 +170,10 @@ export interface UvSetup {
   uvDownload: UvDownload;
 }
 
-/** The pinned release of uv for this Mac's processor. */
-export function pinUvDownload(): UvDownload {
-  const archive = PINNED_UV_ARCHIVES[process.arch];
-  if (archive === undefined) throw new Error(`No release of uv is pinned for the processor ${process.arch}.`);
+/** The pinned release of uv for this system and processor. */
+export function pinUvDownload(platform: NodeJS.Platform = process.platform, arch: NodeJS.Architecture = process.arch): UvDownload {
+  const archive = PINNED_UV_ARCHIVES[platform]?.[arch];
+  if (archive === undefined) throw new Error(`No release of uv is pinned for ${platform}/${arch}.`);
   return {
     version: UV_VERSION,
     url: `https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${archive.platform}.tar.gz`,
@@ -99,9 +183,9 @@ export function pinUvDownload(): UvDownload {
   };
 }
 
-/** The folders of the PATH, in which the app finds uv as it finds Claude Code and poppler. */
+/** The folders of the PATH plus standard platform install folders, in which the app finds uv as it finds Claude Code and poppler. */
 export function listUvFolders(): string[] {
-  return (process.env.PATH ?? "").split(path.delimiter).filter((folder) => path.isAbsolute(folder));
+  return (mergeProgramPath(process.env).PATH ?? "").split(path.delimiter).filter((folder) => path.isAbsolute(folder));
 }
 
 /** The folder of the app's data folder that holds the app's own copy of this version of uv. */
@@ -142,7 +226,7 @@ async function isNewEnough(uv: string): Promise<boolean> {
  * UvMissing, saying what failed, when the download or the check fails.
  */
 export async function installUv(dataFolder: string, download: UvDownload, signal: AbortSignal): Promise<string> {
-  const failed = (reason: string) => new UvMissing(`uv was not found, and downloading uv ${download.version} from ${download.url} failed: ${reason}. ${INSTALL_HINT}`);
+  const failed = (reason: string) => new UvMissing(`uv was not found, and downloading uv ${download.version} from ${download.url} failed: ${reason}. ${uvInstallHint()}`);
   let archive: Buffer;
   try {
     const response = await fetch(download.url, { signal: AbortSignal.any([signal, AbortSignal.timeout(download.timeoutMs)]) });
@@ -161,7 +245,8 @@ export async function installUv(dataFolder: string, download: UvDownload, signal
   try {
     const archivePath = path.join(workFolder, "uv.tar.gz");
     await writeFile(archivePath, archive, { flag: "wx", mode: 0o600 });
-    await promisify(execFile)("/usr/bin/tar", ["-xzf", archivePath, "-C", workFolder, download.archiveMember]);
+    const tar = findSystemCommand("tar", ["/usr/bin/tar", "/bin/tar"]) ?? "tar";
+    await promisify(execFile)(tar, ["-xzf", archivePath, "-C", workFolder, download.archiveMember]);
     const program = path.join(workFolder, download.archiveMember);
     if (!(await lstat(program)).isFile()) throw failed(`${download.archiveMember} in the archive is not a file`);
     // The program is made executable only after the check, and does not depend on the mode in the archive.
@@ -204,7 +289,40 @@ export async function installPython(uv: string, dataFolder: string, signal: Abor
 /** Says whether the Pythons folder of the data folder holds no Python ${PYTHON_VERSION} yet, so that installing it takes a while. */
 export async function lacksPython(dataFolder: string): Promise<boolean> {
   const names = await readdir(path.join(dataFolder, PYTHONS_FOLDER_NAME)).catch(() => []);
-  return !names.some((name) => name.startsWith(`cpython-${PYTHON_VERSION}.`));
+  return !names.some((name) => name.startsWith(`cpython-${PYTHON_VERSION}.`) || name.startsWith(`cpython-${PYTHON_VERSION}-`));
+}
+
+const cloneSupportByDevice = new Map<number, boolean>();
+
+/**
+ * Checks whether the filesystem supports copy-on-write file cloning between `sourceFolder` and `targetFolder`
+ * using `cp -c` (APFS `clonefile` on macOS) or `cp --reflink=always` (`FICLONE` on Linux Btrfs/XFS).
+ * When cloning is unsupported (for example on Linux ext4, tmpfs, NFS, or across different filesystems),
+ * `uv` must use `copy` rather than `clone`, because `UV_LINK_MODE=clone` falls back to hardlinks on ext4,
+ * sharing inodes between a board's environment and the shared package cache.
+ */
+export async function supportsFileCloning(sourceFolder: string, targetFolder: string): Promise<boolean> {
+  const [sourceStat, targetStat] = await Promise.all([stat(sourceFolder), stat(targetFolder)]);
+  if (sourceStat.dev !== targetStat.dev) return false;
+  const cached = cloneSupportByDevice.get(sourceStat.dev);
+  if (cached !== undefined) return cached;
+  const token = randomBytes(6).toString("hex");
+  const probeSource = path.join(sourceFolder, `.deep-dive-clone-probe-${process.pid}-${token}`);
+  const probeTarget = path.join(targetFolder, `.deep-dive-clone-probe-${process.pid}-${token}`);
+  let supported = false;
+  try {
+    await writeFile(probeSource, "x", { flag: "wx" });
+    const cp = findSystemCommand("cp", ["/bin/cp", "/usr/bin/cp"]) ?? "cp";
+    const cpArgs = process.platform === "darwin" ? ["-c", probeSource, probeTarget] : ["--reflink=always", probeSource, probeTarget];
+    await promisify(execFile)(cp, cpArgs, { timeout: 5000 });
+    supported = true;
+  } catch {
+    supported = false;
+  } finally {
+    await Promise.all([rm(probeSource, { force: true }).catch(() => {}), rm(probeTarget, { force: true }).catch(() => {})]);
+  }
+  cloneSupportByDevice.set(sourceStat.dev, supported);
+  return supported;
 }
 
 /**
@@ -226,7 +344,8 @@ export async function writeBoardCommands(boardFolder: string, uv: string, dataFo
   const pythonFolder = await makeRealFolder(boardFolder, PYTHON_FOLDER);
   const libFolder = await makeRealFolder(pythonFolder, FIGURE_STYLE_LIB_FOLDER);
   const activeGuardFile = activeAnalysisGuardPath(await realpath(pythonsFolder), await realpath(boardFolder));
-  await writeFileWhole(path.join(boardFolder, UV_COMMAND), createUvCommandScript(uv, packageCacheFolder, pythonsFolder, activeGuardFile), 0o755);
+  const linkMode = (await supportsFileCloning(packageCacheFolder, pythonFolder)) ? "clone" : "copy";
+  await writeFileWhole(path.join(boardFolder, UV_COMMAND), createUvCommandScript(uv, packageCacheFolder, pythonsFolder, activeGuardFile, linkMode), 0o755);
   await writeFileWhole(path.join(boardFolder, PYTHON_COMMAND), createPythonCommandScript(), 0o755);
   await writeFileWhole(path.join(libFolder, `${FIGURE_STYLE_MODULE}.py`), createFigureStylePythonModule());
 }
@@ -263,9 +382,9 @@ export HOME="$folder/tmp" TMPDIR="$folder/tmp"
 `;
 }
 
-function createUvCommandScript(uv: string, packageCacheFolder: string, pythonsFolder: string, activeGuardFile: string): string {
+function createUvCommandScript(uv: string, packageCacheFolder: string, pythonsFolder: string, activeGuardFile: string, linkMode: "clone" | "copy"): string {
   const environment = `"$folder/env"`;
-  return `${createCommandStart("The board's uv command")}export UV_NO_CONFIG=1 UV_MANAGED_PYTHON=1 UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=clone
+  return `${createCommandStart("The board's uv command")}export UV_NO_CONFIG=1 UV_MANAGED_PYTHON=1 UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=${linkMode}
 export UV_CACHE_DIR=${quoteForShell(path.join(packageCacheFolder, "uv"))} UV_PYTHON_INSTALL_DIR=${quoteForShell(pythonsFolder)}
 uv=${quoteForShell(uv)}
 active_guard=${quoteForShell(activeGuardFile)}
@@ -529,7 +648,7 @@ export class BoardPythonManager {
 
   /**
    * Prepares the board's Python environment for a background analysis: ensures uv, Python 3.12, the
-   * board's commands, `python/env` (creating it if missing), and any requested packages inside the macOS
+   * board's commands, `python/env` (creating it if missing), and any requested packages inside the OS-backed
    * write sandbox. Acquires and returns an idempotent lease release function while still holding the
    * per-board environment lock, writing the read-only guard file in `<dataFolder>/python/.active-analyses`
    * so neither agent runs nor other analyses can clear `python/env` or alter versions in use.
@@ -543,14 +662,16 @@ export class BoardPythonManager {
     return this.withKeyedLock(this.boardEnvLocks, boardFolder, signal, async () => {
       const realBoardFolder = await realpath(boardFolder);
       const realCacheFolder = await realpath(this.packageCacheFolder);
-      const sandboxArgs = ["-p", WRITE_SANDBOX_PROFILE, "-D", `BOARD=${realBoardFolder}`, "-D", `CACHE=${realCacheFolder}`, path.join(realBoardFolder, UV_COMMAND)];
+      const uvCommand = path.join(realBoardFolder, UV_COMMAND);
       const hasEnv = (await lstat(path.join(realBoardFolder, PYTHON_ENVIRONMENT, "pyvenv.cfg")).catch(() => undefined)) !== undefined;
       if (!hasEnv) {
-        await runCommandWithAbort("/usr/bin/sandbox-exec", [...sandboxArgs, "venv"], realBoardFolder, signal);
+        const cmd = buildSandboxedCommand("write", realBoardFolder, realCacheFolder, uvCommand, ["venv"]);
+        await runCommandWithAbort(cmd.command, cmd.args, realBoardFolder, signal, { isBubblewrap: cmd.isBubblewrap });
       }
       if (packages.length > 0) {
         try {
-          await runCommandWithAbort("/usr/bin/sandbox-exec", [...sandboxArgs, "pip", "install", "--quiet", "--", ...packages], realBoardFolder, signal);
+          const cmd = buildSandboxedCommand("write", realBoardFolder, realCacheFolder, uvCommand, ["pip", "install", "--quiet", "--", ...packages]);
+          await runCommandWithAbort(cmd.command, cmd.args, realBoardFolder, signal, { isBubblewrap: cmd.isBubblewrap });
         } catch (error) {
           if (!signal.aborted && (this.activeEnvLeases.get(realBoardFolder) ?? 0) > 0) {
             const raw = error instanceof Error ? error.message : String(error);
@@ -575,45 +696,41 @@ export class BoardPythonManager {
     const realCacheFolder = await realpath(this.packageCacheFolder);
     let pythonVersion = await readPyvenvPythonVersion(realBoardFolder);
     if (pythonVersion === undefined) {
-      const versionOutput = await runCommandWithAbort(
-        "/usr/bin/sandbox-exec",
-        [
-          "-p",
-          ANALYSIS_SANDBOX_PROFILE,
-          "-D",
-          `BOARD=${realBoardFolder}`,
-          "-D",
-          `CACHE=${realCacheFolder}`,
-          path.join(realBoardFolder, PYTHON_COMMAND),
-          "-c",
-          "import platform; print(platform.python_version())",
-        ],
+      const versionCmd = buildSandboxedCommand(
+        "analysis",
         realBoardFolder,
-        signal,
-        { captureStdoutChars: 128, captureStderrChars: 1024, singleLineError: true },
-      ).catch(() => ({ stdout: "", stderr: "" }));
+        realCacheFolder,
+        path.join(realBoardFolder, PYTHON_COMMAND),
+        ["-c", "import platform; print(platform.python_version())"],
+      );
+      const versionOutput = await runCommandWithAbort(versionCmd.command, versionCmd.args, realBoardFolder, signal, {
+        captureStdoutChars: 128,
+        captureStderrChars: 1024,
+        singleLineError: true,
+        isBubblewrap: versionCmd.isBubblewrap,
+      }).catch((error: unknown) => {
+        if (error instanceof SandboxUnavailableError) throw error;
+        return { stdout: "", stderr: "" };
+      });
       const line = versionOutput.stdout.trim().split(/\r?\n/)[0]?.trim();
       pythonVersion = line && PACKAGE_VERSION_PATTERN.test(line) ? line : PYTHON_VERSION;
     }
-    const listOutput = await runCommandWithAbort(
-      "/usr/bin/sandbox-exec",
-      [
-        "-p",
-        WRITE_SANDBOX_PROFILE,
-        "-D",
-        `BOARD=${realBoardFolder}`,
-        "-D",
-        `CACHE=${realCacheFolder}`,
-        path.join(realBoardFolder, UV_COMMAND),
-        "pip",
-        "list",
-        "--format",
-        "json",
-      ],
+    const listCmd = buildSandboxedCommand(
+      "write",
       realBoardFolder,
-      signal,
-      { captureStdoutChars: MAX_ANALYSIS_STDOUT_CHARS, captureStderrChars: MAX_ANALYSIS_STDERR_CHARS, singleLineError: true },
-    ).catch(() => ({ stdout: "[]", stderr: "" }));
+      realCacheFolder,
+      path.join(realBoardFolder, UV_COMMAND),
+      ["pip", "list", "--format", "json"],
+    );
+    const listOutput = await runCommandWithAbort(listCmd.command, listCmd.args, realBoardFolder, signal, {
+      captureStdoutChars: MAX_ANALYSIS_STDOUT_CHARS,
+      captureStderrChars: MAX_ANALYSIS_STDERR_CHARS,
+      singleLineError: true,
+      isBubblewrap: listCmd.isBubblewrap,
+    }).catch((error: unknown) => {
+      if (error instanceof SandboxUnavailableError) throw error;
+      return { stdout: "[]", stderr: "" };
+    });
 
     const packages = new Map<string, string>();
     try {
@@ -639,27 +756,19 @@ export class BoardPythonManager {
 
   /**
    * Executes an analysis Python script in the board's Python environment (`python/python`) inside the
-   * macOS write + process-group sandbox (writes allowed only inside the board folder, package cache
-   * folder, and `/dev`; subprocesses cannot detach into another process group or session).
+   * OS-backed write + process-lifetime sandbox (writes allowed only inside the board folder, package cache
+   * folder, and `/dev`; child processes are reaped on exit, Stop, or shutdown).
    */
   async runAnalysisScript(boardFolder: string, scriptRelativePath: string, signal: AbortSignal): Promise<AnalysisExecutionOutput> {
     if (signal.aborted) throw abortError(signal);
     const realBoardFolder = await realpath(boardFolder);
     const realCacheFolder = await realpath(this.packageCacheFolder);
-    const args = [
-      "-p",
-      ANALYSIS_SANDBOX_PROFILE,
-      "-D",
-      `BOARD=${realBoardFolder}`,
-      "-D",
-      `CACHE=${realCacheFolder}`,
-      path.join(realBoardFolder, PYTHON_COMMAND),
-      scriptRelativePath,
-    ];
-    return runCommandWithAbort("/usr/bin/sandbox-exec", args, realBoardFolder, signal, {
+    const cmd = buildSandboxedCommand("analysis", realBoardFolder, realCacheFolder, path.join(realBoardFolder, PYTHON_COMMAND), [scriptRelativePath]);
+    return runCommandWithAbort(cmd.command, cmd.args, realBoardFolder, signal, {
       captureStdoutChars: MAX_ANALYSIS_STDOUT_CHARS,
       captureStderrChars: MAX_ANALYSIS_STDERR_CHARS,
       singleLineError: true,
+      isBubblewrap: cmd.isBubblewrap,
     });
   }
 
@@ -735,8 +844,11 @@ export async function trimPythonEnvironment(
   onStart?.();
   const realBoardFolder = await realpath(boardFolder);
   const realCacheFolder = await realpath(path.join(dataFolder, PACKAGE_CACHE_FOLDER_NAME));
-  const sandboxArgs = ["-p", WRITE_SANDBOX_PROFILE, "-D", `BOARD=${realBoardFolder}`, "-D", `CACHE=${realCacheFolder}`, path.join(realBoardFolder, UV_COMMAND)];
-  const runUv = (args: string[]) => runCommandWithAbort("/usr/bin/sandbox-exec", [...sandboxArgs, ...args], realBoardFolder, signal);
+  const uvCommand = path.join(realBoardFolder, UV_COMMAND);
+  const runUv = (args: string[]) => {
+    const cmd = buildSandboxedCommand("write", realBoardFolder, realCacheFolder, uvCommand, args);
+    return runCommandWithAbort(cmd.command, cmd.args, realBoardFolder, signal, { isBubblewrap: cmd.isBubblewrap });
+  };
   const versions = listRecordedVersions(records);
   const pinned = [...versions].map(([name, recorded]) => (recorded.size === 1 ? `${name}==${[...recorded][0]}` : name));
   const byName = [...versions.keys()];
@@ -778,7 +890,10 @@ interface CommandRunOptions {
   captureStdoutChars?: number;
   captureStderrChars?: number;
   singleLineError?: boolean;
+  isBubblewrap?: boolean;
 }
+
+const BWRAP_NAMESPACE_ERROR = /^bwrap:\s+.*(?:namespace|uid map|Can't mount proc)/im;
 
 /**
  * Runs a command in its own process group so that aborting `signal` or normal exit terminates every
@@ -856,6 +971,13 @@ function runCommandWithAbort(
         }
         if (signal.aborted) return reject(abortError(signal));
         if (code === 0) return resolve({ stdout, stderr });
+        if (options.isBubblewrap && BWRAP_NAMESPACE_ERROR.test(stderr)) {
+          return reject(
+            new SandboxUnavailableError(
+              `The Linux write sandbox (bubblewrap) could not create a sandbox namespace (${extractOneLineError(stderr, "namespace creation failed")}). On Ubuntu 24.04 with AppArmor user-namespace restrictions, add /etc/apparmor.d/bwrap granting userns to /usr/bin/bwrap and load it with \`sudo apparmor_parser -r /etc/apparmor.d/bwrap\` (see README.md).`,
+            ),
+          );
+        }
         const fallback = `${command} exited with code ${code}${exitSignal ? ` (signal ${exitSignal})` : ""}`;
         const reason = options.singleLineError ? extractOneLineError(stderr, fallback) : stderr.trim() || fallback;
         reject(new Error(reason));
@@ -892,7 +1014,9 @@ async function readPyvenvPythonVersion(realBoardFolder: string): Promise<string 
   const cfgPath = await verifyConfinedPath(realBoardFolder, path.join(PYTHON_ENVIRONMENT, "pyvenv.cfg"));
   if (cfgPath === undefined) return undefined;
   const text = await readFile(cfgPath, "utf8").catch(() => "");
-  const match = /^(?:version_info|version)\s*=\s*([0-9]+\.[0-9]+(?:\.[0-9]+)?)/m.exec(text);
+  // uv 0.13+ writes major.minor only (`version_info = 3.12`); only trust pyvenv.cfg when it includes a patch version,
+  // otherwise let readEnvironmentManifest query `python -c "import platform; print(platform.python_version())"`.
+  const match = /^(?:version_info|version)\s*=\s*([0-9]+\.[0-9]+\.[0-9]+)/m.exec(text);
   return match?.[1];
 }
 

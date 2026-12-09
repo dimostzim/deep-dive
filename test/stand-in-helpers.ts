@@ -22,7 +22,7 @@ export async function writeStandInVariant(folder: string, standIn: string, varia
 }
 
 export function countProcessesRunning(commandLine: string): number {
-  return execFileSync("ps", ["-A", "-o", "command="], { encoding: "utf8" }).split("\n").filter((row) => row.trim() === commandLine).length;
+  return execFileSync("ps", ["-A", "-ww", "-o", "command="], { encoding: "utf8" }).split("\n").filter((row) => row.trim() === commandLine).length;
 }
 
 /** Waits until the command runs, and fails at once when the run ends first. */

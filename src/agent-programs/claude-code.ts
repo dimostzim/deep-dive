@@ -37,11 +37,11 @@ const WITHOUT_USER_SETUP = ["--safe-mode", "--setting-sources", ""];
 /**
  * Sandbox for shell commands: writes only to the working folder and the package cache folder, network to
  * every host, no command may leave the sandbox, and a sandbox that fails to start stops the command instead
- * of letting it run outside. Of the
+ * of letting it run outside (on Linux this requires bubblewrap and socat). Of the
  * places outside the folder that the sandbox leaves writable by default, ~/.claude and ~/.npm/_logs are closed.
- * Claude Code's default temp folder, /private/tmp/claude-<uid>, stays writable: the shell keeps its
- * working-folder file there, and every command ends with exit code 1 when it is closed. Edit deny rules close a
- * folder to the shell as well, so the temp folder gets none either.
+ * Claude Code's default temp folder (/private/tmp/claude-<uid> on macOS, /tmp/claude-<uid> on Linux) stays writable:
+ * the shell keeps its working-folder file there, and every command ends with exit code 1 when it is closed.
+ * Edit deny rules close a folder to the shell as well, so the temp folder gets none either.
  */
 function createSettings(packageCacheFolder: string) {
   const closed = [path.join(homedir(), ".claude"), path.join(homedir(), ".npm", "_logs")];
@@ -76,10 +76,17 @@ interface ContentBlock {
   input?: Record<string, unknown>;
 }
 
+/** Short picker note describing Claude Code's own per-user temporary folder that stays writable in its sandbox. */
+export function claudeCodeLimitNote(platform: NodeJS.Platform = process.platform, uid: number = process.getuid!()): string {
+  const folder = platform === "darwin" ? `/private/tmp/claude-${uid}` : `/tmp/claude-${uid}`;
+  const host = platform === "darwin" ? "this Mac" : "this machine";
+  return `A run can also write to Claude Code's own temporary folder (${folder}), which Claude Code's other sessions on ${host} also use.`;
+}
+
 export class ClaudeCodeConnection implements AgentProgram {
   readonly name = CLAUDE_CODE_NAME;
   readonly defaultChoice: ModelChoice;
-  readonly limitNote = `A run can also write to Claude Code's own temporary folder (/private/tmp/claude-${process.getuid!()}), which Claude Code's other sessions on this Mac also use.`;
+  readonly limitNote = claudeCodeLimitNote();
   readonly setup: AgentProgramSetup;
   private readonly command: string;
   private readonly stopGraceMs: number;
@@ -246,7 +253,18 @@ function createLineParser(boardFolder: string): LineParser {
         });
       case "result": {
         if (!message.is_error) return [{ kind: "end", outcome: "finished", reason: "" }];
-        const reason = `${CLAUDE_CODE_NAME} reported an error (${message.subtype}): ${oneLine(message.result ?? message.errors)}`;
+        const rawDetail = message.result ?? (Array.isArray(message.errors) ? message.errors.join("; ") : message.errors);
+        if (message.startup_failure_reason === "sandbox_required_unavailable") {
+          const cleaned = String(rawDetail ?? "sandbox unavailable")
+            .replace(/\s*Set\s+sandbox\.failIfUnavailable=false\b[^.]*\.?/gi, "")
+            .trim();
+          const hint =
+            process.platform === "linux"
+              ? " If bubblewrap or socat is missing, install them (for example: sudo apt install bubblewrap socat); if bwrap is blocked by AppArmor, see README.md."
+              : "";
+          return [{ kind: "end", outcome: "refused", reason: `${CLAUDE_CODE_NAME} could not start its sandbox: ${oneLine(cleaned, 240)}${hint}` }];
+        }
+        const reason = `${CLAUDE_CODE_NAME} reported an error (${message.subtype}): ${oneLine(rawDetail)}`;
         return [{ kind: "end", outcome: "failed", reason }];
       }
       default:

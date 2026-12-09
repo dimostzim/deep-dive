@@ -87,7 +87,7 @@ export class AgentProcess implements AgentRun {
     let stderrTail = "";
     // Taken when the line that decides the end is read, while the agent program still runs: Codex starts its
     // shell commands outside its process group, so only the tree reaches a command it leaves running.
-    let processTreeAtEnd: number[] = [];
+    let processTreeAtEnd: ProcessTreeSnapshot = { pids: [], groupLeaders: [] };
 
     this.child.on("error", (error) => (startError = error));
     const redact = command.redactOutput ?? ((text: string) => text);
@@ -95,7 +95,7 @@ export class AgentProcess implements AgentRun {
       if (event.kind === "progress" && !this.isStopRequested) reportProgress(event.message);
       // A refusal stays the end even when the agent program reports its own end while it is killed.
       if (event.kind === "end" && end?.outcome !== "refused") end = event;
-      if (event.kind === "end" && !this.hasExited) processTreeAtEnd = listDescendants(name, this.child.pid!);
+      if (event.kind === "end" && !this.hasExited) processTreeAtEnd = listDescendantSnapshot(name, this.child.pid!);
       if (event.kind === "end" && event.outcome === "refused") this.killAll(processTreeAtEnd);
     };
     // Redacted line by line, so that a cut of the tail cannot split what is to be left out.
@@ -114,8 +114,7 @@ export class AgentProcess implements AgentRun {
       this.hasExited = true;
       // Processes the agent program left running, such as a command started in the background, end with
       // it; otherwise they would go on writing in the board folder after the run.
-      killGroup(this.child.pid!, "SIGKILL");
-      for (const pid of processTreeAtEnd) killProcess(pid);
+      this.killAll(processTreeAtEnd);
       setTimeout(() => {
         this.child.stdout!.destroy();
         this.child.stderr!.destroy();
@@ -145,26 +144,36 @@ export class AgentProcess implements AgentRun {
     return this.stopping;
   }
 
-  /** SIGTERM to the process group, then, after the grace time, SIGKILL to the group and to every process of the tree. */
+  /** SIGTERM to the process group, then, after the grace time, SIGKILL to the group, any child process groups, and every process of the tree. */
   private async stopProcess(): Promise<void> {
     const pid = this.child.pid;
     // A run whose process could not start, or has already exited, keeps the end it reported.
     if (pid !== undefined && !this.hasExited) {
       this.isStopRequested = true;
-      const processTree = listProcessTree(pid);
+      const before = snapshotProcessTree([pid]);
       killGroup(pid, "SIGTERM");
-      const hasExitedInTime = await settlesWithin(this.exited, this.stopGraceMs);
-      // A process that left the group, as a command started in a group of its own does, is reached through the tree.
-      this.killAll(hasExitedInTime ? processTree : [...processTree, ...listProcessTree(pid)]);
+      await settlesWithin(this.exited, this.stopGraceMs);
+      // Query descendants starting from every PID captured before SIGTERM so children reparented to init
+      // after the root exits are still walked along with any grandchildren they spawned during grace time.
+      const after = snapshotProcessTree(before.pids);
+      this.killAll({
+        pids: [...new Set([...before.pids, ...after.pids])],
+        groupLeaders: [...new Set([...before.groupLeaders, ...after.groupLeaders])],
+      });
     }
     if (!(await settlesWithin(this.closed, KILL_WAIT_MS))) {
       throw new Error(`${this.name} (process ${pid}) did not end within ${KILL_WAIT_MS} ms of being killed.`);
     }
   }
 
-  private killAll(processTree: number[]): void {
+  private killAll(snapshot: ProcessTreeSnapshot): void {
     killGroup(this.child.pid!, "SIGKILL");
-    for (const pid of processTree) killProcess(pid);
+    for (const pgid of snapshot.groupLeaders) {
+      if (pgid !== process.pid) killGroup(pgid, "SIGKILL");
+    }
+    for (const pid of snapshot.pids) {
+      if (pid !== process.pid) killProcess(pid);
+    }
   }
 }
 
@@ -172,9 +181,15 @@ export class AgentProcess implements AgentRun {
  * Runs a short command of the agent program, such as one that lists its models, to its end. A command that
  * is not found or does not end within `timeoutMs` makes the agent program unavailable; any exit code is returned.
  */
-export function runShortCommand(agentProgram: string, command: string, args: string[], timeoutMs: number): Promise<CommandOutput> {
+export function runShortCommand(
+  agentProgram: string,
+  command: string,
+  args: string[],
+  timeoutMs: number,
+  env?: NodeJS.ProcessEnv,
+): Promise<CommandOutput> {
   return new Promise((resolve, reject) => {
-    execFile(command, args, { encoding: "utf8", timeout: timeoutMs, maxBuffer: SHORT_COMMAND_MAX_OUTPUT_BYTES }, (error, stdout, stderr) => {
+    execFile(command, args, { encoding: "utf8", timeout: timeoutMs, maxBuffer: SHORT_COMMAND_MAX_OUTPUT_BYTES, ...(env !== undefined ? { env } : {}) }, (error, stdout, stderr) => {
       if (error === null) return resolve({ exitCode: 0, stdout, stderr });
       if (error.code === "ENOENT") return reject(new AgentProgramUnavailable(agentProgram, `not installed: ${command} was not found`, "not-installed"));
       if (error.killed) return reject(new AgentProgramUnavailable(agentProgram, `${command} ${args.join(" ")} did not answer within ${timeoutMs} ms`));
@@ -227,29 +242,62 @@ export function killProcess(pid: number): void {
   }
 }
 
+export interface ProcessTreeSnapshot {
+  pids: number[];
+  /** Descendant PIDs that lead their own process group (`pgid === pid`), so killing `-pgid` stops their whole subgroup. */
+  groupLeaders: number[];
+}
+
 /**
- * The descendants of the agent program's process; none when `ps` cannot be started, such as at the user's
- * limit of processes, so that this check, made while an output line is read, cannot end the server.
+ * The descendants of the agent program's process and any subgroups they lead; empty when `ps` cannot be
+ * started, such as at the user's limit of processes, so that this check, made while an output line is read,
+ * cannot end the server.
  */
-function listDescendants(name: string, pid: number): number[] {
+function listDescendantSnapshot(name: string, pid: number): ProcessTreeSnapshot {
   try {
-    return listProcessTree(pid).slice(1);
+    const snapshot = snapshotProcessTree([pid]);
+    return {
+      pids: snapshot.pids.filter((entry) => entry !== pid),
+      groupLeaders: snapshot.groupLeaders.filter((entry) => entry !== pid),
+    };
   } catch (error) {
     console.error(`The processes of ${name} could not be listed:`, error);
-    return [];
+    return { pids: [], groupLeaders: [] };
   }
+}
+
+/** The root process(es) and all their descendants, found through parent process ids, plus any process group leaders among them. */
+export function snapshotProcessTree(rootPids: readonly number[]): ProcessTreeSnapshot {
+  const children = new Map<number, number[]>();
+  const pgidByPid = new Map<number, number>();
+  for (const row of execFileSync("ps", ["-A", "-o", "pid=,ppid=,pgid="], { encoding: "utf8" }).trim().split("\n")) {
+    const parts = row.trim().split(/\s+/);
+    if (parts.length < 3) continue;
+    const pid = Number(parts[0]);
+    const ppid = Number(parts[1]);
+    const pgid = Number(parts[2]);
+    if (!Number.isInteger(pid) || !Number.isInteger(ppid) || !Number.isInteger(pgid)) continue;
+    pgidByPid.set(pid, pgid);
+    const list = children.get(ppid);
+    if (list === undefined) children.set(ppid, [pid]);
+    else list.push(pid);
+  }
+  const seen = new Set<number>(rootPids);
+  const pids = [...seen];
+  for (let index = 0; index < pids.length; index++) {
+    for (const childPid of children.get(pids[index]!) ?? []) {
+      if (seen.has(childPid)) continue;
+      seen.add(childPid);
+      pids.push(childPid);
+    }
+  }
+  const groupLeaders = pids.filter((pid) => pgidByPid.get(pid) === pid);
+  return { pids, groupLeaders };
 }
 
 /** The process and all its descendants, found through parent process ids. */
 export function listProcessTree(rootPid: number): number[] {
-  const children = new Map<number, number[]>();
-  for (const row of execFileSync("ps", ["-A", "-o", "pid=,ppid="], { encoding: "utf8" }).trim().split("\n")) {
-    const [pid, ppid] = row.trim().split(/\s+/).map(Number) as [number, number];
-    children.set(ppid, [...(children.get(ppid) ?? []), pid]);
-  }
-  const tree = [rootPid];
-  for (let index = 0; index < tree.length; index++) tree.push(...(children.get(tree[index]!) ?? []));
-  return tree;
+  return snapshotProcessTree([rootPid]).pids;
 }
 
 /** Parses a text of the agent program as JSON; a text that is not JSON gives undefined. */

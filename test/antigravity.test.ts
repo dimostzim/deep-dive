@@ -9,7 +9,8 @@ import path from "node:path";
 import { afterEach, beforeEach, mock, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { AgentProgramUnavailable, RunCutShort, type AgentRun, type RunRequest } from "../src/agent-programs/agent-program.ts";
-import { AntigravityConnection } from "../src/agent-programs/antigravity.ts";
+import { AntigravityConnection, createAntigravitySettings } from "../src/agent-programs/antigravity.ts";
+import { defaultUserDataParent } from "../src/server/platform.ts";
 import { countProcessesRunning, waitUntilGone, waitUntilRunning, writeStandInVariant } from "./stand-in-helpers.ts";
 import { LINK_FORMS, TOKEN_MARKER } from "./stand-in-links.ts";
 
@@ -32,7 +33,7 @@ let runs: AgentRun[];
 const connection = new AntigravityConnection(STAND_IN, { stopGraceMs: STOP_GRACE_MS });
 
 /** Parent folder outside temporary folders and system caches, matching where the app keeps its data folder. */
-const TEST_DATA_PARENT = path.join(homedir(), "Library", "Application Support");
+const TEST_DATA_PARENT = defaultUserDataParent();
 
 beforeEach(async () => {
   boardFolder = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-antigravity-")));
@@ -144,13 +145,17 @@ test("a run starts a fresh session in print mode with the sandbox, web reading a
   ]);
   const denied: string[] = settings.permissions.deny;
   const defaultAppData = path.join(homedir(), ".gemini", "antigravity-cli");
+  const platformDenied =
+    process.platform === "darwin"
+      ? [path.join(homedir(), "Library", "Caches")]
+      : [path.join(homedir(), ".config", "nextjs-nodejs"), path.join(homedir(), ".config", "create-next-app-nodejs")];
   for (const place of [
     "/tmp",
-    "/private/tmp",
+    await realpath("/tmp"),
     tmpdir(),
     await realpath(tmpdir()),
     path.join(homedir(), ".cache"),
-    path.join(homedir(), "Library", "Caches"),
+    ...platformDenied,
     path.join(defaultAppData, "brain"),
     path.join(defaultAppData, "knowledge"),
     pythonsFolder,
@@ -180,7 +185,7 @@ test("when uv is a symbolic link, both the link and its target are mounted read-
     `read_file(${uvPath})`,
   ]);
   const denied: string[] = settings.permissions.deny;
-  for (const place of [tmpdir(), await realpath(tmpdir()), "/tmp", "/private/tmp", pythonsFolder, uvLink, uvPath]) {
+  for (const place of [tmpdir(), await realpath(tmpdir()), "/tmp", await realpath("/tmp"), pythonsFolder, uvLink, uvPath]) {
     assert.ok(denied.includes(`write_file(${place})`), place);
   }
   assert.ok(!denied.includes(`write_file(${packageCacheFolder})`));
@@ -193,7 +198,9 @@ test("a run is refused, and Antigravity is not started, when the package cache f
     path.join(tmpdir(), "deep-dive-cache"),
     path.join("/tmp", "deep-dive-cache"),
     path.join(homedir(), ".cache", "deep-dive"),
-    path.join(homedir(), "Library", "Caches", "deep-dive"),
+    ...(process.platform === "darwin"
+      ? [path.join(homedir(), "Library", "Caches", "deep-dive")]
+      : [path.join(homedir(), ".config", "nextjs-nodejs", "deep-dive")]),
     homedir(),
     linkedToTmp,
     pythonsFolder,
@@ -331,6 +338,74 @@ test("Stop kills Antigravity that ignores SIGTERM and the command it started in 
   assert.equal(await waitUntilGone(`sleep ${marker}`), 0);
   // A second stop, after the end, changes nothing.
   await run.stop();
+});
+
+test("a run whose Linux sandbox fell back to unsandboxed is refused with the AppArmor setup hint", async () => {
+  await assert.rejects(startRun("sandbox-unavailable").done, (error: Error) => {
+    assert.match(error.message, /Antigravity's terminal sandbox could not start/);
+    assert.match(error.message, /\/etc\/apparmor\.d\/agy/);
+    return true;
+  });
+});
+
+test("on Linux, Antigravity denies XDG cache, custom cache env vars, and config tool folders while allowing Electron's ~/.config/deep-dive/package-cache", () => {
+  const fakeHome = "/home/scientist";
+  const settings = createAntigravitySettings(
+    {
+      packageCacheFolder: "/home/scientist/.config/deep-dive/package-cache",
+      pythonsFolder: "/home/scientist/.config/deep-dive/python",
+      uvPath: "/home/scientist/.local/bin/uv",
+    },
+    {
+      platform: "linux",
+      home: fakeHome,
+      env: {
+        XDG_CACHE_HOME: "/var/cache/scientist",
+        XDG_CONFIG_HOME: "/etc/scientist-config",
+        PIP_CACHE_DIR: "/data/pip-cache",
+        COREPACK_HOME: "/data/corepack",
+        PLAYWRIGHT_BROWSERS_PATH: "/data/ms-playwright",
+        GOCACHE: "/data/go-cache",
+        GRADLE_USER_HOME: "/data/gradle",
+        NPM_CONFIG_CACHE: "/data/npm-cache",
+      },
+    },
+  );
+  const denied = settings.permissions.deny;
+  for (const place of [
+    "/tmp",
+    "/home/scientist/.cache",
+    "/var/cache/scientist",
+    "/data/pip-cache",
+    "/data/corepack",
+    "/data/ms-playwright",
+    "/data/go-cache",
+    "/data/gradle",
+    "/data/npm-cache",
+    "/home/scientist/.config/nextjs-nodejs",
+    "/home/scientist/.config/create-next-app-nodejs",
+    "/home/scientist/.config/configstore",
+    "/etc/scientist-config/nextjs-nodejs",
+    "/etc/scientist-config/create-next-app-nodejs",
+    "/etc/scientist-config/configstore",
+    "/home/scientist/.gemini/antigravity-cli/brain",
+  ]) {
+    assert.ok(denied.includes(`write_file(${place})`), place);
+  }
+  assert.ok(settings.permissions.allow.includes("write_file(/home/scientist/.config/deep-dive/package-cache)"));
+  assert.ok(!denied.includes("write_file(/home/scientist/.config)"));
+  assert.throws(
+    () =>
+      createAntigravitySettings(
+        {
+          packageCacheFolder: "/var/cache/scientist/deep-dive",
+          pythonsFolder: "/home/scientist/.config/deep-dive/python",
+          uvPath: "/home/scientist/.local/bin/uv",
+        },
+        { platform: "linux", home: fakeHome, env: { XDG_CACHE_HOME: "/var/cache/scientist" } },
+      ),
+    /overlaps "\/var\/cache\/scientist"/,
+  );
 });
 
 test("Stop right after the start leaves no Antigravity running", async () => {

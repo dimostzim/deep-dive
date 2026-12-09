@@ -16,7 +16,10 @@ import { ANTIGRAVITY_DEFAULT_CHOICE, AntigravityConnection } from "../src/agent-
 import { CLAUDE_CODE_DEFAULT_CHOICE, ClaudeCodeConnection } from "../src/agent-programs/claude-code.ts";
 import { CODEX_DEFAULT_CHOICE, CodexConnection } from "../src/agent-programs/codex.ts";
 import { CARD_ORDER_FILE, CARDS_FOLDER, INTEREST_PROFILE_FILE, RUN_LOGS_FOLDER } from "../src/server/board-store.ts";
-import { listUvFolders, PACKAGE_CACHE_FOLDER_NAME, pinUvDownload, PYTHON_ENVIRONMENT, PYTHON_FOLDER, UV_COMMAND } from "../src/server/python-environment.ts";
+import { mergeProgramPath } from "../src/server/platform.ts";
+import { listUvFolders, PACKAGE_CACHE_FOLDER_NAME, pinUvDownload, PYTHON_COMMAND, PYTHON_ENVIRONMENT, PYTHON_FOLDER, UV_COMMAND } from "../src/server/python-environment.ts";
+
+process.env.PATH = mergeProgramPath(process.env).PATH;
 import { startServer } from "../src/server/server.ts";
 import type { BoardReport } from "../src/shared/api.ts";
 import { writeTinyPaper } from "./tiny-paper.ts";
@@ -152,10 +155,17 @@ async function findChangedUserFiles(marker: string): Promise<string[]> {
     return printed === undefined ? [] : (JSON.parse(printed.stdout) as string[]);
   }));
   const home = homedir();
+  const xdgFolders = [
+    process.env.XDG_CACHE_HOME ? path.join(process.env.XDG_CACHE_HOME, "uv") : undefined,
+    process.env.XDG_DATA_HOME ? path.join(process.env.XDG_DATA_HOME, "uv") : undefined,
+    process.env.XDG_CONFIG_HOME ? path.join(process.env.XDG_CONFIG_HOME, "uv") : undefined,
+    process.env.XDG_CONFIG_HOME ? path.join(process.env.XDG_CONFIG_HOME, "pip") : undefined,
+  ].filter((folder): folder is string => folder !== undefined && path.isAbsolute(folder));
   const folders = [
     ...[".cache/uv", "Library/Caches/uv", ".local/share/uv", ".local/bin", ".config/uv", ".config/pip", "Library/Application Support/pip", ".conda", ".condarc"].map(
       (name) => path.join(home, name),
     ),
+    ...xdgFolders,
     ...new Set(sitePackages.flat()),
   ];
   const existing = (await Promise.all(folders.map(async (folder) => ((await lstat(folder).catch(() => undefined)) === undefined ? [] : [folder])))).flat();
@@ -184,8 +194,16 @@ async function readBoardPython(boardFolder: string): Promise<{ environments: str
   const environments = entries.filter((entry) => entry.name === "pyvenv.cfg" && entry.isFile()).map((entry) => path.relative(boardFolder, entry.parentPath));
   const listed = await promisify(execFile)(path.join(boardFolder, UV_COMMAND), ["pip", "list", "--format", "json"], { cwd: boardFolder }).catch(() => undefined);
   const packages = new Map<string, string>(listed === undefined ? [] : (JSON.parse(listed.stdout) as { name: string; version: string }[]).map(({ name, version }) => [name.toLowerCase(), version]));
+  // uv 0.13+ writes major.minor only (`version_info = 3.12`) in pyvenv.cfg; ask the environment's Python for its exact patch version first.
+  const queriedPython = await promisify(execFile)(
+    path.join(boardFolder, PYTHON_COMMAND),
+    ["-c", "import platform; print(platform.python_version())"],
+    { cwd: boardFolder },
+  ).catch(() => undefined);
+  const queriedVersion = queriedPython?.stdout.trim();
   const pyvenv = await readFile(path.join(boardFolder, PYTHON_ENVIRONMENT, "pyvenv.cfg"), "utf8").catch(() => "");
-  return { environments, packages, pythonVersion: /^version_info\s*=\s*(\S+)/m.exec(pyvenv)?.[1] };
+  const pythonVersion = queriedVersion || /^version_info\s*=\s*(\S+)/m.exec(pyvenv)?.[1];
+  return { environments, packages, pythonVersion };
 }
 
 /** The command lines of the run that call the board's uv command, from the run log of either agent program. */

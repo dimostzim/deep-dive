@@ -77,6 +77,31 @@ if (args[0] === "auth" && args[1] === "status") {
       spawn("sleep", [marker!], { stdio: "ignore" }).unref();
       result(false, "Done.");
       break;
+    case "sandbox-unavailable":
+      print({
+        type: "result",
+        subtype: "error_during_execution",
+        is_error: true,
+        num_turns: 0,
+        startup_failure_reason: "sandbox_required_unavailable",
+        errors: [
+          "Sandbox required but unavailable: sandbox is enabled but dependencies are missing: socat not installed. Set sandbox.failIfUnavailable=false to allow unsandboxed execution.",
+        ],
+      });
+      process.exitCode = 1;
+      break;
+    case "ignore-stop-tree":
+      // Ignores SIGTERM and spawns a detached subgroup leader (setpgrp) that itself ignores SIGTERM and spawns a grandchild sleep.
+      process.on("SIGTERM", () => {});
+      init(true);
+      spawn(
+        "perl",
+        ["-e", `$SIG{TERM} = "IGNORE"; setpgrp(0,0); my $p = fork(); if ($p == 0) { exec "sleep", "${marker}"; } waitpid($p, 0);`],
+        { stdio: "ignore" },
+      );
+      print({ type: "assistant", message: { content: [{ type: "tool_use", name: "Bash", input: { command: `sleep ${marker}`, description: "Wait tree" } }] } });
+      waitForever();
+      break;
     case "ignore-stop":
       // Ignores SIGTERM and starts a command in a process group of its own, which a kill of its group does not reach.
       process.on("SIGTERM", () => {});

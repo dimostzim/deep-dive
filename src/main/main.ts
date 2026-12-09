@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { createAppAgentPrograms } from "../agent-programs/app-agent-program.ts";
+import { initializeDesktopPath } from "../server/platform.ts";
 import { listUvFolders, pinUvDownload } from "../server/python-environment.ts";
 import { startServer } from "../server/server.ts";
 import { readSettings } from "../server/settings-store.ts";
@@ -15,11 +16,6 @@ import { CHOOSE_FILES_CHANNEL } from "./ipc-channels.ts";
 // The window paints this colour before its page loads; it matches the page background.
 const WINDOW_BACKGROUNDS = { dark: "#0e0f11", light: "#f7f6f2" };
 const CARD_CHECK_INTERVAL_MS = 500;
-/**
- * Where Claude Code, Codex, Antigravity, poppler and uv are installed by their installers and by Homebrew. An app started from the
- * Finder gets a PATH without them; the agent program's shell commands inherit this PATH.
- */
-const INSTALL_FOLDERS = [path.join(homedir(), ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin"];
 
 const { values: commandLine } = parseArgs({
   args: process.argv.slice(app.isPackaged ? 1 : 2),
@@ -31,11 +27,10 @@ const { values: commandLine } = parseArgs({
   strict: false,
 });
 const boardsFolder = path.resolve(String(commandLine["boards-folder"]));
-// An empty entry would mean the current folder.
-const pathFolders = (process.env.PATH ?? "").split(path.delimiter).filter((folder) => folder !== "");
-process.env.PATH = [...pathFolders, ...INSTALL_FOLDERS.filter((folder) => !pathFolders.includes(folder))].join(path.delimiter);
 
 async function openWindow(): Promise<void> {
+  // An app started from Finder or a Linux desktop launcher gets a minimal PATH; augment it from the login shell and platform install folders.
+  await initializeDesktopPath();
   await mkdir(boardsFolder, { recursive: true });
   const settingsFile = path.join(app.getPath("userData"), "settings.json");
   const server = await startServer({
@@ -55,7 +50,8 @@ async function openWindow(): Promise<void> {
     minWidth: 480,
     minHeight: 360,
     title: "Deep Dive",
-    titleBarStyle: "hiddenInset",
+    // macOS uses an inset titlebar with traffic lights inside the top bar; Linux uses the native window frame with the menu bar hidden.
+    ...(process.platform === "darwin" ? { titleBarStyle: "hiddenInset" as const } : { autoHideMenuBar: true }),
     backgroundColor: WINDOW_BACKGROUNDS[(await readSettings(settingsFile)).theme],
     webPreferences: { preload: path.join(app.getAppPath(), "dist", "preload.cjs"), contextIsolation: true, sandbox: true },
   });
@@ -78,8 +74,10 @@ async function openWindow(): Promise<void> {
     if (isChoosingFiles) return [];
     isChoosingFiles = true;
     try {
-      // Files only: a folder cannot be chosen, and a package such as an .rtfd opens as the folder it is.
-      const chosen = await dialog.showOpenDialog(window, { properties: ["openFile", "multiSelections", "treatPackageAsDirectory"] });
+      // Files only: a folder cannot be chosen, and on macOS a package such as an .rtfd opens as the folder it is.
+      const properties: Electron.OpenDialogOptions["properties"] =
+        process.platform === "darwin" ? ["openFile", "multiSelections", "treatPackageAsDirectory"] : ["openFile", "multiSelections"];
+      const chosen = await dialog.showOpenDialog(window, { properties });
       return chosen.filePaths;
     } finally {
       isChoosingFiles = false;
@@ -111,6 +109,7 @@ async function openSourcePage(filePath: string, page: number): Promise<void> {
     width: 900,
     height: 1000,
     title: path.basename(filePath),
+    ...(process.platform === "darwin" ? {} : { autoHideMenuBar: true }),
     webPreferences: { plugins: true, contextIsolation: true, sandbox: true },
   });
   viewer.webContents.on("will-navigate", (event) => event.preventDefault());

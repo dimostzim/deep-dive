@@ -66,7 +66,7 @@ button {
   color: var(--muted);
 }
 
-/* The top bar is where the window is dragged; it leaves room for the window buttons. */
+/* The top bar: macOS inset titlebar adds left room for the traffic lights and makes the bar draggable. */
 .top-bar {
   position: sticky;
   top: 0;
@@ -76,14 +76,18 @@ button {
   align-items: center;
   gap: 10px;
   height: 44px;
-  padding: 0 12px 0 84px;
+  padding: 0 12px;
   background: var(--background);
   border-bottom: 1px solid var(--border);
-  -webkit-app-region: drag;
   user-select: none;
 }
 
-.top-bar button {
+:root[data-platform="darwin"] .top-bar {
+  padding-left: 84px;
+  -webkit-app-region: drag;
+}
+
+:root[data-platform="darwin"] .top-bar button {
   -webkit-app-region: no-drag;
 }
 

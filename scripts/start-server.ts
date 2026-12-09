@@ -2,16 +2,17 @@
 // looked at in a browser. Build the window first with `npm run build`. Ctrl-C or SIGTERM stops the runs and the server.
 
 import { mkdir, mkdtemp, rm, rmdir } from "node:fs/promises";
-import { homedir } from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { createAppAgentPrograms } from "../src/agent-programs/app-agent-program.ts";
+import { defaultUserDataParent, mergeProgramPath } from "../src/server/platform.ts";
 import { listUvFolders, pinUvDownload } from "../src/server/python-environment.ts";
 import { startServer } from "../src/server/server.ts";
 
 const CARD_CHECK_INTERVAL_MS = 500;
 /** App-owned location outside temporary folders and system caches, which Antigravity keeps closed to writes. */
-const STANDALONE_DATA_ROOT = path.join(homedir(), "Library", "Application Support", "deep-dive-standalone");
+const STANDALONE_DATA_ROOT = path.join(defaultUserDataParent(), "deep-dive-standalone");
+process.env.PATH = mergeProgramPath(process.env).PATH;
 
 const { values } = parseArgs({
   options: {

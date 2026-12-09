@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { AgentProgramUnavailable, type AgentModel, type AgentProgram, type RunRequest } from "../src/agent-programs/agent-program.ts";
 import { ANTIGRAVITY_DEFAULT_CHOICE, AntigravityConnection } from "../src/agent-programs/antigravity.ts";
-import { CLAUDE_CODE_DEFAULT_CHOICE, ClaudeCodeConnection } from "../src/agent-programs/claude-code.ts";
+import { CLAUDE_CODE_DEFAULT_CHOICE, claudeCodeLimitNote, ClaudeCodeConnection } from "../src/agent-programs/claude-code.ts";
 import { CODEX_DEFAULT_CHOICE, CodexConnection } from "../src/agent-programs/codex.ts";
 import { FakeAgentProgram, type FakeCard, type FakePause } from "../src/agent-programs/fake-agent-program.ts";
 import { FIXED_ANALYSIS_CARDS, FIXED_CARDS } from "../src/agent-programs/fake-cards.ts";
@@ -24,7 +24,8 @@ import type { FailedAnalysis, UnreadSource } from "../src/server/board-store.ts"
 import { inspectCardHtml } from "../src/server/card-checker.ts";
 import { buildStyledSvg, CARD_STYLE, FIGURE_STYLE_ID, FIGURE_STYLE_LIB_FOLDER, FIGURE_STYLE_MODULE, WONG_PALETTE } from "../src/server/figure-style.ts";
 import type { PaperDownloadOptions } from "../src/server/paper-download.ts";
-import { FIGURE_STYLE_PATH, type UvDownload } from "../src/server/python-environment.ts";
+import { defaultUserDataParent, findSystemCommand, uvInstallHint } from "../src/server/platform.ts";
+import { buildSandboxedCommand, FIGURE_STYLE_PATH, supportsFileCloning, type UvDownload } from "../src/server/python-environment.ts";
 import type { CardRecord } from "../src/shared/card-record.ts";
 import { countProcessesRunning, writeStandInVariant } from "./stand-in-helpers.ts";
 import { TOKEN_MARKER } from "./stand-in-links.ts";
@@ -206,7 +207,7 @@ class App {
   static async start(pause?: FakePause, serverAgentPrograms?: AgentProgram[], { keepDataInTmpdir = false } = {}): Promise<App> {
     let extraDataRoot: string | undefined;
     if (!keepDataInTmpdir && serverAgentPrograms?.some((program) => program instanceof AntigravityConnection)) {
-      const parent = path.join(homedir(), "Library", "Application Support");
+      const parent = defaultUserDataParent();
       await mkdir(parent, { recursive: true });
       extraDataRoot = await mkdtemp(path.join(parent, "deep-dive-test-"));
     }
@@ -1599,6 +1600,7 @@ describe("server with the fake agent program", () => {
     const boardFolder = await realpath(path.join(app.boardsFolder, board.id));
     const pythonFolder = path.join(boardFolder, "python");
     const cacheFolder = await realpath(app.packageCacheFolder);
+    const expectedLinkMode = (await supportsFileCloning(cacheFolder, pythonFolder)) ? "clone" : "copy";
     const settings = [
       `HOME=${pythonFolder}/tmp`,
       `TMPDIR=${pythonFolder}/tmp`,
@@ -1606,7 +1608,7 @@ describe("server with the fake agent program", () => {
       `UV_CACHE_DIR=${path.join(app.packageCacheFolder, "uv")}`,
       `UV_PYTHON_INSTALL_DIR=${path.join(app.dataFolder, "python")}`,
       "UV_PYTHON_DOWNLOADS=never",
-      ...["UV_NO_CONFIG=1", "UV_MANAGED_PYTHON=1", "UV_LINK_MODE=clone", "HTTPS_PROXY=http://proxy.example.org:80"],
+      ...["UV_NO_CONFIG=1", "UV_MANAGED_PYTHON=1", `UV_LINK_MODE=${expectedLinkMode}`, "HTTPS_PROXY=http://proxy.example.org:80"],
     ];
     assert.ok((await stat(cacheFolder)).isDirectory());
     assert.deepEqual(await runBoardCommand(boardFolder, "uv", ["venv"]), {
@@ -1902,14 +1904,17 @@ describe("server with the fake agent program", () => {
     const board = await app.createBoardAndRun(ODD_BOARD_NAME);
     const boardFolder = await realpath(path.join(app.boardsFolder, board.id));
     const closedFolder = await realpath(await mkdtemp(path.join(app.folder, "closed-")));
-    const profile = `(version 1) (allow default) (deny file-write* (require-not (require-any (subpath (param "BOARD")) (subpath "/dev"))))`;
-    const run = (command: string, args: string[]) =>
-      promisify(execFile)("/usr/bin/sandbox-exec", ["-p", profile, "-D", `BOARD=${boardFolder}`, path.join(boardFolder, "python", command), ...args], {
+    const touch = findSystemCommand("touch", ["/usr/bin/touch", "/bin/touch"]) ?? "touch";
+    const run = (command: string, args: string[]) => {
+      const sandboxed = buildSandboxedCommand("write", boardFolder, undefined, path.join(boardFolder, "python", command), args);
+      return promisify(execFile)(sandboxed.command, sandboxed.args, {
         cwd: boardFolder,
         env: { ...process.env, TMPDIR: closedFolder, HOME: closedFolder },
       });
+    };
     // The sandbox does close these folders.
-    await assert.rejects(promisify(execFile)("/usr/bin/sandbox-exec", ["-p", profile, "-D", `BOARD=${boardFolder}`, "/usr/bin/touch", "/tmp/deep-dive-closed", `${closedFolder}/x`]));
+    const blockedTouch = buildSandboxedCommand("write", boardFolder, undefined, touch, ["/tmp/deep-dive-closed", `${closedFolder}/x`]);
+    await assert.rejects(promisify(execFile)(blockedTouch.command, blockedTouch.args, { cwd: boardFolder }));
     await run("uv", ["venv"]);
     await run("uv", ["pip", "install", "numpy"]);
     assert.ok((await run("python", ["-c", "print(1)"])).stdout.includes(`TMPDIR=${boardFolder}/python/tmp`));
@@ -1949,10 +1954,8 @@ describe("server with the fake agent program", () => {
     await app.restart();
     const runCount = countRuns(app.agentProgram);
     const board = await app.createBoardAndRun("No uv");
-    assert.match(
-      board.endOfRunMessage ?? "",
-      /^The run failed: uv was not found, and downloading uv 0\.0\.0-test from http:\/\/127\.0\.0\.1:9\/uv\.tar\.gz failed: .+\. Installing it with `brew install uv` also works\.$/,
-    );
+    assert.ok((board.endOfRunMessage ?? "").startsWith("The run failed: uv was not found, and downloading uv 0.0.0-test from http://127.0.0.1:9/uv.tar.gz failed: "));
+    assert.ok((board.endOfRunMessage ?? "").endsWith(`. ${uvInstallHint()}`));
     assert.equal(runCount(), 0);
     assert.deepEqual(board.cards, []);
   });
@@ -1980,7 +1983,8 @@ describe("server with the fake agent program", () => {
       await fsPromises.copyFile(path.join(STAND_IN_UV_FOLDER, "uv"), path.join(archiveFolder, "uv-test", "uv"));
       // Mode 644 in the archive checks that installUv sets the executable bit after verifying the checksum.
       await chmod(path.join(archiveFolder, "uv-test", "uv"), 0o644);
-      await promisify(execFile)("/usr/bin/tar", ["-czf", path.join(archiveFolder, "uv.tar.gz"), "-C", archiveFolder, "uv-test"]);
+      const tar = findSystemCommand("tar", ["/usr/bin/tar", "/bin/tar"]) ?? "tar";
+      await promisify(execFile)(tar, ["-czf", path.join(archiveFolder, "uv.tar.gz"), "-C", archiveFolder, "uv-test"]);
       archive = await readFile(path.join(archiveFolder, "uv.tar.gz"));
       requestCount = 0;
       answers = true;
@@ -2024,7 +2028,7 @@ describe("server with the fake agent program", () => {
       const board = await app.createBoardAndRun("Wrong checksum");
       assert.equal(
         board.endOfRunMessage,
-        `The run failed: uv was not found, and downloading uv 0.0.0-test from ${app.uvDownload.url} failed: the download does not have the expected SHA-256. Installing it with \`brew install uv\` also works.`,
+        `The run failed: uv was not found, and downloading uv 0.0.0-test from ${app.uvDownload.url} failed: the download does not have the expected SHA-256. ${uvInstallHint()}`,
       );
       assert.equal(runCount(), 0);
       await assert.rejects(stat(copyPath()));
@@ -2062,7 +2066,7 @@ describe("server with the fake agent program", () => {
       await mkdir(path.join(app.dataFolder, "uv-0.0.0-test", "uv"), { recursive: true });
       await app.restart();
       const board = await app.createBoardAndRun("Folder in the way");
-      assert.match(board.endOfRunMessage ?? "", /is a folder or a link, so the program cannot be put there\. Installing it with `brew install uv` also works\.$/);
+      assert.ok((board.endOfRunMessage ?? "").endsWith(`is a folder or a link, so the program cannot be put there. ${uvInstallHint()}`));
     });
 
     test("a download that gets no answer fails the run at its start after the time limit", async () => {
@@ -3126,15 +3130,15 @@ describe("the agent programs in the picker", () => {
       new AntigravityConnection(STAND_IN_ANTIGRAVITY),
     ]);
     const antigravityLimitNote = new AntigravityConnection(STAND_IN_ANTIGRAVITY).limitNote;
-    const claudeCodeLimitNote = `A run can also write to Claude Code's own temporary folder (/private/tmp/claude-${process.getuid!()}), which Claude Code's other sessions on this Mac also use.`;
+    const expectedClaudeCodeLimitNote = claudeCodeLimitNote();
     try {
       assert.deepEqual(await app.json<AgentProgramReport[]>("/api/agent-programs"), [
-        { name: "Claude Code", defaultChoice: CLAUDE_CODE_DEFAULT_CHOICE, limitNote: claudeCodeLimitNote, models: [], unavailableReason: `not installed: ${path.join(folder, "no-claude")} was not found. Check agentProgramCommands["Claude Code"] in settings.json.`, setupAction: null },
+        { name: "Claude Code", defaultChoice: CLAUDE_CODE_DEFAULT_CHOICE, limitNote: expectedClaudeCodeLimitNote, models: [], unavailableReason: `not installed: ${path.join(folder, "no-claude")} was not found. Check agentProgramCommands["Claude Code"] in settings.json.`, setupAction: null },
         { name: "Codex", defaultChoice: CODEX_DEFAULT_CHOICE, limitNote: null, models: [], unavailableReason: 'not signed in: run "codex login" in a terminal', setupAction: "sign-in" },
         {
           name: "Claude Code",
           defaultChoice: CLAUDE_CODE_DEFAULT_CHOICE,
-          limitNote: claudeCodeLimitNote,
+          limitNote: expectedClaudeCodeLimitNote,
           models: [
             { name: "sonnet", displayName: "Sonnet 5.5", efforts: ["low", "medium", "high"] },
             { name: "old-model", displayName: "Old model", efforts: [] },
@@ -4239,14 +4243,14 @@ describe("background analyses from suggestion cards", () => {
       const afterOutside = await app.waitForBoard(events, (b) => analysisStatusOf(b, "escape-outside").status === "failed");
       const outsideStatus = analysisStatusOf(afterOutside, "escape-outside");
       assert.equal(outsideStatus.status, "failed");
-      assert.match(outsideStatus.reason, /PermissionError|Operation not permitted/i);
+      assert.match(outsideStatus.reason, /PermissionError|Operation not permitted|Read-only file system/i);
       assert.equal(await stat(outsideTarget).then(() => true, () => false), false);
 
       assert.equal((await app.runSuggestedAnalysis(board.id, "escape-pythons")).status, 201);
       const afterPythons = await app.waitForBoard(events, (b) => analysisStatusOf(b, "escape-pythons").status === "failed");
       const pythonsStatus = analysisStatusOf(afterPythons, "escape-pythons");
       assert.equal(pythonsStatus.status, "failed");
-      assert.match(pythonsStatus.reason, /PermissionError|Operation not permitted/i);
+      assert.match(pythonsStatus.reason, /PermissionError|Operation not permitted|Read-only file system/i);
       assert.equal(await stat(pythonsTarget).then(() => true, () => false), false);
 
       assert.equal((await app.runSuggestedAnalysis(board.id, "allowed-write")).status, 201);
@@ -4352,29 +4356,44 @@ describe("background analyses from suggestion cards", () => {
     }
   });
 
-  test("analysis subprocesses cannot escape via setsid or setpgid, os.system still works, and lingering children are reaped on normal exit and Stop", async () => {
-    const detachCheckCode = [
-      "import os, subprocess, sys",
-      "def expect_eperm(name, fn):",
-      "    try:",
-      "        fn()",
-      "    except PermissionError:",
-      "        return",
-      '    raise AssertionError(f"{name} unexpectedly succeeded")',
-      'expect_eperm("setsid", os.setsid)',
-      'expect_eperm("setpgid", lambda: os.setpgid(0, 0))',
-      'expect_eperm("start_new_session", lambda: subprocess.Popen(["/bin/echo", "x"], start_new_session=True))',
-      'assert os.system("true") == 0',
-      'r = subprocess.run(["/bin/echo", "normal-ok"], capture_output=True, text=True, check=True)',
-      'assert r.stdout.strip() == "normal-ok"',
-      'subprocess.Popen(["sleep", "3725"])',
-      'print("detach-confined-ok")',
-    ].join("\n") + "\n";
+  test("analysis subprocesses cannot escape confinement on normal exit or Stop, and os.system still works", async () => {
+    const detachCheckCode = (
+      process.platform === "darwin"
+        ? [
+            "import os, subprocess, sys",
+            "def expect_eperm(name, fn):",
+            "    try:",
+            "        fn()",
+            "    except PermissionError:",
+            "        return",
+            '    raise AssertionError(f"{name} unexpectedly succeeded")',
+            'expect_eperm("setsid", os.setsid)',
+            'expect_eperm("setpgid", lambda: os.setpgid(0, 0))',
+            'expect_eperm("start_new_session", lambda: subprocess.Popen(["/bin/echo", "x"], start_new_session=True))',
+            'assert os.system("true") == 0',
+            'r = subprocess.run(["/bin/echo", "normal-ok"], capture_output=True, text=True, check=True)',
+            'assert r.stdout.strip() == "normal-ok"',
+            'subprocess.Popen(["sleep", "3725"])',
+            'print("detach-confined-ok")',
+          ]
+        : [
+            // On Linux, bwrap --unshare-pid --die-with-parent destroys the entire PID namespace on exit or Stop,
+            // reaping even start_new_session=True children and double-forked setsid() daemons.
+            "import os, subprocess",
+            'assert os.system("true") == 0',
+            'r = subprocess.run(["/bin/echo", "normal-ok"], capture_output=True, text=True, check=True)',
+            'assert r.stdout.strip() == "normal-ok"',
+            'subprocess.Popen(["sleep", "3725"], start_new_session=True)',
+            'print("detach-confined-ok")',
+          ]
+    ).join("\n") + "\n";
 
     const stubbornChildCode = [
       "import os, pathlib, signal, subprocess",
       "signal.signal(signal.SIGTERM, signal.SIG_IGN)",
-      'p = subprocess.Popen(["sleep", "3726"])',
+      process.platform === "darwin"
+        ? 'p = subprocess.Popen(["sleep", "3726"])'
+        : 'p = subprocess.Popen(["sleep", "3726"], start_new_session=True)',
       'pathlib.Path("work/ready-stubborn").parent.mkdir(parents=True, exist_ok=True)',
       'pathlib.Path("work/ready-stubborn").write_text("ready\\n", encoding="utf-8")',
       "p.wait()",
@@ -4408,15 +4427,16 @@ describe("background analyses from suggestion cards", () => {
   test("python/env is protected against venv --clear, pip uninstall, and conflicting installs while a background analysis works, and result.json records environmentVersions", async () => {
     const guardDir = path.join(app.dataFolder, "python", ".active-analyses");
     const analysisACode = [
-      "import pathlib, time",
+      "import errno, pathlib, time",
       `guard_dir = pathlib.Path(${JSON.stringify(guardDir)})`,
       "guards = list(guard_dir.iterdir())",
       "assert len(guards) >= 1, 'expected active analysis guard file'",
       "try:",
       "    guards[0].unlink()",
       "    raise AssertionError('analysis unexpectedly deleted active guard file')",
-      "except PermissionError:",
-      "    pass",
+      "except (PermissionError, OSError) as exc:",
+      "    if not isinstance(exc, PermissionError) and exc.errno != errno.EROFS:",
+      "        raise",
       'pathlib.Path("work/ready-env-a").parent.mkdir(parents=True, exist_ok=True)',
       'pathlib.Path("work/ready-env-a").write_text("ready\\n", encoding="utf-8")',
       'while not pathlib.Path("work/go-env-a").exists():',
