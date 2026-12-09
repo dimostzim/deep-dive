@@ -106,6 +106,7 @@ Safety
 69. As a scientist, I want a counter at the top right that shows how many analyses are working and leads me to their cards, so that I see their state without a list beside the board.
 70. As a scientist, I want to install an agent program and sign in to it from the picker, so that I need no terminal to get started.
 71. As a scientist, I want to run Deep Dive on Linux as on the Mac, so that I can use it on a workstation.
+72. As a scientist, I want to install Deep Dive from a Mac `.dmg` or a Linux `.deb`, so that I do not need Node.js or a terminal to install and launch the app.
 
 ## Implementation Decisions
 
