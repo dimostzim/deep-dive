@@ -8,7 +8,9 @@ import {
   cardRecordPath,
   CARDS_TO_BRING_BACK_FILE,
   INTEREST_PROFILE_FILE,
+  readLastFinishedRun,
   readPrompts,
+  readRequestedAnalyses,
   UNREAD_SOURCES_FILE,
   type FailedAnalysis,
   type UnreadSource,
@@ -42,13 +44,21 @@ export class FakeAgentProgram implements AgentProgram {
   cardOrder: string[] | undefined;
   /** The analyses the next run reports as failed in the run's log, after it writes its cards. */
   failedAnalyses: FailedAnalysis[] = [];
+  /** Computed cards written when the interaction log holds a "run-analysis" action for the keyed suggestion card id. */
+  analysisCards: Record<string, FakeCard>;
   readonly pause: FakePause;
 
   /** `name`: another name lets a test have two agent programs. */
-  constructor(cards: FakeCard[], pause: FakePause = async () => {}, name = FAKE_AGENT_PROGRAM_NAME) {
+  constructor(
+    cards: FakeCard[],
+    pause: FakePause = async () => {},
+    name = FAKE_AGENT_PROGRAM_NAME,
+    analysisCards: Record<string, FakeCard> = {},
+  ) {
     this.cards = cards;
     this.pause = pause;
     this.name = name;
+    this.analysisCards = analysisCards;
   }
 
   async listModels(): Promise<AgentModel[]> {
@@ -64,8 +74,8 @@ export class FakeAgentProgram implements AgentProgram {
    * run at once, also during a pause.
    */
   startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
-    const { cards, unreadSources, cardsBroughtBack, failedAnalyses } = this;
-    const order = this.cardOrder ?? cards.map((card) => card.id);
+    const { cards, unreadSources, cardsBroughtBack, failedAnalyses, analysisCards } = this;
+    const explicitOrder = this.cardOrder;
     let stopped = false;
     let endPause = () => {};
     const stopping = new Promise<void>((resolve) => (endPause = resolve));
@@ -78,7 +88,12 @@ export class FakeAgentProgram implements AgentProgram {
       if (unreadSources.length > 0) {
         await writeFile(path.join(request.boardFolder, UNREAD_SOURCES_FILE), JSON.stringify(unreadSources, null, 2) + "\n");
       }
-      for (const card of cards) {
+      const earlierLines = (await readLastFinishedRun(request.boardFolder))?.interactionLogLines ?? 0;
+      const requestedAnalysisIds = [...new Set(await readRequestedAnalyses(request.boardFolder, earlierLines))];
+      const producedAnalysisCards = requestedAnalysisIds.flatMap((id) => (analysisCards[id] === undefined ? [] : [analysisCards[id]!]));
+      const allCards = [...producedAnalysisCards, ...cards.filter((card) => !producedAnalysisCards.some((produced) => produced.id === card.id))];
+      const order = explicitOrder ?? allCards.map((card) => card.id);
+      for (const card of allCards) {
         reportProgress(`Writing card ${card.id}`);
         await writeFile(cardFilePath(request.boardFolder, card.id), card.html);
         if (!(await pauseUntilStopped())) return;

@@ -38,6 +38,7 @@ try {
     cardCheckIntervalMs: CARD_CHECK_INTERVAL_MS,
     // Without the window, the button of an enlarged extracted card only says what it would open.
     openSourcePage: async (filePath, page) => console.log(`Open ${filePath} at page ${page}`),
+    openExternalLink: async (url) => console.log(`Open ${url}`),
     uvSetup: { uvFolders: listUvFolders(), dataFolder, uvDownload: pinUvDownload() },
   });
 } catch (error) {

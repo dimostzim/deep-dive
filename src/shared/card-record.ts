@@ -55,7 +55,8 @@ interface InsightFields {
 
 interface SuggestionFields {
   reason: string;
-  link: string;
+  /** The paper's web address (http or https) for a suggested paper; absent for a suggested analysis. */
+  link?: string;
 }
 
 export type CardRecord = Omit<CommonFields, "kind"> &
@@ -84,6 +85,24 @@ const TEXT_LIST: FieldCheck = { type: "list of texts", hasType: (value) => Array
 const NON_EMPTY_TEXT_LIST: FieldCheck = { type: "non-empty list of texts", hasType: (value) => TEXT_LIST.hasType(value) && (value as unknown[]).length > 0 };
 // A field that a card record may leave out; when it is there, it is a text.
 const TEXT_IF_PRESENT: FieldCheck = { type: "text, when it is there", hasType: (value) => value === undefined || isText(value) };
+/** Parses an http or https address with a host and no credentials or whitespace; undefined otherwise. */
+export function parseHttpUrl(value: unknown): URL | undefined {
+  if (typeof value !== "string" || value === "" || value !== value.trim() || /\s/.test(value)) return undefined;
+  try {
+    const url = new URL(value);
+    if ((url.protocol !== "http:" && url.protocol !== "https:") || url.hostname === "" || url.username !== "" || url.password !== "") {
+      return undefined;
+    }
+    return url;
+  } catch {
+    return undefined;
+  }
+}
+// A suggested paper has an http or https link; a suggested analysis leaves link out.
+const HTTP_LINK_IF_PRESENT: FieldCheck = {
+  type: "http or https address, when it is there",
+  hasType: (value) => value === undefined || parseHttpUrl(value) !== undefined,
+};
 const NON_EMPTY_TEXT_MAP: FieldCheck = {
   type: "non-empty map of texts to texts",
   hasType: (value) =>
@@ -122,7 +141,7 @@ export const KIND_FIELD_CHECKS: {
   extracted: { source: TEXT, page: PAGE_NUMBER, figure: TEXT, caption: TEXT_IF_PRESENT },
   computed: { code: TEXT, inputFiles: NON_EMPTY_TEXT_LIST, packageVersions: NON_EMPTY_TEXT_MAP, originalFigure: ORIGINAL_FIGURE_IF_PRESENT },
   insight: { restsOn: NON_EMPTY_TEXT_LIST, reasoning: TEXT },
-  suggestion: { reason: TEXT, link: TEXT },
+  suggestion: { reason: TEXT, link: HTTP_LINK_IF_PRESENT },
 };
 
 const FIELD_CHECKS: Record<Exclude<CardRecordField, "kind">, FieldCheck> = {

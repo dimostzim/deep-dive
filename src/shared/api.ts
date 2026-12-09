@@ -33,6 +33,9 @@ export interface AddSourcesRequest {
 /** Number of board columns a card spans. */
 export type CardWidth = 1 | 2 | 3;
 
+/** What the window needs to show a suggestion card's action bar: a paper link with "Add as source", or an analysis with "Run". */
+export type SuggestionCardInfo = { kind: "paper"; link: string } | { kind: "analysis" };
+
 export interface CardView {
   id: string;
   width: CardWidth;
@@ -43,7 +46,14 @@ export interface CardView {
   thumbsUp: boolean;
   /** Made in the last run. */
   isNew: boolean;
+  /** Present only for a suggestion card. */
+  suggestion?: SuggestionCardInfo;
 }
+
+/** Result of pressing "Add as source" on a suggested paper card: either an open-access PDF was saved and a run requested, or the window must ask the user for the file. */
+export type AddSuggestedPaperResponse =
+  | { status: "added"; sourceName: string; board: BoardReport }
+  | { status: "needs-file"; reason: string };
 
 /** A run that is going. */
 export interface RunReport {

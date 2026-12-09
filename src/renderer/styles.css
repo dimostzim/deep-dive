@@ -668,7 +668,8 @@ button {
 }
 
 .run-button,
-.source-page {
+.source-page,
+.suggestion-action {
   flex: none;
   white-space: nowrap;
   padding: 4px 10px;
@@ -679,15 +680,69 @@ button {
 }
 
 .run-button:hover,
-.source-page:hover {
+.source-page:hover,
+.suggestion-action:hover {
   border-color: var(--accent);
   color: var(--accent);
   background: var(--accent-soft);
 }
 
-.run-button:disabled {
+.run-button:disabled,
+.suggestion-action:disabled {
   opacity: 0.4;
   cursor: default;
+}
+
+.suggestion-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 14px 10px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  cursor: default;
+}
+
+.suggestion-bar-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  min-width: 0;
+}
+
+.suggestion-link {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  padding: 2px 4px;
+  margin-left: -4px;
+  border-radius: 4px;
+  color: var(--accent);
+  text-align: left;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.suggestion-link:hover,
+.record-link:hover {
+  text-decoration: underline;
+  background: var(--accent-soft);
+}
+
+.record-link {
+  padding: 0 2px;
+  margin-left: -2px;
+  border-radius: 4px;
+  color: var(--accent);
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.suggestion-status {
+  margin: 0;
+  font-size: 12px;
+  overflow-wrap: anywhere;
 }
 
 .run-waiting {

@@ -2,12 +2,16 @@
 
 /** Reads the paths of the dropped files; a folder or an item that is not a file on disk is refused, with a message. */
 export function readDroppedFiles(dataTransfer: DataTransfer): { sourcePaths: string[]; refusal: string | undefined } {
+  const pathForFile = window.deepDive?.pathForFile;
+  if (pathForFile === undefined) {
+    return { sourcePaths: [], refusal: "Open the desktop app to drop files onto the board." };
+  }
   const sourcePaths: string[] = [];
   const refusals: string[] = [];
   for (const item of dataTransfer.items) {
     const file = item.getAsFile();
     if (file === null) continue;
-    const sourcePath = window.deepDive.pathForFile(file);
+    const sourcePath = pathForFile(file);
     if (item.webkitGetAsEntry()?.isDirectory) refusals.push(`"${file.name}" is a folder; drop the files inside it.`);
     else if (sourcePath === "") refusals.push(`"${file.name}" is not a file on disk.`);
     else sourcePaths.push(sourcePath);

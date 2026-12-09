@@ -19,15 +19,16 @@ import { ANTIGRAVITY_DEFAULT_CHOICE, AntigravityConnection } from "../src/agent-
 import { CLAUDE_CODE_DEFAULT_CHOICE, ClaudeCodeConnection } from "../src/agent-programs/claude-code.ts";
 import { CODEX_DEFAULT_CHOICE, CodexConnection } from "../src/agent-programs/codex.ts";
 import { FakeAgentProgram, type FakeCard, type FakePause } from "../src/agent-programs/fake-agent-program.ts";
-import { FIXED_CARDS } from "../src/agent-programs/fake-cards.ts";
+import { FIXED_ANALYSIS_CARDS, FIXED_CARDS } from "../src/agent-programs/fake-cards.ts";
 import type { FailedAnalysis, UnreadSource } from "../src/server/board-store.ts";
+import type { PaperDownloadOptions } from "../src/server/paper-download.ts";
 import type { UvDownload } from "../src/server/python-environment.ts";
 import type { CardRecord } from "../src/shared/card-record.ts";
 import { countProcessesRunning, writeStandInVariant } from "./stand-in-helpers.ts";
 import { TOKEN_MARKER } from "./stand-in-links.ts";
 import { TINY_PAPER_PAGE_COUNT, writeTinyPaper } from "./tiny-paper.ts";
 import { startServer, type RunningServer } from "../src/server/server.ts";
-import type { AgentProgramReport, BoardReport, BoardSummary, CardAction, CardRecordReport, CardView, CreateBoardRequest } from "../src/shared/api.ts";
+import type { AddSuggestedPaperResponse, AgentProgramReport, BoardReport, BoardSummary, CardAction, CardRecordReport, CardView, CreateBoardRequest } from "../src/shared/api.ts";
 
 const RENDERER_FOLDER = fileURLToPath(new URL("../src/renderer", import.meta.url));
 // Holds a program named uv that only prints and records what it was given, so that no test needs uv.
@@ -167,6 +168,10 @@ class App {
   readonly serverAgentPrograms: AgentProgram[];
   /** The source files and pages the server opened for the user, oldest first. */
   readonly openedSourcePages: [string, number][] = [];
+  /** The external links of paper suggestion cards the server opened for the user, oldest first. */
+  readonly openedExternalLinks: string[] = [];
+  /** Optional limits for downloading a suggested paper's PDF from its next start on. */
+  paperDownload: PaperDownloadOptions | undefined;
   /** The folders the server searches for uv from its next start on. */
   uvFolders = [STAND_IN_UV_FOLDER];
   /** Where the server downloads uv from when it finds none, from its next start on; by default an address that answers nothing. */
@@ -224,6 +229,10 @@ class App {
       openSourcePage: async (filePath, page) => {
         this.openedSourcePages.push([filePath, page]);
       },
+      openExternalLink: async (url) => {
+        this.openedExternalLinks.push(url);
+      },
+      paperDownload: this.paperDownload,
     });
   }
 
@@ -358,6 +367,21 @@ class App {
   /** Presses the button of an enlarged extracted card that opens its source at its page. */
   openSourcePage(boardId: string, cardId: string): Promise<Response> {
     return this.request(`/api/boards/${encodeURIComponent(boardId)}/cards/${encodeURIComponent(cardId)}/source-page`, { method: "POST" });
+  }
+
+  /** Clicks the paper link of a paper suggestion card. */
+  openSuggestionLink(boardId: string, cardId: string): Promise<Response> {
+    return this.request(`/api/boards/${encodeURIComponent(boardId)}/cards/${encodeURIComponent(cardId)}/link`, { method: "POST" });
+  }
+
+  /** Presses "Add as source" on a paper suggestion card. */
+  addSuggestedPaper(boardId: string, cardId: string): Promise<Response> {
+    return this.request(`/api/boards/${encodeURIComponent(boardId)}/cards/${encodeURIComponent(cardId)}/add-source`, { method: "POST" });
+  }
+
+  /** Presses "Run" on an analysis suggestion card. */
+  runSuggestedAnalysis(boardId: string, cardId: string): Promise<Response> {
+    return this.request(`/api/boards/${encodeURIComponent(boardId)}/cards/${encodeURIComponent(cardId)}/run`, { method: "POST" });
   }
 
   /** Chooses the agent program, model and effort level in the picker. */
@@ -499,6 +523,23 @@ describe("server with the fake agent program", () => {
     packageVersions: { python: "3.15.2" },
   };
   const RECREATED_RECORD: CardRecord = { ...COMPUTED_RECORD, originalFigure: { source: "tiny-paper.pdf", page: 1, figure: "Figure 1" } };
+  const PAPER_SUGGESTION_RECORD: CardRecord = {
+    kind: "suggestion",
+    agentProgram: RECORD.agentProgram,
+    model: RECORD.model,
+    date: RECORD.date,
+    followUpQuestion: RECORD.followUpQuestion,
+    reason: "Measures lag phase across strains.",
+    link: "https://example.org/paper.pdf",
+  };
+  const ANALYSIS_SUGGESTION_RECORD: CardRecord = {
+    kind: "suggestion",
+    agentProgram: RECORD.agentProgram,
+    model: RECORD.model,
+    date: RECORD.date,
+    followUpQuestion: RECORD.followUpQuestion,
+    reason: "Bootstrap 10,000 fits to estimate lag-phase confidence intervals.",
+  };
   // "Müller 2020.pdf" with a separate combining accent, as many Mac programs write names, and with the composed letter.
   const DECOMPOSED_NAME = "Mu\u0308ller 2020.pdf";
   const COMPOSED_NAME = "M\u00fcller 2020.pdf";
@@ -556,6 +597,20 @@ describe("server with the fake agent program", () => {
       isShown: false,
       addSource: (sourcesFolder) => symlink(path.join(sourcesFolder, "tiny-paper.pdf"), path.join(sourcesFolder, "linked.pdf")),
     },
+    { description: "a paper suggestion card that leads with a fetched key figure image", body: CROP, record: PAPER_SUGGESTION_RECORD, isShown: true },
+    { description: "a paper suggestion card that leads with an svg and has an http link", body: "<svg></svg>", record: { ...PAPER_SUGGESTION_RECORD, link: "http://example.org/paper" }, isShown: true },
+    { description: "an analysis suggestion card without a link that leads with an svg", body: "<svg></svg>", record: ANALYSIS_SUGGESTION_RECORD, isShown: true },
+    { description: "a suggestion card without a reason", body: "<svg></svg>", record: { ...ANALYSIS_SUGGESTION_RECORD, reason: undefined }, isShown: false },
+    { description: "a suggestion card with a blank reason", body: "<svg></svg>", record: { ...ANALYSIS_SUGGESTION_RECORD, reason: "  " }, isShown: false },
+    { description: "a suggestion card with an empty link", body: "<svg></svg>", record: { ...PAPER_SUGGESTION_RECORD, link: "" }, isShown: false },
+    { description: "a suggestion card with a null link", body: "<svg></svg>", record: { ...PAPER_SUGGESTION_RECORD, link: null }, isShown: false },
+    { description: "a suggestion card with a javascript link", body: "<svg></svg>", record: { ...PAPER_SUGGESTION_RECORD, link: "javascript:alert(1)" }, isShown: false },
+    { description: "a suggestion card with a file link", body: "<svg></svg>", record: { ...PAPER_SUGGESTION_RECORD, link: "file:///etc/passwd" }, isShown: false },
+    { description: "a suggestion card with an ftp link", body: "<svg></svg>", record: { ...PAPER_SUGGESTION_RECORD, link: "ftp://example.org/paper.pdf" }, isShown: false },
+    { description: "a suggestion card with a link holding credentials", body: "<svg></svg>", record: { ...PAPER_SUGGESTION_RECORD, link: "https://user:pass@example.org/paper.pdf" }, isShown: false },
+    { description: "a suggestion card with a link without a scheme", body: "<svg></svg>", record: { ...PAPER_SUGGESTION_RECORD, link: "example.org/paper.pdf" }, isShown: false },
+    { description: "a suggestion card with a link holding whitespace", body: "<svg></svg>", record: { ...PAPER_SUGGESTION_RECORD, link: "https://example.org/a b.pdf" }, isShown: false },
+    { description: "a suggestion card with no picture", body: "<p>Suggested analysis.</p>", record: ANALYSIS_SUGGESTION_RECORD, isShown: false },
   ];
   for (const { description, body, cardFile, record, isShown, addSource } of checkedCards) {
     test(`the card checker: ${description} is ${isShown ? "shown" : "not shown"}`, async () => {
@@ -1589,6 +1644,7 @@ describe("server with the fake agent program", () => {
   /** Creates a board with the fixed cards of the fake agent program in the app, one of each card kind, whose source paper.pdf is a PDF. */
   async function createFixedCardsBoard(name: string): Promise<BoardReport> {
     app.agentProgram.cards = FIXED_CARDS;
+    app.agentProgram.analysisCards = FIXED_ANALYSIS_CARDS;
     const board = await app.createBoardAndRun(name);
     await writeTinyPaper(path.join(app.sourcesFolder(board.id), "paper.pdf"));
     return board;
@@ -1600,7 +1656,9 @@ describe("server with the fake agent program", () => {
     const computed = await served("doubling-times");
     assert.equal(computed.split("elementsFromPoint").length, 2);
     assert.match(computed, /<\/html>\s*<script>[\s\S]*elementsFromPoint[\s\S]*<\/script>$/);
-    for (const cardId of ["growth-curves", "doubling-matches-figure", "lag-phase-paper"]) assert.ok(!(await served(cardId)).includes("elementsFromPoint"), cardId);
+    for (const cardId of ["growth-curves", "doubling-matches-figure", "lag-phase-paper", "bootstrap-growth-fit"]) {
+      assert.ok(!(await served(cardId)).includes("elementsFromPoint"), cardId);
+    }
 
     const trailingCommentHtml =
       '<!doctype html><html><body><div class="figure"><svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="20" data-tip="A"/></svg></div></body><!-- </body> --></html>';
@@ -1622,6 +1680,7 @@ describe("server with the fake agent program", () => {
     ["doubling-times", "Computed from growth.csv"],
     ["doubling-matches-figure", "Rests on 2 cards"],
     ["lag-phase-paper", "Suggested: https://example.org/lag-phase"],
+    ["bootstrap-growth-fit", "Suggested: Estimates 95% confidence intervals for each strain's lag phase with 10,000 bootstrap fits on growth.csv."],
   ];
   for (const [cardId, lineOfOrigin] of linesOfOrigin) {
     const record = FIXED_CARDS.find((fixedCard) => fixedCard.id === cardId)!.record!;
@@ -1778,6 +1837,438 @@ describe("server with the fake agent program", () => {
     assert.equal((await app.sendPrompt(board.id, "why?", 3)).status, 400);
     assert.equal((await app.readBoard(board.id)).run, null);
     assert.deepEqual((await app.readInteractionLog(board.id)).map((entry) => entry.action), ["thumbs-down"]);
+  });
+
+  test("the board reports suggestion info only on suggestion cards, distinguishing paper and analysis suggestions", async () => {
+    const board = await createFixedCardsBoard("Suggestion info");
+    const byId = new Map((await app.readBoard(board.id)).cards.map((c) => [c.id, c]));
+    assert.deepEqual(byId.get("lag-phase-paper")?.suggestion, { kind: "paper", link: "https://example.org/lag-phase" });
+    assert.deepEqual(byId.get("bootstrap-growth-fit")?.suggestion, { kind: "analysis" });
+    for (const cardId of ["growth-curves", "doubling-times", "doubling-matches-figure"]) {
+      assert.equal(Object.hasOwn(byId.get(cardId)!, "suggestion"), false, cardId);
+    }
+  });
+
+  test("opening the link of a paper suggestion card opens it externally, and is refused for other cards or cross-site requests", async () => {
+    const board = await createFixedCardsBoard("Suggestion link");
+    assert.equal((await app.openSuggestionLink(board.id, "lag-phase-paper")).status, 204);
+    assert.deepEqual(app.openedExternalLinks, ["https://example.org/lag-phase"]);
+
+    for (const cardId of ["bootstrap-growth-fit", "growth-curves", "doubling-times", "doubling-matches-figure"]) {
+      assert.equal((await app.openSuggestionLink(board.id, cardId)).status, 400, cardId);
+    }
+    assert.equal((await app.openSuggestionLink(board.id, "missing")).status, 404);
+    const fromCard = { method: "POST", headers: { "sec-fetch-site": "cross-site" } };
+    assert.equal((await app.request(`/api/boards/${board.id}/cards/lag-phase-paper/link`, fromCard)).status, 403);
+    assert.deepEqual(app.openedExternalLinks, ["https://example.org/lag-phase"]);
+  });
+
+  test("Run on an analysis suggestion card records run-analysis, starts a run, and produces a computed card", async () => {
+    const instructions = keepInstructions(app.agentProgram);
+    const board = await createFixedCardsBoard("Run analysis");
+    const before = new Date().toISOString();
+    const response = await app.runSuggestedAnalysis(board.id, "bootstrap-growth-fit");
+    assert.equal(response.status, 201);
+    assert.notEqual(((await response.json()) as BoardReport).run, null);
+
+    const log = await app.readInteractionLog(board.id);
+    assert.deepEqual(log.map(({ action, cardId }) => ({ action, cardId })), [{ action: "run-analysis", cardId: "bootstrap-growth-fit" }]);
+    assert.ok(log[0]!.time >= before);
+
+    const ended = await app.waitForRunEnd(board.id);
+    assert.equal(ended.cards[0]?.id, "bootstrap-growth-fit-result");
+    assert.equal(ended.cards[0]?.isNew, true);
+    const record = (await (await app.readCardRecord(board.id, "bootstrap-growth-fit-result")).json()) as CardRecordReport;
+    assert.equal(record.record.kind, "computed");
+    assert.equal(record.lineOfOrigin, "Computed from growth.csv");
+    assert.match(instructions[1]!, /^Every line of the log is new: line 1\./m);
+    assert.match(instructions[1]!, /"run-analysis"/);
+
+    // A later run with no new run-analysis request does not keep prioritizing the old request,
+    // whereas pressing Run again prioritizes its result card again.
+    const later = await app.updateBoard(board.id);
+    assert.equal(later.cards[0]?.id, "growth-curves");
+    assert.ok(later.cards.some((c) => c.id === "bootstrap-growth-fit-result"));
+    assert.equal((await app.runSuggestedAnalysis(board.id, "bootstrap-growth-fit")).status, 201);
+    const rerun = await app.waitForRunEnd(board.id);
+    assert.equal(rerun.cards[0]?.id, "bootstrap-growth-fit-result");
+  });
+
+  test("Run is refused on non-analysis cards, removed cards, and cross-site requests, and writes nothing to the log", async () => {
+    const board = await createFixedCardsBoard("Refused run");
+    await app.actOnCard(board.id, "bootstrap-growth-fit", "thumbs-down");
+    for (const cardId of ["lag-phase-paper", "growth-curves", "doubling-times", "doubling-matches-figure"]) {
+      assert.equal((await app.runSuggestedAnalysis(board.id, cardId)).status, 400, cardId);
+    }
+    for (const cardId of ["bootstrap-growth-fit", "missing"]) {
+      assert.equal((await app.runSuggestedAnalysis(board.id, cardId)).status, 404, cardId);
+    }
+    const fromCard = { method: "POST", headers: { "sec-fetch-site": "cross-site" } };
+    assert.equal((await app.request(`/api/boards/${board.id}/cards/bootstrap-growth-fit/run`, fromCard)).status, 403);
+    assert.equal((await app.readBoard(board.id)).run, null);
+    assert.deepEqual((await app.readInteractionLog(board.id)).map((entry) => entry.action), ["thumbs-down"]);
+  });
+
+  describe("Add as source on a paper suggestion card", () => {
+    let remoteServer: Server;
+    let remoteOrigin: string;
+    let validPdf: Buffer;
+    let routeHandler: (request: import("node:http").IncomingMessage, response: import("node:http").ServerResponse) => void;
+
+    beforeEach(async () => {
+      const pdfFile = path.join(app.folder, "remote-paper.pdf");
+      await writeTinyPaper(pdfFile);
+      validPdf = await readFile(pdfFile);
+      routeHandler = (_request, response) => {
+        response.writeHead(404);
+        response.end();
+      };
+      remoteServer = createServer((request, response) => routeHandler(request, response));
+      await new Promise<void>((resolve) => remoteServer.listen(0, "127.0.0.1", resolve));
+      remoteOrigin = `http://127.0.0.1:${(remoteServer.address() as AddressInfo).port}`;
+    });
+
+    afterEach(async () => {
+      remoteServer.closeAllConnections();
+      await new Promise((resolve) => remoteServer.close(resolve));
+    });
+
+    async function setSuggestionLink(boardId: string, link: string): Promise<void> {
+      const record = { ...FIXED_CARDS.find((c) => c.id === "lag-phase-paper")!.record!, link } as CardRecord;
+      app.agentProgram.cards = FIXED_CARDS.map((c) => (c.id === "lag-phase-paper" ? { ...c, record } : c));
+      await writeFile(path.join(app.cardsFolder(boardId), "lag-phase-paper.json"), JSON.stringify(record));
+    }
+
+    test("downloads an open-access PDF into sources/, starts a run, and numbers duplicates without overwriting", async () => {
+      routeHandler = (request, response) => {
+        if (request.url === "/papers/lag-phase.pdf") {
+          response.writeHead(200, { "Content-Type": "application/pdf" });
+          response.end(validPdf);
+          return;
+        }
+        response.writeHead(404);
+        response.end();
+      };
+      const instructions = keepInstructions(app.agentProgram);
+      const board = await createFixedCardsBoard("Download paper");
+      await setSuggestionLink(board.id, `${remoteOrigin}/papers/lag-phase.pdf`);
+
+      const firstResponse = await app.addSuggestedPaper(board.id, "lag-phase-paper");
+      assert.equal(firstResponse.status, 201);
+      const firstBody = (await firstResponse.json()) as AddSuggestedPaperResponse;
+      assert.equal(firstBody.status, "added");
+      assert.equal(firstBody.sourceName, "lag-phase.pdf");
+      assert.notEqual(firstBody.board.run, null);
+      await app.waitForRunEnd(board.id);
+
+      assert.deepEqual(await readFile(path.join(app.sourcesFolder(board.id), "lag-phase.pdf")), validPdf);
+      assert.match(instructions[1]!, /These sources in sources\/ were added since the last finished run started: "lag-phase\.pdf"\./);
+
+      // Adding the same paper again saves a numbered copy and never overwrites the existing file.
+      const secondResponse = await app.addSuggestedPaper(board.id, "lag-phase-paper");
+      assert.equal(secondResponse.status, 201);
+      const secondBody = (await secondResponse.json()) as AddSuggestedPaperResponse;
+      assert.equal(secondBody.status, "added");
+      assert.equal(secondBody.sourceName, "lag-phase 2.pdf");
+      await app.waitForRunEnd(board.id);
+      assert.deepEqual((await readdir(app.sourcesFolder(board.id))).sort(), ["growth.csv", "lag-phase 2.pdf", "lag-phase.pdf", "paper.pdf"]);
+    });
+
+    test("accepts valid PDFs regardless of duplicated or generic download Content-Type headers", async () => {
+      const cases: [string, string, [string, string][]][] = [
+        ["duplicated octet-stream header", "/zenodo.pdf", [["Content-Type", "application/octet-stream"], ["Content-Type", "application/octet-stream"]]],
+        ["generic force-download media type", "/force.pdf", [["Content-Type", "application/force-download"]]],
+      ];
+      for (const [label, urlPath, headers] of cases) {
+        routeHandler = (request, response) => {
+          if (request.url === urlPath) {
+            response.writeHead(200, headers);
+            response.end(validPdf);
+          } else {
+            response.writeHead(404);
+            response.end();
+          }
+        };
+        const board = await createFixedCardsBoard(`Media ${label}`);
+        await setSuggestionLink(board.id, `${remoteOrigin}${urlPath}`);
+        const response = await app.addSuggestedPaper(board.id, "lag-phase-paper");
+        assert.equal(response.status, 201, label);
+        const body = (await response.json()) as AddSuggestedPaperResponse;
+        assert.equal(body.status, "added", label);
+        assert.equal(body.sourceName, urlPath.slice(1), label);
+        await app.waitForRunEnd(board.id);
+        assert.deepEqual(await readFile(path.join(app.sourcesFolder(board.id), body.sourceName)), validPdf);
+      }
+    });
+
+    test("follows http/https redirects, resolves citation_pdf_url against base href skipping invalid tags, and sanitizes Content-Disposition names", async () => {
+      routeHandler = (request, response) => {
+        if (request.url === "/doi/10.1234/lag") {
+          response.writeHead(302, { Location: "/article/lag" });
+          response.end();
+        } else if (request.url === "/article/lag") {
+          response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+          response.end(
+            '<!doctype html><html><head>' +
+              '<base target="_blank">' +
+              '<base href="/repository/v2/">' +
+              '<meta name="citation_pdf_url" content="file:///etc/passwd">' +
+              '<meta name="citation_pdf_url" content="files/download">' +
+              "</head><body>Abstract</body></html>",
+          );
+        } else if (request.url === "/repository/v2/files/download") {
+          response.writeHead(200, {
+            "Content-Type": "application/octet-stream",
+            "Content-Disposition": 'attachment; filename="../../Smith 2025.pdf"',
+          });
+          response.end(validPdf);
+        } else {
+          response.writeHead(404);
+          response.end();
+        }
+      };
+      const board = await createFixedCardsBoard("Redirect and meta");
+      await setSuggestionLink(board.id, `${remoteOrigin}/doi/10.1234/lag`);
+
+      const response = await app.addSuggestedPaper(board.id, "lag-phase-paper");
+      assert.equal(response.status, 201);
+      const body = (await response.json()) as AddSuggestedPaperResponse;
+      assert.equal(body.status, "added");
+      assert.equal(body.sourceName, "Smith 2025.pdf");
+      await app.waitForRunEnd(board.id);
+      assert.deepEqual(await readFile(path.join(app.sourcesFolder(board.id), "Smith 2025.pdf")), validPdf);
+      // No traversal wrote outside sources/.
+      assert.ok(!(await readdir(path.join(app.boardsFolder, board.id))).includes("Smith 2025.pdf"));
+    });
+
+    test("falls back to the card id when Content-Disposition and URL give no usable filename, and decodes RFC 5987 filename*", async () => {
+      let header = 'attachment; filename=".."';
+      routeHandler = (_request, response) => {
+        response.writeHead(200, { "Content-Type": "application/pdf", "Content-Disposition": header });
+        response.end(validPdf);
+      };
+      const board = await createFixedCardsBoard("Fallback name");
+      await setSuggestionLink(board.id, `${remoteOrigin}/`);
+
+      const response = await app.addSuggestedPaper(board.id, "lag-phase-paper");
+      assert.equal(response.status, 201);
+      const body = (await response.json()) as AddSuggestedPaperResponse;
+      assert.equal(body.status, "added");
+      assert.equal(body.sourceName, "lag-phase-paper.pdf");
+      await app.waitForRunEnd(board.id);
+
+      header = "attachment; filename*=UTF-8''M%C3%BCller%202025.pdf";
+      const second = await app.addSuggestedPaper(board.id, "lag-phase-paper");
+      assert.equal(second.status, 201);
+      const secondBody = (await second.json()) as AddSuggestedPaperResponse;
+      assert.equal(secondBody.status, "added");
+      assert.equal(secondBody.sourceName, "Müller 2025.pdf");
+      await app.waitForRunEnd(board.id);
+    });
+
+    test("reports needs-file when the remote host refuses the connection", async () => {
+      const board = await createFixedCardsBoard("Connection refused");
+      const runCount = countRuns(app.agentProgram);
+      await setSuggestionLink(board.id, "http://127.0.0.1:9/unreachable.pdf");
+      const response = await app.addSuggestedPaper(board.id, "lag-phase-paper");
+      assert.equal(response.status, 200);
+      const body = (await response.json()) as AddSuggestedPaperResponse;
+      assert.equal(body.status, "needs-file");
+      assert.ok(body.reason.length > 0);
+      assert.equal(runCount(), 0);
+    });
+
+    const fallbackCases: [string, (urlPath: string, response: import("node:http").ServerResponse) => void, string?, PaperDownloadOptions?][] = [
+      [
+        "a paywalled 403 response",
+        (_p, r) => {
+          r.writeHead(403, { "Content-Type": "text/html" });
+          r.end("<html>Paywall</html>");
+        },
+      ],
+      [
+        "a 404 response",
+        (_p, r) => {
+          r.writeHead(404);
+          r.end();
+        },
+      ],
+      [
+        "an HTML page with no citation_pdf_url",
+        (_p, r) => {
+          r.writeHead(200, { "Content-Type": "text/html" });
+          r.end("<html><head><title>Paper</title></head><body>Paywalled abstract</body></html>");
+        },
+      ],
+      [
+        "an HTML page whose citation_pdf_url is not http or https",
+        (_p, r) => {
+          r.writeHead(200, { "Content-Type": "text/html" });
+          r.end('<html><head><meta name="citation_pdf_url" content="file:///etc/passwd"></head></html>');
+        },
+      ],
+      [
+        "an HTML page whose citation_pdf_url answers 403",
+        (p, r) => {
+          if (p === "/page") {
+            r.writeHead(200, { "Content-Type": "text/html" });
+            r.end('<html><head><meta name="citation_pdf_url" content="/paywalled.pdf"></head></html>');
+          } else {
+            r.writeHead(403);
+            r.end();
+          }
+        },
+        "/page",
+      ],
+      [
+        "an application/pdf response whose body is HTML instead of a PDF",
+        (_p, r) => {
+          r.writeHead(200, { "Content-Type": "application/pdf" });
+          r.end("<!doctype html><html><body>Please sign in</body></html>");
+        },
+      ],
+      [
+        "a body that does not start with %PDF-",
+        (_p, r) => {
+          r.writeHead(200, { "Content-Type": "text/plain" });
+          r.end("not a pdf at all");
+        },
+      ],
+      [
+        "a body whose high-bit-cleared bytes match %PDF-",
+        (_p, r) => {
+          r.writeHead(200, { "Content-Type": "application/pdf" });
+          r.end(Buffer.from([0xa5, 0xd0, 0xc4, 0xc6, 0xad, 0x31, 0x2e, 0x34]));
+        },
+      ],
+      [
+        "a redirect to a file:// address",
+        (_p, r) => {
+          r.writeHead(302, { Location: "file:///etc/passwd" });
+          r.end();
+        },
+      ],
+      [
+        "too many redirects",
+        (p, r) => {
+          const step = Number(p.slice(1)) || 0;
+          r.writeHead(302, { Location: `/${step + 1}` });
+          r.end();
+        },
+        "/0",
+      ],
+      [
+        "a PDF whose Content-Length exceeds maxPdfBytes",
+        (_p, r) => {
+          r.writeHead(200, { "Content-Type": "application/pdf", "Content-Length": "4096" });
+          r.end(Buffer.concat([Buffer.from("%PDF-1.4\n"), Buffer.alloc(4096 - 9)]));
+        },
+        "/big.pdf",
+        { timeoutMs: 2000, maxPdfBytes: 1024 },
+      ],
+      [
+        "a streamed PDF without Content-Length that exceeds maxPdfBytes",
+        (_p, r) => {
+          r.writeHead(200, { "Content-Type": "application/pdf" });
+          r.write(Buffer.from("%PDF-1.4\n"));
+          r.write(Buffer.alloc(2048));
+          r.end();
+        },
+        "/stream.pdf",
+        { timeoutMs: 2000, maxPdfBytes: 1024 },
+      ],
+      [
+        "a download that times out",
+        () => {
+          // Never answers.
+        },
+        "/slow.pdf",
+        { timeoutMs: 120, maxPdfBytes: 1024 * 1024 },
+      ],
+    ];
+
+    for (const [description, handler, urlPath = "/paper", downloadOptions] of fallbackCases) {
+      test(`reports needs-file, changes no sources, and starts no run on ${description}`, async () => {
+        if (downloadOptions !== undefined) {
+          app.paperDownload = downloadOptions;
+          await app.restart();
+        }
+        routeHandler = (request, response) => handler(request.url ?? "/", response);
+        const board = await createFixedCardsBoard("Fallback");
+        const runCount = countRuns(app.agentProgram);
+        await setSuggestionLink(board.id, `${remoteOrigin}${urlPath}`);
+
+        const response = await app.addSuggestedPaper(board.id, "lag-phase-paper");
+        assert.equal(response.status, 200);
+        const body = (await response.json()) as AddSuggestedPaperResponse;
+        assert.equal(body.status, "needs-file");
+        assert.ok(body.reason.length > 0);
+        assert.equal(runCount(), 0);
+        assert.deepEqual((await readdir(app.sourcesFolder(board.id))).sort(), ["growth.csv", "paper.pdf"]);
+      });
+    }
+
+    test("abandoning an Add as source request cancels the upstream download, writes nothing, and starts no run", async () => {
+      let markArrived = () => {};
+      let markUpstreamClosed = () => {};
+      const arrived = new Promise<void>((resolve) => (markArrived = resolve));
+      const upstreamClosed = new Promise<void>((resolve) => (markUpstreamClosed = resolve));
+      routeHandler = (request, response) => {
+        request.on("close", () => {
+          if (!response.writableEnded) markUpstreamClosed();
+        });
+        markArrived();
+      };
+      app.paperDownload = { timeoutMs: 60_000, maxPdfBytes: 1024 * 1024 };
+      await app.restart();
+      const board = await createFixedCardsBoard("Abandoned download");
+      const runCount = countRuns(app.agentProgram);
+      await setSuggestionLink(board.id, `${remoteOrigin}/slow.pdf`);
+
+      const clientAbort = new AbortController();
+      const pending = app
+        .request(`/api/boards/${encodeURIComponent(board.id)}/cards/lag-phase-paper/add-source`, {
+          method: "POST",
+          signal: clientAbort.signal,
+        })
+        .catch(() => undefined);
+      await arrived;
+      clientAbort.abort();
+      await Promise.all([pending, upstreamClosed]);
+      assert.equal(runCount(), 0);
+      assert.deepEqual((await readdir(app.sourcesFolder(board.id))).sort(), ["growth.csv", "paper.pdf"]);
+    });
+
+    test("closing the server aborts a hanging paper download at once and writes nothing", async () => {
+      let requestArrived = () => {};
+      const arrived = new Promise<void>((resolve) => (requestArrived = resolve));
+      routeHandler = () => {
+        requestArrived();
+      };
+      app.paperDownload = { timeoutMs: 60_000, maxPdfBytes: 1024 * 1024 };
+      await app.restart();
+      const board = await createFixedCardsBoard("Close during paper download");
+      await setSuggestionLink(board.id, `${remoteOrigin}/hang.pdf`);
+
+      const pending = app.addSuggestedPaper(board.id, "lag-phase-paper").catch(() => undefined);
+      await arrived;
+      const startedAt = Date.now();
+      await app.server!.close();
+      app.server = undefined;
+      await pending;
+      assert.ok(Date.now() - startedAt < 3000, `closing took ${Date.now() - startedAt} ms`);
+      assert.deepEqual((await readdir(app.sourcesFolder(board.id))).sort(), ["growth.csv", "paper.pdf"]);
+    });
+
+    test("Add as source is refused for analysis suggestions, non-suggestion cards, missing cards, and cross-site requests", async () => {
+      const board = await createFixedCardsBoard("Refused add source");
+      for (const cardId of ["bootstrap-growth-fit", "growth-curves", "doubling-times", "doubling-matches-figure"]) {
+        assert.equal((await app.addSuggestedPaper(board.id, cardId)).status, 400, cardId);
+      }
+      assert.equal((await app.addSuggestedPaper(board.id, "missing")).status, 404);
+      const fromCard = { method: "POST", headers: { "sec-fetch-site": "cross-site" } };
+      assert.equal((await app.request(`/api/boards/${board.id}/cards/lag-phase-paper/add-source`, fromCard)).status, 403);
+    });
   });
 });
 
@@ -2712,5 +3203,55 @@ describe("server with a fake agent program that pauses", () => {
     pauses.letGo();
     const ended = await app.waitForRunEnd(created.id);
     assert.deepEqual([ended.run, ended.endOfRunMessage, cardsOf(ended)], [null, null, SHOWN_CARDS]);
+  });
+
+  test("Add as source and Run during an active run queue one waiting run that sees both the downloaded PDF and the run-analysis action", async () => {
+    const pdfFile = path.join(app.folder, "queued-paper.pdf");
+    await writeTinyPaper(pdfFile);
+    const pdfBytes = await readFile(pdfFile);
+    const remote = createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/pdf" });
+      res.end(pdfBytes);
+    });
+    await new Promise<void>((resolve) => remote.listen(0, "127.0.0.1", resolve));
+    const remoteUrl = `http://127.0.0.1:${(remote.address() as AddressInfo).port}/queued-paper.pdf`;
+    try {
+      const paperCard = FIXED_CARDS.find((c) => c.id === "lag-phase-paper")!;
+      const analysisCard = FIXED_CARDS.find((c) => c.id === "bootstrap-growth-fit")!;
+      app.agentProgram.cards = [
+        { ...paperCard, record: { ...paperCard.record!, link: remoteUrl } as CardRecord },
+        analysisCard,
+      ];
+      app.agentProgram.analysisCards = FIXED_ANALYSIS_CARDS;
+      // Finish the first run so both suggestion cards are shown on the board.
+      pauses.letGo();
+      const board = await app.createBoardAndRun("Queued suggestions");
+
+      // Start a second run and hold it at its first pause.
+      pauses.holdAgain();
+      assert.equal((await app.startRun(board.id)).status, 201);
+      await pauses.waitUntilHeld();
+
+      const addedResponse = await app.addSuggestedPaper(board.id, "lag-phase-paper");
+      assert.equal(addedResponse.status, 201);
+      const addedBody = (await addedResponse.json()) as AddSuggestedPaperResponse;
+      assert.equal(addedBody.status, "added");
+      assert.equal(addedBody.sourceName, "queued-paper.pdf");
+      assert.equal(addedBody.board.run?.isNextRunWaiting, true);
+
+      const runResponse = await app.runSuggestedAnalysis(board.id, "bootstrap-growth-fit");
+      assert.equal(runResponse.status, 201);
+      assert.equal(((await runResponse.json()) as BoardReport).run?.isNextRunWaiting, true);
+
+      // Let the held run and the waiting run finish.
+      pauses.letGo();
+      const ended = await app.waitForRunEnd(board.id);
+      assert.ok((await readdir(app.sourcesFolder(board.id))).includes("queued-paper.pdf"));
+      assert.equal(ended.cards[0]?.id, "bootstrap-growth-fit-result");
+      assert.equal(ended.cards[0]?.isNew, true);
+    } finally {
+      remote.closeAllConnections();
+      await new Promise((resolve) => remote.close(resolve));
+    }
   });
 });

@@ -10,6 +10,7 @@ import { AgentProgramUnavailable, type AgentProgram } from "../agent-programs/ag
 import {
   CARD_ACTIONS,
   type AddSourcesRequest,
+  type AddSuggestedPaperResponse,
   type AgentProgramChoice,
   type AgentProgramReport,
   type BoardReport,
@@ -23,6 +24,7 @@ import {
 import { BoardNotFound, BoardStore, InvalidBoardRequest, isAgentProgramChoice } from "./board-store.ts";
 import { addCardBridge, addFigureScript, CARD_CONTENT_SECURITY_POLICY } from "./card-page.ts";
 import { writeLineOfOrigin } from "./line-of-origin.ts";
+import { DEFAULT_PAPER_DOWNLOAD, downloadSuggestedPaper, type PaperDownloadOptions } from "./paper-download.ts";
 import { BOARD_CHANGED, RunAlreadyGoing, RunController } from "./run-controller.ts";
 import type { UvSetup } from "./python-environment.ts";
 import { InvalidSettings, SettingsStore } from "./settings-store.ts";
@@ -38,6 +40,10 @@ export interface ServerOptions {
   cardCheckIntervalMs: number;
   /** Shows the user a source file at a page, outside the window. */
   openSourcePage(filePath: string, page: number): Promise<void>;
+  /** Opens a paper suggestion's http or https link in the user's default browser. */
+  openExternalLink(url: string): Promise<void>;
+  /** Limits for downloading a suggested paper's open-access PDF; defaults to DEFAULT_PAPER_DOWNLOAD. */
+  paperDownload?: PaperDownloadOptions;
   /** Where uv is found or put, and the data folder that holds the package cache folder, shared by all boards. */
   uvSetup: UvSetup;
 }
@@ -72,6 +78,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
   const settings = new SettingsStore(options.settingsFile);
   await store.removeUnfinishedSourceCopies();
   const runs = new RunController(store, options.agentPrograms, options.cardCheckIntervalMs, options.uvSetup);
+  const closingController = new AbortController();
   const server = createServer();
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const host = `127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -140,6 +147,50 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       response.writeHead(204, API_HEADERS);
       response.end();
       return;
+    }
+    // Opens the validated http/https link of a paper suggestion card in the user's default browser.
+    if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "link") {
+      const link = await store.readSuggestionLink(boardId, cardId);
+      await options.openExternalLink(link);
+      response.writeHead(204, API_HEADERS);
+      response.end();
+      return;
+    }
+    // "Add as source" on a paper suggestion card: downloads an open-access PDF into sources/ and requests a run,
+    // or reports that the window must ask the user for the file.
+    if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "add-source") {
+      const clientDisconnected = new AbortController();
+      const onResponseClose = () => {
+        if (!response.writableEnded) clientDisconnected.abort();
+      };
+      response.on("close", onResponseClose);
+      if (response.destroyed || response.closed) clientDisconnected.abort();
+      let downloaded;
+      try {
+        const link = await store.readSuggestionLink(boardId, cardId);
+        if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
+        if (clientDisconnected.signal.aborted) return;
+        const signal = AbortSignal.any([closingController.signal, clientDisconnected.signal]);
+        downloaded = await downloadSuggestedPaper(link, cardId, signal, options.paperDownload ?? DEFAULT_PAPER_DOWNLOAD);
+      } finally {
+        response.off("close", onResponseClose);
+      }
+      if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
+      if (clientDisconnected.signal.aborted) return;
+      if (!downloaded.ok) {
+        const result: AddSuggestedPaperResponse = { status: "needs-file", reason: downloaded.reason };
+        return sendJson(response, result);
+      }
+      const sourceName = await store.addDownloadedSource(boardId, downloaded.fileName, downloaded.bytes);
+      await runs.requestRun(boardId, await store.boardFolder(boardId));
+      const result: AddSuggestedPaperResponse = { status: "added", sourceName, board: await readBoard(boardId) };
+      return sendJson(response, result, 201);
+    }
+    // "Run" on an analysis suggestion card: records the request in the interaction log and starts or queues a run.
+    if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "run") {
+      await store.recordRunAnalysis(boardId, cardId);
+      await runs.requestRun(boardId, await store.boardFolder(boardId));
+      return sendJson(response, await readBoard(boardId), 201);
     }
     // Sources dropped on the board or chosen with "+": they start a run, or one more run when a run is going.
     if (parts.length === 4 && item === "sources" && method === "POST") {
@@ -255,6 +306,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     // A second close, as from a signal during the first, waits for the first.
     close: () => {
       closing ??= (async () => {
+        closingController.abort();
         await runs.stopRuns();
         await new Promise<void>((resolve, reject) => {
           server.close((error) => (error ? reject(error) : resolve()));

@@ -138,6 +138,7 @@ Runs
 - The agent program decides the number of cards from the amount of sources. There is no fixed limit.
 - The agent program may search the web during a run and may download a suggested paper into the board folder when the user presses "Add as source".
 - An analysis is run without asking when the agent program expects it to finish in under 10 minutes using only files in the board folder. Any other analysis becomes a suggestion card with a "Run" button.
+- When the user presses "Run" on a suggestion card for an analysis that needs specific public data files not yet in the board folder, the agent program may download those specific public data files into the board's sources folder without overwriting any existing source (picking a file name that is not taken), and records their file names in the computed card's card record.
 - The agent program runs with write access limited to the board folder, with free web access, and without step-by-step approval. Each connection maps this to the agent program's own permission settings.
 - The agent program installs missing packages into the board's Python environment and writes the package versions into the card record of each computed card. The environment is made with uv. The packages that uv downloads are kept in one cache folder of the app, shared by all boards; this folder is the only place outside the board folder that a run may write to. Packages that no computed card on the board uses any more are removed from the environment.
 

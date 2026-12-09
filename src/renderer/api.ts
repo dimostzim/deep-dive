@@ -2,6 +2,7 @@
 
 import type {
   AddSourcesRequest,
+  AddSuggestedPaperResponse,
   AgentProgramChoice,
   AgentProgramReport,
   BoardReport,
@@ -44,6 +45,12 @@ export const sendCardAction = (boardId: string, cardId: string, action: CardActi
 export const readCardRecord = (boardId: string, cardId: string) => requestJson<CardRecordReport>(`${cardPath(boardId, cardId)}/record`);
 export const openSourcePage = (boardId: string, cardId: string) =>
   requestJson<void>(`${cardPath(boardId, cardId)}/source-page`, { method: "POST" });
+export const openSuggestionLink = (boardId: string, cardId: string) =>
+  requestJson<void>(`${cardPath(boardId, cardId)}/link`, { method: "POST" });
+export const addSuggestedPaper = (boardId: string, cardId: string) =>
+  requestJson<AddSuggestedPaperResponse>(`${cardPath(boardId, cardId)}/add-source`, { method: "POST" });
+export const runSuggestedAnalysis = (boardId: string, cardId: string) =>
+  requestJson<BoardReport>(`${cardPath(boardId, cardId)}/run`, { method: "POST" });
 export const sendPrompt = (boardId: string, prompt: PromptRequest) =>
   requestJson<BoardReport>(`${boardPath(boardId)}/prompts`, { method: "POST", body: JSON.stringify(prompt) });
 export const writeInterestProfile = (boardId: string, text: string) =>

@@ -5,8 +5,8 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { appendFile, copyFile, link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { AgentProgramChoice, BoardReport, BoardSummary, CardAction, CardView, CardWidth, CreateBoardRequest, RunReport } from "../shared/api.ts";
-import { findSourcePage, isPdfFileName, readCardRecordFields } from "../shared/card-record.ts";
+import type { AgentProgramChoice, BoardReport, BoardSummary, CardAction, CardView, CardWidth, CreateBoardRequest, RunReport, SuggestionCardInfo } from "../shared/api.ts";
+import { findSourcePage, isPdfFileName, parseHttpUrl, readCardRecordFields } from "../shared/card-record.ts";
 import { findCardProblem, readLeadPicture, type CardContext, type LeadPicture } from "./card-checker.ts";
 
 export const BOARD_FILE = "board.json";
@@ -112,6 +112,13 @@ interface PromptInteraction {
   action: "prompt";
   text: string;
   cardId?: string;
+}
+
+/** A line of the log of interactions recording that the user pressed "Run" on an analysis suggestion card. */
+interface RunAnalysisInteraction {
+  time: string;
+  action: "run-analysis";
+  cardId: string;
 }
 
 /** A prompt in the log of interactions; `cardId` is the card it is about, if any. */
@@ -297,6 +304,25 @@ export async function readPrompts(boardFolder: string): Promise<Prompt[]> {
     );
 }
 
+/**
+ * Returns the card ids of every "run-analysis" request in the board's log of interactions after
+ * `afterLine` (0-based count of earlier lines), oldest first. When `afterLine` exceeds the log's length
+ * (the log was shortened by hand), every line counts as new.
+ */
+export async function readRequestedAnalyses(boardFolder: string, afterLine = 0): Promise<string[]> {
+  const rawLines = (await readInteractionLog(boardFolder)).split("\n");
+  const lines = rawLines.at(-1) === "" ? rawLines.slice(0, -1) : rawLines;
+  const start = afterLine > 0 && afterLine <= lines.length ? afterLine : 0;
+  return lines
+    .slice(start)
+    .map(parseJson)
+    .flatMap((interaction) =>
+      isJsonObject(interaction) && interaction.action === "run-analysis" && typeof interaction.cardId === "string"
+        ? [interaction.cardId]
+        : [],
+    );
+}
+
 export class BoardStore {
   readonly boardsFolder: string;
   /** What the runs of a board use until the user chooses in the picker. */
@@ -372,6 +398,26 @@ export class BoardStore {
     await copySources(boardFolder, sourcePaths);
   }
 
+  /**
+   * Saves downloaded bytes into the board's sources folder without overwriting an existing source,
+   * and returns the saved file name. Writes outside sources/ first so a half-written file never appears.
+   */
+  async addDownloadedSource(boardId: string, fileName: string, bytes: Buffer): Promise<string> {
+    const boardFolder = await this.boardFolder(boardId);
+    if (fileName === "" || fileName !== path.basename(fileName) || fileName.startsWith(".") || fileName.includes("\\")) {
+      throw new InvalidBoardRequest(`"${fileName}" is not a valid source file name.`);
+    }
+    await makeRealFolder(boardFolder, SOURCES_FOLDER);
+    const copyFolder = await mkdtemp(path.join(boardFolder, SOURCES_BEING_COPIED_PREFIX));
+    try {
+      const copyPath = path.join(copyFolder, "0");
+      await writeFile(copyPath, bytes, { flag: "wx" });
+      return await putIntoSources(copyPath, boardFolder, fileName);
+    } finally {
+      await rm(copyFolder, { recursive: true, force: true });
+    }
+  }
+
   /** Returns the folder of an existing board, refusing any id that is not a board folder in the boards folder. */
   async boardFolder(boardId: string): Promise<string> {
     const isFolderName = boardId !== "" && !boardId.startsWith(".") && !/[/\\]/.test(boardId);
@@ -425,6 +471,32 @@ export class BoardStore {
     });
     if (realFilePath !== filePath || !(await isFile(filePath))) throw notFound;
     return { filePath, page };
+  }
+
+  /** Returns the validated http or https link of a shown paper suggestion card. */
+  async readSuggestionLink(boardId: string, cardId: string): Promise<string> {
+    const fields = readCardRecordFields(await this.readCardRecord(boardId, cardId));
+    if (fields.kind !== "suggestion" || fields.link === undefined) {
+      throw new InvalidBoardRequest(`The card "${cardId}" is not a suggested paper with a link.`);
+    }
+    const url = parseHttpUrl(fields.link);
+    if (url === undefined) throw new InvalidBoardRequest(`The link of card "${cardId}" is not an http or https address.`);
+    return url.href;
+  }
+
+  /** Records that the user pressed "Run" on a shown analysis suggestion card, in the board's log of interactions. */
+  async recordRunAnalysis(boardId: string, cardId: string): Promise<void> {
+    const boardFolder = await this.boardFolder(boardId);
+    return this.recordInOrder(async () => {
+      const card = await readShownCard(boardFolder, cardId, await readRemovedCards(boardFolder), await readCardContext(boardFolder));
+      if (card === undefined) throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
+      const fields = readCardRecordFields(card.record);
+      if (fields.kind !== "suggestion" || fields.link !== undefined) {
+        throw new InvalidBoardRequest(`The card "${cardId}" is not a suggested analysis.`);
+      }
+      const interaction: RunAnalysisInteraction = { time: new Date().toISOString(), action: "run-analysis", cardId };
+      await appendToInteractionLog(boardFolder, await readInteractionLog(boardFolder), interaction);
+    });
   }
 
   /**
@@ -575,13 +647,14 @@ async function copySources(boardFolder: string, sourcePaths: string[]): Promise<
 /**
  * Puts the copied file into the sources folder under its own name, or with the first number that makes
  * the name free, as "paper 2.pdf"; neither a link nor a copy that refuses an existing name replaces a
- * file, so no source is overwritten.
+ * file, so no source is overwritten. Returns the saved file name.
  */
-async function putIntoSources(copyPath: string, boardFolder: string, fileName: string): Promise<void> {
+async function putIntoSources(copyPath: string, boardFolder: string, fileName: string): Promise<string> {
   for (let copy = 1; ; copy++) {
+    const targetName = makeSourceName(fileName, copy);
     try {
-      await placeFile(copyPath, path.join(boardFolder, SOURCES_FOLDER, makeSourceName(fileName, copy)));
-      return;
+      await placeFile(copyPath, path.join(boardFolder, SOURCES_FOLDER, targetName));
+      return targetName;
     } catch (error) {
       if (!hasErrorCode(error, "EEXIST")) throw error;
     }
@@ -637,6 +710,7 @@ async function readShownCards(boardFolder: string): Promise<CardView[]> {
   for (const cardId of orderedIds) {
     const card = await readShownCard(boardFolder, cardId, removedCardIds, context);
     if (card !== undefined) {
+      const suggestion = readSuggestionInfo(card.record);
       cards.push({
         id: cardId,
         width: card.width,
@@ -644,10 +718,17 @@ async function readShownCards(boardFolder: string): Promise<CardView[]> {
         pinned: pinnedCardIds.includes(cardId),
         thumbsUp: thumbsUpCardIds.has(cardId),
         isNew: cardsBeforeLastRun !== undefined && !cardsBeforeLastRun.includes(cardId),
+        ...(suggestion === undefined ? {} : { suggestion }),
       });
     }
   }
   return cards;
+}
+
+function readSuggestionInfo(record: Record<string, unknown>): SuggestionCardInfo | undefined {
+  const fields = readCardRecordFields(record);
+  if (fields.kind !== "suggestion") return undefined;
+  return fields.link === undefined ? { kind: "analysis" } : { kind: "paper", link: fields.link };
 }
 
 /** Lists the card files and the sources of the board, once per board read. */
@@ -804,7 +885,7 @@ async function readInteractionLog(boardFolder: string): Promise<string> {
 }
 
 /** Appends one line to the log of interactions, whose text now is `logText`. */
-async function appendToInteractionLog(boardFolder: string, logText: string, interaction: CardInteraction | PromptInteraction): Promise<void> {
+async function appendToInteractionLog(boardFolder: string, logText: string, interaction: CardInteraction | PromptInteraction | RunAnalysisInteraction): Promise<void> {
   // A last line without a line break, from an interrupted write or an edit by hand, keeps its own line.
   const lineBreak = logText === "" || logText.endsWith("\n") ? "" : "\n";
   await appendFile(path.join(boardFolder, INTERACTION_LOG_FILE), lineBreak + JSON.stringify(interaction) + "\n");

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "re
 import { CARD_CLOSE_MESSAGE, CARD_HEIGHT_MESSAGE, CARD_THEME_MESSAGE, type CardView, type Theme } from "../shared/api.ts";
 import { cardPath } from "./api.ts";
 import { CardActions } from "./CardActions.tsx";
+import { SuggestionBar } from "./SuggestionBar.tsx";
 
 // The board grid has rows of this height; a card spans as many as its content needs.
 export const GRID_ROW_HEIGHT = 8;
@@ -45,8 +46,11 @@ export function CardFrame({
 }) {
   const frame = useRef<HTMLIFrameElement>(null);
   const panel = useRef<HTMLDivElement>(null);
+  const footer = useRef<HTMLDivElement>(null);
   const [height, setHeight] = useState(DEFAULT_CARD_HEIGHT);
   const [boardHeight, setBoardHeight] = useState(DEFAULT_CARD_HEIGHT);
+  const [footerHeight, setFooterHeight] = useState(0);
+  const [boardFooterHeight, setBoardFooterHeight] = useState(0);
   // The theme at loading rides in the fragment, and later ones by message. The address changes, which loads
   // the card again, only when its card file changed, and an enlarged card waits until it is closed.
   const [loaded, setLoaded] = useState({ version: card.version, theme });
@@ -68,6 +72,24 @@ export function CardFrame({
     return () => window.removeEventListener("message", onMessage);
   }, [isEnlarged, onClose]);
 
+  useEffect(() => {
+    const element = footer.current;
+    if (element === null) {
+      setFooterHeight(0);
+      setBoardFooterHeight(0);
+      return;
+    }
+    const measure = () => {
+      const measured = Math.ceil(element.getBoundingClientRect().height);
+      setFooterHeight(measured);
+      if (!isEnlarged) setBoardFooterHeight(measured);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [card.suggestion !== undefined, isEnlarged]);
+
   // The keyboard focus goes to the enlarged card, so that Escape reaches the window. A card that grew while
   // enlarged, at a height that does not depend on its width, reports no new height when closed. A card closed
   // with Escape pressed inside it still holds the keyboard focus, so the focus is taken out of its frame.
@@ -77,6 +99,7 @@ export function CardFrame({
       return;
     }
     setBoardHeight(height);
+    setBoardFooterHeight(footerHeight);
     if (frame.current !== null && document.activeElement === frame.current) frame.current.blur();
   }, [isEnlarged]);
 
@@ -85,10 +108,10 @@ export function CardFrame({
 
   /** A click anywhere on a card on the board enlarges it, since its frame lets the pointer through to the card. */
   function enlargeOnClick(event: MouseEvent) {
-    if (!isEnlarged && !isStopped && !(event.target as Element).closest("button")) onEnlarge();
+    if (!isEnlarged && !isStopped && !(event.target as Element).closest("button, .suggestion-bar")) onEnlarge();
   }
 
-  const rows = Math.ceil(((isStopped ? STOPPED_NOTICE_HEIGHT : boardHeight) + (card.isNew ? NEW_STRIP_HEIGHT : 0) + 2 * CARD_BORDER + GRID_GAP) / GRID_ROW_HEIGHT);
+  const rows = Math.ceil(((isStopped ? STOPPED_NOTICE_HEIGHT : boardHeight) + (card.isNew ? NEW_STRIP_HEIGHT : 0) + boardFooterHeight + 2 * CARD_BORDER + GRID_GAP) / GRID_ROW_HEIGHT);
   return (
     <div className={`card width-${card.width}`} style={{ gridRowEnd: `span ${rows}`, order: position }} onClick={enlargeOnClick}>
       <div ref={panel} className={isEnlarged ? "card-panel enlarged" : "card-panel"} tabIndex={-1} aria-modal={isEnlarged || undefined} role={isEnlarged ? "dialog" : undefined}>
@@ -122,6 +145,11 @@ export function CardFrame({
             onLoad={postTheme}
             inert={!isEnlarged}
           />
+        )}
+        {card.suggestion !== undefined && (
+          <div ref={footer}>
+            <SuggestionBar boardId={boardId} cardId={card.id} suggestion={card.suggestion} />
+          </div>
         )}
         {children}
       </div>

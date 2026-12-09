@@ -5,8 +5,8 @@ import type { AgentProgram } from "./agent-program.ts";
 import { ANTIGRAVITY_NAME, AntigravityConnection } from "./antigravity.ts";
 import { CLAUDE_CODE_NAME, ClaudeCodeConnection } from "./claude-code.ts";
 import { CODEX_NAME, CodexConnection } from "./codex.ts";
-import { FIXED_CARDS } from "./fake-cards.ts";
-import { FakeAgentProgram } from "./fake-agent-program.ts";
+import { FIXED_ANALYSIS_CARDS, FIXED_CARDS } from "./fake-cards.ts";
+import { FAKE_AGENT_PROGRAM_NAME, FakeAgentProgram } from "./fake-agent-program.ts";
 
 // The fake agent program pauses this long after each file, so that its cards appear one by one.
 const FAKE_PAUSE_MS = 800;
@@ -16,7 +16,7 @@ const FAKE_PAUSE_MS = 800;
  * the PATH, unless `commands` names its command by the agent program's name.
  */
 export function createAppAgentPrograms(isFake: boolean, commands: Record<string, string>): AgentProgram[] {
-  if (isFake) return [new FakeAgentProgram(FIXED_CARDS, () => setTimeout(FAKE_PAUSE_MS))];
+  if (isFake) return [new FakeAgentProgram(FIXED_CARDS, () => setTimeout(FAKE_PAUSE_MS), FAKE_AGENT_PROGRAM_NAME, FIXED_ANALYSIS_CARDS)];
   return [
     new ClaudeCodeConnection(commands[CLAUDE_CODE_NAME] ?? "claude"),
     new CodexConnection(commands[CODEX_NAME] ?? "codex"),

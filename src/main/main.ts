@@ -1,6 +1,6 @@
 // Electron entry point: starts the built-in server and opens the window on it.
 
-import { app, BrowserWindow, dialog } from "electron";
+import { app, BrowserWindow, dialog, shell } from "electron";
 import { mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -9,6 +9,7 @@ import { createAppAgentPrograms } from "../agent-programs/app-agent-program.ts";
 import { listUvFolders, pinUvDownload } from "../server/python-environment.ts";
 import { startServer } from "../server/server.ts";
 import { readSettings } from "../server/settings-store.ts";
+import { parseHttpUrl } from "../shared/card-record.ts";
 import { CHOOSE_FILES_CHANNEL } from "./ipc-channels.ts";
 
 // The window paints this colour before its page loads; it matches the page background.
@@ -44,6 +45,7 @@ async function openWindow(): Promise<void> {
     agentPrograms: createAppAgentPrograms(commandLine["fake-agent-program"] === true, (await readSettings(settingsFile)).agentProgramCommands ?? {}),
     cardCheckIntervalMs: CARD_CHECK_INTERVAL_MS,
     openSourcePage,
+    openExternalLink,
     uvSetup: { uvFolders: listUvFolders(), dataFolder: app.getPath("userData"), uvDownload: pinUvDownload() },
   });
   const window = new BrowserWindow({
@@ -116,6 +118,12 @@ async function openSourcePage(filePath: string, page: number): Promise<void> {
     viewer.destroy();
     throw error;
   });
+}
+
+/** Opens a validated http or https link in the user's default browser. */
+async function openExternalLink(url: string): Promise<void> {
+  if (parseHttpUrl(url) === undefined) throw new Error(`Refused to open a link that is not http or https: ${url}`);
+  await shell.openExternal(url);
 }
 
 app.on("window-all-closed", () => app.quit());

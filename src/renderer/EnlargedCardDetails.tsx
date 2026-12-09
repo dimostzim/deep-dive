@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import type { BoardReport, CardRecordReport } from "../shared/api.ts";
-import { findSourcePage, isPdfFileName, nameFigure, readCardRecordFields, type CardRecordField } from "../shared/card-record.ts";
-import { openSourcePage, readCardRecord, sendPrompt } from "./api.ts";
+import { findSourcePage, isPdfFileName, nameFigure, parseHttpUrl, readCardRecordFields, type CardRecordField } from "../shared/card-record.ts";
+import { openSourcePage, openSuggestionLink, readCardRecord, sendPrompt } from "./api.ts";
 import { PromptForm } from "./PromptForm.tsx";
 
 // The fields of the card record in the order the full card record shows them; fields the app does not know follow.
@@ -71,7 +71,19 @@ export function EnlargedCardDetails({ board, cardId, onOpenCard }: { board: Boar
           </button>
         )}
       </div>
-      {isRecordOpen && <CardRecordList record={report.record} />}
+      {isRecordOpen && (
+        <CardRecordList
+          record={report.record}
+          onOpenLink={
+            fields.kind === "suggestion" && fields.link !== undefined
+              ? () => {
+                  setError(undefined);
+                  openSuggestionLink(board.id, cardId).catch((err: Error) => setError(err.message));
+                }
+              : undefined
+          }
+        />
+      )}
       {restsOn.length > 0 && (
         <div className="rests-on">
           <span className="muted">Rests on</span>
@@ -101,7 +113,7 @@ export function EnlargedCardDetails({ board, cardId, onOpenCard }: { board: Boar
   );
 }
 
-function CardRecordList({ record }: { record: Record<string, unknown> }) {
+function CardRecordList({ record, onOpenLink }: { record: Record<string, unknown>; onOpenLink?: () => void }) {
   const fields = [...new Set([...Object.keys(FIELD_LABELS), ...Object.keys(record)])].filter((field) => Object.hasOwn(record, field));
   return (
     <dl className="card-record">
@@ -109,7 +121,7 @@ function CardRecordList({ record }: { record: Record<string, unknown> }) {
         <div key={field}>
           <dt>{Object.hasOwn(FIELD_LABELS, field) ? FIELD_LABELS[field as CardRecordField] : field}</dt>
           <dd>
-            <RecordValue field={field} value={record[field]} />
+            <RecordValue field={field} value={record[field]} onOpenLink={onOpenLink} />
           </dd>
         </div>
       ))}
@@ -117,9 +129,16 @@ function CardRecordList({ record }: { record: Record<string, unknown> }) {
   );
 }
 
-function RecordValue({ field, value }: { field: string; value: unknown }) {
+function RecordValue({ field, value, onOpenLink }: { field: string; value: unknown; onOpenLink?: () => void }) {
   const { originalFigure } = readCardRecordFields({ originalFigure: field === "originalFigure" ? value : undefined });
   if (originalFigure !== undefined) return <>{nameFigure(originalFigure)}</>;
+  if (field === "link" && onOpenLink !== undefined && parseHttpUrl(value) !== undefined) {
+    return (
+      <button className="record-link" onClick={onOpenLink} title={value as string}>
+        {value as string}
+      </button>
+    );
+  }
   if (typeof value === "string") return field === "code" ? <pre>{value}</pre> : <>{value}</>;
   if (typeof value === "number" || typeof value === "boolean") return <>{String(value)}</>;
   if (Array.isArray(value) && value.every((item) => typeof item === "string")) return <>{value.join(", ")}</>;
