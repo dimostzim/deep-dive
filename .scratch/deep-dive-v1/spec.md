@@ -101,6 +101,9 @@ Safety
 64. As a scientist, I want the agent program to write only inside the board folder, so that a source with hidden instructions cannot damage my other files.
 65. As a scientist, I want each board to have its own Python environment inside its folder, made with uv, so that the packages of one board cannot break another board or my own environments, and so that the first analysis starts within seconds.
 66. As a scientist, I want a run to proceed without asking my permission for each step, so that I can leave it working.
+67. As a scientist, I want a long analysis that I start from a suggestion card to work in the background, with its state shown on the card, so that the board keeps answering my prompts while it works.
+68. As a scientist, I want several long analyses of one board to work at the same time, so that I do not wait for one before I start the next.
+69. As a scientist, I want a counter at the top right that shows how many analyses are working and leads me to their cards, so that I see their state without a list beside the board.
 
 ## Implementation Decisions
 
