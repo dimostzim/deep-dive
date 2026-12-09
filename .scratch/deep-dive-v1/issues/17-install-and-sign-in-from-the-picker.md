@@ -2,7 +2,7 @@
 
 **What to build:** An agent program that is not installed or not signed in can be installed and signed in from the picker, in the way T3 Code does it. Deep Dive still keeps no sign-in details of its own.
 
-**Blocked by:** 15 (The done test)
+**Blocked by:** 10 (Suggestion cards), 14 (Figure style in computed cards)
 
 **Status:** ready
 

@@ -2,7 +2,7 @@
 
 **What to build:** A long analysis started from a suggestion card works in the background, outside any run, so that the board keeps answering prompts while it works. Several analyses of one board can work at the same time. The state of each analysis is shown on its card, and a counter at the top right leads to those cards.
 
-**Blocked by:** 15 (The done test)
+**Blocked by:** 10 (Suggestion cards), 14 (Figure style in computed cards)
 
 **Status:** ready
 
