@@ -2,12 +2,13 @@
 // listeners when a board changes.
 
 import { EventEmitter } from "node:events";
-import type { AgentProgram, AgentRun } from "../agent-programs/agent-program.ts";
-import type { RunReport } from "../shared/api.ts";
+import type { AgentModel, AgentProgram, AgentRun } from "../agent-programs/agent-program.ts";
+import type { AgentProgramChoice, RunReport } from "../shared/api.ts";
 import {
   createRunLog,
   readBoardAtRunStart,
   readLastFinishedRun,
+  readAgentProgramChoice,
   readUnreadSources,
   removeCardsToBringBack,
   removeEndOfRunMessage,
@@ -43,9 +44,10 @@ interface BoardRun {
 }
 
 export class RunController {
-  /** Takes the cards a run brings back out of the list of removed cards, in order with the user's actions. */
+  /** Takes the cards a run brings back out of the list of removed cards, in order with the user's actions; holds the default choice. */
   readonly store: BoardStore;
-  readonly agentProgram: AgentProgram;
+  /** The agent programs a board can choose from, in the order the picker lists them. */
+  readonly agentPrograms: AgentProgram[];
   /** How often the cards, card order and interest profile of a board are checked for changes during a run. */
   readonly cardCheckIntervalMs: number;
   /**
@@ -58,9 +60,9 @@ export class RunController {
   /** Set once the runs are being stopped for good; no run starts after that. */
   private isClosing = false;
 
-  constructor(store: BoardStore, agentProgram: AgentProgram, cardCheckIntervalMs: number) {
+  constructor(store: BoardStore, agentPrograms: AgentProgram[], cardCheckIntervalMs: number) {
     this.store = store;
-    this.agentProgram = agentProgram;
+    this.agentPrograms = agentPrograms;
     this.cardCheckIntervalMs = cardCheckIntervalMs;
   }
 
@@ -107,7 +109,7 @@ export class RunController {
     if (this.isClosing) throw new Error(`No run starts on board "${boardId}": the runs are being stopped for good.`);
     // The board is taken at once, so that a second start is refused while the first one gets ready.
     if (this.isRunning(boardId)) throw new RunAlreadyGoing(`A run is already going on board "${boardId}".`);
-    const report: RunReport = { startedAt: new Date().toISOString(), progress: FIRST_PROGRESS, isNextRunWaiting: false };
+    const report: RunReport = { startedAt: new Date().toISOString(), progress: FIRST_PROGRESS, isNextRunWaiting: false, agentProgramChoice: null };
     const emitBoardChanged = () => this.events.emit(BOARD_CHANGED, boardId);
     let hasEnded = false;
     const reportProgress = (message: string) => {
@@ -140,11 +142,13 @@ export class RunController {
       await removeCardsToBringBack(boardFolder);
       await writeCardsBeforeRun(boardFolder);
       isPrepared = true;
+      return readAgentProgramChoice(boardFolder, this.store.defaultAgentProgramChoice);
     })();
     let stopWatching = () => {};
-    boardRun.agentRun = prepared.then(() => {
+    boardRun.agentRun = prepared.then((choice) => {
+      report.agentProgramChoice = choice;
       stopWatching = watchRunFiles(boardFolder, this.cardCheckIntervalMs, () => void bringBackCards().then(emitBoardChanged));
-      return this.startAgentRun(boardRun, boardFolder, reportProgress);
+      return this.startAgentRun(boardRun, boardFolder, choice, reportProgress);
     });
     let unreadSentences = earlierUnreadSentences ?? [];
     boardRun.ended = boardRun.agentRun
@@ -196,6 +200,26 @@ export class RunController {
     emitBoardChanged();
   }
 
+  /**
+   * The choice a new board starts with: the choice made last in the picker when the app runs its agent
+   * program, that agent program is available and it offers the model and effort level; that agent program
+   * with its default model and effort level when it is available and does not offer them; else the first
+   * available agent program with its default; else undefined, when no agent program is available.
+   */
+  async chooseForNewBoard(lastChoice: AgentProgramChoice | undefined): Promise<AgentProgramChoice | undefined> {
+    // Asked all at once, so that the wait is at most one limit. Any failure to list the models makes an
+    // agent program unavailable here, as in the picker.
+    const modelLists = await Promise.all(this.agentPrograms.map((agentProgram) => agentProgram.listModels().catch(() => undefined)));
+    const defaultChoiceOf = (index: number) => ({ agentProgram: this.agentPrograms[index]!.name, ...this.agentPrograms[index]!.defaultChoice });
+    const lastIndex = this.agentPrograms.findIndex((agentProgram) => agentProgram.name === lastChoice?.agentProgram);
+    const lastModels = modelLists[lastIndex];
+    if (lastChoice !== undefined && lastModels !== undefined) {
+      return findModelChoiceProblem(lastChoice, lastModels) === undefined ? lastChoice : defaultChoiceOf(lastIndex);
+    }
+    const firstIndex = modelLists.findIndex((models) => models !== undefined);
+    return firstIndex === -1 ? undefined : defaultChoiceOf(firstIndex);
+  }
+
   /** Stops the run going on the board, if any, and waits until it has ended. */
   async stopRun(boardId: string): Promise<void> {
     const run = this.runs.get(boardId);
@@ -209,27 +233,40 @@ export class RunController {
   }
 
   /**
-   * Starts the agent program with its default model and effort level, after checking that it offers them
-   * and that the PDF tools the run instruction names are installed. Starts nothing when the run was
-   * stopped in the meantime.
+   * Starts the agent program, model and effort level that the board chose as the run started, after checking
+   * that the agent program offers them and that the PDF tools the run instruction names are installed.
+   * Starts nothing when the run was stopped in the meantime.
    */
-  private async startAgentRun(boardRun: BoardRun, boardFolder: string, reportProgress: (message: string) => void): Promise<AgentRun | undefined> {
+  private async startAgentRun(
+    boardRun: BoardRun,
+    boardFolder: string,
+    choice: AgentProgramChoice,
+    reportProgress: (message: string) => void,
+  ): Promise<AgentRun | undefined> {
     await checkPdfToolsInstalled();
-    const { name, defaultChoice } = this.agentProgram;
-    const { model, effort } = defaultChoice;
-    const offered = (await this.agentProgram.listModels()).find((candidate) => candidate.name === model);
-    if (offered === undefined) throw new Error(`${name} does not offer the model ${model}.`);
-    if (effort === undefined ? offered.efforts.length > 0 : !offered.efforts.includes(effort)) {
-      throw new Error(`${name} offers the effort levels [${offered.efforts.join(", ")}] for ${model}, not ${effort ?? "none"}.`);
-    }
+    const { agentProgram: name, model, effort } = choice;
+    const agentProgram = this.agentPrograms.find((candidate) => candidate.name === name);
+    if (agentProgram === undefined) throw new Error(`The board chose the agent program "${name}", which this app does not run.`);
+    const problem = findModelChoiceProblem(choice, await agentProgram.listModels());
+    if (problem !== undefined) throw new Error(problem);
     // Checked before the run log is made, so that a run stopped earlier leaves none, and again after it,
     // with no wait before the start, so that a stop while it is made starts nothing either.
     if (boardRun.isStopRequested) return undefined;
     const runLogFile = await createRunLog(boardFolder, boardRun.report.startedAt);
     if (boardRun.isStopRequested) return undefined;
-    const instruction = createRunInstruction(name, new Date(boardRun.report.startedAt), boardRun.boardAtStart!, boardRun.lastFinishedRun);
-    return this.agentProgram.startRun({ boardFolder, instruction, model, effort, runLogFile }, reportProgress);
+    const instruction = createRunInstruction(name, model, new Date(boardRun.report.startedAt), boardRun.boardAtStart!, boardRun.lastFinishedRun);
+    return agentProgram.startRun({ boardFolder, instruction, model, effort, runLogFile }, reportProgress);
   }
+}
+
+/** Why the agent program, whose models are `models`, cannot run the model and effort level of the choice; undefined when it can. */
+function findModelChoiceProblem({ agentProgram, model, effort }: AgentProgramChoice, models: AgentModel[]): string | undefined {
+  const offered = models.find((candidate) => candidate.name === model);
+  if (offered === undefined) return `${agentProgram} does not offer the model ${model}.`;
+  if (effort === undefined ? offered.efforts.length > 0 : !offered.efforts.includes(effort)) {
+    return `${agentProgram} offers the effort levels [${offered.efforts.join(", ")}] for ${model}, not ${effort ?? "none"}.`;
+  }
+  return undefined;
 }
 
 async function stopBoardRun(boardRun: BoardRun): Promise<void> {

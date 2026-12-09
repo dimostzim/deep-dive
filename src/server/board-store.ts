@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { appendFile, copyFile, link, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { BoardReport, BoardSummary, CardAction, CardView, CardWidth, CreateBoardRequest, RunReport } from "../shared/api.ts";
+import type { AgentProgramChoice, BoardReport, BoardSummary, CardAction, CardView, CardWidth, CreateBoardRequest, RunReport } from "../shared/api.ts";
 import { isPdfFileName, readCardRecordFields } from "../shared/card-record.ts";
 import { findCardProblem, readLeadPicture, type CardContext, type LeadPicture } from "./card-checker.ts";
 
@@ -35,6 +35,8 @@ export const CARDS_TO_BRING_BACK_FILE = "cards-to-bring-back.json";
 export const UNREAD_SOURCES_FILE = "unread-sources.json";
 /** Added files are copied into a hidden folder of this name first, so that the sources folder never holds a half-copied file. */
 const SOURCES_BEING_COPIED_PREFIX = ".sources-being-copied-";
+/** The agent program, model and effort level that the user chose in the picker; missing until the user chooses. */
+export const AGENT_PROGRAM_CHOICE_FILE = "agent-program-choice.json";
 /** One file per run, holding what the agent program printed during the run. */
 export const RUN_LOGS_FOLDER = "run-logs";
 /** The agent program's working files, such as rendered pages. */
@@ -163,6 +165,32 @@ export async function readUnreadSources(boardFolder: string): Promise<UnreadSour
   return unreadSources.map(({ source, reason }) => ({ source, reason }));
 }
 
+/** Reads what the board's runs use; a board on which the user has not chosen, or whose choice file is not valid, uses `defaultChoice`. */
+export async function readAgentProgramChoice(boardFolder: string, defaultChoice: AgentProgramChoice): Promise<AgentProgramChoice> {
+  const choiceText = await readTextFile(path.join(boardFolder, AGENT_PROGRAM_CHOICE_FILE));
+  if (choiceText === undefined) return defaultChoice;
+  const choice = parseJson(choiceText);
+  if (isAgentProgramChoice(choice)) return copyAgentProgramChoice(choice);
+  console.warn(`The ${AGENT_PROGRAM_CHOICE_FILE} in "${boardFolder}" is not valid; the default agent program and model are used.`);
+  return defaultChoice;
+}
+
+/** Copies only the fields of a choice, without an effort field when it has no effort level. */
+export function copyAgentProgramChoice({ agentProgram, model, effort }: AgentProgramChoice): AgentProgramChoice {
+  return effort === undefined ? { agentProgram, model } : { agentProgram, model, effort };
+}
+
+export function isAgentProgramChoice(value: unknown): value is AgentProgramChoice {
+  return (
+    isJsonObject(value) &&
+    typeof value.agentProgram === "string" &&
+    value.agentProgram !== "" &&
+    typeof value.model === "string" &&
+    value.model !== "" &&
+    (value.effort === undefined || (typeof value.effort === "string" && value.effort !== ""))
+  );
+}
+
 /** Creates the empty log of the run that starts at `startedAt` and returns its path. */
 export async function createRunLog(boardFolder: string, startedAt: string): Promise<string> {
   const runLogsFolder = path.join(boardFolder, RUN_LOGS_FOLDER);
@@ -251,11 +279,14 @@ export async function readPrompts(boardFolder: string): Promise<Prompt[]> {
 
 export class BoardStore {
   readonly boardsFolder: string;
+  /** What the runs of a board use until the user chooses in the picker. */
+  readonly defaultAgentProgramChoice: AgentProgramChoice;
   /** The user's actions are recorded one after another, so that two quick actions cannot overwrite each other. */
   private recording: Promise<void> = Promise.resolve();
 
-  constructor(boardsFolder: string) {
+  constructor(boardsFolder: string, defaultAgentProgramChoice: AgentProgramChoice) {
     this.boardsFolder = boardsFolder;
+    this.defaultAgentProgramChoice = defaultAgentProgramChoice;
   }
 
   /** Lists the boards, newest first. A folder whose board file cannot be read is left out. */
@@ -337,7 +368,8 @@ export class BoardStore {
     // An agent program may delete the interest profile before it writes it again; until then it is empty.
     const interestProfile = (await readTextFile(path.join(boardFolder, INTEREST_PROFILE_FILE))) ?? "";
     const endOfRunMessage = (await readTextFile(path.join(boardFolder, END_OF_RUN_MESSAGE_FILE)))?.trimEnd() || null;
-    return { id: boardId, name: board.name, interestProfile, run, endOfRunMessage, cards: await readShownCards(boardFolder) };
+    const agentProgramChoice = await readAgentProgramChoice(boardFolder, this.defaultAgentProgramChoice);
+    return { id: boardId, name: board.name, interestProfile, agentProgramChoice, run, endOfRunMessage, cards: await readShownCards(boardFolder) };
   }
 
   /** Returns the HTML of a card that is shown; a card that is not shown is not served. */
@@ -419,6 +451,13 @@ export class BoardStore {
   async writeInterestProfile(boardId: string, text: string): Promise<void> {
     const boardFolder = await this.boardFolder(boardId);
     return this.recordInOrder(() => writeFileWhole(path.join(boardFolder, INTEREST_PROFILE_FILE), text));
+  }
+
+  /** Keeps the agent program, model and effort level the user chose in the picker for the board's next runs. */
+  async writeAgentProgramChoice(boardId: string, choice: AgentProgramChoice): Promise<void> {
+    const boardFolder = await this.boardFolder(boardId);
+    const choiceText = JSON.stringify(copyAgentProgramChoice(choice), null, 2) + "\n";
+    return this.recordInOrder(() => writeFileWhole(path.join(boardFolder, AGENT_PROGRAM_CHOICE_FILE), choiceText));
   }
 
   private async readShownCardOfBoard(boardId: string, cardId: string): Promise<ShownCard> {
@@ -712,7 +751,7 @@ async function writeRemovedCards(boardFolder: string, cardIds: string[]): Promis
  * Writes the file whole and then renames it into place, so that no read and no interrupted write meets half a
  * file. The temporary name is the app's own, so that it never meets a temporary file of the agent program.
  */
-async function writeFileWhole(filePath: string, text: string): Promise<void> {
+export async function writeFileWhole(filePath: string, text: string): Promise<void> {
   const temporaryPath = filePath + APP_TEMPORARY_EXTENSION;
   await writeFile(temporaryPath, text);
   await rename(temporaryPath, filePath);

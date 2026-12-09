@@ -30,9 +30,9 @@ Running since 11:05, each in its implementing subagent's thread:
 
 | Ticket | Doing | Task |
 | --- | --- | --- |
-| 09 | the switch from conda to uv, the fixes of review round 1, the app installing uv when none is found | `node:delegated-task:command%3Amcp%3Af6be9988-da18-432b-930e-fb23419099b3%3Athread-send%3Adeepdive-ticket-09-continue-1` |
-| 11 | merged at 11:40 | done |
-| 12 | reported at 11:16; in review round 2 since 11:18 | reviewer threads of ticket 12 |
+| 09 | the switch from conda to uv, the fixes of review round 1, the app installing uv when none is found, the rebase onto ticket 11 | `node:delegated-task:command%3Amcp%3Af6be9988-da18-432b-930e-fb23419099b3%3Athread-send%3Adeepdive-ticket-09-main-11` (the newest of its tasks) |
+| 11 | merged at 11:26 | done |
+| 12 | merged at 11:45 | done |
 
 As each reports: round 2 with the same two reviewer threads of that ticket (`t3_thread_send`, mode queue, to both); after round 2 the last fixes, the merge as one commit, the ticket set to done, commit and push; ticket 09 gets a round 3 if round 2 finds must-fix defects in the uv parts. Tickets 10 and 14 start when 09 is merged, ticket 13 when 12 is merged. Whichever of 09, 11, 12 is merged later rebases onto the earlier ones. At the next stop for the limit: cancel the tasks above (or their successors), write here where each stopped, start `watch-claude-session.sh 101 60` to be woken at the reset.
 
@@ -52,7 +52,7 @@ As each reports: round 2 with the same two reviewer threads of that ticket (`t3_
 | 09 Computed cards and the board's Python environment (uv; was conda) | 08 | review round 1 gave 3 must-fix and 6 optional findings on the parts that stay, and 9 requirements for the switch to uv (report in `/Users/nucleotaid/deep-dive-review-fable/reports/ticket-09-round-1-report.md`); steered into the implementing subagent's running task at 09:47 on 2026-12-09 (task `node:delegated-task:command%3Amcp%3Af6be9988-da18-432b-930e-fb23419099b3%3Athread-send%3Adeepdive-ticket-09-switch-to-uv`: the switch to uv and the review fixes together); then round 2 with the same two reviewer threads, and a round 3 if round 2 finds must-fix defects in the uv parts; worktree `/Users/nucleotaid/.t3/worktrees/deep-dive/t3-5e93c5fa-55462340f086abd3` |
 | 10 Suggestion cards | 09 | blocked |
 | 11 Later runs follow the interest profile | 03, 05, 08 | done, merged into `main` on 2026-12-09 after two review rounds (163 tests); 9 real runs of Claude Code by the subagent and 3 by the reviewers; a real change of a card's width and a real added source were each seen once, by the reviewers |
-| 12 Picker, with Codex as the second agent program | 01, 08 | the fixes of review round 1 and the start of a new board with the last choice are done (no real run this round); review round 2 of 2 started at 11:18 on 2026-12-09 with the same two reviewer threads (brief in `/Users/nucleotaid/deep-dive-review-fable/briefs/ticket-12-review-round-2.md`); head `9671cdb` on `87ea79d`; worktree `/Users/nucleotaid/.t3/worktrees/deep-dive/t3-238491a6-8e79ae22a676030a` |
+| 12 Picker, with Codex as the second agent program | 01, 08 | done, merged into `main` on 2026-12-09 after two review rounds (204 tests); 2 real runs of Codex and 1 of Claude Code by the subagent, 2 real runs of Codex by the reviewers; a stop during a shell command of a real Codex was never made, and nothing was checked in the real app |
 | 13 Antigravity as the third agent program | 12 | blocked |
 | 14 Figure style in computed cards, and cards that fill the board | 09 | blocked |
 | 15 The done test | 03 to 14 | blocked |

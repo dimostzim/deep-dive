@@ -10,15 +10,17 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, mock, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import type { AgentProgram } from "../src/agent-programs/agent-program.ts";
-import { ClaudeCodeConnection } from "../src/agent-programs/claude-code.ts";
+import { AgentProgramUnavailable, type AgentModel, type AgentProgram, type RunRequest } from "../src/agent-programs/agent-program.ts";
+import { CLAUDE_CODE_DEFAULT_CHOICE, ClaudeCodeConnection } from "../src/agent-programs/claude-code.ts";
+import { CODEX_DEFAULT_CHOICE, CodexConnection } from "../src/agent-programs/codex.ts";
 import { FakeAgentProgram, type FakeCard, type FakePause } from "../src/agent-programs/fake-agent-program.ts";
 import { FIXED_CARDS } from "../src/agent-programs/fake-cards.ts";
 import type { UnreadSource } from "../src/server/board-store.ts";
 import type { CardRecord } from "../src/shared/card-record.ts";
+import { writeStandInVariant } from "./stand-in-helpers.ts";
 import { TINY_PAPER_PAGE_COUNT, writeTinyPaper } from "./tiny-paper.ts";
 import { startServer, type RunningServer } from "../src/server/server.ts";
-import type { BoardReport, BoardSummary, CardAction, CardRecordReport, CardView, CreateBoardRequest } from "../src/shared/api.ts";
+import type { AgentProgramReport, BoardReport, BoardSummary, CardAction, CardRecordReport, CardView, CreateBoardRequest } from "../src/shared/api.ts";
 
 const RENDERER_FOLDER = fileURLToPath(new URL("../src/renderer", import.meta.url));
 // Short, so that a card that is finished during a run reaches the test without a noticeable wait.
@@ -103,6 +105,27 @@ class Pauses {
   }
 }
 
+/** A fake agent program that a test can make unavailable, and which also offers a model without effort levels. */
+class SwitchableFakeAgentProgram extends FakeAgentProgram {
+  unavailableReason: string | undefined;
+
+  override async listModels(): Promise<AgentModel[]> {
+    if (this.unavailableReason !== undefined) throw new AgentProgramUnavailable(this.name, this.unavailableReason);
+    return [...(await super.listModels()), { name: "plain-model", displayName: "Plain model", efforts: [] }];
+  }
+}
+
+/** Keeps what the agent program is asked to do in each run it starts from now on, oldest first. */
+function recordRunRequests(agentProgram: FakeAgentProgram): RunRequest[] {
+  const requests: RunRequest[] = [];
+  const startRun = agentProgram.startRun.bind(agentProgram);
+  agentProgram.startRun = (request, reportProgress) => {
+    requests.push(request);
+    return startRun(request, reportProgress);
+  };
+  return requests;
+}
+
 /** Counts the runs the fake agent program starts from now on. */
 function countRuns(agentProgram: FakeAgentProgram): () => number {
   let runCount = 0;
@@ -131,16 +154,16 @@ class App {
   readonly settingsFile: string;
   readonly droppedFiles: string[];
   readonly agentProgram: FakeAgentProgram;
-  /** The agent program the server runs: the fake agent program, or another one a test gives. */
-  readonly serverAgentProgram: AgentProgram;
+  /** The agent programs the server runs: the fake agent program, or others a test gives. */
+  readonly serverAgentPrograms: AgentProgram[];
   /** The source files and pages the server opened for the user, oldest first. */
   readonly openedSourcePages: [string, number][] = [];
   server: RunningServer | undefined;
 
-  constructor(folder: string, pause: FakePause | undefined, serverAgentProgram: AgentProgram | undefined) {
+  constructor(folder: string, pause: FakePause | undefined, serverAgentPrograms: AgentProgram[] | undefined) {
     this.folder = folder;
     this.agentProgram = new FakeAgentProgram(CARDS, pause);
-    this.serverAgentProgram = serverAgentProgram ?? this.agentProgram;
+    this.serverAgentPrograms = serverAgentPrograms ?? [this.agentProgram];
     this.boardsFolder = path.join(folder, "boards");
     this.settingsFile = path.join(folder, "settings.json");
     this.droppedFiles = [path.join(folder, "dropped", "paper.pdf"), path.join(folder, "dropped", "growth.csv")];
@@ -148,10 +171,10 @@ class App {
 
   /**
    * Starts the app; with `pause`, the fake agent program awaits it after each card file and card record,
-   * and with `serverAgentProgram` the server runs that agent program instead of the fake one.
+   * and with `serverAgentPrograms` the server runs these agent programs instead of the fake one.
    */
-  static async start(pause?: FakePause, serverAgentProgram?: AgentProgram): Promise<App> {
-    const app = new App(await mkdtemp(path.join(tmpdir(), "deep-dive-test-")), pause, serverAgentProgram);
+  static async start(pause?: FakePause, serverAgentPrograms?: AgentProgram[]): Promise<App> {
+    const app = new App(await mkdtemp(path.join(tmpdir(), "deep-dive-test-")), pause, serverAgentPrograms);
     await mkdir(app.boardsFolder);
     await mkdir(path.dirname(app.droppedFiles[0]!));
     await writeFile(app.droppedFiles[0]!, "%PDF-1.4 fake");
@@ -165,7 +188,7 @@ class App {
       boardsFolder: this.boardsFolder,
       settingsFile: this.settingsFile,
       rendererFolder: RENDERER_FOLDER,
-      agentProgram: this.serverAgentProgram,
+      agentPrograms: this.serverAgentPrograms,
       cardCheckIntervalMs: CARD_CHECK_INTERVAL_MS,
       openSourcePage: async (filePath, page) => {
         this.openedSourcePages.push([filePath, page]);
@@ -303,6 +326,11 @@ class App {
   /** Presses the button of an enlarged extracted card that opens its source at its page. */
   openSourcePage(boardId: string, cardId: string): Promise<Response> {
     return this.request(`/api/boards/${encodeURIComponent(boardId)}/cards/${encodeURIComponent(cardId)}/source-page`, { method: "POST" });
+  }
+
+  /** Chooses the agent program, model and effort level in the picker. */
+  chooseAgentProgram(boardId: string, choice: unknown): Promise<Response> {
+    return this.request(`/api/boards/${encodeURIComponent(boardId)}/agent-program-choice`, { method: "PUT", body: JSON.stringify(choice) });
   }
 
   /** Saves the user's edit of the interest profile. */
@@ -1209,29 +1237,365 @@ describe("server with the fake agent program", () => {
   });
 });
 
-describe("server with Claude Code, played by a stand-in program", () => {
+describe("server with two agent programs to choose from", () => {
+  const FIRST = "fake agent program A";
+  const SECOND = "fake agent program B";
+  const FIRST_CHOICE = { agentProgram: FIRST, model: "fake-model", effort: "none" };
+  const SECOND_CHOICE = { agentProgram: SECOND, model: "fake-model", effort: "none" };
   let app: App;
+  let pauses: Pauses;
+  let first: SwitchableFakeAgentProgram;
+  let second: SwitchableFakeAgentProgram;
+  let firstRequests: RunRequest[];
+  let secondRequests: RunRequest[];
 
   beforeEach(async () => {
-    app = await App.start(undefined, new ClaudeCodeConnection(fileURLToPath(new URL("stand-in-claude.ts", import.meta.url)), { stopGraceMs: 200 }));
+    // Only the first agent program pauses, and only while a test holds it.
+    pauses = new Pauses();
+    pauses.letGo();
+    first = new SwitchableFakeAgentProgram([CARDS[0]!], pauses.pause, FIRST);
+    second = new SwitchableFakeAgentProgram([CARDS[3]!], undefined, SECOND);
+    firstRequests = recordRunRequests(first);
+    secondRequests = recordRunRequests(second);
+    app = await App.start(undefined, [first, second]);
   });
 
   afterEach(async () => {
+    pauses.letGo();
     await app.stop();
   });
 
-  const runEnds: [string, string | null][] = [
-    ["sandbox-off", "The run failed: Claude Code did not report its sandbox as on (sandbox_enabled is false), so the run was refused."],
-    ["error", "The run failed: Claude Code reported an error (error_during_execution): usage limit reached."],
-    ["unread", '"growth.csv" could not be read: the file is empty.'],
-    ["finish", null],
+  async function choose(boardId: string, choice: unknown): Promise<BoardReport> {
+    const response = await app.chooseAgentProgram(boardId, choice);
+    assert.equal(response.status, 200, await response.clone().text());
+    return (await response.json()) as BoardReport;
+  }
+
+  async function readChoiceFile(boardId: string): Promise<unknown> {
+    return JSON.parse(await readFile(path.join(app.boardsFolder, boardId, "agent-program-choice.json"), "utf8"));
+  }
+
+  async function readCardRecordFile(boardId: string, cardId: string): Promise<CardRecord> {
+    return JSON.parse(await readFile(path.join(app.cardsFolder(boardId), `${cardId}.json`), "utf8"));
+  }
+
+  test("a new board, before any choice in the picker, starts with the first agent program and its default model and effort level, kept in its board folder", async () => {
+    const board = await app.createBoardAndRun("Default");
+    assert.deepEqual(board.agentProgramChoice, FIRST_CHOICE);
+    assert.deepEqual(await readChoiceFile(board.id), FIRST_CHOICE);
+    assert.equal(firstRequests.length, 1);
+    assert.deepEqual([firstRequests[0]!.model, firstRequests[0]!.effort], ["fake-model", "none"]);
+  });
+
+  test("a choice in the picker is kept in the board folder, and a new board after it starts with it, while the earlier board keeps its own", async () => {
+    const board = await app.createBoardAndRun("Chosen");
+    assert.deepEqual((await choose(board.id, SECOND_CHOICE)).agentProgramChoice, SECOND_CHOICE);
+    assert.deepEqual(await readChoiceFile(board.id), SECOND_CHOICE);
+    const other = await app.createBoardAndRun("Other");
+    assert.deepEqual(other.agentProgramChoice, SECOND_CHOICE);
+    assert.deepEqual([firstRequests.length, secondRequests.length], [1, 1]);
+
+    // The board's own choice stays when the picker chooses on another board; both are kept after a restart.
+    await choose(other.id, FIRST_CHOICE);
+    await app.restart();
+    assert.deepEqual((await app.readBoard(board.id)).agentProgramChoice, SECOND_CHOICE);
+    assert.deepEqual((await app.readBoard(other.id)).agentProgramChoice, FIRST_CHOICE);
+    assert.deepEqual((await app.createBoardAndRun("Third")).agentProgramChoice, FIRST_CHOICE);
+  });
+
+  test("a change of theme keeps the last choice of the picker", async () => {
+    const board = await app.createBoardAndRun("Theme");
+    await choose(board.id, SECOND_CHOICE);
+    assert.equal((await app.request("/api/settings", { method: "PUT", body: JSON.stringify({ theme: "light" }) })).status, 200);
+    assert.deepEqual(JSON.parse(await readFile(app.settingsFile, "utf8")), { theme: "light", lastAgentProgramChoice: SECOND_CHOICE });
+    assert.deepEqual((await app.createBoardAndRun("After theme")).agentProgramChoice, SECOND_CHOICE);
+  });
+
+  test("a new board starts with the first available agent program when the agent program of the last choice is unavailable", async () => {
+    const board = await app.createBoardAndRun("Last");
+    await choose(board.id, SECOND_CHOICE);
+    second.unavailableReason = "not signed in";
+    assert.deepEqual((await app.createBoardAndRun("Fall back")).agentProgramChoice, FIRST_CHOICE);
+  });
+
+  for (const [what, lastChoice] of [
+    ["a model", { agentProgram: SECOND, model: "gone-model", effort: "none" }],
+    ["an effort level", { agentProgram: SECOND, model: "fake-model", effort: "high" }],
+  ] as const) {
+    test(`a new board starts with the default of the last choice's agent program when that agent program no longer offers ${what} of it`, async () => {
+      await writeFile(app.settingsFile, JSON.stringify({ theme: "dark", lastAgentProgramChoice: lastChoice }));
+      const board = await app.createBoardAndRun("Retired");
+      assert.deepEqual(board.agentProgramChoice, SECOND_CHOICE);
+      assert.equal(board.endOfRunMessage, null);
+    });
+  }
+
+  test("a new board, before any choice, starts with the second agent program and its default when the first is unavailable", async () => {
+    first.unavailableReason = "not installed";
+    const board = await app.createBoardAndRun("First unavailable");
+    assert.deepEqual(board.agentProgramChoice, SECOND_CHOICE);
+    assert.equal(board.endOfRunMessage, null);
+    assert.deepEqual([firstRequests.length, secondRequests.length], [0, 1]);
+  });
+
+  test("a new board when no agent program is available gets no choice, and its first run fails with the reason", async () => {
+    first.unavailableReason = "not installed";
+    second.unavailableReason = "not signed in";
+    const board = await app.createBoardAndRun("None available");
+    assert.deepEqual(board.agentProgramChoice, FIRST_CHOICE);
+    await assert.rejects(readChoiceFile(board.id), { code: "ENOENT" });
+    assert.equal(board.endOfRunMessage, "The run failed: fake agent program A is unavailable: not installed.");
+  });
+
+  test("a model without effort levels is chosen without one, and the run is started without one", async () => {
+    const board = await app.createBoardAndRun("No effort");
+    const plainChoice = { agentProgram: SECOND, model: "plain-model" };
+    assert.deepEqual((await choose(board.id, plainChoice)).agentProgramChoice, plainChoice);
+    assert.deepEqual(await readChoiceFile(board.id), plainChoice);
+    await app.updateBoard(board.id);
+    assert.deepEqual([secondRequests[0]!.model, secondRequests[0]!.effort], ["plain-model", undefined]);
+    assert.equal((await readCardRecordFile(board.id, "figure")).model, "plain-model");
+  });
+
+  const refusedChoices: [string, unknown][] = [
+    ["an agent program the app does not run", { agentProgram: "Antigravity", model: "gemini-4-neon", effort: "low" }],
+    ["no model", { agentProgram: SECOND }],
+    ["an empty model", { agentProgram: SECOND, model: "" }],
+    ["an effort level that is not text", { agentProgram: SECOND, model: "fake-model", effort: 2 }],
+    ["no choice", null],
   ];
-  for (const [scenario, endOfRunMessage] of runEnds) {
-    test(`a Claude Code run that ends with "${scenario}" leaves ${endOfRunMessage === null ? "no end-of-run message" : "its reason in the end-of-run message"}`, async () => {
-      // The stand-in does what this file names; the board's first run, without it, fails.
-      const board = await app.createBoardAndRun("Claude Code");
-      await writeFile(path.join(app.boardsFolder, board.id, "stand-in-scenario.txt"), scenario);
+  for (const [what, choice] of refusedChoices) {
+    test(`a choice with ${what} is refused and changes nothing`, async () => {
+      const board = await app.createBoardAndRun("Refused");
+      const response = await app.chooseAgentProgram(board.id, choice);
+      assert.equal(response.status, 400);
+      assert.match(((await response.json()) as { error: string }).error, /A choice names one of the agent programs fake agent program A, fake agent program B, a model/);
+      assert.deepEqual((await app.readBoard(board.id)).agentProgramChoice, FIRST_CHOICE);
+      assert.deepEqual(await readChoiceFile(board.id), FIRST_CHOICE);
+    });
+  }
+
+  test("a board started with one agent program continues with the other in the next run, which reads the same interest profile, cards and log; the cards made before keep their agent program", async () => {
+    const created = await app.createBoard({ name: "Move", sourcePaths: app.droppedFiles, interestLine: "growth of yeast" });
+    const board = await app.waitForRunEnd(((await created.json()) as BoardReport).id);
+    assert.equal((await app.sendPrompt(board.id, "compare the lag phases")).status, 201);
+    await app.waitForRunEnd(board.id);
+    assert.equal(firstRequests.length, 2);
+
+    await choose(board.id, SECOND_CHOICE);
+    assert.equal((await app.sendPrompt(board.id, "why is strain C slow?")).status, 201);
+    const moved = await app.waitForRunEnd(board.id);
+    assert.equal(firstRequests.length, 2);
+    assert.equal(secondRequests.length, 1);
+    // The second agent program read the interest profile the first one wrote, and the whole log of interactions.
+    assert.equal(moved.interestProfile, "growth of yeast\ncompare the lag phases\nwhy is strain C slow?\n");
+    assert.deepEqual(moved.cards.map((card) => [card.id, card.isNew]), [["figure", true], ["wide-table", false]]);
+    assert.deepEqual(
+      [(await readCardRecordFile(board.id, "wide-table")).agentProgram, (await readCardRecordFile(board.id, "figure")).agentProgram],
+      [FIRST, SECOND],
+    );
+    // Same board folder, and the same run instruction apart from the agent program's name.
+    const [firstRequest, secondRequest] = [firstRequests[1]!, secondRequests[0]!];
+    assert.equal(secondRequest.boardFolder, firstRequest.boardFolder);
+    assert.match(secondRequest.instruction, /"agentProgram": "fake agent program B"/);
+    // Left out: the date, so that the test does not fail when midnight passes between the runs, and the
+    // sentence on which lines of the log are new, which differs from run to run.
+    const withoutRunDetails = (instruction: string) =>
+      instruction.replace(/"date": "\d{4}-\d{2}-\d{2}"/, "").replace(/^(Lines \d|Every line of the log).*$/m, "");
+    assert.equal(withoutRunDetails(secondRequest.instruction.replaceAll(SECOND, FIRST)), withoutRunDetails(firstRequest.instruction));
+  });
+
+  test("a choice changed during a run is shown at once and counts from the next run", async () => {
+    pauses.holdAgain();
+    const created = await app.createBoard({ name: "During", sourcePaths: app.droppedFiles, interestLine: "" });
+    const board = (await created.json()) as BoardReport;
+    await pauses.waitUntilHeld();
+    const changed = await choose(board.id, SECOND_CHOICE);
+    assert.notEqual(changed.run, null);
+    assert.deepEqual(changed.agentProgramChoice, SECOND_CHOICE);
+    // The run going now is named with its own choice.
+    assert.deepEqual(changed.run?.agentProgramChoice, FIRST_CHOICE);
+    pauses.letGo();
+    await app.waitForRunEnd(board.id);
+    assert.equal((await readCardRecordFile(board.id, "wide-table")).agentProgram, FIRST);
+    assert.equal(secondRequests.length, 0);
+
+    await app.updateBoard(board.id);
+    assert.equal(secondRequests.length, 1);
+    assert.equal((await readCardRecordFile(board.id, "figure")).agentProgram, SECOND);
+  });
+
+  const failedChoices: [string, unknown, string][] = [
+    [
+      "an agent program the app does not run",
+      { agentProgram: "Antigravity", model: "gemini-4-neon", effort: "low" },
+      'The run failed: The board chose the agent program "Antigravity", which this app does not run.',
+    ],
+    ["a model the agent program does not offer", { agentProgram: SECOND, model: "gone-model", effort: "none" }, "The run failed: fake agent program B does not offer the model gone-model."],
+    [
+      "an effort level the model does not offer",
+      { agentProgram: SECOND, model: "fake-model", effort: "high" },
+      "The run failed: fake agent program B offers the effort levels [none] for fake-model, not high.",
+    ],
+  ];
+  for (const [what, choice, endOfRunMessage] of failedChoices) {
+    test(`a run on a board whose choice file names ${what} fails with the reason, and starts no agent program`, async () => {
+      const board = await app.createBoardAndRun("Failed");
+      await writeFile(path.join(app.boardsFolder, board.id, "agent-program-choice.json"), JSON.stringify(choice));
       assert.equal((await app.updateBoard(board.id)).endOfRunMessage, endOfRunMessage);
+      assert.deepEqual([firstRequests.length, secondRequests.length], [1, 0]);
+    });
+  }
+
+  for (const [what, choiceText] of [
+    ["is not JSON", "{ not json"],
+    ["names an empty agent program", JSON.stringify({ agentProgram: "", model: "fake-model", effort: "none" })],
+  ]) {
+    test(`a choice file that ${what} gives the default`, async () => {
+      const board = await app.createBoardAndRun("Not valid");
+      await choose(board.id, SECOND_CHOICE);
+      await writeFile(path.join(app.boardsFolder, board.id, "agent-program-choice.json"), choiceText!);
+      assert.deepEqual((await app.readBoard(board.id)).agentProgramChoice, FIRST_CHOICE);
+    });
+  }
+});
+
+describe("the agent programs in the picker", () => {
+  test("an agent program whose models cannot be read is listed as unavailable with the reason, and the others are still listed", async () => {
+    const folder = await mkdtemp(path.join(tmpdir(), "deep-dive-picker-"));
+    const app = await App.start(undefined, [
+      new ClaudeCodeConnection(STAND_IN_CLAUDE),
+      new CodexConnection(await writeStandInVariant(folder, STAND_IN_CODEX, "changed-catalog")),
+    ]);
+    try {
+      const reports = await app.json<AgentProgramReport[]>("/api/agent-programs");
+      assert.deepEqual(
+        reports.map((report) => [report.name, report.models.length, report.unavailableReason]),
+        [
+          ["Claude Code", 2, null],
+          ["Codex", 0, "the model catalog of codex debug models could not be read"],
+        ],
+      );
+      // Any other failure of one agent program is its reason too.
+      const failing = new FakeAgentProgram([], undefined, "failing agent program");
+      failing.listModels = async () => {
+        throw new TypeError("Cannot read properties of undefined");
+      };
+      const failingApp = await App.start(undefined, [failing, new ClaudeCodeConnection(STAND_IN_CLAUDE)]);
+      try {
+        const failingReports = await failingApp.json<AgentProgramReport[]>("/api/agent-programs");
+        assert.deepEqual(
+          failingReports.map((report) => [report.name, report.unavailableReason]),
+          [
+            ["failing agent program", "its models could not be listed: Cannot read properties of undefined"],
+            ["Claude Code", null],
+          ],
+        );
+      } finally {
+        await failingApp.stop();
+      }
+    } finally {
+      await app.stop();
+      await rm(folder, { recursive: true, force: true });
+    }
+  });
+
+  test("each agent program is listed with its models and effort levels, or as unavailable with the reason, without a run", async () => {
+    const folder = await mkdtemp(path.join(tmpdir(), "deep-dive-picker-"));
+    const app = await App.start(undefined, [
+      new ClaudeCodeConnection(path.join(folder, "no-claude")),
+      new CodexConnection(await writeStandInVariant(folder, STAND_IN_CODEX, "signed-out")),
+      new ClaudeCodeConnection(STAND_IN_CLAUDE),
+    ]);
+    try {
+      assert.deepEqual(await app.json<AgentProgramReport[]>("/api/agent-programs"), [
+        { name: "Claude Code", defaultChoice: CLAUDE_CODE_DEFAULT_CHOICE, models: [], unavailableReason: `not installed: ${path.join(folder, "no-claude")} was not found` },
+        { name: "Codex", defaultChoice: CODEX_DEFAULT_CHOICE, models: [], unavailableReason: 'not signed in: run "codex login" in a terminal' },
+        {
+          name: "Claude Code",
+          defaultChoice: CLAUDE_CODE_DEFAULT_CHOICE,
+          models: [
+            { name: "sonnet", displayName: "Sonnet 5.5", efforts: ["low", "medium", "high"] },
+            { name: "old-model", displayName: "Old model", efforts: [] },
+          ],
+          unavailableReason: null,
+        },
+      ]);
+      assert.deepEqual(await app.json<BoardSummary[]>("/api/boards"), []);
+      // Claude Code's sign-in answer names the account, which the listing does not show.
+      assert.doesNotMatch(JSON.stringify(await app.json("/api/agent-programs")), /example\.com/);
+    } finally {
+      await app.stop();
+      await rm(folder, { recursive: true, force: true });
+    }
+  });
+});
+
+const STAND_IN_CLAUDE = fileURLToPath(new URL("stand-in-claude.ts", import.meta.url));
+const STAND_IN_CODEX = fileURLToPath(new URL("stand-in-codex.ts", import.meta.url));
+
+const standIns: { create: () => AgentProgram; runEnds: [string, string | null][] }[] = [
+  {
+    create: () => new ClaudeCodeConnection(STAND_IN_CLAUDE, { stopGraceMs: 200 }),
+    runEnds: [
+      ["sandbox-off", "The run failed: Claude Code did not report its sandbox as on (sandbox_enabled is false), so the run was refused."],
+      ["error", "The run failed: Claude Code reported an error (error_during_execution): usage limit reached."],
+      ["unread", '"growth.csv" could not be read: the file is empty.'],
+      ["finish", null],
+    ],
+  },
+  {
+    create: () => new CodexConnection(STAND_IN_CODEX, { defaultChoice: { model: "gpt-stand-in", effort: "medium" }, stopGraceMs: 200 }),
+    runEnds: [
+      ["usage-limit", "The run failed: Codex reported an error: You’ve hit your usage limit. Try again at 10:21 PM."],
+      ["unread", '"growth.csv" could not be read: the file is empty.'],
+      ["finish", null],
+    ],
+  },
+];
+for (const standIn of standIns) {
+  const name = standIn.create().name;
+
+  describe(`server with ${name}, played by a stand-in program`, () => {
+    let app: App;
+
+    beforeEach(async () => {
+      app = await App.start(undefined, [standIn.create()]);
+    });
+
+    afterEach(async () => {
+      await app.stop();
+    });
+
+    for (const [scenario, endOfRunMessage] of standIn.runEnds) {
+      test(`a ${name} run that ends with "${scenario}" leaves ${endOfRunMessage === null ? "no end-of-run message" : "its reason in the end-of-run message"}`, async () => {
+        // The stand-in does what this file names; the board's first run, without it, fails.
+        const board = await app.createBoardAndRun(name);
+        await writeFile(path.join(app.boardsFolder, board.id, "stand-in-scenario.txt"), scenario);
+        assert.equal((await app.updateBoard(board.id)).endOfRunMessage, endOfRunMessage);
+      });
+    }
+  });
+}
+
+describe("server with Codex, played by a stand-in program, on a board folder holding skills", () => {
+  for (const folderName of [".agents", ".codex"]) {
+    test(`a Codex run is refused with the reason while the board folder holds "${folderName}", and runs once it is removed`, async () => {
+      const app = await App.start(undefined, [standIns[1]!.create()]);
+      try {
+        const board = await app.createBoardAndRun("Skills");
+        const boardFolder = path.join(app.boardsFolder, board.id);
+        await writeFile(path.join(boardFolder, "stand-in-scenario.txt"), "finish");
+        await mkdir(path.join(boardFolder, folderName, "skills"), { recursive: true });
+        assert.equal(
+          (await app.updateBoard(board.id)).endOfRunMessage,
+          `The run failed: Codex was not started: the board folder holds "${folderName}", from which Codex would load skills as instructions. Remove it to run Codex.`,
+        );
+        await rm(path.join(boardFolder, folderName), { recursive: true });
+        assert.equal((await app.updateBoard(board.id)).endOfRunMessage, null);
+      } finally {
+        await app.stop();
+      }
     });
   }
 });

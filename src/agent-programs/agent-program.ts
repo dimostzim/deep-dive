@@ -2,6 +2,8 @@
 
 export interface AgentModel {
   name: string;
+  /** The name the agent program itself shows for the model. */
+  displayName: string;
   efforts: string[];
 }
 
@@ -33,11 +35,26 @@ export interface AgentRun {
   stop(): Promise<void>;
 }
 
+/** The agent program cannot be run now, such as when it is not installed or not signed in. */
+export class AgentProgramUnavailable extends Error {
+  /** Why, in a few words, as "not signed in: Not logged in". */
+  readonly reason: string;
+
+  constructor(agentProgram: string, reason: string) {
+    super(`${agentProgram} is unavailable: ${reason}`);
+    this.reason = reason;
+  }
+}
+
 export interface AgentProgram {
   name: string;
-  /** The model and effort level a run uses until the user can choose them. */
+  /** The model and effort level of a board that has not chosen any. */
   defaultChoice: ModelChoice;
+  /** Lists the models and effort levels without starting a run; rejects with AgentProgramUnavailable when the agent program cannot be run. */
   listModels(): Promise<AgentModel[]>;
-  /** Starts a fresh session in the board folder; `reportProgress` receives what the agent program says it is doing. */
+  /**
+   * Starts a fresh session in the board folder; `reportProgress` receives what the agent program says it is
+   * doing. Throws, and starts nothing, when the board folder holds files that the agent program would follow as instructions.
+   */
   startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun;
 }

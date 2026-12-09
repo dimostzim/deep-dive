@@ -1,10 +1,11 @@
 import { useState } from "react";
 import type { BoardReport } from "../shared/api.ts";
+import { AgentProgramPicker } from "./AgentProgramPicker.tsx";
 import { sendPrompt } from "./api.ts";
 import { InterestProfile } from "./InterestProfile.tsx";
 import { PromptForm } from "./PromptForm.tsx";
 
-/** The prompt box for the whole board, at the bottom right, and the button beside it that opens the interest profile. */
+/** The prompt box for the whole board, at the bottom right, with the picker on its left and the button that opens the interest profile on its right. */
 export function PromptBox({ board, onBoardSaved }: { board: BoardReport; onBoardSaved: (board: BoardReport) => void }) {
   const [error, setError] = useState<string>();
   const [isProfileOpen, setIsProfileOpen] = useState(false);
@@ -15,6 +16,7 @@ export function PromptBox({ board, onBoardSaved }: { board: BoardReport; onBoard
       <InterestProfile board={board} hidden={!isProfileOpen} onClose={() => setIsProfileOpen(false)} onBoardSaved={onBoardSaved} />
       {error !== undefined && <p className="error">{error}</p>}
       <div className="prompt-row">
+        <AgentProgramPicker board={board} onBoardSaved={onBoardSaved} />
         <PromptForm
           className="prompt-box"
           placeholder={board.run === null ? "Prompt for the board" : "Prompt (waits for the run)"}

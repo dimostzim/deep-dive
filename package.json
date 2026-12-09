@@ -13,7 +13,7 @@
     "start": "node scripts/build.ts && electron .",
     "test": "node --test --test-timeout=30000 \"test/**/*.test.ts\"",
     "typecheck": "tsc --noEmit",
-    "real-run-test": "node test/real-run-claude-code.ts"
+    "real-run-test": "node test/real-run.ts"
   },
   "dependencies": {
     "parse5": "8.1.1",

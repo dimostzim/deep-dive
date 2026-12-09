@@ -6,13 +6,14 @@ import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import { AgentProcess, oneLine, type LineParser, type OutputEvent } from "./agent-process.ts";
-import type { AgentModel, AgentProgram, AgentRun, ModelChoice, RunRequest } from "./agent-program.ts";
+import { AgentProcess, oneLine, parseJson, runShortCommand, type LineParser, type OutputEvent } from "./agent-process.ts";
+import { AgentProgramUnavailable, type AgentModel, type AgentProgram, type AgentRun, type ModelChoice, type RunRequest } from "./agent-program.ts";
 
 export const CLAUDE_CODE_NAME = "Claude Code";
-/** The model and effort level of a run until the user can choose them. */
+/** The model and effort level of a board that has not chosen any. */
 export const CLAUDE_CODE_DEFAULT_CHOICE: ModelChoice = { model: "sonnet", effort: "medium" };
-const LIST_MODELS_TIMEOUT_MS = 60_000;
+/** `claude auth status` and the answer to the initialize request come within about a second. */
+const LIST_MODELS_TIMEOUT_MS = 10_000;
 /** How long a stop waits after SIGTERM before it kills every process of the run. */
 const STOP_GRACE_MS = 3000;
 
@@ -53,6 +54,7 @@ function createSettings() {
 
 interface ClaudeModel {
   value: string;
+  displayName: string;
   supportedEffortLevels?: string[];
 }
 
@@ -76,19 +78,33 @@ export class ClaudeCodeConnection implements AgentProgram {
     this.stopGraceMs = stopGraceMs;
   }
 
-  /** Asks a session that never gets a prompt for its models through the stream-json `initialize` control request. */
+  /**
+   * Asks `claude auth status` whether Claude Code is signed in, then asks a session that never gets a prompt
+   * for its models through the stream-json `initialize` control request.
+   */
   async listModels(): Promise<AgentModel[]> {
+    // Its output names the account, so only its loggedIn field is read. Signed out, it reports
+    // "loggedIn": false and exits with 1 (seen with an empty CLAUDE_CONFIG_DIR); the initialize answer then
+    // still lists models, and its account still names an API provider.
+    const status = await runShortCommand(this.name, this.command, ["auth", "status", "--json"], LIST_MODELS_TIMEOUT_MS);
+    const loggedIn = parseJson(status.stdout)?.loggedIn;
+    if (loggedIn === false) throw this.unavailable('not signed in: run "claude auth login" in a terminal');
+    if (status.exitCode !== 0 || loggedIn !== true) {
+      throw this.unavailable(`claude auth status failed (exit code ${status.exitCode}): ${oneLine(status.stderr)}`);
+    }
     const args = ["-p", ...WITHOUT_USER_SETUP, "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence"];
     const child = spawn(this.command, args, { stdio: ["pipe", "pipe", "pipe"] });
     child.stdin!.on("error", () => {}); // An EPIPE when claude is missing is reported through the child's own error event.
     child.stdin!.write(JSON.stringify({ type: "control_request", request_id: "models", request: { subtype: "initialize" } }) + "\n");
     const answer = await this.readAnswer(child);
     if (answer.subtype !== "success") throw this.unavailable(`initialize failed: ${oneLine(answer)}`);
-    // Seen only signed in, where the account names a subscription; the signed-out answer was not tested.
-    if (!answer.response.account?.subscriptionType && !answer.response.account?.apiProvider) {
-      throw this.unavailable("not signed in: the initialize answer names no account");
-    }
-    return (answer.response.models as ClaudeModel[]).map((model) => ({ name: model.value, efforts: model.supportedEffortLevels ?? [] }));
+    const models = answer.response?.models;
+    if (!Array.isArray(models) || !models.every(isClaudeModel)) throw this.unavailable("the models in the answer to the initialize request could not be read");
+    return models.map((model) => ({
+      name: model.value,
+      displayName: model.displayName,
+      efforts: model.supportedEffortLevels ?? [],
+    }));
   }
 
   startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
@@ -138,7 +154,7 @@ export class ClaudeCodeConnection implements AgentProgram {
     });
     const answered = (async () => {
       for await (const line of createInterface({ input: child.stdout! })) {
-        const message = parseJsonLine(line);
+        const message = parseJson(line);
         if (message?.type === "control_response" && message.response?.request_id === "models") return message.response;
       }
       throw this.unavailable(`${this.command} exited without answering: ${oneLine(stderrTail)}`);
@@ -151,18 +167,18 @@ export class ClaudeCodeConnection implements AgentProgram {
     }
   }
 
-  private unavailable(reason: string): Error {
-    return new Error(`${this.name} is unavailable: ${reason}`);
+  private unavailable(reason: string): AgentProgramUnavailable {
+    return new AgentProgramUnavailable(this.name, reason);
   }
 }
 
-function parseJsonLine(line: string): any {
-  try {
-    return JSON.parse(line);
-  } catch (error) {
-    if (error instanceof SyntaxError) return undefined;
-    throw error;
-  }
+function isClaudeModel(value: unknown): value is ClaudeModel {
+  const model = value as Partial<ClaudeModel> | null;
+  return (
+    typeof model?.value === "string" &&
+    typeof model.displayName === "string" &&
+    (model.supportedEffortLevels === undefined || (Array.isArray(model.supportedEffortLevels) && model.supportedEffortLevels.every((level) => typeof level === "string")))
+  );
 }
 
 /** Turns Claude Code's stream-json lines into progress for the status line and the end of the run. */

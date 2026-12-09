@@ -26,10 +26,10 @@ export interface FakeCard {
 export type FakePause = () => Promise<void>;
 
 export const FAKE_AGENT_PROGRAM_NAME = "fake agent program";
-export const FAKE_MODEL: AgentModel = { name: "fake-model", efforts: ["none"] };
+export const FAKE_MODEL: AgentModel = { name: "fake-model", displayName: "Fake model", efforts: ["none"] };
 
 export class FakeAgentProgram implements AgentProgram {
-  readonly name = FAKE_AGENT_PROGRAM_NAME;
+  readonly name: string;
   readonly defaultChoice: ModelChoice = { model: FAKE_MODEL.name, effort: "none" };
   /** The cards the next run writes. */
   cards: FakeCard[];
@@ -41,9 +41,11 @@ export class FakeAgentProgram implements AgentProgram {
   cardOrder: string[] | undefined;
   readonly pause: FakePause;
 
-  constructor(cards: FakeCard[], pause: FakePause = async () => {}) {
+  /** `name`: another name lets a test have two agent programs. */
+  constructor(cards: FakeCard[], pause: FakePause = async () => {}, name = FAKE_AGENT_PROGRAM_NAME) {
     this.cards = cards;
     this.pause = pause;
+    this.name = name;
   }
 
   async listModels(): Promise<AgentModel[]> {
@@ -54,7 +56,8 @@ export class FakeAgentProgram implements AgentProgram {
    * Rewrites the interest profile by adding each prompt of the log of interactions that is not yet a line
    * of it, a prompt about a card as "<prompt> (about card <card id>)", reports the unread sources, writes
    * every card file and card record, pausing after each, asks to bring back the removed cards it is to
-   * bring back and pauses, then writes the card order. A stop ends the run at once, also during a pause.
+   * bring back and pauses, then writes the card order. A card record names this agent program and the model
+   * of the run, as the run instruction asks. A stop ends the run at once, also during a pause.
    */
   startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
     const { cards, unreadSources, cardsBroughtBack } = this;
@@ -76,7 +79,8 @@ export class FakeAgentProgram implements AgentProgram {
         await writeFile(cardFilePath(request.boardFolder, card.id), card.html);
         if (!(await pauseUntilStopped())) return;
         if (card.record !== undefined) {
-          await writeFile(cardRecordPath(request.boardFolder, card.id), JSON.stringify(card.record, null, 2) + "\n");
+          const record = { ...card.record, agentProgram: this.name, model: request.model };
+          await writeFile(cardRecordPath(request.boardFolder, card.id), JSON.stringify(record, null, 2) + "\n");
         }
         if (!(await pauseUntilStopped())) return;
       }

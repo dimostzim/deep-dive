@@ -142,7 +142,8 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
   useEffect(() => {
     if (!isCardEnlarged) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setEnlargedCardId(undefined);
+      // An Escape that closed something inside the window first, such as the picker's list, leaves the card enlarged.
+      if (event.key === "Escape" && !event.defaultPrevented) setEnlargedCardId(undefined);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);

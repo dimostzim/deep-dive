@@ -2,6 +2,8 @@
 
 import type {
   AddSourcesRequest,
+  AgentProgramChoice,
+  AgentProgramReport,
   BoardReport,
   BoardSummary,
   CardAction,
@@ -29,6 +31,7 @@ export function cardPath(boardId: string, cardId: string): string {
 
 export const writeSettings = (settings: Settings) =>
   requestJson<Settings>("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+export const listAgentPrograms = () => requestJson<AgentProgramReport[]>("/api/agent-programs");
 export const listBoards = () => requestJson<BoardSummary[]>("/api/boards");
 export const createBoard = (request: CreateBoardRequest) =>
   requestJson<BoardReport>("/api/boards", { method: "POST", body: JSON.stringify(request) });
@@ -45,3 +48,5 @@ export const sendPrompt = (boardId: string, prompt: PromptRequest) =>
   requestJson<BoardReport>(`${boardPath(boardId)}/prompts`, { method: "POST", body: JSON.stringify(prompt) });
 export const writeInterestProfile = (boardId: string, text: string) =>
   requestJson<BoardReport>(`${boardPath(boardId)}/interest-profile`, { method: "PUT", body: JSON.stringify({ text }) });
+export const writeAgentProgramChoice = (boardId: string, choice: AgentProgramChoice) =>
+  requestJson<BoardReport>(`${boardPath(boardId)}/agent-program-choice`, { method: "PUT", body: JSON.stringify(choice) });

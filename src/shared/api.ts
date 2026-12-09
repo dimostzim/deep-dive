@@ -1,9 +1,13 @@
 // What the server and the window send each other.
 
+import type { AgentModel, ModelChoice } from "../agent-programs/agent-program.ts";
+
 export type Theme = "dark" | "light";
 
 export interface Settings {
   theme: Theme;
+  /** The choice made last in the picker, on any board; a new board starts with it when its agent program is available. */
+  lastAgentProgramChoice?: AgentProgramChoice;
 }
 
 export interface BoardSummary {
@@ -44,6 +48,8 @@ export interface RunReport {
   progress: string;
   /** One more run was asked for during this run, by a prompt for example; it starts when this run ends. */
   isNextRunWaiting: boolean;
+  /** The agent program, model and effort level this run uses, read from the board as it starts; null until then. */
+  agentProgramChoice: AgentProgramChoice | null;
 }
 
 /** What the user can do to one card; each is written to the board's log of interactions. */
@@ -64,11 +70,35 @@ export interface InterestProfileRequest {
   text: string;
 }
 
+/** The agent program, model and effort level that the runs of a board use. */
+export interface AgentProgramChoice {
+  agentProgram: string;
+  model: string;
+  /** Absent exactly when the model offers no effort level. */
+  effort?: string;
+}
+
+/** An agent program as the picker shows it. */
+export interface AgentProgramReport {
+  name: string;
+  /** Why the agent program cannot be run now, such as "not installed: codex was not found"; null when it can. */
+  unavailableReason: string | null;
+  /** Its models with their effort levels, from low to high; empty when it is unavailable. */
+  models: AgentModel[];
+  /**
+   * Its model and effort level for a new board that starts with this agent program; the picker gives its
+   * effort level to a chosen model that does not offer the board's effort level.
+   */
+  defaultChoice: ModelChoice;
+}
+
 export interface BoardReport {
   id: string;
   name: string;
   /** The text of the interest profile. */
   interestProfile: string;
+  /** What the next run uses; a change during a run counts from the next run. */
+  agentProgramChoice: AgentProgramChoice;
   /** The run that is going on the board, or null when none is. */
   run: RunReport | null;
   /** What the last run reported at its end, such as why it failed or which sources it could not read; null when it reported nothing. */

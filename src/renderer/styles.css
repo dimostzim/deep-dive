@@ -699,7 +699,7 @@ button {
   white-space: nowrap;
 }
 
-/* The prompt box and the interest profile float at the bottom right, over the board. A picker can join the row on the left. */
+/* The picker, the prompt box and the interest profile float at the bottom right, over the board. */
 .prompt-dock {
   position: fixed;
   right: 16px;
@@ -721,13 +721,14 @@ button {
   display: flex;
   align-items: center;
   gap: 6px;
+  max-width: 100%;
 }
 
 .prompt-box {
   display: flex;
   align-items: center;
   width: 320px;
-  max-width: calc(100vw - 72px);
+  min-width: 160px;
   height: 34px;
   padding: 0 3px 0 10px;
   background: var(--surface);
@@ -776,6 +777,7 @@ button {
 
 .profile-button {
   display: grid;
+  flex: none;
   place-items: center;
   width: 34px;
   height: 34px;
@@ -790,6 +792,170 @@ button {
 .profile-button.active {
   border-color: var(--accent);
   color: var(--accent);
+}
+
+/* The picker joins the prompt row on the left of the prompt box; its list opens upwards. */
+.picker {
+  position: relative;
+  min-width: 0;
+  max-width: 240px;
+}
+
+.picker-button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  height: 34px;
+  padding: 0 9px 0 11px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--muted);
+  font-size: 12px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+}
+
+.picker-button:hover,
+.picker-button.active {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.picker-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.picker-button svg {
+  flex: none;
+}
+
+.picker-warning {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: var(--error);
+  color: var(--background);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+/* Opens to the right, over the prompt box, as the picker is the first in the row. */
+.picker-list {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 8px);
+  display: flex;
+  flex-direction: column;
+  width: 300px;
+  max-width: calc(100vw - 32px);
+  /* Below the top bar, above the prompt box. */
+  max-height: calc(100vh - 116px);
+  padding: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.3);
+  font-size: 13px;
+}
+
+/* The models scroll; the effort levels below them stay in view. */
+.picker-models {
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.picker-list section + section {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+
+.picker-list h3 {
+  margin: 6px 8px 3px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.picker-list ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.picker-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 5px 8px;
+  border-radius: 6px;
+  text-align: left;
+}
+
+.picker-option:hover {
+  background: var(--surface-hover);
+}
+
+.picker-option.chosen {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.picker-unavailable {
+  margin: 0 8px 6px;
+  color: var(--error);
+  font-size: 12px;
+}
+
+.picker-list footer {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: none;
+  margin-top: 4px;
+  padding: 8px 4px 2px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+}
+
+.picker-efforts {
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  background: var(--background);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.picker-efforts button {
+  flex: 1;
+  padding: 2px 4px;
+  border-radius: 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.picker-efforts button:hover {
+  color: var(--text);
+}
+
+.picker-efforts button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.picker-list > p {
+  margin: 6px 8px;
+  font-size: 12px;
 }
 
 .interest-profile {

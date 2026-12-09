@@ -29,15 +29,17 @@ a { color: var(--accent); }
 `;
 
 /**
- * The text given to the agent program in every run. It names the agent program and the date, which the
- * app knows; the card record's model is the agent program's own model id, which is more exact than the
- * name the run was started with (Claude Code is started with "sonnet" and runs claude-sonnet-5-5).
+ * The text given to the agent program in every run. It names the agent program, the model the run was
+ * started with and the date, which the app knows; the card record's model is the agent program's own model
+ * id when it knows it, which can be more exact than the name the run was started with (Claude Code is
+ * started with "sonnet" and runs claude-sonnet-5-5).
  * `boardAtStart` and `lastFinishedRun` are what the board held when this run and the last finished run
  * took it (undefined when no run has finished), so that the run is told exactly which lines of the log of
  * interactions and which sources are new, and a long log is read from its new lines.
  */
 export function createRunInstruction(
   agentProgram: string,
+  model: string,
   date: Date,
   boardAtStart: BoardAtRunStart,
   lastFinishedRun: BoardAtRunStart | undefined,
@@ -89,7 +91,7 @@ Decide how many cards to make from the amount of sources and what they hold. The
 A card record is a JSON object. Every card record has:
 - "kind": "extracted" or "insight"
 - "agentProgram": "${agentProgram}"
-- "model": your model id
+- "model": your model id; this run was started with the model "${model}"
 - "date": "${formatDate(date)}"
 - "followUpQuestion": one question the user could ask next about this card
 An extracted card's record also has:

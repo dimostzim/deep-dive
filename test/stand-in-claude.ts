@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Stands in for Claude Code in the tests: prints the stream-json lines Claude Code prints. Asked for its
+// Stands in for Claude Code in the tests: prints the stream-json lines Claude Code prints. It answers
+// `auth status` as Claude Code does; with STAND_IN_VARIANT=signed-out it is signed out. Asked for its
 // models, it answers the initialize request. In a run, what it does is named by the file
 // stand-in-scenario.txt in the working folder when it exists, and otherwise by the instruction; it
 // writes the arguments it was started with to stand-in-call.json in the working folder.
@@ -16,11 +17,17 @@ const result = (isError: boolean, text: string) =>
   print({ type: "result", subtype: isError ? "error_during_execution" : "success", is_error: isError, num_turns: 2, duration_ms: 10, result: text });
 const waitForever = () => setInterval(() => {}, 1000);
 
-if (args.includes("--input-format")) {
+if (args[0] === "auth" && args[1] === "status") {
+  const isSignedOut = process.env.STAND_IN_VARIANT === "signed-out";
+  // Signed in, it names the account, which the app must never show.
+  const account = isSignedOut ? {} : { email: "stand-in-user@example.com", orgName: "stand-in-user@example.com's Organization" };
+  print({ loggedIn: !isSignedOut, authMethod: isSignedOut ? "none" : "claude.ai", apiProvider: "firstParty", ...account });
+  if (isSignedOut) process.exitCode = 1;
+} else if (args.includes("--input-format")) {
   process.stdin.once("data", () => {
     const models = [
-      { value: "sonnet", displayName: "Sonnet", supportedEffortLevels: ["low", "medium", "high"] },
-      { value: "old-model", displayName: "Old model" },
+      { value: "sonnet", resolvedModel: "claude-stand-in", displayName: "Sonnet 5.5", supportedEffortLevels: ["low", "medium", "high"] },
+      { value: "old-model", resolvedModel: "old-model", displayName: "Old model" },
     ];
     print({ type: "control_response", response: { subtype: "success", request_id: "models", response: { account: { subscriptionType: "max" }, models } } });
   });

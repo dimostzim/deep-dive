@@ -2,7 +2,6 @@
 // prints: how its output becomes progress and the end of a run, refusal, and stop.
 
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -10,6 +9,7 @@ import { afterEach, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { AgentRun, RunRequest } from "../src/agent-programs/agent-program.ts";
 import { ClaudeCodeConnection } from "../src/agent-programs/claude-code.ts";
+import { countProcessesRunning, waitUntilGone, waitUntilRunning, writeStandInVariant } from "./stand-in-helpers.ts";
 
 const STAND_IN = fileURLToPath(new URL("stand-in-claude.ts", import.meta.url));
 // Short, so that a stop of a stand-in that ignores SIGTERM does not wait long.
@@ -47,36 +47,22 @@ async function readCall(): Promise<{ args: string[]; temporaryFolder: string }> 
   return JSON.parse(await readFile(path.join(boardFolder, "stand-in-call.json"), "utf8"));
 }
 
-function countProcessesRunning(commandLine: string): number {
-  return execFileSync("ps", ["-A", "-o", "command="], { encoding: "utf8" }).split("\n").filter((row) => row.trim() === commandLine).length;
-}
-
-/** Waits until the command runs, and fails at once when the run ends first. */
-async function waitUntilRunning(commandLine: string, run: AgentRun): Promise<void> {
-  let hasEnded = false;
-  void run.done.finally(() => (hasEnded = true)).catch(() => {});
-  while (countProcessesRunning(commandLine) === 0) {
-    assert.equal(hasEnded, false, `the run ended before ${commandLine} ran`);
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-}
-
-/** Waits up to a second for the command to be gone, as a killed process takes a moment to end. */
-async function waitUntilGone(commandLine: string): Promise<number> {
-  for (let attempt = 0; attempt < 50 && countProcessesRunning(commandLine) > 0; attempt++) await new Promise((resolve) => setTimeout(resolve, 20));
-  return countProcessesRunning(commandLine);
-}
-
-test("the models and effort levels come from Claude Code's answer to the initialize request", async () => {
+test("the models, with Claude Code's own names for them, and their effort levels come from Claude Code's answer to the initialize request", async () => {
   assert.deepEqual(await connection.listModels(), [
-    { name: "sonnet", efforts: ["low", "medium", "high"] },
-    { name: "old-model", efforts: [] },
+    { name: "sonnet", displayName: "Sonnet 5.5", efforts: ["low", "medium", "high"] },
+    { name: "old-model", displayName: "Old model", efforts: [] },
   ]);
+});
+
+test("Claude Code that is not signed in is reported as unavailable, with the reason", async () => {
+  const signedOut = new ClaudeCodeConnection(await writeStandInVariant(boardFolder, STAND_IN, "signed-out"));
+  await assert.rejects(signedOut.listModels(), { reason: 'not signed in: run "claude auth login" in a terminal', message: 'Claude Code is unavailable: not signed in: run "claude auth login" in a terminal' });
 });
 
 test("Claude Code that is not installed is reported as unavailable, with the reason", async () => {
   const missing = new ClaudeCodeConnection(path.join(boardFolder, "no-claude"));
-  await assert.rejects(missing.listModels(), { message: `Claude Code is unavailable: not installed: ${path.join(boardFolder, "no-claude")} was not found` });
+  const reason = `not installed: ${path.join(boardFolder, "no-claude")} was not found`;
+  await assert.rejects(missing.listModels(), { reason, message: `Claude Code is unavailable: ${reason}` });
 });
 
 test("a run starts a fresh session limited to the board folder, reports progress, keeps the output in the run log, and finishes", async () => {

@@ -6,10 +6,12 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { json } from "node:stream/consumers";
-import type { AgentProgram } from "../agent-programs/agent-program.ts";
+import { AgentProgramUnavailable, type AgentProgram } from "../agent-programs/agent-program.ts";
 import {
   CARD_ACTIONS,
   type AddSourcesRequest,
+  type AgentProgramChoice,
+  type AgentProgramReport,
   type BoardReport,
   type CardAction,
   type CardActionRequest,
@@ -18,18 +20,19 @@ import {
   type InterestProfileRequest,
   type PromptRequest,
 } from "../shared/api.ts";
-import { BoardNotFound, BoardStore, InvalidBoardRequest } from "./board-store.ts";
+import { BoardNotFound, BoardStore, InvalidBoardRequest, isAgentProgramChoice } from "./board-store.ts";
 import { addCardBridge, CARD_CONTENT_SECURITY_POLICY } from "./card-page.ts";
 import { writeLineOfOrigin } from "./line-of-origin.ts";
 import { BOARD_CHANGED, RunAlreadyGoing, RunController } from "./run-controller.ts";
-import { InvalidSettings, readSettings, writeSettings } from "./settings-store.ts";
+import { InvalidSettings, SettingsStore } from "./settings-store.ts";
 
 export interface ServerOptions {
   boardsFolder: string;
   settingsFile: string;
   /** Folder holding the built window: index.html, app.js and app.css. */
   rendererFolder: string;
-  agentProgram: AgentProgram;
+  /** The agent programs a board can choose from, in the order the picker lists them; the first one is the default. */
+  agentPrograms: AgentProgram[];
   /** How often the cards, card order and interest profile of a board are checked for changes during a run. */
   cardCheckIntervalMs: number;
   /** Shows the user a source file at a page, outside the window. */
@@ -60,9 +63,12 @@ class RequestError extends Error {
 }
 
 export async function startServer(options: ServerOptions): Promise<RunningServer> {
-  const store = new BoardStore(options.boardsFolder);
+  // A board that has no choice of its own, from before the picker, runs the first agent program with its default.
+  const [firstAgentProgram] = options.agentPrograms;
+  const store = new BoardStore(options.boardsFolder, { agentProgram: firstAgentProgram!.name, ...firstAgentProgram!.defaultChoice });
+  const settings = new SettingsStore(options.settingsFile);
   await store.removeUnfinishedSourceCopies();
-  const runs = new RunController(store, options.agentProgram, options.cardCheckIntervalMs);
+  const runs = new RunController(store, options.agentPrograms, options.cardCheckIntervalMs);
   const server = createServer();
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const host = `127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -87,7 +93,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
 
     if (method === "GET" && url.pathname === "/") {
       const page = await readFile(path.join(options.rendererFolder, "index.html"), "utf8");
-      const { theme } = await readSettings(options.settingsFile);
+      const { theme } = await settings.read();
       response.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": APP_CONTENT_SECURITY_POLICY });
       response.end(page.replace(THEME_PLACEHOLDER, theme));
       return;
@@ -102,12 +108,16 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     if (parts[0] !== "api") throw new RequestError(404, "Not found.");
 
     if (url.pathname === "/api/settings" && method === "PUT") {
-      await writeSettings(options.settingsFile, await readJsonBody(request));
-      return sendJson(response, await readSettings(options.settingsFile));
+      await settings.writeTheme(await readJsonBody(request));
+      return sendJson(response, await settings.read());
     }
+    if (url.pathname === "/api/agent-programs" && method === "GET") return sendJson(response, await reportAgentPrograms(options.agentPrograms));
     if (url.pathname === "/api/boards" && method === "GET") return sendJson(response, await store.listBoards());
     if (url.pathname === "/api/boards" && method === "POST") {
       const boardId = await store.createBoard(parseCreateBoardRequest(await readJsonBody(request)));
+      // None is written when no agent program is available, so that the first run fails with the reason.
+      const newBoardChoice = await runs.chooseForNewBoard((await settings.read()).lastAgentProgramChoice);
+      if (newBoardChoice !== undefined) await store.writeAgentProgramChoice(boardId, newBoardChoice);
       await runs.startRun(boardId, await store.boardFolder(boardId));
       return sendJson(response, await readBoard(boardId), 201);
     }
@@ -149,6 +159,15 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       await store.recordPrompt(boardId, prompt.text, prompt.cardId);
       await runs.requestRun(boardId, await store.boardFolder(boardId));
       return sendJson(response, await readBoard(boardId), 201);
+    }
+    // The picker: the choice counts from the next run that starts, also when a run is going.
+    if (parts.length === 4 && item === "agent-program-choice" && method === "PUT") {
+      const choice = parseAgentProgramChoice(await readJsonBody(request), options.agentPrograms);
+      await store.writeAgentProgramChoice(boardId, choice);
+      // Sent before the settings file is written, so that the board's change is reported also when that write fails.
+      runs.events.emit(BOARD_CHANGED, boardId);
+      await settings.writeLastAgentProgramChoice(choice);
+      return sendJson(response, await readBoard(boardId));
     }
     // A run may read the interest profile at its start and rewrite it at its end, which would lose an edit saved in between.
     if (parts.length === 4 && item === "interest-profile" && method === "PUT") {
@@ -290,6 +309,35 @@ function parsePromptRequest(body: unknown): PromptRequest {
   if (typeof request?.text !== "string") throw new RequestError(400, "A prompt needs text.");
   if (request.cardId !== undefined && typeof request.cardId !== "string") throw new RequestError(400, "The card of a prompt is named by its card id.");
   return { text: request.text, cardId: request.cardId };
+}
+
+/**
+ * Lists each agent program with its models, or with the reason it cannot be run now; no run is started.
+ * An agent program that fails in any way is listed as unavailable, so that the others are still listed.
+ */
+async function reportAgentPrograms(agentPrograms: AgentProgram[]): Promise<AgentProgramReport[]> {
+  return Promise.all(
+    agentPrograms.map(async (agentProgram): Promise<AgentProgramReport> => {
+      const { name, defaultChoice } = agentProgram;
+      try {
+        return { name, defaultChoice, models: await agentProgram.listModels(), unavailableReason: null };
+      } catch (error) {
+        if (error instanceof AgentProgramUnavailable) return { name, defaultChoice, models: [], unavailableReason: error.reason };
+        console.error(`Listing the models of ${name} failed:`, error);
+        const reason = `its models could not be listed: ${error instanceof Error ? error.message : String(error)}`;
+        return { name, defaultChoice, models: [], unavailableReason: reason };
+      }
+    }),
+  );
+}
+
+/** The model and effort level are checked against what the agent program offers when a run starts. */
+function parseAgentProgramChoice(body: unknown, agentPrograms: AgentProgram[]): AgentProgramChoice {
+  const names = agentPrograms.map((agentProgram) => agentProgram.name);
+  if (!isAgentProgramChoice(body) || !names.includes(body.agentProgram)) {
+    throw new RequestError(400, `A choice names one of the agent programs ${names.join(", ")}, a model and, when the model offers effort levels, an effort level.`);
+  }
+  return body;
 }
 
 function parseInterestProfileRequest(body: unknown): InterestProfileRequest {
