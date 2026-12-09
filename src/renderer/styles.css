@@ -45,7 +45,8 @@ pre {
 }
 
 button,
-input {
+input,
+textarea {
   font: inherit;
   color: inherit;
 }
@@ -239,7 +240,8 @@ button {
   display: grid;
   grid-template-columns: repeat(var(--columns), minmax(0, 1fr));
   align-items: start;
-  padding: 20px 24px 48px;
+  /* Room below the last cards, so that they can be scrolled clear of the prompt box. */
+  padding: 20px 24px 96px;
 }
 
 @media (min-width: 760px) {
@@ -416,4 +418,196 @@ button {
 .run-button:disabled {
   opacity: 0.4;
   cursor: default;
+}
+
+.run-waiting {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+/* The prompt box and the interest profile float at the bottom right, over the board. A picker can join the row on the left. */
+.prompt-dock {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  max-width: calc(100vw - 32px);
+}
+
+.prompt-dock > .error {
+  max-width: 360px;
+  font-size: 12px;
+}
+
+.prompt-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.prompt-box {
+  display: flex;
+  align-items: center;
+  width: 320px;
+  max-width: calc(100vw - 72px);
+  height: 34px;
+  padding: 0 3px 0 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+}
+
+.prompt-box:focus-within {
+  border-color: var(--accent);
+}
+
+.prompt-box input {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  background: none;
+  border: none;
+  font-size: 13px;
+}
+
+.prompt-box input:focus {
+  outline: none;
+}
+
+.prompt-box button {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  background: var(--accent-strong);
+  color: #ffffff;
+}
+
+.prompt-box button:hover {
+  background: var(--accent);
+}
+
+.prompt-box button:disabled {
+  background: none;
+  color: var(--muted);
+  cursor: default;
+}
+
+.profile-button {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--muted);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+}
+
+.profile-button:hover,
+.profile-button.active {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.interest-profile {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 440px;
+  max-width: 100%;
+  /* Below the top bar, above the prompt box. */
+  max-height: calc(100vh - 116px);
+  padding: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.3);
+}
+
+.interest-profile[hidden] {
+  display: none;
+}
+
+.interest-profile header,
+.interest-profile footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.interest-profile footer {
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.interest-profile h2 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.interest-profile .close {
+  width: 24px;
+  height: 24px;
+  border-radius: 5px;
+  color: var(--muted);
+  font-size: 16px;
+  line-height: 1;
+}
+
+.interest-profile .close:hover {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.interest-profile textarea {
+  flex-shrink: 1;
+  min-height: 48px;
+  height: min(280px, 45vh);
+  padding: 8px 10px;
+  resize: vertical;
+  background: var(--background);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.interest-profile textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.interest-profile p {
+  margin: 0;
+  font-size: 12px;
+}
+
+.interest-profile .primary {
+  align-self: auto;
+}
+
+.secondary {
+  padding: 7px 14px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.secondary:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
 }

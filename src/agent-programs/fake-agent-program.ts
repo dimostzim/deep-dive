@@ -1,8 +1,8 @@
 // An agent program that writes fixed cards, so that the app and its tests run without a real one.
 
-import { writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { CARD_ORDER_FILE, cardFilePath, cardRecordPath, type CardRecord } from "../server/board-store.ts";
+import { CARD_ORDER_FILE, cardFilePath, cardRecordPath, INTEREST_PROFILE_FILE, readPrompts, type CardRecord } from "../server/board-store.ts";
 import type { AgentModel, AgentProgram, AgentRun, RunRequest } from "./agent-program.ts";
 
 export interface FakeCard {
@@ -34,8 +34,9 @@ export class FakeAgentProgram implements AgentProgram {
   }
 
   /**
-   * Writes every card file and card record, pausing after each, then the card order, which lists all
-   * cards in the given order. A stop ends the run at once, also during a pause.
+   * Rewrites the interest profile by adding each prompt of the log of interactions that is not yet a line
+   * of it, writes every card file and card record, pausing after each, then the card order, which lists
+   * all cards in the given order. A stop ends the run at once, also during a pause.
    */
   startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
     const cards = this.cards;
@@ -47,6 +48,7 @@ export class FakeAgentProgram implements AgentProgram {
       return !stopped;
     };
     const done = (async () => {
+      await rewriteInterestProfile(request.boardFolder, reportProgress);
       for (const card of cards) {
         reportProgress(`Writing card ${card.id}`);
         await writeFile(cardFilePath(request.boardFolder, card.id), card.html);
@@ -70,4 +72,19 @@ export class FakeAgentProgram implements AgentProgram {
       },
     };
   }
+}
+
+async function rewriteInterestProfile(boardFolder: string, reportProgress: (message: string) => void): Promise<void> {
+  const profilePath = path.join(boardFolder, INTEREST_PROFILE_FILE);
+  // A missing interest profile is empty, as the board store reads it.
+  const profile = await readFile(profilePath, "utf8").catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return "";
+    throw error;
+  });
+  const lines = new Set(profile.split("\n"));
+  const newPrompts = [...new Set(await readPrompts(boardFolder))].filter((prompt) => !lines.has(prompt));
+  if (newPrompts.length === 0) return;
+  reportProgress("Rewriting the interest profile");
+  const lineBreak = profile === "" || profile.endsWith("\n") ? "" : "\n";
+  await writeFile(profilePath, profile + lineBreak + newPrompts.map((prompt) => prompt + "\n").join(""));
 }

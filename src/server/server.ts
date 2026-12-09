@@ -7,7 +7,15 @@ import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { json } from "node:stream/consumers";
 import type { AgentProgram } from "../agent-programs/agent-program.ts";
-import { CARD_ACTIONS, type BoardReport, type CardAction, type CardActionRequest, type CreateBoardRequest } from "../shared/api.ts";
+import {
+  CARD_ACTIONS,
+  type BoardReport,
+  type CardAction,
+  type CardActionRequest,
+  type CreateBoardRequest,
+  type InterestProfileRequest,
+  type PromptRequest,
+} from "../shared/api.ts";
 import { BoardNotFound, BoardStore, InvalidBoardRequest } from "./board-store.ts";
 import { addCardBridge, CARD_CONTENT_SECURITY_POLICY } from "./card-page.ts";
 import { BOARD_CHANGED, RunAlreadyGoing, RunController } from "./run-controller.ts";
@@ -19,7 +27,7 @@ export interface ServerOptions {
   /** Folder holding the built window: index.html, app.js and app.css. */
   rendererFolder: string;
   agentProgram: AgentProgram;
-  /** How often the cards of a board are checked for changes during a run. */
+  /** How often the cards, card order and interest profile of a board are checked for changes during a run. */
   cardCheckIntervalMs: number;
 }
 
@@ -113,6 +121,19 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     if (parts.length === 4 && item === "run" && method === "DELETE") {
       await store.boardFolder(boardId);
       await runs.stopRun(boardId);
+      return sendJson(response, await readBoard(boardId));
+    }
+    // A prompt for the whole board starts a run, or waits until the run that is going ends.
+    if (parts.length === 4 && item === "prompts" && method === "POST") {
+      await store.recordPrompt(boardId, parsePromptRequest(await readJsonBody(request)).text);
+      await runs.requestRun(boardId, await store.boardFolder(boardId));
+      return sendJson(response, await readBoard(boardId), 201);
+    }
+    // A run may read the interest profile at its start and rewrite it at its end, which would lose an edit saved in between.
+    if (parts.length === 4 && item === "interest-profile" && method === "PUT") {
+      if (runs.isRunning(boardId)) throw new RunAlreadyGoing("The interest profile can be saved when the run has ended.");
+      await store.writeInterestProfile(boardId, parseInterestProfileRequest(await readJsonBody(request)).text);
+      runs.events.emit(BOARD_CHANGED, boardId);
       return sendJson(response, await readBoard(boardId));
     }
     if (method !== "GET") throw new RequestError(404, "Not found.");
@@ -223,6 +244,18 @@ function parseCardActionRequest(body: unknown): CardActionRequest {
   const action = (body as Partial<CardActionRequest> | null)?.action;
   if (!CARD_ACTIONS.includes(action as CardAction)) throw new RequestError(400, `A card action is one of: ${CARD_ACTIONS.join(", ")}.`);
   return { action: action as CardAction };
+}
+
+function parsePromptRequest(body: unknown): PromptRequest {
+  const text = (body as Partial<PromptRequest> | null)?.text;
+  if (typeof text !== "string") throw new RequestError(400, "A prompt needs text.");
+  return { text };
+}
+
+function parseInterestProfileRequest(body: unknown): InterestProfileRequest {
+  const text = (body as Partial<InterestProfileRequest> | null)?.text;
+  if (typeof text !== "string") throw new RequestError(400, "An interest profile needs text.");
+  return { text };
 }
 
 function errorStatus(error: unknown): number {

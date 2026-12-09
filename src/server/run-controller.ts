@@ -4,7 +4,7 @@
 import { EventEmitter } from "node:events";
 import type { AgentProgram, AgentRun } from "../agent-programs/agent-program.ts";
 import type { RunReport } from "../shared/api.ts";
-import { watchCards, writeCardsBeforeRun } from "./board-store.ts";
+import { watchRunFiles, writeCardsBeforeRun } from "./board-store.ts";
 import { RUN_INSTRUCTION } from "./run-instruction.ts";
 
 export const BOARD_CHANGED = "board-changed";
@@ -21,14 +21,17 @@ interface BoardRun {
 
 export class RunController {
   readonly agentProgram: AgentProgram;
-  /** How often the cards of a board are checked for changes during a run. */
+  /** How often the cards, card order and interest profile of a board are checked for changes during a run. */
   readonly cardCheckIntervalMs: number;
   /**
-   * Emits BOARD_CHANGED with the board id when a run starts, reports progress, changes the cards or
-   * ends; the server also emits it when the user acts on a card.
+   * Emits BOARD_CHANGED with the board id when a run starts, reports progress, changes the cards or the
+   * interest profile, gets a run waiting after it, or ends; the server also emits it when the user acts
+   * on a card or saves the interest profile.
    */
   readonly events = new EventEmitter();
   private readonly runs = new Map<string, BoardRun>();
+  /** Set once the runs are being stopped for good; no run starts after that. */
+  private isClosing = false;
 
   constructor(agentProgram: AgentProgram, cardCheckIntervalMs: number) {
     this.agentProgram = agentProgram;
@@ -47,13 +50,26 @@ export class RunController {
   }
 
   /**
+   * Starts a run, or, when a run is going on the board, has one more run start when that run ends, also
+   * when it was stopped or failed. Every request during one run leads to that one waiting run; what the
+   * waiting run is for, such as a prompt, is already in the board folder when it starts.
+   */
+  async requestRun(boardId: string, boardFolder: string): Promise<void> {
+    const run = this.runs.get(boardId);
+    if (run === undefined) return this.startRun(boardId, boardFolder);
+    run.report.isNextRunWaiting = true;
+    this.events.emit(BOARD_CHANGED, boardId);
+  }
+
+  /**
    * Starts a run with no time limit. Resolves once the cards made before the run are recorded, so that
    * the board read afterwards shows them as no longer New; rejects, and starts no run, when that fails.
    */
   async startRun(boardId: string, boardFolder: string): Promise<void> {
+    if (this.isClosing) throw new Error(`No run starts on board "${boardId}": the runs are being stopped for good.`);
     // The board is taken at once, so that a second start is refused while the first one gets ready.
     if (this.isRunning(boardId)) throw new RunAlreadyGoing(`A run is already going on board "${boardId}".`);
-    const report: RunReport = { startedAt: new Date().toISOString(), progress: FIRST_PROGRESS };
+    const report: RunReport = { startedAt: new Date().toISOString(), progress: FIRST_PROGRESS, isNextRunWaiting: false };
     const emitBoardChanged = () => this.events.emit(BOARD_CHANGED, boardId);
     const reportProgress = (message: string) => {
       report.progress = message;
@@ -62,16 +78,19 @@ export class RunController {
     const cardsBeforeWritten = writeCardsBeforeRun(boardFolder);
     let stopWatching = () => {};
     const agentRun = cardsBeforeWritten.then(() => {
-      stopWatching = watchCards(boardFolder, this.cardCheckIntervalMs, emitBoardChanged);
+      stopWatching = watchRunFiles(boardFolder, this.cardCheckIntervalMs, emitBoardChanged);
       return this.startAgentRun(boardFolder, reportProgress);
     });
     const ended = agentRun
       .then((run) => run.done)
       .catch((error: unknown) => console.error(`The run on board "${boardId}" failed:`, error))
-      .finally(() => {
+      .finally(async () => {
         stopWatching();
         this.runs.delete(boardId);
-        emitBoardChanged();
+        // The waiting run takes the board at once and reports it once the cards before it are recorded.
+        // One that fails to start is reported where it ends, as every run is.
+        if (report.isNextRunWaiting && !this.isClosing) await this.startRun(boardId, boardFolder).catch(() => {});
+        else emitBoardChanged();
       });
     this.runs.set(boardId, { report, agentRun, ended });
     await cardsBeforeWritten;
@@ -84,8 +103,9 @@ export class RunController {
     if (run !== undefined) await stopBoardRun(run);
   }
 
-  /** Stops every run that is going and waits until each has ended. */
+  /** Stops every run that is going and waits until each has ended; no run starts from now on, also no waiting run. */
   async stopRuns(): Promise<void> {
+    this.isClosing = true;
     await Promise.all([...this.runs.values()].map(stopBoardRun));
   }
 

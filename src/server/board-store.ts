@@ -33,11 +33,18 @@ interface BoardFile {
   createdAt: string;
 }
 
-/** One line of the log of interactions. */
+/** A line of the log of interactions about one card. */
 interface CardInteraction {
   time: string;
   action: CardAction;
   cardId: string;
+}
+
+/** A line of the log of interactions holding a prompt the user sent for the whole board. */
+interface PromptInteraction {
+  time: string;
+  action: "prompt";
+  text: string;
 }
 
 interface CardRecordBase {
@@ -74,10 +81,10 @@ export async function writeCardsBeforeRun(boardFolder: string): Promise<void> {
 }
 
 /**
- * Checks the card files, card records and card order every `intervalMs`, and calls `onChange` at the
- * first check and whenever they changed since the last one, until the returned function is called.
+ * Checks the card files, card records, card order and interest profile every `intervalMs`, and calls
+ * `onChange` at the first check and whenever they changed since the last one, until the returned function is called.
  */
-export function watchCards(boardFolder: string, intervalMs: number, onChange: () => void): () => void {
+export function watchRunFiles(boardFolder: string, intervalMs: number, onChange: () => void): () => void {
   // File events on the Mac now and then brought no event for a finished card record; checking
   // sizes and change times does not miss one.
   let isWatching = true;
@@ -87,7 +94,7 @@ export function watchCards(boardFolder: string, intervalMs: number, onChange: ()
     if (isChecking) return;
     isChecking = true;
     try {
-      const state = await readCardsState(boardFolder);
+      const state = await readRunFilesState(boardFolder);
       if (isWatching && state !== lastState) onChange();
       lastState = state;
     } finally {
@@ -95,12 +102,20 @@ export function watchCards(boardFolder: string, intervalMs: number, onChange: ()
     }
   };
   const timer = setInterval(() => {
-    check().catch((error: unknown) => console.error(`Checking the cards in "${boardFolder}" failed:`, error));
+    check().catch((error: unknown) => console.error(`Checking the files of the run in "${boardFolder}" failed:`, error));
   }, intervalMs);
   return () => {
     isWatching = false;
     clearInterval(timer);
   };
+}
+
+/** Returns the text of every prompt in the board's log of interactions, oldest first; lines that are not JSON objects are left out. */
+export async function readPrompts(boardFolder: string): Promise<string[]> {
+  return (await readInteractionLog(boardFolder))
+    .split("\n")
+    .map(parseJson)
+    .flatMap((interaction) => (isJsonObject(interaction) && interaction.action === "prompt" && typeof interaction.text === "string" ? [interaction.text] : []));
 }
 
 export class BoardStore {
@@ -171,7 +186,9 @@ export class BoardStore {
     const boardFolder = await this.boardFolder(boardId);
     const board = await readBoardFile(boardFolder);
     if (board === undefined) throw new BoardNotFound(`The ${BOARD_FILE} of board "${boardId}" cannot be read.`);
-    return { id: boardId, name: board.name, run, cards: await readShownCards(boardFolder) };
+    // An agent program may delete the interest profile before it writes it again; until then it is empty.
+    const interestProfile = (await readTextFile(path.join(boardFolder, INTEREST_PROFILE_FILE))) ?? "";
+    return { id: boardId, name: board.name, interestProfile, run, cards: await readShownCards(boardFolder) };
   }
 
   /** Returns the HTML of a card that is shown; a card that is not shown is not served. */
@@ -189,7 +206,7 @@ export class BoardStore {
    */
   async recordCardAction(boardId: string, cardId: string, action: CardAction): Promise<void> {
     const boardFolder = await this.boardFolder(boardId);
-    const recorded = this.recording.then(async () => {
+    return this.recordInOrder(async () => {
       const removedCardIds = await readRemovedCards(boardFolder);
       if ((await readShownCard(boardFolder, cardId, removedCardIds)) === undefined) {
         throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
@@ -204,11 +221,31 @@ export class BoardStore {
       if (changesNothing) return;
 
       const interaction: CardInteraction = { time: new Date().toISOString(), action, cardId };
-      // A last line without a line break, from an interrupted write or an edit by hand, keeps its own line.
-      const lineBreak = logText === "" || logText.endsWith("\n") ? "" : "\n";
-      await appendFile(path.join(boardFolder, INTERACTION_LOG_FILE), lineBreak + JSON.stringify(interaction) + "\n");
+      await appendToInteractionLog(boardFolder, logText, interaction);
       if (action === "thumbs-down") await writeRemovedCards(boardFolder, [...removedCardIds, cardId]);
     });
+  }
+
+  /** Writes a prompt for the whole board to the board's log of interactions at once. */
+  async recordPrompt(boardId: string, text: string): Promise<void> {
+    const promptText = text.trim();
+    if (promptText === "") throw new InvalidBoardRequest("A prompt needs text.");
+    const boardFolder = await this.boardFolder(boardId);
+    return this.recordInOrder(async () => {
+      const interaction: PromptInteraction = { time: new Date().toISOString(), action: "prompt", text: promptText };
+      await appendToInteractionLog(boardFolder, await readInteractionLog(boardFolder), interaction);
+    });
+  }
+
+  /** Replaces the interest profile with the user's edit, after the actions sent before it. */
+  async writeInterestProfile(boardId: string, text: string): Promise<void> {
+    const boardFolder = await this.boardFolder(boardId);
+    return this.recordInOrder(() => writeFileWhole(path.join(boardFolder, INTEREST_PROFILE_FILE), text));
+  }
+
+  /** Records an action of the user after the actions sent before it. */
+  private recordInOrder(record: () => Promise<void>): Promise<void> {
+    const recorded = this.recording.then(record);
     // A refused action has already been reported to its caller and does not hold up the next one.
     this.recording = recorded.catch(() => {});
     return recorded;
@@ -299,11 +336,15 @@ async function readShownCard(
   return { width, html };
 }
 
-/** Returns the size and change time of the card order and of every file in the cards folder, as one text. */
-async function readCardsState(boardFolder: string): Promise<string> {
+/** Returns the size and change time of the card order, the interest profile and every file in the cards folder, as one text. */
+async function readRunFilesState(boardFolder: string): Promise<string> {
   const cardsFolder = path.join(boardFolder, CARDS_FOLDER);
   const cardFileNames = (await readdir(cardsFolder)).sort();
-  const filePaths = [path.join(boardFolder, CARD_ORDER_FILE), ...cardFileNames.map((name) => path.join(cardsFolder, name))];
+  const filePaths = [
+    path.join(boardFolder, CARD_ORDER_FILE),
+    path.join(boardFolder, INTEREST_PROFILE_FILE),
+    ...cardFileNames.map((name) => path.join(cardsFolder, name)),
+  ];
   const fileStates = await Promise.all(
     filePaths.map(async (filePath) => {
       try {
@@ -354,6 +395,13 @@ async function writeFileWhole(filePath: string, text: string): Promise<void> {
 
 async function readInteractionLog(boardFolder: string): Promise<string> {
   return (await readTextFile(path.join(boardFolder, INTERACTION_LOG_FILE))) ?? "";
+}
+
+/** Appends one line to the log of interactions, whose text now is `logText`. */
+async function appendToInteractionLog(boardFolder: string, logText: string, interaction: CardInteraction | PromptInteraction): Promise<void> {
+  // A last line without a line break, from an interrupted write or an edit by hand, keeps its own line.
+  const lineBreak = logText === "" || logText.endsWith("\n") ? "" : "\n";
+  await appendFile(path.join(boardFolder, INTERACTION_LOG_FILE), lineBreak + JSON.stringify(interaction) + "\n");
 }
 
 /**

@@ -30,9 +30,9 @@ The user asked on 2026-12-08 to stop all agents when about 3% of Claude's 5-hour
 | 02 A board filled by a fake agent program | none | done, merged into `main` on 2026-12-08 after two review rounds |
 | 03 Thumbs up, thumbs down and pin | 02 | done, merged into `main` on 2026-12-08 after two review rounds |
 | 04 What the user sees during a run | 02 | done, merged into `main` on 2026-12-08 after two review rounds |
-| 05 Prompt box and interest profile | 04 | built (head `e3421aa`); in review round 1 of 2 since 00:52 on 2026-12-09; worktree `/Users/nucleotaid/.t3/worktrees/deep-dive/t3-3f8271fa-30ebdc3420e33236` |
-| 06 Enlarged card | 05 | blocked |
-| 07 Adding sources to an existing board | 04 | built (head `76950a2`, on `main` at `c2d9878`; must be rebased after ticket 05 is merged, keeping ticket 05's run-request code); in review round 1 of 2 since 01:05 on 2026-12-09; worktree `/Users/nucleotaid/.t3/worktrees/deep-dive/t3-2b0d11b0-cee830153ca22952` |
+| 05 Prompt box and interest profile | 04 | done, merged into `main` on 2026-12-09 after two review rounds |
+| 06 Enlarged card | 05 | being built since 2026-12-09, branch `ticket/06-enlarged-card` |
+| 07 Adding sources to an existing board | 04 | review round 1 gave 6 must-fix and 5 optional findings; being fixed since 2026-12-09 (task `node:delegated-task:command%3Amcp%3A4dd62294-2be6-4493-87d2-251b9f13a853%3Athread-send%3Adeepdive-t07-feedback-r1`); must be rebased onto ticket 05 once that is merged, and review round 2 is done only after that rebase; worktree `/Users/nucleotaid/.t3/worktrees/deep-dive/t3-2b0d11b0-cee830153ca22952` |
 | 08 A real run with Claude Code | 01, 02 | being built since 2026-12-09, branch `ticket/08-a-real-run-with-claude-code` |
 | 09 Computed cards and the board's conda environment | 08 | blocked |
 | 10 Suggestion cards | 09 | blocked |
@@ -59,6 +59,7 @@ The user asked on 2026-12-08 to stop all agents when about 3% of Claude's 5-hour
 - Ticket 07, implementing subagent: task `node:delegated-task:command%3Amcp%3A98ab1315-bf38-4ed4-84eb-5a39b0f8a211%3Adelegate-task%3Adeepdive-ticket-07-impl`, thread `thread:delegated-task:command%3Amcp%3A98ab1315-bf38-4ed4-84eb-5a39b0f8a211%3Adelegate-task%3Adeepdive-ticket-07-impl`
 - Ticket 05, reviewers: Neon `thread:mcp:4dd62294-2be6-4493-87d2-251b9f13a853:deepdive-ticket-05-duo-r1:0`, Fable `thread:mcp:4dd62294-2be6-4493-87d2-251b9f13a853:deepdive-ticket-05-duo-r1:1`
 - Ticket 07, reviewers: Neon `thread:mcp:4dd62294-2be6-4493-87d2-251b9f13a853:deepdive-ticket-07-duo-r1:0`, Fable `thread:mcp:4dd62294-2be6-4493-87d2-251b9f13a853:deepdive-ticket-07-duo-r1:1`
+- Ticket 08, implementing subagent: task `node:delegated-task:command%3Amcp%3A4dd62294-2be6-4493-87d2-251b9f13a853%3Adelegate-task%3Adeepdive-ticket-08-impl`, thread `thread:delegated-task:command%3Amcp%3A4dd62294-2be6-4493-87d2-251b9f13a853%3Adelegate-task%3Adeepdive-ticket-08-impl`
 - Models: implementing subagents `claudeAgent` / `claude-opus-5-5` / effort high; reviewers `antigravity` / `gemini-4-neon` / thought_level high and `claudeAgent` / `claude-fable-5-2` / effort high.
 
 ## Decisions
@@ -83,6 +84,8 @@ The user asked on 2026-12-08 to stop all agents when about 3% of Claude's 5-hour
 - Claude Code's shell keeps write access to `/private/tmp/claude-501` in v1, which is stated as a limit. Reason: closing it makes every shell command end with exit code 1, which would break computed cards. The ticket 01 subagent recommended this; the orchestrator accepted it on 2026-12-08.
 - Codex still loads the user's `~/.codex/AGENTS.md` and skills in a run; this is a known limit of v1. Reason: the only way around it handles the user's credential file. The ticket 01 subagent recommended this; the orchestrator accepted it on 2026-12-08.
 - Known limit from ticket 01: a process that the agent program starts in a session of its own survives "Stop" in all three agent programs.
+- A run reports the sources it could not read by writing `unread-sources.json` in the board folder, which the run instruction names; the shared interface to an agent program stays at four operations. A run that starts as the waiting run keeps what the run before it said about unread sources. Both reviewers of ticket 07 asked for this; the orchestrator accepted it on 2026-12-09 and told ticket 08.
+- The interest profile cannot be saved while a run is going; the edit stays in the box until the run has ended. Reason: a run reads the interest profile at its start and writes it at its end, so a save in between would be lost without notice. Both reviewers of ticket 05 asked for this on 2026-12-09.
 - No pull requests are opened. Reason: the user asked for commits and pushes, not for pull requests.
 - The implementing subagents skip the `code-review` step of the `implement` skill. Reason: the user set the review to be the duo of two reviewers.
 - The duo for round 2 of a ticket uses the same two reviewer threads as round 1. Reason: the reviewers already hold the context of round 1.

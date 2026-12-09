@@ -92,6 +92,17 @@ class Pauses {
   }
 }
 
+/** Counts the runs the fake agent program starts from now on. */
+function countRuns(agentProgram: FakeAgentProgram): () => number {
+  let runCount = 0;
+  const startRun = agentProgram.startRun.bind(agentProgram);
+  agentProgram.startRun = (...args) => {
+    runCount++;
+    return startRun(...args);
+  };
+  return () => runCount;
+}
+
 class App {
   readonly folder: string;
   readonly boardsFolder: string;
@@ -222,6 +233,20 @@ class App {
     return this.json<BoardReport>(`/api/boards/${encodeURIComponent(boardId)}/run`, { method: "DELETE" });
   }
 
+  /** Sends a prompt from the prompt box. */
+  sendPrompt(boardId: string, text: unknown): Promise<Response> {
+    return this.request(`/api/boards/${encodeURIComponent(boardId)}/prompts`, { method: "POST", body: JSON.stringify({ text }) });
+  }
+
+  /** Saves the user's edit of the interest profile. */
+  writeInterestProfile(boardId: string, text: unknown): Promise<Response> {
+    return this.request(`/api/boards/${encodeURIComponent(boardId)}/interest-profile`, { method: "PUT", body: JSON.stringify({ text }) });
+  }
+
+  readInterestProfile(boardId: string): Promise<string> {
+    return readFile(path.join(this.boardsFolder, boardId, "interest-profile.md"), "utf8");
+  }
+
   sendCardAction(boardId: string, cardId: string, action: CardAction): Promise<Response> {
     const urlPath = `/api/boards/${encodeURIComponent(boardId)}/cards/${encodeURIComponent(cardId)}/actions`;
     return this.request(urlPath, { method: "POST", body: JSON.stringify({ action }) });
@@ -238,7 +263,7 @@ class App {
     return path.join(this.boardsFolder, boardId, "interaction-log.jsonl");
   }
 
-  async readInteractionLog(boardId: string): Promise<{ time: string; action: string; cardId: string }[]> {
+  async readInteractionLog(boardId: string): Promise<{ time: string; action: string; cardId?: string; text?: string }[]> {
     const logText = await readFile(this.interactionLogPath(boardId), "utf8");
     return logText.trimEnd().split("\n").map((line) => JSON.parse(line));
   }
@@ -615,6 +640,60 @@ describe("server with the fake agent program", () => {
     await rm(path.join(app.boardsFolder, board.id, "cards-before-last-run.json"));
     assert.deepEqual((await app.readBoard(board.id)).cards, NOT_NEW_CARDS);
   });
+
+  test("a prompt is written to the log of interactions at once and starts a run, which rewrites the interest profile", async () => {
+    const board = await app.createBoardAndRun("Prompt");
+    const before = new Date().toISOString();
+    const response = await app.sendPrompt(board.id, "  why is strain C slow?  ");
+    assert.equal(response.status, 201);
+    const started = (await response.json()) as BoardReport;
+    assert.equal(started.run?.isNextRunWaiting, false);
+    const log = await app.readInteractionLog(board.id);
+    assert.deepEqual(log.map((entry) => [entry.action, entry.text]), [["prompt", "why is strain C slow?"]]);
+    assert.ok(log[0]!.time >= before);
+
+    const ended = await app.waitForRunEnd(board.id);
+    assert.equal(ended.interestProfile, "why is strain C slow?\n");
+    assert.equal(await app.readInterestProfile(board.id), ended.interestProfile);
+    assert.deepEqual(ended.cards, NOT_NEW_CARDS);
+  });
+
+  test("a prompt without text, or for a board that does not exist, is refused and starts no run", async () => {
+    const board = await app.createBoardAndRun("Refused prompt");
+    for (const text of ["  ", undefined, 3]) {
+      assert.equal((await app.sendPrompt(board.id, text)).status, 400, JSON.stringify(text));
+    }
+    assert.equal((await app.sendPrompt("missing", "why?")).status, 404);
+    assert.deepEqual(await app.readBoard(board.id), board);
+    assert.ok(!(await readdir(path.join(app.boardsFolder, board.id))).includes("interaction-log.jsonl"));
+  });
+
+  test("edits of the interest profile sent together are all saved, one after another", async () => {
+    const board = await app.createBoardAndRun("Saves");
+    const texts = ["one\n", "two\n", "three\n", "four\n", "five\n"];
+    const responses = await Promise.all(texts.map((text) => app.writeInterestProfile(board.id, text)));
+    assert.deepEqual(responses.map((response) => response.status), texts.map(() => 200));
+    assert.ok(texts.includes(await app.readInterestProfile(board.id)));
+  });
+
+  test("an edit of the interest profile is saved to the board folder at once, kept after a restart, and kept by a later run", async () => {
+    const board = await app.createBoardAndRun("Edit");
+    const text = "growth on glucose\nnot the lag phase";
+    const response = await app.writeInterestProfile(board.id, text);
+    assert.equal(response.status, 200);
+    assert.equal(((await response.json()) as BoardReport).interestProfile, text);
+    assert.equal(await app.readInterestProfile(board.id), text);
+    await app.restart();
+    assert.equal((await app.readBoard(board.id)).interestProfile, text);
+
+    // The fake agent program rewrites the interest profile by adding the prompts it does not hold yet.
+    assert.equal((await app.sendPrompt(board.id, "compare strains")).status, 201);
+    assert.equal((await app.waitForRunEnd(board.id)).interestProfile, text + "\ncompare strains\n");
+
+    assert.equal((await app.writeInterestProfile(board.id, 1)).status, 400);
+    assert.equal((await app.writeInterestProfile("missing", "x")).status, 404);
+    assert.equal(await app.readInterestProfile(board.id), text + "\ncompare strains\n");
+  });
 });
 
 describe("server with a fake agent program that pauses", () => {
@@ -735,5 +814,99 @@ describe("server with a fake agent program that pauses", () => {
     pauses.letGo();
     assert.deepEqual((await app.waitForRunEnd(created.id)).cards, NOT_NEW_CARDS);
     assert.equal((await app.startRun("No such board")).status, 404);
+  });
+
+  test("prompts sent during a run are written at once and wait, and start one run when the current run ends, which reads them all", async () => {
+    const runCount = countRuns(app.agentProgram);
+    const created = await createHeldBoard("Waiting");
+    for (const text of ["first prompt", "second prompt"]) {
+      const response = await app.sendPrompt(created.id, text);
+      assert.equal(response.status, 201);
+      const board = (await response.json()) as BoardReport;
+      assert.deepEqual(board.run, { ...created.run, progress: "Writing card wide-table", isNextRunWaiting: true });
+    }
+    assert.deepEqual((await app.readInteractionLog(created.id)).map((entry) => entry.text), ["first prompt", "second prompt"]);
+    assert.equal((await app.startRun(created.id)).status, 409);
+    assert.equal(runCount(), 1);
+
+    // Past the 8 pauses of the first run, to the first pause of the waiting run.
+    const events = app.readBoardEvents(created.id);
+    await pauses.goOn(8);
+    const rewritten = await app.waitForBoard(events, (board) => board.interestProfile === "first prompt\nsecond prompt\n");
+    await events.return(undefined);
+    assert.equal(runCount(), 2);
+    assert.equal(rewritten.run?.isNextRunWaiting, false);
+    pauses.letGo();
+    assert.equal((await app.waitForRunEnd(created.id)).run, null);
+    assert.equal(runCount(), 2);
+  });
+
+  for (const ending of ["is stopped", "fails"] as const) {
+    test(`a prompt sent during a run starts its own run when the current run ${ending}`, async () => {
+      const runCount = countRuns(app.agentProgram);
+      // A card id with a folder in it makes the fake agent program fail when it writes that card file.
+      if (ending === "fails") app.agentProgram.cards = [CARDS[2]!, card("missing-folder/card", "")];
+      const created = await createHeldBoard(`Waiting ${ending}`);
+      app.agentProgram.cards = CARDS;
+      // Past the card record of "wide-table", which this run makes New.
+      if (ending === "is stopped") await pauses.goOn();
+      assert.equal((await app.sendPrompt(created.id, "a prompt")).status, 201);
+      if (ending === "is stopped") {
+        // The waiting run has started, and recorded the cards before it, by the time Stop is answered.
+        const stopped = await app.stopRun(created.id);
+        assert.equal(stopped.run?.isNextRunWaiting, false);
+        assert.deepEqual(stopped.cards, [{ ...SHOWN_CARDS[0], isNew: false }]);
+      }
+      pauses.letGo();
+      const ended = await app.waitForRunEnd(created.id);
+      assert.equal(runCount(), 2);
+      assert.equal(ended.interestProfile, "a prompt\n");
+      assert.deepEqual(ended.cards.map((c) => c.id), SHOWN_CARDS.map((c) => c.id));
+    });
+  }
+
+  test("an edit of the interest profile is refused during a run, leaves the interest profile as it was, and is saved after the run", async () => {
+    const created = await createHeldBoard("Edit during a run");
+    const before = await app.readInterestProfile(created.id);
+    assert.equal((await app.writeInterestProfile(created.id, "the user's correction\n")).status, 409);
+    assert.equal(await app.readInterestProfile(created.id), before);
+    pauses.letGo();
+    await app.waitForRunEnd(created.id);
+    assert.equal((await app.writeInterestProfile(created.id, "the user's correction\n")).status, 200);
+    assert.equal(await app.readInterestProfile(created.id), "the user's correction\n");
+  });
+
+  test("a prompt sent while the app closes starts no run after the runs are stopped", async () => {
+    let runCount = 0;
+    let releaseStop = () => {};
+    const stopHeld = new Promise<void>((resolve) => (releaseStop = resolve));
+    const startRun = app.agentProgram.startRun.bind(app.agentProgram);
+    // Each run takes until the test lets it stop, as a real agent program takes a while to end.
+    app.agentProgram.startRun = (...args) => {
+      runCount++;
+      const run = startRun(...args);
+      return { done: run.done, stop: () => stopHeld.then(() => run.stop()) };
+    };
+    const created = await createHeldBoard("Closing");
+    const closing = app.server!.close();
+    assert.equal((await app.sendPrompt(created.id, "a prompt")).status, 201);
+    releaseStop();
+    await closing;
+    app.server = undefined;
+    assert.equal(runCount, 1);
+  });
+
+  test("the board's event stream reports the interest profile when a run rewrites it", async () => {
+    const created = await createHeldBoard("Rewritten");
+    const events = app.readBoardEvents(created.id);
+    assert.deepEqual((await events.next()).value?.cards, []);
+    // Only the card check brings the first card, so the check has seen the files of the run by then.
+    await pauses.goOn();
+    await app.waitForBoard(events, (board) => board.cards.length > 0);
+    // As an agent program does, while no card changes.
+    await writeFile(path.join(app.boardsFolder, created.id, "interest-profile.md"), "rewritten by the run\n");
+    const rewritten = await app.waitForBoard(events, (board) => board.interestProfile === "rewritten by the run\n");
+    assert.notEqual(rewritten.run, null);
+    await events.return(undefined);
   });
 });

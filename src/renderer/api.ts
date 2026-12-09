@@ -25,3 +25,7 @@ export const sendCardAction = (boardId: string, cardId: string, action: CardActi
     method: "POST",
     body: JSON.stringify({ action }),
   });
+export const sendPrompt = (boardId: string, text: string) =>
+  requestJson<BoardReport>(`${boardPath(boardId)}/prompts`, { method: "POST", body: JSON.stringify({ text }) });
+export const writeInterestProfile = (boardId: string, text: string) =>
+  requestJson<BoardReport>(`${boardPath(boardId)}/interest-profile`, { method: "PUT", body: JSON.stringify({ text }) });

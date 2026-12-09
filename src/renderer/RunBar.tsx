@@ -2,7 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import type { BoardReport } from "../shared/api.ts";
 import { startRun, stopRun } from "./api.ts";
 
-/** During a run: what the agent program is doing, the elapsed time and "Stop". Otherwise: "Update board". */
+/**
+ * During a run: what the agent program is doing, the elapsed time, whether a next run waits, and "Stop".
+ * Otherwise: "Update board".
+ */
 export function RunBar({ board }: { board: BoardReport }) {
   const [isSending, setIsSending] = useState(false);
   // Blocks a second click that arrives before the disabled button is rendered.
@@ -40,6 +43,7 @@ export function RunBar({ board }: { board: BoardReport }) {
             <span className="run-dot" aria-hidden="true" />
             <span className="run-progress">{board.run.progress}</span>
             <ElapsedTime since={board.run.startedAt} />
+            {board.run.isNextRunWaiting && <span className="run-waiting">Next run waits</span>}
           </span>
           <button className="run-button" onClick={() => send(stopRun)} disabled={isSending}>
             Stop

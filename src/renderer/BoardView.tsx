@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import type { BoardReport, Theme } from "../shared/api.ts";
 import { boardPath } from "./api.ts";
 import { CardFrame, GRID_GAP, GRID_ROW_HEIGHT } from "./CardFrame.tsx";
+import { PromptBox } from "./PromptBox.tsx";
 import { RunBar } from "./RunBar.tsx";
 
 export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; theme: Theme; runBarSlot: HTMLElement | null }) {
@@ -24,6 +25,7 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
         <CardFrame key={card.id} boardId={boardId} card={card} position={positions.get(card.id)!} theme={theme} />
       ))}
       {board !== undefined && runBarSlot !== null && createPortal(<RunBar board={board} />, runBarSlot)}
+      {board !== undefined && <PromptBox board={board} onBoardSaved={setBoard} />}
     </div>
   );
 }

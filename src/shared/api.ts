@@ -36,6 +36,8 @@ export interface RunReport {
   startedAt: string;
   /** What the agent program last reported it is doing. */
   progress: string;
+  /** One more run was asked for during this run, by a prompt for example; it starts when this run ends. */
+  isNextRunWaiting: boolean;
 }
 
 /** What the user can do to one card; each is written to the board's log of interactions. */
@@ -46,9 +48,19 @@ export interface CardActionRequest {
   action: CardAction;
 }
 
+export interface PromptRequest {
+  text: string;
+}
+
+export interface InterestProfileRequest {
+  text: string;
+}
+
 export interface BoardReport {
   id: string;
   name: string;
+  /** The text of the interest profile. */
+  interestProfile: string;
   /** The run that is going on the board, or null when none is. */
   run: RunReport | null;
   /** The cards that are shown: the pinned cards, most recently pinned first, then the others in the card order. */
