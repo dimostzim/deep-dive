@@ -417,6 +417,10 @@ describe("server with the fake agent program", () => {
   const COMPOSED_NAME = "M\u00fcller 2020.pdf";
   const checkedCards: { description: string; body?: string; cardFile?: string; record: unknown; isShown: boolean; addSource?: (sourcesFolder: string) => Promise<void> }[] = [
     { description: "an extracted card that leads with an image inside the card file", body: `<!-- crop --><script>let x;</script>${CROP}<p>Table 1</p>`, record: EXTRACTED_RECORD, isShown: true },
+    { description: "an extracted card whose card record has a caption", body: CROP, record: { ...EXTRACTED_RECORD, caption: "Table 1. Growth parameters of the three strains at 30 °C." }, isShown: true },
+    { description: "an extracted card whose card record has no caption, as one of a piece of code", body: CROP, record: { ...EXTRACTED_RECORD, figure: "Listing of the fit" }, isShown: true },
+    { description: "an extracted card whose card record has an empty caption", body: CROP, record: { ...EXTRACTED_RECORD, caption: " " }, isShown: false },
+    { description: "an extracted card whose caption is not a text", body: CROP, record: { ...EXTRACTED_RECORD, caption: ["Table 1."] }, isShown: false },
     { description: "an extracted card whose image address is written in capitals", body: `<img src="${PNG_DATA_URL.replace("data:image/png", "DATA:IMAGE/PNG")}">`, record: EXTRACTED_RECORD, isShown: true },
     { description: "an insight card that leads with an svg", body: "<div><svg></svg></div><p>Both agree.</p>", record: RECORD, isShown: true },
     { description: "a card that leads with a canvas", body: "<canvas></canvas><p>Drawn by its script.</p>", record: RECORD, isShown: true },
@@ -967,6 +971,14 @@ describe("server with the fake agent program", () => {
       assert.deepEqual(await response.json(), { lineOfOrigin, record });
     });
   }
+
+  test("an enlarged extracted card gets its caption with its card record", async () => {
+    const board = await createFixedCardsBoard("Caption");
+    const { record } = (await (await app.readCardRecord(board.id, "growth-curves")).json()) as CardRecordReport;
+    const fakeRecord = FIXED_CARDS[0]!.record as Extract<CardRecord, { kind: "extracted" }>;
+    assert.ok(fakeRecord.caption);
+    assert.equal(record.caption, fakeRecord.caption);
+  });
 
   const otherLinesOfOrigin: [string, Record<string, unknown>, string][] = [
     ["a computed card without input files", { ...FIXED_CARDS[1]!.record, inputFiles: [] }, "Made by fake agent program with fake-model on 2026-12-08"],

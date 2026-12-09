@@ -70,6 +70,7 @@ An extracted card's record also has:
 - "source": the file name of the source in ${SOURCES_FOLDER}/, such as "paper.pdf"
 - "page": the number of the page in the PDF file, counting from 1, which may differ from the number printed on the page
 - "figure": the figure, table or code as the source names it, such as "Figure 2b" or "Table 1", or a few words that name it when the source gives it no name
+- "caption": the caption of the figure or table, copied word for word from the source from its label on, such as "Figure 1.", never rewritten or shortened. For one panel of a figure with several panels, the part of the caption about that panel; when that part cannot be understood without the opening sentence of the caption, the opening sentence first. Leave "caption" out for a piece of code, and when the source gives the figure or table no caption.
 An insight card's record also has:
 - "restsOn": a list of the ids of the cards on the board it rests on, at least one
 - "reasoning": the reasoning in a few sentences

@@ -21,6 +21,12 @@ interface ExtractedFields {
   page: number;
   /** The figure or table number as the source names it, such as "Figure 2b" or "Table 1". */
   figure: string;
+  /**
+   * The caption, word for word from the source; for one panel of a figure with several panels, the part
+   * about that panel, after the caption's opening sentence when the part needs it. A piece of code, or a
+   * figure or table without a caption in the source, has none.
+   */
+  caption?: string;
 }
 
 interface ComputedFields {
@@ -67,6 +73,8 @@ const PAGE_NUMBER: FieldCheck = { type: "page number", hasType: (value) => Numbe
 // A list that holds an empty text is wrong.
 const TEXT_LIST: FieldCheck = { type: "list of texts", hasType: (value) => Array.isArray(value) && value.every(isText) };
 const NON_EMPTY_TEXT_LIST: FieldCheck = { type: "non-empty list of texts", hasType: (value) => TEXT_LIST.hasType(value) && (value as unknown[]).length > 0 };
+// A field that a card record may leave out; when it is there, it is a text.
+const TEXT_IF_PRESENT: FieldCheck = { type: "text, when it is there", hasType: (value) => value === undefined || isText(value) };
 const TEXT_MAP: FieldCheck = {
   type: "map of texts",
   hasType: (value) => typeof value === "object" && value !== null && !Array.isArray(value) && Object.values(value).every(isText),
@@ -91,7 +99,7 @@ export const KIND_FIELD_CHECKS: {
   insight: Record<keyof InsightFields, FieldCheck>;
   suggestion: Record<keyof SuggestionFields, FieldCheck>;
 } = {
-  extracted: { source: TEXT, page: PAGE_NUMBER, figure: TEXT },
+  extracted: { source: TEXT, page: PAGE_NUMBER, figure: TEXT, caption: TEXT_IF_PRESENT },
   computed: { code: TEXT, inputFiles: TEXT_LIST, packageVersions: TEXT_MAP },
   insight: { restsOn: NON_EMPTY_TEXT_LIST, reasoning: TEXT },
   suggestion: { reason: TEXT, link: TEXT },
@@ -112,7 +120,7 @@ export function isPdfFileName(fileName: string): boolean {
 
 /** Returns the fields of a card record that have their type; an agent program may leave a field out or write it wrongly. */
 export function readCardRecordFields(record: Record<string, unknown>): CardRecordFields {
-  const fields = Object.entries(FIELD_CHECKS).filter(([field, check]) => check.hasType(record[field]));
+  const fields = Object.entries(FIELD_CHECKS).filter(([field, check]) => Object.hasOwn(record, field) && check.hasType(record[field]));
   const kind = isCardKind(record.kind) ? { kind: record.kind } : {};
   return { ...Object.fromEntries(fields.map(([field]) => [field, record[field]])), ...kind };
 }

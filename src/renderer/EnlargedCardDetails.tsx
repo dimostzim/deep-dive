@@ -13,6 +13,7 @@ const FIELD_LABELS: Record<CardRecordField, string> = {
   source: "Source",
   page: "Page",
   figure: "Figure or table",
+  caption: "Caption",
   code: "Code",
   inputFiles: "Input files",
   packageVersions: "Package versions",
@@ -24,9 +25,9 @@ const FIELD_LABELS: Record<CardRecordField, string> = {
 };
 
 /**
- * What the enlarged card shows below the card: one line of origin, which opens the full card record, the
- * button that opens the source of an extracted card, the cards an insight card rests on, and a prompt box
- * that holds the card's follow-up question.
+ * What the enlarged card shows below the card: the caption of an extracted card, one line of origin, which
+ * opens the full card record, the button that opens the source of an extracted card, the cards an insight
+ * card rests on, and a prompt box that holds the card's follow-up question.
  */
 export function EnlargedCardDetails({ board, cardId, onOpenCard }: { board: BoardReport; cardId: string; onOpenCard: (cardId: string) => void }) {
   const [report, setReport] = useState<CardRecordReport>();
@@ -45,6 +46,7 @@ export function EnlargedCardDetails({ board, cardId, onOpenCard }: { board: Boar
 
   return (
     <div className="card-details">
+      {fields.kind === "extracted" && fields.caption !== undefined && <p className="caption">{fields.caption}</p>}
       <div className="origin-row">
         <button
           className="line-of-origin"

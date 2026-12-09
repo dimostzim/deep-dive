@@ -1,5 +1,5 @@
-// Writes a short PDF paper with invented content: two pages, one bar chart (Figure 1, page 1) and one
-// small table (Table 1, page 2). The tests and the real-run test use it as a source.
+// Writes a short PDF paper with invented content: two pages, a figure of two bar charts (Figure 1a and 1b,
+// page 1) whose caption has a part for each panel, and one small table (Table 1, page 2). The tests and the real-run test use it as a source.
 
 import { writeFile } from "node:fs/promises";
 import { degrees, PDFDocument, rgb, StandardFonts, type PDFFont, type PDFPage } from "pdf-lib";
@@ -34,11 +34,18 @@ export async function writeTinyPaper(filePath: string): Promise<void> {
   y -= 12;
   first.drawText("1 Results", { x: MARGIN, y, size: 12, font: bold });
   y -= 18;
-  y = drawParagraph(first, regular, y, "Figure 1 shows the doubling time of each strain, measured from the slope of the growth curve in the exponential phase. Strain A doubles fastest and strain C slowest.");
+  y = drawParagraph(first, regular, y, "Figure 1a shows the doubling time of each strain, measured from the slope of the growth curve in the exponential phase, and Figure 1b its lag phase. Strain A doubles fastest and strain C slowest.");
   y -= 20;
-  y = drawBarChart(first, regular, y);
+  const figureTop = y;
+  drawBarChart(first, regular, bold, MARGIN + 40, figureTop, "a", "Doubling time (min)", STRAINS.map((s) => s.doublingMinutes), 70, [0, 20, 40, 60]);
+  y = drawBarChart(first, regular, bold, MARGIN + 270, figureTop, "b", "Lag phase (h)", STRAINS.map((s) => s.lagHours), 4, [0, 1, 2, 3, 4]);
   y -= 16;
-  drawParagraph(first, regular, y, "Figure 1. Doubling time of the three strains at 30 °C. Bars show the mean of three cultures.");
+  drawParagraph(
+    first,
+    regular,
+    y,
+    "Figure 1. Growth of the three strains at 30 °C. a, Doubling time of each strain, from the slope of the growth curve in the exponential phase. b, Lag phase of each strain, the time from inoculation until the optical density first rises. Bars show the mean of three cultures.",
+  );
 
   const second = pdf.addPage(PAGE_SIZE);
   y = PAGE_SIZE[1] - MARGIN;
@@ -73,24 +80,34 @@ function drawParagraph(page: PDFPage, font: PDFFont, y: number, text: string): n
   return y - LINE_HEIGHT;
 }
 
-/** Draws Figure 1, a bar chart of the doubling times, with its top at `y`, and returns the y below it. */
-function drawBarChart(page: PDFPage, font: PDFFont, top: number): number {
-  const left = MARGIN + 60;
-  const height = 180;
+/** Draws one panel of Figure 1, a bar chart of one value per strain, with its top left at `left`, `top`, and returns the y below it. */
+function drawBarChart(
+  page: PDFPage,
+  font: PDFFont,
+  bold: PDFFont,
+  left: number,
+  top: number,
+  panel: string,
+  axisLabel: string,
+  values: number[],
+  maxValue: number,
+  ticks: number[],
+): number {
+  const height = 160;
   const bottom = top - height;
-  const maxMinutes = 70;
+  page.drawText(panel, { x: left - 40, y: top - 2, size: 10, font: bold });
   page.drawLine({ start: { x: left, y: bottom }, end: { x: left, y: top }, thickness: 1, color: BLACK });
-  page.drawLine({ start: { x: left, y: bottom }, end: { x: left + 300, y: bottom }, thickness: 1, color: BLACK });
-  for (const minutes of [0, 20, 40, 60]) {
-    const tickY = bottom + (minutes / maxMinutes) * height;
+  page.drawLine({ start: { x: left, y: bottom }, end: { x: left + 180, y: bottom }, thickness: 1, color: BLACK });
+  for (const tick of ticks) {
+    const tickY = bottom + (tick / maxValue) * height;
     page.drawLine({ start: { x: left - 4, y: tickY }, end: { x: left, y: tickY }, thickness: 1, color: BLACK });
-    page.drawText(String(minutes), { x: left - 22, y: tickY - 3, size: 8, font });
+    page.drawText(String(tick), { x: left - 18, y: tickY - 3, size: 8, font });
   }
-  page.drawText("Doubling time (min)", { x: left - 36, y: bottom + 40, size: 8, font, rotate: degrees(90) });
-  STRAINS.forEach((strain, index) => {
-    const barX = left + 30 + index * 90;
-    page.drawRectangle({ x: barX, y: bottom, width: 50, height: (strain.doublingMinutes / maxMinutes) * height, color: BAR_COLOURS[index] });
-    page.drawText(`Strain ${strain.name}`, { x: barX + 6, y: bottom - 14, size: 8, font });
+  page.drawText(axisLabel, { x: left - 26, y: bottom + 30, size: 8, font, rotate: degrees(90) });
+  values.forEach((value, index) => {
+    const barX = left + 15 + index * 55;
+    page.drawRectangle({ x: barX, y: bottom, width: 35, height: (value / maxValue) * height, color: BAR_COLOURS[index] });
+    page.drawText(`Strain ${STRAINS[index]!.name}`, { x: barX, y: bottom - 14, size: 8, font });
   });
   return bottom - 24;
 }

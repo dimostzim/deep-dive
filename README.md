@@ -66,12 +66,12 @@ A card record `cards/<card-id>.json` is a JSON object; its fields are defined in
 
 and, by card kind:
 
-- extracted card: `source`, the file name of the source in `sources/`; `page`, the page in the source, counting from 1; `figure`, the figure or table number as the source names it, such as `"Figure 2b"`
+- extracted card: `source`, the file name of the source in `sources/`; `page`, the page in the source, counting from 1; `figure`, the figure or table number as the source names it, such as `"Figure 2b"`; `caption`, the caption copied word for word from the source, for one panel of a figure with several panels the part about that panel, after the caption's opening sentence when the part needs it, and left out for a piece of code or a figure or table without a caption; the enlarged card shows the caption below the card, and the board does not
 - computed card: `code`; `inputFiles`, a list of the file names of the data files; `packageVersions`, such as `{"pandas": "2.2.3"}`
 - insight card: `restsOn`, a list of the ids of the cards it rests on, at least one; `reasoning`, in a few sentences
 - suggestion card: `reason`; `link`
 
-A text is not empty, and a list holds no empty text.
+A text is not empty, also a `caption` when it is there, and a list holds no empty text.
 
 [src/agent-programs/fake-cards.ts](src/agent-programs/fake-cards.ts) has a card record of each kind. A click on a card enlarges it. A card on the board does not get the pointer, and the window takes the keyboard focus back from it. A card on the board that takes the focus 3 times within 10 seconds is removed from the page, so that its script stops, and a notice takes its place until the user shows the card again, which loads it again; this lasts while the board is open. A card's tooltips, zoom and buttons work once it is enlarged. The enlarged card shows one line of origin taken from its card record, such as `Figure 2b, paper.pdf, page 4`, `Computed from growth.csv` or `Rests on 2 cards`, and a click on that line shows the whole card record. An enlarged extracted card whose source is a PDF file in `sources/`, not a link to a file elsewhere, has a button that opens the source at its page, in a window of its own; an enlarged insight card lists the cards it rests on, each of which opens enlarged.
 

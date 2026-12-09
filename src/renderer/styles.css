@@ -417,6 +417,15 @@ button {
   font-size: 12px;
 }
 
+/* A long caption scrolls in its own box, so that the prompt box below it stays in reach. */
+.caption {
+  max-height: 9em;
+  margin: 0;
+  overflow-y: auto;
+  color: var(--text);
+  line-height: 1.5;
+}
+
 .origin-row {
   display: flex;
   flex-wrap: wrap;

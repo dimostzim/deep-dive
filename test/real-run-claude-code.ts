@@ -129,7 +129,7 @@ const shownCards = await Promise.all(
   board.cards.map(async (card) => ({ ...card, record: await readJson(path.join(boardFolder, CARDS_FOLDER, card.id + ".json")) })),
 );
 for (const { id, width, record } of shownCards) {
-  const origin = record.kind === "extracted" ? `${record.source} page ${record.page}, ${record.figure}` : `rests on ${record.restsOn?.join(", ")}`;
+  const origin = record.kind === "extracted" ? `${record.source} page ${record.page}, ${record.figure}, caption ${JSON.stringify(record.caption)}` : `rests on ${record.restsOn?.join(", ")}`;
   console.log(`${id}: ${record.kind}, width ${width}, ${origin}; ${record.agentProgram}, ${record.model}, ${record.date}`);
 }
 const cardOrder: unknown = await readJson(path.join(boardFolder, CARD_ORDER_FILE));

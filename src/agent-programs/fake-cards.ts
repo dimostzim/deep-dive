@@ -88,6 +88,7 @@ export const FIXED_CARDS: FakeCard[] = [
       source: "paper.pdf",
       page: 1,
       figure: "Figure 2b",
+      caption: "Figure 2. Growth of three strains at 30 °C. b, Optical density of strains A, B and C over 48 hours; lines show the mean of three cultures.",
       followUpQuestion: "Why does strain C grow more slowly?",
     },
   },
