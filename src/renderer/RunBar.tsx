@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import type { BoardReport } from "../shared/api.ts";
 import { startRun, stopRun } from "./api.ts";
+import { MessageButton } from "./MessageButton.tsx";
 
 /**
  * During a run: what the agent program is doing, the elapsed time, whether a next run waits, and "Stop".
- * Otherwise: "Update board".
+ * Otherwise: what the last run reported at its end, and "Update board".
  */
 export function RunBar({ board }: { board: BoardReport }) {
   const [isSending, setIsSending] = useState(false);
@@ -32,11 +33,14 @@ export function RunBar({ board }: { board: BoardReport }) {
 
   return (
     <>
-      {error !== undefined && <span className="error" title={error}>{error}</span>}
+      {error !== undefined && <MessageButton key={error} message={error} />}
       {board.run === null ? (
-        <button className="run-button" onClick={() => send(startRun)} disabled={isSending}>
-          Update board
-        </button>
+        <>
+          {board.endOfRunMessage !== null && <MessageButton key={board.endOfRunMessage} message={board.endOfRunMessage} />}
+          <button className="run-button" onClick={() => send(startRun)} disabled={isSending}>
+            Update board
+          </button>
+        </>
       ) : (
         <>
           <span className="run-status" title={board.run.progress}>

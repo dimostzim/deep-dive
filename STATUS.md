@@ -31,9 +31,9 @@ The user asked on 2026-12-08 to stop all agents when about 3% of Claude's 5-hour
 | 03 Thumbs up, thumbs down and pin | 02 | done, merged into `main` on 2026-12-08 after two review rounds |
 | 04 What the user sees during a run | 02 | done, merged into `main` on 2026-12-08 after two review rounds |
 | 05 Prompt box and interest profile | 04 | done, merged into `main` on 2026-12-09 after two review rounds |
-| 06 Enlarged card | 05 | being built since 2026-12-09, branch `ticket/06-enlarged-card` |
-| 07 Adding sources to an existing board | 04 | review round 1 gave 6 must-fix and 5 optional findings; being fixed since 2026-12-09 (task `node:delegated-task:command%3Amcp%3A4dd62294-2be6-4493-87d2-251b9f13a853%3Athread-send%3Adeepdive-t07-feedback-r1`); must be rebased onto ticket 05 once that is merged, and review round 2 is done only after that rebase; worktree `/Users/nucleotaid/.t3/worktrees/deep-dive/t3-2b0d11b0-cee830153ca22952` |
-| 08 A real run with Claude Code | 01, 02 | being built since 2026-12-09, branch `ticket/08-a-real-run-with-claude-code` |
+| 06 Enlarged card | 05 | built (head `a91624d`, on `45c8c15`); in review round 1 of 2 since 2026-12-09; must be rebased onto ticket 07 once that is merged (conflicts expected in 7 files); worktree `/Users/nucleotaid/.t3/worktrees/deep-dive/t3-60d78e46-b9d21dcb2fd65d3f` |
+| 07 Adding sources to an existing board | 04 | done, merged into `main` on 2026-12-09 after two review rounds; the file chooser and a real drag from Finder were never run in the real app |
+| 08 A real run with Claude Code | 01, 02 | built (head `d3666d2`, on `45c8c15`); in review round 1 of 2 since 2026-12-09; still to do at its rebase after ticket 07 is merged: connect a real run's failure, refusal and unread sources to the end-of-run message; worktree `/Users/nucleotaid/.t3/worktrees/deep-dive/t3-ecdb031a-ead791e203871f29`; real-run folders in `/Users/nucleotaid/deep-dive-real-runs/` |
 | 09 Computed cards and the board's conda environment | 08 | blocked |
 | 10 Suggestion cards | 09 | blocked |
 | 11 Later runs follow the interest profile | 03, 05, 08 | blocked |
@@ -60,6 +60,9 @@ The user asked on 2026-12-08 to stop all agents when about 3% of Claude's 5-hour
 - Ticket 05, reviewers: Neon `thread:mcp:4dd62294-2be6-4493-87d2-251b9f13a853:deepdive-ticket-05-duo-r1:0`, Fable `thread:mcp:4dd62294-2be6-4493-87d2-251b9f13a853:deepdive-ticket-05-duo-r1:1`
 - Ticket 07, reviewers: Neon `thread:mcp:4dd62294-2be6-4493-87d2-251b9f13a853:deepdive-ticket-07-duo-r1:0`, Fable `thread:mcp:4dd62294-2be6-4493-87d2-251b9f13a853:deepdive-ticket-07-duo-r1:1`
 - Ticket 08, implementing subagent: task `node:delegated-task:command%3Amcp%3A4dd62294-2be6-4493-87d2-251b9f13a853%3Adelegate-task%3Adeepdive-ticket-08-impl`, thread `thread:delegated-task:command%3Amcp%3A4dd62294-2be6-4493-87d2-251b9f13a853%3Adelegate-task%3Adeepdive-ticket-08-impl`
+- Ticket 06, implementing subagent: task `node:delegated-task:command%3Amcp%3A4dd62294-2be6-4493-87d2-251b9f13a853%3Adelegate-task%3Adeepdive-ticket-06-impl`, thread `thread:delegated-task:command%3Amcp%3A4dd62294-2be6-4493-87d2-251b9f13a853%3Adelegate-task%3Adeepdive-ticket-06-impl`
+- Ticket 08, reviewers: Neon `thread:mcp:4dd62294-2be6-4493-87d2-251b9f13a853:deepdive-ticket-08-duo-r1:0`, Fable `thread:mcp:4dd62294-2be6-4493-87d2-251b9f13a853:deepdive-ticket-08-duo-r1:1`
+- Ticket 06, reviewers: Neon `thread:mcp:4dd62294-2be6-4493-87d2-251b9f13a853:deepdive-ticket-06-duo-r1:0`, Fable `thread:mcp:4dd62294-2be6-4493-87d2-251b9f13a853:deepdive-ticket-06-duo-r1:1`
 - Models: implementing subagents `claudeAgent` / `claude-opus-5-5` / effort high; reviewers `antigravity` / `gemini-4-neon` / thought_level high and `claudeAgent` / `claude-fable-5-2` / effort high.
 
 ## Decisions
@@ -86,6 +89,10 @@ The user asked on 2026-12-08 to stop all agents when about 3% of Claude's 5-hour
 - Known limit from ticket 01: a process that the agent program starts in a session of its own survives "Stop" in all three agent programs.
 - A run reports the sources it could not read by writing `unread-sources.json` in the board folder, which the run instruction names; the shared interface to an agent program stays at four operations. A run that starts as the waiting run keeps what the run before it said about unread sources. Both reviewers of ticket 07 asked for this; the orchestrator accepted it on 2026-12-09 and told ticket 08.
 - The interest profile cannot be saved while a run is going; the edit stays in the box until the run has ended. Reason: a run reads the interest profile at its start and writes it at its end, so a save in between would be lost without notice. Both reviewers of ticket 05 asked for this on 2026-12-09.
+- Tickets 06 and 08 are built at the same time and both define fields of the card record (06 what the window reads, 08 what a real agent program is told to write). Both are told to keep the names plain and close to the spec; whichever is merged second adapts to the first.
+- Defaults chosen in ticket 08 by its subagent: Claude Code's Sonnet at effort medium as the default model until the picker exists; poppler (`brew install poppler`) for rendering PDF pages. The orchestrator let these stand on 2026-12-09.
+- Open point seen by the orchestrator in the first real board: all cards were two columns wide and stacked, leaving a third of the board empty. To raise in the whole-project review or with the figure style (ticket 14): the board should fill its width like a pinboard.
+- The fields of the card record are defined once, in `src/shared/card-record.ts` (ticket 06): every card `kind`, `agentProgram`, `model`, `date`, `followUpQuestion`; extracted `source`, `page`, `figure`; computed `code`, `inputFiles`, `packageVersions`; insight `restsOn`, `reasoning`; suggestion `reason`, `link`. Ticket 08's card checker uses the same names and must import from that file at its rebase.
 - No pull requests are opened. Reason: the user asked for commits and pushes, not for pull requests.
 - The implementing subagents skip the `code-review` step of the `implement` skill. Reason: the user set the review to be the duo of two reviewers.
 - The duo for round 2 of a ticket uses the same two reviewer threads as round 1. Reason: the reviewers already hold the context of round 1.
@@ -104,4 +111,4 @@ The user chose these on 2026-12-08. They stay in `/Users/nucleotaid/Desktop` and
 
 ## Waiting on the user
 
-- Nothing.
+- Not blocking: three things can only be checked by a person in the real app, because agents may not start it. After ticket 07 is merged: choose a file with "+" on a board; choose a file with "Upload files" in the new-board form; drag a file from Finder straight onto a card (the cover should come up and the drop should add the source). Also untested in the real app: the top bar as the part to drag the window by, closing the window during a run, and whether a run started from the Finder finds `pdftoppm`.

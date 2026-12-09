@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type DragEvent, type FormEvent } from "react";
 import type { BoardSummary } from "../shared/api.ts";
 import { createBoard, listBoards } from "./api.ts";
+import { readDroppedFiles } from "./dropped-files.ts";
 
 export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void }) {
   const [boards, setBoards] = useState<BoardSummary[]>();
@@ -17,22 +18,24 @@ export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void })
     listBoards().then(setBoards, (error: Error) => setError(error.message));
   }, []);
 
-  /** Adds the dropped files; a folder or an item that is not a file on disk is refused with a message. */
+  /** Adds the files to the list; a file already in it is listed once. */
+  function addSourcePaths(paths: string[], refusal: string | undefined) {
+    setSourcePaths((current) => [...new Set([...current, ...paths])]);
+    setError(refusal);
+  }
+
   function dropFiles(event: DragEvent) {
     event.preventDefault();
     setIsDragOver(false);
-    const dropped: string[] = [];
-    const refusals: string[] = [];
-    for (const item of event.dataTransfer.items) {
-      const file = item.getAsFile();
-      if (file === null) continue;
-      const sourcePath = window.deepDive.pathForFile(file);
-      if (item.webkitGetAsEntry()?.isDirectory) refusals.push(`"${file.name}" is a folder; drop the files inside it.`);
-      else if (sourcePath === "") refusals.push(`"${file.name}" is not a file on disk.`);
-      else dropped.push(sourcePath);
-    }
-    setSourcePaths((current) => [...new Set([...current, ...dropped])]);
-    setError(refusals.length === 0 ? undefined : refusals.join(" "));
+    const { sourcePaths, refusal } = readDroppedFiles(event.dataTransfer);
+    addSourcePaths(sourcePaths, refusal);
+  }
+
+  function chooseFiles() {
+    window.deepDive.chooseFiles().then(
+      (chosenPaths) => chosenPaths.length > 0 && addSourcePaths(chosenPaths, undefined),
+      (error: Error) => setError(error.message),
+    );
   }
 
   function removeSource(sourcePath: string) {
@@ -96,6 +99,9 @@ export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void })
               })}
             </ul>
           )}
+          <button type="button" className="upload" onClick={chooseFiles}>
+            Upload files
+          </button>
         </div>
         <input
           value={interestLine}

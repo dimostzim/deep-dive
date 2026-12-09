@@ -9,6 +9,7 @@ import { json } from "node:stream/consumers";
 import type { AgentProgram } from "../agent-programs/agent-program.ts";
 import {
   CARD_ACTIONS,
+  type AddSourcesRequest,
   type BoardReport,
   type CardAction,
   type CardActionRequest,
@@ -56,6 +57,7 @@ class RequestError extends Error {
 
 export async function startServer(options: ServerOptions): Promise<RunningServer> {
   const store = new BoardStore(options.boardsFolder);
+  await store.removeUnfinishedSourceCopies();
   const runs = new RunController(options.agentProgram, options.cardCheckIntervalMs);
   const server = createServer();
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -112,6 +114,12 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       await store.recordCardAction(boardId, cardId, parseCardActionRequest(await readJsonBody(request)).action);
       runs.events.emit(BOARD_CHANGED, boardId);
       return sendJson(response, await readBoard(boardId));
+    }
+    // Sources dropped on the board or chosen with "+": they start a run, or one more run when a run is going.
+    if (parts.length === 4 && item === "sources" && method === "POST") {
+      await store.addSources(boardId, parseAddSourcesRequest(await readJsonBody(request)).sourcePaths);
+      await runs.requestRun(boardId, await store.boardFolder(boardId));
+      return sendJson(response, await readBoard(boardId), 201);
     }
     // The run going on a board: POST starts one ("Update board"), DELETE stops it ("Stop").
     if (parts.length === 4 && item === "run" && method === "POST") {
@@ -238,6 +246,14 @@ function parseCreateBoardRequest(body: unknown): CreateBoardRequest {
     request.sourcePaths.every((sourcePath) => typeof sourcePath === "string");
   if (!isValid) throw new RequestError(400, "A new board needs a name, source paths and an interest line.");
   return request as CreateBoardRequest;
+}
+
+function parseAddSourcesRequest(body: unknown): AddSourcesRequest {
+  const sourcePaths = (body as Partial<AddSourcesRequest> | null)?.sourcePaths;
+  if (!Array.isArray(sourcePaths) || !sourcePaths.every((sourcePath) => typeof sourcePath === "string")) {
+    throw new RequestError(400, "Adding sources needs a list of source paths.");
+  }
+  return { sourcePaths };
 }
 
 function parseCardActionRequest(body: unknown): CardActionRequest {

@@ -1,13 +1,23 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type DragEvent } from "react";
 import { createPortal } from "react-dom";
-import type { BoardReport, Theme } from "../shared/api.ts";
-import { boardPath } from "./api.ts";
+import { CARD_DRAG_MESSAGE, type BoardReport, type Theme } from "../shared/api.ts";
+import { addSources, boardPath } from "./api.ts";
 import { CardFrame, GRID_GAP, GRID_ROW_HEIGHT } from "./CardFrame.tsx";
+import { readDroppedFiles } from "./dropped-files.ts";
+import { MessageButton } from "./MessageButton.tsx";
 import { PromptBox } from "./PromptBox.tsx";
 import { RunBar } from "./RunBar.tsx";
 
 export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; theme: Theme; runBarSlot: HTMLElement | null }) {
   const [board, setBoard] = useState<BoardReport>();
+  const boardElement = useRef<HTMLDivElement>(null);
+  // While files are dragged over the window, a cover over the whole window takes the drop.
+  const [isDragOver, setIsDragOver] = useState(false);
+  // A drag over a card reaches only the card's frame, so when a card tells of files dragged into it, the
+  // frames let drags through to the window, whose own drag events then raise the cover. A card can do no
+  // more than that, so a card that tells of drags without one cannot cover the app.
+  const [areFramesLettingDragsThrough, setAreFramesLettingDragsThrough] = useState(false);
+  const [addSourcesError, setAddSourcesError] = useState<string>();
 
   useEffect(() => {
     const events = new EventSource(`${boardPath(boardId)}/events`);
@@ -15,16 +25,104 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
     return () => events.close();
   }, [boardId]);
 
+  // A refused or failed add is reported until the run after it has ended.
+  useEffect(() => {
+    if (board?.run === null) setAddSourcesError(undefined);
+  }, [board?.run?.startedAt]);
+
+  // A drag brings no pointer moves or presses, so these, a drop and a drag leaving the window mean that no files are being dragged.
+  function endDrag() {
+    setIsDragOver(false);
+    setAreFramesLettingDragsThrough(false);
+  }
+
+  useEffect(() => {
+    // Once the frames let drags through, a drag held still over a card may bring the window a dragover without a dragenter.
+    const onDragEnterOrOver = (event: globalThis.DragEvent) => {
+      if (event.dataTransfer?.types.includes("Files")) setIsDragOver(true);
+    };
+    const onMessage = (event: MessageEvent) => {
+      const frames = [...(boardElement.current?.querySelectorAll("iframe") ?? [])];
+      if (event.data?.type === CARD_DRAG_MESSAGE && frames.some((frame) => frame.contentWindow === event.source)) {
+        setAreFramesLettingDragsThrough(true);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") endDrag();
+    };
+    const endDragEvents = ["mousemove", "mousedown", "blur"];
+    window.addEventListener("dragenter", onDragEnterOrOver);
+    window.addEventListener("dragover", onDragEnterOrOver);
+    window.addEventListener("message", onMessage);
+    window.addEventListener("keydown", onKeyDown);
+    for (const eventName of endDragEvents) window.addEventListener(eventName, endDrag);
+    return () => {
+      window.removeEventListener("dragenter", onDragEnterOrOver);
+      window.removeEventListener("dragover", onDragEnterOrOver);
+      window.removeEventListener("message", onMessage);
+      window.removeEventListener("keydown", onKeyDown);
+      for (const eventName of endDragEvents) window.removeEventListener(eventName, endDrag);
+    };
+  }, []);
+
+  /** Adds the files as sources, which starts a run or one more run; the board shows the run when the server reports it. */
+  function addSourcePaths(sourcePaths: string[], refusal: string | undefined) {
+    setAddSourcesError(refusal);
+    if (sourcePaths.length === 0) return;
+    addSources(boardId, { sourcePaths }).catch((error: Error) => setAddSourcesError(error.message));
+  }
+
+  function dropFiles(event: DragEvent) {
+    event.preventDefault();
+    endDrag();
+    const { sourcePaths, refusal } = readDroppedFiles(event.dataTransfer);
+    addSourcePaths(sourcePaths, refusal);
+  }
+
+  function chooseFiles() {
+    window.deepDive.chooseFiles().then(
+      (chosenPaths) => addSourcePaths(chosenPaths, undefined),
+      (error: Error) => setAddSourcesError(error.message),
+    );
+  }
+
   // The cards stay in the page in the order of their ids, because a frame that moves in the page
   // loads its card again; each card takes its place on the board from its position in the board.
   const cardsById = [...(board?.cards ?? [])].sort((a, b) => a.id.localeCompare(b.id));
   const positions = new Map(board?.cards.map((card, position) => [card.id, position]));
   return (
-    <div className="board" style={{ gridAutoRows: GRID_ROW_HEIGHT, columnGap: GRID_GAP }}>
+    <div
+      ref={boardElement}
+      className={areFramesLettingDragsThrough ? "board frames-let-drags-through" : "board"}
+      style={{ gridAutoRows: GRID_ROW_HEIGHT, columnGap: GRID_GAP }}
+    >
       {cardsById.map((card) => (
         <CardFrame key={card.id} boardId={boardId} card={card} position={positions.get(card.id)!} theme={theme} />
       ))}
-      {board !== undefined && runBarSlot !== null && createPortal(<RunBar board={board} />, runBarSlot)}
+      {isDragOver && (
+        <div
+          className="drop-cover"
+          onDragOver={(event) => event.preventDefault()}
+          onDragLeave={endDrag}
+          onDrop={dropFiles}
+        >
+          <span>Drop files to add them as sources</span>
+        </div>
+      )}
+      {board !== undefined &&
+        runBarSlot !== null &&
+        createPortal(
+          <>
+            {addSourcesError !== undefined && <MessageButton key={addSourcesError} message={addSourcesError} />}
+            <RunBar board={board} />
+            <button className="add-sources" onClick={chooseFiles} aria-label="Add sources" title="Add sources">
+              <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
+                <path d="M8 3v10M3 8h10" />
+              </svg>
+            </button>
+          </>,
+          runBarSlot,
+        )}
       {board !== undefined && <PromptBox board={board} onBoardSaved={setBoard} />}
     </div>
   );

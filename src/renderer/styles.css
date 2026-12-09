@@ -91,6 +91,15 @@ button {
   font-weight: 600;
 }
 
+/* A long board name gives way before the run bar, whose buttons cannot shrink. */
+.board-name {
+  flex-shrink: 100;
+  min-width: 4em;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
 .back {
   display: flex;
   align-items: center;
@@ -105,17 +114,23 @@ button {
   background: var(--accent-soft);
 }
 
-.theme-toggle {
+.theme-toggle,
+.add-sources {
+  flex: none;
   display: grid;
   place-items: center;
   width: 30px;
   height: 30px;
-  margin-left: auto;
   border-radius: 6px;
   color: var(--muted);
 }
 
-.theme-toggle:hover {
+.theme-toggle {
+  margin-left: auto;
+}
+
+.theme-toggle:hover,
+.add-sources:hover {
   color: var(--accent);
   background: var(--accent-soft);
 }
@@ -181,6 +196,7 @@ button {
 .drop-zone {
   display: grid;
   place-items: center;
+  gap: 8px;
   min-height: 96px;
   padding: 12px;
   border: 1px dashed var(--border);
@@ -197,6 +213,20 @@ button {
   padding: 0;
   list-style: none;
   text-align: center;
+}
+
+.upload {
+  padding: 3px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.upload:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
 }
 
 .remove {
@@ -354,12 +384,52 @@ button {
   margin-left: 0;
 }
 
-.run-bar .error {
+.run-message {
+  flex: 0 1 auto;
+  min-width: 0;
+  /* Leaves part of the top bar free to drag the window by. */
+  max-width: 40vw;
   overflow: hidden;
-  max-width: 30vw;
   font-size: 12px;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+
+.run-message {
+  padding: 2px 4px;
+  border-radius: 4px;
+  color: var(--error);
+  text-align: left;
+}
+
+.run-message:hover {
+  background: var(--accent-soft);
+}
+
+/* The whole end-of-run message, below the top bar at the right. */
+.run-message-panel {
+  position: fixed;
+  top: 50px;
+  right: 12px;
+  max-width: min(560px, calc(100vw - 24px));
+  max-height: 50vh;
+  overflow: auto;
+  padding: 10px 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--error);
+  font-size: 12px;
+  -webkit-app-region: no-drag;
+  user-select: text;
+}
+
+.run-message-panel p {
+  margin: 0;
+}
+
+.run-message-panel p + p {
+  margin-top: 6px;
 }
 
 .run-status {
@@ -610,4 +680,26 @@ button {
   border-color: var(--accent);
   color: var(--accent);
   background: var(--accent-soft);
+}
+
+/* Covers the whole window while files are dragged over it, so that a drop over a card's frame reaches the board. */
+.drop-cover {
+  position: fixed;
+  inset: 0;
+  /* Above everything that floats over the board. */
+  z-index: 3;
+  display: grid;
+  place-items: center;
+  border: 2px dashed var(--accent);
+  background: color-mix(in srgb, var(--background) 80%, transparent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.drop-cover span {
+  pointer-events: none;
+}
+
+.frames-let-drags-through iframe {
+  pointer-events: none;
 }

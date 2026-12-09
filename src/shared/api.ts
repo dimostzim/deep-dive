@@ -17,6 +17,10 @@ export interface CreateBoardRequest {
   interestLine: string;
 }
 
+export interface AddSourcesRequest {
+  sourcePaths: string[];
+}
+
 /** Number of board columns a card spans. */
 export type CardWidth = 1 | 2 | 3;
 
@@ -63,11 +67,15 @@ export interface BoardReport {
   interestProfile: string;
   /** The run that is going on the board, or null when none is. */
   run: RunReport | null;
+  /** What the last run reported at its end, such as why it failed or which sources it could not read; null when it reported nothing. */
+  endOfRunMessage: string | null;
   /** The cards that are shown: the pinned cards, most recently pinned first, then the others in the card order. */
   cards: CardView[];
 }
 
 /** Message a card frame posts to the window when its content height changes. */
 export const CARD_HEIGHT_MESSAGE = "deep-dive:card-height";
+/** Message a card frame posts to the window when files are dragged into it, since the window does not see drags over a card. */
+export const CARD_DRAG_MESSAGE = "deep-dive:card-drag";
 /** Message the window posts to a card frame when the theme changes. */
 export const CARD_THEME_MESSAGE = "deep-dive:card-theme";

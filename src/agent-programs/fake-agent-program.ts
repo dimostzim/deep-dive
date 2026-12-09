@@ -2,7 +2,16 @@
 
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { CARD_ORDER_FILE, cardFilePath, cardRecordPath, INTEREST_PROFILE_FILE, readPrompts, type CardRecord } from "../server/board-store.ts";
+import {
+  CARD_ORDER_FILE,
+  cardFilePath,
+  cardRecordPath,
+  INTEREST_PROFILE_FILE,
+  readPrompts,
+  UNREAD_SOURCES_FILE,
+  type CardRecord,
+  type UnreadSource,
+} from "../server/board-store.ts";
 import type { AgentModel, AgentProgram, AgentRun, RunRequest } from "./agent-program.ts";
 
 export interface FakeCard {
@@ -22,6 +31,8 @@ export class FakeAgentProgram implements AgentProgram {
   readonly name = FAKE_AGENT_PROGRAM_NAME;
   /** The cards the next run writes. */
   cards: FakeCard[];
+  /** The sources the next run reports it could not read, before it writes its cards. */
+  unreadSources: UnreadSource[] = [];
   readonly pause: FakePause;
 
   constructor(cards: FakeCard[], pause: FakePause = async () => {}) {
@@ -35,11 +46,12 @@ export class FakeAgentProgram implements AgentProgram {
 
   /**
    * Rewrites the interest profile by adding each prompt of the log of interactions that is not yet a line
-   * of it, writes every card file and card record, pausing after each, then the card order, which lists
-   * all cards in the given order. A stop ends the run at once, also during a pause.
+   * of it, reports the unread sources, writes every card file and card record, pausing after each, then
+   * the card order, which lists all cards in the given order. A stop ends the run at once, also during a pause.
    */
   startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
     const cards = this.cards;
+    const unreadSources = this.unreadSources;
     let stopped = false;
     let endPause = () => {};
     const stopping = new Promise<void>((resolve) => (endPause = resolve));
@@ -49,6 +61,9 @@ export class FakeAgentProgram implements AgentProgram {
     };
     const done = (async () => {
       await rewriteInterestProfile(request.boardFolder, reportProgress);
+      if (unreadSources.length > 0) {
+        await writeFile(path.join(request.boardFolder, UNREAD_SOURCES_FILE), JSON.stringify(unreadSources, null, 2) + "\n");
+      }
       for (const card of cards) {
         reportProgress(`Writing card ${card.id}`);
         await writeFile(cardFilePath(request.boardFolder, card.id), card.html);

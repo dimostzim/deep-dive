@@ -2,7 +2,7 @@
 // from that folder, so a board survives a restart and can be copied without the app.
 
 import { constants } from "node:fs";
-import { appendFile, copyFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, copyFile, link, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { BoardReport, BoardSummary, CardAction, CardView, CardWidth, CreateBoardRequest, RunReport } from "../shared/api.ts";
 
@@ -15,6 +15,12 @@ export const INTERACTION_LOG_FILE = "interaction-log.jsonl";
 export const REMOVED_CARDS_FILE = "removed-cards.json";
 /** The cards shown when the last run started; the cards shown now that it does not list are New. */
 export const CARDS_BEFORE_LAST_RUN_FILE = "cards-before-last-run.json";
+/** What the last run reported at its end, as plain text, one sentence per line; missing when it reported nothing. */
+export const END_OF_RUN_MESSAGE_FILE = "end-of-run-message.txt";
+/** The sources the agent program could not read in the run that is going or ended last: a JSON list of {"source", "reason"}. */
+export const UNREAD_SOURCES_FILE = "unread-sources.json";
+/** Added files are copied into a hidden folder of this name first, so that the sources folder never holds a half-copied file. */
+const SOURCES_BEING_COPIED_PREFIX = ".sources-being-copied-";
 const CARD_FILE_EXTENSION = ".html";
 const CARD_RECORD_EXTENSION = ".json";
 const CARD_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
@@ -25,12 +31,19 @@ const CARD_WIDTH_META_NAME = "card-width";
 const CARD_WIDTHS: readonly CardWidth[] = [1, 2, 3];
 const META_TAG_PATTERN = /<meta\b[^>]*>/gi;
 const ATTRIBUTE_PATTERN = /([\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/g;
-// The Mac allows 255 bytes in a file name; this leaves room for the number added to a repeated name.
+const MAX_FILE_NAME_BYTES = 255;
+// This leaves room in the Mac's 255 bytes for the number added to a repeated name.
 const MAX_FOLDER_NAME_BYTES = 200;
 
 interface BoardFile {
   name: string;
   createdAt: string;
+}
+
+/** A source the agent program could not read, with the reason, as the agent program writes it. */
+export interface UnreadSource {
+  source: string;
+  reason: string;
 }
 
 /** A line of the log of interactions about one card. */
@@ -78,6 +91,31 @@ export function cardRecordPath(boardFolder: string, cardId: string): string {
 export async function writeCardsBeforeRun(boardFolder: string): Promise<void> {
   const cardIds = (await readShownCards(boardFolder)).map((card) => card.id);
   await writeFileWhole(path.join(boardFolder, CARDS_BEFORE_LAST_RUN_FILE), JSON.stringify(cardIds, null, 2) + "\n");
+}
+
+export async function writeEndOfRunMessage(boardFolder: string, message: string): Promise<void> {
+  await writeFileWhole(path.join(boardFolder, END_OF_RUN_MESSAGE_FILE), message + "\n");
+}
+
+export async function removeEndOfRunMessage(boardFolder: string): Promise<void> {
+  await rm(path.join(boardFolder, END_OF_RUN_MESSAGE_FILE), { force: true });
+}
+
+export async function removeUnreadSources(boardFolder: string): Promise<void> {
+  await rm(path.join(boardFolder, UNREAD_SOURCES_FILE), { force: true });
+}
+
+/** Reads the sources the agent program could not read; a missing file means none, and one that is not such a list is left out. */
+export async function readUnreadSources(boardFolder: string): Promise<UnreadSource[]> {
+  const unreadText = await readTextFile(path.join(boardFolder, UNREAD_SOURCES_FILE));
+  if (unreadText === undefined) return [];
+  const unreadSources = parseJson(unreadText);
+  const isUnreadSource = (value: unknown): value is UnreadSource => isJsonObject(value) && typeof value.source === "string" && typeof value.reason === "string";
+  if (!Array.isArray(unreadSources) || !unreadSources.every(isUnreadSource)) {
+    console.warn(`The ${UNREAD_SOURCES_FILE} in "${boardFolder}" is not a JSON list of {"source", "reason"}; it is left out.`);
+    return [];
+  }
+  return unreadSources.map(({ source, reason }) => ({ source, reason }));
 }
 
 /**
@@ -129,28 +167,36 @@ export class BoardStore {
 
   /** Lists the boards, newest first. A folder whose board file cannot be read is left out. */
   async listBoards(): Promise<BoardSummary[]> {
-    const entries = await readdir(this.boardsFolder, { withFileTypes: true });
     const boards: (BoardSummary & { createdAt: string })[] = [];
-    for (const entry of entries) {
-      if (!entry.isDirectory() || !(await isFile(path.join(this.boardsFolder, entry.name, BOARD_FILE)))) continue;
-      const board = await readBoardFile(path.join(this.boardsFolder, entry.name));
+    for (const folderName of await this.listBoardFolders()) {
+      const board = await readBoardFile(path.join(this.boardsFolder, folderName));
       if (board === undefined) {
-        console.warn(`The board folder "${entry.name}" is left out: its ${BOARD_FILE} cannot be read.`);
+        console.warn(`The board folder "${folderName}" is left out: its ${BOARD_FILE} cannot be read.`);
         continue;
       }
-      boards.push({ id: entry.name, name: board.name, createdAt: board.createdAt });
+      boards.push({ id: folderName, name: board.name, createdAt: board.createdAt });
     }
     boards.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     return boards.map(({ id, name }) => ({ id, name }));
   }
 
-  /** Creates the board folder, copies the dropped files into it as sources and returns the board id. */
+  /** Removes the files that an add of sources left half copied when the app was quit or ended during the add. */
+  async removeUnfinishedSourceCopies(): Promise<void> {
+    for (const folderName of await this.listBoardFolders()) {
+      const boardFolder = path.join(this.boardsFolder, folderName);
+      for (const name of await readdir(boardFolder)) {
+        if (name.startsWith(SOURCES_BEING_COPIED_PREFIX)) await rm(path.join(boardFolder, name), { recursive: true, force: true });
+      }
+    }
+  }
+
+  /** Creates the board folder, copies the dropped or chosen files into it as sources and returns the board id. */
   async createBoard(request: CreateBoardRequest): Promise<string> {
     const name = request.name.trim();
     const folderName = name.replace(/[/\\:]/g, "-").replace(/^[.\s]+/, "");
     if (folderName === "") throw new InvalidBoardRequest("A board needs a name.");
     if (Buffer.byteLength(folderName) > MAX_FOLDER_NAME_BYTES) throw new InvalidBoardRequest("The board name is too long.");
-    if (request.sourcePaths.length === 0) throw new InvalidBoardRequest("A board needs at least one dropped file.");
+    if (request.sourcePaths.length === 0) throw new InvalidBoardRequest("A board needs at least one source.");
     await validateSourcePaths(request.sourcePaths);
 
     const id = await this.makeBoardFolder(folderName);
@@ -158,9 +204,7 @@ export class BoardStore {
     try {
       await mkdir(path.join(boardFolder, SOURCES_FOLDER));
       await mkdir(path.join(boardFolder, CARDS_FOLDER));
-      for (const sourcePath of request.sourcePaths) {
-        await copyFile(sourcePath, path.join(boardFolder, SOURCES_FOLDER, path.basename(sourcePath)), constants.COPYFILE_EXCL);
-      }
+      await copySources(boardFolder, request.sourcePaths);
       const interestLine = request.interestLine.trim();
       await writeFile(path.join(boardFolder, INTEREST_PROFILE_FILE), interestLine === "" ? "" : interestLine + "\n");
       const board: BoardFile = { name, createdAt: new Date().toISOString() };
@@ -170,6 +214,17 @@ export class BoardStore {
       throw error;
     }
     return id;
+  }
+
+  /**
+   * Copies the dropped or chosen files into the board folder as sources. A source never overwrites
+   * another: a name already taken gets a number, as "paper 2.pdf" next to "paper.pdf".
+   */
+  async addSources(boardId: string, sourcePaths: string[]): Promise<void> {
+    const boardFolder = await this.boardFolder(boardId);
+    if (sourcePaths.length === 0) throw new InvalidBoardRequest("No sources to add.");
+    await validateSourcePaths(sourcePaths);
+    await copySources(boardFolder, sourcePaths);
   }
 
   /** Returns the folder of an existing board, refusing any id that is not a board folder in the boards folder. */
@@ -188,7 +243,8 @@ export class BoardStore {
     if (board === undefined) throw new BoardNotFound(`The ${BOARD_FILE} of board "${boardId}" cannot be read.`);
     // An agent program may delete the interest profile before it writes it again; until then it is empty.
     const interestProfile = (await readTextFile(path.join(boardFolder, INTEREST_PROFILE_FILE))) ?? "";
-    return { id: boardId, name: board.name, interestProfile, run, cards: await readShownCards(boardFolder) };
+    const endOfRunMessage = (await readTextFile(path.join(boardFolder, END_OF_RUN_MESSAGE_FILE)))?.trimEnd() || null;
+    return { id: boardId, name: board.name, interestProfile, run, endOfRunMessage, cards: await readShownCards(boardFolder) };
   }
 
   /** Returns the HTML of a card that is shown; a card that is not shown is not served. */
@@ -251,6 +307,15 @@ export class BoardStore {
     return recorded;
   }
 
+  /** Lists the names of the folders in the boards folder that hold a board file. */
+  private async listBoardFolders(): Promise<string[]> {
+    const folderNames: string[] = [];
+    for (const entry of await readdir(this.boardsFolder, { withFileTypes: true })) {
+      if (entry.isDirectory() && (await isFile(path.join(this.boardsFolder, entry.name, BOARD_FILE)))) folderNames.push(entry.name);
+    }
+    return folderNames;
+  }
+
   private async makeBoardFolder(folderName: string): Promise<string> {
     for (let copy = 1; ; copy++) {
       const id = copy === 1 ? folderName : `${folderName} ${copy}`;
@@ -258,7 +323,7 @@ export class BoardStore {
         await mkdir(path.join(this.boardsFolder, id));
         return id;
       } catch (error) {
-        if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
+        if (!hasErrorCode(error, "EEXIST")) throw error;
       }
     }
   }
@@ -272,9 +337,78 @@ async function validateSourcePaths(sourcePaths: string[]): Promise<void> {
       throw new InvalidBoardRequest(`"${sourcePath}" is not a file.`);
     }
     const name = path.basename(sourcePath);
-    if (names.has(name.toLowerCase())) throw new InvalidBoardRequest(`Two dropped files are named "${name}".`);
+    if (names.has(name.toLowerCase())) throw new InvalidBoardRequest(`Two sources are named "${name}".`);
     names.add(name.toLowerCase());
   }
+}
+
+/**
+ * Copies the files into the sources folder. All of them are copied outside it first, and only when every
+ * copy has succeeded are they put into it, so that the sources folder never holds a half-copied file and
+ * gets nothing when one copy fails.
+ */
+async function copySources(boardFolder: string, sourcePaths: string[]): Promise<void> {
+  const copyFolder = await mkdtemp(path.join(boardFolder, SOURCES_BEING_COPIED_PREFIX));
+  try {
+    const copyPaths = sourcePaths.map((_, index) => path.join(copyFolder, String(index)));
+    for (const [index, sourcePath] of sourcePaths.entries()) {
+      try {
+        await copyFile(sourcePath, copyPaths[index]!);
+      } catch (error) {
+        if (hasErrorCode(error, "EACCES", "EPERM")) throw new InvalidBoardRequest(`"${sourcePath}" cannot be read.`);
+        throw error;
+      }
+    }
+    for (const [index, sourcePath] of sourcePaths.entries()) await putIntoSources(copyPaths[index]!, boardFolder, path.basename(sourcePath));
+  } finally {
+    await rm(copyFolder, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Puts the copied file into the sources folder under its own name, or with the first number that makes
+ * the name free, as "paper 2.pdf"; neither a link nor a copy that refuses an existing name replaces a
+ * file, so no source is overwritten.
+ */
+async function putIntoSources(copyPath: string, boardFolder: string, fileName: string): Promise<void> {
+  for (let copy = 1; ; copy++) {
+    try {
+      await placeFile(copyPath, path.join(boardFolder, SOURCES_FOLDER, makeSourceName(fileName, copy)));
+      return;
+    } catch (error) {
+      if (!hasErrorCode(error, "EEXIST")) throw error;
+    }
+  }
+}
+
+/**
+ * Links the file to its new path, or, on a disk without hard links such as exFAT, copies it there, where
+ * it can then be seen while it is written. Neither replaces an existing file; both fail with EEXIST.
+ */
+async function placeFile(filePath: string, newPath: string): Promise<void> {
+  try {
+    await link(filePath, newPath);
+  } catch (error) {
+    if (!hasErrorCode(error, "ENOTSUP", "EPERM")) throw error;
+    await copyFile(filePath, newPath, constants.COPYFILE_EXCL);
+  }
+}
+
+/**
+ * Makes the name of the given copy of a source, as "paper 2.pdf" for the second. A name that does not fit
+ * the Mac's 255 bytes with its number is shortened before the number, keeping its first character, and
+ * then at the end of its extension.
+ */
+function makeSourceName(fileName: string, copy: number): string {
+  const { name, ext } = path.parse(fileName);
+  const number = copy === 1 ? "" : ` ${copy}`;
+  const stem = Array.from(name);
+  const extension = Array.from(ext);
+  while (Buffer.byteLength(stem.join("") + number + extension.join("")) > MAX_FILE_NAME_BYTES) {
+    if (stem.length > 1) stem.pop();
+    else extension.pop();
+  }
+  return stem.join("") + number + extension.join("");
 }
 
 /**
@@ -479,11 +613,16 @@ async function isFile(filePath: string): Promise<boolean> {
   try {
     return (await stat(filePath)).isFile();
   } catch (error) {
-    if (isMissingFileError(error)) return false;
+    // A path through a file, or through a loop of links, leads to no file.
+    if (hasErrorCode(error, "ENOENT", "ENOTDIR", "ELOOP")) return false;
     throw error;
   }
 }
 
 function isMissingFileError(error: unknown): boolean {
-  return error instanceof Error && "code" in error && error.code === "ENOENT";
+  return hasErrorCode(error, "ENOENT");
+}
+
+function hasErrorCode(error: unknown, ...codes: string[]): boolean {
+  return error instanceof Error && "code" in error && codes.includes(error.code as string);
 }

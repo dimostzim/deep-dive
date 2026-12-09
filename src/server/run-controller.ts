@@ -4,7 +4,14 @@
 import { EventEmitter } from "node:events";
 import type { AgentProgram, AgentRun } from "../agent-programs/agent-program.ts";
 import type { RunReport } from "../shared/api.ts";
-import { watchRunFiles, writeCardsBeforeRun } from "./board-store.ts";
+import {
+  readUnreadSources,
+  removeEndOfRunMessage,
+  removeUnreadSources,
+  watchRunFiles,
+  writeCardsBeforeRun,
+  writeEndOfRunMessage,
+} from "./board-store.ts";
 import { RUN_INSTRUCTION } from "./run-instruction.ts";
 
 export const BOARD_CHANGED = "board-changed";
@@ -62,10 +69,22 @@ export class RunController {
   }
 
   /**
-   * Starts a run with no time limit. Resolves once the cards made before the run are recorded, so that
-   * the board read afterwards shows them as no longer New; rejects, and starts no run, when that fails.
+   * Starts a run with no time limit. Resolves once the end-of-run message of the last run is removed
+   * and the cards made before the run are recorded, so that the board read afterwards shows them as no
+   * longer New; rejects, and starts no run, when that fails.
    */
   async startRun(boardId: string, boardFolder: string): Promise<void> {
+    await this.startBoardRun(boardId, boardFolder, undefined);
+  }
+
+  /**
+   * Starts a run. A run that fails, or whose agent program could not read a source, leaves an
+   * end-of-run message in the board folder, one sentence per line. A waiting run gets the sentences
+   * about the sources that the runs before it could not read: it keeps the end-of-run message until it
+   * ends and then puts those sentences into its own. Any other run (`earlierUnreadSentences` undefined)
+   * removes the end-of-run message as it starts.
+   */
+  private async startBoardRun(boardId: string, boardFolder: string, earlierUnreadSentences: string[] | undefined): Promise<void> {
     if (this.isClosing) throw new Error(`No run starts on board "${boardId}": the runs are being stopped for good.`);
     // The board is taken at once, so that a second start is refused while the first one gets ready.
     if (this.isRunning(boardId)) throw new RunAlreadyGoing(`A run is already going on board "${boardId}".`);
@@ -75,25 +94,52 @@ export class RunController {
       report.progress = message;
       emitBoardChanged();
     };
-    const cardsBeforeWritten = writeCardsBeforeRun(boardFolder);
+    const prepared = (async () => {
+      if (earlierUnreadSentences === undefined) await removeEndOfRunMessage(boardFolder);
+      await removeUnreadSources(boardFolder);
+      await writeCardsBeforeRun(boardFolder);
+    })();
     let stopWatching = () => {};
-    const agentRun = cardsBeforeWritten.then(() => {
+    const agentRun = prepared.then(() => {
       stopWatching = watchRunFiles(boardFolder, this.cardCheckIntervalMs, emitBoardChanged);
       return this.startAgentRun(boardFolder, reportProgress);
     });
+    let unreadSentences = earlierUnreadSentences ?? [];
     const ended = agentRun
       .then((run) => run.done)
-      .catch((error: unknown) => console.error(`The run on board "${boardId}" failed:`, error))
-      .finally(async () => {
+      .then(
+        () => undefined,
+        (error: unknown) => {
+          console.error(`The run on board "${boardId}" failed:`, error);
+          return makeSentence("The run failed", error instanceof Error ? error.message : String(error));
+        },
+      )
+      .then(async (failure) => {
         stopWatching();
+        const unreadSources = await readUnreadSources(boardFolder);
+        const ownUnreadSentences = unreadSources.map(({ source, reason }) => makeSentence(`"${source}" could not be read`, reason));
+        unreadSentences = [...new Set([...unreadSentences, ...ownUnreadSentences])];
+        const sentences = failure === undefined ? unreadSentences : [failure, ...unreadSentences];
+        if (sentences.length > 0) await writeEndOfRunMessage(boardFolder, sentences.join("\n"));
+        else await removeEndOfRunMessage(boardFolder);
+      })
+      .catch((error: unknown) => console.error(`Writing the end-of-run message of board "${boardId}" failed:`, error))
+      .finally(async () => {
         this.runs.delete(boardId);
         // The waiting run takes the board at once and reports it once the cards before it are recorded.
         // One that fails to start is reported where it ends, as every run is.
-        if (report.isNextRunWaiting && !this.isClosing) await this.startRun(boardId, boardFolder).catch(() => {});
-        else emitBoardChanged();
+        if (report.isNextRunWaiting && !this.isClosing) {
+          await this.startBoardRun(boardId, boardFolder, unreadSentences).catch(() => {});
+        } else {
+          emitBoardChanged();
+        }
       });
     this.runs.set(boardId, { report, agentRun, ended });
-    await cardsBeforeWritten;
+    // A run that cannot start has ended, and left its end-of-run message, before the caller hears of it.
+    await prepared.catch(async (error: unknown) => {
+      await ended;
+      throw error;
+    });
     emitBoardChanged();
   }
 
@@ -124,4 +170,11 @@ async function stopBoardRun({ agentRun, ended }: BoardRun): Promise<void> {
   const run = await agentRun.catch(() => undefined);
   await run?.stop();
   await ended;
+}
+
+/** Makes one line of the end-of-run message, as "The run failed: no model offered." or, without a reason, "The run failed." */
+function makeSentence(start: string, reason: string): string {
+  const oneLineReason = reason.replace(/\s+/g, " ").trim();
+  if (oneLineReason === "") return start + ".";
+  return /[.!?]$/.test(oneLineReason) ? `${start}: ${oneLineReason}` : `${start}: ${oneLineReason}.`;
 }

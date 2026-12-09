@@ -1,6 +1,6 @@
 // Electron entry point: starts the built-in server and opens the window on it.
 
-import { app, BrowserWindow } from "electron";
+import { app, BrowserWindow, dialog } from "electron";
 import { mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -10,6 +10,7 @@ import { FakeAgentProgram } from "../agent-programs/fake-agent-program.ts";
 import { FIXED_CARDS } from "../agent-programs/fake-cards.ts";
 import { startServer } from "../server/server.ts";
 import { readSettings } from "../server/settings-store.ts";
+import { CHOOSE_FILES_CHANNEL } from "./ipc-channels.ts";
 
 // The window paints this colour before its page loads; it matches the page background.
 const WINDOW_BACKGROUNDS = { dark: "#0e0f11", light: "#f7f6f2" };
@@ -52,6 +53,20 @@ async function openWindow(): Promise<void> {
     if (event.isMainFrame || new URL(event.url).origin !== serverOrigin) event.preventDefault();
   });
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  // Only the window's own page opens the file chooser, one at a time: a second ask while it is open gets no files.
+  let isChoosingFiles = false;
+  window.webContents.ipc.handle(CHOOSE_FILES_CHANNEL, async (event) => {
+    if (event.senderFrame !== window.webContents.mainFrame) throw new Error("Only the app's page may open the file chooser.");
+    if (isChoosingFiles) return [];
+    isChoosingFiles = true;
+    try {
+      // Files only: a folder cannot be chosen, and a package such as an .rtfd opens as the folder it is.
+      const chosen = await dialog.showOpenDialog(window, { properties: ["openFile", "multiSelections", "treatPackageAsDirectory"] });
+      return chosen.filePaths;
+    } finally {
+      isChoosingFiles = false;
+    }
+  });
   // Quitting waits until the runs are stopped and the server is closed, so that no agent program is left writing in a board folder.
   let closing: Promise<void> | undefined;
   let isServerClosed = false;

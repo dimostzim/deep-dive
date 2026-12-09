@@ -24,7 +24,7 @@ A board is one folder, and the app reads the board from that folder alone:
 <board name>/
   board.json            name and creation time
   interest-profile.md   the interest profile, as plain text: a run rewrites it, and the user edits it in the window while no run is going
-  sources/              the dropped files, copied
+  sources/              the sources: the dropped or chosen files, copied; a name already taken gets a number, as "paper 2.pdf"
   cards/<card-id>.html  a card: a self-contained HTML page
   cards/<card-id>.json  its card record
   card-order.json       card ids, from most important to least important
@@ -33,9 +33,14 @@ A board is one folder, and the app reads the board from that folder alone:
                         {"time": "2026-12-08T20:16:00.000Z", "action": "prompt", "text": "compare the lag phases"}
   removed-cards.json    the list of removed cards: card ids the user gave a thumbs down
   cards-before-last-run.json   card ids shown when the last run started
+  unread-sources.json          written by the agent program: the sources it could not read, as
+                               [{"source": "paper.pdf", "reason": "the file is encrypted"}]
+  end-of-run-message.txt       what the last run reported at its end, one sentence per line: why it failed, and which sources it could not read
 ```
 
 A card is shown only when its card file ends with `</html>`, it has a card record that is a JSON object, and it is not in the list of removed cards; the files of a removed card are kept. During a run a card appears as soon as this is true. A shown card that `cards-before-last-run.json` does not list was made in the last run and carries the "New" label. The actions on a card in the log of interactions are `thumbs-up`, `withdraw-thumbs-up`, `thumbs-down`, `pin` and `unpin`; an action that changes nothing, such as a pin on a pinned card, is not written, and a thumbs down also takes away the card's pin and thumbs up. Pinned cards come first on the board, the most recently pinned on top, and then the other cards follow the card order. A prompt from the prompt box is written to the log of interactions as a `prompt` line and starts a run. A prompt sent during a run waits: the prompts sent during one run lead to one more run, which starts when the current run ends, also when it was stopped or failed, and reads them all from the log. A card file asks for its width in board columns (1, 2 or 3) with `<meta name="card-width" content="2">`; its height follows its content. A card is self-contained: it runs its own inline scripts and styles and loads nothing, so its images, fonts and plotting code are inside the card file, and links in a card lead nowhere.
+
+Files dropped on an open board or chosen with its "+" button are copied into `sources/` and start a run; during a run they lead to the one waiting run, as a prompt does. Added files are copied into a hidden folder `.sources-being-copied-*` in the board folder first and put into `sources/` only when every one of them is copied; such a folder left by an add that the app did not finish is removed when the app starts. Sources are never removed. The end-of-run message is shown on the status line after the run, whole when clicked, and is removed when the next run starts; a waiting run keeps the sentences about the sources the runs before it could not read and puts them into its own end-of-run message.
 
 ## Layout
 

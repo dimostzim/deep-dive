@@ -3,14 +3,15 @@
 // has its own boards folder and server.
 
 import assert from "node:assert/strict";
-import { appendFile, chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import fsPromises, { appendFile, chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, test } from "node:test";
+import { afterEach, beforeEach, describe, mock, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { FakeAgentProgram, type FakeCard, type FakePause } from "../src/agent-programs/fake-agent-program.ts";
-import type { CardRecord } from "../src/server/board-store.ts";
+import type { CardRecord, UnreadSource } from "../src/server/board-store.ts";
 import { startServer, type RunningServer } from "../src/server/server.ts";
 import type { BoardReport, BoardSummary, CardAction, CardView, CreateBoardRequest } from "../src/shared/api.ts";
 
@@ -215,6 +216,30 @@ class App {
 
   shownCardIds(boardId: string): Promise<string[]> {
     return this.readBoard(boardId).then((board) => board.cards.map((c) => c.id));
+  }
+
+  sourcesFolder(boardId: string): string {
+    return path.join(this.boardsFolder, boardId, "sources");
+  }
+
+  /** Writes a file the user can drop or choose, and returns its path. */
+  async writeUserFile(name: string, content: string | Buffer): Promise<string> {
+    const filePath = path.join(this.folder, "user-files", name);
+    await mkdir(path.dirname(filePath), { recursive: true });
+    await writeFile(filePath, content);
+    return filePath;
+  }
+
+  /** Drops files on the board, or chooses them with "+". */
+  addSources(boardId: string, sourcePaths: string[]): Promise<Response> {
+    return this.request(`/api/boards/${encodeURIComponent(boardId)}/sources`, { method: "POST", body: JSON.stringify({ sourcePaths }) });
+  }
+
+  /** Adds sources to a board on which no run is going, and waits until the run they start has ended. */
+  async addSourcesAndRun(boardId: string, sourcePaths: string[]): Promise<BoardReport> {
+    const response = await this.addSources(boardId, sourcePaths);
+    assert.equal(response.status, 201, await response.clone().text());
+    return this.waitForRunEnd(boardId);
   }
 
   /** Presses "Update board". */
@@ -630,9 +655,12 @@ describe("server with the fake agent program", () => {
     const blocker = path.join(app.boardsFolder, board.id, "cards-before-last-run.json.tmp");
     await mkdir(blocker);
     assert.equal((await app.startRun(board.id)).status, 500);
-    assert.deepEqual(await app.readBoard(board.id), { ...board, run: null });
+    const refused = await app.readBoard(board.id);
+    assert.match(refused.endOfRunMessage ?? "", /^The run failed: EISDIR/);
+    assert.deepEqual(refused, { ...board, run: null, endOfRunMessage: refused.endOfRunMessage });
     await rm(blocker, { recursive: true });
-    assert.deepEqual((await app.updateBoard(board.id)).cards, NOT_NEW_CARDS);
+    const next = await app.updateBoard(board.id);
+    assert.deepEqual([next.cards, next.endOfRunMessage], [NOT_NEW_CARDS, null]);
   });
 
   test("a board folder without a list of the cards before the last run shows no card as New", async () => {
@@ -693,6 +721,138 @@ describe("server with the fake agent program", () => {
     assert.equal((await app.writeInterestProfile(board.id, 1)).status, 400);
     assert.equal((await app.writeInterestProfile("missing", "x")).status, 404);
     assert.equal(await app.readInterestProfile(board.id), text + "\ncompare strains\n");
+  });
+
+  test("a source with the same name as an existing source does not overwrite it, and gets a number", async () => {
+    const board = await app.createBoardAndRun("Same name");
+    const otherPaper = await app.writeUserFile("paper.pdf", "%PDF-1.4 other");
+    await app.addSourcesAndRun(board.id, [otherPaper]);
+    await app.writeUserFile("paper.pdf", "%PDF-1.4 third");
+    await app.addSourcesAndRun(board.id, [otherPaper]);
+    const sourcesFolder = app.sourcesFolder(board.id);
+    assert.deepEqual((await readdir(sourcesFolder)).sort(), ["growth.csv", "paper 2.pdf", "paper 3.pdf", "paper.pdf"]);
+    const contents = await Promise.all(["paper.pdf", "paper 2.pdf", "paper 3.pdf"].map((name) => readFile(path.join(sourcesFolder, name), "utf8")));
+    assert.deepEqual(contents, ["%PDF-1.4 fake", "%PDF-1.4 other", "%PDF-1.4 third"]);
+  });
+
+  const refusedAdditions: [string, (app: App) => Promise<unknown>][] = [
+    ["no source paths", async () => ({ sourcePaths: [] })],
+    ["no list of source paths", async () => ({})],
+    ["a folder", async (app) => ({ sourcePaths: [app.folder] })],
+    ["a path that is not absolute", async () => ({ sourcePaths: ["paper.pdf"] })],
+    ["a missing file", async (app) => ({ sourcePaths: [path.join(app.folder, "missing.pdf")] })],
+    ["two files with one name", async (app) => ({ sourcePaths: [app.droppedFiles[0]!, await app.writeUserFile("paper.pdf", "other")] })],
+    ["a path through a file", async (app) => ({ sourcePaths: [path.join(app.droppedFiles[0]!, "child")] })],
+    [
+      "a readable file and a file that cannot be read",
+      async (app) => {
+        const unreadable = await app.writeUserFile("locked.pdf", "%PDF-1.4 locked");
+        await chmod(unreadable, 0o000);
+        return { sourcePaths: [await app.writeUserFile("notes.txt", "notes"), unreadable] };
+      },
+    ],
+  ];
+  for (const [refusal, requestBody] of refusedAdditions) {
+    test(`adding ${refusal} as sources is refused, copies nothing and starts no run`, async () => {
+      const board = await app.createBoardAndRun("Refused sources");
+      const boardFolderBefore = (await readdir(path.join(app.boardsFolder, board.id))).sort();
+      const body = JSON.stringify(await requestBody(app));
+      const response = await app.request(`/api/boards/${board.id}/sources`, { method: "POST", body });
+      assert.equal(response.status, 400, await response.text());
+      assert.deepEqual((await readdir(app.sourcesFolder(board.id))).sort(), ["growth.csv", "paper.pdf"]);
+      assert.deepEqual((await readdir(path.join(app.boardsFolder, board.id))).sort(), boardFolderBefore);
+      assert.deepEqual(await app.readBoard(board.id), board);
+    });
+  }
+
+  // The Mac allows 255 bytes in a file name.
+  const namesWithoutRoomForTheNumber: [string, string, string][] = [
+    ["a long name, shortened before the number", "a".repeat(250) + ".pdf", "a".repeat(249) + " 2.pdf"],
+    ["a name whose extension takes all room, shortened at the end of the extension", "a." + "b".repeat(253), "a 2." + "b".repeat(251)],
+  ];
+  for (const [nameCase, longName, secondName] of namesWithoutRoomForTheNumber) {
+    test(`a same-named source with ${nameCase}`, async () => {
+      const board = await app.createBoardAndRun("Long name");
+      const longFile = await app.writeUserFile(longName, "first");
+      await app.addSourcesAndRun(board.id, [longFile]);
+      await app.writeUserFile(longName, "second");
+      await app.addSourcesAndRun(board.id, [longFile]);
+      assert.deepEqual((await readdir(app.sourcesFolder(board.id))).sort(), ["growth.csv", "paper.pdf", longName, secondName].sort());
+      const contents = await Promise.all([longName, secondName].map((name) => readFile(path.join(app.sourcesFolder(board.id), name), "utf8")));
+      assert.deepEqual(contents, ["first", "second"]);
+    });
+  }
+
+  test("on a disk without hard links, sources are copied into place and a same-named source still does not overwrite", async () => {
+    // The board store takes `link` from node:fs/promises; this makes it fail as it does on exFAT.
+    const link = mock.method(fsPromises, "link", async () => {
+      throw Object.assign(new Error("operation not supported"), { code: "ENOTSUP" });
+    });
+    syncBuiltinESMExports();
+    try {
+      const board = await app.createBoardAndRun("No links");
+      await app.addSourcesAndRun(board.id, [await app.writeUserFile("paper.pdf", "%PDF-1.4 other")]);
+      assert.equal(link.mock.callCount(), 4);
+      const sourcesFolder = app.sourcesFolder(board.id);
+      assert.deepEqual((await readdir(sourcesFolder)).sort(), ["growth.csv", "paper 2.pdf", "paper.pdf"]);
+      const contents = await Promise.all(["paper.pdf", "paper 2.pdf"].map((name) => readFile(path.join(sourcesFolder, name), "utf8")));
+      assert.deepEqual(contents, ["%PDF-1.4 fake", "%PDF-1.4 other"]);
+      assert.deepEqual((await readdir(path.join(app.boardsFolder, board.id))).filter((name) => name.startsWith(".")), []);
+    } finally {
+      mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+  });
+
+  test("files left half copied by an add of sources that the app did not finish are removed when the app starts", async () => {
+    const board = await app.createBoardAndRun("Left over");
+    const leftOver = path.join(app.boardsFolder, board.id, ".sources-being-copied-AbC123");
+    await mkdir(leftOver);
+    await writeFile(path.join(leftOver, "0"), "half");
+    await app.restart();
+    assert.ok(!(await readdir(path.join(app.boardsFolder, board.id))).includes(".sources-being-copied-AbC123"));
+    assert.deepEqual((await readdir(app.sourcesFolder(board.id))).sort(), ["growth.csv", "paper.pdf"]);
+  });
+
+  test("adding sources to a board that does not exist is refused", async () => {
+    assert.equal((await app.addSources("missing", app.droppedFiles)).status, 404);
+  });
+
+  test("an unread source is reported at the end of the run, kept after a restart, and removed when the next run starts", async () => {
+    app.agentProgram.unreadSources = [
+      { source: "paper.pdf", reason: "the file is encrypted" },
+      { source: "growth.csv", reason: "It is empty." },
+    ];
+    const board = await app.createBoardAndRun("Unread");
+    const message = '"paper.pdf" could not be read: the file is encrypted.\n"growth.csv" could not be read: It is empty.';
+    assert.equal(board.endOfRunMessage, message);
+    assert.deepEqual(board.cards, SHOWN_CARDS);
+    assert.equal(await readFile(path.join(app.boardsFolder, board.id, "end-of-run-message.txt"), "utf8"), message + "\n");
+    await app.restart();
+    assert.equal((await app.readBoard(board.id)).endOfRunMessage, message);
+
+    app.agentProgram.unreadSources = [];
+    const response = await app.startRun(board.id);
+    assert.equal(response.status, 201);
+    assert.equal(((await response.json()) as BoardReport).endOfRunMessage, null);
+    assert.equal((await app.waitForRunEnd(board.id)).endOfRunMessage, null);
+    assert.ok(!(await readdir(path.join(app.boardsFolder, board.id))).includes("unread-sources.json"));
+  });
+
+  test("a list of unread sources that is not a JSON list of sources and reasons is left out and does not fail the run", async () => {
+    app.agentProgram.unreadSources = [{ source: "paper.pdf" } as UnreadSource];
+    const board = await app.createBoardAndRun("Broken unread");
+    assert.deepEqual([board.endOfRunMessage, board.cards], [null, SHOWN_CARDS]);
+  });
+
+  test("a failed run is reported at the end of the run, and the board stays readable", async () => {
+    const board = await app.createBoardAndRun("Failed");
+    app.agentProgram.listModels = async () => [];
+    const failed = await app.updateBoard(board.id);
+    assert.equal(failed.endOfRunMessage, "The run failed: fake agent program offers no model.");
+    assert.deepEqual(failed.cards, NOT_NEW_CARDS);
+    await app.restart();
+    assert.equal((await app.readBoard(board.id)).endOfRunMessage, failed.endOfRunMessage);
   });
 });
 
@@ -908,5 +1068,86 @@ describe("server with a fake agent program that pauses", () => {
     const rewritten = await app.waitForBoard(events, (board) => board.interestProfile === "rewritten by the run\n");
     assert.notEqual(rewritten.run, null);
     await events.return(undefined);
+  });
+
+  test("a source of any type added to a board is copied into its board folder and starts a run", async () => {
+    const created = await createHeldBoard("Added");
+    pauses.letGo();
+    await app.waitForRunEnd(created.id);
+
+    pauses.holdAgain();
+    const bytes = Buffer.from([0, 255, 1, 254, 10, 13]);
+    const response = await app.addSources(created.id, [await app.writeUserFile("trace.bin", bytes)]);
+    assert.equal(response.status, 201);
+    const added = (await response.json()) as BoardReport;
+    assert.notEqual(added.run, null);
+    assert.equal(added.run?.isNextRunWaiting, false);
+    assert.deepEqual(added.cards, NOT_NEW_CARDS);
+    assert.deepEqual((await readdir(app.sourcesFolder(created.id))).sort(), ["growth.csv", "paper.pdf", "trace.bin"]);
+    assert.deepEqual(await readFile(path.join(app.sourcesFolder(created.id), "trace.bin")), bytes);
+    pauses.letGo();
+    assert.deepEqual(await app.waitForRunEnd(created.id), { ...added, run: null });
+  });
+
+  test("sources added twice during a run lead to one waiting run, which starts when the run ends and sees them all", async () => {
+    const created = await createHeldBoard("Waiting");
+    for (const name of ["first.txt", "second.txt"]) {
+      const response = await app.addSources(created.id, [await app.writeUserFile(name, name)]);
+      assert.equal(response.status, 201);
+      const board = (await response.json()) as BoardReport;
+      assert.deepEqual([board.run?.startedAt, board.run?.isNextRunWaiting], [created.run?.startedAt, true]);
+    }
+    // "Update board" during the run is still refused.
+    assert.equal((await app.startRun(created.id)).status, 409);
+
+    // Held at the last pause of the first run; going on ends it, and the waiting run starts and is held at its first pause.
+    await pauses.goOn(7);
+    assert.equal((await app.readBoard(created.id)).run?.isNextRunWaiting, true);
+    await pauses.goOn();
+    const waitingRunStarted = await app.readBoard(created.id);
+    assert.notEqual(waitingRunStarted.run, null);
+    assert.equal(waitingRunStarted.run?.isNextRunWaiting, false);
+    // The cards of the first run are no longer New, so the waiting run has started.
+    assert.deepEqual(waitingRunStarted.cards, NOT_NEW_CARDS);
+    assert.deepEqual((await readdir(app.sourcesFolder(created.id))).sort(), ["first.txt", "growth.csv", "paper.pdf", "second.txt"]);
+
+    pauses.letGo();
+    const ended = await app.waitForRunEnd(created.id);
+    assert.deepEqual([ended.run, ended.cards], [null, NOT_NEW_CARDS]);
+  });
+
+  const unreadInWaitingRun: [string, UnreadSource[], string][] = [
+    ["nothing unread", [], '"paper.pdf" could not be read: the file is encrypted.'],
+    [
+      "the same source and another one unread",
+      [{ source: "paper.pdf", reason: "the file is encrypted" }, { source: "notes.txt", reason: "It is empty." }],
+      '"paper.pdf" could not be read: the file is encrypted.\n"notes.txt" could not be read: It is empty.',
+    ],
+  ];
+  for (const [waitingRunCase, unreadSources, message] of unreadInWaitingRun) {
+    test(`an unread source is still named after the waiting run that follows, which has ${waitingRunCase}`, async () => {
+      app.agentProgram.unreadSources = [{ source: "paper.pdf", reason: "the file is encrypted" }];
+      const created = await createHeldBoard("Unread then waiting");
+      app.agentProgram.unreadSources = unreadSources;
+      assert.equal((await app.addSources(created.id, [await app.writeUserFile("notes.txt", "")])).status, 201);
+      pauses.letGo();
+      const ended = await app.waitForRunEnd(created.id);
+      // The cards of the first run are no longer New, so the waiting run has run.
+      assert.deepEqual([ended.cards, ended.endOfRunMessage], [NOT_NEW_CARDS, message]);
+    });
+  }
+
+  test("a run waiting when the user presses Stop starts after the stop", async () => {
+    const created = await createHeldBoard("Stop waiting");
+    assert.equal((await app.addSources(created.id, [await app.writeUserFile("notes.txt", "notes")])).status, 201);
+    pauses.holdAgain();
+    const stopped = await app.stopRun(created.id);
+    assert.notEqual(stopped.run, null);
+    assert.equal(stopped.run?.isNextRunWaiting, false);
+    await pauses.waitUntilHeld();
+
+    pauses.letGo();
+    const ended = await app.waitForRunEnd(created.id);
+    assert.deepEqual([ended.run, ended.endOfRunMessage, ended.cards], [null, null, SHOWN_CARDS]);
   });
 });
