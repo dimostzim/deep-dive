@@ -79,6 +79,7 @@ At 16:09 on 2026-12-09 the user switched the Opus reviewer from Antigravity back
 | 27 Add your own custom panel (figure or text card) | 21 | running in wave 1 on Gemini 4 Neon (high), reviewed by GPT-6.2-Astra |
 | 28 Web-search recommendations for external papers and online resources | 26 | queued for wave 2 on Gemini 4 Neon (high), reviewed by GPT-6.2-Astra |
 | 29 Export pinned cards into a reproducible repository and scientific report | 27 | queued for wave 2 on Gemini 4 Neon (high), reviewed by GPT-6.2-Astra |
+| 30 Softer charcoal-gray dark mode, warm off-white beige light mode, and top-left Deep Dive brand mark | 19, 23, 24 | queued for wave 2 on Gemini 4 Neon (high), reviewed by GPT-6.2-Astra |
 
 ## Threads
 
@@ -183,7 +184,9 @@ At 16:09 on 2026-12-09 the user switched the Opus reviewer from Antigravity back
 - Decided by the user on 2026-12-09 at 23:10 (on review round 1 of ticket 22): use pre-warmed single-run hot spares (keeping ADR 0002 fresh context per run and full process-group cleanup at turn end) and pre-warmed `codex exec --ignore-user-config --ignore-rules` reading the prompt from stdin (closing the `~/.codex/rules` sandbox bypass without ever touching `~/.codex/auth.json`).
 - Decided by the user on 2026-12-09 at 23:20: switch single-reviewer reviews to **GPT-6.2-Astra** (`codex` / `gpt-6.2-astra` / `reasoningEffort: "high"`) starting with ticket 22 round 2 and ticket 19.
 - Decided by the user on 2026-12-10 at 00:21 (from live testing feedback + 2 screenshots): split all UI/workflow feedback into tickets 23–28, implement with Gemini 4 Neon subagents, review each with GPT-6.2-Astra (high), then rebuild the `.dmg` and `.deb` packages and hand them over — do NOT start the final whole-repository review yet!
-- Decided by the user on 2026-12-10 at 00:29: add ticket 29 (export pinned cards into a reproducible git repository and scientific report) into this batch before rebuilding the final Mac `.dmg` and Linux `.deb`, and publish both packages to the GitHub Releases page of `dimostzim/deep-dive` for download once all tickets (19, 23–29) are merged.
+- Decided by the user on 2026-12-10 at 00:29: add ticket 29 (export pinned cards into a reproducible git repository and scientific report) into this batch before rebuilding the final Mac `.dmg` and Linux `.deb`, and publish both packages to the GitHub Releases page of `dimostzim/deep-dive` for download once all tickets (19, 23–30) are merged.
+- Decided by the user on 2026-12-10 at 00:36: soften dark mode to charcoal-gray (less contrast against white figures), warm light mode to off-white/beige, and show the Deep Dive icon + name in the top-left of the top bar (ticket 30).
+- Decided by the user on 2026-12-10 at 00:32: reviewer fallback order is GPT-6.2-Astra first; if Astra hits limits, fall back to Claude Opus 5.5 + Gemini 4 Neon; when Opus is exhausted, Gemini 4 Neon alone.
 - Decided by the user on 2026-12-09 at 18:04: do NOT start the final whole-repository review automatically after packaging (Ticket 19); wait until the user explicitly says so, after they test the built app and any extra requested changes are done.
 - No pull requests are opened. Reason: the user asked for commits and pushes, not for pull requests.
 - The implementing subagents skip the `code-review` step of the `implement` skill. Reason: the user set the review to be the duo of two reviewers.
