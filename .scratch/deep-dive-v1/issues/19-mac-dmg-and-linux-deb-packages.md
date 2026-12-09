@@ -2,7 +2,7 @@
 
 **What to build:** Packaging scripts and configuration that build a standalone Mac `.dmg` installer and a Linux `.deb` package, so a scientist can install and open Deep Dive without installing Node.js or running commands from the repository.
 
-**Blocked by:** 18 (Run on Linux)
+**Blocked by:** 18 (Run on Linux), 21 (T3 Code-style frontend polish and snappiness), 22 (Warm persistent provider sessions)
 
 **Status:** ready
 
