@@ -2,25 +2,48 @@
 // the SVG stylesheet, the board's Python helper module (python/lib/figure_style.py), and the
 // card checker.
 
+import { CARD_WIDTHS, type CardWidth } from "../shared/api.ts";
+
 /** Marks a computed card's <svg> as built with the shared Nature figure style. */
-export const FIGURE_STYLE_ID = "deep-dive-nature-v1";
+export const FIGURE_STYLE_ID = "deep-dive-nature-v2";
 /** Folder inside the board's python/ folder that holds the shared Python modules, outside python/env. */
 export const FIGURE_STYLE_LIB_FOLDER = "lib";
 /** Name of the shared Python module importable from python/python. */
 export const FIGURE_STYLE_MODULE = "figure_style";
 
-export const SINGLE_COLUMN_MM = 89;
-export const DOUBLE_COLUMN_MM = 183;
-export const MAX_HEIGHT_MM = 170;
-export const PT_PER_MM = 72 / 25.4;
-export const SINGLE_COLUMN_PT = Number((SINGLE_COLUMN_MM * PT_PER_MM).toFixed(2));
-export const DOUBLE_COLUMN_PT = Number((DOUBLE_COLUMN_MM * PT_PER_MM).toFixed(2));
-export const MAX_HEIGHT_PT = Number((MAX_HEIGHT_MM * PT_PER_MM).toFixed(2));
+/**
+ * Standard SVG canvas widths (in SVG user units, ~1 display px on a 4-column desktop board) for each card width (1..4).
+ * Sizing the figure's coordinate width to match its card keeps axis and label text at a consistent, readable on-screen size.
+ */
+export const CARD_FIGURE_WIDTHS: Readonly<Record<CardWidth, number>> = {
+  1: 300,
+  2: 650,
+  3: 1000,
+  4: 1350,
+};
+
+/** Default SVG canvas heights for each card width when no explicit height is given. */
+export const DEFAULT_FIGURE_HEIGHTS: Readonly<Record<CardWidth, number>> = {
+  1: 220,
+  2: 320,
+  3: 400,
+  4: 460,
+};
+
+/** Allowed relative deviation of a figure's viewBox width around its card width's standard canvas width (±20%). */
+export const FIGURE_WIDTH_TOLERANCE_RATIO = 0.2;
+export const MIN_FIGURE_HEIGHT = 80;
+export const MAX_FIGURE_HEIGHT = 960;
+/** Prevents absurdly tall narrow figures while allowing tall single-column plots (up to 300 x 600). */
+export const MAX_FIGURE_ASPECT_RATIO = 2.0;
 
 export const FIGURE_FONT_FAMILY = "Arial, Helvetica, sans-serif";
-export const MIN_TEXT_PT = 5;
-export const MAX_TEXT_PT = 7;
-export const PANEL_LABEL_PT = 8;
+export const MIN_TEXT_PX = 10;
+export const MAX_TEXT_PX = 14;
+export const TEXT_PX = 12;
+export const TICK_LABEL_PX = 11;
+export const AXIS_LABEL_PX = 13;
+export const PANEL_LABEL_PX = 15;
 
 export const FIGURE_BACKGROUND = "#ffffff";
 export const FIGURE_TEXT_COLOUR = "#000000";
@@ -66,24 +89,29 @@ a { color: var(--accent); }
 
 /**
  * Shared SVG stylesheet embedded in every computed card's <svg>.
- * Because the figure viewBox uses 1 SVG user unit = 1 pt at the 89 mm or 183 mm Nature width,
- * CSS `px` lengths inside the SVG equal Nature points; setting font-size on `svg` lets
- * presentation attributes on <g> or <text> override it cleanly while keeping text black.
+ * Because the figure viewBox uses 1 SVG user unit ≈ 1 display px at the card's width,
+ * CSS `px` lengths inside the SVG render at a consistent, readable on-screen size across
+ * card widths 1–4; setting font-size on `svg` lets presentation attributes on <g> or <text>
+ * override it cleanly while keeping text black.
  */
-export const FIGURE_SVG_STYLE = `svg { font-family: ${FIGURE_FONT_FAMILY}; font-size: 6px; }
+export const FIGURE_SVG_STYLE = `svg { font-family: ${FIGURE_FONT_FAMILY}; font-size: ${TEXT_PX}px; }
 text { fill: ${FIGURE_TEXT_COLOUR}; }
-.panel-label { font-size: ${PANEL_LABEL_PT}px; font-weight: 700; font-style: normal; }
-.tick-label { font-size: 5.5px; }
-.axis-label { font-size: 6.5px; }
-.axis, .tick { stroke: ${FIGURE_TEXT_COLOUR}; stroke-width: 0.75; fill: none; stroke-linecap: square; }`;
+.panel-label { font-size: ${PANEL_LABEL_PX}px; font-weight: 700; font-style: normal; }
+.tick-label { font-size: ${TICK_LABEL_PX}px; }
+.axis-label { font-size: ${AXIS_LABEL_PX}px; }
+.axis, .tick { stroke: ${FIGURE_TEXT_COLOUR}; stroke-width: 1; fill: none; stroke-linecap: square; }`;
 
 /**
- * Wraps SVG body markup in a Nature-styled <svg> using the canonical constants.
+ * Wraps SVG body markup in a Nature-styled <svg> sized to match `cardWidth` (1..4).
  * Used by fake cards and tests so they stay aligned with the shared figure style.
  */
-export function buildStyledSvg(widthMm: 89 | 183, heightMm: number, ariaLabel: string, innerSvg: string): string {
-  const width = widthMm === SINGLE_COLUMN_MM ? SINGLE_COLUMN_PT : DOUBLE_COLUMN_PT;
-  const height = Number((heightMm * PT_PER_MM).toFixed(2));
+export function buildStyledSvg(
+  cardWidth: CardWidth,
+  height: number,
+  ariaLabel: string,
+  innerSvg: string,
+  width: number = CARD_FIGURE_WIDTHS[cardWidth],
+): string {
   const escapedLabel = ariaLabel.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
   return `<svg xmlns="http://www.w3.org/2000/svg" data-figure-style="${FIGURE_STYLE_ID}" viewBox="0 0 ${width} ${height}" role="img" aria-label="${escapedLabel}">
 <style>${FIGURE_SVG_STYLE}</style>
@@ -101,11 +129,14 @@ export function createFigureStylePythonModule(): string {
     .map(([name, hex]) => `    ${JSON.stringify(name)}: ${JSON.stringify(hex)},`)
     .join("\n");
   const seriesItems = WONG_SERIES_COLOURS.map((hex) => JSON.stringify(hex)).join(", ");
+  const cardWidthTuple = CARD_WIDTHS.join(", ");
+  const cardFigureWidthLines = CARD_WIDTHS.map((w) => `    ${w}: ${CARD_FIGURE_WIDTHS[w]}.0,`).join("\n");
+  const defaultFigureHeightLines = CARD_WIDTHS.map((w) => `    ${w}: ${DEFAULT_FIGURE_HEIGHTS[w]}.0,`).join("\n");
   return `"""Shared Nature figure style for Deep Dive computed cards.
 
 Written by Deep Dive before every run into python/lib/figure_style.py.
-Uses only the Python standard library; 1 SVG user unit equals 1 pt at the
-Nature layout width (89 mm single column or 183 mm double column).
+Uses only the Python standard library; 1 SVG user unit is ~1 display pixel
+at the matching board card width (1..4).
 """
 
 from __future__ import annotations
@@ -123,20 +154,24 @@ import xml.etree.ElementTree as ET
 STYLE_ID = ${JSON.stringify(FIGURE_STYLE_ID)}
 FONT_FAMILY = ${JSON.stringify(FIGURE_FONT_FAMILY)}
 
-SINGLE_COLUMN_MM = ${SINGLE_COLUMN_MM}.0
-DOUBLE_COLUMN_MM = ${DOUBLE_COLUMN_MM}.0
-MAX_HEIGHT_MM = ${MAX_HEIGHT_MM}.0
-PT_PER_MM = 72.0 / 25.4
-SINGLE_COLUMN_PT = ${SINGLE_COLUMN_PT}
-DOUBLE_COLUMN_PT = ${DOUBLE_COLUMN_PT}
-MAX_HEIGHT_PT = ${MAX_HEIGHT_PT}
+CARD_WIDTHS = (${cardWidthTuple})
+CARD_FIGURE_WIDTHS = {
+${cardFigureWidthLines}
+}
+DEFAULT_FIGURE_HEIGHTS = {
+${defaultFigureHeightLines}
+}
+FIGURE_WIDTH_TOLERANCE_RATIO = ${FIGURE_WIDTH_TOLERANCE_RATIO}
+MIN_FIGURE_HEIGHT = ${MIN_FIGURE_HEIGHT}.0
+MAX_FIGURE_HEIGHT = ${MAX_FIGURE_HEIGHT}.0
+MAX_FIGURE_ASPECT_RATIO = ${MAX_FIGURE_ASPECT_RATIO}
 
-MIN_TEXT_PT = ${MIN_TEXT_PT}.0
-MAX_TEXT_PT = ${MAX_TEXT_PT}.0
-TEXT_PT = 6.0
-TICK_LABEL_PT = 5.5
-AXIS_LABEL_PT = 6.5
-PANEL_LABEL_PT = ${PANEL_LABEL_PT}.0
+MIN_TEXT_PX = ${MIN_TEXT_PX}.0
+MAX_TEXT_PX = ${MAX_TEXT_PX}.0
+TEXT_PX = ${TEXT_PX}.0
+TICK_LABEL_PX = ${TICK_LABEL_PX}.0
+AXIS_LABEL_PX = ${AXIS_LABEL_PX}.0
+PANEL_LABEL_PX = ${PANEL_LABEL_PX}.0
 
 BACKGROUND = ${JSON.stringify(FIGURE_BACKGROUND)}
 TEXT_COLOUR = ${JSON.stringify(FIGURE_TEXT_COLOUR)}
@@ -152,7 +187,7 @@ _ALLOWED_COLOURS = frozenset((*PALETTE.values(), BACKGROUND))
 SVG_STYLE = ${JSON.stringify(FIGURE_SVG_STYLE)}
 CARD_STYLE = ${JSON.stringify(CARD_STYLE)}
 
-_DIMENSION_TOLERANCE_PT = 0.5
+_DIMENSION_TOLERANCE = 0.5
 _MIN_TEXT_OPACITY = 0.55
 _ALLOWED_FONT_FAMILIES = frozenset(("arial", "helvetica", "sans-serif"))
 _FORBIDDEN_TAGS = frozenset(("filter", "pattern", "foreignobject"))
@@ -166,8 +201,10 @@ _FULL_HEX_RE = re.compile(r"^#[0-9a-f]{6}$")
 _RGB_RE = re.compile(r"^rgba?\\(\\s*(\\d{1,3})\\s*,\\s*(\\d{1,3})\\s*,\\s*(\\d{1,3})(?:\\s*,\\s*(\\d*\\.?\\d+))?\\s*\\)$")
 
 
-def mm_to_pt(mm: float) -> float:
-    return mm * PT_PER_MM
+def _validate_card_width(card_width: int) -> int:
+    if isinstance(card_width, bool) or card_width not in CARD_WIDTHS:
+        raise ValueError(f"card_width must be 1, 2, 3, or 4, got {card_width!r}")
+    return int(card_width)
 
 
 def colour(index: int) -> str:
@@ -230,17 +267,33 @@ def _tip_attr(tip: str | None) -> str:
 
 
 class Figure:
-    """Builds a Nature-compliant SVG figure laid out at 89 mm or 183 mm width."""
+    """Builds a Nature-styled SVG figure sized to match its board card width (1..4)."""
 
-    def __init__(self, width_mm: float = SINGLE_COLUMN_MM, height_mm: float = 65.0, aria_label: str = "") -> None:
-        if float(width_mm) not in (SINGLE_COLUMN_MM, DOUBLE_COLUMN_MM):
-            raise ValueError(f"width_mm must be 89 or 183, got {width_mm!r}")
-        if not (0 < float(height_mm) <= MAX_HEIGHT_MM):
-            raise ValueError(f"height_mm must be > 0 and <= 170, got {height_mm!r}")
-        self.width_mm = float(width_mm)
-        self.height_mm = float(height_mm)
-        self.width = round(mm_to_pt(self.width_mm), 2)
-        self.height = round(mm_to_pt(self.height_mm), 2)
+    def __init__(
+        self,
+        card_width: int = 1,
+        height: float | None = None,
+        aria_label: str = "",
+        *,
+        width: float | None = None,
+    ) -> None:
+        cw = _validate_card_width(card_width)
+        nominal_w = CARD_FIGURE_WIDTHS[cw]
+        resolved_w = nominal_w if width is None else float(width)
+        min_w = nominal_w * (1.0 - FIGURE_WIDTH_TOLERANCE_RATIO)
+        max_w = nominal_w * (1.0 + FIGURE_WIDTH_TOLERANCE_RATIO)
+        if not math.isfinite(resolved_w) or resolved_w < min_w - _DIMENSION_TOLERANCE or resolved_w > max_w + _DIMENSION_TOLERANCE:
+            raise ValueError(
+                f"width {resolved_w!r} is outside {min_w:g}–{max_w:g} for a width-{cw} card (standard {nominal_w:g})"
+            )
+        resolved_h = DEFAULT_FIGURE_HEIGHTS[cw] if height is None else float(height)
+        if not math.isfinite(resolved_h) or resolved_h < MIN_FIGURE_HEIGHT - _DIMENSION_TOLERANCE or resolved_h > MAX_FIGURE_HEIGHT + _DIMENSION_TOLERANCE:
+            raise ValueError(f"height must be between {MIN_FIGURE_HEIGHT:g} and {MAX_FIGURE_HEIGHT:g}, got {resolved_h!r}")
+        if resolved_h > resolved_w * MAX_FIGURE_ASPECT_RATIO + _DIMENSION_TOLERANCE:
+            raise ValueError(f"height {resolved_h!r} exceeds {MAX_FIGURE_ASPECT_RATIO:g}x width ({resolved_w:g})")
+        self.card_width = cw
+        self.width = round(resolved_w, 2)
+        self.height = round(resolved_h, 2)
         self.aria_label = aria_label
         self._parts: list[str] = []
 
@@ -259,14 +312,15 @@ class Figure:
         content: str,
         x: float,
         y: float,
-        size_pt: float = TEXT_PT,
+        size_px: float = TEXT_PX,
         anchor: str = "start",
         bold: bool = False,
         rotate: float = 0.0,
     ) -> None:
-        if not (MIN_TEXT_PT <= float(size_pt) <= MAX_TEXT_PT):
-            raise ValueError(f"Figure text size must be between 5 and 7 pt, got {size_pt!r}")
-        attrs = [f'font-size="{_fmt(size_pt)}"', f'text-anchor="{escape(anchor, quote=True)}"']
+        size = float(size_px)
+        if not math.isfinite(size) or not (MIN_TEXT_PX <= size <= MAX_TEXT_PX):
+            raise ValueError(f"Figure text size must be between {MIN_TEXT_PX:g} and {MAX_TEXT_PX:g} px, got {size_px!r}")
+        attrs = [f'font-size="{_fmt(size)}"', f'text-anchor="{escape(anchor, quote=True)}"']
         if bold:
             attrs.append('font-weight="700"')
         if rotate:
@@ -285,7 +339,7 @@ class Figure:
         tip: str | None = None,
         fill_opacity: float | None = None,
         stroke: str | None = None,
-        stroke_width: float = 0.6,
+        stroke_width: float = 1.0,
     ) -> None:
         if width < 0 or height < 0:
             raise ValueError("bar width and height must be non-negative")
@@ -307,12 +361,12 @@ class Figure:
         self,
         cx: float,
         cy: float,
-        r: float = 2.2,
+        r: float = 3.5,
         fill: str = PALETTE["blue"],
         tip: str | None = None,
         fill_opacity: float | None = None,
         stroke: str | None = None,
-        stroke_width: float = 0.6,
+        stroke_width: float = 1.0,
     ) -> None:
         if r <= 0:
             raise ValueError(f"point radius must be positive, got {r!r}")
@@ -328,7 +382,7 @@ class Figure:
         self,
         points: Sequence[tuple[float, float]],
         stroke: str = PALETTE["blue"],
-        stroke_width: float = 1.25,
+        stroke_width: float = 1.8,
         dash: str | None = None,
         opacity: float | None = None,
         tip: str | None = None,
@@ -348,9 +402,9 @@ class Figure:
         x: float,
         y_low: float,
         y_high: float,
-        cap_width: float = 4.0,
+        cap_width: float = 6.0,
         stroke: str = TEXT_COLOUR,
-        stroke_width: float = 0.75,
+        stroke_width: float = 1.0,
         opacity: float | None = None,
         tip: str | None = None,
     ) -> None:
@@ -376,9 +430,9 @@ class Figure:
         y_ticks: Sequence[tuple[float, str]] = (),
         x_label: str = "",
         y_label: str = "",
-        tick_length: float = 3.0,
-        x_label_offset: float = 20.0,
-        y_label_offset: float = 26.0,
+        tick_length: float = 4.0,
+        x_label_offset: float = 32.0,
+        y_label_offset: float = 42.0,
     ) -> None:
         if right <= left or bottom <= top:
             raise ValueError("axes requires right > left and bottom > top (SVG y grows downward)")
@@ -388,14 +442,14 @@ class Figure:
                 f'<line class="tick" x1="{_fmt(pos)}" y1="{_fmt(bottom)}" x2="{_fmt(pos)}" y2="{_fmt(bottom + tick_length)}"/>'
             )
             parts.append(
-                f'<text class="tick-label" x="{_fmt(pos)}" y="{_fmt(bottom + tick_length + 7.0)}" text-anchor="middle">{escape(str(label))}</text>'
+                f'<text class="tick-label" x="{_fmt(pos)}" y="{_fmt(bottom + tick_length + 12.0)}" text-anchor="middle">{escape(str(label))}</text>'
             )
         for pos, label in y_ticks:
             parts.append(
                 f'<line class="tick" x1="{_fmt(left - tick_length)}" y1="{_fmt(pos)}" x2="{_fmt(left)}" y2="{_fmt(pos)}"/>'
             )
             parts.append(
-                f'<text class="tick-label" x="{_fmt(left - tick_length - 2.0)}" y="{_fmt(pos + 2.0)}" text-anchor="end">{escape(str(label))}</text>'
+                f'<text class="tick-label" x="{_fmt(left - tick_length - 4.0)}" y="{_fmt(pos + 4.0)}" text-anchor="end">{escape(str(label))}</text>'
             )
         if x_label:
             parts.append(
@@ -414,7 +468,7 @@ class Figure:
         y: float,
         style: str = "swatch",
         horizontal: bool = False,
-        gap: float = 10.0,
+        gap: float = 18.0,
     ) -> None:
         if style not in ("swatch", "line", "dot"):
             raise ValueError(f"legend style must be 'swatch', 'line', or 'dot', got {style!r}")
@@ -425,40 +479,40 @@ class Figure:
             hex_colour = check_colour(item_colour)
             if style == "swatch":
                 parts.append(
-                    f'<rect x="{_fmt(cursor_x)}" y="{_fmt(cursor_y - 4.5)}" width="6" height="6" fill="{hex_colour}"/>'
+                    f'<rect x="{_fmt(cursor_x)}" y="{_fmt(cursor_y - 8.5)}" width="9" height="9" fill="{hex_colour}"/>'
                 )
-                text_x = cursor_x + 8.5
+                text_x = cursor_x + 13.0
             elif style == "line":
                 parts.append(
-                    f'<line x1="{_fmt(cursor_x)}" y1="{_fmt(cursor_y - 1.5)}" x2="{_fmt(cursor_x + 10.0)}" y2="{_fmt(cursor_y - 1.5)}" stroke="{hex_colour}" stroke-width="1.5"/>'
+                    f'<line x1="{_fmt(cursor_x)}" y1="{_fmt(cursor_y - 4.0)}" x2="{_fmt(cursor_x + 16.0)}" y2="{_fmt(cursor_y - 4.0)}" stroke="{hex_colour}" stroke-width="2"/>'
                 )
-                text_x = cursor_x + 12.5
+                text_x = cursor_x + 20.0
             else:
                 parts.append(
-                    f'<circle cx="{_fmt(cursor_x + 2.5)}" cy="{_fmt(cursor_y - 1.5)}" r="2.2" fill="{hex_colour}"/>'
+                    f'<circle cx="{_fmt(cursor_x + 4.0)}" cy="{_fmt(cursor_y - 4.0)}" r="3.5" fill="{hex_colour}"/>'
                 )
-                text_x = cursor_x + 7.5
-            parts.append(f'<text x="{_fmt(text_x)}" y="{_fmt(cursor_y)}" font-size="6">{escape(str(label))}</text>')
+                text_x = cursor_x + 12.0
+            parts.append(f'<text x="{_fmt(text_x)}" y="{_fmt(cursor_y)}" font-size="{_fmt(TEXT_PX)}">{escape(str(label))}</text>')
             if horizontal:
-                cursor_x = text_x + max(18.0, len(str(label)) * 3.4) + gap
+                cursor_x = text_x + max(30.0, len(str(label)) * 6.8) + gap
             else:
                 cursor_y += gap
         self._parts.append("\\n".join(parts))
 
-    def scale_bar(self, x: float, y: float, length_pt: float, label: str, backdrop: bool = False) -> None:
-        if length_pt <= 0:
-            raise ValueError(f"length_pt must be positive, got {length_pt!r}")
+    def scale_bar(self, x: float, y: float, length: float, label: str, backdrop: bool = False) -> None:
+        if not math.isfinite(length) or length <= 0:
+            raise ValueError(f"length must be finite and positive, got {length!r}")
         parts: list[str] = []
         if backdrop:
-            pad = 3.0
+            pad = 5.0
             parts.append(
-                f'<rect x="{_fmt(x - pad)}" y="{_fmt(y - 11.0)}" width="{_fmt(length_pt + 2 * pad)}" height="14.5" fill="{BACKGROUND}"/>'
+                f'<rect x="{_fmt(x - pad)}" y="{_fmt(y - 19.0)}" width="{_fmt(length + 2 * pad)}" height="25" fill="{BACKGROUND}"/>'
             )
         parts.append(
-            f'<line x1="{_fmt(x)}" y1="{_fmt(y)}" x2="{_fmt(x + length_pt)}" y2="{_fmt(y)}" stroke="{TEXT_COLOUR}" stroke-width="1.5" stroke-linecap="butt"/>'
+            f'<line x1="{_fmt(x)}" y1="{_fmt(y)}" x2="{_fmt(x + length)}" y2="{_fmt(y)}" stroke="{TEXT_COLOUR}" stroke-width="2" stroke-linecap="butt"/>'
         )
         parts.append(
-            f'<text x="{_fmt(x + length_pt / 2.0)}" y="{_fmt(y - 3.0)}" text-anchor="middle" font-size="6">{escape(str(label))}</text>'
+            f'<text x="{_fmt(x + length / 2.0)}" y="{_fmt(y - 5.0)}" text-anchor="middle" font-size="{_fmt(TEXT_PX)}">{escape(str(label))}</text>'
         )
         self._parts.append("\\n".join(parts))
 
@@ -762,10 +816,10 @@ def _check_css_decl(prop: str, val: str, *, is_text: bool, is_root: bool, is_pan
         if size is None:
             raise ValueError(f"unsupported font-size {trimmed!r}")
         if is_panel:
-            if abs(size - PANEL_LABEL_PT) > 0.01:
-                raise ValueError(f"panel-label font-size must be 8 pt, got {size}")
-        elif not (MIN_TEXT_PT <= size <= MAX_TEXT_PT):
-            raise ValueError(f"font-size {size} pt is outside 5 to 7 pt")
+            if abs(size - PANEL_LABEL_PX) > 0.01:
+                raise ValueError(f"panel-label font-size must be {PANEL_LABEL_PX:g} px, got {size}")
+        elif not (MIN_TEXT_PX <= size <= MAX_TEXT_PX):
+            raise ValueError(f"font-size {size} px is outside {MIN_TEXT_PX:g} to {MAX_TEXT_PX:g} px")
         return
     if prop == "font-style" and is_panel and lowered != "normal":
         raise ValueError(f"panel label must be upright, got font-style: {trimmed}")
@@ -775,8 +829,8 @@ def _check_css_decl(prop: str, val: str, *, is_text: bool, is_root: bool, is_pan
         _check_colour_prop(prop, trimmed, is_text=is_text, is_root=is_root)
 
 
-def check_svg(svg: str) -> None:
-    """Validates a computed card's SVG against the shared Nature figure rules before writing."""
+def check_svg(svg: str, card_width: int = 1) -> None:
+    """Validates a computed card's SVG against the shared Nature figure rules for card_width (1–4, default 1)."""
     if not re.match(r"^\\s*(?:<\\?xml[^>]*\\?>\\s*)?(?:<!--[\\s\\S]*?-->\\s*)*<svg(?:\\s|>)", svg, re.I):
         raise ValueError("Computed figure root element must be an unprefixed <svg>")
     try:
@@ -792,13 +846,24 @@ def check_svg(svg: str) -> None:
     vb_parts = [p for p in re.split(r"[\\s,]+", raw_vb.strip()) if p]
     if len(vb_parts) != 4:
         raise ValueError("Computed figure needs a 4-number viewBox")
-    vx, vy, vw, vh = (float(p) for p in vb_parts)
-    if vw <= 0 or vh <= 0:
-        raise ValueError("Computed figure viewBox width and height must be positive")
-    if abs(vw - SINGLE_COLUMN_PT) > _DIMENSION_TOLERANCE_PT and abs(vw - DOUBLE_COLUMN_PT) > _DIMENSION_TOLERANCE_PT:
-        raise ValueError(f"Figure width {vw} pt must be 89 mm ({SINGLE_COLUMN_PT} pt) or 183 mm ({DOUBLE_COLUMN_PT} pt)")
-    if vh > MAX_HEIGHT_PT + _DIMENSION_TOLERANCE_PT:
-        raise ValueError(f"Figure height {vh} pt exceeds 170 mm ({MAX_HEIGHT_PT} pt)")
+    try:
+        vx, vy, vw, vh = (float(p) for p in vb_parts)
+    except ValueError as exc:
+        raise ValueError("Computed figure viewBox must hold 4 finite numbers") from exc
+    if not all(math.isfinite(v) for v in (vx, vy, vw, vh)) or vw <= 0 or vh <= 0:
+        raise ValueError("Computed figure viewBox width and height must be finite and positive")
+    cw = _validate_card_width(card_width)
+    nominal_w = CARD_FIGURE_WIDTHS[cw]
+    min_w = nominal_w * (1.0 - FIGURE_WIDTH_TOLERANCE_RATIO)
+    max_w = nominal_w * (1.0 + FIGURE_WIDTH_TOLERANCE_RATIO)
+    if vw < min_w - _DIMENSION_TOLERANCE or vw > max_w + _DIMENSION_TOLERANCE:
+        raise ValueError(
+            f"Figure width {vw} is outside {min_w:g}–{max_w:g} for a width-{cw} card (standard {nominal_w:g})"
+        )
+    if vh < MIN_FIGURE_HEIGHT - _DIMENSION_TOLERANCE or vh > MAX_FIGURE_HEIGHT + _DIMENSION_TOLERANCE:
+        raise ValueError(f"Figure height {vh} is outside {MIN_FIGURE_HEIGHT:g}–{MAX_FIGURE_HEIGHT:g}")
+    if vh > vw * MAX_FIGURE_ASPECT_RATIO + _DIMENSION_TOLERANCE:
+        raise ValueError(f"Figure height {vh} exceeds {MAX_FIGURE_ASPECT_RATIO:g}x its width ({vw})")
 
     styles = [el for el in root.iter() if _local_tag(el) == "style"]
     if not styles or "".join(styles[0].itertext()).strip() != SVG_STYLE.strip():
@@ -874,10 +939,10 @@ def check_svg(svg: str) -> None:
         rw = vw if rw_raw.strip() == "100%" else float(rw_raw)
         rh = vh if rh_raw.strip() == "100%" else float(rh_raw)
         if (
-            rx <= vx + _DIMENSION_TOLERANCE_PT
-            and ry <= vy + _DIMENSION_TOLERANCE_PT
-            and rx + rw >= vx + vw - _DIMENSION_TOLERANCE_PT
-            and ry + rh >= vy + vh - _DIMENSION_TOLERANCE_PT
+            rx <= vx + _DIMENSION_TOLERANCE
+            and ry <= vy + _DIMENSION_TOLERANCE
+            and rx + rw >= vx + vw - _DIMENSION_TOLERANCE
+            and ry + rh >= vy + vh - _DIMENSION_TOLERANCE
         ):
             bg_found = True
         break
@@ -973,13 +1038,13 @@ def check_svg(svg: str) -> None:
         default_weight = font_weight
         default_style = font_style
         if "panel-label" in classes:
-            default_size = PANEL_LABEL_PT
+            default_size = PANEL_LABEL_PX
             default_weight = "700"
             default_style = "normal"
         elif "tick-label" in classes:
-            default_size = TICK_LABEL_PT
+            default_size = TICK_LABEL_PX
         elif "axis-label" in classes:
-            default_size = AXIS_LABEL_PT
+            default_size = AXIS_LABEL_PX
 
         raw_fs = css.get("font-size") or _get_attr(el, "font-size")
         eff_size = default_size
@@ -988,8 +1053,8 @@ def check_svg(svg: str) -> None:
             if parsed_fs is None:
                 raise ValueError(f"Unsupported font-size {raw_fs!r}")
             eff_size = parsed_fs
-            if not is_panel and not (MIN_TEXT_PT <= eff_size <= MAX_TEXT_PT):
-                raise ValueError(f"font-size {eff_size} pt is outside 5 to 7 pt")
+            if not is_panel and not (MIN_TEXT_PX <= eff_size <= MAX_TEXT_PX):
+                raise ValueError(f"font-size {eff_size} px is outside {MIN_TEXT_PX:g} to {MAX_TEXT_PX:g} px")
 
         eff_weight = (css.get("font-weight") or _get_attr(el, "font-weight") or default_weight).strip().lower()
         eff_style = (css.get("font-style") or _get_attr(el, "font-style") or default_style).strip().lower()
@@ -1006,8 +1071,8 @@ def check_svg(svg: str) -> None:
             if total_op < _MIN_TEXT_OPACITY:
                 raise ValueError(f"Text contrast too low (effective opacity {total_op:.2f})")
             if is_panel:
-                if abs(eff_size - PANEL_LABEL_PT) > 0.01:
-                    raise ValueError(f"Panel label must be 8 pt, got {eff_size}")
+                if abs(eff_size - PANEL_LABEL_PX) > 0.01:
+                    raise ValueError(f"Panel label must be {PANEL_LABEL_PX:g} px, got {eff_size}")
                 if not _is_bold(eff_weight):
                     raise ValueError("Panel label must be bold")
                 if eff_style != "normal":
@@ -1016,8 +1081,8 @@ def check_svg(svg: str) -> None:
                     label_text = "".join(el.itertext()).strip()
                     if not _PANEL_LABEL_RE.match(label_text):
                         raise ValueError(f"Panel label must be one lowercase letter a-z, got {label_text!r}")
-            elif not (MIN_TEXT_PT <= eff_size <= MAX_TEXT_PT):
-                raise ValueError(f"Text font-size {eff_size} pt is outside 5 to 7 pt")
+            elif not (MIN_TEXT_PX <= eff_size <= MAX_TEXT_PX):
+                raise ValueError(f"Text font-size {eff_size} px is outside {MIN_TEXT_PX:g} to {MAX_TEXT_PX:g} px")
 
         next_ancestors = [*ancestors, el]
         for child in list(el):
@@ -1042,7 +1107,7 @@ def check_svg(svg: str) -> None:
         root,
         [],
         is_root=True,
-        font_size=TEXT_PT,
+        font_size=TEXT_PX,
         font_weight="normal",
         font_style="normal",
         opacity=1.0,
@@ -1059,19 +1124,21 @@ def write_card_html(
     title: str,
     summary: str,
     figure: Figure | str,
-    card_width: int = 1,
+    card_width: int | None = None,
 ) -> str:
-    """Validates the figure against the Nature style rules and writes a self-contained computed card HTML file atomically."""
-    if card_width not in (1, 2, 3):
-        raise ValueError(f"card_width must be 1, 2, or 3, got {card_width!r}")
+    """Validates the figure against the Nature style and card-width rules and writes a self-contained computed card HTML file atomically."""
+    if card_width is None:
+        resolved_card_width = figure.card_width if isinstance(figure, Figure) else 1
+    else:
+        resolved_card_width = _validate_card_width(card_width)
     svg = figure.to_svg() if isinstance(figure, Figure) else figure
-    check_svg(svg)
+    check_svg(svg, card_width=resolved_card_width)
     document = (
         "<!doctype html>\\n"
         "<html>\\n"
         "<head>\\n"
         '<meta charset="utf-8">\\n'
-        f'<meta name="card-width" content="{card_width}">\\n'
+        f'<meta name="card-width" content="{resolved_card_width}">\\n'
         f"<title>{escape(title)}</title>\\n"
         f"<style>{CARD_STYLE}</style>\\n"
         "</head>\\n"
@@ -1089,7 +1156,7 @@ def write_card_html(
     return str(target)
 
 
-def render_preview(figure: Figure | str, png_path: str | Path, scale: float = 3.0) -> str:
+def render_preview(figure: Figure | str, png_path: str | Path, scale: float = 2.0) -> str:
     """Renders an SVG figure to PNG with rsvg-convert so a run can inspect it for clipping or overlap."""
     rsvg = shutil.which("rsvg-convert")
     if rsvg is None:

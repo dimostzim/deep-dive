@@ -3,7 +3,10 @@
 // the window to close the enlarged card on Escape, and keeps links from navigating the frame, and, in a
 // computed card, with the script of its figure.
 
-import { CARD_CLOSE_MESSAGE, CARD_DRAG_MESSAGE, CARD_HEIGHT_MESSAGE, CARD_THEME_MESSAGE } from "../shared/api.ts";
+import { CARD_CLOSE_MESSAGE, CARD_DRAG_MESSAGE, CARD_ENLARGED_MESSAGE, CARD_HEIGHT_MESSAGE, CARD_THEME_MESSAGE } from "../shared/api.ts";
+
+/** Minimum scale (relative to viewBox width) for an enlarged computed figure so labels stay readable in narrow windows. */
+export const MIN_ENLARGED_FIGURE_SCALE = 0.8;
 
 // A card is self-contained: it runs its own inline scripts and styles and loads nothing, not even
 // from the app's server, so its images, fonts and plotting code are inside the card file.
@@ -27,7 +30,12 @@ const CARD_BRIDGE_SCRIPT = `<script>(function () {
   var fragment = /theme=(dark|light)/.exec(location.hash);
   if (fragment) setTheme(fragment[1]);
   addEventListener("message", function (event) {
-    if (event.source === parent && event.data && event.data.type === ${JSON.stringify(CARD_THEME_MESSAGE)}) setTheme(event.data.theme);
+    if (event.source !== parent || !event.data) return;
+    if (event.data.type === ${JSON.stringify(CARD_THEME_MESSAGE)}) setTheme(event.data.theme);
+    if (event.data.type === ${JSON.stringify(CARD_ENLARGED_MESSAGE)}) {
+      if (event.data.enlarged) root.setAttribute("data-enlarged", "true");
+      else root.removeAttribute("data-enlarged");
+    }
   });
   var lastHeight;
   function reportHeight() {
@@ -76,6 +84,21 @@ const CARD_FIGURE_SCRIPT = `<script>(() => {
   svg.style.userSelect = "none";
   const box = svg.viewBox.baseVal;
   const whole = { x: box.x, y: box.y, width: box.width, height: box.height };
+  // When enlarged in a narrow window, keep the figure at a readable minimum width with sideways scrolling inside .figure.
+  const minEnlargedWidth = Math.ceil(whole.width * ${MIN_ENLARGED_FIGURE_SCALE});
+  const syncEnlargedSize = () => {
+    const enlarged = document.documentElement.getAttribute("data-enlarged") === "true";
+    if (enlarged) {
+      figure.style.overflowX = "auto";
+      svg.style.minWidth = minEnlargedWidth + "px";
+    } else {
+      figure.scrollLeft = 0;
+      figure.style.overflowX = "";
+      svg.style.minWidth = "";
+    }
+  };
+  syncEnlargedSize();
+  new MutationObserver(syncEnlargedSize).observe(document.documentElement, { attributes: true, attributeFilter: ["data-enlarged"] });
   const tip = document.createElement("div");
   tip.style.cssText = "position: absolute; pointer-events: none; padding: 2px 6px; border-radius: 4px; background: #000000; color: #ffffff; " +
     "font: 11px/1.4 Arial, Helvetica, sans-serif; white-space: nowrap;";
@@ -107,10 +130,10 @@ const CARD_FIGURE_SCRIPT = `<script>(() => {
     if (mark === null) return;
     const frame = figure.getBoundingClientRect();
     tip.textContent = mark.getAttribute("data-tip");
-    const x = event.clientX - frame.left;
-    const y = event.clientY - frame.top;
-    tip.style.left = Math.max(0, Math.min(x + 12, frame.width - tip.offsetWidth)) + "px";
-    tip.style.top = Math.max(0, y + 14 + tip.offsetHeight > frame.height ? y - tip.offsetHeight - 8 : y + 14) + "px";
+    const x = event.clientX - frame.left + figure.scrollLeft;
+    const y = event.clientY - frame.top + figure.scrollTop;
+    tip.style.left = Math.max(figure.scrollLeft, Math.min(x + 12, figure.scrollLeft + figure.clientWidth - tip.offsetWidth)) + "px";
+    tip.style.top = Math.max(figure.scrollTop, y + 14 + tip.offsetHeight > figure.scrollTop + figure.clientHeight ? y - tip.offsetHeight - 8 : y + 14) + "px";
   });
   svg.addEventListener("pointerleave", () => (tip.hidden = true));
   svg.addEventListener("pointerdown", (event) => {

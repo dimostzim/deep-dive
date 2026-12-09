@@ -2,7 +2,14 @@ import { useCallback, useEffect, useRef, useState, type DragEvent } from "react"
 import { createPortal } from "react-dom";
 import { CARD_DRAG_MESSAGE, type BoardReport, type Theme } from "../shared/api.ts";
 import { addSources, boardPath } from "./api.ts";
-import { countBoardColumns, placeBoardCards, THREE_COLUMN_MIN_WIDTH, TWO_COLUMN_MIN_WIDTH } from "./board-layout.ts";
+import {
+  countBoardColumns,
+  FOUR_COLUMN_MIN_WIDTH,
+  placeBoardCards,
+  THREE_COLUMN_MIN_WIDTH,
+  TWO_COLUMN_MIN_WIDTH,
+  type BoardColumns,
+} from "./board-layout.ts";
 import { calculateCardRows, CardFrame, DEFAULT_CARD_HEIGHT, GRID_GAP, GRID_ROW_HEIGHT } from "./CardFrame.tsx";
 import { readDroppedFiles } from "./dropped-files.ts";
 import { MessageButton } from "./MessageButton.tsx";
@@ -28,7 +35,7 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
   const [enlargedCardId, setEnlargedCardId] = useState<string>();
   // The cards that kept taking the keyboard focus, while the board is open; their frames are removed from the page.
   const [stoppedCardIds, setStoppedCardIds] = useState<ReadonlySet<string>>(new Set());
-  const [columns, setColumns] = useState<1 | 2 | 3>(() => countBoardColumns(window.innerWidth));
+  const [columns, setColumns] = useState<BoardColumns>(() => countBoardColumns(window.innerWidth));
   const [cardHeights, setCardHeights] = useState<ReadonlyMap<string, { content: number; footer: number }>>(new Map());
   const enlargedCard = board?.cards.find((card) => card.id === enlargedCardId);
 
@@ -39,13 +46,16 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
   useEffect(() => {
     const twoColumns = window.matchMedia(`(min-width: ${TWO_COLUMN_MIN_WIDTH}px)`);
     const threeColumns = window.matchMedia(`(min-width: ${THREE_COLUMN_MIN_WIDTH}px)`);
-    const updateColumns = () => setColumns(threeColumns.matches ? 3 : twoColumns.matches ? 2 : 1);
+    const fourColumns = window.matchMedia(`(min-width: ${FOUR_COLUMN_MIN_WIDTH}px)`);
+    const updateColumns = () => setColumns(fourColumns.matches ? 4 : threeColumns.matches ? 3 : twoColumns.matches ? 2 : 1);
     updateColumns();
     twoColumns.addEventListener("change", updateColumns);
     threeColumns.addEventListener("change", updateColumns);
+    fourColumns.addEventListener("change", updateColumns);
     return () => {
       twoColumns.removeEventListener("change", updateColumns);
       threeColumns.removeEventListener("change", updateColumns);
+      fourColumns.removeEventListener("change", updateColumns);
     };
   }, []);
 

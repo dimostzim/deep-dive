@@ -6,6 +6,7 @@
 
 import path from "node:path";
 import { parse, type DefaultTreeAdapterTypes } from "parse5";
+import { CARD_WIDTHS, type CardWidth } from "../shared/api.ts";
 import {
   CARD_KINDS,
   COMMON_FIELD_CHECKS,
@@ -15,17 +16,22 @@ import {
   type OriginalFigure,
 } from "../shared/card-record.ts";
 import {
+  AXIS_LABEL_PX,
+  CARD_FIGURE_WIDTHS,
   CARD_STYLE,
-  DOUBLE_COLUMN_PT,
   FIGURE_BACKGROUND,
   FIGURE_STYLE_ID,
   FIGURE_SVG_STYLE,
   FIGURE_TEXT_COLOUR,
-  MAX_HEIGHT_PT,
-  MAX_TEXT_PT,
-  MIN_TEXT_PT,
-  PANEL_LABEL_PT,
-  SINGLE_COLUMN_PT,
+  FIGURE_WIDTH_TOLERANCE_RATIO,
+  MAX_FIGURE_ASPECT_RATIO,
+  MAX_FIGURE_HEIGHT,
+  MAX_TEXT_PX,
+  MIN_FIGURE_HEIGHT,
+  MIN_TEXT_PX,
+  PANEL_LABEL_PX,
+  TEXT_PX,
+  TICK_LABEL_PX,
   WONG_PALETTE,
 } from "./figure-style.ts";
 import { countPdfPages } from "./pdf-tools.ts";
@@ -36,6 +42,8 @@ export type LeadPicture = "image" | "drawing" | undefined;
 /** What the card checker learns by parsing a finished card file once. */
 export interface CardHtmlCheck {
   leadPicture: LeadPicture;
+  /** Raw content of the first `<meta name="card-width">` element parsed from the DOM, or undefined if absent. */
+  widthText: string | undefined;
   /** Why a computed card's figure does not conform to the shared Nature figure style; checked only for computed cards. */
   figureStyleProblem: string | undefined;
 }
@@ -53,8 +61,8 @@ export interface CardContext {
 const UNSHOWN_ELEMENTS = new Set(["script", "style", "template", "noscript"]);
 /** A card loads nothing, so an image shows only when its address holds an image. */
 const IMAGE_DATA_ADDRESS = /^data:image\/[^,]+,./i;
-/** Rounding tolerance (in pt) for 89 mm / 183 mm width, 170 mm height and full-bleed background coverage. */
-const DIMENSION_TOLERANCE_PT = 0.5;
+/** Rounding tolerance (in SVG user units) for viewBox bounds and full-bleed background coverage. */
+const DIMENSION_TOLERANCE = 0.5;
 /** Minimum opacity for black text on white to stay above 4.5:1 WCAG contrast. */
 const MIN_TEXT_OPACITY = 0.55;
 const ALLOWED_FIGURE_COLOURS = new Set<string>([...Object.values(WONG_PALETTE), FIGURE_BACKGROUND]);
@@ -114,19 +122,20 @@ interface InheritedTextStyle {
   inText: boolean;
 }
 
-/** Reads what the card file shows first and inspects its lead figure; this parses the card file once. */
+/** Reads what the card file shows first, its parsed `<meta name="card-width">`, and its lead figure; parses the card file once. */
 export function inspectCardHtml(html: string): CardHtmlCheck {
   const document = parse(html);
+  const widthText = readCardWidthMetaText(document);
   const htmlElement = document.childNodes.find((node) => node.nodeName === "html") as DefaultTreeAdapterTypes.Element;
   // A frameset document has no body, and shows nothing of its own.
   const body = htmlElement.childNodes.find((node) => node.nodeName === "body") as DefaultTreeAdapterTypes.Element | undefined;
   const lead = body === undefined ? undefined : findLeadNode(body, [htmlElement, body]);
-  if (lead === undefined || lead.kind === "other") return { leadPicture: undefined, figureStyleProblem: undefined };
-  if (lead.kind === "image") return { leadPicture: "image", figureStyleProblem: undefined };
+  if (lead === undefined || lead.kind === "other") return { leadPicture: undefined, widthText, figureStyleProblem: undefined };
+  if (lead.kind === "image") return { leadPicture: "image", widthText, figureStyleProblem: undefined };
   if (lead.kind === "canvas") {
-    return { leadPicture: "drawing", figureStyleProblem: "its figure is a <canvas>, not an <svg> using the shared figure style" };
+    return { leadPicture: "drawing", widthText, figureStyleProblem: "its figure is a <canvas>, not an <svg> using the shared figure style" };
   }
-  return { leadPicture: "drawing", figureStyleProblem: findFigureStyleProblem(document, lead.element, lead.ancestors) };
+  return { leadPicture: "drawing", widthText, figureStyleProblem: findFigureStyleProblem(document, lead.element, lead.ancestors, widthText) };
 }
 
 /**
@@ -213,10 +222,10 @@ function findLeadNode(node: DefaultTreeAdapterTypes.ParentNode, ancestors: Defau
  * - any added <style> inside the lead <svg>, and any rule outside it that matches the lead <svg>,
  *   one of its ancestors, or an element inside it (skipping whitespace-normalised CARD_STYLE),
  *   forbids !important, @keyframes, animation and the font/all shorthands and conforms to figure rules
- * - viewBox laid out at 89 mm (252.28 pt) or 183 mm (518.74 pt) wide and <= 170 mm (481.89 pt) high
+ * - viewBox width matches the card's width (1..4 -> 300/650/1000/1350 ±20%), height in 80..960 and <= 2x width
  * - visible, un-transformed light (#ffffff) background <rect> covering the figure (with no CSS geometry override)
  * - visible lead <svg> and container (no display:none or visibility:hidden)
- * - sans-serif Arial or Helvetica font family, 5-7 pt regular text, 8 pt bold upright lowercase panel labels
+ * - sans-serif Arial or Helvetica font family, 10-14 px regular text, 15 px bold upright lowercase panel labels
  * - Wong (2011) palette + #ffffff only, opaque black (#000000) text with effective opacity * fill-opacity * fill-alpha >= 0.55
  * - no <filter>, <pattern>, <foreignObject>, fe*, nested <svg viewBox>, <symbol viewBox>, scale/matrix transform on text or <use>, or multi-hue gradients
  */
@@ -224,20 +233,28 @@ function findFigureStyleProblem(
   document: DefaultTreeAdapterTypes.Document,
   svg: DefaultTreeAdapterTypes.Element,
   ancestors: DefaultTreeAdapterTypes.Element[],
+  widthText: string | undefined,
 ): string | undefined {
   if (getAttribute(svg, "data-figure-style")?.trim() !== FIGURE_STYLE_ID) {
     return `its figure does not use the shared figure style (missing data-figure-style="${FIGURE_STYLE_ID}")`;
   }
   const viewBox = parseViewBox(getAttribute(svg, "viewbox"));
-  if (viewBox === undefined) return "its figure needs a valid viewBox laid out at 89 mm or 183 mm wide";
-  const isNatureWidth =
-    Math.abs(viewBox.width - SINGLE_COLUMN_PT) <= DIMENSION_TOLERANCE_PT ||
-    Math.abs(viewBox.width - DOUBLE_COLUMN_PT) <= DIMENSION_TOLERANCE_PT;
-  if (!isNatureWidth) {
-    return `its figure width is ${viewBox.width} pt, not the Nature width of 89 mm (${SINGLE_COLUMN_PT} pt) or 183 mm (${DOUBLE_COLUMN_PT} pt)`;
+  if (viewBox === undefined) return "its figure needs a valid positive 4-number viewBox";
+  const cardWidth = resolveCardWidth(widthText);
+  if (cardWidth === undefined) {
+    return "its figure card asks for an unsupported card-width (expected 1, 2, 3 or 4)";
   }
-  if (viewBox.height > MAX_HEIGHT_PT + DIMENSION_TOLERANCE_PT) {
-    return `its figure height is ${viewBox.height} pt, above the Nature maximum of 170 mm (${MAX_HEIGHT_PT} pt)`;
+  const nominalWidth = CARD_FIGURE_WIDTHS[cardWidth];
+  const minWidth = nominalWidth * (1 - FIGURE_WIDTH_TOLERANCE_RATIO);
+  const maxWidth = nominalWidth * (1 + FIGURE_WIDTH_TOLERANCE_RATIO);
+  if (viewBox.width < minWidth - DIMENSION_TOLERANCE || viewBox.width > maxWidth + DIMENSION_TOLERANCE) {
+    return `its figure width is ${viewBox.width}, outside ${minWidth}–${maxWidth} for a width-${cardWidth} card (standard ${nominalWidth})`;
+  }
+  if (viewBox.height < MIN_FIGURE_HEIGHT - DIMENSION_TOLERANCE || viewBox.height > MAX_FIGURE_HEIGHT + DIMENSION_TOLERANCE) {
+    return `its figure height is ${viewBox.height}, outside ${MIN_FIGURE_HEIGHT}–${MAX_FIGURE_HEIGHT}`;
+  }
+  if (viewBox.height > viewBox.width * MAX_FIGURE_ASPECT_RATIO + DIMENSION_TOLERANCE) {
+    return `its figure height (${viewBox.height}) exceeds ${MAX_FIGURE_ASPECT_RATIO}x its width (${viewBox.width})`;
   }
 
   const svgStyles = collectElements(svg, "style");
@@ -323,7 +340,7 @@ function findFigureStyleProblem(
     svg,
     ancestors,
     {
-      fontSize: 6,
+      fontSize: TEXT_PX,
       fontWeight: "normal",
       fontStyle: "normal",
       opacity: inheritedOpacity,
@@ -443,13 +460,13 @@ function checkSvgElement(
   let defaultWeight = inherited.fontWeight;
   let defaultStyle = inherited.fontStyle;
   if (classes.has("panel-label")) {
-    defaultSize = PANEL_LABEL_PT;
+    defaultSize = PANEL_LABEL_PX;
     defaultWeight = "700";
     defaultStyle = "normal";
   } else if (classes.has("tick-label")) {
-    defaultSize = 5.5;
+    defaultSize = TICK_LABEL_PX;
   } else if (classes.has("axis-label")) {
-    defaultSize = 6.5;
+    defaultSize = AXIS_LABEL_PX;
   }
 
   const rawFontSize = matchedDeclarations.get("font-size") ?? getAttribute(element, "font-size");
@@ -458,8 +475,8 @@ function checkSvgElement(
     const parsedSize = parseFontSize(rawFontSize);
     if (parsedSize === undefined) return `its figure uses an unsupported font-size "${rawFontSize}"`;
     effectiveSize = parsedSize;
-    if (!isPanelLabel && (parsedSize < MIN_TEXT_PT || parsedSize > MAX_TEXT_PT)) {
-      return `its figure uses font-size ${parsedSize} pt, outside the Nature 5 to 7 pt range`;
+    if (!isPanelLabel && (parsedSize < MIN_TEXT_PX || parsedSize > MAX_TEXT_PX)) {
+      return `its figure uses font-size ${parsedSize} px, outside the ${MIN_TEXT_PX} to ${MAX_TEXT_PX} px range`;
     }
   }
 
@@ -480,8 +497,8 @@ function checkSvgElement(
       return `its figure uses low-contrast text (effective opacity ${totalOpacity.toFixed(2)})`;
     }
     if (isPanelLabel) {
-      if (Math.abs(effectiveSize - PANEL_LABEL_PT) > 0.01) {
-        return `its figure has a panel label at ${effectiveSize} pt instead of ${PANEL_LABEL_PT} pt`;
+      if (Math.abs(effectiveSize - PANEL_LABEL_PX) > 0.01) {
+        return `its figure has a panel label at ${effectiveSize} px instead of ${PANEL_LABEL_PX} px`;
       }
       if (!isBoldWeight(effectiveWeight)) {
         return "its figure has a panel label that is not bold";
@@ -495,8 +512,8 @@ function checkSvgElement(
           return `its figure has panel label "${label}", not a single lowercase letter (a, b, c)`;
         }
       }
-    } else if (effectiveSize < MIN_TEXT_PT || effectiveSize > MAX_TEXT_PT) {
-      return `its figure uses font-size ${effectiveSize} pt, outside the Nature 5 to 7 pt range`;
+    } else if (effectiveSize < MIN_TEXT_PX || effectiveSize > MAX_TEXT_PX) {
+      return `its figure uses font-size ${effectiveSize} px, outside the ${MIN_TEXT_PX} to ${MAX_TEXT_PX} px range`;
     }
   }
 
@@ -652,9 +669,9 @@ function checkStyleDeclaration(
     const size = parseFontSize(trimmed);
     if (size === undefined) return `its figure uses an unsupported font-size "${trimmed}"`;
     if (context.isPanelLabel) {
-      if (Math.abs(size - PANEL_LABEL_PT) > 0.01) return `its figure sets panel-label font-size to ${size} pt instead of ${PANEL_LABEL_PT} pt`;
-    } else if (size < MIN_TEXT_PT || size > MAX_TEXT_PT) {
-      return `its figure sets font-size to ${size} pt, outside the Nature 5 to 7 pt range`;
+      if (Math.abs(size - PANEL_LABEL_PX) > 0.01) return `its figure sets panel-label font-size to ${size} px instead of ${PANEL_LABEL_PX} px`;
+    } else if (size < MIN_TEXT_PX || size > MAX_TEXT_PX) {
+      return `its figure sets font-size to ${size} px, outside the ${MIN_TEXT_PX} to ${MAX_TEXT_PX} px range`;
     }
     return undefined;
   }
@@ -775,10 +792,10 @@ function findLightBackgroundProblem(
     const height = parseCoord(getAttribute(child, "height"), 0, viewBox.height);
     if (x === undefined || y === undefined || width === undefined || height === undefined) return missing;
     const covers =
-      x <= viewBox.x + DIMENSION_TOLERANCE_PT &&
-      y <= viewBox.y + DIMENSION_TOLERANCE_PT &&
-      x + width >= viewBox.x + viewBox.width - DIMENSION_TOLERANCE_PT &&
-      y + height >= viewBox.y + viewBox.height - DIMENSION_TOLERANCE_PT;
+      x <= viewBox.x + DIMENSION_TOLERANCE &&
+      y <= viewBox.y + DIMENSION_TOLERANCE &&
+      x + width >= viewBox.x + viewBox.width - DIMENSION_TOLERANCE &&
+      y + height >= viewBox.y + viewBox.height - DIMENSION_TOLERANCE;
     return covers ? undefined : missing;
   }
   return missing;
@@ -1035,6 +1052,20 @@ function parseCoord(raw: string | undefined, fallback: number, fullSize: number)
   if (trimmed === "100%") return fullSize;
   const value = Number(trimmed);
   return Number.isFinite(value) ? value : undefined;
+}
+
+function readCardWidthMetaText(document: DefaultTreeAdapterTypes.Document): string | undefined {
+  for (const meta of collectElements(document, "meta")) {
+    if (getAttribute(meta, "name") !== "card-width") continue;
+    return getAttribute(meta, "content") ?? "";
+  }
+  return undefined;
+}
+
+function resolveCardWidth(widthText: string | undefined): CardWidth | undefined {
+  if (widthText === undefined) return 1;
+  const content = widthText.trim();
+  return CARD_WIDTHS.find((width) => String(width) === content);
 }
 
 function parseViewBox(raw: string | undefined): ViewBox | undefined {

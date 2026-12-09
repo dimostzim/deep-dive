@@ -147,15 +147,15 @@ Cards
 - A card is a self-contained HTML page. The window shows it in a frame that allows scripts and denies access to the app and to other cards, following T3 Code's design for agent-written HTML.
 - All cards use one shared style, which the run instruction fixes.
 - A figure that the agent program draws follows the Nature figure specifications (https://research-figure-guide.nature.com/figures/preparing-figures-our-specifications/ and its page on building figure panels):
-  - sans-serif text in Arial or Helvetica, 5 to 7 pt, with panel labels in 8 pt bold lowercase (a, b, c);
+  - sans-serif text in Arial or Helvetica, 10 to 14 px, with panel labels in 15 px bold upright lowercase (a, b, c);
   - the colour-blind-safe palette of Wong (2011): black #000000, orange #e69f00, sky blue #56b4e9, bluish green #009e73, yellow #f0e442, blue #0072b2, vermillion #d55e00, reddish purple #cc79a7;
   - no red and green combinations and no rainbow scales;
   - no background gridlines, drop shadows, patterns or decorative elements, and solid colours to separate groups;
   - axis lines and tick marks present, and axis labels with the unit in parentheses;
   - no coloured text, keys instead, and text contrast above 4.5:1;
   - scale bars on images, never magnification factors.
-- The figure is laid out at the Nature widths (89 mm for one column, 183 mm for two columns, at most 170 mm high) and scaled as a whole to the card, so the text keeps its proportion to the figure.
-- The Nature specifications set the style of a figure, not the size of a card. Cards can have different sizes, and the cards fill the width of the board.
+- Instead of fixed print widths (89 mm / 183 mm), the figure is sized to match its card width on the 4-column desktop board (standard canvas widths 300, 650, 1000 and 1350 SVG units for card widths 1–4, ±20%, height 80–960 and at most 2× the width) so axis and label text renders at a consistent, readable on-screen size across all four card widths.
+- On wide desktop windows the board has four columns (stepping down to 3, 2 and 1 columns as the window narrows); cards span 1, 2, 3 or 4 columns (25%, 50%, 75% or 100%) and fill the width of the board like a pinboard. In narrow windows, wide figures shrink to fit on board tiles without horizontal scrollbars and scroll horizontally at a readable minimum scale when enlarged.
 - The figure is drawn on a light background in both light and dark mode, as the crops in extracted cards are.
 - An extracted card is never restyled.
 - An extracted card is a crop of the original page. The card record of an extracted card of a figure or a table holds the caption, copied word for word from the source; when the card is one panel of a figure with several panels, it holds the part of the caption about that panel. The enlarged card shows the caption. A figure is recreated only from a data file in the board folder, and the result is a computed card whose card record points at the original figure.
@@ -204,7 +204,7 @@ A good test here drives the app from outside and checks what the user would see 
 ## Further Notes
 
 - Open by the user's choice: which papers make the first board.
-- The Nature specifications give no rule for line widths, legends, error bars or figure backgrounds. Laying the figure out at the Nature widths and scaling it to the card, and drawing it on a light background in both modes, are choices made for this app.
+- The Nature specifications give no rule for line widths, legends, error bars or figure backgrounds. Sizing computed figures to match their card width (1–4 columns) for consistent on-screen readability, and drawing them on a light background in both modes, are choices made for this app.
 - None of the three agent programs has been driven from Deep Dive yet. Each needs a first test of its non-interactive mode, its model list and its permission settings before it can be promised.
 - T3 Code drives Antigravity through Google's command-line agent and has no support for Gemini CLI, which is why Antigravity is the third agent program.
 - The mockup image that started the design shows stars, "Rising", "Low confidence" and "Older" labels and an "Ask Deep Dive" card in the grid. The agreed design replaces these with thumbs, a single "New" label and the prompt box at the bottom right.

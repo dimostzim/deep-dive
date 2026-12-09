@@ -1,12 +1,15 @@
-// Pinboard placement for the board grid: packs cards of varied widths (1, 2 or 3 columns) into the
+// Pinboard placement for the board grid: packs cards of varied widths (1, 2, 3 or 4 columns) into the
 // available columns so no column stays empty while a card further down fits into it, while keeping
 // pinned cards on top (no unpinned card starts higher than any pinned card).
 
 import type { CardWidth } from "../shared/api.ts";
 
 /** Viewport breakpoints that match `.board` in styles.css. */
-export const TWO_COLUMN_MIN_WIDTH = 760;
-export const THREE_COLUMN_MIN_WIDTH = 1140;
+export const TWO_COLUMN_MIN_WIDTH = 640;
+export const THREE_COLUMN_MIN_WIDTH = 960;
+export const FOUR_COLUMN_MIN_WIDTH = 1280;
+
+export type BoardColumns = 1 | 2 | 3 | 4;
 
 export interface PinboardCardInput {
   id: string;
@@ -26,7 +29,8 @@ export interface CardPlacement {
   rowSpan: number;
 }
 
-export function countBoardColumns(viewportWidth: number): 1 | 2 | 3 {
+export function countBoardColumns(viewportWidth: number): BoardColumns {
+  if (viewportWidth >= FOUR_COLUMN_MIN_WIDTH) return 4;
   if (viewportWidth >= THREE_COLUMN_MIN_WIDTH) return 3;
   if (viewportWidth >= TWO_COLUMN_MIN_WIDTH) return 2;
   return 1;
@@ -37,7 +41,7 @@ export function countBoardColumns(viewportWidth: number): 1 | 2 | 3 {
  * unpinned cards in card order. A narrower card may stand higher than its place in the order when
  * it fills a gap beside a wider or taller card, and no unpinned card starts above any pinned card.
  */
-export function placeBoardCards(cards: readonly PinboardCardInput[], columns: 1 | 2 | 3): Map<string, CardPlacement> {
+export function placeBoardCards(cards: readonly PinboardCardInput[], columns: BoardColumns): Map<string, CardPlacement> {
   const placements = new Map<string, CardPlacement>();
   // Bitmask of occupied columns per 0-based grid row.
   const occupied: number[] = [];

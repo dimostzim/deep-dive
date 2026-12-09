@@ -67,9 +67,9 @@ At 16:09 on 2026-12-09 the user switched the Opus reviewer from Antigravity back
 | 15 The done test | 03 to 14, 16 to 20 | blocked; moved after tickets 19 (`.dmg` and `.deb`) and 20 on 2026-12-09 at the user's wish so the user tests the packaged app |
 | 16 Long analyses in the background | 10, 14 | fixing review round 1 findings in Neon impl thread `thread:delegated-task:command%3Amcp%3A8a9dc310-546e-4bfb-a39d-e34b0c79387d%3Adelegate-task%3Adeepdive-ticket-16-impl-neon` (worktree `/Users/nucleotaid/.t3/worktrees/deep-dive/t3-269b9b30-f6df243da9115655`; report `/Users/nucleotaid/deep-dive-review-fable/reports/ticket-16-round-1-report.md`) |
 | 17 Install and sign in from the picker | 10, 14 | done, merged into `main` on 2026-12-09 after two review rounds (459 tests; round 1 report `/Users/nucleotaid/deep-dive-review-fable/reports/ticket-17-round-1-report.md`, round 2 report `/Users/nucleotaid/deep-dive-review-fable/reports/ticket-17-round-2-report.md`, ready to merge with 0 must-fix items) |
-| 18 Run on Linux | 17 | ready (waiting for 16 and 20 to merge first so Linux covers background-analysis sandboxing too without a double rebase) |
+| 18 Run on Linux | 17 | ready (waiting for 16 to merge first so Linux covers background-analysis sandboxing too without a double rebase) |
 | 19 Mac `.dmg` and Linux `.deb` packages | 18 | blocked; added on 2026-12-09 at the user's wish |
-| 20 Four-column board grid and card-matched figure sizing | 16 (running in parallel; rebases on 16) | review round 2 of 2 running (Claude Fable 5.2 `thread:delegated-task:command%3Amcp%3A8a9dc310-546e-4bfb-a39d-e34b0c79387d%3Adelegate-task%3Adeepdive-ticket-20-review-r2-fable`; brief `/Users/nucleotaid/deep-dive-review-fable/briefs/ticket-20-review-round-2.md`, reviewing `844c7b3..36e429d`) |
+| 20 Four-column board grid and card-matched figure sizing | 16 (merged ahead of 16; 16 rebases onto 20) | done, merged into `main` on 2026-12-09 after two review rounds (469 tests on `main`; round 1 report `/Users/nucleotaid/deep-dive-review-fable/reports/ticket-20-round-1-report.md`, round 2 report `/Users/nucleotaid/deep-dive-review-fable/reports/ticket-20-round-2-report.md`, ready to merge with 0 must-fix items; orchestrator applied round 2 optional items 1 and 3 on merge) |
 
 ## Threads
 

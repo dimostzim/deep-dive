@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
-import { CARD_CLOSE_MESSAGE, CARD_HEIGHT_MESSAGE, CARD_THEME_MESSAGE, type CardView, type Theme } from "../shared/api.ts";
+import { CARD_CLOSE_MESSAGE, CARD_ENLARGED_MESSAGE, CARD_HEIGHT_MESSAGE, CARD_THEME_MESSAGE, type CardView, type Theme } from "../shared/api.ts";
 import { cardPath } from "./api.ts";
 import type { CardPlacement } from "./board-layout.ts";
 import { CardActions } from "./CardActions.tsx";
@@ -112,6 +112,12 @@ export function CardFrame({
 
   const postTheme = () => frame.current?.contentWindow?.postMessage({ type: CARD_THEME_MESSAGE, theme }, "*");
   useEffect(postTheme, [theme]);
+  const postEnlarged = () => frame.current?.contentWindow?.postMessage({ type: CARD_ENLARGED_MESSAGE, enlarged: isEnlarged }, "*");
+  useEffect(postEnlarged, [isEnlarged]);
+  const onFrameLoad = () => {
+    postTheme();
+    postEnlarged();
+  };
 
   /** A click anywhere on a card on the board enlarges it, since its frame lets the pointer through to the card. */
   function enlargeOnClick(event: MouseEvent) {
@@ -156,7 +162,7 @@ export function CardFrame({
             title={card.id}
             data-card-id={card.id}
             height={height}
-            onLoad={postTheme}
+            onLoad={onFrameLoad}
             inert={!isEnlarged}
           />
         )}

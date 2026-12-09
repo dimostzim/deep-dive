@@ -5,7 +5,18 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { appendFile, copyFile, link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { AgentProgramChoice, BoardReport, BoardSummary, CardAction, CardView, CardWidth, CreateBoardRequest, RunReport, SuggestionCardInfo } from "../shared/api.ts";
+import {
+  CARD_WIDTHS,
+  type AgentProgramChoice,
+  type BoardReport,
+  type BoardSummary,
+  type CardAction,
+  type CardView,
+  type CardWidth,
+  type CreateBoardRequest,
+  type RunReport,
+  type SuggestionCardInfo,
+} from "../shared/api.ts";
 import { findSourcePage, isPdfFileName, parseHttpUrl, readCardRecordFields } from "../shared/card-record.ts";
 import { findCardProblem, inspectCardHtml, type CardContext, type CardHtmlCheck } from "./card-checker.ts";
 
@@ -48,11 +59,6 @@ const CARD_RECORD_EXTENSION = ".json";
 const CARD_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 /** A card file is complete when it ends with its closing html tag; one still being written does not. */
 const CARD_FILE_END_PATTERN = /<\/html>\s*$/i;
-/** A card file asks for its width with `<meta name="card-width" content="2">`; without it a card is 1 column wide. */
-const CARD_WIDTH_META_NAME = "card-width";
-const CARD_WIDTHS: readonly CardWidth[] = [1, 2, 3];
-const META_TAG_PATTERN = /<meta\b[^>]*>/gi;
-const ATTRIBUTE_PATTERN = /([\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/g;
 const MAX_FILE_NAME_BYTES = 255;
 // This leaves room in the Mac's 255 bytes for the number added to a repeated name.
 const MAX_FOLDER_NAME_BYTES = 200;
@@ -90,7 +96,6 @@ interface CardFileCheck {
   /** A hash of the card file's content, so that a card file written again unchanged keeps its version; undefined while it is not complete. */
   version: string | undefined;
   isComplete: boolean;
-  widthText: string | undefined;
   htmlCheck: CardHtmlCheck;
   /** Why the card was not shown at the last board read; a warning is logged only when this changes. */
   lastProblem: string | undefined;
@@ -747,7 +752,7 @@ async function readCardContext(boardFolder: string): Promise<CardContext> {
 
 /**
  * The one place that decides whether a card is shown: it needs a card file that ends with </html>, a
- * card record that is a JSON object, and a width of 1, 2 or 3 columns, it must pass the card checker,
+ * card record that is a JSON object, and a width of 1, 2, 3 or 4 columns, it must pass the card checker,
  * and it must not be in the list of removed cards. The card file is read again only when its stamp (size,
  * change times and inode) changed, and why a card is not shown is logged only when that changes.
  * Returns undefined for a card that is not shown.
@@ -760,9 +765,10 @@ async function readShownCard(boardFolder: string, cardId: string, removedCardIds
   const record = parseJson(recordText);
   if (!isJsonObject(record)) return undefined;
 
-  const width = check.widthText === undefined ? 1 : CARD_WIDTHS.find((width) => String(width) === check.widthText!.trim());
+  const widthText = check.htmlCheck.widthText;
+  const width = widthText === undefined ? 1 : CARD_WIDTHS.find((width) => String(width) === widthText.trim());
   const problem =
-    width === undefined ? `it asks for width "${check.widthText}", not 1, 2 or 3` : await findCardProblem(context, check.htmlCheck, record);
+    width === undefined ? `it asks for width "${widthText}", not 1, 2, 3 or 4` : await findCardProblem(context, check.htmlCheck, record);
   if (problem !== undefined && problem !== check.lastProblem) console.warn(`The card "${cardId}" in "${boardFolder}" is not shown: ${problem}.`);
   check.lastProblem = problem;
   return problem === undefined ? { width: width!, version: check.version!, record } : undefined;
@@ -781,8 +787,7 @@ async function readCardFileCheck(filePath: string): Promise<CardFileCheck | unde
     stamp,
     version: isComplete ? createHash("sha256").update(html).digest("base64url") : undefined,
     isComplete,
-    widthText: readMetaContent(html, CARD_WIDTH_META_NAME),
-    htmlCheck: isComplete ? inspectCardHtml(html) : { leadPicture: undefined, figureStyleProblem: undefined },
+    htmlCheck: isComplete ? inspectCardHtml(html) : { leadPicture: undefined, widthText: undefined, figureStyleProblem: undefined },
     lastProblem: known?.lastProblem,
   };
   cardFileChecks.set(filePath, check);
@@ -922,17 +927,6 @@ function isJsonObject(value: unknown): value is Record<string, unknown> {
 
 function isCardIdList(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((cardId) => typeof cardId === "string");
-}
-
-/** Returns the content of the first meta tag with this name, with its attributes in any order. */
-function readMetaContent(html: string, name: string): string | undefined {
-  for (const [tag] of html.matchAll(META_TAG_PATTERN)) {
-    const attributes = new Map(
-      [...tag.matchAll(ATTRIBUTE_PATTERN)].map((match) => [match[1]!.toLowerCase(), match[2] ?? match[3] ?? match[4] ?? ""]),
-    );
-    if (attributes.get("name") === name) return attributes.get("content") ?? "";
-  }
-  return undefined;
 }
 
 /** Reads the board file, or returns undefined when it is not a JSON object with a name and a creation time. */

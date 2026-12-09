@@ -275,15 +275,21 @@ button {
   padding: 20px 24px 96px;
 }
 
-@media (min-width: 760px) {
+@media (min-width: 640px) {
   .board {
     --columns: 2;
   }
 }
 
-@media (min-width: 1140px) {
+@media (min-width: 960px) {
   .board {
     --columns: 3;
+  }
+}
+
+@media (min-width: 1280px) {
+  .board {
+    --columns: 4;
   }
 }
 
@@ -368,7 +374,11 @@ button {
 }
 
 .card.width-3 {
-  --enlarged-width: 1200px;
+  --enlarged-width: 1120px;
+}
+
+.card.width-4 {
+  --enlarged-width: 1396px;
 }
 
 /* The place the enlarged card keeps on the board stays empty. */

@@ -30,8 +30,9 @@ export interface AddSourcesRequest {
   sourcePaths: string[];
 }
 
-/** Number of board columns a card spans. */
-export type CardWidth = 1 | 2 | 3;
+/** Number of board columns a card spans (25%, 50%, 75% or 100% on a 4-column desktop board). */
+export const CARD_WIDTHS = [1, 2, 3, 4] as const;
+export type CardWidth = (typeof CARD_WIDTHS)[number];
 
 /** What the window needs to show a suggestion card's action bar: a paper link with "Add as source", or an analysis with "Run". */
 export type SuggestionCardInfo = { kind: "paper"; link: string } | { kind: "analysis" };
@@ -167,3 +168,5 @@ export const CARD_DRAG_MESSAGE = "deep-dive:card-drag";
 export const CARD_CLOSE_MESSAGE = "deep-dive:card-close";
 /** Message the window posts to a card frame when the theme changes. */
 export const CARD_THEME_MESSAGE = "deep-dive:card-theme";
+/** Message the window posts to a card frame when it is enlarged or returned to the board. */
+export const CARD_ENLARGED_MESSAGE = "deep-dive:card-enlarged";
