@@ -30,7 +30,7 @@ Running since 11:05, each in its implementing subagent's thread:
 
 | Ticket | Doing | Task |
 | --- | --- | --- |
-| 09 | reported at 12:15; in review round 2 since 12:18 | reviewer threads of ticket 09 |
+| 09 | the fixes of review round 2 (9 must-fix), then round 3 | `node:delegated-task:command%3Amcp%3Af6be9988-da18-432b-930e-fb23419099b3%3Athread-send%3Adeepdive-ticket-09-r2-feedback` |
 | 13 | reported at 12:22; in review round 1 since 12:32 | reviewer threads of ticket 13 |
 | 11 | merged at 11:26 | done |
 | 12 | merged at 11:42 | done |
@@ -50,7 +50,7 @@ As each reports: round 2 with the same two reviewer threads of that ticket (`t3_
 | Follow-up to 06 and 08: hide a card that keeps taking the keyboard focus; caption of an extracted card | 06, 08 | done, in `main` on 2026-12-09 as two commits (`bbeab5e`, `81f54ca`) after one review round with nothing to fix; the orchestrator applied the reviewers' 5 small optional findings in a third commit, of which one (the focus leaves a card closed with Escape) is not yet checked in a browser |
 | 07 Adding sources to an existing board | 04 | done, merged into `main` on 2026-12-09 after two review rounds; the file chooser and a real drag from Finder were never run in the real app |
 | 08 A real run with Claude Code | 01, 02 | done, merged into `main` on 2026-12-09 after two review rounds; 5 real runs of Claude Code were used; quitting on a signal and finding `pdftoppm` from the Finder were never run in the real app |
-| 09 Computed cards and the board's Python environment (uv; was conda) | 08 | the switch to uv, the app installing uv and the fixes of review round 1 are done (248 tests; 4 real runs, of which the Codex run failed one check that the subagent puts down to another process using uv); review round 2 started at 12:18 on 2026-12-09 with the same two reviewer threads (brief in `/Users/nucleotaid/deep-dive-review-fable/briefs/ticket-09-review-round-2.md`); a round 3 follows if round 2 finds must-fix defects in the uv parts; head `e77e71a` on `b573ba5`; worktree `/Users/nucleotaid/.t3/worktrees/deep-dive/t3-5e93c5fa-55462340f086abd3`; real-run boards in `/Users/nucleotaid/deep-dive-ticket09-tests/` (about 1.3 GB) |
+| 09 Computed cards and the board's Python environment (uv; was conda) | 08 | review round 2 gave 9 must-fix and 5 optional findings, most in the uv parts (report in `/Users/nucleotaid/deep-dive-review-fable/reports/ticket-09-round-2-report.md`), sent to the implementing subagent at 12:37 on 2026-12-09 (task `node:delegated-task:command%3Amcp%3Af6be9988-da18-432b-930e-fb23419099b3%3Athread-send%3Adeepdive-ticket-09-r2-feedback`); then round 3 with the same two reviewer threads (Neon and Fable; one Neon round cost about 5% of the Gemini week, 10% was left at 12:35); worktree `/Users/nucleotaid/.t3/worktrees/deep-dive/t3-5e93c5fa-55462340f086abd3` |
 | 10 Suggestion cards | 09 | blocked |
 | 11 Later runs follow the interest profile | 03, 05, 08 | done, merged into `main` on 2026-12-09 after two review rounds (163 tests); 9 real runs of Claude Code by the subagent and 3 by the reviewers; a real change of a card's width and a real added source were each seen once, by the reviewers |
 | 12 Picker, with Codex as the second agent program | 01, 08 | done, merged into `main` on 2026-12-09 after two review rounds (204 tests); 2 real runs of Codex and 1 of Claude Code by the subagent, 2 real runs of Codex by the reviewers; a stop during a shell command of a real Codex was never made, and nothing was checked in the real app |
@@ -159,6 +159,13 @@ The user chose these on 2026-12-08. They stay in `/Users/nucleotaid/Desktop` and
 - `AGO2_CLASH_Hejret2023_test.tsv` (1,018 rows)
 
 ## Waiting on the user
+
+- Asked at 12:33 on 2026-12-09, after the user asked why Deep Dive does not install and sign in as T3 Code does and said the app should run on Linux eventually (not blocking; nothing is built for these until the user answers):
+  1. Install and sign-in buttons in the picker, modelled on T3 Code (the vendor's official install script; the program's own login; no credentials stored)? The orchestrator recommends yes, as a new ticket 17 after the done test.
+  2. Linux? The orchestrator recommends a new ticket 18 after ticket 17, and asking the whole-project review to list every Mac-only spot.
+  3. Run the agent programs as T3 Code does, with sessions kept open (Claude's SDK, `codex app-server`, `agy acp`)? The orchestrator recommends no for now.
+  What T3 Code does, read from its source on 2026-12-09: it uses `claude`, `codex` and `agy` from the PATH; when one is missing its Setup runs the vendor's install script (for Antigravity also its own download, checked against a SHA-512 from a manifest); sign-in is checked with `claude auth status --json`, a short-lived `codex app-server` (`account/read`), or an ACP session, and started with `claude auth login`, `account/login/start`, or `agy acp --login`; models come from a bundled manifest plus what each program reports.
+- The user also asked why GPT-6.2-Astra reviews ticket 13 while Neon still has quota; the orchestrator explained and continues with Neon on ticket 09 and Astra on new reviews unless the user says otherwise.
 
 
 
