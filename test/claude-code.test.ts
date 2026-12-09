@@ -1,8 +1,8 @@
 // Tests of the connection to Claude Code, with a stand-in program that prints the lines Claude Code
-// prints: how its output becomes progress and the end of a run, refusal, and stop.
+// prints: how its output becomes progress and the end of a run, refusal, hot-spare lifecycle, and stop.
 
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
@@ -32,8 +32,9 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  // A failed assertion must not leave a stand-in that ignores SIGTERM running.
+  // A failed assertion must not leave a stand-in that ignores SIGTERM running, nor leave hot spares alive.
   await Promise.all(runs.map((run) => run.stop()));
+  await connection.close();
   await rm(boardFolder, { recursive: true, force: true });
   await rm(packageCacheFolder, { recursive: true, force: true });
 });
@@ -57,8 +58,36 @@ function startRun(instruction: string, request: Partial<RunRequest> = {}): Agent
   return run;
 }
 
-async function readCall(): Promise<{ args: string[]; temporaryFolder: string }> {
+async function readCall(): Promise<{ args: string[]; temporaryFolder: string; pid: number; turnCount: number; instruction: string }> {
   return JSON.parse(await readFile(path.join(boardFolder, "stand-in-call.json"), "utf8"));
+}
+
+async function readTurns(folder = boardFolder): Promise<{ pid: number; turnCount: number; instruction: string }[]> {
+  const raw = await readFile(path.join(folder, "stand-in-turns.jsonl"), "utf8");
+  return raw.trim().split("\n").map((line) => JSON.parse(line));
+}
+
+async function waitForSpares(expectedCount: number, folder = boardFolder): Promise<{ pid: number; args: string[] }[]> {
+  for (let attempt = 0; attempt < 150; attempt++) {
+    try {
+      const raw = await readFile(path.join(folder, "stand-in-spares.jsonl"), "utf8");
+      const rows = raw.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as { pid: number; args: string[] });
+      if (rows.length >= expectedCount) return rows;
+    } catch {
+      // Not written yet.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(`Expected at least ${expectedCount} hot-spare entries in ${folder}`);
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 test("the models, with Claude Code's own names for them, and their effort levels come from Claude Code's answer to the initialize request", async () => {
@@ -105,7 +134,9 @@ test("a run starts a fresh session limited to the board folder, reports progress
   assert.deepEqual(settings.permissions.deny, closed.map((folder) => `Edit(/${folder}/**)`));
   assert.deepEqual(settings.pluginConfigs, { "agents-md@builtin": { options: { instructionFiles: "managed-only" } } });
   assert.equal(temporaryFolder, path.join(boardFolder, ".claude-tmp"));
-  assert.deepEqual(args.slice(-2), ["--", "finish"]);
+  assert.equal(valueOf("--input-format"), "stream-json");
+  assert.equal(valueOf("--output-format"), "stream-json");
+  assert.equal((await readCall()).instruction, "finish");
   const runLog = await readFile(path.join(boardFolder, "run.jsonl"), "utf8");
   assert.match(runLog, /"type":"result"/);
   assert.match(runLog, /a line that is not JSON/);
@@ -137,6 +168,23 @@ test("a run that finishes leaves no command running that the agent program left 
   const marker = String(7000 + (process.pid % 1000));
   await startRun(`leave-behind ${marker}`).done;
   assert.equal(await waitUntilGone(`sleep ${marker}`), 0);
+});
+
+test("reparented backgrounded child is killed on normal finish, on close(), and on mid-turn crash", async () => {
+  const finishMarker = String(7100 + (process.pid % 300));
+  await startRun(`reparented-finish ${finishMarker}`).done;
+  assert.equal(await waitUntilGone(`sleep ${finishMarker}`), 0);
+
+  const crashMarker = String(7400 + (process.pid % 300));
+  await assert.rejects(startRun(`reparented-crash ${crashMarker}`).done, /ended without reporting how the run ended/);
+  assert.equal(await waitUntilGone(`sleep ${crashMarker}`), 0);
+
+  const closeMarker = String(7700 + (process.pid % 300));
+  const hungRun = startRun(`reparented-hang ${closeMarker}`);
+  await waitUntilRunning(`sleep ${closeMarker}`, hungRun);
+  await connection.close();
+  await assert.rejects(hungRun.done, /ended without reporting how the run ended/);
+  assert.equal(await waitUntilGone(`sleep ${closeMarker}`), 0);
 });
 
 test("Stop kills an agent program that ignores SIGTERM and the command it started in a process group of its own, in bounded time", async () => {
@@ -200,4 +248,151 @@ test("Claude Code limit note names /private/tmp on macOS and /tmp on Linux", () 
     claudeCodeLimitNote("linux", 1005),
     "A run can also write to Claude Code's own temporary folder (/tmp/claude-1005), which Claude Code's other sessions on this machine also use.",
   );
+});
+
+test("hot-spare single-run lifecycle pre-warms an idle Claude Code spare after turn 1, claims it for a fresh turn 2, and kills each process after its run", async () => {
+  await startRun("finish", { runLogFile: path.join(boardFolder, "turn1.jsonl") }).done;
+  const sparesAfterTurn1 = await waitForSpares(2);
+  const turn1Pid = sparesAfterTurn1[0]!.pid;
+  const prewarmedSparePid = sparesAfterTurn1[1]!.pid;
+  assert.notEqual(prewarmedSparePid, turn1Pid);
+  assert.equal(isPidAlive(turn1Pid), false);
+  assert.equal(isPidAlive(prewarmedSparePid), true);
+
+  await startRun("finish", { runLogFile: path.join(boardFolder, "turn2.jsonl") }).done;
+  const turns = await readTurns();
+  assert.equal(turns.length, 2);
+  assert.equal(turns[0]!.pid, turn1Pid);
+  assert.equal(turns[1]!.pid, prewarmedSparePid);
+  // Every run gets a 100% fresh conversation (turnCount === 1).
+  assert.equal(turns[0]!.turnCount, 1);
+  assert.equal(turns[1]!.turnCount, 1);
+  assert.equal(isPidAlive(prewarmedSparePid), false);
+
+  const sparesAfterTurn2 = await waitForSpares(3);
+  assert.equal(isPidAlive(sparesAfterTurn2[2]!.pid), true);
+  assert.match(await readFile(path.join(boardFolder, "turn1.jsonl"), "utf8"), /"type":"result"/);
+  assert.match(await readFile(path.join(boardFolder, "turn2.jsonl"), "utf8"), /"type":"result"/);
+});
+
+test("switching model or effort kills the idle Claude Code hot spare and starts a fresh process", async () => {
+  await startRun("finish", { model: "sonnet", effort: "medium" }).done;
+  const spare1Pid = (await waitForSpares(2))[1]!.pid;
+  assert.equal(isPidAlive(spare1Pid), true);
+
+  await startRun("finish", { model: "sonnet", effort: "high" }).done;
+  assert.equal(isPidAlive(spare1Pid), false);
+  const turnsAfterEffort = await readTurns();
+  assert.notEqual(turnsAfterEffort[1]!.pid, spare1Pid);
+  const spare2Pid = (await waitForSpares(4))[3]!.pid;
+  assert.equal(isPidAlive(spare2Pid), true);
+
+  await startRun("finish", { model: "old-model", effort: undefined }).done;
+  assert.equal(isPidAlive(spare2Pid), false);
+  const turnsAfterModel = await readTurns();
+  assert.notEqual(turnsAfterModel[2]!.pid, spare2Pid);
+});
+
+test("hot-spare Claude Code recovers cleanly after Stop, idle spare crash, and mid-turn crash", async () => {
+  const marker = String(5100 + (process.pid % 500));
+  const stoppedRun = startRun(`ignore-stop ${marker}`);
+  await waitUntilRunning(`sleep ${marker}`, stoppedRun);
+  await stoppedRun.stop();
+  await stoppedRun.done;
+  assert.equal(await waitUntilGone(`sleep ${marker}`), 0);
+
+  // Recovers after Stop and pre-warms a fresh hot spare.
+  await startRun("finish").done;
+  const sparePid = (await waitForSpares(3)).at(-1)!.pid;
+  assert.equal(isPidAlive(sparePid), true);
+
+  // Crash the idle hot spare between runs -> next run spawns fresh cleanly.
+  process.kill(sparePid, "SIGKILL");
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(isPidAlive(sparePid), false);
+
+  await startRun("finish").done;
+  const turnsAfterCrash = await readTurns();
+  assert.notEqual(turnsAfterCrash.at(-1)!.pid, sparePid);
+
+  // Mid-turn crash retires process without leaving a broken spare, and next turn recovers.
+  await assert.rejects(startRun("no-end").done, /ended without reporting how the run ended/);
+  await startRun("finish").done;
+  assert.equal((await readTurns()).at(-1)!.turnCount, 1);
+});
+
+test("close() tears down idle Claude Code hot spares across all boards and rejects a start interrupted mid-teardown", async () => {
+  const board2 = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-claude-code-2-")));
+  try {
+    await startRun("finish").done;
+    await startRun("finish", { boardFolder: board2, runLogFile: path.join(board2, "run.jsonl") }).done;
+    const spare1Pid = (await waitForSpares(2, boardFolder))[1]!.pid;
+    const spare2Pid = (await waitForSpares(2, board2))[1]!.pid;
+    assert.notEqual(spare1Pid, spare2Pid);
+    assert.equal(isPidAlive(spare1Pid), true);
+    assert.equal(isPidAlive(spare2Pid), true);
+
+    // Trigger a mismatched-config start (tearing down spare1) and concurrently call close(): startRun must reject, not silently resolve!
+    const interruptedStart = startRun("finish", { model: "sonnet", effort: "high" });
+    const rejected = assert.rejects(interruptedStart.done, /session was closed before the run could start/);
+    const closedAt = Date.now();
+    await connection.close();
+    assert.ok(Date.now() - closedAt < STOP_BOUND_MS);
+    await rejected;
+    assert.equal(isPidAlive(spare1Pid), false);
+    assert.equal(isPidAlive(spare2Pid), false);
+  } finally {
+    await rm(board2, { recursive: true, force: true });
+  }
+});
+
+test("mid-turn crash kills a surviving child in a separate process group inside the same OS session", async () => {
+  const marker = String(7900 + (process.pid % 200));
+  await assert.rejects(startRun(`subgroup-crash ${marker}`).done, /ended without reporting how the run ended/);
+  assert.equal(await waitUntilGone(`sleep ${marker}`), 0);
+});
+
+test("prompt delivery failure (child closes stdin immediately while staying alive) rejects promptly and kills the child", async () => {
+  const marker = String(7850 + (process.pid % 150));
+  const script = path.join(boardFolder, "close-stdin-early.sh");
+  // Close stdin immediately (causing EPIPE on write) while keeping the child process alive forever unless killed.
+  await writeFile(script, `#!/bin/sh\nexec 0<&-\nexec sleep ${marker}\n`, { mode: 0o755 });
+  await chmod(script, 0o755);
+  const broken = new ClaudeCodeConnection(script, { stopGraceMs: STOP_GRACE_MS });
+  try {
+    const startedAt = Date.now();
+    // Write a large instruction (~256 KB) so the pipe write is guaranteed to hit EPIPE even if the OS pipe buffer would absorb a tiny line before fd 0 closes.
+    const run = broken.startRun(
+      {
+        boardFolder,
+        instruction: "x".repeat(256 * 1024),
+        model: "sonnet",
+        effort: "medium",
+        runLogFile: path.join(boardFolder, "epipe.jsonl"),
+        packageCacheFolder,
+        pythonsFolder: path.join(boardFolder, "pythons"),
+        uvPath: path.join(boardFolder, "uv"),
+      },
+      () => {},
+    );
+    await assert.rejects(run.done, /could not receive the run instruction/);
+    assert.ok(Date.now() - startedAt < STOP_BOUND_MS, `prompt delivery failure took ${Date.now() - startedAt} ms`);
+    assert.equal(await waitUntilGone(`sleep ${marker}`), 0);
+  } finally {
+    await broken.close();
+  }
+});
+
+test("Stop called during post-turn teardown suppresses pre-warming the next hot spare", async () => {
+  const run = startRun("slow-teardown-finish");
+  // Wait until the turn has emitted progress & result (teardown is now in flight waiting STOP_GRACE_MS).
+  for (let i = 0; i < 100 && !progress.includes("Finishing slowly."); i++) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  await run.stop();
+  await run.done;
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const spares = (await readFile(path.join(boardFolder, "stand-in-spares.jsonl"), "utf8")).trim().split("\n").filter(Boolean);
+  assert.equal(spares.length, 1, "Stop during teardown must not pre-warm a next hot spare");
 });

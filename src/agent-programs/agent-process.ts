@@ -1,25 +1,8 @@
-// An agent program run as a process: started in the board folder in a process group of its own, read
-// line by line while it works, and stopped together with every process it started.
+// Shared process-tree reaping, bounded teardown, short-command probing, and JSON/line helpers for agent programs.
 
-import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { createWriteStream } from "node:fs";
-import { finished } from "node:stream";
-import { createInterface } from "node:readline";
+import { execFile, execFileSync, type ChildProcess } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
-import { AgentProgramUnavailable, RunCutShort, type AgentRun } from "./agent-program.ts";
-
-export interface ProcessCommand {
-  command: string;
-  args: string[];
-  env: NodeJS.ProcessEnv;
-  /**
-   * Applied to each line of stdout and of stderr, in order, before it is kept, read or shown, to leave out what
-   * must not be kept, such as a sign-in link; may keep state across lines.
-   */
-  redactOutput?: (text: string) => string;
-  /** Reads a line of stderr, after redactOutput, for an agent program that can report the end of a run there. */
-  parseStderrLine?: LineParser;
-}
+import { AgentProgramUnavailable } from "./agent-program.ts";
 
 export interface CommandOutput {
   exitCode: number;
@@ -39,141 +22,103 @@ export type OutputEvent =
 /** Turns one output line of the agent program into events; may keep state across lines. */
 export type LineParser = (line: string) => OutputEvent[];
 
-const STDERR_TAIL_BYTES = 4000;
+export const STDERR_TAIL_BYTES = 4000;
 /** Codex's model catalog is about 0.8 MB, close to execFile's default limit of 1 MB. */
 const SHORT_COMMAND_MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
 /** How long the output pipes may stay open after the process has exited, held by a process it left behind. */
-const PIPE_CLOSE_GRACE_MS = 1000;
+export const PIPE_CLOSE_GRACE_MS = 1000;
 /** How long a stop waits for the run to end after every process of it was killed. */
-const KILL_WAIT_MS = 3000;
+export const KILL_WAIT_MS = 3000;
 
-type End = Extract<OutputEvent, { kind: "end" }>;
-
-export class AgentProcess implements AgentRun {
-  readonly done: Promise<void>;
-  /** The agent program's name, as the user knows it, for the messages of a run that failed. */
-  private readonly name: string;
-  private readonly stopGraceMs: number;
-  private readonly child: ChildProcess;
-  private readonly exited: Promise<void>;
-  private readonly closed: Promise<void>;
-  private hasExited = false;
-  private isStopRequested = false;
-  private stopping: Promise<void> | undefined;
-
-  /** `stopGraceMs`: how long a stop waits after SIGTERM before it kills every process of the run. */
-  constructor(
-    name: string,
-    command: ProcessCommand,
-    folder: string,
-    logFile: string,
-    parseLine: LineParser,
-    reportProgress: (message: string) => void,
-    stopGraceMs: number,
-  ) {
-    this.name = name;
-    this.stopGraceMs = stopGraceMs;
-    this.child = spawn(command.command, command.args, {
-      cwd: folder,
-      detached: true,
-      env: command.env,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    const log = createWriteStream(logFile, { flags: "a" });
-    // A run log that cannot be written loses the agent program's output but does not end the run.
-    log.on("error", (error) => console.error(`The run log "${logFile}" could not be written:`, error));
-    let startError: Error | undefined;
-    let end: End | undefined;
-    let stderrTail = "";
-    // Taken when the line that decides the end is read, while the agent program still runs: Codex starts its
-    // shell commands outside its process group, so only the tree reaches a command it leaves running.
-    let processTreeAtEnd: ProcessTreeSnapshot = { pids: [], groupLeaders: [] };
-
-    this.child.on("error", (error) => (startError = error));
-    const redact = command.redactOutput ?? ((text: string) => text);
-    const handleEvent = (event: OutputEvent) => {
-      if (event.kind === "progress" && !this.isStopRequested) reportProgress(event.message);
-      // A refusal stays the end even when the agent program reports its own end while it is killed.
-      if (event.kind === "end" && end?.outcome !== "refused") end = event;
-      if (event.kind === "end" && !this.hasExited) processTreeAtEnd = listDescendantSnapshot(name, this.child.pid!);
-      if (event.kind === "end" && event.outcome === "refused") this.killAll(processTreeAtEnd);
-    };
-    // Redacted line by line, so that a cut of the tail cannot split what is to be left out.
-    createInterface({ input: this.child.stderr! }).on("line", (stderrLine) => {
-      const line = redact(stderrLine);
-      stderrTail = (stderrTail + line + "\n").slice(-STDERR_TAIL_BYTES);
-      if (command.parseStderrLine !== undefined) parseLineSafely(name, command.parseStderrLine, line).forEach(handleEvent);
-    });
-    createInterface({ input: this.child.stdout! }).on("line", (outputLine) => {
-      const line = redact(outputLine);
-      log.write(line + "\n");
-      parseLineSafely(name, parseLine, line).forEach(handleEvent);
-    });
-    this.exited = new Promise((resolve) => this.child.once("exit", () => resolve()));
-    void this.exited.then(() => {
-      this.hasExited = true;
-      // Processes the agent program left running, such as a command started in the background, end with
-      // it; otherwise they would go on writing in the board folder after the run.
-      this.killAll(processTreeAtEnd);
-      setTimeout(() => {
-        this.child.stdout!.destroy();
-        this.child.stderr!.destroy();
-      }, PIPE_CLOSE_GRACE_MS).unref();
-    });
-    const outcome = new Promise<{ exitCode: number | null; signal: NodeJS.Signals | null }>((resolve) =>
-      this.child.once("close", (exitCode, signal) => {
-        // The run ends once its log holds everything, also when the log could not be written.
-        log.end();
-        finished(log, () => resolve({ exitCode, signal }));
-      }),
-    );
-    this.closed = outcome.then(() => {});
-    this.done = outcome.then(({ exitCode, signal }) => {
-      if (startError !== undefined) throw new Error(`${name} could not be started: ${startError.message}`);
-      if (end?.outcome === "refused") throw new Error(end.reason);
-      if (this.isStopRequested) return;
-      if (end?.outcome === "finished") return;
-      if (end?.outcome === "failed") throw new Error(end.reason);
-      if (end?.outcome === "cut short") throw new RunCutShort(end.reason);
-      throw new Error(`${name} ended without reporting how the run ended (exit code ${exitCode}, signal ${signal}): ${oneLine(stderrTail)}`);
-    });
+/** Kills every process group leader and PID in `snapshot`; when `includeRootGroup` is false, leaves `rootPid` alive. */
+export function killSnapshot(rootPid: number, snapshot: ProcessTreeSnapshot, includeRootGroup: boolean): void {
+  if (includeRootGroup) killGroup(rootPid, "SIGKILL");
+  for (const pgid of snapshot.groupLeaders) {
+    if (pgid !== process.pid && (includeRootGroup || pgid !== rootPid)) killGroup(pgid, "SIGKILL");
   }
-
-  stop(): Promise<void> {
-    this.stopping ??= this.stopProcess();
-    return this.stopping;
+  for (const pid of snapshot.pids) {
+    if (pid !== process.pid && (includeRootGroup || pid !== rootPid)) killProcess(pid);
   }
+}
 
-  /** SIGTERM to the process group, then, after the grace time, SIGKILL to the group, any child process groups, and every process of the tree. */
-  private async stopProcess(): Promise<void> {
-    const pid = this.child.pid;
-    // A run whose process could not start, or has already exited, keeps the end it reported.
-    if (pid !== undefined && !this.hasExited) {
-      this.isStopRequested = true;
-      const before = snapshotProcessTree([pid]);
-      killGroup(pid, "SIGTERM");
-      await settlesWithin(this.exited, this.stopGraceMs);
-      // Query descendants starting from every PID captured before SIGTERM so children reparented to init
-      // after the root exits are still walked along with any grandchildren they spawned during grace time.
-      const after = snapshotProcessTree(before.pids);
-      this.killAll({
-        pids: [...new Set([...before.pids, ...after.pids])],
-        groupLeaders: [...new Set([...before.groupLeaders, ...after.groupLeaders])],
-      });
-    }
-    if (!(await settlesWithin(this.closed, KILL_WAIT_MS))) {
-      throw new Error(`${this.name} (process ${pid}) did not end within ${KILL_WAIT_MS} ms of being killed.`);
+/** Kills any leftover descendant processes of `rootPid` (and subgroups they lead) without killing `rootPid` itself. */
+export function killDescendants(name: string, rootPid: number): void {
+  const snapshot = listDescendantSnapshot(name, rootPid);
+  if (snapshot.pids.length > 0 || snapshot.groupLeaders.length > 0) {
+    killSnapshot(rootPid, snapshot, false);
+  }
+}
+
+/**
+ * Stops a detached child process and every process in its OS session, process group, and descendant tree within
+ * bounded time. Captures a snapshot BEFORE closing stdin, optionally closes stdin and waits briefly for a clean
+ * exit before sending SIGTERM and waiting `stopGraceMs`, and ALWAYS sends SIGKILL to `-pid` plus every captured
+ * subgroup and PID inside a `finally` block (even if `ps` fails or stdin close already exited the root process).
+ * Propagates any snapshot/kill/close failure so callers never silently treat a failed teardown as clean.
+ */
+export async function terminateChildTree(
+  name: string,
+  child: ChildProcess,
+  isExited: () => boolean,
+  exited: Promise<void>,
+  closed: Promise<void>,
+  stopGraceMs: number,
+  options: { gracefulStdinCloseMs?: number } = {},
+): Promise<void> {
+  const pid = child.pid;
+  let teardownError: Error | undefined;
+  if (pid !== undefined) {
+    let before: ProcessTreeSnapshot = { pids: [], groupLeaders: [] };
+    try {
+      try {
+        before = snapshotProcessTree([pid], [pid]);
+      } catch (error) {
+        teardownError ??= toError(error);
+      }
+      if (!isExited() && options.gracefulStdinCloseMs !== undefined && options.gracefulStdinCloseMs > 0) {
+        try {
+          child.stdin?.end();
+        } catch {
+          // Stdin may already be closed or broken.
+        }
+        await settlesWithin(exited, options.gracefulStdinCloseMs);
+      }
+      if (!isExited()) {
+        killGroup(pid, "SIGTERM");
+        await settlesWithin(exited, stopGraceMs);
+      }
+    } finally {
+      // Guaranteed cleanup path: always SIGKILL `-pid` even if `ps` fails, plus every captured session/group/tree member.
+      let after: ProcessTreeSnapshot = { pids: [], groupLeaders: [] };
+      try {
+        after = snapshotProcessTree([pid, ...before.pids], [pid]);
+      } catch (error) {
+        teardownError ??= toError(error);
+      }
+      try {
+        killSnapshot(
+          pid,
+          {
+            pids: [...new Set([...before.pids, ...after.pids])],
+            groupLeaders: [...new Set([...before.groupLeaders, ...after.groupLeaders])],
+          },
+          true,
+        );
+      } catch (error) {
+        try {
+          killGroup(pid, "SIGKILL");
+        } catch {
+          // Best-effort fallback kill of the root group.
+        }
+        teardownError ??= toError(error);
+      }
     }
   }
-
-  private killAll(snapshot: ProcessTreeSnapshot): void {
-    killGroup(this.child.pid!, "SIGKILL");
-    for (const pgid of snapshot.groupLeaders) {
-      if (pgid !== process.pid) killGroup(pgid, "SIGKILL");
-    }
-    for (const pid of snapshot.pids) {
-      if (pid !== process.pid) killProcess(pid);
-    }
+  if (!(await settlesWithin(closed, KILL_WAIT_MS))) {
+    throw new Error(`${name} (process ${pid}) did not end within ${KILL_WAIT_MS} ms of being killed.`);
+  }
+  if (teardownError !== undefined) {
+    throw new Error(`${name} (process ${pid}) cleanup failed: ${oneLine(teardownError.message)}`);
   }
 }
 
@@ -201,7 +146,7 @@ export function runShortCommand(
 }
 
 /** Parses one output line; a line the parser cannot read is left out, and stays in the run log. */
-function parseLineSafely(name: string, parseLine: LineParser, line: string): OutputEvent[] {
+export function parseLineSafely(name: string, parseLine: LineParser, line: string): OutputEvent[] {
   try {
     return parseLine(line);
   } catch (error) {
@@ -244,18 +189,17 @@ export function killProcess(pid: number): void {
 
 export interface ProcessTreeSnapshot {
   pids: number[];
-  /** Descendant PIDs that lead their own process group (`pgid === pid`), so killing `-pgid` stops their whole subgroup. */
+  /** Distinct process group IDs belonging to captured processes (excluding our own process group), so `-pgid` stops whole subgroups. */
   groupLeaders: number[];
 }
 
 /**
- * The descendants of the agent program's process and any subgroups they lead; empty when `ps` cannot be
- * started, such as at the user's limit of processes, so that this check, made while an output line is read,
- * cannot end the server.
+ * The descendants and OS-session members of a detached root process and any subgroups they lead; empty when `ps`
+ * cannot be started, such as at the user's limit of processes, so that an inline refusal check cannot crash the server.
  */
-function listDescendantSnapshot(name: string, pid: number): ProcessTreeSnapshot {
+export function listDescendantSnapshot(name: string, pid: number): ProcessTreeSnapshot {
   try {
-    const snapshot = snapshotProcessTree([pid]);
+    const snapshot = snapshotProcessTree([pid], [pid]);
     return {
       pids: snapshot.pids.filter((entry) => entry !== pid),
       groupLeaders: snapshot.groupLeaders.filter((entry) => entry !== pid),
@@ -266,33 +210,141 @@ function listDescendantSnapshot(name: string, pid: number): ProcessTreeSnapshot 
   }
 }
 
-/** The root process(es) and all their descendants, found through parent process ids, plus any process group leaders among them. */
-export function snapshotProcessTree(rootPids: readonly number[]): ProcessTreeSnapshot {
+/**
+ * Finds the root process(es), every process sharing any of their process groups (`pgid`), every process in any
+ * specified detached OS session (`sessionIds`, e.g. a detached child that called `setpgrp(0, 0)` without `setsid`
+ * and survived a root crash), and all of their descendants via `ppid`, plus every distinct process group ID
+ * among them (excluding our own server's process group and session).
+ */
+export function snapshotProcessTree(rootPids: readonly number[], sessionIds: readonly number[] = []): ProcessTreeSnapshot {
   const children = new Map<number, number[]>();
+  const membersByPgid = new Map<number, number[]>();
+  const membersBySid = new Map<number, number[]>();
   const pgidByPid = new Map<number, number>();
-  for (const row of execFileSync("ps", ["-A", "-o", "pid=,ppid=,pgid="], { encoding: "utf8" }).trim().split("\n")) {
+  const sidByPid = new Map<number, number>();
+  const uidByPid = new Map<number, number>();
+
+  const psFormat = process.platform === "linux" ? "pid=,ppid=,pgid=,sid=" : "pid=,ppid=,pgid=,uid=";
+  for (const row of execFileSync("ps", ["-A", "-o", psFormat], { encoding: "utf8" }).trim().split("\n")) {
     const parts = row.trim().split(/\s+/);
-    if (parts.length < 3) continue;
+    if (parts.length < 4) continue;
     const pid = Number(parts[0]);
     const ppid = Number(parts[1]);
     const pgid = Number(parts[2]);
-    if (!Number.isInteger(pid) || !Number.isInteger(ppid) || !Number.isInteger(pgid)) continue;
+    const fourth = Number(parts[3]);
+    if (!Number.isInteger(pid) || !Number.isInteger(ppid) || !Number.isInteger(pgid) || !Number.isInteger(fourth)) continue;
     pgidByPid.set(pid, pgid);
-    const list = children.get(ppid);
-    if (list === undefined) children.set(ppid, [pid]);
-    else list.push(pid);
-  }
-  const seen = new Set<number>(rootPids);
-  const pids = [...seen];
-  for (let index = 0; index < pids.length; index++) {
-    for (const childPid of children.get(pids[index]!) ?? []) {
-      if (seen.has(childPid)) continue;
-      seen.add(childPid);
-      pids.push(childPid);
+    const childList = children.get(ppid);
+    if (childList === undefined) children.set(ppid, [pid]);
+    else childList.push(pid);
+    const groupList = membersByPgid.get(pgid);
+    if (groupList === undefined) membersByPgid.set(pgid, [pid]);
+    else groupList.push(pid);
+    if (process.platform === "linux") {
+      sidByPid.set(pid, fourth);
+      const sessionList = membersBySid.get(fourth);
+      if (sessionList === undefined) membersBySid.set(fourth, [pid]);
+      else sessionList.push(pid);
+    } else {
+      uidByPid.set(pid, fourth);
     }
   }
-  const groupLeaders = pids.filter((pid) => pgidByPid.get(pid) === pid);
-  return { pids, groupLeaders };
+
+  const ownPgid = pgidByPid.get(process.pid);
+  const ownSid = sidByPid.get(process.pid);
+  const seen = new Set<number>();
+  const pids: number[] = [];
+  const seenPgids = new Set<number>();
+  const enqueuePid = (pid: number) => {
+    if (pid <= 0 || pid === process.pid || seen.has(pid)) return;
+    seen.add(pid);
+    pids.push(pid);
+  };
+  const enqueueGroup = (pgid: number) => {
+    if (pgid <= 0 || pgid === process.pid || pgid === ownPgid || seenPgids.has(pgid)) return;
+    seenPgids.add(pgid);
+    for (const member of membersByPgid.get(pgid) ?? []) enqueuePid(member);
+  };
+
+  for (const rootPid of rootPids) {
+    enqueuePid(rootPid);
+    // Detached child roots lead their own process group (pgid === rootPid); walk the group even if rootPid already exited.
+    enqueueGroup(rootPid);
+    const livePgid = pgidByPid.get(rootPid);
+    if (livePgid !== undefined) enqueueGroup(livePgid);
+  }
+
+  // Cover surviving children in separate process groups inside a detached root's OS session (e.g. `setpgrp(0, 0)` without `setsid`).
+  if (sessionIds.length > 0) {
+    if (process.platform === "linux") {
+      for (const targetSid of sessionIds) {
+        if (targetSid <= 0 || targetSid === process.pid || targetSid === ownSid) continue;
+        for (const member of membersBySid.get(targetSid) ?? []) {
+          enqueuePid(member);
+          const memberPgid = pgidByPid.get(member);
+          if (memberPgid !== undefined) enqueueGroup(memberPgid);
+        }
+      }
+    } else if (process.platform === "darwin" && typeof process.getuid === "function") {
+      const ownUid = process.getuid();
+      const candidates: number[] = [];
+      for (const [pid, uid] of uidByPid.entries()) {
+        if (uid === ownUid && pid !== process.pid && !seen.has(pid)) candidates.push(pid);
+      }
+      for (const member of findMacOsSessionMembers(sessionIds, candidates)) {
+        enqueuePid(member);
+        const memberPgid = pgidByPid.get(member);
+        if (memberPgid !== undefined) enqueueGroup(memberPgid);
+      }
+    }
+  }
+
+  for (let index = 0; index < pids.length; index++) {
+    const current = pids[index]!;
+    for (const childPid of children.get(current) ?? []) {
+      enqueuePid(childPid);
+      const childPgid = pgidByPid.get(childPid);
+      if (childPgid !== undefined) enqueueGroup(childPgid);
+    }
+  }
+
+  const groupLeadersSet = new Set<number>();
+  for (const pid of pids) {
+    const pgid = pgidByPid.get(pid);
+    if (pgid !== undefined && pgid > 0 && pgid !== process.pid && pgid !== ownPgid) {
+      groupLeadersSet.add(pgid);
+    }
+  }
+  return { pids, groupLeaders: [...groupLeadersSet] };
+}
+
+/**
+ * macOS `ps` redacts kernel session pointers (`sess=0`), so we resolve `Process.getsid(pid)` for candidate
+ * user-owned PIDs via built-in `/usr/bin/ruby`. Excludes our own OS session automatically.
+ */
+function findMacOsSessionMembers(sessionIds: readonly number[], candidatePids: readonly number[]): number[] {
+  const validTargets = [...new Set(sessionIds.filter((sid) => Number.isInteger(sid) && sid > 0 && sid !== process.pid))];
+  if (validTargets.length === 0 || candidatePids.length === 0) return [];
+  try {
+    const output = execFileSync(
+      "/usr/bin/ruby",
+      [
+        "-e",
+        'own = Process.getsid(Process.pid); targets = ARGV.shift.split(",").map(&:to_i).reject { |s| s <= 0 || s == own }; exit 0 if targets.empty?; ARGV.each { |s| p = s.to_i; begin; puts p if targets.include?(Process.getsid(p)); rescue Errno::ESRCH, Errno::EPERM; end }',
+        validTargets.join(","),
+        ...candidatePids.map(String),
+      ],
+      { encoding: "utf8", timeout: 2000 },
+    );
+    return output
+      .trim()
+      .split("\n")
+      .map((line) => Number(line.trim()))
+      .filter((pid) => Number.isInteger(pid) && pid > 0);
+  } catch {
+    // Graceful fallback if /usr/bin/ruby is absent or busy; ps-based pgid/ppid walking still runs.
+    return [];
+  }
 }
 
 /** The process and all its descendants, found through parent process ids. */
@@ -316,4 +368,8 @@ export function oneLine(value: unknown, maxLength = 160): string {
   const text = typeof value === "string" ? value : JSON.stringify(value);
   const line = text.replace(/\s+/g, " ").trim();
   return line.length > maxLength ? line.slice(0, maxLength) + "…" : line;
+}
+
+function toError(error: unknown): Error {
+  return error instanceof Error ? error : new Error(String(error));
 }

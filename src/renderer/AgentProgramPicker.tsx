@@ -10,9 +10,10 @@ import type {
   BoardReport,
 } from "../shared/api.ts";
 import {
+  AGENT_PROGRAMS_EVENTS_PATH,
   agentProgramSetupEventsPath,
   cancelAgentProgramSetup,
-  listAgentPrograms,
+  listAgentProgramsSnapshot,
   readAgentProgramSetup,
   startAgentProgramSetup,
   submitAgentProgramSetupCode,
@@ -52,8 +53,9 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
   const pickerSessionRef = useRef(0);
   // Per-program attempt counter so a cancel or retry invalidates any late response from an earlier attempt.
   const setupAttemptRef = useRef<Map<string, number>>(new Map());
-  // Only the answer of the newest listing is shown, as an older one may arrive after it.
+  // Only the answer of the newest listing/revision is shown, as an older HTTP or SSE snapshot may arrive after a newer one.
   const newestListing = useRef(0);
+  const latestRevision = useRef(0);
   // Set when the list opens; the focus and the scroll go to the chosen model once the list holds models.
   const isFocusWaiting = useRef(false);
   const choice = pendingChoice?.choice ?? board.agentProgramChoice;
@@ -66,13 +68,19 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
     setChoiceError(undefined);
   }, [board.id]);
 
+  function applySnapshot(nextReports: AgentProgramReport[], revision: number) {
+    if (revision > 0 && revision < latestRevision.current) return;
+    if (revision > latestRevision.current) latestRevision.current = revision;
+    setReports(nextReports);
+    setListingError(undefined);
+  }
+
   function readReports() {
     const listing = ++newestListing.current;
-    listAgentPrograms().then(
-      (nextReports) => {
+    listAgentProgramsSnapshot().then(
+      ({ revision, agentPrograms }) => {
         if (listing !== newestListing.current) return;
-        setReports(nextReports);
-        setListingError(undefined);
+        applySnapshot(agentPrograms, revision);
       },
       (error: Error) => {
         if (listing === newestListing.current) setListingError(error.message);
@@ -136,12 +144,28 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
 
   useEffect(() => {
     if (!isOpen) return;
+    // Open the SSE stream before triggering the fetch so a fast background refresh cannot complete before subscription.
+    const events = new EventSource(AGENT_PROGRAMS_EVENTS_PATH);
+    events.onmessage = (event) => {
+      try {
+        const parsed = JSON.parse(event.data) as { revision?: number; agentPrograms?: AgentProgramReport[] } | AgentProgramReport[];
+        const nextReports = Array.isArray(parsed) ? parsed : parsed.agentPrograms;
+        const revision = Array.isArray(parsed) ? 0 : typeof parsed.revision === "number" ? parsed.revision : 0;
+        if (!Array.isArray(nextReports)) return;
+        if (revision > 0 && revision < latestRevision.current) return;
+        newestListing.current += 1;
+        applySnapshot(nextReports, revision);
+      } catch {
+        // Ignore malformed SSE payloads.
+      }
+    };
     readReports();
     const onPointerDown = (event: PointerEvent) => {
       if (!pickerElement.current?.contains(event.target as Node)) close(false);
     };
     window.addEventListener("pointerdown", onPointerDown);
     return () => {
+      events.close();
       window.removeEventListener("pointerdown", onPointerDown);
     };
   }, [isOpen]);

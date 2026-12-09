@@ -260,10 +260,30 @@ export class RunController {
     if (run !== undefined) await stopBoardRun(run);
   }
 
-  /** Stops every run that is going and waits until each has ended; no run starts from now on, also no waiting run. */
+  /** Stops every run that is going, closes all warm provider sessions, and waits until each has ended; no run starts from now on. */
   async stopRuns(): Promise<void> {
     this.isClosing = true;
     await Promise.all([...this.runs.values()].map(stopBoardRun));
+    await Promise.allSettled(this.agentPrograms.map((agentProgram) => agentProgram.close?.()));
+  }
+
+  /**
+   * Retires any idle hot spares held for `boardFolder` and suppresses pending post-run pre-warms for any
+   * currently active run on that board WITHOUT interrupting the active run (used on choice change or leaving a board).
+   */
+  async retireBoardSpares(boardFolder: string): Promise<void> {
+    await Promise.allSettled(
+      this.agentPrograms.map((agentProgram) => agentProgram.retireBoardSpare?.(boardFolder)),
+    );
+  }
+
+  /** Closes any warm provider sessions held for `boardFolder` when no run is currently active on `boardId`. */
+  async closeBoardSessionsIfIdle(boardId: string, boardFolder: string): Promise<void> {
+    if (this.isRunning(boardId)) {
+      await this.retireBoardSpares(boardFolder);
+      return;
+    }
+    await Promise.allSettled(this.agentPrograms.map((agentProgram) => agentProgram.closeBoardSession?.(boardFolder)));
   }
 
   /**
@@ -302,6 +322,13 @@ export class RunController {
     // neither, and again after them, with no wait before the start, so that a stop while they are made starts nothing either.
     if (boardRun.isStopRequested) return undefined;
     const [runLogFile] = await Promise.all([createRunLog(boardFolder, boardRun.report.startedAt), this.prepareUv(boardId, boardRun, boardFolder, uv, reportProgress)]);
+    if (boardRun.isStopRequested) return undefined;
+    // Switching agent programs on a board tears down any idle warm session held by another agent program before starting the new one.
+    await Promise.allSettled(
+      this.agentPrograms
+        .filter((candidate) => candidate !== agentProgram)
+        .map((candidate) => candidate.closeBoardSession?.(boardFolder)),
+    );
     if (boardRun.isStopRequested) return undefined;
     const instruction = createRunInstruction(name, model, new Date(boardRun.report.startedAt), boardRun.boardAtStart!, boardRun.lastFinishedRun, path.relative(boardFolder, runLogFile));
     const { packageCacheFolder, pythonsFolder } = this;

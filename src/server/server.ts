@@ -6,7 +6,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { json } from "node:stream/consumers";
-import { AgentProgramUnavailable, type AgentProgram } from "../agent-programs/agent-program.ts";
+import type { AgentProgram } from "../agent-programs/agent-program.ts";
 import {
   AGENT_PROGRAM_SETUP_ACTIONS,
   CARD_ACTIONS,
@@ -27,10 +27,16 @@ import {
   type SubmitAgentProgramSetupCodeRequest,
 } from "../shared/api.ts";
 import { AnalysisAlreadyRunning, AnalysisController } from "./analysis-controller.ts";
-import { BoardNotFound, BoardStore, InvalidBoardRequest, isAgentProgramChoice } from "./board-store.ts";
+import { BoardNotFound, BoardStore, InvalidBoardRequest, isAgentProgramChoice, readAgentProgramChoice } from "./board-store.ts";
 import { addCardBridge, addFigureScript, CARD_CONTENT_SECURITY_POLICY } from "./card-page.ts";
 import { writeLineOfOrigin } from "./line-of-origin.ts";
 import { DEFAULT_PAPER_DOWNLOAD, downloadSuggestedPaper, type PaperDownloadOptions } from "./paper-download.ts";
+import {
+  AGENT_PROGRAMS_CHANGED,
+  AGENT_PROGRAMS_REVISION_HEADER,
+  ProviderStatusCache,
+  type AgentProgramSnapshot,
+} from "./provider-status-cache.ts";
 import { BOARD_CHANGED, RunAlreadyGoing, RunController } from "./run-controller.ts";
 import { BoardPythonManager, type UvSetup } from "./python-environment.ts";
 import { InvalidSettings, SettingsStore } from "./settings-store.ts";
@@ -100,6 +106,11 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
   );
   analyses = new AnalysisController(store, runs, python);
   const setup = new SetupController(options.agentPrograms, options.openSignInLink, options.setupAttachGraceMs);
+  const statusCache = new ProviderStatusCache(options.agentPrograms, path.join(options.uvSetup.dataFolder, "provider-status-cache.json"));
+  const boardEventListeners = new Map<string, number>();
+  setup.events.on(SETUP_CHANGED, (report: AgentProgramSetupReport) => {
+    if (isTerminalSetupPhase(report.phase)) statusCache.invalidate(report.agentProgram);
+  });
   const closingController = new AbortController();
   const server = createServer();
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -164,9 +175,16 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
 
     if (url.pathname === "/api/settings" && method === "PUT") {
       await settings.writeTheme(await readJsonBody(request));
+      statusCache.invalidate();
       return sendJson(response, await settings.read());
     }
-    if (url.pathname === "/api/agent-programs" && method === "GET") return sendJson(response, await reportAgentPrograms(options.agentPrograms));
+    if (url.pathname === "/api/agent-programs" && method === "GET") {
+      const snapshot = await statusCache.getSnapshot({ forceRefresh: url.searchParams.get("refresh") === "1" });
+      return sendJson(response, snapshot.agentPrograms, 200, { [AGENT_PROGRAMS_REVISION_HEADER]: String(snapshot.revision) });
+    }
+    if (url.pathname === "/api/agent-programs/events" && method === "GET") {
+      return sendAgentProgramEvents(request, response);
+    }
     if (parts[1] === "agent-programs") {
       const [, , agentProgramName, resource, operationId, subResource] = parts;
       if (agentProgramName === undefined || resource !== "setup") throw new RequestError(404, "Not found.");
@@ -292,7 +310,16 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     // The picker: the choice counts from the next run that starts, also when a run is going.
     if (parts.length === 4 && item === "agent-program-choice" && method === "PUT") {
       const choice = parseAgentProgramChoice(await readJsonBody(request), options.agentPrograms);
+      const boardFolder = await store.boardFolder(boardId);
+      const previousChoice = await readAgentProgramChoice(boardFolder, store.defaultAgentProgramChoice);
       await store.writeAgentProgramChoice(boardId, choice);
+      if (
+        previousChoice.agentProgram !== choice.agentProgram ||
+        previousChoice.model !== choice.model ||
+        previousChoice.effort !== choice.effort
+      ) {
+        await runs.closeBoardSessionsIfIdle(boardId, boardFolder);
+      }
       // Sent before the settings file is written, so that the board's change is reported also when that write fails.
       runs.events.emit(BOARD_CHANGED, boardId);
       await settings.writeLastAgentProgramChoice(choice);
@@ -331,15 +358,28 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
   /** Streams the board as server-sent events: once at once, then each time it changes. */
   async function sendBoardEvents(request: IncomingMessage, response: ServerResponse, boardId: string): Promise<void> {
     let isClosed = false;
+    let trackedBoardFolder: string | undefined;
     const onBoardChanged = (changedBoardId: string) => {
       if (changedBoardId === boardId) sendBoard();
     };
     request.on("close", () => {
       isClosed = true;
       runs.events.off(BOARD_CHANGED, onBoardChanged);
+      if (trackedBoardFolder !== undefined) {
+        const remaining = (boardEventListeners.get(boardId) ?? 1) - 1;
+        if (remaining <= 0) {
+          boardEventListeners.delete(boardId);
+          // Leaving the board (Back, switching boards, or closing the window) retires idle hot spares without interrupting active runs.
+          void runs.retireBoardSpares(trackedBoardFolder);
+        } else {
+          boardEventListeners.set(boardId, remaining);
+        }
+      }
     });
-    await store.boardFolder(boardId);
+    const boardFolder = await store.boardFolder(boardId);
     if (isClosed) return;
+    trackedBoardFolder = boardFolder;
+    boardEventListeners.set(boardId, (boardEventListeners.get(boardId) ?? 0) + 1);
     response.writeHead(200, { ...API_HEADERS, "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
     let sending = Promise.resolve();
     let isSendWaiting = false;
@@ -395,6 +435,38 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     setup.events.on(SETUP_CHANGED, onSetupChanged);
   }
 
+  /** Streams revision-stamped agent program snapshots on connect (when warm and fingerprint-valid) and on background updates. */
+  async function sendAgentProgramEvents(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    let isClosed = false;
+    let headersSent = false;
+    let buffered: AgentProgramSnapshot | undefined;
+    const writeSnapshot = (snapshot: AgentProgramSnapshot) => {
+      if (isClosed) return;
+      if (!headersSent) {
+        buffered = snapshot;
+        return;
+      }
+      response.write(`data: ${JSON.stringify(snapshot)}\n\n`);
+    };
+    const onChanged = (snapshot: AgentProgramSnapshot) => writeSnapshot(snapshot);
+    request.on("close", () => {
+      isClosed = true;
+      statusCache.events.off(AGENT_PROGRAMS_CHANGED, onChanged);
+    });
+    statusCache.events.on(AGENT_PROGRAMS_CHANGED, onChanged);
+    const current = await statusCache.readWarmSnapshot();
+    if (isClosed) return;
+    response.writeHead(200, { ...API_HEADERS, "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
+    headersSent = true;
+    const initial =
+      buffered !== undefined && (current === undefined || buffered.revision >= current.revision) ? buffered : current;
+    if (initial !== undefined) {
+      response.write(`data: ${JSON.stringify(initial)}\n\n`);
+    } else {
+      response.write(": connected\n\n");
+    }
+  }
+
   server.on("request", (request, response) => {
     route(request, response).catch((error: unknown) => {
       const status = errorStatus(error);
@@ -414,6 +486,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     close: () => {
       closing ??= (async () => {
         closingController.abort();
+        statusCache.close();
         await Promise.all([analyses.stopAll(), runs.stopRuns(), setup.cancelAll()]);
         await new Promise<void>((resolve, reject) => {
           server.close((error) => (error ? reject(error) : resolve()));
@@ -475,47 +548,6 @@ function parsePromptRequest(body: unknown): PromptRequest {
   return { text: request.text, cardId: request.cardId };
 }
 
-/**
- * Lists each agent program with its models, or with the reason it cannot be run now; no run is started.
- * An agent program that fails in any way is listed as unavailable, so that the others are still listed.
- */
-async function reportAgentPrograms(agentPrograms: AgentProgram[]): Promise<AgentProgramReport[]> {
-  return Promise.all(
-    agentPrograms.map(async (agentProgram): Promise<AgentProgramReport> => {
-      const { name, defaultChoice } = agentProgram;
-      const limitNote = agentProgram.limitNote ?? null;
-      try {
-        return { name, defaultChoice, limitNote, models: await agentProgram.listModels(), unavailableReason: null, setupAction: null };
-      } catch (error) {
-        if (error instanceof AgentProgramUnavailable) {
-          if (error.kind === "not-installed") {
-            if (agentProgram.setup?.startInstall !== undefined) {
-              return { name, defaultChoice, limitNote, models: [], unavailableReason: error.reason, setupAction: "install" };
-            }
-            if (agentProgram.setup !== undefined) {
-              return {
-                name,
-                defaultChoice,
-                limitNote,
-                models: [],
-                unavailableReason: `${error.reason}. Check agentProgramCommands["${name}"] in settings.json.`,
-                setupAction: null,
-              };
-            }
-            return { name, defaultChoice, limitNote, models: [], unavailableReason: error.reason, setupAction: null };
-          }
-          const setupAction: AgentProgramSetupAction | null =
-            agentProgram.setup !== undefined && error.kind === "not-signed-in" ? "sign-in" : null;
-          return { name, defaultChoice, limitNote, models: [], unavailableReason: error.reason, setupAction };
-        }
-        console.error(`Listing the models of ${name} failed:`, error);
-        const reason = `its models could not be listed: ${error instanceof Error ? error.message : String(error)}`;
-        return { name, defaultChoice, limitNote, models: [], unavailableReason: reason, setupAction: null };
-      }
-    }),
-  );
-}
-
 function parseStartSetupRequest(body: unknown): StartAgentProgramSetupRequest {
   const action = (body as Partial<StartAgentProgramSetupRequest> | null)?.action;
   if (!AGENT_PROGRAM_SETUP_ACTIONS.includes(action as AgentProgramSetupAction)) {
@@ -553,7 +585,7 @@ function errorStatus(error: unknown): number {
   return 500;
 }
 
-function sendJson(response: ServerResponse, body: unknown, status = 200): void {
-  response.writeHead(status, { ...API_HEADERS, "Content-Type": "application/json; charset=utf-8" });
+function sendJson(response: ServerResponse, body: unknown, status = 200, extraHeaders?: Record<string, string>): void {
+  response.writeHead(status, { ...API_HEADERS, ...extraHeaders, "Content-Type": "application/json; charset=utf-8" });
   response.end(JSON.stringify(body));
 }

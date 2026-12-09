@@ -11,7 +11,7 @@ import type { AgentRun } from "../src/agent-programs/agent-program.ts";
  * How a stand-in differs from the agent program it stands in for: it is signed out, its model catalog has another
  * shape, or (Antigravity) its account is to be verified, or its listing of models fails with a link in its error.
  */
-export type StandInVariant = "signed-out" | "changed-catalog" | "unverified" | "failing-catalog";
+export type StandInVariant = "signed-out" | "changed-catalog" | "unverified" | "failing-catalog" | "early-init" | "early-init-auto" | "slow-close";
 
 /** Writes a command into the folder that runs the stand-in as the variant, and returns its path; `linkForm` picks a link of stand-in-links.ts. */
 export async function writeStandInVariant(folder: string, standIn: string, variant: StandInVariant, linkForm = 0): Promise<string> {

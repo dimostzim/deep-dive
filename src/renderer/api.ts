@@ -32,6 +32,8 @@ export function cardPath(boardId: string, cardId: string): string {
   return `${boardPath(boardId)}/cards/${encodeURIComponent(cardId)}`;
 }
 
+export const AGENT_PROGRAMS_EVENTS_PATH = "/api/agent-programs/events";
+
 export function agentProgramSetupEventsPath(agentProgram: string, operationId: string): string {
   return `/api/agent-programs/${encodeURIComponent(agentProgram)}/setup/${encodeURIComponent(operationId)}/events`;
 }
@@ -39,6 +41,16 @@ export function agentProgramSetupEventsPath(agentProgram: string, operationId: s
 export const writeSettings = (settings: Settings) =>
   requestJson<Settings>("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
 export const listAgentPrograms = () => requestJson<AgentProgramReport[]>("/api/agent-programs");
+export async function listAgentProgramsSnapshot(): Promise<{ revision: number; agentPrograms: AgentProgramReport[] }> {
+  const response = await fetch("/api/agent-programs");
+  const body = await response.json();
+  if (!response.ok) throw new Error(body.error);
+  const revisionHeader = Number(response.headers.get("X-Agent-Programs-Revision"));
+  return {
+    revision: Number.isFinite(revisionHeader) ? revisionHeader : 0,
+    agentPrograms: body as AgentProgramReport[],
+  };
+}
 export const startAgentProgramSetup = (agentProgram: string, action: AgentProgramSetupAction) =>
   requestJson<AgentProgramSetupReport>(`/api/agent-programs/${encodeURIComponent(agentProgram)}/setup`, {
     method: "POST",

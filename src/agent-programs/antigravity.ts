@@ -1,11 +1,14 @@
-// The connection to Antigravity, driven through its command-line agent in print mode with stream-json
-// output. How it is started, limited and stopped follows the first test of the agent programs
-// (spikes/agent-programs/NOTE.md), made with Antigravity 1.5.15; the comments below name what was seen again with 1.5.27.
+// The connection to Antigravity, driven through hot-spare single-run
+// `agy --input-format stream-json --output-format stream-json` processes per
+// (boardFolder, model, effort, settings, appDataDir). Every run gets a fresh conversation context (ADR 0002),
+// preserves 100% of Deep Dive's `--sandbox`, `--disable-slash-commands`, `--settings` write-deny rules, and
+// `permission_mode === "request-review"` enforcement (which `agy acp` cannot configure via `--settings`),
+// kills its entire process group when done, and pre-warms the next idle hot spare in the background.
 
 import { existsSync, realpathSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
-import { AgentProcess, oneLine, parseJson, runShortCommand, type LineParser, type OutputEvent } from "./agent-process.ts";
+import { oneLine, parseJson, runShortCommand, type LineParser, type OutputEvent } from "./agent-process.ts";
 import {
   AgentProgramUnavailable,
   type AgentModel,
@@ -16,6 +19,7 @@ import {
   type RunRequest,
 } from "./agent-program.ts";
 import { ANTIGRAVITY_INSTALL_COMMAND, buildAntigravityEnv, formatManualCommand, startAntigravitySignIn, startVendorInstall, type SetupOptions } from "./agent-setup.ts";
+import { DEFAULT_IDLE_TIMEOUT_MS, HotSparePool, HotSpareSession, startHotSpareRun } from "./warm-session.ts";
 
 export const ANTIGRAVITY_NAME = "Antigravity";
 /** Antigravity's own default model, at the effort level that the other agent programs' defaults also use. */
@@ -55,8 +59,8 @@ const PERMISSION_MODE = "request-review";
  * Antigravity loads hooks, rules, skills and MCP servers from these at the top of its working folder, and no
  * setting leaves them out; a hook in `.agents` ran outside its sandbox (Antigravity 1.5.15). Antigravity 1.5.27
  * lists hooks and skills from the four folders as loaded, also with no trusted folder; whether it runs such a
- * hook outside its sandbox was not checked again. So a run is refused while the board folder holds one. A run
- * of any agent program, also of Antigravity, can make them.
+ * hook outside its sandbox was not checked again. So a run (and hot-spare pre-warming) is refused while the
+ * board folder holds one. A run of any agent program, also of Antigravity, can make them.
  */
 const WORKSPACE_CUSTOMIZATION_NAMES = [".agents", ".agent", "_agents", "_agent", "AGENTS.md", "GEMINI.md"];
 /**
@@ -97,23 +101,35 @@ interface Result {
   denied_actions?: { action: string; display_name?: string }[];
 }
 
+function findWorkspaceCustomization(boardFolder: string): string | undefined {
+  return WORKSPACE_CUSTOMIZATION_NAMES.find((name) => existsSync(path.join(boardFolder, name)));
+}
+
 export class AntigravityConnection implements AgentProgram {
   readonly name = ANTIGRAVITY_NAME;
+  readonly command: string;
   readonly defaultChoice: ModelChoice;
   readonly limitNote =
     "A run can also write to Antigravity's own folder for that run (in ~/.gemini), and it ends early at the first step that would need your approval.";
   readonly setup: AgentProgramSetup;
-  private readonly command: string;
   private readonly stopGraceMs: number;
+  private readonly idleTimeoutMs: number;
+  private readonly pool = new HotSparePool();
 
   /** `command`: the `agy` command, found on the PATH when it is not a path. */
   constructor(
     command: string,
-    { defaultChoice = ANTIGRAVITY_DEFAULT_CHOICE, stopGraceMs = STOP_GRACE_MS, setup }: { defaultChoice?: ModelChoice; stopGraceMs?: number; setup?: SetupOptions } = {},
+    {
+      defaultChoice = ANTIGRAVITY_DEFAULT_CHOICE,
+      stopGraceMs = STOP_GRACE_MS,
+      idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS,
+      setup,
+    }: { defaultChoice?: ModelChoice; stopGraceMs?: number; idleTimeoutMs?: number; setup?: SetupOptions } = {},
   ) {
     this.command = command;
     this.defaultChoice = defaultChoice;
     this.stopGraceMs = stopGraceMs;
+    this.idleTimeoutMs = idleTimeoutMs;
     const setupOptions: SetupOptions = { stopGraceMs, ...setup };
     const canInstall = this.command === "agy" || setupOptions.installCommand !== undefined;
     this.setup = {
@@ -169,36 +185,97 @@ export class AntigravityConnection implements AgentProgram {
   }
 
   startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
-    // Antigravity names files by their real path.
-    const boardFolder = realpathSync(request.boardFolder);
-    for (const name of WORKSPACE_CUSTOMIZATION_NAMES) {
-      if (!existsSync(path.join(boardFolder, name))) continue;
-      throw new Error(
-        `${this.name} was not started: the board folder holds "${name}", from which ${this.name} would load settings that can run commands without the limits of a run. Remove it to run ${this.name}.`,
-      );
-    }
-    const args = [
-      // A fresh session; an instruction that starts with "-" stays the instruction.
-      `--print=${request.instruction}`,
-      "--output-format", "stream-json",
-      // The effort level is part of the model's name, as `agy models` lists it.
-      "--model", request.effort === undefined ? request.model : `${request.model}-${request.effort}`,
-      // Shell commands run in the terminal sandbox, which also lets them run without asking. Anything that
-      // would ask, such as a file write outside the folder, is denied, and print mode then ends the run.
-      "--sandbox",
-      // A slash or a skill's name in the instruction stays text.
-      "--disable-slash-commands",
-      "--settings", JSON.stringify(createAntigravitySettings(request)),
-    ];
-    return new AgentProcess(
-      this.name,
-      { command: this.command, args, env: buildAntigravityEnv(process.env), redactOutput: createOutputFilter(), parseStderrLine },
-      boardFolder,
-      request.runLogFile,
-      createLineParser(boardFolder),
-      reportProgress,
-      this.stopGraceMs,
-    );
+    const prepareLaunch = () => {
+      // Antigravity names files by their real path.
+      if (!existsSync(request.boardFolder)) throw new Error(`${this.name} was not started: the board folder does not exist.`);
+      const boardFolder = realpathSync(request.boardFolder);
+      // Checked before EVERY run, before deferred replacement spawns, and before pre-warming a spare.
+      const forbidden = findWorkspaceCustomization(boardFolder);
+      if (forbidden !== undefined) {
+        void this.pool.closeBoardSession(boardFolder);
+        throw new Error(
+          `${this.name} was not started: the board folder holds "${forbidden}", from which ${this.name} would load settings that can run commands without the limits of a run. Remove it to run ${this.name}.`,
+        );
+      }
+      let settings;
+      try {
+        settings = createAntigravitySettings(request);
+      } catch (error) {
+        void this.pool.closeBoardSession(boardFolder);
+        throw error;
+      }
+      const env = buildAntigravityEnv(process.env);
+      const modelArg = request.effort === undefined ? request.model : `${request.model}-${request.effort}`;
+      const sessionKey = JSON.stringify({
+        boardFolder,
+        modelArg,
+        settings,
+        appDataDir: env.ANTIGRAVITY_APP_DATA_DIR ?? null,
+      });
+      const args = [
+        "--input-format", "stream-json",
+        "--output-format", "stream-json",
+        // The effort level is part of the model's name, as `agy models` lists it.
+        "--model", modelArg,
+        // Shell commands run in the terminal sandbox, which also lets them run without asking. Anything that
+        // would ask, such as a file write outside the folder, is denied, and print mode then ends the run.
+        "--sandbox",
+        // A slash or a skill's name in the instruction stays text.
+        "--disable-slash-commands",
+        "--settings", JSON.stringify(settings),
+      ];
+      return { boardFolder, env, sessionKey, args };
+    };
+    const initial = prepareLaunch();
+    return startHotSpareRun({
+      pool: this.pool,
+      name: this.name,
+      boardFolder: initial.boardFolder,
+      sessionKey: initial.sessionKey,
+      createSession: ({ isSpare }) => {
+        const launch = prepareLaunch();
+        const session: HotSpareSession = new HotSpareSession({
+          key: launch.sessionKey,
+          name: this.name,
+          command: this.command,
+          args: launch.args,
+          cwd: launch.boardFolder,
+          env: launch.env,
+          stopGraceMs: this.stopGraceMs,
+          idleTimeoutMs: this.idleTimeoutMs,
+          // Redact stderr at session level so stderr arriving while idle, mid-turn, or during teardown never leaks link queries.
+          redactStderr: removeLinkQueries,
+          onIdleRemoved: () => this.pool.deleteSpareIfSame(launch.boardFolder, session),
+          trackClose: this.pool.trackClose,
+          armIdleTimer: isSpare,
+        });
+        return session;
+      },
+      buildTurnOptions: (onFinishedCleanly, onDone) => ({
+        logFile: request.runLogFile,
+        sendTurnInput: (proc, onError) => {
+          proc.writeLine(JSON.stringify({ event: "user", message: { role: "user", content: request.instruction } }), onError);
+        },
+        redactOutput: createOutputFilter(),
+        parseStderrLine,
+        parseLine: createLineParser(initial.boardFolder),
+        onProgress: (message) => reportProgress(removeLinkQueries(message)),
+        onFinishedCleanly,
+        onDone,
+      }),
+    });
+  }
+
+  retireBoardSpare(boardFolder: string): Promise<void> {
+    return this.pool.retireBoardSpare(boardFolder);
+  }
+
+  closeBoardSession(boardFolder: string): Promise<void> {
+    return this.pool.closeBoardSession(boardFolder);
+  }
+
+  close(): Promise<void> {
+    return this.pool.closeAll();
   }
 }
 
@@ -275,7 +352,7 @@ function isSameOrInside(child: string, parent: string): boolean {
  * Leaves out the query and the fragment of every web address that starts with http: or https:, where a sign-in
  * link, such as the one with which Antigravity asks the user to verify the account, carries its token.
  */
-function removeLinkQueries(text: string): string {
+export function removeLinkQueries(text: string): string {
   return text.replace(ADDRESS_WITH_QUERY, "$1?…");
 }
 
@@ -367,7 +444,7 @@ function describeResult(result: Result, lastFailedStep: { toolName: string; desc
   if (result.status !== "SUCCESS") {
     const fullError = typeof result.error === "string" ? result.error : JSON.stringify(result.error ?? "");
     if (VERIFICATION_TEXT.test(fullError)) return { kind: "end", outcome: "failed", reason: VERIFICATION_REASON };
-    const error = oneLine(result.error) || result.status;
+    const error = oneLine(removeLinkQueries(typeof result.error === "string" ? result.error : JSON.stringify(result.error ?? ""))) || result.status;
     return { kind: "end", outcome: "failed", reason: `${ANTIGRAVITY_NAME} reported an error: ${error}` };
   }
   // Print mode cannot ask, so it ends the whole run at the first action that would ask, and still reports SUCCESS.

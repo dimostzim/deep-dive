@@ -1,12 +1,13 @@
-// The connection to Claude Code, driven through `claude --print` with stream-json output. How it is
-// started, limited and stopped follows the first test of the agent programs (spikes/agent-programs/NOTE.md).
+// The connection to Claude Code, driven through hot-spare single-run `claude --print --input-format stream-json`
+// processes per (boardFolder, model, effort, packageCacheFolder). Every run gets a fresh conversation context
+// (ADR 0002), kills its entire process group when done, and pre-warms the next idle hot spare in the background.
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import { AgentProcess, oneLine, parseJson, runShortCommand, type LineParser, type OutputEvent } from "./agent-process.ts";
+import { oneLine, parseJson, runShortCommand, type LineParser, type OutputEvent } from "./agent-process.ts";
 import {
   AgentProgramUnavailable,
   type AgentModel,
@@ -18,6 +19,7 @@ import {
   type UnavailableKind,
 } from "./agent-program.ts";
 import { CLAUDE_CODE_INSTALL_COMMAND, formatManualCommand, startClaudeSignIn, startVendorInstall, type SetupOptions } from "./agent-setup.ts";
+import { DEFAULT_IDLE_TIMEOUT_MS, HotSparePool, HotSpareSession, startHotSpareRun } from "./warm-session.ts";
 
 export const CLAUDE_CODE_NAME = "Claude Code";
 /** The model and effort level of a board that has not chosen any. */
@@ -85,20 +87,29 @@ export function claudeCodeLimitNote(platform: NodeJS.Platform = process.platform
 
 export class ClaudeCodeConnection implements AgentProgram {
   readonly name = CLAUDE_CODE_NAME;
+  readonly command: string;
   readonly defaultChoice: ModelChoice;
   readonly limitNote = claudeCodeLimitNote();
   readonly setup: AgentProgramSetup;
-  private readonly command: string;
   private readonly stopGraceMs: number;
+  private readonly idleTimeoutMs: number;
+  private readonly pool = new HotSparePool();
+  private interruptCounter = 0;
 
   /** `command`: the `claude` command, found on the PATH when it is not a path. */
   constructor(
     command: string,
-    { defaultChoice = CLAUDE_CODE_DEFAULT_CHOICE, stopGraceMs = STOP_GRACE_MS, setup }: { defaultChoice?: ModelChoice; stopGraceMs?: number; setup?: SetupOptions } = {},
+    {
+      defaultChoice = CLAUDE_CODE_DEFAULT_CHOICE,
+      stopGraceMs = STOP_GRACE_MS,
+      idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS,
+      setup,
+    }: { defaultChoice?: ModelChoice; stopGraceMs?: number; idleTimeoutMs?: number; setup?: SetupOptions } = {},
   ) {
     this.command = command;
     this.defaultChoice = defaultChoice;
     this.stopGraceMs = stopGraceMs;
+    this.idleTimeoutMs = idleTimeoutMs;
     const setupOptions: SetupOptions = { stopGraceMs, ...setup };
     const canInstall = this.command === "claude" || setupOptions.installCommand !== undefined;
     this.setup = {
@@ -143,38 +154,96 @@ export class ClaudeCodeConnection implements AgentProgram {
   }
 
   startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
-    const args = [
-      "--print",
-      "--output-format", "stream-json",
-      "--verbose",
-      // A fresh session that is not saved: the board's memory is in the board folder.
-      "--no-session-persistence",
-      ...WITHOUT_USER_SETUP,
-      "--model", request.model,
-      ...(request.effort === undefined ? [] : ["--effort", request.effort]),
-      "--tools", RUN_TOOLS.join(","),
-      // File edits inside the working folder are accepted; anything that would ask is denied. Every shell
-      // command is allowed, because the sandbox confines it; without this, commands it cannot check ahead,
-      // such as ones with `$(...)`, would ask and so be denied.
-      "--permission-mode", "acceptEdits",
-      "--permission-prompts", "none",
-      "--allowedTools", "Bash,WebFetch,WebSearch",
-      "--settings", JSON.stringify(createSettings(realpathSync(request.packageCacheFolder))),
-      "--", request.instruction,
-    ];
-    // Claude Code names files by their real path, as the shell's working folder is.
-    const boardFolder = realpathSync(request.boardFolder);
-    // Without this the scratchpad is under /private/tmp/claude-<uid>, outside the board folder.
-    const env = { ...process.env, CLAUDE_CODE_TMPDIR: path.join(boardFolder, TEMP_FOLDER_NAME) };
-    return new AgentProcess(
-      this.name,
-      { command: this.command, args, env },
-      boardFolder,
-      request.runLogFile,
-      createLineParser(boardFolder),
-      reportProgress,
-      this.stopGraceMs,
-    );
+    const prepareLaunch = () => {
+      // Claude Code names files by their real path, as the shell's working folder is.
+      if (!existsSync(request.boardFolder)) throw new Error(`${this.name} was not started: the board folder does not exist.`);
+      if (!existsSync(request.packageCacheFolder)) throw new Error(`${this.name} was not started: the package cache folder does not exist.`);
+      const boardFolder = realpathSync(request.boardFolder);
+      const packageCacheFolder = realpathSync(request.packageCacheFolder);
+      const sessionKey = JSON.stringify({
+        boardFolder,
+        model: request.model,
+        effort: request.effort ?? null,
+        packageCacheFolder,
+      });
+      const args = [
+        "--print",
+        "--input-format", "stream-json",
+        "--output-format", "stream-json",
+        "--verbose",
+        // A fresh session that is not saved: every run starts with a clean conversation context.
+        "--no-session-persistence",
+        ...WITHOUT_USER_SETUP,
+        "--model", request.model,
+        ...(request.effort === undefined ? [] : ["--effort", request.effort]),
+        "--tools", RUN_TOOLS.join(","),
+        // File edits inside the working folder are accepted; anything that would ask is denied. Every shell
+        // command is allowed, because the sandbox confines it; without this, commands it cannot check ahead,
+        // such as ones with `$(...)`, would ask and so be denied.
+        "--permission-mode", "acceptEdits",
+        "--permission-prompts", "none",
+        "--allowedTools", "Bash,WebFetch,WebSearch",
+        "--settings", JSON.stringify(createSettings(packageCacheFolder)),
+      ];
+      // Without this the scratchpad is under /private/tmp/claude-<uid>, outside the board folder.
+      const env = { ...process.env, CLAUDE_CODE_TMPDIR: path.join(boardFolder, TEMP_FOLDER_NAME) };
+      return { boardFolder, sessionKey, args, env };
+    };
+    const initial = prepareLaunch();
+    return startHotSpareRun({
+      pool: this.pool,
+      name: this.name,
+      boardFolder: initial.boardFolder,
+      sessionKey: initial.sessionKey,
+      createSession: ({ isSpare }) => {
+        const launch = prepareLaunch();
+        const session: HotSpareSession = new HotSpareSession({
+          key: launch.sessionKey,
+          name: this.name,
+          command: this.command,
+          args: launch.args,
+          cwd: launch.boardFolder,
+          env: launch.env,
+          stopGraceMs: this.stopGraceMs,
+          idleTimeoutMs: this.idleTimeoutMs,
+          onIdleRemoved: () => this.pool.deleteSpareIfSame(launch.boardFolder, session),
+          trackClose: this.pool.trackClose,
+          armIdleTimer: isSpare,
+        });
+        return session;
+      },
+      buildTurnOptions: (onFinishedCleanly, onDone) => ({
+        logFile: request.runLogFile,
+        sendTurnInput: (proc, onError) => {
+          proc.writeLine(JSON.stringify({ type: "user", message: { role: "user", content: request.instruction } }), onError);
+        },
+        parseLine: createLineParser(initial.boardFolder),
+        onProgress: reportProgress,
+        onStopInterrupt: (proc) => {
+          proc.writeLine(
+            JSON.stringify({
+              type: "control_request",
+              request_id: `interrupt-${++this.interruptCounter}`,
+              request: { subtype: "interrupt" },
+            }),
+          );
+        },
+        onFinishedCleanly,
+        onDone,
+      }),
+    });
+  }
+
+  retireBoardSpare(boardFolder: string): Promise<void> {
+    return this.pool.retireBoardSpare(boardFolder);
+  }
+
+  closeBoardSession(boardFolder: string): Promise<void> {
+    return this.pool.closeBoardSession(boardFolder);
+  }
+
+  close(): Promise<void> {
+    return this.pool.closeAll();
   }
 
   /** Reads stream-json lines until the answer to the `initialize` request; "not installed" and silence make Claude Code unavailable. */

@@ -1,9 +1,12 @@
-// The connection to Codex, driven through `codex exec --json`. How it is started, limited and stopped
-// follows the first test of the agent programs (spikes/agent-programs/NOTE.md).
+// The connection to Codex, driven through hot-spare single-run `codex exec --json --ephemeral
+// --ignore-user-config --ignore-rules --strict-config ... -` processes reading the run instruction from stdin.
+// Using `codex exec` with `--ignore-user-config --ignore-rules` completely prevents `~/.codex/config.toml` and
+// `~/.codex/rules/*.rules` (`bypass_sandbox: true`) from weakening the sandbox, keeps every run a fresh ephemeral
+// session (ADR 0002), and pre-warms the next idle hot spare in the background after a clean finish.
 
 import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
-import { AgentProcess, oneLine, parseJson, runShortCommand, type LineParser } from "./agent-process.ts";
+import { oneLine, parseJson, runShortCommand, type LineParser } from "./agent-process.ts";
 import {
   AgentProgramUnavailable,
   type AgentModel,
@@ -14,6 +17,7 @@ import {
   type RunRequest,
 } from "./agent-program.ts";
 import { CODEX_INSTALL_COMMAND, formatManualCommand, startCodexSignIn, startVendorInstall, type SetupOptions } from "./agent-setup.ts";
+import { DEFAULT_IDLE_TIMEOUT_MS, HotSparePool, HotSpareSession, startHotSpareRun } from "./warm-session.ts";
 
 export const CODEX_NAME = "Codex";
 /** Codex's own first model, "Fast, go-to model for coding and everyday work", at the effort level that balances speed and depth. */
@@ -24,8 +28,8 @@ const LIST_MODELS_TIMEOUT_MS = 10_000;
 const STOP_GRACE_MS = 3000;
 /**
  * Codex loads skills from these folders at the top of its working folder, and no setting leaves them out
- * (tested with Codex 0.172.0), so a run is refused while the board folder holds one. Its sandbox keeps a
- * Codex run from creating them, but another agent program's run can.
+ * (tested with Codex 0.172.0), so a run (and hot-spare pre-warming) is refused while the board folder holds one.
+ * Its sandbox keeps a Codex run from creating them, but another agent program's run can.
  */
 const SKILLS_FOLDER_NAMES = [".agents", ".codex"];
 
@@ -43,21 +47,33 @@ interface CodexItem {
   changes?: { path: string }[];
 }
 
+function findSkillsFolder(boardFolder: string): string | undefined {
+  return SKILLS_FOLDER_NAMES.find((folderName) => existsSync(path.join(boardFolder, folderName)));
+}
+
 export class CodexConnection implements AgentProgram {
   readonly name = CODEX_NAME;
+  readonly command: string;
   readonly defaultChoice: ModelChoice;
   readonly setup: AgentProgramSetup;
-  private readonly command: string;
   private readonly stopGraceMs: number;
+  private readonly idleTimeoutMs: number;
+  private readonly pool = new HotSparePool();
 
   /** `command`: the `codex` command, found on the PATH when it is not a path. */
   constructor(
     command: string,
-    { defaultChoice = CODEX_DEFAULT_CHOICE, stopGraceMs = STOP_GRACE_MS, setup }: { defaultChoice?: ModelChoice; stopGraceMs?: number; setup?: SetupOptions } = {},
+    {
+      defaultChoice = CODEX_DEFAULT_CHOICE,
+      stopGraceMs = STOP_GRACE_MS,
+      idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS,
+      setup,
+    }: { defaultChoice?: ModelChoice; stopGraceMs?: number; idleTimeoutMs?: number; setup?: SetupOptions } = {},
   ) {
     this.command = command;
     this.defaultChoice = defaultChoice;
     this.stopGraceMs = stopGraceMs;
+    this.idleTimeoutMs = idleTimeoutMs;
     const setupOptions: SetupOptions = { stopGraceMs, ...setup };
     const canInstall = this.command === "codex" || setupOptions.installCommand !== undefined;
     this.setup = {
@@ -97,49 +113,101 @@ export class CodexConnection implements AgentProgram {
   }
 
   startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
-    // Codex names files by their real path.
-    const boardFolder = realpathSync(request.boardFolder);
-    for (const folderName of SKILLS_FOLDER_NAMES) {
-      if (!existsSync(path.join(boardFolder, folderName))) continue;
-      throw new Error(
-        `${this.name} was not started: the board folder holds "${folderName}", from which ${this.name} would load skills as instructions. Remove it to run ${this.name}.`,
-      );
-    }
-    const args = [
-      "exec",
-      "--json",
-      "--skip-git-repo-check",
-      // A fresh session that is not saved: the board's memory is in the board folder.
-      "--ephemeral",
-      // The user's config.toml and execpolicy rules are left out, and so is an AGENTS.md in the board
-      // folder; a misspelled setting below stops the run. The user's own ~/.codex/AGENTS.md and skills are still loaded.
-      "--ignore-user-config",
-      "--ignore-rules",
-      "--strict-config",
-      "--config", "project_doc_max_bytes=0",
-      "--cd", boardFolder,
-      "--model", request.model,
-      ...(request.effort === undefined ? [] : ["--config", `model_reasoning_effort="${request.effort}"`]),
-      // Writes only to the working folder and the package cache folder (not /tmp or $TMPDIR), network on, no
-      // approval asked. A JSON list of texts is also a TOML list of texts.
-      "--sandbox", "workspace-write",
-      "--config", `sandbox_workspace_write.writable_roots=${JSON.stringify([realpathSync(request.packageCacheFolder)])}`,
-      "--config", 'approval_policy="never"',
-      "--config", "sandbox_workspace_write.network_access=true",
-      "--config", "sandbox_workspace_write.exclude_slash_tmp=true",
-      "--config", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
-      "--config", 'web_search="live"',
-      "--", request.instruction,
-    ];
-    return new AgentProcess(
-      this.name,
-      { command: this.command, args, env: process.env },
-      boardFolder,
-      request.runLogFile,
-      createLineParser(boardFolder, request.model),
-      reportProgress,
-      this.stopGraceMs,
-    );
+    const prepareLaunch = () => {
+      // Codex names files by their real path.
+      if (!existsSync(request.boardFolder)) throw new Error(`${this.name} was not started: the board folder does not exist.`);
+      const boardFolder = realpathSync(request.boardFolder);
+      // Checked before EVERY run, before deferred replacement spawns, and before pre-warming a spare.
+      const forbiddenFolder = findSkillsFolder(boardFolder);
+      if (forbiddenFolder !== undefined) {
+        void this.pool.closeBoardSession(boardFolder);
+        throw new Error(
+          `${this.name} was not started: the board folder holds "${forbiddenFolder}", from which ${this.name} would load skills as instructions. Remove it to run ${this.name}.`,
+        );
+      }
+      if (!existsSync(request.packageCacheFolder)) throw new Error(`${this.name} was not started: the package cache folder does not exist.`);
+      const packageCacheFolder = realpathSync(request.packageCacheFolder);
+      const sessionKey = JSON.stringify({
+        boardFolder,
+        model: request.model,
+        effort: request.effort ?? null,
+        packageCacheFolder,
+      });
+      const args = [
+        "exec",
+        "--json",
+        "--skip-git-repo-check",
+        // A fresh session that is not saved: the board's memory is in the board folder.
+        "--ephemeral",
+        // The user's ~/.codex/config.toml and ~/.codex/rules/*.rules are ignored completely, and so is an AGENTS.md
+        // in the board folder; a misspelled setting below stops the run. Auth still uses CODEX_HOME directly.
+        "--ignore-user-config",
+        "--ignore-rules",
+        "--strict-config",
+        "--config", "project_doc_max_bytes=0",
+        "--cd", boardFolder,
+        "--model", request.model,
+        ...(request.effort === undefined ? [] : ["--config", `model_reasoning_effort="${request.effort}"`]),
+        // Writes only to the working folder and the package cache folder (not /tmp or $TMPDIR), network on, no
+        // approval asked. A JSON list of texts is also a TOML list of texts.
+        "--sandbox", "workspace-write",
+        "--config", `sandbox_workspace_write.writable_roots=${JSON.stringify([packageCacheFolder])}`,
+        "--config", 'approval_policy="never"',
+        "--config", "sandbox_workspace_write.network_access=true",
+        "--config", "sandbox_workspace_write.exclude_slash_tmp=true",
+        "--config", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+        "--config", 'web_search="live"',
+        // Read the run instruction from stdin until EOF so an idle hot spare waits cleanly until claimed.
+        "-",
+      ];
+      return { boardFolder, sessionKey, args };
+    };
+    const initial = prepareLaunch();
+    return startHotSpareRun({
+      pool: this.pool,
+      name: this.name,
+      boardFolder: initial.boardFolder,
+      sessionKey: initial.sessionKey,
+      createSession: ({ isSpare }) => {
+        const launch = prepareLaunch();
+        const session: HotSpareSession = new HotSpareSession({
+          key: launch.sessionKey,
+          name: this.name,
+          command: this.command,
+          args: launch.args,
+          cwd: launch.boardFolder,
+          env: process.env,
+          stopGraceMs: this.stopGraceMs,
+          idleTimeoutMs: this.idleTimeoutMs,
+          onIdleRemoved: () => this.pool.deleteSpareIfSame(launch.boardFolder, session),
+          trackClose: this.pool.trackClose,
+          armIdleTimer: isSpare,
+        });
+        return session;
+      },
+      buildTurnOptions: (onFinishedCleanly, onDone) => ({
+        logFile: request.runLogFile,
+        sendTurnInput: (proc, onError) => {
+          proc.writeRaw(request.instruction, true, onError);
+        },
+        parseLine: createLineParser(initial.boardFolder, request.model),
+        onProgress: reportProgress,
+        onFinishedCleanly,
+        onDone,
+      }),
+    });
+  }
+
+  retireBoardSpare(boardFolder: string): Promise<void> {
+    return this.pool.retireBoardSpare(boardFolder);
+  }
+
+  closeBoardSession(boardFolder: string): Promise<void> {
+    return this.pool.closeBoardSession(boardFolder);
+  }
+
+  close(): Promise<void> {
+    return this.pool.closeAll();
   }
 }
 

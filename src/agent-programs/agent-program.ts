@@ -96,6 +96,8 @@ export class RunCutShort extends Error {}
 
 export interface AgentProgram {
   name: string;
+  /** Command configured for this agent program (bare name on PATH or absolute path), used for status cache fingerprinting. */
+  readonly command?: string;
   /** What a run of this agent program can do beyond the limits of a run, in a sentence or two for the picker; undefined when nothing. */
   limitNote?: string;
   /** The model and effort level of a board that has not chosen any. */
@@ -105,8 +107,15 @@ export interface AgentProgram {
   /** Lists the models and effort levels without starting a run; rejects with AgentProgramUnavailable when the agent program cannot be run. */
   listModels(): Promise<AgentModel[]>;
   /**
-   * Starts a fresh session in the board folder; `reportProgress` receives what the agent program says it is
-   * doing. Throws, and starts nothing, when the board folder holds files that the agent program would follow as instructions.
+   * Starts a run in the board folder (reusing a matching warm session when healthy); `reportProgress` receives
+   * what the agent program says it is doing. Throws synchronously, and starts nothing, when pre-turn board
+   * safety checks fail.
    */
   startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun;
+  /** Retires any idle hot spare for this board and suppresses pending post-run pre-warms without interrupting an active run. */
+  retireBoardSpare?(boardFolder: string): Promise<void>;
+  /** Closes any hot-spare or active session held for this board folder within bounded time. */
+  closeBoardSession?(boardFolder: string): Promise<void>;
+  /** Closes all hot-spare and active sessions across all boards within bounded time. */
+  close?(): Promise<void>;
 }
