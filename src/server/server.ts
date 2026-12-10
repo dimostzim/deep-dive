@@ -675,7 +675,12 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     }
     if (parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "record") {
       const record = await store.readCardRecord(boardId, cardId);
-      const report: CardRecordReport = { lineOfOrigin: writeLineOfOrigin(record), record };
+      const askedPrompt = await store.readAskedPromptForCard(boardId, cardId);
+      const report: CardRecordReport = {
+        lineOfOrigin: writeLineOfOrigin(record),
+        ...(askedPrompt === undefined ? {} : { askedPrompt }),
+        record,
+      };
       return sendJson(response, report);
     }
     throw new RequestError(404, "Not found.");

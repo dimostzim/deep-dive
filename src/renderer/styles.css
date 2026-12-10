@@ -850,6 +850,24 @@ button svg {
   background: var(--surface-hover);
 }
 
+.asked-prompt {
+  min-width: 0;
+  max-width: 100%;
+  margin: 0;
+  padding: 2px 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.asked-prompt-label {
+  color: var(--muted);
+  font-weight: 500;
+}
+
 .card-record {
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr);
@@ -1670,6 +1688,7 @@ button svg {
 
 .prompt-box {
   display: flex;
+  flex: 0 1 360px;
   align-items: flex-end;
   gap: 8px;
   width: 360px;
@@ -1767,6 +1786,231 @@ button svg {
   border-color: var(--accent-border);
   color: var(--accent-text);
   background: var(--accent-soft);
+}
+
+/* Subtle borderless History trigger and airy viewport-clamped Asked questions popover above the prompt dock. */
+.prompt-history-button {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 36px;
+  height: 40px;
+  border: none;
+  border-radius: var(--radius-xl);
+  background: transparent;
+  color: var(--muted);
+  transition:
+    background-color var(--duration-fast) var(--ease-out),
+    color var(--duration-fast) var(--ease-out);
+}
+
+.prompt-history-button:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.prompt-history-button.active {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.prompt-history-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 15;
+  background: transparent;
+}
+
+.prompt-history-popover {
+  position: fixed;
+  z-index: 16;
+  display: flex;
+  flex-direction: column;
+  width: min(392px, calc(100vw - 24px));
+  max-height: min(440px, calc(100vh - 24px));
+  overflow: hidden;
+  background: var(--popover-bg);
+  -webkit-backdrop-filter: blur(16px) saturate(1.1);
+  backdrop-filter: blur(16px) saturate(1.1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-popover);
+  color: var(--text);
+  font-size: 12.5px;
+  animation: popover-in var(--duration-fast) var(--ease-drawer);
+}
+
+.prompt-history-popover:focus {
+  outline: none;
+}
+
+.prompt-history-header {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 11px 14px 8px;
+}
+
+.prompt-history-heading {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.prompt-history-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text);
+}
+
+.prompt-history-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--surface-hover);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.prompt-history-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  list-style: none;
+  margin: 0;
+  padding: 2px 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.prompt-history-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  transition: background-color var(--duration-fast) var(--ease-out);
+}
+
+.prompt-history-row:hover {
+  background: var(--surface-hover);
+}
+
+.prompt-history-row-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+
+.prompt-history-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.45;
+  text-align: left;
+}
+
+.prompt-history-text--button {
+  padding: 0;
+  border: none;
+  background: none;
+  cursor: pointer;
+}
+
+.prompt-history-text--button:hover {
+  color: var(--accent-text);
+}
+
+.prompt-history-reuse {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  margin: -2px -4px 0 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  opacity: 0.65;
+  transition:
+    opacity var(--duration-fast) var(--ease-out),
+    background-color var(--duration-fast) var(--ease-out),
+    color var(--duration-fast) var(--ease-out);
+}
+
+.prompt-history-row:hover .prompt-history-reuse,
+.prompt-history-reuse:focus-visible {
+  opacity: 1;
+}
+
+.prompt-history-reuse:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.prompt-history-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.prompt-history-time {
+  flex: none;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+}
+
+.prompt-history-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.prompt-history-chip {
+  max-width: 180px;
+  padding: 2px 7px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  transition: background-color var(--duration-fast) var(--ease-out);
+}
+
+.prompt-history-chip:hover {
+  background: var(--accent-soft-hover);
 }
 
 /* Agent program picker trigger & two-pane T3 Code-style glass popover opening upwards. */

@@ -7,6 +7,7 @@ const MAX_PROMPT_HEIGHT = 160;
 export function PromptForm({
   className,
   initialText = "",
+  draft,
   placeholder,
   label,
   send,
@@ -14,6 +15,8 @@ export function PromptForm({
 }: {
   className: string;
   initialText?: string;
+  /** Replaces the textarea text and focuses it whenever `draft.id` changes (used by Prompt History reuse). */
+  draft?: { id: number; text: string };
   placeholder: string;
   label: string;
   send: (text: string) => Promise<unknown>;
@@ -24,6 +27,21 @@ export function PromptForm({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   // Blocks a second send that arrives before the first one is answered.
   const isSendingRef = useRef(false);
+  const lastDraftIdRef = useRef<number | undefined>(undefined);
+
+  if (draft !== undefined && draft.id !== lastDraftIdRef.current) {
+    lastDraftIdRef.current = draft.id;
+    setText(draft.text);
+  }
+
+  useLayoutEffect(() => {
+    if (draft === undefined) return;
+    const element = textareaRef.current;
+    if (element !== null) {
+      element.focus({ preventScroll: true });
+      element.setSelectionRange(draft.text.length, draft.text.length);
+    }
+  }, [draft]);
 
   const resizeTextarea = () => {
     const element = textareaRef.current;

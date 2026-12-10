@@ -22,6 +22,7 @@ import {
   type CreateBoardRequest,
   type CreateUserCardRequest,
   type ExportJobOutcome,
+  type PromptHistoryItem,
   type RunReport,
   type SuggestionCardInfo,
   type TargetedRunReport,
@@ -95,6 +96,8 @@ const MAX_SMALL_METADATA_BYTES = 256 * 1024;
 const MAX_METADATA_BYTES = 2 * 1024 * 1024;
 const MAX_CARD_RECORD_BYTES = 4 * 1024 * 1024;
 const MAX_INTERACTION_LOG_BYTES = 16 * 1024 * 1024;
+/** Maximum number of recent asked questions returned in `BoardReport.promptHistory`. */
+const MAX_PROMPT_HISTORY_ITEMS = 100;
 /** User cards may embed a 20 MiB image as base64 (~27 MiB HTML); 32 MiB accommodates it while bounding OOM risk. */
 const MAX_CARD_HTML_BYTES = 32 * 1024 * 1024;
 const MAX_RUN_LOG_BYTES = 32 * 1024 * 1024;
@@ -628,6 +631,24 @@ export async function readDurableAnalysisStates(
 ): Promise<Map<string, DurableAnalysisState>> {
   const logPath = await resolveInteractionLogPath(boardFolder, appDataFolder);
   const scanned = await scanInteractionLogFile(logPath, boardFolder, shownCardIds);
+  const targetedOutcomes =
+    scanned.latestFinishedByCard.size > 0 ? await readTargetedOutcomes(boardFolder, appDataFolder) : undefined;
+  return readDurableAnalysisStatesFromScan(
+    boardFolder,
+    scanned,
+    activeTargetedAnalysisCardIds,
+    targetedOutcomes,
+    appDataFolder,
+  );
+}
+
+async function readDurableAnalysisStatesFromScan(
+  boardFolder: string,
+  scanned: ScannedInteractionLog,
+  activeTargetedAnalysisCardIds: ReadonlySet<string>,
+  targetedOutcomes: TargetedOutcomes | undefined,
+  appDataFolder?: string,
+): Promise<Map<string, DurableAnalysisState>> {
   const latestByCard = scanned.latestFinishedByCard;
   const states = new Map<string, DurableAnalysisState>();
   if (latestByCard.size === 0) return states;
@@ -635,7 +656,7 @@ export async function readDurableAnalysisStates(
   const lastFinishedRun = await readLastFinishedRun(boardFolder, appDataFolder);
   const lastFinishedLines =
     lastFinishedRun === undefined || lastFinishedRun.interactionLogLines > scanned.lineCount ? 0 : lastFinishedRun.interactionLogLines;
-  const targetedOutcomes = await readTargetedOutcomes(boardFolder, appDataFolder);
+  const outcomes = targetedOutcomes ?? (await readTargetedOutcomes(boardFolder, appDataFolder));
   const conversionFailedCandidates = new Map<string, FinishedAnalysisRecord>();
   for (const [cardId, record] of latestByCard) {
     // An actively running targeted analysis-result conversion always remains waiting-for-result-card even if a general run finished first.
@@ -643,7 +664,7 @@ export async function readDurableAnalysisStates(
       states.set(cardId, { status: "waiting-for-result-card", lineNumber: record.lineNumber, resultFile: record.resultFile });
       continue;
     }
-    const targetedOutcome = targetedOutcomes.analyses[cardId];
+    const targetedOutcome = outcomes.analyses[cardId];
     if (targetedOutcome !== undefined && targetedOutcome.lineNumber >= record.lineNumber) {
       if (!targetedOutcome.succeeded) {
         if (targetedOutcome.reason !== undefined && targetedOutcome.reason.trim() !== "") {
@@ -675,6 +696,39 @@ export async function readDurableAnalysisStates(
     }
   }
   return states;
+}
+
+function buildPromptHistory(
+  recentPrompts: readonly ScannedPromptRecord[],
+  targetedOutcomes: TargetedOutcomes,
+  shownCardIds: ReadonlySet<string>,
+): PromptHistoryItem[] {
+  if (recentPrompts.length === 0) return [];
+  const outputsByLine = new Map<number, string[]>();
+  for (const outcome of Object.values(targetedOutcomes.prompts)) {
+    const shownOutputs = outcome.outputCardIds.filter((cardId) => shownCardIds.has(cardId));
+    if (shownOutputs.length === 0) continue;
+    const existing = outputsByLine.get(outcome.lineNumber);
+    if (existing === undefined) {
+      outputsByLine.set(outcome.lineNumber, [...new Set(shownOutputs)]);
+    } else {
+      for (const cardId of shownOutputs) {
+        if (!existing.includes(cardId)) existing.push(cardId);
+      }
+    }
+  }
+  const items: PromptHistoryItem[] = [];
+  for (let index = recentPrompts.length - 1; index >= 0; index--) {
+    const prompt = recentPrompts[index]!;
+    items.push({
+      id: `prompt:${prompt.lineNumber}`,
+      text: prompt.text,
+      time: prompt.time,
+      ...(prompt.cardId === undefined ? {} : { cardId: prompt.cardId }),
+      outputCardIds: outputsByLine.get(prompt.lineNumber) ?? [],
+    });
+  }
+  return items;
 }
 
 /** Reads the card ids currently listed in `removed-cards.json`. */
@@ -920,7 +974,7 @@ export class BoardStore {
         .filter((targeted) => targeted.kind === "analysis-result" && targeted.targetCardId !== undefined)
         .map((targeted) => targeted.targetCardId!),
     );
-    const { cards, titles } = await readShownCards(
+    const { cards, titles, promptHistory } = await readShownCards(
       boardFolder,
       analysisStates,
       activeTargetedRemakeCardIds,
@@ -939,6 +993,7 @@ export class BoardStore {
       ...(lastExport === null ? {} : { lastExport }),
       endOfRunMessage,
       cards,
+      ...(promptHistory.length === 0 ? {} : { promptHistory }),
     };
   }
 
@@ -959,6 +1014,28 @@ export class BoardStore {
   /** Returns the card record of a card that is shown, as it is in the board folder. */
   async readCardRecord(boardId: string, cardId: string): Promise<Record<string, unknown>> {
     return (await this.readShownCardOfBoard(boardId, cardId)).record;
+  }
+
+  /**
+   * Returns the authoritative user prompt text that produced `cardId`, derived from app-private
+   * `targeted-outcomes.json` and `interaction-log.jsonl`, or undefined when the card was not generated by a prompt.
+   */
+  async readAskedPromptForCard(boardId: string, cardId: string): Promise<string | undefined> {
+    if (!isValidCardId(cardId)) return undefined;
+    const boardFolder = await this.boardFolder(boardId);
+    if (this.appDataFolder !== undefined) {
+      await ensureAppBoardStateInitialized(boardFolder, this.appDataFolder);
+    }
+    const targetedOutcomes = await readTargetedOutcomes(boardFolder, this.appDataFolder);
+    let targetLineNumber = 0;
+    for (const outcome of Object.values(targetedOutcomes.prompts)) {
+      if (outcome.outputCardIds.includes(cardId) && outcome.lineNumber > targetLineNumber) {
+        targetLineNumber = outcome.lineNumber;
+      }
+    }
+    if (targetLineNumber === 0) return undefined;
+    const logPath = await resolveInteractionLogPath(boardFolder, this.appDataFolder);
+    return readPromptTextAtLogLine(logPath, targetLineNumber);
   }
 
   /**
@@ -1855,7 +1932,7 @@ async function readShownCards(
   activeTargetedRemakeCardIds: ReadonlySet<string> = new Set(),
   activeTargetedAnalysisCardIds: ReadonlySet<string> = new Set(),
   appDataFolder?: string,
-): Promise<{ cards: CardView[]; titles: Map<string, string> }> {
+): Promise<{ cards: CardView[]; titles: Map<string, string>; promptHistory: PromptHistoryItem[] }> {
   if (appDataFolder !== undefined) {
     await ensureAppBoardStateInitialized(boardFolder, appDataFolder);
   }
@@ -1880,12 +1957,24 @@ async function readShownCards(
     const card = await readShownCard(boardFolder, cardId, removedCardIds, context, userCardHashes);
     if (card !== undefined) shownEntries.push({ cardId, card });
   }
-  const durableStates = await readDurableAnalysisStates(
+  const shownCardIds = new Set(shownEntries.map((entry) => entry.cardId));
+  const logPath = await resolveInteractionLogPath(boardFolder, appDataFolder);
+  const scanned = await scanInteractionLogFile(logPath, boardFolder, shownCardIds);
+  const targetedOutcomes =
+    scanned.latestFinishedByCard.size > 0 || scanned.recentPrompts.length > 0
+      ? await readTargetedOutcomes(boardFolder, appDataFolder)
+      : undefined;
+  const durableStates = await readDurableAnalysisStatesFromScan(
     boardFolder,
-    new Set(shownEntries.map((entry) => entry.cardId)),
+    scanned,
     activeTargetedAnalysisCardIds,
+    targetedOutcomes,
     appDataFolder,
   );
+  const promptHistory =
+    scanned.recentPrompts.length > 0 && targetedOutcomes !== undefined
+      ? buildPromptHistory(scanned.recentPrompts, targetedOutcomes, shownCardIds)
+      : [];
   const remakingCardIds = activeTargetedRemakeCardIds;
 
   const cards: CardView[] = [];
@@ -1907,7 +1996,7 @@ async function readShownCards(
       ...(suggestion === undefined ? {} : { suggestion }),
     });
   }
-  return { cards, titles };
+  return { cards, titles, promptHistory };
 }
 
 function buildActiveProcesses(
@@ -3200,16 +3289,24 @@ async function resolveInteractionLogPath(boardFolder: string, appDataFolder?: st
   return await verifyConfinedPath(boardFolder, INTERACTION_LOG_FILE);
 }
 
+interface ScannedPromptRecord {
+  lineNumber: number;
+  text: string;
+  time: string;
+  cardId?: string;
+}
+
 interface ScannedInteractionLog {
   pinnedCardIds: string[];
   thumbsUpCardIds: Set<string>;
   lineCount: number;
   latestFinishedByCard: Map<string, FinishedAnalysisRecord>;
+  recentPrompts: ScannedPromptRecord[];
 }
 
 /**
  * Streams `interaction-log.jsonl` line-by-line (no 16 MiB string cap) to derive pins, thumbs-up, line count,
- * and latest `analysis-finished` records for shown cards.
+ * latest `analysis-finished` records for shown cards, and the last `MAX_PROMPT_HISTORY_ITEMS` prompt entries.
  */
 async function scanInteractionLogFile(
   filePath: string | undefined,
@@ -3219,16 +3316,17 @@ async function scanInteractionLogFile(
   const pinnedCardIds: string[] = [];
   const thumbsUpCardIds = new Set<string>();
   const latestFinishedByCard = new Map<string, FinishedAnalysisRecord>();
+  const recentPrompts: ScannedPromptRecord[] = [];
   let lineCount = 0;
   if (filePath === undefined) {
-    return { pinnedCardIds, thumbsUpCardIds, lineCount, latestFinishedByCard };
+    return { pinnedCardIds, thumbsUpCardIds, lineCount, latestFinishedByCard, recentPrompts };
   }
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
     handle = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const stats = await handle.stat();
     if (!stats.isFile() || stats.nlink !== 1) {
-      return { pinnedCardIds, thumbsUpCardIds, lineCount, latestFinishedByCard };
+      return { pinnedCardIds, thumbsUpCardIds, lineCount, latestFinishedByCard, recentPrompts };
     }
     const stream = createReadStream("", { fd: handle.fd, autoClose: false, encoding: "utf8" });
     const rl = createInterface({ input: stream, crlfDelay: Infinity });
@@ -3239,6 +3337,20 @@ async function scanInteractionLogFile(
       if (!isJsonObject(interaction) || typeof interaction.action !== "string") {
         if (shownCardIds === undefined) {
           console.error(`A line of the interaction log in "${boardFolder}" could not be read: ${rawLine.slice(0, 200)}`);
+        }
+        continue;
+      }
+      if (interaction.action === "prompt" && typeof interaction.text === "string") {
+        const text = interaction.text.trim();
+        if (text !== "") {
+          const cardId = typeof interaction.cardId === "string" && isValidCardId(interaction.cardId) ? interaction.cardId : undefined;
+          if (recentPrompts.length >= MAX_PROMPT_HISTORY_ITEMS) recentPrompts.shift();
+          recentPrompts.push({
+            lineNumber: lineCount,
+            text,
+            time: typeof interaction.time === "string" ? interaction.time : "",
+            ...(cardId === undefined ? {} : { cardId }),
+          });
         }
         continue;
       }
@@ -3278,7 +3390,50 @@ async function scanInteractionLogFile(
   } finally {
     await handle?.close().catch(() => {});
   }
-  return { pinnedCardIds, thumbsUpCardIds, lineCount, latestFinishedByCard };
+  return { pinnedCardIds, thumbsUpCardIds, lineCount, latestFinishedByCard, recentPrompts };
+}
+
+/**
+ * Streams `interaction-log.jsonl` up to 1-based non-empty line `targetLineNumber` and returns its prompt text,
+ * or undefined when missing, unreadable, or not a valid prompt entry.
+ */
+async function readPromptTextAtLogLine(filePath: string | undefined, targetLineNumber: number): Promise<string | undefined> {
+  if (filePath === undefined || targetLineNumber < 1) return undefined;
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const stats = await handle.stat();
+    if (!stats.isFile() || stats.nlink !== 1) return undefined;
+    // Transfer ownership of the handle to the ReadStream so early exit never double-closes the fd.
+    const stream = handle.createReadStream({ encoding: "utf8", autoClose: true });
+    handle = undefined;
+    stream.on("error", () => {});
+    const rl = createInterface({ input: stream, crlfDelay: Infinity });
+    let lineCount = 0;
+    try {
+      for await (const rawLine of rl) {
+        if (rawLine === "") continue;
+        lineCount++;
+        if (lineCount < targetLineNumber) continue;
+        const interaction = parseJson(rawLine);
+        if (isJsonObject(interaction) && interaction.action === "prompt" && typeof interaction.text === "string") {
+          const text = interaction.text.trim();
+          return text === "" ? undefined : text;
+        }
+        return undefined;
+      }
+    } finally {
+      rl.close();
+      stream.destroy();
+    }
+  } catch (error) {
+    if (!isMissingFileError(error)) {
+      console.error(`Reading interaction log "${filePath}" failed:`, error);
+    }
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+  return undefined;
 }
 
 /**

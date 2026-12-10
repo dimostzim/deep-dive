@@ -718,7 +718,12 @@ export function BoardView({
       )}
       {board !== undefined && (
         <div className="prompt-dock-host" inert={isCardEnlarged}>
-          <PromptBox board={board} onBoardSaved={setServerBoard} onSendPrompt={handleSendPrompt} />
+          <PromptBox
+            board={board}
+            onBoardSaved={setServerBoard}
+            onSendPrompt={handleSendPrompt}
+            onFocusCard={scrollToCard}
+          />
         </div>
       )}
     </div>
