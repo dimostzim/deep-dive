@@ -3,7 +3,9 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { createServer as createHttpServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
@@ -243,5 +245,149 @@ with sync_playwright() as p:
     assert.equal(existsSync(path.join(boardsFolder, alpha.id)), false);
     assert.equal(existsSync(path.join(boardsFolder, longBoard.id)), false);
     assert.equal(existsSync(path.join(boardsFolder, gamma.id)), false);
+  });
+
+  test("DELETE /api/boards/:id aborts and awaits in-flight paper downloads and synchronous exports so neither leaks after deletion", async () => {
+    const sourceCsv = path.join(root, "growth.csv");
+    await writeFile(sourceCsv, "strain,od\nA,0.5\nB,0.9\n");
+
+    let downloadStartedResolve!: () => void;
+    const downloadStarted = new Promise<void>((resolve) => (downloadStartedResolve = resolve));
+    let releaseDownloadResolve!: () => void;
+    const releaseDownload = new Promise<void>((resolve) => (releaseDownloadResolve = resolve));
+    const paperServer = createHttpServer((_req, res) => {
+      downloadStartedResolve();
+      void releaseDownload.then(() => {
+        if (!res.destroyed) {
+          res.writeHead(200, { "Content-Type": "application/pdf" });
+          res.end("%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n");
+        }
+      });
+    });
+    await new Promise<void>((resolve) => paperServer.listen(0, "127.0.0.1", resolve));
+    const paperPort = (paperServer.address() as AddressInfo).port;
+    const paperUrl = `http://127.0.0.1:${paperPort}/preprint.pdf`;
+
+    const paperCard: FakeCard = {
+      id: "suggested-paper",
+      html: `<!doctype html><html><head><meta name="card-width" content="1"><style>${CARD_STYLE}</style></head><body><div class="figure"><svg width="120" height="60"></svg></div><h1>Suggested Paper</h1><p>Open access.</p></body></html>`,
+      record: {
+        kind: "suggestion",
+        agentProgram: "fake agent program",
+        model: "fake-model",
+        date: "2026-12-10",
+        reason: "Open access preprint.",
+        link: paperUrl,
+        followUpQuestion: "Does this preprint replicate?",
+      },
+    };
+    let synthStartedResolve!: () => void;
+    const synthStarted = new Promise<void>((resolve) => (synthStartedResolve = resolve));
+    class SlowSynthAgent extends FakeAgentProgram {
+      override startRun(request: Parameters<FakeAgentProgram["startRun"]>[0], reportProgress: (msg: string) => void) {
+        if (request.instruction.includes("work/export-report.md")) {
+          synthStartedResolve();
+          let finishResolve!: () => void;
+          const done = new Promise<void>((resolve) => (finishResolve = resolve));
+          return {
+            done,
+            stop: async () => {
+              finishResolve();
+            },
+          };
+        }
+        return super.startRun(request, reportProgress);
+      }
+    }
+
+    const exportDest = path.join(root, "exports");
+    await mkdir(exportDest, { recursive: true });
+    const exportedFolders: string[] = [];
+
+    try {
+      server = await startServer({
+        boardsFolder,
+        settingsFile: path.join(dataFolder, "settings.json"),
+        rendererFolder: DIST_RENDERER_FOLDER,
+        agentPrograms: [new SlowSynthAgent([SAMPLE_CARD, paperCard])],
+        cardCheckIntervalMs: 25,
+        openSourcePage: async () => {},
+        openExternalLink: async () => {},
+        openSignInLink: async () => {},
+        paperDownload: { timeoutMs: 5_000, maxPdfBytes: 5 * 1024 * 1024, allowPrivateAddresses: true },
+        onExportCreated: (folder) => exportedFolders.push(folder),
+        uvSetup: { uvFolders: [STAND_IN_UV_FOLDER], dataFolder, uvDownload: pinUvDownload() },
+      });
+
+      const createAndWait = async (name: string): Promise<BoardReport> => {
+        const res = await fetch(`${server!.url}api/boards`, {
+          method: "POST",
+          headers: server!.authHeaders,
+          body: JSON.stringify({ name, sourcePaths: [sourceCsv], interestLine: "" }),
+        });
+        assert.equal(res.status, 201);
+        const created = (await res.json()) as BoardReport;
+        for (let i = 0; i < 100; i++) {
+          const cur = (
+            await (await fetch(`${server!.url}api/boards/${encodeURIComponent(created.id)}`, { headers: server!.authHeaders })).json()
+          ) as BoardReport;
+          if (cur.run === null) return cur;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        throw new Error("Timed out waiting for board run");
+      };
+
+      const first = await createAndWait("Race Board");
+      const addSourcePromise = fetch(
+        `${server.url}api/boards/${encodeURIComponent(first.id)}/cards/suggested-paper/add-source`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...server.authHeaders },
+          body: JSON.stringify({}),
+        },
+      );
+      await downloadStarted;
+
+      const deletePromise = fetch(`${server.url}api/boards/${encodeURIComponent(first.id)}`, {
+        method: "DELETE",
+        headers: server.authHeaders,
+      });
+      releaseDownloadResolve();
+      const [delRes, addRes] = await Promise.all([deletePromise, addSourcePromise]);
+      assert.equal(delRes.status, 204);
+      assert.equal(addRes.status, 409);
+
+      const recreated = await createAndWait("Race Board");
+      const recreatedSources = await readdir(path.join(boardsFolder, recreated.id, "sources"));
+      assert.deepEqual(recreatedSources, ["growth.csv"]);
+
+      const pinRes = await fetch(`${server.url}api/boards/${encodeURIComponent(recreated.id)}/cards/overview/actions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...server.authHeaders },
+        body: JSON.stringify({ action: "pin" }),
+      });
+      assert.equal(pinRes.status, 200);
+
+      const syncExportPromise = fetch(`${server.url}api/boards/${encodeURIComponent(recreated.id)}/export-pinned`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...server.authHeaders },
+        body: JSON.stringify({ destinationFolder: exportDest, synthesizeReport: true, initGit: false }),
+      });
+      await synthStarted;
+
+      const delRes2 = await fetch(`${server.url}api/boards/${encodeURIComponent(recreated.id)}`, {
+        method: "DELETE",
+        headers: server.authHeaders,
+      });
+      const exportRes = await syncExportPromise;
+      assert.equal(delRes2.status, 204);
+      assert.equal(exportRes.status, 409);
+      assert.deepEqual(exportedFolders, []);
+      assert.deepEqual(await readdir(exportDest), []);
+    } finally {
+      releaseDownloadResolve();
+      paperServer.closeAllConnections();
+      await new Promise<void>((resolve) => paperServer.close(() => resolve()));
+    }
   });
 });

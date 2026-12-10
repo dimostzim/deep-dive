@@ -19,7 +19,6 @@ import {
   type TargetedRunReport,
 } from "../shared/api.ts";
 import {
-  appendEndOfRunMessage,
   CARDS_FOLDER,
   createRunLog,
   ensureConfinedFolder,
@@ -857,7 +856,7 @@ export class RunController {
             ? makeSentence(`"${spec.label}" failed`, failure)
             : makeSentence(`Prompt "${spec.label}" failed`, failure);
       this.runs.get(boardId)?.concurrentTargetedFailures.push(sentence);
-      await appendEndOfRunMessage(boardFolder, sentence, this.store.appDataFolder);
+      await this.store.appendEndOfRunMessage(boardFolder, sentence);
       return sentence;
     };
     entry.ended = entry.agentRun
@@ -966,11 +965,11 @@ export class RunController {
             if (unreadReport !== undefined) {
               const sentence = makeSentence(`"${spec.sourceName}" could not be read`, unreadReport.reason);
               this.runs.get(boardId)?.concurrentTargetedFailures.push(sentence);
-              await appendEndOfRunMessage(boardFolder, sentence, this.store.appDataFolder);
+              await this.store.appendEndOfRunMessage(boardFolder, sentence);
               if (entry.stopGeneration === this.readStopGeneration(boardId)) {
                 this.pendingSourceSyntheses.get(boardId)?.errorSentences.push(sentence);
               }
-            } else {
+            } else if (mergedOutputIds.length > 0) {
               await this.store.recordTargetedSourceIngestOutcome(boardFolder, runId, {
                 sourceName: spec.sourceName,
                 outputCardIds: mergedOutputIds,
@@ -978,6 +977,13 @@ export class RunController {
               if (entry.stopGeneration === this.readStopGeneration(boardId)) {
                 const pending = this.pendingSourceSyntheses.get(boardId);
                 if (pending !== undefined) pending.succeededCount++;
+              }
+            } else {
+              const sentence = makeSentence(`"${spec.sourceName}" could not be processed`, "No cards were created.");
+              this.runs.get(boardId)?.concurrentTargetedFailures.push(sentence);
+              await this.store.appendEndOfRunMessage(boardFolder, sentence);
+              if (entry.stopGeneration === this.readStopGeneration(boardId)) {
+                this.pendingSourceSyntheses.get(boardId)?.errorSentences.push(sentence);
               }
             }
           }

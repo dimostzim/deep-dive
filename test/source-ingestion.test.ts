@@ -674,6 +674,73 @@ describe("parallel per-source ingestion workers and synthesis pass", () => {
     assert.ok(!secondOutcome.outputCardIds.includes("rogue-unprefixed-card"));
   });
 
+  test("removing a parallel-ingested source clears its sourceIngests outcome, empty workers are not marked ingested, and concurrent unread messages never overwrite each other", async () => {
+    const fileA = path.join(incomingFolder, "alpha.csv");
+    const fileB = path.join(incomingFolder, "beta.csv");
+    const bad1 = path.join(incomingFolder, "corrupt-1.pdf");
+    const bad2 = path.join(incomingFolder, "corrupt-2.pdf");
+    await Promise.all([
+      writeFile(fileA, "x\n1\n"),
+      writeFile(fileB, "x\n2\n"),
+      writeTinyPaper(bad1),
+      writeTinyPaper(bad2),
+    ]);
+
+    const gated = new GatedSourceIngestAgent();
+    gated.unreadSources = [
+      { source: "corrupt-1.pdf", reason: "encrypted stream" },
+      { source: "corrupt-2.pdf", reason: "truncated trailer" },
+    ];
+    const srv = await boot(gated);
+
+    // 1. Concurrent unread-source workers: both messages must survive in endOfRunMessage without clobbering each other.
+    const unreadBoardRes = await fetch(`${srv.url}api/boards`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...srv.authHeaders },
+      body: JSON.stringify({ name: "Concurrent Unread", sourcePaths: [bad1, bad2], interestLine: "" }),
+    });
+    assert.equal(unreadBoardRes.status, 201);
+    const unreadBoard = (await unreadBoardRes.json()) as BoardReport;
+    const unreadSettled = await waitForAllIdle(srv, unreadBoard.id);
+    assert.match(unreadSettled.endOfRunMessage ?? "", /"corrupt-1\.pdf" could not be read: encrypted stream\./);
+    assert.match(unreadSettled.endOfRunMessage ?? "", /"corrupt-2\.pdf" could not be read: truncated trailer\./);
+    await srv.close();
+
+    // 2. Empty worker (exits cleanly with 0 cards and no unread-source.json) must NOT record success in sourceIngests.
+    class EmptyWorkerAgent extends GatedSourceIngestAgent {
+      override startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
+        const task = parseTargetedTask(request.instruction);
+        if (task?.kind === "source-ingest" && task.sourceName === "beta.csv") {
+          return { done: Promise.resolve(), stop: async () => {} };
+        }
+        return super.startRun(request, reportProgress);
+      }
+    }
+    const emptyAgent = new EmptyWorkerAgent();
+    const emptySrv = await boot(emptyAgent);
+    const boardRes = await fetch(`${emptySrv.url}api/boards`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...emptySrv.authHeaders },
+      body: JSON.stringify({ name: "Lifecycle Checks", sourcePaths: [fileA, fileB], interestLine: "" }),
+    });
+    assert.equal(boardRes.status, 201);
+    const board = (await boardRes.json()) as BoardReport;
+    const settled = await waitForAllIdle(emptySrv, board.id);
+    assert.match(settled.endOfRunMessage ?? "", /"beta\.csv" could not be processed: No cards were created\./);
+    const outcomesBeforeRemove = await readTargetedOutcomes(path.join(boardsFolder, board.id), dataFolder);
+    const ingestedBeforeRemove = Object.values(outcomesBeforeRemove.sourceIngests).map((o) => o.sourceName);
+    assert.deepEqual(ingestedBeforeRemove, ["alpha.csv"]);
+
+    // 3. Removing alpha.csv must clear its sourceIngests outcome so a replacement file with the same name is extracted again.
+    const removeRes = await fetch(
+      `${emptySrv.url}api/boards/${encodeURIComponent(board.id)}/sources/${encodeURIComponent("alpha.csv")}`,
+      { method: "DELETE", headers: emptySrv.authHeaders },
+    );
+    assert.equal(removeRes.status, 200);
+    const outcomesAfterRemove = await readTargetedOutcomes(path.join(boardsFolder, board.id), dataFolder);
+    assert.deepEqual(Object.values(outcomesAfterRemove.sourceIngests), []);
+  });
+
   test("creating a 1-source board and adding 1 source preserve the existing single board-run path", async () => {
     const firstCsv = path.join(incomingFolder, "single-1.csv");
     const secondPdf = path.join(incomingFolder, "single-2.pdf");

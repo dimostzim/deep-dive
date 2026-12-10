@@ -1030,6 +1030,21 @@ export class BoardStore {
       if (changed) {
         await writeSuggestionSources(boardFolder, current, this.appDataFolder);
       }
+      const outcomes = await readTargetedOutcomes(boardFolder, this.appDataFolder);
+      let outcomesChanged = false;
+      for (const [runId, outcome] of Object.entries(outcomes.sourceIngests)) {
+        if (
+          outcome.sourceName === sourceName ||
+          outcome.sourceName === matchedEntry ||
+          outcome.sourceName.normalize("NFC") === normalizedTarget
+        ) {
+          delete outcomes.sourceIngests[runId];
+          outcomesChanged = true;
+        }
+      }
+      if (outcomesChanged) {
+        await writeTargetedOutcomes(boardFolder, outcomes, this.appDataFolder);
+      }
     });
   }
 
@@ -1753,6 +1768,17 @@ export class BoardStore {
       if (changed) {
         await writeSuggestionSources(boardFolder, current, this.appDataFolder);
       }
+      const outcomes = await readTargetedOutcomes(boardFolder, this.appDataFolder);
+      let outcomesChanged = false;
+      for (const [runId, outcome] of Object.entries(outcomes.sourceIngests)) {
+        if (!present.has(outcome.sourceName.normalize("NFC"))) {
+          delete outcomes.sourceIngests[runId];
+          outcomesChanged = true;
+        }
+      }
+      if (outcomesChanged) {
+        await writeTargetedOutcomes(boardFolder, outcomes, this.appDataFolder);
+      }
     });
   }
 
@@ -1768,6 +1794,11 @@ export class BoardStore {
       outcomes.sourceIngests[runId] = outcome;
       await writeTargetedOutcomes(boardFolder, outcomes, this.appDataFolder);
     });
+  }
+
+  /** Appends one sentence to `end-of-run-message.txt` under the store lock so concurrent workers never overwrite each other. */
+  appendEndOfRunMessage(boardFolder: string, sentence: string): Promise<void> {
+    return this.recordInOrder(() => appendEndOfRunMessage(boardFolder, sentence, this.appDataFolder));
   }
 
   /** Records an action of the user after the actions sent before it. */

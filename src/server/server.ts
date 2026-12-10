@@ -179,6 +179,42 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
   const inFlightSseReads = new Set<Promise<void>>();
   const startingRemakes = new Set<string>();
   const deletingBoards = new Set<string>();
+  const boardOperations = new Map<string, Set<{ controller: AbortController; done: Promise<void> }>>();
+
+  function trackBoardOperation<T>(boardId: string, fn: (deleteSignal: AbortSignal) => Promise<T>): Promise<T> {
+    if (deletingBoards.has(boardId)) {
+      return Promise.reject(new RequestError(409, `Board "${boardId}" is being deleted.`));
+    }
+    const controller = new AbortController();
+    let resolveDone!: () => void;
+    const done = new Promise<void>((resolve) => {
+      resolveDone = resolve;
+    });
+    const entry = { controller, done };
+    let ops = boardOperations.get(boardId);
+    if (ops === undefined) {
+      ops = new Set();
+      boardOperations.set(boardId, ops);
+    }
+    ops.add(entry);
+    return (async () => {
+      try {
+        return await fn(controller.signal);
+      } finally {
+        ops.delete(entry);
+        if (ops.size === 0) boardOperations.delete(boardId);
+        resolveDone();
+      }
+    })();
+  }
+
+  async function abortBoardOperations(boardId: string): Promise<void> {
+    const ops = boardOperations.get(boardId);
+    if (ops === undefined || ops.size === 0) return;
+    const snapshot = [...ops];
+    for (const op of snapshot) op.controller.abort();
+    await Promise.allSettled(snapshot.map((op) => op.done));
+  }
   setup.events.on(SETUP_CHANGED, (report: AgentProgramSetupReport) => {
     if (isTerminalSetupPhase(report.phase)) statusCache.invalidate(report.agentProgram);
   });
@@ -363,7 +399,11 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       runs.markBoardDeleting(boardId);
       analyses.markBoardDeleting(boardId);
       try {
-        await Promise.all([analyses.stopBoardAnalyses(boardId), runs.stopAllBoardRuns(boardId)]);
+        await Promise.all([
+          abortBoardOperations(boardId),
+          analyses.stopBoardAnalyses(boardId),
+          runs.stopAllBoardRuns(boardId),
+        ]);
         await runs.closeBoardSessions(boardFolder);
         analyses.clearDeletedBoardState(boardId);
         runs.clearDeletedBoardState(boardId);
@@ -456,44 +496,48 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     // clean Markdown web snapshot into sources/ and requests a run, or reports that the window must ask for a file.
     if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "add-source") {
       const { allowWebSnapshot } = parseAddSuggestedPaperRequest(await readOptionalJsonBody(request));
-      const clientDisconnected = new AbortController();
-      const onResponseClose = () => {
-        if (!response.writableEnded) clientDisconnected.abort();
-      };
-      response.on("close", onResponseClose);
-      if (response.destroyed || response.closed) clientDisconnected.abort();
-      let downloaded;
-      try {
-        const link = await store.readSuggestionLink(boardId, cardId);
-        if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
-        if (clientDisconnected.signal.aborted) return;
-        const signal = AbortSignal.any([closingController.signal, clientDisconnected.signal]);
-        downloaded = await downloadSuggestedPaper(link, cardId, signal, options.paperDownload ?? DEFAULT_PAPER_DOWNLOAD, {
-          allowWebSnapshot,
-        });
-      } finally {
-        response.off("close", onResponseClose);
-      }
-      if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
-      if (clientDisconnected.signal.aborted) return;
-      if (!downloaded.ok) {
-        const result: AddSuggestedPaperResponse = {
-          status: "needs-file",
-          reason: downloaded.reason,
-          ...(downloaded.canSaveWebSnapshot ? { canSaveWebSnapshot: true } : {}),
+      return await trackBoardOperation(boardId, async (deleteSignal) => {
+        const clientDisconnected = new AbortController();
+        const onResponseClose = () => {
+          if (!response.writableEnded) clientDisconnected.abort();
         };
-        return sendJson(response, result);
-      }
-      const sourceName = await store.addDownloadedSource(boardId, downloaded.fileName, downloaded.bytes);
-      await store.recordSuggestionSources(boardId, cardId, [sourceName]);
-      await runs.requestRun(boardId, await store.boardFolder(boardId));
-      const result: AddSuggestedPaperResponse = {
-        status: "added",
-        sourceName,
-        sourceKind: downloaded.sourceKind,
-        board: await readBoard(boardId),
-      };
-      return sendJson(response, result, 201);
+        response.on("close", onResponseClose);
+        if (response.destroyed || response.closed) clientDisconnected.abort();
+        let downloaded;
+        try {
+          const link = await store.readSuggestionLink(boardId, cardId);
+          if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
+          if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+          if (clientDisconnected.signal.aborted) return;
+          const signal = AbortSignal.any([closingController.signal, clientDisconnected.signal, deleteSignal]);
+          downloaded = await downloadSuggestedPaper(link, cardId, signal, options.paperDownload ?? DEFAULT_PAPER_DOWNLOAD, {
+            allowWebSnapshot,
+          });
+        } finally {
+          response.off("close", onResponseClose);
+        }
+        if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
+        if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+        if (clientDisconnected.signal.aborted) return;
+        if (!downloaded.ok) {
+          const result: AddSuggestedPaperResponse = {
+            status: "needs-file",
+            reason: downloaded.reason,
+            ...(downloaded.canSaveWebSnapshot ? { canSaveWebSnapshot: true } : {}),
+          };
+          return sendJson(response, result);
+        }
+        const sourceName = await store.addDownloadedSource(boardId, downloaded.fileName, downloaded.bytes);
+        await store.recordSuggestionSources(boardId, cardId, [sourceName]);
+        await runs.requestRun(boardId, await store.boardFolder(boardId));
+        const result: AddSuggestedPaperResponse = {
+          status: "added",
+          sourceName,
+          sourceKind: downloaded.sourceKind,
+          board: await readBoard(boardId),
+        };
+        return sendJson(response, result, 201);
+      });
     }
     // "Run" / "Stop" on an analysis suggestion card: runs the analysis in the background in the board's Python
     // environment outside any board run, or stops a working/waiting analysis.
@@ -578,43 +622,48 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         };
         return sendJson(response, started, 202);
       }
-      const clientDisconnected = new AbortController();
-      const onResponseClose = () => {
-        if (!response.writableEnded) clientDisconnected.abort();
-      };
-      response.on("close", onResponseClose);
-      if (response.destroyed || response.closed) clientDisconnected.abort();
-      try {
-        const signal = AbortSignal.any([closingController.signal, clientDisconnected.signal]);
-        let result;
+      return await trackBoardOperation(boardId, async (deleteSignal) => {
+        const clientDisconnected = new AbortController();
+        const onResponseClose = () => {
+          if (!response.writableEnded) clientDisconnected.abort();
+        };
+        response.on("close", onResponseClose);
+        if (response.destroyed || response.closed) clientDisconnected.abort();
         try {
-          result = await exportPinnedCards({
-            boardId,
-            boardFolder,
-            boardReport,
-            appDataFolder: options.uvSetup.dataFolder,
-            request: exportRequest,
-            signal,
-            synthesizeNarrative: (instruction, pinnedCardIds) =>
-              runs.runExportReportSynthesis(boardId, boardFolder, pinnedCardIds, instruction, signal),
-          });
-        } catch (error) {
-          if (error instanceof ExportAbortedError) {
+          const signal = AbortSignal.any([closingController.signal, clientDisconnected.signal, deleteSignal]);
+          let result;
+          try {
+            result = await exportPinnedCards({
+              boardId,
+              boardFolder,
+              boardsFolder: options.boardsFolder,
+              boardReport,
+              appDataFolder: options.uvSetup.dataFolder,
+              request: exportRequest,
+              signal,
+              synthesizeNarrative: (instruction, pinnedCardIds) =>
+                runs.runExportReportSynthesis(boardId, boardFolder, pinnedCardIds, instruction, signal),
+            });
+          } catch (error) {
+            if (error instanceof ExportAbortedError) {
+              if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
+              if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+              return;
+            }
+            throw error;
+          }
+          if (closingController.signal.aborted || clientDisconnected.signal.aborted || deleteSignal.aborted) {
+            await rm(result.exportFolder, { recursive: true, force: true }).catch(() => {});
             if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
+            if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
             return;
           }
-          throw error;
+          options.onExportCreated?.(result.exportFolder);
+          return sendJson(response, result, 201);
+        } finally {
+          response.off("close", onResponseClose);
         }
-        if (closingController.signal.aborted || clientDisconnected.signal.aborted) {
-          await rm(result.exportFolder, { recursive: true, force: true }).catch(() => {});
-          if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
-          return;
-        }
-        options.onExportCreated?.(result.exportFolder);
-        return sendJson(response, result, 201);
-      } finally {
-        response.off("close", onResponseClose);
-      }
+      });
     }
     // Sources dropped on the board or chosen with "+": 2+ sources run parallel per-source ingestion followed by synthesis;
     // 1 source uses the single board-run path (or queues one waiting run if a board run is already going).
