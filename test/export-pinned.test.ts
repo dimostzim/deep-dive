@@ -20,7 +20,7 @@ import {
 import { exportPinnedCards, InvalidExportRequest, makeExportSlug } from "../src/server/export-pinned.ts";
 import { buildStyledSvg, CARD_STYLE, WONG_PALETTE } from "../src/server/figure-style.ts";
 import { pinUvDownload } from "../src/server/python-environment.ts";
-import { EXPORT_REPORT_FILE } from "../src/server/run-instruction.ts";
+import { createExportReportInstruction, EXPORT_REPORT_FILE } from "../src/server/run-instruction.ts";
 import { startServer, type RunningServer } from "../src/server/server.ts";
 import type { BoardReport, ExportPinnedResponse } from "../src/shared/api.ts";
 import { writeTinyPaper } from "./tiny-paper.ts";
@@ -1655,5 +1655,60 @@ assert not page_errors, f"Page errors: {page_errors}"
       }),
       InvalidExportRequest,
     );
+  });
+
+  test("export-report synthesis instruction enforces scientific writing standards without personal paths or provider tool names", async () => {
+    const personalOrProviderLeakPattern =
+      /\/Users\/|\/SCRATCH|\/homes\/|\bbiogemt\b|\bnucleotaid\b|\bdtzim01\b|um\.edu\.mt|\bParaDISM\b|\bsiRBench\b|\bPHACT\b|\bagentomics\b|\bWebSearch\b|\bWebFetch\b|\bTodoWrite\b|\bNotebookEdit\b|\bapply_patch\b|\brun_command\b|\bmcp_|\bClaude Code\b|\bCodex\b|\bAntigravity\b|\bBash\b|\bGrep\b|\bGlob\b/;
+
+    const directInstruction = createExportReportInstruction({
+      reportTitle: "Growth Kinetics Summary",
+      boardName: "Strain A Study",
+      notes: "Focus on replicate consistency.",
+      interestProfile: "Compare growth rates across strains.",
+      pinnedCards: [
+        {
+          id: "computed-a",
+          kind: "computed",
+          title: "Computed growth rate A",
+          summary: "Calculated from growth.csv.",
+          lineOfOrigin: "Computed from growth.csv",
+          figures: ["figures/computed-a.svg"],
+          script: "scripts/computed-a.py",
+          sources: ["sources/growth.csv"],
+        },
+      ],
+    });
+
+    const boardFolder = path.join(boardsFolder, boardId);
+    await pinCard(server, boardId, "computed-a");
+    const boardBefore = (await (await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}`)).json()) as BoardReport;
+
+    let capturedInstruction = "";
+    const synthesisDest = await mkdtemp(path.join(rootDir, "export-sci-"));
+    await exportPinnedCards({
+      boardId,
+      boardFolder,
+      boardsFolder,
+      boardReport: boardBefore,
+      appDataFolder: dataFolder,
+      request: { destinationFolder: synthesisDest, title: "Scientific Export", initGit: false, synthesizeReport: true },
+      synthesizeNarrative: async (instruction) => {
+        capturedInstruction = instruction;
+        return { ok: true, markdown: "## Executive Summary\n\nGrounded summary citing `computed-a`.\n" };
+      },
+    });
+
+    for (const instruction of [directInstruction, capturedInstruction]) {
+      assert.match(instruction, /# Scientific writing standards/);
+      assert.match(instruction, /Direct prose:/i);
+      assert.match(instruction, /Consistent terminology:/i);
+      assert.match(instruction, /Verified citations only:/i);
+      assert.match(instruction, /Explicit uncertainty and limitations:/i);
+      assert.match(instruction, /Grounded numbers and claims only:/i);
+      assert.match(instruction, /never fabricate references/i);
+      assert.match(instruction, /never invent numbers/i);
+      assert.doesNotMatch(instruction, personalOrProviderLeakPattern);
+    }
   });
 });

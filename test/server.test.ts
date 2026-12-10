@@ -27,6 +27,7 @@ import { buildStyledSvg, CARD_STYLE, FIGURE_STYLE_ID, FIGURE_STYLE_LIB_FOLDER, F
 import { DEFAULT_PAPER_DOWNLOAD, type PaperDownloadOptions } from "../src/server/paper-download.ts";
 import { defaultUserDataParent, findSystemCommand, uvInstallHint } from "../src/server/platform.ts";
 import { buildSandboxedCommand, FIGURE_STYLE_PATH, pinUvDownload, supportsFileCloning, type UvDownload } from "../src/server/python-environment.ts";
+import { createRunInstruction, createTargetedRunInstruction } from "../src/server/run-instruction.ts";
 import type { CardRecord } from "../src/shared/card-record.ts";
 import { countProcessesRunning, writeStandInVariant } from "./stand-in-helpers.ts";
 import { TOKEN_MARKER } from "./stand-in-links.ts";
@@ -5781,5 +5782,99 @@ describe("parallel targeted runs, atomic card-order updates, and process stop en
     const afterRemove = (await removed.json()) as BoardReport;
     assert.equal(afterRemove.targetedRuns.length, 0);
     assert.equal(afterRemove.cards.some((c) => c.id === "figure"), false);
+  });
+});
+
+describe("built-in scientific standards in run instructions", () => {
+  const PERSONAL_OR_PROVIDER_LEAK_PATTERN =
+    /\/Users\/|\/SCRATCH|\/homes\/|\bbiogemt\b|\bnucleotaid\b|\bdtzim01\b|um\.edu\.mt|\bParaDISM\b|\bsiRBench\b|\bPHACT\b|\bagentomics\b|\bWebSearch\b|\bWebFetch\b|\bTodoWrite\b|\bNotebookEdit\b|\bapply_patch\b|\brun_command\b|\bmcp_|\bClaude Code\b|\bCodex\b|\bAntigravity\b|\bBash\b|\bGrep\b|\bGlob\b/;
+
+  test("board-run instruction includes lean scientific standards without personal paths or provider tool names", () => {
+    const instruction = createRunInstruction(
+      "fake-agent",
+      "fake-model",
+      new Date(2026, 11, 10),
+      { interactionLogLines: 0, sources: ["paper.pdf", "measurements.csv"] },
+      undefined,
+      "run-logs/run.jsonl",
+    );
+
+    const sectionMatch = instruction.match(/# Scientific standards\n([\s\S]*?)\n\n# /);
+    assert.ok(sectionMatch, "board-run instruction should include a # Scientific standards section");
+    const sectionLines = sectionMatch[1]!.trim().split("\n");
+    assert.ok(sectionLines.length >= 5 && sectionLines.length <= 12, `expected 5-12 concise lines, got ${sectionLines.length}`);
+
+    assert.match(sectionMatch[1]!, /consistent term/i);
+    assert.match(sectionMatch[1]!, /sample sizes, splits, units, and uncertainty/i);
+    assert.match(sectionMatch[1]!, /identical data, splits, filters, and metrics/i);
+    assert.match(sectionMatch[1]!, /data leakage/i);
+    assert.match(sectionMatch[1]!, /negative or failed results/i);
+    assert.match(sectionMatch[1]!, /primary sources and URLs\/DOIs/i);
+    assert.match(sectionMatch[1]!, /never fabricate references/i);
+    assert.match(sectionMatch[1]!, /fixed random seeds/i);
+    assert.match(sectionMatch[1]!, /fail loudly/i);
+    assert.match(sectionMatch[1]!, /legends overlap data marks/i);
+    assert.match(sectionMatch[1]!, /<h1>.*<p>.*<svg>/i);
+
+    assert.doesNotMatch(instruction, PERSONAL_OR_PROVIDER_LEAK_PATTERN);
+  });
+
+  test("targeted run instructions include task-appropriate scientific standards without bloat or leaks", () => {
+    const date = new Date(2026, 11, 10);
+    const promptInstruction = createTargetedRunInstruction("fake-agent", "fake-model", date, "run-logs/prompt.jsonl", {
+      kind: "prompt",
+      runId: "tr-prompt1",
+      promptText: "Compare model A and model B on the held-out split.",
+      outputManifestPath: "work/targeted-runs/tr-prompt1/output-cards.json",
+    });
+    const webSearchInstruction = createTargetedRunInstruction("fake-agent", "fake-model", date, "run-logs/web.jsonl", {
+      kind: "web-search",
+      runId: "tr-web1",
+      query: "single-cell chromatin accessibility benchmarks",
+      outputManifestPath: "work/targeted-runs/tr-web1/output-cards.json",
+    });
+    const analysisInstruction = createTargetedRunInstruction("fake-agent", "fake-model", date, "run-logs/analysis.jsonl", {
+      kind: "analysis-result",
+      runId: "tr-an1",
+      targetCardId: "sugg-1",
+      resultFile: "work/analyses/sugg-1/result.json",
+      outputManifestPath: "work/targeted-runs/tr-an1/output-cards.json",
+    });
+    const remakeInstruction = createTargetedRunInstruction("fake-agent", "fake-model", date, "run-logs/remake.jsonl", {
+      kind: "remake-card",
+      runId: "tr-rm1",
+      targetCardId: "fig-1",
+      feedback: "Move the legend off the data points.",
+      outputManifestPath: "work/targeted-runs/tr-rm1/output-cards.json",
+    });
+
+    // Prompt and remake runs include all five standards.
+    for (const text of [promptInstruction, remakeInstruction]) {
+      assert.match(text, /# Scientific standards/);
+      assert.match(text, /Direct prose and consistent terminology/i);
+      assert.match(text, /Benchmark and analysis fairness/i);
+      assert.match(text, /Verified citations only/i);
+      assert.match(text, /Clean, deterministic Python scripts/i);
+      assert.match(text, /Figure clarity/i);
+    }
+
+    // Web-search runs keep only prose/terminology and verified citations to avoid bloat and SVG-badge conflicts.
+    assert.match(webSearchInstruction, /# Scientific standards/);
+    assert.match(webSearchInstruction, /Direct prose and consistent terminology/i);
+    assert.match(webSearchInstruction, /Verified citations only/i);
+    assert.doesNotMatch(webSearchInstruction, /Benchmark and analysis fairness/i);
+    assert.doesNotMatch(webSearchInstruction, /Clean, deterministic Python scripts/i);
+
+    // Analysis-result runs include prose, fairness, deterministic Python, and figure clarity without web-citation rules.
+    assert.match(analysisInstruction, /# Scientific standards/);
+    assert.match(analysisInstruction, /Direct prose and consistent terminology/i);
+    assert.match(analysisInstruction, /Benchmark and analysis fairness/i);
+    assert.match(analysisInstruction, /Clean, deterministic Python scripts/i);
+    assert.match(analysisInstruction, /Figure clarity/i);
+    assert.doesNotMatch(analysisInstruction, /Verified citations only/i);
+
+    for (const text of [promptInstruction, webSearchInstruction, analysisInstruction, remakeInstruction]) {
+      assert.doesNotMatch(text, PERSONAL_OR_PROVIDER_LEAK_PATTERN);
+    }
   });
 });
