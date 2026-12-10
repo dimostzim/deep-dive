@@ -98,6 +98,12 @@ if (args[0] === "auth" && args[1] === "status") {
         result(false, "Done.");
         holdOpen();
         break;
+      case "sandbox-undefined":
+        print({ type: "system", subtype: "init", model: "claude-stand-in", permissionMode: "acceptEdits", tools: ["Bash"] });
+        // Its own end comes after the refusal and must not replace it.
+        result(false, "Done.");
+        holdOpen();
+        break;
       case "unread":
         init(true);
         writeFileSync("unread-sources.json", JSON.stringify([{ source: "growth.csv", reason: "the file is empty" }]));

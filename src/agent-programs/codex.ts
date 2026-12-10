@@ -120,9 +120,10 @@ export class CodexConnection implements AgentProgram {
       // Checked before EVERY run, before deferred replacement spawns, and before pre-warming a spare.
       const forbiddenFolder = findSkillsFolder(boardFolder);
       if (forbiddenFolder !== undefined) {
-        void this.pool.closeBoardSession(boardFolder);
+        void this.pool.retireBoardSpare(boardFolder);
+        const forbiddenPath = path.join(boardFolder, forbiddenFolder);
         throw new Error(
-          `${this.name} was not started: the board folder holds "${forbiddenFolder}", from which ${this.name} would load skills as instructions. Remove it to run ${this.name}.`,
+          `${this.name} was not started: the board folder holds "${forbiddenFolder}" (${forbiddenPath}), from which ${this.name} would load skills as instructions. Remove it to run ${this.name}.`,
         );
       }
       if (!existsSync(request.packageCacheFolder)) throw new Error(`${this.name} was not started: the package cache folder does not exist.`);

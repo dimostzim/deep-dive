@@ -327,7 +327,10 @@ function createLineParser(boardFolder: string): LineParser {
         if (message.subtype !== "init") return [];
         // A --settings value that fails validation is dropped without an error, which also turns the sandbox off.
         if (message.sandbox_enabled !== true) {
-          const reason = `${CLAUDE_CODE_NAME} did not report its sandbox as on (sandbox_enabled is ${message.sandbox_enabled}), so the run was refused.`;
+          const reason =
+            message.sandbox_enabled === undefined
+              ? `${CLAUDE_CODE_NAME} did not report its sandbox status (sandbox_enabled is undefined), so the run was refused. Older Claude Code versions omit sandbox_enabled — update Claude Code, and on Linux ensure bubblewrap and socat are installed.`
+              : `${CLAUDE_CODE_NAME} did not report its sandbox as on (sandbox_enabled is ${message.sandbox_enabled}), so the run was refused.`;
           return [{ kind: "end", outcome: "refused", reason }];
         }
         isSandboxOn = true;

@@ -233,9 +233,9 @@ export function killGroup(groupId: number, signal: NodeJS.Signals): void {
   try {
     process.kill(-groupId, signal);
   } catch (error) {
-    // ESRCH: the whole group is already gone; EPERM: on macOS, only exited processes (zombies) are left in it.
+    // ESRCH: group is gone; EPERM: exited zombies on macOS or another user's group; EACCES: setuid/other-UID helper (e.g. bwrap) on Linux.
     const code = (error as NodeJS.ErrnoException).code;
-    if (code !== "ESRCH" && code !== "EPERM") throw error;
+    if (code !== "ESRCH" && code !== "EPERM" && code !== "EACCES") throw error;
   }
 }
 
@@ -244,9 +244,9 @@ export function signalProcess(pid: number, signal: NodeJS.Signals): void {
   try {
     process.kill(pid, signal);
   } catch (error) {
-    // ESRCH: the process is already gone; EPERM: on macOS, it has exited and is not yet reaped, or it is not ours.
+    // ESRCH: process is gone; EPERM: unreaped zombie or not ours; EACCES: setuid/other-UID helper (e.g. bwrap) on Linux.
     const code = (error as NodeJS.ErrnoException).code;
-    if (code !== "ESRCH" && code !== "EPERM") throw error;
+    if (code !== "ESRCH" && code !== "EPERM" && code !== "EACCES") throw error;
   }
 }
 
@@ -283,7 +283,22 @@ export function listDescendantSnapshot(name: string, pid: number): ProcessTreeSn
  * and survived a root crash), and all of their descendants via `ppid`, plus every distinct process group ID
  * among them (excluding our own server's process group and session).
  */
-export function snapshotProcessTree(rootPids: readonly number[], sessionIds: readonly number[] = []): ProcessTreeSnapshot {
+export function snapshotProcessTree(
+  rootPids: readonly number[],
+  sessionIds: readonly number[] = [],
+  options: {
+    platform?: NodeJS.Platform;
+    ownPid?: number;
+    ownUid?: number;
+    readPsOutput?: (format: string) => string;
+  } = {},
+): ProcessTreeSnapshot {
+  const platform = options.platform ?? process.platform;
+  const ownPid = options.ownPid ?? process.pid;
+  const ownUid = options.ownUid ?? (typeof process.getuid === "function" ? process.getuid() : undefined);
+  const readPsOutput = options.readPsOutput ?? ((format: string) => execFileSync("ps", ["-A", "-o", format], { encoding: "utf8" }));
+  const isLinux = platform === "linux";
+
   const children = new Map<number, number[]>();
   const membersByPgid = new Map<number, number[]>();
   const membersBySid = new Map<number, number[]>();
@@ -291,44 +306,55 @@ export function snapshotProcessTree(rootPids: readonly number[], sessionIds: rea
   const sidByPid = new Map<number, number>();
   const uidByPid = new Map<number, number>();
 
-  const psFormat = process.platform === "linux" ? "pid=,ppid=,pgid=,sid=" : "pid=,ppid=,pgid=,uid=";
-  for (const row of execFileSync("ps", ["-A", "-o", psFormat], { encoding: "utf8" }).trim().split("\n")) {
+  const psFormat = isLinux ? "pid=,ppid=,pgid=,sid=,uid=" : "pid=,ppid=,pgid=,uid=";
+  const expectedColumns = isLinux ? 5 : 4;
+  for (const row of readPsOutput(psFormat).trim().split("\n")) {
     const parts = row.trim().split(/\s+/);
-    if (parts.length < 4) continue;
+    if (parts.length < expectedColumns) continue;
     const pid = Number(parts[0]);
     const ppid = Number(parts[1]);
     const pgid = Number(parts[2]);
-    const fourth = Number(parts[3]);
-    if (!Number.isInteger(pid) || !Number.isInteger(ppid) || !Number.isInteger(pgid) || !Number.isInteger(fourth)) continue;
+    const sid = isLinux ? Number(parts[3]) : undefined;
+    const uid = Number(parts[isLinux ? 4 : 3]);
+    if (
+      !Number.isInteger(pid) ||
+      !Number.isInteger(ppid) ||
+      !Number.isInteger(pgid) ||
+      !Number.isInteger(uid) ||
+      (sid !== undefined && !Number.isInteger(sid))
+    ) {
+      continue;
+    }
+    // Skip other-UID processes (such as setuid bwrap helpers on Linux) so we never target their PIDs or groups.
+    if (isLinux && ownUid !== undefined && uid !== ownUid) continue;
     pgidByPid.set(pid, pgid);
+    uidByPid.set(pid, uid);
     const childList = children.get(ppid);
     if (childList === undefined) children.set(ppid, [pid]);
     else childList.push(pid);
     const groupList = membersByPgid.get(pgid);
     if (groupList === undefined) membersByPgid.set(pgid, [pid]);
     else groupList.push(pid);
-    if (process.platform === "linux") {
-      sidByPid.set(pid, fourth);
-      const sessionList = membersBySid.get(fourth);
-      if (sessionList === undefined) membersBySid.set(fourth, [pid]);
+    if (sid !== undefined) {
+      sidByPid.set(pid, sid);
+      const sessionList = membersBySid.get(sid);
+      if (sessionList === undefined) membersBySid.set(sid, [pid]);
       else sessionList.push(pid);
-    } else {
-      uidByPid.set(pid, fourth);
     }
   }
 
-  const ownPgid = pgidByPid.get(process.pid);
-  const ownSid = sidByPid.get(process.pid);
+  const ownPgid = pgidByPid.get(ownPid);
+  const ownSid = sidByPid.get(ownPid);
   const seen = new Set<number>();
   const pids: number[] = [];
   const seenPgids = new Set<number>();
   const enqueuePid = (pid: number) => {
-    if (pid <= 1 || pid === process.pid || seen.has(pid)) return;
+    if (pid <= 1 || pid === ownPid || seen.has(pid)) return;
     seen.add(pid);
     pids.push(pid);
   };
   const enqueueGroup = (pgid: number) => {
-    if (pgid <= 1 || pgid === process.pid || pgid === ownPgid || seenPgids.has(pgid)) return;
+    if (pgid <= 1 || pgid === ownPid || pgid === ownPgid || seenPgids.has(pgid)) return;
     seenPgids.add(pgid);
     for (const member of membersByPgid.get(pgid) ?? []) enqueuePid(member);
   };
@@ -343,20 +369,19 @@ export function snapshotProcessTree(rootPids: readonly number[], sessionIds: rea
 
   // Cover surviving children in separate process groups inside a detached root's OS session (e.g. `setpgrp(0, 0)` without `setsid`).
   if (sessionIds.length > 0) {
-    if (process.platform === "linux") {
+    if (isLinux) {
       for (const targetSid of sessionIds) {
-        if (targetSid <= 0 || targetSid === process.pid || targetSid === ownSid) continue;
+        if (targetSid <= 0 || targetSid === ownPid || targetSid === ownSid) continue;
         for (const member of membersBySid.get(targetSid) ?? []) {
           enqueuePid(member);
           const memberPgid = pgidByPid.get(member);
           if (memberPgid !== undefined) enqueueGroup(memberPgid);
         }
       }
-    } else if (process.platform === "darwin" && typeof process.getuid === "function") {
-      const ownUid = process.getuid();
+    } else if (platform === "darwin" && ownUid !== undefined) {
       const candidates: number[] = [];
       for (const [pid, uid] of uidByPid.entries()) {
-        if (uid === ownUid && pid !== process.pid && !seen.has(pid)) candidates.push(pid);
+        if (uid === ownUid && pid !== ownPid && !seen.has(pid)) candidates.push(pid);
       }
       for (const member of findMacOsSessionMembers(sessionIds, candidates)) {
         enqueuePid(member);
@@ -378,7 +403,7 @@ export function snapshotProcessTree(rootPids: readonly number[], sessionIds: rea
   const groupLeadersSet = new Set<number>();
   for (const pid of pids) {
     const pgid = pgidByPid.get(pid);
-    if (pgid !== undefined && pgid > 0 && pgid !== process.pid && pgid !== ownPgid) {
+    if (pgid !== undefined && pgid > 0 && pgid !== ownPid && pgid !== ownPgid) {
       groupLeadersSet.add(pgid);
     }
   }

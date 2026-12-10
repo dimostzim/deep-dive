@@ -192,16 +192,17 @@ export class AntigravityConnection implements AgentProgram {
       // Checked before EVERY run, before deferred replacement spawns, and before pre-warming a spare.
       const forbidden = findWorkspaceCustomization(boardFolder);
       if (forbidden !== undefined) {
-        void this.pool.closeBoardSession(boardFolder);
+        void this.pool.retireBoardSpare(boardFolder);
+        const forbiddenPath = path.join(boardFolder, forbidden);
         throw new Error(
-          `${this.name} was not started: the board folder holds "${forbidden}", from which ${this.name} would load settings that can run commands without the limits of a run. Remove it to run ${this.name}.`,
+          `${this.name} was not started: the board folder holds "${forbidden}" (${forbiddenPath}), from which ${this.name} would load settings that can run commands without the limits of a run. Remove it to run ${this.name}.`,
         );
       }
       let settings;
       try {
         settings = createAntigravitySettings(request);
       } catch (error) {
-        void this.pool.closeBoardSession(boardFolder);
+        void this.pool.retireBoardSpare(boardFolder);
         throw error;
       }
       const env = buildAntigravityEnv(process.env);

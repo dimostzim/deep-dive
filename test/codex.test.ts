@@ -191,9 +191,10 @@ for (const [scenario, message] of failedRuns) {
 
 for (const folderName of [".agents", ".codex"]) {
   test(`a run is refused, and Codex is not started, while the board folder holds "${folderName}", from which Codex loads skills`, async () => {
-    await mkdir(path.join(boardFolder, folderName, "skills"), { recursive: true });
+    const forbiddenPath = path.join(boardFolder, folderName);
+    await mkdir(path.join(forbiddenPath, "skills"), { recursive: true });
     assert.throws(() => startRun("finish"), {
-      message: `Codex was not started: the board folder holds "${folderName}", from which Codex would load skills as instructions. Remove it to run Codex.`,
+      message: `Codex was not started: the board folder holds "${folderName}" (${forbiddenPath}), from which Codex would load skills as instructions. Remove it to run Codex.`,
     });
     assert.equal(existsSync(path.join(boardFolder, "stand-in-call.json")), false);
   });
@@ -292,13 +293,34 @@ test("pre-turn .agents refusal fires on turn 2 and closes the idle Codex hot spa
   const sparePid = (await waitForSpares(2))[1]!.pid;
   assert.equal(isPidAlive(sparePid), true);
 
-  await mkdir(path.join(boardFolder, ".agents", "skills"), { recursive: true });
+  const forbiddenPath = path.join(boardFolder, ".agents");
+  await mkdir(path.join(forbiddenPath, "skills"), { recursive: true });
   assert.throws(() => startRun("finish"), {
-    message: 'Codex was not started: the board folder holds ".agents", from which Codex would load skills as instructions. Remove it to run Codex.',
+    message: `Codex was not started: the board folder holds ".agents" (${forbiddenPath}), from which Codex would load skills as instructions. Remove it to run Codex.`,
   });
   await new Promise((resolve) => setTimeout(resolve, 250));
   assert.equal(isPidAlive(sparePid), false);
   assert.equal((await readTurns()).length, 1);
+});
+
+test("pre-turn .agents refusal retires only idle spares and lets an already-running parallel Codex run finish cleanly", async () => {
+  const activeRun = startRun("delayed-finish", { runLogFile: path.join(boardFolder, "parallel-1.jsonl") });
+  for (let attempt = 0; attempt < 100 && !progress.includes("Working on board."); attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.ok(progress.includes("Working on board."), "active parallel Codex run should be in progress");
+
+  const forbiddenPath = path.join(boardFolder, ".agents");
+  await mkdir(path.join(forbiddenPath, "skills"), { recursive: true });
+  assert.throws(() => startRun("finish", { runLogFile: path.join(boardFolder, "parallel-2.jsonl") }), {
+    message: `Codex was not started: the board folder holds ".agents" (${forbiddenPath}), from which Codex would load skills as instructions. Remove it to run Codex.`,
+  });
+
+  // The already-running parallel Codex run must finish cleanly rather than being killed with SIGTERM.
+  await activeRun.done;
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const spares = (await readFile(path.join(boardFolder, "stand-in-spares.jsonl"), "utf8")).trim().split("\n").filter(Boolean);
+  assert.equal(spares.length, 1, "no hot spare should be pre-warmed after .agents refusal");
 });
 
 test("hot-spare Codex recovers cleanly after Stop, idle spare crash, and mid-turn crash", async () => {

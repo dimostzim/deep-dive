@@ -126,6 +126,11 @@ if (args[0] === "login" && args[1] === "status") {
         print({ type: "turn.completed", usage: {} });
         setTimeout(() => process.exit(1), 50);
         break;
+      case "delayed-finish":
+        started();
+        print({ type: "item.completed", item: { id: "item_0", type: "agent_message", text: "Working on board." } });
+        setTimeout(() => print({ type: "turn.completed", usage: {} }), 300);
+        break;
       default:
         console.error(`unknown scenario ${scenario}`);
         process.exit(1);
