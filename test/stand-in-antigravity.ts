@@ -116,6 +116,11 @@ if (args[0] === "models") {
         step(baseStep + 6, "DONE", "agent_response");
         result("SUCCESS", { response: "Done." });
         break;
+      case "delayed-finish":
+        initOnce();
+        step(baseStep + 1, "DONE", "agent_response", { text_delta: "Working on board." });
+        setTimeout(() => result("SUCCESS", { response: "Done." }), 300);
+        break;
       case "cut-short":
         // As print mode ends a run at an action it would have to ask about: the write is denied, and the result still says SUCCESS.
         initOnce();

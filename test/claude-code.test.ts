@@ -153,6 +153,10 @@ const failedRuns: [string, string][] = [
   ["error", "Claude Code reported an error (error_during_execution): usage limit reached"],
   ["no-end", "Claude Code ended without reporting how the run ended (exit code 1, signal null): stand-in crashed"],
   ["sandbox-off", "Claude Code did not report its sandbox as on (sandbox_enabled is false), so the run was refused."],
+  [
+    "sandbox-undefined",
+    "Claude Code did not report its sandbox status (sandbox_enabled is undefined), so the run was refused. Older Claude Code versions omit sandbox_enabled — update Claude Code, and on Linux ensure bubblewrap and socat are installed.",
+  ],
   ["work-before-init", "Claude Code worked before it reported its sandbox as on, so the run was refused."],
 ];
 for (const [scenario, message] of failedRuns) {

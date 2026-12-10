@@ -183,8 +183,17 @@ export class WarmAgentProcess {
     this.isClosing = true;
     const pid = this.child.pid;
     if (pid === undefined) return;
-    const descendants = listDescendantSnapshot(this.name, pid);
-    killSnapshot(pid, descendants, true);
+    try {
+      const descendants = listDescendantSnapshot(this.name, pid);
+      killSnapshot(pid, descendants, true);
+    } catch (error) {
+      try {
+        killGroup(pid, "SIGKILL");
+      } catch {
+        // Best-effort fallback kill of the root group.
+      }
+      this.exitCleanupError ??= error instanceof Error ? error : new Error(String(error));
+    }
   }
 
   /** Stops the process and unconditionally SIGKILLs its entire OS session, process group, and descendant tree within bounded time. */
