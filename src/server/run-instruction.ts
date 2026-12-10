@@ -239,6 +239,11 @@ ${payload}
 }
 
 
+/** POSIX single-quote escaping so filenames containing `$`, backticks, quotes, or spaces never expand in a shell. */
+function shellSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
 /**
  * Builds the focused instruction for a parallel targeted subagent run (converting a finished background
  * analysis, remaking a single card, or performing a targeted web search). Targeted runs write only their
@@ -263,7 +268,10 @@ export function createTargetedRunInstruction(
   const verifiedUserCardsNote = describeVerifiedUserCards(verifiedUserCardIds);
   const cropGuidance =
     options.kind === "source-ingest" && isPdfFileName(options.sourceName)
-      ? `\n# Crops (PDF sources)\n- Use pdfinfo to check page count and pdftoppm (\`pdftoppm -png -r 150 -f P -l P -x X -y Y -W W -H H -singlefile "${SOURCES_FOLDER}/${options.sourceName}" out\`) to render and crop figures, tables, or code blocks cleanly (leaving out captions and surrounding body text). Keep rendered pages and temporary images inside ${TARGETED_RUNS_WORK_FOLDER}/${options.runId}/.\n- Split dense multi-panel figures whose panels address distinct concepts into separate focused extracted cards rather than one giant vertical crop; keep panels together only when they directly support one single comparison or claim.\n`
+      ? (() => {
+          const shellSourcePath = shellSingleQuote(`${SOURCES_FOLDER}/${options.sourceName}`);
+          return `\n# Crops (PDF sources)\n- Use pdfinfo (\`pdfinfo ${shellSourcePath}\`) to check page count and pdftoppm (\`pdftoppm -png -r 150 -f P -l P -x X -y Y -W W -H H -singlefile ${shellSourcePath} out\`) to render and crop figures, tables, or code blocks cleanly (leaving out captions and surrounding body text). Keep rendered pages and temporary images inside ${TARGETED_RUNS_WORK_FOLDER}/${options.runId}/.\n- Split dense multi-panel figures whose panels address distinct concepts into separate focused extracted cards rather than one giant vertical crop; keep panels together only when they directly support one single comparison or claim.\n`;
+        })()
       : "";
   return `${TARGETED_RUN_INSTRUCTION_HEADER} Write only inside the board folder.
 
@@ -353,20 +361,22 @@ function describeTargetedTask(options: TargetedRunInstructionOptions, runLogFile
   }
   if (options.kind === "source-ingest") {
     const sourcePath = `${SOURCES_FOLDER}/${options.sourceName}`;
+    const quotedSourcePath = JSON.stringify(sourcePath);
+    const shellSourcePath = shellSingleQuote(sourcePath);
     const unreadReportPath = `${TARGETED_RUNS_WORK_FOLDER}/${options.runId}/${TARGETED_RUN_UNREAD_SOURCE_FILE}`;
     const kindSpecificGuidance = isPdfFileName(options.sourceName)
-      ? `- Inspect "${sourcePath}" and extract focused figures, tables, or key code listings as "extracted" cards using pdfinfo and pdftoppm (keeping temporary rendered pages under ${TARGETED_RUNS_WORK_FOLDER}/${options.runId}/). Split dense multi-panel figures with distinct concepts into separate focused cards rather than one giant vertical crop.`
+      ? `- Inspect ${quotedSourcePath} and extract focused figures, tables, or key code listings as "extracted" cards using \`pdfinfo ${shellSourcePath}\` and \`pdftoppm\` (always single-quoting ${shellSourcePath} in shell commands, and keeping temporary rendered pages under ${TARGETED_RUNS_WORK_FOLDER}/${options.runId}/). Split dense multi-panel figures with distinct concepts into separate focused cards rather than one giant vertical crop.`
       : isDataSourceFileName(options.sourceName)
-        ? `- Inspect "${sourcePath}", run quick focused analyses (< 10 min) in ${PYTHON_COMMAND} using ${FIGURE_STYLE_MODULE} to create "computed" cards with "inputFiles": [${JSON.stringify(options.sourceName)}], and propose longer analyses as "suggestion" cards with runnable Python "code".`
-        : `- Inspect "${sourcePath}" and create focused cards capturing its key findings or plots (computed cards with ${FIGURE_STYLE_MODULE} for structured data, or concise cards grounded in this source).`;
+        ? `- Inspect ${quotedSourcePath}, run quick focused analyses (< 10 min) in ${PYTHON_COMMAND} using ${FIGURE_STYLE_MODULE} to create "computed" cards with "inputFiles": [${JSON.stringify(options.sourceName)}], and propose longer analyses as "suggestion" cards with runnable Python "code".`
+        : `- Inspect ${quotedSourcePath} and create focused cards capturing its key findings or plots (computed cards with ${FIGURE_STYLE_MODULE} for structured data, or concise cards grounded in this source).`;
     return [
-      `Ingest ONLY the assigned source file "${sourcePath}" for this board (other parallel workers are ingesting the other sources concurrently).`,
-      `- Read "${sourcePath}", ${INTEREST_PROFILE_FILE}, ${REMOVED_CARDS_FILE}, and existing card titles/records in ${CARDS_FOLDER}/ for context so you do not duplicate an existing or removed card. Do NOT read or extract figures/plots from other files in ${SOURCES_FOLDER}/.`,
+      `Ingest ONLY the assigned source file ${quotedSourcePath} for this board (other parallel workers are ingesting the other sources concurrently).`,
+      `- Read ${quotedSourcePath}, ${INTEREST_PROFILE_FILE}, ${REMOVED_CARDS_FILE}, and existing card titles/records in ${CARDS_FOLDER}/ for context so you do not duplicate an existing or removed card. Do NOT read or extract figures/plots from other files in ${SOURCES_FOLDER}/.`,
       kindSpecificGuidance,
       `- Prefix EVERY new card id strictly with "${options.cardIdPrefix}" (for example "${options.cardIdPrefix}fig1" or "${options.cardIdPrefix}summary") so parallel per-source workers never overwrite each other's card files.`,
       `- Do NOT rewrite ${INTEREST_PROFILE_FILE}, do NOT modify ${CARD_ORDER_FILE}, and do NOT edit or delete cards belonging to other sources. Leave cross-source Insight cards and overall board ordering to the synthesis pass that runs after all per-source workers finish.`,
       `- Write each new card's .html completely first and its .json card record after it, then write the JSON array of created card ids to ${options.outputManifestPath} (write to ${options.outputManifestPath}.tmp and rename it into place).`,
-      `- If "${sourcePath}" cannot be opened or read, make no cards, write \`[]\` to ${options.outputManifestPath}, and write \`{"source":${JSON.stringify(options.sourceName)},"reason":"<short reason>"}\` to ${unreadReportPath} (write to ${unreadReportPath}.tmp and rename it into place).`,
+      `- If ${quotedSourcePath} cannot be opened or read, make no cards, write \`[]\` to ${options.outputManifestPath}, and write \`{"source":${JSON.stringify(options.sourceName)},"reason":"<short reason>"}\` to ${unreadReportPath} (write to ${unreadReportPath}.tmp and rename it into place).`,
     ].join("\n");
   }
   const searchGoal =

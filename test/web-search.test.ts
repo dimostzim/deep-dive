@@ -17,6 +17,7 @@ import { FakeAgentProgram, type FakeCard } from "../src/agent-programs/fake-agen
 import { CARD_ORDER_FILE, INTERACTION_LOG_FILE, INTEREST_PROFILE_FILE, TARGETED_OUTCOMES_FILE, readTargetedOutcomes } from "../src/server/board-store.ts";
 import { CARD_STYLE } from "../src/server/figure-style.ts";
 import { DEFAULT_PAPER_DOWNLOAD, downloadSuggestedPaper, isPrivateOrReservedIp, resolveRedirectUrl } from "../src/server/paper-download.ts";
+import { createTargetedRunInstruction } from "../src/server/run-instruction.ts";
 import { pinUvDownload } from "../src/server/python-environment.ts";
 import { startServer, type RunningServer } from "../src/server/server.ts";
 import type { AddSuggestedPaperResponse, BoardReport } from "../src/shared/api.ts";
@@ -254,6 +255,85 @@ describe("paper-download non-PDF web snapshots and SSRF safety", () => {
     assert.equal(paywallExplicit.ok, true);
     assert.equal(paywallExplicit.sourceKind, "web-snapshot");
     assert.match(paywallExplicit.bytes.toString("utf8"), /Lag Phase Paper/);
+  });
+
+  test("strips shell metacharacters and enforces a 200-byte UTF-8 cap on downloaded PDF and web snapshot filenames", async () => {
+    const longMultibyte = "αβγδεζηθικλμνξοπρστυφχψω".repeat(12);
+    const metaHeader = `attachment; filename="paper$(touch pwn);\`id\`|a&b<c>d'e[f]{g}*?~!#.pdf"`;
+    const longHeader = `attachment; filename*=UTF-8''${encodeURIComponent(longMultibyte + ".pdf")}`;
+    let mode: "meta-pdf" | "long-pdf" | "meta-html" = "meta-pdf";
+    routeHandler = (_req, res) => {
+      if (mode === "meta-pdf") {
+        res.writeHead(200, { "Content-Type": "application/pdf", "Content-Disposition": metaHeader });
+        res.end(validPdf);
+      } else if (mode === "long-pdf") {
+        res.writeHead(200, { "Content-Type": "application/pdf", "Content-Disposition": longHeader });
+        res.end(validPdf);
+      } else {
+        res.writeHead(200, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(`${longMultibyte}$(id)\`uname\`;rm -rf.html`)}`,
+        });
+        res.end(
+          `<html><head><title>Web Resource</title></head><body><main><p>${"Substantial scientific text about gene expression normalization across biological replicates. ".repeat(4)}</p></main></body></html>`,
+        );
+      }
+    };
+
+    const opts = { ...DEFAULT_PAPER_DOWNLOAD, allowPrivateAddresses: true };
+    const forbiddenShellChars = /[$()`;&|<>'"\\*?[\]{}!#~\x00-\x1f\x7f]/;
+
+    mode = "meta-pdf";
+    const metaPdf = await downloadSuggestedPaper(`${remoteOrigin}/download`, "fallback", new AbortController().signal, opts);
+    assert.equal(metaPdf.ok, true);
+    assert.ok(metaPdf.fileName.endsWith(".pdf"));
+    assert.equal(forbiddenShellChars.test(metaPdf.fileName), false, `unsafe filename: ${metaPdf.fileName}`);
+    assert.ok(Buffer.byteLength(metaPdf.fileName, "utf8") <= 200);
+
+    mode = "long-pdf";
+    const longPdf = await downloadSuggestedPaper(`${remoteOrigin}/download`, "fallback", new AbortController().signal, opts);
+    assert.equal(longPdf.ok, true);
+    assert.ok(longPdf.fileName.endsWith(".pdf"));
+    assert.ok(Buffer.byteLength(longPdf.fileName, "utf8") <= 200, `got ${Buffer.byteLength(longPdf.fileName, "utf8")} bytes`);
+    assert.ok(!longPdf.fileName.includes("\uFFFD"), "UTF-8 byte cap must not split multibyte characters");
+
+    mode = "meta-html";
+    const metaHtml = await downloadSuggestedPaper(`${remoteOrigin}/page`, "fallback", new AbortController().signal, opts);
+    assert.equal(metaHtml.ok, true);
+    assert.ok(metaHtml.fileName.endsWith(".md"));
+    assert.equal(forbiddenShellChars.test(metaHtml.fileName), false, `unsafe filename: ${metaHtml.fileName}`);
+    assert.ok(Buffer.byteLength(metaHtml.fileName, "utf8") <= 200);
+    assert.ok(!metaHtml.fileName.includes("\uFFFD"));
+  });
+
+  test("single-quotes local source paths in targeted source-ingest shell command templates", () => {
+    const trickySource = `paper's $(touch pwned) \`id\` "quoted".pdf`;
+    const instruction = createTargetedRunInstruction(
+      "fake-agent",
+      "fake-model",
+      new Date("2026-12-10T12:00:00Z"),
+      "run-logs/test.jsonl",
+      {
+        kind: "source-ingest",
+        runId: "tr-abc123",
+        sourceName: trickySource,
+        cardIdPrefix: "s-abc123-",
+        outputManifestPath: "work/targeted-runs/tr-abc123/output-cards.json",
+      },
+    );
+    const expectedSingleQuoted = `'sources/paper'\\''s $(touch pwned) \`id\` "quoted".pdf'`;
+    assert.ok(
+      instruction.includes(`-singlefile ${expectedSingleQuoted} out`),
+      `expected single-quoted pdftoppm path in instruction:\n${instruction}`,
+    );
+    assert.ok(
+      instruction.includes(`pdfinfo ${expectedSingleQuoted}`),
+      `expected single-quoted pdfinfo path in instruction:\n${instruction}`,
+    );
+    assert.ok(
+      !instruction.includes(`-singlefile "sources/${trickySource}"`),
+      "pdftoppm template must never double-quote source filenames",
+    );
   });
 
   test("blocks private, loopback, link-local, metadata, and DNS-rebound private IP addresses by default", async () => {

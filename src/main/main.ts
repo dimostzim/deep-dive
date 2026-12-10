@@ -1,6 +1,6 @@
 // Electron entry point: starts the built-in server and opens the window on it.
 
-import { app, BrowserWindow, dialog, screen, shell } from "electron";
+import { app, BrowserWindow, dialog, screen, session, shell } from "electron";
 import { lstat, mkdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -46,6 +46,7 @@ try {
 
 // Always set userData (default "deep-dive" or explicit --user-data-dir) before acquiring the single-instance lock.
 app.setPath("userData", startupOptions.userDataDir);
+app.commandLine.appendSwitch("force-webrtc-ip-handling-policy", "disable_non_proxied_udp");
 if (process.platform === "linux" && typeof app.setDesktopName === "function") {
   app.setDesktopName("deep-dive.desktop");
 }
@@ -82,6 +83,10 @@ function listDisplayWorkAreas(saved: WindowState): WindowBounds[] {
 }
 
 async function openWindow(): Promise<void> {
+  // Deny all browser permission requests and checks (camera, mic, geolocation, USB/HID, notifications, etc.).
+  session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false));
+  session.defaultSession.setPermissionCheckHandler(() => false);
+  session.defaultSession.setDevicePermissionHandler(() => false);
   // An app started from Finder or a Linux desktop launcher gets a minimal PATH; augment it from the login shell and platform install folders.
   await initializeDesktopPath();
   await mkdir(startupOptions.boardsFolder, { recursive: true });
