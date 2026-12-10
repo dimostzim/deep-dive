@@ -1115,7 +1115,7 @@ button svg {
   white-space: nowrap;
   text-overflow: ellipsis;
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: 13.5px;
   line-height: 1.4;
 }
 
@@ -1189,6 +1189,7 @@ button svg {
 }
 
 .prompt-box.card-prompt {
+  flex: none;
   width: 100%;
   max-width: none;
   background: var(--surface);
@@ -3594,7 +3595,7 @@ button svg {
   position: fixed;
   top: 58px;
   right: 16px;
-  z-index: 9;
+  z-index: 6;
   display: flex;
   align-items: center;
   gap: 10px;

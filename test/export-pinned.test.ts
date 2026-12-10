@@ -993,6 +993,25 @@ with sync_playwright() as p:
     page.wait_for_selector(".export-modal", state="detached")
     page.wait_for_selector(".export-toast")
     assert "Exported 2 cards" in page.locator(".export-toast-title").inner_text()
+    # While the export toast is visible, opening a modal must layer .add-card-backdrop above .export-toast.
+    page.locator('button.add-panel-button[aria-label="Add panel"]').click()
+    page.wait_for_selector(".add-card-backdrop")
+    z_check = page.evaluate("""() => {
+      const toast = document.querySelector('.export-toast');
+      const backdrop = document.querySelector('.add-card-backdrop');
+      const rect = toast.getBoundingClientRect();
+      const topEl = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+      return {
+        toastZ: Number(getComputedStyle(toast).zIndex),
+        backdropZ: Number(getComputedStyle(backdrop).zIndex),
+        hitInsideBackdrop: backdrop.contains(topEl),
+        hitInsideToast: toast.contains(topEl),
+      };
+    }""")
+    assert z_check["backdropZ"] > z_check["toastZ"], f"Expected backdrop z-index > toast z-index: {z_check}"
+    assert z_check["hitInsideBackdrop"] and not z_check["hitInsideToast"], f"Export toast must sit behind open modal backdrop: {z_check}"
+    page.keyboard.press("Escape")
+    page.wait_for_selector(".add-card-backdrop", state="detached")
     page.locator(".export-toast-close").click()
     page.wait_for_selector(".export-toast", state="detached")
 

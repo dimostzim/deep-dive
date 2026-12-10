@@ -235,13 +235,50 @@ with sync_playwright() as p:
     page.wait_for_selector(".processes-popover")
     assert page.evaluate("() => document.querySelector('.processes-popover')?.contains(document.activeElement) && document.activeElement?.tagName === 'BUTTON'"), "Opening popover must move focus to a control inside the popover"
 
-    # Tab and Shift+Tab stay trapped inside the popover while open.
+    # Tab, Shift+Tab, ArrowDown, and ArrowUp navigate cleanly and wrap inside the popover while open.
     for _ in range(14):
         page.keyboard.press("Tab")
         assert page.evaluate("() => document.querySelector('.processes-popover')?.contains(document.activeElement)"), "Tab must stay trapped inside .processes-popover"
     for _ in range(5):
         page.keyboard.press("Shift+Tab")
         assert page.evaluate("() => document.querySelector('.processes-popover')?.contains(document.activeElement)"), "Shift+Tab must stay trapped inside .processes-popover"
+
+    focusable_count = page.evaluate("""() => {
+      const popover = document.querySelector('.processes-popover');
+      return [...popover.querySelectorAll('button:not(:disabled)')].filter((el) => el.offsetParent !== null).length;
+    }""")
+    assert focusable_count >= 3
+    first_focus_index = page.evaluate("""() => {
+      const popover = document.querySelector('.processes-popover');
+      const btns = [...popover.querySelectorAll('button:not(:disabled)')].filter((el) => el.offsetParent !== null);
+      btns[0].focus();
+      return btns.indexOf(document.activeElement);
+    }""")
+    assert first_focus_index == 0
+    page.keyboard.press("ArrowDown")
+    assert page.evaluate("""() => {
+      const popover = document.querySelector('.processes-popover');
+      const btns = [...popover.querySelectorAll('button:not(:disabled)')].filter((el) => el.offsetParent !== null);
+      return btns.indexOf(document.activeElement);
+    }""") == 1, "ArrowDown must advance focus to the next control"
+    page.keyboard.press("ArrowUp")
+    assert page.evaluate("""() => {
+      const popover = document.querySelector('.processes-popover');
+      const btns = [...popover.querySelectorAll('button:not(:disabled)')].filter((el) => el.offsetParent !== null);
+      return btns.indexOf(document.activeElement);
+    }""") == 0, "ArrowUp must move focus back to the previous control"
+    page.keyboard.press("ArrowUp")
+    assert page.evaluate("""() => {
+      const popover = document.querySelector('.processes-popover');
+      const btns = [...popover.querySelectorAll('button:not(:disabled)')].filter((el) => el.offsetParent !== null);
+      return btns.indexOf(document.activeElement);
+    }""") == focusable_count - 1, "ArrowUp at first control must wrap to the last control"
+    page.keyboard.press("ArrowDown")
+    assert page.evaluate("""() => {
+      const popover = document.querySelector('.processes-popover');
+      const btns = [...popover.querySelectorAll('button:not(:disabled)')].filter((el) => el.offsetParent !== null);
+      return btns.indexOf(document.activeElement);
+    }""") == 0, "ArrowDown at last control must wrap to the first control"
 
     # Verify viewport clamping in dark mode.
     box = page.locator(".processes-popover").bounding_box()

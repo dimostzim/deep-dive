@@ -8,6 +8,7 @@ import {
   areCardPlacementsEqual,
   areCardViewsEqual,
   areSuggestionsEqual,
+  shouldAdoptPromptResponseSnapshot,
 } from "../src/renderer/optimistic-board.ts";
 import { FIRST_PROGRESS, type BoardReport, type CardView } from "../src/shared/api.ts";
 
@@ -238,5 +239,73 @@ describe("optimistic board updates", () => {
     );
     assert.equal(areCardPlacementsEqual({ column: 1, span: 2, row: 1, rowSpan: 20 }, { column: 1, span: 2, row: 1, rowSpan: 20 }), true);
     assert.equal(areCardPlacementsEqual({ column: 1, span: 2, row: 1, rowSpan: 20 }, { column: 2, span: 2, row: 1, rowSpan: 20 }), false);
+  });
+
+  test("shouldAdoptPromptResponseSnapshot rejects stale POST snapshots once a newer SSE has already seen or completed the run", () => {
+    const postSnapshot = makeBoard([makeCard("card-a")], {
+      targetedRuns: [
+        {
+          id: "prompt-run-1",
+          kind: "prompt",
+          label: "Compare strains",
+          startedAt: "2026-12-10T10:00:00.000Z",
+          progress: FIRST_PROGRESS,
+          agentProgramChoice: { agentProgram: "Fake", model: "fake-model" },
+        },
+      ],
+      promptHistory: [{ id: "prompt:4", text: "Compare strains", time: "2026-12-10T10:00:00.000Z", outputCardIds: [] }],
+    });
+
+    // No SSE arrived while POST was in flight -> adopt the POST snapshot.
+    const beforePost = makeBoard([makeCard("card-a")]);
+    assert.equal(
+      shouldAdoptPromptResponseSnapshot(beforePost, postSnapshot, {
+        sseReceivedAfterStart: false,
+        seenTargetedRunIds: new Set(),
+      }),
+      true,
+    );
+
+    // Unrelated earlier SSE arrived before POST was recorded -> prompt:4 is not in current yet -> adopt POST snapshot.
+    assert.equal(
+      shouldAdoptPromptResponseSnapshot(beforePost, postSnapshot, {
+        sseReceivedAfterStart: true,
+        seenTargetedRunIds: new Set(),
+      }),
+      true,
+    );
+
+    // Newer SSE arrived showing the run completed (removed from targetedRuns, new card added, prompt:4 recorded) -> do NOT clobber!
+    const completedViaSse = makeBoard([makeCard("card-a"), makeCard("card-b")], {
+      targetedRuns: [],
+      promptHistory: [{ id: "prompt:4", text: "Compare strains", time: "2026-12-10T10:00:00.000Z", outputCardIds: ["card-b"] }],
+    });
+    assert.equal(
+      shouldAdoptPromptResponseSnapshot(completedViaSse, postSnapshot, {
+        sseReceivedAfterStart: true,
+        seenTargetedRunIds: new Set(["prompt-run-1"]),
+      }),
+      false,
+    );
+
+    // Coalesced SSE missed the run start (not in seenTargetedRunIds), but already includes prompt:4 (or a newer prompt:5) -> do NOT clobber!
+    assert.equal(
+      shouldAdoptPromptResponseSnapshot(completedViaSse, postSnapshot, {
+        sseReceivedAfterStart: true,
+        seenTargetedRunIds: new Set(),
+      }),
+      false,
+    );
+    const newerPromptViaSse = makeBoard([makeCard("card-a"), makeCard("card-b")], {
+      targetedRuns: [],
+      promptHistory: [{ id: "prompt:5", text: "Later question", time: "2026-12-10T10:00:05.000Z", outputCardIds: [] }],
+    });
+    assert.equal(
+      shouldAdoptPromptResponseSnapshot(newerPromptViaSse, postSnapshot, {
+        sseReceivedAfterStart: true,
+        seenTargetedRunIds: new Set(),
+      }),
+      false,
+    );
   });
 });

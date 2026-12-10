@@ -98,7 +98,7 @@ export class CodexConnection implements AgentProgram {
     const status = await runShortCommand(this.name, this.command, ["login", "status"], LIST_MODELS_TIMEOUT_MS);
     // Signed out, it prints "Not logged in" on stderr and exits with 1 (seen with an empty CODEX_HOME).
     const statusText = oneLine(status.stdout + status.stderr);
-    if (statusText === "Not logged in") throw new AgentProgramUnavailable(this.name, 'not signed in: run "codex login" in a terminal', "not-signed-in");
+    if (statusText === "Not logged in") throw new AgentProgramUnavailable(this.name, "not signed in: sign in to Codex to use it here", "not-signed-in");
     if (status.exitCode !== 0) throw new AgentProgramUnavailable(this.name, `codex login status failed (exit code ${status.exitCode}): ${statusText}`);
     const catalog = await runShortCommand(this.name, this.command, ["debug", "models"], LIST_MODELS_TIMEOUT_MS);
     if (catalog.exitCode !== 0) {

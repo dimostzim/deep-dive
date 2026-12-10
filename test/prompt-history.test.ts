@@ -381,12 +381,30 @@ with sync_playwright() as p:
     page.on("pageerror", lambda err: page_errors.append(str(err)))
 
     page.goto(launch_url, wait_until="networkidle")
+
+    # Standalone browser guard on Home (window.deepDive is undefined): Add files must show inline message without crashing.
+    page.get_by_role("button", name="Add files", exact=True).click()
+    assert "Open the desktop app" in page.locator(".new-board .error").inner_text()
+
     page.get_by_role("button", name="History UI Board", exact=True).click()
     page.wait_for_selector('.card[data-card-id="overview"]')
     page.wait_for_function("""() => {
       const frames = [...document.querySelectorAll('.card iframe')];
       return frames.length === 2 && frames.every((f) => Number(f.getAttribute('height')) !== 240);
     }""")
+
+    # Standalone browser guard on Board: Add data must show inline message without crashing.
+    page.locator('button.add-sources[aria-label="Add data"]').click()
+    assert "Open the desktop app" in page.locator(".top-bar .run-message").inner_text()
+
+    # Interest profile drawer closes on Escape and restores focus to its trigger button.
+    profile_btn = page.locator('button.profile-button[aria-label="Interest profile"]')
+    profile_btn.click()
+    page.locator(".interest-profile textarea").wait_for(state="visible")
+    page.locator(".interest-profile textarea").focus()
+    page.keyboard.press("Escape")
+    page.locator(".interest-profile").wait_for(state="hidden")
+    assert page.evaluate("""() => document.activeElement?.getAttribute('aria-label') === 'Interest profile'"""), "Escape must restore focus to Interest profile trigger"
 
     # History button must be hidden when no prompts have been asked yet.
     assert page.locator('button[aria-label="Asked questions"]').count() == 0
@@ -496,13 +514,35 @@ with sync_playwright() as p:
     assert page.evaluate("""() => document.activeElement?.getAttribute('aria-label') === 'Prompt for the board'""")
     prompt_input.fill("")
 
-    # Enlarge the prompt-generated card and verify Asked: provenance beside line of origin.
+    # Enlarge the prompt-generated card and verify Asked: provenance beside line of origin, font size, and compact follow-up prompt box.
+    def assert_enlarged_prompt_compact(label):
+        prompt_box = page.locator(".card-details .prompt-box.card-prompt")
+        prompt_box.wait_for(state="visible")
+        box = prompt_box.bounding_box()
+        assert box is not None
+        assert 40 <= box["height"] <= 80, f"Expected compact card prompt box in {label}, got height={box['height']}"
+        textarea_box = prompt_box.locator("textarea").bounding_box()
+        submit_box = prompt_box.locator('button[type="submit"]').bounding_box()
+        vh = page.viewport_size["height"]
+        assert textarea_box is not None and submit_box is not None
+        assert textarea_box["y"] + textarea_box["height"] <= vh, f"Textarea clipped below viewport in {label}: {textarea_box} vs {vh}"
+        assert submit_box["y"] + submit_box["height"] <= vh, f"Submit button clipped below viewport in {label}: {submit_box} vs {vh}"
+
     page.locator(f'.card[data-card-id="{generated_card_id}"]').click(position={"x": 40, "y": 40})
     asked_el = page.locator(".origin-row .asked-prompt")
     asked_el.wait_for(state="visible")
     asked_text = asked_el.inner_text().strip()
     assert asked_text == f'Asked: "{q2}"', f"Unexpected asked provenance text: {asked_text!r}"
     assert asked_el.get_attribute("title") == q2
+    asked_font_size = page.evaluate("""() => getComputedStyle(document.querySelector('.origin-row .asked-prompt')).fontSize""")
+    assert asked_font_size == "13.5px", f"Expected .asked-prompt font-size 13.5px, got {asked_font_size}"
+    assert_enlarged_prompt_compact("dark 1440x900")
+
+    page.set_viewport_size({"width": 800, "height": 900})
+    page.wait_for_timeout(50)
+    assert_enlarged_prompt_compact("dark 800x900")
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.wait_for_timeout(50)
 
     # Close enlarged card, switch to light mode, verify History popover clamping & non-prompt card omits Asked:.
     page.keyboard.press("Escape")
@@ -516,10 +556,15 @@ with sync_playwright() as p:
     page.keyboard.press("Escape")
     popover.wait_for(state="detached")
 
-    # Enlarge non-prompt card -> origin-row exists, but no .asked-prompt.
+    # Enlarge non-prompt card -> origin-row exists, no .asked-prompt, and compact follow-up prompt box in light mode at 1440x900 and 800x900.
     page.locator('.card[data-card-id="overview"]').click(position={"x": 40, "y": 40})
     page.locator(".origin-row .line-of-origin").wait_for(state="visible")
     assert page.locator(".origin-row .asked-prompt").count() == 0
+    assert_enlarged_prompt_compact("light 1440x900")
+
+    page.set_viewport_size({"width": 800, "height": 900})
+    page.wait_for_timeout(50)
+    assert_enlarged_prompt_compact("light 800x900")
 
     iframe_loads = page.evaluate("() => window.__iframeLoads")
     assert iframe_loads == [], f"Expected 0 iframe reloads, got {iframe_loads}"

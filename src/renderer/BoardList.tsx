@@ -110,7 +110,12 @@ export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void })
   }
 
   function chooseFiles() {
-    window.deepDive.chooseFiles().then(
+    const choose = window.deepDive?.chooseFiles;
+    if (typeof choose !== "function") {
+      setError("Open the desktop app to choose files from disk.");
+      return;
+    }
+    choose().then(
       (chosenPaths) => chosenPaths.length > 0 && addSourcePaths(chosenPaths, undefined),
       (chooseError: Error) => setError(chooseError.message),
     );

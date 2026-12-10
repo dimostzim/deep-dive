@@ -40,7 +40,7 @@ const SIGNED_OUT_TEXT = "Please sign in";
  */
 const VERIFICATION_TEXT = /verification required/i;
 const VERIFICATION_REASON = `${ANTIGRAVITY_NAME} asks you to verify the Google account it is signed in with. Run "agy" in a terminal, follow the link it shows to verify the account, then start the run again.`;
-const VERIFICATION_UNAVAILABLE_REASON = 'the Google account needs to be verified: run "agy" in a terminal and follow the link it shows';
+const VERIFICATION_UNAVAILABLE_REASON = "the Google account needs to be verified: verify your Google account to use Antigravity here";
 /** An escape of a JSON text, also of a JSON text inside another one, that can stand in a web address. */
 const ADDRESS_ESCAPE = String.raw`\\+(?:u[0-9a-fA-F]{4}|\/)`;
 /** The same, without the escapes for `?` and `#`, which start the query or fragment. */
@@ -159,7 +159,7 @@ export class AntigravityConnection implements AgentProgram {
       throw error;
     }
     // Signed out, it prints "Error: Please sign in to view available models. ..." and exits with 1.
-    if (listing.stderr.includes(SIGNED_OUT_TEXT)) throw new AgentProgramUnavailable(this.name, 'not signed in: run "agy" in a terminal to sign in', "not-signed-in");
+    if (listing.stderr.includes(SIGNED_OUT_TEXT)) throw new AgentProgramUnavailable(this.name, "not signed in: sign in to Antigravity to use it here", "not-signed-in");
     if (VERIFICATION_TEXT.test(listing.stderr) || VERIFICATION_TEXT.test(listing.stdout)) {
       throw new AgentProgramUnavailable(this.name, VERIFICATION_UNAVAILABLE_REASON);
     }

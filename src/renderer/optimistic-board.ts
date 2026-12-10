@@ -145,6 +145,50 @@ export function applyOptimisticBoardState(
   return next;
 }
 
+function parsePromptLineNumber(promptId: string | undefined): number | undefined {
+  if (promptId === undefined || !promptId.startsWith("prompt:")) return undefined;
+  const parsed = Number(promptId.slice("prompt:".length));
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+/**
+ * Decides whether a POST `/prompts` response snapshot should replace the current live board state.
+ * Returns false when a newer SSE update arrived after the request started and either removed a targeted
+ * run that still appears active in the POST snapshot or already includes the recorded prompt (or a newer one).
+ */
+export function shouldAdoptPromptResponseSnapshot(
+  current: BoardReport | undefined,
+  updatedBoard: BoardReport,
+  options: { sseReceivedAfterStart: boolean; seenTargetedRunIds?: ReadonlySet<string> },
+): boolean {
+  if (current === undefined || current.id !== updatedBoard.id) return true;
+  if (!options.sseReceivedAfterStart) return true;
+
+  if (options.seenTargetedRunIds !== undefined && options.seenTargetedRunIds.size > 0) {
+    const currentRunIds = new Set(current.targetedRuns.map((run) => run.id));
+    for (const run of updatedBoard.targetedRuns) {
+      if (options.seenTargetedRunIds.has(run.id) && !currentRunIds.has(run.id)) {
+        return false;
+      }
+    }
+  }
+
+  const updatedLatestPromptId = updatedBoard.promptHistory?.[0]?.id;
+  if (updatedLatestPromptId !== undefined) {
+    const currentHistory = current.promptHistory ?? [];
+    if (currentHistory.some((item) => item.id === updatedLatestPromptId)) {
+      return false;
+    }
+    const updatedLine = parsePromptLineNumber(updatedLatestPromptId);
+    const currentLine = parsePromptLineNumber(currentHistory[0]?.id);
+    if (updatedLine !== undefined && currentLine !== undefined && currentLine >= updatedLine) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 export function areSuggestionsEqual(a: SuggestionCardInfo | undefined, b: SuggestionCardInfo | undefined): boolean {
   if (a === b) return true;
   if (a === undefined || b === undefined || a.kind !== b.kind) return false;

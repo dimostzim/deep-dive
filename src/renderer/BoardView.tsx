@@ -26,7 +26,13 @@ import { readDroppedFiles } from "./dropped-files.ts";
 import { EnlargedCardDetails } from "./EnlargedCardDetails.tsx";
 import { ExportPinnedModal } from "./ExportPinnedModal.tsx";
 import { MessageButton } from "./MessageButton.tsx";
-import { applyOptimisticBoardState, type OptimisticCardAction, type PendingCardAction, type PendingPromptState } from "./optimistic-board.ts";
+import {
+  applyOptimisticBoardState,
+  shouldAdoptPromptResponseSnapshot,
+  type OptimisticCardAction,
+  type PendingCardAction,
+  type PendingPromptState,
+} from "./optimistic-board.ts";
 import { ProcessesDropdown } from "./ProcessesDropdown.tsx";
 import { PromptBox } from "./PromptBox.tsx";
 import { ElapsedTime, RunBar } from "./RunBar.tsx";
@@ -56,6 +62,9 @@ export function BoardView({
   const [openExportError, setOpenExportError] = useState<string>();
   const nextOpIdRef = useRef(0);
   const lastSettledOpIdRef = useRef(0);
+  const sseVersionRef = useRef(0);
+  const seenTargetedRunIdsRef = useRef<Set<string>>(new Set());
+  const hadActiveBoardOrIngestRunRef = useRef(false);
   const activeBoardIdRef = useRef(boardId);
   activeBoardIdRef.current = boardId;
   const boardElement = useRef<HTMLDivElement>(null);
@@ -99,6 +108,7 @@ export function BoardView({
     setPendingCardActions([]);
     setPendingPrompts([]);
     setActionError(undefined);
+    setAddSourcesError(undefined);
     setOpenExportError(undefined);
     setEnlargedCardId(undefined);
     setIsAddCardOpen(false);
@@ -109,6 +119,9 @@ export function BoardView({
     setCardHeights(new Map());
     setHighlightedCardId(undefined);
     lastSettledOpIdRef.current = 0;
+    sseVersionRef.current = 0;
+    seenTargetedRunIdsRef.current = new Set();
+    hadActiveBoardOrIngestRunRef.current = false;
     window.clearTimeout(highlightTimerRef.current);
   }, [boardId]);
 
@@ -255,6 +268,7 @@ export function BoardView({
     async (text: string, cardId?: string) => {
       const requestBoardId = boardId;
       const opId = ++nextOpIdRef.current;
+      const sseVersionAtStart = sseVersionRef.current;
       const trimmed = text.replace(/\s+/g, " ").trim();
       const label = trimmed.length <= 48 ? trimmed : `${trimmed.slice(0, 47).trimEnd()}…`;
       setPendingPrompts((current) => [
@@ -265,11 +279,15 @@ export function BoardView({
         const updatedBoard = await sendPrompt(requestBoardId, cardId === undefined ? { text } : { text, cardId });
         if (activeBoardIdRef.current !== requestBoardId) return updatedBoard;
         setPendingPrompts((current) => current.filter((item) => item.opId !== opId));
-        // Only adopt the POST snapshot when no newer SSE update has already removed the new run.
-        setServerBoard((current) => {
-          if (current === undefined || current.id !== updatedBoard.id) return updatedBoard;
-          return updatedBoard;
-        });
+        // Only adopt the POST snapshot when no newer SSE update has already advanced past or removed the new run.
+        setServerBoard((current) =>
+          shouldAdoptPromptResponseSnapshot(current, updatedBoard, {
+            sseReceivedAfterStart: sseVersionRef.current > sseVersionAtStart,
+            seenTargetedRunIds: seenTargetedRunIdsRef.current,
+          })
+            ? updatedBoard
+            : current,
+        );
         return updatedBoard;
       } catch (error) {
         if (activeBoardIdRef.current === requestBoardId) {
@@ -336,14 +354,28 @@ export function BoardView({
 
   useEffect(() => {
     const events = new EventSource(`${boardPath(boardId)}/events`);
-    events.onmessage = (event) => setServerBoard(JSON.parse(event.data));
+    events.onmessage = (event) => {
+      const nextBoard = JSON.parse(event.data) as BoardReport;
+      sseVersionRef.current += 1;
+      for (const run of nextBoard.targetedRuns) {
+        seenTargetedRunIdsRef.current.add(run.id);
+      }
+      setServerBoard(nextBoard);
+    };
     return () => events.close();
   }, [boardId]);
 
-  // A refused or failed add is reported until the run after it has ended.
+  const hasActiveBoardOrIngestRun =
+    serverBoard !== undefined &&
+    (serverBoard.run !== null || serverBoard.targetedRuns.some((run) => run.kind === "source-ingest"));
+
+  // A refused or failed add is reported until the board run or source-ingest run(s) after it have ended.
   useEffect(() => {
-    if (serverBoard?.run === null) setAddSourcesError(undefined);
-  }, [serverBoard?.run?.startedAt]);
+    if (hadActiveBoardOrIngestRunRef.current && !hasActiveBoardOrIngestRun) {
+      setAddSourcesError(undefined);
+    }
+    hadActiveBoardOrIngestRunRef.current = hasActiveBoardOrIngestRun;
+  }, [hasActiveBoardOrIngestRun]);
 
   // A drag brings no pointer moves or presses, so these, a drop and a drag leaving the window mean that no files are being dragged.
   function endDrag() {
@@ -397,7 +429,12 @@ export function BoardView({
   }
 
   function chooseFiles() {
-    window.deepDive.chooseFiles().then(
+    const choose = window.deepDive?.chooseFiles;
+    if (typeof choose !== "function") {
+      setAddSourcesError("Open the desktop app to choose files from disk.");
+      return;
+    }
+    choose().then(
       (chosenPaths) => addSourcePaths(chosenPaths, undefined),
       (error: Error) => setAddSourcesError(error.message),
     );
@@ -499,8 +536,8 @@ export function BoardView({
     highlightTimerRef.current = window.setTimeout(() => setHighlightedCardId(undefined), 1500);
   }, []);
 
-  const isInitializingBoard = board !== undefined && orderedCards.length === 0 && board.run !== null;
   const hasActiveProcesses = board !== undefined && (board.run !== null || board.activeProcesses.length > 0);
+  const isInitializingBoard = board !== undefined && orderedCards.length === 0 && hasActiveProcesses;
   const activeStartedAt =
     board?.run?.startedAt ?? board?.activeProcesses.find((process) => process.startedAt !== undefined)?.startedAt;
 

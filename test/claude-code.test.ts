@@ -99,7 +99,10 @@ test("the models, with Claude Code's own names for them, and their effort levels
 
 test("Claude Code that is not signed in is reported as unavailable, with the reason", async () => {
   const signedOut = new ClaudeCodeConnection(await writeStandInVariant(boardFolder, STAND_IN, "signed-out"));
-  await assert.rejects(signedOut.listModels(), { reason: 'not signed in: run "claude auth login" in a terminal', message: 'Claude Code is unavailable: not signed in: run "claude auth login" in a terminal' });
+  await assert.rejects(signedOut.listModels(), {
+    reason: "not signed in: sign in to Claude Code to use it here",
+    message: "Claude Code is unavailable: not signed in: sign in to Claude Code to use it here",
+  });
 });
 
 test("Claude Code that is not installed is reported as unavailable, with the reason", async () => {

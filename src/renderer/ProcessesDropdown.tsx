@@ -203,7 +203,7 @@ export function ProcessesDropdown({
     };
   }, [isOpen, updatePosition]);
 
-  // Capture Escape and Tab while open so Escape closes before enlarged cards and Tab stays trapped inside the popover.
+  // Capture Escape, Tab, and ArrowUp/ArrowDown while open so Escape closes before enlarged cards and keyboard focus stays inside the popover.
   useEffect(() => {
     if (!isOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
@@ -213,7 +213,9 @@ export function ProcessesDropdown({
         close(true);
         return;
       }
-      if (event.key === "Tab") {
+      const isTab = event.key === "Tab";
+      const isArrow = (event.key === "ArrowDown" || event.key === "ArrowUp") && !event.altKey && !event.ctrlKey && !event.metaKey;
+      if (isTab || isArrow) {
         const popover = popoverRef.current;
         if (popover === null) return;
         event.preventDefault();
@@ -222,14 +224,15 @@ export function ProcessesDropdown({
           popover.focus({ preventScroll: true });
           return;
         }
+        const moveBack = isTab ? event.shiftKey : event.key === "ArrowUp";
         const active = document.activeElement as HTMLElement | null;
         const currentIndex = active === null ? -1 : focusables.indexOf(active);
-        if (currentIndex === -1) {
-          (event.shiftKey ? focusables[focusables.length - 1] : focusables[0])!.focus({ preventScroll: true });
-          return;
-        }
-        const nextIndex = (currentIndex + (event.shiftKey ? -1 : 1) + focusables.length) % focusables.length;
-        focusables[nextIndex]!.focus({ preventScroll: true });
+        const target =
+          currentIndex === -1
+            ? (moveBack ? focusables[focusables.length - 1] : focusables[0])!
+            : focusables[(currentIndex + (moveBack ? -1 : 1) + focusables.length) % focusables.length]!;
+        target.focus({ preventScroll: true });
+        target.scrollIntoView({ block: "nearest" });
       }
     };
     window.addEventListener("keydown", onKeyDown, true);

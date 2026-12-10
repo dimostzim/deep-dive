@@ -51,6 +51,7 @@ export function PromptBox({
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [promptDraft, setPromptDraft] = useState<{ id: number; text: string }>();
   const historyTriggerRef = useRef<HTMLButtonElement>(null);
+  const profileTriggerRef = useRef<HTMLButtonElement>(null);
 
   const promptHistory = board.promptHistory ?? [];
   const hasHistory = promptHistory.length > 0;
@@ -78,6 +79,17 @@ export function PromptBox({
     }
   }, []);
 
+  const closeProfile = useCallback((returnFocus = false) => {
+    setIsProfileOpen(false);
+    if (returnFocus) {
+      queueMicrotask(() => {
+        if (profileTriggerRef.current?.isConnected) {
+          profileTriggerRef.current.focus({ preventScroll: true });
+        }
+      });
+    }
+  }, []);
+
   const handleReusePrompt = useCallback(
     (text: string) => {
       closeHistory(false);
@@ -97,7 +109,7 @@ export function PromptBox({
   return (
     <div className="prompt-dock">
       {/* Kept in the page while closed, so that an unsaved edit survives closing it. */}
-      <InterestProfile board={board} hidden={!isProfileOpen} onClose={() => setIsProfileOpen(false)} onBoardSaved={onBoardSaved} />
+      <InterestProfile board={board} hidden={!isProfileOpen} onClose={closeProfile} onBoardSaved={onBoardSaved} />
       {error !== undefined && <p className="error">{error}</p>}
       <div className="prompt-row">
         <AgentProgramPicker board={board} onBoardSaved={onBoardSaved} />
@@ -131,6 +143,8 @@ export function PromptBox({
           </button>
         )}
         <button
+          ref={profileTriggerRef}
+          type="button"
           className={isProfileOpen ? "profile-button active" : "profile-button"}
           onClick={() => {
             const next = !isProfileOpen;

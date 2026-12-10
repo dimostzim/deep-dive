@@ -135,7 +135,7 @@ export class ClaudeCodeConnection implements AgentProgram {
     // still lists models, and its account still names an API provider.
     const status = await runShortCommand(this.name, this.command, ["auth", "status", "--json"], this.listModelsTimeoutMs);
     const loggedIn = parseJson(status.stdout)?.loggedIn;
-    if (loggedIn === false) throw this.unavailable('not signed in: run "claude auth login" in a terminal', "not-signed-in");
+    if (loggedIn === false) throw this.unavailable("not signed in: sign in to Claude Code to use it here", "not-signed-in");
     if (status.exitCode !== 0 || loggedIn !== true) {
       throw this.unavailable(`claude auth status failed (exit code ${status.exitCode}): ${oneLine(status.stderr)}`);
     }

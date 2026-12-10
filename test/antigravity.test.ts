@@ -130,7 +130,7 @@ test("Antigravity that is not installed is reported as unavailable, with the rea
 
 test("Antigravity that is not signed in is reported as unavailable, with the reason", async () => {
   const signedOut = new AntigravityConnection(await writeStandInVariant(boardFolder, STAND_IN, "signed-out"));
-  await assert.rejects(signedOut.listModels(), { reason: 'not signed in: run "agy" in a terminal to sign in' });
+  await assert.rejects(signedOut.listModels(), { reason: "not signed in: sign in to Antigravity to use it here" });
 });
 
 test("a model list in another shape makes Antigravity unavailable, with the reason", async () => {
@@ -317,7 +317,7 @@ for (const [scenario, message] of failedRuns) {
 
 test("Antigravity whose account is to be verified is reported as unavailable, with what to do and without the link", async () => {
   const unverified = new AntigravityConnection(await writeStandInVariant(boardFolder, STAND_IN, "unverified"));
-  await assert.rejects(unverified.listModels(), { reason: 'the Google account needs to be verified: run "agy" in a terminal and follow the link it shows' });
+  await assert.rejects(unverified.listModels(), { reason: "the Google account needs to be verified: verify your Google account to use Antigravity here" });
 });
 
 for (const [index, link] of LINK_FORMS.entries()) {

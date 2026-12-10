@@ -112,7 +112,10 @@ test("Codex that is not installed is reported as unavailable, with the reason", 
 
 test("Codex that is not signed in is reported as unavailable, with the reason", async () => {
   const signedOut = new CodexConnection(await writeStandInVariant(boardFolder, STAND_IN, "signed-out"));
-  await assert.rejects(signedOut.listModels(), { reason: 'not signed in: run "codex login" in a terminal', message: 'Codex is unavailable: not signed in: run "codex login" in a terminal' });
+  await assert.rejects(signedOut.listModels(), {
+    reason: "not signed in: sign in to Codex to use it here",
+    message: "Codex is unavailable: not signed in: sign in to Codex to use it here",
+  });
 });
 
 test("a run starts codex exec with --ignore-user-config --ignore-rules and strict workspace-write sandbox, reports progress, keeps output in the run log, and finishes", async () => {
