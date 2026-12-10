@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { link, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, test } from "node:test";
@@ -14,13 +14,29 @@ import { FakeAgentProgram } from "../src/agent-programs/fake-agent-program.ts";
 import { flushRunLog, openRunLog } from "../src/agent-programs/warm-session.ts";
 import {
   BOARD_FILE,
+  BoardNotFound,
+  BoardStore,
   CARD_ORDER_FILE,
   CARDS_FOLDER,
   INTERACTION_LOG_FILE,
+  InvalidBoardRequest,
+  LAST_FINISHED_RUN_FILE,
+  NotARealFolder,
   REMOVED_CARDS_FILE,
   SOURCES_FOLDER,
   USER_CARDS_FILE,
+  ensureConfinedFolder,
+  probeWorkingPython,
+  readBoardAtRunStart,
+  readConfinedTextFile,
+  readLastFinishedRun,
+  removeConfinedTree,
+  verifyConfinedPath,
+  withTrustedSystemPythonCandidatesForTest,
+  writeConfinedFile,
+  writeLastFinishedRun,
 } from "../src/server/board-store.ts";
+import { createRunInstruction } from "../src/server/run-instruction.ts";
 import { pinUvDownload } from "../src/server/python-environment.ts";
 import { API_TOKEN_HEADER, SESSION_COOKIE_NAME, startServer, type RunningServer } from "../src/server/server.ts";
 import type { BoardReport, StartExportPinnedResponse } from "../src/shared/api.ts";
@@ -853,5 +869,244 @@ describe("security, confinement, and targeted-run concurrency hardening", () => 
       await fetch(new URL(`/api/boards/${encodeURIComponent(renamedId)}`, ctx.server.url), { headers: ctx.server.authHeaders })
     ).json()) as BoardReport;
     assert.equal(afterRename.cards.find((c) => c.id === "card-a")?.pinned, true, "pin must survive rename even if stateId was stripped");
+  });
+
+  test("symlinked board-folder root swap fails closed and never touches another board's folder or private state", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "deep-dive-symlink-root-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const boardsFolder = path.join(root, "boards");
+    const appDataFolder = path.join(root, "data");
+    const sourceFile = path.join(root, "sample.txt");
+    await Promise.all([mkdir(boardsFolder), mkdir(appDataFolder)]);
+    await writeFile(sourceFile, "sample\n");
+
+    const store = new BoardStore(boardsFolder, { agentProgram: "fake", model: "m" }, appDataFolder);
+    const boardA = await store.createBoard({ name: "Board A", sourcePaths: [sourceFile], interestLine: "Topic A" });
+    const boardB = await store.createBoard({ name: "Board B", sourcePaths: [sourceFile], interestLine: "Topic B" });
+    const folderA = path.join(boardsFolder, boardA.id);
+    const folderB = path.join(boardsFolder, boardB.id);
+
+    // Replace Board A's folder with a symlink pointing to Board B.
+    await rm(folderA, { recursive: true, force: true });
+    await symlink(folderB, folderA);
+
+    // Confined read/write/remove helpers must refuse the symlinked root instead of crossing into Board B.
+    assert.equal(await readConfinedTextFile(folderA, [BOARD_FILE], 64 * 1024), undefined);
+    assert.equal(await verifyConfinedPath(folderA, BOARD_FILE), undefined);
+    await assert.rejects(() => ensureConfinedFolder(folderA, [SOURCES_FOLDER]), NotARealFolder);
+    await assert.rejects(() => writeConfinedFile(folderA, [], "poison.txt", "evil\n"), NotARealFolder);
+    await assert.rejects(() => removeConfinedTree(folderA, [SOURCES_FOLDER], appDataFolder), NotARealFolder);
+
+    // BoardStore operations on Board A must fail closed and leave Board B's folder and private state intact.
+    await assert.rejects(() => store.recordPrompt(boardA.id, "Injected prompt", undefined), BoardNotFound);
+    await assert.rejects(() => store.writeAgentProgramChoice(boardA.id, { agentProgram: "hijack", model: "evil" }), BoardNotFound);
+    await assert.rejects(() => store.deleteBoard(boardA.id), BoardNotFound);
+
+    assert.equal(existsSync(path.join(folderB, "poison.txt")), false);
+    assert.equal(existsSync(path.join(folderB, SOURCES_FOLDER, "sample.txt")), true);
+    const reportB = await store.readBoard(boardB.id, null);
+    assert.equal(reportB.agentProgramChoice.agentProgram, "fake");
+    assert.equal(reportB.promptHistory, undefined);
+  });
+
+  test("rejects NUL bytes in board names and racing writes after deleteBoard never recreate private board-state directories", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "deep-dive-nul-race-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const boardsFolder = path.join(root, "boards");
+    const appDataFolder = path.join(root, "data");
+    const sourceFile = path.join(root, "sample.txt");
+    await Promise.all([mkdir(boardsFolder), mkdir(appDataFolder)]);
+    await writeFile(sourceFile, "sample\n");
+
+    const store = new BoardStore(boardsFolder, { agentProgram: "fake", model: "m" }, appDataFolder);
+    await assert.rejects(
+      () => store.createBoard({ name: "bad\0name", sourcePaths: [sourceFile], interestLine: "" }),
+      InvalidBoardRequest,
+    );
+    await assert.rejects(
+      () => store.createBoard({ name: "\0", sourcePaths: [sourceFile], interestLine: "" }),
+      InvalidBoardRequest,
+    );
+
+    const created = await store.createBoard({ name: "Race Delete", sourcePaths: [sourceFile], interestLine: "" });
+    const boardFolder = path.join(boardsFolder, created.id);
+    const card = makeInsightCard("card-a", "Card A");
+    await writeFile(path.join(boardFolder, CARDS_FOLDER, `${card.id}.html`), card.html);
+    await writeFile(path.join(boardFolder, CARDS_FOLDER, `${card.id}.json`), JSON.stringify(card.record, null, 2) + "\n");
+
+    // Queue deleteBoard followed immediately by racing user-facing and background mutations.
+    const [
+      deleteResult,
+      promptResult,
+      choiceResult,
+      actionResult,
+      thumbsDownResult,
+      sendToEndResult,
+      suggestionResult,
+      targetedOutcomeResult,
+      orderResult,
+    ] = await Promise.allSettled([
+      store.deleteBoard(created.id),
+      store.recordPrompt(created.id, "Too late", undefined),
+      store.writeAgentProgramChoice(created.id, { agentProgram: "codex", model: "gpt-5" }),
+      store.recordCardAction(created.id, "card-a", "pin"),
+      store.recordThumbsDown(created.id, "card-a", "nope"),
+      store.recordSendToEnd(created.id, "card-a"),
+      store.recordSuggestionSources(created.id, "card-a", ["sample.txt"]),
+      store.recordTargetedPromptOutcome(boardFolder, "tr-late", { lineNumber: 1, outputCardIds: [] }),
+      store.updateCardOrderForTargetedRun(boardFolder, { outputCardIds: ["card-a"], targetRemoved: false }),
+    ]);
+
+    assert.equal(deleteResult.status, "fulfilled");
+    for (const [label, res] of [
+      ["recordPrompt", promptResult],
+      ["writeAgentProgramChoice", choiceResult],
+      ["recordCardAction", actionResult],
+      ["recordThumbsDown", thumbsDownResult],
+      ["recordSendToEnd", sendToEndResult],
+      ["recordSuggestionSources", suggestionResult],
+    ] as const) {
+      assert.equal(res.status, "rejected", `${label} should reject after deleteBoard`);
+      assert.ok(res.reason instanceof BoardNotFound, `${label} should reject with BoardNotFound, got ${String(res.reason)}`);
+    }
+    assert.equal(targetedOutcomeResult.status, "fulfilled");
+    assert.equal(orderResult.status, "fulfilled");
+
+    // App-private board-state directory must NOT contain any recreated state folder for the deleted board.
+    const stateRoot = path.join(appDataFolder, "board-state");
+    const remainingDirs = (await readdir(stateRoot, { withFileTypes: true })).filter((e) => e.isDirectory());
+    assert.deepEqual(remainingDirs, [], `unexpected recreated board-state directories: ${remainingDirs.map((d) => d.name).join(", ")}`);
+  });
+
+  test("probeWorkingPython skips failing/hanging python3 stubs and BoardStore works end-to-end via Node.js fs fallback", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "deep-dive-no-python-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const boardsFolder = path.join(root, "boards");
+    const appDataFolder = path.join(root, "data");
+    const binDir = path.join(root, "bin");
+    const sourceFile = path.join(root, "sample.txt");
+    await Promise.all([mkdir(boardsFolder), mkdir(appDataFolder), mkdir(binDir)]);
+    await writeFile(sourceFile, "sample data\n");
+
+    const cltStub = path.join(binDir, "python3-clt-stub");
+    await writeFile(cltStub, "#!/bin/sh\necho 'xcrun: error: invalid active developer path' >&2\nexit 1\n", { mode: 0o755 });
+    await chmod(cltStub, 0o755);
+
+    const hangingStub = path.join(binDir, "python3-hang-stub");
+    await writeFile(hangingStub, "#!/bin/sh\nsleep 10\n", { mode: 0o755 });
+    await chmod(hangingStub, 0o755);
+
+    const workingFake = path.join(binDir, "python3-working");
+    await writeFile(workingFake, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    await chmod(workingFake, 0o755);
+
+    assert.equal(await probeWorkingPython([cltStub, hangingStub], { timeoutMs: 400, skipDarwinStubCheck: true }), undefined);
+    assert.equal(
+      await probeWorkingPython([cltStub, hangingStub, workingFake], { timeoutMs: 1_000, skipDarwinStubCheck: true }),
+      workingFake,
+    );
+
+    // Run full board lifecycle with ONLY a failing Apple-CLT-like stub (forcing the Node.js fs fallback).
+    await withTrustedSystemPythonCandidatesForTest([cltStub], async () => {
+      const store = new BoardStore(boardsFolder, { agentProgram: "fake", model: "m" }, appDataFolder);
+      const created = await store.createBoard({ name: "Clean Mac Board", sourcePaths: [sourceFile], interestLine: "" });
+      assert.deepEqual(created.sourceNames, ["sample.txt"]);
+
+      const added = await store.addSources(created.id, [sourceFile]);
+      assert.deepEqual(added, ["sample 2.txt"]);
+
+      const downloaded = await store.addDownloadedSource(created.id, "downloaded.txt", Buffer.from("hello\n", "utf8"));
+      assert.equal(downloaded, "downloaded.txt");
+
+      await store.removeSource(created.id, "sample 2.txt");
+      const boardFolder = path.join(boardsFolder, created.id);
+      assert.equal(existsSync(path.join(boardFolder, SOURCES_FOLDER, "sample 2.txt")), false);
+      assert.equal(existsSync(path.join(boardFolder, SOURCES_FOLDER, "sample.txt")), true);
+
+      // Even with a read-only nested directory inside work/, deleteBoard cleans up cleanly via Node.js fallback.
+      const roDir = path.join(boardFolder, "work", "readonly-sub");
+      await mkdir(roDir, { recursive: true });
+      await writeFile(path.join(roDir, "item.txt"), "locked\n");
+      await chmod(roDir, 0o500);
+
+      await store.deleteBoard(created.id);
+      assert.equal(existsSync(boardFolder), false);
+    });
+  });
+
+  test("migrating a legacy board folder honors withdraw-thumbs-up in scanInteractionLogFile", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "deep-dive-withdraw-migrate-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const boardsFolder = path.join(root, "boards");
+    const appDataFolder = path.join(root, "data");
+    const boardId = "Legacy Thumbs";
+    const boardFolder = path.join(boardsFolder, boardId);
+    await Promise.all([
+      mkdir(path.join(boardFolder, CARDS_FOLDER), { recursive: true }),
+      mkdir(path.join(boardFolder, SOURCES_FOLDER), { recursive: true }),
+      mkdir(appDataFolder, { recursive: true }),
+    ]);
+    await writeFile(path.join(boardFolder, BOARD_FILE), JSON.stringify({ name: boardId, createdAt: "2026-12-01T00:00:00.000Z" }));
+
+    for (const card of [makeInsightCard("card-withdrawn", "Withdrawn"), makeInsightCard("card-kept", "Kept")]) {
+      await writeFile(path.join(boardFolder, CARDS_FOLDER, `${card.id}.html`), card.html);
+      await writeFile(path.join(boardFolder, CARDS_FOLDER, `${card.id}.json`), JSON.stringify(card.record, null, 2) + "\n");
+    }
+    await writeFile(
+      path.join(boardFolder, INTERACTION_LOG_FILE),
+      [
+        JSON.stringify({ time: "2026-12-01T00:00:01Z", action: "thumbs-up", cardId: "card-withdrawn" }),
+        JSON.stringify({ time: "2026-12-01T00:00:02Z", action: "thumbs-up", cardId: "card-kept" }),
+        JSON.stringify({ time: "2026-12-01T00:00:03Z", action: "withdraw-thumbs-up", cardId: "card-withdrawn" }),
+      ].join("\n") + "\n",
+    );
+
+    const store = new BoardStore(boardsFolder, { agentProgram: "fake", model: "m" }, appDataFolder);
+    const report = await store.readBoard(boardId, null);
+    assert.equal(report.cards.find((c) => c.id === "card-withdrawn")?.thumbsUp, false);
+    assert.equal(report.cards.find((c) => c.id === "card-kept")?.thumbsUp, true);
+  });
+
+  test("removeSource prunes matching NFC/NFD source names from last-finished-run.json so re-added replacement files are detected as new", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "deep-dive-prune-last-run-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const boardsFolder = path.join(root, "boards");
+    const appDataFolder = path.join(root, "data");
+    const fileA = path.join(root, "Mu\u0308ller.txt");
+    const fileB = path.join(root, "keep.txt");
+    await Promise.all([mkdir(boardsFolder), mkdir(appDataFolder)]);
+    await writeFile(fileA, "original version\n");
+    await writeFile(fileB, "kept source\n");
+
+    const store = new BoardStore(boardsFolder, { agentProgram: "fake", model: "m" }, appDataFolder);
+    const created = await store.createBoard({ name: "Prune Sources", sourcePaths: [fileA, fileB], interestLine: "" });
+    const boardFolder = path.join(boardsFolder, created.id);
+    const initialAtStart = await readBoardAtRunStart(boardFolder, appDataFolder);
+    await writeLastFinishedRun(boardFolder, initialAtStart, appDataFolder);
+
+    // Remove using NFC form even if disk/last-finished-run stored NFD (or vice versa).
+    await store.removeSource(created.id, "Müller.txt");
+
+    const afterRemovePrivate = await readLastFinishedRun(boardFolder, appDataFolder);
+    assert.deepEqual(afterRemovePrivate?.sources, ["keep.txt"]);
+    const mirrorRaw = JSON.parse(await readFile(path.join(boardFolder, LAST_FINISHED_RUN_FILE), "utf8")) as { sources: string[] };
+    assert.deepEqual(mirrorRaw.sources, ["keep.txt"]);
+
+    // Re-add a replacement file with the same filename -> next run instruction must report it as newly added!
+    const readdedName = await store.addDownloadedSource(created.id, "Müller.txt", Buffer.from("replacement version\n", "utf8"));
+    const nextStart = await readBoardAtRunStart(boardFolder, appDataFolder);
+    const nextLastFinished = await readLastFinishedRun(boardFolder, appDataFolder);
+    const instruction = createRunInstruction(
+      "fake",
+      "m",
+      new Date("2026-12-10T12:00:00Z"),
+      nextStart,
+      nextLastFinished,
+      "run-logs/next.jsonl",
+    );
+    assert.ok(
+      instruction.includes(`These sources in sources/ were added since the last finished run started: ${JSON.stringify(readdedName)}.`),
+      `expected re-added source to be flagged as new:\n${instruction}`,
+    );
   });
 });

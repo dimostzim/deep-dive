@@ -54,6 +54,7 @@ const MIN_AUTO_HTML_TEXT_CHARS = 120;
 const MIN_AUTO_PLAIN_TEXT_CHARS = 80;
 const MIN_EXPLICIT_SNAPSHOT_CHARS = 20;
 const MAX_SNAPSHOT_STEM_CHARS = 100;
+const MAX_DOWNLOAD_FILE_NAME_BYTES = 200;
 const MAX_SNAPSHOT_TITLE_CHARS = 200;
 const MAX_SNAPSHOT_URL_CHARS = 1024;
 const TRUNCATION_NOTE = "\n\n[Truncated to size limit]\n";
@@ -1174,7 +1175,7 @@ function choosePdfFileName(contentDisposition: string | null, finalUrl: URL, fal
     const sanitized = sanitizePdfFileName(decoded);
     if (sanitized !== undefined) return sanitized;
   }
-  return `${sanitizeStem(fallbackStem) || "paper"}.pdf`;
+  return sanitizePdfFileName(fallbackStem) ?? "paper.pdf";
 }
 
 function chooseWebSnapshotFileName(
@@ -1232,19 +1233,22 @@ function sanitizePdfFileName(raw: string): string | undefined {
   // Keep only the last path component so no directory separators or traversal segments survive.
   const base = raw.replace(BIDI_CONTROL_PATTERN, "").replace(/\\/g, "/").split("/").at(-1) ?? "";
   const withoutExtension = base.replace(/\.pdf$/i, "");
-  const stem = sanitizeStem(withoutExtension);
+  const maxStemBytes = MAX_DOWNLOAD_FILE_NAME_BYTES - Buffer.byteLength(".pdf", "utf8");
+  const stem = sliceUtf8Prefix(Buffer.from(sanitizeStem(withoutExtension), "utf8"), maxStemBytes).replace(/[-.\s]+$/, "");
   return stem === "" ? undefined : `${stem}.pdf`;
 }
 
 function sanitizeMarkdownFileName(raw: string): string | undefined {
   const base = raw.replace(BIDI_CONTROL_PATTERN, "").replace(/\\/g, "/").split("/").at(-1) ?? "";
   const withoutExtension = base.replace(/\.(?:html?|xhtml|md|markdown|txt)$/i, "");
-  const stem = sanitizeStem(withoutExtension)
-    .replace(/\s+/g, "-")
-    .replace(/-+/g, "-")
-    .slice(0, MAX_SNAPSHOT_STEM_CHARS)
+  const maxStemBytes = MAX_DOWNLOAD_FILE_NAME_BYTES - Buffer.byteLength(".md", "utf8");
+  const compact = sanitizeStem(withoutExtension).replace(/\s+/g, "-").replace(/-+/g, "-");
+  const stem = sliceUtf8Prefix(
+    Buffer.from(Array.from(compact).slice(0, MAX_SNAPSHOT_STEM_CHARS).join(""), "utf8"),
+    maxStemBytes,
+  )
     .replace(/^[-.\s]+/, "")
-    .replace(/[.-]+$/, "");
+    .replace(/[-.\s]+$/, "");
   return stem === "" ? undefined : `${stem}.md`;
 }
 
@@ -1252,9 +1256,11 @@ function sanitizeStem(raw: string): string {
   return raw
     .replace(/[\x00-\x1f\x7f]/g, "")
     .replace(BIDI_CONTROL_PATTERN, "")
-    .replace(/[/:*?"<>|]/g, "-")
+    // Allow only Unicode letters/marks/numbers, spaces, dots, underscores, and hyphens (no shell metacharacters).
+    .replace(/[^\p{L}\p{N}\p{M} ._-]+/gu, "-")
+    .replace(/-+/g, "-")
     .replace(/^[-.\s]+/, "")
-    .replace(/[.\s]+$/, "");
+    .replace(/[-.\s]+$/, "");
 }
 
 function decodeSafely(text: string): string {

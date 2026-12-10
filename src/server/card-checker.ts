@@ -108,8 +108,9 @@ const FORBIDDEN_USER_CARD_TAGS = new Set([
   "audio",
   "video",
 ]);
-const USER_CARD_URL_ATTRS = new Set(["src", "href", "xlink:href", "action", "formaction", "poster", "data", "srcset", "background"]);
-const USER_CARD_CSS_URL_ATTRS = new Set(["fill", "stroke", "clip-path", "mask", "filter", "marker-start", "marker-mid", "marker-end"]);
+const FORBIDDEN_USER_CARD_ATTRS = new Set(["ping", "cursor"]);
+const USER_CARD_URL_ATTRS = new Set(["src", "href", "xlink:href", "action", "formaction", "poster", "data", "srcset", "background", "ping"]);
+const USER_CARD_CSS_URL_ATTRS = new Set(["fill", "stroke", "clip-path", "mask", "filter", "marker-start", "marker-mid", "marker-end", "cursor"]);
 const SAFE_FRAGMENT_REF = /^#[^\s"'()<>\\]+$/;
 const IMAGE_SET_PATTERN = /(?:^|[^a-z0-9_-])(?:-[a-z]+-)?image-set\s*\(/i;
 const FILTER_PRIMITIVE_TAG = /^fe[a-z]/;
@@ -1354,8 +1355,12 @@ function findAgentCardSafetyProblem(root: DefaultTreeAdapterTypes.ParentNode): s
       return "it contains a disallowed <script> inside <template>";
     }
     for (const attr of node.attrs) {
-      if (attr.name.toLowerCase().startsWith("on")) {
+      const name = attr.name.toLowerCase();
+      if (name.startsWith("on")) {
         return `it contains a disallowed inline event handler "${attr.name}"`;
+      }
+      if (name === "ping") {
+        return `it contains a disallowed attribute "${attr.name}"`;
       }
     }
     const nextInsideSvg = insideSvg || tag === "svg";
@@ -1400,6 +1405,9 @@ function findUserCardSafetyProblem(root: DefaultTreeAdapterTypes.ParentNode): st
       const value = attr.value.trim();
       if (name.startsWith("on")) {
         return `it is a user card with disallowed event handler "${attr.name}"`;
+      }
+      if (FORBIDDEN_USER_CARD_ATTRS.has(name)) {
+        return `it is a user card with disallowed attribute "${attr.name}"`;
       }
       if (name === "style") {
         const cssProblem = findUnsafeCssInUserCard(value);

@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { accessSync, constants, existsSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
+import { killGroup, signalProcess } from "../agent-programs/agent-process.ts";
 
 const LOGIN_SHELL_PATH_START = "__DEEP_DIVE_PATH_START__";
 const LOGIN_SHELL_PATH_END = "__DEEP_DIVE_PATH_END__";
@@ -169,12 +170,8 @@ function queryShellLoginPath(shell: string, env: NodeJS.ProcessEnv, timeoutMs: n
 
     const killChildGroup = (signal: NodeJS.Signals) => {
       if (groupPid === undefined) return;
-      try {
-        process.kill(-groupPid, signal);
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code !== "ESRCH" && code !== "EPERM") throw error;
-      }
+      killGroup(groupPid, signal);
+      signalProcess(groupPid, signal);
     };
 
     const finish = (result: string[] | undefined) => {
