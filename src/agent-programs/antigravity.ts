@@ -421,9 +421,6 @@ function createLineParser(boardFolder: string): LineParser {
         if (!isModeConfirmed) {
           return [{ kind: "end", outcome: "refused", reason: `${ANTIGRAVITY_NAME} worked before it reported its permission mode, so the run was refused.` }];
         }
-        if (message.step_update === undefined || message.step_update === null || typeof message.step_update !== "object") {
-          return [];
-        }
         if (message.step_update.step_type === "tool" && message.step_update.state === "ERROR") {
           const step: StepUpdate = message.step_update;
           const errorMessage = typeof step.tool_info?.error?.message === "string" ? step.tool_info.error.message : "";
@@ -436,12 +433,10 @@ function createLineParser(boardFolder: string): LineParser {
               },
             ];
           }
-          if (typeof step.tool_name === "string" && step.tool_name !== "") {
-            const description = describeToolCall(step.tool_name, step.tool_info?.parameters ?? {}, boardFolder)
-              .replace(/^\w+/, (verb) => verb.toLowerCase())
-              .replace(/^running: /, "running ");
-            lastFailedStep = { toolName: step.tool_name, description };
-          }
+          const description = describeToolCall(step.tool_name!, step.tool_info?.parameters ?? {}, boardFolder)
+            .replace(/^\w+/, (verb) => verb.toLowerCase())
+            .replace(/^running: /, "running ");
+          lastFailedStep = { toolName: step.tool_name!, description };
         }
         return describeStep(message.step_update, boardFolder, reportedToolSteps);
       case "result":
@@ -480,15 +475,10 @@ function describeResult(result: Result, lastFailedStep: { toolName: string; desc
 function describeStep(step: StepUpdate & { text?: string }, boardFolder: string, reportedToolSteps: Set<string>): OutputEvent[] {
   if (step.step_type === "agent_response") return step.state === "DONE" && step.text?.trim() ? [{ kind: "progress", message: oneLine(step.text) }] : [];
   const stepKey = `${step.conversation_id ?? ""}:${step.step_index}`;
-  if (typeof step.step_type === "string" && step.step_type.includes("subagent")) {
-    if (reportedToolSteps.has(stepKey)) return [];
-    reportedToolSteps.add(stepKey);
-    return [{ kind: "progress", message: "Running subagent" }];
-  }
   // A tool step is updated when it starts and again when it ends; it is reported once, as it starts.
-  if (step.step_type !== "tool" || typeof step.tool_name !== "string" || step.tool_name === "" || reportedToolSteps.has(stepKey)) return [];
+  if (step.step_type !== "tool" || reportedToolSteps.has(stepKey)) return [];
   reportedToolSteps.add(stepKey);
-  return [{ kind: "progress", message: describeToolCall(step.tool_name, step.tool_info?.parameters ?? {}, boardFolder) }];
+  return [{ kind: "progress", message: describeToolCall(step.tool_name!, step.tool_info?.parameters ?? {}, boardFolder) }];
 }
 
 /** A file in the board folder is named from the board folder, and any other file by its full path. */

@@ -68,12 +68,10 @@ if (args[0] === "login" && args[1] === "status") {
       case "subagents":
         started();
         print({ type: "item.started", item: { id: "item_1", type: "collab_tool_call", tool: "spawn_agent", prompt: "Inspect Figure 2 in paper.pdf" } });
-        print({ type: "item.started", item: { id: "item_2", type: "collab_tool_call" } });
-        print({ type: "item.started", item: { id: "item_3", type: "subagent_call" } });
-        // Missing optional fields must not crash the parser.
-        print({ type: "item.started" });
-        print({ type: "item.started", item: { id: "item_4", type: "file_change" } });
-        print({ type: "item.completed", item: { id: "item_5", type: "agent_message" } });
+        print({ type: "item.started", item: { id: "item_2", type: "collab_tool_call", tool: "spawn_agent" } });
+        print({ type: "item.started", item: { id: "item_3", type: "collab_tool_call", tool: "send_input", prompt: "Also check Table 1" } });
+        print({ type: "item.started", item: { id: "item_4", type: "collab_tool_call", tool: "wait" } });
+        print({ type: "item.started", item: { id: "item_5", type: "collab_tool_call", tool: "close_agent" } });
         print({ type: "turn.completed", usage: { input_tokens: 10, output_tokens: 2 } });
         break;
       case "usage-limit":

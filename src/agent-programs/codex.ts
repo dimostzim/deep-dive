@@ -41,10 +41,10 @@ interface CodexModel {
 }
 
 interface CodexItem {
-  type?: string;
+  type: string;
   text?: string;
   command?: string;
-  changes?: { path?: string }[];
+  changes?: { path: string }[];
   tool?: string;
   prompt?: string;
 }
@@ -223,11 +223,9 @@ function createLineParser(boardFolder: string, model: string): LineParser {
       case "thread.started":
         return [{ kind: "progress", message: `${CODEX_NAME} started with ${model}` }];
       case "item.started":
-        return item === undefined ? [] : describeStartedItem(item, boardFolder);
+        return describeStartedItem(item!, boardFolder);
       case "item.completed":
-        return item?.type === "agent_message" && typeof item.text === "string" && item.text.trim() !== ""
-          ? [{ kind: "progress", message: oneLine(item.text) }]
-          : [];
+        return item!.type === "agent_message" && item!.text!.trim() !== "" ? [{ kind: "progress", message: oneLine(item!.text) }] : [];
       // Such as "Reconnecting... waiting for network", which Codex repeats without ending the run.
       case "error":
         return [{ kind: "progress", message: `${CODEX_NAME}: ${oneLine(event.message)}` }];
@@ -254,32 +252,36 @@ function isCodexModel(value: unknown): value is CodexModel {
 }
 
 function describeStartedItem(item: CodexItem, boardFolder: string): { kind: "progress"; message: string }[] {
-  const itemType = typeof item.type === "string" ? item.type : "";
-  switch (itemType) {
+  switch (item.type) {
     case "command_execution":
-      return typeof item.command === "string" && item.command.trim() !== ""
-        ? [{ kind: "progress", message: `Running: ${oneLine(item.command)}` }]
-        : [];
-    case "file_change": {
-      const changedPaths = Array.isArray(item.changes)
-        ? item.changes.map((change) => (typeof change?.path === "string" ? path.relative(boardFolder, change.path) : "")).filter(Boolean)
-        : [];
-      return changedPaths.length > 0 ? [{ kind: "progress", message: `Writing ${changedPaths.join(", ")}` }] : [];
-    }
+      return [{ kind: "progress", message: `Running: ${oneLine(item.command)}` }];
+    case "file_change":
+      return [{ kind: "progress", message: `Writing ${item.changes!.map((change) => path.relative(boardFolder, change.path)).join(", ")}` }];
     // The query is filled in only when the search has completed.
     case "web_search":
       return [{ kind: "progress", message: "Searching the web" }];
     case "collab_tool_call":
-      return [{ kind: "progress", message: describeSubagentItem(item) }];
+      return describeCollabItem(item);
     default:
-      if (itemType.includes("subagent") || itemType.startsWith("collab_")) {
-        return [{ kind: "progress", message: describeSubagentItem(item) }];
-      }
       return [];
   }
 }
 
-function describeSubagentItem(item: CodexItem): string {
+function describeCollabItem(item: CodexItem): { kind: "progress"; message: string }[] {
   const prompt = typeof item.prompt === "string" ? oneLine(item.prompt, 120) : "";
-  return prompt !== "" ? `Running subagent: ${prompt}` : "Running subagent";
+  switch (item.tool) {
+    case "wait":
+    case "wait_agent":
+      return [{ kind: "progress", message: "Waiting for subagent" }];
+    case "close_agent":
+      return [];
+    case "send_input":
+    case "send_message":
+      return [{ kind: "progress", message: prompt !== "" ? `Messaging subagent: ${prompt}` : "Messaging subagent" }];
+    case "resume_agent":
+      return [{ kind: "progress", message: "Resuming subagent" }];
+    case "spawn_agent":
+    default:
+      return [{ kind: "progress", message: prompt !== "" ? `Running subagent: ${prompt}` : "Running subagent" }];
+  }
 }

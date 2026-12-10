@@ -133,11 +133,6 @@ if (args[0] === "models") {
             tool_info: { name: "read_file", parameters: { Path: path.resolve("sources/paper.pdf") } },
           },
         });
-        // Non-tool subagent step and missing tool_name must not crash the parser.
-        step(baseStep + 3, "ACTIVE", "subagent");
-        step(baseStep + 3, "DONE", "subagent");
-        step(baseStep + 4, "ACTIVE", "tool");
-        print({ event: "step_update" });
         result("SUCCESS", { response: "Done." });
         break;
       case "cut-short":

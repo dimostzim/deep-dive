@@ -361,7 +361,7 @@ function createLineParser(boardFolder: string): LineParser {
 }
 
 function describeToolCall(block: ContentBlock, boardFolder: string): string {
-  const input = block.input ?? {};
+  const input = block.input!;
   const filePath = typeof input.file_path === "string" ? path.relative(boardFolder, input.file_path) : undefined;
   if (block.name === "Read" && filePath !== undefined) return `Reading ${filePath}`;
   if ((block.name === "Write" || block.name === "Edit") && filePath !== undefined) return `Writing ${filePath}`;
