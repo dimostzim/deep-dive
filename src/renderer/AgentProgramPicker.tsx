@@ -1,11 +1,21 @@
 import { AlertCircle, Check, ChevronUp, Download, Loader2, LogIn } from "lucide-react";
-import { useEffect, useRef, useState, type FocusEvent, type FormEvent, type KeyboardEvent } from "react";
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type FocusEvent,
+  type FormEvent,
+  type KeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 import type { AgentModel } from "../agent-programs/agent-program.ts";
 import type {
   AgentProgramChoice,
   AgentProgramReport,
   AgentProgramSetupAction,
-  AgentProgramSetupPhase,
   AgentProgramSetupReport,
   BoardReport,
 } from "../shared/api.ts";
@@ -19,23 +29,43 @@ import {
   submitAgentProgramSetupCode,
   writeAgentProgramChoice,
 } from "./api.ts";
-
-function isActiveSetupPhase(phase: AgentProgramSetupPhase): boolean {
-  return phase === "running" || phase === "waiting-for-browser" || phase === "waiting-for-code" || phase === "verifying";
-}
+import {
+  AIM_GUARD_DELAY_MS,
+  HOVER_INTENT_DELAY_MS,
+  NARROW_LAYOUT_MEDIA_QUERY,
+  classifyProviderStatus,
+  computePopoverMaxHeight,
+  computePopoverShiftX,
+  describeChoice,
+  endSentence,
+  findChoiceProblem,
+  hasPointerMoved,
+  isActiveSetupPhase,
+  isPointerAimingAtPane,
+  isSameChoice,
+  resolveFocusedProvider,
+  selectEffortForModel,
+  type Point,
+  type RailOrientation,
+} from "./picker-state.ts";
 
 /**
- * The picker beside the prompt box: one small button that shows the agent program, the model and the effort
- * level the board's next run uses, and opens the list of them. An agent program that cannot be run now is
- * listed with the reason (and an Install or Sign in button when it is not installed or not signed in), and one
- * whose run can do more than the limits of a run allow with a note that says what. The list is read again each
- * time it opens, so that an agent program installed or signed in meanwhile shows. When the list opens, the focus
- * goes to the chosen model; the arrow keys move between the models, and Escape closes the list and returns the
- * focus to the button. Closing the picker cancels any install or sign-in in progress.
+ * The two-pane picker beside the prompt box: one compact trigger button that shows the agent program, the
+ * model and the effort level the board's next run uses, and opens a T3 Code-style split popover with providers
+ * on the left rail and the focused provider's models, effort selector, or inline Install / Sign in setup on
+ * the right pane. The list is refreshed via cached snapshot + SSE each time it opens, so an agent program
+ * installed or signed in meanwhile updates live. Closing the picker cancels any install or sign-in in progress.
  */
 export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport; onBoardSaved: (board: BoardReport) => void }) {
+  const idPrefix = useId();
   const [reports, setReports] = useState<AgentProgramReport[]>();
   const [isOpen, setIsOpen] = useState(false);
+  const [focusedProvider, setFocusedProvider] = useState<string>();
+  const [popoverShiftX, setPopoverShiftX] = useState(0);
+  const [popoverMaxHeight, setPopoverMaxHeight] = useState<number>();
+  const [isNarrowLayout, setIsNarrowLayout] = useState(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function" ? window.matchMedia(NARROW_LAYOUT_MEDIA_QUERY).matches : false,
+  );
   const [listingError, setListingError] = useState<string>();
   const [choiceError, setChoiceError] = useState<string>();
   const [pendingChoice, setPendingChoice] = useState<{ opId: number; choice: AgentProgramChoice }>();
@@ -47,6 +77,7 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
   const pickerElement = useRef<HTMLDivElement>(null);
   const buttonElement = useRef<HTMLButtonElement>(null);
   const listElement = useRef<HTMLDivElement>(null);
+  const activePaneElement = useRef<HTMLElement | null>(null);
   const streamsRef = useRef<Map<string, EventSource>>(new Map());
   const activeOpsRef = useRef<Map<string, string>>(new Map());
   // Incremented on close, unmount and pagehide so in-flight start/code/SSE callbacks cancel themselves instead of reviving state.
@@ -56,12 +87,54 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
   // Only the answer of the newest listing/revision is shown, as an older HTTP or SSE snapshot may arrive after a newer one.
   const newestListing = useRef(0);
   const latestRevision = useRef(0);
-  // Set when the list opens; the focus and the scroll go to the chosen model once the list holds models.
+  // Set when the list opens; the focus and the scroll go to the chosen model (or focused provider) once the list holds reports.
   const isFocusWaiting = useRef(false);
+  // Tracks whether keyboard focus belongs inside the picker so unmounting a focused control during live updates restores focus cleanly.
+  const hadFocusInsideRef = useRef(false);
+  // Tracks real pointer movement and hover-intent timer so stationary pointers ignore layout shifts and diagonal drags reach the right pane.
+  const lastPointerRef = useRef<Point | null>(null);
+  const railAnchorRef = useRef<Point | null>(null);
+  const hoverTimerRef = useRef<number | undefined>(undefined);
+  const pendingHoverProviderRef = useRef<string | undefined>(undefined);
+
   const choice = pendingChoice?.choice ?? board.agentProgramChoice;
   const chosenModel = reports?.find((report) => report.name === choice.agentProgram)?.models.find((model) => model.name === choice.model);
   const problem = findChoiceProblem(choice, reports);
   const isSetupActive = Object.values(setups).some((setup) => isActiveSetupPhase(setup.phase));
+  const effectiveFocusedName = resolveFocusedProvider(reports, focusedProvider, choice.agentProgram);
+  const railOrientation: RailOrientation = isNarrowLayout ? "horizontal" : "vertical";
+
+  function cancelHoverIntent() {
+    if (hoverTimerRef.current !== undefined) {
+      window.clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = undefined;
+    }
+    pendingHoverProviderRef.current = undefined;
+  }
+
+  function scheduleHoverSwitch(providerName: string, delayMs: number) {
+    if (isSetupActive) return;
+    if (providerName === effectiveFocusedName) {
+      cancelHoverIntent();
+      return;
+    }
+    cancelHoverIntent();
+    pendingHoverProviderRef.current = providerName;
+    hoverTimerRef.current = window.setTimeout(() => {
+      hoverTimerRef.current = undefined;
+      pendingHoverProviderRef.current = undefined;
+      setFocusedProvider(providerName);
+    }, delayMs);
+  }
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const media = window.matchMedia(NARROW_LAYOUT_MEDIA_QUERY);
+    setIsNarrowLayout(media.matches);
+    const onChange = (event: MediaQueryListEvent) => setIsNarrowLayout(event.matches);
+    media.addEventListener("change", onChange);
+    return () => media.removeEventListener("change", onChange);
+  }, []);
 
   useEffect(() => {
     setPendingChoice(undefined);
@@ -121,26 +194,40 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
     const onPageHide = () => cancelAllActiveSetups();
     window.addEventListener("pagehide", onPageHide);
     return () => {
+      cancelHoverIntent();
       window.removeEventListener("pagehide", onPageHide);
       cancelAllActiveSetups();
     };
   }, []);
 
   function open() {
+    cancelHoverIntent();
     isFocusWaiting.current = true;
+    hadFocusInsideRef.current = true;
+    railAnchorRef.current = null;
+    setFocusedProvider(undefined);
     setChoiceError(undefined);
     setIsOpen(true);
   }
 
   function close(isFocusReturned: boolean) {
+    cancelHoverIntent();
     cancelAllActiveSetups();
+    hadFocusInsideRef.current = false;
+    railAnchorRef.current = null;
     setSetups({});
     setCodeInputs({});
     setCodeErrors({});
     setSubmittingCode({});
+    setFocusedProvider(undefined);
+    setPopoverShiftX(0);
+    setPopoverMaxHeight(undefined);
     setIsOpen(false);
     if (isFocusReturned) buttonElement.current?.focus();
   }
+
+  const closeRef = useRef(close);
+  closeRef.current = close;
 
   useEffect(() => {
     if (!isOpen) return;
@@ -161,12 +248,22 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
     };
     readReports();
     const onPointerDown = (event: PointerEvent) => {
-      if (!pickerElement.current?.contains(event.target as Node)) close(false);
+      if (!pickerElement.current?.contains(event.target as Node)) closeRef.current(false);
+    };
+    // Capture-phase Escape ensures closing the picker works even if focus moved outside a nested control,
+    // and sets defaultPrevented so underlying views (e.g. an enlarged card) stay open.
+    const onWindowKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      event.preventDefault();
+      event.stopPropagation();
+      closeRef.current(true);
     };
     window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onWindowKeyDown, true);
     return () => {
       events.close();
       window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onWindowKeyDown, true);
     };
   }, [isOpen]);
 
@@ -174,46 +271,259 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
   // While an install or sign-in is active (including before the start request returns), switching to the browser must keep the picker open.
   useEffect(() => {
     if (!isOpen || isSetupActive) return;
-    const onWindowBlur = () => close(false);
+    const onWindowBlur = () => closeRef.current(false);
     window.addEventListener("blur", onWindowBlur);
     return () => {
       window.removeEventListener("blur", onWindowBlur);
     };
   }, [isOpen, isSetupActive]);
 
+  const label = describeChoice(choice, reports);
+
+  // Recalculate horizontal shift and vertical cap whenever the anchor, composer dock, or viewport moves/resizes while open.
+  useLayoutEffect(() => {
+    if (!isOpen) return;
+    const updatePosition = () => {
+      const anchor = pickerElement.current;
+      const popover = listElement.current;
+      if (anchor === null || popover === null) return;
+      const anchorRect = anchor.getBoundingClientRect();
+      const nextShiftX = computePopoverShiftX(anchorRect.left, popover.offsetWidth, window.innerWidth);
+      const nextMaxHeight = computePopoverMaxHeight(anchorRect.top);
+      setPopoverShiftX((current) => (current === nextShiftX ? current : nextShiftX));
+      setPopoverMaxHeight((current) => (current === nextMaxHeight ? current : nextMaxHeight));
+    };
+    updatePosition();
+
+    const anchor = pickerElement.current;
+    const popover = listElement.current;
+    const dock = anchor?.closest(".prompt-dock") ?? anchor?.parentElement ?? null;
+    const resizeObserver =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => {
+            updatePosition();
+          })
+        : undefined;
+    if (resizeObserver !== undefined) {
+      const observed = new Set<Element>();
+      for (const candidate of [anchor, popover, anchor?.parentElement ?? null, dock, document.documentElement]) {
+        if (candidate !== null && !observed.has(candidate)) {
+          observed.add(candidate);
+          resizeObserver.observe(candidate);
+        }
+      }
+    }
+
+    // Also catch style/class shifts on the anchor, siblings, or dock that change bounding rect without changing dimensions.
+    const mutationObserver =
+      typeof MutationObserver !== "undefined" && dock !== null
+        ? new MutationObserver((records) => {
+            const hasExternalMutation = records.some((record) => !popover?.contains(record.target));
+            if (hasExternalMutation) updatePosition();
+          })
+        : undefined;
+    if (mutationObserver !== undefined && dock !== null) {
+      mutationObserver.observe(dock, { attributes: true, attributeFilter: ["style", "class"], childList: true, subtree: true });
+      mutationObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["style", "class"] });
+      mutationObserver.observe(document.body, { attributes: true, attributeFilter: ["style", "class"] });
+    }
+
+    window.addEventListener("resize", updatePosition);
+    window.addEventListener("scroll", updatePosition, true);
+    return () => {
+      resizeObserver?.disconnect();
+      mutationObserver?.disconnect();
+      window.removeEventListener("resize", updatePosition);
+      window.removeEventListener("scroll", updatePosition, true);
+    };
+  }, [isOpen, label, reports, choiceError, problem]);
+
+  function listProviders(): HTMLButtonElement[] {
+    return [...(listElement.current?.querySelectorAll<HTMLButtonElement>(".picker-provider") ?? [])];
+  }
+
+  function listOptions(): HTMLButtonElement[] {
+    return [...(activePaneElement.current?.querySelectorAll<HTMLButtonElement>(".picker-option") ?? [])];
+  }
+
+  function focusActiveProvider() {
+    const providers = listProviders();
+    const target = providers.find((provider) => provider.getAttribute("aria-selected") === "true") ?? providers[0];
+    target?.focus({ preventScroll: true });
+  }
+
+  function focusRightPane() {
+    const options = listOptions();
+    const target = options.find((option) => option.getAttribute("aria-pressed") === "true") ?? options[0];
+    if (target !== undefined) {
+      target.focus({ preventScroll: true });
+      target.scrollIntoView({ block: "nearest" });
+      return;
+    }
+    const fallback = activePaneElement.current?.querySelector<HTMLElement>(
+      "input:not(:disabled), button:not(:disabled)",
+    );
+    if (fallback !== null && fallback !== undefined) {
+      fallback.focus({ preventScroll: true });
+      return;
+    }
+    focusActiveProvider();
+  }
+
   useEffect(() => {
     if (!isOpen || !isFocusWaiting.current || reports === undefined) return;
     isFocusWaiting.current = false;
     const options = listOptions();
-    const target = options.find((option) => option.getAttribute("aria-pressed") === "true") ?? options[0];
+    const target =
+      options.find((option) => option.getAttribute("aria-pressed") === "true") ??
+      options[0] ??
+      listProviders().find((provider) => provider.getAttribute("aria-selected") === "true") ??
+      listProviders()[0];
     target?.focus({ preventScroll: true });
     target?.scrollIntoView({ block: "nearest" });
   }, [isOpen, reports]);
 
-  function listOptions(): HTMLButtonElement[] {
-    return [...(listElement.current?.querySelectorAll<HTMLButtonElement>(".picker-option") ?? [])];
+  // If a live SSE snapshot or setup phase transition unmounts the focused element (model option or code input),
+  // restore focus to a surviving control inside the picker instead of letting focus drop to document.body.
+  useLayoutEffect(() => {
+    if (!isOpen || isFocusWaiting.current || !hadFocusInsideRef.current) return;
+    const picker = pickerElement.current;
+    if (picker === null) return;
+    const active = document.activeElement;
+    if (active !== null && picker.contains(active)) return;
+    const pane = activePaneElement.current;
+    const surviving =
+      pane?.querySelector<HTMLElement>("input:not(:disabled)") ??
+      listOptions().find((option) => option.getAttribute("aria-pressed") === "true") ??
+      listOptions()[0] ??
+      pane?.querySelector<HTMLElement>("button:not(:disabled)") ??
+      listProviders().find((provider) => provider.getAttribute("aria-selected") === "true") ??
+      listProviders()[0] ??
+      listElement.current;
+    surviving?.focus({ preventScroll: true });
+  }, [isOpen, reports, setups, effectiveFocusedName]);
+
+  function onFocusCapture() {
+    if (isOpen) hadFocusInsideRef.current = true;
   }
 
   function onKeyDown(event: KeyboardEvent) {
-    if (event.key === "Escape" && isOpen) {
-      event.preventDefault();
-      close(true);
+    if (!isOpen) return;
+    if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) return;
+
+    const activeElement = document.activeElement;
+    const providers = listProviders();
+    const providerIndex = providers.indexOf(activeElement as HTMLButtonElement);
+    if (providerIndex !== -1) {
+      const nextKey = isNarrowLayout ? "ArrowRight" : "ArrowDown";
+      const prevKey = isNarrowLayout ? "ArrowLeft" : "ArrowUp";
+      const enterPaneKey = isNarrowLayout ? "ArrowDown" : "ArrowRight";
+      if (event.key === nextKey || event.key === prevKey || event.key === "Home" || event.key === "End") {
+        event.preventDefault();
+        cancelHoverIntent();
+        const nextIndex =
+          event.key === "Home"
+            ? 0
+            : event.key === "End"
+              ? providers.length - 1
+              : Math.min(Math.max(providerIndex + (event.key === nextKey ? 1 : -1), 0), providers.length - 1);
+        const nextProvider = providers[nextIndex];
+        const nextName = nextProvider?.dataset.provider;
+        if (nextName !== undefined) setFocusedProvider(nextName);
+        nextProvider?.focus();
+        return;
+      }
+      if (event.key === enterPaneKey) {
+        event.preventDefault();
+        focusRightPane();
+        return;
+      }
       return;
     }
-    if (!isOpen || (event.key !== "ArrowDown" && event.key !== "ArrowUp")) return;
-    if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) return;
-    event.preventDefault();
+
     const options = listOptions();
-    const index = options.indexOf(document.activeElement as HTMLButtonElement);
-    const step = event.key === "ArrowDown" ? 1 : -1;
-    const nextIndex = index === -1 ? (step === 1 ? 0 : options.length - 1) : Math.min(Math.max(index + step, 0), options.length - 1);
-    options[nextIndex]?.focus();
+    const optionIndex = options.indexOf(activeElement as HTMLButtonElement);
+    if (optionIndex !== -1) {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Home" || event.key === "End") {
+        event.preventDefault();
+        if (isNarrowLayout && event.key === "ArrowUp" && optionIndex === 0) {
+          focusActiveProvider();
+          return;
+        }
+        const nextIndex =
+          event.key === "Home"
+            ? 0
+            : event.key === "End"
+              ? options.length - 1
+              : Math.min(Math.max(optionIndex + (event.key === "ArrowDown" ? 1 : -1), 0), options.length - 1);
+        options[nextIndex]?.focus();
+        return;
+      }
+      if (!isNarrowLayout && event.key === "ArrowLeft") {
+        event.preventDefault();
+        focusActiveProvider();
+        return;
+      }
+      return;
+    }
+
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const target =
+        options.length > 0
+          ? options[event.key === "ArrowDown" ? 0 : options.length - 1]
+          : providers.find((provider) => provider.getAttribute("aria-selected") === "true") ?? providers[0];
+      target?.focus();
+    }
   }
 
   // The list closes when Tab moves focus to another control outside the picker.
   function onBlur(event: FocusEvent) {
     const next = event.relatedTarget as Node | null;
     if (isOpen && next !== null && !pickerElement.current?.contains(next)) close(false);
+  }
+
+  function handleProviderPointerEnter(event: ReactPointerEvent<HTMLButtonElement>, providerName: string) {
+    if (event.pointerType === "touch") return;
+    const current: Point = { x: event.clientX, y: event.clientY };
+    const previous = lastPointerRef.current;
+    if (!hasPointerMoved(previous, current)) return;
+    lastPointerRef.current = current;
+    if (isSetupActive) return;
+    if (providerName === effectiveFocusedName) {
+      railAnchorRef.current = current;
+      cancelHoverIntent();
+      return;
+    }
+    const origin = railAnchorRef.current ?? previous;
+    const paneRect = activePaneElement.current?.getBoundingClientRect();
+    const isAiming =
+      origin !== null && paneRect !== undefined && isPointerAimingAtPane(origin, current, paneRect, railOrientation);
+    scheduleHoverSwitch(providerName, isAiming ? AIM_GUARD_DELAY_MS : HOVER_INTENT_DELAY_MS);
+  }
+
+  function handleProviderPointerMove(event: ReactPointerEvent<HTMLButtonElement>, providerName: string) {
+    if (event.pointerType === "touch") return;
+    const current: Point = { x: event.clientX, y: event.clientY };
+    const previous = lastPointerRef.current;
+    if (!hasPointerMoved(previous, current)) return;
+    lastPointerRef.current = current;
+    if (isSetupActive) return;
+    if (providerName === effectiveFocusedName) {
+      railAnchorRef.current = current;
+      cancelHoverIntent();
+      return;
+    }
+    const paneRect = activePaneElement.current?.getBoundingClientRect();
+    const isStepAiming =
+      previous !== null && paneRect !== undefined && isPointerAimingAtPane(previous, current, paneRect, railOrientation);
+    if (isStepAiming) {
+      scheduleHoverSwitch(providerName, AIM_GUARD_DELAY_MS);
+      return;
+    }
+    if (pendingHoverProviderRef.current !== providerName) {
+      scheduleHoverSwitch(providerName, HOVER_INTENT_DELAY_MS);
+    }
   }
 
   async function choose(nextChoice: AgentProgramChoice) {
@@ -234,9 +544,8 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
     }
   }
 
-  /** The current effort level when the model offers it, else the agent program's default effort level, else its lowest. */
   function chooseModel(report: AgentProgramReport, model: AgentModel) {
-    const effort = [choice.effort, report.defaultChoice.effort].find((level) => level !== undefined && model.efforts.includes(level)) ?? model.efforts[0];
+    const effort = selectEffortForModel(choice.effort, report, model);
     void choose({ agentProgram: report.name, model: model.name, ...(effort === undefined ? {} : { effort }) });
   }
 
@@ -251,6 +560,7 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
   }
 
   async function beginSetup(agentProgram: string, action: AgentProgramSetupAction) {
+    cancelHoverIntent();
     listElement.current?.focus({ preventScroll: true });
     closeStream(agentProgram);
     const session = pickerSessionRef.current;
@@ -447,18 +757,25 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
     }
   }
 
-  const label = describeChoice(choice, reports);
   const runChoice = board.run?.agentProgramChoice ?? null;
   const isRunChoiceOther = runChoice !== null && !isSameChoice(runChoice, choice);
-  // The arrow keys move between the models, so only one of them is a Tab stop: the chosen one, else the first.
-  const firstModels = reports?.find((report) => report.models.length > 0);
-  const isTabStop = (report: AgentProgramReport, model: AgentModel, isChosen: boolean) =>
-    chosenModel === undefined ? report === firstModels && model === report.models[0] : isChosen;
+  const popoverStyle: CSSProperties | undefined =
+    popoverShiftX !== 0 || popoverMaxHeight !== undefined
+      ? {
+          ...(popoverShiftX === 0 ? {} : { left: `${popoverShiftX}px` }),
+          ...(popoverMaxHeight === undefined ? {} : { maxHeight: `${popoverMaxHeight}px` }),
+        }
+      : undefined;
+
   return (
-    <div className="picker" ref={pickerElement} onKeyDown={onKeyDown} onBlur={onBlur}>
+    <div className="picker" ref={pickerElement} onKeyDown={onKeyDown} onBlur={onBlur} onFocus={onFocusCapture}>
       <button
         ref={buttonElement}
+        type="button"
         className={isOpen ? "picker-button active" : "picker-button"}
+        onPointerDown={(event) => {
+          if (event.pointerType !== "touch") lastPointerRef.current = { x: event.clientX, y: event.clientY };
+        }}
         onClick={() => (isOpen ? close(false) : open())}
         aria-haspopup="dialog"
         aria-expanded={isOpen}
@@ -471,163 +788,267 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
       </button>
       {isOpen && (
         // Focusable, so that a click on its text keeps the focus inside the picker.
-        <div ref={listElement} className="picker-list" role="dialog" aria-label="Agent program, model and effort" tabIndex={-1}>
-          {problem !== undefined && <p className="error">The next run cannot start: {endSentence(problem)}</p>}
-          {reports === undefined && listingError === undefined && <p className="muted">Looking for the agent programs…</p>}
-          {listingError !== undefined && <p className="error">{listingError}</p>}
-          <div className="picker-models">
-            {reports?.map((report) => {
-              const setup = setups[report.name];
-              const isRunningHere = setup !== undefined && isActiveSetupPhase(setup.phase);
-              return (
-                <section key={report.name} aria-label={report.name}>
-                  <div className="picker-section-header">
-                    <h3>{report.name}</h3>
-                    {report.unavailableReason === null && <span className="picker-badge picker-badge--ready">Ready</span>}
-                  </div>
-                  {report.limitNote !== null && <p className="picker-note">{report.limitNote}</p>}
-                  {report.unavailableReason !== null ? (
-                    <div className="picker-unavailable-block">
-                      <p className="picker-unavailable">Unavailable: {report.unavailableReason}</p>
-                      {isRunningHere ? (
-                        <div className="picker-setup" aria-live="polite">
-                          <div className="picker-setup-status">
-                            <Loader2 size={13} strokeWidth={2} className="spin picker-spinner" aria-hidden="true" />
-                            <span>{setup.message}</span>
-                          </div>
-                          {setup.phase === "waiting-for-code" && (
-                            <form className="picker-code-form" onSubmit={(event) => void submitCode(event, report.name)}>
-                              <input
-                                type="password"
-                                autoComplete="off"
-                                spellCheck={false}
-                                autoFocus
-                                placeholder="Paste code…"
-                                aria-label={`Sign-in code for ${report.name}`}
-                                value={codeInputs[report.name] ?? ""}
-                                onChange={(event) => setCodeInputs((current) => ({ ...current, [report.name]: event.target.value }))}
-                                disabled={submittingCode[report.name]}
-                              />
-                              <button type="submit" className="picker-action" disabled={submittingCode[report.name]}>
-                                Submit
-                              </button>
-                            </form>
+        <div
+          ref={listElement}
+          className="picker-list"
+          role="dialog"
+          aria-label="Agent program, model and effort"
+          tabIndex={-1}
+          style={popoverStyle}
+          onPointerMove={(event) => {
+            if (event.pointerType !== "touch") lastPointerRef.current = { x: event.clientX, y: event.clientY };
+          }}
+        >
+          {problem !== undefined && <p className="picker-banner error">The next run cannot start: {endSentence(problem)}</p>}
+          {listingError !== undefined && <p className="picker-banner error">{listingError}</p>}
+          {reports === undefined ? (
+            listingError === undefined && <p className="picker-loading muted">Looking for the agent programs…</p>
+          ) : (
+            <div className="picker-split">
+              <div
+                className="picker-rail"
+                role="tablist"
+                aria-label="Agent programs"
+                aria-orientation={railOrientation}
+                onPointerLeave={cancelHoverIntent}
+              >
+                {reports.map((report, index) => {
+                  const status = classifyProviderStatus(report);
+                  const setup = setups[report.name];
+                  const isRunningHere = setup !== undefined && isActiveSetupPhase(setup.phase);
+                  const isFocused = report.name === effectiveFocusedName;
+                  const isActiveChoice = report.name === choice.agentProgram;
+                  const railStatusText = isRunningHere
+                    ? setup.action === "install"
+                      ? "Installing…"
+                      : "Signing in…"
+                    : status.kind === "ready" && isActiveChoice
+                      ? "Active"
+                      : status.label;
+                  const classes = ["picker-provider"];
+                  if (isFocused) classes.push("focused");
+                  if (isActiveChoice) classes.push("active-choice");
+                  if (status.kind !== "ready") classes.push("unavailable");
+                  return (
+                    <button
+                      key={report.name}
+                      type="button"
+                      role="tab"
+                      id={`${idPrefix}-tab-${index}`}
+                      aria-selected={isFocused}
+                      aria-controls={`${idPrefix}-panel-${index}`}
+                      tabIndex={isFocused ? 0 : -1}
+                      data-provider={report.name}
+                      className={classes.join(" ")}
+                      onClick={() => {
+                        cancelHoverIntent();
+                        setFocusedProvider(report.name);
+                      }}
+                      onPointerEnter={(event) => handleProviderPointerEnter(event, report.name)}
+                      onPointerMove={(event) => handleProviderPointerMove(event, report.name)}
+                    >
+                      <span className="picker-provider-indicator" aria-hidden="true" />
+                      <span className="picker-provider-main">
+                        <span className="picker-provider-top">
+                          {isRunningHere ? (
+                            <Loader2 size={11} strokeWidth={2.2} className="spin picker-spinner" aria-hidden="true" />
+                          ) : (
+                            <span className={`picker-status-dot picker-status-dot--${status.kind}`} aria-hidden="true" />
                           )}
-                          {codeErrors[report.name] !== undefined && <p className="picker-setup-error">{codeErrors[report.name]}</p>}
-                          <div className="picker-setup-actions">
-                            <button type="button" className="picker-action" onClick={() => void cancelSetup(report.name)}>
-                              Cancel
-                            </button>
-                          </div>
-                        </div>
-                      ) : (
-                        <>
-                          {setup?.phase === "failed" && (
-                            <div className="picker-setup-failure" role="alert">
-                              <p className="picker-setup-error">{setup.message}</p>
-                              {setup.manualCommand !== null && (
-                                <div className="picker-manual-command">
-                                  <span className="muted">Run by hand:</span>
-                                  <code>{setup.manualCommand}</code>
+                          <span className="picker-provider-name">{report.name}</span>
+                        </span>
+                        <span
+                          className={
+                            isActiveChoice && status.kind === "ready" && !isRunningHere
+                              ? "picker-provider-status is-active"
+                              : "picker-provider-status"
+                          }
+                        >
+                          {railStatusText}
+                        </span>
+                      </span>
+                      {isActiveChoice && <Check size={12} strokeWidth={2.2} className="picker-provider-check" aria-hidden="true" />}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {reports.map((report, index) => {
+                const isFocused = report.name === effectiveFocusedName;
+                const panelId = `${idPrefix}-panel-${index}`;
+                const tabId = `${idPrefix}-tab-${index}`;
+                if (!isFocused) {
+                  return (
+                    <section
+                      key={report.name}
+                      className="picker-pane"
+                      role="tabpanel"
+                      id={panelId}
+                      aria-labelledby={tabId}
+                      aria-label={report.name}
+                      hidden
+                    />
+                  );
+                }
+                const status = classifyProviderStatus(report);
+                const setup = setups[report.name];
+                const isRunningHere = setup !== undefined && isActiveSetupPhase(setup.phase);
+                const isActiveProvider = report.name === choice.agentProgram;
+                const hasChosenModel = isActiveProvider && chosenModel !== undefined;
+                return (
+                  <section
+                    key={report.name}
+                    ref={(node) => {
+                      activePaneElement.current = node;
+                    }}
+                    className="picker-pane"
+                    role="tabpanel"
+                    id={panelId}
+                    aria-labelledby={tabId}
+                    aria-label={report.name}
+                    onPointerEnter={cancelHoverIntent}
+                  >
+                    <header className="picker-pane-header">
+                      <h3>{report.name}</h3>
+                      <span className={`picker-badge picker-badge--${status.kind}`}>{status.label}</span>
+                    </header>
+                    {report.limitNote !== null && <p className="picker-note">{report.limitNote}</p>}
+                    <div className="picker-pane-body">
+                      {report.unavailableReason !== null ? (
+                        <div className="picker-unavailable-block">
+                          <p className="picker-unavailable">Unavailable: {report.unavailableReason}</p>
+                          {isRunningHere ? (
+                            <div className="picker-setup" aria-live="polite">
+                              <div className="picker-setup-status">
+                                <Loader2 size={13} strokeWidth={2} className="spin picker-spinner" aria-hidden="true" />
+                                <span>{setup.message}</span>
+                              </div>
+                              {setup.phase === "waiting-for-code" && (
+                                <form className="picker-code-form" onSubmit={(event) => void submitCode(event, report.name)}>
+                                  <input
+                                    type="password"
+                                    autoComplete="off"
+                                    spellCheck={false}
+                                    autoFocus
+                                    placeholder="Paste code…"
+                                    aria-label={`Sign-in code for ${report.name}`}
+                                    value={codeInputs[report.name] ?? ""}
+                                    onChange={(event) =>
+                                      setCodeInputs((current) => ({ ...current, [report.name]: event.target.value }))
+                                    }
+                                    disabled={submittingCode[report.name]}
+                                  />
+                                  <button type="submit" className="picker-action" disabled={submittingCode[report.name]}>
+                                    Submit
+                                  </button>
+                                </form>
+                              )}
+                              {codeErrors[report.name] !== undefined && (
+                                <p className="picker-setup-error">{codeErrors[report.name]}</p>
+                              )}
+                              <div className="picker-setup-actions">
+                                <button type="button" className="picker-action" onClick={() => void cancelSetup(report.name)}>
+                                  Cancel
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <>
+                              {setup?.phase === "failed" && (
+                                <div className="picker-setup-failure" role="alert">
+                                  <p className="picker-setup-error">{setup.message}</p>
+                                  {setup.manualCommand !== null && (
+                                    <div className="picker-manual-command">
+                                      <span className="muted">Run by hand:</span>
+                                      <code>{setup.manualCommand}</code>
+                                    </div>
+                                  )}
                                 </div>
                               )}
-                            </div>
+                              {report.setupAction !== null && (
+                                <div className="picker-setup-actions">
+                                  <button
+                                    type="button"
+                                    className="picker-action picker-action--primary"
+                                    onClick={() => void beginSetup(report.name, report.setupAction!)}
+                                  >
+                                    {report.setupAction === "install" ? (
+                                      <Download size={12} strokeWidth={1.9} aria-hidden="true" />
+                                    ) : (
+                                      <LogIn size={12} strokeWidth={1.9} aria-hidden="true" />
+                                    )}
+                                    <span>{report.setupAction === "install" ? "Install" : "Sign in"}</span>
+                                  </button>
+                                </div>
+                              )}
+                            </>
                           )}
-                          {report.setupAction !== null && (
-                            <div className="picker-setup-actions">
-                              <button
-                                type="button"
-                                className="picker-action"
-                                onClick={() => void beginSetup(report.name, report.setupAction!)}
-                              >
-                                {report.setupAction === "install" ? (
-                                  <Download size={12} strokeWidth={1.9} aria-hidden="true" />
-                                ) : (
-                                  <LogIn size={12} strokeWidth={1.9} aria-hidden="true" />
-                                )}
-                                <span>{report.setupAction === "install" ? "Install" : "Sign in"}</span>
-                              </button>
-                            </div>
-                          )}
-                        </>
+                        </div>
+                      ) : report.models.length === 0 ? (
+                        <p className="picker-empty muted">No models listed.</p>
+                      ) : (
+                        <ul className="picker-model-list">
+                          {report.models.map((model, modelIndex) => {
+                            const isChosen = isActiveProvider && model.name === choice.model;
+                            const isTabStop = hasChosenModel ? isChosen : modelIndex === 0;
+                            return (
+                              <li key={model.name}>
+                                <button
+                                  type="button"
+                                  aria-pressed={isChosen}
+                                  tabIndex={isTabStop ? 0 : -1}
+                                  className={isChosen ? "picker-option chosen" : "picker-option"}
+                                  onClick={() => chooseModel(report, model)}
+                                >
+                                  <span className="picker-option-name">{model.displayName}</span>
+                                  {isChosen && <Check size={14} strokeWidth={2.1} aria-hidden="true" />}
+                                </button>
+                              </li>
+                            );
+                          })}
+                        </ul>
                       )}
                     </div>
-                  ) : (
-                    <ul>
-                      {report.models.map((model) => {
-                        const isChosen = report.name === choice.agentProgram && model.name === choice.model;
-                        return (
-                          <li key={model.name}>
-                            <button
-                              aria-pressed={isChosen}
-                              tabIndex={isTabStop(report, model, isChosen) ? 0 : -1}
-                              className={isChosen ? "picker-option chosen" : "picker-option"}
-                              onClick={() => chooseModel(report, model)}
-                            >
-                              <span>{model.displayName}</span>
-                              {isChosen && <Check size={14} strokeWidth={2.1} aria-hidden="true" />}
-                            </button>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  )}
-                </section>
-              );
-            })}
-          </div>
-          {chosenModel !== undefined && (
-            <footer>
-              <span className="muted">Effort</span>
-              {chosenModel.efforts.length === 0 ? (
-                <span className="muted">none for this model</span>
-              ) : (
-                <div className="picker-efforts">
-                  {chosenModel.efforts.map((effort) => (
-                    <button key={effort} aria-pressed={effort === choice.effort} onClick={() => void choose({ ...choice, effort })}>
-                      {effort}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </footer>
+                    {report.unavailableReason === null && (
+                      <footer className="picker-pane-footer">
+                        {hasChosenModel ? (
+                          <>
+                            <span className="picker-effort-label">Effort</span>
+                            {chosenModel.efforts.length === 0 ? (
+                              <span className="muted">None for this model</span>
+                            ) : (
+                              <div className="picker-efforts" role="group" aria-label={`Effort level for ${chosenModel.displayName}`}>
+                                {chosenModel.efforts.map((effort) => (
+                                  <button
+                                    key={effort}
+                                    type="button"
+                                    aria-pressed={effort === choice.effort}
+                                    onClick={() => void choose({ ...choice, effort })}
+                                  >
+                                    {effort}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </>
+                        ) : (
+                          <span className="muted">Select a model to switch to {report.name}</span>
+                        )}
+                      </footer>
+                    )}
+                  </section>
+                );
+              })}
+            </div>
           )}
           {board.run !== null && (
-            <p className="muted">
+            <p className="picker-footer-note muted">
               {isRunChoiceOther && <>The run going now uses {describeChoice(runChoice, reports)}. </>}A change counts from the next run.
             </p>
           )}
-          {choiceError !== undefined && <p className="error">{choiceError}</p>}
+          {choiceError !== undefined && <p className="picker-banner error">{choiceError}</p>}
         </div>
       )}
     </div>
   );
-}
-
-function isSameChoice(a: AgentProgramChoice, b: AgentProgramChoice): boolean {
-  return a.agentProgram === b.agentProgram && a.model === b.model && a.effort === b.effort;
-}
-
-/** Ends the text with a full stop, unless it already ends a sentence. */
-function endSentence(text: string): string {
-  return /[.!?]$/.test(text) ? text : `${text}.`;
-}
-
-/** "Agent program · model · effort level", with the model's own name once the list is read. */
-function describeChoice(choice: AgentProgramChoice, reports: AgentProgramReport[] | undefined): string {
-  const model = reports?.find((report) => report.name === choice.agentProgram)?.models.find((candidate) => candidate.name === choice.model);
-  return [choice.agentProgram, model?.displayName ?? choice.model, choice.effort].filter((part) => part !== undefined).join(" · ");
-}
-
-/** Why a run cannot start with the choice, as the run controller checks it; undefined until the list is read, or when it can. */
-function findChoiceProblem(choice: AgentProgramChoice, reports: AgentProgramReport[] | undefined): string | undefined {
-  if (reports === undefined) return undefined;
-  const report = reports.find((candidate) => candidate.name === choice.agentProgram);
-  if (report === undefined) return `this app does not run the agent program ${choice.agentProgram}`;
-  if (report.unavailableReason !== null) return `${report.name} is unavailable: ${report.unavailableReason}`;
-  const model = report.models.find((candidate) => candidate.name === choice.model);
-  if (model === undefined) return `${report.name} does not offer the model ${choice.model}`;
-  if (choice.effort === undefined && model.efforts.length > 0) return `${model.displayName} needs an effort level`;
-  if (choice.effort !== undefined && !model.efforts.includes(choice.effort)) return `${model.displayName} does not offer the effort level ${choice.effort}`;
-  return undefined;
 }

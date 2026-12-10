@@ -1,0 +1,148 @@
+// Unit tests for two-pane agent program picker state, hover-intent geometry, status classification and viewport clamping.
+
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+import {
+  classifyProviderStatus,
+  computePopoverMaxHeight,
+  computePopoverShiftX,
+  describeChoice,
+  findChoiceProblem,
+  hasPointerMoved,
+  isPointerAimingAtPane,
+  resolveFocusedProvider,
+  selectEffortForModel,
+} from "../src/renderer/picker-state.ts";
+import type { AgentProgramReport } from "../src/shared/api.ts";
+
+function makeReport(name: string, overrides: Partial<AgentProgramReport> = {}): AgentProgramReport {
+  return {
+    name,
+    unavailableReason: null,
+    setupAction: null,
+    limitNote: null,
+    models: [{ name: "m1", displayName: "Model 1", efforts: ["low", "medium", "high"] }],
+    defaultChoice: { model: "m1", effort: "medium" },
+    ...overrides,
+  };
+}
+
+describe("two-pane picker state helpers", () => {
+  test("classifies ready, not-signed-in, not-installed and other unavailable providers", () => {
+    assert.deepEqual(classifyProviderStatus(makeReport("Claude Code")), { kind: "ready", label: "Ready" });
+    assert.deepEqual(
+      classifyProviderStatus(makeReport("Codex", { unavailableReason: 'not signed in: run "codex login"', setupAction: "sign-in", models: [] })),
+      { kind: "not-signed-in", label: "Not signed in" },
+    );
+    assert.deepEqual(
+      classifyProviderStatus(
+        makeReport("Antigravity", { unavailableReason: "not installed: agy was not found", setupAction: "install", models: [] }),
+      ),
+      { kind: "not-installed", label: "Not installed" },
+    );
+    // Custom command missing (setupAction: null) still reports not-installed from its reason.
+    assert.deepEqual(
+      classifyProviderStatus(
+        makeReport("Claude Code", {
+          unavailableReason: "not installed: /custom/claude was not found. Check agentProgramCommands.",
+          setupAction: null,
+          models: [],
+        }),
+      ),
+      { kind: "not-installed", label: "Not installed" },
+    );
+    assert.deepEqual(
+      classifyProviderStatus(
+        makeReport("Codex", { unavailableReason: "the model catalog could not be read", setupAction: null, models: [] }),
+      ),
+      { kind: "unavailable", label: "Unavailable" },
+    );
+  });
+
+  test("resolves focused provider to explicit focus, else active board provider, else first provider", () => {
+    const reports = [makeReport("Claude Code"), makeReport("Codex"), makeReport("Antigravity")];
+    assert.equal(resolveFocusedProvider(undefined, undefined, "Codex"), undefined);
+    assert.equal(resolveFocusedProvider([], undefined, "Codex"), undefined);
+    assert.equal(resolveFocusedProvider(reports, undefined, "Codex"), "Codex");
+    assert.equal(resolveFocusedProvider(reports, "Antigravity", "Codex"), "Antigravity");
+    // Falls back to active provider if previously focused provider disappears from reports.
+    assert.equal(resolveFocusedProvider(reports, "Removed", "Codex"), "Codex");
+    // Falls back to first provider if active choice's provider is unknown.
+    assert.equal(resolveFocusedProvider(reports, undefined, "Unknown"), "Claude Code");
+  });
+
+  test("keeps popover within viewport margins horizontally and respects short-viewport max height", () => {
+    // Wide 1440px viewport with room to the right: no shift needed.
+    assert.equal(computePopoverShiftX(840, 488, 1440), 0);
+    // Narrow trigger close to the right edge at 1440px: shifts left to respect 16px margin.
+    assert.equal(computePopoverShiftX(980, 488, 1440), -44);
+    assert.equal(980 + computePopoverShiftX(980, 488, 1440) + 488, 1440 - 16);
+    // 800px viewport with trigger shifted right: shifts left so right edge lands cleanly at 784px and left edge >= 16px.
+    const shift800 = computePopoverShiftX(570, 488, 800);
+    assert.equal(570 + shift800 + 488, 784);
+    assert.equal(570 + shift800, 296);
+    // Very narrow viewport where popover fills available width: clamps to left margin.
+    const shift400 = computePopoverShiftX(24, 368, 400);
+    assert.equal(shift400, -8);
+    assert.equal(24 + shift400, 16);
+
+    // Vertical cap adapts to available space above anchor at 360px height vs 900px height.
+    assert.equal(computePopoverMaxHeight(308), 248);
+    assert.equal(computePopoverMaxHeight(848), 440);
+    assert.equal(computePopoverMaxHeight(140), 120);
+  });
+
+  test("detects stationary pointer vs real pointer movement and diagonal aim-cone toward active pane", () => {
+    assert.equal(hasPointerMoved(null, { x: 100, y: 200 }), true);
+    assert.equal(hasPointerMoved({ x: 100, y: 200 }, { x: 100, y: 200 }), false);
+    assert.equal(hasPointerMoved({ x: 100, y: 200 }, { x: 101, y: 200 }), true);
+
+    const verticalPane = { left: 158, right: 488, top: 600, bottom: 900 };
+    // Diagonal drag from Claude Code tab toward effort bar at bottom of right pane is inside the aim cone.
+    assert.equal(isPointerAimingAtPane({ x: 80, y: 630 }, { x: 110, y: 660 }, verticalPane, "vertical"), true);
+    // Moving straight down along the left rail to Codex is NOT aiming at the right pane.
+    assert.equal(isPointerAimingAtPane({ x: 80, y: 630 }, { x: 80, y: 676 }, verticalPane, "vertical"), false);
+    // Steeply downward movement along the rail (barely rightward) is outside the aim cone.
+    assert.equal(isPointerAimingAtPane({ x: 80, y: 630 }, { x: 84, y: 676 }, verticalPane, "vertical"), false);
+    // Moving away from the pane (leftward) is outside the aim cone.
+    assert.equal(isPointerAimingAtPane({ x: 110, y: 660 }, { x: 80, y: 660 }, verticalPane, "vertical"), false);
+
+    const horizontalPane = { left: 16, right: 484, top: 220, bottom: 480 };
+    // Diagonal drag from a horizontal tab down toward the lower panel is inside the aim cone.
+    assert.equal(isPointerAimingAtPane({ x: 80, y: 180 }, { x: 115, y: 200 }, horizontalPane, "horizontal"), true);
+    // Moving horizontally across tabs is NOT aiming at the lower panel.
+    assert.equal(isPointerAimingAtPane({ x: 80, y: 180 }, { x: 150, y: 180 }, horizontalPane, "horizontal"), false);
+  });
+
+  test("selects effort preserving current effort if supported, else provider default, else lowest", () => {
+    const report = makeReport("Antigravity", {
+      defaultChoice: { model: "g4", effort: "medium" },
+      models: [
+        { name: "g4", displayName: "Gemini 4", efforts: ["low", "medium", "high", "xhigh"] },
+        { name: "small", displayName: "Small", efforts: ["low"] },
+        { name: "none", displayName: "No Effort", efforts: [] },
+      ],
+    });
+    assert.equal(selectEffortForModel("high", report, report.models[0]!), "high");
+    assert.equal(selectEffortForModel("max", report, report.models[0]!), "medium");
+    assert.equal(selectEffortForModel("high", report, report.models[1]!), "low");
+    assert.equal(selectEffortForModel("high", report, report.models[2]!), undefined);
+  });
+
+  test("describes choices with display names and flags unavailable or mismatched choices", () => {
+    const reports = [
+      makeReport("Claude Code", {
+        models: [
+          { name: "sonnet", displayName: "Sonnet 5.5", efforts: ["low", "medium", "high"] },
+          { name: "old", displayName: "Old model", efforts: [] },
+        ],
+      }),
+      makeReport("Codex", { unavailableReason: "not signed in", setupAction: "sign-in", models: [] }),
+    ];
+    assert.equal(describeChoice({ agentProgram: "Claude Code", model: "sonnet", effort: "high" }, reports), "Claude Code · Sonnet 5.5 · high");
+    assert.equal(findChoiceProblem({ agentProgram: "Claude Code", model: "sonnet", effort: "high" }, reports), undefined);
+    assert.equal(findChoiceProblem({ agentProgram: "Claude Code", model: "old" }, reports), undefined);
+    assert.match(findChoiceProblem({ agentProgram: "Codex", model: "gpt-6.2-sol" }, reports) ?? "", /Codex is unavailable/);
+    assert.match(findChoiceProblem({ agentProgram: "Claude Code", model: "sonnet" }, reports) ?? "", /needs an effort level/);
+  });
+});
