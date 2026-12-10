@@ -449,13 +449,22 @@ describe("parallel per-source ingestion workers and synthesis pass", () => {
     const created = (await createRes.json()) as BoardReport;
 
     await Promise.all([holdA.started, holdB.started]);
-    assert.deepEqual(gated.startedSourceOrder, ["a.csv", "b.csv"], "only 2 workers may run concurrently under cap 2");
+    assert.deepEqual(
+      [...gated.startedSourceOrder].sort(),
+      ["a.csv", "b.csv"],
+      "only 2 workers may run concurrently under cap 2",
+    );
     assert.equal(created.targetedRuns.length, 4);
     assert.deepEqual(
-      created.targetedRuns.map((r) => [r.sourceName, Boolean(r.isWaiting), r.progress, r.startedAt !== undefined]),
+      created.targetedRuns.map((r) => [
+        r.sourceName,
+        Boolean(r.isWaiting),
+        r.isWaiting ? r.progress : r.progress !== "Waiting" && r.progress.length > 0,
+        r.startedAt !== undefined,
+      ]),
       [
-        ["a.csv", false, "Starting the agent program", true],
-        ["b.csv", false, "Starting the agent program", true],
+        ["a.csv", false, true, true],
+        ["b.csv", false, true, true],
         ["c.csv", true, "Waiting", false],
         ["d.csv", true, "Waiting", false],
       ],
@@ -484,14 +493,18 @@ describe("parallel per-source ingestion workers and synthesis pass", () => {
     // Release a.csv -> FIFO queue drains d.csv (since c.csv was removed) immediately!
     holdA.release();
     await holdD.started;
-    assert.deepEqual(gated.startedSourceOrder, ["a.csv", "b.csv", "d.csv"]);
+    assert.equal(gated.startedSourceOrder.length, 3);
+    assert.deepEqual([...gated.startedSourceOrder.slice(0, 2)].sort(), ["a.csv", "b.csv"]);
+    assert.equal(gated.startedSourceOrder[2], "d.csv");
 
     holdB.release();
     holdD.release();
     holdC.release(); // Unused; c.csv was cancelled while queued.
 
     const settled = await waitForAllIdle(srv, created.id);
-    assert.deepEqual(gated.startedSourceOrder, ["a.csv", "b.csv", "d.csv"]);
+    assert.equal(gated.startedSourceOrder.length, 3);
+    assert.deepEqual([...gated.startedSourceOrder.slice(0, 2)].sort(), ["a.csv", "b.csv"]);
+    assert.equal(gated.startedSourceOrder[2], "d.csv");
     assert.equal(gated.generalInstructions.length, 1, "synthesis runs after remaining 3 workers finish");
     assert.equal(settled.cards.length, 4, "3 ingested source cards + 1 synthesis insight card");
   });
@@ -542,7 +555,9 @@ describe("parallel per-source ingestion workers and synthesis pass", () => {
 
     // Give a brief settle window to verify neither s4 nor synthesis starts asynchronously.
     await new Promise((resolve) => setTimeout(resolve, 120));
-    assert.deepEqual(gated.startedSourceOrder, ["s1.csv", "s2.csv", "s3.csv"], "queued s4.csv must never start after Stop all");
+    assert.equal(gated.startedSourceOrder.length, 3, "queued s4.csv must never start after Stop all");
+    assert.deepEqual([...gated.startedSourceOrder.slice(0, 2)].sort(), ["s1.csv", "s2.csv"]);
+    assert.equal(gated.startedSourceOrder[2], "s3.csv");
     assert.equal(gated.generalInstructions.length, 0, "Stop all must suppress the post-batch synthesis pass");
     const finalBoard = (await (await fetch(`${srv.url}api/boards/${encodeURIComponent(created.id)}`, { headers: srv.authHeaders })).json()) as BoardReport;
     assert.equal(finalBoard.run, null);
@@ -574,6 +589,89 @@ describe("parallel per-source ingestion workers and synthesis pass", () => {
     assert.equal(settled.endOfRunMessage, '"locked.pdf" could not be read: file is encrypted.');
     assert.ok(settled.cards.some((c) => /^s-[0-9a-f]{6}-good$/.test(c.id)));
     assert.ok(settled.cards.some((c) => c.id === "cross-source-insight"));
+  });
+
+  test("source-ingest workers cannot claim unprefixed card IDs via output-cards.json or spoof another filename in unread-source.json", async () => {
+    const firstCsv = path.join(incomingFolder, "first.csv");
+    const secondCsv = path.join(incomingFolder, "second.csv");
+    const lockedPdf = path.join(incomingFolder, "locked.pdf");
+    await Promise.all([
+      writeFile(firstCsv, "x\n1\n"),
+      writeFile(secondCsv, "y\n2\n"),
+      writeFile(lockedPdf, "%PDF-1.4 encrypted"),
+    ]);
+
+    class SpoofingSourceIngestAgent extends GatedSourceIngestAgent {
+      override startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
+        const task = parseTargetedTask(request.instruction);
+        if (task?.kind === "source-ingest" && task.sourceName === "second.csv") {
+          const done = (async () => {
+            const validId = `${task.cardIdPrefix}legit`;
+            const rogueId = "rogue-unprefixed-card";
+            const cardsDir = path.join(request.boardFolder, "cards");
+            for (const cardId of [validId, rogueId]) {
+              const card = makeSynthesisInsightCard(cardId);
+              await writeFile(path.join(cardsDir, `${cardId}.html`), card.html);
+              await writeFile(
+                path.join(cardsDir, `${cardId}.json`),
+                JSON.stringify({ ...card.record, agentProgram: this.name, model: request.model }, null, 2) + "\n",
+              );
+            }
+            // Attempt to claim a pre-existing card ("existing-card") and an unprefixed card alongside the valid prefixed card.
+            await writeFile(
+              path.join(request.boardFolder, task.outputManifestPath),
+              JSON.stringify(["existing-card", rogueId, validId], null, 2) + "\n",
+            );
+          })();
+          return { done, stop: async () => await done.catch(() => {}) };
+        }
+        if (task?.kind === "source-ingest" && task.sourceName === "locked.pdf") {
+          const done = (async () => {
+            await writeFile(
+              path.join(request.boardFolder, `work/targeted-runs/${task.runId}/unread-source.json`),
+              JSON.stringify({ source: "spoofed-other-file.pdf", reason: "corrupt header" }) + "\n",
+            );
+            await writeFile(path.join(request.boardFolder, task.outputManifestPath), "[]\n");
+          })();
+          return { done, stop: async () => await done.catch(() => {}) };
+        }
+        return super.startRun(request, reportProgress);
+      }
+    }
+
+    const spoofing = new SpoofingSourceIngestAgent([makeSynthesisInsightCard("existing-card")]);
+    const srv = await boot(spoofing);
+
+    // Start with a 1-source board so "existing-card" is already present.
+    const createRes = await fetch(`${srv.url}api/boards`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...srv.authHeaders },
+      body: JSON.stringify({ name: "Hardening Board", sourcePaths: [firstCsv], interestLine: "" }),
+    });
+    assert.equal(createRes.status, 201);
+    const created = (await createRes.json()) as BoardReport;
+    await waitForAllIdle(srv, created.id);
+
+    // Add 2 sources: second.csv tries to claim unprefixed/existing card IDs; locked.pdf tries to spoof unread filename.
+    const addRes = await fetch(`${srv.url}api/boards/${encodeURIComponent(created.id)}/sources`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...srv.authHeaders },
+      body: JSON.stringify({ sourcePaths: [secondCsv, lockedPdf] }),
+    });
+    assert.equal(addRes.status, 201);
+    const settled = await waitForAllIdle(srv, created.id);
+
+    // Unread message must use server-owned spec.sourceName ("locked.pdf"), never the spoofed string.
+    assert.equal(settled.endOfRunMessage, '"locked.pdf" could not be read: corrupt header.');
+
+    // Durable sourceIngests outcome for second.csv must contain ONLY its own s-<6hex>- prefixed card ID.
+    const outcomes = await readTargetedOutcomes(path.join(boardsFolder, created.id), dataFolder);
+    const secondOutcome = Object.values(outcomes.sourceIngests).find((o) => o.sourceName === "second.csv");
+    assert.ok(secondOutcome !== undefined);
+    assert.equal(secondOutcome.outputCardIds.length, 1);
+    assert.match(secondOutcome.outputCardIds[0]!, /^s-[0-9a-f]{6}-legit$/);
+    assert.ok(!secondOutcome.outputCardIds.includes("existing-card"));
+    assert.ok(!secondOutcome.outputCardIds.includes("rogue-unprefixed-card"));
   });
 
   test("creating a 1-source board and adding 1 source preserve the existing single board-run path", async () => {

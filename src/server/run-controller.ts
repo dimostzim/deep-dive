@@ -947,7 +947,7 @@ export class RunController {
             });
           } else if (spec.kind === "source-ingest") {
             if (unreadReport !== undefined) {
-              const sentence = makeSentence(`"${unreadReport.source}" could not be read`, unreadReport.reason);
+              const sentence = makeSentence(`"${spec.sourceName}" could not be read`, unreadReport.reason);
               this.runs.get(boardId)?.concurrentTargetedFailures.push(sentence);
               await appendEndOfRunMessage(boardFolder, sentence, this.store.appDataFolder);
               if (entry.stopGeneration === this.readStopGeneration(boardId)) {
@@ -1712,7 +1712,9 @@ async function resolveTargetedOutputCardIds(
   runCardIdPrefix?: string,
 ): Promise<string[]> {
   const manifestIds = await readTargetedOutputManifest(boardFolder, manifestRelativePath);
-  if (manifestIds !== undefined) return manifestIds;
+  if (manifestIds !== undefined) {
+    return runCardIdPrefix === undefined ? manifestIds : manifestIds.filter((id) => id.startsWith(runCardIdPrefix));
+  }
   // Without a targetCardId or run-scoped prefix, never claim unrelated cards created concurrently when output-cards.json is absent.
   if (targetCardId === undefined && runCardIdPrefix === undefined) return [];
   // Fallback when an agent omits the manifest: detect in-place update or newly written cards matching targetCardId or this run's unique prefix.
