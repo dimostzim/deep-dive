@@ -4,9 +4,11 @@
 // `~/.codex/rules/*.rules` (`bypass_sandbox: true`) from weakening the sandbox, keeps every run a fresh ephemeral
 // session (ADR 0002), and pre-warms the next idle hot spare in the background after a clean finish.
 
+import { spawn } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
-import { oneLine, parseJson, runShortCommand, type LineParser } from "./agent-process.ts";
+import { createInterface } from "node:readline";
+import { killGroup, killSnapshot, listDescendantSnapshot, oneLine, parseJson, runShortCommand, type LineParser } from "./agent-process.ts";
 import {
   AgentProgramUnavailable,
   type AgentModel,
@@ -18,6 +20,7 @@ import {
 } from "./agent-program.ts";
 import { CODEX_INSTALL_COMMAND, formatManualCommand, startCodexSignIn, startVendorInstall, type SetupOptions } from "./agent-setup.ts";
 import { DEFAULT_IDLE_TIMEOUT_MS, HotSparePool, HotSpareSession, startHotSpareRun } from "./warm-session.ts";
+import type { LimitBucketReport, ProviderLimitsReport } from "../shared/api.ts";
 
 export const CODEX_NAME = "Codex";
 /** Codex's own first model, "Fast, go-to model for coding and everyday work", at the effort level that balances speed and depth. */
@@ -112,6 +115,97 @@ export class CodexConnection implements AgentProgram {
     return models
       .filter((model) => model.visibility === "list")
       .map((model) => ({ name: model.slug, displayName: model.display_name, efforts: model.supported_reasoning_levels.map((level) => level.effort) }));
+  }
+
+  /** Reads live rate limits via Codex's `app-server` JSON-RPC `account/rateLimits/read` method (zero LLM turns). */
+  async readLimits(signal?: AbortSignal): Promise<ProviderLimitsReport> {
+    const updatedAt = new Date().toISOString();
+    const status = await runShortCommand(this.name, this.command, ["login", "status"], LIST_MODELS_TIMEOUT_MS, undefined, signal);
+    const statusText = oneLine(status.stdout + status.stderr);
+    if (statusText === "Not logged in") {
+      return { name: this.name, status: "unavailable", unavailableReason: "Not signed in", buckets: [], updatedAt };
+    }
+    if (status.exitCode !== 0) {
+      throw new AgentProgramUnavailable(this.name, `codex login status failed (exit code ${status.exitCode}): ${statusText}`);
+    }
+    const child = spawn(this.command, ["app-server", "--stdio"], { detached: true, stdio: ["pipe", "pipe", "pipe"] });
+    child.stdin!.on("error", () => {});
+    let stderrTail = "";
+    child.stderr!.on("data", (chunk: Buffer) => (stderrTail = (stderrTail + chunk.toString()).slice(-4000)));
+    let timer: NodeJS.Timeout | undefined;
+    let onAbort: (() => void) | undefined;
+    const failed = new Promise<never>((_, reject) => {
+      if (signal?.aborted) {
+        reject(new Error("Aborted"));
+        return;
+      }
+      onAbort = () => reject(new Error("Aborted"));
+      signal?.addEventListener("abort", onAbort, { once: true });
+      child.once("error", (error: NodeJS.ErrnoException) =>
+        reject(
+          new AgentProgramUnavailable(
+            this.name,
+            error.code === "ENOENT" ? `not installed: ${this.command} was not found` : error.message,
+            error.code === "ENOENT" ? "not-installed" : undefined,
+          ),
+        ));
+      timer = setTimeout(() => reject(new Error(`${this.command} app-server did not return rate limits within ${LIST_MODELS_TIMEOUT_MS} ms`)), LIST_MODELS_TIMEOUT_MS);
+    });
+    const answered = (async () => {
+      child.stdin!.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { clientInfo: { name: "deep-dive", version: "0.1.22" }, capabilities: { experimentalApi: true } },
+        }) + "\n",
+      );
+      let requestedLimits = false;
+      for await (const line of createInterface({ input: child.stdout! })) {
+        const message = parseJson(line);
+        if (message === undefined) continue;
+        if (!requestedLimits && message.id === 1) {
+          if (message.error !== undefined) throw new Error(`initialize failed: ${oneLine(message.error.message ?? message.error)}`);
+          requestedLimits = true;
+          child.stdin!.write(JSON.stringify({ jsonrpc: "2.0", method: "initialized", params: {} }) + "\n");
+          child.stdin!.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "account/rateLimits/read", params: {} }) + "\n");
+        } else if (message.id === 2) {
+          if (message.error !== undefined) {
+            const errText = oneLine(message.error.message ?? message.error);
+            if (/not logged in|unauthorized|sign in|authentication/i.test(errText)) {
+              return { name: this.name, status: "unavailable" as const, unavailableReason: "Not signed in", buckets: [], updatedAt };
+            }
+            throw new Error(`account/rateLimits/read failed: ${errText}`);
+          }
+          return parseCodexRateLimitsPayload(message.result, updatedAt);
+        }
+      }
+      throw new Error(`${this.command} app-server exited before returning rate limits: ${oneLine(stderrTail)}`);
+    })();
+    try {
+      return await Promise.race([answered, failed]);
+    } finally {
+      clearTimeout(timer);
+      if (onAbort !== undefined) signal?.removeEventListener("abort", onAbort);
+      const pid = child.pid;
+      if (pid !== undefined) {
+        try {
+          const descendants = listDescendantSnapshot(this.name, pid);
+          killSnapshot(pid, descendants, true);
+        } catch {
+          try {
+            killGroup(pid, "SIGKILL");
+          } catch {
+            child.kill("SIGKILL");
+          }
+        }
+      } else {
+        child.kill("SIGKILL");
+      }
+      child.stdin?.destroy();
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    }
   }
 
   startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
@@ -238,6 +332,75 @@ function createLineParser(boardFolder: string, model: string): LineParser {
       default:
         return [];
     }
+  };
+}
+
+function formatCodexWindowLabel(windowDurationMins: unknown, fallback: string): string {
+  if (typeof windowDurationMins !== "number" || !Number.isFinite(windowDurationMins) || windowDurationMins <= 0) return fallback;
+  if (windowDurationMins === 300) return "5h";
+  if (windowDurationMins === 10080) return "7d";
+  if (windowDurationMins % 1440 === 0) return `${windowDurationMins / 1440}d`;
+  if (windowDurationMins % 60 === 0) return `${windowDurationMins / 60}h`;
+  return `${Math.round(windowDurationMins)}m`;
+}
+
+function formatCodexStatusNote(rateLimitReachedType: unknown, ordinaryUsageAllowed: unknown): string | undefined {
+  if (typeof rateLimitReachedType === "string" && rateLimitReachedType.trim() !== "") {
+    switch (rateLimitReachedType.trim()) {
+      case "workspace_member_credits_depleted":
+      case "workspace_credits_depleted":
+        return "Workspace credits depleted";
+      case "credits_depleted":
+        return "Credits depleted";
+      default:
+        return "Usage limit reached";
+    }
+  }
+  if (ordinaryUsageAllowed === false) return "Usage limit reached";
+  return undefined;
+}
+
+/** Parses only quota windows, plan label, and reach status from Codex `account/rateLimits/read`; omits accountId and upsell URLs. */
+export function parseCodexRateLimitsPayload(payload: unknown, updatedAt: string): ProviderLimitsReport {
+  if (payload === null || typeof payload !== "object") {
+    return { name: CODEX_NAME, status: "error", unavailableReason: "Could not read Codex rate limits", buckets: [], updatedAt };
+  }
+  const result = payload as Record<string, unknown>;
+  const rateLimits = result.rateLimits as Record<string, unknown> | null | undefined;
+  if (rateLimits === null || typeof rateLimits !== "object") {
+    return { name: CODEX_NAME, status: "unavailable", unavailableReason: "Usage limits not available", buckets: [], updatedAt };
+  }
+  const buckets: LimitBucketReport[] = [];
+  const parseWindow = (id: string, raw: unknown, fallbackLabel: string) => {
+    if (raw === null || typeof raw !== "object") return;
+    const win = raw as Record<string, unknown>;
+    if (typeof win.usedPercent !== "number" || !Number.isFinite(win.usedPercent)) return;
+    const remainingPercent = Math.max(0, Math.min(100, Math.round(100 - win.usedPercent)));
+    const resetsAt =
+      typeof win.resetsAt === "number" && Number.isFinite(win.resetsAt) && win.resetsAt > 0
+        ? new Date(win.resetsAt * 1000).toISOString()
+        : null;
+    buckets.push({
+      id,
+      label: formatCodexWindowLabel(win.windowDurationMins, fallbackLabel),
+      remainingPercent,
+      resetsAt,
+    });
+  };
+  parseWindow("codex-primary", rateLimits.primary, "5h");
+  parseWindow("codex-secondary", rateLimits.secondary, "7d");
+
+  const planRaw = typeof rateLimits.planType === "string" ? rateLimits.planType.trim() : "";
+  const plan = planRaw === "" ? undefined : planRaw[0]!.toUpperCase() + planRaw.slice(1).toLowerCase();
+  const statusNote = formatCodexStatusNote(rateLimits.rateLimitReachedType, result.ordinaryUsageAllowed);
+
+  return {
+    name: CODEX_NAME,
+    status: "ok",
+    ...(plan === undefined ? {} : { plan }),
+    ...(statusNote === undefined ? {} : { statusNote }),
+    buckets,
+    updatedAt,
   };
 }
 

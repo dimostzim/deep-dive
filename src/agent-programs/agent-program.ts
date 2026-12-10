@@ -1,5 +1,7 @@
 // The one interface behind which every agent program is driven.
 
+import type { ProviderLimitsReport } from "../shared/api.ts";
+
 export interface AgentModel {
   name: string;
   /** The name the agent program itself shows for the model. */
@@ -108,6 +110,8 @@ export interface AgentProgram {
   setup?: AgentProgramSetup;
   /** Lists the models and effort levels without starting a run; rejects with AgentProgramUnavailable when the agent program cannot be run. */
   listModels(): Promise<AgentModel[]>;
+  /** Reads live remaining usage limits without running an LLM turn; returns status "unavailable" or "error" instead of throwing when possible. */
+  readLimits?(signal?: AbortSignal): Promise<ProviderLimitsReport>;
   /**
    * Starts a run in the board folder (reusing a matching warm session when healthy); `reportProgress` receives
    * what the agent program says it is doing. Throws synchronously, and starts nothing, when pre-turn board

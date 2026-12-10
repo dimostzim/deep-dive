@@ -352,6 +352,46 @@ export interface CardRecordReport {
   record: Record<string, unknown>;
 }
 
+/** What the server reports about whether a newer GitHub Release is available for Deep Dive. */
+export interface AppUpdateReport {
+  currentVersion: string;
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  releaseUrl: string | null;
+  checkedAt: string;
+}
+
+/** One remaining-quota window (for example 5h or 7d) reported by a provider CLI. */
+export interface LimitBucketReport {
+  id: string;
+  label: string;
+  /** Optional model-family subheading (for example "Gemini Models" or "Claude and GPT models"). */
+  group?: string;
+  /** Percentage of quota remaining (0–100), or null when the window is currently disabled. */
+  remainingPercent: number | null;
+  /** ISO-8601 timestamp when the window resets, or null when unavailable. */
+  resetsAt: string | null;
+  disabled?: boolean;
+  detail?: string;
+}
+
+/** Remaining usage limits for one configured agent program; never carries emails, account IDs, or tokens. */
+export interface ProviderLimitsReport {
+  name: string;
+  status: "ok" | "unavailable" | "error";
+  plan?: string;
+  statusNote?: string;
+  unavailableReason?: string;
+  buckets: LimitBucketReport[];
+  updatedAt: string;
+}
+
+/** Combined live limits snapshot across all configured agent programs. */
+export interface LimitsSnapshotReport {
+  providers: ProviderLimitsReport[];
+  updatedAt: string;
+}
+
 /** Message a card frame posts to the window when its content height changes. */
 export const CARD_HEIGHT_MESSAGE = "deep-dive:card-height";
 /** Message a card frame posts to the window when files are dragged into it, since the window does not see drags over a card. */

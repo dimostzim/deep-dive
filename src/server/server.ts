@@ -41,7 +41,9 @@ import { BoardNotFound, BoardStore, InvalidBoardRequest, isAgentProgramChoice, r
 import { addCardBridge, addFigureScript, CARD_CONTENT_SECURITY_POLICY, loadCardFontStyle } from "./card-page.ts";
 import { ExportAbortedError, exportPinnedCards, InvalidExportRequest, validateExportDestinationFolder } from "./export-pinned.ts";
 import { writeLineOfOrigin } from "./line-of-origin.ts";
+import { ProviderLimitsCache, type ProviderLimitsCacheOptions } from "./limits-cache.ts";
 import { DEFAULT_PAPER_DOWNLOAD, downloadSuggestedPaper, type PaperDownloadOptions } from "./paper-download.ts";
+import { DisabledReleaseChecker, type ReleaseCheckerLike } from "./release-checker.ts";
 import {
   AGENT_PROGRAMS_CHANGED,
   AGENT_PROGRAMS_REVISION_HEADER,
@@ -81,6 +83,10 @@ export interface ServerOptions {
   maxConcurrentSourceIngests?: number;
   /** Whether authenticated `GET /` responses embed the API token in `<meta>` for standalone browsers (false in Electron, where preload supplies it). Defaults to true. */
   embedTokenInHtml?: boolean;
+  /** Optional GitHub Release update checker (provided by the Electron main process; disabled by default in tests). */
+  releaseChecker?: ReleaseCheckerLike;
+  /** Optional cache/timeout tuning for live provider usage limits queries. */
+  limitsCacheOptions?: ProviderLimitsCacheOptions;
   /** Where uv is found or put, and the data folder that holds the package cache folder, shared by all boards. */
   uvSetup: UvSetup;
 }
@@ -175,6 +181,8 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
   analyses = new AnalysisController(store, runs, python, options.maxConcurrentAnalyses);
   const setup = new SetupController(options.agentPrograms, options.openSignInLink, options.setupAttachGraceMs);
   const statusCache = new ProviderStatusCache(options.agentPrograms, path.join(options.uvSetup.dataFolder, "provider-status-cache.json"));
+  const limitsCache = new ProviderLimitsCache(options.agentPrograms, options.limitsCacheOptions);
+  const releaseChecker: ReleaseCheckerLike = options.releaseChecker ?? new DisabledReleaseChecker("0.0.0");
   const boardEventListeners = new Map<string, number>();
   const inFlightSseReads = new Set<Promise<void>>();
   const startingRemakes = new Set<string>();
@@ -337,9 +345,32 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       await settings.writeTheme(await readJsonBody(request));
       return sendJson(response, await settings.read());
     }
+    if (url.pathname === "/api/app-update" && method === "GET") {
+      return sendJson(response, await releaseChecker.check());
+    }
+    if (url.pathname === "/api/app-update/open" && method === "POST") {
+      let releaseUrl = releaseChecker.readCachedReleaseUrl();
+      if (releaseUrl === null) {
+        const fresh = await releaseChecker.check();
+        releaseUrl = fresh.updateAvailable ? releaseChecker.readCachedReleaseUrl() : null;
+      }
+      if (releaseUrl === null) throw new RequestError(404, "No release update is available.");
+      await options.openExternalLink(releaseUrl);
+      response.writeHead(204, API_HEADERS);
+      response.end();
+      return;
+    }
     if (url.pathname === "/api/agent-programs" && method === "GET") {
       const snapshot = await statusCache.getSnapshot({ forceRefresh: url.searchParams.get("refresh") === "1" });
       return sendJson(response, snapshot.agentPrograms, 200, { [AGENT_PROGRAMS_REVISION_HEADER]: String(snapshot.revision) });
+    }
+    if (url.pathname === "/api/agent-programs/limits" && method === "GET") {
+      const snapshot = await limitsCache.getSnapshot({ forceRefresh: url.searchParams.get("refresh") === "1" });
+      return sendJson(response, snapshot);
+    }
+    if (url.pathname === "/api/agent-programs/limits/refresh" && method === "POST") {
+      const snapshot = await limitsCache.getSnapshot({ forceRefresh: true });
+      return sendJson(response, snapshot);
     }
     if (url.pathname === "/api/agent-programs/events" && method === "GET") {
       return sendAgentProgramEvents(request, response);
@@ -1009,6 +1040,8 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       closing ??= (async () => {
         closingController.abort();
         statusCache.close();
+        limitsCache.close();
+        releaseChecker.close();
         await Promise.all([analyses.stopAll(), runs.stopRuns(), setup.cancelAll()]);
         await new Promise<void>((resolve, reject) => {
           server.close((error) => (error ? reject(error) : resolve()));

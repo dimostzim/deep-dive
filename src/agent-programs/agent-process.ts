@@ -193,16 +193,29 @@ export function runShortCommand(
   args: string[],
   timeoutMs: number,
   env?: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
 ): Promise<CommandOutput> {
   return new Promise((resolve, reject) => {
-    execFile(command, args, { encoding: "utf8", timeout: timeoutMs, maxBuffer: SHORT_COMMAND_MAX_OUTPUT_BYTES, ...(env !== undefined ? { env } : {}) }, (error, stdout, stderr) => {
-      if (error === null) return resolve({ exitCode: 0, stdout, stderr });
-      if (error.code === "ENOENT") return reject(new AgentProgramUnavailable(agentProgram, `not installed: ${command} was not found`, "not-installed"));
-      if (error.killed) return reject(new AgentProgramUnavailable(agentProgram, `${command} ${args.join(" ")} did not answer within ${timeoutMs} ms`));
-      if (typeof error.code === "number") return resolve({ exitCode: error.code, stdout, stderr });
-      // Such as a file that cannot be run, a crash by a signal, or more output than the limit.
-      reject(new AgentProgramUnavailable(agentProgram, `${command} ${args.join(" ")} failed: ${oneLine(error.message)}`));
-    });
+    execFile(
+      command,
+      args,
+      {
+        encoding: "utf8",
+        timeout: timeoutMs,
+        maxBuffer: SHORT_COMMAND_MAX_OUTPUT_BYTES,
+        ...(env !== undefined ? { env } : {}),
+        ...(signal !== undefined ? { signal } : {}),
+      },
+      (error, stdout, stderr) => {
+        if (error === null) return resolve({ exitCode: 0, stdout, stderr });
+        if (error.code === "ENOENT") return reject(new AgentProgramUnavailable(agentProgram, `not installed: ${command} was not found`, "not-installed"));
+        if (error.name === "AbortError" || signal?.aborted) return reject(new Error(`${command} ${args.join(" ")} was cancelled`));
+        if (error.killed) return reject(new AgentProgramUnavailable(agentProgram, `${command} ${args.join(" ")} did not answer within ${timeoutMs} ms`));
+        if (typeof error.code === "number") return resolve({ exitCode: error.code, stdout, stderr });
+        // Such as a file that cannot be run, a crash by a signal, or more output than the limit.
+        reject(new AgentProgramUnavailable(agentProgram, `${command} ${args.join(" ")} failed: ${oneLine(error.message)}`));
+      },
+    );
   });
 }
 

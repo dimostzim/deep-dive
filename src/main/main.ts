@@ -8,6 +8,7 @@ import { pathToFileURL } from "node:url";
 import { createAppAgentPrograms } from "../agent-programs/app-agent-program.ts";
 import { initializeDesktopPath } from "../server/platform.ts";
 import { listUvFolders, pinUvDownload } from "../server/python-environment.ts";
+import { ReleaseChecker } from "../server/release-checker.ts";
 import { SESSION_COOKIE_NAME, startServer } from "../server/server.ts";
 import { readSettings } from "../server/settings-store.ts";
 import { parseHttpUrl } from "../shared/card-record.ts";
@@ -112,6 +113,7 @@ async function openWindow(): Promise<void> {
       allowedExportFolders.add(exportFolder);
     },
     embedTokenInHtml: false,
+    releaseChecker: new ReleaseChecker({ currentVersion: app.getVersion() }),
     uvSetup: { uvFolders: listUvFolders(), dataFolder, uvDownload: pinUvDownload() },
   });
   const window = new BrowserWindow({

@@ -20,6 +20,7 @@ import {
 } from "./agent-program.ts";
 import { CLAUDE_CODE_INSTALL_COMMAND, formatManualCommand, startClaudeSignIn, startVendorInstall, type SetupOptions } from "./agent-setup.ts";
 import { DEFAULT_IDLE_TIMEOUT_MS, HotSparePool, HotSpareSession, startHotSpareRun } from "./warm-session.ts";
+import type { LimitBucketReport, ProviderLimitsReport } from "../shared/api.ts";
 
 export const CLAUDE_CODE_NAME = "Claude Code";
 /** The model and effort level of a board that has not chosen any. */
@@ -152,6 +153,24 @@ export class ClaudeCodeConnection implements AgentProgram {
       displayName: model.displayName,
       efforts: model.supportedEffortLevels ?? [],
     }));
+  }
+
+  /** Reads live 5h / 7d usage limits via Claude Code's stream-json `get_usage` control request (zero LLM turns). */
+  async readLimits(signal?: AbortSignal): Promise<ProviderLimitsReport> {
+    const updatedAt = new Date().toISOString();
+    const status = await runShortCommand(this.name, this.command, ["auth", "status", "--json"], this.listModelsTimeoutMs, undefined, signal);
+    const loggedIn = parseJson(status.stdout)?.loggedIn;
+    if (loggedIn === false) {
+      return { name: this.name, status: "unavailable", unavailableReason: "Not signed in", buckets: [], updatedAt };
+    }
+    if (status.exitCode !== 0 || loggedIn !== true) {
+      throw this.unavailable(`claude auth status failed (exit code ${status.exitCode}): ${oneLine(status.stderr)}`);
+    }
+    const args = ["-p", ...WITHOUT_USER_SETUP, "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence"];
+    const child = spawn(this.command, args, { detached: true, stdio: ["pipe", "pipe", "pipe"] });
+    child.stdin!.on("error", () => {});
+    const response = await this.readUsageAnswer(child, signal);
+    return parseClaudeUsagePayload(response, updatedAt);
   }
 
   startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
@@ -294,9 +313,161 @@ export class ClaudeCodeConnection implements AgentProgram {
     }
   }
 
+  /** Sends `initialize` then `get_usage` over the stream-json control channel and always reaps the subprocess. */
+  private async readUsageAnswer(child: ChildProcess, signal?: AbortSignal): Promise<unknown> {
+    let stderrTail = "";
+    child.stderr!.on("data", (chunk: Buffer) => (stderrTail = (stderrTail + chunk.toString()).slice(-4000)));
+    let timer: NodeJS.Timeout | undefined;
+    let onAbort: (() => void) | undefined;
+    const failed = new Promise<never>((_, reject) => {
+      if (signal?.aborted) {
+        reject(new Error("Aborted"));
+        return;
+      }
+      onAbort = () => reject(new Error("Aborted"));
+      signal?.addEventListener("abort", onAbort, { once: true });
+      child.once("error", (error: NodeJS.ErrnoException) =>
+        reject(
+          this.unavailable(
+            error.code === "ENOENT" ? `not installed: ${this.command} was not found` : error.message,
+            error.code === "ENOENT" ? "not-installed" : undefined,
+          ),
+        ));
+      timer = setTimeout(() => reject(new Error(`${this.command} did not return usage within ${this.listModelsTimeoutMs} ms`)), this.listModelsTimeoutMs);
+    });
+    const answered = (async () => {
+      child.stdin!.write(JSON.stringify({ type: "control_request", request_id: "init", request: { subtype: "initialize" } }) + "\n");
+      let sentUsage = false;
+      for await (const line of createInterface({ input: child.stdout! })) {
+        const message = parseJson(line);
+        if (message?.type !== "control_response") continue;
+        if (!sentUsage && message.response?.request_id === "init") {
+          if (message.response?.subtype !== "success") {
+            throw new Error(`initialize failed: ${oneLine(message.response)}`);
+          }
+          sentUsage = true;
+          child.stdin!.write(JSON.stringify({ type: "control_request", request_id: "usage", request: { subtype: "get_usage" } }) + "\n");
+        } else if (message.response?.request_id === "usage") {
+          if (message.response?.subtype !== "success") {
+            throw new Error(`get_usage failed: ${oneLine(message.response)}`);
+          }
+          return message.response?.response;
+        }
+      }
+      throw new Error(`${this.command} exited before returning usage: ${oneLine(stderrTail)}`);
+    })();
+    try {
+      return await Promise.race([answered, failed]);
+    } finally {
+      clearTimeout(timer);
+      if (onAbort !== undefined) signal?.removeEventListener("abort", onAbort);
+      const pid = child.pid;
+      if (pid !== undefined) {
+        try {
+          const descendants = listDescendantSnapshot(this.name, pid);
+          killSnapshot(pid, descendants, true);
+        } catch {
+          try {
+            killGroup(pid, "SIGKILL");
+          } catch {
+            child.kill("SIGKILL");
+          }
+        }
+      } else {
+        child.kill("SIGKILL");
+      }
+      child.stdin?.destroy();
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    }
+  }
+
   private unavailable(reason: string, kind?: UnavailableKind): AgentProgramUnavailable {
     return new AgentProgramUnavailable(this.name, reason, kind);
   }
+}
+
+function clampPercent(value: number): number {
+  return Math.max(0, Math.min(100, Math.round(value)));
+}
+
+function normalizeIsoTimestamp(value: unknown): string | null {
+  if (typeof value !== "string" || value.trim() === "") return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+function formatPlanLabel(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (trimmed === "") return undefined;
+  return trimmed[0]!.toUpperCase() + trimmed.slice(1).toLowerCase();
+}
+
+/** Parses only quota windows and plan tier from Claude Code's `get_usage` response; drops all logs, emails, and recommendations. */
+export function parseClaudeUsagePayload(payload: unknown, updatedAt: string): ProviderLimitsReport {
+  if (payload === null || typeof payload !== "object") {
+    return { name: CLAUDE_CODE_NAME, status: "error", unavailableReason: "Could not read Claude Code usage", buckets: [], updatedAt };
+  }
+  const data = payload as Record<string, unknown>;
+  const plan = formatPlanLabel(data.subscription_type);
+  const rateLimits = data.rate_limits;
+  if (data.rate_limits_available === false || rateLimits === null || typeof rateLimits !== "object") {
+    return {
+      name: CLAUDE_CODE_NAME,
+      status: "unavailable",
+      ...(plan === undefined ? {} : { plan }),
+      unavailableReason: "Usage limits not available for this account",
+      buckets: [],
+      updatedAt,
+    };
+  }
+  const rl = rateLimits as Record<string, unknown>;
+  const buckets: LimitBucketReport[] = [];
+
+  const fiveHour = rl.five_hour as Record<string, unknown> | null | undefined;
+  if (fiveHour !== null && typeof fiveHour === "object" && typeof fiveHour.utilization === "number" && Number.isFinite(fiveHour.utilization)) {
+    buckets.push({
+      id: "claude-5h",
+      label: "5h",
+      remainingPercent: clampPercent(100 - fiveHour.utilization),
+      resetsAt: normalizeIsoTimestamp(fiveHour.resets_at),
+    });
+  }
+  const sevenDay = rl.seven_day as Record<string, unknown> | null | undefined;
+  if (sevenDay !== null && typeof sevenDay === "object" && typeof sevenDay.utilization === "number" && Number.isFinite(sevenDay.utilization)) {
+    buckets.push({
+      id: "claude-7d",
+      label: "7d",
+      remainingPercent: clampPercent(100 - sevenDay.utilization),
+      resetsAt: normalizeIsoTimestamp(sevenDay.resets_at),
+    });
+  }
+  if (Array.isArray(rl.limits)) {
+    let scopedIdx = 0;
+    for (const item of rl.limits) {
+      if (item === null || typeof item !== "object") continue;
+      const entry = item as Record<string, unknown>;
+      if (entry.kind !== "weekly_scoped") continue;
+      const scope = entry.scope as { model?: { display_name?: unknown } } | null | undefined;
+      const modelName = typeof scope?.model?.display_name === "string" ? scope.model.display_name.trim() : "";
+      if (modelName === "" || typeof entry.percent !== "number" || !Number.isFinite(entry.percent)) continue;
+      buckets.push({
+        id: `claude-scoped-${++scopedIdx}`,
+        label: `${modelName} (7d)`,
+        remainingPercent: clampPercent(100 - entry.percent),
+        resetsAt: normalizeIsoTimestamp(entry.resets_at),
+      });
+    }
+  }
+
+  return {
+    name: CLAUDE_CODE_NAME,
+    status: "ok",
+    ...(plan === undefined ? {} : { plan }),
+    buckets,
+    updatedAt,
+  };
 }
 
 function isClaudeModel(value: unknown): value is ClaudeModel {

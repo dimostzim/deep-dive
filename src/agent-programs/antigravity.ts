@@ -20,6 +20,7 @@ import {
 } from "./agent-program.ts";
 import { ANTIGRAVITY_INSTALL_COMMAND, buildAntigravityEnv, formatManualCommand, startAntigravitySignIn, startVendorInstall, type SetupOptions } from "./agent-setup.ts";
 import { DEFAULT_IDLE_TIMEOUT_MS, HotSparePool, HotSpareSession, startHotSpareRun } from "./warm-session.ts";
+import type { LimitBucketReport, ProviderLimitsReport } from "../shared/api.ts";
 
 export const ANTIGRAVITY_NAME = "Antigravity";
 /** Antigravity's own default model, at the effort level that the other agent programs' defaults also use. */
@@ -100,6 +101,92 @@ interface Result {
   status: string;
   error?: unknown;
   denied_actions?: { action: string; display_name?: string }[];
+}
+
+// Strip ANSI escape sequences and spinner carriage-return frames before locating the JSON object.
+const ANSI_ESCAPE_PATTERN = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+
+function formatAntigravityWindowLabel(window: unknown, name: unknown): string {
+  if (window === "5h") return "5h";
+  if (window === "weekly" || window === "7d") return "7d";
+  if (typeof name === "string") {
+    if (/five hour|5-?hour/i.test(name)) return "5h";
+    if (/weekly|7-?day/i.test(name)) return "7d";
+    const trimmed = name.trim();
+    if (trimmed !== "") return trimmed;
+  }
+  return "Limit";
+}
+
+function normalizeAntigravityReset(value: unknown): string | null {
+  if (typeof value !== "string" || value.trim() === "") return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+/** Parses `agy usage --json` output into grouped remaining-quota buckets. */
+export function parseAntigravityUsageOutput(stdout: string, updatedAt: string): ProviderLimitsReport {
+  const cleaned = stdout.replace(ANSI_ESCAPE_PATTERN, "");
+  const jsonStart = cleaned.indexOf("{");
+  const jsonEnd = cleaned.lastIndexOf("}");
+  const parsed = jsonStart >= 0 && jsonEnd > jsonStart ? parseJson(cleaned.slice(jsonStart, jsonEnd + 1)) : undefined;
+  if (parsed === undefined || typeof parsed !== "object" || parsed === null) {
+    return { name: ANTIGRAVITY_NAME, status: "error", unavailableReason: "Could not read Antigravity usage", buckets: [], updatedAt };
+  }
+
+  const buckets: LimitBucketReport[] = [];
+  const groups = (parsed.command as { data?: { groups?: unknown } } | undefined)?.data?.groups;
+  if (Array.isArray(groups)) {
+    let idx = 0;
+    for (const rawGroup of groups) {
+      if (rawGroup === null || typeof rawGroup !== "object") continue;
+      const groupObj = rawGroup as Record<string, unknown>;
+      const groupName = typeof groupObj.name === "string" && groupObj.name.trim() !== "" ? groupObj.name.trim() : undefined;
+      if (!Array.isArray(groupObj.buckets)) continue;
+      const groupBuckets: LimitBucketReport[] = [];
+      for (const rawBucket of groupObj.buckets) {
+        if (rawBucket === null || typeof rawBucket !== "object") continue;
+        const b = rawBucket as Record<string, unknown>;
+        const disabled = b.disabled === true;
+        const fraction = typeof b.remaining_fraction === "number" && Number.isFinite(b.remaining_fraction) ? b.remaining_fraction : null;
+        const remainingPercent = disabled || fraction === null ? null : Math.max(0, Math.min(100, Math.round(fraction * 100)));
+        const id = typeof b.id === "string" && b.id.trim() !== "" ? b.id.trim() : `agy-bucket-${++idx}`;
+        groupBuckets.push({
+          id,
+          label: formatAntigravityWindowLabel(b.window, b.name),
+          ...(groupName === undefined ? {} : { group: groupName }),
+          remainingPercent,
+          resetsAt: normalizeAntigravityReset(b.reset_time),
+          ...(disabled ? { disabled: true, detail: "Disabled while weekly limit is reached" } : {}),
+        });
+      }
+      groupBuckets.sort((a, b) => (a.label === "5h" ? -1 : b.label === "5h" ? 1 : 0));
+      buckets.push(...groupBuckets);
+    }
+  } else if (typeof parsed.response === "string") {
+    let idx = 0;
+    for (const row of (parsed.response as string).split("\n").filter((r: string) => r.trim() !== "")) {
+      const [groupCol, nameCol, pctCol, resetCol] = row.split("\t");
+      if (nameCol === undefined || pctCol === undefined) continue;
+      const disabled = pctCol.trim().toLowerCase() === "disabled";
+      const pctMatch = /^(\d+(?:\.\d+)?)%$/.exec(pctCol.trim());
+      const remainingPercent = disabled || pctMatch === null ? null : Math.max(0, Math.min(100, Math.round(Number(pctMatch[1]))));
+      const groupName = groupCol?.trim() || undefined;
+      buckets.push({
+        id: `agy-tsv-${++idx}`,
+        label: formatAntigravityWindowLabel(undefined, nameCol),
+        ...(groupName === undefined ? {} : { group: groupName }),
+        remainingPercent,
+        resetsAt: normalizeAntigravityReset(resetCol),
+        ...(disabled ? { disabled: true, detail: "Disabled while weekly limit is reached" } : {}),
+      });
+    }
+  }
+
+  if (buckets.length === 0) {
+    return { name: ANTIGRAVITY_NAME, status: "error", unavailableReason: "Antigravity returned no quota buckets", buckets: [], updatedAt };
+  }
+  return { name: ANTIGRAVITY_NAME, status: "ok", buckets, updatedAt };
 }
 
 function findWorkspaceCustomization(boardFolder: string): string | undefined {
@@ -183,6 +270,31 @@ export class AntigravityConnection implements AgentProgram {
     if (models.size === 0) throw new AgentProgramUnavailable(this.name, `${commandLine} listed no models`);
     for (const model of models.values()) model.efforts.sort((a, b) => EFFORT_LEVELS.indexOf(a) - EFFORT_LEVELS.indexOf(b));
     return [...models.values()];
+  }
+
+  /** Reads live quota groups via `agy usage --json` (zero LLM turns). */
+  async readLimits(signal?: AbortSignal): Promise<ProviderLimitsReport> {
+    const updatedAt = new Date().toISOString();
+    let result;
+    try {
+      result = await runShortCommand(this.name, this.command, ["usage", "--json"], LIST_MODELS_TIMEOUT_MS, buildAntigravityEnv(process.env), signal);
+    } catch (error) {
+      if (error instanceof AgentProgramUnavailable) {
+        if (VERIFICATION_TEXT.test(error.reason)) throw new AgentProgramUnavailable(this.name, VERIFICATION_UNAVAILABLE_REASON);
+        throw new AgentProgramUnavailable(this.name, removeLinkQueries(error.reason), error.kind);
+      }
+      throw error;
+    }
+    if (result.stderr.includes(SIGNED_OUT_TEXT) || result.stdout.includes(SIGNED_OUT_TEXT)) {
+      return { name: this.name, status: "unavailable", unavailableReason: "Not signed in", buckets: [], updatedAt };
+    }
+    if (VERIFICATION_TEXT.test(result.stderr) || VERIFICATION_TEXT.test(result.stdout)) {
+      return { name: this.name, status: "unavailable", unavailableReason: "Google account verification required", buckets: [], updatedAt };
+    }
+    if (result.exitCode !== 0) {
+      throw new Error(`agy usage failed (exit code ${result.exitCode}): ${oneLine(removeLinkQueries(result.stderr))}`);
+    }
+    return parseAntigravityUsageOutput(result.stdout, updatedAt);
   }
 
   startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {

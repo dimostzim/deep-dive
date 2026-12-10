@@ -10,7 +10,7 @@ const ANCHOR_GAP = 8;
 const FOCUSABLE_SELECTOR =
   'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
 const FALLBACK_TOPBAR_SELECTOR =
-  ".top-bar .run-button:not(:disabled), .top-bar .web-search-button:not(:disabled), .top-bar .add-panel-button:not(:disabled), .top-bar .add-sources:not(:disabled), .top-bar .theme-toggle:not(:disabled)";
+  ".top-bar .run-button:not(:disabled), .top-bar .web-search-button:not(:disabled), .top-bar .add-panel-button:not(:disabled), .top-bar .add-sources:not(:disabled), .top-bar .limits-trigger:not(:disabled), .top-bar .theme-toggle:not(:disabled)";
 
 interface FocusMemory {
   index: number;

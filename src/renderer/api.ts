@@ -8,6 +8,7 @@ import type {
   AgentProgramReport,
   AgentProgramSetupAction,
   AgentProgramSetupReport,
+  AppUpdateReport,
   BoardReport,
   BoardSummary,
   CardAction,
@@ -16,6 +17,7 @@ import type {
   CreateUserCardRequest,
   ExportPinnedRequest,
   ExportPinnedResponse,
+  LimitsSnapshotReport,
   PromptRequest,
   RemakeCardRequest,
   SendToEndRequest,
@@ -216,3 +218,7 @@ export const writeInterestProfile = (boardId: string, text: string) =>
   requestJson<BoardReport>(`${boardPath(boardId)}/interest-profile`, { method: "PUT", body: JSON.stringify({ text }) });
 export const writeAgentProgramChoice = (boardId: string, choice: AgentProgramChoice) =>
   requestJson<BoardReport>(`${boardPath(boardId)}/agent-program-choice`, { method: "PUT", body: JSON.stringify(choice) });
+export const readAppUpdate = () => requestJson<AppUpdateReport>("/api/app-update");
+export const openAppUpdateRelease = () => requestJson<void>("/api/app-update/open", { method: "POST" });
+export const readProviderLimits = () => requestJson<LimitsSnapshotReport>("/api/agent-programs/limits");
+export const refreshProviderLimits = () => requestJson<LimitsSnapshotReport>("/api/agent-programs/limits/refresh", { method: "POST" });
