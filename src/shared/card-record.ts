@@ -1,6 +1,6 @@
 // The card record: what is kept about where a card came from and how it was made, one JSON file per card.
 
-export const CARD_KINDS = ["extracted", "computed", "insight", "suggestion"] as const;
+export const CARD_KINDS = ["extracted", "computed", "insight", "suggestion", "user"] as const;
 export type CardKind = (typeof CARD_KINDS)[number];
 
 /** What the card record of every card holds. */
@@ -63,16 +63,24 @@ interface SuggestionFields {
   packages?: string[];
 }
 
+interface UserFields {
+  /** Optional user-written note text shown in the card. */
+  note?: string;
+  /** Original file name of the user's uploaded figure or image, when one was attached. */
+  imageName?: string;
+}
+
 export type CardRecord = Omit<CommonFields, "kind"> &
   (
     | ({ kind: "extracted" } & ExtractedFields)
     | ({ kind: "computed" } & ComputedFields)
     | ({ kind: "insight" } & InsightFields)
     | ({ kind: "suggestion" } & SuggestionFields)
+    | ({ kind: "user" } & UserFields)
   );
 
 /** The fields of a card record that have the type their name asks for; an empty text counts as missing. */
-export type CardRecordFields = Partial<CommonFields & ExtractedFields & ComputedFields & InsightFields & SuggestionFields>;
+export type CardRecordFields = Partial<CommonFields & ExtractedFields & ComputedFields & InsightFields & SuggestionFields & UserFields>;
 export type CardRecordField = keyof CardRecordFields;
 
 /** The type of a field of the card record: its name in messages, and the check of a value. */
@@ -83,6 +91,7 @@ export interface FieldCheck {
 
 const isText = (value: unknown) => typeof value === "string" && value.trim() !== "";
 const TEXT: FieldCheck = { type: "text", hasType: isText };
+const ANY_STRING: FieldCheck = { type: "string", hasType: (value) => typeof value === "string" };
 const PAGE_NUMBER: FieldCheck = { type: "page number", hasType: (value) => Number.isInteger(value) && (value as number) >= 1 };
 // A list that holds an empty text is wrong.
 const TEXT_LIST: FieldCheck = { type: "list of texts", hasType: (value) => Array.isArray(value) && value.every(isText) };
@@ -143,12 +152,27 @@ export const KIND_FIELD_CHECKS: {
   computed: Record<keyof ComputedFields, FieldCheck>;
   insight: Record<keyof InsightFields, FieldCheck>;
   suggestion: Record<keyof SuggestionFields, FieldCheck>;
+  user: Record<keyof UserFields, FieldCheck>;
 } = {
   extracted: { source: TEXT, page: PAGE_NUMBER, figure: TEXT, caption: TEXT_IF_PRESENT },
   computed: { code: TEXT, inputFiles: NON_EMPTY_TEXT_LIST, packageVersions: NON_EMPTY_TEXT_MAP, originalFigure: ORIGINAL_FIGURE_IF_PRESENT },
   insight: { restsOn: NON_EMPTY_TEXT_LIST, reasoning: TEXT },
   suggestion: { reason: TEXT, link: HTTP_LINK_IF_PRESENT, code: TEXT_IF_PRESENT, packages: TEXT_LIST_IF_PRESENT },
+  user: { note: TEXT_IF_PRESENT, imageName: TEXT_IF_PRESENT },
 };
+
+/** Returns the field checks for a card record of the given kind. User cards allow empty model and followUpQuestion strings. */
+export function cardRecordFieldChecks(kind: CardKind): Record<string, FieldCheck> {
+  if (kind === "user") {
+    return {
+      ...COMMON_FIELD_CHECKS,
+      model: ANY_STRING,
+      followUpQuestion: ANY_STRING,
+      ...KIND_FIELD_CHECKS.user,
+    };
+  }
+  return { ...COMMON_FIELD_CHECKS, ...KIND_FIELD_CHECKS[kind] };
+}
 
 const FIELD_CHECKS: Record<Exclude<CardRecordField, "kind">, FieldCheck> = {
   ...COMMON_FIELD_CHECKS,
@@ -156,6 +180,7 @@ const FIELD_CHECKS: Record<Exclude<CardRecordField, "kind">, FieldCheck> = {
   ...KIND_FIELD_CHECKS.suggestion,
   ...KIND_FIELD_CHECKS.computed,
   ...KIND_FIELD_CHECKS.insight,
+  ...KIND_FIELD_CHECKS.user,
 };
 
 /** Says whether a source is a PDF file, by its name. */

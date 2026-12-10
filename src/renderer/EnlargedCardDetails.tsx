@@ -24,6 +24,8 @@ const FIELD_LABELS: Record<CardRecordField, string> = {
   reasoning: "Reasoning",
   reason: "Reason",
   link: "Link",
+  imageName: "Image",
+  note: "Note",
   followUpQuestion: "Follow-up question",
 };
 
@@ -128,7 +130,10 @@ export function EnlargedCardDetails({
 }
 
 function CardRecordList({ record, onOpenLink }: { record: Record<string, unknown>; onOpenLink?: () => void }) {
-  const fields = [...new Set([...Object.keys(FIELD_LABELS), ...Object.keys(record)])].filter((field) => Object.hasOwn(record, field));
+  const isUserCard = record.kind === "user";
+  const fields = [...new Set([...Object.keys(FIELD_LABELS), ...Object.keys(record)])].filter(
+    (field) => Object.hasOwn(record, field) && !(isUserCard && record[field] === ""),
+  );
   return (
     <dl className="card-record">
       {fields.map((field) => (
@@ -154,7 +159,11 @@ function RecordValue({ field, value, onOpenLink }: { field: string; value: unkno
       </button>
     );
   }
-  if (typeof value === "string") return field === "code" ? <pre>{value}</pre> : <>{value}</>;
+  if (typeof value === "string") {
+    if (field === "code") return <pre>{value}</pre>;
+    if (field === "note") return <span className="record-note">{value}</span>;
+    return <>{value}</>;
+  }
   if (typeof value === "number" || typeof value === "boolean") return <>{String(value)}</>;
   if (Array.isArray(value) && value.every((item) => typeof item === "string")) return <>{value.join(", ")}</>;
   if (typeof value === "object" && value !== null && !Array.isArray(value) && Object.values(value).every((item) => typeof item === "string")) {

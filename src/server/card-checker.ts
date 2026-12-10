@@ -9,10 +9,9 @@ import { parse, type DefaultTreeAdapterTypes } from "parse5";
 import { CARD_WIDTHS, type CardWidth } from "../shared/api.ts";
 import {
   CARD_KINDS,
-  COMMON_FIELD_CHECKS,
+  cardRecordFieldChecks,
   isCardKind,
   isPdfFileName,
-  KIND_FIELD_CHECKS,
   type OriginalFigure,
 } from "../shared/card-record.ts";
 import {
@@ -48,6 +47,10 @@ export interface CardHtmlCheck {
   widthText: string | undefined;
   /** Why a computed card's figure does not conform to the shared Nature figure style; checked only for computed cards. */
   figureStyleProblem: string | undefined;
+  /** True only when user-card HTML safety checks were run during inspection. */
+  userCardChecked?: boolean;
+  /** Why a user card's HTML fails basic safety or content checks; checked only for registered user cards. */
+  userCardProblem?: string;
 }
 
 /** What the card checker needs to know about the board around a card, read once per board read. */
@@ -57,6 +60,8 @@ export interface CardContext {
   sourceNames: Map<string, string>;
   /** The ids of the card files in the cards folder. */
   cardIds: string[];
+  /** The ids of cards registered by the server in user-cards.json. */
+  userCardIds: ReadonlySet<string>;
 }
 
 /** Elements whose content is not shown as the card's content. */
@@ -70,6 +75,9 @@ const MIN_TEXT_OPACITY = 0.55;
 const ALLOWED_FIGURE_COLOURS = new Set<string>([...Object.values(WONG_PALETTE), FIGURE_BACKGROUND]);
 const ALLOWED_FONT_FAMILIES = new Set(["arial", "helvetica", "sans-serif"]);
 const FORBIDDEN_SVG_TAGS = new Set(["filter", "pattern", "foreignobject"]);
+const FORBIDDEN_USER_CARD_TAGS = new Set(["script", "iframe", "object", "embed", "foreignobject", "base", "applet", "link"]);
+const USER_CARD_URL_ATTRS = new Set(["src", "href", "xlink:href", "action", "formaction", "poster", "data", "srcset", "background"]);
+const USER_CARD_CSS_URL_ATTRS = new Set(["fill", "stroke", "clip-path", "mask", "filter", "marker-start", "marker-mid", "marker-end"]);
 const FILTER_PRIMITIVE_TAG = /^fe[a-z]/;
 const PANEL_LABEL_TEXT = /^[a-z]$/;
 const SCALE_OR_MATRIX_TRANSFORM = /\b(?:scale|scalex|scaley|scale3d|matrix|matrix3d)\s*\(/i;
@@ -125,28 +133,58 @@ interface InheritedTextStyle {
 }
 
 /** Reads what the card file shows first, its parsed `<meta name="card-width">`, and its lead figure; parses the card file once. */
-export function inspectCardHtml(html: string): CardHtmlCheck {
+export function inspectCardHtml(html: string, options: { checkUserCard?: boolean } = {}): CardHtmlCheck {
   const document = parse(html);
   const widthText = readCardWidthMetaText(document);
   const htmlElement = document.childNodes.find((node) => node.nodeName === "html") as DefaultTreeAdapterTypes.Element;
   // A frameset document has no body, and shows nothing of its own.
   const body = htmlElement.childNodes.find((node) => node.nodeName === "body") as DefaultTreeAdapterTypes.Element | undefined;
   const lead = body === undefined ? undefined : findLeadNode(body, [htmlElement, body]);
-  if (lead === undefined || lead.kind === "other") return { leadPicture: undefined, widthText, figureStyleProblem: undefined };
-  if (lead.kind === "image") return { leadPicture: "image", widthText, figureStyleProblem: undefined };
-  if (lead.kind === "canvas") {
-    return { leadPicture: "drawing", widthText, figureStyleProblem: "its figure is a <canvas>, not an <svg> using the shared figure style" };
+  const leadPicture: LeadPicture =
+    lead === undefined || lead.kind === "other" ? undefined : lead.kind === "image" ? "image" : "drawing";
+  if (options.checkUserCard) {
+    const userCardProblem =
+      findUserCardSafetyProblem(document) ??
+      (leadPicture === undefined && (body === undefined || !hasVisibleText(body))
+        ? "it is a user card with no picture or text"
+        : undefined);
+    return userCardProblem === undefined
+      ? { leadPicture, widthText, figureStyleProblem: undefined, userCardChecked: true }
+      : { leadPicture, widthText, figureStyleProblem: undefined, userCardChecked: true, userCardProblem };
   }
-  return { leadPicture: "drawing", widthText, figureStyleProblem: findFigureStyleProblem(document, lead.element, lead.ancestors, widthText) };
+  const figureStyleProblem =
+    lead === undefined || lead.kind === "other" || lead.kind === "image"
+      ? undefined
+      : lead.kind === "canvas"
+        ? "its figure is a <canvas>, not an <svg> using the shared figure style"
+        : findFigureStyleProblem(document, lead.element, lead.ancestors, widthText);
+  return { leadPicture, widthText, figureStyleProblem };
 }
 
 /**
  * Returns why a finished card is not shown, or undefined when it is shown. A finished card has a card
  * file that ends with </html> and a card record that is a JSON object.
  */
-export async function findCardProblem(context: CardContext, htmlCheck: CardHtmlCheck, record: Record<string, unknown>): Promise<string | undefined> {
+export async function findCardProblem(
+  context: CardContext,
+  htmlCheck: CardHtmlCheck,
+  record: Record<string, unknown>,
+  cardId: string,
+): Promise<string | undefined> {
   const recordProblem = findCardRecordProblem(record);
   if (recordProblem !== undefined) return `its card record ${recordProblem}`;
+  if (record.kind === "user") {
+    if (!context.userCardIds.has(cardId)) {
+      return `its card record claims kind "user" but "${cardId}" is not registered in user-cards.json`;
+    }
+    if (!htmlCheck.userCardChecked) {
+      return "it is a user card that has not passed user-card HTML safety checks";
+    }
+    return htmlCheck.userCardProblem;
+  }
+  if (context.userCardIds.has(cardId)) {
+    return `its card id "${cardId}" is registered in user-cards.json as a user panel, not kind "${String(record.kind)}"`;
+  }
   if (htmlCheck.leadPicture === undefined) return "it does not lead with a picture: an <img> with an image data: address, an <svg> or a <canvas>, before any text";
   if (record.kind === "extracted") {
     if (htmlCheck.leadPicture !== "image") return "it is an extracted card that does not lead with an image, the crop";
@@ -172,8 +210,7 @@ export async function findCardProblem(context: CardContext, htmlCheck: CardHtmlC
 function findCardRecordProblem(record: Record<string, unknown>): string | undefined {
   const kind = record.kind;
   if (!isCardKind(kind)) return `has the kind ${JSON.stringify(kind)}, not one of: ${CARD_KINDS.join(", ")}`;
-  const fields = { ...COMMON_FIELD_CHECKS, ...KIND_FIELD_CHECKS[kind] };
-  for (const [field, check] of Object.entries(fields)) {
+  for (const [field, check] of Object.entries(cardRecordFieldChecks(kind))) {
     if (!check.hasType(record[field])) return `needs ${field} as a ${check.type}`;
   }
   return undefined;
@@ -1104,4 +1141,82 @@ function readTextContent(node: DefaultTreeAdapterTypes.ParentNode): string {
     else if ("childNodes" in child) text += readTextContent(child);
   }
   return text;
+}
+
+function hasVisibleText(node: DefaultTreeAdapterTypes.ParentNode): boolean {
+  for (const child of node.childNodes) {
+    if (child.nodeName === "#text") {
+      if ((child as DefaultTreeAdapterTypes.TextNode).value.trim() !== "") return true;
+      continue;
+    }
+    if (!("tagName" in child) || UNSHOWN_ELEMENTS.has(child.tagName.toLowerCase())) continue;
+    if (hasVisibleText(child)) return true;
+  }
+  return false;
+}
+
+/** Checks that a user card contains no scripts, event handlers, embedded active elements, or external URLs. */
+function findUserCardSafetyProblem(root: DefaultTreeAdapterTypes.ParentNode): string | undefined {
+  for (const child of root.childNodes) {
+    if (!("tagName" in child)) continue;
+    const tag = child.tagName.toLowerCase();
+    if (FORBIDDEN_USER_CARD_TAGS.has(tag)) {
+      return `it is a user card with disallowed <${tag}>`;
+    }
+    if (tag === "meta" && getAttribute(child, "http-equiv")?.trim().toLowerCase() === "refresh") {
+      return "it is a user card with disallowed meta refresh";
+    }
+    if (tag === "style") {
+      const cssProblem = findUnsafeCssInUserCard(readTextContent(child));
+      if (cssProblem !== undefined) return cssProblem;
+    }
+    for (const attr of child.attrs) {
+      const name = attr.name.toLowerCase();
+      const value = attr.value.trim();
+      if (name.startsWith("on")) {
+        return `it is a user card with disallowed event handler "${attr.name}"`;
+      }
+      if (name === "style") {
+        const cssProblem = findUnsafeCssInUserCard(value);
+        if (cssProblem !== undefined) return cssProblem;
+      }
+      if (USER_CARD_URL_ATTRS.has(name)) {
+        if (tag === "img" && name === "src") {
+          if (!IMAGE_DATA_ADDRESS.test(value)) {
+            return "it is a user card whose <img> src is not an embedded image data URI";
+          }
+        } else if (!value.startsWith("#")) {
+          return `it is a user card with disallowed URL in ${attr.name}`;
+        }
+      }
+      if (USER_CARD_CSS_URL_ATTRS.has(name) && /\burl\s*\(/i.test(value)) {
+        const urlProblem = findUnsafeCssUrls(value);
+        if (urlProblem !== undefined) return urlProblem;
+      }
+    }
+    const childProblem = findUserCardSafetyProblem(child);
+    if (childProblem !== undefined) return childProblem;
+  }
+  return undefined;
+}
+
+function findUnsafeCssInUserCard(css: string): string | undefined {
+  const stripped = css.replace(/\/\*[\s\S]*?\*\//g, "");
+  if (/@import\b/i.test(stripped)) {
+    return "it is a user card with disallowed CSS @import";
+  }
+  return findUnsafeCssUrls(stripped);
+}
+
+function findUnsafeCssUrls(text: string): string | undefined {
+  const urlCall = /\burl\s*\(/gi;
+  for (const match of text.matchAll(urlCall)) {
+    const rest = text.slice(match.index + match[0].length);
+    const closed = /^\s*(?:"([^"]*)"|'([^']*)'|([^)\s]*))\s*\)/.exec(rest);
+    const target = (closed?.[1] ?? closed?.[2] ?? closed?.[3])?.trim();
+    if (target === undefined || !target.startsWith("#")) {
+      return "it is a user card with an external or disallowed CSS url()";
+    }
+  }
+  return undefined;
 }

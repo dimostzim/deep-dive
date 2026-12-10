@@ -12,6 +12,7 @@ import type {
   CardAction,
   CardRecordReport,
   CreateBoardRequest,
+  CreateUserCardRequest,
   PromptRequest,
   Settings,
 } from "../shared/api.ts";
@@ -75,6 +76,12 @@ export const createBoard = (request: CreateBoardRequest) =>
   requestJson<BoardReport>("/api/boards", { method: "POST", body: JSON.stringify(request) });
 export const addSources = (boardId: string, request: AddSourcesRequest) =>
   requestJson<BoardReport>(`${boardPath(boardId)}/sources`, { method: "POST", body: JSON.stringify(request) });
+export const createUserCard = (boardId: string, request: CreateUserCardRequest) =>
+  requestJson<BoardReport>(`${boardPath(boardId)}/cards`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(request),
+  });
 export const startRun = (boardId: string) => requestJson<BoardReport>(`${boardPath(boardId)}/run`, { method: "POST" });
 export const stopRun = (boardId: string) => requestJson<BoardReport>(`${boardPath(boardId)}/run`, { method: "DELETE" });
 export const sendCardAction = (boardId: string, cardId: string, action: CardAction) =>

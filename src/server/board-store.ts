@@ -15,12 +15,14 @@ import {
   type CardView,
   type CardWidth,
   type CreateBoardRequest,
+  type CreateUserCardRequest,
   type RunReport,
   type SuggestionCardInfo,
 } from "../shared/api.ts";
 import { findSourcePage, isPdfFileName, parseHttpUrl, readCardRecordFields } from "../shared/card-record.ts";
 import { findCardProblem, inspectCardHtml, type CardContext, type CardHtmlCheck } from "./card-checker.ts";
 import { validateAnalysisPackages } from "./python-environment.ts";
+import { prepareUserCard } from "./user-card.ts";
 
 export const BOARD_FILE = "board.json";
 export const SOURCES_FOLDER = "sources";
@@ -29,6 +31,8 @@ export const CARD_ORDER_FILE = "card-order.json";
 export const INTEREST_PROFILE_FILE = "interest-profile.md";
 export const INTERACTION_LOG_FILE = "interaction-log.jsonl";
 export const REMOVED_CARDS_FILE = "removed-cards.json";
+/** The ids of custom panels added directly by the user; written only by the server. */
+export const USER_CARDS_FILE = "user-cards.json";
 /** The cards shown when the last run started; the cards shown now that it does not list are New. */
 export const CARDS_BEFORE_LAST_RUN_FILE = "cards-before-last-run.json";
 /** What the last run reported at its end, as plain text, one sentence per line; missing when it reported nothing. */
@@ -460,6 +464,11 @@ export async function readRemovedCardIds(boardFolder: string): Promise<string[]>
   return readRemovedCards(boardFolder);
 }
 
+/** Reads the card ids registered by the server in `user-cards.json` (never following symlinks). */
+export async function readUserCardIds(boardFolder: string): Promise<string[]> {
+  return readUserCards(boardFolder);
+}
+
 export class BoardStore {
   readonly boardsFolder: string;
   /** What the runs of a board use until the user chooses in the picker. */
@@ -749,6 +758,58 @@ export class BoardStore {
     return this.recordInOrder(() => writeFileWhole(path.join(boardFolder, AGENT_PROGRAM_CHOICE_FILE), choiceText));
   }
 
+  /**
+   * Creates a user-authored custom panel inside the board's confined `cards/` folder, atomically writing
+   * `<id>.html` then `<id>.json` and prepending `<id>` to `card-order.json`. Returns the new card id.
+   */
+  async createUserCard(boardId: string, request: CreateUserCardRequest): Promise<string> {
+    const prepared = prepareUserCard(request);
+    const boardFolder = await this.boardFolder(boardId);
+    let createdCardId = "";
+    await this.recordInOrder(async () => {
+      const cardsFolder = await ensureConfinedFolder(boardFolder, [CARDS_FOLDER]);
+      let cardId = "";
+      for (let attempt = 0; attempt < 16; attempt++) {
+        const candidate = `user-${prepared.slug}-${randomBytes(4).toString("hex")}`;
+        const htmlExists = await lstat(path.join(cardsFolder, candidate + CARD_FILE_EXTENSION)).then(
+          () => true,
+          () => false,
+        );
+        const jsonExists = await lstat(path.join(cardsFolder, candidate + CARD_RECORD_EXTENSION)).then(
+          () => true,
+          () => false,
+        );
+        if (!htmlExists && !jsonExists) {
+          cardId = candidate;
+          break;
+        }
+      }
+      if (cardId === "") throw new Error("Could not allocate a unique card id.");
+      const htmlPath = await writeConfinedFile(boardFolder, [CARDS_FOLDER], cardId + CARD_FILE_EXTENSION, prepared.html);
+      const jsonPath = path.join(cardsFolder, cardId + CARD_RECORD_EXTENSION);
+      try {
+        await writeConfinedFile(
+          boardFolder,
+          [CARDS_FOLDER],
+          cardId + CARD_RECORD_EXTENSION,
+          JSON.stringify(prepared.record, null, 2) + "\n",
+        );
+        const existingUserCards = await readUserCardsForWrite(boardFolder);
+        const nextUserCards = existingUserCards.includes(cardId) ? existingUserCards : [...existingUserCards, cardId];
+        await writeConfinedFile(boardFolder, [], USER_CARDS_FILE, JSON.stringify(nextUserCards, null, 2) + "\n");
+      } catch (error) {
+        await unlink(jsonPath).catch(() => {});
+        await unlink(htmlPath).catch(() => {});
+        throw error;
+      }
+      const currentOrder = (await readCardIdList(boardFolder, CARD_ORDER_FILE)) ?? [];
+      const nextOrder = [cardId, ...currentOrder.filter((id) => id !== cardId)];
+      await writeConfinedFile(boardFolder, [], CARD_ORDER_FILE, JSON.stringify(nextOrder, null, 2) + "\n");
+      createdCardId = cardId;
+    });
+    return createdCardId;
+  }
+
   private async readShownCardOfBoard(boardId: string, cardId: string): Promise<ShownCard> {
     const boardFolder = await this.boardFolder(boardId);
     const card = await readShownCard(boardFolder, cardId, await readRemovedCards(boardFolder), await readCardContext(boardFolder));
@@ -957,7 +1018,8 @@ async function readCardContext(boardFolder: string): Promise<CardContext> {
   const sourceNames = new Map(
     (await readdir(sourcesFolder, { withFileTypes: true })).filter((entry) => entry.isFile()).map((entry) => [entry.name.normalize("NFC"), entry.name]),
   );
-  return { sourcesFolder, sourceNames, cardIds };
+  const userCardIds = new Set(await readUserCards(boardFolder));
+  return { sourcesFolder, sourceNames, cardIds, userCardIds };
 }
 
 /**
@@ -970,7 +1032,7 @@ async function readCardContext(boardFolder: string): Promise<CardContext> {
 async function readShownCard(boardFolder: string, cardId: string, removedCardIds: string[], context: CardContext): Promise<ShownCard | undefined> {
   // Exact match against context.cardIds prevents case-insensitive APFS lookups (e.g. "SLOW-A" matching "slow-a").
   if (!CARD_ID_PATTERN.test(cardId) || !context.cardIds.includes(cardId) || removedCardIds.includes(cardId)) return undefined;
-  const check = await readCardFileCheck(cardFilePath(boardFolder, cardId));
+  const check = await readCardFileCheck(cardFilePath(boardFolder, cardId), context.userCardIds.has(cardId));
   const recordText = await readTextFile(cardRecordPath(boardFolder, cardId));
   if (check === undefined || recordText === undefined || !check.isComplete) return undefined;
   const record = parseJson(recordText);
@@ -979,16 +1041,17 @@ async function readShownCard(boardFolder: string, cardId: string, removedCardIds
   const widthText = check.htmlCheck.widthText;
   const width = widthText === undefined ? 1 : CARD_WIDTHS.find((width) => String(width) === widthText.trim());
   const problem =
-    width === undefined ? `it asks for width "${widthText}", not 1, 2, 3 or 4` : await findCardProblem(context, check.htmlCheck, record);
+    width === undefined ? `it asks for width "${widthText}", not 1, 2, 3 or 4` : await findCardProblem(context, check.htmlCheck, record, cardId);
   if (problem !== undefined && problem !== check.lastProblem) console.warn(`The card "${cardId}" in "${boardFolder}" is not shown: ${problem}.`);
   check.lastProblem = problem;
   return problem === undefined ? { width: width!, version: check.version!, record } : undefined;
 }
 
 /** Returns what is known about the card file, reading it only when it changed since the last read; undefined when it is missing. */
-async function readCardFileCheck(filePath: string): Promise<CardFileCheck | undefined> {
-  const stamp = await readFileStamp(filePath);
-  if (stamp === undefined) return undefined;
+async function readCardFileCheck(filePath: string, checkUserCard: boolean): Promise<CardFileCheck | undefined> {
+  const fileStamp = await readFileStamp(filePath);
+  if (fileStamp === undefined) return undefined;
+  const stamp = `${fileStamp} ${checkUserCard ? "user" : "agent"}`;
   const known = cardFileChecks.get(filePath);
   if (known?.stamp === stamp) return known;
   const html = await readTextFile(filePath);
@@ -998,7 +1061,9 @@ async function readCardFileCheck(filePath: string): Promise<CardFileCheck | unde
     stamp,
     version: isComplete ? createHash("sha256").update(html).digest("base64url") : undefined,
     isComplete,
-    htmlCheck: isComplete ? inspectCardHtml(html) : { leadPicture: undefined, widthText: undefined, figureStyleProblem: undefined },
+    htmlCheck: isComplete
+      ? inspectCardHtml(html, { checkUserCard })
+      : { leadPicture: undefined, widthText: undefined, figureStyleProblem: undefined },
     lastProblem: known?.lastProblem,
   };
   cardFileChecks.set(filePath, check);
@@ -1063,6 +1128,50 @@ async function readRemovedCards(boardFolder: string): Promise<string[]> {
 
 async function writeRemovedCards(boardFolder: string, cardIds: string[]): Promise<void> {
   await writeFileWhole(path.join(boardFolder, REMOVED_CARDS_FILE), JSON.stringify(cardIds, null, 2) + "\n");
+}
+
+/**
+ * Reads the server-owned list of user-added card ids in `user-cards.json` without ever following symlinks.
+ * Missing, symlinked, or malformed files fail closed to an empty list so forged `kind: "user"` cards are rejected.
+ */
+async function readUserCards(boardFolder: string): Promise<string[]> {
+  const verifiedPath = await verifyConfinedPath(boardFolder, USER_CARDS_FILE);
+  if (verifiedPath === undefined) return [];
+  const stats = await lstat(verifiedPath).catch(() => undefined);
+  if (stats === undefined || stats.isSymbolicLink() || !stats.isFile()) return [];
+  const text = await readTextFile(verifiedPath);
+  if (text === undefined) return [];
+  const parsed = parseJson(text);
+  if (!isCardIdList(parsed)) {
+    console.warn(`The ${USER_CARDS_FILE} in "${boardFolder}" is not a JSON list of card ids; ignoring it.`);
+    return [];
+  }
+  return parsed.filter(isValidCardId);
+}
+
+/**
+ * Reads `user-cards.json` strictly for updating it in `createUserCard`: refuses symlinks, directories, or
+ * malformed files rather than silently overwriting tampered state.
+ */
+async function readUserCardsForWrite(boardFolder: string): Promise<string[]> {
+  const filePath = path.join(boardFolder, USER_CARDS_FILE);
+  const stats = await lstat(filePath).catch((error: unknown) => {
+    if (isMissingFileError(error)) return undefined;
+    throw error;
+  });
+  if (stats === undefined) return [];
+  if (stats.isSymbolicLink() || !stats.isFile()) {
+    throw new NotARealFolder(`"${filePath}" is not a real file, so it is not used.`);
+  }
+  const verifiedPath = await verifyConfinedPath(boardFolder, USER_CARDS_FILE);
+  if (verifiedPath === undefined) {
+    throw new NotARealFolder(`"${filePath}" could not be verified inside "${boardFolder}".`);
+  }
+  const parsed = parseJson(await readFile(verifiedPath, "utf8"));
+  if (!isCardIdList(parsed)) {
+    throw new Error(`The ${USER_CARDS_FILE} in "${boardFolder}" is not a JSON list of card ids.`);
+  }
+  return parsed.filter(isValidCardId);
 }
 
 /**

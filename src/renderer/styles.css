@@ -844,6 +844,10 @@ button svg {
   white-space: pre-wrap;
 }
 
+.record-note {
+  white-space: pre-wrap;
+}
+
 .rests-on {
   display: flex;
   flex-wrap: wrap;
@@ -1064,6 +1068,7 @@ button svg {
 }
 
 .run-button,
+.add-panel-button,
 .source-page,
 .suggestion-action {
   flex: none;
@@ -1084,6 +1089,7 @@ button svg {
 }
 
 .run-button:hover:not(:disabled),
+.add-panel-button:hover:not(:disabled),
 .source-page:hover:not(:disabled),
 .suggestion-action:hover:not(:disabled) {
   border-color: var(--border-strong);
@@ -2132,6 +2138,259 @@ button svg {
 
 .frames-let-drags-through iframe {
   pointer-events: none;
+}
+
+/* Add custom panel modal */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.add-card-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 7;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: var(--backdrop);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+  animation: fade-in var(--duration-normal) var(--ease-out);
+}
+
+.add-card-modal {
+  width: min(520px, 100%);
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px 20px 18px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-2xl);
+  box-shadow: var(--shadow-dialog);
+  animation: dialog-in var(--duration-normal) var(--ease-drawer);
+}
+
+.add-card-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.add-card-header h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+
+.add-card-header p {
+  margin: 3px 0 0;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.add-card-close {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  margin: -2px -4px 0 0;
+  border-radius: var(--radius-sm);
+  color: var(--muted);
+}
+
+.add-card-close:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--surface-hover);
+}
+
+.add-card-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.add-card-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.add-card-field label,
+.add-card-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.add-card-field input[type="text"],
+.add-card-field textarea {
+  width: 100%;
+  padding: 8px 11px;
+  background: var(--background);
+  border: 1px solid var(--input-border);
+  border-radius: var(--radius-md);
+  font-size: 13px;
+  line-height: 1.5;
+  transition:
+    border-color var(--duration-fast) var(--ease-out),
+    box-shadow var(--duration-fast) var(--ease-out);
+}
+
+.add-card-field textarea {
+  min-height: 84px;
+  max-height: 220px;
+  resize: vertical;
+}
+
+.add-card-field input[type="text"]::placeholder,
+.add-card-field textarea::placeholder {
+  color: var(--muted);
+}
+
+.add-card-field input[type="text"]:focus,
+.add-card-field textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--ring);
+}
+
+.add-card-drop-zone {
+  min-height: 96px;
+}
+
+.add-card-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.add-card-preview-figure {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px;
+  background: #ffffff;
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+
+.add-card-preview-figure img {
+  display: block;
+  max-width: 100%;
+  max-height: 200px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+}
+
+.add-card-preview-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.add-card-preview-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+}
+
+.add-card-preview-size {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.add-card-remove-image {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.add-card-remove-image:hover:not(:disabled) {
+  border-color: var(--error-border);
+  color: var(--error-text);
+  background: var(--error-soft);
+}
+
+.add-card-widths {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 2px;
+  padding: 2px;
+  background: var(--background);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.add-card-widths button {
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.add-card-widths button:hover:not(:disabled) {
+  color: var(--text);
+}
+
+.add-card-widths button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.add-card-error {
+  padding: 8px 10px;
+  background: var(--error-soft);
+  border: 1px solid var(--error-border);
+  border-radius: var(--radius-md);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.add-card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.add-card-footer .primary {
+  align-self: auto;
 }
 
 @media (prefers-reduced-motion: reduce) {

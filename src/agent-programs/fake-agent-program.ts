@@ -14,6 +14,7 @@ import {
   readLastFinishedRun,
   readPrompts,
   readRemovedCardIds,
+  readUserCardIds,
   SOURCES_FOLDER,
   UNREAD_SOURCES_FILE,
   verifyConfinedPath,
@@ -188,8 +189,16 @@ export class FakeAgentProgram implements AgentProgram {
         if (!(await pauseUntilStopped())) return;
       }
       for (const failedAnalysis of failedAnalyses) await appendFile(request.runLogFile, JSON.stringify(failedAnalysis) + "\n");
+      const userCardIdSet = new Set(await readUserCardIds(request.boardFolder));
+      const currentRemovedIds = new Set(await readRemovedCardIds(request.boardFolder));
+      const existingOrder = await readExistingCardOrder(request.boardFolder);
+      const preservedUserCardIds = [
+        ...existingOrder.filter((id) => userCardIdSet.has(id)),
+        ...[...userCardIdSet].filter((id) => !existingOrder.includes(id)),
+      ].filter((id) => !currentRemovedIds.has(id) && !order.includes(id));
+      const finalOrder = [...preservedUserCardIds, ...order];
       reportProgress("Writing the card order");
-      await writeFile(path.join(request.boardFolder, CARD_ORDER_FILE), JSON.stringify(order, null, 2) + "\n");
+      await writeFile(path.join(request.boardFolder, CARD_ORDER_FILE), JSON.stringify(finalOrder, null, 2) + "\n");
     })();
     return {
       done,
@@ -208,6 +217,15 @@ async function bringBackCards(boardFolder: string, cardIds: string[]): Promise<v
   const cardsToBringBackPath = path.join(boardFolder, CARDS_TO_BRING_BACK_FILE);
   await writeFile(cardsToBringBackPath + ".tmp", JSON.stringify(cardIds) + "\n");
   await rename(cardsToBringBackPath + ".tmp", cardsToBringBackPath);
+}
+
+async function readExistingCardOrder(boardFolder: string): Promise<string[]> {
+  try {
+    const parsed = JSON.parse(await readFile(path.join(boardFolder, CARD_ORDER_FILE), "utf8")) as unknown;
+    return Array.isArray(parsed) && parsed.every((item) => typeof item === "string") ? parsed : [];
+  } catch {
+    return [];
+  }
 }
 
 async function rewriteInterestProfile(boardFolder: string, reportProgress: (message: string) => void): Promise<void> {

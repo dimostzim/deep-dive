@@ -1,7 +1,8 @@
-import { FileUp, Plus } from "lucide-react";
+import { FileUp, Plus, SquarePlus } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import { createPortal } from "react-dom";
 import { CARD_DRAG_MESSAGE, type BoardReport, type CardAction, type Theme } from "../shared/api.ts";
+import { AddCardModal } from "./AddCardModal.tsx";
 import { addSources, boardPath, sendCardAction, sendPrompt } from "./api.ts";
 import {
   countBoardColumns,
@@ -43,6 +44,10 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
   const [areFramesLettingDragsThrough, setAreFramesLettingDragsThrough] = useState(false);
   const [addSourcesError, setAddSourcesError] = useState<string>();
   const [enlargedCardId, setEnlargedCardId] = useState<string>();
+  const [isAddCardOpen, setIsAddCardOpen] = useState(false);
+  const isAddCardOpenRef = useRef(false);
+  isAddCardOpenRef.current = isAddCardOpen;
+  const addPanelButtonRef = useRef<HTMLButtonElement>(null);
   // The cards that kept taking the keyboard focus, while the board is open; their frames are removed from the page.
   const [stoppedCardIds, setStoppedCardIds] = useState<ReadonlySet<string>>(new Set());
   const [columns, setColumns] = useState<BoardColumns>(() => countBoardColumns(window.innerWidth));
@@ -64,6 +69,7 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
     setPendingPrompt(undefined);
     setActionError(undefined);
     setEnlargedCardId(undefined);
+    setIsAddCardOpen(false);
     setStoppedCardIds(new Set());
     setCardHeights(new Map());
     setHighlightedCardId(undefined);
@@ -168,6 +174,13 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
     }
   }, []);
 
+  const handleCloseAddCard = useCallback(() => {
+    setIsAddCardOpen(false);
+    queueMicrotask(() => {
+      if (addPanelButtonRef.current?.isConnected) addPanelButtonRef.current.focus({ preventScroll: true });
+    });
+  }, []);
+
   const handleShowAgain = useCallback((cardId: string) => {
     setStoppedCardIds((current) => {
       if (!current.has(cardId)) return current;
@@ -197,9 +210,11 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
   useEffect(() => {
     // Once the frames let drags through, a drag held still over a card may bring the window a dragover without a dragenter.
     const onDragEnterOrOver = (event: globalThis.DragEvent) => {
+      if (isAddCardOpenRef.current) return;
       if (event.dataTransfer?.types.includes("Files")) setIsDragOver(true);
     };
     const onMessage = (event: MessageEvent) => {
+      if (isAddCardOpenRef.current) return;
       const frames = [...(boardElement.current?.querySelectorAll("iframe") ?? [])];
       if (event.data?.type === CARD_DRAG_MESSAGE && frames.some((frame) => frame.contentWindow === event.source)) {
         setAreFramesLettingDragsThrough(true);
@@ -404,12 +419,28 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
               </button>
             )}
             <RunBar board={board} isPendingStart={isPendingPromptStart} />
+            <button
+              ref={addPanelButtonRef}
+              className="add-panel-button"
+              onClick={() => {
+                setEnlargedCardId(undefined);
+                setIsAddCardOpen(true);
+              }}
+              aria-label="Add panel"
+              title="Add your own custom panel"
+            >
+              <SquarePlus size={14} strokeWidth={1.85} aria-hidden="true" />
+              <span>Add panel</span>
+            </button>
             <button className="add-sources" onClick={chooseFiles} aria-label="Add sources" title="Add sources">
               <Plus size={15} strokeWidth={1.85} aria-hidden="true" />
             </button>
           </>,
           runBarSlot,
         )}
+      {board !== undefined && isAddCardOpen && (
+        <AddCardModal boardId={boardId} onClose={handleCloseAddCard} onCreated={setServerBoard} />
+      )}
       {board !== undefined && <PromptBox board={board} onBoardSaved={setServerBoard} onSendPrompt={handleSendPrompt} />}
     </div>
   );

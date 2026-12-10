@@ -30,6 +30,26 @@ export interface AddSourcesRequest {
   sourcePaths: string[];
 }
 
+/** Supported image MIME types for user-added custom panels. */
+export const USER_CARD_IMAGE_MIME_TYPES = ["image/png", "image/jpeg", "image/webp", "image/svg+xml"] as const;
+export type UserCardImageMimeType = (typeof USER_CARD_IMAGE_MIME_TYPES)[number];
+
+/** Maximum decoded image size (20 MiB) for a user-added custom panel. */
+export const MAX_USER_CARD_IMAGE_BYTES = 20 * 1024 * 1024;
+
+export interface CreateUserCardImage {
+  name: string;
+  mimeType: string;
+  dataBase64: string;
+}
+
+export interface CreateUserCardRequest {
+  title: string;
+  note?: string;
+  width?: CardWidth;
+  image?: CreateUserCardImage;
+}
+
 /** Number of board columns a card spans (25%, 50%, 75% or 100% on a 4-column desktop board). */
 export const CARD_WIDTHS = [1, 2, 3, 4] as const;
 export type CardWidth = (typeof CARD_WIDTHS)[number];

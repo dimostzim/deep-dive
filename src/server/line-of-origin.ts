@@ -35,6 +35,10 @@ function findOriginParts(fields: CardRecordFields): string[] {
       const suggested = fields.link ?? fields.reason;
       return suggested === undefined ? [] : [`Suggested: ${suggested}`];
     }
+    case "user": {
+      const added = fields.date === undefined ? "Added by you" : `Added by you on ${fields.date}`;
+      return fields.imageName === undefined ? [added] : [added, fields.imageName];
+    }
     case undefined:
       return [];
   }

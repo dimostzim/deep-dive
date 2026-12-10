@@ -10,6 +10,7 @@ import type { AgentProgram } from "../agent-programs/agent-program.ts";
 import {
   AGENT_PROGRAM_SETUP_ACTIONS,
   CARD_ACTIONS,
+  CARD_WIDTHS,
   type AddSourcesRequest,
   type AddSuggestedPaperResponse,
   type AgentProgramChoice,
@@ -20,7 +21,10 @@ import {
   type CardAction,
   type CardActionRequest,
   type CardRecordReport,
+  type CardWidth,
   type CreateBoardRequest,
+  type CreateUserCardImage,
+  type CreateUserCardRequest,
   type InterestProfileRequest,
   type PromptRequest,
   type StartAgentProgramSetupRequest,
@@ -41,6 +45,7 @@ import { BOARD_CHANGED, RunAlreadyGoing, RunController } from "./run-controller.
 import { BoardPythonManager, type UvSetup } from "./python-environment.ts";
 import { InvalidSettings, SettingsStore } from "./settings-store.ts";
 import { isTerminalSetupPhase, SETUP_CHANGED, SetupBadRequest, SetupConflict, SetupController, SetupNotFound } from "./setup-controller.ts";
+import { InvalidUserCardRequest, MAX_USER_CARD_BODY_BYTES } from "./user-card.ts";
 
 export interface ServerOptions {
   boardsFolder: string;
@@ -216,6 +221,13 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
 
     const [, section, boardId, item, cardId, cardItem] = parts;
     if (section !== "boards" || boardId === undefined) throw new RequestError(404, "Not found.");
+    // Custom panel added directly by the user (note, uploaded image/figure, or both).
+    if (method === "POST" && parts.length === 4 && item === "cards") {
+      const cardRequest = parseCreateUserCardRequest(await readJsonBody(request, MAX_USER_CARD_BODY_BYTES));
+      await store.createUserCard(boardId, cardRequest);
+      runs.events.emit(BOARD_CHANGED, boardId);
+      return sendJson(response, await readBoard(boardId), 201);
+    }
     if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "actions") {
       const action = parseCardActionRequest(await readJsonBody(request)).action;
       await store.recordCardAction(boardId, cardId, action);
@@ -507,13 +519,77 @@ function decodePathPart(part: string): string {
   }
 }
 
-async function readJsonBody(request: IncomingMessage): Promise<unknown> {
+async function readJsonBody(request: IncomingMessage, maxBytes?: number): Promise<unknown> {
+  if (maxBytes === undefined) {
+    try {
+      return await json(request);
+    } catch (error) {
+      if (error instanceof SyntaxError) throw new RequestError(400, "The request body is not JSON.");
+      throw error;
+    }
+  }
+  const declaredLength = Number(request.headers["content-length"]);
+  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+    request.resume();
+    throw new RequestError(413, "The uploaded panel is too large (maximum image size is 20 MiB).");
+  }
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  let exceeded = false;
+  for await (const chunk of request) {
+    const buffer = typeof chunk === "string" ? Buffer.from(chunk) : (chunk as Buffer);
+    totalBytes += buffer.length;
+    if (totalBytes > maxBytes) {
+      exceeded = true;
+      chunks.length = 0;
+      continue;
+    }
+    if (!exceeded) chunks.push(buffer);
+  }
+  if (exceeded) throw new RequestError(413, "The uploaded panel is too large (maximum image size is 20 MiB).");
   try {
-    return await json(request);
+    return JSON.parse(Buffer.concat(chunks, totalBytes).toString("utf8"));
   } catch (error) {
     if (error instanceof SyntaxError) throw new RequestError(400, "The request body is not JSON.");
     throw error;
   }
+}
+
+function parseCreateUserCardRequest(body: unknown): CreateUserCardRequest {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    throw new RequestError(400, "A new panel needs a JSON object with a title and a note or image.");
+  }
+  const request = body as Record<string, unknown>;
+  if (typeof request.title !== "string") {
+    throw new RequestError(400, "A panel needs a title.");
+  }
+  if (request.note !== undefined && typeof request.note !== "string") {
+    throw new RequestError(400, "A panel note must be text.");
+  }
+  if (request.width !== undefined && !CARD_WIDTHS.includes(request.width as CardWidth)) {
+    throw new RequestError(400, "Card width must be 1, 2, 3, or 4.");
+  }
+  let image: CreateUserCardImage | undefined;
+  if (request.image !== undefined) {
+    if (typeof request.image !== "object" || request.image === null || Array.isArray(request.image)) {
+      throw new RequestError(400, "The uploaded image must be an object with name, mimeType, and dataBase64.");
+    }
+    const rawImage = request.image as Record<string, unknown>;
+    if (
+      typeof rawImage.name !== "string" ||
+      typeof rawImage.mimeType !== "string" ||
+      typeof rawImage.dataBase64 !== "string"
+    ) {
+      throw new RequestError(400, "The uploaded image needs name, mimeType, and dataBase64.");
+    }
+    image = { name: rawImage.name, mimeType: rawImage.mimeType, dataBase64: rawImage.dataBase64 };
+  }
+  return {
+    title: request.title,
+    ...(request.note === undefined ? {} : { note: request.note }),
+    ...(request.width === undefined ? {} : { width: request.width as CardWidth }),
+    ...(image === undefined ? {} : { image }),
+  };
 }
 
 function parseCreateBoardRequest(body: unknown): CreateBoardRequest {
@@ -579,7 +655,7 @@ function parseInterestProfileRequest(body: unknown): InterestProfileRequest {
 
 function errorStatus(error: unknown): number {
   if (error instanceof RequestError) return error.status;
-  if (error instanceof InvalidBoardRequest || error instanceof InvalidSettings || error instanceof SetupBadRequest) return 400;
+  if (error instanceof InvalidBoardRequest || error instanceof InvalidUserCardRequest || error instanceof InvalidSettings || error instanceof SetupBadRequest) return 400;
   if (error instanceof BoardNotFound || error instanceof SetupNotFound) return 404;
   if (error instanceof RunAlreadyGoing || error instanceof AnalysisAlreadyRunning || error instanceof SetupConflict) return 409;
   return 500;
