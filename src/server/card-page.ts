@@ -3,11 +3,26 @@
 // the window to close the enlarged card on Escape, and keeps links from navigating the frame, and, in a
 // computed card, with the script of its figure.
 
+import { readdir, readFile } from "node:fs/promises";
+import path from "node:path";
 import { parse, type DefaultTreeAdapterTypes } from "parse5";
 import { CARD_CLOSE_MESSAGE, CARD_DRAG_MESSAGE, CARD_ENLARGED_MESSAGE, CARD_HEIGHT_MESSAGE, CARD_THEME_MESSAGE } from "../shared/api.ts";
 import { CARD_STYLE, LEGACY_CARD_STYLES, normaliseCssWhitespace } from "./figure-style.ts";
+import { USER_CARD_EXTRA_STYLE } from "./user-card.ts";
+
+const INTER_LATIN_WOFF2_PATTERN = /^inter-latin-wght-normal(?:-[A-Za-z0-9_-]+)?\.woff2$/i;
+const NODE_MODULES_INTER_WOFF2 = path.join("node_modules", "@fontsource-variable", "inter", "files", "inter-latin-wght-normal.woff2");
+const cardFontStyleCache = new Map<string, string>();
 
 const LEGACY_CARD_STYLE_SET = new Set(LEGACY_CARD_STYLES.map(normaliseCssWhitespace));
+const LEGACY_USER_CARD_EXTRA_STYLE = normaliseCssWhitespace(`
+h1:first-child { margin-top: 0; }
+h1, p { overflow-wrap: anywhere; }
+p + p { margin-top: 8px; }
+`);
+const LEGACY_USER_CARD_STYLE_SET = new Set(
+  LEGACY_CARD_STYLES.map((legacy) => `${normaliseCssWhitespace(legacy)} ${LEGACY_USER_CARD_EXTRA_STYLE}`),
+);
 
 /** Minimum scale (relative to viewBox width) for an enlarged computed figure so labels stay readable in narrow windows. */
 export const MIN_ENLARGED_FIGURE_SCALE = 0.8;
@@ -50,6 +65,7 @@ const CARD_BRIDGE_SCRIPT = `<script>(function () {
   }
   new ResizeObserver(reportHeight).observe(root);
   addEventListener("load", reportHeight);
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(reportHeight);
   // Files dropped on a card are added to the board, so the card tells the window when files are dragged into it.
   addEventListener("dragenter", function (event) {
     if (event.dataTransfer && Array.prototype.indexOf.call(event.dataTransfer.types, "Files") !== -1) {
@@ -91,21 +107,23 @@ function collectStyleElements(
 /** Replaces any recognized legacy CARD_STYLE block inside real <style> elements with the current CARD_STYLE. */
 function upgradeLegacyCardStyle(cardHtml: string): string {
   const document = parse(cardHtml, { sourceCodeLocationInfo: true });
-  const spans: { start: number; end: number }[] = [];
+  const spans: { start: number; end: number; replacement: string }[] = [];
   for (const styleEl of collectStyleElements(document)) {
     const startTag = styleEl.sourceCodeLocation?.startTag;
     const endTag = styleEl.sourceCodeLocation?.endTag;
     if (startTag === undefined || endTag === undefined) continue;
-    const css = cardHtml.slice(startTag.endOffset, endTag.startOffset);
-    if (LEGACY_CARD_STYLE_SET.has(normaliseCssWhitespace(css))) {
-      spans.push({ start: startTag.endOffset, end: endTag.startOffset });
+    const normalized = normaliseCssWhitespace(cardHtml.slice(startTag.endOffset, endTag.startOffset));
+    if (LEGACY_CARD_STYLE_SET.has(normalized)) {
+      spans.push({ start: startTag.endOffset, end: endTag.startOffset, replacement: CARD_STYLE });
+    } else if (LEGACY_USER_CARD_STYLE_SET.has(normalized)) {
+      spans.push({ start: startTag.endOffset, end: endTag.startOffset, replacement: CARD_STYLE + USER_CARD_EXTRA_STYLE });
     }
   }
   if (spans.length === 0) return cardHtml;
   spans.sort((a, b) => b.start - a.start);
   let upgraded = cardHtml;
   for (const span of spans) {
-    upgraded = upgraded.slice(0, span.start) + CARD_STYLE + upgraded.slice(span.end);
+    upgraded = upgraded.slice(0, span.start) + span.replacement + upgraded.slice(span.end);
   }
   return upgraded;
 }
@@ -127,14 +145,67 @@ function findBridgeInsertOffset(html: string): number {
   );
 }
 
+async function findInterWoff2InAssets(assetsFolder: string): Promise<string | undefined> {
+  const entries = await readdir(assetsFolder).catch(() => undefined);
+  if (entries === undefined) return undefined;
+  const match = entries.filter((entry) => INTER_LATIN_WOFF2_PATTERN.test(entry)).sort()[0];
+  return match === undefined ? undefined : path.join(assetsFolder, match);
+}
+
+function collectCandidateRoots(rendererFolder?: string): string[] {
+  const roots: string[] = [];
+  if (rendererFolder !== undefined) roots.push(path.resolve(rendererFolder, "..", ".."));
+  roots.push(process.cwd());
+  return [...new Set(roots)];
+}
+
 /**
- * Puts the bridge script first in the card's real <head> (or after <html>, <body>, or <!doctype> when <head>
- * is absent, else prepends outside any leading comment), and upgrades any recognized legacy CARD_STYLE block.
+ * Loads the bundled Inter Variable Latin woff2 once and builds an inline `<style>` `@font-face`
+ * rule so sandboxed opaque-origin card iframes render with the same bundled Inter font as the app.
+ * Resolves from `<rendererFolder>/assets` first (for packaged Electron app.asar), then falls back
+ * to `dist/renderer/assets` and `node_modules/@fontsource-variable/inter` for dev and tests.
  */
-export function addCardBridge(cardHtml: string): string {
+export async function loadCardFontStyle(rendererFolder?: string): Promise<string> {
+  const candidates: string[] = [];
+  if (rendererFolder !== undefined) {
+    const rendererFont = await findInterWoff2InAssets(path.join(rendererFolder, "assets"));
+    if (rendererFont !== undefined) candidates.push(rendererFont);
+  }
+  const roots = collectCandidateRoots(rendererFolder);
+  for (const root of roots) {
+    const distFont = await findInterWoff2InAssets(path.join(root, "dist", "renderer", "assets"));
+    if (distFont !== undefined) candidates.push(distFont);
+  }
+  for (const root of roots) {
+    candidates.push(path.join(root, NODE_MODULES_INTER_WOFF2));
+  }
+  for (const candidate of candidates) {
+    const cached = cardFontStyleCache.get(candidate);
+    if (cached !== undefined) return cached;
+    const bytes = await readFile(candidate).catch(() => undefined);
+    if (bytes !== undefined && bytes.length > 0) {
+      const styleTag = formatCardFontStyleTag(bytes);
+      cardFontStyleCache.set(candidate, styleTag);
+      return styleTag;
+    }
+  }
+  return "";
+}
+
+function formatCardFontStyleTag(woff2Bytes: Buffer): string {
+  const base64 = woff2Bytes.toString("base64");
+  return `<style data-deep-dive-font="inter-variable">@font-face { font-family: "Inter Variable"; font-style: normal; font-weight: 100 900; font-display: swap; src: url("data:font/woff2;base64,${base64}") format("woff2"); }</style>`;
+}
+
+/**
+ * Puts the bridge script (and optional bundled font `<style>`) first in the card's real `<head>`
+ * (or after `<html>`, `<body>`, or `<!doctype>` when `<head>` is absent, else prepends outside any
+ * leading comment), and upgrades any recognized legacy CARD_STYLE block.
+ */
+export function addCardBridge(cardHtml: string, fontStyle: string = ""): string {
   const upgraded = upgradeLegacyCardStyle(cardHtml);
   const at = findBridgeInsertOffset(upgraded);
-  return upgraded.slice(0, at) + CARD_BRIDGE_SCRIPT + upgraded.slice(at);
+  return upgraded.slice(0, at) + CARD_BRIDGE_SCRIPT + fontStyle + upgraded.slice(at);
 }
 
 /**

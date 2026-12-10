@@ -647,8 +647,9 @@ export function BoardView({
               <SquarePlus size={14} strokeWidth={1.85} aria-hidden="true" />
               <span>Add panel</span>
             </button>
-            <button className="add-sources" onClick={chooseFiles} aria-label="Add sources" title="Add sources">
-              <Plus size={16} strokeWidth={1.85} aria-hidden="true" />
+            <button className="add-sources" onClick={chooseFiles} aria-label="Add data" title="Add data">
+              <Plus size={14} strokeWidth={1.9} aria-hidden="true" />
+              <span>Add data</span>
             </button>
           </>,
           runBarSlot,

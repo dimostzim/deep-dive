@@ -1,8 +1,8 @@
 /* T3 Code-inspired layered neutral design system for Deep Dive (charcoal-gray dark default + warm off-white light mode). */
 
 :root {
-  --font-sans: -apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI", system-ui, sans-serif;
-  --font-mono: "SF Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas, "Liberation Mono", monospace;
+  --font-sans: "Inter Variable", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
   --radius-xs: 4px;
   --radius-sm: 6px;
   --radius-md: 8px;
@@ -24,6 +24,7 @@
   --card-bg: #272b32;
   --surface-elevated: #2d313a;
   --surface-hover: rgba(255, 255, 255, 0.065);
+  --surface-active: rgba(255, 255, 255, 0.11);
   --surface-subtle: rgba(255, 255, 255, 0.035);
   --border: rgba(255, 255, 255, 0.085);
   --border-subtle: rgba(255, 255, 255, 0.06);
@@ -67,6 +68,7 @@
   --card-bg: #fbf9f3;
   --surface-elevated: #fdfbf7;
   --surface-hover: rgba(45, 36, 22, 0.06);
+  --surface-active: rgba(45, 36, 22, 0.1);
   --surface-subtle: rgba(45, 36, 22, 0.038);
   --border: rgba(45, 36, 22, 0.09);
   --border-subtle: rgba(45, 36, 22, 0.065);
@@ -111,7 +113,8 @@ body {
   margin: 0;
   background: var(--background);
   color: var(--text);
-  font: 14px/1.45 var(--font-sans);
+  font: 15px/1.5 var(--font-sans);
+  font-optical-sizing: auto;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
@@ -227,7 +230,7 @@ button svg {
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 44px;
+  height: 46px;
   padding: 0 14px;
   background: var(--topbar-bg);
   -webkit-backdrop-filter: blur(12px) saturate(1.1);
@@ -250,8 +253,8 @@ button svg {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  height: 28px;
-  padding: 0 5px;
+  height: 30px;
+  padding: 0 6px;
   border-radius: var(--radius-sm);
   white-space: nowrap;
 }
@@ -275,17 +278,21 @@ button svg {
   background: var(--surface-hover);
 }
 
+.brand-button:active {
+  background: var(--surface-active);
+}
+
 .app-name,
 .board-name {
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 600;
-  letter-spacing: -0.012em;
+  letter-spacing: -0.014em;
 }
 
 .topbar-sep {
   flex: none;
   color: var(--border-strong);
-  font-size: 13px;
+  font-size: 14px;
   margin: 0 1px 0 -4px;
 }
 
@@ -305,45 +312,44 @@ button svg {
   margin-left: 2px;
 }
 
-.theme-toggle,
-.add-sources {
+.theme-toggle {
   flex: none;
   display: grid;
   place-items: center;
-  width: 30px;
-  height: 30px;
-  border: 1px solid transparent;
+  width: 32px;
+  height: 32px;
+  margin-left: auto;
+  border: none;
   border-radius: var(--radius-md);
   color: var(--muted);
 }
 
-.theme-toggle {
-  margin-left: auto;
-}
-
-.theme-toggle:hover,
-.add-sources:hover {
+.theme-toggle:hover {
   color: var(--text);
   background: var(--surface-hover);
 }
 
+.theme-toggle:active {
+  background: var(--surface-active);
+}
+
 /* Boards list & new-board form — airy T3 Code styling without nested heavy borders */
 .board-list {
-  max-width: 620px;
+  max-width: 640px;
   margin: 0 auto;
   padding: 32px 24px 56px;
 }
 
 .board-list h1 {
   margin: 0 0 12px;
-  font-size: 20px;
+  font-size: 22px;
   font-weight: 600;
   letter-spacing: -0.025em;
 }
 
 .board-list h2 {
   margin: 0 0 4px;
-  font-size: 14.5px;
+  font-size: 16px;
   font-weight: 600;
   letter-spacing: -0.015em;
   color: var(--text-secondary);
@@ -351,7 +357,7 @@ button svg {
 
 .empty-boards {
   margin: 0 0 24px;
-  font-size: 13.5px;
+  font-size: 14.5px;
 }
 
 .boards {
@@ -390,7 +396,7 @@ button svg {
   border: none;
   border-radius: var(--radius-md);
   text-align: left;
-  font-size: 14.5px;
+  font-size: 15.5px;
   font-weight: 500;
 }
 
@@ -540,7 +546,7 @@ button svg {
   background: var(--surface-subtle);
   border: 1px solid transparent;
   border-radius: var(--radius-lg);
-  font-size: 14px;
+  font-size: 15px;
   transition:
     background-color var(--duration-fast) var(--ease-out),
     border-color var(--duration-fast) var(--ease-out),
@@ -581,7 +587,7 @@ button svg {
 
 .home-provider-label {
   flex: none;
-  font-size: 12.5px;
+  font-size: 13.5px;
   font-weight: 500;
   color: var(--text-secondary);
 }
@@ -599,7 +605,7 @@ button svg {
   align-items: center;
   gap: 6px;
   min-width: 0;
-  font-size: 12.5px;
+  font-size: 13.5px;
   line-height: 1.35;
 }
 
@@ -629,12 +635,12 @@ button svg {
 
 .picker-split--inline {
   flex: none;
-  min-height: 184px;
-  max-height: 256px;
+  min-height: 192px;
+  max-height: 268px;
 }
 
 .picker-split--inline .picker-rail {
-  width: 184px;
+  width: 192px;
   background: transparent;
   border-right: 1px solid var(--border-subtle);
 }
@@ -649,7 +655,7 @@ button svg {
   align-items: center;
   justify-content: center;
   gap: 10px;
-  min-height: 92px;
+  min-height: 94px;
   padding: 16px;
   background: var(--surface-subtle);
   border: 1px solid transparent;
@@ -675,7 +681,7 @@ button svg {
   align-items: center;
   gap: 6px;
   color: var(--muted);
-  font-size: 13px;
+  font-size: 14px;
 }
 
 .file-chips {
@@ -694,11 +700,11 @@ button svg {
   align-items: center;
   gap: 5px;
   max-width: 100%;
-  padding: 3px 4px 3px 9px;
+  padding: 4px 5px 4px 10px;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
-  font-size: 12px;
+  font-size: 13px;
   color: var(--text-secondary);
 }
 
@@ -713,20 +719,23 @@ button svg {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 30px;
-  padding: 0 12px;
+  height: 32px;
+  padding: 0 13px;
   background: var(--surface);
-  border: 1px solid var(--border);
+  border: none;
   border-radius: 999px;
   color: var(--text-secondary);
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 500;
 }
 
 .upload:hover {
-  border-color: var(--border-strong);
   color: var(--text);
   background: var(--surface-elevated);
+}
+
+.upload:active {
+  background: var(--surface-active);
 }
 
 .remove {
@@ -755,19 +764,18 @@ button svg {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  height: 34px;
+  height: 36px;
   padding: 0 16px;
-  border: 1px solid transparent;
+  border: none;
   border-radius: var(--radius-lg);
   background: var(--accent);
   color: #ffffff;
-  font-size: 13.5px;
+  font-size: 14.5px;
   font-weight: 500;
 }
 
 .primary:hover:not(:disabled) {
   background: var(--accent-hover);
-  border-color: var(--accent-hover);
 }
 
 .primary:disabled {
@@ -832,17 +840,17 @@ button svg {
 .board-empty-title {
   margin: 0;
   color: var(--text);
-  font-size: 15px;
+  font-size: 16.5px;
   font-weight: 500;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.012em;
 }
 
 .board-initializing-subtitle,
 .board-empty-subtitle {
   margin: 0;
-  max-width: 440px;
+  max-width: 460px;
   color: var(--muted);
-  font-size: 13px;
+  font-size: 14.5px;
   line-height: 1.5;
   white-space: pre-line;
 }
@@ -850,7 +858,7 @@ button svg {
 .board-initializing-elapsed {
   margin-top: 2px;
   color: var(--muted);
-  font-size: 12px;
+  font-size: 13px;
   font-variant-numeric: tabular-nums;
 }
 
@@ -899,7 +907,7 @@ button svg {
   /* The top padding keeps the notice clear of the card actions at the top right. */
   padding: 40px 14px 12px;
   color: var(--muted);
-  font-size: 12px;
+  font-size: 13.5px;
   cursor: default;
 }
 
@@ -908,9 +916,9 @@ button svg {
 }
 
 .stopped-card .secondary {
-  height: 26px;
-  padding: 0 10px;
-  font-size: 12px;
+  height: 28px;
+  padding: 0 11px;
+  font-size: 13px;
 }
 
 /* Over the whole window; a click on it closes the enlarged card. */
@@ -987,7 +995,7 @@ button svg {
   background: var(--error-soft);
   border-bottom: 1px solid var(--error-border);
   color: var(--error-text);
-  font-size: 12.5px;
+  font-size: 13.5px;
   line-height: 1.45;
   overflow-wrap: anywhere;
 }
@@ -1014,35 +1022,38 @@ button svg {
 }
 
 .enlarged-card-header .card-actions button {
-  width: 28px;
-  height: 28px;
+  width: 30px;
+  height: 30px;
 }
 
 .close-card {
   display: grid;
   place-items: center;
-  width: 28px;
-  height: 28px;
-  border: 1px solid var(--border);
+  width: 30px;
+  height: 30px;
+  border: none;
   border-radius: var(--radius-sm);
-  background: var(--surface);
+  background: transparent;
   color: var(--muted);
 }
 
 .close-card:hover {
   color: var(--text);
   background: var(--surface-hover);
-  border-color: var(--border-strong);
+}
+
+.close-card:active {
+  background: var(--surface-active);
 }
 
 .card-details {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 14px 16px 16px;
+  padding: 15px 16px 16px;
   background: var(--surface-subtle);
   border-top: 1px solid var(--border);
-  font-size: 12.5px;
+  font-size: 14px;
 }
 
 /* A long caption scrolls in its own box, so that the prompt box below it stays in reach. */
@@ -1069,7 +1080,7 @@ button svg {
   gap: 4px;
   min-width: 0;
   margin-left: -6px;
-  padding: 3px 7px 3px 5px;
+  padding: 4px 8px 4px 6px;
   border-radius: var(--radius-sm);
   color: var(--muted);
   text-align: left;
@@ -1116,9 +1127,9 @@ button svg {
 .card-record {
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr);
-  gap: 6px 16px;
+  gap: 7px 16px;
   margin: 0;
-  padding: 10px 12px;
+  padding: 11px 13px;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
@@ -1130,7 +1141,7 @@ button svg {
 
 .card-record dt {
   color: var(--muted);
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .card-record dd {
@@ -1141,14 +1152,14 @@ button svg {
 
 .card-record pre {
   margin: 0;
-  padding: 8px 10px;
+  padding: 9px 11px;
   overflow-x: auto;
   background: var(--background);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   color: var(--text);
-  font-size: 11.5px;
-  line-height: 1.5;
+  font-size: 13px;
+  line-height: 1.52;
   white-space: pre-wrap;
 }
 
@@ -1164,18 +1175,17 @@ button svg {
 }
 
 .rests-on button {
-  padding: 2px 8px;
-  background: var(--surface);
-  border: 1px solid var(--border);
+  padding: 3px 9px;
+  background: var(--accent-soft);
+  border: none;
   border-radius: var(--radius-sm);
   color: var(--accent-text);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 500;
 }
 
 .rests-on button:hover {
-  border-color: var(--accent-border);
-  background: var(--accent-soft);
+  background: var(--accent-soft-hover);
 }
 
 .prompt-box.card-prompt {
@@ -1270,10 +1280,10 @@ button svg {
   background: var(--accent-soft);
   border: 1px solid var(--accent-border);
   color: var(--accent-text);
-  font-size: 10.5px;
+  font-size: 11.5px;
   font-weight: 600;
   letter-spacing: 0.02em;
-  line-height: 16px;
+  line-height: 18px;
 }
 
 .remaking-label {
@@ -1285,16 +1295,16 @@ button svg {
   background: var(--surface-hover);
   border: 1px solid var(--border);
   color: var(--text-secondary);
-  font-size: 10.5px;
+  font-size: 11.5px;
   font-weight: 500;
-  line-height: 16px;
+  line-height: 18px;
 }
 
 /* The run bar sits in the top bar, so it never covers a card. */
 .run-bar {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
   margin-left: auto;
 }
@@ -1312,7 +1322,7 @@ button svg {
   padding: 3px 7px;
   border-radius: var(--radius-sm);
   color: var(--error-text);
-  font-size: 12px;
+  font-size: 13px;
   text-align: left;
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -1325,7 +1335,7 @@ button svg {
 /* The whole end-of-run message, below the top bar at the right. */
 .run-message-panel {
   position: fixed;
-  top: 50px;
+  top: 52px;
   right: 14px;
   max-width: min(560px, calc(100vw - 28px));
   max-height: 50vh;
@@ -1338,7 +1348,7 @@ button svg {
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-popover);
   color: var(--error-text);
-  font-size: 12.5px;
+  font-size: 14px;
   line-height: 1.5;
   -webkit-app-region: no-drag;
   user-select: text;
@@ -1383,6 +1393,7 @@ button svg {
 .web-search-button,
 .export-pinned-button,
 .add-panel-button,
+.add-sources,
 .source-page,
 .suggestion-action {
   flex: none;
@@ -1391,41 +1402,48 @@ button svg {
   justify-content: center;
   gap: 6px;
   white-space: nowrap;
-  height: 30px;
+  height: 32px;
   padding: 0 11px;
   background: transparent;
-  border: 1px solid transparent;
+  border: none;
   border-radius: var(--radius-md);
   color: var(--text-secondary);
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 500;
 }
 
 .source-page,
 .suggestion-action {
+  height: 30px;
+  padding: 0 10px;
   background: var(--surface);
-  border-color: var(--border);
   color: var(--text);
+  font-size: 13.5px;
 }
 
 .run-button:hover:not(:disabled),
 .web-search-button:hover:not(:disabled),
 .export-pinned-button:hover:not(:disabled),
 .add-panel-button:hover:not(:disabled),
+.add-sources:hover:not(:disabled),
 .source-page:hover:not(:disabled),
 .suggestion-action:hover:not(:disabled) {
   color: var(--text);
   background: var(--surface-hover);
 }
 
-.source-page:hover:not(:disabled),
-.suggestion-action:hover:not(:disabled) {
-  border-color: var(--border-strong);
+.run-button:active:not(:disabled),
+.web-search-button:active:not(:disabled),
+.export-pinned-button:active:not(:disabled),
+.add-panel-button:active:not(:disabled),
+.add-sources:active:not(:disabled),
+.source-page:active:not(:disabled),
+.suggestion-action:active:not(:disabled) {
+  background: var(--surface-active);
 }
 
 .suggestion-action--stop:hover:not(:disabled),
 .suggestion-action--remove:hover:not(:disabled) {
-  border-color: var(--error-border);
   color: var(--error-text);
   background: var(--error-soft);
 }
@@ -1433,6 +1451,7 @@ button svg {
 .run-button:disabled,
 .web-search-button:disabled,
 .export-pinned-button:disabled,
+.add-sources:disabled,
 .suggestion-action:disabled {
   opacity: 0.45;
   cursor: default;
@@ -1442,13 +1461,13 @@ button svg {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 17px;
-  height: 17px;
+  min-width: 18px;
+  height: 18px;
   padding: 0 5px;
   border-radius: 999px;
   background: var(--accent-soft);
   color: var(--accent-text);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   line-height: 1;
@@ -1458,10 +1477,10 @@ button svg {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 9px 12px;
+  padding: 10px 12px;
   background: var(--surface-subtle);
   border-top: 1px solid var(--border-subtle);
-  font-size: 12px;
+  font-size: 13.5px;
   cursor: default;
 }
 
@@ -1511,8 +1530,8 @@ button svg {
 
 .suggestion-status {
   margin: 0;
-  font-size: 12px;
-  line-height: 1.4;
+  font-size: 13px;
+  line-height: 1.45;
   overflow-wrap: anywhere;
 }
 
@@ -1525,9 +1544,9 @@ button svg {
 }
 
 .suggestion-action--secondary {
-  height: 25px;
-  padding: 0 8px;
-  font-size: 11.5px;
+  height: 27px;
+  padding: 0 9px;
+  font-size: 12.5px;
   color: var(--text-secondary);
 }
 
@@ -1536,10 +1555,10 @@ button svg {
   align-items: center;
   gap: 6px;
   margin-right: auto;
-  height: 24px;
-  padding: 0 8px;
+  height: 26px;
+  padding: 0 9px;
   border-radius: var(--radius-sm);
-  font-size: 11.5px;
+  font-size: 12.5px;
   font-weight: 500;
   white-space: nowrap;
 }
@@ -1578,13 +1597,13 @@ button svg {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 30px;
+  height: 32px;
   padding: 0 11px;
-  border: 1px solid var(--accent-border);
+  border: none;
   border-radius: 999px;
   background: var(--accent-soft);
   color: var(--accent-text);
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -1616,7 +1635,7 @@ button svg {
   z-index: 16;
   display: flex;
   flex-direction: column;
-  width: min(392px, calc(100vw - 24px));
+  width: min(408px, calc(100vw - 24px));
   max-height: min(460px, calc(100vh - 24px));
   overflow: hidden;
   background: var(--popover-bg);
@@ -1626,7 +1645,7 @@ button svg {
   border-radius: var(--radius-xl);
   box-shadow: var(--shadow-popover);
   color: var(--text);
-  font-size: 12.5px;
+  font-size: 13.5px;
   animation: popover-in var(--duration-fast) var(--ease-drawer);
 }
 
@@ -1652,7 +1671,7 @@ button svg {
 }
 
 .processes-title {
-  font-size: 12.5px;
+  font-size: 14px;
   font-weight: 600;
   letter-spacing: -0.01em;
   color: var(--text);
@@ -1662,13 +1681,13 @@ button svg {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 18px;
-  height: 18px;
-  padding: 0 5px;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
   border-radius: 999px;
   background: var(--accent-soft);
   color: var(--accent-text);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   line-height: 1;
@@ -1679,13 +1698,13 @@ button svg {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 24px;
-  padding: 0 8px;
-  border: 1px solid var(--error-border);
+  height: 26px;
+  padding: 0 9px;
+  border: none;
   border-radius: var(--radius-sm);
   background: var(--error-soft);
   color: var(--error-text);
-  font-size: 11.5px;
+  font-size: 12.5px;
   font-weight: 500;
 }
 
@@ -1705,7 +1724,7 @@ button svg {
   background: var(--error-soft);
   border-bottom: 1px solid var(--error-border);
   color: var(--error-text);
-  font-size: 12px;
+  font-size: 13px;
   line-height: 1.4;
   overflow-wrap: anywhere;
 }
@@ -1726,17 +1745,14 @@ button svg {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 6px 8px;
-  border: 1px solid transparent;
+  padding: 7px 9px;
+  border: none;
   border-radius: var(--radius-md);
   background: var(--surface);
-  transition:
-    background-color var(--duration-fast) var(--ease-out),
-    border-color var(--duration-fast) var(--ease-out);
+  transition: background-color var(--duration-fast) var(--ease-out);
 }
 
 .process-row:hover {
-  border-color: var(--border);
   background: var(--surface-elevated);
 }
 
@@ -1780,7 +1796,7 @@ button svg {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-  font-size: 12.5px;
+  font-size: 13.5px;
   font-weight: 500;
   color: var(--text);
 }
@@ -1789,10 +1805,10 @@ button svg {
   flex: none;
   display: inline-flex;
   align-items: center;
-  height: 17px;
-  padding: 0 5px;
+  height: 18px;
+  padding: 0 6px;
   border-radius: var(--radius-xs);
-  font-size: 10.5px;
+  font-size: 11.5px;
   font-weight: 600;
   letter-spacing: 0.01em;
   line-height: 1;
@@ -1819,7 +1835,7 @@ button svg {
   gap: 8px;
   min-width: 0;
   padding-left: 12px;
-  font-size: 11.5px;
+  font-size: 12.5px;
   color: var(--muted);
 }
 
@@ -1843,18 +1859,17 @@ button svg {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 24px;
-  padding: 0 8px;
-  border: 1px solid var(--input-border);
+  height: 26px;
+  padding: 0 9px;
+  border: none;
   border-radius: var(--radius-sm);
-  background: var(--surface-elevated);
+  background: var(--surface-hover);
   color: var(--text-secondary);
-  font-size: 11.5px;
+  font-size: 12.5px;
   font-weight: 500;
 }
 
 .process-stop-button:hover:not(:disabled) {
-  border-color: var(--error-border);
   color: var(--error-text);
   background: var(--error-soft);
 }
@@ -1883,11 +1898,11 @@ button svg {
 
 .prompt-dock > .error {
   max-width: 380px;
-  padding: 6px 10px;
+  padding: 7px 11px;
   background: var(--error-soft);
   border: 1px solid var(--error-border);
   border-radius: var(--radius-md);
-  font-size: 12.5px;
+  font-size: 13.5px;
 }
 
 .prompt-row {
@@ -1902,9 +1917,9 @@ button svg {
   flex: 0 1 360px;
   align-items: flex-end;
   gap: 8px;
-  width: 360px;
+  width: 368px;
   min-width: 180px;
-  min-height: 40px;
+  min-height: 42px;
   padding: 5px 5px 5px 14px;
   background: var(--popover-bg);
   -webkit-backdrop-filter: blur(14px);
@@ -1938,8 +1953,8 @@ button svg {
   overflow-y: hidden;
   overflow-wrap: anywhere;
   max-height: 160px;
-  font-size: 14px;
-  line-height: 22px;
+  font-size: 15px;
+  line-height: 24px;
 }
 
 .prompt-box textarea::placeholder {
@@ -1954,8 +1969,8 @@ button svg {
   display: grid;
   place-items: center;
   flex: none;
-  width: 28px;
-  height: 28px;
+  width: 30px;
+  height: 30px;
   border-radius: var(--radius-md);
   background: var(--accent);
   color: #ffffff;
@@ -1976,25 +1991,27 @@ button svg {
   display: grid;
   flex: none;
   place-items: center;
-  width: 40px;
-  height: 40px;
+  width: 42px;
+  height: 42px;
   background: var(--popover-bg);
   -webkit-backdrop-filter: blur(14px);
   backdrop-filter: blur(14px);
-  border: 1px solid var(--border-strong);
+  border: none;
   border-radius: var(--radius-xl);
   color: var(--muted);
   box-shadow: var(--shadow-composer);
 }
 
 .profile-button:hover {
-  border-color: var(--border-strong);
   color: var(--text);
   background: var(--surface-elevated);
 }
 
+.profile-button:active {
+  background: var(--surface-active);
+}
+
 .profile-button.active {
-  border-color: var(--accent-border);
   color: var(--accent-text);
   background: var(--accent-soft);
 }
@@ -2242,35 +2259,38 @@ button svg {
 .picker {
   position: relative;
   min-width: 0;
-  max-width: 280px;
+  max-width: 296px;
 }
 
 .picker-button {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   max-width: 100%;
-  height: 40px;
-  padding: 0 12px 0 13px;
+  height: 42px;
+  padding: 0 13px 0 14px;
   background: var(--popover-bg);
   -webkit-backdrop-filter: blur(14px);
   backdrop-filter: blur(14px);
-  border: 1px solid var(--border-strong);
+  border: none;
   border-radius: var(--radius-xl);
   color: var(--text);
-  font-size: 13.5px;
+  font-size: 14.5px;
   font-weight: 500;
   box-shadow: var(--shadow-composer);
 }
 
 .picker-button:hover {
-  border-color: var(--border-strong);
   color: var(--text);
   background: var(--surface-elevated);
 }
 
+.picker-button:active {
+  background: var(--surface-active);
+}
+
 .picker-button.active {
-  border-color: var(--accent-border);
+  background: var(--surface-elevated);
   color: var(--text);
 }
 
@@ -2285,10 +2305,6 @@ button svg {
 
 .provider-logo--codex {
   color: var(--text);
-}
-
-.provider-logo--antigravity {
-  color: var(--accent-text);
 }
 
 .provider-logo--default {
@@ -2321,7 +2337,7 @@ button svg {
   bottom: calc(100% + 8px);
   display: flex;
   flex-direction: column;
-  width: 520px;
+  width: 540px;
   max-width: calc(100vw - 32px);
   /* Below the top bar, above the prompt box. */
   max-height: min(460px, calc(100vh - 116px));
@@ -2332,7 +2348,7 @@ button svg {
   border: 1px solid var(--border-strong);
   border-radius: 16px;
   box-shadow: var(--shadow-popover);
-  font-size: 13.5px;
+  font-size: 14.5px;
   animation: popover-in var(--duration-fast) var(--ease-drawer);
 }
 
@@ -2346,7 +2362,7 @@ button svg {
   padding: 9px 14px;
   background: var(--error-soft);
   border-bottom: 1px solid var(--error-border);
-  font-size: 12.5px;
+  font-size: 13.5px;
   line-height: 1.4;
 }
 
@@ -2358,12 +2374,12 @@ button svg {
 .picker-loading {
   margin: 0;
   padding: 20px 16px;
-  font-size: 13.5px;
+  font-size: 14.5px;
 }
 
 .picker-split {
   display: flex;
-  flex: 0 1 312px;
+  flex: 0 1 320px;
   min-height: 0;
   overflow: hidden;
 }
@@ -2374,7 +2390,7 @@ button svg {
   flex-direction: column;
   gap: 3px;
   flex: none;
-  width: 174px;
+  width: 184px;
   min-height: 0;
   padding: 8px;
   overflow-y: auto;
@@ -2405,7 +2421,7 @@ button svg {
 }
 
 .picker-provider.active-choice.focused {
-  box-shadow: inset 0 0 0 1px var(--border);
+  background: var(--surface-active);
 }
 
 .picker-provider-indicator {
@@ -2483,7 +2499,7 @@ button svg {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 13.5px;
+  font-size: 14.5px;
   font-weight: 500;
   line-height: 1.3;
 }
@@ -2495,7 +2511,7 @@ button svg {
 .picker-provider-status {
   padding-left: 26px;
   color: var(--muted);
-  font-size: 11.5px;
+  font-size: 12.5px;
   line-height: 1.25;
   white-space: nowrap;
   overflow: hidden;
@@ -2542,7 +2558,7 @@ button svg {
   align-items: center;
   gap: 7px;
   color: var(--text);
-  font-size: 13.5px;
+  font-size: 14.5px;
   font-weight: 600;
   letter-spacing: -0.01em;
 }
@@ -2551,11 +2567,11 @@ button svg {
   display: inline-flex;
   align-items: center;
   flex: none;
-  padding: 1px 6px;
+  padding: 1px 7px;
   border-radius: var(--radius-xs);
-  font-size: 10.5px;
+  font-size: 11.5px;
   font-weight: 500;
-  line-height: 15px;
+  line-height: 16px;
 }
 
 .picker-badge--ready {
@@ -2582,7 +2598,7 @@ button svg {
   flex: none;
   margin: 0 12px 6px;
   color: var(--muted);
-  font-size: 11.5px;
+  font-size: 12.5px;
   line-height: 1.4;
 }
 
@@ -2595,7 +2611,7 @@ button svg {
 
 .picker-empty {
   margin: 6px;
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .picker-model-list {
@@ -2617,7 +2633,7 @@ button svg {
   border-radius: var(--radius-md);
   color: var(--text-secondary);
   text-align: left;
-  font-size: 13.5px;
+  font-size: 14.5px;
 }
 
 .picker-option-name {
@@ -2646,7 +2662,7 @@ button svg {
 .picker-unavailable {
   margin: 0 6px;
   color: var(--error-text);
-  font-size: 12px;
+  font-size: 13px;
   line-height: 1.45;
   overflow-wrap: anywhere;
 }
@@ -2668,7 +2684,7 @@ button svg {
   background: var(--surface-subtle);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .picker-setup-failure {
@@ -2693,7 +2709,7 @@ button svg {
 .picker-setup-error {
   margin: 0;
   color: var(--error-text);
-  font-size: 12px;
+  font-size: 13px;
   line-height: 1.4;
   overflow-wrap: anywhere;
 }
@@ -2702,7 +2718,7 @@ button svg {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .picker-manual-command code {
@@ -2712,7 +2728,7 @@ button svg {
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   color: var(--text);
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.45;
   overflow-x: auto;
   white-space: pre-wrap;
@@ -2729,12 +2745,12 @@ button svg {
 .picker-code-form input {
   flex: 1;
   min-width: 0;
-  height: 28px;
-  padding: 0 8px;
+  height: 30px;
+  padding: 0 9px;
   background: var(--background);
   border: 1px solid var(--input-border);
   border-radius: var(--radius-sm);
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .picker-code-form input:focus {
@@ -2757,32 +2773,27 @@ button svg {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 28px;
-  padding: 0 10px;
-  background: var(--surface);
-  border: 1px solid var(--input-border);
+  height: 30px;
+  padding: 0 11px;
+  background: var(--surface-hover);
+  border: none;
   border-radius: var(--radius-sm);
-  box-shadow: var(--control-highlight);
   color: var(--text);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 500;
 }
 
 .picker-action:hover:not(:disabled) {
-  border-color: var(--border-strong);
-  background: var(--surface-hover);
+  background: var(--surface-active);
 }
 
 .picker-action--primary {
   background: var(--accent-soft);
-  border-color: var(--accent-border);
   color: var(--accent-text);
-  box-shadow: none;
 }
 
 .picker-action--primary:hover:not(:disabled) {
   background: var(--accent-soft-hover);
-  border-color: var(--accent);
 }
 
 .picker-action:disabled {
@@ -2797,12 +2808,12 @@ button svg {
   flex: none;
   padding: 10px 12px 12px;
   border-top: 1px solid var(--border);
-  font-size: 12.5px;
+  font-size: 13.5px;
 }
 
 .picker-effort-label {
   color: var(--muted);
-  font-size: 11.5px;
+  font-size: 12.5px;
   font-weight: 500;
   letter-spacing: 0.02em;
 }
@@ -2813,39 +2824,39 @@ button svg {
   gap: 2px;
   padding: 3px;
   background: var(--surface-subtle);
-  border: 1px solid var(--border);
+  border: none;
   border-radius: var(--radius-lg);
 }
 
 .picker-efforts button {
   flex: 1 0 auto;
   min-width: 44px;
-  height: 28px;
-  padding: 0 8px;
+  height: 30px;
+  padding: 0 9px;
   border-radius: var(--radius-md);
   color: var(--muted);
-  font-size: 12.5px;
+  font-size: 13.5px;
   font-weight: 500;
   white-space: nowrap;
 }
 
 .picker-efforts button:hover {
   color: var(--text);
+  background: var(--surface-hover);
 }
 
 .picker-efforts button[aria-pressed="true"] {
   background: var(--accent-soft);
   color: var(--accent-text);
-  box-shadow: inset 0 0 0 1px var(--accent-border);
 }
 
 .picker-footer-note {
   flex: none;
   margin: 0;
-  padding: 7px 12px;
+  padding: 8px 12px;
   border-top: 1px solid var(--border);
   background: var(--surface-subtle);
-  font-size: 11.5px;
+  font-size: 12.5px;
   line-height: 1.4;
 }
 
@@ -2930,7 +2941,7 @@ button svg {
 
 .interest-profile h2 {
   margin: 0;
-  font-size: 13px;
+  font-size: 14.5px;
   font-weight: 600;
   letter-spacing: -0.01em;
 }
@@ -2938,8 +2949,8 @@ button svg {
 .interest-profile .close {
   display: grid;
   place-items: center;
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
   border-radius: var(--radius-sm);
   color: var(--muted);
 }
@@ -2958,7 +2969,7 @@ button svg {
   background: var(--background);
   border: 1px solid var(--input-border);
   border-radius: var(--radius-md);
-  font-size: 13px;
+  font-size: 14.5px;
   line-height: 1.55;
   transition:
     border-color var(--duration-fast) var(--ease-out),
@@ -2973,7 +2984,7 @@ button svg {
 
 .interest-profile p {
   margin: 0;
-  font-size: 12px;
+  font-size: 13px;
   line-height: 1.45;
 }
 
@@ -2985,20 +2996,23 @@ button svg {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 34px;
+  height: 36px;
   padding: 0 14px;
   background: var(--surface-subtle);
-  border: 1px solid var(--border);
+  border: none;
   border-radius: var(--radius-lg);
   color: var(--text-secondary);
-  font-size: 13.5px;
+  font-size: 14.5px;
   font-weight: 500;
 }
 
 .secondary:hover {
-  border-color: var(--border-strong);
   color: var(--text);
   background: var(--surface-hover);
+}
+
+.secondary:active {
+  background: var(--surface-active);
 }
 
 /* Thumbs-down feedback popover: portaled to body, anchored to trigger without clipping. */
@@ -3015,10 +3029,10 @@ button svg {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  width: min(356px, calc(100vw - 24px));
+  width: min(376px, calc(100vw - 24px));
   max-height: calc(100vh - 24px);
   overflow-y: auto;
-  padding: 12px;
+  padding: 13px;
   background: var(--popover-bg);
   -webkit-backdrop-filter: blur(16px) saturate(1.1);
   backdrop-filter: blur(16px) saturate(1.1);
@@ -3026,7 +3040,7 @@ button svg {
   border-radius: var(--radius-xl);
   box-shadow: var(--shadow-popover);
   color: var(--text);
-  font-size: 12.5px;
+  font-size: 13.5px;
   animation: popover-in var(--duration-fast) var(--ease-drawer);
 }
 
@@ -3042,7 +3056,7 @@ button svg {
 }
 
 .thumbs-down-title {
-  font-size: 12.5px;
+  font-size: 14px;
   font-weight: 600;
   letter-spacing: -0.01em;
   color: var(--text);
@@ -3051,8 +3065,8 @@ button svg {
 .thumbs-down-close {
   display: grid;
   place-items: center;
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
   border-radius: var(--radius-sm);
   color: var(--muted);
 }
@@ -3073,28 +3087,25 @@ button svg {
   flex-direction: column;
   align-items: flex-start;
   gap: 3px;
-  padding: 7px 8px;
-  background: var(--surface);
-  border: 1px solid var(--border);
+  padding: 8px 9px;
+  background: var(--surface-subtle);
+  border: none;
   border-radius: var(--radius-md);
   color: var(--text-secondary);
   text-align: left;
 }
 
 .thumbs-down-mode:hover {
-  border-color: var(--border-strong);
   background: var(--surface-hover);
   color: var(--text);
 }
 
 .thumbs-down-mode.active {
-  border-color: var(--accent-border);
   background: var(--accent-soft);
   color: var(--text);
 }
 
 .thumbs-down-mode--remove.active {
-  border-color: var(--error-border);
   background: var(--error-soft);
 }
 
@@ -3102,9 +3113,9 @@ button svg {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
-  line-height: 1.2;
+  line-height: 1.25;
 }
 
 .thumbs-down-mode--remove.active .thumbs-down-mode-top {
@@ -3122,8 +3133,8 @@ button svg {
 
 .thumbs-down-mode-hint {
   color: var(--muted);
-  font-size: 10.5px;
-  line-height: 1.25;
+  font-size: 11.5px;
+  line-height: 1.3;
 }
 
 .thumbs-down-form {
@@ -3139,39 +3150,37 @@ button svg {
 }
 
 .thumbs-down-chip {
-  padding: 4px 8px;
-  background: var(--surface);
-  border: 1px solid var(--border);
+  padding: 4px 9px;
+  background: var(--surface-subtle);
+  border: none;
   border-radius: 999px;
   color: var(--text-secondary);
-  font-size: 11.5px;
+  font-size: 12.5px;
   line-height: 1.3;
   text-align: left;
 }
 
 .thumbs-down-chip:hover {
-  border-color: var(--border-strong);
   background: var(--surface-hover);
   color: var(--text);
 }
 
 .thumbs-down-chip.active {
-  border-color: var(--accent-border);
   background: var(--accent-soft);
   color: var(--accent-text);
 }
 
 .thumbs-down-textarea {
   width: 100%;
-  min-height: 36px;
+  min-height: 38px;
   max-height: 120px;
   margin: 0;
-  padding: 7px 9px;
+  padding: 7px 10px;
   background: var(--background);
   border: 1px solid var(--input-border);
   border-radius: var(--radius-md);
   color: var(--text);
-  font-size: 12.5px;
+  font-size: 13.5px;
   line-height: 1.45;
   resize: none;
   overflow-x: hidden;
@@ -3208,7 +3217,7 @@ button svg {
   border: 1px solid var(--error-border);
   border-radius: var(--radius-md);
   color: var(--error-text);
-  font-size: 12px;
+  font-size: 13px;
   line-height: 1.4;
   overflow-wrap: anywhere;
 }
@@ -3224,49 +3233,49 @@ button svg {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 28px;
-  padding: 0 10px;
-  background: var(--surface);
-  border: 1px solid var(--input-border);
+  height: 30px;
+  padding: 0 11px;
+  background: var(--surface-subtle);
+  border: none;
   border-radius: var(--radius-sm);
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 500;
 }
 
 .thumbs-down-cancel:hover {
-  border-color: var(--border-strong);
   background: var(--surface-hover);
   color: var(--text);
+}
+
+.thumbs-down-cancel:active {
+  background: var(--surface-active);
 }
 
 .thumbs-down-submit {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 28px;
-  padding: 0 11px;
-  border: 1px solid var(--accent);
+  height: 30px;
+  padding: 0 12px;
+  border: none;
   border-radius: var(--radius-sm);
   background: var(--accent);
   color: #ffffff;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 500;
 }
 
 .thumbs-down-submit:hover:not(:disabled) {
   background: var(--accent-hover);
-  border-color: var(--accent-hover);
 }
 
 .thumbs-down-submit--danger {
-  border-color: var(--error);
   background: var(--error);
 }
 
 .thumbs-down-submit--danger:hover:not(:disabled) {
   background: color-mix(in srgb, var(--error) 88%, #000000);
-  border-color: color-mix(in srgb, var(--error) 88%, #000000);
 }
 
 .thumbs-down-submit:disabled {
@@ -3301,7 +3310,7 @@ button svg {
   border-radius: var(--radius-2xl);
   box-shadow: var(--shadow-dialog);
   color: var(--accent-text);
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 600;
   letter-spacing: -0.01em;
 }
@@ -3360,23 +3369,23 @@ button svg {
 
 .add-card-header h2 {
   margin: 0;
-  font-size: 15px;
+  font-size: 16.5px;
   font-weight: 600;
   letter-spacing: -0.015em;
 }
 
 .add-card-header p {
   margin: 3px 0 0;
-  font-size: 12.5px;
-  line-height: 1.4;
+  font-size: 13.5px;
+  line-height: 1.45;
 }
 
 .add-card-close {
   flex: none;
   display: grid;
   place-items: center;
-  width: 28px;
-  height: 28px;
+  width: 30px;
+  height: 30px;
   margin: -2px -4px 0 0;
   border-radius: var(--radius-sm);
   color: var(--muted);
@@ -3401,7 +3410,7 @@ button svg {
 
 .add-card-field label,
 .add-card-label {
-  font-size: 12px;
+  font-size: 13.5px;
   font-weight: 500;
   color: var(--text-secondary);
 }
@@ -3413,7 +3422,7 @@ button svg {
   background: var(--surface-subtle);
   border: 1px solid transparent;
   border-radius: var(--radius-lg);
-  font-size: 13.5px;
+  font-size: 14.5px;
   line-height: 1.5;
   transition:
     background-color var(--duration-fast) var(--ease-out),
@@ -3483,7 +3492,7 @@ button svg {
   align-items: center;
   gap: 8px;
   min-width: 0;
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .add-card-preview-name {
@@ -3505,18 +3514,17 @@ button svg {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 24px;
-  padding: 0 8px;
-  border: 1px solid var(--border);
+  height: 26px;
+  padding: 0 9px;
+  border: none;
   border-radius: var(--radius-sm);
-  background: var(--surface);
+  background: var(--surface-hover);
   color: var(--muted);
-  font-size: 11.5px;
+  font-size: 12.5px;
   font-weight: 500;
 }
 
 .add-card-remove-image:hover:not(:disabled) {
-  border-color: var(--error-border);
   color: var(--error-text);
   background: var(--error-soft);
 }
@@ -3525,23 +3533,24 @@ button svg {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 2px;
-  padding: 2px;
-  background: var(--background);
-  border: 1px solid var(--border);
+  padding: 3px;
+  background: var(--surface-subtle);
+  border: none;
   border-radius: var(--radius-md);
 }
 
 .add-card-widths button {
-  height: 28px;
+  height: 30px;
   padding: 0 8px;
   border-radius: var(--radius-sm);
   color: var(--muted);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 500;
 }
 
 .add-card-widths button:hover:not(:disabled) {
   color: var(--text);
+  background: var(--surface-hover);
 }
 
 .add-card-widths button[aria-pressed="true"] {
@@ -3554,7 +3563,7 @@ button svg {
   background: var(--error-soft);
   border: 1px solid var(--error-border);
   border-radius: var(--radius-md);
-  font-size: 12.5px;
+  font-size: 13.5px;
   line-height: 1.4;
 }
 
@@ -3572,7 +3581,7 @@ button svg {
 
 /* Export pinned cards modal & background export completion toast */
 .export-modal {
-  width: min(480px, 100%);
+  width: min(496px, 100%);
 }
 
 .export-modal-title {
@@ -3583,13 +3592,13 @@ button svg {
 
 .export-toast {
   position: fixed;
-  top: 56px;
+  top: 58px;
   right: 16px;
   z-index: 9;
   display: flex;
   align-items: center;
   gap: 10px;
-  max-width: min(440px, calc(100vw - 32px));
+  max-width: min(460px, calc(100vw - 32px));
   padding: 10px 12px;
   background: var(--popover-bg);
   -webkit-backdrop-filter: blur(16px) saturate(1.1);
@@ -3598,7 +3607,7 @@ button svg {
   border-radius: var(--radius-xl);
   box-shadow: var(--shadow-popover);
   color: var(--text);
-  font-size: 13px;
+  font-size: 14px;
   animation: popover-in var(--duration-fast) var(--ease-drawer);
 }
 
@@ -3640,12 +3649,12 @@ button svg {
   white-space: nowrap;
   text-overflow: ellipsis;
   color: var(--muted);
-  font-size: 11.5px;
+  font-size: 12.5px;
 }
 
 .export-toast-warn {
   color: var(--error-text);
-  font-size: 11.5px;
+  font-size: 12.5px;
   line-height: 1.35;
   overflow-wrap: anywhere;
 }
@@ -3655,27 +3664,30 @@ button svg {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 28px;
+  height: 30px;
   padding: 0 10px;
-  border: 1px solid var(--border);
+  border: none;
   border-radius: var(--radius-md);
-  background: var(--surface);
+  background: var(--surface-subtle);
   color: var(--text);
-  font-size: 12.5px;
+  font-size: 13.5px;
   font-weight: 500;
 }
 
 .export-toast-open:hover {
-  border-color: var(--border-strong);
   background: var(--surface-hover);
+}
+
+.export-toast-open:active {
+  background: var(--surface-active);
 }
 
 .export-toast-close {
   flex: none;
   display: grid;
   place-items: center;
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
   border-radius: var(--radius-sm);
   color: var(--muted);
 }
@@ -3695,21 +3707,21 @@ button svg {
   flex: 1 1 auto;
   min-width: 0;
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .export-choose-folder,
 .export-open-folder {
   flex: none;
   gap: 5px;
-  height: 34px;
-  padding: 0 11px;
-  font-size: 12.5px;
+  height: 36px;
+  padding: 0 12px;
+  font-size: 13.5px;
 }
 
 .export-field-hint {
   color: var(--muted);
-  font-size: 11.5px;
+  font-size: 12.5px;
   line-height: 1.4;
 }
 
@@ -3732,8 +3744,8 @@ button svg {
 
 .export-checkbox input[type="checkbox"] {
   flex: none;
-  width: 14px;
-  height: 14px;
+  width: 15px;
+  height: 15px;
   margin: 2px 0 0;
   accent-color: var(--accent);
   cursor: pointer;
@@ -3748,14 +3760,14 @@ button svg {
 
 .export-checkbox-title {
   color: var(--text);
-  font-size: 12.5px;
+  font-size: 13.5px;
   font-weight: 500;
   line-height: 1.35;
 }
 
 .export-checkbox-desc {
   color: var(--muted);
-  font-size: 11.5px;
+  font-size: 12.5px;
   line-height: 1.4;
 }
 
@@ -3796,7 +3808,7 @@ button svg {
 
 .export-success-counts {
   color: var(--text);
-  font-size: 12.5px;
+  font-size: 13.5px;
   font-weight: 500;
 }
 
@@ -3807,7 +3819,7 @@ button svg {
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   color: var(--text-secondary);
-  font-size: 11.5px;
+  font-size: 12.5px;
   line-height: 1.4;
   word-break: break-all;
 }
@@ -3818,12 +3830,12 @@ button svg {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  font-size: 12.5px;
+  font-size: 13.5px;
   color: var(--text-secondary);
 }
 
 .export-status-list code {
-  font-size: 11.5px;
+  font-size: 12.5px;
   color: var(--text);
 }
 
@@ -3836,7 +3848,7 @@ button svg {
   border: 1px solid var(--error-border);
   border-radius: var(--radius-md);
   color: var(--error-text);
-  font-size: 12px;
+  font-size: 13px;
   line-height: 1.4;
 }
 
@@ -3846,12 +3858,12 @@ button svg {
 }
 
 .export-warning-box code {
-  font-size: 11.5px;
+  font-size: 12.5px;
 }
 
 /* Find online (web search) modal */
 .web-search-modal {
-  width: min(480px, 100%);
+  width: min(496px, 100%);
 }
 
 .web-search-modal-title {
@@ -3862,7 +3874,7 @@ button svg {
 
 .web-search-hint {
   margin: 2px 0 0;
-  font-size: 12px;
+  font-size: 13px;
   line-height: 1.4;
 }
 
@@ -3896,7 +3908,7 @@ button svg {
 
   .app-name,
   .board-name {
-    font-size: 13px;
+    font-size: 14px;
   }
 
   .run-bar {
@@ -3907,31 +3919,31 @@ button svg {
   .web-search-button,
   .export-pinned-button,
   .add-panel-button,
+  .add-sources,
   .processes-trigger {
-    height: 28px;
-    padding: 0 7px;
+    height: 29px;
+    padding: 0 8px;
     gap: 4px;
-    font-size: 12px;
+    font-size: 13px;
   }
 
   .export-pinned-count {
-    min-width: 15px;
-    height: 15px;
+    min-width: 16px;
+    height: 16px;
     padding: 0 4px;
-    font-size: 10px;
+    font-size: 11px;
   }
 
-  .theme-toggle,
-  .add-sources {
-    width: 26px;
-    height: 26px;
+  .theme-toggle {
+    width: 28px;
+    height: 28px;
   }
 }
 
 @media (max-width: 900px) {
   .web-search-button,
   .add-panel-button {
-    width: 26px;
+    width: 28px;
     padding: 0;
   }
 
@@ -3942,8 +3954,19 @@ button svg {
   }
 
   .export-pinned-button {
-    min-width: 26px;
+    min-width: 28px;
     padding: 0 6px;
+  }
+}
+
+@media (max-width: 640px) {
+  .add-sources {
+    width: 28px;
+    padding: 0;
+  }
+
+  .add-sources > span {
+    display: none;
   }
 }
 
