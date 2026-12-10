@@ -134,6 +134,8 @@ export const cancelAgentProgramSetup = (agentProgram: string, operationId: strin
 export const listBoards = () => requestJson<BoardSummary[]>("/api/boards");
 export const createBoard = (request: CreateBoardRequest) =>
   requestJson<BoardReport>("/api/boards", { method: "POST", body: JSON.stringify(request) });
+export const deleteBoard = (boardId: string) =>
+  requestJson<void>(boardPath(boardId), { method: "DELETE" });
 export const addSources = (boardId: string, request: AddSourcesRequest) =>
   requestJson<BoardReport>(`${boardPath(boardId)}/sources`, { method: "POST", body: JSON.stringify(request) });
 export async function addSourcesWithNames(

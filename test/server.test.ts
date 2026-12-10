@@ -5784,4 +5784,273 @@ describe("parallel targeted runs, atomic card-order updates, and process stop en
     assert.equal(afterRemove.targetedRuns.length, 0);
     assert.equal(afterRemove.cards.some((c) => c.id === "figure"), false);
   });
+
+  test("DELETE /api/boards/:id deletes an idle board, its app-private state, and its folder-index entries", async () => {
+    const keep = await app.createBoardAndRun("Keep Board");
+    const target = await app.createBoardAndRun("Delete Board");
+
+    const targetFolder = path.join(app.boardsFolder, target.id);
+    const keepFolder = path.join(app.boardsFolder, keep.id);
+    const realTarget = await realpath(targetFolder);
+    const targetStats = await stat(realTarget);
+    const targetInodeKey = `inode:${targetStats.dev}:${targetStats.ino}`;
+    const targetBoardJson = JSON.parse(await readFile(path.join(targetFolder, "board.json"), "utf8")) as { stateId?: string };
+    const keepBoardJson = JSON.parse(await readFile(path.join(keepFolder, "board.json"), "utf8")) as { stateId?: string };
+    assert.ok(targetBoardJson.stateId);
+    assert.ok(keepBoardJson.stateId);
+
+    const targetStateDir = path.join(app.dataFolder, "board-state", targetBoardJson.stateId);
+    const keepStateDir = path.join(app.dataFolder, "board-state", keepBoardJson.stateId);
+    const indexPath = path.join(app.dataFolder, "board-state", "folder-index.json");
+    assert.equal(existsSync(targetFolder), true);
+    assert.equal(existsSync(targetStateDir), true);
+    const indexBefore = JSON.parse(await readFile(indexPath, "utf8")) as Record<string, string>;
+    assert.equal(indexBefore[realTarget], targetBoardJson.stateId);
+    assert.equal(indexBefore[targetInodeKey], targetBoardJson.stateId);
+
+    const deleted = await app.request(`/api/boards/${encodeURIComponent(target.id)}`, { method: "DELETE" });
+    assert.equal(deleted.status, 204);
+
+    assert.deepEqual(await app.json<BoardSummary[]>("/api/boards"), [{ id: keep.id, name: "Keep Board" }]);
+    assert.equal((await app.request(`/api/boards/${encodeURIComponent(target.id)}`)).status, 404);
+    assert.equal(existsSync(targetFolder), false);
+    assert.equal(existsSync(targetStateDir), false);
+
+    const indexAfter = JSON.parse(await readFile(indexPath, "utf8")) as Record<string, string>;
+    assert.equal(realTarget in indexAfter, false);
+    assert.equal(targetInodeKey in indexAfter, false);
+    assert.equal(Object.values(indexAfter).includes(targetBoardJson.stateId), false);
+    assert.equal(existsSync(keepFolder), true);
+    assert.equal(existsSync(keepStateDir), true);
+  });
+
+  test("DELETE /api/boards/:id refuses missing, traversal, non-board, and symlinked board IDs with 404 without touching outside targets", async () => {
+    const outsideTarget = path.join(app.folder, "outside-target");
+    await mkdir(outsideTarget, { recursive: true });
+    await writeFile(path.join(outsideTarget, "board.json"), JSON.stringify({ name: "Outside", createdAt: new Date().toISOString() }));
+    await writeFile(path.join(outsideTarget, "sentinel.txt"), "keep-me");
+    const symlinkBoard = path.join(app.boardsFolder, "symlink-board");
+    await symlink(outsideTarget, symlinkBoard);
+
+    const nonBoard = path.join(app.boardsFolder, "not-a-board");
+    await mkdir(nonBoard, { recursive: true });
+    await writeFile(path.join(nonBoard, "notes.txt"), "keep-me-too");
+
+    assert.ok(app.server);
+    const serverUrl = new URL(app.server.url);
+    const rawDelete = (rawPath: string) =>
+      new Promise<number>((resolve, reject) => {
+        const req = httpRequest(
+          {
+            hostname: serverUrl.hostname,
+            port: Number(serverUrl.port),
+            method: "DELETE",
+            path: rawPath,
+            headers: {
+              Host: serverUrl.host,
+              ...app.server!.authHeaders,
+            },
+          },
+          (res) => {
+            res.resume();
+            res.on("end", () => resolve(res.statusCode ?? 0));
+          },
+        );
+        req.on("error", reject);
+        req.end();
+      });
+
+    for (const rawPath of [
+      "/api/boards/missing-board",
+      "/api/boards/..",
+      "/api/boards/%2e%2e",
+      "/api/boards/..%2Foutside-target",
+      "/api/boards/symlink-board",
+      "/api/boards/not-a-board",
+    ]) {
+      assert.equal(await rawDelete(rawPath), 404, `Expected 404 for DELETE ${rawPath}`);
+    }
+
+    assert.equal(await readFile(path.join(outsideTarget, "sentinel.txt"), "utf8"), "keep-me");
+    assert.equal(await readFile(path.join(nonBoard, "notes.txt"), "utf8"), "keep-me-too");
+    assert.equal((await fsPromises.lstat(symlinkBoard)).isSymbolicLink(), true);
+  });
+
+  test("DELETE /api/boards/:id stops an active run, refuses concurrent requests with 409, closes SSE cleanly, and deletes the board", async () => {
+    const board = await app.createBoardAndRun("Active Run Board");
+    const boardFolder = path.join(app.boardsFolder, board.id);
+    const boardJson = JSON.parse(await readFile(path.join(boardFolder, "board.json"), "utf8")) as { stateId?: string };
+    assert.ok(boardJson.stateId);
+    const stateDir = path.join(app.dataFolder, "board-state", boardJson.stateId);
+
+    let markRunStarted!: () => void;
+    const runStarted = new Promise<void>((resolve) => (markRunStarted = resolve));
+    let markStopCalled!: () => void;
+    const stopCalled = new Promise<void>((resolve) => (markStopCalled = resolve));
+    let releaseStop!: () => void;
+    const stopGate = new Promise<void>((resolve) => (releaseStop = resolve));
+    let stopWasCalled = false;
+
+    app.agentProgram.startRun = () => {
+      markRunStarted();
+      const done = stopGate;
+      return {
+        done,
+        stop: async () => {
+          stopWasCalled = true;
+          markStopCalled();
+          await stopGate;
+        },
+      };
+    };
+
+    const events = app.readBoardEvents(board.id);
+    const consoleErrors: unknown[][] = [];
+    const errorMock = mock.method(console, "error", (...args: unknown[]) => {
+      consoleErrors.push(args);
+    });
+    try {
+      const initialEvent = await events.next();
+      assert.equal(initialEvent.done, false);
+
+      assert.equal((await app.request(`/api/boards/${encodeURIComponent(board.id)}/run`, { method: "POST" })).status, 201);
+      await runStarted;
+      await app.waitForBoard(events, (report) => report.run !== null);
+
+      const deletePromise = app.request(`/api/boards/${encodeURIComponent(board.id)}`, { method: "DELETE" });
+      await stopCalled;
+
+      // While deletion is in progress, concurrent delete and board reads are refused with 409.
+      assert.equal((await app.request(`/api/boards/${encodeURIComponent(board.id)}`, { method: "DELETE" })).status, 409);
+      assert.equal((await app.request(`/api/boards/${encodeURIComponent(board.id)}`)).status, 409);
+
+      releaseStop();
+      const deleteResponse = await deletePromise;
+      assert.equal(deleteResponse.status, 204);
+      assert.equal(stopWasCalled, true);
+
+      // The open SSE stream ends cleanly without logging an error.
+      let streamEnded = false;
+      try {
+        for await (const _report of events) {
+          // Drain any event already buffered before deletion completed.
+        }
+        streamEnded = true;
+      } catch {
+        streamEnded = true;
+      }
+      assert.equal(streamEnded, true);
+      assert.equal(consoleErrors.length, 0, `Unexpected console.error calls: ${JSON.stringify(consoleErrors)}`);
+
+      assert.equal(existsSync(boardFolder), false);
+      assert.equal(existsSync(stateDir), false);
+      assert.equal((await app.request(`/api/boards/${encodeURIComponent(board.id)}`)).status, 404);
+    } finally {
+      errorMock.mock.restore();
+      await events.return(undefined).catch(() => {});
+    }
+  });
+
+  test("DELETE /api/boards/:id cancels queued waiting runs, refuses racing POST /sources, closes warm sessions, and clears stale analysis state", async () => {
+    const board = await app.createBoardAndRun("Race Delete Board");
+    const boardFolder = path.join(app.boardsFolder, board.id);
+    const closedSessions: string[] = [];
+    (app.agentProgram as AgentProgram).closeBoardSession = async (folder: string) => {
+      closedSessions.push(folder);
+    };
+
+    let startedRuns = 0;
+    let markRunStarted!: () => void;
+    const runStarted = new Promise<void>((resolve) => (markRunStarted = resolve));
+    let markStopCalled!: () => void;
+    const stopCalled = new Promise<void>((resolve) => (markStopCalled = resolve));
+    let releaseStop!: () => void;
+    const stopGate = new Promise<void>((resolve) => (releaseStop = resolve));
+
+    const originalStartRun = app.agentProgram.startRun.bind(app.agentProgram);
+    app.agentProgram.startRun = (request, reportProgress) => {
+      startedRuns++;
+      if (request.boardFolder === boardFolder) {
+        markRunStarted();
+        return {
+          done: stopGate,
+          stop: async () => {
+            markStopCalled();
+            await stopGate;
+          },
+        };
+      }
+      return originalStartRun(request, reportProgress);
+    };
+
+    // Start an active run, then queue a waiting run via POST /sources.
+    assert.equal((await app.request(`/api/boards/${encodeURIComponent(board.id)}/run`, { method: "POST" })).status, 201);
+    await runStarted;
+
+    const extraSource = path.join(app.folder, "extra.csv");
+    await writeFile(extraSource, "x,y\n1,2\n");
+    const queuedResp = await app.request(`/api/boards/${encodeURIComponent(board.id)}/sources`, {
+      method: "POST",
+      body: JSON.stringify({ sourcePaths: [extraSource] }),
+    });
+    assert.equal(queuedResp.status, 201);
+    assert.equal(((await queuedResp.json()) as BoardReport).run?.isNextRunWaiting, true);
+
+    // Start DELETE while the active run + queued waiting run are present.
+    const deletePromise = app.request(`/api/boards/${encodeURIComponent(board.id)}`, { method: "DELETE" });
+    await stopCalled;
+
+    // A racing POST /sources while deletion is in progress is refused with 409.
+    const racingSourceResp = await app.request(`/api/boards/${encodeURIComponent(board.id)}/sources`, {
+      method: "POST",
+      body: JSON.stringify({ sourcePaths: [extraSource] }),
+    });
+    assert.equal(racingSourceResp.status, 409);
+
+    releaseStop();
+    const deleteResponse = await deletePromise;
+    assert.equal(deleteResponse.status, 204);
+
+    // Allow microtasks/timers to settle and verify no waiting run ever started on the deleted folder.
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(startedRuns, 1);
+    assert.equal(closedSessions.includes(boardFolder), true);
+    assert.equal(existsSync(boardFolder), false);
+    assert.equal((await app.request(`/api/boards/${encodeURIComponent(board.id)}`)).status, 404);
+  });
+
+  test("DELETE /api/boards/:id clears AnalysisController per-board state so recreating a board with the same name starts clean", async () => {
+    const failingUvFolder = await mkdtemp(path.join(app.folder, "failing-uv-"));
+    const uvSource = await readFile(path.join(STAND_IN_UV_FOLDER, "uv"), "utf8");
+    await writeFile(path.join(failingUvFolder, "stand-in-python"), '#!/bin/sh\necho "simulated python crash" >&2\nexit 1\n', { mode: 0o755 });
+    await writeFile(path.join(failingUvFolder, "uv"), uvSource, { mode: 0o755 });
+    app.uvFolders = [failingUvFolder];
+    await app.restart();
+
+    app.agentProgram.cards = [CARDS[0]!, analysisCard("an-stale", "Stale failure check", 'print("ok")\n')];
+    const first = await app.createBoardAndRun("Reuse Board Name");
+
+    const events = app.readBoardEvents(first.id);
+    try {
+      assert.equal((await app.runSuggestedAnalysis(first.id, "an-stale")).status, 201);
+      const failedBoard = await app.waitForBoard(events, (b) => {
+        const s = b.cards.find((c) => c.id === "an-stale")?.suggestion;
+        return s?.kind === "analysis" && s.analysis.status === "failed";
+      });
+      const failedSugg = failedBoard.cards.find((c) => c.id === "an-stale")?.suggestion;
+      assert.equal(failedSugg?.kind, "analysis");
+      assert.equal(failedSugg.analysis.status, "failed");
+    } finally {
+      await events.return(undefined);
+    }
+
+    assert.equal((await app.request(`/api/boards/${encodeURIComponent(first.id)}`, { method: "DELETE" })).status, 204);
+
+    // Without clearing AnalysisController's in-memory `failed` map, recreating the same board id would inherit "failed".
+    const recreated = await app.createBoardAndRun("Reuse Board Name");
+    assert.equal(recreated.id, first.id);
+    const freshSugg = recreated.cards.find((c) => c.id === "an-stale")?.suggestion;
+    assert.equal(freshSugg?.kind, "analysis");
+    assert.equal(freshSugg.analysis.status, "not-started");
+  });
 });

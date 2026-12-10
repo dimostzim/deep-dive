@@ -10,7 +10,7 @@ import type { AgentModel, AgentRun, RunRequest } from "../src/agent-programs/age
 import { FAKE_AGENT_PROGRAM_NAME, FakeAgentProgram } from "../src/agent-programs/fake-agent-program.ts";
 import { BoardStore } from "../src/server/board-store.ts";
 import { pinUvDownload } from "../src/server/python-environment.ts";
-import { RunController } from "../src/server/run-controller.ts";
+import { BoardBeingDeleted, RunController, TargetedRunAlreadyGoing } from "../src/server/run-controller.ts";
 
 const DEFAULT_CHOICE = { agentProgram: FAKE_AGENT_PROGRAM_NAME, model: "fake-model", effort: "none" };
 const UV_FOLDERS = [fileURLToPath(new URL("stand-in-uv", import.meta.url))];
@@ -86,4 +86,66 @@ test("a run stopped while its run log is being made never starts the agent progr
   // The run log exists, so the stop came while it was being made.
   assert.equal((await readdir(path.join(boardFolder, "run-logs"))).length, 1);
   await rm(boardFolder, { recursive: true, force: true });
+});
+
+test("markBoardDeleting refuses new/waiting runs and clearDeletedBoardState keeps boardStopGenerations monotonic", async () => {
+  const boardFolder = await makeBoardFolder();
+  const agentProgram = new SlowStartingAgentProgram();
+  const runs = new RunController(new BoardStore(tmpdir(), DEFAULT_CHOICE), [agentProgram], 5, {
+    uvFolders: UV_FOLDERS,
+    dataFolder: path.join(boardFolder, "data"),
+    uvDownload: pinUvDownload(),
+  });
+  try {
+    const initialStopGen = runs.readStopGeneration("board");
+    await runs.startRun("board", boardFolder);
+    await agentProgram.modelsAsked;
+
+    runs.markBoardDeleting("board");
+    await assert.rejects(() => runs.requestRun("board", boardFolder), BoardBeingDeleted);
+    assert.equal(runs.readRunReport("board")?.isNextRunWaiting, false);
+    await assert.rejects(
+      () =>
+        runs.startTargetedRun("board", boardFolder, {
+          kind: "prompt",
+          label: "Late prompt",
+          promptText: "Late prompt",
+          logLineNumber: 1,
+        }),
+      BoardBeingDeleted,
+    );
+    assert.throws(
+      () =>
+        runs.startBackgroundExport("board", "Export", async () => {
+          throw new Error("should not execute");
+        }),
+      BoardBeingDeleted,
+    );
+    await assert.rejects(
+      () => runs.runExportReportSynthesis("board", boardFolder, [], "Synthesize"),
+      BoardBeingDeleted,
+    );
+
+    const stopped = runs.stopAllBoardRuns("board");
+    agentProgram.answerModels();
+    await stopped;
+    runs.clearDeletedBoardState("board");
+    runs.clearBoardDeleting("board");
+
+    assert.equal(agentProgram.startCount, 0);
+    assert.equal(runs.isRunning("board"), false);
+    assert.ok(runs.readStopGeneration("board") > initialStopGen);
+    await assert.rejects(
+      () =>
+        runs.startTargetedRun(
+          "board",
+          boardFolder,
+          { kind: "prompt", label: "Stale prompt", promptText: "Stale prompt", logLineNumber: 1 },
+          { expectedStopGeneration: initialStopGen },
+        ),
+      TargetedRunAlreadyGoing,
+    );
+  } finally {
+    await rm(boardFolder, { recursive: true, force: true });
+  }
 });

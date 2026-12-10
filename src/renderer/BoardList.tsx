@@ -1,12 +1,17 @@
-import { AlertCircle, ChevronRight, FileUp, LayoutGrid, Upload, X } from "lucide-react";
+import { AlertCircle, ChevronRight, FileUp, LayoutGrid, Trash2, Upload, X } from "lucide-react";
 import { useEffect, useRef, useState, type DragEvent, type FormEvent } from "react";
 import type { AgentProgramChoice, BoardSummary } from "../shared/api.ts";
 import { AgentProgramSplitPane } from "./AgentProgramSplitPane.tsx";
-import { createBoard, listBoards, readSettings } from "./api.ts";
+import { createBoard, deleteBoard, listBoards, readSettings } from "./api.ts";
 import { readDroppedFiles } from "./dropped-files.ts";
 import { describeChoice, endSentence, findChoiceProblem, resolveInitialHomeChoice } from "./picker-state.ts";
 import { ProviderLogo } from "./ProviderLogos.tsx";
 import { useAgentProgramSetup } from "./useAgentProgramSetup.ts";
+
+type PendingFocus =
+  | { kind: "delete-button"; boardId: string }
+  | { kind: "open-button"; boardId: string }
+  | { kind: "new-board-name" };
 
 export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void }) {
   const [boards, setBoards] = useState<BoardSummary[]>();
@@ -15,20 +20,31 @@ export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void })
   const [interestLine, setInterestLine] = useState("");
   const [isDragOver, setIsDragOver] = useState(false);
   const [error, setError] = useState<string>();
+  const [boardError, setBoardError] = useState<string>();
   const [isCreating, setIsCreating] = useState(false);
   const [savedChoice, setSavedChoice] = useState<AgentProgramChoice>();
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [selectedChoice, setSelectedChoice] = useState<AgentProgramChoice>();
   const [focusedProvider, setFocusedProvider] = useState<string>();
+  const [confirmingBoardId, setConfirmingBoardId] = useState<string>();
+  const [deletingBoardIds, setDeletingBoardIds] = useState<ReadonlySet<string>>(() => new Set());
   // Blocks a second submit that arrives before the disabled button is rendered.
   const isCreatingRef = useRef(false);
   // Once the user picks a model explicitly on this page, live SSE refreshes must not overwrite their choice.
   const hasUserChosenRef = useRef(false);
+  const deletingBoardIdsRef = useRef<Set<string>>(new Set());
+  const confirmingBoardIdRef = useRef<string | undefined>(undefined);
+  confirmingBoardIdRef.current = confirmingBoardId;
+  const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
+  const openButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const deleteButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const newBoardNameRef = useRef<HTMLInputElement | null>(null);
+  const pendingFocusRef = useRef<PendingFocus | undefined>(undefined);
 
   const setup = useAgentProgramSetup({ subscribeEvents: true });
 
   useEffect(() => {
-    listBoards().then(setBoards, (loadError: Error) => setError(loadError.message));
+    listBoards().then(setBoards, (loadError: Error) => setBoardError(loadError.message));
     readSettings().then(
       (settings) => {
         setSavedChoice(settings.lastAgentProgramChoice);
@@ -44,6 +60,36 @@ export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void })
     if (hasUserChosenRef.current || !settingsLoaded || setup.reports === undefined) return;
     setSelectedChoice(resolveInitialHomeChoice(setup.reports, savedChoice));
   }, [settingsLoaded, savedChoice, setup.reports]);
+
+  useEffect(() => {
+    if (confirmingBoardId !== undefined) {
+      cancelButtonRef.current?.focus();
+    }
+  }, [confirmingBoardId]);
+
+  useEffect(() => {
+    if (confirmingBoardId !== undefined) return;
+    const pendingFocus = pendingFocusRef.current;
+    if (pendingFocus === undefined) return;
+    if (pendingFocus.kind === "delete-button") {
+      if (deletingBoardIds.has(pendingFocus.boardId)) return;
+      const target = deleteButtonRefs.current.get(pendingFocus.boardId);
+      if (target !== undefined) {
+        pendingFocusRef.current = undefined;
+        target.focus();
+      }
+      return;
+    }
+    pendingFocusRef.current = undefined;
+    if (pendingFocus.kind === "open-button") {
+      const target = openButtonRefs.current.get(pendingFocus.boardId);
+      if (target !== undefined) {
+        target.focus();
+        return;
+      }
+    }
+    newBoardNameRef.current?.focus();
+  }, [confirmingBoardId, boards, deletingBoardIds]);
 
   const selectedChoiceProblem = selectedChoice === undefined ? undefined : findChoiceProblem(selectedChoice, setup.reports);
   const hasReadyProvider = setup.reports !== undefined && setup.reports.some((report) => report.unavailableReason === null);
@@ -81,6 +127,56 @@ export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void })
     setFocusedProvider(nextChoice.agentProgram);
   }
 
+  function startDeleteConfirm(boardId: string) {
+    if (deletingBoardIdsRef.current.has(boardId)) return;
+    setBoardError(undefined);
+    pendingFocusRef.current = undefined;
+    setConfirmingBoardId(boardId);
+  }
+
+  function cancelDelete(boardId: string, restoreFocus: boolean) {
+    if (deletingBoardIdsRef.current.has(boardId)) return;
+    pendingFocusRef.current = restoreFocus ? { kind: "delete-button", boardId } : undefined;
+    setConfirmingBoardId((current) => (current === boardId ? undefined : current));
+  }
+
+  async function confirmDelete(boardId: string) {
+    if (deletingBoardIdsRef.current.has(boardId)) return;
+    deletingBoardIdsRef.current.add(boardId);
+    setDeletingBoardIds(new Set(deletingBoardIdsRef.current));
+    setBoardError(undefined);
+    pendingFocusRef.current = undefined;
+    try {
+      await deleteBoard(boardId);
+      const shouldRestoreFocus =
+        confirmingBoardIdRef.current === undefined || confirmingBoardIdRef.current === boardId;
+      setBoards((current) => {
+        if (current === undefined) return current;
+        const removedIndex = current.findIndex((item) => item.id === boardId);
+        const next = current.filter((item) => item.id !== boardId);
+        if (shouldRestoreFocus) {
+          if (next.length > 0) {
+            const survivor = next[Math.min(Math.max(0, removedIndex), next.length - 1)]!;
+            pendingFocusRef.current = { kind: "open-button", boardId: survivor.id };
+          } else {
+            pendingFocusRef.current = { kind: "new-board-name" };
+          }
+        }
+        return next;
+      });
+      setConfirmingBoardId((current) => (current === boardId ? undefined : current));
+    } catch (error) {
+      setBoardError((error as Error).message);
+      if (confirmingBoardIdRef.current === undefined || confirmingBoardIdRef.current === boardId) {
+        pendingFocusRef.current = { kind: "delete-button", boardId };
+      }
+      setConfirmingBoardId((current) => (current === boardId ? undefined : current));
+    } finally {
+      deletingBoardIdsRef.current.delete(boardId);
+      setDeletingBoardIds(new Set(deletingBoardIdsRef.current));
+    }
+  }
+
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (isCreatingRef.current || !canCreate || selectedChoice === undefined) return;
@@ -102,21 +198,102 @@ export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void })
       {boards !== undefined && boards.length === 0 && <p className="muted empty-boards">No boards yet.</p>}
       {boards !== undefined && boards.length > 0 && (
         <ul className="boards">
-          {boards.map((board) => (
-            <li key={board.id}>
-              <button onClick={() => onOpen(board)}>
-                <LayoutGrid size={14} strokeWidth={1.75} className="board-item-icon" aria-hidden="true" />
-                <span className="board-item-name">{board.name}</span>
-                <ChevronRight size={14} strokeWidth={1.75} className="board-item-chevron" aria-hidden="true" />
-              </button>
-            </li>
-          ))}
+          {boards.map((board) => {
+            const isConfirming = confirmingBoardId === board.id;
+            const isDeleting = deletingBoardIds.has(board.id);
+            const rowClassName = isDeleting
+              ? "board-row board-row--deleting"
+              : isConfirming
+                ? "board-row board-row--confirming"
+                : "board-row";
+            return (
+              <li
+                key={board.id}
+                className={rowClassName}
+                data-board-id={board.id}
+                onKeyDown={
+                  isConfirming && !isDeleting
+                    ? (event) => {
+                        if (event.key === "Escape") {
+                          event.preventDefault();
+                          cancelDelete(board.id, true);
+                        }
+                      }
+                    : undefined
+                }
+              >
+                <button
+                  ref={(element) => {
+                    if (element === null) openButtonRefs.current.delete(board.id);
+                    else openButtonRefs.current.set(board.id, element);
+                  }}
+                  type="button"
+                  className="board-open"
+                  disabled={isDeleting}
+                  onClick={() => onOpen(board)}
+                >
+                  <LayoutGrid size={14} strokeWidth={1.75} className="board-item-icon" aria-hidden="true" />
+                  <span className="board-item-name">{board.name}</span>
+                  {!isConfirming && !isDeleting && (
+                    <ChevronRight size={14} strokeWidth={1.75} className="board-item-chevron" aria-hidden="true" />
+                  )}
+                </button>
+                {isConfirming || isDeleting ? (
+                  <div className="board-delete-confirm" role="group" aria-label={`Confirm deleting ${board.name}`}>
+                    <span className="board-delete-prompt">{isDeleting ? "Deleting…" : "Delete?"}</span>
+                    <button
+                      ref={isConfirming ? cancelButtonRef : undefined}
+                      type="button"
+                      className="board-delete-cancel"
+                      disabled={isDeleting}
+                      onClick={() => cancelDelete(board.id, true)}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      className="board-delete-confirm-button"
+                      disabled={isDeleting}
+                      onClick={() => void confirmDelete(board.id)}
+                    >
+                      Delete
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    ref={(element) => {
+                      if (element === null) deleteButtonRefs.current.delete(board.id);
+                      else deleteButtonRefs.current.set(board.id, element);
+                    }}
+                    type="button"
+                    className="board-delete"
+                    aria-label={`Delete ${board.name}`}
+                    title="Delete board"
+                    onClick={() => startDeleteConfirm(board.id)}
+                  >
+                    <Trash2 size={14} strokeWidth={1.75} aria-hidden="true" />
+                  </button>
+                )}
+              </li>
+            );
+          })}
         </ul>
+      )}
+      {boardError !== undefined && (
+        <p className="error board-list-error" role="alert">
+          {boardError}
+        </p>
       )}
 
       <form className="new-board" onSubmit={submit}>
         <h2>New board</h2>
-        <input value={name} onChange={(event) => setName(event.target.value)} placeholder="Name" aria-label="Name" />
+        <input
+          ref={newBoardNameRef}
+          value={name}
+          onChange={(event) => setName(event.target.value)}
+          placeholder="Name"
+          aria-label="Name"
+        />
         <div
           className={isDragOver ? "drop-zone drag-over" : "drop-zone"}
           onDragOver={(event) => {

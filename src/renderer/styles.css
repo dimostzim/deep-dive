@@ -366,11 +366,25 @@ button svg {
   border-radius: var(--radius-xl);
 }
 
-.boards button {
+.board-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: var(--radius-md);
+  transition: background-color var(--duration-fast) var(--ease-out);
+}
+
+.board-row--confirming,
+.board-row--deleting {
+  background: var(--surface-subtle);
+}
+
+.board-open {
+  flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 10px;
-  width: 100%;
   padding: 10px 12px;
   background: transparent;
   border: none;
@@ -380,15 +394,20 @@ button svg {
   font-weight: 500;
 }
 
-.boards button:hover {
+.board-open:hover:not(:disabled) {
   background: var(--surface-hover);
+}
+
+.board-open:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 
 .board-item-icon {
   color: var(--muted);
 }
 
-.boards button:hover .board-item-icon {
+.board-open:hover:not(:disabled) .board-item-icon {
   color: var(--accent-text);
 }
 
@@ -406,9 +425,104 @@ button svg {
   transition: transform var(--duration-fast) var(--ease-out), opacity var(--duration-fast) var(--ease-out);
 }
 
-.boards button:hover .board-item-chevron {
+.board-open:hover:not(:disabled) .board-item-chevron {
   opacity: 1;
   transform: translateX(2px);
+}
+
+.board-delete {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  margin-right: 4px;
+  padding: 0;
+  border-radius: var(--radius-md);
+  color: var(--muted);
+  opacity: 0.45;
+}
+
+.board-row:hover .board-delete,
+.board-row:focus-within .board-delete,
+.board-delete:hover,
+.board-delete:focus-visible {
+  opacity: 1;
+}
+
+.board-delete:hover,
+.board-delete:focus-visible {
+  color: var(--error-text);
+  background: var(--error-soft);
+}
+
+.board-delete-confirm {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding-right: 6px;
+}
+
+.board-delete-prompt {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--muted);
+  white-space: nowrap;
+  margin-right: 2px;
+}
+
+.board-delete-cancel,
+.board-delete-confirm-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  border-radius: var(--radius-sm);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.board-delete-cancel {
+  padding: 0 9px;
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+}
+
+.board-delete-cancel:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.board-delete-confirm-button {
+  padding: 0 10px;
+  background: var(--error-soft);
+  border: 1px solid var(--error-border);
+  color: var(--error-text);
+}
+
+.board-delete-confirm-button:hover:not(:disabled) {
+  background: var(--error);
+  border-color: var(--error);
+  color: #ffffff;
+}
+
+.board-delete-cancel:disabled,
+.board-delete-confirm-button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.board-list-error {
+  margin: 0 0 24px;
+  font-size: 13px;
+}
+
+.boards + .board-list-error {
+  margin-top: -20px;
 }
 
 .new-board {

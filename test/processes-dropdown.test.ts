@@ -198,7 +198,7 @@ with sync_playwright() as p:
     page.on("pageerror", lambda err: page_errors.append(str(err)))
 
     page.goto(launch_url, wait_until="networkidle")
-    page.get_by_role("button", name="Parallel Processes Board").click()
+    page.get_by_role("button", name="Parallel Processes Board", exact=True).click()
     page.wait_for_selector('.card[data-card-id="an-4"]')
     # Wait until every card iframe has finished its initial load before counting reloads.
     page.wait_for_function("""() => {

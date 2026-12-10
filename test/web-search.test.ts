@@ -1095,7 +1095,7 @@ with sync_playwright() as p:
     page.on("pageerror", lambda err: page_errors.append(str(err)))
 
     page.goto(url, wait_until="networkidle")
-    page.get_by_role("button", name="Very Long Research Board Name For Narrow Bar Check").click()
+    page.get_by_role("button", name="Very Long Research Board Name For Narrow Bar Check", exact=True).click()
     page.wait_for_selector('.card[data-card-id="overview"]')
     page.wait_for_function("() => Number(document.querySelector('.card iframe')?.getAttribute('height')) !== 240")
 
