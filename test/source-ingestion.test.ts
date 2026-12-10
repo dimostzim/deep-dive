@@ -774,7 +774,7 @@ with sync_playwright() as p:
     page.on("pageerror", lambda err: page_errors.append(str(err)))
 
     page.goto(launch_url, wait_until="networkidle")
-    page.get_by_role("button", name="UI Multi Source").click()
+    page.get_by_role("button", name="UI Multi Source", exact=True).click()
 
     # Initializing board state visible while 0 cards exist and source-ingest workers run.
     page.wait_for_selector(".board-initializing")

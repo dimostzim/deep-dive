@@ -381,7 +381,7 @@ with sync_playwright() as p:
     page.on("pageerror", lambda err: page_errors.append(str(err)))
 
     page.goto(launch_url, wait_until="networkidle")
-    page.get_by_role("button", name="History UI Board").click()
+    page.get_by_role("button", name="History UI Board", exact=True).click()
     page.wait_for_selector('.card[data-card-id="overview"]')
     page.wait_for_function("""() => {
       const frames = [...document.querySelectorAll('.card iframe')];

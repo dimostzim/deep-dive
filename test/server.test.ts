@@ -3270,7 +3270,7 @@ describe("server with two agent programs to choose from", () => {
   test("POST /api/boards with an explicit valid agentProgramChoice persists it to the board and settings and runs that provider directly", async () => {
     const created = await app.createBoard({
       name: "Explicit Second",
-      sourcePaths: app.droppedFiles,
+      sourcePaths: app.droppedFiles.slice(0, 1),
       interestLine: "",
       agentProgramChoice: SECOND_CHOICE,
     });

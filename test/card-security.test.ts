@@ -240,7 +240,7 @@ with sync_playwright() as p:
     browser = p.chromium.launch(headless=True)
     page = browser.new_page(viewport={"width": 1280, "height": 800})
     page.goto(sys.argv[1], wait_until="domcontentloaded")
-    page.get_by_role("button", name="Font Board").click()
+    page.get_by_role("button", name="Font Board", exact=True).click()
     frame = page.frame_locator('.card[data-card-id="font-card"] iframe')
     frame.locator("h1").wait_for(state="visible")
     info = frame.locator("body").evaluate("""async (body) => {

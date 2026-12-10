@@ -562,7 +562,7 @@ with sync_playwright() as p:
     page.on("pageerror", lambda err: page_errors.append(str(err)))
 
     page.goto(launch_url, wait_until="networkidle")
-    page.get_by_role("button", name="Init & Manual Add Board").click()
+    page.get_by_role("button", name="Init & Manual Add Board", exact=True).click()
 
     # 1. 0-card initializing state: pill & centered board state show "Initializing board…" with NO raw shell command.
     page.wait_for_selector(".board-initializing")
@@ -687,8 +687,8 @@ with sync_playwright() as p:
 
     # 4. Persistence across board close and reopen: all three added paper cards still show "Remove source".
     page.get_by_role("button", name="Back to the boards").click()
-    page.get_by_role("button", name="Init & Manual Add Board").wait_for(state="visible")
-    page.get_by_role("button", name="Init & Manual Add Board").click()
+    page.get_by_role("button", name="Init & Manual Add Board", exact=True).wait_for(state="visible")
+    page.get_by_role("button", name="Init & Manual Add Board", exact=True).click()
     for cid in ("blocked-paper", "paywall-paper", "open-pdf-paper"):
         page.locator(f'.card[data-card-id="{cid}"] .suggestion-action', has_text="Remove source").wait_for(state="visible")
 
