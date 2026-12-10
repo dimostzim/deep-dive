@@ -168,6 +168,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
   const boardEventListeners = new Map<string, number>();
   const inFlightSseReads = new Set<Promise<void>>();
   const startingRemakes = new Set<string>();
+  const deletingBoards = new Set<string>();
   setup.events.on(SETUP_CHANGED, (report: AgentProgramSetupReport) => {
     if (isTerminalSetupPhase(report.phase)) statusCache.invalidate(report.agentProgram);
   });
@@ -325,6 +326,29 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
 
     const [, section, boardId, item, cardId, cardItem] = parts;
     if (section !== "boards" || boardId === undefined) throw new RequestError(404, "Not found.");
+    if (deletingBoards.has(boardId)) {
+      throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+    }
+    if (method === "DELETE" && parts.length === 3) {
+      if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
+      const boardFolder = await store.boardFolder(boardId);
+      if (deletingBoards.has(boardId)) {
+        throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+      }
+      deletingBoards.add(boardId);
+      try {
+        await Promise.all([analyses.stopBoardAnalyses(boardId), runs.stopAllBoardRuns(boardId)]);
+        await runs.retireBoardSpares(boardFolder);
+        runs.clearDeletedBoardState(boardId);
+        await store.deleteBoard(boardId);
+      } finally {
+        deletingBoards.delete(boardId);
+      }
+      runs.events.emit(BOARD_CHANGED, boardId);
+      response.writeHead(204, API_HEADERS);
+      response.end();
+      return;
+    }
     // Custom panel added directly by the user (note, uploaded image/figure, or both).
     if (method === "POST" && parts.length === 4 && item === "cards") {
       const cardRequest = parseCreateUserCardRequest(
@@ -711,17 +735,23 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     let isSendWaiting = false;
     const sendBoard = () => {
       // A change that comes while a send waits to start is in what that send reads.
-      if (isSendWaiting || isClosed || closingController.signal.aborted) return;
+      if (isSendWaiting || isClosed || closingController.signal.aborted || deletingBoards.has(boardId)) return;
       isSendWaiting = true;
       const pending = sending
         .then(async () => {
           isSendWaiting = false;
-          if (isClosed || closingController.signal.aborted) return;
+          if (isClosed || closingController.signal.aborted || deletingBoards.has(boardId)) return;
           const report = await readBoard(boardId);
-          if (isClosed || closingController.signal.aborted) return;
+          if (isClosed || closingController.signal.aborted || deletingBoards.has(boardId)) return;
           response.write(`data: ${JSON.stringify(report)}\n\n`);
         })
         .catch((error: unknown) => {
+          if (error instanceof BoardNotFound) {
+            isClosed = true;
+            runs.events.off(BOARD_CHANGED, onBoardChanged);
+            response.destroy();
+            return;
+          }
           if (!closingController.signal.aborted) {
             console.error(`Reading board "${boardId}" failed:`, error);
           }

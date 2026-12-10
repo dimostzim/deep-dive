@@ -947,7 +947,7 @@ with sync_playwright() as p:
     page.on("pageerror", lambda err: page_errors.append(str(err)))
 
     page.goto(launch_url, wait_until="networkidle")
-    page.get_by_role("button", name="Bacterial Growth Study").click()
+    page.get_by_role("button", name="Bacterial Growth Study", exact=True).click()
     page.wait_for_selector(".export-pinned-button")
 
     export_btn = page.locator(".export-pinned-button")

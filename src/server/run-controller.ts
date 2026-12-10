@@ -872,7 +872,7 @@ export class RunController {
     await Promise.all(matching.map(stopActiveTargetedRun));
   }
 
-  /** Stops the general board run (cancelling any queued next run), every active targeted run, and active export jobs on `boardId`. */
+  /** Stops the general board run (cancelling any queued next run), every active targeted run, active export jobs, and any active export synthesis on `boardId`. */
   async stopAllBoardRuns(boardId: string): Promise<void> {
     this.boardStopGenerations.set(boardId, (this.boardStopGenerations.get(boardId) ?? 0) + 1);
     const pending: Promise<void>[] = [];
@@ -895,7 +895,21 @@ export class RunController {
         pending.push(job.ended);
       }
     }
+    const synthesis = this.exportSyntheses.get(boardId);
+    if (synthesis !== undefined) {
+      pending.push(synthesis.stop());
+    }
     await Promise.all(pending);
+  }
+
+  /** Clears per-board cached state after a board is permanently deleted. */
+  clearDeletedBoardState(boardId: string): void {
+    this.lastExports.delete(boardId);
+    this.claimedTargetedCardIds.delete(boardId);
+    this.boardStopGenerations.delete(boardId);
+    this.reservedExportSyntheses.delete(boardId);
+    this.exportSyntheses.delete(boardId);
+    this.exportJobs.delete(boardId);
   }
 
   /** Stops every run that is going, closes all warm provider sessions, and waits until each has ended; no run starts from now on. */

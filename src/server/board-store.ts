@@ -892,6 +892,42 @@ export class BoardStore {
     return boardFolder;
   }
 
+  /** Permanently deletes a board folder (confined inside `boardsFolder`) and its app-private state. */
+  async deleteBoard(boardId: string): Promise<void> {
+    await this.recordInOrder(async () => {
+      const boardFolder = await this.boardFolder(boardId);
+      const boardFile = await readBoardFile(boardFolder);
+      if (boardFile === undefined) throw new BoardNotFound(`No board "${boardId}".`);
+      const realBoard = await realpath(boardFolder).catch(() => path.resolve(boardFolder));
+      const inodeKey = await boardFolderInodeKey(realBoard);
+      const stateDir =
+        this.appDataFolder === undefined ? undefined : await appBoardStateFolder(boardFolder, this.appDataFolder);
+      if (this.appDataFolder !== undefined && stateDir !== undefined) {
+        const pendingMigration = boardStateMigrationLocks.get(`${this.appDataFolder}::${stateDir}`);
+        if (pendingMigration !== undefined) await pendingMigration.catch(() => {});
+      }
+
+      await removeConfinedTree(this.boardsFolder, [boardId], this.appDataFolder);
+      const remaining = await lstat(boardFolder).catch(() => undefined);
+      if (remaining !== undefined) {
+        throw new Error(`Could not remove board folder "${boardId}".`);
+      }
+
+      const realPrefix = realBoard.endsWith(path.sep) ? realBoard : realBoard + path.sep;
+      const resolvedBoard = path.resolve(boardFolder);
+      const resolvedPrefix = resolvedBoard.endsWith(path.sep) ? resolvedBoard : resolvedBoard + path.sep;
+      for (const cachedPath of [...cardFileChecks.keys()]) {
+        if (cachedPath.startsWith(realPrefix) || cachedPath.startsWith(resolvedPrefix)) {
+          cardFileChecks.delete(cachedPath);
+        }
+      }
+
+      if (this.appDataFolder !== undefined) {
+        await removeAppBoardState(this.appDataFolder, realBoard, inodeKey, stateDir);
+      }
+    });
+  }
+
   async readBoard(
     boardId: string,
     run: RunReport | null,
@@ -2378,6 +2414,68 @@ async function registerBoardStateId(boardFolder: string, stateId: string, appDat
   if (inodeKey !== undefined) index[inodeKey] = stateId;
   await writeFolderStateIndex(appDataFolder, index);
   return path.join(appDataFolder, APP_STATE_FOLDER, stateId);
+}
+
+/** Removes a deleted board's entries from `folder-index.json` and deletes its confined `<appDataFolder>/board-state/<stateId>` folder. */
+async function removeAppBoardState(
+  appDataFolder: string,
+  realBoard: string,
+  inodeKey: string | undefined,
+  stateDir: string | undefined,
+): Promise<void> {
+  const stateRoot = path.join(appDataFolder, APP_STATE_FOLDER);
+  const index = await readFolderStateIndex(appDataFolder);
+  const stateIdsToRemove = new Set<string>();
+
+  if (stateDir !== undefined) {
+    const candidateId = path.basename(stateDir);
+    if (STATE_ID_PATTERN.test(candidateId)) stateIdsToRemove.add(candidateId);
+  }
+  const byPath = index[realBoard];
+  if (byPath !== undefined && STATE_ID_PATTERN.test(byPath)) stateIdsToRemove.add(byPath);
+  if (inodeKey !== undefined) {
+    const byInode = index[inodeKey];
+    if (byInode !== undefined && STATE_ID_PATTERN.test(byInode)) stateIdsToRemove.add(byInode);
+  }
+
+  let indexChanged = false;
+  if (realBoard in index) {
+    delete index[realBoard];
+    indexChanged = true;
+  }
+  if (inodeKey !== undefined && inodeKey in index) {
+    delete index[inodeKey];
+    indexChanged = true;
+  }
+  const sharedStateIds = new Set<string>();
+  for (const [key, value] of Object.entries(index)) {
+    if (!stateIdsToRemove.has(value)) continue;
+    if (key.startsWith("inode:")) {
+      delete index[key];
+      indexChanged = true;
+      continue;
+    }
+    const stillExists = await lstat(key).then((s) => !s.isSymbolicLink() && s.isDirectory(), () => false);
+    if (stillExists) {
+      sharedStateIds.add(value);
+    } else {
+      delete index[key];
+      indexChanged = true;
+    }
+  }
+  if (indexChanged) {
+    await writeFolderStateIndex(appDataFolder, index);
+  }
+
+  const realStateRoot = await realpath(stateRoot).catch(() => undefined);
+  if (realStateRoot === undefined) return;
+  for (const stateId of stateIdsToRemove) {
+    if (sharedStateIds.has(stateId) || !STATE_ID_PATTERN.test(stateId)) continue;
+    const verified = await verifyConfinedPath(realStateRoot, stateId);
+    if (verified === undefined) continue;
+    if (path.dirname(verified) !== realStateRoot || path.basename(verified) !== stateId) continue;
+    await removeConfinedTree(realStateRoot, [stateId], appDataFolder);
+  }
 }
 
 async function appBoardStateFolder(boardFolder: string, appDataFolder: string): Promise<string> {
