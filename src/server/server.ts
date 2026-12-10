@@ -834,8 +834,8 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     if (parts.length === 3) return sendJson(response, await readBoard(boardId));
     if (parts.length === 4 && item === "events") return sendBoardEvents(request, response, boardId);
     if (parts.length === 5 && item === "cards" && cardId !== undefined) {
-      const cardHtml = await store.readCardHtml(boardId, cardId);
-      const isComputed = (await store.readCardRecord(boardId, cardId)).kind === "computed";
+      const { html: cardHtml, record } = await store.readCardPage(boardId, cardId);
+      const isComputed = record.kind === "computed";
       response.writeHead(200, {
         "Content-Type": "text/html; charset=utf-8",
         "Content-Security-Policy": CARD_CONTENT_SECURITY_POLICY,

@@ -308,6 +308,8 @@ interface ShownCard {
   width: CardWidth;
   /** A hash of the card file's content. */
   version: string;
+  /** Hex SHA-256 of the validated HTML bytes so served HTML cannot diverge from the checked content. */
+  htmlSha256: string;
   title?: string;
   record: Record<string, unknown>;
 }
@@ -1183,12 +1185,26 @@ export class BoardStore {
   }
 
   /** Returns the HTML of a card that is shown; a card that is not shown is not served. */
+  /**
+   * Returns the validated HTML and record of a card that is shown, verifying that the served bytes match
+   * the SHA-256 hash inspected during validation so a concurrent rewrite cannot slip unchecked HTML through.
+   */
+  async readCardPage(boardId: string, cardId: string): Promise<{ html: string; record: Record<string, unknown> }> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const shown = await this.readShownCardOfBoard(boardId, cardId);
+      const boardFolder = await this.boardFolder(boardId);
+      const html = await readConfinedTextFile(boardFolder, [CARDS_FOLDER, cardId + CARD_FILE_EXTENSION], MAX_CARD_HTML_BYTES);
+      if (html === undefined) throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
+      if (sha256Text(html) === shown.htmlSha256) {
+        return { html, record: shown.record };
+      }
+    }
+    throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
+  }
+
+  /** Returns the HTML of a card that is shown, as it is in the board folder. */
   async readCardHtml(boardId: string, cardId: string): Promise<string> {
-    await this.readShownCardOfBoard(boardId, cardId);
-    const boardFolder = await this.boardFolder(boardId);
-    const html = await readConfinedTextFile(boardFolder, [CARDS_FOLDER, cardId + CARD_FILE_EXTENSION], MAX_CARD_HTML_BYTES);
-    if (html === undefined) throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
-    return html;
+    return (await this.readCardPage(boardId, cardId)).html;
   }
 
   /** Returns the card record of a card that is shown, as it is in the board folder. */
@@ -2509,7 +2525,13 @@ async function readShownCard(
   }
   finalCheck.lastProblem = problem;
   return problem === undefined
-    ? { width: width!, version: finalCheck.version!, ...(finalCheck.htmlCheck.title === undefined ? {} : { title: finalCheck.htmlCheck.title }), record }
+    ? {
+        width: width!,
+        version: finalCheck.version!,
+        htmlSha256: finalCheck.htmlSha256,
+        ...(finalCheck.htmlCheck.title === undefined ? {} : { title: finalCheck.htmlCheck.title }),
+        record,
+      }
     : undefined;
 }
 
