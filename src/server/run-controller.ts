@@ -59,12 +59,18 @@ import {
   createTargetedRunInstruction,
   EXPORT_REPORT_FILE,
   EXPORT_REPORT_WORK_PATH,
+  formatSourceIngestLabel,
+  sourceIngestCardIdPrefix,
   TARGETED_RUN_OUTPUT_FILE,
+  TARGETED_RUN_UNREAD_SOURCE_FILE,
   TARGETED_RUNS_WORK_FOLDER,
   type TargetedRunInstructionOptions,
 } from "./run-instruction.ts";
 
 export const BOARD_CHANGED = "board-changed";
+
+/** Default per-board concurrency ceiling for parallel per-source ingestion workers. */
+export const MAX_CONCURRENT_SOURCE_INGESTS = 6;
 
 export class RunAlreadyGoing extends Error {}
 export class TargetedRunAlreadyGoing extends Error {}
@@ -75,7 +81,15 @@ export type TargetedRunSpec =
   | { kind: "analysis-result"; targetCardId: string; label: string; resultFile: string; logLineNumber: number }
   | { kind: "remake-card"; targetCardId: string; label: string; feedback: string; logLineNumber: number }
   | { kind: "web-search"; targetCardId?: string; label: string; query?: string; logLineNumber: number }
-  | { kind: "prompt"; targetCardId?: string; label: string; promptText: string; logLineNumber: number };
+  | { kind: "prompt"; targetCardId?: string; label: string; promptText: string; logLineNumber: number }
+  | {
+      kind: "source-ingest";
+      sourceName: string;
+      label: string;
+      batchId: string;
+      targetCardId?: undefined;
+      logLineNumber?: undefined;
+    };
 
 const MAX_EXPORT_REPORT_BYTES = 2 * 1024 * 1024;
 const MAX_TARGETED_MANIFEST_BYTES = 256 * 1024;
@@ -107,16 +121,39 @@ interface BoardRun {
   ended: Promise<void>;
   /** Why the board's Python environment could not be brought to the packages of its computed cards, as a sentence of the end-of-run message. */
   environmentSentence?: string;
+  /** True when this general run is a lightweight post-batch cross-source synthesis pass. */
+  synthesisOnly: boolean;
+  /** True when a waiting next run was queued specifically as a post-batch cross-source synthesis pass. */
+  nextRunSynthesisOnly: boolean;
+  /** Unread/failure sentences accumulated for a waiting next run. */
+  nextRunUnreadSentences: string[];
 }
 
 interface ActiveTargetedRun {
   spec: TargetedRunSpec;
   report: TargetedRunReport;
+  startedAt: string;
+  stopGeneration: number;
   isStopRequested: boolean;
   stopping: AbortController;
   broughtBackCardIds: Set<string>;
   agentRun: Promise<AgentRun | undefined>;
   ended: Promise<void>;
+}
+
+interface QueuedSourceIngest {
+  id: string;
+  boardFolder: string;
+  spec: Extract<TargetedRunSpec, { kind: "source-ingest" }>;
+  stopGeneration: number;
+  report: TargetedRunReport;
+}
+
+interface PendingSourceSynthesis {
+  boardFolder: string;
+  succeededCount: number;
+  errorSentences: string[];
+  preserveCardsBeforeRun: boolean;
 }
 
 const MAX_CONCURRENT_PROMPTS = 16;
@@ -156,6 +193,9 @@ export class RunController {
   readonly events = new EventEmitter();
   private readonly runs = new Map<string, BoardRun>();
   private readonly targetedRuns = new Map<string, Map<string, ActiveTargetedRun>>();
+  private readonly queuedSourceIngests = new Map<string, QueuedSourceIngest[]>();
+  private readonly pendingSourceSyntheses = new Map<string, PendingSourceSynthesis>();
+  private readonly maxConcurrentSourceIngests: number;
   private readonly claimedTargetedCardIds = new Map<string, Map<string, string>>();
   private readonly boardStopGenerations = new Map<string, number>();
   private readonly exportSyntheses = new Map<string, { stop(): Promise<void> }>();
@@ -173,6 +213,7 @@ export class RunController {
     uvSetup: UvSetup,
     python = new BoardPythonManager(uvSetup),
     hasActiveAnalyses: (boardId: string) => boolean = () => false,
+    maxConcurrentSourceIngests = MAX_CONCURRENT_SOURCE_INGESTS,
   ) {
     this.store = store;
     this.agentPrograms = agentPrograms;
@@ -180,6 +221,7 @@ export class RunController {
     this.uvSetup = uvSetup;
     this.python = python;
     this.hasActiveAnalyses = hasActiveAnalyses;
+    this.maxConcurrentSourceIngests = Math.max(1, Math.floor(maxConcurrentSourceIngests));
     this.packageCacheFolder = python.packageCacheFolder;
     this.pythonsFolder = python.pythonsFolder;
   }
@@ -189,7 +231,7 @@ export class RunController {
   }
 
   hasActiveTargetedRuns(boardId: string): boolean {
-    return (this.targetedRuns.get(boardId)?.size ?? 0) > 0;
+    return (this.targetedRuns.get(boardId)?.size ?? 0) > 0 || (this.queuedSourceIngests.get(boardId)?.length ?? 0) > 0;
   }
 
   hasActiveTargetedRunForCard(boardId: string, cardId: string): boolean {
@@ -211,6 +253,7 @@ export class RunController {
   }
 
   hasAnyActiveTargetedRunOfKind(boardId: string, kind: TargetedRunKind): boolean {
+    if (kind === "source-ingest" && (this.queuedSourceIngests.get(boardId)?.length ?? 0) > 0) return true;
     const active = this.targetedRuns.get(boardId);
     if (active === undefined) return false;
     for (const entry of active.values()) {
@@ -390,11 +433,18 @@ export class RunController {
     return report === undefined ? null : { ...report };
   }
 
-  /** Returns copies of all currently active targeted runs on `boardId`, oldest first. */
+  /** Returns copies of all currently active and queued targeted runs on `boardId`, oldest first. */
   readTargetedRunReports(boardId: string): TargetedRunReport[] {
     const active = this.targetedRuns.get(boardId);
-    if (active === undefined) return [];
-    return [...active.values()].map((entry) => ({ ...entry.report }));
+    const queued = this.queuedSourceIngests.get(boardId);
+    const reports: TargetedRunReport[] = [];
+    if (active !== undefined) {
+      for (const entry of active.values()) reports.push({ ...entry.report });
+    }
+    if (queued !== undefined) {
+      for (const item of queued) reports.push({ ...item.report });
+    }
+    return reports;
   }
 
   /**
@@ -407,6 +457,7 @@ export class RunController {
     const run = this.runs.get(boardId);
     if (run === undefined) return this.startRun(boardId, boardFolder);
     run.report.isNextRunWaiting = true;
+    run.nextRunSynthesisOnly = false;
     this.events.emit(BOARD_CHANGED, boardId);
   }
 
@@ -426,7 +477,12 @@ export class RunController {
    * ends and then puts those sentences into its own. Any other run (`earlierUnreadSentences` undefined)
    * removes the end-of-run message as it starts.
    */
-  private async startBoardRun(boardId: string, boardFolder: string, earlierUnreadSentences: string[] | undefined): Promise<void> {
+  private async startBoardRun(
+    boardId: string,
+    boardFolder: string,
+    earlierUnreadSentences: string[] | undefined,
+    options: { preserveCardsBeforeRun?: boolean; synthesisOnly?: boolean } = {},
+  ): Promise<void> {
     if (this.isClosing) throw new Error(`No run starts on board "${boardId}": the runs are being stopped for good.`);
     if (this.deletingBoards.has(boardId)) throw new BoardBeingDeleted(`Board "${boardId}" is being deleted.`);
     // The board is taken at once, so that a second start is refused while the first one gets ready.
@@ -452,6 +508,9 @@ export class RunController {
       concurrentTargetedFailures: [],
       agentRun: Promise.resolve(undefined),
       ended: Promise.resolve(),
+      synthesisOnly: options.synthesisOnly ?? false,
+      nextRunSynthesisOnly: false,
+      nextRunUnreadSentences: [],
     };
     const bringBackCards = () =>
       this.store
@@ -469,7 +528,9 @@ export class RunController {
       if (!this.hasAnyActiveTargetedRunOfKind(boardId, "prompt")) {
         await removeCardsToBringBack(boardFolder, this.store.appDataFolder);
       }
-      await writeCardsBeforeRun(boardFolder, this.store.appDataFolder);
+      if (!options.preserveCardsBeforeRun) {
+        await writeCardsBeforeRun(boardFolder, this.store.appDataFolder);
+      }
       isPrepared = true;
       return readAgentProgramChoice(boardFolder, this.store.defaultAgentProgramChoice, this.store.appDataFolder);
     })();
@@ -524,7 +585,9 @@ export class RunController {
         // A run that was not stopped and did not fail or end early has been prepared and has run its agent program.
         if (failure === undefined && !boardRun.isStopRequested) {
           const interactionLogLines = boardRun.boardAtStart!.interactionLogLines;
-          const activeTargetedLines = [...(this.targetedRuns.get(boardId)?.values() ?? [])].map((entry) => entry.spec.logLineNumber);
+          const activeTargetedLines = [...(this.targetedRuns.get(boardId)?.values() ?? [])]
+            .map((entry) => entry.spec.logLineNumber)
+            .filter((line): line is number => line !== undefined);
           const outcomes = await readTargetedOutcomes(boardFolder, this.store.appDataFolder);
           const settledTargetedLines = new Set<number>([
             ...outcomes.handledLines,
@@ -558,7 +621,10 @@ export class RunController {
         // The waiting run takes the board at once and reports it once the cards before it are recorded.
         // One that fails to start is reported where it ends, as every run is.
         if (report.isNextRunWaiting && !this.isClosing && !this.deletingBoards.has(boardId)) {
-          await this.startBoardRun(boardId, boardFolder, unreadSentences).catch(() => {});
+          const nextUnread = [...new Set([...unreadSentences, ...boardRun.nextRunUnreadSentences])];
+          await this.startBoardRun(boardId, boardFolder, nextUnread, {
+            synthesisOnly: boardRun.nextRunSynthesisOnly,
+          }).catch(() => {});
         } else {
           emitBoardChanged();
         }
@@ -593,8 +659,86 @@ export class RunController {
   }
 
   /**
-   * Starts an independent targeted subagent run (analysis-result conversion, card remake, or web search)
-   * concurrently alongside any general board run and other targeted runs for different cards.
+   * Launches a parallel batch of per-source ingestion workers (up to `maxConcurrentSourceIngests`
+   * active concurrently, with FIFO queueing for any remainder). As each worker completes, its cards
+   * are spliced immediately onto the board; once all workers finish (with at least one success and
+   * no `Stop all` cancellation), a single lightweight cross-source synthesis run starts automatically.
+   */
+  async startSourceIngestionBatch(
+    boardId: string,
+    boardFolder: string,
+    sourceNames: readonly string[],
+  ): Promise<TargetedRunReport[]> {
+    if (this.isClosing) throw new Error(`No source ingestion starts on board "${boardId}": the runs are being stopped for good.`);
+    if (this.deletingBoards.has(boardId)) throw new BoardBeingDeleted(`Board "${boardId}" is being deleted.`);
+    if (sourceNames.length === 0) return [];
+    const stopGen = this.readStopGeneration(boardId);
+    let preserveCardsBeforeRun = false;
+    if (!this.isRunning(boardId) && !this.hasAnyActiveTargetedRunOfKind(boardId, "source-ingest")) {
+      await removeEndOfRunMessage(boardFolder, this.store.appDataFolder);
+      await writeCardsBeforeRun(boardFolder, this.store.appDataFolder);
+      preserveCardsBeforeRun = true;
+      if (this.isClosing || this.deletingBoards.has(boardId) || this.readStopGeneration(boardId) !== stopGen) return [];
+    }
+    const existingSynthesis = this.pendingSourceSyntheses.get(boardId);
+    if (existingSynthesis !== undefined) {
+      existingSynthesis.boardFolder = boardFolder;
+      existingSynthesis.preserveCardsBeforeRun = existingSynthesis.preserveCardsBeforeRun || preserveCardsBeforeRun;
+    } else {
+      this.pendingSourceSyntheses.set(boardId, {
+        boardFolder,
+        succeededCount: 0,
+        errorSentences: [],
+        preserveCardsBeforeRun,
+      });
+    }
+
+    const batchId = `sb-${randomBytes(6).toString("hex")}`;
+    const reports: TargetedRunReport[] = [];
+    const initialPrepared: Promise<unknown>[] = [];
+    for (const sourceName of sourceNames) {
+      const runId = this.allocateTargetedRunId(boardId);
+      const spec: Extract<TargetedRunSpec, { kind: "source-ingest" }> = {
+        kind: "source-ingest",
+        sourceName,
+        label: formatSourceIngestLabel(sourceName),
+        batchId,
+      };
+      if (this.activeSourceIngestCount(boardId) < this.maxConcurrentSourceIngests) {
+        const launched = this.launchTargetedRun(boardId, boardFolder, spec, {
+          preallocatedRunId: runId,
+          stopGeneration: stopGen,
+          emitOnStart: false,
+        });
+        reports.push(launched.report);
+        initialPrepared.push(launched.prepared);
+      } else {
+        const report: TargetedRunReport = {
+          id: runId,
+          kind: "source-ingest",
+          sourceName,
+          label: spec.label,
+          progress: "Waiting",
+          isWaiting: true,
+          agentProgramChoice: null,
+        };
+        let queue = this.queuedSourceIngests.get(boardId);
+        if (queue === undefined) {
+          queue = [];
+          this.queuedSourceIngests.set(boardId, queue);
+        }
+        queue.push({ id: runId, boardFolder, spec, stopGeneration: stopGen, report });
+        reports.push({ ...report });
+      }
+    }
+    this.events.emit(BOARD_CHANGED, boardId);
+    await Promise.all(initialPrepared);
+    return reports;
+  }
+
+  /**
+   * Starts an independent targeted subagent run (analysis-result conversion, card remake, web search, prompt,
+   * or source ingestion) concurrently alongside any general board run and other targeted runs.
    * Rejects with TargetedRunAlreadyGoing (409) when a targeted run is already active for the same `targetCardId`.
    */
   async startTargetedRun(
@@ -625,13 +769,29 @@ export class RunController {
         );
       }
     }
-    const runId = `tr-${randomBytes(6).toString("hex")}`;
+    const launched = this.launchTargetedRun(boardId, boardFolder, spec, {
+      stopGeneration: this.readStopGeneration(boardId),
+      emitOnStart: true,
+    });
+    await launched.prepared;
+    return launched.report;
+  }
+
+  private launchTargetedRun(
+    boardId: string,
+    boardFolder: string,
+    spec: TargetedRunSpec,
+    options: { preallocatedRunId?: string; stopGeneration: number; emitOnStart: boolean },
+  ): { report: TargetedRunReport; prepared: Promise<void> } {
+    const runId = options.preallocatedRunId ?? this.allocateTargetedRunId(boardId);
+    const startedAt = new Date().toISOString();
     const report: TargetedRunReport = {
       id: runId,
       kind: spec.kind,
       ...(spec.targetCardId === undefined ? {} : { targetCardId: spec.targetCardId }),
+      ...(spec.kind === "source-ingest" ? { sourceName: spec.sourceName } : {}),
       label: spec.label,
-      startedAt: new Date().toISOString(),
+      startedAt,
       progress: FIRST_PROGRESS,
       agentProgramChoice: null,
     };
@@ -645,6 +805,8 @@ export class RunController {
     const entry: ActiveTargetedRun = {
       spec,
       report,
+      startedAt,
+      stopGeneration: options.stopGeneration,
       isStopRequested: false,
       stopping: new AbortController(),
       broughtBackCardIds: new Set(),
@@ -660,7 +822,7 @@ export class RunController {
       boardTargeted = new Map();
       this.targetedRuns.set(boardId, boardTargeted);
     }
-    // Registered synchronously before any await so duplicate requests for the same targetCardId never race.
+    // Registered synchronously before any await so duplicate requests and concurrency caps never race.
     boardTargeted.set(runId, entry);
 
     let runLogRelativePath: string | undefined;
@@ -686,21 +848,24 @@ export class RunController {
     });
 
     const manifestRelativePath = `${TARGETED_RUNS_WORK_FOLDER}/${runId}/${TARGETED_RUN_OUTPUT_FILE}`;
-    const recordTargetedFailure = async (failure: string): Promise<void> => {
+    const unreadSourceRelativePath = `${TARGETED_RUNS_WORK_FOLDER}/${runId}/${TARGETED_RUN_UNREAD_SOURCE_FILE}`;
+    const recordTargetedFailure = async (failure: string): Promise<string> => {
       const sentence =
         spec.kind === "remake-card"
           ? makeSentence(`Remaking "${spec.label}" failed`, failure)
-          : spec.kind === "web-search"
+          : spec.kind === "web-search" || spec.kind === "source-ingest"
             ? makeSentence(`"${spec.label}" failed`, failure)
             : makeSentence(`Prompt "${spec.label}" failed`, failure);
       this.runs.get(boardId)?.concurrentTargetedFailures.push(sentence);
       await appendEndOfRunMessage(boardFolder, sentence, this.store.appDataFolder);
+      return sentence;
     };
     entry.ended = entry.agentRun
       .then((run) => run?.done)
       .then(
         () => undefined,
         (error: unknown) => {
+          if (entry.isStopRequested || this.isClosing) return undefined;
           if (error instanceof RunCutShort) return makeSentence("The run was cut short", error.message);
           console.error(`Targeted run "${runId}" (${spec.kind}) on board "${boardId}" failed:`, error);
           return makeSentence("The run failed", error instanceof Error ? error.message : String(error));
@@ -719,11 +884,14 @@ export class RunController {
           }
         }
         if (failure === undefined && !entry.isStopRequested) {
+          const unreadReport =
+            spec.kind === "source-ingest" ? await readTargetedUnreadSource(boardFolder, unreadSourceRelativePath) : undefined;
           const rawOutputCardIds = await resolveTargetedOutputCardIds(
             boardFolder,
             manifestRelativePath,
-            spec.kind === "prompt" ? undefined : spec.targetCardId,
+            spec.kind === "prompt" || spec.kind === "source-ingest" ? undefined : spec.targetCardId,
             beforeSnapshot,
+            spec.kind === "source-ingest" ? sourceIngestCardIdPrefix(runId) : undefined,
           );
           // Reject output card ids already claimed by another active targeted run on this board.
           let boardClaims = this.claimedTargetedCardIds.get(boardId);
@@ -745,11 +913,14 @@ export class RunController {
           ];
           const targetRemoved =
             spec.kind !== "prompt" &&
+            spec.kind !== "source-ingest" &&
             spec.targetCardId !== undefined &&
             !(await isCardPresentOnDisk(boardFolder, spec.targetCardId));
           if (mergedOutputIds.length > 0 || targetRemoved) {
             const orderUpdate: TargetedCardOrderUpdate = {
-              ...(spec.kind === "prompt" || spec.targetCardId === undefined ? {} : { targetCardId: spec.targetCardId }),
+              ...(spec.kind === "prompt" || spec.kind === "source-ingest" || spec.targetCardId === undefined
+                ? {}
+                : { targetCardId: spec.targetCardId }),
               outputCardIds: mergedOutputIds,
               targetRemoved,
             };
@@ -791,6 +962,24 @@ export class RunController {
               lineNumber: spec.logLineNumber,
               outputCardIds: mergedOutputIds,
             });
+          } else if (spec.kind === "source-ingest") {
+            if (unreadReport !== undefined) {
+              const sentence = makeSentence(`"${spec.sourceName}" could not be read`, unreadReport.reason);
+              this.runs.get(boardId)?.concurrentTargetedFailures.push(sentence);
+              await appendEndOfRunMessage(boardFolder, sentence, this.store.appDataFolder);
+              if (entry.stopGeneration === this.readStopGeneration(boardId)) {
+                this.pendingSourceSyntheses.get(boardId)?.errorSentences.push(sentence);
+              }
+            } else {
+              await this.store.recordTargetedSourceIngestOutcome(boardFolder, runId, {
+                sourceName: spec.sourceName,
+                outputCardIds: mergedOutputIds,
+              });
+              if (entry.stopGeneration === this.readStopGeneration(boardId)) {
+                const pending = this.pendingSourceSyntheses.get(boardId);
+                if (pending !== undefined) pending.succeededCount++;
+              }
+            }
           }
         } else if (entry.isStopRequested && !this.isClosing) {
           if (spec.kind === "remake-card") {
@@ -843,6 +1032,11 @@ export class RunController {
               outputCardIds: [],
             });
             await recordTargetedFailure(failure);
+          } else if (spec.kind === "source-ingest") {
+            const sentence = await recordTargetedFailure(failure);
+            if (entry.stopGeneration === this.readStopGeneration(boardId)) {
+              this.pendingSourceSyntheses.get(boardId)?.errorSentences.push(sentence);
+            }
           }
         }
       })
@@ -855,15 +1049,92 @@ export class RunController {
           this.targetedRuns.delete(boardId);
           this.claimedTargetedCardIds.delete(boardId);
         }
+        if (spec.kind === "source-ingest" && !this.isClosing && entry.stopGeneration === this.readStopGeneration(boardId)) {
+          this.drainSourceIngestQueueAndMaybeSynthesize(boardId);
+        }
         emitBoardChanged();
       });
 
-    await prepared.catch(async (error: unknown) => {
-      await entry.ended;
-      throw error;
+    const settledPrepared = prepared.then(
+      () => {
+        if (options.emitOnStart) emitBoardChanged();
+      },
+      async (error: unknown) => {
+        await entry.ended;
+        throw error;
+      },
+    );
+    return { report: { ...report }, prepared: settledPrepared };
+  }
+
+  private allocateTargetedRunId(boardId: string): string {
+    const usedPrefixes = new Set<string>();
+    for (const id of this.targetedRuns.get(boardId)?.keys() ?? []) {
+      usedPrefixes.add(id.replace(/^tr-/, "").slice(0, 6));
+    }
+    for (const item of this.queuedSourceIngests.get(boardId) ?? []) {
+      usedPrefixes.add(item.id.replace(/^tr-/, "").slice(0, 6));
+    }
+    for (let attempt = 0; attempt < 32; attempt++) {
+      const candidate = `tr-${randomBytes(6).toString("hex")}`;
+      if (!usedPrefixes.has(candidate.replace(/^tr-/, "").slice(0, 6))) return candidate;
+    }
+    return `tr-${randomBytes(6).toString("hex")}`;
+  }
+
+  private activeSourceIngestCount(boardId: string): number {
+    let count = 0;
+    for (const entry of this.targetedRuns.get(boardId)?.values() ?? []) {
+      if (entry.spec.kind === "source-ingest") count++;
+    }
+    return count;
+  }
+
+  private drainSourceIngestQueueAndMaybeSynthesize(boardId: string): void {
+    const queue = this.queuedSourceIngests.get(boardId);
+    if (queue !== undefined) {
+      while (this.activeSourceIngestCount(boardId) < this.maxConcurrentSourceIngests && queue.length > 0) {
+        const next = queue.shift()!;
+        if (next.stopGeneration !== this.readStopGeneration(boardId) || this.isClosing || this.deletingBoards.has(boardId)) continue;
+        const launched = this.launchTargetedRun(boardId, next.boardFolder, next.spec, {
+          preallocatedRunId: next.id,
+          stopGeneration: next.stopGeneration,
+          emitOnStart: false,
+        });
+        void launched.prepared.catch(() => {});
+      }
+      if (queue.length === 0) this.queuedSourceIngests.delete(boardId);
+    }
+    if (this.activeSourceIngestCount(boardId) > 0 || (this.queuedSourceIngests.get(boardId)?.length ?? 0) > 0) {
+      return;
+    }
+    const pending = this.pendingSourceSyntheses.get(boardId);
+    if (pending === undefined) return;
+    this.pendingSourceSyntheses.delete(boardId);
+    if (this.isClosing || this.deletingBoards.has(boardId) || pending.succeededCount <= 0) return;
+    this.requestSynthesisRun(boardId, pending.boardFolder, pending.errorSentences, pending.preserveCardsBeforeRun);
+  }
+
+  private requestSynthesisRun(
+    boardId: string,
+    boardFolder: string,
+    errorSentences: readonly string[],
+    preserveCardsBeforeRun: boolean,
+  ): void {
+    const running = this.runs.get(boardId);
+    if (running !== undefined) {
+      running.report.isNextRunWaiting = true;
+      running.nextRunSynthesisOnly = true;
+      running.nextRunUnreadSentences.push(...errorSentences);
+      return;
+    }
+    const earlierUnread = errorSentences.length > 0 ? [...new Set(errorSentences)] : undefined;
+    void this.startBoardRun(boardId, boardFolder, earlierUnread, {
+      preserveCardsBeforeRun,
+      synthesisOnly: true,
+    }).catch((error: unknown) => {
+      console.error(`Starting post-batch synthesis run on board "${boardId}" failed:`, error);
     });
-    emitBoardChanged();
-    return { ...report };
   }
 
   /** Stops the run going on the board, if any, and waits until it has ended. */
@@ -872,12 +1143,27 @@ export class RunController {
     if (run !== undefined) await stopBoardRun(run);
   }
 
-  /** Stops one active targeted run on `boardId` by `runId` and waits until it has ended. Returns whether it was active. */
+  /** Stops one active or queued targeted run on `boardId` by `runId` and waits until it has ended. Returns whether it was active or queued. */
   async stopTargetedRun(boardId: string, runId: string): Promise<boolean> {
     const entry = this.targetedRuns.get(boardId)?.get(runId);
-    if (entry === undefined) return false;
-    await stopActiveTargetedRun(entry);
-    return true;
+    if (entry !== undefined) {
+      await stopActiveTargetedRun(entry);
+      return true;
+    }
+    const queue = this.queuedSourceIngests.get(boardId);
+    if (queue !== undefined) {
+      const index = queue.findIndex((item) => item.id === runId);
+      if (index !== -1) {
+        queue.splice(index, 1);
+        if (queue.length === 0) this.queuedSourceIngests.delete(boardId);
+        if (!this.isClosing) {
+          this.drainSourceIngestQueueAndMaybeSynthesize(boardId);
+        }
+        this.events.emit(BOARD_CHANGED, boardId);
+        return true;
+      }
+    }
+    return false;
   }
 
   /** Stops every active targeted run on `boardId` targeting `cardId` (for example on thumbs-down) and waits until each has ended. */
@@ -888,9 +1174,11 @@ export class RunController {
     await Promise.all(matching.map(stopActiveTargetedRun));
   }
 
-  /** Stops the general board run (cancelling any queued next run), every active targeted run, active export jobs, and any active export synthesis on `boardId`. */
+  /** Stops the general board run (cancelling any queued next run), every active or queued targeted run, active export jobs, and any active export synthesis on `boardId`. */
   async stopAllBoardRuns(boardId: string): Promise<void> {
     this.boardStopGenerations.set(boardId, (this.boardStopGenerations.get(boardId) ?? 0) + 1);
+    this.pendingSourceSyntheses.delete(boardId);
+    const hadQueuedSourceIngests = this.queuedSourceIngests.delete(boardId);
     const pending: Promise<void>[] = [];
     const run = this.runs.get(boardId);
     if (run !== undefined) {
@@ -916,6 +1204,9 @@ export class RunController {
       pending.push(synthesis.stop());
     }
     await Promise.all(pending);
+    if (hadQueuedSourceIngests && pending.length === 0) {
+      this.events.emit(BOARD_CHANGED, boardId);
+    }
   }
 
   /** Clears per-board cached state after a board is permanently deleted (keeping `boardStopGenerations` monotonic). */
@@ -925,11 +1216,15 @@ export class RunController {
     this.reservedExportSyntheses.delete(boardId);
     this.exportSyntheses.delete(boardId);
     this.exportJobs.delete(boardId);
+    this.queuedSourceIngests.delete(boardId);
+    this.pendingSourceSyntheses.delete(boardId);
   }
 
   /** Stops every run that is going, closes all warm provider sessions, and waits until each has ended; no run starts from now on. */
   async stopRuns(): Promise<void> {
     this.isClosing = true;
+    this.pendingSourceSyntheses.clear();
+    this.queuedSourceIngests.clear();
     const allTargeted: ActiveTargetedRun[] = [];
     for (const boardMap of this.targetedRuns.values()) {
       for (const entry of boardMap.values()) allTargeted.push(entry);
@@ -1141,10 +1436,21 @@ export class RunController {
     const activeTargetedCardIds = activeTargeted
       .map((entry) => entry.spec.targetCardId)
       .filter((cardId): cardId is string => cardId !== undefined);
-    const activeTargetedLogLines = activeTargeted.map((entry) => entry.spec.logLineNumber);
+    const activeTargetedLogLines = activeTargeted
+      .map((entry) => entry.spec.logLineNumber)
+      .filter((line): line is number => line !== undefined);
     boardRun.skippedTargetedLogLines = activeTargetedLogLines;
     const targetedOutcomes = await readTargetedOutcomes(boardFolder, this.store.appDataFolder);
     const verifiedUserCardIds = await readUserCardIds(boardFolder, this.store.appDataFolder);
+    const ingestedSources = [...new Set(Object.values(targetedOutcomes.sourceIngests).map((outcome) => outcome.sourceName))];
+    const activeIngestingSources = [
+      ...new Set([
+        ...activeTargeted
+          .filter((entry): entry is ActiveTargetedRun & { spec: Extract<TargetedRunSpec, { kind: "source-ingest" }> } => entry.spec.kind === "source-ingest")
+          .map((entry) => entry.spec.sourceName),
+        ...(this.queuedSourceIngests.get(boardId) ?? []).map((item) => item.spec.sourceName),
+      ]),
+    ];
     const handledInteractionLines = [
       ...targetedOutcomes.handledLines,
       ...Object.values(targetedOutcomes.analyses).map((outcome) => outcome.lineNumber),
@@ -1163,6 +1469,9 @@ export class RunController {
       activeTargetedCardIds,
       handledInteractionLines,
       verifiedUserCardIds,
+      ingestedSources,
+      activeIngestingSources,
+      boardRun.synthesisOnly,
     );
     const { packageCacheFolder, pythonsFolder } = this;
     return agentProgram.startRun(
@@ -1209,7 +1518,7 @@ export class RunController {
     if (problem !== undefined) throw new Error(problem);
     if (entry.isStopRequested) return undefined;
     const [runLogFile] = await Promise.all([
-      createRunLog(boardFolder, entry.report.startedAt, `targeted-${entry.report.id}`),
+      createRunLog(boardFolder, entry.startedAt, `targeted-${entry.report.id}`),
       this.python.writeCommands(boardFolder, uv, entry.stopping.signal),
       ensureConfinedFolder(boardFolder, [WORK_FOLDER, "targeted-runs", entry.report.id]),
     ]);
@@ -1249,17 +1558,25 @@ export class RunController {
                 ...(entry.spec.targetCardId === undefined ? {} : { targetCardId: entry.spec.targetCardId }),
                 outputManifestPath,
               }
-            : {
-                kind: "web-search",
-                runId: entry.report.id,
-                ...(entry.spec.query === undefined ? {} : { query: entry.spec.query }),
-                ...(entry.spec.targetCardId === undefined ? {} : { targetCardId: entry.spec.targetCardId }),
-                outputManifestPath,
-              };
+            : entry.spec.kind === "source-ingest"
+              ? {
+                  kind: "source-ingest",
+                  runId: entry.report.id,
+                  sourceName: entry.spec.sourceName,
+                  cardIdPrefix: sourceIngestCardIdPrefix(entry.report.id),
+                  outputManifestPath,
+                }
+              : {
+                  kind: "web-search",
+                  runId: entry.report.id,
+                  ...(entry.spec.query === undefined ? {} : { query: entry.spec.query }),
+                  ...(entry.spec.targetCardId === undefined ? {} : { targetCardId: entry.spec.targetCardId }),
+                  outputManifestPath,
+                };
     const instruction = createTargetedRunInstruction(
       name,
       model,
-      new Date(entry.report.startedAt),
+      new Date(entry.startedAt),
       runLogRelativePath,
       instructionOptions,
       verifiedUserCardIds,
@@ -1400,17 +1717,51 @@ async function readTargetedOutputManifest(boardFolder: string, manifestRelativeP
   }
 }
 
+async function readTargetedUnreadSource(
+  boardFolder: string,
+  unreadRelativePath: string,
+): Promise<{ source: string; reason: string } | undefined> {
+  const verified = await verifyConfinedPath(boardFolder, unreadRelativePath, [WORK_FOLDER, "targeted-runs"]);
+  if (verified === undefined) return undefined;
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(verified, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const info = await handle.stat();
+    if (!info.isFile() || info.nlink !== 1 || info.size > MAX_TARGETED_MANIFEST_BYTES) return undefined;
+    const parsed = JSON.parse(await handle.readFile("utf8")) as unknown;
+    if (
+      typeof parsed !== "object" ||
+      parsed === null ||
+      Array.isArray(parsed) ||
+      typeof (parsed as { source?: unknown }).source !== "string" ||
+      typeof (parsed as { reason?: unknown }).reason !== "string"
+    ) {
+      return undefined;
+    }
+    const source = (parsed as { source: string }).source.trim();
+    const reason = (parsed as { reason: string }).reason.trim();
+    return source === "" ? undefined : { source, reason };
+  } catch {
+    return undefined;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
 async function resolveTargetedOutputCardIds(
   boardFolder: string,
   manifestRelativePath: string,
   targetCardId: string | undefined,
   before: TargetedCardsSnapshot,
+  runCardIdPrefix?: string,
 ): Promise<string[]> {
   const manifestIds = await readTargetedOutputManifest(boardFolder, manifestRelativePath);
-  if (manifestIds !== undefined) return manifestIds;
-  // Without a targetCardId (e.g. web-search), never claim unrelated cards created concurrently when output-cards.json is absent.
-  if (targetCardId === undefined) return [];
-  // Fallback when an agent omits the manifest: detect in-place update or newly written cards matching targetCardId.
+  if (manifestIds !== undefined) {
+    return runCardIdPrefix === undefined ? manifestIds : manifestIds.filter((id) => id.startsWith(runCardIdPrefix));
+  }
+  // Without a targetCardId or run-scoped prefix, never claim unrelated cards created concurrently when output-cards.json is absent.
+  if (targetCardId === undefined && runCardIdPrefix === undefined) return [];
+  // Fallback when an agent omits the manifest: detect in-place update or newly written cards matching targetCardId or this run's unique prefix.
   const entries = await readdir(path.join(boardFolder, CARDS_FOLDER)).catch(() => []);
   const afterIds = entries.filter((name) => name.endsWith(".html")).map((name) => name.slice(0, -".html".length)).sort();
   const newlyAdded = afterIds.filter((id) => isValidCardId(id) && !before.cardIds.has(id));
@@ -1418,10 +1769,13 @@ async function resolveTargetedOutputCardIds(
   for (const id of newlyAdded) {
     if (await isCardPresentOnDisk(boardFolder, id)) verifiedNew.push(id);
   }
+  if (runCardIdPrefix !== undefined) {
+    return verifiedNew.filter((id) => id.startsWith(runCardIdPrefix));
+  }
   const prefixed = verifiedNew.filter((id) => id.startsWith(`${targetCardId}-`));
   if (prefixed.length > 0) return prefixed;
-  const currentStamp = await readCardStamp(boardFolder, targetCardId);
-  if (currentStamp !== undefined && currentStamp !== before.targetStamp) return [targetCardId];
+  const currentStamp = await readCardStamp(boardFolder, targetCardId!);
+  if (currentStamp !== undefined && currentStamp !== before.targetStamp) return [targetCardId!];
   // Never claim unrelated new cards created by concurrent processes when output-cards.json is absent.
   return [];
 }

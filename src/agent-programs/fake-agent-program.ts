@@ -27,11 +27,14 @@ import {
   type UnreadSource,
 } from "../server/board-store.ts";
 import { buildStyledSvg, CARD_STYLE, WONG_PALETTE } from "../server/figure-style.ts";
+import { countPdfPages } from "../server/pdf-tools.ts";
 import {
   EXPORT_REPORT_FILE,
   EXPORT_REPORT_INSTRUCTION_HEADER,
+  formatSourceIngestLabel,
   TARGETED_RUN_INSTRUCTION_HEADER,
   TARGETED_RUN_OUTPUT_FILE,
+  TARGETED_RUN_UNREAD_SOURCE_FILE,
   type ExportReportInstructionOptions,
   type TargetedRunInstructionOptions,
 } from "../server/run-instruction.ts";
@@ -74,6 +77,8 @@ export class FakeAgentProgram implements AgentProgram {
   webSearchCards: FakeCard[] | undefined;
   /** Optional cards written when a targeted `prompt` run executes; when undefined, synthesizes a focused response card. */
   promptCards: FakeCard[] | undefined;
+  /** Optional cards written when a targeted `source-ingest` run executes, keyed by source file name (`null` skips making cards). */
+  sourceIngestCards: Record<string, FakeCard[] | null> = {};
   readonly pause: FakePause;
 
   /** `name`: another name lets a test have two agent programs. */
@@ -102,7 +107,7 @@ export class FakeAgentProgram implements AgentProgram {
    * run at once, also during a pause.
    */
   startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
-    const { cards, unreadSources, cardsBroughtBack, failedAnalyses, analysisCards, remakeCards, webSearchCards, promptCards } = this;
+    const { cards, unreadSources, cardsBroughtBack, failedAnalyses, analysisCards, remakeCards, webSearchCards, promptCards, sourceIngestCards } = this;
     const explicitOrder = this.cardOrder;
     let stopped = false;
     let endPause = () => {};
@@ -131,6 +136,8 @@ export class FakeAgentProgram implements AgentProgram {
           remakeCards,
           webSearchCards,
           promptCards,
+          sourceIngestCards,
+          unreadSources,
           cardsBroughtBack,
           failedAnalyses,
           reportProgress,
@@ -374,8 +381,11 @@ export class FakeAgentProgram implements AgentProgram {
       const promptCardIdSet = new Set(
         Object.values(latestOutcomes.prompts).flatMap((outcome) => outcome.outputCardIds),
       );
+      const sourceIngestCardIdSet = new Set(
+        Object.values(latestOutcomes.sourceIngests).flatMap((outcome) => outcome.outputCardIds),
+      );
       const preservedTargetedIds: string[] = [];
-      const targetedSet = new Set([...webSearchIdSet, ...promptCardIdSet]);
+      const targetedSet = new Set([...webSearchIdSet, ...promptCardIdSet, ...sourceIngestCardIdSet]);
       for (const id of [...existingOrder.filter((item) => targetedSet.has(item)), ...targetedSet]) {
         if (
           preservedTargetedIds.includes(id) ||
@@ -403,7 +413,7 @@ export class FakeAgentProgram implements AgentProgram {
   }
 }
 
-/** Executes a focused targeted run (analysis-result, remake-card, web-search, or prompt) without touching card-order.json or interest-profile.md. */
+/** Executes a focused targeted run (analysis-result, remake-card, web-search, prompt, or source-ingest) without touching card-order.json or interest-profile.md. */
 async function runFakeTargetedTask(options: {
   request: RunRequest;
   agentProgram: string;
@@ -411,6 +421,8 @@ async function runFakeTargetedTask(options: {
   remakeCards: Record<string, FakeCard[]>;
   webSearchCards: FakeCard[] | undefined;
   promptCards: FakeCard[] | undefined;
+  sourceIngestCards: Record<string, FakeCard[] | null>;
+  unreadSources: UnreadSource[];
   cardsBroughtBack: string[];
   failedAnalyses: FailedAnalysis[];
   reportProgress: (message: string) => void;
@@ -423,6 +435,8 @@ async function runFakeTargetedTask(options: {
     remakeCards,
     webSearchCards,
     promptCards,
+    sourceIngestCards,
+    unreadSources,
     cardsBroughtBack,
     failedAnalyses,
     reportProgress,
@@ -577,6 +591,45 @@ async function runFakeTargetedTask(options: {
     return;
   }
 
+  if (task.kind === "source-ingest") {
+    reportProgress(formatSourceIngestLabel(task.sourceName));
+    if (!(await pauseUntilStopped())) return;
+    const unreadEntry = unreadSources.find((entry) => entry.source === task.sourceName);
+    if (unreadEntry !== undefined) {
+      await writeConfinedFile(
+        request.boardFolder,
+        [WORK_FOLDER, "targeted-runs", task.runId],
+        TARGETED_RUN_UNREAD_SOURCE_FILE,
+        JSON.stringify({ source: unreadEntry.source, reason: unreadEntry.reason }, null, 2) + "\n",
+      );
+      await writeManifest([]);
+      return;
+    }
+    const cardsToWrite = Object.prototype.hasOwnProperty.call(sourceIngestCards, task.sourceName)
+      ? (sourceIngestCards[task.sourceName] ?? [])
+      : await buildFallbackSourceIngestCards(
+          request.boardFolder,
+          task.cardIdPrefix,
+          task.sourceName,
+          agentProgram,
+          request.model,
+        );
+    const writtenIds: string[] = [];
+    for (const card of cardsToWrite) {
+      reportProgress(`Writing card ${card.id}`);
+      await writeConfinedFile(request.boardFolder, [CARDS_FOLDER], `${card.id}.html`, card.html);
+      if (!(await pauseUntilStopped())) return;
+      if (card.record !== undefined) {
+        const record = { ...card.record, agentProgram, model: request.model };
+        await writeConfinedFile(request.boardFolder, [CARDS_FOLDER], `${card.id}.json`, JSON.stringify(record, null, 2) + "\n");
+      }
+      writtenIds.push(card.id);
+      if (!(await pauseUntilStopped())) return;
+    }
+    await writeManifest(writtenIds);
+    return;
+  }
+
   const queryText = task.query?.trim();
   reportProgress(
     queryText !== undefined && queryText !== ""
@@ -601,6 +654,163 @@ async function runFakeTargetedTask(options: {
     if (!(await pauseUntilStopped())) return;
   }
   await writeManifest(writtenIds);
+}
+
+const TINY_PNG_DATA_URL =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+/** Synthesizes one focused, card-checker-valid card with the run-scoped `s-<6hex>-` prefix for a `source-ingest` worker. */
+async function buildFallbackSourceIngestCards(
+  boardFolder: string,
+  cardIdPrefix: string,
+  sourceName: string,
+  agentProgram: string,
+  model: string,
+): Promise<FakeCard[]> {
+  const existing = new Set(
+    (await readdir(path.join(boardFolder, CARDS_FOLDER)).catch(() => []))
+      .filter((name) => name.endsWith(".html"))
+      .map((name) => name.slice(0, -".html".length)),
+  );
+  const slug =
+    sourceName
+      .replace(/\.[^.]+$/, "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 20) || "source";
+  let cardId = `${cardIdPrefix}${slug}`;
+  if (existing.has(cardId)) {
+    for (let n = 2; ; n++) {
+      const candidate = `${cardIdPrefix}${slug}-${n}`;
+      if (!existing.has(candidate)) {
+        cardId = candidate;
+        break;
+      }
+    }
+  }
+  const escapeHtml = (text: string) =>
+    text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+  const today = formatLocalDate(new Date());
+
+  if (isPdfFileName(sourceName)) {
+    const pages = await countPdfPages(path.join(boardFolder, SOURCES_FOLDER, sourceName)).catch(() => undefined);
+    const title = `Figure 1 from ${sourceName}`;
+    const summary = `Key figure extracted from ${sourceName}.`;
+    if (pages !== undefined && pages >= 1) {
+      const html = `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="card-width" content="2">
+<title>${escapeHtml(title)}</title>
+<style>${CARD_STYLE}</style>
+</head>
+<body>
+<div class="figure"><img src="${TINY_PNG_DATA_URL}" alt="${escapeHtml(title)}"></div>
+<h1>${escapeHtml(title)}</h1>
+<p>${escapeHtml(summary)}</p>
+</body>
+</html>
+`;
+      return [
+        {
+          id: cardId,
+          html,
+          record: {
+            kind: "extracted",
+            agentProgram,
+            model,
+            date: today,
+            source: sourceName,
+            page: 1,
+            figure: "Figure 1",
+            followUpQuestion: `How does ${sourceName} compare with the other sources on this board?`,
+          },
+        },
+      ];
+    }
+    const svg = buildStyledSvg(
+      1,
+      150,
+      title,
+      `<rect x="16" y="20" width="96" height="22" rx="11" fill="${WONG_PALETTE.sky_blue}" fill-opacity="0.22"/><text x="64" y="35" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="11" font-weight="700" fill="#000000">SOURCE PDF</text><text x="16" y="72" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="700" fill="#000000">${escapeHtml(sourceName.slice(0, 34))}</text>`,
+    );
+    const html = `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="card-width" content="1">
+<title>${escapeHtml(title)}</title>
+<style>${CARD_STYLE}</style>
+</head>
+<body>
+<div class="figure">${svg}</div>
+<h1>${escapeHtml(title)}</h1>
+<p>${escapeHtml(summary)}</p>
+</body>
+</html>
+`;
+    return [
+      {
+        id: cardId,
+        html,
+        record: {
+          kind: "suggestion",
+          agentProgram,
+          model,
+          date: today,
+          reason: summary,
+          link: `https://example.org/sources/${slug}`,
+          followUpQuestion: `How does ${sourceName} compare with the other sources on this board?`,
+        },
+      },
+    ];
+  }
+
+  const title = `Summary of ${sourceName}`;
+  const summary = `Key measurements computed from ${sourceName}.`;
+  const svg = buildStyledSvg(
+    1,
+    200,
+    title,
+    `<path class="axis" d="M 48 16 V 156 H 284"/>
+<line class="tick" x1="44" y1="156" x2="48" y2="156"/><text class="tick-label" x="40" y="160" text-anchor="end">0</text>
+<line class="tick" x1="44" y1="36" x2="48" y2="36"/><text class="tick-label" x="40" y="40" text-anchor="end">1</text>
+<text class="axis-label" x="166" y="186" text-anchor="middle">${escapeHtml(sourceName.slice(0, 28))}</text>
+<rect x="116" y="52" width="100" height="104" fill="${WONG_PALETTE.blue}" data-tip="${escapeHtml(summary)}"/>`,
+  );
+  const html = `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="card-width" content="1">
+<title>${escapeHtml(title)}</title>
+<style>${CARD_STYLE}</style>
+</head>
+<body>
+<div class="figure">${svg}</div>
+<h1>${escapeHtml(title)}</h1>
+<p>${escapeHtml(summary)}</p>
+</body>
+</html>
+`;
+  return [
+    {
+      id: cardId,
+      html,
+      record: {
+        kind: "computed",
+        agentProgram,
+        model,
+        date: today,
+        code: `# Computed summary of ${sourceName}\n`,
+        inputFiles: [sourceName],
+        packageVersions: { python: "3.12.0" },
+        followUpQuestion: `What patterns emerge when comparing ${sourceName} with the other board sources?`,
+      },
+    },
+  ];
 }
 
 /** Synthesizes one focused response card for a targeted prompt run. */
