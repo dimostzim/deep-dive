@@ -48,6 +48,41 @@ export const TARGETED_RUN_OUTPUT_FILE = "output-cards.json";
 export const TARGETED_RUN_INSTRUCTION_HEADER =
   "You are performing a focused task on one board in the current folder, the board folder.";
 
+const SCIENTIFIC_STANDARD_PROSE =
+  "- Direct prose and consistent terminology: keep card titles, summaries, and insight reasoning plain, concrete, and evidence-backed with no hype or filler; preserve exact sample sizes, splits, units, and uncertainty; repeat one consistent term for the same concept, group, or filter instead of varying phrasing.";
+
+const SCIENTIFIC_STANDARD_BENCHMARK =
+  "- Benchmark and analysis fairness: when comparing methods or models on board data, apply identical data, splits, filters, and metrics; check for data leakage before reporting suspiciously strong results; report negative or failed results honestly.";
+
+const SCIENTIFIC_STANDARD_CITATIONS =
+  "- Verified citations only: cite only real primary sources and URLs/DOIs verified in board sources or during the run; never fabricate references or claim a source supports something not verified in its text.";
+
+const SCIENTIFIC_STANDARD_PYTHON =
+  "- Clean, deterministic Python scripts: set fixed random seeds for stochastic analyses, validate inputs and fail loudly on missing or invalid data instead of silently manufacturing defaults, and import only minimal necessary packages.";
+
+const SCIENTIFIC_STANDARD_FIGURES = `- Figure clarity (complementing \`${FIGURE_STYLE_MODULE}.py\`): never let legends overlap data marks, and keep card titles and explanatory captions in the card HTML (\`<h1>\`/\`<p>\`) rather than duplicating them inside the \`<svg>\` plot.`;
+
+function formatScientificStandards(kind?: TargetedRunInstructionOptions["kind"]): string {
+  const bullets =
+    kind === "web-search"
+      ? [SCIENTIFIC_STANDARD_PROSE, SCIENTIFIC_STANDARD_CITATIONS]
+      : kind === "analysis-result"
+        ? [
+            SCIENTIFIC_STANDARD_PROSE,
+            SCIENTIFIC_STANDARD_BENCHMARK,
+            SCIENTIFIC_STANDARD_PYTHON,
+            SCIENTIFIC_STANDARD_FIGURES,
+          ]
+        : [
+            SCIENTIFIC_STANDARD_PROSE,
+            SCIENTIFIC_STANDARD_BENCHMARK,
+            SCIENTIFIC_STANDARD_CITATIONS,
+            SCIENTIFIC_STANDARD_PYTHON,
+            SCIENTIFIC_STANDARD_FIGURES,
+          ];
+  return `# Scientific standards\n${bullets.join("\n")}`;
+}
+
 export type TargetedRunInstructionOptions =
   | {
       kind: "analysis-result";
@@ -135,7 +170,13 @@ Write a concise, direct scientific narrative report in Markdown at ${EXPORT_REPO
   - \`## Executive Summary\`
   - \`## Key Findings\`
   - \`## Connections and Limitations\`
-- Report only facts, numbers, and conclusions grounded in the pinned cards and board sources. Never invent measurements, citations, or outcomes.
+
+# Scientific writing standards
+- Direct prose: write plain, concrete, evidence-backed sentences with no hype, filler, or promotional language; match claim strength to the evidence.
+- Consistent terminology: repeat one consistent term for the same concept, group, dataset, or filter across all sections instead of varying phrasing.
+- Verified citations only: cite only the pinned cards and verified sources, URLs, or DOIs present in those cards; never fabricate references or claim a source supports something not shown in the cards.
+- Explicit uncertainty and limitations: preserve exact sample sizes, splits, units, uncertainty, caveats, and negative or failed results; state limitations clearly.
+- Grounded numbers and claims only: report only facts, measurements, and conclusions grounded in the pinned cards and board sources; never invent numbers, mechanisms, or outcomes beyond the pinned cards.
 
 # Pinned cards and board context (JSON)
 \`\`\`json
@@ -185,6 +226,8 @@ ${taskDescription}
 \`\`\`json
 ${payload}
 \`\`\`
+
+${formatScientificStandards(options.kind)}
 
 # Rules for every card
 - The card file is ${CARDS_FOLDER}/<card-id>.html. A card id is made of lowercase letters, digits and hyphens.
@@ -338,6 +381,8 @@ Make cards of these four kinds only (never create new "user" cards; existing car
   - an analysis to run, when you expect it to take 10 minutes or longer or it needs public data files outside the board folder. Draw a simple <svg> picture of the proposed analysis, and put the complete runnable Python script in the card record's "code" field (with any extra PyPI package names it imports in "packages"). When the user presses "Run", the app runs that script in the background in the board's Python environment (${PYTHON_COMMAND}) with the board folder as its working directory (writes are allowed only inside the board folder and the package cache folder); the script should save its outputs in ${ANALYSES_WORK_FOLDER}/<card-id>/ and print a concise summary to stdout. If the analysis needs specific public data files not yet in ${SOURCES_FOLDER}/, the script may download each file into ${ANALYSES_WORK_FOLDER}/<card-id>/ first and move it into ${SOURCES_FOLDER}/ only when complete, picking a free file name (comparing case-insensitively) without overwriting any existing source. The app shows the analysis state label and a "Run" or "Stop" button below the card, so put neither in the card file.
 
 Decide how many cards, including suggestion cards, to make from the amount of sources and what they hold. There is no fixed limit; propose only suggestions that genuinely add to the board, so that the user is not overwhelmed.
+
+${formatScientificStandards()}
 
 # Rules for every card
 - The card file is ${CARDS_FOLDER}/<card-id>.html. A card id is made of lowercase letters, digits and hyphens.
