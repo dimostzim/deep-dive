@@ -204,6 +204,7 @@ export class RunController {
   private readonly deletingBoards = new Set<string>();
   /** Set once the runs are being stopped for good; no run starts after that. */
   private isClosing = false;
+  private stoppingAll: Promise<void> | undefined;
 
   constructor(
     store: BoardStore,
@@ -892,6 +893,9 @@ export class RunController {
             beforeSnapshot,
             spec.kind === "source-ingest" ? sourceIngestCardIdPrefix(runId) : undefined,
           );
+          if (spec.kind === "source-ingest" && (entry.isStopRequested || this.deletingBoards.has(boardId))) {
+            return;
+          }
           // Reject output card ids already claimed by another active targeted run on this board.
           let boardClaims = this.claimedTargetedCardIds.get(boardId);
           if (boardClaims === undefined) {
@@ -915,6 +919,9 @@ export class RunController {
             spec.kind !== "source-ingest" &&
             spec.targetCardId !== undefined &&
             !(await isCardPresentOnDisk(boardFolder, spec.targetCardId));
+          if (spec.kind === "source-ingest" && (entry.isStopRequested || this.deletingBoards.has(boardId))) {
+            return;
+          }
           if (mergedOutputIds.length > 0 || targetRemoved) {
             const orderUpdate: TargetedCardOrderUpdate = {
               ...(spec.kind === "prompt" || spec.kind === "source-ingest" || spec.targetCardId === undefined
@@ -928,6 +935,9 @@ export class RunController {
             });
             // If a general board run is currently active, replay this update after it finishes so it cannot drop these cards.
             this.runs.get(boardId)?.concurrentTargetedUpdates.push(orderUpdate);
+          }
+          if (spec.kind === "source-ingest" && (entry.isStopRequested || this.deletingBoards.has(boardId))) {
+            return;
           }
           if (spec.kind === "analysis-result") {
             if (targetRemoved) {
@@ -1013,7 +1023,7 @@ export class RunController {
               reason: "Stopped before creating result card",
             });
           }
-        } else if (failure !== undefined && !this.isClosing) {
+        } else if (failure !== undefined && !this.isClosing && !entry.isStopRequested && !this.deletingBoards.has(boardId)) {
           if (spec.kind === "analysis-result") {
             await this.store.recordTargetedAnalysisOutcome(boardFolder, spec.targetCardId, {
               lineNumber: spec.logLineNumber,
@@ -1055,8 +1065,9 @@ export class RunController {
           this.targetedRuns.delete(boardId);
           this.claimedTargetedCardIds.delete(boardId);
         }
-        if (spec.kind === "source-ingest" && !this.isClosing && entry.stopGeneration === this.readStopGeneration(boardId)) {
-          this.drainSourceIngestQueueAndMaybeSynthesize(boardId);
+        if (spec.kind === "source-ingest" && !this.isClosing) {
+          const sameGeneration = entry.stopGeneration === this.readStopGeneration(boardId);
+          this.drainSourceIngestQueueAndMaybeSynthesize(boardId, sameGeneration);
         }
         emitBoardChanged();
       });
@@ -1089,14 +1100,21 @@ export class RunController {
   }
 
   private activeSourceIngestCount(boardId: string): number {
+    const currentStopGen = this.readStopGeneration(boardId);
     let count = 0;
     for (const entry of this.targetedRuns.get(boardId)?.values() ?? []) {
-      if (entry.spec.kind === "source-ingest") count++;
+      if (
+        entry.spec.kind === "source-ingest" &&
+        entry.stopGeneration === currentStopGen &&
+        !entry.isStopRequested
+      ) {
+        count++;
+      }
     }
     return count;
   }
 
-  private drainSourceIngestQueueAndMaybeSynthesize(boardId: string): void {
+  private drainSourceIngestQueueAndMaybeSynthesize(boardId: string, allowSynthesis = true): void {
     const queue = this.queuedSourceIngests.get(boardId);
     if (queue !== undefined) {
       while (this.activeSourceIngestCount(boardId) < this.maxConcurrentSourceIngests && queue.length > 0) {
@@ -1111,6 +1129,7 @@ export class RunController {
       }
       if (queue.length === 0) this.queuedSourceIngests.delete(boardId);
     }
+    if (!allowSynthesis) return;
     if (this.activeSourceIngestCount(boardId) > 0 || (this.queuedSourceIngests.get(boardId)?.length ?? 0) > 0) {
       return;
     }
@@ -1129,8 +1148,10 @@ export class RunController {
   ): void {
     const running = this.runs.get(boardId);
     if (running !== undefined) {
-      running.report.isNextRunWaiting = true;
-      running.nextRunSynthesisOnly = true;
+      if (!running.report.isNextRunWaiting) {
+        running.report.isNextRunWaiting = true;
+        running.nextRunSynthesisOnly = true;
+      }
       running.nextRunUnreadSentences.push(...errorSentences);
       return;
     }
@@ -1178,6 +1199,44 @@ export class RunController {
     if (active === undefined) return;
     const matching = [...active.values()].filter((entry) => entry.spec.targetCardId === cardId);
     await Promise.all(matching.map(stopActiveTargetedRun));
+  }
+
+  /** Stops any active or queued `source-ingest` worker for `sourceName` (NFC-normalized) on `boardId` and waits until it has ended. */
+  async stopSourceIngestForSource(boardId: string, sourceName: string): Promise<void> {
+    const normalizedTarget = sourceName.normalize("NFC");
+    const matchesSource = (candidate: string): boolean =>
+      candidate === sourceName || candidate.normalize("NFC") === normalizedTarget;
+
+    let removedQueued = false;
+    const queue = this.queuedSourceIngests.get(boardId);
+    if (queue !== undefined) {
+      for (let index = queue.length - 1; index >= 0; index--) {
+        if (matchesSource(queue[index]!.spec.sourceName)) {
+          queue.splice(index, 1);
+          removedQueued = true;
+        }
+      }
+      if (queue.length === 0) this.queuedSourceIngests.delete(boardId);
+    }
+
+    const active = this.targetedRuns.get(boardId);
+    const matching: ActiveTargetedRun[] = [];
+    if (active !== undefined) {
+      for (const entry of active.values()) {
+        if (entry.spec.kind === "source-ingest" && matchesSource(entry.spec.sourceName)) {
+          matching.push(entry);
+        }
+      }
+    }
+
+    if (matching.length > 0) {
+      await Promise.all(matching.map(stopActiveTargetedRun));
+    } else if (removedQueued) {
+      if (!this.isClosing) {
+        this.drainSourceIngestQueueAndMaybeSynthesize(boardId);
+      }
+      this.events.emit(BOARD_CHANGED, boardId);
+    }
   }
 
   /** Stops the general board run (cancelling any queued next run), every active or queued targeted run, active export jobs, and any active export synthesis on `boardId`. */
@@ -1229,30 +1288,40 @@ export class RunController {
   /** Stops every run that is going, closes all warm provider sessions, and waits until each has ended; no run starts from now on. */
   async stopRuns(): Promise<void> {
     this.isClosing = true;
-    this.pendingSourceSyntheses.clear();
-    this.queuedSourceIngests.clear();
-    const allTargeted: ActiveTargetedRun[] = [];
-    for (const boardMap of this.targetedRuns.values()) {
-      for (const entry of boardMap.values()) allTargeted.push(entry);
-    }
-    const allExports: ActiveExportJob[] = [];
-    for (const boardMap of this.exportJobs.values()) {
-      for (const job of boardMap.values()) {
-        job.isStopRequested = true;
-        job.stopping.abort();
-        allExports.push(job);
+    this.stoppingAll ??= (async () => {
+      this.pendingSourceSyntheses.clear();
+      this.queuedSourceIngests.clear();
+      for (const run of this.runs.values()) {
+        run.report.isNextRunWaiting = false;
+        run.isStopRequested = true;
+        run.stopping.abort();
       }
-    }
-    for (const run of this.runs.values()) {
-      run.report.isNextRunWaiting = false;
-    }
-    await Promise.all([
-      ...[...this.runs.values()].map(stopBoardRun),
-      ...allTargeted.map(stopActiveTargetedRun),
-      ...allExports.map((job) => job.ended),
-      ...[...this.exportSyntheses.values()].map((synthesis) => synthesis.stop()),
-    ]);
-    await Promise.allSettled(this.agentPrograms.map((agentProgram) => agentProgram.close?.()));
+      const allTargeted: ActiveTargetedRun[] = [];
+      for (const boardMap of this.targetedRuns.values()) {
+        for (const entry of boardMap.values()) {
+          entry.isStopRequested = true;
+          entry.stopping.abort();
+          allTargeted.push(entry);
+        }
+      }
+      const allExports: ActiveExportJob[] = [];
+      for (const boardMap of this.exportJobs.values()) {
+        for (const job of boardMap.values()) {
+          job.isStopRequested = true;
+          job.stopping.abort();
+          allExports.push(job);
+        }
+      }
+      await Promise.all([
+        ...[...this.runs.values()].map(stopBoardRun),
+        ...allTargeted.map(stopActiveTargetedRun),
+        ...allExports.map((job) => job.ended),
+        ...[...this.exportSyntheses.values()].map((synthesis) => synthesis.stop()),
+      ]);
+      // Close every provider pool after all runs/targeted/exports/syntheses have settled so no warm spare can survive or respawn.
+      await Promise.allSettled(this.agentPrograms.map((agentProgram) => agentProgram.close?.()));
+    })();
+    return this.stoppingAll;
   }
 
   /**
@@ -1327,7 +1396,7 @@ export class RunController {
       const realSynthesisParent = await realpath(synthesisParent);
       ephemeralFolder = await createEphemeralSynthesisWorkspace(boardFolder, realSynthesisParent, pinnedCardIds);
       const runLogFile = await createExportSynthesisLog(ephemeralFolder);
-      if (isStopped) return { ok: false, reason: "Export narrative synthesis was cancelled." };
+      if (isStopped || this.isClosing) return { ok: false, reason: "Export narrative synthesis was cancelled." };
 
       try {
         activeAgentRun = agentProgram.startRun(
@@ -1449,10 +1518,14 @@ export class RunController {
     const targetedOutcomes = await readTargetedOutcomes(boardFolder, this.store.appDataFolder);
     const verifiedUserCardIds = await readUserCardIds(boardFolder, this.store.appDataFolder);
     const ingestedSources = [...new Set(Object.values(targetedOutcomes.sourceIngests).map((outcome) => outcome.sourceName))];
+    const currentStopGen = this.readStopGeneration(boardId);
     const activeIngestingSources = [
       ...new Set([
         ...activeTargeted
-          .filter((entry): entry is ActiveTargetedRun & { spec: Extract<TargetedRunSpec, { kind: "source-ingest" }> } => entry.spec.kind === "source-ingest")
+          .filter(
+            (entry): entry is ActiveTargetedRun & { spec: Extract<TargetedRunSpec, { kind: "source-ingest" }> } =>
+              entry.spec.kind === "source-ingest" && entry.stopGeneration === currentStopGen && !entry.isStopRequested,
+          )
           .map((entry) => entry.spec.sourceName),
         ...(this.queuedSourceIngests.get(boardId) ?? []).map((item) => item.spec.sourceName),
       ]),
@@ -1465,6 +1538,7 @@ export class RunController {
       ...Object.values(targetedOutcomes.prompts).map((outcome) => outcome.lineNumber),
       ...activeTargetedLogLines,
     ];
+    if (boardRun.isStopRequested || this.isClosing) return undefined;
     const instruction = createRunInstruction(
       name,
       model,
@@ -1539,6 +1613,7 @@ export class RunController {
     if (entry.isStopRequested) return undefined;
     const outputManifestPath = `${TARGETED_RUNS_WORK_FOLDER}/${entry.report.id}/${TARGETED_RUN_OUTPUT_FILE}`;
     const verifiedUserCardIds = await readUserCardIds(boardFolder, this.store.appDataFolder);
+    if (entry.isStopRequested || this.isClosing) return undefined;
     const instructionOptions: TargetedRunInstructionOptions =
       entry.spec.kind === "analysis-result"
         ? {

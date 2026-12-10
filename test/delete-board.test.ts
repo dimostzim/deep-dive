@@ -5,7 +5,7 @@ import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
@@ -389,5 +389,106 @@ with sync_playwright() as p:
       paperServer.closeAllConnections();
       await new Promise<void>((resolve) => paperServer.close(() => resolve()));
     }
+  });
+
+  test("failed DELETE preserves in-memory board state and sanitizes unexpected 500 filesystem errors without hiding explicit client errors", async () => {
+    const sourceCsv = path.join(root, "growth.csv");
+    await writeFile(sourceCsv, "strain,od\nA,0.5\nB,0.9\n");
+    const exportDest = path.join(root, "exports");
+    await mkdir(exportDest, { recursive: true });
+    const minimalRenderer = path.join(root, "renderer");
+    await mkdir(minimalRenderer, { recursive: true });
+    await writeFile(path.join(minimalRenderer, "index.html"), "<!doctype html><html><head></head><body></body></html>");
+
+    server = await startServer({
+      boardsFolder,
+      settingsFile: path.join(dataFolder, "settings.json"),
+      rendererFolder: minimalRenderer,
+      agentPrograms: [new FakeAgentProgram([SAMPLE_CARD])],
+      cardCheckIntervalMs: 25,
+      openSourcePage: async () => {},
+      openExternalLink: async () => {},
+      openSignInLink: async () => {},
+      uvSetup: { uvFolders: [STAND_IN_UV_FOLDER], dataFolder, uvDownload: pinUvDownload() },
+    });
+
+    const createRes = await fetch(`${server.url}api/boards`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...server.authHeaders },
+      body: JSON.stringify({ name: "Persist On Failed Delete", sourcePaths: [sourceCsv], interestLine: "" }),
+    });
+    assert.equal(createRes.status, 201);
+    const created = (await createRes.json()) as BoardReport;
+    for (let i = 0; i < 100; i++) {
+      const cur = (
+        await (await fetch(`${server.url}api/boards/${encodeURIComponent(created.id)}`, { headers: server.authHeaders })).json()
+      ) as BoardReport;
+      if (cur.run === null) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    // Pin a card and run a background export so in-memory `lastExport` state is populated on the board.
+    const pinRes = await fetch(`${server.url}api/boards/${encodeURIComponent(created.id)}/cards/overview/actions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...server.authHeaders },
+      body: JSON.stringify({ action: "pin" }),
+    });
+    assert.equal(pinRes.status, 200);
+
+    const exportRes = await fetch(`${server.url}api/boards/${encodeURIComponent(created.id)}/export-pinned`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...server.authHeaders },
+      body: JSON.stringify({ destinationFolder: exportDest, synthesizeReport: false, initGit: false, async: true }),
+    });
+    assert.equal(exportRes.status, 202);
+    let withExport!: BoardReport;
+    for (let i = 0; i < 100; i++) {
+      withExport = (
+        await (await fetch(`${server.url}api/boards/${encodeURIComponent(created.id)}`, { headers: server.authHeaders })).json()
+      ) as BoardReport;
+      if (withExport.lastExport?.status === "succeeded") break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(withExport.lastExport?.status, "succeeded");
+
+    // Make the board folder read-only so store.deleteBoard fails with EACCES -> must return sanitized 500 AND preserve lastExport!
+    const boardFolder = path.join(boardsFolder, created.id);
+    await chmod(boardFolder, 0o555);
+    try {
+      const failedDelete = await fetch(`${server.url}api/boards/${encodeURIComponent(created.id)}`, {
+        method: "DELETE",
+        headers: server.authHeaders,
+      });
+      assert.equal(failedDelete.status, 500);
+      const body = (await failedDelete.json()) as { error: string };
+      assert.equal(body.error, "The server could not complete the request.");
+      assert.ok(!body.error.includes(boardsFolder), "500 response must not leak host filesystem paths");
+
+      const afterFailedDeleteRes = await fetch(`${server.url}api/boards/${encodeURIComponent(created.id)}`, {
+        headers: server.authHeaders,
+      });
+      assert.equal(afterFailedDeleteRes.status, 200);
+      const afterFailedDelete = (await afterFailedDeleteRes.json()) as BoardReport;
+      assert.equal(
+        afterFailedDelete.lastExport?.status,
+        "succeeded",
+        "failed DELETE must not wipe in-memory board state while the board remains on disk",
+      );
+    } finally {
+      await chmod(boardFolder, 0o755);
+    }
+
+    // Explicit client error messages (BoardNotFound / RequestError) remain intact.
+    const missingBoard = await fetch(`${server.url}api/boards/does-not-exist`, { headers: server.authHeaders });
+    assert.equal(missingBoard.status, 404);
+    assert.match(((await missingBoard.json()) as { error: string }).error, /No board "does-not-exist"/);
+
+    // Restoring permissions lets DELETE succeed cleanly.
+    const okDelete = await fetch(`${server.url}api/boards/${encodeURIComponent(created.id)}`, {
+      method: "DELETE",
+      headers: server.authHeaders,
+    });
+    assert.equal(okDelete.status, 204);
+    assert.equal(existsSync(path.join(boardsFolder, created.id)), false);
   });
 });

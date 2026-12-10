@@ -43,12 +43,20 @@ interface RunningAnalysis extends AnalysisJob {
   ended: Promise<void>;
 }
 
+interface PendingAnalysisHandoff {
+  cardId: string;
+  entry: RunningAnalysis;
+  done: Promise<void>;
+}
+
 interface BoardAnalyses {
   running: Map<string, RunningAnalysis>;
   waiting: AnalysisJob[];
   failed: Map<string, string>;
   /** Cards whose previous conversion failure at `afterLogLine` was dismissed by a subsequent stopped retry. */
   dismissed: Map<string, number>;
+  /** In-flight analysis-result handoffs between `running.delete` and `startTargetedRun` settling. */
+  pendingHandoffs: Set<PendingAnalysisHandoff>;
 }
 
 export class AnalysisController {
@@ -135,7 +143,11 @@ export class AnalysisController {
       throw new AnalysisAlreadyRunning(`The analysis "${cardId}" already finished and is waiting for its result card.`);
     }
     const board = this.getOrCreateBoard(boardId);
-    if (board.running.has(cardId) || board.waiting.some((waiting) => waiting.cardId === cardId)) {
+    if (
+      board.running.has(cardId) ||
+      board.waiting.some((waiting) => waiting.cardId === cardId) ||
+      [...board.pendingHandoffs].some((handoff) => handoff.cardId === cardId)
+    ) {
       throw new AnalysisAlreadyRunning(`The analysis "${cardId}" is already running or waiting on board "${boardId}".`);
     }
     board.failed.delete(cardId);
@@ -171,11 +183,21 @@ export class AnalysisController {
       changed = true;
     }
     const running = board.running.get(cardId);
+    const matchingHandoffs = [...board.pendingHandoffs].filter((handoff) => handoff.cardId === cardId);
+    for (const handoff of matchingHandoffs) {
+      handoff.entry.isStopRequested = true;
+    }
     if (running !== undefined) {
       if (running.retryAfterLogLine !== undefined) board.dismissed.set(cardId, running.retryAfterLogLine);
       running.isStopRequested = true;
       running.stopping.abort();
-      await running.ended;
+      await Promise.all([running.ended, ...matchingHandoffs.map((handoff) => handoff.done)]);
+      return;
+    }
+    if (matchingHandoffs.length > 0) {
+      await Promise.all(matchingHandoffs.map((handoff) => handoff.done));
+      this.pruneBoard(boardId, board);
+      if (changed) this.runs.events.emit(BOARD_CHANGED, boardId);
       return;
     }
     this.pruneBoard(boardId, board);
@@ -241,8 +263,14 @@ export class AnalysisController {
       running.stopping.abort();
       active.push(running);
     }
-    if (active.length > 0) {
-      await Promise.all(active.map((running) => running.ended));
+    const handoffs = [...board.pendingHandoffs];
+    for (const handoff of handoffs) {
+      handoff.entry.isStopRequested = true;
+    }
+    if (active.length > 0 || handoffs.length > 0) {
+      await Promise.all([...active.map((running) => running.ended), ...handoffs.map((handoff) => handoff.done)]);
+      this.pruneBoard(boardId, board);
+      if (changed && active.length === 0) this.runs.events.emit(BOARD_CHANGED, boardId);
       return;
     }
     this.pruneBoard(boardId, board);
@@ -254,6 +282,7 @@ export class AnalysisController {
     this.isClosing = true;
     this.runs.events.off(BOARD_CHANGED, this.onBoardChanged);
     const active: RunningAnalysis[] = [];
+    const handoffs: Promise<void>[] = [];
     for (const board of this.boards.values()) {
       board.waiting.length = 0;
       board.failed.clear();
@@ -263,12 +292,17 @@ export class AnalysisController {
         running.stopping.abort();
         active.push(running);
       }
+      for (const handoff of board.pendingHandoffs) {
+        handoff.entry.isStopRequested = true;
+        handoffs.push(handoff.done);
+      }
     }
-    await Promise.all(active.map((running) => running.ended));
+    await Promise.all([...active.map((running) => running.ended), ...handoffs]);
     this.boards.clear();
   }
 
   private launchAnalysis(boardId: string, board: BoardAnalyses, job: AnalysisJob, verifyBeforeStart = false): void {
+    const stopGen = this.runs.readStopGeneration(boardId);
     const stopping = new AbortController();
     const entry: RunningAnalysis = {
       ...job,
@@ -283,6 +317,8 @@ export class AnalysisController {
       let finishedLogLine: number | undefined;
       let finishedResultFile: string | undefined;
       let releaseEnvLease: (() => Promise<void>) | undefined;
+      let handoff: PendingAnalysisHandoff | undefined;
+      let resolveHandoff: (() => void) | undefined;
       try {
         if (verifyBeforeStart) {
           const stillValid = await this.isJobStillValid(boardId, job);
@@ -342,6 +378,18 @@ export class AnalysisController {
         );
       } finally {
         if (releaseEnvLease !== undefined) await releaseEnvLease().catch(() => {});
+        if (
+          finishedLogLine !== undefined &&
+          finishedResultFile !== undefined &&
+          !this.isClosing &&
+          !this.deletingBoards.has(boardId)
+        ) {
+          const done = new Promise<void>((resolve) => {
+            resolveHandoff = resolve;
+          });
+          handoff = { cardId: job.cardId, entry, done };
+          board.pendingHandoffs.add(handoff);
+        }
         board.running.delete(job.cardId);
         if (!this.isClosing && !this.deletingBoards.has(boardId)) {
           this.startNextWaiting(boardId, board);
@@ -352,45 +400,79 @@ export class AnalysisController {
         }
       }
 
-      if (
-        finishedLogLine !== undefined &&
-        finishedResultFile !== undefined &&
-        !entry.isStopRequested &&
-        !this.isClosing &&
-        !this.deletingBoards.has(boardId)
-      ) {
+      if (handoff !== undefined) {
         try {
-          await this.runs.startTargetedRun(boardId, job.boardFolder, {
-            kind: "analysis-result",
-            targetCardId: job.cardId,
-            label: job.title ?? job.cardId,
-            resultFile: finishedResultFile,
-            logLineNumber: finishedLogLine,
-          });
-        } catch (error) {
-          if (!this.isClosing && !this.deletingBoards.has(boardId)) {
-            const reason = extractOneLineError(error instanceof Error ? error.message : String(error), "Could not start the run to turn the analysis result into a card");
-            const currentBoard = this.getOrCreateBoard(boardId);
-            currentBoard.failed.set(job.cardId, reason);
-            const isDuplicateAnalysisConversion =
-              error instanceof TargetedRunAlreadyGoing &&
-              this.runs.hasActiveTargetedRunOfKind(boardId, job.cardId, "analysis-result");
-            if (!isDuplicateAnalysisConversion) {
-              await this.store
-                .recordTargetedAnalysisOutcome(job.boardFolder, job.cardId, {
-                  lineNumber: finishedLogLine,
-                  succeeded: false,
-                  reason,
-                })
-                .catch((recordError: unknown) =>
-                  console.error(`Recording failed conversion outcome for "${job.cardId}" on board "${boardId}" failed:`, recordError),
-                );
-            }
-            await writeFailedAnalysisLog(job.boardFolder, job.cardId, { failedAnalysis: job.cardId, error: reason }).catch((logError: unknown) =>
-              console.error(`Logging failed analysis "${job.cardId}" on board "${boardId}" failed:`, logError),
-            );
+          const recordStoppedConversion = async () => {
+            if (this.isClosing || this.deletingBoards.has(boardId)) return;
+            await this.store
+              .recordTargetedAnalysisOutcome(job.boardFolder, job.cardId, {
+                lineNumber: finishedLogLine!,
+                succeeded: false,
+                reason: "Stopped before creating result card",
+              })
+              .catch((recordError: unknown) =>
+                console.error(`Recording stopped conversion outcome for "${job.cardId}" on board "${boardId}" failed:`, recordError),
+              );
             this.runs.events.emit(BOARD_CHANGED, boardId);
+          };
+          if (
+            entry.isStopRequested ||
+            this.isClosing ||
+            this.deletingBoards.has(boardId) ||
+            stopGen !== this.runs.readStopGeneration(boardId)
+          ) {
+            await recordStoppedConversion();
+          } else {
+            try {
+              await this.runs.startTargetedRun(
+                boardId,
+                job.boardFolder,
+                {
+                  kind: "analysis-result",
+                  targetCardId: job.cardId,
+                  label: job.title ?? job.cardId,
+                  resultFile: finishedResultFile!,
+                  logLineNumber: finishedLogLine!,
+                },
+                { expectedStopGeneration: stopGen },
+              );
+            } catch (error) {
+              const stoppedByGeneration =
+                error instanceof TargetedRunAlreadyGoing && stopGen !== this.runs.readStopGeneration(boardId);
+              if (entry.isStopRequested || stoppedByGeneration) {
+                await recordStoppedConversion();
+              } else if (!this.isClosing && !this.deletingBoards.has(boardId)) {
+                const reason = extractOneLineError(
+                  error instanceof Error ? error.message : String(error),
+                  "Could not start the run to turn the analysis result into a card",
+                );
+                const currentBoard = this.getOrCreateBoard(boardId);
+                currentBoard.failed.set(job.cardId, reason);
+                const isDuplicateAnalysisConversion =
+                  error instanceof TargetedRunAlreadyGoing &&
+                  this.runs.hasActiveTargetedRunOfKind(boardId, job.cardId, "analysis-result");
+                if (!isDuplicateAnalysisConversion) {
+                  await this.store
+                    .recordTargetedAnalysisOutcome(job.boardFolder, job.cardId, {
+                      lineNumber: finishedLogLine!,
+                      succeeded: false,
+                      reason,
+                    })
+                    .catch((recordError: unknown) =>
+                      console.error(`Recording failed conversion outcome for "${job.cardId}" on board "${boardId}" failed:`, recordError),
+                    );
+                }
+                await writeFailedAnalysisLog(job.boardFolder, job.cardId, { failedAnalysis: job.cardId, error: reason }).catch((logError: unknown) =>
+                  console.error(`Logging failed analysis "${job.cardId}" on board "${boardId}" failed:`, logError),
+                );
+                this.runs.events.emit(BOARD_CHANGED, boardId);
+              }
+            }
           }
+        } finally {
+          board.pendingHandoffs.delete(handoff);
+          this.pruneBoard(boardId, board);
+          resolveHandoff?.();
         }
       }
     })();
@@ -416,14 +498,20 @@ export class AnalysisController {
   private getOrCreateBoard(boardId: string): BoardAnalyses {
     let board = this.boards.get(boardId);
     if (board === undefined) {
-      board = { running: new Map(), waiting: [], failed: new Map(), dismissed: new Map() };
+      board = { running: new Map(), waiting: [], failed: new Map(), dismissed: new Map(), pendingHandoffs: new Set() };
       this.boards.set(boardId, board);
     }
     return board;
   }
 
   private pruneBoard(boardId: string, board: BoardAnalyses): void {
-    if (board.running.size === 0 && board.waiting.length === 0 && board.failed.size === 0 && board.dismissed.size === 0) {
+    if (
+      board.running.size === 0 &&
+      board.waiting.length === 0 &&
+      board.failed.size === 0 &&
+      board.dismissed.size === 0 &&
+      board.pendingHandoffs.size === 0
+    ) {
       this.boards.delete(boardId);
     }
   }
