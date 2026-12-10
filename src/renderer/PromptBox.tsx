@@ -1,22 +1,98 @@
-import { FileText } from "lucide-react";
-import { useState } from "react";
-import type { BoardReport } from "../shared/api.ts";
+import { CornerDownLeft, FileText, History } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import type { BoardReport, PromptHistoryItem } from "../shared/api.ts";
 import { AgentProgramPicker } from "./AgentProgramPicker.tsx";
 import { InterestProfile } from "./InterestProfile.tsx";
 import { PromptForm } from "./PromptForm.tsx";
 
-/** The prompt box for the whole board, at the bottom right, with the picker on its left and the button that opens the interest profile on its right. */
+const VIEWPORT_MARGIN = 12;
+const ANCHOR_GAP = 8;
+const MAX_POPOVER_HEIGHT = 440;
+const FOCUSABLE_SELECTOR =
+  'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
+
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  return [...container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)].filter((el) => el.offsetParent !== null);
+}
+
+function formatRelativeTime(isoTime: string, nowMs: number): { label: string; full: string } | undefined {
+  if (isoTime === "") return undefined;
+  const parsedMs = Date.parse(isoTime);
+  if (Number.isNaN(parsedMs)) return undefined;
+  const date = new Date(parsedMs);
+  const full = date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+  const diffSec = Math.max(0, Math.floor((nowMs - parsedMs) / 1000));
+  if (diffSec < 60) return { label: "just now", full };
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return { label: `${diffMin}m ago`, full };
+  const diffHours = Math.floor(diffMin / 60);
+  if (diffHours < 24) return { label: `${diffHours}h ago`, full };
+  const diffDays = Math.floor(diffHours / 24);
+  if (diffDays < 7) return { label: `${diffDays}d ago`, full };
+  const label = date.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  return { label, full };
+}
+
+/** The prompt box for the whole board, at the bottom right, with the picker on its left and the history and interest profile buttons on its right. */
 export function PromptBox({
   board,
   onBoardSaved,
   onSendPrompt,
+  onFocusCard,
 }: {
   board: BoardReport;
   onBoardSaved: (board: BoardReport) => void;
   onSendPrompt: (text: string) => Promise<unknown>;
+  onFocusCard: (cardId: string) => void;
 }) {
   const [error, setError] = useState<string>();
   const [isProfileOpen, setIsProfileOpen] = useState(false);
+  const [isHistoryOpen, setIsHistoryOpen] = useState(false);
+  const [promptDraft, setPromptDraft] = useState<{ id: number; text: string }>();
+  const historyTriggerRef = useRef<HTMLButtonElement>(null);
+
+  const promptHistory = board.promptHistory ?? [];
+  const hasHistory = promptHistory.length > 0;
+  const shownCardIds = useMemo(() => new Set(board.cards.map((card) => card.id)), [board.cards]);
+
+  useEffect(() => {
+    setIsProfileOpen(false);
+    setIsHistoryOpen(false);
+    setPromptDraft(undefined);
+    setError(undefined);
+  }, [board.id]);
+
+  useEffect(() => {
+    if (!hasHistory && isHistoryOpen) setIsHistoryOpen(false);
+  }, [hasHistory, isHistoryOpen]);
+
+  const closeHistory = useCallback((returnFocus: boolean) => {
+    setIsHistoryOpen(false);
+    if (returnFocus) {
+      queueMicrotask(() => {
+        if (historyTriggerRef.current?.isConnected) {
+          historyTriggerRef.current.focus({ preventScroll: true });
+        }
+      });
+    }
+  }, []);
+
+  const handleReusePrompt = useCallback(
+    (text: string) => {
+      closeHistory(false);
+      setPromptDraft((current) => ({ id: (current?.id ?? 0) + 1, text }));
+    },
+    [closeHistory],
+  );
+
+  const handleJumpToCard = useCallback(
+    (cardId: string) => {
+      onFocusCard(cardId);
+      closeHistory(true);
+    },
+    [onFocusCard, closeHistory],
+  );
 
   return (
     <div className="prompt-dock">
@@ -27,14 +103,40 @@ export function PromptBox({
         <AgentProgramPicker board={board} onBoardSaved={onBoardSaved} />
         <PromptForm
           className="prompt-box"
+          draft={promptDraft}
           placeholder="Prompt for the board"
           label="Prompt for the board"
           send={onSendPrompt}
           onError={setError}
         />
+        {hasHistory && (
+          <button
+            ref={historyTriggerRef}
+            type="button"
+            className={isHistoryOpen ? "prompt-history-button active" : "prompt-history-button"}
+            onClick={() => {
+              if (isHistoryOpen) {
+                closeHistory(true);
+              } else {
+                setIsProfileOpen(false);
+                setIsHistoryOpen(true);
+              }
+            }}
+            aria-haspopup="dialog"
+            aria-expanded={isHistoryOpen}
+            aria-label="Asked questions"
+            title="Asked questions"
+          >
+            <History size={15} strokeWidth={1.75} aria-hidden="true" />
+          </button>
+        )}
         <button
           className={isProfileOpen ? "profile-button active" : "profile-button"}
-          onClick={() => setIsProfileOpen(!isProfileOpen)}
+          onClick={() => {
+            const next = !isProfileOpen;
+            if (next) setIsHistoryOpen(false);
+            setIsProfileOpen(next);
+          }}
           aria-label="Interest profile"
           aria-pressed={isProfileOpen}
           title="Interest profile"
@@ -42,6 +144,206 @@ export function PromptBox({
           <FileText size={15} strokeWidth={1.75} aria-hidden="true" />
         </button>
       </div>
+      {isHistoryOpen && hasHistory && (
+        <PromptHistoryPopover
+          items={promptHistory}
+          shownCardIds={shownCardIds}
+          anchorRef={historyTriggerRef}
+          onClose={closeHistory}
+          onJumpToCard={handleJumpToCard}
+          onReusePrompt={handleReusePrompt}
+        />
+      )}
     </div>
+  );
+}
+
+function PromptHistoryPopover({
+  items,
+  shownCardIds,
+  anchorRef,
+  onClose,
+  onJumpToCard,
+  onReusePrompt,
+}: {
+  items: readonly PromptHistoryItem[];
+  shownCardIds: ReadonlySet<string>;
+  anchorRef: React.RefObject<HTMLButtonElement | null>;
+  onClose: (returnFocus: boolean) => void;
+  onJumpToCard: (cardId: string) => void;
+  onReusePrompt: (text: string) => void;
+}) {
+  const popoverRef = useRef<HTMLDivElement>(null);
+  const [layout, setLayout] = useState<{ top: number; left: number; maxHeight: number }>({
+    top: VIEWPORT_MARGIN,
+    left: VIEWPORT_MARGIN,
+    maxHeight: MAX_POPOVER_HEIGHT,
+  });
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const updatePosition = useCallback(() => {
+    const anchor = anchorRef.current;
+    const popover = popoverRef.current;
+    if (anchor === null || popover === null) return;
+    const anchorRect = anchor.getBoundingClientRect();
+    const popoverRect = popover.getBoundingClientRect();
+    const width = popoverRect.width || Math.min(392, window.innerWidth - VIEWPORT_MARGIN * 2);
+
+    const maxLeft = Math.max(VIEWPORT_MARGIN, window.innerWidth - width - VIEWPORT_MARGIN);
+    const preferredLeft = anchorRect.right - width;
+    const left = Math.min(Math.max(VIEWPORT_MARGIN, preferredLeft), maxLeft);
+
+    const spaceAbove = anchorRect.top - ANCHOR_GAP - VIEWPORT_MARGIN;
+    const maxHeight = Math.max(96, Math.min(MAX_POPOVER_HEIGHT, spaceAbove, window.innerHeight - VIEWPORT_MARGIN * 2));
+    const height = Math.min(popoverRect.height || maxHeight, maxHeight);
+    const preferredTop = anchorRect.top - ANCHOR_GAP - height;
+    const maxTop = Math.max(VIEWPORT_MARGIN, window.innerHeight - height - VIEWPORT_MARGIN);
+    const top = Math.min(Math.max(VIEWPORT_MARGIN, preferredTop), maxTop);
+
+    setLayout((current) =>
+      current.top === top && current.left === left && current.maxHeight === maxHeight ? current : { top, left, maxHeight },
+    );
+  }, [anchorRef]);
+
+  useLayoutEffect(() => {
+    updatePosition();
+  }, [items.length, updatePosition]);
+
+  useEffect(() => {
+    const popover = popoverRef.current;
+    if (popover === null) return;
+    const target = getFocusableElements(popover)[0] ?? popover;
+    target.focus({ preventScroll: true });
+  }, []);
+
+  useEffect(() => {
+    const popover = popoverRef.current;
+    const observer = popover !== null ? new ResizeObserver(updatePosition) : undefined;
+    if (popover !== null) observer?.observe(popover);
+    window.addEventListener("resize", updatePosition);
+    window.addEventListener("scroll", updatePosition, true);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", updatePosition);
+      window.removeEventListener("scroll", updatePosition, true);
+    };
+  }, [updatePosition]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        onClose(true);
+        return;
+      }
+      if (event.key === "Tab") {
+        const popover = popoverRef.current;
+        if (popover === null) return;
+        event.preventDefault();
+        const focusables = getFocusableElements(popover);
+        if (focusables.length === 0) {
+          popover.focus({ preventScroll: true });
+          return;
+        }
+        const active = document.activeElement as HTMLElement | null;
+        const currentIndex = active === null ? -1 : focusables.indexOf(active);
+        if (currentIndex === -1) {
+          (event.shiftKey ? focusables[focusables.length - 1] : focusables[0])!.focus({ preventScroll: true });
+          return;
+        }
+        const nextIndex = (currentIndex + (event.shiftKey ? -1 : 1) + focusables.length) % focusables.length;
+        focusables[nextIndex]!.focus({ preventScroll: true });
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [onClose]);
+
+  return createPortal(
+    <>
+      <div className="prompt-history-backdrop" onClick={() => onClose(true)} aria-hidden="true" />
+      <div
+        ref={popoverRef}
+        className="prompt-history-popover"
+        role="dialog"
+        aria-label="Asked questions"
+        tabIndex={-1}
+        style={{ top: layout.top, left: layout.left, maxHeight: layout.maxHeight }}
+      >
+        <div className="prompt-history-header">
+          <div className="prompt-history-heading">
+            <span className="prompt-history-title">Asked questions</span>
+            <span className="prompt-history-count">{items.length}</span>
+          </div>
+        </div>
+        <ul className="prompt-history-list">
+          {items.map((item) => {
+            const visibleCardIds = item.outputCardIds.filter((cardId) => shownCardIds.has(cardId));
+            const timeInfo = formatRelativeTime(item.time, nowMs);
+            return (
+              <li key={item.id} className="prompt-history-row" data-prompt-id={item.id}>
+                <div className="prompt-history-row-top">
+                  {visibleCardIds.length === 0 ? (
+                    <button
+                      type="button"
+                      className="prompt-history-text prompt-history-text--button"
+                      title={item.text}
+                      onClick={() => onReusePrompt(item.text)}
+                    >
+                      {item.text}
+                    </button>
+                  ) : (
+                    <p className="prompt-history-text" title={item.text}>
+                      {item.text}
+                    </p>
+                  )}
+                  <button
+                    type="button"
+                    className="prompt-history-reuse"
+                    aria-label="Reuse question"
+                    title="Reuse question"
+                    onClick={() => onReusePrompt(item.text)}
+                  >
+                    <CornerDownLeft size={13} strokeWidth={1.85} aria-hidden="true" />
+                  </button>
+                </div>
+                {(timeInfo !== undefined || visibleCardIds.length > 0) && (
+                  <div className="prompt-history-meta">
+                    {timeInfo !== undefined && (
+                      <time className="prompt-history-time" dateTime={item.time} title={timeInfo.full}>
+                        {timeInfo.label}
+                      </time>
+                    )}
+                    {visibleCardIds.length > 0 && (
+                      <div className="prompt-history-chips">
+                        {visibleCardIds.map((cardId) => (
+                          <button
+                            key={cardId}
+                            type="button"
+                            className="prompt-history-chip"
+                            data-card-id={cardId}
+                            title={`Jump to ${cardId}`}
+                            onClick={() => onJumpToCard(cardId)}
+                          >
+                            {cardId}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      </div>
+    </>,
+    document.body,
   );
 }

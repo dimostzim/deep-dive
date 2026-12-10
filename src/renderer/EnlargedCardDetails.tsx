@@ -49,10 +49,22 @@ export function EnlargedCardDetails({
   const [report, setReport] = useState<CardRecordReport>();
   const [isRecordOpen, setIsRecordOpen] = useState(false);
   const [error, setError] = useState<string>();
+  const hasPromptOutcome = board.promptHistory?.some((item) => item.outputCardIds.includes(cardId)) ?? false;
 
   useEffect(() => {
-    readCardRecord(board.id, cardId).then(setReport, (error: Error) => setError(error.message));
-  }, [board.id, cardId]);
+    let cancelled = false;
+    readCardRecord(board.id, cardId).then(
+      (next) => {
+        if (!cancelled) setReport(next);
+      },
+      (err: Error) => {
+        if (!cancelled) setError(err.message);
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [board.id, cardId, hasPromptOutcome]);
 
   if (report === undefined) return <div className="card-details">{error !== undefined && <p className="error">{error}</p>}</div>;
   const fields = readCardRecordFields(report.record);
@@ -73,6 +85,12 @@ export function EnlargedCardDetails({
           <ChevronRight size={13} strokeWidth={1.9} className="origin-chevron" aria-hidden="true" />
           <span>{report.lineOfOrigin}</span>
         </button>
+        {report.askedPrompt !== undefined && (
+          <p className="asked-prompt" title={report.askedPrompt}>
+            <span className="asked-prompt-label">Asked:</span>{" "}
+            {`"${report.askedPrompt}"`}
+          </p>
+        )}
         {sourcePage !== undefined && isPdfFileName(sourcePage.source) && (
           <button
             className="source-page"
