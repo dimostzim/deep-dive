@@ -1,9 +1,18 @@
-import { FileUp, FolderOutput, Globe, Plus, SquarePlus } from "lucide-react";
+import { AlertTriangle, Check, FileUp, FolderOpen, FolderOutput, Globe, Plus, SquarePlus, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import { createPortal } from "react-dom";
 import { CARD_DRAG_MESSAGE, type BoardReport, type CardAction, type Theme } from "../shared/api.ts";
 import { AddCardModal } from "./AddCardModal.tsx";
-import { addSources, boardPath, remakeCard, sendCardAction, sendCardToEnd, sendPrompt, thumbsDownCard } from "./api.ts";
+import {
+  addSources,
+  boardPath,
+  dismissLastExport,
+  remakeCard,
+  sendCardAction,
+  sendCardToEnd,
+  sendPrompt,
+  thumbsDownCard,
+} from "./api.ts";
 import {
   countBoardColumns,
   FOUR_COLUMN_MIN_WIDTH,
@@ -29,17 +38,26 @@ import { WebSearchModal } from "./WebSearchModal.tsx";
 const FOCUS_TAKINGS_TO_STOP_CARD = 3;
 const FOCUS_TAKINGS_SPAN_MS = 10_000;
 
-export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; theme: Theme; runBarSlot: HTMLElement | null }) {
+export function BoardView({
+  boardId,
+  theme,
+  titleActionsSlot,
+  runBarSlot,
+}: {
+  boardId: string;
+  theme: Theme;
+  titleActionsSlot: HTMLElement | null;
+  runBarSlot: HTMLElement | null;
+}) {
   const [serverBoard, setServerBoard] = useState<BoardReport>();
   const [pendingCardActions, setPendingCardActions] = useState<PendingCardAction[]>([]);
-  const [pendingPrompt, setPendingPrompt] = useState<PendingPromptState>();
+  const [pendingPrompts, setPendingPrompts] = useState<PendingPromptState[]>([]);
   const [actionError, setActionError] = useState<{ cardId: string; message: string }>();
+  const [openExportError, setOpenExportError] = useState<string>();
   const nextOpIdRef = useRef(0);
   const lastSettledOpIdRef = useRef(0);
   const activeBoardIdRef = useRef(boardId);
   activeBoardIdRef.current = boardId;
-  const serverRunStartedAtRef = useRef<string | null>(null);
-  serverRunStartedAtRef.current = serverBoard?.run?.startedAt ?? null;
   const boardElement = useRef<HTMLDivElement>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
   // While files are dragged over the window, a cover over the whole window takes the drop.
@@ -71,17 +89,17 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
   const highlightTimerRef = useRef<number | undefined>(undefined);
 
   const board = useMemo(
-    () => applyOptimisticBoardState(serverBoard, pendingCardActions, pendingPrompt),
-    [serverBoard, pendingCardActions, pendingPrompt],
+    () => applyOptimisticBoardState(serverBoard, pendingCardActions, pendingPrompts),
+    [serverBoard, pendingCardActions, pendingPrompts],
   );
   const enlargedCard = board?.cards.find((card) => card.id === enlargedCardId);
-  const isPendingPromptStart = pendingPrompt !== undefined && serverBoard?.run === null;
 
   useEffect(() => {
     setServerBoard(undefined);
     setPendingCardActions([]);
-    setPendingPrompt(undefined);
+    setPendingPrompts([]);
     setActionError(undefined);
+    setOpenExportError(undefined);
     setEnlargedCardId(undefined);
     setIsAddCardOpen(false);
     setIsExportModalOpen(false);
@@ -135,17 +153,14 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
       action: OptimisticCardAction,
       request: () => Promise<BoardReport>,
       errorContext: string,
-      options: { startsRun?: boolean; applyOptimistic?: boolean; reportBoardError?: boolean } = {},
+      options: { applyOptimistic?: boolean; reportBoardError?: boolean } = {},
     ): Promise<void> => {
-      const { startsRun = false, applyOptimistic = true, reportBoardError = true } = options;
+      const { applyOptimistic = true, reportBoardError = true } = options;
       const requestBoardId = boardId;
       const opId = ++nextOpIdRef.current;
       setActionError(undefined);
       if (applyOptimistic) {
         setPendingCardActions((current) => [...current, { opId, cardId, action }]);
-      }
-      if (startsRun) {
-        setPendingPrompt({ opId, startedAt: new Date().toISOString(), runStartedAtOnSubmit: serverRunStartedAtRef.current });
       }
       try {
         const updatedBoard = await request();
@@ -153,7 +168,6 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
         if (applyOptimistic) {
           setPendingCardActions((current) => current.filter((item) => !(item.cardId === cardId && item.opId <= opId)));
         }
-        if (startsRun) setPendingPrompt((current) => (current?.opId === opId ? undefined : current));
         setActionError(undefined);
         if (opId > lastSettledOpIdRef.current) {
           lastSettledOpIdRef.current = opId;
@@ -166,7 +180,6 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
         if (applyOptimistic) {
           setPendingCardActions((current) => current.filter((item) => item.opId !== opId));
         }
-        if (startsRun) setPendingPrompt((current) => (current?.opId === opId ? undefined : current));
         if (reportBoardError) setActionError({ cardId, message });
         throw error;
       }
@@ -241,14 +254,19 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
   const handleSendPrompt = useCallback(
     async (text: string, cardId?: string) => {
       const opId = ++nextOpIdRef.current;
-      setPendingPrompt({ opId, startedAt: new Date().toISOString(), runStartedAtOnSubmit: serverRunStartedAtRef.current });
+      const trimmed = text.replace(/\s+/g, " ").trim();
+      const label = trimmed.length <= 48 ? trimmed : `${trimmed.slice(0, 47).trimEnd()}…`;
+      setPendingPrompts((current) => [
+        ...current,
+        { opId, label: label || "Prompt", startedAt: new Date().toISOString(), ...(cardId === undefined ? {} : { cardId }) },
+      ]);
       try {
         const updatedBoard = await sendPrompt(boardId, cardId === undefined ? { text } : { text, cardId });
-        setPendingPrompt((current) => (current?.opId === opId ? undefined : current));
+        setPendingPrompts((current) => current.filter((item) => item.opId !== opId));
         setServerBoard(updatedBoard);
         return updatedBoard;
       } catch (error) {
-        setPendingPrompt((current) => (current?.opId === opId ? undefined : current));
+        setPendingPrompts((current) => current.filter((item) => item.opId !== opId));
         throw error;
       }
     },
@@ -487,6 +505,7 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
           placement={placements.get(card.id)!}
           theme={theme}
           isEnlarged={card.id === enlargedCard?.id}
+          isBackgroundInert={isCardEnlarged && card.id !== enlargedCard?.id}
           isStopped={stoppedCardIds.has(card.id)}
           isHighlighted={card.id === highlightedCardId}
           isThumbsDownOpen={thumbsDownTarget?.cardId === card.id}
@@ -529,6 +548,28 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
         </div>
       )}
       {board !== undefined &&
+        titleActionsSlot !== null &&
+        createPortal(
+          <button
+            ref={exportPinnedButtonRef}
+            className="export-pinned-button"
+            onClick={() => {
+              setEnlargedCardId(undefined);
+              setIsAddCardOpen(false);
+              setIsWebSearchOpen(false);
+              setIsExportModalOpen(true);
+            }}
+            disabled={pinnedCount === 0}
+            aria-label={pinnedCount > 0 ? `Export pinned (${pinnedCount})` : "Export pinned"}
+            title={pinnedCount === 0 ? "Pin at least one card to export" : `Export ${pinnedCount} pinned`}
+          >
+            <FolderOutput size={14} strokeWidth={1.85} aria-hidden="true" />
+            <span>Export pinned</span>
+            {pinnedCount > 0 && <span className="export-pinned-count">{pinnedCount}</span>}
+          </button>,
+          titleActionsSlot,
+        )}
+      {board !== undefined &&
         runBarSlot !== null &&
         createPortal(
           <>
@@ -542,7 +583,7 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
               onFocusCard={scrollToCard}
               onBoardUpdated={setServerBoard}
             />
-            <RunBar board={board} isPendingStart={isPendingPromptStart} />
+            <RunBar board={board} />
             <button
               ref={findOnlineButtonRef}
               className="web-search-button"
@@ -553,31 +594,10 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
                 setIsWebSearchOpen(true);
               }}
               aria-label="Find online"
-              title="Search the web for related papers, preprints, datasets, and online resources"
+              title="Find online"
             >
               <Globe size={14} strokeWidth={1.85} aria-hidden="true" />
               <span>Find online</span>
-            </button>
-            <button
-              ref={exportPinnedButtonRef}
-              className="export-pinned-button"
-              onClick={() => {
-                setEnlargedCardId(undefined);
-                setIsAddCardOpen(false);
-                setIsWebSearchOpen(false);
-                setIsExportModalOpen(true);
-              }}
-              disabled={pinnedCount === 0}
-              aria-label={pinnedCount > 0 ? `Export pinned (${pinnedCount})` : "Export pinned"}
-              title={
-                pinnedCount === 0
-                  ? "Pin at least one card to export"
-                  : `Export ${pinnedCount} pinned ${pinnedCount === 1 ? "card" : "cards"} into a reproducible repository`
-              }
-            >
-              <FolderOutput size={14} strokeWidth={1.85} aria-hidden="true" />
-              <span>Export pinned</span>
-              {pinnedCount > 0 && <span className="export-pinned-count">{pinnedCount}</span>}
             </button>
             <button
               ref={addPanelButtonRef}
@@ -589,17 +609,82 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
                 setIsAddCardOpen(true);
               }}
               aria-label="Add panel"
-              title="Add your own custom panel"
+              title="Add panel"
             >
               <SquarePlus size={14} strokeWidth={1.85} aria-hidden="true" />
               <span>Add panel</span>
             </button>
             <button className="add-sources" onClick={chooseFiles} aria-label="Add sources" title="Add sources">
-              <Plus size={15} strokeWidth={1.85} aria-hidden="true" />
+              <Plus size={16} strokeWidth={1.85} aria-hidden="true" />
             </button>
           </>,
           runBarSlot,
         )}
+      {board?.lastExport != null && (
+        <div
+          className={board.lastExport.status === "failed" ? "export-toast export-toast--error" : "export-toast"}
+          role="status"
+        >
+          <span className="export-toast-icon" aria-hidden="true">
+            {board.lastExport.status === "failed" ? (
+              <AlertTriangle size={14} strokeWidth={2} />
+            ) : (
+              <Check size={14} strokeWidth={2.2} />
+            )}
+          </span>
+          <div className="export-toast-body">
+            {board.lastExport.status === "succeeded" && board.lastExport.result !== undefined ? (
+              <>
+                <span className="export-toast-title">
+                  Exported {board.lastExport.result.pinnedCount}{" "}
+                  {board.lastExport.result.pinnedCount === 1 ? "card" : "cards"}
+                </span>
+                <code className="export-toast-path" title={board.lastExport.result.exportFolder}>
+                  {board.lastExport.result.exportFolder}
+                </code>
+                {board.lastExport.result.warnings.length > 0 && (
+                  <span className="export-toast-warn">{board.lastExport.result.warnings[0]}</span>
+                )}
+              </>
+            ) : (
+              <>
+                <span className="export-toast-title">Export failed</span>
+                <span className="export-toast-warn">{board.lastExport.error}</span>
+              </>
+            )}
+            {openExportError !== undefined && <span className="export-toast-warn">{openExportError}</span>}
+          </div>
+          {board.lastExport.status === "succeeded" &&
+            board.lastExport.result !== undefined &&
+            typeof window.deepDive?.openExportFolder === "function" && (
+              <button
+                type="button"
+                className="export-toast-open"
+                onClick={() => {
+                  setOpenExportError(undefined);
+                  window.deepDive.openExportFolder!(board.lastExport!.result!.exportFolder).catch((err: Error) =>
+                    setOpenExportError(err.message),
+                  );
+                }}
+              >
+                <FolderOpen size={13} strokeWidth={1.85} aria-hidden="true" />
+                <span>Open</span>
+              </button>
+            )}
+          <button
+            type="button"
+            className="export-toast-close"
+            aria-label="Dismiss export notification"
+            title="Dismiss"
+            onClick={() => {
+              setOpenExportError(undefined);
+              void dismissLastExport(boardId).then(setServerBoard).catch(() => {});
+            }}
+          >
+            <X size={14} strokeWidth={1.85} aria-hidden="true" />
+          </button>
+        </div>
+      )}
       {board !== undefined && isWebSearchOpen && (
         <WebSearchModal boardId={boardId} onClose={handleCloseWebSearch} onStarted={setServerBoard} />
       )}
@@ -607,9 +692,18 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
         <AddCardModal boardId={boardId} onClose={handleCloseAddCard} onCreated={setServerBoard} />
       )}
       {board !== undefined && isExportModalOpen && (
-        <ExportPinnedModal board={board} pinnedCount={pinnedCount} onClose={handleCloseExportModal} />
+        <ExportPinnedModal
+          board={board}
+          pinnedCount={pinnedCount}
+          onClose={handleCloseExportModal}
+          onStarted={setServerBoard}
+        />
       )}
-      {board !== undefined && <PromptBox board={board} onBoardSaved={setServerBoard} onSendPrompt={handleSendPrompt} />}
+      {board !== undefined && (
+        <div className="prompt-dock-host" inert={isCardEnlarged}>
+          <PromptBox board={board} onBoardSaved={setServerBoard} onSendPrompt={handleSendPrompt} />
+        </div>
+      )}
     </div>
   );
 }

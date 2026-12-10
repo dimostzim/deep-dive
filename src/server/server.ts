@@ -31,6 +31,7 @@ import {
   type PromptRequest,
   type RemakeCardRequest,
   type StartAgentProgramSetupRequest,
+  type StartExportPinnedResponse,
   type SubmitAgentProgramSetupCodeRequest,
   type ThumbsDownRequest,
   type WebSearchRequest,
@@ -165,6 +166,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
   const setup = new SetupController(options.agentPrograms, options.openSignInLink, options.setupAttachGraceMs);
   const statusCache = new ProviderStatusCache(options.agentPrograms, path.join(options.uvSetup.dataFolder, "provider-status-cache.json"));
   const boardEventListeners = new Map<string, number>();
+  const inFlightSseReads = new Set<Promise<void>>();
   const startingRemakes = new Set<string>();
   setup.events.on(SETUP_CHANGED, (report: AgentProgramSetupReport) => {
     if (isTerminalSetupPhase(report.phase)) statusCache.invalidate(report.agentProgram);
@@ -181,10 +183,17 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       runs.readRunReport(boardId),
       analyses.readBoardStates(boardId),
       runs.readTargetedRunReports(boardId),
+      runs.readActiveExportProcesses(boardId),
+      runs.readLastExport(boardId),
     );
 
   async function route(request: IncomingMessage, response: ServerResponse): Promise<void> {
-    const url = new URL(request.url ?? "/", appOrigin);
+    let url: URL;
+    try {
+      url = new URL(request.url ?? "/", appOrigin);
+    } catch {
+      throw new RequestError(400, "The address is not valid.");
+    }
     const method = request.method;
     // Only the window may talk to the server: this refuses cards (whose origin is opaque, so the
     // browser marks their requests cross-site), other web pages and DNS rebinding. The browser
@@ -453,12 +462,68 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       await analyses.stopAnalysis(boardId, cardId);
       return sendJson(response, await readBoard(boardId));
     }
+    // Dismiss the last finished/failed background export notice on this board.
+    if (parts.length === 5 && item === "export-pinned" && cardId === "last" && method === "DELETE") {
+      await store.boardFolder(boardId);
+      runs.dismissLastExport(boardId);
+      return sendJson(response, await readBoard(boardId));
+    }
     // Export all pinned cards into a self-contained reproducible repository and scientific report.
     if (parts.length === 4 && item === "export-pinned" && method === "POST") {
       if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
       const exportRequest = parseExportPinnedRequest(await readJsonBody(request));
       const boardFolder = await store.boardFolder(boardId);
       const boardReport = await readBoard(boardId);
+      if (exportRequest.async === true) {
+        if (!boardReport.cards.some((card) => card.pinned)) {
+          throw new InvalidExportRequest("Pin at least one card before exporting.");
+        }
+        const trimmedDest = exportRequest.destinationFolder.trim();
+        if (!path.isAbsolute(trimmedDest)) {
+          throw new InvalidExportRequest("Choose an existing absolute destination folder.");
+        }
+        const destStats = await lstat(trimmedDest).catch(() => undefined);
+        if (destStats === undefined || destStats.isSymbolicLink() || !destStats.isDirectory()) {
+          throw new InvalidExportRequest("The chosen destination folder does not exist or is not a real folder.");
+        }
+        if (exportRequest.synthesizeReport === true && runs.hasActiveExportSynthesis(boardId)) {
+          throw new RunAlreadyGoing("An export narrative synthesis is already running for this board.");
+        }
+        const rawTitle = (exportRequest.title ?? boardReport.name).replace(/\s+/g, " ").trim() || boardReport.name;
+        const jobLabel = `Export: ${rawTitle.length > 36 ? `${rawTitle.slice(0, 35).trimEnd()}…` : rawTitle}`;
+        const jobId = runs.startBackgroundExport(
+          boardId,
+          jobLabel,
+          (jobSignal, reportProgress) => {
+            const combinedSignal = AbortSignal.any([closingController.signal, jobSignal]);
+            return exportPinnedCards({
+              boardId,
+              boardFolder,
+              boardReport,
+              appDataFolder: options.uvSetup.dataFolder,
+              request: exportRequest,
+              signal: combinedSignal,
+              synthesizeNarrative: (instruction, pinnedCardIds) => {
+                reportProgress("Synthesizing narrative report…");
+                return runs.runExportReportSynthesis(
+                  boardId,
+                  boardFolder,
+                  pinnedCardIds,
+                  instruction,
+                  combinedSignal,
+                  reportProgress,
+                );
+              },
+            });
+          },
+          (exportFolder) => options.onExportCreated?.(exportFolder),
+        );
+        const started: StartExportPinnedResponse = {
+          jobId,
+          board: await readBoard(boardId),
+        };
+        return sendJson(response, started, 202);
+      }
       const clientDisconnected = new AbortController();
       const onResponseClose = () => {
         if (!response.writableEnded) clientDisconnected.abort();
@@ -516,24 +581,33 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       await runs.stopRun(boardId);
       return sendJson(response, await readBoard(boardId));
     }
-    // Stop one active targeted subagent run by run id.
+    // Stop one active targeted subagent run or background export job by id.
     if (parts.length === 6 && item === "runs" && cardId !== undefined && cardItem === "stop" && method === "POST") {
       await store.boardFolder(boardId);
-      const stopped = await runs.stopTargetedRun(boardId, cardId);
+      const stopped = (await runs.stopTargetedRun(boardId, cardId)) || (await runs.stopExportJob(boardId, cardId));
       if (!stopped) throw new RequestError(404, `No active targeted run "${cardId}" on board "${boardId}".`);
       return sendJson(response, await readBoard(boardId));
     }
-    // Stop all active processes on the board (general run, targeted runs, and running/waiting analyses).
+    // Stop all active processes on the board (general run, targeted runs, exports, and running/waiting analyses).
     if (parts.length === 5 && item === "processes" && cardId === "stop-all" && method === "POST") {
       await store.boardFolder(boardId);
       await Promise.all([analyses.stopBoardAnalyses(boardId), runs.stopAllBoardRuns(boardId)]);
       return sendJson(response, await readBoard(boardId));
     }
-    // A prompt, for the whole board or from an enlarged card, starts a run, or waits until the run that is going ends.
+    // A prompt, for the whole board or from an enlarged card, runs immediately in parallel as its own process.
     if (parts.length === 4 && item === "prompts" && method === "POST") {
+      if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
       const prompt = parsePromptRequest(await readJsonBody(request));
-      await store.recordPrompt(boardId, prompt.text, prompt.cardId);
-      await runs.requestRun(boardId, await store.boardFolder(boardId));
+      const { lineNumber } = await store.recordPrompt(boardId, prompt.text, prompt.cardId);
+      const trimmedPrompt = prompt.text.trim();
+      const label = buildPromptProcessLabel(trimmedPrompt);
+      await runs.startTargetedRun(boardId, await store.boardFolder(boardId), {
+        kind: "prompt",
+        label,
+        promptText: trimmedPrompt,
+        ...(prompt.cardId === undefined ? {} : { targetCardId: prompt.cardId }),
+        logLineNumber: lineNumber,
+      });
       return sendJson(response, await readBoard(boardId), 201);
     }
     // Parallel targeted web search for external papers and online resources.
@@ -616,7 +690,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         if (remaining <= 0) {
           boardEventListeners.delete(boardId);
           // Leaving the board (Back, switching boards, or closing the window) retires idle hot spares without interrupting active runs.
-          void runs.retireBoardSpares(trackedBoardFolder);
+          if (!closingController.signal.aborted) void runs.retireBoardSpares(trackedBoardFolder);
         } else {
           boardEventListeners.set(boardId, remaining);
         }
@@ -631,18 +705,27 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     let isSendWaiting = false;
     const sendBoard = () => {
       // A change that comes while a send waits to start is in what that send reads.
-      if (isSendWaiting) return;
+      if (isSendWaiting || isClosed || closingController.signal.aborted) return;
       isSendWaiting = true;
-      sending = sending
+      const pending = sending
         .then(async () => {
           isSendWaiting = false;
-          if (isClosed) return;
-          response.write(`data: ${JSON.stringify(await readBoard(boardId))}\n\n`);
+          if (isClosed || closingController.signal.aborted) return;
+          const report = await readBoard(boardId);
+          if (isClosed || closingController.signal.aborted) return;
+          response.write(`data: ${JSON.stringify(report)}\n\n`);
         })
         .catch((error: unknown) => {
-          console.error(`Reading board "${boardId}" failed:`, error);
+          if (!closingController.signal.aborted) {
+            console.error(`Reading board "${boardId}" failed:`, error);
+          }
           response.destroy();
+        })
+        .finally(() => {
+          inFlightSseReads.delete(pending);
         });
+      inFlightSseReads.add(pending);
+      sending = pending;
     };
     runs.events.on(BOARD_CHANGED, onBoardChanged);
     sendBoard();
@@ -741,6 +824,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
           server.close((error) => (error ? reject(error) : resolve()));
           server.closeAllConnections();
         });
+        await Promise.allSettled(inFlightSseReads);
       })();
       return closing;
     },
@@ -890,6 +974,13 @@ function parseRemakeCardRequest(body: unknown): RemakeCardRequest {
 
 const MAX_WEB_SEARCH_QUERY_CHARS = 500;
 const MAX_WEB_SEARCH_LABEL_CHARS = 48;
+const MAX_PROMPT_LABEL_CHARS = 48;
+
+function buildPromptProcessLabel(promptText: string): string {
+  const oneLine = promptText.replace(/\s+/g, " ").trim();
+  if (oneLine.length <= MAX_PROMPT_LABEL_CHARS) return oneLine;
+  return `${oneLine.slice(0, MAX_PROMPT_LABEL_CHARS - 1).trimEnd()}…`;
+}
 
 function parseWebSearchRequest(body: unknown): WebSearchRequest {
   if (typeof body !== "object" || body === null || Array.isArray(body)) {
@@ -966,12 +1057,16 @@ function parseExportPinnedRequest(body: unknown): ExportPinnedRequest {
   if (request.synthesizeReport !== undefined && typeof request.synthesizeReport !== "boolean") {
     throw new RequestError(400, "synthesizeReport must be true or false.");
   }
+  if (request.async !== undefined && typeof request.async !== "boolean") {
+    throw new RequestError(400, "async must be true or false.");
+  }
   return {
     destinationFolder: request.destinationFolder,
     ...(request.title === undefined ? {} : { title: request.title }),
     ...(request.notes === undefined ? {} : { notes: request.notes }),
     ...(request.initGit === undefined ? {} : { initGit: request.initGit }),
     ...(request.synthesizeReport === undefined ? {} : { synthesizeReport: request.synthesizeReport }),
+    ...(request.async === undefined ? {} : { async: request.async }),
   };
 }
 

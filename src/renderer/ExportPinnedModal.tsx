@@ -1,20 +1,26 @@
-import { AlertTriangle, Check, Folder, FolderOpen, X } from "lucide-react";
+import { Folder, X } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import type { BoardReport, ExportPinnedResponse } from "../shared/api.ts";
-import { exportPinned } from "./api.ts";
+import type { BoardReport } from "../shared/api.ts";
+import { startExportPinned } from "./api.ts";
 
 const FOCUSABLE_SELECTOR =
   'button:not(:disabled), input:not(:disabled):not(.visually-hidden):not([type="hidden"]), textarea:not(:disabled), select:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])';
 
-/** Modal dialog for exporting pinned cards on a board into a reproducible repository and scientific report. */
+/**
+ * Compact modal dialog for launching a background export of pinned cards into a reproducible
+ * repository and report. Submits asynchronously and closes immediately so the user can keep
+ * working while progress appears in the Running processes dropdown.
+ */
 export function ExportPinnedModal({
   board,
   pinnedCount,
   onClose,
+  onStarted,
 }: {
   board: BoardReport;
   pinnedCount: number;
   onClose: () => void;
+  onStarted: (board: BoardReport) => void;
 }) {
   const [title, setTitle] = useState(board.name);
   const [notes, setNotes] = useState("");
@@ -24,32 +30,20 @@ export function ExportPinnedModal({
   const [isChoosingFolder, setIsChoosingFolder] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string>();
-  const [result, setResult] = useState<ExportPinnedResponse>();
-  const [openFolderError, setOpenFolderError] = useState<string>();
 
   const isSubmittingRef = useRef(false);
   const isMountedRef = useRef(true);
-  const abortControllerRef = useRef<AbortController | null>(null);
   const modalRef = useRef<HTMLDivElement>(null);
   const titleInputRef = useRef<HTMLInputElement>(null);
   const destinationInputRef = useRef<HTMLInputElement>(null);
   const notesTextareaRef = useRef<HTMLTextAreaElement>(null);
 
   const canChooseNativeFolder = typeof window.deepDive?.chooseExportFolder === "function";
-  const canOpenNativeFolder = typeof window.deepDive?.openExportFolder === "function";
-
-  function handleRequestClose() {
-    abortControllerRef.current?.abort();
-    abortControllerRef.current = null;
-    onClose();
-  }
 
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
-      abortControllerRef.current?.abort();
-      abortControllerRef.current = null;
     };
   }, []);
 
@@ -60,10 +54,8 @@ export function ExportPinnedModal({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !isSubmittingRef.current) {
         event.preventDefault();
-        abortControllerRef.current?.abort();
-        abortControllerRef.current = null;
         onClose();
         return;
       }
@@ -102,7 +94,7 @@ export function ExportPinnedModal({
     const textarea = notesTextareaRef.current;
     if (textarea === null) return;
     textarea.style.height = "auto";
-    textarea.style.height = `${Math.min(180, Math.max(72, textarea.scrollHeight))}px`;
+    textarea.style.height = `${Math.min(160, Math.max(64, textarea.scrollHeight))}px`;
   }, [notes]);
 
   async function handleChooseFolder() {
@@ -121,49 +113,34 @@ export function ExportPinnedModal({
     }
   }
 
-  async function handleOpenFolder() {
-    if (!canOpenNativeFolder || result === undefined) return;
-    setOpenFolderError(undefined);
-    try {
-      await window.deepDive.openExportFolder!(result.exportFolder);
-    } catch (err) {
-      if (isMountedRef.current) setOpenFolderError((err as Error).message);
-    }
-  }
-
   async function handleSubmit(event: FormEvent) {
     event.preventDefault();
     if (isSubmittingRef.current) return;
     const trimmedDest = destinationFolder.trim();
     if (trimmedDest === "") {
-      setError("Choose a destination folder for the exported repository.");
+      setError("Choose a destination folder.");
       destinationInputRef.current?.focus();
       return;
     }
     isSubmittingRef.current = true;
     setIsSubmitting(true);
     setError(undefined);
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
     try {
       const trimmedTitle = title.trim();
       const trimmedNotes = notes.trim();
-      const response = await exportPinned(
-        board.id,
-        {
-          destinationFolder: trimmedDest,
-          ...(trimmedTitle === "" ? {} : { title: trimmedTitle }),
-          ...(trimmedNotes === "" ? {} : { notes }),
-          initGit,
-          synthesizeReport,
-        },
-        controller.signal,
-      );
-      if (isMountedRef.current && !controller.signal.aborted) setResult(response);
+      const started = await startExportPinned(board.id, {
+        destinationFolder: trimmedDest,
+        ...(trimmedTitle === "" ? {} : { title: trimmedTitle }),
+        ...(trimmedNotes === "" ? {} : { notes }),
+        initGit,
+        synthesizeReport,
+      });
+      if (isMountedRef.current) {
+        onStarted(started.board);
+        onClose();
+      }
     } catch (err) {
-      if (isMountedRef.current && !controller.signal.aborted) setError((err as Error).message);
-    } finally {
-      if (abortControllerRef.current === controller) abortControllerRef.current = null;
+      if (isMountedRef.current) setError((err as Error).message);
       isSubmittingRef.current = false;
       if (isMountedRef.current) setIsSubmitting(false);
     }
@@ -175,7 +152,7 @@ export function ExportPinnedModal({
     <div
       className="add-card-backdrop"
       onClick={(event) => {
-        if (event.target === event.currentTarget && !isSubmittingRef.current) handleRequestClose();
+        if (event.target === event.currentTarget && !isSubmittingRef.current) onClose();
       }}
       onDragOver={(event) => event.preventDefault()}
       onDrop={(event) => event.preventDefault()}
@@ -189,18 +166,15 @@ export function ExportPinnedModal({
         aria-labelledby="export-pinned-modal-title"
       >
         <header className="add-card-header">
-          <div>
-            <h2 id="export-pinned-modal-title">{result === undefined ? "Export pinned cards" : "Export complete"}</h2>
-            <p className="muted">
-              {result === undefined
-                ? `Bundle ${pinnedCount} pinned ${pinnedCount === 1 ? "card" : "cards"} into a reproducible repository and scientific report.`
-                : `Exported ${result.pinnedCount} pinned ${result.pinnedCount === 1 ? "card" : "cards"} into a new self-contained folder.`}
-            </p>
-          </div>
+          <h2 id="export-pinned-modal-title" className="export-modal-title">
+            <span>Export pinned</span>
+            <span className="export-pinned-count">{pinnedCount}</span>
+          </h2>
           <button
             type="button"
             className="add-card-close"
-            onClick={handleRequestClose}
+            onClick={onClose}
+            disabled={isSubmitting}
             aria-label="Close export pinned dialog"
             title="Close"
           >
@@ -208,223 +182,113 @@ export function ExportPinnedModal({
           </button>
         </header>
 
-        {result === undefined ? (
-          <form className="add-card-form" onSubmit={handleSubmit} noValidate>
-            <div className="add-card-field">
-              <label htmlFor="export-title-input">Report title</label>
+        <form className="add-card-form" onSubmit={handleSubmit} noValidate>
+          <div className="add-card-field">
+            <label htmlFor="export-title-input">Title</label>
+            <input
+              ref={titleInputRef}
+              id="export-title-input"
+              type="text"
+              value={title}
+              onChange={(event) => {
+                setTitle(event.target.value);
+                if (error !== undefined) setError(undefined);
+              }}
+              placeholder={board.name}
+              disabled={isSubmitting}
+            />
+          </div>
+
+          <div className="add-card-field">
+            <label htmlFor="export-notes-input">
+              Notes <span className="muted">(optional)</span>
+            </label>
+            <textarea
+              ref={notesTextareaRef}
+              id="export-notes-input"
+              value={notes}
+              onChange={(event) => {
+                setNotes(event.target.value);
+                if (error !== undefined) setError(undefined);
+              }}
+              placeholder="Summary or notes for REPORT.md…"
+              rows={2}
+              disabled={isSubmitting}
+            />
+          </div>
+
+          <div className="add-card-field">
+            <label htmlFor="export-destination-input">Folder</label>
+            <div className="export-destination-row">
               <input
-                ref={titleInputRef}
-                id="export-title-input"
+                ref={destinationInputRef}
+                id="export-destination-input"
                 type="text"
-                value={title}
+                value={destinationFolder}
                 onChange={(event) => {
-                  setTitle(event.target.value);
+                  setDestinationFolder(event.target.value);
                   if (error !== undefined) setError(undefined);
                 }}
-                placeholder={board.name}
+                placeholder={canChooseNativeFolder ? "Choose folder…" : "/path/to/folder"}
                 disabled={isSubmitting}
+                required
               />
-            </div>
-
-            <div className="add-card-field">
-              <label htmlFor="export-notes-input">
-                Research summary / notes <span className="muted">(optional)</span>
-              </label>
-              <textarea
-                ref={notesTextareaRef}
-                id="export-notes-input"
-                value={notes}
-                onChange={(event) => {
-                  setNotes(event.target.value);
-                  if (error !== undefined) setError(undefined);
-                }}
-                placeholder="Context, takeaways, or experimental notes to include in REPORT.md…"
-                rows={3}
-                disabled={isSubmitting}
-              />
-            </div>
-
-            <div className="add-card-field">
-              <label htmlFor="export-destination-input">Destination folder</label>
-              <div className="export-destination-row">
-                <input
-                  ref={destinationInputRef}
-                  id="export-destination-input"
-                  type="text"
-                  value={destinationFolder}
-                  onChange={(event) => {
-                    setDestinationFolder(event.target.value);
-                    if (error !== undefined) setError(undefined);
-                  }}
-                  placeholder={canChooseNativeFolder ? "Choose a folder or paste an absolute path…" : "/path/to/export-parent-folder"}
-                  disabled={isSubmitting}
-                  required
-                />
-                {canChooseNativeFolder && (
-                  <button
-                    type="button"
-                    className="secondary export-choose-folder"
-                    onClick={handleChooseFolder}
-                    disabled={isSubmitting || isChoosingFolder}
-                  >
-                    <Folder size={13} strokeWidth={1.85} aria-hidden="true" />
-                    <span>{isChoosingFolder ? "Choosing…" : "Choose…"}</span>
-                  </button>
-                )}
-              </div>
-              <span className="export-field-hint">
-                Creates a new folder named after the report title inside this directory without overwriting existing files.
-              </span>
-            </div>
-
-            <div className="export-options">
-              <label className="export-checkbox">
-                <input
-                  type="checkbox"
-                  checked={initGit}
-                  onChange={(event) => setInitGit(event.target.checked)}
-                  disabled={isSubmitting}
-                />
-                <span className="export-checkbox-body">
-                  <span className="export-checkbox-title">Initialize git repository</span>
-                  <span className="export-checkbox-desc">Create a clean git repository with an initial commit.</span>
-                </span>
-              </label>
-
-              <label className="export-checkbox">
-                <input
-                  type="checkbox"
-                  checked={synthesizeReport}
-                  onChange={(event) => {
-                    setSynthesizeReport(event.target.checked);
-                    if (error !== undefined) setError(undefined);
-                  }}
-                  disabled={isSubmitting}
-                />
-                <span className="export-checkbox-body">
-                  <span className="export-checkbox-title">Synthesize narrative report with active agent</span>
-                  <span className="export-checkbox-desc">
-                    Run {board.agentProgramChoice.agentProgram} ({board.agentProgramChoice.model}) in an isolated sandbox copy of the pinned cards to
-                    draft a narrative summary embedded above the provenance appendix in REPORT.md.
-                  </span>
-                </span>
-              </label>
-            </div>
-
-            {error !== undefined && (
-              <p className="error add-card-error" role="alert">
-                {error}
-              </p>
-            )}
-
-            <footer className="add-card-footer">
-              <button type="button" className="secondary" onClick={handleRequestClose}>
-                Cancel
-              </button>
-              <button type="submit" className="primary" disabled={!canSubmit}>
-                {isSubmitting ? (synthesizeReport ? "Synthesizing & exporting…" : "Exporting…") : "Export pinned"}
-              </button>
-            </footer>
-          </form>
-        ) : (
-          <div className="export-success">
-            <div className="export-success-banner">
-              <span className="export-success-icon" aria-hidden="true">
-                <Check size={14} strokeWidth={2.3} />
-              </span>
-              <div className="export-success-meta">
-                <div className="export-success-counts">
-                  {result.pinnedCount} {result.pinnedCount === 1 ? "card" : "cards"} · {result.sourcesCount}{" "}
-                  {result.sourcesCount === 1 ? "source" : "sources"} · {result.scriptsCount}{" "}
-                  {result.scriptsCount === 1 ? "script" : "scripts"} · {result.figuresCount}{" "}
-                  {result.figuresCount === 1 ? "figure" : "figures"}
-                </div>
-                <code className="export-success-path" title={result.exportFolder}>
-                  {result.exportFolder}
-                </code>
-              </div>
-            </div>
-
-            <ul className="export-status-list">
-              <li>
-                <span className="muted">Report:</span> <code>REPORT.md</code> and <code>README.md</code>
-              </li>
-              <li>
-                <span className="muted">Git:</span>{" "}
-                {result.gitInitialized
-                  ? "Initialized with initial commit"
-                  : result.gitWarning !== undefined
-                    ? result.gitWarning
-                    : "Skipped"}
-              </li>
-              {result.reportSynthesized && (
-                <li>
-                  <span className="muted">Narrative:</span> Synthesized with active agent and embedded in <code>REPORT.md</code>
-                </li>
-              )}
-            </ul>
-
-            {result.synthesisWarning !== undefined && (
-              <div className="export-warning-box" role="status">
-                <AlertTriangle size={14} strokeWidth={1.9} aria-hidden="true" />
-                <span>Narrative synthesis fell back to the deterministic report: {result.synthesisWarning}</span>
-              </div>
-            )}
-
-            {result.packageConflicts.length > 0 && (
-              <div className="export-warning-box" role="status">
-                <AlertTriangle size={14} strokeWidth={1.9} aria-hidden="true" />
-                <span>
-                  Package version conflicts detected ({result.packageConflicts.map((c) => c.packageName).join(", ")}). Details are recorded in{" "}
-                  <code>README.md</code> and <code>manifest.json</code>.
-                </span>
-              </div>
-            )}
-
-            {result.skippedPackages.length > 0 && (
-              <div className="export-warning-box" role="status">
-                <AlertTriangle size={14} strokeWidth={1.9} aria-hidden="true" />
-                <span>
-                  Skipped {result.skippedPackages.length} non-standard package{" "}
-                  {result.skippedPackages.length === 1 ? "entry" : "entries"} ({result.skippedPackages.map((p) => p.name).join(", ")}). Details are
-                  recorded in <code>README.md</code> and <code>manifest.json</code>.
-                </span>
-              </div>
-            )}
-
-            {result.warnings
-              .filter(
-                (warning) =>
-                  warning !== result.gitWarning &&
-                  warning !== result.synthesisWarning &&
-                  !warning.startsWith("Skipped "),
-              )
-              .map((warning) => (
-                <div key={warning} className="export-warning-box" role="status">
-                  <AlertTriangle size={14} strokeWidth={1.9} aria-hidden="true" />
-                  <span>{warning}</span>
-                </div>
-              ))}
-
-            {openFolderError !== undefined && (
-              <p className="error add-card-error" role="alert">
-                {openFolderError}
-              </p>
-            )}
-
-            <footer className="add-card-footer">
-              {canOpenNativeFolder && (
-                <button type="button" className="secondary export-open-folder" onClick={handleOpenFolder}>
-                  <FolderOpen size={13} strokeWidth={1.85} aria-hidden="true" />
-                  <span>Open folder</span>
+              {canChooseNativeFolder && (
+                <button
+                  type="button"
+                  className="secondary export-choose-folder"
+                  onClick={handleChooseFolder}
+                  disabled={isSubmitting || isChoosingFolder}
+                >
+                  <Folder size={13} strokeWidth={1.85} aria-hidden="true" />
+                  <span>{isChoosingFolder ? "Choosing…" : "Choose…"}</span>
                 </button>
               )}
-              <button type="button" className="primary" onClick={onClose}>
-                Done
-              </button>
-            </footer>
+            </div>
           </div>
-        )}
+
+          <div className="export-options">
+            <label className="export-checkbox">
+              <input
+                type="checkbox"
+                checked={initGit}
+                onChange={(event) => setInitGit(event.target.checked)}
+                disabled={isSubmitting}
+              />
+              <span className="export-checkbox-title">Initialize git repository</span>
+            </label>
+
+            <label className="export-checkbox">
+              <input
+                type="checkbox"
+                checked={synthesizeReport}
+                onChange={(event) => {
+                  setSynthesizeReport(event.target.checked);
+                  if (error !== undefined) setError(undefined);
+                }}
+                disabled={isSubmitting}
+              />
+              <span className="export-checkbox-title">
+                Synthesize narrative report <span className="muted">({board.agentProgramChoice.model})</span>
+              </span>
+            </label>
+          </div>
+
+          {error !== undefined && (
+            <p className="error add-card-error" role="alert">
+              {error}
+            </p>
+          )}
+
+          <footer className="add-card-footer">
+            <button type="button" className="secondary" onClick={onClose} disabled={isSubmitting}>
+              Cancel
+            </button>
+            <button type="submit" className="primary" disabled={!canSubmit}>
+              {isSubmitting ? "Starting…" : "Export"}
+            </button>
+          </footer>
+        </form>
       </div>
     </div>
   );

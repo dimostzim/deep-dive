@@ -72,6 +72,8 @@ export class FakeAgentProgram implements AgentProgram {
   remakeCards: Record<string, FakeCard[]> = {};
   /** Optional cards written when a targeted `web-search` run executes; when undefined, synthesizes a paper PDF + online web resource pair. */
   webSearchCards: FakeCard[] | undefined;
+  /** Optional cards written when a targeted `prompt` run executes; when undefined, synthesizes a focused response card. */
+  promptCards: FakeCard[] | undefined;
   readonly pause: FakePause;
 
   /** `name`: another name lets a test have two agent programs. */
@@ -100,7 +102,7 @@ export class FakeAgentProgram implements AgentProgram {
    * run at once, also during a pause.
    */
   startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
-    const { cards, unreadSources, cardsBroughtBack, failedAnalyses, analysisCards, remakeCards, webSearchCards } = this;
+    const { cards, unreadSources, cardsBroughtBack, failedAnalyses, analysisCards, remakeCards, webSearchCards, promptCards } = this;
     const explicitOrder = this.cardOrder;
     let stopped = false;
     let endPause = () => {};
@@ -128,6 +130,8 @@ export class FakeAgentProgram implements AgentProgram {
           analysisCards,
           remakeCards,
           webSearchCards,
+          promptCards,
+          cardsBroughtBack,
           failedAnalyses,
           reportProgress,
           pauseUntilStopped,
@@ -367,19 +371,23 @@ export class FakeAgentProgram implements AgentProgram {
       const webSearchIdSet = new Set(
         Object.values(latestOutcomes.webSearches).flatMap((outcome) => outcome.outputCardIds),
       );
-      const preservedWebSearchIds: string[] = [];
-      for (const id of [...existingOrder.filter((item) => webSearchIdSet.has(item)), ...webSearchIdSet]) {
+      const promptCardIdSet = new Set(
+        Object.values(latestOutcomes.prompts).flatMap((outcome) => outcome.outputCardIds),
+      );
+      const preservedTargetedIds: string[] = [];
+      const targetedSet = new Set([...webSearchIdSet, ...promptCardIdSet]);
+      for (const id of [...existingOrder.filter((item) => targetedSet.has(item)), ...targetedSet]) {
         if (
-          preservedWebSearchIds.includes(id) ||
+          preservedTargetedIds.includes(id) ||
           preservedUserCardIds.includes(id) ||
           order.includes(id) ||
           currentRemovedIds.has(id)
         ) {
           continue;
         }
-        if (await cardFileExists(id)) preservedWebSearchIds.push(id);
+        if (await cardFileExists(id)) preservedTargetedIds.push(id);
       }
-      const finalOrder = [...preservedUserCardIds, ...preservedWebSearchIds, ...order];
+      const finalOrder = [...preservedUserCardIds, ...preservedTargetedIds, ...order];
       reportProgress("Writing the card order");
       await writeFile(path.join(request.boardFolder, CARD_ORDER_FILE), JSON.stringify(finalOrder, null, 2) + "\n");
     })();
@@ -395,18 +403,31 @@ export class FakeAgentProgram implements AgentProgram {
   }
 }
 
-/** Executes a focused targeted run (analysis-result, remake-card, or web-search) without touching card-order.json or interest-profile.md. */
+/** Executes a focused targeted run (analysis-result, remake-card, web-search, or prompt) without touching card-order.json or interest-profile.md. */
 async function runFakeTargetedTask(options: {
   request: RunRequest;
   agentProgram: string;
   analysisCards: Record<string, FakeCard | null>;
   remakeCards: Record<string, FakeCard[]>;
   webSearchCards: FakeCard[] | undefined;
+  promptCards: FakeCard[] | undefined;
+  cardsBroughtBack: string[];
   failedAnalyses: FailedAnalysis[];
   reportProgress: (message: string) => void;
   pauseUntilStopped: () => Promise<boolean>;
 }): Promise<void> {
-  const { request, agentProgram, analysisCards, remakeCards, webSearchCards, failedAnalyses, reportProgress, pauseUntilStopped } = options;
+  const {
+    request,
+    agentProgram,
+    analysisCards,
+    remakeCards,
+    webSearchCards,
+    promptCards,
+    cardsBroughtBack,
+    failedAnalyses,
+    reportProgress,
+    pauseUntilStopped,
+  } = options;
   const match = /# Targeted task \(JSON\)\n```json\n([\s\S]*?)\n```/.exec(request.instruction);
   if (match?.[1] === undefined) return;
   let task: TargetedRunInstructionOptions;
@@ -526,6 +547,36 @@ async function runFakeTargetedTask(options: {
     return;
   }
 
+  if (task.kind === "prompt") {
+    reportProgress(`Answering prompt: ${task.promptText.slice(0, 48)}`);
+    if (!(await pauseUntilStopped())) return;
+    const cardsToWrite =
+      promptCards !== undefined
+        ? promptCards
+        : await buildFallbackPromptCards(request.boardFolder, task.promptText, task.targetCardId, agentProgram, request.model);
+    const writtenIds: string[] = [];
+    for (const card of cardsToWrite) {
+      reportProgress(`Writing card ${card.id}`);
+      await writeConfinedFile(request.boardFolder, [CARDS_FOLDER], `${card.id}.html`, card.html);
+      if (!(await pauseUntilStopped())) return;
+      if (card.record !== undefined) {
+        const record = { ...card.record, agentProgram, model: request.model };
+        await writeConfinedFile(request.boardFolder, [CARDS_FOLDER], `${card.id}.json`, JSON.stringify(record, null, 2) + "\n");
+      }
+      writtenIds.push(card.id);
+      if (!(await pauseUntilStopped())) return;
+    }
+    if (cardsBroughtBack.length > 0) {
+      await bringBackCards(request.boardFolder, cardsBroughtBack);
+      for (const id of cardsBroughtBack) {
+        if (!writtenIds.includes(id)) writtenIds.push(id);
+      }
+      if (!(await pauseUntilStopped())) return;
+    }
+    await writeManifest(writtenIds);
+    return;
+  }
+
   const queryText = task.query?.trim();
   reportProgress(
     queryText !== undefined && queryText !== ""
@@ -550,6 +601,93 @@ async function runFakeTargetedTask(options: {
     if (!(await pauseUntilStopped())) return;
   }
   await writeManifest(writtenIds);
+}
+
+/** Synthesizes one focused response card for a targeted prompt run. */
+async function buildFallbackPromptCards(
+  boardFolder: string,
+  promptText: string,
+  targetCardId: string | undefined,
+  agentProgram: string,
+  model: string,
+): Promise<FakeCard[]> {
+  const existing = new Set(
+    (await readdir(path.join(boardFolder, CARDS_FOLDER)).catch(() => []))
+      .filter((name) => name.endsWith(".html"))
+      .map((name) => name.slice(0, -".html".length)),
+  );
+  const slug =
+    promptText
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 24) || "answer";
+  let cardId = `prompt-${slug}`;
+  if (existing.has(cardId)) {
+    for (let n = 2; ; n++) {
+      const candidate = `prompt-${slug}-${n}`;
+      if (!existing.has(candidate)) {
+        cardId = candidate;
+        break;
+      }
+    }
+  }
+  const escapeHtml = (text: string) =>
+    text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+  const truncate = (text: string, max: number) => (text.length <= max ? text : `${text.slice(0, max - 1).trimEnd()}…`);
+  const title = truncate(promptText.trim(), 56);
+  const summary =
+    targetCardId !== undefined
+      ? `Focused response about card "${targetCardId}" addressing: ${truncate(promptText.trim(), 120)}.`
+      : `Focused response addressing: ${truncate(promptText.trim(), 120)}.`;
+  const svg = buildStyledSvg(
+    1,
+    150,
+    title,
+    `<rect x="16" y="20" width="96" height="22" rx="11" fill="${WONG_PALETTE.sky_blue}" fill-opacity="0.22"/><text x="64" y="35" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="11" font-weight="700" fill="#000000">PROMPT RESULT</text><text x="16" y="72" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="700" fill="#000000">${escapeHtml(truncate(title, 36))}</text><text x="16" y="96" font-family="Arial, Helvetica, sans-serif" font-size="11" fill="#000000">${escapeHtml(targetCardId !== undefined ? `Follow-up on ${targetCardId}` : "Synthesized from board sources")}</text>`,
+  );
+  const html = `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="card-width" content="1">
+<title>${escapeHtml(title)}</title>
+<style>${CARD_STYLE}</style>
+</head>
+<body>
+<div class="figure">${svg}</div>
+<h1>${escapeHtml(title)}</h1>
+<p>${escapeHtml(summary)}</p>
+</body>
+</html>
+`;
+  const restsOn = targetCardId !== undefined && existing.has(targetCardId) ? [targetCardId] : [...existing].slice(0, 1);
+  return [
+    {
+      id: cardId,
+      html,
+      record:
+        restsOn.length > 0
+          ? {
+              kind: "insight",
+              agentProgram,
+              model,
+              date: formatLocalDate(new Date()),
+              restsOn,
+              reasoning: summary,
+              followUpQuestion: `What should we check next about "${truncate(promptText.trim(), 48)}"?`,
+            }
+          : {
+              kind: "suggestion",
+              agentProgram,
+              model,
+              date: formatLocalDate(new Date()),
+              reason: summary,
+              link: "https://example.org/prompt-reference",
+              followUpQuestion: `What should we check next about "${truncate(promptText.trim(), 48)}"?`,
+            },
+    },
+  ];
 }
 
 /** Synthesizes one open-access paper suggestion card and one non-PDF online resource suggestion card for a targeted web search. */

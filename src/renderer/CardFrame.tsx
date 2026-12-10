@@ -39,6 +39,7 @@ interface CardFrameProps {
   placement: CardPlacement;
   theme: Theme;
   isEnlarged: boolean;
+  isBackgroundInert?: boolean;
   isStopped: boolean;
   isHighlighted?: boolean;
   isThumbsDownOpen: boolean;
@@ -64,6 +65,7 @@ function CardFrameInner({
   placement,
   theme,
   isEnlarged,
+  isBackgroundInert = false,
   isStopped,
   isHighlighted = false,
   isThumbsDownOpen,
@@ -192,13 +194,21 @@ function CardFrameInner({
     <div
       className={isHighlighted ? `card width-${card.width} card-highlight` : `card width-${card.width}`}
       data-card-id={card.id}
+      inert={isBackgroundInert}
       style={{
         gridColumn: `${placement.column} / span ${placement.span}`,
         gridRow: `${placement.row} / span ${placement.rowSpan}`,
       }}
       onClick={enlargeOnClick}
     >
-      <div ref={panel} className={isEnlarged ? "card-panel enlarged" : "card-panel"} tabIndex={-1} aria-modal={isEnlarged || undefined} role={isEnlarged ? "dialog" : undefined}>
+      <div
+        ref={panel}
+        className={isEnlarged ? `card-panel enlarged enlarged-width-${card.width}` : "card-panel"}
+        tabIndex={-1}
+        aria-modal={isEnlarged || undefined}
+        aria-label={isEnlarged ? `Card ${card.id}` : undefined}
+        role={isEnlarged ? "dialog" : undefined}
+      >
         <div className={isEnlarged ? "enlarged-card-header" : "card-actions-slot"}>
           <CardActions card={card} isThumbsDownOpen={isThumbsDownOpen} onAction={onCardAction} onOpenThumbsDown={onOpenThumbsDown} />
           {isEnlarged && (
@@ -261,6 +271,7 @@ function areCardFramePropsEqual(prev: CardFrameProps, next: CardFrameProps): boo
     prev.boardId !== next.boardId ||
     prev.theme !== next.theme ||
     prev.isEnlarged !== next.isEnlarged ||
+    prev.isBackgroundInert !== next.isBackgroundInert ||
     prev.isStopped !== next.isStopped ||
     prev.isHighlighted !== next.isHighlighted ||
     prev.isThumbsDownOpen !== next.isThumbsDownOpen ||

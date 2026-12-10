@@ -18,6 +18,7 @@ const MAX_TITLE_LENGTH = 500;
 const MAX_NOTE_LENGTH = 100_000;
 const MAX_IMAGE_NAME_LENGTH = 200;
 const MAX_SVG_NESTING_DEPTH = 256;
+const ILLEGAL_XML_CONTROL_CHAR = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/;
 const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
 
 const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
@@ -209,29 +210,34 @@ export function matchesRasterMagicBytes(bytes: Buffer, mimeType: Exclude<UserCar
 }
 
 /**
- * Strictly parses an uploaded SVG as well-formed XML, strips non-rendering DOCTYPE (without internal
- * subset) and <metadata> blocks (as emitted by Matplotlib savefig), rejects XML entities, CDATA,
+ * Strictly parses an SVG as well-formed UTF-8 XML, rejects illegal XML 1.0 C0 control characters
+ * and non-UTF-8 XML declarations, strips the XML declaration, non-rendering DOCTYPE (without internal
+ * subset), and <metadata> blocks (as emitted by Matplotlib savefig), rejects XML entities, CDATA,
  * processing instructions other than <?xml ?>, unclosed/mismatched tags, prefixed elements,
  * non-standard prefixed attributes, scripts, event handlers, foreignObject, CSS escapes,
  * image-set(), and external URLs, and ensures the root <svg> carries xmlns for <img> rendering.
  */
 export function validateAndNormalizeSvg(bytes: Buffer): string {
   if (bytes.includes(0)) {
-    throw new InvalidUserCardRequest("The uploaded SVG is not valid UTF-8 text.");
+    throw new InvalidUserCardRequest("The SVG is not valid UTF-8 text.");
   }
   let text: string;
   try {
     text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   } catch {
-    throw new InvalidUserCardRequest("The uploaded SVG is not valid UTF-8 text.");
+    throw new InvalidUserCardRequest("The SVG is not valid UTF-8 text.");
+  }
+  if (ILLEGAL_XML_CONTROL_CHAR.test(text)) {
+    throw new InvalidUserCardRequest("The SVG contains disallowed control characters.");
   }
   text = text.replace(/^\uFEFF/, "").trim();
   if (text === "") {
-    throw new InvalidUserCardRequest("The uploaded SVG is empty.");
+    throw new InvalidUserCardRequest("The SVG is empty.");
   }
 
   const parsed = parseStrictSvgXml(text);
   const stripSpans: TextSpan[] = [];
+  if (parsed.xmlDeclSpan !== undefined) stripSpans.push(parsed.xmlDeclSpan);
   if (parsed.doctypeSpan !== undefined) stripSpans.push(parsed.doctypeSpan);
   collectMetadataSpans(parsed.root, stripSpans);
   validateSvgElement(parsed.root, false);
@@ -253,18 +259,23 @@ export function validateAndNormalizeSvg(bytes: Buffer): string {
   return text;
 }
 
-function collectMetadataSpans(element: XmlElement, spans: TextSpan[]): void {
-  for (const child of element.children) {
-    if (child.name === "metadata") {
-      spans.push({ start: child.tagStartOffset, end: child.tagEndOffset });
-    } else {
-      collectMetadataSpans(child, spans);
+function collectMetadataSpans(root: XmlElement, spans: TextSpan[]): void {
+  const stack: XmlElement[] = [root];
+  while (stack.length > 0) {
+    const element = stack.pop()!;
+    for (let index = element.children.length - 1; index >= 0; index--) {
+      const child = element.children[index]!;
+      if (child.name === "metadata") {
+        spans.push({ start: child.tagStartOffset, end: child.tagEndOffset });
+      } else {
+        stack.push(child);
+      }
     }
   }
 }
 
-/** Strict recursive-descent XML parser for SVG uploads: enforces well-formedness and rejects internal-subset DOCTYPE/CDATA/PIs. */
-function parseStrictSvgXml(source: string): { root: XmlElement; doctypeSpan?: TextSpan } {
+/** Strict iterative XML parser for SVGs: enforces UTF-8-only well-formedness and rejects internal-subset DOCTYPE/CDATA/PIs. */
+function parseStrictSvgXml(source: string): { root: XmlElement; xmlDeclSpan?: TextSpan; doctypeSpan?: TextSpan } {
   let pos = 0;
   const len = source.length;
 
@@ -277,37 +288,47 @@ function parseStrictSvgXml(source: string): { root: XmlElement; doctypeSpan?: Te
   const parseComment = () => {
     pos += 4; // skip "<!--"
     const end = source.indexOf("-->", pos);
-    if (end === -1) throw new InvalidUserCardRequest("The uploaded SVG has an unclosed XML comment.");
+    if (end === -1) throw new InvalidUserCardRequest("The SVG has an unclosed XML comment.");
     if (source.slice(pos, end).includes("--")) {
-      throw new InvalidUserCardRequest("The uploaded SVG has a malformed XML comment.");
+      throw new InvalidUserCardRequest("The SVG has a malformed XML comment.");
     }
     pos = end + 3;
   };
 
-  const parseXmlDeclaration = () => {
+  const parseXmlDeclaration = (): TextSpan => {
+    const start = pos;
     const end = source.indexOf("?>", pos + 5);
-    if (end === -1) throw new InvalidUserCardRequest("The uploaded SVG has an unclosed XML declaration.");
+    if (end === -1) throw new InvalidUserCardRequest("The SVG has an unclosed XML declaration.");
     const body = source.slice(pos + 5, end).trim();
-    if (!/^version\s*=\s*(?:"1\.[01]"|'1\.[01]')(\s+encoding\s*=\s*(?:"[A-Za-z0-9._-]+"|'[A-Za-z0-9._-]+'))?(\s+standalone\s*=\s*(?:"(?:yes|no)"|'(?:yes|no)'))?$/i.test(body)) {
-      throw new InvalidUserCardRequest("The uploaded SVG has a malformed XML declaration.");
+    const match =
+      /^version\s*=\s*(?:"1\.[01]"|'1\.[01]')(?:\s+encoding\s*=\s*(?:"([^"]+)"|'([^']+)'))?(?:\s+standalone\s*=\s*(?:"(?:yes|no)"|'(?:yes|no)'))?$/i.exec(
+        body,
+      );
+    if (match === null) {
+      throw new InvalidUserCardRequest("The SVG has a malformed XML declaration.");
+    }
+    const declaredEncoding = match[1] ?? match[2];
+    if (declaredEncoding !== undefined && declaredEncoding.toLowerCase() !== "utf-8") {
+      throw new InvalidUserCardRequest(`The SVG declares unsupported encoding "${declaredEncoding}"; only UTF-8 is allowed.`);
     }
     pos = end + 2;
+    return { start, end: pos };
   };
 
   const parseSvgDoctype = (): TextSpan => {
     const start = pos;
     const end = source.indexOf(">", pos);
-    if (end === -1) throw new InvalidUserCardRequest("The uploaded SVG has an unclosed DOCTYPE declaration.");
+    if (end === -1) throw new InvalidUserCardRequest("The SVG has an unclosed DOCTYPE declaration.");
     const declaration = source.slice(start, end + 1);
     if (declaration.includes("[")) {
-      throw new InvalidUserCardRequest("The uploaded SVG contains a disallowed DOCTYPE internal subset.");
+      throw new InvalidUserCardRequest("The SVG contains a disallowed DOCTYPE internal subset.");
     }
     if (
       !/^<!DOCTYPE\s+svg(?:\s+PUBLIC\s+(?:"[^"]*"|'[^']*')\s+(?:"[^"]*"|'[^']*')|\s+SYSTEM\s+(?:"[^"]*"|'[^']*'))?\s*>$/.test(
         declaration,
       )
     ) {
-      throw new InvalidUserCardRequest("The uploaded SVG contains a disallowed or malformed DOCTYPE declaration.");
+      throw new InvalidUserCardRequest("The SVG contains a disallowed or malformed DOCTYPE declaration.");
     }
     pos = end + 1;
     return { start, end: pos };
@@ -315,7 +336,7 @@ function parseStrictSvgXml(source: string): { root: XmlElement; doctypeSpan?: Te
 
   const readName = (): string => {
     if (pos >= len || !XML_NAME_START.test(source[pos]!)) {
-      throw new InvalidUserCardRequest("The uploaded SVG is not well-formed XML.");
+      throw new InvalidUserCardRequest("The SVG is not well-formed XML.");
     }
     const start = pos;
     pos++;
@@ -323,10 +344,7 @@ function parseStrictSvgXml(source: string): { root: XmlElement; doctypeSpan?: Te
     return source.slice(start, pos);
   };
 
-  const parseElement = (depth: number): XmlElement => {
-    if (depth > MAX_SVG_NESTING_DEPTH) {
-      throw new InvalidUserCardRequest("The uploaded SVG exceeds the maximum nesting depth.");
-    }
+  const readOpenTag = (): { element: XmlElement; selfClosing: boolean } => {
     const tagStartOffset = pos;
     pos++; // skip "<"
     const name = readName();
@@ -336,94 +354,119 @@ function parseStrictSvgXml(source: string): { root: XmlElement; doctypeSpan?: Te
     while (pos < len) {
       const beforeWs = pos;
       skipWhitespace();
-      if (pos >= len) throw new InvalidUserCardRequest(`The uploaded SVG has an unclosed <${name}> tag.`);
+      if (pos >= len) throw new InvalidUserCardRequest(`The SVG has an unclosed <${name}> tag.`);
       if (source[pos] === ">") {
         pos++;
-        break;
+        return {
+          element: { name, attrs, children: [], textContent: "", tagStartOffset, tagEndOffset: pos },
+          selfClosing: false,
+        };
       }
       if (source.startsWith("/>", pos)) {
         pos += 2;
-        return { name, attrs, children: [], textContent: "", tagStartOffset, tagEndOffset: pos };
+        return {
+          element: { name, attrs, children: [], textContent: "", tagStartOffset, tagEndOffset: pos },
+          selfClosing: true,
+        };
       }
       if (pos === beforeWs) {
-        throw new InvalidUserCardRequest(`The uploaded SVG is missing whitespace before an attribute in <${name}>.`);
+        throw new InvalidUserCardRequest(`The SVG is missing whitespace before an attribute in <${name}>.`);
       }
       const attrName = readName();
       if (seenAttrs.has(attrName)) {
-        throw new InvalidUserCardRequest(`The uploaded SVG has duplicate attribute "${attrName}" on <${name}>.`);
+        throw new InvalidUserCardRequest(`The SVG has duplicate attribute "${attrName}" on <${name}>.`);
       }
       seenAttrs.add(attrName);
       skipWhitespace();
       if (source[pos] !== "=") {
-        throw new InvalidUserCardRequest(`The uploaded SVG has a malformed attribute "${attrName}" on <${name}>.`);
+        throw new InvalidUserCardRequest(`The SVG has a malformed attribute "${attrName}" on <${name}>.`);
       }
       pos++;
       skipWhitespace();
       const quote = source[pos];
       if (quote !== '"' && quote !== "'") {
-        throw new InvalidUserCardRequest(`The uploaded SVG has an unquoted attribute "${attrName}" on <${name}>.`);
+        throw new InvalidUserCardRequest(`The SVG has an unquoted attribute "${attrName}" on <${name}>.`);
       }
       pos++;
       const valueStart = pos;
       while (pos < len && source[pos] !== quote) {
         if (source[pos] === "<") {
-          throw new InvalidUserCardRequest(`The uploaded SVG has an invalid "<" inside attribute "${attrName}".`);
+          throw new InvalidUserCardRequest(`The SVG has an invalid "<" inside attribute "${attrName}".`);
         }
         pos++;
       }
       if (pos >= len) {
-        throw new InvalidUserCardRequest(`The uploaded SVG has an unterminated attribute "${attrName}".`);
+        throw new InvalidUserCardRequest(`The SVG has an unterminated attribute "${attrName}".`);
       }
       const rawValue = source.slice(valueStart, pos);
       pos++; // skip closing quote
       attrs.push({ name: attrName, value: decodeXmlEntities(rawValue) });
     }
 
-    const children: XmlElement[] = [];
-    let textContent = "";
+    throw new InvalidUserCardRequest(`The SVG has an unclosed <${name}> tag.`);
+  };
 
-    while (pos < len) {
+  const parseRootElement = (): XmlElement => {
+    const first = readOpenTag();
+    if (first.selfClosing) return first.element;
+    const stack: XmlElement[] = [first.element];
+
+    while (stack.length > 0) {
+      const current = stack[stack.length - 1]!;
+      if (pos >= len) {
+        throw new InvalidUserCardRequest(`The SVG is missing a closing </${current.name}> tag.`);
+      }
       if (source.startsWith("</", pos)) {
         pos += 2;
         const closeName = readName();
         skipWhitespace();
         if (source[pos] !== ">") {
-          throw new InvalidUserCardRequest(`The uploaded SVG has an unclosed </${closeName}> end tag.`);
+          throw new InvalidUserCardRequest(`The SVG has an unclosed </${closeName}> end tag.`);
         }
         pos++;
-        if (closeName !== name) {
-          throw new InvalidUserCardRequest(`The uploaded SVG has mismatched tags: <${name}> closed by </${closeName}>.`);
+        if (closeName !== current.name) {
+          throw new InvalidUserCardRequest(`The SVG has mismatched tags: <${current.name}> closed by </${closeName}>.`);
         }
-        return { name, attrs, children, textContent, tagStartOffset, tagEndOffset: pos };
+        current.tagEndOffset = pos;
+        stack.pop();
+        continue;
       }
       if (source.startsWith("<!--", pos)) {
         parseComment();
         continue;
       }
       if (source.startsWith("<!", pos) || source.startsWith("<?", pos)) {
-        throw new InvalidUserCardRequest("The uploaded SVG contains disallowed XML directives, DOCTYPE, or CDATA.");
+        throw new InvalidUserCardRequest("The SVG contains disallowed XML directives, DOCTYPE, or CDATA.");
       }
       if (source[pos] === "<") {
-        children.push(parseElement(depth + 1));
+        if (stack.length > MAX_SVG_NESTING_DEPTH) {
+          throw new InvalidUserCardRequest("The SVG exceeds the maximum nesting depth.");
+        }
+        const child = readOpenTag();
+        current.children.push(child.element);
+        if (!child.selfClosing) {
+          stack.push(child.element);
+        }
         continue;
       }
       const nextTag = source.indexOf("<", pos);
       if (nextTag === -1) {
-        throw new InvalidUserCardRequest(`The uploaded SVG is missing a closing </${name}> tag.`);
+        throw new InvalidUserCardRequest(`The SVG is missing a closing </${current.name}> tag.`);
       }
       const rawText = source.slice(pos, nextTag);
       if (rawText.includes("]]>")) {
-        throw new InvalidUserCardRequest("The uploaded SVG contains disallowed ']]>' in character data.");
+        throw new InvalidUserCardRequest("The SVG contains disallowed ']]>' in character data.");
       }
-      textContent += decodeXmlEntities(rawText);
+      current.textContent += decodeXmlEntities(rawText);
       pos = nextTag;
     }
 
-    throw new InvalidUserCardRequest(`The uploaded SVG is missing a closing </${name}> tag.`);
+    return first.element;
   };
 
+  let xmlDeclSpan: TextSpan | undefined;
   if (source.startsWith("<?xml", pos) && pos + 5 < len && /\s/.test(source[pos + 5]!)) {
-    parseXmlDeclaration();
+    xmlDeclSpan = parseXmlDeclaration();
   }
   let doctypeSpan: TextSpan | undefined;
   while (pos < len) {
@@ -439,12 +482,12 @@ function parseStrictSvgXml(source: string): { root: XmlElement; doctypeSpan?: Te
     break;
   }
   if (pos >= len || source[pos] !== "<" || source.startsWith("<!", pos) || source.startsWith("<?", pos) || source.startsWith("</", pos)) {
-    throw new InvalidUserCardRequest("The uploaded SVG must be well-formed XML with a single <svg> root element (no DOCTYPE subsets, entities, or CDATA).");
+    throw new InvalidUserCardRequest("The SVG must be well-formed XML with a single <svg> root element (no DOCTYPE subsets, entities, or CDATA).");
   }
 
-  const root = parseElement(0);
+  const root = parseRootElement();
   if (root.name !== "svg") {
-    throw new InvalidUserCardRequest("The uploaded SVG must have a single <svg> root element.");
+    throw new InvalidUserCardRequest("The SVG must have a single <svg> root element.");
   }
 
   while (pos < len) {
@@ -454,17 +497,21 @@ function parseStrictSvgXml(source: string): { root: XmlElement; doctypeSpan?: Te
       parseComment();
       continue;
     }
-    throw new InvalidUserCardRequest("The uploaded SVG has unexpected trailing content after </svg>.");
+    throw new InvalidUserCardRequest("The SVG has unexpected trailing content after </svg>.");
   }
 
-  return doctypeSpan === undefined ? { root } : { root, doctypeSpan };
+  return {
+    root,
+    ...(xmlDeclSpan === undefined ? {} : { xmlDeclSpan }),
+    ...(doctypeSpan === undefined ? {} : { doctypeSpan }),
+  };
 }
 
 function decodeXmlEntities(raw: string): string {
   if (!raw.includes("&")) return raw;
   return raw.replace(/&([^;\s&]*);?|&/g, (match, body: string | undefined) => {
     if (!match.endsWith(";") || body === undefined || body === "") {
-      throw new InvalidUserCardRequest("The uploaded SVG contains a malformed XML entity reference.");
+      throw new InvalidUserCardRequest("The SVG contains a malformed XML entity reference.");
     }
     if (body === "amp") return "&";
     if (body === "lt") return "<";
@@ -474,18 +521,18 @@ function decodeXmlEntities(raw: string): string {
     if (body.startsWith("#x") || body.startsWith("#X")) {
       const hex = body.slice(2);
       if (!/^[0-9a-fA-F]+$/.test(hex)) {
-        throw new InvalidUserCardRequest("The uploaded SVG contains an invalid hexadecimal XML character reference.");
+        throw new InvalidUserCardRequest("The SVG contains an invalid hexadecimal XML character reference.");
       }
       return decodeXmlCodePoint(Number.parseInt(hex, 16));
     }
     if (body.startsWith("#")) {
       const dec = body.slice(1);
       if (!/^[0-9]+$/.test(dec)) {
-        throw new InvalidUserCardRequest("The uploaded SVG contains an invalid numeric XML character reference.");
+        throw new InvalidUserCardRequest("The SVG contains an invalid numeric XML character reference.");
       }
       return decodeXmlCodePoint(Number.parseInt(dec, 10));
     }
-    throw new InvalidUserCardRequest(`The uploaded SVG contains disallowed XML entity "&${body};".`);
+    throw new InvalidUserCardRequest(`The SVG contains disallowed XML entity "&${body};".`);
   });
 }
 
@@ -494,115 +541,119 @@ function decodeXmlCodePoint(cp: number): string {
     cp === 0x09 ||
     cp === 0x0a ||
     cp === 0x0d ||
-    (cp >= 0x20 && cp <= 0xd7ff) ||
+    (cp >= 0x20 && cp <= 0xd7ff && cp !== 0x7f) ||
     (cp >= 0xe000 && cp <= 0xfffd) ||
     (cp >= 0x10000 && cp <= 0x10ffff);
   if (!valid) {
-    throw new InvalidUserCardRequest("The uploaded SVG contains an invalid XML character code point.");
+    throw new InvalidUserCardRequest("The SVG contains an invalid XML character code point.");
   }
   return String.fromCodePoint(cp);
 }
 
-function validateSvgElement(element: XmlElement, inheritedXlink: boolean): void {
-  if (element.name === "metadata") {
-    // Non-rendering <metadata> blocks (such as Matplotlib's RDF metadata) are stripped from the stored SVG.
-    return;
-  }
-  if (element.name.includes(":")) {
-    throw new InvalidUserCardRequest(`The uploaded SVG contains disallowed prefixed element "<${element.name}>".`);
-  }
-  const tag = element.name.toLowerCase();
-  if (FORBIDDEN_SVG_TAGS.has(tag)) {
-    throw new InvalidUserCardRequest(`The uploaded SVG contains disallowed <${tag}>.`);
-  }
+function validateSvgElement(root: XmlElement, initialXlink: boolean): void {
+  const stack: { element: XmlElement; inheritedXlink: boolean }[] = [{ element: root, inheritedXlink: initialXlink }];
+  while (stack.length > 0) {
+    const { element, inheritedXlink } = stack.pop()!;
+    if (element.name === "metadata") {
+      // Non-rendering <metadata> blocks (such as Matplotlib's RDF metadata) are stripped from the stored SVG.
+      continue;
+    }
+    if (element.name.includes(":")) {
+      throw new InvalidUserCardRequest(`The SVG contains disallowed prefixed element "<${element.name}>".`);
+    }
+    const tag = element.name.toLowerCase();
+    if (FORBIDDEN_SVG_TAGS.has(tag)) {
+      throw new InvalidUserCardRequest(`The SVG contains disallowed <${tag}>.`);
+    }
 
-  let xlinkInScope = inheritedXlink;
-  for (const attr of element.attrs) {
-    if (attr.name === "xmlns") {
-      if (attr.value.trim() !== SVG_NAMESPACE) {
-        throw new InvalidUserCardRequest(`The uploaded SVG binds xmlns to disallowed namespace "${attr.value}".`);
+    let xlinkInScope = inheritedXlink;
+    for (const attr of element.attrs) {
+      if (attr.name === "xmlns") {
+        if (attr.value.trim() !== SVG_NAMESPACE) {
+          throw new InvalidUserCardRequest(`The SVG binds xmlns to disallowed namespace "${attr.value}".`);
+        }
+      } else if (attr.name.startsWith("xmlns:")) {
+        if (attr.name === "xmlns:xlink" && attr.value.trim() === XLINK_NAMESPACE) {
+          xlinkInScope = true;
+        } else if (attr.name === "xmlns:xml" && attr.value.trim() === XML_NAMESPACE) {
+          // Standard XML namespace binding.
+        } else {
+          throw new InvalidUserCardRequest(`The SVG contains disallowed namespace binding "${attr.name}".`);
+        }
       }
-    } else if (attr.name.startsWith("xmlns:")) {
-      if (attr.name === "xmlns:xlink" && attr.value.trim() === XLINK_NAMESPACE) {
-        xlinkInScope = true;
-      } else if (attr.name === "xmlns:xml" && attr.value.trim() === XML_NAMESPACE) {
-        // Standard XML namespace binding.
+    }
+
+    if (tag === "style") {
+      checkSafeSvgCss(element.textContent);
+    }
+
+    for (const attr of element.attrs) {
+      const rawName = attr.name;
+      const loweredName = rawName.toLowerCase();
+      const value = attr.value.trim();
+
+      if (rawName === "xmlns" || rawName.startsWith("xmlns:")) continue;
+
+      if (rawName.includes(":")) {
+        if (rawName === "xlink:href") {
+          if (!xlinkInScope) {
+            throw new InvalidUserCardRequest('The SVG uses "xlink:href" without binding xmlns:xlink.');
+          }
+        } else if (rawName !== "xml:space" && rawName !== "xml:lang") {
+          throw new InvalidUserCardRequest(`The SVG contains disallowed prefixed attribute "${rawName}".`);
+        }
+      }
+
+      if (loweredName.startsWith("on")) {
+        throw new InvalidUserCardRequest(`The SVG contains disallowed event handler "${rawName}".`);
+      }
+
+      if (loweredName === "style") {
+        checkSafeSvgCss(attr.value);
       } else {
-        throw new InvalidUserCardRequest(`The uploaded SVG contains disallowed namespace binding "${attr.name}".`);
-      }
-    }
-  }
-
-  if (tag === "style") {
-    checkSafeSvgCss(element.textContent);
-  }
-
-  for (const attr of element.attrs) {
-    const rawName = attr.name;
-    const loweredName = rawName.toLowerCase();
-    const value = attr.value.trim();
-
-    if (rawName === "xmlns" || rawName.startsWith("xmlns:")) continue;
-
-    if (rawName.includes(":")) {
-      if (rawName === "xlink:href") {
-        if (!xlinkInScope) {
-          throw new InvalidUserCardRequest('The uploaded SVG uses "xlink:href" without binding xmlns:xlink.');
+        if (IMAGE_SET_PATTERN.test(value)) {
+          throw new InvalidUserCardRequest(`The SVG contains disallowed image-set() in "${rawName}".`);
         }
-      } else if (rawName !== "xml:space" && rawName !== "xml:lang") {
-        throw new InvalidUserCardRequest(`The uploaded SVG contains disallowed prefixed attribute "${rawName}".`);
-      }
-    }
-
-    if (loweredName.startsWith("on")) {
-      throw new InvalidUserCardRequest(`The uploaded SVG contains disallowed event handler "${rawName}".`);
-    }
-
-    if (loweredName === "style") {
-      checkSafeSvgCss(attr.value);
-    } else {
-      if (IMAGE_SET_PATTERN.test(value)) {
-        throw new InvalidUserCardRequest(`The uploaded SVG contains disallowed image-set() in "${rawName}".`);
-      }
-      if (/\burl\s*\(/i.test(value)) {
-        if (!PRESENTATION_URL_ATTRS.has(loweredName)) {
-          throw new InvalidUserCardRequest(`The uploaded SVG contains disallowed url() in "${rawName}".`);
-        }
-        if (value.includes("\\")) {
-          throw new InvalidUserCardRequest(`The uploaded SVG contains disallowed backslash in "${rawName}".`);
-        }
-        checkSafeSvgCssUrls(value);
-      }
-    }
-
-    if (URL_ATTRS.has(loweredName)) {
-      if (tag === "image" && (loweredName === "href" || rawName === "xlink:href")) {
-        if (!SAFE_FRAGMENT_REF.test(value)) {
-          validateEmbeddedRasterDataUri(value);
-        }
-      } else if (!SAFE_FRAGMENT_REF.test(value)) {
-        throw new InvalidUserCardRequest(`The uploaded SVG contains disallowed URL in "${rawName}".`);
-      }
-    }
-
-    if (ANIMATION_SVG_TAGS.has(tag)) {
-      if (loweredName === "attributename") {
-        const targetAttr = value.toLowerCase();
-        if (targetAttr.includes(":") || URL_ATTRS.has(targetAttr) || targetAttr === "style" || targetAttr.startsWith("on")) {
-          throw new InvalidUserCardRequest(`The uploaded SVG animates disallowed attribute "${value}".`);
+        if (/\burl\s*\(/i.test(value)) {
+          if (!PRESENTATION_URL_ATTRS.has(loweredName)) {
+            throw new InvalidUserCardRequest(`The SVG contains disallowed url() in "${rawName}".`);
+          }
+          if (value.includes("\\")) {
+            throw new InvalidUserCardRequest(`The SVG contains disallowed backslash in "${rawName}".`);
+          }
+          checkSafeSvgCssUrls(value);
         }
       }
-      if (
-        (loweredName === "values" || loweredName === "from" || loweredName === "to" || loweredName === "by") &&
-        (value.includes("\\") || UNSAFE_SCHEME_PATTERN.test(value) || /\burl\s*\(/i.test(value) || IMAGE_SET_PATTERN.test(value))
-      ) {
-        throw new InvalidUserCardRequest("The uploaded SVG contains a disallowed animation value.");
+
+      if (URL_ATTRS.has(loweredName)) {
+        if (tag === "image" && (loweredName === "href" || rawName === "xlink:href")) {
+          if (!SAFE_FRAGMENT_REF.test(value)) {
+            validateEmbeddedRasterDataUri(value);
+          }
+        } else if (!SAFE_FRAGMENT_REF.test(value)) {
+          throw new InvalidUserCardRequest(`The SVG contains disallowed URL in "${rawName}".`);
+        }
+      }
+
+      if (ANIMATION_SVG_TAGS.has(tag)) {
+        if (loweredName === "attributename") {
+          const targetAttr = value.toLowerCase();
+          if (targetAttr.includes(":") || URL_ATTRS.has(targetAttr) || targetAttr === "style" || targetAttr.startsWith("on")) {
+            throw new InvalidUserCardRequest(`The SVG animates disallowed attribute "${value}".`);
+          }
+        }
+        if (
+          (loweredName === "values" || loweredName === "from" || loweredName === "to" || loweredName === "by") &&
+          (value.includes("\\") || UNSAFE_SCHEME_PATTERN.test(value) || /\burl\s*\(/i.test(value) || IMAGE_SET_PATTERN.test(value))
+        ) {
+          throw new InvalidUserCardRequest("The SVG contains a disallowed animation value.");
+        }
       }
     }
-  }
 
-  for (const child of element.children) {
-    validateSvgElement(child, xlinkInScope);
+    for (let index = element.children.length - 1; index >= 0; index--) {
+      stack.push({ element: element.children[index]!, inheritedXlink: xlinkInScope });
+    }
   }
 }
 
@@ -610,7 +661,7 @@ function validateSvgElement(element: XmlElement, inheritedXlink: boolean): void 
 function validateEmbeddedRasterDataUri(value: string): void {
   const match = EMBEDDED_RASTER_DATA_URI.exec(value);
   if (match === null) {
-    throw new InvalidUserCardRequest("The uploaded SVG <image> only allows local references or base64 PNG, JPEG, or WebP data URIs.");
+    throw new InvalidUserCardRequest("The SVG <image> only allows local references or base64 PNG, JPEG, or WebP data URIs.");
   }
   const mimeType = match[1]!.toLowerCase() as Exclude<UserCardImageMimeType, "image/svg+xml">;
   const { bytes } = decodeAndCheckBase64(match[2]!, MAX_USER_CARD_IMAGE_BYTES);
@@ -674,23 +725,23 @@ export function stripCssComments(css: string): StripCssCommentsResult {
 
 function checkSafeSvgCss(css: string): void {
   if (css.includes("\\")) {
-    throw new InvalidUserCardRequest("The uploaded SVG contains disallowed CSS escape sequences.");
+    throw new InvalidUserCardRequest("The SVG contains disallowed CSS escape sequences.");
   }
   const { stripped, unterminatedString, unclosedComment } = stripCssComments(css);
   if (unterminatedString) {
-    throw new InvalidUserCardRequest("The uploaded SVG contains an unterminated CSS string.");
+    throw new InvalidUserCardRequest("The SVG contains an unterminated CSS string.");
   }
   if (unclosedComment) {
-    throw new InvalidUserCardRequest("The uploaded SVG contains an unclosed CSS comment.");
+    throw new InvalidUserCardRequest("The SVG contains an unclosed CSS comment.");
   }
   if (/@import\b/i.test(stripped)) {
-    throw new InvalidUserCardRequest("The uploaded SVG contains disallowed CSS @import.");
+    throw new InvalidUserCardRequest("The SVG contains disallowed CSS @import.");
   }
   if (IMAGE_SET_PATTERN.test(stripped)) {
-    throw new InvalidUserCardRequest("The uploaded SVG contains disallowed CSS image-set().");
+    throw new InvalidUserCardRequest("The SVG contains disallowed CSS image-set().");
   }
   if (/\bexpression\s*\(/i.test(stripped) || /\bbehavior\s*:/i.test(stripped)) {
-    throw new InvalidUserCardRequest("The uploaded SVG contains disallowed CSS expressions.");
+    throw new InvalidUserCardRequest("The SVG contains disallowed CSS expressions.");
   }
   checkSafeSvgCssUrls(stripped);
 }
@@ -702,7 +753,7 @@ function checkSafeSvgCssUrls(text: string): void {
     const closed = /^\s*(?:"([^"]*)"|'([^']*)'|([^)\s]*))\s*\)/.exec(rest);
     const target = (closed?.[1] ?? closed?.[2] ?? closed?.[3])?.trim();
     if (target === undefined || !SAFE_FRAGMENT_REF.test(target)) {
-      throw new InvalidUserCardRequest("The uploaded SVG contains an external or disallowed CSS url().");
+      throw new InvalidUserCardRequest("The SVG contains an external or disallowed CSS url().");
     }
   }
 }

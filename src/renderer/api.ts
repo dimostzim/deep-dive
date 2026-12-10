@@ -20,6 +20,7 @@ import type {
   RemakeCardRequest,
   SendToEndRequest,
   Settings,
+  StartExportPinnedResponse,
   ThumbsDownRequest,
   WebSearchRequest,
 } from "../shared/api.ts";
@@ -135,6 +136,14 @@ export const exportPinned = (boardId: string, request: ExportPinnedRequest, sign
     body: JSON.stringify(request),
     ...(signal === undefined ? {} : { signal }),
   });
+export const startExportPinned = (boardId: string, request: ExportPinnedRequest) =>
+  requestJson<StartExportPinnedResponse>(`${boardPath(boardId)}/export-pinned`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...request, async: true }),
+  });
+export const dismissLastExport = (boardId: string) =>
+  requestJson<BoardReport>(`${boardPath(boardId)}/export-pinned/last`, { method: "DELETE" });
 export const startRun = (boardId: string) => requestJson<BoardReport>(`${boardPath(boardId)}/run`, { method: "POST" });
 export const stopRun = (boardId: string) => requestJson<BoardReport>(`${boardPath(boardId)}/run`, { method: "DELETE" });
 export const stopTargetedRun = (boardId: string, runId: string) =>

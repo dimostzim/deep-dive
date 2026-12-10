@@ -4,6 +4,7 @@ import { app, BrowserWindow, dialog, screen, shell } from "electron";
 import { lstat, mkdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { createAppAgentPrograms } from "../agent-programs/app-agent-program.ts";
 import { initializeDesktopPath } from "../server/platform.ts";
 import { listUvFolders, pinUvDownload } from "../server/python-environment.ts";
@@ -26,6 +27,8 @@ import {
 const WINDOW_BACKGROUNDS = { dark: "#1f2228", light: "#f5f1e8" };
 const CARD_CHECK_INTERVAL_MS = 500;
 const SERVER_CLOSE_TIMEOUT_MS = 5_000;
+/** Extension ID of Chromium's built-in PDF viewer frame inside Electron BrowserWindows with plugins enabled. */
+const CHROMIUM_PDF_VIEWER_EXTENSION_ID = "mhjfbmdgcfjbbpaeojofohoefgiehjai";
 
 let startupOptions: StartupOptions;
 try {
@@ -253,6 +256,11 @@ async function openWindow(): Promise<void> {
  * named in the address; the Mac's own PDF viewer cannot be told a page. Links in the source lead nowhere.
  */
 async function openSourcePage(filePath: string, page: number): Promise<void> {
+  const resolvedPath = await realpath(filePath).catch(() => path.resolve(filePath));
+  const allowedFilePathnames = new Set([
+    pathToFileURL(path.resolve(filePath)).pathname,
+    pathToFileURL(resolvedPath).pathname,
+  ]);
   const viewer = new BrowserWindow({
     width: 900,
     height: 1000,
@@ -260,8 +268,22 @@ async function openSourcePage(filePath: string, page: number): Promise<void> {
     ...(process.platform === "darwin" ? {} : { autoHideMenuBar: true, icon: path.join(app.getAppPath(), "dist", "icon.png") }),
     webPreferences: { plugins: true, contextIsolation: true, sandbox: true },
   });
+  viewer.webContents.setWebRTCIPHandlingPolicy("disable_non_proxied_udp");
   viewer.webContents.on("will-navigate", (event) => event.preventDefault());
-  viewer.webContents.on("will-frame-navigate", (event) => event.preventDefault());
+  viewer.webContents.on("will-frame-navigate", (event) => {
+    let allowed = false;
+    try {
+      const target = new URL(event.url);
+      if (target.protocol === "chrome-extension:" && target.host === CHROMIUM_PDF_VIEWER_EXTENSION_ID) {
+        allowed = true;
+      } else if (target.protocol === "file:" && target.host === "" && allowedFilePathnames.has(target.pathname)) {
+        allowed = true;
+      }
+    } catch {
+      allowed = false;
+    }
+    if (!allowed) event.preventDefault();
+  });
   viewer.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   await viewer.loadFile(filePath, { hash: `page=${page}` }).catch((error: unknown) => {
     viewer.destroy();

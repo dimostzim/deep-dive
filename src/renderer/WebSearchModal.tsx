@@ -106,15 +106,10 @@ export function WebSearchModal({
         aria-labelledby="web-search-modal-title"
       >
         <header className="add-card-header">
-          <div>
-            <h2 id="web-search-modal-title" className="web-search-modal-title">
-              <Globe size={15} strokeWidth={1.85} aria-hidden="true" />
-              <span>Find online</span>
-            </h2>
-            <p className="muted">
-              Search PubMed, bioRxiv, arXiv, GitHub, and public datasets for papers and resources not yet on this board.
-            </p>
-          </div>
+          <h2 id="web-search-modal-title" className="web-search-modal-title">
+            <Globe size={15} strokeWidth={1.85} aria-hidden="true" />
+            <span>Find online</span>
+          </h2>
           <button
             type="button"
             className="add-card-close"
@@ -129,8 +124,8 @@ export function WebSearchModal({
 
         <form className="add-card-form" onSubmit={submit} noValidate>
           <div className="add-card-field">
-            <label htmlFor="web-search-query-input">
-              Topic or query <span className="muted">(optional)</span>
+            <label htmlFor="web-search-query-input" className="visually-hidden">
+              Topic or query (optional)
             </label>
             <input
               ref={queryInputRef}
@@ -141,15 +136,10 @@ export function WebSearchModal({
                 setQuery(event.target.value);
                 if (error !== undefined) setError(undefined);
               }}
-              placeholder="e.g. miRNA target benchmarks, recent preprints, public datasets"
+              placeholder="Topic or query (optional)"
               maxLength={500}
               disabled={isSubmitting}
             />
-            <p className="web-search-hint muted">
-              {hasQuery
-                ? "Runs in the background alongside your board; new suggestions appear as cards when found."
-                : "Leave blank to search automatically from this board's current sources and interest profile."}
-            </p>
           </div>
 
           {error !== undefined && (
@@ -164,15 +154,13 @@ export function WebSearchModal({
             </button>
             <button type="submit" className="primary web-search-submit" disabled={isSubmitting}>
               {isSubmitting ? (
-                <Loader2 size={13} strokeWidth={2} className="spin" aria-hidden="true" />
+                <Loader2 size={14} strokeWidth={2} className="spin" aria-hidden="true" />
               ) : hasQuery ? (
-                <Search size={13} strokeWidth={2} aria-hidden="true" />
+                <Search size={14} strokeWidth={2} aria-hidden="true" />
               ) : (
-                <Sparkles size={13} strokeWidth={1.9} aria-hidden="true" />
+                <Sparkles size={14} strokeWidth={1.9} aria-hidden="true" />
               )}
-              <span>
-                {isSubmitting ? "Starting search…" : hasQuery ? "Search online" : "Find related papers & resources"}
-              </span>
+              <span>{isSubmitting ? "Searching…" : "Search"}</span>
             </button>
           </footer>
         </form>

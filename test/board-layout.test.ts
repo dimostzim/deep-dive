@@ -112,6 +112,23 @@ describe("pinboard board layout", () => {
     assert.ok(placements.get("unpinned")!.row >= placements.get("pin-wide-2")!.row);
   });
 
+  test("pinned cards use best-fit column-filling (pairing 2+2 and 3+1 instead of strict first-come-first-serve)", () => {
+    const cards: PinboardCardInput[] = [
+      { id: "pin-a", width: 2, rows: 20, pinned: true },
+      { id: "pin-b", width: 1, rows: 20, pinned: true },
+      { id: "pin-c", width: 3, rows: 20, pinned: true },
+      { id: "pin-d", width: 2, rows: 20, pinned: true },
+    ];
+    const placements = placeBoardCards(cards, 4);
+    assertNoOverlap(placements, 4);
+    // Row 1 starts with most recently pinned (pin-a, width 2) and pairs it with pin-d (width 2) to fill all 4 columns cleanly.
+    assert.deepEqual(placements.get("pin-a"), { column: 1, span: 2, row: 1, rowSpan: 20 });
+    assert.deepEqual(placements.get("pin-d"), { column: 3, span: 2, row: 1, rowSpan: 20 });
+    // Row 2 pairs pin-b (width 1) with pin-c (width 3) to fill all 4 columns cleanly with zero gaps.
+    assert.deepEqual(placements.get("pin-b"), { column: 1, span: 1, row: 21, rowSpan: 20 });
+    assert.deepEqual(placements.get("pin-c"), { column: 2, span: 3, row: 21, rowSpan: 20 });
+  });
+
   test("when a single width-2 card is pinned on row 1, unpinned cards fill the remaining columns of row 1", () => {
     const cards: PinboardCardInput[] = [
       { id: "pin-one", width: 2, rows: 30, pinned: true },

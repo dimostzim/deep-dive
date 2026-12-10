@@ -7,7 +7,7 @@ import { parse, type DefaultTreeAdapterTypes } from "parse5";
 import { findCardProblem, inspectCardHtml, type CardContext } from "../src/server/card-checker.ts";
 import { addCardBridge } from "../src/server/card-page.ts";
 import { buildStyledSvg, CARD_STYLE, LEGACY_CARD_STYLES, WONG_PALETTE } from "../src/server/figure-style.ts";
-import { stripCssComments } from "../src/server/user-card.ts";
+import { InvalidUserCardRequest, stripCssComments, validateAndNormalizeSvg } from "../src/server/user-card.ts";
 
 const PNG_DATA_URL =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
@@ -285,5 +285,90 @@ describe("card-checker hardening for user cards and computed/agent cards", () =>
 
     const badSuggestion = `<!doctype html><html><body><div class="figure"><svg viewBox="0 0 100 50"><script>alert(1)</script></svg></div><h1>Suggest</h1></body></html>`;
     assert.ok((await findCardProblem(makeContext(), inspectCardHtml(badSuggestion), suggestionRecord, "bad-suggestion")) !== undefined);
+  });
+
+  test("rejects deeply nested HTML (5,000+ divs) cleanly without throwing RangeError", async () => {
+    const deepDivs = `${"<div>".repeat(5_500)}<p>Deep</p>${"</div>".repeat(5_500)}`;
+    const deepAgentHtml = `<!doctype html><html><head><meta name="card-width" content="1"></head><body>${deepDivs}</body></html>`;
+    const agentCheck = inspectCardHtml(deepAgentHtml);
+    assert.match(agentCheck.cardSafetyProblem ?? "", /maximum nesting depth/i);
+    const agentProblem = await findCardProblem(makeContext(), agentCheck, insightRecord, "deep-insight");
+    assert.match(agentProblem ?? "", /maximum nesting depth/i);
+
+    const userCheck = inspectCardHtml(deepAgentHtml, { checkUserCard: true });
+    assert.match(userCheck.userCardProblem ?? "", /maximum nesting depth/i);
+    const userProblem = await findCardProblem(makeContext({ userCardIds: new Set(["deep-user"]) }), userCheck, userRecord, "deep-user");
+    assert.match(userProblem ?? "", /maximum nesting depth/i);
+
+    // Deeply nested <template> fragments are also caught without stack overflow.
+    const deepTemplates = `${"<template>".repeat(600)}<p>Deep</p>${"</template>".repeat(600)}`;
+    const deepTemplateHtml = `<!doctype html><html><body>${deepTemplates}</body></html>`;
+    assert.match(inspectCardHtml(deepTemplateHtml).cardSafetyProblem ?? "", /maximum nesting depth/i);
+    assert.match(inspectCardHtml(deepTemplateHtml, { checkUserCard: true }).userCardProblem ?? "", /maximum nesting depth/i);
+  });
+
+  test("walks <template> .content fragments (including declarative shadow roots) to reject hidden scripts, event handlers, and unsafe CSS", async () => {
+    const validSvg = buildStyledSvg(
+      1,
+      200,
+      "Valid plot",
+      `<rect x="20" y="20" width="40" height="80" fill="${WONG_PALETTE.blue}"/><text x="20" y="120">Strain A</text>`,
+    );
+
+    const shadowPayloads: [string, string][] = [
+      [
+        "declarative shadow root with <script>",
+        `<template shadowrootmode="open"><script>alert(1)</script></template>`,
+      ],
+      [
+        "declarative shadow root with closed mode and inline onerror",
+        `<template shadowrootmode="closed"><img src="x" onerror="alert(1)"></template>`,
+      ],
+      [
+        "nested <template> with <svg><script>",
+        `<template><template shadowrootmode="open"><svg><script>alert(1)</script></svg></template></template>`,
+      ],
+    ];
+
+    for (const [label, snippet] of shadowPayloads) {
+      const agentHtml = `<!doctype html><html><head><meta name="card-width" content="1"><style>${CARD_STYLE}</style></head><body><div class="figure">${validSvg}</div><div>${snippet}</div><h1>Title</h1></body></html>`;
+      const agentProblem = await findCardProblem(makeContext(), inspectCardHtml(agentHtml), computedRecord, "shadow-computed");
+      assert.ok(agentProblem !== undefined, `expected agent card to reject ${label}`);
+
+      const userHtml = `<!doctype html><html><body><div>${snippet}</div><h1>User Note</h1></body></html>`;
+      const userProblem = await findCardProblem(
+        makeContext({ userCardIds: new Set(["shadow-user"]) }),
+        inspectCardHtml(userHtml, { checkUserCard: true }),
+        userRecord,
+        "shadow-user",
+      );
+      assert.ok(userProblem !== undefined, `expected user card to reject ${label}`);
+    }
+
+    // Declarative shadow root hiding external CSS url() is also rejected in user cards.
+    const shadowCssUserHtml = `<!doctype html><html><body><div><template shadowrootmode="open"><style>div{background:url(https://evil.example/track.png)}</style></template></div><h1>Note</h1></body></html>`;
+    const shadowCssProblem = await findCardProblem(
+      makeContext({ userCardIds: new Set(["shadow-css-user"]) }),
+      inspectCardHtml(shadowCssUserHtml, { checkUserCard: true }),
+      userRecord,
+      "shadow-css-user",
+    );
+    assert.ok(shadowCssProblem !== undefined, "expected user card to reject external CSS inside declarative shadow root");
+  });
+
+  test("validateAndNormalizeSvg rejects ISO-2022-JP, non-UTF-8 declarations, ESC bytes, and deeply nested SVGs", () => {
+    const iso2022Jp = Buffer.from(
+      '<?xml version="1.0" encoding="ISO-2022-JP"?><svg xmlns="http://www.w3.org/2000/svg">\x1b$B<!--\x1b(B<script>alert(1)</script>--></svg>',
+      "utf8",
+    );
+    assert.throws(() => validateAndNormalizeSvg(iso2022Jp), InvalidUserCardRequest);
+    assert.throws(
+      () => validateAndNormalizeSvg(Buffer.from('<?xml version="1.0" encoding="Shift_JIS"?><svg xmlns="http://www.w3.org/2000/svg"/>', "utf8")),
+      InvalidUserCardRequest,
+    );
+    assert.throws(
+      () => validateAndNormalizeSvg(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg">${"<g>".repeat(400)}${"</g>".repeat(400)}</svg>`, "utf8")),
+      InvalidUserCardRequest,
+    );
   });
 });

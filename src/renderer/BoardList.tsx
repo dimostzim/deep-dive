@@ -91,8 +91,8 @@ export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void })
         >
           {sourcePaths.length === 0 ? (
             <div className="drop-zone-empty">
-              <FileUp size={18} strokeWidth={1.6} aria-hidden="true" />
-              <span className="muted">Drop papers and data files here</span>
+              <FileUp size={17} strokeWidth={1.6} aria-hidden="true" />
+              <span className="muted">Drop files</span>
             </div>
           ) : (
             <ul className="file-chips">
@@ -110,14 +110,14 @@ export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void })
             </ul>
           )}
           <button type="button" className="upload" onClick={chooseFiles}>
-            <Upload size={12} strokeWidth={1.9} aria-hidden="true" />
-            <span>Upload files</span>
+            <Upload size={13} strokeWidth={1.9} aria-hidden="true" />
+            <span>Add files</span>
           </button>
         </div>
         <input
           value={interestLine}
           onChange={(event) => setInterestLine(event.target.value)}
-          placeholder="What are you looking for? (optional)"
+          placeholder="Focus (optional)"
           aria-label="What are you looking for? (optional)"
         />
         {error !== undefined && <p className="error">{error}</p>}

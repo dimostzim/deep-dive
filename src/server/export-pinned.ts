@@ -1,8 +1,9 @@
 // Exports pinned cards of a board into a clean, self-contained, reproducible repository and scientific report.
 
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, mkdtemp, open, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -38,6 +39,7 @@ const execFileAsync = promisify(execFile);
 const MAX_TITLE_LENGTH = 500;
 const MAX_NOTES_LENGTH = 100_000;
 const MAX_CARD_FILE_BYTES = 32 * 1024 * 1024;
+const MAX_EXPORT_STEM_LENGTH = 80;
 const GIT_TIMEOUT_MS = 30_000;
 const INITIAL_COMMIT_MESSAGE = "initial export of pinned deep dive cards";
 const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
@@ -46,6 +48,207 @@ const SAFE_VERSION_VALUE = /^[A-Za-z0-9._+-]+$/;
 const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
 const XML_HEADER = '<?xml version="1.0" encoding="UTF-8"?>\n';
 const MACOS_ROOT_SYMLINK_SEGMENTS = new Set(["var", "tmp", "etc"]);
+/**
+ * Script stems reserved so exported card scripts can never collide with run_all.py, figure_style.py,
+ * or shadow Python standard library modules when PYTHONPATH=scripts is set.
+ */
+const RESERVED_SCRIPT_STEMS: ReadonlySet<string> = new Set([
+  "run_all",
+  FIGURE_STYLE_MODULE.toLowerCase(),
+  "abc",
+  "antigravity",
+  "argparse",
+  "array",
+  "ast",
+  "asyncio",
+  "atexit",
+  "base64",
+  "bdb",
+  "binascii",
+  "bisect",
+  "builtins",
+  "bz2",
+  "calendar",
+  "cmath",
+  "cmd",
+  "code",
+  "codecs",
+  "codeop",
+  "collections",
+  "colorsys",
+  "compileall",
+  "concurrent",
+  "configparser",
+  "contextlib",
+  "contextvars",
+  "copy",
+  "copyreg",
+  "cprofile",
+  "csv",
+  "ctypes",
+  "curses",
+  "dataclasses",
+  "datetime",
+  "dbm",
+  "decimal",
+  "difflib",
+  "dis",
+  "doctest",
+  "email",
+  "encodings",
+  "ensurepip",
+  "enum",
+  "errno",
+  "faulthandler",
+  "fcntl",
+  "filecmp",
+  "fileinput",
+  "fnmatch",
+  "fractions",
+  "ftplib",
+  "functools",
+  "gc",
+  "genericpath",
+  "getopt",
+  "getpass",
+  "gettext",
+  "glob",
+  "graphlib",
+  "grp",
+  "gzip",
+  "hashlib",
+  "heapq",
+  "hmac",
+  "html",
+  "http",
+  "idlelib",
+  "imaplib",
+  "importlib",
+  "inspect",
+  "io",
+  "ipaddress",
+  "itertools",
+  "json",
+  "keyword",
+  "linecache",
+  "locale",
+  "logging",
+  "lzma",
+  "mailbox",
+  "marshal",
+  "math",
+  "mimetypes",
+  "mmap",
+  "modulefinder",
+  "msvcrt",
+  "multiprocessing",
+  "netrc",
+  "nt",
+  "ntpath",
+  "nturl2path",
+  "numbers",
+  "opcode",
+  "operator",
+  "optparse",
+  "os",
+  "pathlib",
+  "pdb",
+  "pickle",
+  "pickletools",
+  "pkgutil",
+  "platform",
+  "plistlib",
+  "poplib",
+  "posix",
+  "posixpath",
+  "pprint",
+  "profile",
+  "pstats",
+  "pty",
+  "pwd",
+  "py_compile",
+  "pyclbr",
+  "pydoc",
+  "pydoc_data",
+  "pyexpat",
+  "queue",
+  "quopri",
+  "random",
+  "re",
+  "readline",
+  "reprlib",
+  "resource",
+  "rlcompleter",
+  "runpy",
+  "sched",
+  "secrets",
+  "select",
+  "selectors",
+  "shelve",
+  "shlex",
+  "shutil",
+  "signal",
+  "site",
+  "smtplib",
+  "socket",
+  "socketserver",
+  "sqlite3",
+  "sre_compile",
+  "sre_constants",
+  "sre_parse",
+  "ssl",
+  "stat",
+  "statistics",
+  "string",
+  "stringprep",
+  "struct",
+  "subprocess",
+  "symtable",
+  "sys",
+  "sysconfig",
+  "syslog",
+  "tabnanny",
+  "tarfile",
+  "tempfile",
+  "termios",
+  "test",
+  "textwrap",
+  "this",
+  "threading",
+  "time",
+  "timeit",
+  "tkinter",
+  "token",
+  "tokenize",
+  "tomllib",
+  "trace",
+  "traceback",
+  "tracemalloc",
+  "tty",
+  "turtle",
+  "turtledemo",
+  "types",
+  "typing",
+  "unicodedata",
+  "unittest",
+  "urllib",
+  "uuid",
+  "venv",
+  "warnings",
+  "wave",
+  "weakref",
+  "webbrowser",
+  "winreg",
+  "winsound",
+  "wsgiref",
+  "xml",
+  "xmlrpc",
+  "zipapp",
+  "zipfile",
+  "zipimport",
+  "zlib",
+  "zoneinfo",
+]);
 
 const MIME_TO_EXTENSION: Readonly<Record<string, { ext: string; canonicalMime: UserCardImageMimeType }>> = {
   "image/png": { ext: "png", canonicalMime: "image/png" },
@@ -61,6 +264,8 @@ export class ExportAbortedError extends Error {}
 export interface ExportPinnedOptions {
   boardId: string;
   boardFolder: string;
+  /** Optional parent boards folder to refuse as an export destination (defaults to boardFolder's parent when its basename matches boardId). */
+  boardsFolder?: string;
   boardReport: BoardReport;
   appDataFolder: string;
   request: ExportPinnedRequest;
@@ -154,14 +359,23 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
   const initGit = request.initGit ?? true;
   const synthesizeReport = request.synthesizeReport ?? false;
 
-  const realDest = await validateDestinationFolder(request.destinationFolder, [boardFolder, appDataFolder]);
+  const forbiddenFolders = [boardFolder, appDataFolder];
+  if (options.boardsFolder !== undefined) {
+    forbiddenFolders.push(options.boardsFolder);
+  } else {
+    const resolvedBoard = path.resolve(boardFolder);
+    if (path.basename(resolvedBoard) === boardId) {
+      forbiddenFolders.push(path.dirname(resolvedBoard));
+    }
+  }
+  const realDest = await validateDestinationFolder(request.destinationFolder, forbiddenFolders);
   const boardMetadata = await readConfinedBoardMetadata(boardFolder, boardReport.name);
   const interestProfile = await readConfinedOptionalText(boardFolder, INTEREST_PROFILE_FILE);
   const sourceIndex = await indexConfinedSources(boardFolder);
 
   const preparedCards: PreparedPinnedCard[] = [];
   const referencedSourceNames = new Set<string>();
-  const usedScriptStems = new Set<string>(["run_all", FIGURE_STYLE_MODULE.toLowerCase()]);
+  const usedScriptStems = new Set<string>(RESERVED_SCRIPT_STEMS);
   const usedFigureNames = new Set<string>();
 
   for (const view of pinnedViews) {
@@ -223,15 +437,16 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
   }
 
   const slug = makeExportSlug(title);
-  const exportFolder = await createUniqueExportFolder(realDest, slug);
+  const stagingDir = await createPrivateExportStagingDir(appDataFolder);
+  let exportFolder: string | undefined;
 
   try {
-    const sourcesDir = path.join(exportFolder, "sources");
-    const scriptsDir = path.join(exportFolder, "scripts");
-    const figuresDir = path.join(exportFolder, "figures");
+    const sourcesDir = path.join(stagingDir, "sources");
+    const scriptsDir = path.join(stagingDir, "scripts");
+    const figuresDir = path.join(stagingDir, "figures");
     await Promise.all([mkdir(sourcesDir), mkdir(scriptsDir), mkdir(figuresDir)]);
 
-    // Copy only source files referenced by pinned cards, using O_NOFOLLOW at open time.
+    // Copy only source files referenced by pinned cards, using O_NOFOLLOW | O_NONBLOCK and nlink === 1.
     for (const sourceName of exportedSources) {
       await copyConfinedBoardFile(boardFolder, `${SOURCES_FOLDER}/${sourceName}`, path.join(sourcesDir, sourceName));
     }
@@ -240,7 +455,7 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
     const allFigurePaths: string[] = [];
     for (const card of preparedCards) {
       for (const figure of card.figures) {
-        await writeExclusiveFile(path.join(exportFolder, figure.relativePath), figure.bytes);
+        await writeExclusiveFile(path.join(stagingDir, figure.relativePath), figure.bytes);
         allFigurePaths.push(figure.relativePath);
       }
     }
@@ -248,32 +463,28 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
     // Write computed card scripts, figure_style.py (when any computed card is exported), and run_all.py.
     const exportedScripts: string[] = [];
     for (const card of computedCards) {
-      await writeExclusiveFile(path.join(exportFolder, card.scriptPath!), card.scriptContent!, 0o644);
+      await writeExclusiveFile(path.join(stagingDir, card.scriptPath!), card.scriptContent!, 0o644);
       exportedScripts.push(card.scriptPath!);
     }
     if (computedCards.length > 0) {
       const styleScriptRel = `scripts/${FIGURE_STYLE_MODULE}.py`;
-      await writeExclusiveFile(path.join(exportFolder, styleScriptRel), createFigureStylePythonModule(), 0o644);
+      await writeExclusiveFile(path.join(stagingDir, styleScriptRel), createFigureStylePythonModule(), 0o644);
       exportedScripts.push(styleScriptRel);
     }
     const runAllRel = "scripts/run_all.py";
     await writeExclusiveFile(
-      path.join(exportFolder, runAllRel),
+      path.join(stagingDir, runAllRel),
       buildRunAllScript(computedCards.map((card) => path.basename(card.scriptPath!))),
       0o755,
     );
     exportedScripts.push(runAllRel);
 
-    await writeExclusiveFile(path.join(exportFolder, "requirements.txt"), buildRequirementsTxt(mergedPackages));
-    await writeExclusiveFile(path.join(exportFolder, "pyproject.toml"), buildPyprojectToml(slug, title, mergedPackages));
-    await writeExclusiveFile(path.join(exportFolder, ".gitignore"), ".venv/\n__pycache__/\n*.pyc\n.DS_Store\nwork/\ncards/\n");
-
-    const readmePath = path.join(exportFolder, "README.md");
-    const reportPath = path.join(exportFolder, "REPORT.md");
-    const manifestPath = path.join(exportFolder, "manifest.json");
+    await writeExclusiveFile(path.join(stagingDir, "requirements.txt"), buildRequirementsTxt(mergedPackages));
+    await writeExclusiveFile(path.join(stagingDir, "pyproject.toml"), buildPyprojectToml(slug, title, mergedPackages));
+    await writeExclusiveFile(path.join(stagingDir, ".gitignore"), ".venv/\n__pycache__/\n*.pyc\n.DS_Store\nwork/\ncards/\n");
 
     await writeExclusiveFile(
-      readmePath,
+      path.join(stagingDir, "README.md"),
       buildReadmeMarkdown({
         title,
         boardName: boardMetadata.name,
@@ -288,7 +499,7 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
     );
 
     await writeExclusiveFile(
-      reportPath,
+      path.join(stagingDir, "REPORT.md"),
       buildReportMarkdown({
         title,
         boardName: boardMetadata.name,
@@ -335,15 +546,24 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
       packageConflicts: mergedPackages.conflicts,
       skippedPackages: mergedPackages.skippedPackages,
     };
-    await writeExclusiveFile(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+    await writeExclusiveFile(path.join(stagingDir, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
 
     let gitInitialized = false;
     let gitWarning: string | undefined;
     if (initGit) {
-      const gitResult = await initializeGitRepository(exportFolder, gitEnv);
+      const gitResult = await initializeGitRepository(stagingDir, gitEnv);
       gitInitialized = gitResult.initialized;
       gitWarning = gitResult.warning;
     }
+
+    if (signal?.aborted) {
+      throw new ExportAbortedError("Export was cancelled before completing.");
+    }
+
+    exportFolder = await publishStagedExportFolder(stagingDir, realDest, slug);
+    const readmePath = path.join(exportFolder, "README.md");
+    const reportPath = path.join(exportFolder, "REPORT.md");
+    const manifestPath = path.join(exportFolder, "manifest.json");
 
     if (signal?.aborted) {
       throw new ExportAbortedError("Export was cancelled before completing.");
@@ -380,8 +600,12 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
       warnings,
     };
   } catch (error) {
-    await rm(exportFolder, { recursive: true, force: true }).catch(() => {});
+    if (exportFolder !== undefined) {
+      await rm(exportFolder, { recursive: true, force: true }).catch(() => {});
+    }
     throw error;
+  } finally {
+    await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
   }
 }
 
@@ -448,7 +672,7 @@ async function validateDestinationFolder(rawDestination: string, forbiddenFolder
     const realForbidden = await realpath(forbidden).catch(() => path.resolve(forbidden));
     if (isSameOrInside(realDest, realForbidden)) {
       throw new InvalidExportRequest(
-        "The destination folder cannot be inside the board folder or the Deep Dive app data folder.",
+        "The destination folder cannot be inside the boards folder or the Deep Dive app data folder.",
       );
     }
   }
@@ -460,7 +684,57 @@ function isSameOrInside(candidate: string, parent: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
-async function createUniqueExportFolder(realDest: string, slug: string): Promise<string> {
+async function createPrivateExportStagingDir(appDataFolder: string): Promise<string> {
+  const realAppData = await realpath(appDataFolder).catch(() => path.resolve(appDataFolder));
+  const stagingRoot = path.join(realAppData, "export-staging");
+  await mkdir(stagingRoot, { recursive: true, mode: 0o700 });
+  const rootStats = await lstat(stagingRoot);
+  if (rootStats.isSymbolicLink() || !rootStats.isDirectory()) {
+    throw new InvalidExportRequest("The private export staging folder is not a real directory.");
+  }
+  const stagingDir = await mkdtemp(path.join(stagingRoot, "export-"));
+  await chmod(stagingDir, 0o700);
+  return stagingDir;
+}
+
+async function publishStagedExportFolder(stagingDir: string, realDest: string, slug: string): Promise<string> {
+  const destStats = await lstat(realDest).catch(() => undefined);
+  if (destStats === undefined || destStats.isSymbolicLink() || !destStats.isDirectory() || (await realpath(realDest).catch(() => undefined)) !== realDest) {
+    throw new InvalidExportRequest("The destination folder changed unexpectedly before publishing the export.");
+  }
+
+  for (let suffix = 1; ; suffix++) {
+    const folderName = suffix === 1 ? slug : `${slug}-${suffix}`;
+    const candidate = path.join(realDest, folderName);
+    const existing = await lstat(candidate).catch((error: unknown) => {
+      if (hasErrorCode(error, "ENOENT")) return undefined;
+      throw error;
+    });
+    if (existing !== undefined) continue;
+
+    try {
+      await rename(stagingDir, candidate);
+      await chmod(candidate, 0o755);
+      const stats = await lstat(candidate);
+      if (stats.isSymbolicLink() || !stats.isDirectory() || (await realpath(candidate)) !== candidate) {
+        throw new InvalidExportRequest("The destination folder changed unexpectedly while publishing the export.");
+      }
+      return candidate;
+    } catch (error) {
+      if (hasErrorCode(error, "EEXIST", "ENOTEMPTY", "ENOTDIR")) continue;
+      if (hasErrorCode(error, "EXDEV")) {
+        return await copyStagedDirectoryToDestination(stagingDir, realDest, slug);
+      }
+      if (hasErrorCode(error, "EACCES", "EPERM", "EROFS")) {
+        throw new InvalidExportRequest("Cannot create the export folder in the selected destination (permission denied or read-only).");
+      }
+      throw error;
+    }
+  }
+}
+
+async function copyStagedDirectoryToDestination(stagingDir: string, realDest: string, slug: string): Promise<string> {
+  let targetFolder: string | undefined;
   for (let suffix = 1; ; suffix++) {
     const folderName = suffix === 1 ? slug : `${slug}-${suffix}`;
     const candidate = path.join(realDest, folderName);
@@ -470,7 +744,8 @@ async function createUniqueExportFolder(realDest: string, slug: string): Promise
       if (stats.isSymbolicLink() || !stats.isDirectory() || (await realpath(candidate)) !== candidate) {
         throw new InvalidExportRequest("The destination folder changed unexpectedly while creating the export.");
       }
-      return candidate;
+      targetFolder = candidate;
+      break;
     } catch (error) {
       if (hasErrorCode(error, "EEXIST")) continue;
       if (hasErrorCode(error, "EACCES", "EPERM", "EROFS")) {
@@ -478,6 +753,53 @@ async function createUniqueExportFolder(realDest: string, slug: string): Promise
       }
       throw error;
     }
+  }
+
+  try {
+    const stack: { src: string; dst: string }[] = [{ src: stagingDir, dst: targetFolder }];
+    while (stack.length > 0) {
+      const { src, dst } = stack.pop()!;
+      for (const entry of await readdir(src, { withFileTypes: true })) {
+        const srcEntry = path.join(src, entry.name);
+        const dstEntry = path.join(dst, entry.name);
+        const entryStats = await lstat(srcEntry);
+        if (entryStats.isSymbolicLink()) {
+          throw new InvalidExportRequest("Refused to publish symbolic link from export staging.");
+        }
+        if (entryStats.isDirectory()) {
+          await mkdir(dstEntry, entryStats.mode & 0o777);
+          const createdDir = await lstat(dstEntry);
+          if (createdDir.isSymbolicLink() || !createdDir.isDirectory()) {
+            throw new InvalidExportRequest("The export folder changed unexpectedly while copying.");
+          }
+          stack.push({ src: srcEntry, dst: dstEntry });
+        } else if (entryStats.isFile()) {
+          await copySingleFileExclusive(srcEntry, dstEntry, entryStats.mode & 0o777);
+        }
+      }
+    }
+    return targetFolder;
+  } catch (error) {
+    await rm(targetFolder, { recursive: true, force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+async function copySingleFileExclusive(srcPath: string, dstPath: string, mode: number): Promise<void> {
+  let srcHandle: Awaited<ReturnType<typeof open>> | undefined;
+  let dstHandle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    srcHandle = await open(srcPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    dstHandle = await open(dstPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, mode);
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    for (;;) {
+      const { bytesRead } = await srcHandle.read(buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      await dstHandle.write(buffer, 0, bytesRead);
+    }
+  } finally {
+    await srcHandle?.close().catch(() => {});
+    await dstHandle?.close().catch(() => {});
   }
 }
 
@@ -502,8 +824,8 @@ async function readConfinedOptionalText(boardFolder: string, relativePath: strin
     throw error;
   });
   if (stats === undefined) return "";
-  if (stats.isSymbolicLink() || !stats.isFile()) {
-    throw new InvalidExportRequest(`Refused to read "${relativePath}": expected a regular file inside the board folder.`);
+  if (stats.isSymbolicLink() || !stats.isFile() || stats.nlink !== 1) {
+    throw new InvalidExportRequest(`Refused to read "${relativePath}": expected a single-linked regular file inside the board folder.`);
   }
   return (await readConfinedTextFile(boardFolder, relativePath)).replace(/\r\n?/g, "\n").trim();
 }
@@ -519,19 +841,35 @@ async function readConfinedTextFile(
   }
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
-    handle = await open(verified, constants.O_RDONLY | constants.O_NOFOLLOW);
+    handle = await open(verified, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const stats = await handle.stat();
     if (!stats.isFile()) {
       throw new InvalidExportRequest(`Refused to read "${relativePath}": not a regular file.`);
     }
+    if (stats.nlink !== 1) {
+      throw new InvalidExportRequest(`Refused to read "${relativePath}": hard-linked files are not allowed.`);
+    }
     if (stats.size > MAX_CARD_FILE_BYTES) {
       throw new InvalidExportRequest(`"${relativePath}" exceeds the maximum readable file size.`);
     }
-    return await handle.readFile("utf8");
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    const chunkSize = Math.min(64 * 1024, Math.max(4096, stats.size + 1));
+    for (;;) {
+      const buffer = Buffer.allocUnsafe(chunkSize);
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      totalBytes += bytesRead;
+      if (totalBytes > MAX_CARD_FILE_BYTES) {
+        throw new InvalidExportRequest(`"${relativePath}" exceeds the maximum readable file size.`);
+      }
+      chunks.push(bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead));
+    }
+    return Buffer.concat(chunks, totalBytes).toString("utf8");
   } catch (error) {
     if (error instanceof InvalidExportRequest) throw error;
-    if (hasErrorCode(error, "ELOOP", "ENOENT", "ENOTDIR")) {
-      throw new InvalidExportRequest(`Refused to read "${relativePath}": file is missing or symlinked.`);
+    if (hasErrorCode(error, "ELOOP", "ENOENT", "ENOTDIR", "EISDIR", "ENXIO", "EAGAIN")) {
+      throw new InvalidExportRequest(`Refused to read "${relativePath}": file is missing, symlinked, or not a regular file.`);
     }
     throw error;
   } finally {
@@ -600,10 +938,13 @@ async function copyConfinedBoardFile(boardFolder: string, relativePath: string, 
   let srcHandle: Awaited<ReturnType<typeof open>> | undefined;
   let dstHandle: Awaited<ReturnType<typeof open>> | undefined;
   try {
-    srcHandle = await open(verified, constants.O_RDONLY | constants.O_NOFOLLOW);
+    srcHandle = await open(verified, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const stats = await srcHandle.stat();
     if (!stats.isFile()) {
       throw new InvalidExportRequest(`Refused to copy "${relativePath}": not a regular file.`);
+    }
+    if (stats.nlink !== 1) {
+      throw new InvalidExportRequest(`Refused to copy "${relativePath}": hard-linked files are not allowed.`);
     }
     dstHandle = await open(destinationPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o644);
     const buffer = Buffer.allocUnsafe(64 * 1024);
@@ -614,6 +955,12 @@ async function copyConfinedBoardFile(boardFolder: string, relativePath: string, 
       await dstHandle.write(buffer, 0, bytesRead);
       offset += bytesRead;
     }
+  } catch (error) {
+    if (error instanceof InvalidExportRequest) throw error;
+    if (hasErrorCode(error, "ELOOP", "ENOENT", "ENOTDIR", "EISDIR", "ENXIO", "EAGAIN")) {
+      throw new InvalidExportRequest(`Refused to copy "${relativePath}": file is missing, symlinked, or not a regular file.`);
+    }
+    throw error;
   } finally {
     await srcHandle?.close().catch(() => {});
     await dstHandle?.close().catch(() => {});
@@ -622,6 +969,15 @@ async function copyConfinedBoardFile(boardFolder: string, relativePath: string, 
 
 async function writeExclusiveFile(filePath: string, content: string | Buffer, mode = 0o644): Promise<void> {
   await writeFile(filePath, content, { flag: "wx", mode });
+}
+
+/** Bounds an exported script or figure filename stem to MAX_EXPORT_STEM_LENGTH with a deterministic hash suffix when truncated. */
+function capFileStem(rawStem: string, maxLength = MAX_EXPORT_STEM_LENGTH): string {
+  if (rawStem.length <= maxLength) return rawStem;
+  const hash = createHash("sha256").update(rawStem).digest("hex").slice(0, 8);
+  const prefixLen = Math.max(1, maxLength - hash.length - 1);
+  const prefix = rawStem.slice(0, prefixLen).replace(/[-_]+$/, "") || rawStem.slice(0, prefixLen);
+  return `${prefix}-${hash}`;
 }
 
 function allocateUniqueFileStem(desiredStem: string, usedLower: Set<string>): string {
@@ -712,7 +1068,7 @@ async function preparePinnedCard(
   let scriptPath: string | undefined;
   let scriptContent: string | undefined;
   if (fields.kind === "computed" && fields.code !== undefined) {
-    const scriptStem = allocateUniqueFileStem(view.id, usedScriptStems);
+    const scriptStem = allocateUniqueFileStem(capFileStem(view.id), usedScriptStems);
     const scriptFileName = `${scriptStem}.py`;
     scriptPath = `scripts/${scriptFileName}`;
     scriptContent = buildStandalonePythonScript(view.id, scriptFileName, title, cardSources, fields.code);
@@ -797,8 +1153,9 @@ function extractFiguresFromBody(
         omittedFigures.push({ cardId, reason: checked.reason });
       }
     }
+    const baseStem = capFileStem(cardId);
     const figures = validSvgs.map((bytes, index) => {
-      const desiredStem = validSvgs.length === 1 ? cardId : `${cardId}-${index + 1}`;
+      const desiredStem = validSvgs.length === 1 ? baseStem : `${baseStem}-${index + 1}`;
       const fileName = allocateUniqueFigureFileName(desiredStem, "svg", usedFigureNames);
       return {
         relativePath: `figures/${fileName}`,
@@ -821,8 +1178,9 @@ function extractFiguresFromBody(
       decodedImages.push(decoded);
     }
   }
+  const baseStem = capFileStem(cardId);
   const figures = decodedImages.map((image, index) => {
-    const desiredStem = decodedImages.length === 1 ? cardId : `${cardId}-${index + 1}`;
+    const desiredStem = decodedImages.length === 1 ? baseStem : `${baseStem}-${index + 1}`;
     const fileName = allocateUniqueFigureFileName(desiredStem, image.ext, usedFigureNames);
     return {
       relativePath: `figures/${fileName}`,
@@ -903,27 +1261,42 @@ function decodeStrictBase64(rawBase64: string, cardId: string): Buffer {
 /** Serializes a parse5 `<svg>` element node into clean, well-formed standalone XML with `xmlns`. */
 function serializeSvgNodeToXml(svgEl: DefaultTreeAdapterTypes.Element): string {
   let needsXlinkNamespace = false;
-  const inspectForXlink = (node: DefaultTreeAdapterTypes.Node): void => {
+  const inspectStack: DefaultTreeAdapterTypes.Node[] = [svgEl];
+  while (inspectStack.length > 0) {
+    const node = inspectStack.pop()!;
     if ("attrs" in node && Array.isArray(node.attrs)) {
       for (const attr of node.attrs) {
         if (attr.prefix === "xlink" || attr.name === "xlink:href") needsXlinkNamespace = true;
       }
     }
     if ("childNodes" in node && Array.isArray(node.childNodes)) {
-      for (const child of node.childNodes) inspectForXlink(child);
+      for (let index = node.childNodes.length - 1; index >= 0; index--) {
+        inspectStack.push(node.childNodes[index]!);
+      }
     }
-  };
-  inspectForXlink(svgEl);
+  }
 
-  const renderNode = (node: DefaultTreeAdapterTypes.Node, isRoot: boolean): string => {
+  const parts: string[] = [];
+  const renderStack: ({ kind: "node"; node: DefaultTreeAdapterTypes.Node; isRoot: boolean } | { kind: "close"; tag: string })[] = [
+    { kind: "node", node: svgEl, isRoot: true },
+  ];
+  while (renderStack.length > 0) {
+    const item = renderStack.pop()!;
+    if (item.kind === "close") {
+      parts.push(`</${item.tag}>`);
+      continue;
+    }
+    const { node, isRoot } = item;
     if (node.nodeName === "#text") {
-      return escapeXmlText((node as DefaultTreeAdapterTypes.TextNode).value);
+      parts.push(escapeXmlText((node as DefaultTreeAdapterTypes.TextNode).value));
+      continue;
     }
     if (node.nodeName === "#comment") {
       const comment = (node as DefaultTreeAdapterTypes.CommentNode).data.replace(/--+/g, "-").replace(/-+$/, "");
-      return `<!--${comment}-->`;
+      parts.push(`<!--${comment}-->`);
+      continue;
     }
-    if (!("tagName" in node)) return "";
+    if (!("tagName" in node)) continue;
     const element = node as DefaultTreeAdapterTypes.Element;
     const tag = element.tagName;
     const attrs = [...element.attrs];
@@ -942,13 +1315,17 @@ function serializeSvgNodeToXml(svgEl: DefaultTreeAdapterTypes.Element): string {
       })
       .join("");
     if (element.childNodes.length === 0) {
-      return `<${tag}${attrText}/>`;
+      parts.push(`<${tag}${attrText}/>`);
+      continue;
     }
-    const children = element.childNodes.map((child) => renderNode(child, false)).join("");
-    return `<${tag}${attrText}>${children}</${tag}>`;
-  };
+    parts.push(`<${tag}${attrText}>`);
+    renderStack.push({ kind: "close", tag });
+    for (let index = element.childNodes.length - 1; index >= 0; index--) {
+      renderStack.push({ kind: "node", node: element.childNodes[index]!, isRoot: false });
+    }
+  }
 
-  return renderNode(svgEl, true);
+  return parts.join("");
 }
 
 function escapeXmlText(text: string): string {
@@ -985,28 +1362,41 @@ function findFirstDescendant(
   root: DefaultTreeAdapterTypes.ParentNode,
   tagName: string,
 ): DefaultTreeAdapterTypes.Element | undefined {
-  for (const child of root.childNodes) {
+  const stack: DefaultTreeAdapterTypes.Node[] = [];
+  for (let index = root.childNodes.length - 1; index >= 0; index--) {
+    stack.push(root.childNodes[index]!);
+  }
+  while (stack.length > 0) {
+    const child = stack.pop()!;
     if (!("tagName" in child)) continue;
     const el = child as DefaultTreeAdapterTypes.Element;
     if (el.tagName === tagName) return el;
-    const nested = findFirstDescendant(el, tagName);
-    if (nested !== undefined) return nested;
+    for (let index = el.childNodes.length - 1; index >= 0; index--) {
+      stack.push(el.childNodes[index]!);
+    }
   }
   return undefined;
 }
 
 function collectDescendants(root: DefaultTreeAdapterTypes.ParentNode, tagName: string): DefaultTreeAdapterTypes.Element[] {
   const results: DefaultTreeAdapterTypes.Element[] = [];
-  const walk = (node: DefaultTreeAdapterTypes.ParentNode): void => {
-    for (const child of node.childNodes) {
-      if (!("tagName" in child)) continue;
-      const el = child as DefaultTreeAdapterTypes.Element;
-      if (el.tagName === "script" || el.tagName === "style") continue;
-      if (el.tagName === tagName) results.push(el);
-      else walk(el);
+  const stack: DefaultTreeAdapterTypes.Node[] = [];
+  for (let index = root.childNodes.length - 1; index >= 0; index--) {
+    stack.push(root.childNodes[index]!);
+  }
+  while (stack.length > 0) {
+    const child = stack.pop()!;
+    if (!("tagName" in child)) continue;
+    const el = child as DefaultTreeAdapterTypes.Element;
+    if (el.tagName === "script" || el.tagName === "style") continue;
+    if (el.tagName === tagName) {
+      results.push(el);
+    } else {
+      for (let index = el.childNodes.length - 1; index >= 0; index--) {
+        stack.push(el.childNodes[index]!);
+      }
     }
-  };
-  walk(root);
+  }
   return results;
 }
 
@@ -1014,23 +1404,49 @@ function getAttr(element: DefaultTreeAdapterTypes.Element, name: string): string
   return element.attrs.find((attr) => attr.name === name)?.value;
 }
 
-function collectTextContent(node: DefaultTreeAdapterTypes.Node | undefined): string {
-  if (node === undefined) return "";
-  if (node.nodeName === "#text") return (node as DefaultTreeAdapterTypes.TextNode).value;
-  if (!("childNodes" in node)) return "";
-  if ("tagName" in node && ((node as DefaultTreeAdapterTypes.Element).tagName === "script" || (node as DefaultTreeAdapterTypes.Element).tagName === "style")) {
-    return "";
+function collectTextContent(root: DefaultTreeAdapterTypes.Node | undefined): string {
+  if (root === undefined) return "";
+  let out = "";
+  const stack: DefaultTreeAdapterTypes.Node[] = [root];
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (node.nodeName === "#text") {
+      out += (node as DefaultTreeAdapterTypes.TextNode).value;
+      continue;
+    }
+    if (!("childNodes" in node)) continue;
+    if ("tagName" in node && ((node as DefaultTreeAdapterTypes.Element).tagName === "script" || (node as DefaultTreeAdapterTypes.Element).tagName === "style")) {
+      continue;
+    }
+    const children = (node as DefaultTreeAdapterTypes.ParentNode).childNodes;
+    for (let index = children.length - 1; index >= 0; index--) {
+      stack.push(children[index]!);
+    }
   }
-  return (node as DefaultTreeAdapterTypes.ParentNode).childNodes.map(collectTextContent).join("");
+  return out;
 }
 
-function collectParagraphText(node: DefaultTreeAdapterTypes.Node): string {
-  if (node.nodeName === "#text") return (node as DefaultTreeAdapterTypes.TextNode).value;
-  if (!("tagName" in node)) return "";
-  const el = node as DefaultTreeAdapterTypes.Element;
-  if (el.tagName === "br") return "\n";
-  if (el.tagName === "script" || el.tagName === "style") return "";
-  return el.childNodes.map(collectParagraphText).join("");
+function collectParagraphText(root: DefaultTreeAdapterTypes.Node): string {
+  let out = "";
+  const stack: DefaultTreeAdapterTypes.Node[] = [root];
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (node.nodeName === "#text") {
+      out += (node as DefaultTreeAdapterTypes.TextNode).value;
+      continue;
+    }
+    if (!("tagName" in node)) continue;
+    const el = node as DefaultTreeAdapterTypes.Element;
+    if (el.tagName === "br") {
+      out += "\n";
+      continue;
+    }
+    if (el.tagName === "script" || el.tagName === "style") continue;
+    for (let index = el.childNodes.length - 1; index >= 0; index--) {
+      stack.push(el.childNodes[index]!);
+    }
+  }
+  return out;
 }
 
 function normalizeWhitespace(text: string): string {
@@ -1124,6 +1540,15 @@ function mergePackageVersions(cards: readonly PreparedPinnedCard[]): MergedPacka
       const trimmedName = toWellFormedString(rawName).trim();
       const trimmedVersion = toWellFormedString(rawVersion).trim();
       if (trimmedName.toLowerCase() === "python") {
+        if (!SAFE_VERSION_VALUE.test(trimmedVersion)) {
+          skippedPackages.push({
+            cardId: card.view.id,
+            name: trimmedName,
+            version: trimmedVersion,
+            reason: "Python version is not a plain version string (for example, contains whitespace or invalid characters).",
+          });
+          continue;
+        }
         pythonVersions[card.view.id] = trimmedVersion;
         continue;
       }
@@ -1318,8 +1743,10 @@ function buildReadmeMarkdown(params: {
     );
     for (const conflict of mergedPackages.conflicts) {
       const selected = mergedPackages.packages[conflict.packageName]!;
-      const detail = conflict.versions.map((entry) => `\`${entry.cardId}\`: ${entry.version}`).join("; ");
-      lines.push(`| \`${escapeTableCell(conflict.packageName)}\` | \`${escapeTableCell(selected)}\` | ${escapeTableCell(detail)} |`);
+      const detail = conflict.versions
+        .map((entry) => `${formatTableInlineCode(entry.cardId)}: ${formatTableInlineCode(entry.version)}`)
+        .join("; ");
+      lines.push(`| ${formatTableInlineCode(conflict.packageName)} | ${formatTableInlineCode(selected)} | ${detail} |`);
     }
     lines.push("");
   }
@@ -1335,7 +1762,7 @@ function buildReadmeMarkdown(params: {
     );
     for (const skipped of mergedPackages.skippedPackages) {
       lines.push(
-        `| \`${escapeTableCell(skipped.cardId)}\` | \`${escapeTableCell(skipped.name)}\` | \`${escapeTableCell(skipped.version)}\` | ${escapeTableCell(skipped.reason)} |`,
+        `| ${formatTableInlineCode(skipped.cardId)} | ${formatTableInlineCode(skipped.name)} | ${formatTableInlineCode(skipped.version)} | ${escapeTableCell(skipped.reason)} |`,
       );
     }
     lines.push("");
@@ -1373,7 +1800,7 @@ function buildReportMarkdown(params: {
   }
 
   if (synthesizedNarrative !== undefined) {
-    lines.push("## Synthesized Narrative", "", demoteTopLevelHeadings(synthesizedNarrative), "", "---", "", "## Provenance Appendix: Pinned Cards", "");
+    lines.push("## Synthesized Narrative", "", sanitizeSynthesizedNarrative(synthesizedNarrative), "", "---", "", "## Provenance Appendix: Pinned Cards", "");
   } else {
     lines.push("## Pinned Cards", "");
   }
@@ -1471,11 +1898,14 @@ function buildReportMarkdown(params: {
   );
   cards.forEach((card, index) => {
     const sourcesCell =
-      card.referencedSources.length > 0 ? card.referencedSources.map((s) => `\`sources/${s}\``).join(", ") : "—";
-    const scriptCell = card.scriptPath !== undefined ? `\`${card.scriptPath}\`` : "—";
-    const figureCell = card.figures.length > 0 ? card.figures.map((f) => `\`${f.relativePath}\``).join(", ") : "—";
+      card.referencedSources.length > 0
+        ? card.referencedSources.map((s) => formatTableInlineCode(`sources/${s}`)).join(", ")
+        : "—";
+    const scriptCell = card.scriptPath !== undefined ? formatTableInlineCode(card.scriptPath) : "—";
+    const figureCell =
+      card.figures.length > 0 ? card.figures.map((f) => formatTableInlineCode(f.relativePath)).join(", ") : "—";
     lines.push(
-      `| ${index + 1} | \`${escapeTableCell(card.view.id)}\` | ${escapeTableCell(card.fields.kind ?? "unknown")} | ${escapeTableCell(card.lineOfOrigin)} | ${escapeTableCell(sourcesCell)} | ${escapeTableCell(scriptCell)} | ${escapeTableCell(figureCell)} |`,
+      `| ${index + 1} | ${formatTableInlineCode(card.view.id)} | ${escapeTableCell(card.fields.kind ?? "unknown")} | ${escapeTableCell(card.lineOfOrigin)} | ${sourcesCell} | ${scriptCell} | ${figureCell} |`,
     );
   });
   lines.push("");
@@ -1483,10 +1913,10 @@ function buildReportMarkdown(params: {
   const packageNames = Object.keys(mergedPackages.packages);
   if (packageNames.length > 0 || Object.keys(mergedPackages.pythonVersions).length > 0) {
     lines.push("### Python Environment", "");
-    lines.push(`- **Required Python:** \`${mergedPackages.requiresPython}\``);
+    lines.push(`- **Required Python:** ${formatInlineCode(mergedPackages.requiresPython)}`);
     if (Object.keys(mergedPackages.pythonVersions).length > 0) {
       const pySummary = Object.entries(mergedPackages.pythonVersions)
-        .map(([cardId, version]) => `\`${cardId}\`: ${version}`)
+        .map(([cardId, version]) => `${formatInlineCode(cardId)}: ${formatInlineCode(version)}`)
         .join(", ");
       lines.push(`- **Recorded Python versions:** ${pySummary}`);
     }
@@ -1496,9 +1926,9 @@ function buildReportMarkdown(params: {
       lines.push("| Package | Pinned Version | Cards | Notes |", "| --- | --- | --- | --- |");
       for (const pkg of packageNames) {
         const version = mergedPackages.packages[pkg]!;
-        const cardList = (mergedPackages.packageCards[pkg] ?? []).map((id) => `\`${id}\``).join(", ");
+        const cardList = (mergedPackages.packageCards[pkg] ?? []).map((id) => formatTableInlineCode(id)).join(", ");
         const note = conflictSet.has(pkg) ? "Version conflict (see README.md and manifest.json)" : "—";
-        lines.push(`| \`${escapeTableCell(pkg)}\` | \`${escapeTableCell(version)}\` | ${escapeTableCell(cardList)} | ${escapeTableCell(note)} |`);
+        lines.push(`| ${formatTableInlineCode(pkg)} | ${formatTableInlineCode(version)} | ${cardList} | ${escapeTableCell(note)} |`);
       }
       lines.push("");
     }
@@ -1508,32 +1938,381 @@ function buildReportMarkdown(params: {
   return lines.join("\n");
 }
 
-function demoteTopLevelHeadings(markdown: string): string {
-  let inFence = false;
-  return markdown
-    .split("\n")
-    .map((line) => {
-      if (/^\s*```/.test(line)) {
-        inFence = !inFence;
-        return line;
+/**
+ * Sanitizes an agent-synthesized Markdown narrative before embedding it into REPORT.md:
+ * - demotes top-level `# ` headings to `## ` outside fenced code blocks
+ * - closes any unclosed fenced code block so it cannot swallow the appendix
+ * - preserves fenced and inline code spans verbatim
+ * - neutralizes unsafe Markdown link/image targets (anything other than relative paths or http/https URLs)
+ *   in both inline links/images and reference link definitions
+ * - escapes raw `<` outside code blocks/spans so raw HTML tags cannot execute or inject content
+ */
+function sanitizeSynthesizedNarrative(markdown: string): string {
+  const rawLines = toWellFormedString(markdown).replace(/\r\n?/g, "\n").split("\n");
+  const outputBlocks: string[] = [];
+  let pendingTextLines: string[] = [];
+  let pendingEmptyRefDef: { indent: string; label: string } | undefined;
+  let openFence: { char: string; len: number } | undefined;
+
+  const flushTextLines = () => {
+    if (pendingEmptyRefDef !== undefined) {
+      pendingTextLines.push(`${pendingEmptyRefDef.indent}[${pendingEmptyRefDef.label}]:`);
+      pendingEmptyRefDef = undefined;
+    }
+    if (pendingTextLines.length === 0) return;
+    outputBlocks.push(sanitizeNarrativeInlineChunk(pendingTextLines.join("\n")));
+    pendingTextLines = [];
+  };
+
+  for (const rawLine of rawLines) {
+    if (openFence !== undefined) {
+      outputBlocks.push(rawLine);
+      const closeMatch = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(rawLine);
+      if (closeMatch !== null && closeMatch[1]![0] === openFence.char && closeMatch[1]!.length >= openFence.len) {
+        openFence = undefined;
       }
-      if (!inFence && /^#\s+/.test(line)) {
-        return "#" + line;
+      continue;
+    }
+
+    const openMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(rawLine);
+    if (openMatch !== null) {
+      const fence = openMatch[1]!;
+      const info = openMatch[2]!;
+      if (fence[0] === "~" || !info.includes("`")) {
+        flushTextLines();
+        openFence = { char: fence[0]!, len: fence.length };
+        outputBlocks.push(rawLine);
+        continue;
       }
-      return line;
+    }
+
+    if (pendingEmptyRefDef !== undefined) {
+      const destLineMatch = /^[ \t]*(\S.*)$/.exec(rawLine);
+      if (destLineMatch !== null) {
+        const sanitizedRef = sanitizeReferenceDefinition(pendingEmptyRefDef.indent, pendingEmptyRefDef.label, destLineMatch[1]!);
+        pendingEmptyRefDef = undefined;
+        flushTextLines();
+        outputBlocks.push(sanitizedRef);
+        continue;
+      }
+      pendingTextLines.push(`${pendingEmptyRefDef.indent}[${pendingEmptyRefDef.label}]:`);
+      pendingEmptyRefDef = undefined;
+    }
+
+    const refDefMatch = /^( {0,3})\[([^\]\n]+)\]:[ \t]*(.*)$/.exec(rawLine);
+    if (refDefMatch !== null) {
+      const [, indent, label, rest] = refDefMatch as unknown as [string, string, string, string];
+      if (rest.trim() === "") {
+        pendingEmptyRefDef = { indent, label };
+        continue;
+      }
+      flushTextLines();
+      outputBlocks.push(sanitizeReferenceDefinition(indent, label, rest));
+      continue;
+    }
+
+    const line = /^#\s+/.test(rawLine) ? `#${rawLine}` : rawLine;
+    pendingTextLines.push(line);
+  }
+
+  flushTextLines();
+  if (openFence !== undefined) {
+    outputBlocks.push(openFence.char.repeat(openFence.len));
+  }
+  return outputBlocks.join("\n");
+}
+
+function sanitizeReferenceDefinition(indent: string, label: string, rest: string): string {
+  const { dest, trailing } = extractReferenceDestination(rest);
+  if (dest === undefined || !isSafeNarrativeUrl(dest)) {
+    return `${indent}\\[${escapeMarkdownInline(label)}\\]: (omitted unsafe link)`;
+  }
+  const cleanDest = dest.startsWith("<") && dest.endsWith(">") ? dest.slice(1, -1).trim() : dest;
+  const safeTrailing = trailing.replaceAll("<", "&lt;");
+  return `${indent}[${label.replaceAll("<", "&lt;")}]: ${cleanDest}${safeTrailing}`;
+}
+
+function extractReferenceDestination(rest: string): { dest: string | undefined; trailing: string } {
+  const trimmedStart = rest.trimStart();
+  if (trimmedStart.startsWith("<")) {
+    let i = 1;
+    while (i < trimmedStart.length) {
+      if (trimmedStart[i] === "\\" && i + 1 < trimmedStart.length) {
+        i += 2;
+        continue;
+      }
+      if (trimmedStart[i] === ">") {
+        return { dest: trimmedStart.slice(0, i + 1), trailing: trimmedStart.slice(i + 1) };
+      }
+      if (trimmedStart[i] === "<" || trimmedStart[i] === "\n") {
+        return { dest: undefined, trailing: "" };
+      }
+      i++;
+    }
+    return { dest: undefined, trailing: "" };
+  }
+  const spaceIdx = trimmedStart.search(/\s/);
+  if (spaceIdx === -1) return { dest: trimmedStart, trailing: "" };
+  return { dest: trimmedStart.slice(0, spaceIdx), trailing: trimmedStart.slice(spaceIdx) };
+}
+
+function sanitizeNarrativeInlineChunk(chunk: string): string {
+  let out = "";
+  let i = 0;
+  const len = chunk.length;
+
+  while (i < len) {
+    const ch = chunk[i]!;
+    if (ch === "\\" && i + 1 < len) {
+      const next = chunk[i + 1]!;
+      if (next === "<") {
+        out += "&lt;";
+      } else {
+        out += ch + next;
+      }
+      i += 2;
+      continue;
+    }
+
+    if (ch === "`") {
+      let tickLen = 1;
+      while (i + tickLen < len && chunk[i + tickLen] === "`") tickLen++;
+      const closeIndex = findMatchingCodeSpanEnd(chunk, i + tickLen, tickLen);
+      if (closeIndex !== -1) {
+        out += chunk.slice(i, closeIndex + tickLen);
+        i = closeIndex + tickLen;
+        continue;
+      }
+      out += chunk.slice(i, i + tickLen);
+      i += tickLen;
+      continue;
+    }
+
+    if (ch === "<") {
+      out += "&lt;";
+      i += 1;
+      continue;
+    }
+
+    if ((ch === "!" && chunk[i + 1] === "[") || ch === "[") {
+      const parsed = parseInlineMarkdownLink(chunk, i);
+      if (parsed !== undefined) {
+        const safeLabel = sanitizeNarrativeInlineChunk(parsed.label);
+        if (!isSafeNarrativeUrl(parsed.dest)) {
+          if (parsed.isImage) {
+            out += "(omitted unsafe image)";
+          } else {
+            out += safeLabel.trim() === "" ? "(omitted unsafe link)" : `${safeLabel} (omitted unsafe link)`;
+          }
+        } else {
+          const cleanDest = parsed.dest.startsWith("<") && parsed.dest.endsWith(">") ? parsed.dest.slice(1, -1).trim() : parsed.dest.trim();
+          const safeTitle = parsed.title === "" ? "" : parsed.title.replaceAll("<", "&lt;");
+          out += `${parsed.isImage ? "!" : ""}[${safeLabel}](${cleanDest}${safeTitle})`;
+        }
+        i = parsed.endIndex;
+        continue;
+      }
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  return out;
+}
+
+function findMatchingCodeSpanEnd(text: string, startIndex: number, tickLen: number): number {
+  let i = startIndex;
+  const len = text.length;
+  while (i < len) {
+    if (text[i] === "`") {
+      let run = 1;
+      while (i + run < len && text[i + run] === "`") run++;
+      if (run === tickLen) return i;
+      i += run;
+    } else {
+      i += 1;
+    }
+  }
+  return -1;
+}
+
+function parseInlineMarkdownLink(
+  text: string,
+  startIndex: number,
+): { isImage: boolean; label: string; dest: string; title: string; endIndex: number } | undefined {
+  const isImage = text[startIndex] === "!";
+  const openBracket = isImage ? startIndex + 1 : startIndex;
+  if (text[openBracket] !== "[") return undefined;
+
+  let i = openBracket + 1;
+  let bracketDepth = 1;
+  const len = text.length;
+  while (i < len && bracketDepth > 0) {
+    const ch = text[i]!;
+    if (ch === "\\" && i + 1 < len) {
+      i += 2;
+      continue;
+    }
+    if (ch === "`") {
+      let tickLen = 1;
+      while (i + tickLen < len && text[i + tickLen] === "`") tickLen++;
+      const closeTick = findMatchingCodeSpanEnd(text, i + tickLen, tickLen);
+      i = closeTick === -1 ? i + tickLen : closeTick + tickLen;
+      continue;
+    }
+    if (ch === "[") bracketDepth++;
+    else if (ch === "]") bracketDepth--;
+    i++;
+  }
+  if (bracketDepth !== 0) return undefined;
+  const closeBracket = i - 1;
+  if (text[closeBracket + 1] !== "(") return undefined;
+
+  const label = text.slice(openBracket + 1, closeBracket);
+  let cursor = closeBracket + 2;
+  while (cursor < len && /[ \t\n]/.test(text[cursor]!)) cursor++;
+  if (cursor >= len) return undefined;
+
+  let dest = "";
+  if (text[cursor] === "<") {
+    const destStart = cursor;
+    cursor++;
+    let closed = false;
+    while (cursor < len) {
+      if (text[cursor] === "\\" && cursor + 1 < len) {
+        cursor += 2;
+        continue;
+      }
+      if (text[cursor] === ">") {
+        cursor++;
+        closed = true;
+        break;
+      }
+      if (text[cursor] === "<" || text[cursor] === "\n") return undefined;
+      cursor++;
+    }
+    if (!closed) return undefined;
+    dest = text.slice(destStart, cursor);
+  } else {
+    const destStart = cursor;
+    let parenDepth = 0;
+    while (cursor < len) {
+      const ch = text[cursor]!;
+      if (ch === "\\" && cursor + 1 < len) {
+        cursor += 2;
+        continue;
+      }
+      if (ch === "(") {
+        parenDepth++;
+        cursor++;
+        continue;
+      }
+      if (ch === ")") {
+        if (parenDepth === 0) break;
+        parenDepth--;
+        cursor++;
+        continue;
+      }
+      if (/[ \t\n]/.test(ch)) break;
+      cursor++;
+    }
+    dest = text.slice(destStart, cursor);
+  }
+
+  const titleStart = cursor;
+  while (cursor < len && /[ \t\n]/.test(text[cursor]!)) cursor++;
+  if (cursor >= len) return undefined;
+
+  if (text[cursor] === ")") {
+    return { isImage, label, dest, title: "", endIndex: cursor + 1 };
+  }
+
+  // Optional link title in "...", '...', or (...). If the destination is already unsafe (e.g. a data: URI
+  // containing raw spaces), still consume through the matching closing parenthesis so permissive viewers cannot render it.
+  const quote = text[cursor]!;
+  if (quote !== '"' && quote !== "'" && quote !== "(") {
+    if (!isSafeNarrativeUrl(dest)) {
+      let parenDepth = 0;
+      while (cursor < len) {
+        const ch = text[cursor]!;
+        if (ch === "\\" && cursor + 1 < len) {
+          cursor += 2;
+          continue;
+        }
+        if (ch === "(") {
+          parenDepth++;
+        } else if (ch === ")") {
+          if (parenDepth === 0) {
+            return { isImage, label, dest, title: "", endIndex: cursor + 1 };
+          }
+          parenDepth--;
+        }
+        cursor++;
+      }
+    }
+    return undefined;
+  }
+  const closeQuote = quote === "(" ? ")" : quote;
+  cursor++;
+  let titleClosed = false;
+  while (cursor < len) {
+    if (text[cursor] === "\\" && cursor + 1 < len) {
+      cursor += 2;
+      continue;
+    }
+    if (text[cursor] === closeQuote) {
+      cursor++;
+      titleClosed = true;
+      break;
+    }
+    cursor++;
+  }
+  if (!titleClosed) return undefined;
+  const titleEnd = cursor;
+  while (cursor < len && /[ \t\n]/.test(text[cursor]!)) cursor++;
+  if (text[cursor] !== ")") return undefined;
+  return { isImage, label, dest, title: text.slice(titleStart, titleEnd), endIndex: cursor + 1 };
+}
+
+function decodeHtmlEntitiesForUrlCheck(raw: string): string {
+  return raw
+    .replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/g, "$1")
+    .replace(/&#x([0-9a-f]+);?/gi, (_, hex: string) => {
+      const cp = Number.parseInt(hex, 16);
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
     })
-    .join("\n");
+    .replace(/&#([0-9]+);?/g, (_, dec: string) => {
+      const cp = Number.parseInt(dec, 10);
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
+    })
+    .replace(/&colon;/gi, ":")
+    .replace(/&tab;/gi, "\t")
+    .replace(/&newline;/gi, "\n");
+}
+
+function isSafeNarrativeUrl(rawTarget: string): boolean {
+  const trimmed = rawTarget.trim();
+  const unwrapped = trimmed.startsWith("<") && trimmed.endsWith(">") ? trimmed.slice(1, -1).trim() : trimmed;
+  if (unwrapped.includes("<") || unwrapped.includes(">")) return false;
+  const decoded = decodeHtmlEntitiesForUrlCheck(unwrapped);
+  const compact = decoded.replace(/[\u0000-\u0020\u007f]+/g, "");
+  if (compact === "") return true;
+  const schemeSegment = compact.split(/[/?#]/, 1)[0] ?? "";
+  if (schemeSegment.includes(":")) {
+    return /^https?:\/\//i.test(compact);
+  }
+  return true;
 }
 
 function escapeMarkdownInline(text: string): string {
   return toWellFormedString(text)
     .replace(/[\r\n]+/g, " ")
+    .replaceAll("\\", "\\\\")
+    .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
-    .replaceAll("[", "\\[")
-    .replaceAll("]", "\\]")
-    .replaceAll("`", "\\`")
-    .replaceAll("*", "\\*");
+    .replace(/[\[\]!()*_`~|]/g, "\\$&");
 }
 
 function escapeMarkdownBlock(text: string): string {
@@ -1542,12 +2321,15 @@ function escapeMarkdownBlock(text: string): string {
     .split("\n")
     .map((line) => {
       let safe = line
+        .replaceAll("\\", "\\\\")
+        .replaceAll("&", "&amp;")
         .replaceAll("<", "&lt;")
         .replaceAll(">", "&gt;")
-        .replaceAll("[", "\\[")
-        .replaceAll("]", "\\]");
-      if (/^\s{0,3}(?:#{1,6}(?:\s|$)|`{3,}|~{3,}|(?:=+|-+)\s*$)/.test(safe)) {
-        safe = safe.replace(/^(\s{0,3})([#`~=-])/, "$1\\$2");
+        .replace(/[\[\]!()*_`~|]/g, "\\$&");
+      if (/^\s{0,3}(?:#{1,6}(?:\s|$)|(?:=+|-+|\+)\s*(?:$|\s)|\d{1,9}[.)](?:\s|$))/.test(safe)) {
+        safe = safe.replace(/^(\s{0,3})([#=+-]|\d{1,9}[.)])/, (_, indent: string, marker: string) =>
+          marker.length === 1 ? `${indent}\\${marker}` : `${indent}${marker.slice(0, -1)}\\${marker.slice(-1)}`,
+        );
       }
       return safe;
     })
@@ -1556,6 +2338,7 @@ function escapeMarkdownBlock(text: string): string {
 
 function formatInlineCode(text: string): string {
   const singleLine = toWellFormedString(text).replace(/[\r\n]+/g, " ");
+  if (singleLine === "") return "` `";
   let maxRun = 0;
   for (const match of singleLine.matchAll(/`+/g)) {
     if (match[0].length > maxRun) maxRun = match[0].length;
@@ -1566,6 +2349,11 @@ function formatInlineCode(text: string): string {
     singleLine.endsWith("`") ||
     (singleLine.startsWith(" ") && singleLine.endsWith(" ") && singleLine.trim() !== "");
   return needsPad ? `${fence} ${singleLine} ${fence}` : `${fence}${singleLine}${fence}`;
+}
+
+function formatTableInlineCode(text: string): string {
+  // In GFM tables, cell pipes are split before inline code spans are parsed, so escape | as \|.
+  return formatInlineCode(text).replaceAll("|", "\\|");
 }
 
 function formatSafeExternalUrl(rawUrl: string): string {
@@ -1596,21 +2384,11 @@ function formatSafeExternalUrl(rawUrl: string): string {
 }
 
 function escapeMarkdownAlt(text: string): string {
-  return toWellFormedString(text)
-    .replace(/[\r\n]+/g, " ")
-    .replaceAll("\\", "\\\\")
-    .replaceAll("[", "\\[")
-    .replaceAll("]", "\\]")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;");
+  return escapeMarkdownInline(text);
 }
 
 function escapeTableCell(text: string): string {
-  return toWellFormedString(text)
-    .replace(/[\r\n]+/g, " ")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll("|", "\\|");
+  return escapeMarkdownInline(text);
 }
 
 async function initializeGitRepository(

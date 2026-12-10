@@ -8,7 +8,7 @@ import path from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { AgentRun, RunRequest } from "../src/agent-programs/agent-program.ts";
-import { claudeCodeLimitNote, ClaudeCodeConnection } from "../src/agent-programs/claude-code.ts";
+import { ClaudeCodeConnection } from "../src/agent-programs/claude-code.ts";
 import { countProcessesRunning, waitUntilGone, waitUntilRunning, writeStandInVariant } from "./stand-in-helpers.ts";
 
 const STAND_IN = fileURLToPath(new URL("stand-in-claude.ts", import.meta.url));
@@ -239,15 +239,8 @@ test("sandbox_required_unavailable startup failure (e.g. missing socat on Linux)
   });
 });
 
-test("Claude Code limit note names /private/tmp on macOS and /tmp on Linux", () => {
-  assert.equal(
-    claudeCodeLimitNote("darwin", 501),
-    "A run can also write to Claude Code's own temporary folder (/private/tmp/claude-501), which Claude Code's other sessions on this Mac also use.",
-  );
-  assert.equal(
-    claudeCodeLimitNote("linux", 1005),
-    "A run can also write to Claude Code's own temporary folder (/tmp/claude-1005), which Claude Code's other sessions on this machine also use.",
-  );
+test("Claude Code exposes no picker limitNote", () => {
+  assert.equal("limitNote" in connection, false);
 });
 
 test("hot-spare single-run lifecycle pre-warms an idle Claude Code spare after turn 1, claims it for a fresh turn 2, and kills each process after its run", async () => {

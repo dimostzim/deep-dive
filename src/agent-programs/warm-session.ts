@@ -5,6 +5,7 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { closeSync, constants, createWriteStream, existsSync, fstatSync, openSync, realpathSync, type WriteStream } from "node:fs";
+import path from "node:path";
 import { createInterface } from "node:readline";
 import { finished, Writable } from "node:stream";
 import { RunCutShort, type AgentRun } from "./agent-program.ts";
@@ -849,14 +850,62 @@ export function startHotSpareRun(options: StartHotSpareRunOptions): AgentRun {
   };
 }
 
+export interface VerifiedRunLogIdentity {
+  realPath: string;
+  realDir: string;
+  dev: number;
+  ino: number;
+  registeredAt: number;
+}
+
+const VERIFIED_RUN_LOG_TTL_MS = 10 * 60_000;
+const verifiedRunLogs = new Map<string, VerifiedRunLogIdentity>();
+
+/** Registers the verified real path and inode of a run log created exclusively by `createRunLog`. */
+export function registerVerifiedRunLog(logFile: string, identity: Omit<VerifiedRunLogIdentity, "registeredAt">): void {
+  const now = Date.now();
+  for (const [key, entry] of verifiedRunLogs) {
+    if (now - entry.registeredAt > VERIFIED_RUN_LOG_TTL_MS) verifiedRunLogs.delete(key);
+  }
+  const record: VerifiedRunLogIdentity = { ...identity, registeredAt: now };
+  verifiedRunLogs.set(path.resolve(logFile), record);
+  verifiedRunLogs.set(identity.realPath, record);
+}
+
 export function openRunLog(logFile: string): WriteStream {
   let fd: number | undefined;
   try {
-    fd = openSync(logFile, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o644);
-    if (!fstatSync(fd).isFile()) {
-      closeSync(fd);
-      fd = undefined;
-      throw new Error(`Run log "${logFile}" is not a regular file.`);
+    const resolvedKey = path.resolve(logFile);
+    const expected = verifiedRunLogs.get(resolvedKey);
+    if (expected !== undefined) {
+      verifiedRunLogs.delete(resolvedKey);
+      verifiedRunLogs.delete(expected.realPath);
+      // Verify the parent directory has not been swapped for a symlink, then open WITHOUT O_CREAT
+      // and confirm the exact device, inode, and single-link regular file identity.
+      if (realpathSync(expected.realDir) !== expected.realDir) {
+        throw new Error(`Run logs folder "${expected.realDir}" changed before opening "${logFile}".`);
+      }
+      fd = openSync(expected.realPath, constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      const stats = fstatSync(fd);
+      if (
+        !stats.isFile() ||
+        stats.nlink !== 1 ||
+        stats.dev !== expected.dev ||
+        stats.ino !== expected.ino ||
+        realpathSync(expected.realDir) !== expected.realDir
+      ) {
+        closeSync(fd);
+        fd = undefined;
+        throw new Error(`Run log "${logFile}" identity changed before opening.`);
+      }
+    } else {
+      fd = openSync(logFile, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o644);
+      const stats = fstatSync(fd);
+      if (!stats.isFile() || stats.nlink !== 1) {
+        closeSync(fd);
+        fd = undefined;
+        throw new Error(`Run log "${logFile}" is not a single-link regular file.`);
+      }
     }
     const log = createWriteStream("", { fd, autoClose: true });
     // A run log that cannot be written loses the agent program's output but does not end the run.

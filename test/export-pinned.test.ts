@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
@@ -977,7 +977,10 @@ with sync_playwright() as p:
     page.wait_for_selector(".export-modal", state="detached")
     assert page.evaluate("() => document.activeElement?.classList.contains('export-pinned-button')"), "Escape must restore focus to Export pinned button"
 
-    # Re-open in dark mode, verify defaults, and run a deterministic export.
+    # Export pinned sits right next to the board title on the left side of the top bar.
+    assert page.locator(".title-actions-slot .export-pinned-button").count() == 1, "Export pinned must sit inside .title-actions-slot next to the board title"
+
+    # Re-open in dark mode, verify defaults, and launch a background deterministic export.
     export_btn.click()
     page.wait_for_selector(".export-modal")
     checkboxes = page.locator(".export-options input[type='checkbox']")
@@ -985,24 +988,24 @@ with sync_playwright() as p:
     assert not checkboxes.nth(1).is_checked(), "synthesizeReport should be unchecked by default"
     page.locator("#export-notes-input").fill("Dark mode UI export note.")
     page.locator("#export-destination-input").fill(export_dest)
-    page.get_by_role("button", name="Export pinned", exact=True).click()
-    page.wait_for_selector(".export-success")
-    assert "2 cards" in page.locator(".export-success-counts").inner_text()
-    assert "Initialized with initial commit" in page.locator(".export-status-list").inner_text()
-    page.get_by_role("button", name="Done").click()
+    page.locator(".export-modal button[type='submit']").click()
     page.wait_for_selector(".export-modal", state="detached")
+    page.wait_for_selector(".export-toast")
+    assert "Exported 2 cards" in page.locator(".export-toast-title").inner_text()
+    page.locator(".export-toast-close").click()
+    page.wait_for_selector(".export-toast", state="detached")
 
-    # Switch to light mode and run a synthesized export.
+    # Switch to light mode and launch a background synthesized export.
     page.locator("button[aria-label*='light' i], button[title*='light' i], .theme-toggle").first.click()
     page.wait_for_function("() => document.documentElement.dataset.theme === 'light'")
     export_btn.click()
     page.wait_for_selector(".export-modal")
     page.locator("#export-destination-input").fill(export_dest)
     checkboxes.nth(1).check()
-    page.get_by_role("button", name="Export pinned", exact=True).click()
-    page.wait_for_selector(".export-success")
-    assert "Synthesized with active agent" in page.locator(".export-status-list").inner_text()
-    exported_path = page.locator(".export-success-path").inner_text().strip()
+    page.locator(".export-modal button[type='submit']").click()
+    page.wait_for_selector(".export-modal", state="detached")
+    page.wait_for_selector(".export-toast")
+    exported_path = page.locator(".export-toast-path").inner_text().strip()
     print(exported_path)
     browser.close()
 
@@ -1272,10 +1275,10 @@ assert not page_errors, f"Page errors: {page_errors}"
     assert.doesNotMatch(report, /<iframe\b/i, "REPORT.md must not contain raw <iframe> HTML tags");
     assert.doesNotMatch(report, /<script\b/i, "REPORT.md must not contain raw <script> HTML tags");
     assert.doesNotMatch(readme, /<img\b|<iframe\b|<script\b/i, "README.md must not contain raw HTML tags");
-    assert.ok(report.includes("&lt;img src=x onerror=alert(1)&gt;"));
+    assert.ok(report.includes("&lt;img src=x onerror=alert\\(1\\)&gt;"));
     assert.ok(report.includes('&lt;iframe src="https://evil.example"&gt;&lt;/iframe&gt;'));
-    assert.ok(report.includes("\\[click\\](javascript:alert(1))"));
-    assert.ok(report.includes("!\\[tracker\\](https://evil.example/p.png)"));
+    assert.ok(report.includes("\\[click\\]\\(javascript:alert\\(1\\)\\)"));
+    assert.ok(report.includes("\\!\\[tracker\\]\\(https://evil.example/p.png\\)"));
     assert.ok(report.includes("Figure omitted during export for safety:"));
     assert.ok(report.includes("- **Link:** <https://example.org/paper?id=1>"));
     assert.ok(report.includes("- **Link:** (omitted unsafe link)"));
@@ -1294,6 +1297,282 @@ assert not page_errors, f"Page errors: {page_errors}"
     assert.deepEqual(manifest.cards.find((c) => c.id === "a-1")?.figures, ["figures/a-1-2.svg"]);
     assert.equal(manifest.cards.find((c) => c.id === "run_all")?.script, "scripts/run_all-2.py");
     assert.equal(manifest.cards.find((c) => c.id === "figure_style")?.script, "scripts/figure_style-2.py");
+  });
+
+  test("rejects FIFOs without hanging, rejects hardlinked board files, and refuses destinations inside boardsFolder", async () => {
+    const boardFolder = path.join(boardsFolder, boardId);
+    const cardsDir = path.join(boardFolder, CARDS_FOLDER);
+    const boardBefore = (await (await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}`)).json()) as BoardReport;
+
+    // 1. Destination equal to boardsFolder (or a sibling directory inside boardsFolder) is refused.
+    const siblingDir = path.join(boardsFolder, "other-board-export");
+    await mkdir(siblingDir, { recursive: true });
+    for (const forbiddenDest of [boardsFolder, siblingDir]) {
+      await assert.rejects(
+        () =>
+          exportPinnedCards({
+            boardId,
+            boardFolder,
+            boardReport: {
+              ...boardBefore,
+              cards: [{ id: "computed-a", width: 1, version: "v1", pinned: true, thumbsUp: false, isNew: false }],
+            },
+            appDataFolder: dataFolder,
+            request: { destinationFolder: forbiddenDest, title: "Inside Boards", initGit: false },
+          }),
+        InvalidExportRequest,
+      );
+    }
+
+    // 2. Planted FIFO at cards/<id>.html must fail fast via O_NONBLOCK and never hang export.
+    const fifoHtmlPath = path.join(cardsDir, "fifo-card.html");
+    await execFileAsync("mkfifo", [fifoHtmlPath], { timeout: 5_000 });
+    await writeFile(
+      path.join(cardsDir, "fifo-card.json"),
+      JSON.stringify({
+        agentProgram: FAKE_AGENT_PROGRAM_NAME,
+        model: FAKE_MODEL.name,
+        date: "2026-12-10",
+        kind: "insight",
+        restsOn: ["extracted-fig"],
+        reasoning: "FIFO test.",
+        followUpQuestion: "Q?",
+      }),
+    );
+    const startMs = Date.now();
+    await assert.rejects(
+      () =>
+        exportPinnedCards({
+          boardId,
+          boardFolder,
+          boardReport: {
+            ...boardBefore,
+            cards: [{ id: "fifo-card", width: 1, version: "v1", pinned: true, thumbsUp: false, isNew: false }],
+          },
+          appDataFolder: dataFolder,
+          request: { destinationFolder: exportDest, title: "FIFO Card Test", initGit: false },
+        }),
+      InvalidExportRequest,
+    );
+    assert.ok(Date.now() - startMs < 2_000, "export must reject a planted FIFO promptly without blocking");
+
+    // 3. Hard-linked board card file (nlink > 1) is rejected.
+    const outsideTarget = path.join(rootDir, "outside-hardlink-secret.html");
+    await writeFile(outsideTarget, cardHtml(1, "Outside", "<svg/>", "Secret"));
+    await link(outsideTarget, path.join(cardsDir, "hardlink-card.html"));
+    await writeFile(
+      path.join(cardsDir, "hardlink-card.json"),
+      JSON.stringify({
+        agentProgram: FAKE_AGENT_PROGRAM_NAME,
+        model: FAKE_MODEL.name,
+        date: "2026-12-10",
+        kind: "insight",
+        restsOn: ["extracted-fig"],
+        reasoning: "Hardlink test.",
+        followUpQuestion: "Q?",
+      }),
+    );
+    await assert.rejects(
+      () =>
+        exportPinnedCards({
+          boardId,
+          boardFolder,
+          boardReport: {
+            ...boardBefore,
+            cards: [{ id: "hardlink-card", width: 1, version: "v1", pinned: true, thumbsUp: false, isNew: false }],
+          },
+          appDataFolder: dataFolder,
+          request: { destinationFolder: exportDest, title: "Hardlink Card Test", initGit: false },
+        }),
+      InvalidExportRequest,
+    );
+    assert.deepEqual(await readdir(exportDest), [], "rejected exports must not leave directories in destination");
+  });
+
+  test("hardens Markdown/table escaping, packageVersions.python, synthesized narrative sanitization, 250-char card IDs, and Python stdlib card IDs", async () => {
+    const boardFolder = path.join(boardsFolder, boardId);
+    const cardsDir = path.join(boardFolder, CARDS_FOLDER);
+    const baseRecord = {
+      agentProgram: FAKE_AGENT_PROGRAM_NAME,
+      model: FAKE_MODEL.name,
+      date: "2026-12-10",
+      followUpQuestion: "Any \\`backticks\\` or \\[x\\](javascript:alert(1))?",
+    };
+
+    // 1. Card with malicious packageVersions.python, backtick-breaking skipped package, backslash/bracket/bang injection,
+    //    and an ISO-2022-JP SVG payload.
+    const iso2022Svg =
+      '<?xml version="1.0" encoding="ISO-2022-JP"?><svg xmlns="http://www.w3.org/2000/svg">\x1b$B<!--\x1b(B<script>alert(1)</script>--></svg>';
+    const weirdSourceName = "data`[evil](javascript:alert(1))`.csv";
+    await writeFile(path.join(boardFolder, SOURCES_FOLDER, weirdSourceName), "x,y\n1,2\n");
+    await writeFile(
+      path.join(cardsDir, "md-inject.html"),
+      cardHtml(
+        1,
+        "Backslash \\[x\\](javascript:alert(1)) and ![img](https://evil.example/p.png)",
+        `<img src="data:image/svg+xml;base64,${Buffer.from(iso2022Svg, "utf8").toString("base64")}" alt="iso">`,
+        "Body \\[link\\](javascript:alert(1)) and ![pic](https://evil.example/a.png).",
+      ),
+    );
+    await writeFile(
+      path.join(cardsDir, "md-inject.json"),
+      JSON.stringify({
+        ...baseRecord,
+        kind: "computed",
+        code: 'from pathlib import Path\nPath("work/md-inject.txt").write_text("ok", encoding="utf-8")\n',
+        inputFiles: [weirdSourceName],
+        originalFigure: { source: "paper.pdf", page: 1, figure: "Fig \\[a\\](javascript:alert(1)) ![b](https://evil.example/t.png) | pipe" },
+        packageVersions: {
+          python: "3.12 <img src=https://evil.example/track.png> [click](javascript:alert(1))",
+          "bad`pkg": "1.0` | [break](javascript:alert(1)) <img src=x onerror=1>",
+          numpy: "2.1.3",
+        },
+      }),
+    );
+
+    // 2. 250-character card ID with two SVG figures (must cap stems and never hit ENAMETOOLONG).
+    const longCardId = `long-card-${"a".repeat(240)}`;
+    assert.equal(longCardId.length, 250);
+    const twoSvgs = `${makeComputedSvg("Long 1")}${makeComputedSvg("Long 2")}`;
+    await writeFile(path.join(cardsDir, `${longCardId}.html`), cardHtml(2, "Long ID Card", twoSvgs, "Long card ID test."));
+    await writeFile(
+      path.join(cardsDir, `${longCardId}.json`),
+      JSON.stringify({
+        ...baseRecord,
+        kind: "computed",
+        code: 'from pathlib import Path\nPath("work/long-id-ok.txt").write_text("long-ok", encoding="utf-8")\n',
+        inputFiles: ["growth.csv"],
+        packageVersions: { python: "3.12.7" },
+      }),
+    );
+
+    // 3. Card named `math` (Python stdlib module) must not shadow `import math` when run via run_all.py!
+    await writeFile(path.join(cardsDir, "math.html"), cardHtml(1, "Math Stdlib Collision Card", makeComputedSvg("Math"), "Uses stdlib math."));
+    await writeFile(
+      path.join(cardsDir, "math.json"),
+      JSON.stringify({
+        ...baseRecord,
+        kind: "computed",
+        code: 'import math\nfrom pathlib import Path\nPath("work/math-check.txt").write_text(str(math.sqrt(81)), encoding="utf-8")\n',
+        inputFiles: ["growth.csv"],
+        packageVersions: { python: "3.12.7" },
+      }),
+    );
+
+    const maliciousNarrative = [
+      "# Top Level Narrative Heading",
+      "",
+      "## Findings",
+      "",
+      "- Valid bullet with `inline <script>safe</script>` and [Paper](https://example.org/paper).",
+      "- Valid local figure: ![Math Plot](figures/math.svg).",
+      "- Raw HTML attacks: <script>alert(1)</script> <img src=x onerror=alert(1)> <iframe src=\"https://evil.example\"></iframe> <svg onload=alert(1)></svg>.",
+      "- Unsafe links: [click](javascript:alert(1)), [entity](&#106;avascript:alert(1)), [data](data:text/html,<script>1</script>), [vb](vbscript:msgbox(1)).",
+      "- Unsafe image: ![evil](data:image/svg+xml,<svg onload=alert(1)>).",
+      "- Reference attack: [click-ref][badref].",
+      "",
+      "[badref]: javascript:alert(1)",
+      "",
+      "```python",
+      "if a < b:",
+      "    print('<script>in-fence-literal</script>')",
+      "```",
+    ].join("\n");
+
+    const boardBefore = (await (await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}`)).json()) as BoardReport;
+    const exported = await exportPinnedCards({
+      boardId,
+      boardFolder,
+      boardReport: {
+        ...boardBefore,
+        cards: [
+          { id: "md-inject", width: 1, version: "v1", pinned: true, thumbsUp: false, isNew: false },
+          { id: longCardId, width: 2, version: "v1", pinned: true, thumbsUp: false, isNew: false },
+          { id: "math", width: 1, version: "v1", pinned: true, thumbsUp: false, isNew: false },
+        ],
+      },
+      appDataFolder: dataFolder,
+      request: {
+        destinationFolder: exportDest,
+        title: "Hardening Verification",
+        synthesizeReport: true,
+        initGit: false,
+      },
+      synthesizeNarrative: async () => ({ ok: true, markdown: maliciousNarrative }),
+    });
+
+    // ISO-2022-JP SVG was omitted with generic "The SVG..." wording.
+    const figures = (await readdir(path.join(exported.exportFolder, "figures"))).sort();
+    assert.ok(!figures.some((name) => name.startsWith("md-inject")), "ISO-2022-JP SVG must not be exported");
+    assert.ok(
+      exported.warnings.some((w) => w.includes("md-inject") && w.includes("The SVG") && !w.includes("The uploaded SVG")),
+      `expected generic SVG warning for md-inject, got ${JSON.stringify(exported.warnings)}`,
+    );
+
+    // Malicious packageVersions.python was skipped (recorded in skippedPackages, NOT in pythonVersions).
+    const manifest = JSON.parse(await readFile(exported.manifestPath, "utf8")) as {
+      pythonVersions: Record<string, string>;
+      skippedPackages: { cardId: string; name: string; version: string }[];
+      cards: { id: string; script?: string; figures: string[] }[];
+    };
+    assert.equal(manifest.pythonVersions["md-inject"], undefined, "invalid python version must not enter pythonVersions");
+    assert.ok(
+      manifest.skippedPackages.some((entry) => entry.cardId === "md-inject" && entry.name === "python"),
+      "invalid python version must be recorded in skippedPackages",
+    );
+
+    // 250-char card ID script and both SVG figures exist with capped filenames (< 100 chars).
+    const longCardManifest = manifest.cards.find((c) => c.id === longCardId)!;
+    assert.ok(longCardManifest.script !== undefined);
+    assert.ok(path.basename(longCardManifest.script).length <= 95, `script name too long: ${longCardManifest.script}`);
+    assert.equal(longCardManifest.figures.length, 2);
+    for (const fig of longCardManifest.figures) {
+      assert.ok(path.basename(fig).length <= 95, `figure name too long: ${fig}`);
+    }
+
+    // Card named `math` did not create scripts/math.py, and run_all.py runs all 3 scripts cleanly using real stdlib `math`!
+    const scripts = (await readdir(path.join(exported.exportFolder, "scripts"))).sort();
+    assert.ok(!scripts.includes("math.py"), `scripts/math.py must not exist to avoid stdlib shadowing: ${JSON.stringify(scripts)}`);
+    assert.ok(scripts.includes("math-2.py"), `expected math-2.py in ${JSON.stringify(scripts)}`);
+    const runResult = await execFileAsync("python3", ["scripts/run_all.py"], { cwd: exported.exportFolder, timeout: 15_000 });
+    assert.match(runResult.stdout, /Finished 3 script\(s\)\./);
+    assert.equal(await readFile(path.join(exported.exportFolder, "work", "math-check.txt"), "utf8"), "9.0");
+    assert.equal(await readFile(path.join(exported.exportFolder, "work", "long-id-ok.txt"), "utf8"), "long-ok");
+
+    // Check REPORT.md and README.md escaping and narrative sanitization.
+    const report = await readFile(exported.reportPath, "utf8");
+    const readme = await readFile(exported.readmePath, "utf8");
+
+    // Malicious python version was NOT interpolated raw into "Recorded Python versions".
+    const pyEnvSection = report.slice(report.indexOf("### Python Environment"));
+    assert.doesNotMatch(pyEnvSection, /evil\.example|javascript:/i);
+    assert.ok(pyEnvSection.includes("`math`: `3.12.7`"));
+
+    // Backslash + bracket injection in title and table Origin column escaped backslashes FIRST.
+    assert.ok(report.includes("\\\\\\[x\\\\\\]\\(javascript:alert\\(1\\)\\)"), "backslash before bracket must be double-escaped");
+    assert.ok(report.includes("\\!\\[img\\]\\(https://evil.example/p.png\\)"));
+    // Source filename containing backticks uses a 2-backtick code span fence in the table.
+    assert.ok(report.includes("``sources/data`[evil](javascript:alert(1))`.csv``"));
+    // Skipped package with backticks and pipe in README.md uses a 2-backtick fence and escapes pipe inside the table cell.
+    assert.ok(readme.includes("``bad`pkg``"));
+    assert.ok(readme.includes("``1.0` \\| [break](javascript:alert(1)) <img src=x onerror=1>``"));
+
+    // Synthesized narrative preserved clean Markdown, fenced code, inline code, and safe links/images,
+    // while escaping raw HTML outside code and neutralizing javascript:/data:/vbscript: links and reference definitions.
+    const narrativeSection = report.slice(report.indexOf("## Synthesized Narrative"), report.indexOf("## Provenance Appendix: Pinned Cards"));
+    assert.ok(narrativeSection.includes("## Top Level Narrative Heading"), "top-level # heading should be demoted to ##");
+    assert.ok(narrativeSection.includes("`inline <script>safe</script>`"), "inline code span should stay intact");
+    assert.ok(narrativeSection.includes("[Paper](https://example.org/paper)"), "safe https link should stay intact");
+    assert.ok(narrativeSection.includes("![Math Plot](figures/math.svg)"), "safe local image should stay intact");
+    assert.ok(narrativeSection.includes("if a < b:"), "fenced code block should stay intact");
+    assert.ok(narrativeSection.includes("&lt;script>alert(1)&lt;/script>"));
+    assert.ok(narrativeSection.includes("&lt;img src=x onerror=alert(1)>"));
+    assert.ok(narrativeSection.includes('&lt;iframe src="https://evil.example">&lt;/iframe>'));
+    assert.ok(narrativeSection.includes("&lt;svg onload=alert(1)>&lt;/svg>"));
+    assert.doesNotMatch(narrativeSection, /\]\(\s*(?:javascript|data|vbscript):/i);
+    assert.doesNotMatch(narrativeSection, /\[badref\]:\s*javascript:/i);
+    assert.ok(narrativeSection.includes("(omitted unsafe link)"));
+    assert.ok(narrativeSection.includes("(omitted unsafe image)"));
   });
 
   test("makeExportSlug normalizes diacritics, punctuation, and empty titles safely", () => {

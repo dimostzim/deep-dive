@@ -56,6 +56,22 @@ export interface ExportPinnedRequest {
   notes?: string;
   initGit?: boolean;
   synthesizeReport?: boolean;
+  /** When true, runs export asynchronously as a background process listed in `activeProcesses` and returns 202 immediately. */
+  async?: boolean;
+}
+
+export interface StartExportPinnedResponse {
+  jobId: string;
+  board: BoardReport;
+}
+
+export interface ExportJobOutcome {
+  id: string;
+  status: "succeeded" | "failed" | "stopped";
+  title: string;
+  finishedAt: string;
+  result?: ExportPinnedResponse;
+  error?: string;
 }
 
 export interface ExportPackageConflict {
@@ -154,7 +170,7 @@ export interface RunReport {
 }
 
 /** Kind of targeted subagent run that works concurrently without waiting behind unrelated runs. */
-export type TargetedRunKind = "analysis-result" | "remake-card" | "web-search";
+export type TargetedRunKind = "analysis-result" | "remake-card" | "web-search" | "prompt";
 
 /** An active targeted subagent run on a board. */
 export interface TargetedRunReport {
@@ -173,10 +189,10 @@ export interface TargetedRunReport {
 }
 
 /** Badge kind shown for an active process in the Running processes dropdown. */
-export type ActiveProcessKind = "analysis" | "run";
+export type ActiveProcessKind = "analysis" | "run" | "export";
 
 /** Underlying source of an active process on a board. */
-export type ActiveProcessSource = "board-run" | "targeted-run" | "analysis";
+export type ActiveProcessSource = "board-run" | "targeted-run" | "analysis" | "export";
 
 /** One active process on a board (general board run, targeted subagent run, or running/waiting background analysis). */
 export interface ActiveProcessReport {
@@ -294,8 +310,10 @@ export interface BoardReport {
   run: RunReport | null;
   /** Active targeted subagent runs executing concurrently on the board. */
   targetedRuns: TargetedRunReport[];
-  /** Unified list of all active processes on the board (general run, targeted runs, and running/waiting analyses). */
+  /** Unified list of all active processes on the board (general run, targeted runs, exports, and running/waiting analyses). */
   activeProcesses: ActiveProcessReport[];
+  /** Outcome of the latest finished background export job on this board, if any (cleared on dismiss or restart). */
+  lastExport?: ExportJobOutcome | null;
   /** What the last run reported at its end, such as why it failed or which sources it could not read; null when it reported nothing. */
   endOfRunMessage: string | null;
   /** The cards that are shown: the pinned cards, most recently pinned first, then the regular cards in the card order, then any sent-to-end cards last. */

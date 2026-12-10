@@ -7,8 +7,19 @@ import { lstat, mkdir, open, readdir, realpath, rm, stat, unlink } from "node:fs
 import { EventEmitter } from "node:events";
 import path from "node:path";
 import { RunCutShort, type AgentModel, type AgentProgram, type AgentRun } from "../agent-programs/agent-program.ts";
-import { FIRST_PROGRESS, type AgentProgramChoice, type RunReport, type TargetedRunReport } from "../shared/api.ts";
+import { registerVerifiedRunLog } from "../agent-programs/warm-session.ts";
 import {
+  FIRST_PROGRESS,
+  type ActiveProcessReport,
+  type AgentProgramChoice,
+  type ExportJobOutcome,
+  type ExportPinnedResponse,
+  type RunReport,
+  type TargetedRunKind,
+  type TargetedRunReport,
+} from "../shared/api.ts";
+import {
+  appendEndOfRunMessage,
   CARDS_FOLDER,
   createRunLog,
   ensureConfinedFolder,
@@ -21,6 +32,7 @@ import {
   readShownCardRecords,
   readTargetedOutcomes,
   readUnreadSources,
+  readUserCardIds,
   removeCardsToBringBack,
   removeConfinedTree,
   removeEndOfRunMessage,
@@ -61,7 +73,8 @@ export class ExportSynthesisSecurityError extends Error {}
 export type TargetedRunSpec =
   | { kind: "analysis-result"; targetCardId: string; label: string; resultFile: string; logLineNumber: number }
   | { kind: "remake-card"; targetCardId: string; label: string; feedback: string; logLineNumber: number }
-  | { kind: "web-search"; targetCardId?: string; label: string; query?: string; logLineNumber: number };
+  | { kind: "web-search"; targetCardId?: string; label: string; query?: string; logLineNumber: number }
+  | { kind: "prompt"; targetCardId?: string; label: string; promptText: string; logLineNumber: number };
 
 const MAX_EXPORT_REPORT_BYTES = 2 * 1024 * 1024;
 const MAX_TARGETED_MANIFEST_BYTES = 256 * 1024;
@@ -85,6 +98,8 @@ interface BoardRun {
   concurrentTargetedUpdates: TargetedCardOrderUpdate[];
   /** 1-based interaction log lines skipped by this general run because targeted runs were active for them. */
   skippedTargetedLogLines: number[];
+  /** Failure messages from concurrent targeted runs that occurred while this general run was active, preserved when this run ends cleanly. */
+  concurrentTargetedFailures: string[];
   /** The agent program's run; undefined when the run was stopped before the agent program started. */
   agentRun: Promise<AgentRun | undefined>;
   /** Resolves when the run has ended, however it ended. */
@@ -98,7 +113,18 @@ interface ActiveTargetedRun {
   report: TargetedRunReport;
   isStopRequested: boolean;
   stopping: AbortController;
+  broughtBackCardIds: Set<string>;
   agentRun: Promise<AgentRun | undefined>;
+  ended: Promise<void>;
+}
+
+interface ActiveExportJob {
+  id: string;
+  label: string;
+  startedAt: string;
+  progress: string;
+  stopping: AbortController;
+  isStopRequested: boolean;
   ended: Promise<void>;
 }
 
@@ -128,6 +154,8 @@ export class RunController {
   private readonly runs = new Map<string, BoardRun>();
   private readonly targetedRuns = new Map<string, Map<string, ActiveTargetedRun>>();
   private readonly exportSyntheses = new Map<string, { stop(): Promise<void> }>();
+  private readonly exportJobs = new Map<string, Map<string, ActiveExportJob>>();
+  private readonly lastExports = new Map<string, ExportJobOutcome>();
   /** Set once the runs are being stopped for good; no run starts after that. */
   private isClosing = false;
 
@@ -161,9 +189,139 @@ export class RunController {
     const active = this.targetedRuns.get(boardId);
     if (active === undefined) return false;
     for (const entry of active.values()) {
-      if (entry.spec.targetCardId === cardId) return true;
+      if (entry.spec.targetCardId === cardId && entry.spec.kind !== "prompt") return true;
     }
     return false;
+  }
+
+  hasActiveTargetedRunOfKind(boardId: string, cardId: string, kind: TargetedRunKind): boolean {
+    const active = this.targetedRuns.get(boardId);
+    if (active === undefined) return false;
+    for (const entry of active.values()) {
+      if (entry.spec.targetCardId === cardId && entry.spec.kind === kind) return true;
+    }
+    return false;
+  }
+
+  hasActiveExportSynthesis(boardId: string): boolean {
+    return this.exportSyntheses.has(boardId);
+  }
+
+  hasActiveExportJobs(boardId: string): boolean {
+    return (this.exportJobs.get(boardId)?.size ?? 0) > 0;
+  }
+
+  /** Returns active background export jobs on `boardId` formatted as unified active processes. */
+  readActiveExportProcesses(boardId: string): ActiveProcessReport[] {
+    const active = this.exportJobs.get(boardId);
+    if (active === undefined) return [];
+    return [...active.values()].map((job) => ({
+      id: job.id,
+      kind: "export",
+      source: "export",
+      title: job.label,
+      status: job.progress,
+      startedAt: job.startedAt,
+      canStop: true,
+    }));
+  }
+
+  /** Returns the latest finished/failed background export outcome on `boardId`, or null when none exists. */
+  readLastExport(boardId: string): ExportJobOutcome | null {
+    const outcome = this.lastExports.get(boardId);
+    return outcome === undefined ? null : { ...outcome };
+  }
+
+  /** Clears the cached completion banner for `boardId`'s last background export (if any). */
+  dismissLastExport(boardId: string): void {
+    if (this.lastExports.delete(boardId)) {
+      this.events.emit(BOARD_CHANGED, boardId);
+    }
+  }
+
+  /**
+   * Starts a background export job on `boardId` so the modal can close immediately while progress
+   * appears in the Running processes dropdown and completion surfaces in `board.lastExport`.
+   */
+  startBackgroundExport(
+    boardId: string,
+    label: string,
+    execute: (signal: AbortSignal, reportProgress: (message: string) => void) => Promise<ExportPinnedResponse>,
+    onCreated?: (exportFolder: string) => void,
+  ): string {
+    if (this.isClosing) throw new Error(`No export starts on board "${boardId}": the server is closing.`);
+    const jobId = `exp-${randomBytes(6).toString("hex")}`;
+    const stopping = new AbortController();
+    const emitBoardChanged = () => this.events.emit(BOARD_CHANGED, boardId);
+    let hasEnded = false;
+    const job: ActiveExportJob = {
+      id: jobId,
+      label,
+      startedAt: new Date().toISOString(),
+      progress: "Exporting pinned cards…",
+      stopping,
+      isStopRequested: false,
+      ended: Promise.resolve(),
+    };
+    const reportProgress = (message: string) => {
+      if (hasEnded) return;
+      job.progress = message;
+      emitBoardChanged();
+    };
+    let boardExports = this.exportJobs.get(boardId);
+    if (boardExports === undefined) {
+      boardExports = new Map();
+      this.exportJobs.set(boardId, boardExports);
+    }
+    boardExports.set(jobId, job);
+
+    job.ended = execute(stopping.signal, reportProgress)
+      .then((result) => {
+        hasEnded = true;
+        if (job.isStopRequested || this.isClosing) {
+          void rm(result.exportFolder, { recursive: true, force: true }).catch(() => {});
+          return;
+        }
+        onCreated?.(result.exportFolder);
+        this.lastExports.set(boardId, {
+          id: jobId,
+          title: label,
+          status: "succeeded",
+          finishedAt: new Date().toISOString(),
+          result,
+        });
+      })
+      .catch((error: unknown) => {
+        hasEnded = true;
+        if (job.isStopRequested || this.isClosing) return;
+        const message = error instanceof Error ? error.message : String(error);
+        this.lastExports.set(boardId, {
+          id: jobId,
+          title: label,
+          status: "failed",
+          finishedAt: new Date().toISOString(),
+          error: message,
+        });
+      })
+      .finally(() => {
+        const current = this.exportJobs.get(boardId);
+        current?.delete(jobId);
+        if (current !== undefined && current.size === 0) this.exportJobs.delete(boardId);
+        emitBoardChanged();
+      });
+
+    emitBoardChanged();
+    return jobId;
+  }
+
+  /** Stops one active background export job on `boardId` by `jobId`. */
+  async stopExportJob(boardId: string, jobId: string): Promise<boolean> {
+    const job = this.exportJobs.get(boardId)?.get(jobId);
+    if (job === undefined) return false;
+    job.isStopRequested = true;
+    job.stopping.abort();
+    await job.ended;
+    return true;
   }
 
   /** Returns the card ids that currently have an active targeted `analysis-result` conversion run on `boardId`. */
@@ -250,6 +408,7 @@ export class RunController {
       broughtBackCardIds: new Set(),
       concurrentTargetedUpdates: [],
       skippedTargetedLogLines: [],
+      concurrentTargetedFailures: [],
       agentRun: Promise.resolve(undefined),
       ended: Promise.resolve(),
     };
@@ -297,38 +456,53 @@ export class RunController {
         if (isPrepared) {
           await bringBackCards();
           await removeCardsToBringBack(boardFolder);
-          for (const targetedUpdate of boardRun.concurrentTargetedUpdates) {
-            await this.store.updateCardOrderForTargetedRun(boardFolder, targetedUpdate);
+          if (failure === undefined && !boardRun.isStopRequested) {
+            await this.store.acceptProposedCardOrderFromRun(boardFolder, boardRun.concurrentTargetedUpdates);
+          } else {
+            for (const targetedUpdate of boardRun.concurrentTargetedUpdates) {
+              await this.store.updateCardOrderForTargetedRun(boardFolder, targetedUpdate);
+            }
           }
         }
         const unreadSources = await readUnreadSources(boardFolder);
         const ownUnreadSentences = unreadSources.map(({ source, reason }) => makeSentence(`"${source}" could not be read`, reason));
         unreadSentences = [...new Set([...unreadSentences, ...ownUnreadSentences])];
-        const sentences = [failure, boardRun.environmentSentence, ...unreadSentences].filter((sentence) => sentence !== undefined);
-        if (sentences.length > 0) await writeEndOfRunMessage(boardFolder, sentences.join("\n"));
+        const sentences = [
+          ...boardRun.concurrentTargetedFailures,
+          failure,
+          boardRun.environmentSentence,
+          ...unreadSentences,
+        ].filter((sentence): sentence is string => sentence !== undefined);
+        if (sentences.length > 0) await writeEndOfRunMessage(boardFolder, [...new Set(sentences)].join("\n"));
         else await removeEndOfRunMessage(boardFolder);
         // A stopped, failed or cut short run may not have followed what the user did, so the next run takes it as new.
         // A run that was not stopped and did not fail or end early has been prepared and has run its agent program.
         if (failure === undefined && !boardRun.isStopRequested) {
-          let interactionLogLines = boardRun.boardAtStart!.interactionLogLines;
+          const interactionLogLines = boardRun.boardAtStart!.interactionLogLines;
           const activeTargetedLines = [...(this.targetedRuns.get(boardId)?.values() ?? [])].map((entry) => entry.spec.logLineNumber);
           const outcomes = await readTargetedOutcomes(boardFolder, this.store.appDataFolder);
           const settledTargetedLines = new Set<number>([
+            ...outcomes.handledLines,
             ...Object.values(outcomes.analyses).map((outcome) => outcome.lineNumber),
             ...Object.values(outcomes.remakes).map((outcome) => outcome.lineNumber),
             ...Object.values(outcomes.webSearches).map((outcome) => outcome.lineNumber),
+            ...Object.values(outcomes.prompts).map((outcome) => outcome.lineNumber),
           ]);
-          const unsettledLines = [
-            ...activeTargetedLines,
-            ...boardRun.skippedTargetedLogLines.filter((line) => !settledTargetedLines.has(line)),
-          ];
-          if (unsettledLines.length > 0) {
-            const minUnsettledLine = Math.min(...unsettledLines);
-            interactionLogLines = Math.min(interactionLogLines, Math.max(0, minUnsettledLine - 1));
-          }
+          const unsettledTargetedLines = [
+            ...new Set([
+              ...activeTargetedLines,
+              ...boardRun.skippedTargetedLogLines.filter((line) => !settledTargetedLines.has(line)),
+            ]),
+          ]
+            .filter((line) => line >= 1 && line <= interactionLogLines)
+            .sort((a, b) => a - b);
           await writeLastFinishedRun(
             boardFolder,
-            { interactionLogLines, sources: boardRun.boardAtStart!.sources },
+            {
+              interactionLogLines,
+              sources: boardRun.boardAtStart!.sources,
+              ...(unsettledTargetedLines.length > 0 ? { unsettledTargetedLines } : {}),
+            },
             this.store.appDataFolder,
           );
         }
@@ -380,7 +554,7 @@ export class RunController {
    */
   async startTargetedRun(boardId: string, boardFolder: string, spec: TargetedRunSpec): Promise<TargetedRunReport> {
     if (this.isClosing) throw new Error(`No targeted run starts on board "${boardId}": the runs are being stopped for good.`);
-    if (spec.targetCardId !== undefined && this.hasActiveTargetedRunForCard(boardId, spec.targetCardId)) {
+    if (spec.kind !== "prompt" && spec.targetCardId !== undefined && this.hasActiveTargetedRunForCard(boardId, spec.targetCardId)) {
       throw new TargetedRunAlreadyGoing(`A targeted run for card "${spec.targetCardId}" is already running on board "${boardId}".`);
     }
     const runId = `tr-${randomBytes(6).toString("hex")}`;
@@ -405,9 +579,14 @@ export class RunController {
       report,
       isStopRequested: false,
       stopping: new AbortController(),
+      broughtBackCardIds: new Set(),
       agentRun: Promise.resolve(undefined),
       ended: Promise.resolve(),
     };
+    const bringBackCards = () =>
+      this.store
+        .bringBackCards(boardFolder, entry.broughtBackCardIds)
+        .catch((error: unknown) => console.error(`Bringing back cards for targeted run "${runId}" on board "${boardId}" failed:`, error));
     let boardTargeted = this.targetedRuns.get(boardId);
     if (boardTargeted === undefined) {
       boardTargeted = new Map();
@@ -426,13 +605,29 @@ export class RunController {
     let stopWatching = () => {};
     entry.agentRun = prepared.then((choice) => {
       report.agentProgramChoice = choice;
-      stopWatching = watchRunFiles(boardFolder, this.cardCheckIntervalMs, emitBoardChanged);
+      stopWatching = watchRunFiles(boardFolder, this.cardCheckIntervalMs, () => {
+        if (spec.kind === "prompt") {
+          void bringBackCards().then(emitBoardChanged);
+        } else {
+          emitBoardChanged();
+        }
+      });
       return this.startTargetedAgentRun(boardFolder, entry, choice, reportProgress, (relPath) => {
         runLogRelativePath = relPath;
       });
     });
 
     const manifestRelativePath = `${TARGETED_RUNS_WORK_FOLDER}/${runId}/${TARGETED_RUN_OUTPUT_FILE}`;
+    const recordTargetedFailure = async (failure: string): Promise<void> => {
+      const sentence =
+        spec.kind === "remake-card"
+          ? makeSentence(`Remaking "${spec.label}" failed`, failure)
+          : spec.kind === "web-search"
+            ? makeSentence(`"${spec.label}" failed`, failure)
+            : makeSentence(`Prompt "${spec.label}" failed`, failure);
+      this.runs.get(boardId)?.concurrentTargetedFailures.push(sentence);
+      await appendEndOfRunMessage(boardFolder, sentence);
+    };
     entry.ended = entry.agentRun
       .then((run) => run?.done)
       .then(
@@ -446,19 +641,28 @@ export class RunController {
       .then(async (failure) => {
         hasEnded = true;
         stopWatching();
+        if (spec.kind === "prompt") {
+          await bringBackCards();
+          if (!this.isRunning(boardId)) await removeCardsToBringBack(boardFolder);
+        }
         if (failure === undefined && !entry.isStopRequested) {
           const outputCardIds = await resolveTargetedOutputCardIds(
             boardFolder,
             manifestRelativePath,
-            spec.targetCardId,
+            spec.kind === "prompt" ? undefined : spec.targetCardId,
             beforeSnapshot,
           );
+          const mergedOutputIds = [
+            ...new Set([...outputCardIds, ...(spec.kind === "prompt" ? [...entry.broughtBackCardIds] : [])]),
+          ];
           const targetRemoved =
-            spec.targetCardId !== undefined && !(await isCardPresentOnDisk(boardFolder, spec.targetCardId));
-          if (outputCardIds.length > 0 || targetRemoved) {
+            spec.kind !== "prompt" &&
+            spec.targetCardId !== undefined &&
+            !(await isCardPresentOnDisk(boardFolder, spec.targetCardId));
+          if (mergedOutputIds.length > 0 || targetRemoved) {
             const orderUpdate: TargetedCardOrderUpdate = {
-              ...(spec.targetCardId === undefined ? {} : { targetCardId: spec.targetCardId }),
-              outputCardIds,
+              ...(spec.kind === "prompt" || spec.targetCardId === undefined ? {} : { targetCardId: spec.targetCardId }),
+              outputCardIds: mergedOutputIds,
               targetRemoved,
             };
             await this.store.updateCardOrderForTargetedRun(boardFolder, orderUpdate);
@@ -485,12 +689,17 @@ export class RunController {
           } else if (spec.kind === "remake-card") {
             await this.store.recordTargetedRemakeOutcome(boardFolder, spec.targetCardId, {
               lineNumber: spec.logLineNumber,
-              outputCardIds: outputCardIds.length > 0 ? outputCardIds : [spec.targetCardId],
+              outputCardIds: mergedOutputIds.length > 0 ? mergedOutputIds : [spec.targetCardId],
             });
           } else if (spec.kind === "web-search") {
             await this.store.recordTargetedWebSearchOutcome(boardFolder, runId, {
               lineNumber: spec.logLineNumber,
-              outputCardIds,
+              outputCardIds: mergedOutputIds,
+            });
+          } else if (spec.kind === "prompt") {
+            await this.store.recordTargetedPromptOutcome(boardFolder, runId, {
+              lineNumber: spec.logLineNumber,
+              outputCardIds: mergedOutputIds,
             });
           }
         } else if (entry.isStopRequested && !this.isClosing) {
@@ -503,6 +712,11 @@ export class RunController {
           } else if (spec.kind === "web-search") {
             // A stopped web search was explicitly cancelled by the user; do not let a later general board run re-run it.
             await this.store.recordTargetedWebSearchOutcome(boardFolder, runId, {
+              lineNumber: spec.logLineNumber,
+              outputCardIds: [],
+            });
+          } else if (spec.kind === "prompt") {
+            await this.store.recordTargetedPromptOutcome(boardFolder, runId, {
               lineNumber: spec.logLineNumber,
               outputCardIds: [],
             });
@@ -526,13 +740,19 @@ export class RunController {
               lineNumber: spec.logLineNumber,
               outputCardIds: [],
             });
-            await writeEndOfRunMessage(boardFolder, failure);
+            await recordTargetedFailure(failure);
           } else if (spec.kind === "web-search") {
             await this.store.recordTargetedWebSearchOutcome(boardFolder, runId, {
               lineNumber: spec.logLineNumber,
               outputCardIds: [],
             });
-            await writeEndOfRunMessage(boardFolder, failure);
+            await recordTargetedFailure(failure);
+          } else if (spec.kind === "prompt") {
+            await this.store.recordTargetedPromptOutcome(boardFolder, runId, {
+              lineNumber: spec.logLineNumber,
+              outputCardIds: [],
+            });
+            await recordTargetedFailure(failure);
           }
         }
       })
@@ -575,7 +795,7 @@ export class RunController {
     await Promise.all(matching.map(stopActiveTargetedRun));
   }
 
-  /** Stops the general board run (cancelling any queued next run) and every active targeted run on `boardId`. */
+  /** Stops the general board run (cancelling any queued next run), every active targeted run, and active export jobs on `boardId`. */
   async stopAllBoardRuns(boardId: string): Promise<void> {
     const pending: Promise<void>[] = [];
     const run = this.runs.get(boardId);
@@ -589,6 +809,14 @@ export class RunController {
         pending.push(stopActiveTargetedRun(entry));
       }
     }
+    const exportsForBoard = this.exportJobs.get(boardId);
+    if (exportsForBoard !== undefined) {
+      for (const job of [...exportsForBoard.values()]) {
+        job.isStopRequested = true;
+        job.stopping.abort();
+        pending.push(job.ended);
+      }
+    }
     await Promise.all(pending);
   }
 
@@ -599,12 +827,21 @@ export class RunController {
     for (const boardMap of this.targetedRuns.values()) {
       for (const entry of boardMap.values()) allTargeted.push(entry);
     }
+    const allExports: ActiveExportJob[] = [];
+    for (const boardMap of this.exportJobs.values()) {
+      for (const job of boardMap.values()) {
+        job.isStopRequested = true;
+        job.stopping.abort();
+        allExports.push(job);
+      }
+    }
     for (const run of this.runs.values()) {
       run.report.isNextRunWaiting = false;
     }
     await Promise.all([
       ...[...this.runs.values()].map(stopBoardRun),
       ...allTargeted.map(stopActiveTargetedRun),
+      ...allExports.map((job) => job.ended),
       ...[...this.exportSyntheses.values()].map((synthesis) => synthesis.stop()),
     ]);
     await Promise.allSettled(this.agentPrograms.map((agentProgram) => agentProgram.close?.()));
@@ -622,6 +859,7 @@ export class RunController {
     pinnedCardIds: readonly string[],
     instruction: string,
     signal?: AbortSignal,
+    reportProgress?: (message: string) => void,
   ): Promise<ExportSynthesisResult> {
     if (this.isClosing) throw new Error("The server is closing.");
     if (this.exportSyntheses.has(boardId)) {
@@ -694,7 +932,7 @@ export class RunController {
             pythonsFolder: this.pythonsFolder,
             uvPath: uv ?? "",
           },
-          () => {},
+          (message) => reportProgress?.(message),
         );
         // Prevent warm session managers from pre-warming a long-lived spare for this ephemeral folder.
         void agentProgram.retireBoardSpare?.(ephemeralFolder).catch(() => {});
@@ -787,10 +1025,13 @@ export class RunController {
     const activeTargetedLogLines = activeTargeted.map((entry) => entry.spec.logLineNumber);
     boardRun.skippedTargetedLogLines = activeTargetedLogLines;
     const targetedOutcomes = await readTargetedOutcomes(boardFolder, this.store.appDataFolder);
+    const verifiedUserCardIds = await readUserCardIds(boardFolder, this.store.appDataFolder);
     const handledInteractionLines = [
+      ...targetedOutcomes.handledLines,
       ...Object.values(targetedOutcomes.analyses).map((outcome) => outcome.lineNumber),
       ...Object.values(targetedOutcomes.remakes).map((outcome) => outcome.lineNumber),
       ...Object.values(targetedOutcomes.webSearches).map((outcome) => outcome.lineNumber),
+      ...Object.values(targetedOutcomes.prompts).map((outcome) => outcome.lineNumber),
       ...activeTargetedLogLines,
     ];
     const instruction = createRunInstruction(
@@ -802,6 +1043,7 @@ export class RunController {
       path.relative(boardFolder, runLogFile),
       activeTargetedCardIds,
       handledInteractionLines,
+      verifiedUserCardIds,
     );
     const { packageCacheFolder, pythonsFolder } = this;
     return agentProgram.startRun(
@@ -862,6 +1104,7 @@ export class RunController {
     );
     if (entry.isStopRequested) return undefined;
     const outputManifestPath = `${TARGETED_RUNS_WORK_FOLDER}/${entry.report.id}/${TARGETED_RUN_OUTPUT_FILE}`;
+    const verifiedUserCardIds = await readUserCardIds(boardFolder, this.store.appDataFolder);
     const instructionOptions: TargetedRunInstructionOptions =
       entry.spec.kind === "analysis-result"
         ? {
@@ -879,19 +1122,28 @@ export class RunController {
               feedback: entry.spec.feedback,
               outputManifestPath,
             }
-          : {
-              kind: "web-search",
-              runId: entry.report.id,
-              ...(entry.spec.query === undefined ? {} : { query: entry.spec.query }),
-              ...(entry.spec.targetCardId === undefined ? {} : { targetCardId: entry.spec.targetCardId }),
-              outputManifestPath,
-            };
+          : entry.spec.kind === "prompt"
+            ? {
+                kind: "prompt",
+                runId: entry.report.id,
+                promptText: entry.spec.promptText,
+                ...(entry.spec.targetCardId === undefined ? {} : { targetCardId: entry.spec.targetCardId }),
+                outputManifestPath,
+              }
+            : {
+                kind: "web-search",
+                runId: entry.report.id,
+                ...(entry.spec.query === undefined ? {} : { query: entry.spec.query }),
+                ...(entry.spec.targetCardId === undefined ? {} : { targetCardId: entry.spec.targetCardId }),
+                outputManifestPath,
+              };
     const instruction = createTargetedRunInstruction(
       name,
       model,
       new Date(entry.report.startedAt),
       runLogRelativePath,
       instructionOptions,
+      verifiedUserCardIds,
     );
     return agentProgram.startRun(
       {
@@ -1013,7 +1265,7 @@ async function readTargetedOutputManifest(boardFolder: string, manifestRelativeP
   try {
     handle = await open(verified, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const info = await handle.stat();
-    if (!info.isFile() || info.size > MAX_TARGETED_MANIFEST_BYTES) return undefined;
+    if (!info.isFile() || info.nlink !== 1 || info.size > MAX_TARGETED_MANIFEST_BYTES) return undefined;
     const parsed = JSON.parse(await handle.readFile("utf8")) as unknown;
     if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === "string")) return undefined;
     const unique: string[] = [];
@@ -1146,7 +1398,7 @@ async function copyConfinedFileForSynthesis(
   try {
     srcHandle = await open(verified, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const stats = await srcHandle.stat();
-    if (!stats.isFile() || stats.size > 32 * 1024 * 1024) {
+    if (!stats.isFile() || stats.nlink !== 1 || stats.size > 32 * 1024 * 1024) {
       throw new ExportSynthesisSecurityError(`Refused to copy "${relativePath}" into synthesis workspace: not a bounded regular file.`);
     }
     dstHandle = await open(destinationPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
@@ -1177,12 +1429,14 @@ async function createExportSynthesisLog(boardFolder: string): Promise<string> {
     let handle: Awaited<ReturnType<typeof open>> | undefined;
     try {
       handle = await open(candidate, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o644);
-      if ((await realpath(runLogsFolder)) !== runLogsFolder || !(await handle.stat()).isFile()) {
+      const stats = await handle.stat();
+      if ((await realpath(runLogsFolder)) !== runLogsFolder || !stats.isFile() || stats.nlink !== 1) {
         await handle.close();
         await unlink(candidate).catch(() => {});
         throw new ExportSynthesisSecurityError(`"${runLogsFolder}" could not be verified inside "${boardFolder}".`);
       }
       await handle.close();
+      registerVerifiedRunLog(candidate, { realDir: runLogsFolder, realPath: candidate, dev: stats.dev, ino: stats.ino });
       return candidate;
     } catch (error) {
       await handle?.close().catch(() => {});
@@ -1213,7 +1467,7 @@ async function readConfinedExportReport(boardFolder: string): Promise<ExportSynt
   try {
     handle = await open(verifiedPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const stats = await handle.stat();
-    if (!stats.isFile()) {
+    if (!stats.isFile() || stats.nlink !== 1) {
       throw new ExportSynthesisSecurityError(`Refused to read ${EXPORT_REPORT_WORK_PATH}: not a regular file.`);
     }
     if (stats.size > MAX_EXPORT_REPORT_BYTES) {

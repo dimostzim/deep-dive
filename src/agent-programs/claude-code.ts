@@ -78,18 +78,10 @@ interface ContentBlock {
   input?: Record<string, unknown>;
 }
 
-/** Short picker note describing Claude Code's own per-user temporary folder that stays writable in its sandbox. */
-export function claudeCodeLimitNote(platform: NodeJS.Platform = process.platform, uid: number = process.getuid!()): string {
-  const folder = platform === "darwin" ? `/private/tmp/claude-${uid}` : `/tmp/claude-${uid}`;
-  const host = platform === "darwin" ? "this Mac" : "this machine";
-  return `A run can also write to Claude Code's own temporary folder (${folder}), which Claude Code's other sessions on ${host} also use.`;
-}
-
 export class ClaudeCodeConnection implements AgentProgram {
   readonly name = CLAUDE_CODE_NAME;
   readonly command: string;
   readonly defaultChoice: ModelChoice;
-  readonly limitNote = claudeCodeLimitNote();
   readonly setup: AgentProgramSetup;
   private readonly stopGraceMs: number;
   private readonly idleTimeoutMs: number;

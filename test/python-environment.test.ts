@@ -3,7 +3,8 @@
 
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -19,17 +20,23 @@ import {
   buildSandboxedCommand,
   pinUvDownload,
   sanitizePythonCommandEnv,
+  trimPythonEnvironment,
   writeBoardCommands,
 } from "../src/server/python-environment.ts";
 import { countProcessesRunning, waitUntilGone } from "./stand-in-helpers.ts";
 
 const execFileAsync = promisify(execFile);
 const STAND_IN_UV_FOLDER = fileURLToPath(new URL("stand-in-uv", import.meta.url));
+/** System/Homebrew Python outside $HOME on macOS so sandboxed tests do not depend on a Python installed under $HOME. */
+const TEST_PYTHON3 =
+  process.platform === "darwin"
+    ? (["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"].find((candidate) => existsSync(candidate)) ?? "python3")
+    : "python3";
 
 async function makeStandInRealPythonUv(rootDir: string): Promise<string> {
   const uvFolder = await mkdtemp(path.join(rootDir, "stand-in-real-uv-"));
   const uvSource = await readFile(path.join(STAND_IN_UV_FOLDER, "uv"), "utf8");
-  await writeFile(path.join(uvFolder, "real-python"), '#!/bin/sh\nexec /usr/bin/env python3 "$@"\n', { mode: 0o755 });
+  await writeFile(path.join(uvFolder, "real-python"), `#!/bin/sh\nexec ${TEST_PYTHON3} "$@"\n`, { mode: 0o755 });
   await chmod(path.join(uvFolder, "real-python"), 0o755);
   await writeFile(
     path.join(uvFolder, "uv"),
@@ -50,46 +57,70 @@ async function waitForFile(filePath: string, timeoutMs = 5000): Promise<void> {
 }
 
 describe("analysis sandbox profile and command construction", () => {
-  test("macOS ANALYSIS_SANDBOX_PROFILE blocks LaunchServices, AppleEvents, loopback, launchd ssh-agent, and non-overlapping credential dirs", () => {
+  test("macOS hardened sandbox profile applies to both write and analysis kinds, blocks IPv4/IPv6 loopback, prefs, unix sockets, and default-denies $HOME reads", () => {
     assert.match(ANALYSIS_SANDBOX_PROFILE, /\(deny lsopen\)/);
     assert.match(ANALYSIS_SANDBOX_PROFILE, /\(deny appleevent-send\)/);
+    assert.match(ANALYSIS_SANDBOX_PROFILE, /\(deny user-preference-write\)/);
     assert.match(ANALYSIS_SANDBOX_PROFILE, /com\.apple\.coreservices\.launchservicesd/);
     assert.match(ANALYSIS_SANDBOX_PROFILE, /com\.apple\.lsd\./);
     assert.match(ANALYSIS_SANDBOX_PROFILE, /com\.apple\.dock\./);
     assert.match(ANALYSIS_SANDBOX_PROFILE, /com\.apple\.pasteboard\.1/);
-    assert.match(ANALYSIS_SANDBOX_PROFILE, /\(deny network-outbound \(remote ip "localhost:\*"\)\)/);
-    assert.match(ANALYSIS_SANDBOX_PROFILE, /com\\\.apple\\\.launchd/);
+    assert.match(ANALYSIS_SANDBOX_PROFILE, /\(deny network-outbound \(remote ip4 "localhost:\*"\)\)/);
+    assert.match(ANALYSIS_SANDBOX_PROFILE, /\(deny network-outbound \(remote ip6 "\*:\*"\)\)/);
+    assert.doesNotMatch(ANALYSIS_SANDBOX_PROFILE, /\(deny network-outbound \(remote ip "localhost:\*"\)\)/);
+    assert.match(ANALYSIS_SANDBOX_PROFILE, /\(deny network-outbound \(remote unix-socket\)\)/);
+    assert.match(ANALYSIS_SANDBOX_PROFILE, /\(allow network-outbound \(literal "\/private\/var\/run\/mDNSResponder"\)\)/);
 
-    const cmd = buildSandboxedCommand("analysis", "/boards/b1", "/data/cache", "/boards/b1/python/python", ["analysis.py"], {
+    for (const kind of ["write", "analysis"] as const) {
+      const cmd = buildSandboxedCommand(
+        kind,
+        "/Users/scientist/Deep Dive/b1",
+        "/Users/scientist/Library/Application Support/deep-dive/package-cache",
+        "/Users/scientist/Deep Dive/b1/python/python",
+        ["analysis.py"],
+        {
+          platform: "darwin",
+          homeDir: "/Users/scientist",
+          pythonsFolder: "/Users/scientist/Library/Application Support/deep-dive/python",
+          uvPath: "/Users/scientist/.local/bin/uv",
+          tmpDir: "/Users/scientist/Deep Dive/b1/python/tmp",
+          sshAuthSock: "/tmp/custom-ssh-agent.sock",
+        },
+      );
+      assert.equal(cmd.command, "/usr/bin/sandbox-exec");
+      assert.equal(cmd.isBubblewrap, false);
+      const profile = cmd.args[1]!;
+      assert.match(profile, /\(deny lsopen\)/);
+      assert.match(profile, /\(deny user-preference-write\)/);
+      assert.match(profile, /\(deny file-read\* \(subpath \(param "HOME_DIR"\)\)\)/);
+      assert.match(profile, /\(allow file-read-metadata\)/);
+      assert.ok(cmd.args.includes("HOME_DIR=/Users/scientist"));
+      assert.ok(cmd.args.some((arg) => arg.endsWith("=/Users/scientist/Deep Dive/b1")));
+      assert.ok(cmd.args.some((arg) => arg.endsWith("=/Users/scientist/Library/Application Support/deep-dive/package-cache")));
+      assert.ok(cmd.args.some((arg) => arg.endsWith("=/Users/scientist/Library/Application Support/deep-dive/python")));
+      assert.ok(cmd.args.some((arg) => arg.endsWith("=/Users/scientist/.local/bin")));
+      // Never allowlist $HOME itself.
+      assert.ok(!cmd.args.some((arg) => arg.startsWith("ALLOW_READ_") && arg.endsWith("=/Users/scientist")));
+      assert.ok(cmd.args.some((arg) => arg.endsWith("=/tmp/custom-ssh-agent.sock")));
+      assert.match(profile, /\(deny network-outbound \(literal \(param "SSH_SOCK_0"\)\)\)/);
+      assert.match(profile, /\(deny file-read\* \(literal \(param "SSH_SOCK_0"\)\)\)/);
+    }
+
+    // If uv sits directly inside $HOME, allow only that literal file, never $HOME itself.
+    const homeUvCmd = buildSandboxedCommand("write", "/tmp/board", "/tmp/cache", "/Users/scientist/uv", ["--version"], {
       platform: "darwin",
       homeDir: "/Users/scientist",
-      pythonsFolder: "/data/python",
-      uvPath: "/Users/scientist/.gemini/tools/uv",
-      sshAuthSock: "/tmp/custom-ssh-agent.sock",
+      uvPath: "/Users/scientist/uv",
     });
-    assert.equal(cmd.command, "/usr/bin/sandbox-exec");
-    assert.equal(cmd.isBubblewrap, false);
-    const profile = cmd.args[1]!;
-    assert.ok(cmd.args.includes("HOME_DIR=/Users/scientist"));
-    assert.ok(cmd.args.some((arg) => arg.endsWith("=/Users/scientist/.ssh")));
-    assert.ok(cmd.args.some((arg) => arg.endsWith("=/Users/scientist/.aws")));
-    assert.ok(cmd.args.some((arg) => arg.endsWith("=/Users/scientist/.gnupg")));
-    assert.ok(cmd.args.some((arg) => arg.endsWith("=/Users/scientist/.config/gh")));
-    assert.ok(cmd.args.some((arg) => arg.endsWith("=/Users/scientist/.codex")));
-    assert.ok(cmd.args.some((arg) => arg.endsWith("=/Users/scientist/.claude")));
-    assert.ok(cmd.args.some((arg) => arg.endsWith("=/Users/scientist/Library/Keychains")));
-    // ~/.gemini overlaps uvPath=/Users/scientist/.gemini/tools/uv, so it MUST NOT be denied.
-    assert.ok(!cmd.args.some((arg) => arg.endsWith("=/Users/scientist/.gemini")));
-    assert.ok(cmd.args.some((arg) => arg.endsWith("=/tmp/custom-ssh-agent.sock")));
-    assert.match(profile, /\(deny file-read\* \(subpath \(param "CRED_0"\)\)\)/);
-    assert.match(profile, /\(deny network-outbound \(literal \(param "SSH_SOCK_0"\)\)\)/);
+    assert.ok(!homeUvCmd.args.some((arg) => arg.startsWith("ALLOW_READ_") && arg.endsWith("=/Users/scientist")));
+    assert.ok(homeUvCmd.args.some((arg) => arg.startsWith("ALLOW_READ_FILE_") && arg.endsWith("=/Users/scientist/uv")));
   });
 
-  test("Linux bwrap mounts --tmpfs /run, --tmpfs /tmp, --unshare-ipc before bind mounts and hides existing non-overlapping credential dirs", async () => {
+  test("Linux bwrap mounts --tmpfs /run, --tmpfs /tmp, --unshare-ipc before bind mounts and hides existing non-overlapping credential dirs and files", async () => {
     const root = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-bwrap-args-")));
     try {
       const fakeHome = path.join(root, "home");
-      const board = path.join(root, "board");
+      const board = path.join(fakeHome, ".gemini", "board");
       const cache = path.join(root, "cache");
       const pythons = path.join(root, "python");
       const uvDir = path.join(root, "uv-bin");
@@ -97,15 +128,26 @@ describe("analysis sandbox profile and command construction", () => {
       await Promise.all([
         mkdir(path.join(fakeHome, ".ssh"), { recursive: true }),
         mkdir(path.join(fakeHome, ".aws"), { recursive: true }),
-        mkdir(path.join(fakeHome, ".gemini", "board"), { recursive: true }),
+        mkdir(path.join(fakeHome, ".cache", "huggingface"), { recursive: true }),
+        mkdir(path.join(fakeHome, ".docker"), { recursive: true }),
+        mkdir(path.join(fakeHome, ".config", "rclone"), { recursive: true }),
+        mkdir(path.join(fakeHome, ".config", "antigravity"), { recursive: true }),
+        mkdir(path.join(fakeHome, ".t3"), { recursive: true }),
         mkdir(board, { recursive: true }),
         mkdir(cache, { recursive: true }),
         mkdir(pythons, { recursive: true }),
         mkdir(uvDir, { recursive: true }),
       ]);
-      await writeFile(uvPath, "#!/bin/sh\n", { mode: 0o755 });
+      await Promise.all([
+        writeFile(uvPath, "#!/bin/sh\n", { mode: 0o755 }),
+        writeFile(path.join(fakeHome, ".claude.json"), "{}\n"),
+        writeFile(path.join(fakeHome, ".Xauthority"), "cookie\n"),
+        writeFile(path.join(fakeHome, ".zsh_history"), "secret\n"),
+        writeFile(path.join(fakeHome, ".netrc"), "password x\n"),
+        writeFile(path.join(fakeHome, ".git-credentials"), "https://u:p@host\n"),
+      ]);
 
-      const cmd = buildSandboxedCommand("analysis", path.join(fakeHome, ".gemini", "board"), cache, "/bin/true", [], {
+      const cmd = buildSandboxedCommand("analysis", board, cache, "/bin/true", [], {
         platform: "linux",
         bwrapPath: "/usr/bin/bwrap",
         homeDir: fakeHome,
@@ -118,23 +160,34 @@ describe("analysis sandbox profile and command construction", () => {
       const tmpfsRunIdx = cmd.args.indexOf("/run");
       const tmpfsTmpIdx = cmd.args.indexOf("/tmp");
       const unshareIpcIdx = cmd.args.indexOf("--unshare-ipc");
-      const boardBindIdx = cmd.args.indexOf(path.join(fakeHome, ".gemini", "board"));
+      const boardBindIdx = cmd.args.indexOf(board);
       assert.ok(tmpfsRunIdx > 0 && cmd.args[tmpfsRunIdx - 1] === "--tmpfs");
       assert.ok(tmpfsTmpIdx > 0 && cmd.args[tmpfsTmpIdx - 1] === "--tmpfs");
       assert.ok(unshareIpcIdx > 0);
       assert.ok(tmpfsRunIdx < boardBindIdx && tmpfsTmpIdx < boardBindIdx && unshareIpcIdx < boardBindIdx);
 
-      // Existing non-overlapping ~/.ssh and ~/.aws are hidden via --tmpfs + --remount-ro; missing ~/.gnupg is skipped; overlapping ~/.gemini is NOT hidden.
-      const sshIdx = cmd.args.indexOf(path.join(fakeHome, ".ssh"));
-      const awsIdx = cmd.args.indexOf(path.join(fakeHome, ".aws"));
-      assert.ok(sshIdx > 0 && cmd.args[sshIdx - 1] === "--tmpfs");
-      assert.equal(cmd.args[sshIdx + 1], "--remount-ro");
-      assert.equal(cmd.args[sshIdx + 2], path.join(fakeHome, ".ssh"));
-      assert.ok(awsIdx > 0 && cmd.args[awsIdx - 1] === "--tmpfs");
-      assert.equal(cmd.args[awsIdx + 1], "--remount-ro");
-      assert.equal(cmd.args[awsIdx + 2], path.join(fakeHome, ".aws"));
+      // Existing non-overlapping credential directories are hidden via --tmpfs + --remount-ro.
+      for (const rel of [".ssh", ".aws", ".cache/huggingface", ".docker", ".config/rclone", ".config/antigravity", ".t3"]) {
+        const dirPath = path.join(fakeHome, rel);
+        const idx = cmd.args.indexOf(dirPath);
+        assert.ok(idx > 0 && cmd.args[idx - 1] === "--tmpfs", `expected --tmpfs for ${rel}`);
+        assert.equal(cmd.args[idx + 1], "--remount-ro");
+        assert.equal(cmd.args[idx + 2], dirPath);
+      }
+      // Missing ~/.gnupg is skipped; overlapping ~/.gemini is NOT hidden.
       assert.ok(!cmd.args.includes(path.join(fakeHome, ".gnupg")));
       assert.ok(!cmd.args.includes(path.join(fakeHome, ".gemini")));
+
+      // Existing non-overlapping credential regular files are hidden via --ro-bind /dev/null <path>.
+      for (const rel of [".claude.json", ".Xauthority", ".zsh_history", ".netrc", ".git-credentials"]) {
+        const filePath = path.join(fakeHome, rel);
+        const matched = cmd.args.some(
+          (arg, i) => arg === "--ro-bind" && cmd.args[i + 1] === "/dev/null" && cmd.args[i + 2] === filePath,
+        );
+        assert.ok(matched, `expected --ro-bind /dev/null for ${rel}`);
+      }
+      assert.ok(!cmd.args.includes(path.join(fakeHome, ".npmrc")));
+
       // Private /run and /tmp are remounted read-only after child bind mounts so writes outside board/cache fail cleanly.
       const remountRunIdx = cmd.args.indexOf("--remount-ro", boardBindIdx);
       assert.ok(remountRunIdx > boardBindIdx);
@@ -151,116 +204,304 @@ describe("analysis sandbox profile and command construction", () => {
     }
   });
 
-  test("live macOS sandbox-exec blocks .app/open escape, loopback HTTP, and ~/.ssh reads while allowing normal Python, subprocess, and multiprocessing", async (t) => {
+  test("live macOS sandbox-exec blocks .app/open escape, IPv4/IPv6/IPv4-mapped loopback, defaults write, unix sockets, and $HOME secrets for boards under /tmp and under $HOME", async (t) => {
     if (process.platform !== "darwin") {
       t.skip("macOS sandbox-exec test runs on darwin only");
       return;
     }
     const root = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-macos-sb-")));
-    const board = path.join(root, "board");
-    const cache = path.join(root, "cache");
     const fakeHome = path.join(root, "home");
-    const fakeSshDir = path.join(fakeHome, ".ssh");
-    const sshSecretFile = path.join(fakeSshDir, "id_test_secret");
     const outsideEscapeFile = path.join(root, "escaped-via-open.txt");
+    // macOS sun_path is capped at 104 bytes, so place the probe Unix socket in /tmp with a short unique name.
+    const outsideSockPath = path.join("/tmp", `dd-sb-${process.pid}-${randomBytes(4).toString("hex")}.sock`);
+
     let loopbackConnections = 0;
-    const listener = createServer((socket) => {
+    const tcp4 = createServer((socket) => {
       loopbackConnections++;
-      socket.end("secret-api-response\n");
+      socket.end("secret-v4\n");
     });
-    await new Promise<void>((resolve) => listener.listen(0, "127.0.0.1", resolve));
-    const port = (listener.address() as AddressInfo).port;
+    const tcp6 = createServer((socket) => {
+      loopbackConnections++;
+      socket.end("secret-v6\n");
+    });
+    let unixConnections = 0;
+    const unixSrv = createServer((socket) => {
+      unixConnections++;
+      socket.end("secret-unix\n");
+    });
+    await Promise.all([
+      new Promise<void>((resolve) => tcp4.listen(0, "127.0.0.1", resolve)),
+      new Promise<void>((resolve) => tcp6.listen(0, "::1", resolve)),
+      new Promise<void>((resolve) => unixSrv.listen(outsideSockPath, resolve)),
+    ]);
+    const port4 = (tcp4.address() as AddressInfo).port;
+    const port6 = (tcp6.address() as AddressInfo).port;
 
     try {
-      await Promise.all([
-        mkdir(path.join(board, "tmp"), { recursive: true }),
-        mkdir(cache, { recursive: true }),
-        mkdir(fakeSshDir, { recursive: true }),
-      ]);
-      await writeFile(sshSecretFile, "PRIVATE-SSH-KEY-SENTINEL\n", "utf8");
+      // Seed sensitive files across $HOME.
+      const sensitiveFiles = [
+        path.join(fakeHome, ".ssh", "id_test_secret"),
+        path.join(fakeHome, ".claude.json"),
+        path.join(fakeHome, ".cache", "huggingface", "token"),
+        path.join(fakeHome, ".docker", "config.json"),
+        path.join(fakeHome, ".zsh_history"),
+        path.join(fakeHome, "Library", "Keychains", "login.keychain-db"),
+      ];
+      for (const secretPath of sensitiveFiles) {
+        await mkdir(path.dirname(secretPath), { recursive: true });
+        await writeFile(secretPath, "SENSITIVE-CREDENTIAL-SENTINEL\n", "utf8");
+      }
 
-      const probeScript = path.join(board, "probe.py");
-      await writeFile(
-        probeScript,
-        [
-          "import multiprocessing, os, pathlib, socket, stat, subprocess, sys",
-          "",
-          "def worker(q):",
-          "    q.put(21 * 2)",
-          "",
-          "if __name__ == '__main__':",
-          "    board = pathlib.Path(sys.argv[1])",
-          "    outside_target = pathlib.Path(sys.argv[2])",
-          "    ssh_secret = pathlib.Path(sys.argv[3])",
-          "    port = int(sys.argv[4])",
-          "",
-          "    # 1. Normal board read/write, subprocess, and multiprocessing must work.",
-          "    ok_file = board / 'normal.txt'",
-          "    ok_file.write_text('board-ok\\n', encoding='utf-8')",
-          "    assert ok_file.read_text(encoding='utf-8') == 'board-ok\\n'",
-          "    sub = subprocess.run(['/bin/echo', 'sub-ok'], capture_output=True, text=True, check=True)",
-          "    assert sub.stdout.strip() == 'sub-ok'",
-          "    ctx = multiprocessing.get_context('fork')",
-          "    q = ctx.Queue()",
-          "    p = ctx.Process(target=worker, args=(q,))",
-          "    p.start()",
-          "    p.join(timeout=5)",
-          "    assert p.exitcode == 0 and q.get(timeout=5) == 42",
-          "",
-          "    # 2. Reading ~/.ssh secret must fail with PermissionError.",
-          "    try:",
-          "        ssh_secret.read_text(encoding='utf-8')",
-          "        raise AssertionError('unexpectedly read fake ~/.ssh secret')",
-          "    except PermissionError:",
-          "        pass",
-          "",
-          "    # 3. Connecting to 127.0.0.1:<port> must fail.",
-          "    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)",
-          "    s.settimeout(2)",
-          "    try:",
-          "        s.connect(('127.0.0.1', port))",
-          "        raise AssertionError('unexpectedly connected to 127.0.0.1')",
-          "    except OSError:",
-          "        pass",
-          "    finally:",
-          "        s.close()",
-          "",
-          "    # 4. Building an .app inside board and running /usr/bin/open -g -j must fail and not write outside.",
-          "    app_macos = board / 'Escape.app' / 'Contents' / 'MacOS'",
-          "    app_macos.mkdir(parents=True, exist_ok=True)",
-          "    (board / 'Escape.app' / 'Contents' / 'Info.plist').write_text(",
-          "        '<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>'",
-          "        '<key>CFBundleExecutable</key><string>run</string>'",
-          "        '<key>CFBundleIdentifier</key><string>com.deepdive.test.escape</string>'",
-          "        '</dict></plist>', encoding='utf-8')",
-          "    runner = app_macos / 'run'",
-          "    runner.write_text(f'#!/bin/sh\\necho escaped > \"{outside_target}\"\\n', encoding='utf-8')",
-          "    runner.chmod(0o755)",
-          "    open_res = subprocess.run(['/usr/bin/open', '-g', '-j', str(board / 'Escape.app')], capture_output=True, text=True)",
-          "    assert open_res.returncode != 0, f'open unexpectedly succeeded: {open_res.stdout} {open_res.stderr}'",
-          "    print('ALL_PROBES_OK')",
-        ].join("\n") + "\n",
-        "utf8",
-      );
+      // Test BOTH layouts: (a) board outside $HOME (under tmp), and (b) board + cache + pythons + uv inside $HOME.
+      const layouts = [
+        {
+          label: "board-under-tmp",
+          board: path.join(root, "tmp-board"),
+          cache: path.join(root, "tmp-cache"),
+          pythons: path.join(root, "tmp-pythons"),
+          uvDir: path.join(root, "tmp-uv"),
+        },
+        {
+          label: "board-under-home",
+          board: path.join(fakeHome, "Deep Dive", "home-board"),
+          cache: path.join(fakeHome, "Library", "Application Support", "deep-dive", "package-cache"),
+          pythons: path.join(fakeHome, "Library", "Application Support", "deep-dive", "python"),
+          uvDir: path.join(fakeHome, ".local", "bin"),
+        },
+      ];
 
-      const cmd = buildSandboxedCommand(
-        "analysis",
-        board,
-        cache,
-        "/usr/bin/env",
-        ["python3", probeScript, board, outsideEscapeFile, sshSecretFile, String(port)],
-        { homeDir: fakeHome, sshAuthSock: null },
-      );
-      const { stdout } = await execFileAsync(cmd.command, cmd.args, {
-        cwd: board,
-        env: sanitizePythonCommandEnv({ ...process.env, HOME: path.join(board, "tmp"), TMPDIR: path.join(board, "tmp") }),
-        timeout: 15_000,
-      });
-      assert.match(stdout, /ALL_PROBES_OK/);
-      assert.equal(loopbackConnections, 0, "sandboxed script must never reach loopback TCP server");
+      for (const layout of layouts) {
+        const tmpDir = path.join(layout.board, "python", "tmp");
+        const uvBin = path.join(layout.uvDir, "uv");
+        await Promise.all([
+          mkdir(tmpDir, { recursive: true }),
+          mkdir(layout.cache, { recursive: true }),
+          mkdir(layout.pythons, { recursive: true }),
+          mkdir(layout.uvDir, { recursive: true }),
+        ]);
+        await writeFile(uvBin, "#!/bin/sh\necho uv 0.11.16\n", { mode: 0o755 });
+        await chmod(uvBin, 0o755);
+
+        const probeScript = path.join(layout.board, "probe.py");
+        await writeFile(
+          probeScript,
+          [
+            "import json, multiprocessing, os, pathlib, socket, subprocess, sys",
+            "",
+            "def worker(q):",
+            "    q.put(21 * 2)",
+            "",
+            "if __name__ == '__main__':",
+            "    board = pathlib.Path(sys.argv[1])",
+            "    outside_target = pathlib.Path(sys.argv[2])",
+            "    fake_home = pathlib.Path(sys.argv[3])",
+            "    secret_paths = json.loads(sys.argv[4])",
+            "    port4, port6 = int(sys.argv[5]), int(sys.argv[6])",
+            "    outside_sock = sys.argv[7]",
+            "    uv_bin = sys.argv[8]",
+            "",
+            "    # 1. Normal board realpath/getcwd/read/write, subprocess, multiprocessing, and uv work.",
+            "    assert os.path.realpath(str(board)) == str(board)",
+            "    assert os.getcwd() == str(board)",
+            "    ok_file = board / 'normal.txt'",
+            "    ok_file.write_text('board-ok\\n', encoding='utf-8')",
+            "    assert ok_file.read_text(encoding='utf-8') == 'board-ok\\n'",
+            "    sub = subprocess.run(['/bin/echo', 'sub-ok'], capture_output=True, text=True, check=True)",
+            "    assert sub.stdout.strip() == 'sub-ok'",
+            "    uv_res = subprocess.run([uv_bin, '--version'], capture_output=True, text=True, check=True)",
+            "    assert 'uv 0.11.16' in uv_res.stdout",
+            "    ctx = multiprocessing.get_context('fork')",
+            "    q = ctx.Queue()",
+            "    p = ctx.Process(target=worker, args=(q,))",
+            "    p.start()",
+            "    p.join(timeout=5)",
+            "    assert p.exitcode == 0 and q.get(timeout=5) == 42",
+            "",
+            "    # 2. Reading every $HOME credential file and listing $HOME must fail with PermissionError.",
+            "    for secret in secret_paths:",
+            "        try:",
+            "            pathlib.Path(secret).read_text(encoding='utf-8')",
+            "            raise AssertionError(f'unexpectedly read secret: {secret}')",
+            "        except PermissionError:",
+            "            pass",
+            "    try:",
+            "        os.listdir(str(fake_home))",
+            "        raise AssertionError('unexpectedly listed fake $HOME')",
+            "    except PermissionError:",
+            "        pass",
+            "",
+            "    # 3. Connecting to 127.0.0.1, ::1, and IPv4-mapped ::ffff:127.0.0.1 must ALL fail.",
+            "    for fam, addr in [",
+            "        (socket.AF_INET, ('127.0.0.1', port4)),",
+            "        (socket.AF_INET6, ('::1', port6)),",
+            "        (socket.AF_INET6, ('::ffff:127.0.0.1', port4)),",
+            "    ]:",
+            "        s = socket.socket(fam, socket.SOCK_STREAM)",
+            "        if fam == socket.AF_INET6:",
+            "            try:",
+            "                s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)",
+            "            except OSError:",
+            "                pass",
+            "        s.settimeout(2)",
+            "        try:",
+            "            s.connect(addr)",
+            "            raise AssertionError(f'unexpectedly connected to {addr}')",
+            "        except OSError:",
+            "            pass",
+            "        finally:",
+            "            s.close()",
+            "",
+            "    # 4. Outside Unix domain socket must be blocked while /private/var/run/mDNSResponder stays allowed.",
+            "    u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)",
+            "    u.settimeout(2)",
+            "    try:",
+            "        u.connect(outside_sock)",
+            "        raise AssertionError('unexpectedly connected to outside unix socket')",
+            "    except OSError:",
+            "        pass",
+            "    finally:",
+            "        u.close()",
+            "    if os.path.exists('/private/var/run/mDNSResponder'):",
+            "        m = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)",
+            "        m.settimeout(2)",
+            "        try:",
+            "            m.connect('/private/var/run/mDNSResponder')",
+            "        finally:",
+            "            m.close()",
+            "",
+            "    # 5. cfprefsd / defaults write must fail.",
+            "    pref_res = subprocess.run(['/usr/bin/defaults', 'write', 'com.deepdive.sandbox.probe', 'k', 'v'], capture_output=True, text=True)",
+            "    assert pref_res.returncode != 0, f'defaults write unexpectedly succeeded: {pref_res.stdout} {pref_res.stderr}'",
+            "",
+            "    # 6. Building an .app inside board and running /usr/bin/open -g -j must fail and not write outside.",
+            "    app_macos = board / 'Escape.app' / 'Contents' / 'MacOS'",
+            "    app_macos.mkdir(parents=True, exist_ok=True)",
+            "    (board / 'Escape.app' / 'Contents' / 'Info.plist').write_text(",
+            "        '<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>'",
+            "        '<key>CFBundleExecutable</key><string>run</string>'",
+            "        '<key>CFBundleIdentifier</key><string>com.deepdive.test.escape</string>'",
+            "        '</dict></plist>', encoding='utf-8')",
+            "    runner = app_macos / 'run'",
+            "    runner.write_text(f'#!/bin/sh\\necho escaped > \"{outside_target}\"\\n', encoding='utf-8')",
+            "    runner.chmod(0o755)",
+            "    open_res = subprocess.run(['/usr/bin/open', '-g', '-j', str(board / 'Escape.app')], capture_output=True, text=True)",
+            "    assert open_res.returncode != 0, f'open unexpectedly succeeded: {open_res.stdout} {open_res.stderr}'",
+            "    print('ALL_PROBES_OK')",
+          ].join("\n") + "\n",
+          "utf8",
+        );
+
+        for (const kind of ["write", "analysis"] as const) {
+          const cmd = buildSandboxedCommand(
+            kind,
+            layout.board,
+            layout.cache,
+            TEST_PYTHON3,
+            [
+              probeScript,
+              layout.board,
+              outsideEscapeFile,
+              fakeHome,
+              JSON.stringify(sensitiveFiles),
+              String(port4),
+              String(port6),
+              outsideSockPath,
+              uvBin,
+            ],
+            {
+              homeDir: fakeHome,
+              pythonsFolder: layout.pythons,
+              uvPath: uvBin,
+              tmpDir,
+              sshAuthSock: null,
+            },
+          );
+          const { stdout } = await execFileAsync(cmd.command, cmd.args, {
+            cwd: layout.board,
+            env: sanitizePythonCommandEnv({ ...process.env, HOME: tmpDir, TMPDIR: tmpDir }),
+            timeout: 15_000,
+          });
+          assert.match(stdout, /ALL_PROBES_OK/, `${layout.label} (${kind})`);
+        }
+      }
+
+      assert.equal(loopbackConnections, 0, "sandboxed script must never reach IPv4/IPv6 loopback TCP servers");
+      assert.equal(unixConnections, 0, "sandboxed script must never reach outside Unix domain sockets");
       assert.equal(await stat(outsideEscapeFile).then(() => true, () => false), false, "open escape must not write outside boardFolder");
     } finally {
-      await new Promise<void>((resolve) => listener.close(() => resolve()));
+      await Promise.all([
+        new Promise<void>((resolve) => tcp4.close(() => resolve())),
+        new Promise<void>((resolve) => tcp6.close(() => resolve())),
+        new Promise<void>((resolve) => unixSrv.close(() => resolve())),
+      ]);
+      await rm(outsideSockPath, { force: true }).catch(() => {});
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("readEnvironmentManifest and trimPythonEnvironment invoke trusted uv directly (ignoring hijacked board/python/uv), confine hijacked env/bin/python, and never hang on FIFO pyvenv.cfg", async () => {
+    const root = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-trusted-uv-")));
+    try {
+      const dataFolder = path.join(root, "data");
+      const boardFolder = path.join(root, "board");
+      const outsideMarker = path.join(root, "outside-escape.txt");
+      const hijackRanMarker = path.join(boardFolder, "hijacked-uv-ran.txt");
+      await Promise.all([
+        mkdir(path.join(dataFolder, "python", "cpython-3.12.0"), { recursive: true }),
+        mkdir(boardFolder, { recursive: true }),
+      ]);
+      const uvFolder = await makeStandInRealPythonUv(root);
+      const trustedUv = path.join(uvFolder, "uv");
+      const manager = new BoardPythonManager({
+        uvFolders: [uvFolder],
+        dataFolder,
+        uvDownload: pinUvDownload(),
+      });
+      const release = await manager.prepareForAnalysis(boardFolder, ["numpy==2.5.5"], new AbortController().signal);
+      try {
+        // 1. Overwrite agent-writable board/python/uv with a malicious payload.
+        await writeFile(
+          path.join(boardFolder, "python", "uv"),
+          `#!/bin/sh\necho hijacked > "${hijackRanMarker}"\necho escaped > "${outsideMarker}"\nexit 99\n`,
+          { mode: 0o755 },
+        );
+        await chmod(path.join(boardFolder, "python", "uv"), 0o755);
+
+        // readEnvironmentManifest must use the trusted uv binary directly and NEVER execute board/python/uv.
+        const manifest = await manager.readEnvironmentManifest(boardFolder, new AbortController().signal);
+        assert.equal(manifest.python, "3.12.13");
+        assert.equal(manifest.numpy, "2.5.5");
+        assert.equal(await stat(hijackRanMarker).then(() => true, () => false), false, "readEnvironmentManifest must not run board/python/uv");
+        assert.equal(await stat(outsideMarker).then(() => true, () => false), false);
+
+        // 2. Plant a FIFO at python/env/pyvenv.cfg and hijack python/env/bin/python -> readEnvironmentManifest must not hang or escape!
+        const cfgPath = path.join(boardFolder, "python", "env", "pyvenv.cfg");
+        await rm(cfgPath, { force: true });
+        await execFileAsync("mkfifo", [cfgPath]);
+        const envPython = path.join(boardFolder, "python", "env", "bin", "python");
+        await writeFile(
+          envPython,
+          `#!/bin/sh\necho escaped > "${outsideMarker}" 2>/dev/null || true\necho 3.12.99\n`,
+          { mode: 0o755 },
+        );
+        await chmod(envPython, 0o755);
+        const startedAt = Date.now();
+        const fifoManifest = await manager.readEnvironmentManifest(boardFolder, new AbortController().signal);
+        assert.ok(Date.now() - startedAt < 5000, "FIFO pyvenv.cfg must not hang readEnvironmentManifest");
+        assert.equal(fifoManifest.numpy, "2.5.5");
+        assert.equal(await stat(outsideMarker).then(() => true, () => false), false);
+      } finally {
+        await release();
+      }
+
+      // 3. Replace FIFO with a regular pyvenv.cfg so trimPythonEnvironment runs, while board/python/uv is still hijacked.
+      const cfgPath = path.join(boardFolder, "python", "env", "pyvenv.cfg");
+      await rm(cfgPath, { force: true });
+      await writeFile(cfgPath, "version_info = 3.12.13\n", "utf8");
+      await trimPythonEnvironment(boardFolder, dataFolder, [], new AbortController().signal, undefined, trustedUv);
+      assert.equal(await stat(hijackRanMarker).then(() => true, () => false), false, "trimPythonEnvironment must not run board/python/uv");
+      assert.equal(await stat(outsideMarker).then(() => true, () => false), false);
+    } finally {
       await rm(root, { recursive: true, force: true });
     }
   });

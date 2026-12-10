@@ -258,6 +258,8 @@ export function ProcessesDropdown({ boardId, processes, onFocusCard, onBoardUpda
         updated = await stopRun(boardId);
       } else if (process.source === "targeted-run" && process.runId !== undefined) {
         updated = await stopTargetedRun(boardId, process.runId);
+      } else if (process.source === "export") {
+        updated = await stopTargetedRun(boardId, process.id);
       } else if (process.source === "analysis" && process.cardId !== undefined) {
         updated = await stopSuggestedAnalysis(boardId, process.cardId);
       } else {
@@ -366,7 +368,8 @@ export function ProcessesDropdown({ boardId, processes, onFocusCard, onBoardUpda
               <ul className="processes-list">
                 {processes.map((process, rowIndex) => {
                   const isStopping = isStoppingAll || stoppingIds.has(process.id);
-                  const badgeLabel = process.kind === "analysis" ? "Analysis" : "Run";
+                  const badgeLabel =
+                    process.kind === "analysis" ? "Analysis" : process.kind === "export" ? "Export" : "Run";
                   const mainContent = (
                     <>
                       <span className="process-row-header">

@@ -216,10 +216,7 @@ export function AddCardModal({
     >
       <div ref={modalRef} tabIndex={-1} className="add-card-modal" role="dialog" aria-modal="true" aria-labelledby="add-card-modal-title">
         <header className="add-card-header">
-          <div>
-            <h2 id="add-card-modal-title">Add custom panel</h2>
-            <p className="muted">Add a note, a figure, or both. Agent runs keep your panels intact.</p>
-          </div>
+          <h2 id="add-card-modal-title">Add panel</h2>
           <button
             type="button"
             className="add-card-close"
@@ -244,7 +241,7 @@ export function AddCardModal({
                 setTitle(event.target.value);
                 if (error !== undefined) setError(undefined);
               }}
-              placeholder="e.g. Western blot replicate 3 or Key takeaway"
+              placeholder="Panel title"
               disabled={isSubmitting}
               required
             />
@@ -262,7 +259,7 @@ export function AddCardModal({
                 setNote(event.target.value);
                 if (error !== undefined) setError(undefined);
               }}
-              placeholder="Observations, hypotheses, or context for this board…"
+              placeholder="Write a note…"
               rows={3}
               disabled={isSubmitting}
             />
@@ -270,7 +267,7 @@ export function AddCardModal({
 
           <div className="add-card-field">
             <span className="add-card-label">
-              Figure or image <span className="muted">(optional — PNG, JPEG, WebP, SVG up to 20 MiB)</span>
+              Image <span className="muted">(optional)</span>
             </span>
             <input
               ref={fileInputRef}
@@ -304,7 +301,7 @@ export function AddCardModal({
               >
                 <div className="drop-zone-empty">
                   <ImagePlus size={18} strokeWidth={1.6} aria-hidden="true" />
-                  <span className="muted">Drop an image here or choose a file</span>
+                  <span className="muted">Drop image</span>
                 </div>
                 <button
                   type="button"

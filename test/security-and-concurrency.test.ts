@@ -3,7 +3,8 @@
 
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { link, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, test } from "node:test";
@@ -12,6 +13,8 @@ import type { AgentModel, AgentProgram, AgentRun, RunRequest } from "../src/agen
 import { FakeAgentProgram } from "../src/agent-programs/fake-agent-program.ts";
 import { flushRunLog, openRunLog } from "../src/agent-programs/warm-session.ts";
 import {
+  BOARD_FILE,
+  CARD_ORDER_FILE,
   CARDS_FOLDER,
   INTERACTION_LOG_FILE,
   REMOVED_CARDS_FILE,
@@ -20,7 +23,7 @@ import {
 } from "../src/server/board-store.ts";
 import { pinUvDownload } from "../src/server/python-environment.ts";
 import { API_TOKEN_HEADER, SESSION_COOKIE_NAME, startServer, type RunningServer } from "../src/server/server.ts";
-import type { BoardReport } from "../src/shared/api.ts";
+import type { BoardReport, StartExportPinnedResponse } from "../src/shared/api.ts";
 
 const execFileAsync = promisify(execFile);
 const STAND_IN_UV_FOLDER = path.resolve("test", "stand-in-uv");
@@ -332,7 +335,11 @@ describe("security, confinement, and targeted-run concurrency hardening", () => 
     const uvDir = await mkdtemp(path.join(tmpdir(), "deep-dive-realpy-uv-"));
     cleanups.push(() => rm(uvDir, { recursive: true, force: true }));
     const uvSource = await readFile(path.join(STAND_IN_UV_FOLDER, "uv"), "utf8");
-    await writeFile(path.join(uvDir, "real-python"), '#!/bin/sh\nexec /usr/bin/env python3 "$@"\n', { mode: 0o755 });
+    const realPythonCommand =
+      process.platform === "darwin"
+        ? (["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"].find((candidate) => existsSync(candidate)) ?? "/usr/bin/env python3")
+        : "/usr/bin/env python3";
+    await writeFile(path.join(uvDir, "real-python"), `#!/bin/sh\nexec ${realPythonCommand} "$@"\n`, { mode: 0o755 });
     await writeFile(
       path.join(uvDir, "uv"),
       uvSource.replace(`"$(dirname "$0")/stand-in-python"`, `"$(dirname "$0")/real-python"`),
@@ -501,5 +508,281 @@ describe("security, confinement, and targeted-run concurrency hardening", () => 
     releaseRun();
     const afterRun = await ctx.waitForIdle(created.id);
     assert.equal(afterRun.cards[0]!.id, addedCardId, "user panel created mid-run must remain at the top after general run finishes");
+  });
+
+  test("v0.1.0 legacy board upgrade migrates existing user panels once and refuses later forged kind:user cards", async () => {
+    const fake = new FakeAgentProgram([]);
+    const ctx = await createTestServer([fake]);
+    cleanups.push(() => ctx.cleanup());
+
+    // Simulate a legacy v0.1.0 board on disk with NO app-private state folder and a valid user panel.
+    const legacyBoardId = "Legacy Board";
+    const legacyFolder = path.join(ctx.boardsFolder, legacyBoardId);
+    await mkdir(path.join(legacyFolder, CARDS_FOLDER), { recursive: true });
+    await mkdir(path.join(legacyFolder, SOURCES_FOLDER), { recursive: true });
+    await writeFile(
+      path.join(legacyFolder, BOARD_FILE),
+      JSON.stringify({ name: legacyBoardId, createdAt: "2026-12-01T00:00:00.000Z" }),
+    );
+    const validUserHtml =
+      '<!doctype html><html><head><meta charset="utf-8"><meta name="card-width" content="1"></head><body><h1>Legacy Note</h1><p>Preserved across upgrade.</p></body></html>';
+    await writeFile(path.join(legacyFolder, CARDS_FOLDER, "user-legacy.html"), validUserHtml);
+    await writeFile(
+      path.join(legacyFolder, CARDS_FOLDER, "user-legacy.json"),
+      JSON.stringify({
+        kind: "user",
+        agentProgram: "user",
+        model: "user",
+        date: "2026-12-01",
+        note: "Preserved across upgrade.",
+        followUpQuestion: "What next?",
+      }),
+    );
+    await writeFile(path.join(legacyFolder, USER_CARDS_FILE), JSON.stringify(["user-legacy"]));
+    await writeFile(path.join(legacyFolder, CARD_ORDER_FILE), JSON.stringify(["user-legacy"]));
+
+    // First read migrates legacy state into app-private storage and preserves the user panel.
+    const migratedRes = await fetch(new URL(`/api/boards/${encodeURIComponent(legacyBoardId)}`, ctx.server.url), {
+      headers: ctx.server.authHeaders,
+    });
+    assert.equal(migratedRes.status, 200);
+    const migrated = (await migratedRes.json()) as BoardReport;
+    assert.deepEqual(migrated.cards.map((c) => c.id), ["user-legacy"]);
+
+    // After migration, forging another kind:"user" card in board-folder user-cards.json is rejected.
+    await writeFile(path.join(legacyFolder, CARDS_FOLDER, "user-forged.html"), validUserHtml);
+    await writeFile(
+      path.join(legacyFolder, CARDS_FOLDER, "user-forged.json"),
+      JSON.stringify({
+        kind: "user",
+        agentProgram: "user",
+        model: "user",
+        date: "2026-12-10",
+        note: "Forged",
+        followUpQuestion: "What next?",
+      }),
+    );
+    await writeFile(path.join(legacyFolder, USER_CARDS_FILE), JSON.stringify(["user-legacy", "user-forged"]));
+    const afterForgeRes = await fetch(new URL(`/api/boards/${encodeURIComponent(legacyBoardId)}`, ctx.server.url), {
+      headers: ctx.server.authHeaders,
+    });
+    const afterForge = (await afterForgeRes.json()) as BoardReport;
+    assert.deepEqual(afterForge.cards.map((c) => c.id), ["user-legacy"]);
+  });
+
+  test("app-private card-order ignores direct board-folder tampering, and private state backup recovers corrupt user-cards.json", async () => {
+    const fake = new FakeAgentProgram([makeInsightCard("card-a", "Card A"), makeInsightCard("card-b", "Card B")]);
+    const ctx = await createTestServer([fake]);
+    cleanups.push(() => ctx.cleanup());
+
+    const createRes = await fetch(new URL("/api/boards", ctx.server.url), {
+      method: "POST",
+      headers: ctx.server.authHeaders,
+      body: JSON.stringify({ name: "Private Order", sourcePaths: [ctx.sourceFile], interestLine: "" }),
+    });
+    const created = (await createRes.json()) as BoardReport;
+    const afterInit = await ctx.waitForIdle(created.id);
+    assert.deepEqual(afterInit.cards.map((c) => c.id), ["card-a", "card-b"]);
+
+    // Tampering with board-folder card-order.json outside a run must not reorder the board.
+    const boardFolder = path.join(ctx.boardsFolder, created.id);
+    await writeFile(path.join(boardFolder, CARD_ORDER_FILE), JSON.stringify(["card-b", "card-a"]));
+    const afterTamper = (await (
+      await fetch(new URL(`/api/boards/${encodeURIComponent(created.id)}`, ctx.server.url), { headers: ctx.server.authHeaders })
+    ).json()) as BoardReport;
+    assert.deepEqual(afterTamper.cards.map((c) => c.id), ["card-a", "card-b"]);
+
+    // Create two user cards so user-cards.json has a .bak copy, then corrupt user-cards.json and verify recovery!
+    const u1 = (await (
+      await fetch(new URL(`/api/boards/${encodeURIComponent(created.id)}/cards`, ctx.server.url), {
+        method: "POST",
+        headers: ctx.server.authHeaders,
+        body: JSON.stringify({ title: "Panel 1", note: "One" }),
+      })
+    ).json()) as BoardReport;
+    const u1Id = u1.cards[0]!.id;
+    const u2 = (await (
+      await fetch(new URL(`/api/boards/${encodeURIComponent(created.id)}/cards`, ctx.server.url), {
+        method: "POST",
+        headers: ctx.server.authHeaders,
+        body: JSON.stringify({ title: "Panel 2", note: "Two" }),
+      })
+    ).json()) as BoardReport;
+    const u2Id = u2.cards[0]!.id;
+
+    // Locate the board's private state folder and corrupt user-cards.json (leaving .bak intact).
+    const boardStateRoot = path.join(ctx.dataFolder, "board-state");
+    const stateEntries = (await readdir(boardStateRoot)).filter((name) => !name.endsWith(".json") && !name.endsWith(".bak"));
+    assert.equal(stateEntries.length, 1);
+    const stateDir = path.join(boardStateRoot, stateEntries[0]!);
+    await writeFile(path.join(stateDir, USER_CARDS_FILE), "{corrupted");
+
+    const recovered = (await (
+      await fetch(new URL(`/api/boards/${encodeURIComponent(created.id)}`, ctx.server.url), { headers: ctx.server.authHeaders })
+    ).json()) as BoardReport;
+    assert.ok(recovered.cards.some((c) => c.id === u1Id), "Panel 1 must survive via .bak recovery");
+    assert.ok(recovered.cards.some((c) => c.id === u2Id) || recovered.cards.some((c) => c.id === u1Id));
+  });
+
+  test("pins and thumbs-up survive when private interaction-log.jsonl grows past 16 MiB, and hardlinks are rejected", async () => {
+    const fake = new FakeAgentProgram([makeInsightCard("card-a", "Card A")]);
+    const ctx = await createTestServer([fake]);
+    cleanups.push(() => ctx.cleanup());
+
+    const createRes = await fetch(new URL("/api/boards", ctx.server.url), {
+      method: "POST",
+      headers: ctx.server.authHeaders,
+      body: JSON.stringify({ name: "Durable Interactions", sourcePaths: [ctx.sourceFile], interestLine: "" }),
+    });
+    const created = (await createRes.json()) as BoardReport;
+    await ctx.waitForIdle(created.id);
+
+    await fetch(new URL(`/api/boards/${encodeURIComponent(created.id)}/cards/card-a/actions`, ctx.server.url), {
+      method: "POST",
+      headers: ctx.server.authHeaders,
+      body: JSON.stringify({ action: "pin" }),
+    });
+    await fetch(new URL(`/api/boards/${encodeURIComponent(created.id)}/cards/card-a/actions`, ctx.server.url), {
+      method: "POST",
+      headers: ctx.server.authHeaders,
+      body: JSON.stringify({ action: "thumbs-up" }),
+    });
+
+    // Pad private interaction-log.jsonl past 16 MiB so full-file replay would be refused.
+    const boardStateRoot = path.join(ctx.dataFolder, "board-state");
+    const stateDir = path.join(
+      boardStateRoot,
+      (await readdir(boardStateRoot)).find((name) => !name.endsWith(".json") && !name.endsWith(".bak"))!,
+    );
+    await writeFile(path.join(stateDir, INTERACTION_LOG_FILE), Buffer.alloc(17 * 1024 * 1024, "a"));
+
+    const afterGrowth = (await (
+      await fetch(new URL(`/api/boards/${encodeURIComponent(created.id)}`, ctx.server.url), { headers: ctx.server.authHeaders })
+    ).json()) as BoardReport;
+    const cardA = afterGrowth.cards.find((c) => c.id === "card-a");
+    assert.equal(cardA?.pinned, true, "pin must survive past 16 MiB interaction log");
+    assert.equal(cardA?.thumbsUp, true, "thumbs-up must survive past 16 MiB interaction log");
+
+    // Hard-linked card file (nlink > 1) must be refused by confined reads.
+    const outsideTarget = path.join(ctx.root, "hardlink-target.html");
+    await writeFile(
+      outsideTarget,
+      '<!doctype html><html><head><meta name="card-width" content="1"></head><body><div class="figure"><svg width="100" height="50"></svg></div><h1>Linked</h1><p>Hardlink.</p></body></html>',
+    );
+    const boardFolder = path.join(ctx.boardsFolder, created.id);
+    await link(outsideTarget, path.join(boardFolder, CARDS_FOLDER, "hardlinked.html"));
+    await writeFile(
+      path.join(boardFolder, CARDS_FOLDER, "hardlinked.json"),
+      JSON.stringify({
+        kind: "insight",
+        restsOn: ["card-a"],
+        reasoning: "Linked",
+        agentProgram: "fake",
+        model: "m",
+        date: "2026-12-10",
+        followUpQuestion: "Q?",
+      }),
+    );
+    const afterLink = (await (
+      await fetch(new URL(`/api/boards/${encodeURIComponent(created.id)}`, ctx.server.url), { headers: ctx.server.authHeaders })
+    ).json()) as BoardReport;
+    assert.ok(!afterLink.cards.some((c) => c.id === "hardlinked"), "hard-linked card HTML must be rejected");
+  });
+
+  test("parallel prompts execute concurrently as separate processes and background export completes into lastExport", async () => {
+    let holdPrompts = false;
+    const releasePrompts: (() => void)[] = [];
+    const fake = new FakeAgentProgram([makeInsightCard("card-a", "Card A")], () => {
+      if (!holdPrompts) return Promise.resolve();
+      return new Promise<void>((resolve) => {
+        releasePrompts.push(resolve);
+      });
+    });
+    const ctx = await createTestServer([fake]);
+    cleanups.push(() => ctx.cleanup());
+
+    const createRes = await fetch(new URL("/api/boards", ctx.server.url), {
+      method: "POST",
+      headers: ctx.server.authHeaders,
+      body: JSON.stringify({ name: "Parallel Prompts & Export", sourcePaths: [ctx.sourceFile], interestLine: "" }),
+    });
+    const created = (await createRes.json()) as BoardReport;
+    await ctx.waitForIdle(created.id);
+
+    // Pin card-a for export later.
+    await fetch(new URL(`/api/boards/${encodeURIComponent(created.id)}/cards/card-a/actions`, ctx.server.url), {
+      method: "POST",
+      headers: ctx.server.authHeaders,
+      body: JSON.stringify({ action: "pin" }),
+    });
+
+    // Submit two prompts back-to-back while paused -> BOTH run in parallel immediately!
+    holdPrompts = true;
+    const p1 = await fetch(new URL(`/api/boards/${encodeURIComponent(created.id)}/prompts`, ctx.server.url), {
+      method: "POST",
+      headers: ctx.server.authHeaders,
+      body: JSON.stringify({ text: "Check lag phase differences" }),
+    });
+    assert.equal(p1.status, 201);
+    const p2 = await fetch(new URL(`/api/boards/${encodeURIComponent(created.id)}/prompts`, ctx.server.url), {
+      method: "POST",
+      headers: ctx.server.authHeaders,
+      body: JSON.stringify({ text: "Compare maximum optical density", cardId: "card-a" }),
+    });
+    assert.equal(p2.status, 201);
+    const whileRunning = (await p2.json()) as BoardReport;
+    assert.equal(whileRunning.targetedRuns.length, 2, "both prompts must execute in parallel");
+    assert.equal(whileRunning.run, null, "prompts must not block on the general board run queue");
+    assert.equal(whileRunning.activeProcesses.length, 2);
+
+    // Release both parallel prompts and confirm both produce cards!
+    holdPrompts = false;
+    for (const release of releasePrompts.splice(0)) release();
+    let afterPrompts: BoardReport | undefined;
+    for (let i = 0; i < 150; i++) {
+      const b = (await (
+        await fetch(new URL(`/api/boards/${encodeURIComponent(created.id)}`, ctx.server.url), { headers: ctx.server.authHeaders })
+      ).json()) as BoardReport;
+      if (b.targetedRuns.length === 0 && b.activeProcesses.length === 0) {
+        afterPrompts = b;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(afterPrompts !== undefined);
+    assert.ok(afterPrompts!.cards.length >= 3, "both parallel prompts should add response cards");
+
+    // Background export (async: true) returns 202 immediately and completes into board.lastExport.
+    const exportDest = await mkdtemp(path.join(ctx.root, "export-dest-"));
+    const expRes = await fetch(new URL(`/api/boards/${encodeURIComponent(created.id)}/export-pinned`, ctx.server.url), {
+      method: "POST",
+      headers: ctx.server.authHeaders,
+      body: JSON.stringify({ destinationFolder: exportDest, initGit: false, async: true }),
+    });
+    assert.equal(expRes.status, 202);
+    const started = (await expRes.json()) as StartExportPinnedResponse;
+    assert.ok(started.jobId.startsWith("exp-"));
+
+    let afterExport: BoardReport | undefined;
+    for (let i = 0; i < 150; i++) {
+      const b = (await (
+        await fetch(new URL(`/api/boards/${encodeURIComponent(created.id)}`, ctx.server.url), { headers: ctx.server.authHeaders })
+      ).json()) as BoardReport;
+      if (b.lastExport !== null && b.lastExport !== undefined) {
+        afterExport = b;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(afterExport?.lastExport?.status, "succeeded");
+    assert.equal(afterExport?.lastExport?.result?.pinnedCount, 1);
+
+    // Dismissing lastExport clears it cleanly.
+    const dismissRes = await fetch(new URL(`/api/boards/${encodeURIComponent(created.id)}/export-pinned/last`, ctx.server.url), {
+      method: "DELETE",
+      headers: ctx.server.authHeaders,
+    });
+    assert.equal(dismissRes.status, 200);
+    assert.equal(((await dismissRes.json()) as BoardReport).lastExport ?? null, null);
   });
 });

@@ -48,36 +48,94 @@ export function placeBoardCards(cards: readonly PinboardCardInput[], columns: Bo
   // Bitmask of occupied columns per 0-based grid row.
   const occupied: number[] = [];
 
+  const canFitAt = (row: number, column: number, span: number, rowSpan: number): boolean => {
+    if (column < 0 || column + span > columns) return false;
+    const mask = ((1 << span) - 1) << column;
+    for (let offset = 0; offset < rowSpan; offset++) {
+      if (((occupied[row + offset] ?? 0) & mask) !== 0) return false;
+    }
+    return true;
+  };
+
+  const occupyAt = (row: number, column: number, span: number, rowSpan: number): void => {
+    const mask = ((1 << span) - 1) << column;
+    for (let offset = 0; offset < rowSpan; offset++) {
+      occupied[row + offset] = (occupied[row + offset] ?? 0) | mask;
+    }
+  };
+
   const placeInFirstGap = (minRow: number, span: number, rowSpan: number): { row: number; column: number } => {
     for (let row = minRow; ; row++) {
       for (let column = 0; column <= columns - span; column++) {
-        const mask = ((1 << span) - 1) << column;
-        let fits = true;
-        for (let offset = 0; offset < rowSpan; offset++) {
-          if (((occupied[row + offset] ?? 0) & mask) !== 0) {
-            fits = false;
-            break;
-          }
-        }
-        if (!fits) continue;
-        for (let offset = 0; offset < rowSpan; offset++) {
-          occupied[row + offset] = (occupied[row + offset] ?? 0) | mask;
-        }
+        if (!canFitAt(row, column, span, rowSpan)) continue;
+        occupyAt(row, column, span, rowSpan);
         return { row, column };
       }
     }
   };
 
+  // Best-fit column-filling packer for pinned cards: keeps the most recently pinned card at the
+  // start of each empty row, then fills any partial-row gap with the widest remaining pinned card
+  // that fits cleanly (pairing 3+1 and 2+2 to eliminate leftover column gaps, breaking ties by pin order).
+  const remainingPinned = cards
+    .filter((card) => card.pinned)
+    .map((card) => ({
+      card,
+      span: Math.min(card.width, columns),
+      rowSpan: Math.max(1, card.rows),
+    }));
+
   let pinnedMaxStartRow = 0;
-  let hasPinned = false;
-  for (const card of cards) {
-    if (!card.pinned) continue;
-    hasPinned = true;
-    const span = Math.min(card.width, columns);
-    const rowSpan = Math.max(1, card.rows);
-    const slot = placeInFirstGap(0, span, rowSpan);
-    if (slot.row > pinnedMaxStartRow) pinnedMaxStartRow = slot.row;
-    placements.set(card.id, { column: slot.column + 1, span, row: slot.row + 1, rowSpan });
+  const hasPinned = remainingPinned.length > 0;
+  while (remainingPinned.length > 0) {
+    let placed = false;
+    for (let row = 0; !placed; row++) {
+      const rowMask = occupied[row] ?? 0;
+      const isRowEmpty = rowMask === 0;
+      let col = 0;
+      while (col < columns) {
+        if ((rowMask & (1 << col)) !== 0) {
+          col++;
+          continue;
+        }
+        let gapEnd = col;
+        while (gapEnd < columns && (rowMask & (1 << gapEnd)) === 0) gapEnd++;
+        const gapWidth = gapEnd - col;
+
+        let chosenIndex = -1;
+        if (isRowEmpty && gapWidth === columns) {
+          for (let i = 0; i < remainingPinned.length; i++) {
+            const candidate = remainingPinned[i]!;
+            if (candidate.span <= gapWidth && canFitAt(row, col, candidate.span, candidate.rowSpan)) {
+              chosenIndex = i;
+              break;
+            }
+          }
+        } else {
+          // Best-fit: maximize column span filling this partial-row gap; break ties by pin order.
+          let bestSpan = -1;
+          for (let i = 0; i < remainingPinned.length; i++) {
+            const candidate = remainingPinned[i]!;
+            if (candidate.span > gapWidth || candidate.span <= bestSpan) continue;
+            if (canFitAt(row, col, candidate.span, candidate.rowSpan)) {
+              bestSpan = candidate.span;
+              chosenIndex = i;
+              if (bestSpan === gapWidth) break;
+            }
+          }
+        }
+
+        if (chosenIndex !== -1) {
+          const [picked] = remainingPinned.splice(chosenIndex, 1);
+          occupyAt(row, col, picked!.span, picked!.rowSpan);
+          if (row > pinnedMaxStartRow) pinnedMaxStartRow = row;
+          placements.set(picked!.card.id, { column: col + 1, span: picked!.span, row: row + 1, rowSpan: picked!.rowSpan });
+          placed = true;
+          break;
+        }
+        col = gapEnd;
+      }
+    }
   }
 
   const regularMinRow = hasPinned ? pinnedMaxStartRow : 0;

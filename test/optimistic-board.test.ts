@@ -158,17 +158,16 @@ describe("optimistic board updates", () => {
     );
   });
 
-  test("marks an idle board as starting and an active run as next-run-waiting on optimistic prompt submit", () => {
+  test("adds multiple optimistic parallel prompt processes without blocking or setting isNextRunWaiting", () => {
     const idle = makeBoard([makeCard("card-a")]);
-    const starting = applyOptimisticBoardState(idle, [], {
-      opId: 1,
-      startedAt: "2026-12-09T21:00:00.000Z",
-      runStartedAtOnSubmit: null,
-    });
-    assert.ok(starting?.run !== null && starting?.run !== undefined);
-    assert.equal(starting.run.progress, FIRST_PROGRESS);
-    assert.equal(starting.run.isNextRunWaiting, false);
-    assert.equal(starting.run.startedAt, "2026-12-09T21:00:00.000Z");
+    const one = applyOptimisticBoardState(idle, [], [
+      { opId: 1, label: "Compare strains", startedAt: "2026-12-09T21:00:00.000Z" },
+    ]);
+    assert.equal(one?.run, null);
+    assert.equal(one?.activeProcesses.length, 1);
+    assert.equal(one?.activeProcesses[0]?.title, "Compare strains");
+    assert.equal(one?.activeProcesses[0]?.status, FIRST_PROGRESS);
+    assert.equal(one?.activeProcesses[0]?.source, "targeted-run");
 
     const running = makeBoard([makeCard("card-a")], {
       run: {
@@ -177,32 +176,28 @@ describe("optimistic board updates", () => {
         isNextRunWaiting: false,
         agentProgramChoice: { agentProgram: "Fake", model: "fake-model" },
       },
+      activeProcesses: [
+        {
+          id: "board-run",
+          kind: "run",
+          source: "board-run",
+          title: "Board update",
+          status: "Reading papers",
+          startedAt: "2026-12-09T20:59:00.000Z",
+        },
+      ],
     });
-    const waiting = applyOptimisticBoardState(running, [], {
-      opId: 2,
-      startedAt: "2026-12-09T21:00:00.000Z",
-      runStartedAtOnSubmit: "2026-12-09T20:59:00.000Z",
-    });
-    assert.equal(waiting?.run?.progress, "Reading papers");
-    assert.equal(waiting?.run?.isNextRunWaiting, true);
-  });
-
-  test("keeps isNextRunWaiting false when an SSE snapshot of the newly started run arrives before an idle prompt POST settles", () => {
-    const startedFromPrompt = makeBoard([makeCard("card-a")], {
-      run: {
-        startedAt: "2026-12-09T21:00:00.050Z",
-        progress: FIRST_PROGRESS,
-        isNextRunWaiting: false,
-        agentProgramChoice: { agentProgram: "Fake", model: "fake-model" },
-      },
-    });
-    const reconciled = applyOptimisticBoardState(startedFromPrompt, [], {
-      opId: 1,
-      startedAt: "2026-12-09T21:00:00.000Z",
-      runStartedAtOnSubmit: null,
-    });
-    assert.equal(reconciled?.run?.isNextRunWaiting, false);
-    assert.equal(reconciled?.run?.startedAt, "2026-12-09T21:00:00.050Z");
+    const parallel = applyOptimisticBoardState(running, [], [
+      { opId: 2, label: "First prompt", startedAt: "2026-12-09T21:00:00.000Z" },
+      { opId: 3, label: "Second prompt", startedAt: "2026-12-09T21:00:01.000Z", cardId: "card-a" },
+    ]);
+    assert.equal(parallel?.run?.progress, "Reading papers");
+    assert.equal(parallel?.run?.isNextRunWaiting, false);
+    assert.deepEqual(
+      parallel?.activeProcesses.map((p) => p.title),
+      ["Board update", "First prompt", "Second prompt"],
+    );
+    assert.equal(parallel?.activeProcesses[2]?.cardId, "card-a");
   });
 
   test("value comparators detect equal cloned cards/placements and flag real changes", () => {

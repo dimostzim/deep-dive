@@ -54,6 +54,8 @@ const MIN_AUTO_HTML_TEXT_CHARS = 120;
 const MIN_AUTO_PLAIN_TEXT_CHARS = 80;
 const MIN_EXPLICIT_SNAPSHOT_CHARS = 20;
 const MAX_SNAPSHOT_STEM_CHARS = 100;
+const MAX_SNAPSHOT_TITLE_CHARS = 200;
+const MAX_SNAPSHOT_URL_CHARS = 1024;
 const TRUNCATION_NOTE = "\n\n[Truncated to size limit]\n";
 const BLOCKED_ADDRESS_MESSAGE = "the link points to a blocked local or private address";
 const REDIRECT_DOWNGRADE_MESSAGE = "the link redirected from https to insecure http";
@@ -993,6 +995,17 @@ function normalizeMarkdownSpacing(text: string): string {
   return cleaned.join("\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
+function truncateCodePoints(text: string, maxChars: number): string {
+  let count = 0;
+  let endIndex = 0;
+  for (const char of text) {
+    if (count === maxChars) return text.slice(0, endIndex).trimEnd() + "…";
+    count++;
+    endIndex += char.length;
+  }
+  return text;
+}
+
 function formatMarkdownSnapshot(
   title: string,
   finalUrl: URL,
@@ -1001,11 +1014,15 @@ function formatMarkdownSnapshot(
   maxBytes: number,
   wasInputTruncated: boolean,
 ): Buffer {
-  const cleanTitle =
+  const rawTitle =
     title.replace(BIDI_CONTROL_PATTERN, "").replace(/[\r\n]+/g, " ").trim() || deriveTitleFromUrl(finalUrl, "web-resource");
-  const header = isAlreadyMarkdown && body.startsWith("# ")
-    ? `Source: ${finalUrl.href}\n${UNTRUSTED_WEB_CONTENT_NOTICE}\n\n`
-    : `# ${cleanTitle}\n\nSource: ${finalUrl.href}\n${UNTRUSTED_WEB_CONTENT_NOTICE}\n\n`;
+  const cleanTitle = truncateCodePoints(rawTitle, MAX_SNAPSHOT_TITLE_CHARS);
+  const displayUrl = truncateCodePoints(finalUrl.href, MAX_SNAPSHOT_URL_CHARS);
+  const buildHeader = (titleText: string | null, urlText: string) =>
+    titleText === null
+      ? `Source: ${urlText}\n${UNTRUSTED_WEB_CONTENT_NOTICE}\n\n`
+      : `# ${titleText}\n\nSource: ${urlText}\n${UNTRUSTED_WEB_CONTENT_NOTICE}\n\n`;
+  let header = buildHeader(isAlreadyMarkdown && body.startsWith("# ") ? null : cleanTitle, displayUrl);
   const fence = computeSafeBacktickFence(body);
   const openFence = `${fence}markdown\n`;
   const closeFence = `\n${fence}`;
@@ -1014,9 +1031,20 @@ function formatMarkdownSnapshot(
   const fullBuffer = Buffer.from(fullText, "utf8");
   if (fullBuffer.byteLength <= maxBytes) return fullBuffer;
 
+  const fixedWrapperBytes = Buffer.byteLength(openFence + closeFence + TRUNCATION_NOTE, "utf8");
+  if (Buffer.byteLength(header, "utf8") + fixedWrapperBytes + MIN_TRUNCATED_CONTENT_BYTES > maxBytes) {
+    const noTitleHeader = buildHeader(null, displayUrl);
+    const minimalHeader = `${UNTRUSTED_WEB_CONTENT_NOTICE}\n\n`;
+    if (Buffer.byteLength(noTitleHeader, "utf8") + fixedWrapperBytes <= maxBytes) {
+      header = noTitleHeader;
+    } else if (Buffer.byteLength(minimalHeader, "utf8") + fixedWrapperBytes <= maxBytes) {
+      header = minimalHeader;
+    }
+  }
+
   const overheadBytes = Buffer.byteLength(header + openFence + closeFence + TRUNCATION_NOTE, "utf8");
   const bodyBudget = maxBytes - overheadBytes;
-  if (bodyBudget >= MIN_TRUNCATED_CONTENT_BYTES) {
+  if (bodyBudget >= 0) {
     const bodyBuffer = Buffer.from(body, "utf8");
     const clippedBody = sliceUtf8Prefix(bodyBuffer, bodyBudget).trimEnd();
     return Buffer.from(`${header}${openFence}${clippedBody}${closeFence}${TRUNCATION_NOTE}`, "utf8");

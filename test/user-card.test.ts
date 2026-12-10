@@ -1,6 +1,7 @@
 // Unit and server tests for user-added custom panels ("kind": "user", POST /api/boards/:boardId/cards).
 
 import assert from "node:assert/strict";
+import { request as httpRequest } from "node:http";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -238,10 +239,84 @@ describe("user-card preparation, strict XML SVG sanitization, and card-checker",
     const encodedMatch = /data:image\/svg\+xml;base64,([A-Za-z0-9+/=]+)/.exec(ok.html);
     assert.ok(encodedMatch !== null);
     const storedSvg = Buffer.from(encodedMatch[1]!, "base64").toString("utf8");
+    assert.equal(storedSvg.includes("<?xml"), false, "XML declaration must be stripped from normalized SVG");
     assert.equal(storedSvg.includes("<!DOCTYPE"), false);
     assert.equal(storedSvg.includes("<metadata"), false);
     assert.equal(storedSvg.includes("<rdf:RDF"), false);
     assert.equal(storedSvg.includes("data:image/png;base64,"), true);
+  });
+
+  test("rejects ISO-2022-JP and non-UTF-8 SVG declarations, illegal XML 1.0 C0 control characters, and deeply nested SVGs with generic SVG wording", () => {
+    const iso2022JpBypass =
+      '<?xml version="1.0" encoding="ISO-2022-JP"?>\n<svg xmlns="http://www.w3.org/2000/svg">\x1b$B<!--\x1b(B<script>alert(1)</script>--></svg>';
+    const rejectedPayloads: [string, Buffer][] = [
+      ["ISO-2022-JP ESC XSS bypass", Buffer.from(iso2022JpBypass, "utf8")],
+      [
+        "ISO-2022-JP encoding declaration without ESC",
+        Buffer.from('<?xml version="1.0" encoding="ISO-2022-JP"?><svg xmlns="http://www.w3.org/2000/svg"/>', "utf8"),
+      ],
+      [
+        "UTF-16 encoding declaration",
+        Buffer.from('<?xml version="1.0" encoding="UTF-16"?><svg xmlns="http://www.w3.org/2000/svg"/>', "utf8"),
+      ],
+      [
+        "Shift_JIS single-quoted encoding declaration",
+        Buffer.from("<?xml version='1.0' encoding='Shift_JIS'?><svg xmlns='http://www.w3.org/2000/svg'/>", "utf8"),
+      ],
+      [
+        "raw 0x1B ESC byte inside SVG",
+        Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><text>hi\x1bthere</text></svg>', "utf8"),
+      ],
+      [
+        "raw 0x0B vertical tab C0 control byte",
+        Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><text>hi\x0bthere</text></svg>', "utf8"),
+      ],
+      [
+        "raw 0x7F DEL control byte",
+        Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><text>hi\x7fthere</text></svg>', "utf8"),
+      ],
+      [
+        "numeric entity for 0x1B ESC",
+        Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><text>&#x1b;</text></svg>', "utf8"),
+      ],
+      [
+        "numeric entity for 0x7F DEL",
+        Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><text>&#127;</text></svg>', "utf8"),
+      ],
+    ];
+
+    for (const [label, bytes] of rejectedPayloads) {
+      assert.throws(
+        () => validateAndNormalizeSvg(bytes),
+        (error: unknown) => {
+          assert.ok(error instanceof InvalidUserCardRequest, `expected InvalidUserCardRequest for ${label}`);
+          assert.ok(error.message.startsWith("The SVG "), `expected generic "The SVG ..." wording, got: ${error.message}`);
+          assert.ok(!error.message.includes("The uploaded SVG"), `unexpected "The uploaded SVG" wording: ${error.message}`);
+          return true;
+        },
+        `expected ${label} to be rejected`,
+      );
+    }
+
+    // Valid UTF-8 XML declaration (case-insensitive) is accepted and stripped on normalization.
+    const utf8Declared = validateAndNormalizeSvg(
+      Buffer.from('<?xml version="1.0" encoding="UTF-8" standalone="no"?><svg viewBox="0 0 10 10"><rect width="10" height="10"/></svg>', "utf8"),
+    );
+    assert.equal(utf8Declared.includes("<?xml"), false);
+    assert.ok(utf8Declared.startsWith('<svg xmlns="http://www.w3.org/2000/svg"'));
+
+    // Deeply nested SVGs (300 and 5,000 nested <g> elements) are rejected cleanly without stack overflow.
+    for (const depth of [300, 5_000]) {
+      const deepSvg = `<svg xmlns="http://www.w3.org/2000/svg">${"<g>".repeat(depth)}<rect width="1" height="1"/>${"</g>".repeat(depth)}</svg>`;
+      assert.throws(
+        () => validateAndNormalizeSvg(Buffer.from(deepSvg, "utf8")),
+        (error: unknown) => {
+          assert.ok(error instanceof InvalidUserCardRequest, `expected InvalidUserCardRequest at depth ${depth}`);
+          assert.match(error.message, /maximum nesting depth/i);
+          return true;
+        },
+      );
+    }
   });
 
   test("card-checker requires user-cards.json registration, skips user-only scans on non-user cards, and preserves computed/extracted rules", async () => {
@@ -643,14 +718,37 @@ describe("POST /api/boards/:boardId/cards server endpoint", () => {
     });
     assert.equal(decodedOversizeResp.status, 400);
 
-    // HTTP body > MAX_USER_CARD_BODY_BYTES (28 MiB) -> 413.
-    const overBodyLimit = JSON.stringify({ title: "Huge", note: "x".repeat(MAX_USER_CARD_BODY_BYTES + 1024) });
-    const hugeResp = await apiFetch(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: overBodyLimit,
+    // HTTP body > MAX_USER_CARD_BODY_BYTES (28 MiB) -> 413 (server replies 413 + Connection: close immediately on headers).
+    const hugeStatus = await new Promise<number>((resolve, reject) => {
+      let settled = false;
+      const req = httpRequest(
+        endpoint,
+        {
+          method: "POST",
+          headers: {
+            ...server.authHeaders,
+            "Content-Type": "application/json",
+            "Content-Length": String(MAX_USER_CARD_BODY_BYTES + 1024),
+          },
+        },
+        (res) => {
+          res.resume();
+          if (!settled) {
+            settled = true;
+            resolve(res.statusCode ?? 0);
+          }
+          req.destroy();
+        },
+      );
+      req.on("error", (error) => {
+        if (!settled) {
+          settled = true;
+          reject(error);
+        }
+      });
+      req.flushHeaders();
     });
-    assert.equal(hugeResp.status, 413);
+    assert.equal(hugeStatus, 413);
 
     // Unknown / traversal board ids -> 404.
     const missingBoardResp = await apiFetch(new URL("/api/boards/no-such-board/cards", server.url), {

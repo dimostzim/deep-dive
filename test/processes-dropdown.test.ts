@@ -2,6 +2,7 @@
 
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -105,7 +106,11 @@ describe("Running processes dropdown UI", () => {
 
     const uvFolder = await mkdtemp(path.join(root, "uv-"));
     const uvSource = await readFile(path.join(STAND_IN_UV_FOLDER, "uv"), "utf8");
-    await writeFile(path.join(uvFolder, "real-python"), "#!/bin/sh\nexec /usr/bin/env python3 \"$@\"\n", { mode: 0o755 });
+    const realPythonCommand =
+      process.platform === "darwin"
+        ? (["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"].find((candidate) => existsSync(candidate)) ?? "/usr/bin/env python3")
+        : "/usr/bin/env python3";
+    await writeFile(path.join(uvFolder, "real-python"), `#!/bin/sh\nexec ${realPythonCommand} "$@"\n`, { mode: 0o755 });
     await writeFile(
       path.join(uvFolder, "uv"),
       uvSource.replace(`"$(dirname "$0")/stand-in-python"`, `"$(dirname "$0")/real-python"`),

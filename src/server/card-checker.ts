@@ -71,6 +71,8 @@ export interface CardContext {
 
 /** Elements whose content is not shown as the card's content. */
 const UNSHOWN_ELEMENTS = new Set(["script", "style", "template", "noscript"]);
+/** Maximum HTML DOM nesting depth accepted before rejecting a card without traversing deeply nested trees. */
+const MAX_HTML_NESTING_DEPTH = 512;
 /** A card loads nothing, so an image shows only when its address holds an image. */
 const IMAGE_DATA_ADDRESS = /^data:image\/[^,]+,./i;
 /** Rounding tolerance (in SVG user units) for viewBox bounds and full-bleed background coverage. */
@@ -166,6 +168,23 @@ interface InheritedTextStyle {
 /** Reads what the card file shows first, its parsed `<meta name="card-width">`, and its lead figure; parses the card file once. */
 export function inspectCardHtml(html: string, options: { checkUserCard?: boolean } = {}): CardHtmlCheck {
   const document = parse(html);
+  if (exceedsMaxDomDepth(document, MAX_HTML_NESTING_DEPTH)) {
+    if (options.checkUserCard) {
+      return {
+        leadPicture: undefined,
+        widthText: undefined,
+        figureStyleProblem: undefined,
+        userCardChecked: true,
+        userCardProblem: `it is a user card whose HTML exceeds the maximum nesting depth (${MAX_HTML_NESTING_DEPTH})`,
+      };
+    }
+    return {
+      leadPicture: undefined,
+      widthText: undefined,
+      figureStyleProblem: undefined,
+      cardSafetyProblem: `its HTML exceeds the maximum nesting depth (${MAX_HTML_NESTING_DEPTH})`,
+    };
+  }
   const widthText = readCardWidthMetaText(document);
   const htmlElement = document.childNodes.find((node) => node.nodeName === "html") as DefaultTreeAdapterTypes.Element;
   // A frameset document has no body, and shows nothing of its own.
@@ -184,7 +203,7 @@ export function inspectCardHtml(html: string, options: { checkUserCard?: boolean
       ? { leadPicture, widthText, ...(title === undefined ? {} : { title }), figureStyleProblem: undefined, userCardChecked: true }
       : { leadPicture, widthText, ...(title === undefined ? {} : { title }), figureStyleProblem: undefined, userCardChecked: true, userCardProblem };
   }
-  const cardSafetyProblem = findAgentCardSafetyProblem(document, false);
+  const cardSafetyProblem = findAgentCardSafetyProblem(document);
   const figureStyleProblem =
     lead === undefined || lead.kind === "other" || lead.kind === "image"
       ? undefined
@@ -278,21 +297,32 @@ async function findPageProblem(context: CardContext, source: string, page: numbe
 }
 
 /** What the node shows first: an image, an <svg> (with its ancestors), a <canvas>, or something else; undefined when it shows nothing. */
-function findLeadNode(node: DefaultTreeAdapterTypes.ParentNode, ancestors: DefaultTreeAdapterTypes.Element[]): LeadNode | undefined {
-  for (const child of node.childNodes) {
+function findLeadNode(node: DefaultTreeAdapterTypes.ParentNode, initialAncestors: DefaultTreeAdapterTypes.Element[]): LeadNode | undefined {
+  const ancestors = [...initialAncestors];
+  const stack: { node: DefaultTreeAdapterTypes.ParentNode; index: number; pushedAncestor: boolean }[] = [
+    { node, index: 0, pushedAncestor: false },
+  ];
+  while (stack.length > 0) {
+    const top = stack[stack.length - 1]!;
+    if (top.index >= top.node.childNodes.length) {
+      stack.pop();
+      if (top.pushedAncestor) ancestors.pop();
+      continue;
+    }
+    const child = top.node.childNodes[top.index++]!;
     if (child.nodeName === "#text") {
       if ((child as DefaultTreeAdapterTypes.TextNode).value.trim() !== "") return { kind: "other" };
       continue;
     }
     if (!("tagName" in child) || UNSHOWN_ELEMENTS.has(child.tagName)) continue;
-    if (child.tagName === "svg") return { kind: "svg", element: child, ancestors };
+    if (child.tagName === "svg") return { kind: "svg", element: child, ancestors: [...ancestors] };
     if (child.tagName === "canvas") return { kind: "canvas" };
     if (child.tagName === "img") {
       const isImage = child.attrs.some((attribute) => attribute.name === "src" && IMAGE_DATA_ADDRESS.test(attribute.value.trim()));
       return isImage ? { kind: "image" } : { kind: "other" };
     }
-    const lead = findLeadNode(child, [...ancestors, child]);
-    if (lead !== undefined) return lead;
+    ancestors.push(child);
+    stack.push({ node: child, index: 0, pushedAncestor: true });
   }
   return undefined;
 }
@@ -443,43 +473,62 @@ function findFigureStyleProblem(
 }
 
 function checkSvgElement(
-  element: DefaultTreeAdapterTypes.Element,
-  ancestors: DefaultTreeAdapterTypes.Element[],
-  inherited: InheritedTextStyle,
-  isRoot: boolean,
+  rootElement: DefaultTreeAdapterTypes.Element,
+  rootAncestors: DefaultTreeAdapterTypes.Element[],
+  rootInherited: InheritedTextStyle,
+  rootIsRoot: boolean,
   addedRules: readonly ParsedCssRule[],
 ): string | undefined {
-  const tag = element.tagName.toLowerCase();
-  if (FORBIDDEN_SVG_TAGS.has(tag) || FILTER_PRIMITIVE_TAG.test(tag)) {
-    return `its figure uses disallowed <${tag}> (no drop shadows, patterns, animations, scripts or embedded HTML)`;
-  }
-  if (!isRoot && tag === "svg" && getAttribute(element, "viewbox") !== undefined) {
-    return "its figure uses a nested <svg> with a viewBox";
-  }
-  if (tag === "symbol" && getAttribute(element, "viewbox") !== undefined) {
-    return "its figure uses a <symbol> with a viewBox";
-  }
+  const stack: {
+    element: DefaultTreeAdapterTypes.Element;
+    ancestors: DefaultTreeAdapterTypes.Element[];
+    inherited: InheritedTextStyle;
+    isRoot: boolean;
+  }[] = [{ element: rootElement, ancestors: rootAncestors, inherited: rootInherited, isRoot: rootIsRoot }];
 
-  const filterAttr = getAttribute(element, "filter");
-  if (filterAttr !== undefined && filterAttr.trim().toLowerCase() !== "none") {
-    return `its figure uses disallowed filter "${filterAttr}"`;
-  }
+  while (stack.length > 0) {
+    const { element, ancestors, inherited, isRoot } = stack.pop()!;
+    const tag = element.tagName.toLowerCase();
+    if (FORBIDDEN_SVG_TAGS.has(tag) || FILTER_PRIMITIVE_TAG.test(tag)) {
+      return `its figure uses disallowed <${tag}> (no drop shadows, patterns, animations, scripts or embedded HTML)`;
+    }
+    if (!isRoot && tag === "svg" && getAttribute(element, "viewbox") !== undefined) {
+      return "its figure uses a nested <svg> with a viewBox";
+    }
+    if (tag === "symbol" && getAttribute(element, "viewbox") !== undefined) {
+      return "its figure uses a <symbol> with a viewBox";
+    }
 
-  const rawInlineStyle = getAttribute(element, "style");
-  if (rawInlineStyle !== undefined) {
-    const inlineCssProblem = findMalformedOrEscapedFigureCss(rawInlineStyle, "its figure inline style");
-    if (inlineCssProblem !== undefined) return inlineCssProblem;
-  }
-  const inlineStyle = parseDeclarations(rawInlineStyle ?? "");
-  const classes = readClassSet(element);
-  const isTextElement = tag === "text" || tag === "tspan";
-  const isPanelLabel = inherited.inPanelLabel || classes.has("panel-label");
+    const filterAttr = getAttribute(element, "filter");
+    if (filterAttr !== undefined && filterAttr.trim().toLowerCase() !== "none") {
+      return `its figure uses disallowed filter "${filterAttr}"`;
+    }
 
-  // Validate every added stylesheet rule that matches this element and then inline styles.
-  const matchedDeclarations = new Map<string, string>();
-  for (const rule of addedRules) {
-    if (!rule.selectors.some((selector) => selectorMatchesWithAncestors(selector, element, ancestors))) continue;
-    for (const [property, value] of rule.declarations) {
+    const rawInlineStyle = getAttribute(element, "style");
+    if (rawInlineStyle !== undefined) {
+      const inlineCssProblem = findMalformedOrEscapedFigureCss(rawInlineStyle, "its figure inline style");
+      if (inlineCssProblem !== undefined) return inlineCssProblem;
+    }
+    const inlineStyle = parseDeclarations(rawInlineStyle ?? "");
+    const classes = readClassSet(element);
+    const isTextElement = tag === "text" || tag === "tspan";
+    const isPanelLabel = inherited.inPanelLabel || classes.has("panel-label");
+
+    // Validate every added stylesheet rule that matches this element and then inline styles.
+    const matchedDeclarations = new Map<string, string>();
+    for (const rule of addedRules) {
+      if (!rule.selectors.some((selector) => selectorMatchesWithAncestors(selector, element, ancestors))) continue;
+      for (const [property, value] of rule.declarations) {
+        const problem = checkStyleDeclaration(property, value, {
+          isRootSvg: isRoot,
+          isText: isTextElement || inherited.inText,
+          isPanelLabel,
+        });
+        if (problem !== undefined) return problem;
+        matchedDeclarations.set(property, value);
+      }
+    }
+    for (const [property, value] of inlineStyle) {
       const problem = checkStyleDeclaration(property, value, {
         isRootSvg: isRoot,
         isText: isTextElement || inherited.inText,
@@ -488,144 +537,135 @@ function checkSvgElement(
       if (problem !== undefined) return problem;
       matchedDeclarations.set(property, value);
     }
-  }
-  for (const [property, value] of inlineStyle) {
-    const problem = checkStyleDeclaration(property, value, {
-      isRootSvg: isRoot,
-      isText: isTextElement || inherited.inText,
-      isPanelLabel,
-    });
-    if (problem !== undefined) return problem;
-    matchedDeclarations.set(property, value);
-  }
 
-  if (isRoot) {
-    const displayValue = (matchedDeclarations.get("display") ?? getAttribute(element, "display") ?? "").trim().toLowerCase();
-    if (displayValue === "none") return "its figure <svg> is hidden with display: none";
-    const visibilityValue = (matchedDeclarations.get("visibility") ?? getAttribute(element, "visibility") ?? "").trim().toLowerCase();
-    if (visibilityValue === "hidden" || visibilityValue === "collapse") {
-      return `its figure <svg> is hidden with visibility: ${visibilityValue}`;
-    }
-  }
-
-  const fontFamilyAttr = getAttribute(element, "font-family");
-  if (fontFamilyAttr !== undefined && !isAllowedFontFamily(fontFamilyAttr)) {
-    return `its figure uses disallowed font family "${fontFamilyAttr}"`;
-  }
-
-  for (const colourAttr of ["fill", "stroke", "stop-color", "color"] as const) {
-    const value = getAttribute(element, colourAttr);
-    if (value === undefined) continue;
-    const problem = checkColourValue(colourAttr, value, { isText: isTextElement || inherited.inText, isRootSvg: isRoot });
-    if (problem !== undefined) return problem;
-  }
-
-  if (tag === "lineargradient" || tag === "radialgradient") {
-    const gradientProblem = findGradientProblem(element, [...ancestors, element], addedRules);
-    if (gradientProblem !== undefined) return gradientProblem;
-  }
-
-  // Carry multiplicative opacity and inherited fill-opacity down the DOM tree to text.
-  const rawOpacity = matchedDeclarations.get("opacity") ?? getAttribute(element, "opacity");
-  let effectiveOpacity = inherited.opacity;
-  if (rawOpacity !== undefined) {
-    const parsedOpacity = parseUnitOpacity(rawOpacity);
-    if (parsedOpacity === undefined) return `its figure uses invalid opacity "${rawOpacity}"`;
-    effectiveOpacity *= parsedOpacity;
-  }
-  const rawFillOpacity = matchedDeclarations.get("fill-opacity") ?? getAttribute(element, "fill-opacity");
-  let effectiveFillOpacity = inherited.fillOpacity;
-  if (rawFillOpacity !== undefined) {
-    const parsedFillOpacity = parseUnitOpacity(rawFillOpacity);
-    if (parsedFillOpacity === undefined) return `its figure uses invalid fill-opacity "${rawFillOpacity}"`;
-    effectiveFillOpacity = parsedFillOpacity;
-  }
-
-  const rawTransform = matchedDeclarations.get("transform") ?? getAttribute(element, "transform");
-  const hasScaleTransform = inherited.hasScaleTransform || (rawTransform !== undefined && SCALE_OR_MATRIX_TRANSFORM.test(rawTransform));
-
-  if (tag === "use" && hasScaleTransform) {
-    return "its figure scales a <use> element with a scale or matrix transform";
-  }
-
-  let defaultSize = inherited.fontSize;
-  let defaultWeight = inherited.fontWeight;
-  let defaultStyle = inherited.fontStyle;
-  if (classes.has("panel-label")) {
-    defaultSize = PANEL_LABEL_PX;
-    defaultWeight = "700";
-    defaultStyle = "normal";
-  } else if (classes.has("tick-label")) {
-    defaultSize = TICK_LABEL_PX;
-  } else if (classes.has("axis-label")) {
-    defaultSize = AXIS_LABEL_PX;
-  }
-
-  const rawFontSize = matchedDeclarations.get("font-size") ?? getAttribute(element, "font-size");
-  let effectiveSize = defaultSize;
-  if (rawFontSize !== undefined) {
-    const parsedSize = parseFontSize(rawFontSize);
-    if (parsedSize === undefined) return `its figure uses an unsupported font-size "${rawFontSize}"`;
-    effectiveSize = parsedSize;
-    if (!isPanelLabel && (parsedSize < MIN_TEXT_PX || parsedSize > MAX_TEXT_PX)) {
-      return `its figure uses font-size ${parsedSize} px, outside the ${MIN_TEXT_PX} to ${MAX_TEXT_PX} px range`;
-    }
-  }
-
-  const effectiveWeight = (matchedDeclarations.get("font-weight") ?? getAttribute(element, "font-weight") ?? defaultWeight).trim().toLowerCase();
-  const effectiveStyle = (matchedDeclarations.get("font-style") ?? getAttribute(element, "font-style") ?? defaultStyle).trim().toLowerCase();
-
-  let effectiveFillAlpha = inherited.fillAlpha;
-  if (isTextElement) {
-    if (hasScaleTransform) {
-      return "its figure scales text with a scale or matrix transform";
-    }
-    const rawFill = matchedDeclarations.get("fill") ?? getAttribute(element, "fill");
-    if (rawFill !== undefined) {
-      effectiveFillAlpha = normalizeColour(rawFill.trim().toLowerCase())?.alpha ?? 1;
-    }
-    const totalOpacity = effectiveOpacity * effectiveFillOpacity * effectiveFillAlpha;
-    if (totalOpacity < MIN_TEXT_OPACITY) {
-      return `its figure uses low-contrast text (effective opacity ${totalOpacity.toFixed(2)})`;
-    }
-    if (isPanelLabel) {
-      if (Math.abs(effectiveSize - PANEL_LABEL_PX) > 0.01) {
-        return `its figure has a panel label at ${effectiveSize} px instead of ${PANEL_LABEL_PX} px`;
+    if (isRoot) {
+      const displayValue = (matchedDeclarations.get("display") ?? getAttribute(element, "display") ?? "").trim().toLowerCase();
+      if (displayValue === "none") return "its figure <svg> is hidden with display: none";
+      const visibilityValue = (matchedDeclarations.get("visibility") ?? getAttribute(element, "visibility") ?? "").trim().toLowerCase();
+      if (visibilityValue === "hidden" || visibilityValue === "collapse") {
+        return `its figure <svg> is hidden with visibility: ${visibilityValue}`;
       }
-      if (!isBoldWeight(effectiveWeight)) {
-        return "its figure has a panel label that is not bold";
+    }
+
+    const fontFamilyAttr = getAttribute(element, "font-family");
+    if (fontFamilyAttr !== undefined && !isAllowedFontFamily(fontFamilyAttr)) {
+      return `its figure uses disallowed font family "${fontFamilyAttr}"`;
+    }
+
+    for (const colourAttr of ["fill", "stroke", "stop-color", "color"] as const) {
+      const value = getAttribute(element, colourAttr);
+      if (value === undefined) continue;
+      const problem = checkColourValue(colourAttr, value, { isText: isTextElement || inherited.inText, isRootSvg: isRoot });
+      if (problem !== undefined) return problem;
+    }
+
+    if (tag === "lineargradient" || tag === "radialgradient") {
+      const gradientProblem = findGradientProblem(element, [...ancestors, element], addedRules);
+      if (gradientProblem !== undefined) return gradientProblem;
+    }
+
+    // Carry multiplicative opacity and inherited fill-opacity down the DOM tree to text.
+    const rawOpacity = matchedDeclarations.get("opacity") ?? getAttribute(element, "opacity");
+    let effectiveOpacity = inherited.opacity;
+    if (rawOpacity !== undefined) {
+      const parsedOpacity = parseUnitOpacity(rawOpacity);
+      if (parsedOpacity === undefined) return `its figure uses invalid opacity "${rawOpacity}"`;
+      effectiveOpacity *= parsedOpacity;
+    }
+    const rawFillOpacity = matchedDeclarations.get("fill-opacity") ?? getAttribute(element, "fill-opacity");
+    let effectiveFillOpacity = inherited.fillOpacity;
+    if (rawFillOpacity !== undefined) {
+      const parsedFillOpacity = parseUnitOpacity(rawFillOpacity);
+      if (parsedFillOpacity === undefined) return `its figure uses invalid fill-opacity "${rawFillOpacity}"`;
+      effectiveFillOpacity = parsedFillOpacity;
+    }
+
+    const rawTransform = matchedDeclarations.get("transform") ?? getAttribute(element, "transform");
+    const hasScaleTransform = inherited.hasScaleTransform || (rawTransform !== undefined && SCALE_OR_MATRIX_TRANSFORM.test(rawTransform));
+
+    if (tag === "use" && hasScaleTransform) {
+      return "its figure scales a <use> element with a scale or matrix transform";
+    }
+
+    let defaultSize = inherited.fontSize;
+    let defaultWeight = inherited.fontWeight;
+    let defaultStyle = inherited.fontStyle;
+    if (classes.has("panel-label")) {
+      defaultSize = PANEL_LABEL_PX;
+      defaultWeight = "700";
+      defaultStyle = "normal";
+    } else if (classes.has("tick-label")) {
+      defaultSize = TICK_LABEL_PX;
+    } else if (classes.has("axis-label")) {
+      defaultSize = AXIS_LABEL_PX;
+    }
+
+    const rawFontSize = matchedDeclarations.get("font-size") ?? getAttribute(element, "font-size");
+    let effectiveSize = defaultSize;
+    if (rawFontSize !== undefined) {
+      const parsedSize = parseFontSize(rawFontSize);
+      if (parsedSize === undefined) return `its figure uses an unsupported font-size "${rawFontSize}"`;
+      effectiveSize = parsedSize;
+      if (!isPanelLabel && (parsedSize < MIN_TEXT_PX || parsedSize > MAX_TEXT_PX)) {
+        return `its figure uses font-size ${parsedSize} px, outside the ${MIN_TEXT_PX} to ${MAX_TEXT_PX} px range`;
       }
-      if (effectiveStyle !== "normal") {
-        return `its figure has a panel label that is not upright (font-style: ${effectiveStyle})`;
+    }
+
+    const effectiveWeight = (matchedDeclarations.get("font-weight") ?? getAttribute(element, "font-weight") ?? defaultWeight).trim().toLowerCase();
+    const effectiveStyle = (matchedDeclarations.get("font-style") ?? getAttribute(element, "font-style") ?? defaultStyle).trim().toLowerCase();
+
+    let effectiveFillAlpha = inherited.fillAlpha;
+    if (isTextElement) {
+      if (hasScaleTransform) {
+        return "its figure scales text with a scale or matrix transform";
       }
-      if (tag === "text") {
-        const label = readTextContent(element).trim();
-        if (!PANEL_LABEL_TEXT.test(label)) {
-          return `its figure has panel label "${label}", not a single lowercase letter (a, b, c)`;
+      const rawFill = matchedDeclarations.get("fill") ?? getAttribute(element, "fill");
+      if (rawFill !== undefined) {
+        effectiveFillAlpha = normalizeColour(rawFill.trim().toLowerCase())?.alpha ?? 1;
+      }
+      const totalOpacity = effectiveOpacity * effectiveFillOpacity * effectiveFillAlpha;
+      if (totalOpacity < MIN_TEXT_OPACITY) {
+        return `its figure uses low-contrast text (effective opacity ${totalOpacity.toFixed(2)})`;
+      }
+      if (isPanelLabel) {
+        if (Math.abs(effectiveSize - PANEL_LABEL_PX) > 0.01) {
+          return `its figure has a panel label at ${effectiveSize} px instead of ${PANEL_LABEL_PX} px`;
         }
+        if (!isBoldWeight(effectiveWeight)) {
+          return "its figure has a panel label that is not bold";
+        }
+        if (effectiveStyle !== "normal") {
+          return `its figure has a panel label that is not upright (font-style: ${effectiveStyle})`;
+        }
+        if (tag === "text") {
+          const label = readTextContent(element).trim();
+          if (!PANEL_LABEL_TEXT.test(label)) {
+            return `its figure has panel label "${label}", not a single lowercase letter (a, b, c)`;
+          }
+        }
+      } else if (effectiveSize < MIN_TEXT_PX || effectiveSize > MAX_TEXT_PX) {
+        return `its figure uses font-size ${effectiveSize} px, outside the ${MIN_TEXT_PX} to ${MAX_TEXT_PX} px range`;
       }
-    } else if (effectiveSize < MIN_TEXT_PX || effectiveSize > MAX_TEXT_PX) {
-      return `its figure uses font-size ${effectiveSize} px, outside the ${MIN_TEXT_PX} to ${MAX_TEXT_PX} px range`;
     }
-  }
 
-  const nextInherited: InheritedTextStyle = {
-    fontSize: effectiveSize,
-    fontWeight: effectiveWeight,
-    fontStyle: effectiveStyle,
-    opacity: effectiveOpacity,
-    fillOpacity: effectiveFillOpacity,
-    fillAlpha: effectiveFillAlpha,
-    hasScaleTransform,
-    inPanelLabel: isPanelLabel,
-    inText: isTextElement || inherited.inText,
-  };
-  const nextAncestors = [...ancestors, element];
+    const nextInherited: InheritedTextStyle = {
+      fontSize: effectiveSize,
+      fontWeight: effectiveWeight,
+      fontStyle: effectiveStyle,
+      opacity: effectiveOpacity,
+      fillOpacity: effectiveFillOpacity,
+      fillAlpha: effectiveFillAlpha,
+      hasScaleTransform,
+      inPanelLabel: isPanelLabel,
+      inText: isTextElement || inherited.inText,
+    };
+    const nextAncestors = [...ancestors, element];
 
-  for (const child of element.childNodes) {
-    if (!("tagName" in child) || child.tagName.toLowerCase() === "style") continue;
-    const problem = checkSvgElement(child, nextAncestors, nextInherited, false, addedRules);
-    if (problem !== undefined) return problem;
+    for (let index = element.childNodes.length - 1; index >= 0; index--) {
+      const child = element.childNodes[index]!;
+      if (!("tagName" in child) || child.tagName.toLowerCase() === "style") continue;
+      stack.push({ element: child, ancestors: nextAncestors, inherited: nextInherited, isRoot: false });
+    }
   }
   return undefined;
 }
@@ -1104,11 +1144,17 @@ function collectElementsWithAncestors(
   root: DefaultTreeAdapterTypes.Element,
   rootAncestors: readonly DefaultTreeAdapterTypes.Element[],
 ): ElementWithAncestors[] {
-  const list: ElementWithAncestors[] = [{ element: root, ancestors: [...rootAncestors] }];
-  const childAncestors = [...rootAncestors, root];
-  for (const child of root.childNodes) {
-    if (!("tagName" in child)) continue;
-    list.push(...collectElementsWithAncestors(child, childAncestors));
+  const list: ElementWithAncestors[] = [];
+  const stack: ElementWithAncestors[] = [{ element: root, ancestors: [...rootAncestors] }];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    list.push(current);
+    const childAncestors = [...current.ancestors, current.element];
+    for (let index = current.element.childNodes.length - 1; index >= 0; index--) {
+      const child = current.element.childNodes[index]!;
+      if (!("tagName" in child)) continue;
+      stack.push({ element: child, ancestors: childAncestors });
+    }
   }
   return list;
 }
@@ -1204,72 +1250,149 @@ function getAttribute(element: DefaultTreeAdapterTypes.Element, nameLower: strin
   return element.attrs.find((attribute) => attribute.name.toLowerCase() === nameLower)?.value;
 }
 
-function collectElements(root: DefaultTreeAdapterTypes.ParentNode, tagName: string): DefaultTreeAdapterTypes.Element[] {
-  const found: DefaultTreeAdapterTypes.Element[] = [];
-  for (const child of root.childNodes) {
-    if (!("tagName" in child)) continue;
-    if (child.tagName.toLowerCase() === tagName) found.push(child);
-    found.push(...collectElements(child, tagName));
-  }
-  return found;
+function getTemplateContent(element: DefaultTreeAdapterTypes.Element): DefaultTreeAdapterTypes.DocumentFragment | undefined {
+  if (element.tagName.toLowerCase() !== "template" || !("content" in element)) return undefined;
+  return (element as DefaultTreeAdapterTypes.Template).content;
 }
 
-function readTextContent(node: DefaultTreeAdapterTypes.ParentNode): string {
-  let text = "";
-  for (const child of node.childNodes) {
-    if (child.nodeName === "#text") text += (child as DefaultTreeAdapterTypes.TextNode).value;
-    else if ("childNodes" in child) text += readTextContent(child);
-  }
-  return text;
-}
-
-function hasVisibleText(node: DefaultTreeAdapterTypes.ParentNode): boolean {
-  for (const child of node.childNodes) {
-    if (child.nodeName === "#text") {
-      if ((child as DefaultTreeAdapterTypes.TextNode).value.trim() !== "") return true;
-      continue;
+function exceedsMaxDomDepth(root: DefaultTreeAdapterTypes.ParentNode, maxDepth: number): boolean {
+  const stack: { node: DefaultTreeAdapterTypes.ParentNode; depth: number }[] = [{ node: root, depth: 0 }];
+  while (stack.length > 0) {
+    const { node, depth } = stack.pop()!;
+    if (depth > maxDepth) return true;
+    for (let index = node.childNodes.length - 1; index >= 0; index--) {
+      const child = node.childNodes[index]!;
+      if ("childNodes" in child) {
+        stack.push({ node: child, depth: depth + 1 });
+      }
+      if ("tagName" in child) {
+        const templateContent = getTemplateContent(child);
+        if (templateContent !== undefined) {
+          stack.push({ node: templateContent, depth: depth + 1 });
+        }
+      }
     }
-    if (!("tagName" in child) || UNSHOWN_ELEMENTS.has(child.tagName.toLowerCase())) continue;
-    if (hasVisibleText(child)) return true;
   }
   return false;
 }
 
-/** Checks that a non-user card contains no inline event handlers and no <script> elements inside <svg>. */
-function findAgentCardSafetyProblem(root: DefaultTreeAdapterTypes.ParentNode, insideSvg: boolean): string | undefined {
-  for (const child of root.childNodes) {
-    if (!("tagName" in child)) continue;
-    const tag = child.tagName.toLowerCase();
+function collectElements(root: DefaultTreeAdapterTypes.ParentNode, tagName: string): DefaultTreeAdapterTypes.Element[] {
+  const found: DefaultTreeAdapterTypes.Element[] = [];
+  const stack: DefaultTreeAdapterTypes.ParentNode[] = [root];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    for (let index = current.childNodes.length - 1; index >= 0; index--) {
+      const child = current.childNodes[index]!;
+      if (!("tagName" in child)) continue;
+      stack.push(child);
+    }
+    if ("tagName" in current && current !== root && current.tagName.toLowerCase() === tagName) {
+      found.push(current);
+    }
+  }
+  return found;
+}
+
+function readTextContent(root: DefaultTreeAdapterTypes.ParentNode): string {
+  let text = "";
+  const stack: DefaultTreeAdapterTypes.Node[] = [];
+  for (let index = root.childNodes.length - 1; index >= 0; index--) {
+    stack.push(root.childNodes[index]!);
+  }
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (node.nodeName === "#text") {
+      text += (node as DefaultTreeAdapterTypes.TextNode).value;
+    } else if ("childNodes" in node) {
+      for (let index = node.childNodes.length - 1; index >= 0; index--) {
+        stack.push(node.childNodes[index]!);
+      }
+    }
+  }
+  return text;
+}
+
+function hasVisibleText(root: DefaultTreeAdapterTypes.ParentNode): boolean {
+  const stack: DefaultTreeAdapterTypes.Node[] = [];
+  for (let index = root.childNodes.length - 1; index >= 0; index--) {
+    stack.push(root.childNodes[index]!);
+  }
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (node.nodeName === "#text") {
+      if ((node as DefaultTreeAdapterTypes.TextNode).value.trim() !== "") return true;
+      continue;
+    }
+    if (!("tagName" in node) || UNSHOWN_ELEMENTS.has(node.tagName.toLowerCase())) continue;
+    for (let index = node.childNodes.length - 1; index >= 0; index--) {
+      stack.push(node.childNodes[index]!);
+    }
+  }
+  return false;
+}
+
+/**
+ * Checks that a non-user card contains no inline event handlers and no <script> elements inside <svg> or
+ * <template> document fragments (including declarative shadow roots).
+ */
+function findAgentCardSafetyProblem(root: DefaultTreeAdapterTypes.ParentNode): string | undefined {
+  const stack: { node: DefaultTreeAdapterTypes.Node; insideSvg: boolean; insideTemplate: boolean }[] = [];
+  for (let index = root.childNodes.length - 1; index >= 0; index--) {
+    stack.push({ node: root.childNodes[index]!, insideSvg: false, insideTemplate: false });
+  }
+  while (stack.length > 0) {
+    const { node, insideSvg, insideTemplate } = stack.pop()!;
+    if (!("tagName" in node)) continue;
+    const tag = node.tagName.toLowerCase();
     if (insideSvg && tag === "script") {
       return "it contains a disallowed <script> inside <svg>";
     }
-    for (const attr of child.attrs) {
+    if (insideTemplate && tag === "script") {
+      return "it contains a disallowed <script> inside <template>";
+    }
+    for (const attr of node.attrs) {
       if (attr.name.toLowerCase().startsWith("on")) {
         return `it contains a disallowed inline event handler "${attr.name}"`;
       }
     }
-    const childProblem = findAgentCardSafetyProblem(child, insideSvg || tag === "svg");
-    if (childProblem !== undefined) return childProblem;
+    const nextInsideSvg = insideSvg || tag === "svg";
+    for (let index = node.childNodes.length - 1; index >= 0; index--) {
+      stack.push({ node: node.childNodes[index]!, insideSvg: nextInsideSvg, insideTemplate });
+    }
+    const templateContent = getTemplateContent(node);
+    if (templateContent !== undefined) {
+      for (let index = templateContent.childNodes.length - 1; index >= 0; index--) {
+        stack.push({ node: templateContent.childNodes[index]!, insideSvg: nextInsideSvg, insideTemplate: true });
+      }
+    }
   }
   return undefined;
 }
 
-/** Checks that a user card contains no scripts, event handlers, embedded active elements, or external URLs. */
+/**
+ * Checks that a user card contains no scripts, event handlers, embedded active elements, or external URLs,
+ * including inside <template> document fragments and declarative shadow roots.
+ */
 function findUserCardSafetyProblem(root: DefaultTreeAdapterTypes.ParentNode): string | undefined {
-  for (const child of root.childNodes) {
-    if (!("tagName" in child)) continue;
-    const tag = child.tagName.toLowerCase();
+  const stack: DefaultTreeAdapterTypes.Node[] = [];
+  for (let index = root.childNodes.length - 1; index >= 0; index--) {
+    stack.push(root.childNodes[index]!);
+  }
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (!("tagName" in node)) continue;
+    const tag = node.tagName.toLowerCase();
     if (FORBIDDEN_USER_CARD_TAGS.has(tag)) {
       return `it is a user card with disallowed <${tag}>`;
     }
-    if (tag === "meta" && getAttribute(child, "http-equiv")?.trim().toLowerCase() === "refresh") {
+    if (tag === "meta" && getAttribute(node, "http-equiv")?.trim().toLowerCase() === "refresh") {
       return "it is a user card with disallowed meta refresh";
     }
     if (tag === "style") {
-      const cssProblem = findUnsafeCssInUserCard(readTextContent(child));
+      const cssProblem = findUnsafeCssInUserCard(readTextContent(node));
       if (cssProblem !== undefined) return cssProblem;
     }
-    for (const attr of child.attrs) {
+    for (const attr of node.attrs) {
       const name = attr.name.toLowerCase();
       const value = attr.value.trim();
       if (name.startsWith("on")) {
@@ -1300,8 +1423,15 @@ function findUserCardSafetyProblem(root: DefaultTreeAdapterTypes.ParentNode): st
         }
       }
     }
-    const childProblem = findUserCardSafetyProblem(child);
-    if (childProblem !== undefined) return childProblem;
+    for (let index = node.childNodes.length - 1; index >= 0; index--) {
+      stack.push(node.childNodes[index]!);
+    }
+    const templateContent = getTemplateContent(node);
+    if (templateContent !== undefined) {
+      for (let index = templateContent.childNodes.length - 1; index >= 0; index--) {
+        stack.push(templateContent.childNodes[index]!);
+      }
+    }
   }
   return undefined;
 }

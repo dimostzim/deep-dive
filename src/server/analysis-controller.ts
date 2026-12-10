@@ -343,7 +343,10 @@ export class AnalysisController {
             const reason = extractOneLineError(error instanceof Error ? error.message : String(error), "Could not start the run to turn the analysis result into a card");
             const currentBoard = this.getOrCreateBoard(boardId);
             currentBoard.failed.set(job.cardId, reason);
-            if (!(error instanceof TargetedRunAlreadyGoing)) {
+            const isDuplicateAnalysisConversion =
+              error instanceof TargetedRunAlreadyGoing &&
+              this.runs.hasActiveTargetedRunOfKind(boardId, job.cardId, "analysis-result");
+            if (!isDuplicateAnalysisConversion) {
               await this.store
                 .recordTargetedAnalysisOutcome(job.boardFolder, job.cardId, {
                   lineNumber: finishedLogLine,

@@ -14,9 +14,9 @@ export interface PendingCardAction {
 
 export interface PendingPromptState {
   opId: number;
+  label: string;
   startedAt: string;
-  /** The `startedAt` of the server run that was active when the prompt was submitted, or `null` if idle. */
-  runStartedAtOnSubmit: string | null;
+  cardId?: string;
 }
 
 function clearDemoted(card: CardView): CardView {
@@ -99,48 +99,30 @@ export function applyOptimisticCardActions(board: BoardReport, pendingActions: r
 }
 
 /**
- * Applies in-flight card actions and prompt-submission feedback onto the latest server board snapshot.
+ * Applies in-flight card actions and parallel prompt-submission feedback onto the latest server board snapshot.
  */
 export function applyOptimisticBoardState(
   board: BoardReport | undefined,
   pendingActions: readonly PendingCardAction[],
-  pendingPrompt: PendingPromptState | undefined,
+  pendingPrompts: readonly PendingPromptState[],
 ): BoardReport | undefined {
   if (board === undefined) return undefined;
   let next = applyOptimisticCardActions(board, pendingActions);
-  if (pendingPrompt !== undefined) {
-    if (next.run === null) {
-      next = {
-        ...next,
-        run: {
-          startedAt: pendingPrompt.startedAt,
-          progress: FIRST_PROGRESS,
-          isNextRunWaiting: false,
-          agentProgramChoice: next.agentProgramChoice,
-        },
-        activeProcesses: [
-          {
-            id: "board-run",
-            kind: "run",
-            source: "board-run",
-            title: "Board update",
-            status: FIRST_PROGRESS,
-            startedAt: pendingPrompt.startedAt,
-          },
-          ...next.activeProcesses.filter((process) => process.id !== "board-run"),
-        ],
-      };
-    } else if (next.run.startedAt === pendingPrompt.runStartedAtOnSubmit && !next.run.isNextRunWaiting) {
-      next = {
-        ...next,
-        run: { ...next.run, isNextRunWaiting: true },
-        activeProcesses: next.activeProcesses.map((process) =>
-          process.id === "board-run"
-            ? { ...process, status: `${next.run!.progress} (next run waiting)` }
-            : process,
-        ),
-      };
-    }
+  if (pendingPrompts.length > 0) {
+    const optimisticProcesses = pendingPrompts.map((prompt) => ({
+      id: `pending-prompt:${prompt.opId}`,
+      kind: "run" as const,
+      source: "targeted-run" as const,
+      title: prompt.label,
+      status: FIRST_PROGRESS,
+      startedAt: prompt.startedAt,
+      ...(prompt.cardId === undefined ? {} : { cardId: prompt.cardId }),
+      canStop: false,
+    }));
+    next = {
+      ...next,
+      activeProcesses: [...next.activeProcesses, ...optimisticProcesses],
+    };
   }
   return next;
 }

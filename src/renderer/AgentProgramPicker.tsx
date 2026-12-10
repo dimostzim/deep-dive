@@ -48,6 +48,7 @@ import {
   type Point,
   type RailOrientation,
 } from "./picker-state.ts";
+import { ProviderLogo } from "./ProviderLogos.tsx";
 
 /**
  * The two-pane picker beside the prompt box: one compact trigger button that shows the agent program, the
@@ -782,9 +783,13 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
         aria-label={`Agent program, model and effort: ${label}`}
         title={problem === undefined ? label : `${label}: ${problem}`}
       >
-        {problem !== undefined && <AlertCircle size={13} strokeWidth={2} className="picker-warning-icon" aria-hidden="true" />}
+        {problem !== undefined ? (
+          <AlertCircle size={14} strokeWidth={2} className="picker-warning-icon" aria-hidden="true" />
+        ) : (
+          <ProviderLogo name={choice.agentProgram} size={15} />
+        )}
         <span className="picker-label">{label}</span>
-        <ChevronUp size={13} strokeWidth={1.85} className={isOpen ? "picker-chevron open" : "picker-chevron"} aria-hidden="true" />
+        <ChevronUp size={14} strokeWidth={1.85} className={isOpen ? "picker-chevron open" : "picker-chevron"} aria-hidden="true" />
       </button>
       {isOpen && (
         // Focusable, so that a click on its text keeps the focus inside the picker.
@@ -850,11 +855,16 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
                       <span className="picker-provider-indicator" aria-hidden="true" />
                       <span className="picker-provider-main">
                         <span className="picker-provider-top">
-                          {isRunningHere ? (
-                            <Loader2 size={11} strokeWidth={2.2} className="spin picker-spinner" aria-hidden="true" />
-                          ) : (
-                            <span className={`picker-status-dot picker-status-dot--${status.kind}`} aria-hidden="true" />
-                          )}
+                          <span className="picker-provider-icon" aria-hidden="true">
+                            {isRunningHere ? (
+                              <Loader2 size={14} strokeWidth={2.2} className="spin picker-spinner" aria-hidden="true" />
+                            ) : (
+                              <ProviderLogo name={report.name} size={15} />
+                            )}
+                            {!isRunningHere && (
+                              <span className={`picker-status-dot picker-status-dot--${status.kind}`} aria-hidden="true" />
+                            )}
+                          </span>
                           <span className="picker-provider-name">{report.name}</span>
                         </span>
                         <span
@@ -909,7 +919,10 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
                     onPointerEnter={cancelHoverIntent}
                   >
                     <header className="picker-pane-header">
-                      <h3>{report.name}</h3>
+                      <h3 className="picker-pane-title">
+                        <ProviderLogo name={report.name} size={14} />
+                        <span>{report.name}</span>
+                      </h3>
                       <span className={`picker-badge picker-badge--${status.kind}`}>{status.label}</span>
                     </header>
                     {report.limitNote !== null && <p className="picker-note">{report.limitNote}</p>}

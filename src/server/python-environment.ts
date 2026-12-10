@@ -22,7 +22,7 @@ import {
   type ProcessTreeSnapshot,
 } from "../agent-programs/agent-process.ts";
 import { readCardRecordFields } from "../shared/card-record.ts";
-import { ensureConfinedFolder, makeRealFolder, verifyConfinedPath, writeConfinedFile } from "./board-store.ts";
+import { ensureConfinedFolder, makeRealFolder, readConfinedTextFile, writeConfinedFile } from "./board-store.ts";
 import { createFigureStylePythonModule, FIGURE_STYLE_LIB_FOLDER, FIGURE_STYLE_MODULE } from "./figure-style.ts";
 import { bwrapInstallHint, findSystemCommand, mergeProgramPath, uvInstallHint } from "./platform.ts";
 
@@ -47,9 +47,31 @@ const LOWEST_UV_VERSION = [0, 8, 0];
 /** A package name as Python packaging writes it, in lower case: nothing that uv could read as an option, a file or an address. */
 const PACKAGE_NAME_PATTERN = /^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$/;
 const PACKAGE_VERSION_PATTERN = /^[a-z0-9][a-z0-9.!+_-]*$/i;
-/** Sensitive credential folders under the user's home folder hidden from sandboxed analysis runs. */
-const LINUX_SENSITIVE_HOME_DIRS = [".ssh", ".aws", ".gnupg", ".config/gh", ".codex", ".claude", ".gemini"] as const;
-const MACOS_SENSITIVE_HOME_DIRS = [...LINUX_SENSITIVE_HOME_DIRS, "Library/Keychains"] as const;
+/** Sensitive credential folders and regular files under the user's home folder hidden from Linux bwrap runs. */
+const LINUX_SENSITIVE_HOME_DIRS = [
+  ".ssh",
+  ".aws",
+  ".gnupg",
+  ".config/gh",
+  ".codex",
+  ".claude",
+  ".gemini",
+  ".cache/huggingface",
+  ".docker",
+  ".config/rclone",
+  ".config/antigravity",
+  ".t3",
+] as const;
+const LINUX_SENSITIVE_HOME_FILES = [
+  ".claude.json",
+  ".Xauthority",
+  ".zsh_history",
+  ".bash_history",
+  ".netrc",
+  ".git-credentials",
+  ".npmrc",
+  ".pypirc",
+] as const;
 /** Non-abortable signal used for lease cleanup so releasing an active guard always runs to completion. */
 const NEVER_ABORT_SIGNAL = new AbortController().signal;
 
@@ -59,22 +81,26 @@ export const WRITE_SANDBOX_PROFILE = `(version 1)
 (deny file-write* (require-not (require-any (subpath (param "BOARD")) (subpath (param "CACHE")) (subpath "/dev"))))`;
 
 /**
- * Write boundary plus OS-backed process-group, LaunchServices/AppleEvents/XPC, loopback-network, and
- * launchd ssh-agent socket confinement for background analysis scripts on macOS:
- * - Denies SYS_setpgid (82) and SYS_setsid (147) so normal child processes stay in the analysis's process group
+ * Hardened macOS Seatbelt profile applied to EVERY sandboxed command (both "write" and "analysis" kinds):
+ * - Confines file writes to the board folder, package cache folder, and /dev.
+ * - Denies SYS_setpgid (82) and SYS_setsid (147) so normal child processes stay in the command's process group
  *   while keeping posix_spawn allowed for os.system and runtime C compilation.
- * - Denies lsopen, appleevent-send, and LaunchServices/Dock/pasteboard/distributed-notification Mach services so
- *   sandboxed code cannot build an .app bundle and launch it via /usr/bin/open to escape the sandbox.
- * - Denies loopback network connections ((remote ip "localhost:*") matches both IPv4 127.0.0.0/8 and IPv6 ::1 in
- *   macOS Seatbelt; numeric IPs are rejected by Seatbelt's SBPL compiler) so analyses cannot hit Deep Dive's local API.
- * - Denies outbound connections to launchd's ssh-agent listener sockets under /private/tmp/com.apple.launchd.*.
- * Per-invocation credential-folder read denials and SSH_AUTH_SOCK denials are appended dynamically in
- * `buildSandboxedCommand` after checking that none overlap board/cache/python/uv paths.
+ * - Denies lsopen, appleevent-send, user-preference-write (cfprefsd / defaults write), and LaunchServices /
+ *   Dock / pasteboard / distributed-notification Mach services so sandboxed code cannot escape via /usr/bin/open
+ *   or write preference plists outside the board.
+ * - Denies IPv4 loopback ((remote ip4 "localhost:*")) and all IPv6 outbound connections ((remote ip6 "*:*"))
+ *   so analyses cannot reach Deep Dive's local API via 127.0.0.1, ::1, or IPv4-mapped ::ffff:127.0.0.1.
+ *   (Never combine (remote ip "localhost:*") with (remote ip6 "*:*"), as Seatbelt drops the 127.0.0.1 deny.)
+ * - Denies all outbound Unix domain sockets (tmux, ssh-agent, launchd sockets) except /private/var/run/mDNSResponder
+ *   so DNS resolution and outbound internet access still work.
+ * Per-invocation default-deny reads under $HOME (with explicit allowlist for needed runtime paths) and SSH_AUTH_SOCK
+ * read denials are appended dynamically in `buildSandboxedCommand`.
  */
 export const ANALYSIS_SANDBOX_PROFILE = `${WRITE_SANDBOX_PROFILE}
 (deny syscall-unix (syscall-number 82 147))
 (deny lsopen)
 (deny appleevent-send)
+(deny user-preference-write)
 (deny mach-lookup
   (global-name "com.apple.coreservices.launchservicesd")
   (global-name-prefix "com.apple.coreservices.launchservices")
@@ -83,8 +109,10 @@ export const ANALYSIS_SANDBOX_PROFILE = `${WRITE_SANDBOX_PROFILE}
   (global-name "com.apple.distributed_notifications@Uv3")
   (global-name "com.apple.distributed_notifications@1v3")
   (global-name "com.apple.pasteboard.1"))
-(deny network-outbound (remote ip "localhost:*"))
-(deny network-outbound (regex #"^/private/tmp/com\\.apple\\.launchd\\."))`;
+(deny network-outbound (remote ip4 "localhost:*"))
+(deny network-outbound (remote ip6 "*:*"))
+(deny network-outbound (remote unix-socket))
+(allow network-outbound (literal "/private/var/run/mDNSResponder"))`;
 
 export type SandboxKind = "write" | "analysis";
 
@@ -152,16 +180,27 @@ function tryExistingRealDir(target: string): string | undefined {
   }
 }
 
+function tryExistingRealFile(target: string): string | undefined {
+  try {
+    const resolved = realpathSync(target);
+    return statSync(resolved).isFile() ? resolved : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
- * Wraps `command` and `args` in an OS-backed write sandbox confining writes to `realBoardFolder`,
- * `realCacheFolder` (when given), and `/dev`: macOS `/usr/bin/sandbox-exec`, or Linux `bwrap`
- * (bubblewrap) with read-only root `/`, isolated `/run`, `/tmp`, and IPC (`--tmpfs /run --tmpfs /tmp --unshare-ipc`),
- * hidden credential folders under `$HOME`, writable bind mounts for the board and cache folders,
- * and a dedicated PID namespace (`--unshare-pid --die-with-parent`) so all descendants are reaped
- * on exit, Stop, or shutdown. Refuses with `SandboxUnavailableError` rather than running unsandboxed.
+ * Wraps `command` and `args` in an OS-backed sandbox confining writes to `realBoardFolder`,
+ * `realCacheFolder` (when given), and `/dev`: macOS `/usr/bin/sandbox-exec` (always applying the full
+ * hardened profile plus default-deny `$HOME` reads with explicit runtime-path allowlists for both
+ * `"write"` and `"analysis"` kinds), or Linux `bwrap` (bubblewrap) with read-only root `/`, isolated
+ * `/run`, `/tmp`, and IPC (`--tmpfs /run --tmpfs /tmp --unshare-ipc`), hidden credential folders and files
+ * under `$HOME`, writable bind mounts for the board and cache folders, and a dedicated PID namespace
+ * (`--unshare-pid --die-with-parent`) so all descendants are reaped on exit, Stop, or shutdown. Refuses
+ * with `SandboxUnavailableError` rather than running unsandboxed.
  */
 export function buildSandboxedCommand(
-  kind: SandboxKind,
+  _kind: SandboxKind,
   realBoardFolder: string,
   realCacheFolder: string | undefined,
   command: string,
@@ -180,44 +219,78 @@ export function buildSandboxedCommand(
   ]);
 
   if (platform === "darwin") {
-    let profile = kind === "analysis" ? ANALYSIS_SANDBOX_PROFILE : WRITE_SANDBOX_PROFILE;
+    let profile = ANALYSIS_SANDBOX_PROFILE;
     const params: string[] = [
       "-D",
       `BOARD=${realBoardFolder}`,
       "-D",
       `CACHE=${realCacheFolder ?? realBoardFolder}`,
+      "-D",
+      `HOME_DIR=${realHomeDir}`,
     ];
-    if (kind === "analysis") {
-      params.push("-D", `HOME_DIR=${realHomeDir}`);
-      const deniedReadPaths = new Set<string>();
-      for (const rel of MACOS_SENSITIVE_HOME_DIRS) {
-        const candidates = new Set<string>([path.join(homeDir, rel), path.join(realHomeDir, rel)]);
-        for (const candidate of [...candidates]) {
-          if (existsSync(candidate)) candidates.add(tryRealpathSync(candidate));
-        }
-        for (const candidate of candidates) {
-          const normalized = path.resolve(candidate);
-          if (normalized === "/" || normalized === path.resolve(homeDir) || normalized === realHomeDir) continue;
-          if (overlapsAny(normalized, protectedPaths)) continue;
-          deniedReadPaths.add(normalized);
+    // Default-deny reads under $HOME; keep file-read-metadata allowed so realpath/getcwd/stat work on
+    // ancestor directories when the board, cache, pythons, or uv live under $HOME.
+    profile += `\n(deny file-read* (subpath (param "HOME_DIR")))`;
+    profile += `\n(allow file-read-metadata)`;
+
+    const homeVariants = new Set<string>([path.resolve(homeDir), realHomeDir]);
+    const isInsideHome = (candidate: string): boolean => [...homeVariants].some((home) => isSameOrInside(candidate, home));
+    const allowedReadSubpaths = new Set<string>();
+    const allowedReadLiterals = new Set<string>();
+
+    const addAllowedSubpath = (raw: string | undefined) => {
+      if (raw === undefined) return;
+      for (const variant of expandPathVariants([raw])) {
+        if (variant === "/" || homeVariants.has(variant)) continue;
+        if (!isInsideHome(variant)) continue;
+        allowedReadSubpaths.add(variant);
+      }
+    };
+
+    const addAllowedExecutableDir = (raw: string | undefined) => {
+      if (raw === undefined) return;
+      for (const variant of expandPathVariants([raw])) {
+        if (!isInsideHome(variant)) continue;
+        const parent = path.dirname(variant);
+        if (parent === "/" || homeVariants.has(parent)) {
+          if (variant !== "/" && !homeVariants.has(variant)) {
+            allowedReadLiterals.add(variant);
+          }
+        } else {
+          allowedReadSubpaths.add(parent);
         }
       }
-      let credIndex = 0;
-      for (const credPath of deniedReadPaths) {
-        const paramName = `CRED_${credIndex++}`;
-        params.push("-D", `${paramName}=${credPath}`);
-        profile += `\n(deny file-read* (subpath (param "${paramName}")))`;
-      }
-      const rawSshSock = options.sshAuthSock === undefined ? process.env.SSH_AUTH_SOCK : options.sshAuthSock;
-      if (typeof rawSshSock === "string" && path.isAbsolute(rawSshSock.trim())) {
-        const sockVariants = expandPathVariants([rawSshSock]).filter((sockPath) => !overlapsAny(sockPath, protectedPaths));
-        let sockIndex = 0;
-        for (const sockPath of sockVariants) {
-          const paramName = `SSH_SOCK_${sockIndex++}`;
-          params.push("-D", `${paramName}=${sockPath}`);
-          profile += `\n(deny network-outbound (literal (param "${paramName}")))`;
-          profile += `\n(deny file-read* (literal (param "${paramName}")))`;
-        }
+    };
+
+    addAllowedSubpath(realBoardFolder);
+    addAllowedSubpath(realCacheFolder);
+    addAllowedSubpath(options.pythonsFolder);
+    addAllowedSubpath(options.tmpDir);
+    addAllowedExecutableDir(options.uvPath);
+    addAllowedExecutableDir(command);
+
+    let allowSubpathIndex = 0;
+    for (const allowPath of allowedReadSubpaths) {
+      const paramName = `ALLOW_READ_${allowSubpathIndex++}`;
+      params.push("-D", `${paramName}=${allowPath}`);
+      profile += `\n(allow file-read* (subpath (param "${paramName}")))`;
+    }
+    let allowLiteralIndex = 0;
+    for (const allowPath of allowedReadLiterals) {
+      const paramName = `ALLOW_READ_FILE_${allowLiteralIndex++}`;
+      params.push("-D", `${paramName}=${allowPath}`);
+      profile += `\n(allow file-read* (literal (param "${paramName}")))`;
+    }
+
+    const rawSshSock = options.sshAuthSock === undefined ? process.env.SSH_AUTH_SOCK : options.sshAuthSock;
+    if (typeof rawSshSock === "string" && path.isAbsolute(rawSshSock.trim())) {
+      const sockVariants = expandPathVariants([rawSshSock]).filter((sockPath) => !overlapsAny(sockPath, protectedPaths));
+      let sockIndex = 0;
+      for (const sockPath of sockVariants) {
+        const paramName = `SSH_SOCK_${sockIndex++}`;
+        params.push("-D", `${paramName}=${sockPath}`);
+        profile += `\n(deny network-outbound (literal (param "${paramName}")))`;
+        profile += `\n(deny file-read* (literal (param "${paramName}")))`;
       }
     }
     return {
@@ -313,7 +386,7 @@ export function buildSandboxedCommand(
       }
     }
 
-    // Hide existing sensitive credential folders under $HOME with empty tmpfs mounts unless they overlap runtime paths.
+    // Hide existing sensitive credential folders and regular files under $HOME unless they overlap runtime paths.
     const hiddenCredDirs = new Set<string>();
     for (const rel of LINUX_SENSITIVE_HOME_DIRS) {
       const credPath = path.join(homeDir, rel);
@@ -325,6 +398,19 @@ export function buildSandboxedCommand(
     }
     for (const credDir of hiddenCredDirs) {
       bwrapArgs.push("--tmpfs", credDir, "--remount-ro", credDir);
+    }
+
+    const hiddenCredFiles = new Set<string>();
+    for (const rel of LINUX_SENSITIVE_HOME_FILES) {
+      const credPath = path.join(homeDir, rel);
+      const realCredFile = tryExistingRealFile(credPath);
+      if (realCredFile === undefined) continue;
+      if (realCredFile === "/" || realCredFile === path.resolve(homeDir) || realCredFile === realHomeDir) continue;
+      if (overlapsAny(path.resolve(credPath), protectedPaths) || overlapsAny(realCredFile, protectedPaths)) continue;
+      hiddenCredFiles.add(realCredFile);
+    }
+    for (const credFile of hiddenCredFiles) {
+      bwrapArgs.push("--ro-bind", "/dev/null", credFile);
     }
 
     // Remount the private /run and /tmp tmpfs mountpoints read-only after child bind mounts are in place
@@ -609,6 +695,39 @@ export function sanitizePythonCommandEnv(baseEnv: NodeJS.ProcessEnv = process.en
     }
   }
   return sanitized;
+}
+
+/**
+ * Builds the locked-down environment for invoking the app's trusted `uv` binary directly (without
+ * executing the agent-writable `<board>/python/uv` script), stripping inherited Python/uv steering
+ * variables and explicitly pinning uv to the board's temp folder, shared cache, and app Pythons folder.
+ */
+function createTrustedUvEnv(
+  realCacheFolder: string,
+  realPythonsFolder: string | undefined,
+  tmpDir: string,
+  linkMode: "clone" | "copy",
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [name, value] of Object.entries(sanitizePythonCommandEnv(baseEnv))) {
+    if (value === undefined) continue;
+    if (name === "VIRTUAL_ENV" || name === "XDG_CACHE_HOME" || name.startsWith("UV_") || name.startsWith("PYTHON")) {
+      continue;
+    }
+    env[name] = value;
+  }
+  env.HOME = tmpDir;
+  env.TMPDIR = tmpDir;
+  env.UV_NO_CONFIG = "1";
+  env.UV_MANAGED_PYTHON = "1";
+  env.UV_PYTHON_DOWNLOADS = "never";
+  env.UV_LINK_MODE = linkMode;
+  env.UV_CACHE_DIR = path.join(realCacheFolder, "uv");
+  if (realPythonsFolder !== undefined) {
+    env.UV_PYTHON_INSTALL_DIR = realPythonsFolder;
+  }
+  return env;
 }
 
 /**
@@ -897,16 +1016,17 @@ export class BoardPythonManager {
     if (hasActiveAnalysis()) return;
     await this.withKeyedLock(this.boardEnvLocks, boardFolder, signal, async () => {
       if (hasActiveAnalysis()) return;
-      await trimPythonEnvironment(boardFolder, this.uvSetup.dataFolder, records, signal, onTrimStart);
+      await trimPythonEnvironment(boardFolder, this.uvSetup.dataFolder, records, signal, onTrimStart, this.lastUvPath);
     });
   }
 
   /**
    * Prepares the board's Python environment for a background analysis: ensures uv, Python 3.12, the
-   * board's commands, `python/env` (creating it if missing), and any requested packages inside the OS-backed
-   * write sandbox. Acquires and returns an idempotent lease release function while still holding the
-   * per-board environment lock, writing the read-only guard file in `<dataFolder>/python/.active-analyses`
-   * so neither agent runs nor other analyses can clear `python/env` or alter versions in use.
+   * board's commands, `python/env` (creating it if missing), and any requested packages by invoking the
+   * app's trusted `uv` binary directly inside the hardened OS-backed sandbox. Acquires and returns an
+   * idempotent lease release function while still holding the per-board environment lock, writing the
+   * read-only guard file in `<dataFolder>/python/.active-analyses` so neither agent runs nor other
+   * analyses can clear `python/env` or alter versions in use.
    */
   async prepareForAnalysis(boardFolder: string, packages: readonly string[], signal: AbortSignal): Promise<() => Promise<void>> {
     const uv = await this.ensureUv(signal);
@@ -918,32 +1038,63 @@ export class BoardPythonManager {
       const realBoardFolder = await realpath(boardFolder);
       const realCacheFolder = await realpath(this.packageCacheFolder);
       const realPythonsFolder = await realpath(this.pythonsFolder).catch(() => this.pythonsFolder);
-      const uvCommand = path.join(realBoardFolder, UV_COMMAND);
-      const sandboxOpts: BuildSandboxedCommandOptions = { pythonsFolder: realPythonsFolder, uvPath: uv };
-      const hasEnv = (await lstat(path.join(realBoardFolder, PYTHON_ENVIRONMENT, "pyvenv.cfg")).catch(() => undefined)) !== undefined;
+      const envDir = path.join(realBoardFolder, PYTHON_ENVIRONMENT);
+      const envStats = await lstat(envDir).catch(() => undefined);
+      if (envStats?.isSymbolicLink()) {
+        throw new Error(`${PYTHON_ENVIRONMENT} is a link, which could lead to another folder.`);
+      }
+      const pythonFolder = await ensureConfinedFolder(realBoardFolder, [PYTHON_FOLDER]);
+      const tmpDir = await ensureConfinedFolder(realBoardFolder, [PYTHON_FOLDER, "tmp"]);
+      const linkMode = (await supportsFileCloning(realCacheFolder, pythonFolder)) ? "clone" : "copy";
+      const uvEnv = createTrustedUvEnv(realCacheFolder, realPythonsFolder, tmpDir, linkMode);
+      const sandboxOpts: BuildSandboxedCommandOptions = { pythonsFolder: realPythonsFolder, uvPath: uv, tmpDir };
+      const envPython = path.join(envDir, "bin", "python");
+      const hasEnv = (await lstat(path.join(envDir, "pyvenv.cfg")).catch(() => undefined)) !== undefined;
       if (!hasEnv) {
-        const cmd = buildSandboxedCommand("write", realBoardFolder, realCacheFolder, uvCommand, ["venv"], sandboxOpts);
-        await runCommandWithAbort(cmd.command, cmd.args, realBoardFolder, signal, { isBubblewrap: cmd.isBubblewrap });
+        const cmd = buildSandboxedCommand("write", realBoardFolder, realCacheFolder, uv, ["venv", envDir, "--python", PYTHON_VERSION], sandboxOpts);
+        await runCommandWithAbort(cmd.command, cmd.args, realBoardFolder, signal, { isBubblewrap: cmd.isBubblewrap, env: uvEnv });
       }
       if (packages.length > 0) {
+        const hasActiveLease = (this.activeEnvLeases.get(realBoardFolder) ?? 0) > 0;
+        let constraintPath: string | undefined;
         try {
-          const cmd = buildSandboxedCommand(
-            "write",
-            realBoardFolder,
-            realCacheFolder,
-            uvCommand,
-            ["pip", "install", "--quiet", "--", ...packages],
-            sandboxOpts,
-          );
-          await runCommandWithAbort(cmd.command, cmd.args, realBoardFolder, signal, { isBubblewrap: cmd.isBubblewrap });
+          const installArgs = ["pip", "install", "--python", envPython];
+          if (hasActiveLease && (await access(envPython, constants.X_OK).then(() => true, () => false))) {
+            const freezeCmd = buildSandboxedCommand(
+              "write",
+              realBoardFolder,
+              realCacheFolder,
+              uv,
+              ["pip", "freeze", "--python", envPython],
+              sandboxOpts,
+            );
+            const frozen = await runCommandWithAbort(freezeCmd.command, freezeCmd.args, realBoardFolder, signal, {
+              captureStdoutChars: 512 * 1024,
+              captureStderrChars: MAX_ANALYSIS_STDERR_CHARS,
+              singleLineError: true,
+              isBubblewrap: freezeCmd.isBubblewrap,
+              env: uvEnv,
+            });
+            const constraintName = `active-constraints-${randomBytes(6).toString("hex")}.txt`;
+            await writeConfinedFile(realBoardFolder, [PYTHON_FOLDER, "tmp"], constraintName, frozen.stdout, 0o600);
+            constraintPath = path.join(tmpDir, constraintName);
+            installArgs.push("--constraint", constraintPath);
+          }
+          installArgs.push("--quiet", "--", ...packages);
+          const cmd = buildSandboxedCommand("write", realBoardFolder, realCacheFolder, uv, installArgs, sandboxOpts);
+          await runCommandWithAbort(cmd.command, cmd.args, realBoardFolder, signal, { isBubblewrap: cmd.isBubblewrap, env: uvEnv });
         } catch (error) {
-          if (!signal.aborted && (this.activeEnvLeases.get(realBoardFolder) ?? 0) > 0) {
+          if (!signal.aborted && hasActiveLease) {
             const raw = error instanceof Error ? error.message : String(error);
             if (/unsatisfiable|incompatible|conflict|constraint/i.test(raw)) {
               throw new Error(`Packages conflict with a background analysis currently running on this board (${raw})`);
             }
           }
           throw error;
+        } finally {
+          if (constraintPath !== undefined) {
+            await rm(constraintPath, { force: true }).catch(() => {});
+          }
         }
       }
       return this.acquireAnalysisEnvLease(realBoardFolder);
@@ -952,18 +1103,22 @@ export class BoardPythonManager {
 
   /**
    * Captures a manifest of Python and all packages installed in `python/env` while the environment is
-   * protected by the analysis's active lease, before any later trim can alter it.
+   * protected by the analysis's active lease, before any later trim can alter it. Invokes the app's
+   * trusted `uv` binary directly inside the hardened sandbox rather than executing `<board>/python/uv`.
    */
   async readEnvironmentManifest(boardFolder: string, signal: AbortSignal): Promise<Record<string, string>> {
     if (signal.aborted) throw abortError(signal);
+    const uv = this.lastUvPath ?? (await this.ensureUv(signal));
+    if (uv === undefined) throw abortError(signal);
     const realBoardFolder = await realpath(boardFolder);
     const realCacheFolder = await realpath(this.packageCacheFolder);
     const realPythonsFolder = await realpath(this.pythonsFolder).catch(() => this.pythonsFolder);
-    const uvCommand = path.join(realBoardFolder, UV_COMMAND);
-    const uvPath = this.lastUvPath ?? (await readUvPathFromCommandScript(uvCommand));
+    const tmpDir = await ensureConfinedFolder(realBoardFolder, [PYTHON_FOLDER, "tmp"]);
+    const uvEnv = createTrustedUvEnv(realCacheFolder, realPythonsFolder, tmpDir, "copy");
     const sandboxOpts: BuildSandboxedCommandOptions = {
       pythonsFolder: realPythonsFolder,
-      ...(uvPath !== undefined ? { uvPath } : {}),
+      uvPath: uv,
+      tmpDir,
     };
     let pythonVersion = await readPyvenvPythonVersion(realBoardFolder);
     if (pythonVersion === undefined) {
@@ -987,12 +1142,13 @@ export class BoardPythonManager {
       const line = versionOutput.stdout.trim().split(/\r?\n/)[0]?.trim();
       pythonVersion = line && PACKAGE_VERSION_PATTERN.test(line) ? line : PYTHON_VERSION;
     }
+    const envPython = path.join(realBoardFolder, PYTHON_ENVIRONMENT, "bin", "python");
     const listCmd = buildSandboxedCommand(
       "write",
       realBoardFolder,
       realCacheFolder,
-      uvCommand,
-      ["pip", "list", "--format", "json"],
+      uv,
+      ["pip", "list", "--python", envPython, "--format", "json"],
       sandboxOpts,
     );
     const listOutput = await runCommandWithAbort(listCmd.command, listCmd.args, realBoardFolder, signal, {
@@ -1000,6 +1156,7 @@ export class BoardPythonManager {
       captureStderrChars: MAX_ANALYSIS_STDERR_CHARS,
       singleLineError: true,
       isBubblewrap: listCmd.isBubblewrap,
+      env: uvEnv,
     }).catch((error: unknown) => {
       if (error instanceof SandboxUnavailableError) throw error;
       return { stdout: "[]", stderr: "" };
@@ -1108,8 +1265,9 @@ export class BoardPythonManager {
  * only, and when that fails too, an empty environment, which an analysis can use. A package that the
  * cards record at different versions is installed at the version uv chooses; a name or version that is
  * not one is left out. Only ready-built packages are installed, so that no code of a package runs. It
- * uses the board's uv command, in a sandbox that lets it write only to the board folder and the package
- * cache folder, since a run may have changed both. Recreating the environment with `venv --clear` before
+ * invokes the app's trusted `uv` binary directly inside the hardened OS-backed sandbox (never executing
+ * the agent-writable `<board>/python/uv` script), allowing writes only to the board folder, the package
+ * cache folder, and `/dev`. Recreating the environment with `venv --clear` before
  * installing also removes any links left deeper inside `python/env`. With the packages in the cache this
  * takes well under a second. Aborting `signal` kills the running command's process group and propagates
  * the cancellation without trying another installation. Throws with uv's reason when the environment ends
@@ -1121,6 +1279,7 @@ export async function trimPythonEnvironment(
   records: Record<string, unknown>[],
   signal: AbortSignal,
   onStart?: () => void,
+  uvPath?: string,
 ): Promise<void> {
   if ((await lstat(path.join(boardFolder, PYTHON_ENVIRONMENT, "pyvenv.cfg")).catch(() => undefined)) === undefined) return;
   if (signal.aborted) throw abortError(signal);
@@ -1128,40 +1287,49 @@ export async function trimPythonEnvironment(
   const realBoardFolder = await realpath(boardFolder);
   const realCacheFolder = await realpath(path.join(dataFolder, PACKAGE_CACHE_FOLDER_NAME));
   const realPythonsFolder = await realpath(path.join(dataFolder, PYTHONS_FOLDER_NAME)).catch(() => undefined);
-  const uvCommand = path.join(realBoardFolder, UV_COMMAND);
-  const uvPath = await readUvPathFromCommandScript(uvCommand);
+  const resolvedUv =
+    uvPath !== undefined && uvPath.trim() !== ""
+      ? uvPath
+      : await findUv([...listUvFolders(), path.join(dataFolder, nameUvCopyFolder(pinUvDownload()))]);
+  if (resolvedUv === undefined) {
+    throw new UvMissing("uv was not found to trim the board's Python environment.");
+  }
+  const envDir = path.join(realBoardFolder, PYTHON_ENVIRONMENT);
+  const envStats = await lstat(envDir).catch(() => undefined);
+  if (envStats?.isSymbolicLink()) {
+    throw new Error(`${PYTHON_ENVIRONMENT} is a link, which could lead to another folder.`);
+  }
+  const pythonFolder = await ensureConfinedFolder(realBoardFolder, [PYTHON_FOLDER]);
+  const tmpDir = await ensureConfinedFolder(realBoardFolder, [PYTHON_FOLDER, "tmp"]);
+  const linkMode = (await supportsFileCloning(realCacheFolder, pythonFolder)) ? "clone" : "copy";
+  const uvEnv = createTrustedUvEnv(realCacheFolder, realPythonsFolder, tmpDir, linkMode);
   const sandboxOpts: BuildSandboxedCommandOptions = {
     ...(realPythonsFolder !== undefined ? { pythonsFolder: realPythonsFolder } : {}),
-    ...(uvPath !== undefined ? { uvPath } : {}),
+    uvPath: resolvedUv,
+    tmpDir,
   };
+  const envPython = path.join(envDir, "bin", "python");
   const runUv = (args: string[]) => {
-    const cmd = buildSandboxedCommand("write", realBoardFolder, realCacheFolder, uvCommand, args, sandboxOpts);
-    return runCommandWithAbort(cmd.command, cmd.args, realBoardFolder, signal, { isBubblewrap: cmd.isBubblewrap });
+    const cmd = buildSandboxedCommand("write", realBoardFolder, realCacheFolder, resolvedUv, args, sandboxOpts);
+    return runCommandWithAbort(cmd.command, cmd.args, realBoardFolder, signal, { isBubblewrap: cmd.isBubblewrap, env: uvEnv });
   };
   const versions = listRecordedVersions(records);
   const pinned = [...versions].map(([name, recorded]) => (recorded.size === 1 ? `${name}==${[...recorded][0]}` : name));
   const byName = [...versions.keys()];
   let failure: unknown;
   for (const requirements of pinned.join() === byName.join() ? [pinned] : [pinned, byName]) {
-    await runUv(["venv", "--clear"]);
+    await runUv(["venv", "--clear", envDir, "--python", PYTHON_VERSION]);
     if (requirements.length === 0) return;
     try {
-      await runUv(["pip", "install", "--quiet", "--only-binary", ":all:", "--", ...requirements]);
+      await runUv(["pip", "install", "--python", envPython, "--quiet", "--only-binary", ":all:", "--", ...requirements]);
       return;
     } catch (error) {
       if (signal.aborted) throw error;
       failure = error;
     }
   }
-  await runUv(["venv", "--clear"]);
+  await runUv(["venv", "--clear", envDir, "--python", PYTHON_VERSION]);
   throw failure instanceof Error ? failure : new Error(String(failure));
-}
-
-async function readUvPathFromCommandScript(uvCommandPath: string): Promise<string | undefined> {
-  const script = await readFile(uvCommandPath, "utf8").catch(() => undefined);
-  if (script === undefined) return undefined;
-  const match = /^uv='((?:[^']|'\\'')*)'$/m.exec(script);
-  return match?.[1]?.replaceAll("'\\''", "'");
 }
 
 function abortError(signal: AbortSignal): unknown {
@@ -1338,9 +1506,8 @@ function isProcessAlive(pid: number): boolean {
 }
 
 async function readPyvenvPythonVersion(realBoardFolder: string): Promise<string | undefined> {
-  const cfgPath = await verifyConfinedPath(realBoardFolder, path.join(PYTHON_ENVIRONMENT, "pyvenv.cfg"));
-  if (cfgPath === undefined) return undefined;
-  const text = await readFile(cfgPath, "utf8").catch(() => "");
+  const text = await readConfinedTextFile(realBoardFolder, [PYTHON_FOLDER, "env", "pyvenv.cfg"], 64 * 1024);
+  if (text === undefined) return undefined;
   // uv 0.13+ writes major.minor only (`version_info = 3.12`); only trust pyvenv.cfg when it includes a patch version,
   // otherwise let readEnvironmentManifest query `python -c "import platform; print(platform.python_version())"`.
   const match = /^(?:version_info|version)\s*=\s*([0-9]+\.[0-9]+\.[0-9]+)/m.exec(text);

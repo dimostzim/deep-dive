@@ -29,20 +29,20 @@ const MODES: readonly ModeConfig[] = [
   {
     id: "remove",
     label: "Remove",
-    hint: "Drop & update memory",
-    chips: ["Not interested in this topic", "Duplicate or redundant"],
-    placeholder: "Optional: what should future runs leave out?",
+    hint: "Drop card",
+    chips: ["Not relevant", "Duplicate"],
+    placeholder: "Why remove? (optional)",
     textareaLabel: "Optional reason for removing this card",
-    submitLabel: "Remove card",
+    submitLabel: "Remove",
     submittingLabel: "Removing…",
     requiresText: false,
   },
   {
     id: "send-to-end",
     label: "Send to end",
-    hint: "Keep at bottom",
-    chips: ["Keep as background context", "Low priority for now"],
-    placeholder: "Optional: note why this card is lower priority",
+    hint: "Move down",
+    chips: ["Background context", "Low priority"],
+    placeholder: "Note (optional)",
     textareaLabel: "Optional note for sending this card to the end",
     submitLabel: "Send to end",
     submittingLabel: "Sending…",
@@ -51,11 +51,11 @@ const MODES: readonly ModeConfig[] = [
   {
     id: "remake",
     label: "Remake",
-    hint: "Revise with prompt",
-    chips: ["Too crammed — split into clearer panels", "Fix crop or readability", "Use a clearer plot or angle"],
-    placeholder: "Tell the agent how to remake or split this card…",
+    hint: "Revise",
+    chips: ["Split crammed panels", "Fix crop", "Clearer plot"],
+    placeholder: "How should this card be remade?",
     textareaLabel: "Feedback for remaking this card",
-    submitLabel: "Remake card",
+    submitLabel: "Remake",
     submittingLabel: "Remaking…",
     requiresText: true,
   },
@@ -292,7 +292,7 @@ export function ThumbsDownPopover({ cardId, anchor, onRemove, onSendToEnd, onRem
         style={{ top: position.top, left: position.left }}
       >
         <div className="thumbs-down-header">
-          <span className="thumbs-down-title">What would you like to do?</span>
+          <span className="thumbs-down-title">Card feedback</span>
           <button
             type="button"
             className="thumbs-down-close"

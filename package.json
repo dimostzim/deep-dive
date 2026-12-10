@@ -2,7 +2,7 @@
   "name": "deep-dive",
   "productName": "Deep Dive",
   "desktopName": "deep-dive.desktop",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "description": "A desktop app that fills a board of cards from a scientist's sources.",
   "author": "Deep Dive <maintainers@deepdive.app>",
