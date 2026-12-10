@@ -54,15 +54,61 @@ export function classifyProviderStatus(report: AgentProgramReport): ProviderStat
   return { kind: "unavailable", label: "Unavailable" };
 }
 
-/** Resolves which provider is focused in the left rail: explicit focus if still present, else the board's active provider, else the first provider. */
+/** Resolves which provider is focused in the left rail: explicit focus if still present, else the active provider, else the first ready provider, else the first provider. */
 export function resolveFocusedProvider(
   reports: AgentProgramReport[] | undefined,
   focusedProvider: string | undefined,
-  activeAgentProgram: string,
+  activeAgentProgram: string | undefined,
 ): string | undefined {
   if (reports === undefined || reports.length === 0) return undefined;
   if (focusedProvider !== undefined && reports.some((report) => report.name === focusedProvider)) return focusedProvider;
-  return reports.find((report) => report.name === activeAgentProgram)?.name ?? reports[0]?.name;
+  if (activeAgentProgram !== undefined) {
+    const active = reports.find((report) => report.name === activeAgentProgram);
+    if (active !== undefined) return active.name;
+  }
+  return reports.find((report) => report.unavailableReason === null)?.name ?? reports[0]?.name;
+}
+
+function defaultChoiceForReport(report: AgentProgramReport): AgentProgramChoice | undefined {
+  const candidate: AgentProgramChoice = {
+    agentProgram: report.name,
+    model: report.defaultChoice.model,
+    ...(report.defaultChoice.effort === undefined ? {} : { effort: report.defaultChoice.effort }),
+  };
+  if (findChoiceProblem(candidate, [report]) === undefined) return candidate;
+  const firstModel = report.models[0];
+  if (firstModel === undefined) return undefined;
+  const effort = selectEffortForModel(undefined, report, firstModel);
+  return {
+    agentProgram: report.name,
+    model: firstModel.name,
+    ...(effort === undefined ? {} : { effort }),
+  };
+}
+
+/**
+ * Resolves the initial provider/model choice on the Home page:
+ * - Preserves `savedChoice` when its provider is ready (or falls back to that provider's default if a saved model/effort was retired).
+ * - Auto-selects only when a single agent program is configured total (e.g. `--fake-agent-program`) and ready.
+ * - Otherwise returns `undefined` so the user picks a provider and model explicitly (never defaulting to Claude Code).
+ */
+export function resolveInitialHomeChoice(
+  reports: AgentProgramReport[] | undefined,
+  savedChoice: AgentProgramChoice | undefined,
+): AgentProgramChoice | undefined {
+  if (reports === undefined || reports.length === 0) return undefined;
+  if (savedChoice !== undefined) {
+    const savedReport = reports.find((report) => report.name === savedChoice.agentProgram);
+    if (savedReport !== undefined && savedReport.unavailableReason === null) {
+      if (findChoiceProblem(savedChoice, reports) === undefined) return savedChoice;
+      return defaultChoiceForReport(savedReport);
+    }
+  }
+  if (reports.length === 1) {
+    const onlyReport = reports[0]!;
+    if (onlyReport.unavailableReason === null) return defaultChoiceForReport(onlyReport);
+  }
+  return undefined;
 }
 
 /** The current effort level when the model offers it, else the agent program's default effort level, else its lowest. */

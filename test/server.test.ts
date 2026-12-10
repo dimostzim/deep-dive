@@ -32,7 +32,7 @@ import { countProcessesRunning, writeStandInVariant } from "./stand-in-helpers.t
 import { TOKEN_MARKER } from "./stand-in-links.ts";
 import { TINY_PAPER_PAGE_COUNT, writeTinyPaper } from "./tiny-paper.ts";
 import { startServer, type RunningServer } from "../src/server/server.ts";
-import type { AddSuggestedPaperResponse, AgentProgramReport, BoardReport, BoardSummary, CardAction, CardRecordReport, CardView, CreateBoardRequest } from "../src/shared/api.ts";
+import type { AddSuggestedPaperResponse, AgentProgramReport, BoardReport, BoardSummary, CardAction, CardRecordReport, CardView, CreateBoardRequest, Settings } from "../src/shared/api.ts";
 
 const RENDERER_FOLDER = fileURLToPath(new URL("../src/renderer", import.meta.url));
 // Holds a program named uv that only prints and records what it was given, so that no test needs uv.
@@ -3236,6 +3236,67 @@ describe("server with two agent programs to choose from", () => {
       await rm(path.join(app.dataFolder, "board-state"), { recursive: true, force: true });
       await writeFile(path.join(app.boardsFolder, board.id, "agent-program-choice.json"), choiceText!);
       assert.deepEqual((await app.readBoard(board.id)).agentProgramChoice, FIRST_CHOICE);
+    });
+  }
+
+  test("GET /api/settings requires the per-launch token and returns the stored settings including lastAgentProgramChoice", async () => {
+    const unauth = await fetch(new URL("/api/settings", app.server!.url));
+    assert.equal(unauth.status, 403);
+
+    const initial = await app.json<Settings>("/api/settings");
+    assert.deepEqual(initial, { theme: "dark" });
+
+    const created = await app.createBoard({
+      name: "Explicit Settings",
+      sourcePaths: app.droppedFiles,
+      interestLine: "",
+      agentProgramChoice: SECOND_CHOICE,
+    });
+    assert.equal(created.status, 201);
+    const board = await app.waitForRunEnd(((await created.json()) as BoardReport).id);
+    assert.deepEqual(board.agentProgramChoice, SECOND_CHOICE);
+
+    const updated = await app.json<Settings>("/api/settings");
+    assert.deepEqual(updated, { theme: "dark", lastAgentProgramChoice: SECOND_CHOICE });
+  });
+
+  test("POST /api/boards with an explicit valid agentProgramChoice persists it to the board and settings and runs that provider directly", async () => {
+    const created = await app.createBoard({
+      name: "Explicit Second",
+      sourcePaths: app.droppedFiles,
+      interestLine: "",
+      agentProgramChoice: SECOND_CHOICE,
+    });
+    assert.equal(created.status, 201);
+    const board = await app.waitForRunEnd(((await created.json()) as BoardReport).id);
+    assert.deepEqual(board.agentProgramChoice, SECOND_CHOICE);
+    assert.deepEqual(await readChoiceFile(board.id), SECOND_CHOICE);
+    assert.deepEqual(JSON.parse(await readFile(app.settingsFile, "utf8")), {
+      theme: "dark",
+      lastAgentProgramChoice: SECOND_CHOICE,
+    });
+    assert.deepEqual([firstRequests.length, secondRequests.length], [0, 1]);
+  });
+
+  for (const [what, badChoice] of refusedChoices) {
+    test(`POST /api/boards with an invalid agentProgramChoice (${what}) returns 400 and creates no board folder`, async () => {
+      const boardsBefore = await readdir(app.boardsFolder);
+      const response = await app.request("/api/boards", {
+        method: "POST",
+        body: JSON.stringify({
+          name: `Bad choice ${what}`,
+          sourcePaths: app.droppedFiles,
+          interestLine: "",
+          agentProgramChoice: badChoice,
+        }),
+      });
+      assert.equal(response.status, 400);
+      assert.match(
+        ((await response.json()) as { error: string }).error,
+        /A choice names one of the agent programs fake agent program A, fake agent program B, a model/,
+      );
+      assert.deepEqual(await readdir(app.boardsFolder), boardsBefore);
+      assert.deepEqual([firstRequests.length, secondRequests.length], [0, 0]);
     });
   }
 });

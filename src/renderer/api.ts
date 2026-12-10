@@ -86,6 +86,7 @@ export function agentProgramSetupEventsPath(agentProgram: string, operationId: s
   return `/api/agent-programs/${encodeURIComponent(agentProgram)}/setup/${encodeURIComponent(operationId)}/events`;
 }
 
+export const readSettings = () => requestJson<Settings>("/api/settings");
 export const writeSettings = (settings: Settings) =>
   requestJson<Settings>("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
 export const listAgentPrograms = () => requestJson<AgentProgramReport[]>("/api/agent-programs");

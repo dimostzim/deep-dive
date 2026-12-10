@@ -329,9 +329,9 @@ button svg {
 
 /* Boards list & new-board form — airy T3 Code styling without nested heavy borders */
 .board-list {
-  max-width: 560px;
+  max-width: 620px;
   margin: 0 auto;
-  padding: 52px 24px 72px;
+  padding: 32px 24px 56px;
 }
 
 .board-list h1 {
@@ -421,7 +421,7 @@ button svg {
   border-radius: 16px;
 }
 
-.new-board input {
+.new-board > input {
   padding: 10px 13px;
   background: var(--surface-subtle);
   border: 1px solid transparent;
@@ -433,19 +433,100 @@ button svg {
     box-shadow var(--duration-fast) var(--ease-out);
 }
 
-.new-board input::placeholder {
+.new-board > input::placeholder {
   color: var(--muted);
 }
 
-.new-board input:hover:not(:focus) {
+.new-board > input:hover:not(:focus) {
   background: var(--surface-hover);
 }
 
-.new-board input:focus {
+.new-board > input:focus {
   outline: none;
   background: var(--background);
   border-color: var(--accent-border);
   box-shadow: 0 0 0 3px var(--ring);
+}
+
+/* Home page inline provider detection & model picker section inside New board */
+.home-provider-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.home-provider-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 2px;
+  min-width: 0;
+}
+
+.home-provider-label {
+  flex: none;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.home-provider-summary {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: 0;
+}
+
+.home-provider-selected,
+.home-provider-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.35;
+}
+
+.home-provider-selected {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.home-provider-selected-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.home-provider-status--error {
+  color: var(--error-text);
+}
+
+.home-provider-picker {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+}
+
+.picker-split--inline {
+  flex: none;
+  min-height: 184px;
+  max-height: 256px;
+}
+
+.picker-split--inline .picker-rail {
+  width: 184px;
+  background: transparent;
+  border-right: 1px solid var(--border-subtle);
+}
+
+.picker-split--inline .picker-pane {
+  background: var(--surface);
 }
 
 .drop-zone {
@@ -1770,19 +1851,24 @@ button svg {
 }
 
 /* Agent program picker trigger & two-pane T3 Code-style glass popover opening upwards. */
-.picker {
-  position: relative;
-  min-width: 0;
-  max-width: 280px;
+.picker,
+.picker-split {
   --picker-warning-dot: #f59e0b;
   --picker-warning-text: #fbbf24;
   --picker-warning-soft: rgba(245, 158, 11, 0.14);
 }
 
-:root[data-theme="light"] .picker {
+:root[data-theme="light"] .picker,
+:root[data-theme="light"] .picker-split {
   --picker-warning-dot: #d97706;
   --picker-warning-text: #b45309;
   --picker-warning-soft: rgba(217, 119, 6, 0.12);
+}
+
+.picker {
+  position: relative;
+  min-width: 0;
+  max-width: 280px;
 }
 
 .picker-button {
@@ -2396,7 +2482,13 @@ button svg {
     min-height: 0;
   }
 
-  .picker-rail {
+  .picker-split--inline {
+    flex: none;
+    max-height: 360px;
+  }
+
+  .picker-rail,
+  .picker-split--inline .picker-rail {
     flex-direction: row;
     flex: none;
     width: 100%;

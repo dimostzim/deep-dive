@@ -283,6 +283,9 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       throw new RequestError(403, "Requests require the per-launch app token.");
     }
 
+    if (url.pathname === "/api/settings" && method === "GET") {
+      return sendJson(response, await settings.read());
+    }
     if (url.pathname === "/api/settings" && method === "PUT") {
       await settings.writeTheme(await readJsonBody(request));
       return sendJson(response, await settings.read());
@@ -315,10 +318,16 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     }
     if (url.pathname === "/api/boards" && method === "GET") return sendJson(response, await store.listBoards());
     if (url.pathname === "/api/boards" && method === "POST") {
-      const boardId = await store.createBoard(parseCreateBoardRequest(await readJsonBody(request)));
-      // None is written when no agent program is available, so that the first run fails with the reason.
-      const newBoardChoice = await runs.chooseForNewBoard((await settings.read()).lastAgentProgramChoice);
-      if (newBoardChoice !== undefined) await store.writeAgentProgramChoice(boardId, newBoardChoice);
+      const createRequest = parseCreateBoardRequest(await readJsonBody(request), options.agentPrograms);
+      const boardId = await store.createBoard(createRequest);
+      if (createRequest.agentProgramChoice !== undefined) {
+        await store.writeAgentProgramChoice(boardId, createRequest.agentProgramChoice);
+        await settings.writeLastAgentProgramChoice(createRequest.agentProgramChoice);
+      } else {
+        // None is written when no agent program is available, so that the first run fails with the reason.
+        const newBoardChoice = await runs.chooseForNewBoard((await settings.read()).lastAgentProgramChoice);
+        if (newBoardChoice !== undefined) await store.writeAgentProgramChoice(boardId, newBoardChoice);
+      }
       await runs.startRun(boardId, await store.boardFolder(boardId));
       return sendJson(response, await readBoard(boardId), 201);
     }
@@ -933,15 +942,25 @@ async function readOptionalJsonBody(request: IncomingMessage, maxBytes = DEFAULT
   }
 }
 
-function parseCreateBoardRequest(body: unknown): CreateBoardRequest {
-  const request = body as Partial<CreateBoardRequest> | null;
+function parseCreateBoardRequest(body: unknown, agentPrograms: AgentProgram[]): CreateBoardRequest {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    throw new RequestError(400, "A new board needs a name, source paths and an interest line.");
+  }
+  const request = body as Partial<CreateBoardRequest>;
   const isValid =
-    typeof request?.name === "string" &&
+    typeof request.name === "string" &&
     typeof request.interestLine === "string" &&
     Array.isArray(request.sourcePaths) &&
     request.sourcePaths.every((sourcePath) => typeof sourcePath === "string");
   if (!isValid) throw new RequestError(400, "A new board needs a name, source paths and an interest line.");
-  return request as CreateBoardRequest;
+  const agentProgramChoice =
+    request.agentProgramChoice === undefined ? undefined : parseAgentProgramChoice(request.agentProgramChoice, agentPrograms);
+  return {
+    name: request.name!,
+    sourcePaths: request.sourcePaths!,
+    interestLine: request.interestLine!,
+    ...(agentProgramChoice === undefined ? {} : { agentProgramChoice }),
+  };
 }
 
 function parseAddSourcesRequest(body: unknown): AddSourcesRequest {

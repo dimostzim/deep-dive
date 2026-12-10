@@ -11,6 +11,7 @@ import {
   hasPointerMoved,
   isPointerAimingAtPane,
   resolveFocusedProvider,
+  resolveInitialHomeChoice,
   selectEffortForModel,
 } from "../src/renderer/picker-state.ts";
 import type { AgentProgramReport } from "../src/shared/api.ts";
@@ -59,7 +60,7 @@ describe("two-pane picker state helpers", () => {
     );
   });
 
-  test("resolves focused provider to explicit focus, else active board provider, else first provider", () => {
+  test("resolves focused provider to explicit focus, else active provider, else first ready, else first provider", () => {
     const reports = [makeReport("Claude Code"), makeReport("Codex"), makeReport("Antigravity")];
     assert.equal(resolveFocusedProvider(undefined, undefined, "Codex"), undefined);
     assert.equal(resolveFocusedProvider([], undefined, "Codex"), undefined);
@@ -67,8 +68,101 @@ describe("two-pane picker state helpers", () => {
     assert.equal(resolveFocusedProvider(reports, "Antigravity", "Codex"), "Antigravity");
     // Falls back to active provider if previously focused provider disappears from reports.
     assert.equal(resolveFocusedProvider(reports, "Removed", "Codex"), "Codex");
-    // Falls back to first provider if active choice's provider is unknown.
+    // Falls back to first ready provider if active choice's provider is unknown or absent.
     assert.equal(resolveFocusedProvider(reports, undefined, "Unknown"), "Claude Code");
+    assert.equal(resolveFocusedProvider(reports, undefined, undefined), "Claude Code");
+
+    const mixedReports = [
+      makeReport("Claude Code", { unavailableReason: "not installed", setupAction: "install", models: [] }),
+      makeReport("Codex"),
+      makeReport("Antigravity", { unavailableReason: "not signed in", setupAction: "sign-in", models: [] }),
+    ];
+    assert.equal(resolveFocusedProvider(mixedReports, undefined, undefined), "Codex");
+    assert.equal(resolveFocusedProvider(mixedReports, "Antigravity", undefined), "Antigravity");
+
+    const noneReady = [
+      makeReport("Claude Code", { unavailableReason: "not installed", setupAction: "install", models: [] }),
+      makeReport("Codex", { unavailableReason: "not signed in", setupAction: "sign-in", models: [] }),
+    ];
+    assert.equal(resolveFocusedProvider(noneReady, undefined, undefined), "Claude Code");
+  });
+
+  test("resolves initial Home page choice without ever defaulting to Claude Code when multiple providers exist", () => {
+    const claude = makeReport("Claude Code", {
+      models: [{ name: "sonnet", displayName: "Sonnet", efforts: ["low", "medium", "high"] }],
+      defaultChoice: { model: "sonnet", effort: "medium" },
+    });
+    const codex = makeReport("Codex", {
+      models: [
+        { name: "gpt-5.4", displayName: "GPT-5.4", efforts: ["low", "medium", "high"] },
+        { name: "gpt-5.4-mini", displayName: "GPT-5.4 Mini", efforts: [] },
+      ],
+      defaultChoice: { model: "gpt-5.4", effort: "medium" },
+    });
+    const antigravityMissing = makeReport("Antigravity", {
+      unavailableReason: "not installed: agy was not found",
+      setupAction: "install",
+      models: [],
+    });
+    const multiReports = [claude, codex, antigravityMissing];
+
+    // Before reports load or empty list: undefined.
+    assert.equal(resolveInitialHomeChoice(undefined, undefined), undefined);
+    assert.equal(resolveInitialHomeChoice([], undefined), undefined);
+
+    // Multiple providers with no saved choice: never default to Claude Code, even if Claude Code is ready or the only ready one.
+    assert.equal(resolveInitialHomeChoice(multiReports, undefined), undefined);
+    assert.equal(
+      resolveInitialHomeChoice(
+        [
+          claude,
+          makeReport("Codex", { unavailableReason: "not signed in", setupAction: "sign-in", models: [] }),
+          antigravityMissing,
+        ],
+        undefined,
+      ),
+      undefined,
+    );
+
+    // Preserves a valid saved choice when its provider is ready.
+    const savedCodex = { agentProgram: "Codex", model: "gpt-5.4", effort: "high" };
+    assert.deepEqual(resolveInitialHomeChoice(multiReports, savedCodex), savedCodex);
+
+    // Falls back to the saved provider's defaultChoice if a saved model or effort was retired.
+    assert.deepEqual(resolveInitialHomeChoice(multiReports, { agentProgram: "Codex", model: "retired-model", effort: "high" }), {
+      agentProgram: "Codex",
+      model: "gpt-5.4",
+      effort: "medium",
+    });
+    assert.deepEqual(resolveInitialHomeChoice(multiReports, { agentProgram: "Codex", model: "gpt-5.4", effort: "ultra" }), {
+      agentProgram: "Codex",
+      model: "gpt-5.4",
+      effort: "medium",
+    });
+
+    // If the saved provider is unavailable (even while Claude Code is ready), returns undefined instead of defaulting to Claude Code.
+    assert.equal(
+      resolveInitialHomeChoice(
+        [claude, makeReport("Codex", { unavailableReason: "not signed in", setupAction: "sign-in", models: [] })],
+        savedCodex,
+      ),
+      undefined,
+    );
+
+    // Single configured provider (e.g. --fake-agent-program) auto-selects when ready, and returns undefined when unavailable.
+    const fakeSingle = makeReport("Fake Agent", {
+      models: [{ name: "fake-model", displayName: "Fake Model", efforts: ["none"] }],
+      defaultChoice: { model: "fake-model", effort: "none" },
+    });
+    assert.deepEqual(resolveInitialHomeChoice([fakeSingle], undefined), {
+      agentProgram: "Fake Agent",
+      model: "fake-model",
+      effort: "none",
+    });
+    assert.equal(
+      resolveInitialHomeChoice([makeReport("Fake Agent", { unavailableReason: "not installed", models: [] })], undefined),
+      undefined,
+    );
   });
 
   test("keeps popover within viewport margins horizontally and respects short-viewport max height", () => {

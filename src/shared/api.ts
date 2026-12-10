@@ -24,6 +24,7 @@ export interface CreateBoardRequest {
   name: string;
   sourcePaths: string[];
   interestLine: string;
+  agentProgramChoice?: AgentProgramChoice;
 }
 
 export interface AddSourcesRequest {
