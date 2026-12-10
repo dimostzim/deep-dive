@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
@@ -774,6 +774,256 @@ describe("parallel per-source ingestion workers and synthesis pass", () => {
     await waitForAllIdle(srv, created.id);
     assert.deepEqual(gated.startedSourceOrder, []);
     assert.equal(gated.generalInstructions.length, 2);
+  });
+
+  test("sources added while Stop all is still stopping an old worker start and complete promptly under concurrency limit 1", async () => {
+    const oldFiles = await Promise.all(
+      ["old-1.csv", "old-2.csv"].map(async (name) => {
+        const p = path.join(incomingFolder, name);
+        await writeFile(p, `col\n${name}\n`);
+        return p;
+      }),
+    );
+    const newFiles = await Promise.all(
+      ["new-1.csv", "new-2.csv"].map(async (name) => {
+        const p = path.join(incomingFolder, name);
+        await writeFile(p, `col\n${name}\n`);
+        return p;
+      }),
+    );
+
+    const oldStarted = createDeferred();
+    const oldStopEntered = createDeferred();
+    const releaseOldStop = createDeferred();
+
+    class SlowStoppingSourceAgent extends GatedSourceIngestAgent {
+      override startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
+        const task = parseTargetedTask(request.instruction);
+        if (task?.kind === "source-ingest" && task.sourceName === "old-1.csv") {
+          this.startedSourceOrder.push(task.sourceName);
+          oldStarted.resolve();
+          const gate = createDeferred();
+          return {
+            done: gate.promise,
+            stop: async () => {
+              oldStopEntered.resolve();
+              await releaseOldStop.promise;
+              gate.resolve();
+            },
+          };
+        }
+        return super.startRun(request, reportProgress);
+      }
+    }
+
+    const slowAgent = new SlowStoppingSourceAgent();
+    const holdNew1 = slowAgent.holdSource("new-1.csv");
+    const holdNew2 = slowAgent.holdSource("new-2.csv");
+    const srv = await boot(slowAgent, { maxConcurrentSourceIngests: 1 });
+
+    const createRes = await fetch(`${srv.url}api/boards`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...srv.authHeaders },
+      body: JSON.stringify({ name: "Stop Race Cap 1", sourcePaths: oldFiles, interestLine: "" }),
+    });
+    assert.equal(createRes.status, 201);
+    const created = (await createRes.json()) as BoardReport;
+    await oldStarted.promise;
+
+    // Begin Stop all; old-1.csv stays inside stop() until releaseOldStop resolves.
+    const stopAllPromise = fetch(`${srv.url}api/boards/${encodeURIComponent(created.id)}/processes/stop-all`, {
+      method: "POST",
+      headers: srv.authHeaders,
+    });
+    await oldStopEntered.promise;
+
+    // Add 2 new sources while Stop all is still awaiting old-1.csv's stop.
+    const addRes = await fetch(`${srv.url}api/boards/${encodeURIComponent(created.id)}/sources`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...srv.authHeaders },
+      body: JSON.stringify({ sourcePaths: newFiles }),
+    });
+    assert.equal(addRes.status, 201);
+
+    // new-1.csv must start immediately instead of staying stuck Waiting behind the stopping old-1.csv!
+    await holdNew1.started;
+
+    // Finish Stop all for old-1.csv, then let new-1.csv and new-2.csv finish cleanly.
+    releaseOldStop.resolve();
+    const stopAllRes = await stopAllPromise;
+    assert.equal(stopAllRes.status, 200);
+
+    holdNew1.release();
+    await holdNew2.started;
+    holdNew2.release();
+
+    const settled = await waitForAllIdle(srv, created.id);
+    assert.deepEqual(slowAgent.startedSourceOrder, ["old-1.csv", "new-1.csv", "new-2.csv"]);
+    assert.ok(settled.cards.some((c) => /^s-[0-9a-f]{6}-new-1$/.test(c.id)));
+    assert.ok(settled.cards.some((c) => /^s-[0-9a-f]{6}-new-2$/.test(c.id)));
+    assert.ok(settled.cards.some((c) => c.id === "cross-source-insight"));
+    assert.equal(slowAgent.generalInstructions.length, 1, "post-batch synthesis runs once for the new batch");
+  });
+
+  test("finishing a concurrent 2-source batch does not downgrade an already-queued full next run to synthesisOnly", async () => {
+    const initialCsv = path.join(incomingFolder, "initial.csv");
+    const singleExtraCsv = path.join(incomingFolder, "single-extra.csv");
+    const batch1Csv = path.join(incomingFolder, "batch-1.csv");
+    const batch2Csv = path.join(incomingFolder, "batch-2.csv");
+    await Promise.all([
+      writeFile(initialCsv, "a\n1\n"),
+      writeFile(singleExtraCsv, "b\n2\n"),
+      writeFile(batch1Csv, "c\n3\n"),
+      writeFile(batch2Csv, "d\n4\n"),
+    ]);
+
+    const gated = new GatedSourceIngestAgent();
+    const holdRun1 = gated.holdGeneralRun();
+    const srv = await boot(gated);
+
+    // Create 1-source board -> starts Run #1 and holds it.
+    const createRes = await fetch(`${srv.url}api/boards`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...srv.authHeaders },
+      body: JSON.stringify({ name: "Full Run Preserved", sourcePaths: [initialCsv], interestLine: "" }),
+    });
+    assert.equal(createRes.status, 201);
+    const created = (await createRes.json()) as BoardReport;
+    await holdRun1.started;
+
+    // 1. Add 1 source while Run #1 is held -> queues a full next run (synthesisOnly: false).
+    const addSingleRes = await fetch(`${srv.url}api/boards/${encodeURIComponent(created.id)}/sources`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...srv.authHeaders },
+      body: JSON.stringify({ sourcePaths: [singleExtraCsv] }),
+    });
+    assert.equal(addSingleRes.status, 201);
+    const afterSingle = (await addSingleRes.json()) as BoardReport;
+    assert.equal(afterSingle.run?.isNextRunWaiting, true);
+
+    // 2. Add a 2-source batch while Run #1 is still held and wait for both source-ingest workers to finish.
+    const addBatchRes = await fetch(`${srv.url}api/boards/${encodeURIComponent(created.id)}/sources`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...srv.authHeaders },
+      body: JSON.stringify({ sourcePaths: [batch1Csv, batch2Csv] }),
+    });
+    assert.equal(addBatchRes.status, 201);
+
+    const events = readBoardEvents(srv, created.id);
+    try {
+      await waitForBoard(
+        events,
+        (b) =>
+          b.targetedRuns.length === 0 &&
+          b.cards.some((c) => /^s-[0-9a-f]{6}-batch-1$/.test(c.id)) &&
+          b.cards.some((c) => /^s-[0-9a-f]{6}-batch-2$/.test(c.id)),
+      );
+
+      // 3. Release Run #1 -> Run #2 starts and must be a full run (synthesisOnly === false), not synthesis-only!
+      gated.generalGate = undefined;
+      gated.generalStarted = undefined;
+      holdRun1.release();
+
+      await waitForBoard(events, (b) => b.run === null && b.targetedRuns.length === 0);
+      assert.equal(gated.generalInstructions.length, 2);
+      const run2Instruction = gated.generalInstructions[1]!;
+      assert.doesNotMatch(
+        run2Instruction,
+        /lightweight cross-source synthesis pass/i,
+        "Run #2 must remain a full run (synthesisOnly === false) rather than being downgraded to synthesisOnly",
+      );
+      assert.ok(run2Instruction.includes(JSON.stringify("single-extra.csv")));
+    } finally {
+      await events.return(undefined);
+    }
+  });
+
+  test("DELETE /sources/:sourceName stops active and queued source-ingest workers for that source without emitting cards or errors", async () => {
+    const files = await Promise.all(
+      ["alpha.csv", "beta.csv", "gamma.csv", "delta.csv"].map(async (name) => {
+        const p = path.join(incomingFolder, name);
+        await writeFile(p, `col\n${name}\n`);
+        return p;
+      }),
+    );
+
+    let alphaStopCalled = false;
+    const alphaStarted = createDeferred();
+    const alphaGate = createDeferred();
+
+    class TrackableStopAgent extends GatedSourceIngestAgent {
+      override startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
+        const task = parseTargetedTask(request.instruction);
+        if (task?.kind === "source-ingest" && task.sourceName === "alpha.csv") {
+          this.startedSourceOrder.push(task.sourceName);
+          alphaStarted.resolve();
+          return {
+            done: alphaGate.promise,
+            stop: async () => {
+              alphaStopCalled = true;
+              alphaGate.resolve();
+            },
+          };
+        }
+        return super.startRun(request, reportProgress);
+      }
+    }
+
+    const gated = new TrackableStopAgent();
+    const holdBeta = gated.holdSource("beta.csv");
+    const holdGamma = gated.holdSource("gamma.csv");
+    const srv = await boot(gated, { maxConcurrentSourceIngests: 2 });
+
+    const createRes = await fetch(`${srv.url}api/boards`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...srv.authHeaders },
+      body: JSON.stringify({ name: "Delete Mid Ingest", sourcePaths: files, interestLine: "" }),
+    });
+    assert.equal(createRes.status, 201);
+    const created = (await createRes.json()) as BoardReport;
+
+    // Wait for alpha.csv and beta.csv to be active while gamma.csv and delta.csv are queued.
+    await Promise.all([alphaStarted.promise, holdBeta.started]);
+
+    // Delete queued delta.csv first -> removed from queue and never started.
+    const delDeltaRes = await fetch(
+      `${srv.url}api/boards/${encodeURIComponent(created.id)}/sources/${encodeURIComponent("delta.csv")}`,
+      { method: "DELETE", headers: srv.authHeaders },
+    );
+    assert.equal(delDeltaRes.status, 200);
+    const afterDelDelta = (await delDeltaRes.json()) as BoardReport;
+    assert.ok(!afterDelDelta.targetedRuns.some((r) => r.sourceName === "delta.csv"));
+    assert.ok(!(await readdir(path.join(boardsFolder, created.id, "sources"))).includes("delta.csv"));
+
+    // Delete active alpha.csv mid-ingest -> stops its worker, drains gamma.csv, emits no alpha card or error.
+    const delAlphaRes = await fetch(
+      `${srv.url}api/boards/${encodeURIComponent(created.id)}/sources/${encodeURIComponent("alpha.csv")}`,
+      { method: "DELETE", headers: srv.authHeaders },
+    );
+    assert.equal(delAlphaRes.status, 200);
+    assert.equal(alphaStopCalled, true, "deleting alpha.csv mid-ingest must stop its active worker");
+    const afterDelAlpha = (await delAlphaRes.json()) as BoardReport;
+    assert.ok(!afterDelAlpha.targetedRuns.some((r) => r.sourceName === "alpha.csv"));
+    assert.ok(!(await readdir(path.join(boardsFolder, created.id, "sources"))).includes("alpha.csv"));
+
+    await holdGamma.started;
+    holdBeta.release();
+    holdGamma.release();
+
+    const settled = await waitForAllIdle(srv, created.id);
+    assert.equal(settled.endOfRunMessage, null, "stopping a deleted source worker must not write an error");
+    assert.ok(!settled.cards.some((c) => /alpha|delta/.test(c.id)), "deleted sources must not emit cards");
+    assert.ok(settled.cards.some((c) => /^s-[0-9a-f]{6}-beta$/.test(c.id)));
+    assert.ok(settled.cards.some((c) => /^s-[0-9a-f]{6}-gamma$/.test(c.id)));
+    assert.ok(settled.cards.some((c) => c.id === "cross-source-insight"));
+    assert.ok(!gated.startedSourceOrder.includes("delta.csv"));
+    const outcomes = await readTargetedOutcomes(path.join(boardsFolder, created.id), dataFolder);
+    assert.deepEqual(
+      Object.values(outcomes.sourceIngests)
+        .map((o) => o.sourceName)
+        .sort(),
+      ["beta.csv", "gamma.csv"],
+    );
   });
 
   test("UI shows Initializing board while 0 cards exist, displays queued source-ingest items as Waiting, and clears Initializing as soon as the first card arrives", async (t) => {

@@ -405,9 +405,9 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
           runs.stopAllBoardRuns(boardId),
         ]);
         await runs.closeBoardSessions(boardFolder);
+        await store.deleteBoard(boardId);
         analyses.clearDeletedBoardState(boardId);
         runs.clearDeletedBoardState(boardId);
-        await store.deleteBoard(boardId);
       } finally {
         analyses.clearBoardDeleting(boardId);
         runs.clearBoardDeleting(boardId);
@@ -455,25 +455,32 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       const { feedback } = parseRemakeCardRequest(await readJsonBody(request));
       const trimmedFeedback = feedback.trim();
       if (trimmedFeedback === "") throw new InvalidBoardRequest("Remaking a card needs feedback.");
-      await store.readShownCardTitle(boardId, cardId);
-      const remakeKey = `${boardId}\0${cardId}`;
-      if (startingRemakes.has(remakeKey) || runs.hasActiveTargetedRunForCard(boardId, cardId)) {
-        throw new TargetedRunAlreadyGoing(`A targeted run for card "${cardId}" is already running on board "${boardId}".`);
-      }
-      startingRemakes.add(remakeKey);
-      try {
-        const { lineNumber, title } = await store.recordRemakeCard(boardId, cardId, trimmedFeedback);
-        await runs.startTargetedRun(boardId, await store.boardFolder(boardId), {
-          kind: "remake-card",
-          targetCardId: cardId,
-          label: title ?? cardId,
-          feedback: trimmedFeedback,
-          logLineNumber: lineNumber,
-        });
-      } finally {
-        startingRemakes.delete(remakeKey);
-      }
-      return sendJson(response, await readBoard(boardId), 201);
+      return await trackBoardOperation(boardId, async (deleteSignal) => {
+        await store.readShownCardTitle(boardId, cardId);
+        if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
+        if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+        const remakeKey = `${boardId}\0${cardId}`;
+        if (startingRemakes.has(remakeKey) || runs.hasActiveTargetedRunForCard(boardId, cardId)) {
+          throw new TargetedRunAlreadyGoing(`A targeted run for card "${cardId}" is already running on board "${boardId}".`);
+        }
+        startingRemakes.add(remakeKey);
+        try {
+          const { lineNumber, title } = await store.recordRemakeCard(boardId, cardId, trimmedFeedback);
+          if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
+          if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+          await runs.startTargetedRun(boardId, await store.boardFolder(boardId), {
+            kind: "remake-card",
+            targetCardId: cardId,
+            label: title ?? cardId,
+            feedback: trimmedFeedback,
+            logLineNumber: lineNumber,
+          });
+        } finally {
+          startingRemakes.delete(remakeKey);
+        }
+        if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+        return sendJson(response, await readBoard(boardId), 201);
+      });
     }
     // The button of an enlarged extracted card, or of a computed card that recreates a figure: the source at
     // the page its card record names.
@@ -543,14 +550,17 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     // environment outside any board run, or stops a working/waiting analysis.
     if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "run") {
       if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
-      const { boardFolder, code, packages, durableState, title } = await store.readAnalysisSuggestion(
-        boardId,
-        cardId,
-        runs.readActiveAnalysisResultCardIds(boardId),
-      );
-      if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
-      analyses.startAnalysis(boardId, boardFolder, cardId, code, packages, durableState, title);
-      return sendJson(response, await readBoard(boardId), 201);
+      return await trackBoardOperation(boardId, async (deleteSignal) => {
+        const { boardFolder, code, packages, durableState, title } = await store.readAnalysisSuggestion(
+          boardId,
+          cardId,
+          runs.readActiveAnalysisResultCardIds(boardId),
+        );
+        if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
+        if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+        analyses.startAnalysis(boardId, boardFolder, cardId, code, packages, durableState, title);
+        return sendJson(response, await readBoard(boardId), 201);
+      });
     }
     if (
       (method === "DELETE" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "run") ||
@@ -570,59 +580,63 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     if (parts.length === 4 && item === "export-pinned" && method === "POST") {
       if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
       const exportRequest = parseExportPinnedRequest(await readJsonBody(request));
-      const boardFolder = await store.boardFolder(boardId);
-      const boardReport = await readBoard(boardId);
-      if (exportRequest.async === true) {
-        if (!boardReport.cards.some((card) => card.pinned)) {
-          throw new InvalidExportRequest("Pin at least one card before exporting.");
-        }
-        await validateExportDestinationFolder(exportRequest.destinationFolder, [
-          boardFolder,
-          options.boardsFolder,
-          options.uvSetup.dataFolder,
-        ]);
-        const synthesize = exportRequest.synthesizeReport === true;
-        if (synthesize && runs.hasActiveExportSynthesis(boardId)) {
-          throw new RunAlreadyGoing("An export narrative synthesis is already running for this board.");
-        }
-        const rawTitle = (exportRequest.title ?? boardReport.name).replace(/\s+/g, " ").trim() || boardReport.name;
-        const jobLabel = `Export: ${rawTitle.length > 36 ? `${rawTitle.slice(0, 35).trimEnd()}…` : rawTitle}`;
-        const jobId = runs.startBackgroundExport(
-          boardId,
-          jobLabel,
-          (jobSignal, reportProgress) => {
-            const combinedSignal = AbortSignal.any([closingController.signal, jobSignal]);
-            return exportPinnedCards({
-              boardId,
-              boardFolder,
-              boardsFolder: options.boardsFolder,
-              boardReport,
-              appDataFolder: options.uvSetup.dataFolder,
-              request: exportRequest,
-              signal: combinedSignal,
-              synthesizeNarrative: (instruction, pinnedCardIds) => {
-                reportProgress("Synthesizing narrative report…");
-                return runs.runExportReportSynthesis(
-                  boardId,
-                  boardFolder,
-                  pinnedCardIds,
-                  instruction,
-                  combinedSignal,
-                  reportProgress,
-                );
-              },
-            });
-          },
-          (exportFolder) => options.onExportCreated?.(exportFolder),
-          synthesize,
-        );
-        const started: StartExportPinnedResponse = {
-          jobId,
-          board: await readBoard(boardId),
-        };
-        return sendJson(response, started, 202);
-      }
       return await trackBoardOperation(boardId, async (deleteSignal) => {
+        const boardFolder = await store.boardFolder(boardId);
+        const boardReport = await readBoard(boardId);
+        if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
+        if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+        if (exportRequest.async === true) {
+          if (!boardReport.cards.some((card) => card.pinned)) {
+            throw new InvalidExportRequest("Pin at least one card before exporting.");
+          }
+          await validateExportDestinationFolder(exportRequest.destinationFolder, [
+            boardFolder,
+            options.boardsFolder,
+            options.uvSetup.dataFolder,
+          ]);
+          if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
+          if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+          const synthesize = exportRequest.synthesizeReport === true;
+          if (synthesize && runs.hasActiveExportSynthesis(boardId)) {
+            throw new RunAlreadyGoing("An export narrative synthesis is already running for this board.");
+          }
+          const rawTitle = (exportRequest.title ?? boardReport.name).replace(/\s+/g, " ").trim() || boardReport.name;
+          const jobLabel = `Export: ${rawTitle.length > 36 ? `${rawTitle.slice(0, 35).trimEnd()}…` : rawTitle}`;
+          const jobId = runs.startBackgroundExport(
+            boardId,
+            jobLabel,
+            (jobSignal, reportProgress) => {
+              const combinedSignal = AbortSignal.any([closingController.signal, jobSignal]);
+              return exportPinnedCards({
+                boardId,
+                boardFolder,
+                boardsFolder: options.boardsFolder,
+                boardReport,
+                appDataFolder: options.uvSetup.dataFolder,
+                request: exportRequest,
+                signal: combinedSignal,
+                synthesizeNarrative: (instruction, pinnedCardIds) => {
+                  reportProgress("Synthesizing narrative report…");
+                  return runs.runExportReportSynthesis(
+                    boardId,
+                    boardFolder,
+                    pinnedCardIds,
+                    instruction,
+                    combinedSignal,
+                    reportProgress,
+                  );
+                },
+              });
+            },
+            (exportFolder) => options.onExportCreated?.(exportFolder),
+            synthesize,
+          );
+          const started: StartExportPinnedResponse = {
+            jobId,
+            board: await readBoard(boardId),
+          };
+          return sendJson(response, started, 202);
+        }
         const clientDisconnected = new AbortController();
         const onResponseClose = () => {
           if (!response.writableEnded) clientDisconnected.abort();
@@ -669,33 +683,50 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     // 1 source uses the single board-run path (or queues one waiting run if a board run is already going).
     if (parts.length === 4 && item === "sources" && method === "POST") {
       const { sourcePaths, suggestionCardId } = parseAddSourcesRequest(await readJsonBody(request));
-      if (suggestionCardId !== undefined) {
-        await store.readSuggestionLink(boardId, suggestionCardId);
-      }
-      const addedSources = await store.addSources(boardId, sourcePaths);
-      if (suggestionCardId !== undefined) {
-        await store.recordSuggestionSources(boardId, suggestionCardId, addedSources);
-      }
-      const boardFolder = await store.boardFolder(boardId);
-      if (addedSources.length >= 2) {
-        await runs.startSourceIngestionBatch(boardId, boardFolder, addedSources);
-      } else {
-        await runs.requestRun(boardId, boardFolder);
-      }
-      return sendJson(response, await readBoard(boardId), 201, {
-        [ADDED_SOURCES_HEADER]: serializeAsciiJsonHeader(addedSources),
+      return await trackBoardOperation(boardId, async (deleteSignal) => {
+        if (suggestionCardId !== undefined) {
+          await store.readSuggestionLink(boardId, suggestionCardId);
+          if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+        }
+        const addedSources = await store.addSources(boardId, sourcePaths);
+        if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+        if (suggestionCardId !== undefined) {
+          await store.recordSuggestionSources(boardId, suggestionCardId, addedSources);
+          if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+        }
+        const boardFolder = await store.boardFolder(boardId);
+        if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+        if (addedSources.length >= 2) {
+          await runs.startSourceIngestionBatch(boardId, boardFolder, addedSources);
+        } else {
+          await runs.requestRun(boardId, boardFolder);
+        }
+        if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+        return sendJson(response, await readBoard(boardId), 201, {
+          [ADDED_SOURCES_HEADER]: serializeAsciiJsonHeader(addedSources),
+        });
       });
     }
     // Remove a confined source file from sources/ (e.g. "Remove source" on a paper suggestion card).
     if (parts.length === 5 && item === "sources" && cardId !== undefined && method === "DELETE") {
-      await store.removeSource(boardId, cardId);
-      runs.events.emit(BOARD_CHANGED, boardId);
-      return sendJson(response, await readBoard(boardId));
+      return await trackBoardOperation(boardId, async (deleteSignal) => {
+        await store.boardFolder(boardId);
+        await runs.stopSourceIngestForSource(boardId, cardId);
+        if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+        await store.removeSource(boardId, cardId);
+        runs.events.emit(BOARD_CHANGED, boardId);
+        return sendJson(response, await readBoard(boardId));
+      });
     }
     // The run going on a board: POST starts one ("Update board"), DELETE (or POST /run/stop) stops it ("Stop").
     if (parts.length === 4 && item === "run" && method === "POST") {
-      await runs.startRun(boardId, await store.boardFolder(boardId));
-      return sendJson(response, await readBoard(boardId), 201);
+      return await trackBoardOperation(boardId, async (deleteSignal) => {
+        const boardFolder = await store.boardFolder(boardId);
+        if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+        await runs.startRun(boardId, boardFolder);
+        if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+        return sendJson(response, await readBoard(boardId), 201);
+      });
     }
     if (
       (parts.length === 4 && item === "run" && method === "DELETE") ||
@@ -723,57 +754,74 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
       const stopGen = runs.readStopGeneration(boardId);
       const prompt = parsePromptRequest(await readJsonBody(request));
-      const { lineNumber } = await store.recordPrompt(boardId, prompt.text, prompt.cardId);
-      const trimmedPrompt = prompt.text.trim();
-      const label = buildPromptProcessLabel(trimmedPrompt);
-      await runs.startTargetedRun(
-        boardId,
-        await store.boardFolder(boardId),
-        {
-          kind: "prompt",
-          label,
-          promptText: trimmedPrompt,
-          ...(prompt.cardId === undefined ? {} : { targetCardId: prompt.cardId }),
-          logLineNumber: lineNumber,
-        },
-        { expectedStopGeneration: stopGen },
-      );
-      return sendJson(response, await readBoard(boardId), 201);
+      return await trackBoardOperation(boardId, async (deleteSignal) => {
+        if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
+        const { lineNumber } = await store.recordPrompt(boardId, prompt.text, prompt.cardId);
+        if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
+        if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+        const trimmedPrompt = prompt.text.trim();
+        const label = buildPromptProcessLabel(trimmedPrompt);
+        await runs.startTargetedRun(
+          boardId,
+          await store.boardFolder(boardId),
+          {
+            kind: "prompt",
+            label,
+            promptText: trimmedPrompt,
+            ...(prompt.cardId === undefined ? {} : { targetCardId: prompt.cardId }),
+            logLineNumber: lineNumber,
+          },
+          { expectedStopGeneration: stopGen },
+        );
+        if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+        return sendJson(response, await readBoard(boardId), 201);
+      });
     }
     // Parallel targeted web search for external papers and online resources.
     if (parts.length === 4 && item === "web-search" && method === "POST") {
       if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
       const { query } = parseWebSearchRequest(await readOptionalJsonBody(request));
-      const { lineNumber, query: trimmedQuery } = await store.recordWebSearch(boardId, query);
-      const label =
-        trimmedQuery === undefined
-          ? "Find related papers & resources"
-          : `Web search: ${trimmedQuery.length > MAX_WEB_SEARCH_LABEL_CHARS ? `${trimmedQuery.slice(0, MAX_WEB_SEARCH_LABEL_CHARS - 1)}…` : trimmedQuery}`;
-      await runs.startTargetedRun(boardId, await store.boardFolder(boardId), {
-        kind: "web-search",
-        label,
-        ...(trimmedQuery === undefined ? {} : { query: trimmedQuery }),
-        logLineNumber: lineNumber,
+      return await trackBoardOperation(boardId, async (deleteSignal) => {
+        if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
+        const { lineNumber, query: trimmedQuery } = await store.recordWebSearch(boardId, query);
+        if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
+        if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+        const label =
+          trimmedQuery === undefined
+            ? "Find related papers & resources"
+            : `Web search: ${trimmedQuery.length > MAX_WEB_SEARCH_LABEL_CHARS ? `${trimmedQuery.slice(0, MAX_WEB_SEARCH_LABEL_CHARS - 1)}…` : trimmedQuery}`;
+        await runs.startTargetedRun(boardId, await store.boardFolder(boardId), {
+          kind: "web-search",
+          label,
+          ...(trimmedQuery === undefined ? {} : { query: trimmedQuery }),
+          logLineNumber: lineNumber,
+        });
+        if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+        return sendJson(response, await readBoard(boardId), 201);
       });
-      return sendJson(response, await readBoard(boardId), 201);
     }
     // The picker: the choice counts from the next run that starts, also when a run is going.
     if (parts.length === 4 && item === "agent-program-choice" && method === "PUT") {
       const choice = parseAgentProgramChoice(await readJsonBody(request), options.agentPrograms);
-      const boardFolder = await store.boardFolder(boardId);
-      const previousChoice = await readAgentProgramChoice(boardFolder, store.defaultAgentProgramChoice, store.appDataFolder);
-      await store.writeAgentProgramChoice(boardId, choice);
-      if (
-        previousChoice.agentProgram !== choice.agentProgram ||
-        previousChoice.model !== choice.model ||
-        previousChoice.effort !== choice.effort
-      ) {
-        await runs.closeBoardSessionsIfIdle(boardId, boardFolder);
-      }
-      // Sent before the settings file is written, so that the board's change is reported also when that write fails.
-      runs.events.emit(BOARD_CHANGED, boardId);
-      await settings.writeLastAgentProgramChoice(choice);
-      return sendJson(response, await readBoard(boardId));
+      return await trackBoardOperation(boardId, async (deleteSignal) => {
+        const boardFolder = await store.boardFolder(boardId);
+        const previousChoice = await readAgentProgramChoice(boardFolder, store.defaultAgentProgramChoice, store.appDataFolder);
+        if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+        await store.writeAgentProgramChoice(boardId, choice);
+        if (
+          previousChoice.agentProgram !== choice.agentProgram ||
+          previousChoice.model !== choice.model ||
+          previousChoice.effort !== choice.effort
+        ) {
+          await runs.closeBoardSessionsIfIdle(boardId, boardFolder);
+        }
+        if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+        // Sent before the settings file is written, so that the board's change is reported also when that write fails.
+        runs.events.emit(BOARD_CHANGED, boardId);
+        await settings.writeLastAgentProgramChoice(choice);
+        if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+        return sendJson(response, await readBoard(boardId));
+      });
     }
     // A run may read the interest profile at its start and rewrite it at its end, which would lose an edit saved in between.
     if (parts.length === 4 && item === "interest-profile" && method === "PUT") {
@@ -945,7 +993,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         response.destroy();
         return;
       }
-      sendJson(response, { error: error instanceof Error ? error.message : String(error) }, status);
+      sendJson(response, { error: clientErrorMessage(error, status) }, status);
     });
   });
 
@@ -1254,6 +1302,13 @@ function errorStatus(error: unknown): number {
     return 409;
   }
   return 500;
+}
+
+function clientErrorMessage(error: unknown, status: number): string {
+  if (status !== 500 || error instanceof RequestError) {
+    return error instanceof Error ? error.message : String(error);
+  }
+  return "The server could not complete the request.";
 }
 
 function serializeAsciiJsonHeader(value: unknown): string {
