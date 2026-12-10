@@ -47,6 +47,8 @@ export const USER_CARDS_FILE = "user-cards.json";
 export const DEMOTED_CARDS_FILE = "demoted-cards.json";
 /** App-owned record of completed targeted subagent runs (analysis conversions and card remakes) per board. */
 export const TARGETED_OUTCOMES_FILE = "targeted-outcomes.json";
+/** App-private mapping from paper suggestion card id to the source file names added from it. */
+export const SUGGESTION_SOURCES_FILE = "suggestion-sources.json";
 /** The cards shown when the last run started; the cards shown now that it does not list are New. */
 export const CARDS_BEFORE_LAST_RUN_FILE = "cards-before-last-run.json";
 /** What the last run reported at its end, as plain text, one sentence per line; missing when it reported nothing. */
@@ -105,6 +107,7 @@ interface UserCardHashEntry {
 }
 
 type UserCardHashMap = Record<string, UserCardHashEntry>;
+type SuggestionSourcesMap = Record<string, string[]>;
 
 interface InteractionDerivedState {
   pinnedCardIds: string[];
@@ -846,14 +849,14 @@ export class BoardStore {
   }
 
   /**
-   * Copies the dropped or chosen files into the board folder as sources. A source never overwrites
-   * another: a name already taken gets a number, as "paper 2.pdf" next to "paper.pdf".
+   * Copies the dropped or chosen files into the board folder as sources and returns the saved file names.
+   * A source never overwrites another: a name already taken gets a number, as "paper 2.pdf" next to "paper.pdf".
    */
-  async addSources(boardId: string, sourcePaths: string[]): Promise<void> {
+  async addSources(boardId: string, sourcePaths: string[]): Promise<string[]> {
     const boardFolder = await this.boardFolder(boardId);
     if (sourcePaths.length === 0) throw new InvalidBoardRequest("No sources to add.");
     await validateSourcePaths(sourcePaths);
-    await copySources(boardFolder, sourcePaths, this.appDataFolder);
+    return await copySources(boardFolder, sourcePaths, this.appDataFolder);
   }
 
   /**
@@ -862,7 +865,7 @@ export class BoardStore {
    */
   async addDownloadedSource(boardId: string, fileName: string, bytes: Buffer): Promise<string> {
     const boardFolder = await this.boardFolder(boardId);
-    if (fileName === "" || fileName !== path.basename(fileName) || fileName.startsWith(".") || fileName.includes("\\")) {
+    if (!isValidSourceFileName(fileName)) {
       throw new InvalidBoardRequest(`"${fileName}" is not a valid source file name.`);
     }
     const sourcesFolder = await ensureConfinedFolder(boardFolder, [SOURCES_FOLDER]);
@@ -874,6 +877,96 @@ export class BoardStore {
     } finally {
       await rm(copyFolder, { recursive: true, force: true });
     }
+  }
+
+  /**
+   * Records in app-private state that `sourceNames` were added from paper suggestion card `cardId`,
+   * so reopening the board continues to offer "Remove source" while those files remain in `sources/`.
+   */
+  async recordSuggestionSources(boardId: string, cardId: string, sourceNames: readonly string[]): Promise<void> {
+    if (!isValidCardId(cardId)) throw new InvalidBoardRequest(`"${cardId}" is not a valid card id.`);
+    const validNames = sourceNames.filter(isValidSourceFileName);
+    if (validNames.length === 0) return;
+    const boardFolder = await this.boardFolder(boardId);
+    await this.recordInOrder(async () => {
+      const current = await readSuggestionSources(boardFolder, this.appDataFolder);
+      const merged = [...(current[cardId] ?? [])];
+      for (const name of validNames) {
+        if (!merged.includes(name)) merged.push(name);
+      }
+      current[cardId] = merged;
+      await writeSuggestionSources(boardFolder, current, this.appDataFolder);
+    });
+  }
+
+  /**
+   * Removes a regular source file strictly confined inside the board's `sources/` folder, refusing
+   * traversal, slashes, leading dots, symlinks, directories, and missing files, and clears any
+   * persisted paper-suggestion link referencing it.
+   */
+  async removeSource(boardId: string, sourceName: string): Promise<void> {
+    const boardFolder = await this.boardFolder(boardId);
+    if (!isValidSourceFileName(sourceName)) {
+      throw new InvalidBoardRequest(`"${sourceName}" is not a valid source file name.`);
+    }
+    const sourcesDir = await verifyConfinedPath(boardFolder, SOURCES_FOLDER);
+    if (sourcesDir === undefined) {
+      throw new BoardNotFound(`No source "${sourceName}" on board "${boardId}".`);
+    }
+    const entries = await readdir(sourcesDir).catch(() => [] as string[]);
+    const normalizedTarget = sourceName.normalize("NFC");
+    const matchedEntry =
+      entries.find((entry) => entry === sourceName) ??
+      entries.find((entry) => entry.normalize("NFC") === normalizedTarget);
+    if (matchedEntry === undefined) {
+      throw new BoardNotFound(`No source "${sourceName}" on board "${boardId}".`);
+    }
+    if (!isValidSourceFileName(matchedEntry)) {
+      throw new InvalidBoardRequest(`"${sourceName}" is not a valid source file name.`);
+    }
+    const candidatePath = path.join(sourcesDir, matchedEntry);
+    let stats;
+    try {
+      stats = await lstat(candidatePath);
+    } catch (error) {
+      if (isMissingFileError(error)) {
+        throw new BoardNotFound(`No source "${sourceName}" on board "${boardId}".`);
+      }
+      throw error;
+    }
+    if (stats.isSymbolicLink()) {
+      throw new InvalidBoardRequest(`"${sourceName}" is a symbolic link and cannot be removed.`);
+    }
+    if (stats.isDirectory() || !stats.isFile()) {
+      throw new InvalidBoardRequest(`"${sourceName}" is not a regular file in ${SOURCES_FOLDER}/.`);
+    }
+    const verifiedPath = await verifyConfinedPath(boardFolder, `${SOURCES_FOLDER}/${matchedEntry}`, [SOURCES_FOLDER]);
+    if (verifiedPath === undefined) {
+      throw new InvalidBoardRequest(`"${sourceName}" could not be verified inside ${SOURCES_FOLDER}/.`);
+    }
+    const verifiedStats = await lstat(verifiedPath).catch(() => undefined);
+    if (verifiedStats === undefined || verifiedStats.isSymbolicLink() || !verifiedStats.isFile()) {
+      throw new InvalidBoardRequest(`"${sourceName}" is not a confined regular file in ${SOURCES_FOLDER}/.`);
+    }
+    await removeConfinedTree(boardFolder, [SOURCES_FOLDER, matchedEntry], this.appDataFolder);
+    await this.recordInOrder(async () => {
+      const current = await readSuggestionSources(boardFolder, this.appDataFolder);
+      let changed = false;
+      for (const [cardId, names] of Object.entries(current)) {
+        const remaining = names.filter((name) => name !== sourceName && name !== matchedEntry && name.normalize("NFC") !== normalizedTarget);
+        if (remaining.length !== names.length) {
+          changed = true;
+          if (remaining.length === 0) {
+            delete current[cardId];
+          } else {
+            current[cardId] = remaining;
+          }
+        }
+      }
+      if (changed) {
+        await writeSuggestionSources(boardFolder, current, this.appDataFolder);
+      }
+    });
   }
 
   /** Returns the folder of an existing board, refusing any id that is not a real board folder in the boards folder. */
@@ -1395,6 +1488,7 @@ export class BoardStore {
     await writePrivateStateFile(stateDir, USER_CARDS_FILE, "{}\n", true);
     await writePrivateStateFile(stateDir, CARD_ORDER_FILE, "[]\n", true);
     await writePrivateStateFile(stateDir, TARGETED_OUTCOMES_FILE, JSON.stringify(emptyTargetedOutcomes(), null, 2) + "\n", true);
+    await writePrivateStateFile(stateDir, SUGGESTION_SOURCES_FILE, "{}\n", true);
     await writePrivateStateFile(stateDir, LAST_FINISHED_RUN_FILE, "null\n", true);
     await writePrivateStateFile(
       stateDir,
@@ -1567,7 +1661,7 @@ async function createStagingFolder(boardFolder: string, appDataFolder?: string):
  * real `sources/` folder, so that `sources/` never holds a half-copied file and agents cannot swap
  * symlinks into staging to forge hard links.
  */
-async function copySources(boardFolder: string, sourcePaths: string[], appDataFolder?: string): Promise<void> {
+async function copySources(boardFolder: string, sourcePaths: string[], appDataFolder?: string): Promise<string[]> {
   const sourcesFolder = await ensureConfinedFolder(boardFolder, [SOURCES_FOLDER]);
   const copyFolder = await createStagingFolder(boardFolder, appDataFolder);
   try {
@@ -1581,9 +1675,11 @@ async function copySources(boardFolder: string, sourcePaths: string[], appDataFo
       }
     }
     const isPrivateStaging = appDataFolder !== undefined;
+    const savedNames: string[] = [];
     for (const [index, sourcePath] of sourcePaths.entries()) {
-      await putIntoSources(copyPaths[index]!, sourcesFolder, path.basename(sourcePath), isPrivateStaging);
+      savedNames.push(await putIntoSources(copyPaths[index]!, sourcesFolder, path.basename(sourcePath), isPrivateStaging));
     }
+    return savedNames;
   } finally {
     await rm(copyFolder, { recursive: true, force: true });
   }
@@ -1886,6 +1982,7 @@ async function readShownCards(
     activeTargetedAnalysisCardIds,
     appDataFolder,
   );
+  const suggestionSources = await readSuggestionSources(boardFolder, appDataFolder);
   const remakingCardIds = activeTargetedRemakeCardIds;
 
   const cards: CardView[] = [];
@@ -1893,7 +1990,19 @@ async function readShownCards(
   let demotedOrder = 0;
   for (const { cardId, card } of shownEntries) {
     if (card.title !== undefined) titles.set(cardId, card.title);
-    const suggestion = readSuggestionInfo(card.record, analysisStates.get(cardId), durableStates.get(cardId));
+    const recordedSources = suggestionSources[cardId];
+    const existingAddedSources =
+      recordedSources === undefined
+        ? undefined
+        : recordedSources
+            .map((name) => context.sourceNames.get(name.normalize("NFC")))
+            .filter((name): name is string => name !== undefined);
+    const suggestion = readSuggestionInfo(
+      card.record,
+      analysisStates.get(cardId),
+      durableStates.get(cardId),
+      existingAddedSources !== undefined && existingAddedSources.length > 0 ? existingAddedSources : undefined,
+    );
     const isDemoted = demotedSet.has(cardId);
     cards.push({
       id: cardId,
@@ -1910,7 +2019,7 @@ async function readShownCards(
   return { cards, titles };
 }
 
-function buildActiveProcesses(
+export function buildActiveProcesses(
   run: RunReport | null,
   targetedRuns: readonly TargetedRunReport[],
   cards: readonly CardView[],
@@ -1922,7 +2031,7 @@ function buildActiveProcesses(
       id: "board-run",
       kind: "run",
       source: "board-run",
-      title: "Board update",
+      title: cards.length === 0 ? "Initializing board" : "Board update",
       status: run.isNextRunWaiting ? `${run.progress} (next run waiting)` : run.progress,
       startedAt: run.startedAt,
     });
@@ -1961,10 +2070,17 @@ function readSuggestionInfo(
   record: Record<string, unknown>,
   liveState?: LiveAnalysisState,
   durableState?: DurableAnalysisState,
+  addedSources?: string[],
 ): SuggestionCardInfo | undefined {
   const fields = readCardRecordFields(record);
   if (fields.kind !== "suggestion") return undefined;
-  if (fields.link !== undefined) return { kind: "paper", link: fields.link };
+  if (fields.link !== undefined) {
+    return {
+      kind: "paper",
+      link: fields.link,
+      ...(addedSources !== undefined && addedSources.length > 0 ? { addedSources } : {}),
+    };
+  }
   return { kind: "analysis", analysis: resolveAnalysisState(liveState, durableState) };
 }
 
@@ -2689,6 +2805,64 @@ async function writeAppUserCardHashes(
   appDataFolder: string,
 ): Promise<void> {
   await writeAppStatePrivateOnly(boardFolder, USER_CARDS_FILE, JSON.stringify(hashes, null, 2) + "\n", appDataFolder, true);
+}
+
+function isValidSourceFileName(name: string): boolean {
+  return (
+    name !== "" &&
+    name !== "." &&
+    name !== ".." &&
+    !name.startsWith(".") &&
+    !name.includes("/") &&
+    !name.includes("\\") &&
+    !name.includes("\0") &&
+    name === path.basename(name)
+  );
+}
+
+function parseSuggestionSourcesMap(text: string): SuggestionSourcesMap | undefined {
+  const parsed = parseJson(text);
+  if (!isJsonObject(parsed)) return undefined;
+  const result: SuggestionSourcesMap = {};
+  for (const [cardId, raw] of Object.entries(parsed)) {
+    if (!isValidCardId(cardId) || !Array.isArray(raw)) continue;
+    const unique: string[] = [];
+    for (const item of raw) {
+      if (typeof item === "string" && isValidSourceFileName(item) && !unique.includes(item)) {
+        unique.push(item);
+      }
+    }
+    if (unique.length > 0) result[cardId] = unique;
+  }
+  return result;
+}
+
+async function readSuggestionSources(boardFolder: string, appDataFolder?: string): Promise<SuggestionSourcesMap> {
+  if (appDataFolder !== undefined) {
+    const stateDir = await ensureAppBoardStateInitialized(boardFolder, appDataFolder);
+    const text = await readConfinedTextFile(stateDir, [SUGGESTION_SOURCES_FILE], MAX_METADATA_BYTES);
+    const parsed = text === undefined ? undefined : parseSuggestionSourcesMap(text);
+    if (parsed !== undefined) return parsed;
+    const backupText = await readConfinedTextFile(stateDir, [`${SUGGESTION_SOURCES_FILE}.bak`], MAX_METADATA_BYTES);
+    const recovered = backupText === undefined ? undefined : parseSuggestionSourcesMap(backupText);
+    if (recovered !== undefined) return recovered;
+    return {};
+  }
+  const text = await readConfinedTextFile(boardFolder, [SUGGESTION_SOURCES_FILE], MAX_METADATA_BYTES);
+  return (text === undefined ? undefined : parseSuggestionSourcesMap(text)) ?? {};
+}
+
+async function writeSuggestionSources(
+  boardFolder: string,
+  map: SuggestionSourcesMap,
+  appDataFolder?: string,
+): Promise<void> {
+  const content = JSON.stringify(map, null, 2) + "\n";
+  if (appDataFolder !== undefined) {
+    await writeAppStatePrivateOnly(boardFolder, SUGGESTION_SOURCES_FILE, content, appDataFolder, true);
+    return;
+  }
+  await writeConfinedFile(boardFolder, [], SUGGESTION_SOURCES_FILE, content);
 }
 
 function parseInteractionDerivedState(text: string): InteractionDerivedState | undefined {

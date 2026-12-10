@@ -28,6 +28,8 @@ export interface CreateBoardRequest {
 
 export interface AddSourcesRequest {
   sourcePaths: string[];
+  /** Optional paper suggestion card id that initiated this manual add, for persistent "Remove source" tracking. */
+  suggestionCardId?: string;
 }
 
 /** Supported image MIME types for user-added custom panels. */
@@ -116,9 +118,9 @@ export type AnalysisState =
   | { status: "waiting-for-result-card" }
   | { status: "failed"; reason: string };
 
-/** What the window needs to show a suggestion card's action bar: a paper link with "Add as source", or an analysis with its state and "Run"/"Stop". */
+/** What the window needs to show a suggestion card's action bar: a paper link with "Add as source" / "Remove source", or an analysis with its state and "Run"/"Stop". */
 export type SuggestionCardInfo =
-  | { kind: "paper"; link: string }
+  | { kind: "paper"; link: string; addedSources?: string[] }
   | { kind: "analysis"; analysis: AnalysisState };
 
 export interface CardView {

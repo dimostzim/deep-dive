@@ -84,6 +84,7 @@ export interface ServerOptions {
 }
 
 export const API_TOKEN_HEADER = "X-Deep-Dive-Token";
+export const ADDED_SOURCES_HEADER = "X-Deep-Dive-Added-Sources";
 export const SESSION_COOKIE_NAME = "deep_dive_session";
 
 export interface RunningServer {
@@ -432,6 +433,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         return sendJson(response, result);
       }
       const sourceName = await store.addDownloadedSource(boardId, downloaded.fileName, downloaded.bytes);
+      await store.recordSuggestionSources(boardId, cardId, [sourceName]);
       await runs.requestRun(boardId, await store.boardFolder(boardId));
       const result: AddSuggestedPaperResponse = {
         status: "added",
@@ -564,9 +566,24 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     }
     // Sources dropped on the board or chosen with "+": they start a run, or one more run when a run is going.
     if (parts.length === 4 && item === "sources" && method === "POST") {
-      await store.addSources(boardId, parseAddSourcesRequest(await readJsonBody(request)).sourcePaths);
+      const { sourcePaths, suggestionCardId } = parseAddSourcesRequest(await readJsonBody(request));
+      if (suggestionCardId !== undefined) {
+        await store.readSuggestionLink(boardId, suggestionCardId);
+      }
+      const addedSources = await store.addSources(boardId, sourcePaths);
+      if (suggestionCardId !== undefined) {
+        await store.recordSuggestionSources(boardId, suggestionCardId, addedSources);
+      }
       await runs.requestRun(boardId, await store.boardFolder(boardId));
-      return sendJson(response, await readBoard(boardId), 201);
+      return sendJson(response, await readBoard(boardId), 201, {
+        [ADDED_SOURCES_HEADER]: serializeAsciiJsonHeader(addedSources),
+      });
+    }
+    // Remove a confined source file from sources/ (e.g. "Remove source" on a paper suggestion card).
+    if (parts.length === 5 && item === "sources" && cardId !== undefined && method === "DELETE") {
+      await store.removeSource(boardId, cardId);
+      runs.events.emit(BOARD_CHANGED, boardId);
+      return sendJson(response, await readBoard(boardId));
     }
     // The run going on a board: POST starts one ("Update board"), DELETE (or POST /run/stop) stops it ("Stop").
     if (parts.length === 4 && item === "run" && method === "POST") {
@@ -945,11 +962,16 @@ function parseCreateBoardRequest(body: unknown): CreateBoardRequest {
 }
 
 function parseAddSourcesRequest(body: unknown): AddSourcesRequest {
-  const sourcePaths = (body as Partial<AddSourcesRequest> | null)?.sourcePaths;
+  const request = body as Partial<AddSourcesRequest> | null;
+  const sourcePaths = request?.sourcePaths;
   if (!Array.isArray(sourcePaths) || !sourcePaths.every((sourcePath) => typeof sourcePath === "string")) {
     throw new RequestError(400, "Adding sources needs a list of source paths.");
   }
-  return { sourcePaths };
+  const suggestionCardId = request?.suggestionCardId;
+  if (suggestionCardId !== undefined && typeof suggestionCardId !== "string") {
+    throw new RequestError(400, "suggestionCardId must be text.");
+  }
+  return suggestionCardId === undefined ? { sourcePaths } : { sourcePaths, suggestionCardId };
 }
 
 function parseCardActionRequest(body: unknown): CardActionRequest {
@@ -1103,6 +1125,10 @@ function errorStatus(error: unknown): number {
     return 409;
   }
   return 500;
+}
+
+function serializeAsciiJsonHeader(value: unknown): string {
+  return JSON.stringify(value).replace(/[^\x20-\x7e]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
 }
 
 function sendJson(response: ServerResponse, body: unknown, status = 200, extraHeaders?: Record<string, string>): void {

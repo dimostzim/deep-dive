@@ -148,7 +148,13 @@ export function applyOptimisticBoardState(
 export function areSuggestionsEqual(a: SuggestionCardInfo | undefined, b: SuggestionCardInfo | undefined): boolean {
   if (a === b) return true;
   if (a === undefined || b === undefined || a.kind !== b.kind) return false;
-  if (a.kind === "paper" && b.kind === "paper") return a.link === b.link;
+  if (a.kind === "paper" && b.kind === "paper") {
+    if (a.link !== b.link) return false;
+    const aSources = a.addedSources ?? [];
+    const bSources = b.addedSources ?? [];
+    if (aSources.length !== bSources.length) return false;
+    return aSources.every((name, index) => name === bSources[index]);
+  }
   if (a.kind === "analysis" && b.kind === "analysis") {
     if (a.analysis.status !== b.analysis.status) return false;
     if (a.analysis.status === "running" && b.analysis.status === "running") {

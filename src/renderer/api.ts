@@ -26,6 +26,7 @@ import type {
 } from "../shared/api.ts";
 
 const API_TOKEN_HEADER = "X-Deep-Dive-Token";
+const ADDED_SOURCES_HEADER = "X-Deep-Dive-Added-Sources";
 
 let cachedApiToken: string | undefined;
 
@@ -123,6 +124,32 @@ export const createBoard = (request: CreateBoardRequest) =>
   requestJson<BoardReport>("/api/boards", { method: "POST", body: JSON.stringify(request) });
 export const addSources = (boardId: string, request: AddSourcesRequest) =>
   requestJson<BoardReport>(`${boardPath(boardId)}/sources`, { method: "POST", body: JSON.stringify(request) });
+export async function addSourcesWithNames(
+  boardId: string,
+  request: AddSourcesRequest,
+): Promise<{ board: BoardReport; addedSources: string[] }> {
+  const response = await fetch(
+    `${boardPath(boardId)}/sources`,
+    withAuthHeaders({ method: "POST", body: JSON.stringify(request) }),
+  );
+  const body = await response.json();
+  if (!response.ok) throw new Error(body.error);
+  let addedSources: string[] = [];
+  const header = response.headers.get(ADDED_SOURCES_HEADER);
+  if (header !== null) {
+    try {
+      const parsed = JSON.parse(header);
+      if (Array.isArray(parsed) && parsed.every((name): name is string => typeof name === "string")) {
+        addedSources = parsed;
+      }
+    } catch {
+      addedSources = [];
+    }
+  }
+  return { board: body as BoardReport, addedSources };
+}
+export const removeSource = (boardId: string, sourceName: string) =>
+  requestJson<BoardReport>(`${boardPath(boardId)}/sources/${encodeURIComponent(sourceName)}`, { method: "DELETE" });
 export const createUserCard = (boardId: string, request: CreateUserCardRequest) =>
   requestJson<BoardReport>(`${boardPath(boardId)}/cards`, {
     method: "POST",

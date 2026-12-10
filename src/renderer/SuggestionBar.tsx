@@ -1,46 +1,71 @@
-import { AlertCircle, ExternalLink, FileText, FolderOpen, Loader2, Play, Plus, Square } from "lucide-react";
+import { AlertCircle, ExternalLink, FileText, FolderOpen, Loader2, Play, Plus, Square, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { AnalysisState, SuggestionCardInfo } from "../shared/api.ts";
-import { addSources, addSuggestedPaper, openSuggestionLink, runSuggestedAnalysis, stopSuggestedAnalysis } from "./api.ts";
+import {
+  addSourcesWithNames,
+  addSuggestedPaper,
+  openSuggestionLink,
+  removeSource,
+  runSuggestedAnalysis,
+  stopSuggestedAnalysis,
+} from "./api.ts";
 import { ElapsedTime } from "./RunBar.tsx";
 
 /**
  * The app-owned action bar at the bottom of a suggestion card, shown both on the board and when enlarged.
  * A suggested paper or online resource shows its validated link and "Add as source" (which downloads an
- * open-access PDF, saves a clean Markdown snapshot for readable non-PDF web resources, or falls back to
- * choosing a local file / saving the web page as a note); a suggested analysis shows its background analysis
- * state label ("Not started", "Waiting", "Running" with elapsed time, "Waiting for result card", or "Failed"
- * with the reason) and "Run" or "Stop" (no button while waiting for its result card).
+ * open-access PDF, saves a clean Markdown snapshot for readable non-PDF web resources, or explains that
+ * the PDF could not be accessed and switches to "Manually add" / "Save web page"); once added, the add
+ * button is replaced with "Remove source". A suggested analysis shows its background analysis state label
+ * ("Not started", "Waiting", "Running" with elapsed time, "Waiting for result card", or "Failed" with the
+ * reason) and "Run" or "Stop" (no button while waiting for its result card).
  */
 export function SuggestionBar({ boardId, cardId, suggestion }: { boardId: string; cardId: string; suggestion: SuggestionCardInfo }) {
   const [isBusy, setIsBusy] = useState(false);
   const [status, setStatus] = useState<string>();
   const [error, setError] = useState<string>();
+  const [needsManualAdd, setNeedsManualAdd] = useState(false);
   const [canSaveWebSnapshot, setCanSaveWebSnapshot] = useState(false);
+  const [localAddedSources, setLocalAddedSources] = useState<string[]>();
+
+  const persistedAddedSources = suggestion.kind === "paper" ? (suggestion.addedSources ?? []) : [];
+  const persistedAddedKey = persistedAddedSources.join("\0");
+  const effectiveAddedSources = localAddedSources ?? persistedAddedSources;
+  const hasAddedSources = effectiveAddedSources.length > 0;
+
+  useEffect(() => {
+    setLocalAddedSources(undefined);
+  }, [persistedAddedKey]);
+
+  useEffect(() => {
+    setLocalAddedSources(undefined);
+    setNeedsManualAdd(false);
+    setCanSaveWebSnapshot(false);
+    setStatus(undefined);
+    setError(undefined);
+  }, [boardId, cardId]);
 
   const analysisStatus = suggestion.kind === "analysis" ? suggestion.analysis.status : undefined;
   useEffect(() => {
     setError(undefined);
   }, [analysisStatus]);
 
-  async function chooseLocalFiles(fallbackReason?: string) {
+  async function chooseLocalFiles() {
     const chooseFiles = window.deepDive?.chooseFiles;
     if (chooseFiles === undefined) {
-      setStatus(
-        fallbackReason === undefined
-          ? "Open the desktop app and choose the file there."
-          : `No open-access PDF could be downloaded (${fallbackReason}). Open the desktop app and choose the file there.`,
-      );
+      setStatus("Open the desktop app to choose the downloaded file and add it to the board.");
       return;
     }
     const chosenPaths = await chooseFiles();
-    if (chosenPaths.length === 0) {
-      if (fallbackReason !== undefined) setStatus(`No open-access PDF could be downloaded (${fallbackReason}).`);
-      return;
-    }
-    await addSources(boardId, { sourcePaths: chosenPaths });
+    if (chosenPaths.length === 0) return;
+    const { addedSources: savedNames } = await addSourcesWithNames(boardId, {
+      sourcePaths: chosenPaths,
+      suggestionCardId: cardId,
+    });
+    setLocalAddedSources(savedNames);
+    setNeedsManualAdd(false);
     setCanSaveWebSnapshot(false);
-    setStatus(chosenPaths.length === 1 ? "Added as source" : `Added ${chosenPaths.length} sources`);
+    setStatus(savedNames.length === 1 ? `Added as ${savedNames[0]}` : `Added ${savedNames.length} sources`);
   }
 
   async function addPaper(allowWebSnapshot = false) {
@@ -50,17 +75,20 @@ export function SuggestionBar({ boardId, cardId, suggestion }: { boardId: string
     try {
       const result = await addSuggestedPaper(boardId, cardId, allowWebSnapshot ? { allowWebSnapshot: true } : undefined);
       if (result.status === "added") {
+        setLocalAddedSources([result.sourceName]);
+        setNeedsManualAdd(false);
         setCanSaveWebSnapshot(false);
         setStatus(result.sourceKind === "web-snapshot" ? `Saved web page as ${result.sourceName}` : `Added as ${result.sourceName}`);
         return;
       }
-      if (!allowWebSnapshot && result.canSaveWebSnapshot) {
-        setCanSaveWebSnapshot(true);
-        setStatus(`No open-access PDF found (${result.reason}). Save the web page as a note or choose a local file.`);
-        return;
-      }
-      setCanSaveWebSnapshot(false);
-      await chooseLocalFiles(result.reason);
+      const offerWebSnapshot = !allowWebSnapshot && Boolean(result.canSaveWebSnapshot);
+      setNeedsManualAdd(true);
+      setCanSaveWebSnapshot(offerWebSnapshot);
+      setStatus(
+        offerWebSnapshot
+          ? `Could not access or download the PDF (${result.reason}). Please download it manually and add it to the board, or save the web page as a note.`
+          : `Could not access or download the PDF (${result.reason}). Please download it manually and add it to the board.`,
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -73,6 +101,28 @@ export function SuggestionBar({ boardId, cardId, suggestion }: { boardId: string
     setError(undefined);
     try {
       await chooseLocalFiles();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsBusy(false);
+    }
+  }
+
+  async function removeAddedSources() {
+    if (effectiveAddedSources.length === 0) return;
+    setIsBusy(true);
+    setError(undefined);
+    const remaining = [...effectiveAddedSources];
+    try {
+      for (const sourceName of effectiveAddedSources) {
+        await removeSource(boardId, sourceName);
+        const index = remaining.indexOf(sourceName);
+        if (index !== -1) remaining.splice(index, 1);
+        setLocalAddedSources([...remaining]);
+      }
+      setNeedsManualAdd(false);
+      setCanSaveWebSnapshot(false);
+      setStatus("Removed source");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -111,6 +161,13 @@ export function SuggestionBar({ boardId, cardId, suggestion }: { boardId: string
 
   const isAnalysisActive = suggestion.kind === "analysis" && (suggestion.analysis.status === "running" || suggestion.analysis.status === "waiting");
   const isWaitingForResultCard = suggestion.kind === "analysis" && suggestion.analysis.status === "waiting-for-result-card";
+  const displayStatus =
+    status ??
+    (suggestion.kind === "paper" && hasAddedSources
+      ? effectiveAddedSources.length === 1
+        ? `Added as ${effectiveAddedSources[0]}`
+        : `Added ${effectiveAddedSources.length} sources`
+      : undefined);
 
   return (
     <div className="suggestion-bar">
@@ -126,10 +183,27 @@ export function SuggestionBar({ boardId, cardId, suggestion }: { boardId: string
               <ExternalLink size={12} strokeWidth={1.85} aria-hidden="true" />
               <span>{formatLinkLabel(suggestion.link)}</span>
             </button>
-            <button className="suggestion-action" onClick={() => void addPaper(false)} disabled={isBusy}>
-              {isBusy ? <Loader2 size={12} strokeWidth={2} className="spin" aria-hidden="true" /> : <Plus size={12} strokeWidth={2} aria-hidden="true" />}
-              <span>{isBusy ? "Adding…" : "Add as source"}</span>
-            </button>
+            {hasAddedSources ? (
+              <button
+                type="button"
+                className="suggestion-action suggestion-action--remove"
+                onClick={() => void removeAddedSources()}
+                disabled={isBusy}
+              >
+                {isBusy ? <Loader2 size={12} strokeWidth={2} className="spin" aria-hidden="true" /> : <Trash2 size={12} strokeWidth={1.9} aria-hidden="true" />}
+                <span>{isBusy ? "Removing…" : "Remove source"}</span>
+              </button>
+            ) : needsManualAdd ? (
+              <button type="button" className="suggestion-action" onClick={() => void chooseFileAction()} disabled={isBusy}>
+                {isBusy ? <Loader2 size={12} strokeWidth={2} className="spin" aria-hidden="true" /> : <FolderOpen size={12} strokeWidth={1.85} aria-hidden="true" />}
+                <span>{isBusy ? "Adding…" : "Manually add"}</span>
+              </button>
+            ) : (
+              <button type="button" className="suggestion-action" onClick={() => void addPaper(false)} disabled={isBusy}>
+                {isBusy ? <Loader2 size={12} strokeWidth={2} className="spin" aria-hidden="true" /> : <Plus size={12} strokeWidth={2} aria-hidden="true" />}
+                <span>{isBusy ? "Adding…" : "Add as source"}</span>
+              </button>
+            )}
           </>
         ) : (
           <>
@@ -148,7 +222,7 @@ export function SuggestionBar({ boardId, cardId, suggestion }: { boardId: string
           </>
         )}
       </div>
-      {suggestion.kind === "paper" && canSaveWebSnapshot && (
+      {suggestion.kind === "paper" && !hasAddedSources && canSaveWebSnapshot && (
         <div className="suggestion-fallback-actions">
           <button
             type="button"
@@ -159,23 +233,12 @@ export function SuggestionBar({ boardId, cardId, suggestion }: { boardId: string
             <FileText size={12} strokeWidth={1.85} aria-hidden="true" />
             <span>Save web page</span>
           </button>
-          {window.deepDive?.chooseFiles !== undefined && (
-            <button
-              type="button"
-              className="suggestion-action suggestion-action--secondary"
-              onClick={() => void chooseFileAction()}
-              disabled={isBusy}
-            >
-              <FolderOpen size={12} strokeWidth={1.85} aria-hidden="true" />
-              <span>Choose file</span>
-            </button>
-          )}
         </div>
       )}
       {suggestion.kind === "analysis" && suggestion.analysis.status === "failed" && (
         <p className="suggestion-status error">{suggestion.analysis.reason}</p>
       )}
-      {status !== undefined && <p className="suggestion-status muted">{status}</p>}
+      {displayStatus !== undefined && <p className="suggestion-status muted">{displayStatus}</p>}
       {error !== undefined && <p className="suggestion-status error">{error}</p>}
     </div>
   );
