@@ -93,6 +93,17 @@ describe("card-page parse5-based addCardBridge and upgradeLegacyCardStyle", () =
     assert.equal(styles[0]!.attrs.find((a) => a.name === "data-role")?.value, "card");
     assert.equal(readText(styles[0]!), CARD_STYLE);
     assert.ok(bridged.includes(`<!-- <style>${legacyCss}</style> -->`), "commented legacy style must remain untouched");
+
+    // Pre-existing saved user cards with combined CARD_STYLE + extra rules upgrade cleanly on serve as well.
+    const legacyUserCardHtml = `<!doctype html><html><head><style>${legacyCss}\nh1:first-child { margin-top: 0; }\nh1, p { overflow-wrap: anywhere; }\np + p { margin-top: 8px; }\n</style></head><body><h1>Note</h1><p>Body</p></body></html>`;
+    const bridgedUser = addCardBridge(legacyUserCardHtml);
+    const userDoc = parse(bridgedUser);
+    const userStyles = collectTags(userDoc, "style");
+    assert.equal(userStyles.length, 1);
+    const upgradedUserCss = readText(userStyles[0]!);
+    assert.ok(upgradedUserCss.includes("14.5px/1.52"), "upgraded user card must receive updated CARD_STYLE typography");
+    assert.ok(upgradedUserCss.includes("font-size: 16px"), "upgraded user card must receive updated h1 size");
+    assert.ok(upgradedUserCss.includes("h1, p { overflow-wrap: anywhere; }"), "upgraded user card must keep user-card layout rules");
   });
 });
 

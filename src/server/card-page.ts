@@ -6,8 +6,17 @@
 import { parse, type DefaultTreeAdapterTypes } from "parse5";
 import { CARD_CLOSE_MESSAGE, CARD_DRAG_MESSAGE, CARD_ENLARGED_MESSAGE, CARD_HEIGHT_MESSAGE, CARD_THEME_MESSAGE } from "../shared/api.ts";
 import { CARD_STYLE, LEGACY_CARD_STYLES, normaliseCssWhitespace } from "./figure-style.ts";
+import { USER_CARD_EXTRA_STYLE } from "./user-card.ts";
 
 const LEGACY_CARD_STYLE_SET = new Set(LEGACY_CARD_STYLES.map(normaliseCssWhitespace));
+const LEGACY_USER_CARD_EXTRA_STYLE = normaliseCssWhitespace(`
+h1:first-child { margin-top: 0; }
+h1, p { overflow-wrap: anywhere; }
+p + p { margin-top: 8px; }
+`);
+const LEGACY_USER_CARD_STYLE_SET = new Set(
+  LEGACY_CARD_STYLES.map((legacy) => `${normaliseCssWhitespace(legacy)} ${LEGACY_USER_CARD_EXTRA_STYLE}`),
+);
 
 /** Minimum scale (relative to viewBox width) for an enlarged computed figure so labels stay readable in narrow windows. */
 export const MIN_ENLARGED_FIGURE_SCALE = 0.8;
@@ -91,21 +100,23 @@ function collectStyleElements(
 /** Replaces any recognized legacy CARD_STYLE block inside real <style> elements with the current CARD_STYLE. */
 function upgradeLegacyCardStyle(cardHtml: string): string {
   const document = parse(cardHtml, { sourceCodeLocationInfo: true });
-  const spans: { start: number; end: number }[] = [];
+  const spans: { start: number; end: number; replacement: string }[] = [];
   for (const styleEl of collectStyleElements(document)) {
     const startTag = styleEl.sourceCodeLocation?.startTag;
     const endTag = styleEl.sourceCodeLocation?.endTag;
     if (startTag === undefined || endTag === undefined) continue;
-    const css = cardHtml.slice(startTag.endOffset, endTag.startOffset);
-    if (LEGACY_CARD_STYLE_SET.has(normaliseCssWhitespace(css))) {
-      spans.push({ start: startTag.endOffset, end: endTag.startOffset });
+    const normalized = normaliseCssWhitespace(cardHtml.slice(startTag.endOffset, endTag.startOffset));
+    if (LEGACY_CARD_STYLE_SET.has(normalized)) {
+      spans.push({ start: startTag.endOffset, end: endTag.startOffset, replacement: CARD_STYLE });
+    } else if (LEGACY_USER_CARD_STYLE_SET.has(normalized)) {
+      spans.push({ start: startTag.endOffset, end: endTag.startOffset, replacement: CARD_STYLE + USER_CARD_EXTRA_STYLE });
     }
   }
   if (spans.length === 0) return cardHtml;
   spans.sort((a, b) => b.start - a.start);
   let upgraded = cardHtml;
   for (const span of spans) {
-    upgraded = upgraded.slice(0, span.start) + CARD_STYLE + upgraded.slice(span.end);
+    upgraded = upgraded.slice(0, span.start) + span.replacement + upgraded.slice(span.end);
   }
   return upgraded;
 }

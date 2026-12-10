@@ -758,6 +758,13 @@ function checkSafeSvgCssUrls(text: string): void {
   }
 }
 
+/** Extra layout rules appended for user-created custom panels beyond CARD_STYLE. */
+export const USER_CARD_EXTRA_STYLE = `
+h1:first-child { margin-top: 0; }
+h1, p { overflow-wrap: anywhere; }
+p + p { margin-top: 10px; }
+`;
+
 function buildUserCardHtml(
   title: string,
   note: string | undefined,
@@ -781,11 +788,8 @@ function buildUserCardHtml(
 <head>
 <meta charset="utf-8">
 <meta name="card-width" content="${width}">
-<style>${CARD_STYLE}
-h1:first-child { margin-top: 0; }
-h1, p { overflow-wrap: anywhere; }
-p + p { margin-top: 8px; }
-</style>
+<style>${CARD_STYLE}</style>
+<style>${USER_CARD_EXTRA_STYLE}</style>
 </head>
 <body>
 ${figureHtml}<h1>${escapedTitle}</h1>
