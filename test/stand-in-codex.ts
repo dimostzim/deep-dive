@@ -65,6 +65,17 @@ if (args[0] === "login" && args[1] === "status") {
         print({ type: "item.completed", item: { id: "item_4", type: "reasoning", text: "" } });
         print({ type: "turn.completed", usage: { input_tokens: 10, output_tokens: 2 } });
         break;
+      case "subagents":
+        started();
+        print({ type: "item.started", item: { id: "item_1", type: "collab_tool_call", tool: "spawn_agent", prompt: "Inspect Figure 2 in paper.pdf" } });
+        print({ type: "item.started", item: { id: "item_2", type: "collab_tool_call" } });
+        print({ type: "item.started", item: { id: "item_3", type: "subagent_call" } });
+        // Missing optional fields must not crash the parser.
+        print({ type: "item.started" });
+        print({ type: "item.started", item: { id: "item_4", type: "file_change" } });
+        print({ type: "item.completed", item: { id: "item_5", type: "agent_message" } });
+        print({ type: "turn.completed", usage: { input_tokens: 10, output_tokens: 2 } });
+        break;
       case "usage-limit":
         // As Codex reports a usage limit: an error event, then the failed turn, and exit code 1.
         started();

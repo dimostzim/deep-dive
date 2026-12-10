@@ -116,6 +116,30 @@ if (args[0] === "models") {
         step(baseStep + 6, "DONE", "agent_response");
         result("SUCCESS", { response: "Done." });
         break;
+      case "subagents":
+        initOnce();
+        tool(baseStep + 1, "ACTIVE", "invoke_subagent", { TypeName: "self", Role: "Figure extractor", Prompt: "Very long prompt text" });
+        tool(baseStep + 1, "DONE", "invoke_subagent", { TypeName: "self", Role: "Figure extractor", Prompt: "Very long prompt text" });
+        tool(baseStep + 2, "ACTIVE", "invoke_subagent", {});
+        // Subagent step using a different conversation_id that reuses step_index 1.
+        print({
+          event: "step_update",
+          step_update: {
+            conversation_id: "subagent-conversation-1",
+            step_index: baseStep + 1,
+            state: "ACTIVE",
+            step_type: "tool",
+            tool_name: "read_file",
+            tool_info: { name: "read_file", parameters: { Path: path.resolve("sources/paper.pdf") } },
+          },
+        });
+        // Non-tool subagent step and missing tool_name must not crash the parser.
+        step(baseStep + 3, "ACTIVE", "subagent");
+        step(baseStep + 3, "DONE", "subagent");
+        step(baseStep + 4, "ACTIVE", "tool");
+        print({ event: "step_update" });
+        result("SUCCESS", { response: "Done." });
+        break;
       case "cut-short":
         // As print mode ends a run at an action it would have to ask about: the write is denied, and the result still says SUCCESS.
         initOnce();

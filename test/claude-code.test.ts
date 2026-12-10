@@ -142,6 +142,16 @@ test("a run starts a fresh session limited to the board folder, reports progress
   assert.match(runLog, /a line that is not JSON/);
 });
 
+test("Claude Code reports concise subagent progress for Task tool calls instead of raw JSON", async () => {
+  await startRun("subagents").done;
+  assert.deepEqual(progress, [
+    "Claude Code started with claude-stand-in",
+    "Running subagent: Extract Figure 2 panels",
+    "Running subagent: Compare methods across papers",
+    "Running subagent",
+  ]);
+});
+
 test("a run with a model that has no effort level is started without one", async () => {
   await startRun("finish", { model: "old-model", effort: undefined }).done;
   const { args } = await readCall();

@@ -82,6 +82,20 @@ if (args[0] === "auth" && args[1] === "status") {
         print({ type: "user", message: { content: [{ type: "tool_result", content: "File created successfully" }] } });
         result(false, "Done.");
         break;
+      case "subagents":
+        init(true);
+        print({
+          type: "assistant",
+          message: {
+            content: [
+              { type: "tool_use", name: "Task", input: { description: "Extract Figure 2 panels", prompt: "Long raw prompt that should not dump as JSON" } },
+              { type: "tool_use", name: "Task", input: { prompt: "Compare methods across papers" } },
+              { type: "tool_use", name: "Task" },
+            ],
+          },
+        });
+        result(false, "Done.");
+        break;
       case "error":
         init(true);
         result(true, "usage limit reached");
