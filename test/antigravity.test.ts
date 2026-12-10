@@ -206,6 +206,16 @@ test("a run starts a fresh session in stream-json mode with the sandbox, web rea
   assert.match(runLog, /a line that is not JSON/);
 });
 
+test("Antigravity reports concise subagent progress and isolates subagent step indices by conversation", async () => {
+  await withAppDataDir(undefined, () => startRun("subagents")).done;
+  assert.deepEqual(progress, [
+    "Antigravity started with gemini-stand-in-medium",
+    "Running subagent: Figure extractor",
+    "Running subagent",
+    "Reading sources/paper.pdf",
+  ]);
+});
+
 test("when uv is a symbolic link, both the link and its target are mounted read-only and denied for writes", async () => {
   const uvLink = path.join(dataFolder, "bin", "uv");
   await mkdir(path.dirname(uvLink));

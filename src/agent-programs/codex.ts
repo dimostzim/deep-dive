@@ -45,6 +45,8 @@ interface CodexItem {
   text?: string;
   command?: string;
   changes?: { path: string }[];
+  tool?: string;
+  prompt?: string;
 }
 
 function findSkillsFolder(boardFolder: string): string | undefined {
@@ -145,6 +147,7 @@ export class CodexConnection implements AgentProgram {
         "--ignore-user-config",
         "--ignore-rules",
         "--strict-config",
+        "--enable", "multi_agent_v2",
         "--config", "project_doc_max_bytes=0",
         "--cd", boardFolder,
         "--model", request.model,
@@ -258,7 +261,28 @@ function describeStartedItem(item: CodexItem, boardFolder: string): { kind: "pro
     // The query is filled in only when the search has completed.
     case "web_search":
       return [{ kind: "progress", message: "Searching the web" }];
+    case "collab_tool_call":
+      return describeCollabItem(item);
     default:
       return [];
+  }
+}
+
+function describeCollabItem(item: CodexItem): { kind: "progress"; message: string }[] {
+  const prompt = typeof item.prompt === "string" ? oneLine(item.prompt, 120) : "";
+  switch (item.tool) {
+    case "wait":
+    case "wait_agent":
+      return [{ kind: "progress", message: "Waiting for subagent" }];
+    case "close_agent":
+      return [];
+    case "send_input":
+    case "send_message":
+      return [{ kind: "progress", message: prompt !== "" ? `Messaging subagent: ${prompt}` : "Messaging subagent" }];
+    case "resume_agent":
+      return [{ kind: "progress", message: "Resuming subagent" }];
+    case "spawn_agent":
+    default:
+      return [{ kind: "progress", message: prompt !== "" ? `Running subagent: ${prompt}` : "Running subagent" }];
   }
 }

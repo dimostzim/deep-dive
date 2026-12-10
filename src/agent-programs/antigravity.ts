@@ -87,6 +87,7 @@ const WRITABLE_BY_DEFAULT_IN_APP_DATA = ["brain", "browser_recordings", "html_ar
 const UNSANDBOXED_COMMAND_DENIED = /permission check failed for unsandboxed\b/i;
 
 interface StepUpdate {
+  conversation_id?: string;
   step_index: number;
   state: string;
   step_type: string;
@@ -374,19 +375,20 @@ export function removeLinkQueries(text: string): string {
  * and fragment. A response whose end never comes, as in a stopped run, is not kept.
  */
 function createOutputFilter(): (line: string) => string {
-  const responseTexts = new Map<number, string>();
+  const responseTexts = new Map<string, string>();
   return (line) => {
     const message = parseJson(line);
     const step: (StepUpdate & { text?: string }) | undefined = message?.step_update;
     if (step?.step_type !== "agent_response") return removeLinkQueries(line);
-    const existing = responseTexts.get(step.step_index);
+    const stepKey = `${step.conversation_id ?? ""}:${step.step_index}`;
+    const existing = responseTexts.get(stepKey);
     const text = existing !== undefined ? existing + (step.text_delta ?? "") : (step.text_delta ?? step.text ?? "");
     delete message.step_update.text_delta;
     if (step.state === "DONE" || step.state === "ERROR" || step.state === "CANCELED") {
       message.step_update.text = text;
-      responseTexts.delete(step.step_index);
+      responseTexts.delete(stepKey);
     } else {
-      responseTexts.set(step.step_index, text);
+      responseTexts.set(stepKey, text);
     }
     return removeLinkQueries(JSON.stringify(message));
   };
@@ -400,7 +402,7 @@ function parseStderrLine(line: string): OutputEvent[] {
 /** Turns Antigravity's stream-json lines into progress for the status line and the end of the run. */
 function createLineParser(boardFolder: string): LineParser {
   let isModeConfirmed = false;
-  const reportedToolSteps = new Set<number>();
+  const reportedToolSteps = new Set<string>();
   // What the last tool step that ended in an error did, with its tool name: it names the step at which a run is cut short when it matches a denied action.
   let lastFailedStep: { toolName: string; description: string } | undefined;
   return (line) => {
@@ -471,11 +473,12 @@ function describeResult(result: Result, lastFailedStep: { toolName: string; desc
 }
 
 /** `step`: as the output filter left it, with the whole text of an agent response in the line that ends it. */
-function describeStep(step: StepUpdate & { text?: string }, boardFolder: string, reportedToolSteps: Set<number>): OutputEvent[] {
+function describeStep(step: StepUpdate & { text?: string }, boardFolder: string, reportedToolSteps: Set<string>): OutputEvent[] {
   if (step.step_type === "agent_response") return step.state === "DONE" && step.text?.trim() ? [{ kind: "progress", message: oneLine(step.text) }] : [];
+  const stepKey = `${step.conversation_id ?? ""}:${step.step_index}`;
   // A tool step is updated when it starts and again when it ends; it is reported once, as it starts.
-  if (step.step_type !== "tool" || reportedToolSteps.has(step.step_index)) return [];
-  reportedToolSteps.add(step.step_index);
+  if (step.step_type !== "tool" || reportedToolSteps.has(stepKey)) return [];
+  reportedToolSteps.add(stepKey);
   return [{ kind: "progress", message: describeToolCall(step.tool_name!, step.tool_info?.parameters ?? {}, boardFolder) }];
 }
 
@@ -487,5 +490,9 @@ function describeToolCall(toolName: string, parameters: Record<string, unknown>,
   if (toolName === "write_file" && filePath !== undefined) return `Writing ${filePath}`;
   if (toolName === "run_command") return `Running: ${oneLine(parameters.CommandLine)}`;
   if (toolName === "search_web") return "Searching the web";
+  if (toolName === "invoke_subagent") {
+    const detail = oneLine(parameters.Role ?? parameters.Prompt, 120);
+    return detail !== "" ? `Running subagent: ${detail}` : "Running subagent";
+  }
   return `${toolName}: ${oneLine(parameters)}`;
 }

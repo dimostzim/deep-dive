@@ -121,6 +121,25 @@ if (args[0] === "models") {
         step(baseStep + 1, "DONE", "agent_response", { text_delta: "Working on board." });
         setTimeout(() => result("SUCCESS", { response: "Done." }), 300);
         break;
+      case "subagents":
+        initOnce();
+        tool(baseStep + 1, "ACTIVE", "invoke_subagent", { TypeName: "self", Role: "Figure extractor", Prompt: "Very long prompt text" });
+        tool(baseStep + 1, "DONE", "invoke_subagent", { TypeName: "self", Role: "Figure extractor", Prompt: "Very long prompt text" });
+        tool(baseStep + 2, "ACTIVE", "invoke_subagent", {});
+        // Subagent step using a different conversation_id that reuses step_index 1.
+        print({
+          event: "step_update",
+          step_update: {
+            conversation_id: "subagent-conversation-1",
+            step_index: baseStep + 1,
+            state: "ACTIVE",
+            step_type: "tool",
+            tool_name: "read_file",
+            tool_info: { name: "read_file", parameters: { Path: path.resolve("sources/paper.pdf") } },
+          },
+        });
+        result("SUCCESS", { response: "Done." });
+        break;
       case "cut-short":
         // As print mode ends a run at an action it would have to ask about: the write is denied, and the result still says SUCCESS.
         initOnce();

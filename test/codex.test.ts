@@ -136,6 +136,7 @@ test("a run starts codex exec with --ignore-user-config --ignore-rules and stric
   assert.equal(call.instruction, "finish");
   assert.deepEqual(valuesOf("--cd"), [boardFolder]);
   assert.deepEqual(valuesOf("--model"), ["gpt-stand-in"]);
+  assert.deepEqual(valuesOf("--enable"), ["multi_agent_v2"]);
   assert.deepEqual(valuesOf("--sandbox"), ["workspace-write"]);
   assert.deepEqual(valuesOf("--config"), [
     "project_doc_max_bytes=0",
@@ -150,6 +151,17 @@ test("a run starts codex exec with --ignore-user-config --ignore-rules and stric
   const runLog = await readFile(path.join(boardFolder, "run.jsonl"), "utf8");
   assert.match(runLog, /"type":"turn.completed"/);
   assert.match(runLog, /a line that is not JSON/);
+});
+
+test("Codex parses collab_tool_call subagent item events accurately by tool", async () => {
+  await startRun("subagents").done;
+  assert.deepEqual(progress, [
+    "Codex started with gpt-stand-in",
+    "Running subagent: Inspect Figure 2 in paper.pdf",
+    "Running subagent",
+    "Messaging subagent: Also check Table 1",
+    "Waiting for subagent",
+  ]);
 });
 
 test("codex exec passes --ignore-user-config and --ignore-rules even when CODEX_HOME contains a permissive rules/default.rules file", async () => {

@@ -369,5 +369,9 @@ function describeToolCall(block: ContentBlock, boardFolder: string): string {
   if (block.name === "Read" && filePath !== undefined) return `Reading ${filePath}`;
   if ((block.name === "Write" || block.name === "Edit") && filePath !== undefined) return `Writing ${filePath}`;
   if (block.name === "Bash") return `Running: ${oneLine(input.description ?? input.command)}`;
+  if (block.name === "Task" || block.name === "Agent") {
+    const detail = oneLine(input.description ?? input.prompt, 120);
+    return detail !== "" ? `Running subagent: ${detail}` : "Running subagent";
+  }
   return `${block.name}: ${oneLine(input)}`;
 }

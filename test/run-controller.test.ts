@@ -11,6 +11,7 @@ import { FAKE_AGENT_PROGRAM_NAME, FakeAgentProgram } from "../src/agent-programs
 import { BoardStore } from "../src/server/board-store.ts";
 import { pinUvDownload } from "../src/server/python-environment.ts";
 import { BoardBeingDeleted, RunController, TargetedRunAlreadyGoing } from "../src/server/run-controller.ts";
+import { createRunInstruction, createTargetedRunInstruction } from "../src/server/run-instruction.ts";
 
 const DEFAULT_CHOICE = { agentProgram: FAKE_AGENT_PROGRAM_NAME, model: "fake-model", effort: "none" };
 const UV_FOLDERS = [fileURLToPath(new URL("stand-in-uv", import.meta.url))];
@@ -148,4 +149,56 @@ test("markBoardDeleting refuses new/waiting runs and clearDeletedBoardState keep
   } finally {
     await rm(boardFolder, { recursive: true, force: true });
   }
+});
+
+test("run instructions guide tool-name-free subagent fan-out across board updates, prompts, and web searches and replace unpinned fulfilled paper suggestions", () => {
+  const forbiddenToolNames = /\b(invoke_subagent|spawn_agent|multi_agent_v2|WebSearch|WebFetch)\b/;
+
+  const boardInstruction = createRunInstruction(
+    "Codex",
+    "gpt-6.2-sol",
+    new Date(2026, 11, 10),
+    { interactionLogLines: 2, sources: ["paper-a.pdf", "paper-b.pdf"] },
+    { interactionLogLines: 1, sources: ["paper-a.pdf"] },
+    "run-logs/run.jsonl",
+  );
+  assert.match(boardInstruction, /fan out parallel subagents across independent items/i);
+  assert.match(boardInstruction, /same card file/i);
+  assert.match(boardInstruction, /fulfills an existing unpinned paper or online resource suggestion card/i);
+  assert.match(boardInstruction, /NEVER remove a card that the user pinned/i);
+  assert.match(boardInstruction, /unpinned paper or online resource suggestion cards replaced by real cards/i);
+  assert.doesNotMatch(boardInstruction, forbiddenToolNames);
+
+  const promptInstruction = createTargetedRunInstruction(
+    "Claude Code",
+    "sonnet",
+    new Date(2026, 11, 10),
+    "run-logs/targeted-prompt.jsonl",
+    {
+      kind: "prompt",
+      runId: "tr-prompt01",
+      promptText: "Compare all methods across the uploaded papers",
+      outputManifestPath: "work/targeted-runs/tr-prompt01/output-cards.json",
+    },
+  );
+  assert.match(promptInstruction, /broad or multi-part/i);
+  assert.match(promptInstruction, /fan out parallel subagents/i);
+  assert.match(promptInstruction, /keep narrow single-fact prompts direct/i);
+  assert.doesNotMatch(promptInstruction, forbiddenToolNames);
+
+  const webSearchInstruction = createTargetedRunInstruction(
+    "Antigravity",
+    "gemini-4-neon",
+    new Date(2026, 11, 10),
+    "run-logs/targeted-web.jsonl",
+    {
+      kind: "web-search",
+      runId: "tr-web01",
+      query: "CRISPR base editing benchmarks",
+      outputManifestPath: "work/targeted-runs/tr-web01/output-cards.json",
+    },
+  );
+  assert.match(webSearchInstruction, /multiple topics, venues/i);
+  assert.match(webSearchInstruction, /fan out parallel subagents/i);
+  assert.doesNotMatch(webSearchInstruction, forbiddenToolNames);
 });
