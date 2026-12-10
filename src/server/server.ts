@@ -38,7 +38,7 @@ import {
 } from "../shared/api.ts";
 import { AnalysisAlreadyRunning, AnalysisController } from "./analysis-controller.ts";
 import { BoardNotFound, BoardStore, InvalidBoardRequest, isAgentProgramChoice, readAgentProgramChoice } from "./board-store.ts";
-import { addCardBridge, addFigureScript, CARD_CONTENT_SECURITY_POLICY } from "./card-page.ts";
+import { addCardBridge, addFigureScript, CARD_CONTENT_SECURITY_POLICY, loadCardFontStyle } from "./card-page.ts";
 import { ExportAbortedError, exportPinnedCards, InvalidExportRequest, validateExportDestinationFolder } from "./export-pinned.ts";
 import { writeLineOfOrigin } from "./line-of-origin.ts";
 import { DEFAULT_PAPER_DOWNLOAD, downloadSuggestedPaper, type PaperDownloadOptions } from "./paper-download.ts";
@@ -157,6 +157,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
   );
   const settings = new SettingsStore(options.settingsFile);
   await store.removeUnfinishedSourceCopies();
+  const cardFontStyle = await loadCardFontStyle(options.rendererFolder);
   const python = new BoardPythonManager(options.uvSetup);
   await python.clearStaleActiveGuards();
   let analyses!: AnalysisController;
@@ -696,7 +697,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         "X-Content-Type-Options": "nosniff",
         "Cache-Control": "no-store",
       });
-      response.end(addCardBridge(isComputed ? addFigureScript(cardHtml) : cardHtml));
+      response.end(addCardBridge(isComputed ? addFigureScript(cardHtml) : cardHtml, cardFontStyle));
       return;
     }
     if (parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "record") {

@@ -2,12 +2,25 @@
 // and card-checker validation across both user cards and agent/computed cards.
 
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { parse, type DefaultTreeAdapterTypes } from "parse5";
+import { FakeAgentProgram } from "../src/agent-programs/fake-agent-program.ts";
 import { findCardProblem, inspectCardHtml, type CardContext } from "../src/server/card-checker.ts";
-import { addCardBridge } from "../src/server/card-page.ts";
+import { addCardBridge, CARD_CONTENT_SECURITY_POLICY, loadCardFontStyle } from "../src/server/card-page.ts";
 import { buildStyledSvg, CARD_STYLE, LEGACY_CARD_STYLES, WONG_PALETTE } from "../src/server/figure-style.ts";
+import { pinUvDownload } from "../src/server/python-environment.ts";
+import { startServer } from "../src/server/server.ts";
 import { InvalidUserCardRequest, stripCssComments, validateAndNormalizeSvg } from "../src/server/user-card.ts";
+
+const execFileAsync = promisify(execFile);
+const DIST_RENDERER_FOLDER = fileURLToPath(new URL("../dist/renderer", import.meta.url));
+const STAND_IN_UV_FOLDER = fileURLToPath(new URL("stand-in-uv", import.meta.url));
 
 const PNG_DATA_URL =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
@@ -104,6 +117,157 @@ describe("card-page parse5-based addCardBridge and upgradeLegacyCardStyle", () =
     assert.ok(upgradedUserCss.includes("14.5px/1.52"), "upgraded user card must receive updated CARD_STYLE typography");
     assert.ok(upgradedUserCss.includes("font-size: 16px"), "upgraded user card must receive updated h1 size");
     assert.ok(upgradedUserCss.includes("h1, p { overflow-wrap: anywhere; }"), "upgraded user card must keep user-card layout rules");
+  });
+
+  test("loadCardFontStyle resolves bundled Inter Variable from rendererFolder/assets first and falls back to node_modules", async () => {
+    assert.match(CARD_CONTENT_SECURITY_POLICY, /\bfont-src data:/);
+    assert.match(CARD_CONTENT_SECURITY_POLICY, /\bdefault-src 'none'/);
+
+    // Packaged Electron simulation: custom rendererFolder with hashed woff2 under assets/ and no node_modules nearby.
+    const packagedRoot = await mkdtemp(path.join(tmpdir(), "deep-dive-card-font-pkg-"));
+    try {
+      const fakeRenderer = path.join(packagedRoot, "dist", "renderer");
+      const fakeAssets = path.join(fakeRenderer, "assets");
+      await mkdir(fakeAssets, { recursive: true });
+      const sentinelBytes = Buffer.from("wOF2-sentinel-packaged-font");
+      await writeFile(path.join(fakeAssets, "inter-latin-wght-normal-TEST1234.woff2"), sentinelBytes);
+
+      const packagedStyle = await loadCardFontStyle(fakeRenderer);
+      assert.match(packagedStyle, /^<style data-deep-dive-font="inter-variable">@font-face \{/);
+      assert.ok(packagedStyle.includes('font-family: "Inter Variable"'));
+      assert.ok(packagedStyle.includes(`src: url("data:font/woff2;base64,${sentinelBytes.toString("base64")}") format("woff2")`));
+
+      // Fallback simulation: rendererFolder with no assets/ resolves real bundled Inter Variable bytes.
+      const emptyRenderer = path.join(packagedRoot, "empty-renderer");
+      await mkdir(emptyRenderer, { recursive: true });
+      const fallbackStyle = await loadCardFontStyle(emptyRenderer);
+      assert.match(fallbackStyle, /@font-face \{[^}]*font-family: "Inter Variable"[^}]*data:font\/woff2;base64,[A-Za-z0-9+/=]+/);
+      // Real woff2 starts with ASCII "wOF2" -> base64 "d09GMg".
+      assert.ok(fallbackStyle.includes("data:font/woff2;base64,d09GMg"), "expected real WOFF2 header bytes");
+
+      const bridged = addCardBridge(`<!doctype html><!-- <head> --><html><head><style>${CARD_STYLE}</style></head><body><h1>Hi</h1></body></html>`, packagedStyle);
+      const doc = parse(bridged);
+      const styles = collectTags(doc, "style");
+      assert.equal(styles.length, 2);
+      assert.equal(styles[0]!.attrs.find((a) => a.name === "data-deep-dive-font")?.value, "inter-variable");
+      assert.equal(readText(styles[1]!), CARD_STYLE);
+      assert.ok(bridged.includes("<!-- <head> -->"));
+    } finally {
+      await rm(packagedRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("served card HTML injects bundled Inter Variable @font-face and loads it inside sandboxed card iframes without modifying stored HTML", async () => {
+    const workDir = await mkdtemp(path.join(tmpdir(), "deep-dive-card-font-srv-"));
+    const boardsFolder = path.join(workDir, "boards");
+    const dataFolder = path.join(workDir, "data");
+    const sourceCsv = path.join(workDir, "data.csv");
+    await mkdir(boardsFolder, { recursive: true });
+    await writeFile(sourceCsv, "x,y\n1,2\n");
+
+    const svg = buildStyledSvg(1, 200, "Font test figure", `<text x="20" y="40">Plot label</text>`);
+    const cardHtmlOnDisk = `<!doctype html><html><head><meta charset="utf-8"><meta name="card-width" content="1"><style>${CARD_STYLE}</style></head><body><div class="figure">${svg}</div><h1>Card heading</h1><p>Card body text.</p></body></html>`;
+    const fakeAgent = new FakeAgentProgram([
+      {
+        id: "font-card",
+        html: cardHtmlOnDisk,
+        record: {
+          kind: "computed",
+          agentProgram: "fake agent program",
+          model: "fake-model",
+          date: "2026-12-10",
+          code: "print('ok')",
+          inputFiles: ["data.csv"],
+          packageVersions: { python: "3.13.0" },
+          followUpQuestion: "Next?",
+        },
+      },
+    ]);
+
+    const server = await startServer({
+      boardsFolder,
+      settingsFile: path.join(dataFolder, "settings.json"),
+      rendererFolder: DIST_RENDERER_FOLDER,
+      agentPrograms: [fakeAgent],
+      cardCheckIntervalMs: 25,
+      openSourcePage: async () => {},
+      openExternalLink: async () => {},
+      openSignInLink: async () => {},
+      uvSetup: { uvFolders: [STAND_IN_UV_FOLDER], dataFolder, uvDownload: pinUvDownload() },
+    });
+
+    try {
+      const createResp = await fetch(`${server.url}api/boards`, {
+        method: "POST",
+        headers: server.authHeaders,
+        body: JSON.stringify({ name: "Font Board", sourcePaths: [sourceCsv], interestLine: "" }),
+      });
+      assert.equal(createResp.status, 201);
+      const created = (await createResp.json()) as { id: string };
+
+      // Wait until the card is ready.
+      for (let attempt = 0; attempt < 80; attempt++) {
+        const boardResp = await fetch(`${server.url}api/boards/${encodeURIComponent(created.id)}`, { headers: server.authHeaders });
+        const board = (await boardResp.json()) as { run: unknown; cards: { id: string }[] };
+        if (board.run === null && board.cards.some((c) => c.id === "font-card")) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      // Stored card HTML on disk must remain untouched (no injected @font-face data URI).
+      const storedHtml = await readFile(path.join(boardsFolder, created.id, "cards", "font-card.html"), "utf8");
+      assert.equal(storedHtml, cardHtmlOnDisk);
+      assert.doesNotMatch(storedHtml, /data:font\/woff2/);
+
+      // Served card HTML must include the injected Inter Variable @font-face rule and keep the strict CSP.
+      const cardResp = await fetch(`${server.url}api/boards/${encodeURIComponent(created.id)}/cards/font-card`, {
+        headers: server.authHeaders,
+      });
+      assert.equal(cardResp.status, 200);
+      assert.equal(cardResp.headers.get("content-security-policy"), CARD_CONTENT_SECURITY_POLICY);
+      const servedHtml = await cardResp.text();
+      assert.match(servedHtml, /<style data-deep-dive-font="inter-variable">@font-face \{[^}]*font-family: "Inter Variable"[^}]*src: url\("data:font\/woff2;base64,d09GMg[^"]+"\) format\("woff2"\); \}<\/style>/);
+
+      // Verify inside a real headless Chromium sandboxed iframe when Playwright is available.
+      const hasPlaywright = await execFileAsync("python3", ["-c", "import playwright.sync_api"], { timeout: 10_000 })
+        .then(() => true)
+        .catch(() => false);
+      if (hasPlaywright) {
+        const pyCheck = `
+import sys
+from playwright.sync_api import sync_playwright
+
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True)
+    page = browser.new_page(viewport={"width": 1280, "height": 800})
+    page.goto(sys.argv[1], wait_until="domcontentloaded")
+    page.get_by_role("button", name="Font Board").click()
+    frame = page.frame_locator('.card[data-card-id="font-card"] iframe')
+    frame.locator("h1").wait_for(state="visible")
+    info = frame.locator("body").evaluate("""async (body) => {
+      await document.fonts.ready;
+      const faces = [...document.fonts].map((f) => ({ family: f.family, status: f.status }));
+      const svg = body.querySelector(".figure svg");
+      return {
+        origin: window.origin,
+        loadedInter: faces.some((f) => f.family.replace(/['"]/g, "") === "Inter Variable" && f.status === "loaded"),
+        checkInter: document.fonts.check('14.5px "Inter Variable"'),
+        bodyFont: getComputedStyle(body).fontFamily,
+        svgFont: svg ? getComputedStyle(svg).fontFamily : "",
+      };
+    }""")
+    assert info["origin"] == "null", f"Card iframe must stay sandboxed with opaque origin: {info}"
+    assert info["loadedInter"], f"Inter Variable failed to load inside sandboxed card iframe: {info}"
+    assert info["checkInter"], f"document.fonts.check failed for Inter Variable: {info}"
+    assert "Inter Variable" in info["bodyFont"], info
+    assert "Arial" in info["svgFont"], info
+    browser.close()
+`;
+        await execFileAsync("python3", ["-c", pyCheck, server.launchUrl], { timeout: 30_000 });
+      }
+    } finally {
+      await server.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
   });
 });
 

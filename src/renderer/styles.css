@@ -1949,10 +1949,6 @@ button svg {
   color: var(--text);
 }
 
-.provider-logo--antigravity {
-  color: #5b87bf;
-}
-
 .provider-logo--default {
   color: var(--muted);
 }
