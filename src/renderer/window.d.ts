@@ -5,6 +5,10 @@ interface Window {
     pathForFile(file: File): string;
     /** Opens the file chooser; resolves with the chosen file paths, none when the user cancels. */
     chooseFiles(): Promise<string[]>;
+    /** Opens a native directory chooser for exporting pinned cards; resolves with the chosen path or null. */
+    chooseExportFolder?(): Promise<string | null>;
+    /** Opens an exported repository directory in the OS file manager. */
+    openExportFolder?(folderPath: string): Promise<void>;
   };
 }
 

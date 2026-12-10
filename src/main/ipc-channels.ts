@@ -2,3 +2,9 @@
 
 /** Opens the file chooser and answers with the paths of the chosen files, none when the user cancels. */
 export const CHOOSE_FILES_CHANNEL = "choose-files";
+
+/** Opens a directory chooser for exporting pinned cards and answers with the chosen folder path, or null when cancelled. */
+export const CHOOSE_EXPORT_FOLDER_CHANNEL = "choose-export-folder";
+
+/** Opens a previously exported folder in the OS file manager; strictly limited to folders created by the server in this session. */
+export const OPEN_EXPORT_FOLDER_CHANNEL = "open-export-folder";

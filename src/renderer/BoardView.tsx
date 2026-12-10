@@ -1,4 +1,4 @@
-import { FileUp, Plus, SquarePlus } from "lucide-react";
+import { FileUp, FolderOutput, Plus, SquarePlus } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import { createPortal } from "react-dom";
 import { CARD_DRAG_MESSAGE, type BoardReport, type CardAction, type Theme } from "../shared/api.ts";
@@ -15,6 +15,7 @@ import {
 import { calculateCardRows, CardFrame, DEFAULT_CARD_HEIGHT, GRID_GAP, GRID_ROW_HEIGHT } from "./CardFrame.tsx";
 import { readDroppedFiles } from "./dropped-files.ts";
 import { EnlargedCardDetails } from "./EnlargedCardDetails.tsx";
+import { ExportPinnedModal } from "./ExportPinnedModal.tsx";
 import { MessageButton } from "./MessageButton.tsx";
 import { applyOptimisticBoardState, type PendingCardAction, type PendingPromptState } from "./optimistic-board.ts";
 import { PromptBox } from "./PromptBox.tsx";
@@ -48,6 +49,10 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
   const isAddCardOpenRef = useRef(false);
   isAddCardOpenRef.current = isAddCardOpen;
   const addPanelButtonRef = useRef<HTMLButtonElement>(null);
+  const [isExportModalOpen, setIsExportModalOpen] = useState(false);
+  const isExportModalOpenRef = useRef(false);
+  isExportModalOpenRef.current = isExportModalOpen;
+  const exportPinnedButtonRef = useRef<HTMLButtonElement>(null);
   // The cards that kept taking the keyboard focus, while the board is open; their frames are removed from the page.
   const [stoppedCardIds, setStoppedCardIds] = useState<ReadonlySet<string>>(new Set());
   const [columns, setColumns] = useState<BoardColumns>(() => countBoardColumns(window.innerWidth));
@@ -70,6 +75,7 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
     setActionError(undefined);
     setEnlargedCardId(undefined);
     setIsAddCardOpen(false);
+    setIsExportModalOpen(false);
     setStoppedCardIds(new Set());
     setCardHeights(new Map());
     setHighlightedCardId(undefined);
@@ -181,6 +187,15 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
     });
   }, []);
 
+  const handleCloseExportModal = useCallback(() => {
+    setIsExportModalOpen(false);
+    queueMicrotask(() => {
+      if (exportPinnedButtonRef.current?.isConnected && !exportPinnedButtonRef.current.disabled) {
+        exportPinnedButtonRef.current.focus({ preventScroll: true });
+      }
+    });
+  }, []);
+
   const handleShowAgain = useCallback((cardId: string) => {
     setStoppedCardIds((current) => {
       if (!current.has(cardId)) return current;
@@ -210,11 +225,11 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
   useEffect(() => {
     // Once the frames let drags through, a drag held still over a card may bring the window a dragover without a dragenter.
     const onDragEnterOrOver = (event: globalThis.DragEvent) => {
-      if (isAddCardOpenRef.current) return;
+      if (isAddCardOpenRef.current || isExportModalOpenRef.current) return;
       if (event.dataTransfer?.types.includes("Files")) setIsDragOver(true);
     };
     const onMessage = (event: MessageEvent) => {
-      if (isAddCardOpenRef.current) return;
+      if (isAddCardOpenRef.current || isExportModalOpenRef.current) return;
       const frames = [...(boardElement.current?.querySelectorAll("iframe") ?? [])];
       if (event.data?.type === CARD_DRAG_MESSAGE && frames.some((frame) => frame.contentWindow === event.source)) {
         setAreFramesLettingDragsThrough(true);
@@ -315,6 +330,7 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
   // The cards stay in the page in the order of their ids, because a frame that moves in the page
   // loads its card again; each card takes its place on the board from pinboard packing.
   const orderedCards = board?.cards ?? [];
+  const pinnedCount = orderedCards.filter((card) => card.pinned).length;
   const activeAnalysisCards = orderedCards.filter(
     (card) => card.suggestion?.kind === "analysis" && (card.suggestion.analysis.status === "running" || card.suggestion.analysis.status === "waiting"),
   );
@@ -420,10 +436,31 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
             )}
             <RunBar board={board} isPendingStart={isPendingPromptStart} />
             <button
+              ref={exportPinnedButtonRef}
+              className="export-pinned-button"
+              onClick={() => {
+                setEnlargedCardId(undefined);
+                setIsAddCardOpen(false);
+                setIsExportModalOpen(true);
+              }}
+              disabled={pinnedCount === 0}
+              aria-label={pinnedCount > 0 ? `Export pinned (${pinnedCount})` : "Export pinned"}
+              title={
+                pinnedCount === 0
+                  ? "Pin at least one card to export"
+                  : `Export ${pinnedCount} pinned ${pinnedCount === 1 ? "card" : "cards"} into a reproducible repository`
+              }
+            >
+              <FolderOutput size={14} strokeWidth={1.85} aria-hidden="true" />
+              <span>Export pinned</span>
+              {pinnedCount > 0 && <span className="export-pinned-count">{pinnedCount}</span>}
+            </button>
+            <button
               ref={addPanelButtonRef}
               className="add-panel-button"
               onClick={() => {
                 setEnlargedCardId(undefined);
+                setIsExportModalOpen(false);
                 setIsAddCardOpen(true);
               }}
               aria-label="Add panel"
@@ -440,6 +477,9 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
         )}
       {board !== undefined && isAddCardOpen && (
         <AddCardModal boardId={boardId} onClose={handleCloseAddCard} onCreated={setServerBoard} />
+      )}
+      {board !== undefined && isExportModalOpen && (
+        <ExportPinnedModal board={board} pinnedCount={pinnedCount} onClose={handleCloseExportModal} />
       )}
       {board !== undefined && <PromptBox board={board} onBoardSaved={setServerBoard} onSendPrompt={handleSendPrompt} />}
     </div>

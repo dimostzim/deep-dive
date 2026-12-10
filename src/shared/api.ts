@@ -50,6 +50,44 @@ export interface CreateUserCardRequest {
   image?: CreateUserCardImage;
 }
 
+export interface ExportPinnedRequest {
+  destinationFolder: string;
+  title?: string;
+  notes?: string;
+  initGit?: boolean;
+  synthesizeReport?: boolean;
+}
+
+export interface ExportPackageConflict {
+  packageName: string;
+  versions: { cardId: string; version: string }[];
+}
+
+export interface ExportSkippedPackage {
+  cardId: string;
+  name: string;
+  version: string;
+  reason: string;
+}
+
+export interface ExportPinnedResponse {
+  exportFolder: string;
+  reportPath: string;
+  readmePath: string;
+  manifestPath: string;
+  pinnedCount: number;
+  sourcesCount: number;
+  scriptsCount: number;
+  figuresCount: number;
+  gitInitialized: boolean;
+  gitWarning?: string;
+  reportSynthesized: boolean;
+  synthesisWarning?: string;
+  packageConflicts: ExportPackageConflict[];
+  skippedPackages: ExportSkippedPackage[];
+  warnings: string[];
+}
+
 /** Number of board columns a card spans (25%, 50%, 75% or 100% on a 4-column desktop board). */
 export const CARD_WIDTHS = [1, 2, 3, 4] as const;
 export type CardWidth = (typeof CARD_WIDTHS)[number];

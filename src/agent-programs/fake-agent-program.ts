@@ -19,10 +19,12 @@ import {
   UNREAD_SOURCES_FILE,
   verifyConfinedPath,
   WORK_FOLDER,
+  writeConfinedFile,
   type FailedAnalysis,
   type UnreadSource,
 } from "../server/board-store.ts";
 import { buildStyledSvg, CARD_STYLE, WONG_PALETTE } from "../server/figure-style.ts";
+import { EXPORT_REPORT_FILE, EXPORT_REPORT_INSTRUCTION_HEADER, type ExportReportInstructionOptions } from "../server/run-instruction.ts";
 import { isPdfFileName, type CardRecord } from "../shared/card-record.ts";
 import type { AgentModel, AgentProgram, AgentRun, ModelChoice, RunRequest } from "./agent-program.ts";
 
@@ -54,6 +56,8 @@ export class FakeAgentProgram implements AgentProgram {
   failedAnalyses: FailedAnalysis[] = [];
   /** Computed cards written when a background analysis finishes for the keyed suggestion card id (`null` skips making a card). */
   analysisCards: Record<string, FakeCard | null>;
+  /** Optional custom Markdown (or callback) used when an export requests narrative report synthesis. */
+  synthesizeExportReport?: (request: RunRequest) => Promise<string | undefined>;
   readonly pause: FakePause;
 
   /** `name`: another name lets a test have two agent programs. */
@@ -92,6 +96,17 @@ export class FakeAgentProgram implements AgentProgram {
       return !stopped;
     };
     const done = (async () => {
+      if (request.instruction.startsWith(EXPORT_REPORT_INSTRUCTION_HEADER)) {
+        reportProgress("Synthesizing export narrative report");
+        if (!(await pauseUntilStopped())) return;
+        const markdown =
+          this.synthesizeExportReport !== undefined
+            ? await this.synthesizeExportReport(request)
+            : buildFakeExportReport(request.instruction);
+        if (stopped || markdown === undefined) return;
+        await writeConfinedFile(request.boardFolder, [WORK_FOLDER], EXPORT_REPORT_FILE, markdown);
+        return;
+      }
       await rewriteInterestProfile(request.boardFolder, reportProgress);
       if (unreadSources.length > 0) {
         await writeFile(path.join(request.boardFolder, UNREAD_SOURCES_FILE), JSON.stringify(unreadSources, null, 2) + "\n");
@@ -210,6 +225,47 @@ export class FakeAgentProgram implements AgentProgram {
       },
     };
   }
+}
+
+/** Synthesizes a deterministic narrative Markdown report from the JSON context in an export report instruction. */
+function buildFakeExportReport(instruction: string): string {
+  const match = /```json\n([\s\S]*?)\n```/.exec(instruction);
+  let parsed: Partial<ExportReportInstructionOptions> | undefined;
+  if (match?.[1] !== undefined) {
+    try {
+      parsed = JSON.parse(match[1]) as Partial<ExportReportInstructionOptions>;
+    } catch {
+      parsed = undefined;
+    }
+  }
+  const reportTitle = typeof parsed?.reportTitle === "string" && parsed.reportTitle.trim() !== "" ? parsed.reportTitle.trim() : "Pinned Cards Report";
+  const cards = Array.isArray(parsed?.pinnedCards) ? parsed.pinnedCards : [];
+  const findings =
+    cards.length === 0
+      ? "- No pinned cards were provided for synthesis."
+      : cards
+          .map((card) => {
+            const detail = card.summary.trim() !== "" ? card.summary.trim() : card.lineOfOrigin;
+            const figureRef = card.figures[0] !== undefined ? ` (see \`${card.figures[0]}\`)` : "";
+            return `- **${card.title}** (\`${card.id}\`, ${card.kind}): ${detail}${figureRef}`;
+          })
+          .join("\n");
+  const notesLine =
+    typeof parsed?.notes === "string" && parsed.notes.trim() !== ""
+      ? `\n\nContext from user notes: ${parsed.notes.trim()}`
+      : "";
+  return `## Executive Summary
+
+This narrative synthesizes ${cards.length} pinned ${cards.length === 1 ? "card" : "cards"} from **${reportTitle}**.${notesLine}
+
+## Key Findings
+
+${findings}
+
+## Connections and Limitations
+
+Findings are grounded strictly in the pinned cards and their referenced source files. See the provenance appendix below for complete card details, scripts, and package versions.
+`;
 }
 
 /** Asks the app to bring the removed cards back, writing the file under a temporary name first, as the run instruction asks. */

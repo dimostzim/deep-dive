@@ -1,7 +1,7 @@
 // The built-in local server. The window sends the user's actions here and reads boards from here;
 // the board folders hold all board state.
 
-import { lstat, readFile } from "node:fs/promises";
+import { lstat, readFile, rm } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
@@ -25,6 +25,7 @@ import {
   type CreateBoardRequest,
   type CreateUserCardImage,
   type CreateUserCardRequest,
+  type ExportPinnedRequest,
   type InterestProfileRequest,
   type PromptRequest,
   type StartAgentProgramSetupRequest,
@@ -33,6 +34,7 @@ import {
 import { AnalysisAlreadyRunning, AnalysisController } from "./analysis-controller.ts";
 import { BoardNotFound, BoardStore, InvalidBoardRequest, isAgentProgramChoice, readAgentProgramChoice } from "./board-store.ts";
 import { addCardBridge, addFigureScript, CARD_CONTENT_SECURITY_POLICY } from "./card-page.ts";
+import { ExportAbortedError, exportPinnedCards, InvalidExportRequest } from "./export-pinned.ts";
 import { writeLineOfOrigin } from "./line-of-origin.ts";
 import { DEFAULT_PAPER_DOWNLOAD, downloadSuggestedPaper, type PaperDownloadOptions } from "./paper-download.ts";
 import {
@@ -66,6 +68,8 @@ export interface ServerOptions {
   paperDownload?: PaperDownloadOptions;
   /** Grace period for a picker setup operation to attach its SSE stream before being cancelled. */
   setupAttachGraceMs?: number;
+  /** Called with the canonical path of each export folder created by POST /api/boards/:boardId/export-pinned. */
+  onExportCreated?(exportFolder: string): void;
   /** Where uv is found or put, and the data folder that holds the package cache folder, shared by all boards. */
   uvSetup: UvSetup;
 }
@@ -300,6 +304,50 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       await store.boardFolder(boardId);
       await analyses.stopAnalysis(boardId, cardId);
       return sendJson(response, await readBoard(boardId));
+    }
+    // Export all pinned cards into a self-contained reproducible repository and scientific report.
+    if (parts.length === 4 && item === "export-pinned" && method === "POST") {
+      if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
+      const exportRequest = parseExportPinnedRequest(await readJsonBody(request));
+      const boardFolder = await store.boardFolder(boardId);
+      const boardReport = await readBoard(boardId);
+      const clientDisconnected = new AbortController();
+      const onResponseClose = () => {
+        if (!response.writableEnded) clientDisconnected.abort();
+      };
+      response.on("close", onResponseClose);
+      if (response.destroyed || response.closed) clientDisconnected.abort();
+      try {
+        const signal = AbortSignal.any([closingController.signal, clientDisconnected.signal]);
+        let result;
+        try {
+          result = await exportPinnedCards({
+            boardId,
+            boardFolder,
+            boardReport,
+            appDataFolder: options.uvSetup.dataFolder,
+            request: exportRequest,
+            signal,
+            synthesizeNarrative: (instruction, pinnedCardIds) =>
+              runs.runExportReportSynthesis(boardId, boardFolder, pinnedCardIds, instruction, signal),
+          });
+        } catch (error) {
+          if (error instanceof ExportAbortedError) {
+            if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
+            return;
+          }
+          throw error;
+        }
+        if (closingController.signal.aborted || clientDisconnected.signal.aborted) {
+          await rm(result.exportFolder, { recursive: true, force: true }).catch(() => {});
+          if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
+          return;
+        }
+        options.onExportCreated?.(result.exportFolder);
+        return sendJson(response, result, 201);
+      } finally {
+        response.off("close", onResponseClose);
+      }
     }
     // Sources dropped on the board or chosen with "+": they start a run, or one more run when a run is going.
     if (parts.length === 4 && item === "sources" && method === "POST") {
@@ -652,6 +700,35 @@ function parseAgentProgramChoice(body: unknown, agentPrograms: AgentProgram[]): 
   return body;
 }
 
+function parseExportPinnedRequest(body: unknown): ExportPinnedRequest {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    throw new RequestError(400, "Exporting pinned cards needs a JSON object with a destinationFolder.");
+  }
+  const request = body as Record<string, unknown>;
+  if (typeof request.destinationFolder !== "string" || request.destinationFolder.trim() === "") {
+    throw new RequestError(400, "Choose a destination folder for the export.");
+  }
+  if (request.title !== undefined && typeof request.title !== "string") {
+    throw new RequestError(400, "The report title must be text.");
+  }
+  if (request.notes !== undefined && typeof request.notes !== "string") {
+    throw new RequestError(400, "Research notes must be text.");
+  }
+  if (request.initGit !== undefined && typeof request.initGit !== "boolean") {
+    throw new RequestError(400, "initGit must be true or false.");
+  }
+  if (request.synthesizeReport !== undefined && typeof request.synthesizeReport !== "boolean") {
+    throw new RequestError(400, "synthesizeReport must be true or false.");
+  }
+  return {
+    destinationFolder: request.destinationFolder,
+    ...(request.title === undefined ? {} : { title: request.title }),
+    ...(request.notes === undefined ? {} : { notes: request.notes }),
+    ...(request.initGit === undefined ? {} : { initGit: request.initGit }),
+    ...(request.synthesizeReport === undefined ? {} : { synthesizeReport: request.synthesizeReport }),
+  };
+}
+
 function parseInterestProfileRequest(body: unknown): InterestProfileRequest {
   const text = (body as Partial<InterestProfileRequest> | null)?.text;
   if (typeof text !== "string") throw new RequestError(400, "An interest profile needs text.");
@@ -660,7 +737,15 @@ function parseInterestProfileRequest(body: unknown): InterestProfileRequest {
 
 function errorStatus(error: unknown): number {
   if (error instanceof RequestError) return error.status;
-  if (error instanceof InvalidBoardRequest || error instanceof InvalidUserCardRequest || error instanceof InvalidSettings || error instanceof SetupBadRequest) return 400;
+  if (
+    error instanceof InvalidBoardRequest ||
+    error instanceof InvalidUserCardRequest ||
+    error instanceof InvalidExportRequest ||
+    error instanceof InvalidSettings ||
+    error instanceof SetupBadRequest
+  ) {
+    return 400;
+  }
   if (error instanceof BoardNotFound || error instanceof SetupNotFound) return 404;
   if (error instanceof RunAlreadyGoing || error instanceof AnalysisAlreadyRunning || error instanceof SetupConflict) return 409;
   return 500;

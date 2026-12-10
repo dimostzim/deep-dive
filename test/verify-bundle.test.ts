@@ -12,7 +12,9 @@ describe("verify-bundle", () => {
       electron.contextBridge.exposeInMainWorld("deepDive", {
         platform: process.platform,
         pathForFile: function () { return ""; },
-        chooseFiles: function () { return electron.ipcRenderer.invoke("choose-files"); }
+        chooseFiles: function () { return electron.ipcRenderer.invoke("choose-files"); },
+        chooseExportFolder: function () { return electron.ipcRenderer.invoke("choose-export-folder"); },
+        openExportFolder: function (folderPath) { return electron.ipcRenderer.invoke("open-export-folder", folderPath); }
       });
     `;
     assert.doesNotThrow(() => verifyPreloadBundle(validPreload));
@@ -21,7 +23,13 @@ describe("verify-bundle", () => {
   it("rejects unintended bare imports and dynamic requires in preload", () => {
     const badBareImport = `
       var fs = require("node:fs");
-      require("electron").contextBridge.exposeInMainWorld("deepDive", { platform: "darwin", pathForFile: () => "", chooseFiles: () => Promise.resolve([]) });
+      require("electron").contextBridge.exposeInMainWorld("deepDive", {
+        platform: "darwin",
+        pathForFile: () => "",
+        chooseFiles: () => Promise.resolve([]),
+        chooseExportFolder: () => Promise.resolve(null),
+        openExportFolder: () => Promise.resolve()
+      });
     `;
     assert.throws(() => verifyPreloadBundle(badBareImport), /unsupported sandbox imports: node:fs/);
 

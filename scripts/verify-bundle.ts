@@ -19,7 +19,7 @@ const REQUIRED_DIST_FILES = [
   "renderer/app.css",
 ] as const;
 
-const EXPECTED_PRELOAD_FUNCTIONS = ["pathForFile", "chooseFiles"] as const;
+const EXPECTED_PRELOAD_FUNCTIONS = ["pathForFile", "chooseFiles", "chooseExportFolder", "openExportFolder"] as const;
 const PRELOAD_EXECUTION_TIMEOUT_MS = 1_000;
 
 interface AstNode {

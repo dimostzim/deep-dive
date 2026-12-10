@@ -1,12 +1,20 @@
 // Starts and stops runs of the agent program on boards, keeps what each run reports, and tells
 // listeners when a board changes.
 
+import { randomBytes } from "node:crypto";
+import { constants } from "node:fs";
+import { lstat, mkdir, open, realpath, rm, unlink } from "node:fs/promises";
 import { EventEmitter } from "node:events";
 import path from "node:path";
 import { RunCutShort, type AgentModel, type AgentProgram, type AgentRun } from "../agent-programs/agent-program.ts";
 import { FIRST_PROGRESS, type AgentProgramChoice, type RunReport } from "../shared/api.ts";
 import {
+  CARDS_FOLDER,
   createRunLog,
+  ensureConfinedFolder,
+  INTEREST_PROFILE_FILE,
+  isValidCardId,
+  NotARealFolder,
   readBoardAtRunStart,
   readLastFinishedRun,
   readAgentProgramChoice,
@@ -15,9 +23,12 @@ import {
   removeCardsToBringBack,
   removeEndOfRunMessage,
   removeUnreadSources,
+  RUN_LOGS_FOLDER,
   type BoardAtRunStart,
   type BoardStore,
+  verifyConfinedPath,
   watchRunFiles,
+  WORK_FOLDER,
   writeCardsBeforeRun,
   writeEndOfRunMessage,
   writeLastFinishedRun,
@@ -28,11 +39,18 @@ import {
   PYTHON_VERSION,
   type UvSetup,
 } from "./python-environment.ts";
-import { createRunInstruction } from "./run-instruction.ts";
+import { createRunInstruction, EXPORT_REPORT_FILE, EXPORT_REPORT_WORK_PATH } from "./run-instruction.ts";
 
 export const BOARD_CHANGED = "board-changed";
 
 export class RunAlreadyGoing extends Error {}
+export class ExportSynthesisSecurityError extends Error {}
+
+const MAX_EXPORT_REPORT_BYTES = 2 * 1024 * 1024;
+
+export type ExportSynthesisResult =
+  | { ok: true; markdown: string }
+  | { ok: false; reason: string };
 
 interface BoardRun {
   report: RunReport;
@@ -77,6 +95,7 @@ export class RunController {
    */
   readonly events = new EventEmitter();
   private readonly runs = new Map<string, BoardRun>();
+  private readonly exportSyntheses = new Map<string, { stop(): Promise<void> }>();
   /** Set once the runs are being stopped for good; no run starts after that. */
   private isClosing = false;
 
@@ -263,8 +282,121 @@ export class RunController {
   /** Stops every run that is going, closes all warm provider sessions, and waits until each has ended; no run starts from now on. */
   async stopRuns(): Promise<void> {
     this.isClosing = true;
-    await Promise.all([...this.runs.values()].map(stopBoardRun));
+    await Promise.all([
+      ...[...this.runs.values()].map(stopBoardRun),
+      ...[...this.exportSyntheses.values()].map((synthesis) => synthesis.stop()),
+    ]);
     await Promise.allSettled(this.agentPrograms.map((agentProgram) => agentProgram.close?.()));
+  }
+
+  /**
+   * Runs the board's active agent program inside an isolated ephemeral sandbox folder under
+   * `<boardFolder>/work/export-synthesis-<randomHex>` containing copies of only the pinned cards and
+   * `interest-profile.md`. Because the OS write sandbox is scoped to that ephemeral directory, the agent
+   * cannot modify any live board file and live board runs/prompts/sources/analyses are never blocked.
+   */
+  async runExportReportSynthesis(
+    boardId: string,
+    boardFolder: string,
+    pinnedCardIds: readonly string[],
+    instruction: string,
+    signal?: AbortSignal,
+  ): Promise<ExportSynthesisResult> {
+    if (this.isClosing) throw new Error("The server is closing.");
+    if (this.exportSyntheses.has(boardId)) {
+      throw new RunAlreadyGoing("An export narrative synthesis is already running for this board.");
+    }
+    const stopping = new AbortController();
+    let isStopped = false;
+    let activeAgentRun: AgentRun | undefined;
+    let activeAgentProgram: AgentProgram | undefined;
+    let ephemeralFolder: string | undefined;
+    let endedResolve!: () => void;
+    const ended = new Promise<void>((resolve) => {
+      endedResolve = resolve;
+    });
+    const stop = async (): Promise<void> => {
+      isStopped = true;
+      stopping.abort();
+      await activeAgentRun?.stop().catch(() => {});
+      await ended;
+    };
+    const onExternalAbort = () => {
+      void stop();
+    };
+    if (signal?.aborted) return { ok: false, reason: "Export narrative synthesis was cancelled." };
+    signal?.addEventListener("abort", onExternalAbort, { once: true });
+    this.exportSyntheses.set(boardId, { stop });
+
+    try {
+      const choice = await readAgentProgramChoice(boardFolder, this.store.defaultAgentProgramChoice);
+      const { agentProgram: name, model, effort } = choice;
+      const agentProgram = this.agentPrograms.find((candidate) => candidate.name === name);
+      if (agentProgram === undefined) {
+        return { ok: false, reason: `The board chose "${name}", which this app does not run.` };
+      }
+      activeAgentProgram = agentProgram;
+      let models: AgentModel[];
+      try {
+        models = await agentProgram.listModels();
+      } catch (error) {
+        return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+      }
+      const problem = findModelChoiceProblem(choice, models);
+      if (problem !== undefined) return { ok: false, reason: problem };
+      if (isStopped) return { ok: false, reason: "Export narrative synthesis was cancelled." };
+
+      const uv = await this.python.ensureUv(stopping.signal).catch(() => undefined);
+      if (isStopped) return { ok: false, reason: "Export narrative synthesis was cancelled." };
+      await Promise.all([
+        mkdir(this.packageCacheFolder, { recursive: true }),
+        mkdir(this.pythonsFolder, { recursive: true }),
+      ]);
+
+      let workFolder: string;
+      try {
+        workFolder = await ensureConfinedFolder(boardFolder, [WORK_FOLDER]);
+      } catch (error) {
+        if (error instanceof NotARealFolder) throw new ExportSynthesisSecurityError(error.message);
+        throw error;
+      }
+      ephemeralFolder = await createEphemeralSynthesisWorkspace(boardFolder, workFolder, pinnedCardIds);
+      const runLogFile = await createExportSynthesisLog(ephemeralFolder);
+      if (isStopped) return { ok: false, reason: "Export narrative synthesis was cancelled." };
+
+      try {
+        activeAgentRun = agentProgram.startRun(
+          {
+            boardFolder: ephemeralFolder,
+            instruction,
+            model,
+            effort,
+            runLogFile,
+            packageCacheFolder: this.packageCacheFolder,
+            pythonsFolder: this.pythonsFolder,
+            uvPath: uv ?? "",
+          },
+          () => {},
+        );
+        // Prevent warm session managers from pre-warming a long-lived spare for this ephemeral folder.
+        void agentProgram.retireBoardSpare?.(ephemeralFolder).catch(() => {});
+        await activeAgentRun.done;
+      } catch (error) {
+        if (isStopped) return { ok: false, reason: "Export narrative synthesis was cancelled." };
+        const detail = error instanceof Error ? error.message : String(error);
+        return { ok: false, reason: detail };
+      }
+      if (isStopped) return { ok: false, reason: "Export narrative synthesis was cancelled." };
+      return await readConfinedExportReport(ephemeralFolder);
+    } finally {
+      signal?.removeEventListener("abort", onExternalAbort);
+      if (ephemeralFolder !== undefined) {
+        await activeAgentProgram?.closeBoardSession?.(ephemeralFolder).catch(() => {});
+        await removeEphemeralSynthesisWorkspace(ephemeralFolder).catch(() => {});
+      }
+      this.exportSyntheses.delete(boardId);
+      endedResolve();
+    }
   }
 
   /**
@@ -403,4 +535,171 @@ function makeSentence(start: string, reason: string): string {
   const oneLineReason = reason.replace(/\s+/g, " ").trim();
   if (oneLineReason === "") return start + ".";
   return /[.!?]$/.test(oneLineReason) ? `${start}: ${oneLineReason}` : `${start}: ${oneLineReason}.`;
+}
+
+async function createEphemeralSynthesisWorkspace(
+  boardFolder: string,
+  workFolder: string,
+  pinnedCardIds: readonly string[],
+): Promise<string> {
+  let ephemeralFolder: string | undefined;
+  for (let attempt = 0; ; attempt++) {
+    const candidate = path.join(workFolder, `export-synthesis-${randomBytes(8).toString("hex")}`);
+    try {
+      await mkdir(candidate, 0o700);
+      const stats = await lstat(candidate);
+      if (stats.isSymbolicLink() || !stats.isDirectory() || (await realpath(candidate)) !== candidate) {
+        throw new ExportSynthesisSecurityError("Could not create a confined synthesis workspace.");
+      }
+      ephemeralFolder = candidate;
+      break;
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "EEXIST" && attempt < 16) continue;
+      throw error;
+    }
+  }
+
+  try {
+    await Promise.all([
+      mkdir(path.join(ephemeralFolder, CARDS_FOLDER), 0o700),
+      mkdir(path.join(ephemeralFolder, WORK_FOLDER), 0o700),
+      mkdir(path.join(ephemeralFolder, RUN_LOGS_FOLDER), 0o700),
+    ]);
+    for (const cardId of pinnedCardIds) {
+      if (!isValidCardId(cardId)) {
+        throw new ExportSynthesisSecurityError(`Invalid pinned card id "${cardId}".`);
+      }
+      await copyConfinedFileForSynthesis(
+        boardFolder,
+        `${CARDS_FOLDER}/${cardId}.html`,
+        [CARDS_FOLDER],
+        path.join(ephemeralFolder, CARDS_FOLDER, `${cardId}.html`),
+      );
+      await copyConfinedFileForSynthesis(
+        boardFolder,
+        `${CARDS_FOLDER}/${cardId}.json`,
+        [CARDS_FOLDER],
+        path.join(ephemeralFolder, CARDS_FOLDER, `${cardId}.json`),
+      );
+    }
+    const realBoard = await realpath(boardFolder);
+    const profilePath = path.join(realBoard, INTEREST_PROFILE_FILE);
+    const profileStats = await lstat(profilePath).catch((error: unknown) => {
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
+      throw error;
+    });
+    if (profileStats !== undefined) {
+      if (profileStats.isSymbolicLink() || !profileStats.isFile()) {
+        throw new ExportSynthesisSecurityError(`Refused to copy ${INTEREST_PROFILE_FILE}: expected a regular file.`);
+      }
+      await copyConfinedFileForSynthesis(
+        boardFolder,
+        INTEREST_PROFILE_FILE,
+        [],
+        path.join(ephemeralFolder, INTEREST_PROFILE_FILE),
+      );
+    }
+    return ephemeralFolder;
+  } catch (error) {
+    await removeEphemeralSynthesisWorkspace(ephemeralFolder).catch(() => {});
+    throw error;
+  }
+}
+
+async function copyConfinedFileForSynthesis(
+  boardFolder: string,
+  relativePath: string,
+  expectedPrefixSegments: readonly string[],
+  destinationPath: string,
+): Promise<void> {
+  const verified = await verifyConfinedPath(boardFolder, relativePath, expectedPrefixSegments);
+  if (verified === undefined) {
+    throw new ExportSynthesisSecurityError(`Refused to copy "${relativePath}" into synthesis workspace: missing or symlinked.`);
+  }
+  let srcHandle: Awaited<ReturnType<typeof open>> | undefined;
+  let dstHandle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    srcHandle = await open(verified, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const stats = await srcHandle.stat();
+    if (!stats.isFile()) {
+      throw new ExportSynthesisSecurityError(`Refused to copy "${relativePath}" into synthesis workspace: not a regular file.`);
+    }
+    dstHandle = await open(destinationPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    const data = await srcHandle.readFile();
+    await dstHandle.writeFile(data);
+  } finally {
+    await srcHandle?.close().catch(() => {});
+    await dstHandle?.close().catch(() => {});
+  }
+}
+
+async function removeEphemeralSynthesisWorkspace(ephemeralFolder: string): Promise<void> {
+  const stats = await lstat(ephemeralFolder).catch(() => undefined);
+  if (stats === undefined) return;
+  if (stats.isSymbolicLink()) {
+    await unlink(ephemeralFolder);
+    return;
+  }
+  await rm(ephemeralFolder, { recursive: true, force: true });
+}
+
+async function createExportSynthesisLog(boardFolder: string): Promise<string> {
+  const runLogsFolder = await ensureConfinedFolder(boardFolder, [RUN_LOGS_FOLDER]);
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  for (let attempt = 0; ; attempt++) {
+    const suffix = attempt === 0 ? "" : `-${randomBytes(4).toString("hex")}`;
+    const candidate = path.join(runLogsFolder, `${stamp}-export-report${suffix}.jsonl`);
+    let handle: Awaited<ReturnType<typeof open>> | undefined;
+    try {
+      handle = await open(candidate, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o644);
+      if ((await realpath(runLogsFolder)) !== runLogsFolder || !(await handle.stat()).isFile()) {
+        await handle.close();
+        await unlink(candidate).catch(() => {});
+        throw new ExportSynthesisSecurityError(`"${runLogsFolder}" could not be verified inside "${boardFolder}".`);
+      }
+      await handle.close();
+      return candidate;
+    } catch (error) {
+      await handle?.close().catch(() => {});
+      if (error instanceof Error && "code" in error && error.code === "EEXIST") continue;
+      throw error;
+    }
+  }
+}
+
+async function readConfinedExportReport(boardFolder: string): Promise<ExportSynthesisResult> {
+  const realBoardFolder = await realpath(boardFolder);
+  const rawPath = path.join(realBoardFolder, WORK_FOLDER, EXPORT_REPORT_FILE);
+  const rawStats = await lstat(rawPath).catch((error: unknown) => {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
+    throw error;
+  });
+  if (rawStats === undefined) {
+    return { ok: false, reason: `The active agent program finished without writing ${EXPORT_REPORT_WORK_PATH}.` };
+  }
+  if (rawStats.isSymbolicLink() || !rawStats.isFile()) {
+    throw new ExportSynthesisSecurityError(`Refused to read ${EXPORT_REPORT_WORK_PATH}: it must be a regular file inside the board folder.`);
+  }
+  const verifiedPath = await verifyConfinedPath(boardFolder, EXPORT_REPORT_WORK_PATH, [WORK_FOLDER]);
+  if (verifiedPath === undefined) {
+    throw new ExportSynthesisSecurityError(`Refused to read ${EXPORT_REPORT_WORK_PATH}: path escapes the board folder.`);
+  }
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(verifiedPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const stats = await handle.stat();
+    if (!stats.isFile()) {
+      throw new ExportSynthesisSecurityError(`Refused to read ${EXPORT_REPORT_WORK_PATH}: not a regular file.`);
+    }
+    if (stats.size > MAX_EXPORT_REPORT_BYTES) {
+      return { ok: false, reason: `${EXPORT_REPORT_WORK_PATH} exceeded the 2 MiB size limit.` };
+    }
+    const text = (await handle.readFile("utf8")).replace(/\r\n?/g, "\n").trim();
+    if (text === "") {
+      return { ok: false, reason: `The active agent program wrote an empty ${EXPORT_REPORT_WORK_PATH}.` };
+    }
+    return { ok: true, markdown: text };
+  } finally {
+    await handle?.close().catch(() => {});
+  }
 }

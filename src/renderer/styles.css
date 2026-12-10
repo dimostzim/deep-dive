@@ -1084,6 +1084,7 @@ button svg {
 }
 
 .run-button,
+.export-pinned-button,
 .add-panel-button,
 .source-page,
 .suggestion-action {
@@ -1105,6 +1106,7 @@ button svg {
 }
 
 .run-button:hover:not(:disabled),
+.export-pinned-button:hover:not(:disabled),
 .add-panel-button:hover:not(:disabled),
 .source-page:hover:not(:disabled),
 .suggestion-action:hover:not(:disabled) {
@@ -1120,9 +1122,26 @@ button svg {
 }
 
 .run-button:disabled,
+.export-pinned-button:disabled,
 .suggestion-action:disabled {
   opacity: 0.45;
   cursor: default;
+}
+
+.export-pinned-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
 }
 
 .suggestion-bar {
@@ -2407,6 +2426,175 @@ button svg {
 
 .add-card-footer .primary {
   align-self: auto;
+}
+
+/* Export pinned cards modal */
+.export-modal {
+  width: min(540px, 100%);
+}
+
+.export-destination-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.export-destination-row input[type="text"] {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.export-choose-folder,
+.export-open-folder {
+  flex: none;
+  gap: 5px;
+  height: 34px;
+  padding: 0 11px;
+  font-size: 12.5px;
+}
+
+.export-field-hint {
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.export-options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.export-checkbox {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  cursor: pointer;
+}
+
+.export-checkbox input[type="checkbox"] {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin: 2px 0 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.export-checkbox-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.export-checkbox-title {
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.35;
+}
+
+.export-checkbox-desc {
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.export-success {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.export-success-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 11px 12px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.export-success-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  background: var(--success-soft);
+  color: var(--success-text);
+}
+
+.export-success-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.export-success-counts {
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.export-success-path {
+  display: block;
+  padding: 5px 8px;
+  background: var(--background);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.4;
+  word-break: break-all;
+}
+
+.export-status-list {
+  margin: 0;
+  padding: 0 0 0 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.export-status-list code {
+  font-size: 11.5px;
+  color: var(--text);
+}
+
+.export-warning-box {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  background: var(--error-soft);
+  border: 1px solid var(--error-border);
+  border-radius: var(--radius-md);
+  color: var(--error-text);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.export-warning-box svg {
+  flex: none;
+  margin-top: 1px;
+}
+
+.export-warning-box code {
+  font-size: 11.5px;
 }
 
 @media (prefers-reduced-motion: reduce) {

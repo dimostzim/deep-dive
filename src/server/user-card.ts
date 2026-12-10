@@ -184,7 +184,7 @@ function decodeAndCheckBase64(rawBase64: string, maxBytes: number): { cleanedBas
   return { cleanedBase64, bytes };
 }
 
-function matchesRasterMagicBytes(bytes: Buffer, mimeType: Exclude<UserCardImageMimeType, "image/svg+xml">): boolean {
+export function matchesRasterMagicBytes(bytes: Buffer, mimeType: Exclude<UserCardImageMimeType, "image/svg+xml">): boolean {
   if (mimeType === "image/png") {
     return (
       bytes.length >= 8 &&

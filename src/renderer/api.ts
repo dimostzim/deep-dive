@@ -13,6 +13,8 @@ import type {
   CardRecordReport,
   CreateBoardRequest,
   CreateUserCardRequest,
+  ExportPinnedRequest,
+  ExportPinnedResponse,
   PromptRequest,
   Settings,
 } from "../shared/api.ts";
@@ -78,6 +80,12 @@ export const addSources = (boardId: string, request: AddSourcesRequest) =>
   requestJson<BoardReport>(`${boardPath(boardId)}/sources`, { method: "POST", body: JSON.stringify(request) });
 export const createUserCard = (boardId: string, request: CreateUserCardRequest) =>
   requestJson<BoardReport>(`${boardPath(boardId)}/cards`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(request),
+  });
+export const exportPinned = (boardId: string, request: ExportPinnedRequest) =>
+  requestJson<ExportPinnedResponse>(`${boardPath(boardId)}/export-pinned`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(request),

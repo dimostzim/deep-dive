@@ -1,7 +1,7 @@
 // Electron entry point: starts the built-in server and opens the window on it.
 
 import { app, BrowserWindow, dialog, screen, shell } from "electron";
-import { mkdir } from "node:fs/promises";
+import { lstat, mkdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { createAppAgentPrograms } from "../agent-programs/app-agent-program.ts";
@@ -10,7 +10,7 @@ import { listUvFolders, pinUvDownload } from "../server/python-environment.ts";
 import { startServer } from "../server/server.ts";
 import { readSettings } from "../server/settings-store.ts";
 import { parseHttpUrl } from "../shared/card-record.ts";
-import { CHOOSE_FILES_CHANNEL } from "./ipc-channels.ts";
+import { CHOOSE_EXPORT_FOLDER_CHANNEL, CHOOSE_FILES_CHANNEL, OPEN_EXPORT_FOLDER_CHANNEL } from "./ipc-channels.ts";
 import { InvalidStartupOptionError, parseStartupOptions, type StartupOptions } from "./startup-options.ts";
 import {
   clampWindowState,
@@ -89,6 +89,7 @@ async function openWindow(): Promise<void> {
     readWindowState(windowStateFile, DEFAULT_WINDOW_LIMITS),
   ]);
   const restoredWindowState = clampWindowState(savedWindowState, listDisplayWorkAreas(savedWindowState), DEFAULT_WINDOW_LIMITS);
+  const allowedExportFolders = new Set<string>();
   const server = await startServer({
     boardsFolder: startupOptions.boardsFolder,
     settingsFile,
@@ -98,6 +99,9 @@ async function openWindow(): Promise<void> {
     openSourcePage,
     openExternalLink,
     openSignInLink: openExternalLink,
+    onExportCreated: (exportFolder) => {
+      allowedExportFolders.add(exportFolder);
+    },
     uvSetup: { uvFolders: listUvFolders(), dataFolder, uvDownload: pinUvDownload() },
   });
   const window = new BrowserWindow({
@@ -164,6 +168,37 @@ async function openWindow(): Promise<void> {
     } finally {
       isChoosingFiles = false;
     }
+  });
+  let isChoosingExportFolder = false;
+  window.webContents.ipc.handle(CHOOSE_EXPORT_FOLDER_CHANNEL, async (event) => {
+    if (event.senderFrame !== window.webContents.mainFrame) throw new Error("Only the app's page may open the export folder chooser.");
+    if (isChoosingExportFolder) return null;
+    isChoosingExportFolder = true;
+    try {
+      const chosen = await dialog.showOpenDialog(window, {
+        title: "Choose export destination folder",
+        properties: ["openDirectory", "createDirectory"],
+      });
+      return chosen.canceled ? null : (chosen.filePaths[0] ?? null);
+    } finally {
+      isChoosingExportFolder = false;
+    }
+  });
+  window.webContents.ipc.handle(OPEN_EXPORT_FOLDER_CHANNEL, async (event, folderPath: unknown) => {
+    if (event.senderFrame !== window.webContents.mainFrame) throw new Error("Only the app's page may open an exported folder.");
+    if (typeof folderPath !== "string" || !path.isAbsolute(folderPath) || !allowedExportFolders.has(folderPath)) {
+      throw new Error("Refused to open a folder that was not created by an export in this session.");
+    }
+    const stats = await lstat(folderPath).catch(() => undefined);
+    if (stats === undefined || stats.isSymbolicLink() || !stats.isDirectory()) {
+      throw new Error("The exported folder no longer exists as a directory.");
+    }
+    const resolved = await realpath(folderPath).catch(() => undefined);
+    if (resolved !== folderPath) {
+      throw new Error("Refused to open a symlinked export folder.");
+    }
+    const errorMessage = await shell.openPath(folderPath);
+    if (errorMessage !== "") throw new Error(errorMessage);
   });
   // Quitting waits until the runs are stopped and the server is closed, so that no agent program is left writing in a board folder.
   let closing: Promise<void> | undefined;

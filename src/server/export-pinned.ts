@@ -1,0 +1,1521 @@
+// Exports pinned cards of a board into a clean, self-contained, reproducible repository and scientific report.
+
+import { execFile } from "node:child_process";
+import { constants } from "node:fs";
+import { lstat, mkdir, mkdtemp, open, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import { parse, type DefaultTreeAdapterTypes } from "parse5";
+import {
+  MAX_USER_CARD_IMAGE_BYTES,
+  type BoardReport,
+  type CardView,
+  type ExportPackageConflict,
+  type ExportPinnedRequest,
+  type ExportPinnedResponse,
+  type ExportSkippedPackage,
+  type UserCardImageMimeType,
+} from "../shared/api.ts";
+import { readCardRecordFields, type CardRecordFields } from "../shared/card-record.ts";
+import {
+  BOARD_FILE,
+  CARDS_FOLDER,
+  INTEREST_PROFILE_FILE,
+  isValidCardId,
+  SOURCES_FOLDER,
+  verifyConfinedPath,
+} from "./board-store.ts";
+import { createFigureStylePythonModule, FIGURE_STYLE_MODULE } from "./figure-style.ts";
+import { writeLineOfOrigin } from "./line-of-origin.ts";
+import { PYTHON_VERSION } from "./python-environment.ts";
+import { ExportSynthesisSecurityError, type ExportSynthesisResult } from "./run-controller.ts";
+import { createExportReportInstruction, type ExportCardBrief } from "./run-instruction.ts";
+import { matchesRasterMagicBytes } from "./user-card.ts";
+
+const execFileAsync = promisify(execFile);
+
+const MAX_TITLE_LENGTH = 500;
+const MAX_NOTES_LENGTH = 100_000;
+const MAX_CARD_FILE_BYTES = 32 * 1024 * 1024;
+const GIT_TIMEOUT_MS = 30_000;
+const INITIAL_COMMIT_MESSAGE = "initial export of pinned deep dive cards";
+const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
+const SAFE_PEP508_NAME = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
+const SAFE_VERSION_VALUE = /^[A-Za-z0-9._+-]+$/;
+const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
+const XML_HEADER = '<?xml version="1.0" encoding="UTF-8"?>\n';
+const MACOS_ROOT_SYMLINK_SEGMENTS = new Set(["var", "tmp", "etc"]);
+
+const MIME_TO_EXTENSION: Readonly<Record<string, { ext: string; canonicalMime: UserCardImageMimeType }>> = {
+  "image/png": { ext: "png", canonicalMime: "image/png" },
+  "image/jpeg": { ext: "jpg", canonicalMime: "image/jpeg" },
+  "image/jpg": { ext: "jpg", canonicalMime: "image/jpeg" },
+  "image/webp": { ext: "webp", canonicalMime: "image/webp" },
+  "image/svg+xml": { ext: "svg", canonicalMime: "image/svg+xml" },
+};
+
+export class InvalidExportRequest extends Error {}
+export class ExportAbortedError extends Error {}
+
+export interface ExportPinnedOptions {
+  boardId: string;
+  boardFolder: string;
+  boardReport: BoardReport;
+  appDataFolder: string;
+  request: ExportPinnedRequest;
+  synthesizeNarrative?: (instruction: string, pinnedCardIds: readonly string[]) => Promise<ExportSynthesisResult>;
+  signal?: AbortSignal;
+  /** Optional PATH/env override (used in tests to verify git hook isolation and missing-git fallback). */
+  gitEnv?: NodeJS.ProcessEnv;
+  date?: Date;
+}
+
+interface ExtractedFigure {
+  /** Export-relative path, e.g. `figures/growth-curves.svg`. */
+  relativePath: string;
+  bytes: Buffer;
+}
+
+interface PreparedPinnedCard {
+  view: CardView;
+  record: Record<string, unknown>;
+  fields: CardRecordFields;
+  title: string;
+  paragraphs: string[];
+  summary: string;
+  lineOfOrigin: string;
+  figures: ExtractedFigure[];
+  /** Disk file names inside `sources/` referenced by this card. */
+  referencedSources: string[];
+  /** Export-relative script path (`scripts/<cardId>.py`), set only for computed cards. */
+  scriptPath?: string;
+  scriptContent?: string;
+}
+
+interface MergedPackages {
+  requiresPython: string;
+  pythonVersions: Record<string, string>;
+  /** Normalized package name -> selected version (from first pinned card in board order). */
+  packages: Record<string, string>;
+  /** Normalized package name -> cards that declared it. */
+  packageCards: Record<string, string[]>;
+  conflicts: ExportPackageConflict[];
+  /** Non-standard packageVersions entries omitted from requirements.txt / pyproject.toml, recorded transparently. */
+  skippedPackages: ExportSkippedPackage[];
+}
+
+/** Converts a report title into a safe lowercase directory slug. */
+export function makeExportSlug(title: string): string {
+  const slug = title
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64)
+    .replace(/-+$/, "");
+  return slug === "" ? "deep-dive-export" : slug;
+}
+
+/**
+ * Exports all pinned cards on a board into a dedicated new subfolder inside `destinationFolder`.
+ * Performs strictly confined reads from `boardFolder`, never overwrites existing files, and
+ * optionally runs the active agent program inside `boardFolder` to synthesize a narrative report.
+ */
+export async function exportPinnedCards(options: ExportPinnedOptions): Promise<ExportPinnedResponse> {
+  const { boardId, boardFolder, boardReport, appDataFolder, request, synthesizeNarrative, signal, gitEnv } = options;
+  const now = options.date ?? new Date();
+
+  const pinnedViews = boardReport.cards.filter((card) => card.pinned);
+  if (pinnedViews.length === 0) {
+    throw new InvalidExportRequest("Pin at least one card before exporting.");
+  }
+
+  const rawTitle = toWellFormedString(request.title === undefined ? boardReport.name : request.title)
+    .replace(/[\r\n]+/g, " ")
+    .trim();
+  const title = rawTitle === "" ? toWellFormedString(boardReport.name).replace(/[\r\n]+/g, " ").trim() || boardId : rawTitle;
+  if (title.length > MAX_TITLE_LENGTH) {
+    throw new InvalidExportRequest(`The report title must be at most ${MAX_TITLE_LENGTH} characters.`);
+  }
+
+  const notes = toWellFormedString(request.notes ?? "").replace(/\r\n?/g, "\n").trim();
+  if (notes.length > MAX_NOTES_LENGTH) {
+    throw new InvalidExportRequest(`Research notes must be at most ${MAX_NOTES_LENGTH} characters.`);
+  }
+
+  const initGit = request.initGit ?? true;
+  const synthesizeReport = request.synthesizeReport ?? false;
+
+  const realDest = await validateDestinationFolder(request.destinationFolder, [boardFolder, appDataFolder]);
+  const boardMetadata = await readConfinedBoardMetadata(boardFolder, boardReport.name);
+  const interestProfile = await readConfinedOptionalText(boardFolder, INTEREST_PROFILE_FILE);
+  const sourceIndex = await indexConfinedSources(boardFolder);
+
+  const preparedCards: PreparedPinnedCard[] = [];
+  const referencedSourceNames = new Set<string>();
+
+  for (const view of pinnedViews) {
+    const card = await preparePinnedCard(boardFolder, view, sourceIndex, referencedSourceNames);
+    preparedCards.push(card);
+  }
+
+  const mergedPackages = mergePackageVersions(preparedCards);
+  const exportedSources = [...referencedSourceNames].sort((a, b) => a.localeCompare(b));
+  const computedCards = preparedCards.filter((card) => card.scriptPath !== undefined);
+
+  let synthesizedNarrative: string | undefined;
+  let synthesisWarning: string | undefined;
+  if (synthesizeReport) {
+    if (synthesizeNarrative === undefined) {
+      synthesisWarning = "Narrative report synthesis is not available in this server configuration.";
+    } else {
+      const briefs: ExportCardBrief[] = preparedCards.map((card) => ({
+        id: card.view.id,
+        kind: card.fields.kind ?? "unknown",
+        title: card.title,
+        summary: card.summary,
+        lineOfOrigin: card.lineOfOrigin,
+        figures: card.figures.map((figure) => figure.relativePath),
+        ...(card.scriptPath === undefined ? {} : { script: card.scriptPath }),
+        sources: card.referencedSources.map((name) => `${SOURCES_FOLDER}/${name}`),
+        ...(card.fields.caption === undefined ? {} : { caption: card.fields.caption }),
+        ...(card.fields.reasoning === undefined ? {} : { reasoning: card.fields.reasoning }),
+      }));
+      const instruction = createExportReportInstruction({
+        reportTitle: title,
+        boardName: boardMetadata.name,
+        notes,
+        interestProfile,
+        pinnedCards: briefs,
+      });
+      try {
+        const result = await synthesizeNarrative(
+          instruction,
+          preparedCards.map((card) => card.view.id),
+        );
+        if (result.ok) {
+          synthesizedNarrative = toWellFormedString(result.markdown);
+        } else {
+          synthesisWarning = result.reason;
+        }
+      } catch (error) {
+        if (error instanceof ExportSynthesisSecurityError) {
+          throw new InvalidExportRequest(error.message);
+        }
+        throw error;
+      }
+    }
+  }
+
+  if (signal?.aborted) {
+    throw new ExportAbortedError("Export was cancelled before writing files.");
+  }
+
+  const slug = makeExportSlug(title);
+  const exportFolder = await createUniqueExportFolder(realDest, slug);
+
+  try {
+    const sourcesDir = path.join(exportFolder, "sources");
+    const scriptsDir = path.join(exportFolder, "scripts");
+    const figuresDir = path.join(exportFolder, "figures");
+    await Promise.all([mkdir(sourcesDir), mkdir(scriptsDir), mkdir(figuresDir)]);
+
+    // Copy only source files referenced by pinned cards, using O_NOFOLLOW at open time.
+    for (const sourceName of exportedSources) {
+      await copyConfinedBoardFile(boardFolder, `${SOURCES_FOLDER}/${sourceName}`, path.join(sourcesDir, sourceName));
+    }
+
+    // Write extracted figures.
+    const allFigurePaths: string[] = [];
+    for (const card of preparedCards) {
+      for (const figure of card.figures) {
+        await writeExclusiveFile(path.join(exportFolder, figure.relativePath), figure.bytes);
+        allFigurePaths.push(figure.relativePath);
+      }
+    }
+
+    // Write computed card scripts, figure_style.py (when any computed card is exported), and run_all.py.
+    const exportedScripts: string[] = [];
+    for (const card of computedCards) {
+      await writeExclusiveFile(path.join(exportFolder, card.scriptPath!), card.scriptContent!, 0o644);
+      exportedScripts.push(card.scriptPath!);
+    }
+    if (computedCards.length > 0) {
+      const styleScriptRel = `scripts/${FIGURE_STYLE_MODULE}.py`;
+      await writeExclusiveFile(path.join(exportFolder, styleScriptRel), createFigureStylePythonModule(), 0o644);
+      exportedScripts.push(styleScriptRel);
+    }
+    const runAllRel = "scripts/run_all.py";
+    await writeExclusiveFile(
+      path.join(exportFolder, runAllRel),
+      buildRunAllScript(computedCards.map((card) => path.basename(card.scriptPath!))),
+      0o755,
+    );
+    exportedScripts.push(runAllRel);
+
+    await writeExclusiveFile(path.join(exportFolder, "requirements.txt"), buildRequirementsTxt(mergedPackages));
+    await writeExclusiveFile(path.join(exportFolder, "pyproject.toml"), buildPyprojectToml(slug, title, mergedPackages));
+    await writeExclusiveFile(path.join(exportFolder, ".gitignore"), ".venv/\n__pycache__/\n*.pyc\n.DS_Store\nwork/\ncards/\n");
+
+    const readmePath = path.join(exportFolder, "README.md");
+    const reportPath = path.join(exportFolder, "REPORT.md");
+    const manifestPath = path.join(exportFolder, "manifest.json");
+
+    await writeExclusiveFile(
+      readmePath,
+      buildReadmeMarkdown({
+        title,
+        boardName: boardMetadata.name,
+        exportedDate: formatLocalDate(now),
+        notes,
+        pinnedCount: preparedCards.length,
+        sourcesCount: exportedSources.length,
+        computedCount: computedCards.length,
+        figuresCount: allFigurePaths.length,
+        mergedPackages,
+      }),
+    );
+
+    await writeExclusiveFile(
+      reportPath,
+      buildReportMarkdown({
+        title,
+        boardName: boardMetadata.name,
+        exportedDate: formatLocalDate(now),
+        notes,
+        interestProfile,
+        synthesizedNarrative,
+        cards: preparedCards,
+        mergedPackages,
+      }),
+    );
+
+    const manifest = {
+      schemaVersion: 1,
+      exportedAt: now.toISOString(),
+      title,
+      board: {
+        id: boardId,
+        name: boardMetadata.name,
+        createdAt: boardMetadata.createdAt,
+      },
+      notes,
+      interestProfile,
+      reportSynthesized: synthesizedNarrative !== undefined,
+      cards: preparedCards.map((card) => ({
+        id: card.view.id,
+        kind: card.fields.kind ?? "unknown",
+        title: card.title,
+        summary: card.summary,
+        lineOfOrigin: card.lineOfOrigin,
+        width: card.view.width,
+        figures: card.figures.map((figure) => figure.relativePath),
+        ...(card.scriptPath === undefined ? {} : { script: card.scriptPath }),
+        sources: card.referencedSources.map((name) => `${SOURCES_FOLDER}/${name}`),
+        record: card.record,
+      })),
+      sources: exportedSources.map((sourceName) => `${SOURCES_FOLDER}/${sourceName}`),
+      scripts: exportedScripts,
+      figures: allFigurePaths,
+      pythonVersions: mergedPackages.pythonVersions,
+      packages: mergedPackages.packages,
+      packageConflicts: mergedPackages.conflicts,
+      skippedPackages: mergedPackages.skippedPackages,
+    };
+    await writeExclusiveFile(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+
+    let gitInitialized = false;
+    let gitWarning: string | undefined;
+    if (initGit) {
+      const gitResult = await initializeGitRepository(exportFolder, gitEnv);
+      gitInitialized = gitResult.initialized;
+      gitWarning = gitResult.warning;
+    }
+
+    if (signal?.aborted) {
+      throw new ExportAbortedError("Export was cancelled before completing.");
+    }
+
+    const warnings: string[] = [];
+    if (gitWarning !== undefined) warnings.push(gitWarning);
+    if (synthesisWarning !== undefined) warnings.push(synthesisWarning);
+    if (mergedPackages.skippedPackages.length > 0) {
+      const names = mergedPackages.skippedPackages.map((entry) => `${entry.name} (${entry.version})`).join(", ");
+      warnings.push(
+        `Skipped ${mergedPackages.skippedPackages.length} non-standard packageVersions ${mergedPackages.skippedPackages.length === 1 ? "entry" : "entries"} from requirements.txt and pyproject.toml: ${names}. See README.md and manifest.json.`,
+      );
+    }
+
+    return {
+      exportFolder,
+      reportPath,
+      readmePath,
+      manifestPath,
+      pinnedCount: preparedCards.length,
+      sourcesCount: exportedSources.length,
+      scriptsCount: computedCards.length,
+      figuresCount: allFigurePaths.length,
+      gitInitialized,
+      ...(gitWarning === undefined ? {} : { gitWarning }),
+      reportSynthesized: synthesizedNarrative !== undefined,
+      ...(synthesisWarning === undefined ? {} : { synthesisWarning }),
+      packageConflicts: mergedPackages.conflicts,
+      skippedPackages: mergedPackages.skippedPackages,
+      warnings,
+    };
+  } catch (error) {
+    await rm(exportFolder, { recursive: true, force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+/**
+ * Validates that `rawDestination` is an absolute, existing, real (non-symlinked) directory that does
+ * not contain `..` segments and is not the same as or inside any forbidden folder (board folder or app data folder).
+ */
+async function validateDestinationFolder(rawDestination: string, forbiddenFolders: readonly string[]): Promise<string> {
+  const trimmed = rawDestination.trim();
+  if (trimmed === "" || trimmed.includes("\0")) {
+    throw new InvalidExportRequest("Choose an absolute destination folder path.");
+  }
+  if (!path.isAbsolute(trimmed)) {
+    throw new InvalidExportRequest("The destination folder must be an absolute path.");
+  }
+  const rawSegments = trimmed.split(/[\\/]/);
+  if (rawSegments.includes("..")) {
+    throw new InvalidExportRequest("The destination folder path cannot contain '..' segments.");
+  }
+
+  const normalized = path.resolve(trimmed);
+  const { root } = path.parse(normalized);
+  const relativeFromRoot = normalized.slice(root.length);
+  const segments = relativeFromRoot === "" ? [] : relativeFromRoot.split(path.sep).filter((segment) => segment !== "");
+
+  let current = root;
+  for (let index = 0; index < segments.length; index++) {
+    const segment = segments[index]!;
+    const next = path.join(current, segment);
+    const stats = await lstat(next).catch((error: unknown) => {
+      if (hasErrorCode(error, "ENOENT", "ENOTDIR")) return undefined;
+      throw error;
+    });
+    if (stats === undefined) {
+      throw new InvalidExportRequest("The destination folder does not exist.");
+    }
+    if (stats.isSymbolicLink()) {
+      const isMacOsRootLink =
+        process.platform === "darwin" &&
+        index === 0 &&
+        MACOS_ROOT_SYMLINK_SEGMENTS.has(segment) &&
+        (await realpath(next).catch(() => undefined)) === `/private/${segment}`;
+      if (!isMacOsRootLink) {
+        throw new InvalidExportRequest("The destination folder cannot be or pass through a symbolic link.");
+      }
+      current = `/private/${segment}`;
+      continue;
+    }
+    if (!stats.isDirectory()) {
+      throw new InvalidExportRequest("The destination path must be an existing directory.");
+    }
+    current = next;
+  }
+
+  const realDest = await realpath(normalized).catch(() => {
+    throw new InvalidExportRequest("The destination folder could not be resolved.");
+  });
+  const finalStats = await lstat(realDest).catch(() => undefined);
+  if (finalStats === undefined || finalStats.isSymbolicLink() || !finalStats.isDirectory()) {
+    throw new InvalidExportRequest("The destination path must be an existing directory.");
+  }
+
+  for (const forbidden of forbiddenFolders) {
+    const realForbidden = await realpath(forbidden).catch(() => path.resolve(forbidden));
+    if (isSameOrInside(realDest, realForbidden)) {
+      throw new InvalidExportRequest(
+        "The destination folder cannot be inside the board folder or the Deep Dive app data folder.",
+      );
+    }
+  }
+  return realDest;
+}
+
+function isSameOrInside(candidate: string, parent: string): boolean {
+  const rel = path.relative(parent, candidate);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+async function createUniqueExportFolder(realDest: string, slug: string): Promise<string> {
+  for (let suffix = 1; ; suffix++) {
+    const folderName = suffix === 1 ? slug : `${slug}-${suffix}`;
+    const candidate = path.join(realDest, folderName);
+    try {
+      await mkdir(candidate, 0o755);
+      const stats = await lstat(candidate);
+      if (stats.isSymbolicLink() || !stats.isDirectory() || (await realpath(candidate)) !== candidate) {
+        throw new InvalidExportRequest("The destination folder changed unexpectedly while creating the export.");
+      }
+      return candidate;
+    } catch (error) {
+      if (hasErrorCode(error, "EEXIST")) continue;
+      if (hasErrorCode(error, "EACCES", "EPERM", "EROFS")) {
+        throw new InvalidExportRequest("Cannot create the export folder in the selected destination (permission denied or read-only).");
+      }
+      throw error;
+    }
+  }
+}
+
+async function readConfinedBoardMetadata(boardFolder: string, fallbackName: string): Promise<{ name: string; createdAt: string }> {
+  const text = await readConfinedTextFile(boardFolder, BOARD_FILE);
+  try {
+    const parsed = JSON.parse(text) as { name?: unknown; createdAt?: unknown };
+    return {
+      name: typeof parsed.name === "string" && parsed.name.trim() !== "" ? parsed.name : fallbackName,
+      createdAt: typeof parsed.createdAt === "string" ? parsed.createdAt : "",
+    };
+  } catch {
+    return { name: fallbackName, createdAt: "" };
+  }
+}
+
+async function readConfinedOptionalText(boardFolder: string, relativePath: string): Promise<string> {
+  const realBoard = await realpath(boardFolder);
+  const candidate = path.join(realBoard, relativePath);
+  const stats = await lstat(candidate).catch((error: unknown) => {
+    if (hasErrorCode(error, "ENOENT")) return undefined;
+    throw error;
+  });
+  if (stats === undefined) return "";
+  if (stats.isSymbolicLink() || !stats.isFile()) {
+    throw new InvalidExportRequest(`Refused to read "${relativePath}": expected a regular file inside the board folder.`);
+  }
+  return (await readConfinedTextFile(boardFolder, relativePath)).replace(/\r\n?/g, "\n").trim();
+}
+
+async function readConfinedTextFile(
+  boardFolder: string,
+  relativePath: string,
+  expectedPrefixSegments: readonly string[] = [],
+): Promise<string> {
+  const verified = await verifyConfinedPath(boardFolder, relativePath, expectedPrefixSegments);
+  if (verified === undefined) {
+    throw new InvalidExportRequest(`Refused to read "${relativePath}": file is missing, symlinked, or outside the board folder.`);
+  }
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(verified, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const stats = await handle.stat();
+    if (!stats.isFile()) {
+      throw new InvalidExportRequest(`Refused to read "${relativePath}": not a regular file.`);
+    }
+    if (stats.size > MAX_CARD_FILE_BYTES) {
+      throw new InvalidExportRequest(`"${relativePath}" exceeds the maximum readable file size.`);
+    }
+    return await handle.readFile("utf8");
+  } catch (error) {
+    if (error instanceof InvalidExportRequest) throw error;
+    if (hasErrorCode(error, "ELOOP", "ENOENT", "ENOTDIR")) {
+      throw new InvalidExportRequest(`Refused to read "${relativePath}": file is missing or symlinked.`);
+    }
+    throw error;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
+async function indexConfinedSources(
+  boardFolder: string,
+): Promise<{ exact: Map<string, { diskName: string; isSymlink: boolean; isFile: boolean }>; byNfc: Map<string, string> }> {
+  const verifiedDir = await verifyConfinedPath(boardFolder, SOURCES_FOLDER);
+  if (verifiedDir === undefined) {
+    throw new InvalidExportRequest(`Board folder is missing a real "${SOURCES_FOLDER}" directory.`);
+  }
+  const exact = new Map<string, { diskName: string; isSymlink: boolean; isFile: boolean }>();
+  const byNfc = new Map<string, string>();
+  for (const entry of await readdir(verifiedDir, { withFileTypes: true })) {
+    const entryPath = path.join(verifiedDir, entry.name);
+    const stats = await lstat(entryPath).catch(() => undefined);
+    if (stats === undefined) continue;
+    exact.set(entry.name, { diskName: entry.name, isSymlink: stats.isSymbolicLink(), isFile: stats.isFile() });
+    if (!stats.isSymbolicLink() && stats.isFile()) {
+      byNfc.set(entry.name.normalize("NFC"), entry.name);
+    }
+  }
+  return { exact, byNfc };
+}
+
+async function resolveReferencedSource(
+  boardFolder: string,
+  requestedName: string,
+  sourceIndex: { exact: Map<string, { diskName: string; isSymlink: boolean; isFile: boolean }>; byNfc: Map<string, string> },
+): Promise<string> {
+  if (
+    requestedName === "" ||
+    requestedName === "." ||
+    requestedName === ".." ||
+    requestedName.includes("/") ||
+    requestedName.includes("\\") ||
+    requestedName.includes("\0")
+  ) {
+    throw new InvalidExportRequest(`Refused invalid source file name "${requestedName}".`);
+  }
+  const exactEntry = sourceIndex.exact.get(requestedName);
+  if (exactEntry !== undefined) {
+    if (exactEntry.isSymlink || !exactEntry.isFile) {
+      throw new InvalidExportRequest(`Refused to export source "${requestedName}": symbolic links and non-files are not allowed.`);
+    }
+  }
+  const diskName = exactEntry?.diskName ?? sourceIndex.byNfc.get(requestedName.normalize("NFC"));
+  if (diskName === undefined) {
+    throw new InvalidExportRequest(`Referenced source "${requestedName}" was not found in the board's sources folder.`);
+  }
+  const verified = await verifyConfinedPath(boardFolder, `${SOURCES_FOLDER}/${diskName}`, [SOURCES_FOLDER]);
+  if (verified === undefined) {
+    throw new InvalidExportRequest(`Refused to export source "${requestedName}": path escapes the board folder.`);
+  }
+  return diskName;
+}
+
+async function copyConfinedBoardFile(boardFolder: string, relativePath: string, destinationPath: string): Promise<void> {
+  const verified = await verifyConfinedPath(boardFolder, relativePath, [SOURCES_FOLDER]);
+  if (verified === undefined) {
+    throw new InvalidExportRequest(`Refused to copy "${relativePath}": file is missing, symlinked, or outside the board folder.`);
+  }
+  let srcHandle: Awaited<ReturnType<typeof open>> | undefined;
+  let dstHandle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    srcHandle = await open(verified, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const stats = await srcHandle.stat();
+    if (!stats.isFile()) {
+      throw new InvalidExportRequest(`Refused to copy "${relativePath}": not a regular file.`);
+    }
+    dstHandle = await open(destinationPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o644);
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    let offset = 0;
+    while (true) {
+      const { bytesRead } = await srcHandle.read(buffer, 0, buffer.length, offset);
+      if (bytesRead === 0) break;
+      await dstHandle.write(buffer, 0, bytesRead);
+      offset += bytesRead;
+    }
+  } finally {
+    await srcHandle?.close().catch(() => {});
+    await dstHandle?.close().catch(() => {});
+  }
+}
+
+async function writeExclusiveFile(filePath: string, content: string | Buffer, mode = 0o644): Promise<void> {
+  await writeFile(filePath, content, { flag: "wx", mode });
+}
+
+async function preparePinnedCard(
+  boardFolder: string,
+  view: CardView,
+  sourceIndex: { exact: Map<string, { diskName: string; isSymlink: boolean; isFile: boolean }>; byNfc: Map<string, string> },
+  referencedSourceNames: Set<string>,
+): Promise<PreparedPinnedCard> {
+  if (!isValidCardId(view.id)) {
+    throw new InvalidExportRequest(`Refused invalid card id "${view.id}".`);
+  }
+  const [html, recordText] = await Promise.all([
+    readConfinedTextFile(boardFolder, `${CARDS_FOLDER}/${view.id}.html`, [CARDS_FOLDER]),
+    readConfinedTextFile(boardFolder, `${CARDS_FOLDER}/${view.id}.json`, [CARDS_FOLDER]),
+  ]);
+
+  let parsedRecord: unknown;
+  try {
+    parsedRecord = JSON.parse(recordText);
+  } catch {
+    throw new InvalidExportRequest(`Card record for "${view.id}" is not valid JSON.`);
+  }
+  if (typeof parsedRecord !== "object" || parsedRecord === null || Array.isArray(parsedRecord)) {
+    throw new InvalidExportRequest(`Card record for "${view.id}" is not a JSON object.`);
+  }
+  const record = parsedRecord as Record<string, unknown>;
+  const fields = readCardRecordFields(record);
+
+  const parsedHtml = extractCardHtmlContent(html, view.id);
+  const title = parsedHtml.title || view.id;
+  const paragraphs = parsedHtml.paragraphs;
+  const summary = paragraphs.join("\n\n");
+  const lineOfOrigin = writeLineOfOrigin(record);
+
+  const requestedSources: string[] = [];
+  if (fields.kind === "extracted" && fields.source !== undefined) {
+    requestedSources.push(fields.source);
+  }
+  if (fields.kind === "computed") {
+    for (const inputFile of fields.inputFiles ?? []) {
+      requestedSources.push(inputFile);
+    }
+    if (fields.originalFigure?.source !== undefined) {
+      requestedSources.push(fields.originalFigure.source);
+    }
+  }
+
+  const cardSources: string[] = [];
+  for (const requested of requestedSources) {
+    const diskName = await resolveReferencedSource(boardFolder, requested, sourceIndex);
+    referencedSourceNames.add(diskName);
+    if (!cardSources.includes(diskName)) {
+      cardSources.push(diskName);
+    }
+  }
+
+  let scriptPath: string | undefined;
+  let scriptContent: string | undefined;
+  if (fields.kind === "computed" && fields.code !== undefined) {
+    scriptPath = `scripts/${view.id}.py`;
+    scriptContent = buildStandalonePythonScript(view.id, title, cardSources, fields.code);
+  }
+
+  return {
+    view,
+    record,
+    fields,
+    title,
+    paragraphs,
+    summary,
+    lineOfOrigin,
+    figures: parsedHtml.figures,
+    referencedSources: cardSources,
+    ...(scriptPath === undefined ? {} : { scriptPath, scriptContent }),
+  };
+}
+
+function extractCardHtmlContent(html: string, cardId: string): { title: string; paragraphs: string[]; figures: ExtractedFigure[] } {
+  const doc = parse(html);
+  const htmlEl = findChildElement(doc, "html");
+  const headEl = htmlEl === undefined ? undefined : findChildElement(htmlEl, "head");
+  const bodyEl = htmlEl === undefined ? undefined : findChildElement(htmlEl, "body");
+
+  const h1El = bodyEl === undefined ? undefined : findFirstDescendant(bodyEl, "h1");
+  const headTitleEl = headEl === undefined ? undefined : findFirstDescendant(headEl, "title");
+  const title = normalizeWhitespace(collectTextContent(h1El) || collectTextContent(headTitleEl));
+
+  const paragraphs: string[] = [];
+  if (bodyEl !== undefined) {
+    for (const p of collectDescendants(bodyEl, "p")) {
+      const text = collectParagraphText(p).trim();
+      if (text !== "") paragraphs.push(text);
+    }
+  }
+
+  const figures = bodyEl === undefined ? [] : extractFiguresFromBody(bodyEl, cardId);
+  return { title, paragraphs, figures };
+}
+
+function extractFiguresFromBody(bodyEl: DefaultTreeAdapterTypes.Element, cardId: string): ExtractedFigure[] {
+  const figureContainer = findFigureContainer(bodyEl) ?? bodyEl;
+  const svgs = collectDescendants(figureContainer, "svg");
+  if (svgs.length > 0) {
+    return svgs.map((svgEl, index) => {
+      const svgXml = serializeSvgNodeToXml(svgEl);
+      const fileName = svgs.length === 1 ? `${cardId}.svg` : `${cardId}-${index + 1}.svg`;
+      return {
+        relativePath: `figures/${fileName}`,
+        bytes: Buffer.from(XML_HEADER + svgXml + "\n", "utf8"),
+      };
+    });
+  }
+
+  const imgs = collectDescendants(figureContainer, "img");
+  const decodedImages: { ext: string; bytes: Buffer }[] = [];
+  for (const imgEl of imgs) {
+    const src = getAttr(imgEl, "src");
+    if (src === undefined) continue;
+    const decoded = decodeEmbeddedImageDataUri(src, cardId);
+    if (decoded !== undefined) decodedImages.push(decoded);
+  }
+  return decodedImages.map((image, index) => {
+    const fileName = decodedImages.length === 1 ? `${cardId}.${image.ext}` : `${cardId}-${index + 1}.${image.ext}`;
+    return {
+      relativePath: `figures/${fileName}`,
+      bytes: image.bytes,
+    };
+  });
+}
+
+function decodeEmbeddedImageDataUri(src: string, cardId: string): { ext: string; bytes: Buffer } | undefined {
+  const trimmed = src.trim();
+  if (!trimmed.toLowerCase().startsWith("data:")) return undefined;
+  const commaIndex = trimmed.indexOf(",");
+  if (commaIndex === -1) {
+    throw new InvalidExportRequest(`Card "${cardId}" contains a malformed embedded image data URI.`);
+  }
+  const header = trimmed.slice(5, commaIndex);
+  const payload = trimmed.slice(commaIndex + 1);
+  const headerParts = header.split(";").map((part) => part.trim().toLowerCase()).filter((part) => part !== "");
+  const rawMime = headerParts[0] ?? "";
+  const mimeInfo = MIME_TO_EXTENSION[rawMime];
+  if (mimeInfo === undefined) {
+    throw new InvalidExportRequest(`Card "${cardId}" embeds an unsupported image MIME type "${rawMime}".`);
+  }
+  const isBase64 = headerParts.includes("base64");
+
+  if (mimeInfo.canonicalMime === "image/svg+xml") {
+    let svgBytes: Buffer;
+    if (isBase64) {
+      svgBytes = decodeStrictBase64(payload, cardId);
+    } else {
+      try {
+        svgBytes = Buffer.from(decodeURIComponent(payload), "utf8");
+      } catch {
+        throw new InvalidExportRequest(`Card "${cardId}" contains a malformed URL-encoded SVG image.`);
+      }
+      if (svgBytes.length === 0 || svgBytes.length > MAX_USER_CARD_IMAGE_BYTES) {
+        throw new InvalidExportRequest(`Card "${cardId}" embedded SVG image has an invalid size.`);
+      }
+    }
+    const normalizedSvg = ensureStandaloneSvgDocument(svgBytes, cardId);
+    return { ext: "svg", bytes: Buffer.from(normalizedSvg, "utf8") };
+  }
+
+  if (!isBase64) {
+    throw new InvalidExportRequest(`Card "${cardId}" embeds a non-base64 raster image.`);
+  }
+  const bytes = decodeStrictBase64(payload, cardId);
+  if (!matchesRasterMagicBytes(bytes, mimeInfo.canonicalMime)) {
+    throw new InvalidExportRequest(`Card "${cardId}" embedded image bytes do not match declared MIME type "${mimeInfo.canonicalMime}".`);
+  }
+  return { ext: mimeInfo.ext, bytes };
+}
+
+function decodeStrictBase64(rawBase64: string, cardId: string): Buffer {
+  const cleaned = rawBase64.replace(/\s+/g, "");
+  if (cleaned === "" || cleaned.length % 4 !== 0 || !BASE64_PATTERN.test(cleaned)) {
+    throw new InvalidExportRequest(`Card "${cardId}" contains invalid base64 image data.`);
+  }
+  const padding = cleaned.endsWith("==") ? 2 : cleaned.endsWith("=") ? 1 : 0;
+  const decodedLength = (cleaned.length / 4) * 3 - padding;
+  if (decodedLength <= 0 || decodedLength > MAX_USER_CARD_IMAGE_BYTES) {
+    throw new InvalidExportRequest(`Card "${cardId}" embedded image exceeds the 20 MiB export limit.`);
+  }
+  const bytes = Buffer.from(cleaned, "base64");
+  if (bytes.length === 0 || bytes.length > MAX_USER_CARD_IMAGE_BYTES) {
+    throw new InvalidExportRequest(`Card "${cardId}" embedded image exceeds the 20 MiB export limit.`);
+  }
+  return bytes;
+}
+
+function ensureStandaloneSvgDocument(bytes: Buffer, cardId: string): string {
+  if (bytes.includes(0)) {
+    throw new InvalidExportRequest(`Card "${cardId}" contains an invalid UTF-8 SVG image.`);
+  }
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new InvalidExportRequest(`Card "${cardId}" contains an invalid UTF-8 SVG image.`);
+  }
+  text = text.replace(/^\uFEFF/, "").trim();
+  const svgTagMatch = /<svg\b[^>]*>/i.exec(text);
+  if (svgTagMatch === null) {
+    throw new InvalidExportRequest(`Card "${cardId}" embedded SVG image is missing an <svg> root element.`);
+  }
+  if (!/\bxmlns\s*=/i.test(svgTagMatch[0])) {
+    const insertAt = svgTagMatch.index + 4;
+    text = text.slice(0, insertAt) + ` xmlns="${SVG_NAMESPACE}"` + text.slice(insertAt);
+  }
+  if (!/^<\?xml\b/i.test(text)) {
+    text = XML_HEADER + text;
+  }
+  return text.endsWith("\n") ? text : text + "\n";
+}
+
+/** Serializes a parse5 `<svg>` element node into clean, well-formed standalone XML with `xmlns`. */
+function serializeSvgNodeToXml(svgEl: DefaultTreeAdapterTypes.Element): string {
+  let needsXlinkNamespace = false;
+  const inspectForXlink = (node: DefaultTreeAdapterTypes.Node): void => {
+    if ("attrs" in node && Array.isArray(node.attrs)) {
+      for (const attr of node.attrs) {
+        if (attr.prefix === "xlink" || attr.name === "xlink:href") needsXlinkNamespace = true;
+      }
+    }
+    if ("childNodes" in node && Array.isArray(node.childNodes)) {
+      for (const child of node.childNodes) inspectForXlink(child);
+    }
+  };
+  inspectForXlink(svgEl);
+
+  const renderNode = (node: DefaultTreeAdapterTypes.Node, isRoot: boolean): string => {
+    if (node.nodeName === "#text") {
+      return escapeXmlText((node as DefaultTreeAdapterTypes.TextNode).value);
+    }
+    if (node.nodeName === "#comment") {
+      const comment = (node as DefaultTreeAdapterTypes.CommentNode).data.replace(/--+/g, "-");
+      return `<!--${comment}-->`;
+    }
+    if (!("tagName" in node)) return "";
+    const element = node as DefaultTreeAdapterTypes.Element;
+    const tag = element.tagName;
+    const attrs = [...element.attrs];
+    if (isRoot) {
+      if (!attrs.some((attr) => attr.name === "xmlns" && !attr.prefix)) {
+        attrs.unshift({ name: "xmlns", value: SVG_NAMESPACE });
+      }
+      if (needsXlinkNamespace && !attrs.some((attr) => (attr.prefix === "xmlns" && attr.name === "xlink") || attr.name === "xmlns:xlink")) {
+        attrs.push({ name: "xmlns:xlink", value: "http://www.w3.org/1999/xlink" });
+      }
+    }
+    const attrText = attrs
+      .map((attr) => {
+        const fullName = attr.prefix ? `${attr.prefix}:${attr.name}` : attr.name;
+        return ` ${fullName}="${escapeXmlAttr(attr.value)}"`;
+      })
+      .join("");
+    if (element.childNodes.length === 0) {
+      return `<${tag}${attrText}/>`;
+    }
+    const children = element.childNodes.map((child) => renderNode(child, false)).join("");
+    return `<${tag}${attrText}>${children}</${tag}>`;
+  };
+
+  return renderNode(svgEl, true);
+}
+
+function escapeXmlText(text: string): string {
+  return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
+function escapeXmlAttr(value: string): string {
+  return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+}
+
+function findFigureContainer(bodyEl: DefaultTreeAdapterTypes.Element): DefaultTreeAdapterTypes.Element | undefined {
+  for (const child of bodyEl.childNodes) {
+    if (!("tagName" in child)) continue;
+    const el = child as DefaultTreeAdapterTypes.Element;
+    const cls = getAttr(el, "class") ?? "";
+    if (el.tagName === "div" && cls.split(/\s+/).includes("figure")) return el;
+  }
+  return undefined;
+}
+
+function findChildElement(
+  parent: DefaultTreeAdapterTypes.ParentNode,
+  tagName: string,
+): DefaultTreeAdapterTypes.Element | undefined {
+  for (const child of parent.childNodes) {
+    if ("tagName" in child && (child as DefaultTreeAdapterTypes.Element).tagName === tagName) {
+      return child as DefaultTreeAdapterTypes.Element;
+    }
+  }
+  return undefined;
+}
+
+function findFirstDescendant(
+  root: DefaultTreeAdapterTypes.ParentNode,
+  tagName: string,
+): DefaultTreeAdapterTypes.Element | undefined {
+  for (const child of root.childNodes) {
+    if (!("tagName" in child)) continue;
+    const el = child as DefaultTreeAdapterTypes.Element;
+    if (el.tagName === tagName) return el;
+    const nested = findFirstDescendant(el, tagName);
+    if (nested !== undefined) return nested;
+  }
+  return undefined;
+}
+
+function collectDescendants(root: DefaultTreeAdapterTypes.ParentNode, tagName: string): DefaultTreeAdapterTypes.Element[] {
+  const results: DefaultTreeAdapterTypes.Element[] = [];
+  const walk = (node: DefaultTreeAdapterTypes.ParentNode): void => {
+    for (const child of node.childNodes) {
+      if (!("tagName" in child)) continue;
+      const el = child as DefaultTreeAdapterTypes.Element;
+      if (el.tagName === "script" || el.tagName === "style") continue;
+      if (el.tagName === tagName) results.push(el);
+      else walk(el);
+    }
+  };
+  walk(root);
+  return results;
+}
+
+function getAttr(element: DefaultTreeAdapterTypes.Element, name: string): string | undefined {
+  return element.attrs.find((attr) => attr.name === name)?.value;
+}
+
+function collectTextContent(node: DefaultTreeAdapterTypes.Node | undefined): string {
+  if (node === undefined) return "";
+  if (node.nodeName === "#text") return (node as DefaultTreeAdapterTypes.TextNode).value;
+  if (!("childNodes" in node)) return "";
+  if ("tagName" in node && ((node as DefaultTreeAdapterTypes.Element).tagName === "script" || (node as DefaultTreeAdapterTypes.Element).tagName === "style")) {
+    return "";
+  }
+  return (node as DefaultTreeAdapterTypes.ParentNode).childNodes.map(collectTextContent).join("");
+}
+
+function collectParagraphText(node: DefaultTreeAdapterTypes.Node): string {
+  if (node.nodeName === "#text") return (node as DefaultTreeAdapterTypes.TextNode).value;
+  if (!("tagName" in node)) return "";
+  const el = node as DefaultTreeAdapterTypes.Element;
+  if (el.tagName === "br") return "\n";
+  if (el.tagName === "script" || el.tagName === "style") return "";
+  return el.childNodes.map(collectParagraphText).join("");
+}
+
+function normalizeWhitespace(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function buildStandalonePythonScript(cardId: string, title: string, inputFiles: readonly string[], code: string): string {
+  const normalizedCode = code.replace(/\r\n?/g, "\n");
+  const lines = normalizedCode.split("\n");
+  const hasShebang = lines[0]?.startsWith("#!") ?? false;
+  const shebang = hasShebang ? lines[0]! : "#!/usr/bin/env python3";
+  const body = hasShebang ? lines.slice(1).join("\n") : normalizedCode;
+  const inputsComment = inputFiles.length > 0 ? inputFiles.map((file) => `sources/${file}`).join(", ") : "(none)";
+  const header = [
+    shebang,
+    `# Deep Dive computed card: ${cardId}`,
+    `# Title: ${title.replace(/[\r\n]+/g, " ")}`,
+    `# Input files: ${inputsComment}`,
+    `# Run from the repository root with: PYTHONPATH=scripts python scripts/${cardId}.py`,
+    "",
+  ].join("\n");
+  const trimmedBody = body.replace(/^\n+/, "");
+  const ending = trimmedBody.endsWith("\n") ? "" : "\n";
+  return header + trimmedBody + ending;
+}
+
+function buildRunAllScript(scriptNames: readonly string[]): string {
+  const listLiteral = JSON.stringify(scriptNames, null, 4);
+  return `#!/usr/bin/env python3
+"""Run all exported Deep Dive computed-card scripts in board order from the repository root."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = Path(__file__).resolve().parent
+SCRIPTS = ${listLiteral}
+
+
+def main() -> int:
+    if not SCRIPTS:
+        print("No computed card scripts to run.")
+        return 0
+
+    # Ensure standard board-relative scratch directories exist for scripts that write card HTML or work files.
+    (REPO_ROOT / "cards").mkdir(exist_ok=True)
+    (REPO_ROOT / "work").mkdir(exist_ok=True)
+
+    env = os.environ.copy()
+    existing_pythonpath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{SCRIPTS_DIR}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else str(SCRIPTS_DIR)
+    )
+
+    for script_name in SCRIPTS:
+        script_path = SCRIPTS_DIR / script_name
+        print(f"==> Running scripts/{script_name}")
+        subprocess.run([sys.executable, str(script_path)], cwd=REPO_ROOT, env=env, check=True)
+
+    print(f"Finished {len(SCRIPTS)} script(s).")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+`;
+}
+
+function normalizePackageName(name: string): string {
+  return name.trim().toLowerCase().replace(/[-_.]+/g, "-");
+}
+
+function mergePackageVersions(cards: readonly PreparedPinnedCard[]): MergedPackages {
+  const pythonVersions: Record<string, string> = {};
+  const entriesByPkg = new Map<string, { cardId: string; version: string }[]>();
+  const skippedPackages: ExportSkippedPackage[] = [];
+
+  for (const card of cards) {
+    if (card.fields.kind !== "computed" || card.fields.packageVersions === undefined) continue;
+    for (const [rawName, rawVersion] of Object.entries(card.fields.packageVersions)) {
+      const trimmedName = toWellFormedString(rawName).trim();
+      const trimmedVersion = toWellFormedString(rawVersion).trim();
+      if (trimmedName.toLowerCase() === "python") {
+        pythonVersions[card.view.id] = trimmedVersion;
+        continue;
+      }
+      if (!SAFE_PEP508_NAME.test(trimmedName)) {
+        skippedPackages.push({
+          cardId: card.view.id,
+          name: trimmedName,
+          version: trimmedVersion,
+          reason: "Package name is not a plain PEP 508 distribution name (for example, contains extras or invalid characters).",
+        });
+        continue;
+      }
+      if (!SAFE_VERSION_VALUE.test(trimmedVersion)) {
+        skippedPackages.push({
+          cardId: card.view.id,
+          name: trimmedName,
+          version: trimmedVersion,
+          reason: "Version is not a plain exact PEP 440 version pin (for example, contains version operators or environment markers).",
+        });
+        continue;
+      }
+      const normalized = normalizePackageName(trimmedName);
+      if (normalized === FIGURE_STYLE_MODULE.replace(/_/g, "-")) continue;
+      const list = entriesByPkg.get(normalized) ?? [];
+      list.push({ cardId: card.view.id, version: trimmedVersion });
+      entriesByPkg.set(normalized, list);
+    }
+  }
+
+  const packages: Record<string, string> = {};
+  const packageCards: Record<string, string[]> = {};
+  const conflicts: ExportPackageConflict[] = [];
+
+  for (const pkgName of [...entriesByPkg.keys()].sort()) {
+    const entries = entriesByPkg.get(pkgName)!;
+    const selectedVersion = entries[0]!.version;
+    packages[pkgName] = selectedVersion;
+    packageCards[pkgName] = entries.map((entry) => entry.cardId);
+    const distinctVersions = new Set(entries.map((entry) => entry.version));
+    if (distinctVersions.size > 1) {
+      conflicts.push({
+        packageName: pkgName,
+        versions: entries.map(({ cardId, version }) => ({ cardId, version })),
+      });
+    }
+  }
+
+  const detectedMinors = Object.values(pythonVersions)
+    .map((version) => /^(\d+\.\d+)/.exec(version)?.[1])
+    .filter((minor): minor is string => minor !== undefined);
+  const requiresPython = `>=${detectedMinors[0] ?? PYTHON_VERSION}`;
+
+  return { requiresPython, pythonVersions, packages, packageCards, conflicts, skippedPackages };
+}
+
+function buildRequirementsTxt(merged: MergedPackages): string {
+  const names = Object.keys(merged.packages);
+  if (names.length === 0) {
+    return "# No third-party Python packages were required by the exported computed cards (Python standard library only).\n";
+  }
+  const conflictMap = new Map(merged.conflicts.map((conflict) => [conflict.packageName, conflict]));
+  const lines = ["# Pinned Python packages merged from exported Deep Dive computed cards."];
+  for (const name of names) {
+    const version = merged.packages[name]!;
+    const conflict = conflictMap.get(name);
+    if (conflict !== undefined) {
+      const detail = conflict.versions.map((entry) => `${entry.cardId}==${entry.version}`).join(", ");
+      lines.push(`# Version conflict across cards (${detail}); pinned to ${conflict.versions[0]!.cardId}`);
+    }
+    lines.push(`${name}==${version}`);
+  }
+  return lines.join("\n") + "\n";
+}
+
+/** Uses Node's native String.prototype.toWellFormed() to replace unpaired UTF-16 surrogates with U+FFFD. */
+function toWellFormedString(value: string): string {
+  return (value as string & { toWellFormed(): string }).toWellFormed();
+}
+
+/** Encodes a string as a valid TOML v1.0.0 basic string, normalizing lone surrogates and escaping all control characters including U+007F. */
+function escapeTomlBasicString(value: string): string {
+  const wellFormed = toWellFormedString(value);
+  let result = '"';
+  for (let index = 0; index < wellFormed.length; index++) {
+    const code = wellFormed.charCodeAt(index);
+    if (code === 0x5c) result += "\\\\";
+    else if (code === 0x22) result += '\\"';
+    else if (code === 0x08) result += "\\b";
+    else if (code === 0x09) result += "\\t";
+    else if (code === 0x0a) result += "\\n";
+    else if (code === 0x0c) result += "\\f";
+    else if (code === 0x0d) result += "\\r";
+    else if (code <= 0x1f || code === 0x7f) result += `\\u${code.toString(16).toUpperCase().padStart(4, "0")}`;
+    else result += wellFormed[index]!;
+  }
+  return result + '"';
+}
+
+function sanitizeTomlComment(text: string): string {
+  return toWellFormedString(text).replace(/[\u0000-\u0008\u000a-\u001f\u007f]+/g, " ");
+}
+
+function buildPyprojectToml(slug: string, title: string, merged: MergedPackages): string {
+  const conflictMap = new Map(merged.conflicts.map((conflict) => [conflict.packageName, conflict]));
+  const names = Object.keys(merged.packages);
+  const depLines =
+    names.length === 0
+      ? "dependencies = []"
+      : [
+          "dependencies = [",
+          ...names.map((name) => {
+            const spec = escapeTomlBasicString(`${name}==${merged.packages[name]!}`);
+            const conflict = conflictMap.get(name);
+            const comment =
+              conflict === undefined
+                ? ""
+                : `  # ${sanitizeTomlComment(`conflict: ${conflict.versions.map((v) => `${v.cardId}=${v.version}`).join(", ")}`)}`;
+            return `  ${spec},${comment}`;
+          }),
+          "]",
+        ].join("\n");
+
+  return `[project]
+name = ${escapeTomlBasicString(slug)}
+version = "0.1.0"
+description = ${escapeTomlBasicString(title)}
+readme = "README.md"
+requires-python = ${escapeTomlBasicString(merged.requiresPython)}
+${depLines}
+`;
+}
+
+function buildReadmeMarkdown(params: {
+  title: string;
+  boardName: string;
+  exportedDate: string;
+  notes: string;
+  pinnedCount: number;
+  sourcesCount: number;
+  computedCount: number;
+  figuresCount: number;
+  mergedPackages: MergedPackages;
+}): string {
+  const { title, boardName, exportedDate, notes, pinnedCount, sourcesCount, computedCount, figuresCount, mergedPackages } = params;
+  const lines: string[] = [
+    `# ${title}`,
+    "",
+    `Exported from Deep Dive board **${boardName}** on ${exportedDate} (${pinnedCount} pinned ${pinnedCount === 1 ? "card" : "cards"}, ${sourcesCount} ${sourcesCount === 1 ? "source" : "sources"}, ${computedCount} computed ${computedCount === 1 ? "script" : "scripts"}, ${figuresCount} ${figuresCount === 1 ? "figure" : "figures"}).`,
+    "",
+  ];
+
+  if (notes !== "") {
+    lines.push("## Notes", "", notes, "");
+  }
+
+  lines.push(
+    "## Directory Guide",
+    "",
+    "- `REPORT.md` — Structured scientific report of all pinned cards in board order, with figures, provenance, and reproducibility tables.",
+    "- `manifest.json` — Machine-readable manifest of exported board metadata, cards, sources, scripts, figures, and package versions.",
+    "- `sources/` — Copies of the source files referenced by the pinned cards.",
+    "- `figures/` — Extracted figures (`.svg`, `.png`, `.jpg`, `.webp`) from the pinned cards.",
+    `- \`scripts/\` — Standalone Python scripts (\`<cardId>.py\`), ${computedCount > 0 ? "`figure_style.py`, " : ""}and \`run_all.py\` to run every script in order from the repository root.`,
+    "- `requirements.txt` and `pyproject.toml` — Merged Python package requirements across exported computed cards.",
+    "",
+    "## Reproducing Computed Analyses with `uv`",
+    "",
+    "From this repository root:",
+    "",
+    "```bash",
+    `uv venv --python ${PYTHON_VERSION}`,
+    "uv pip install -r requirements.txt",
+    ".venv/bin/python scripts/run_all.py",
+    "```",
+    "",
+    "To run a single computed card script directly:",
+    "",
+    "```bash",
+    "PYTHONPATH=scripts .venv/bin/python scripts/<cardId>.py",
+    "```",
+    "",
+  );
+
+  if (mergedPackages.conflicts.length > 0) {
+    lines.push(
+      "## Package Version Conflicts",
+      "",
+      "The following packages appeared with different versions across exported computed cards. `requirements.txt` and `pyproject.toml` pin the version from the earliest pinned card in board order:",
+      "",
+      "| Package | Selected | Conflicting card versions |",
+      "| --- | --- | --- |",
+    );
+    for (const conflict of mergedPackages.conflicts) {
+      const selected = mergedPackages.packages[conflict.packageName]!;
+      const detail = conflict.versions.map((entry) => `\`${entry.cardId}\`: ${entry.version}`).join("; ");
+      lines.push(`| \`${escapeTableCell(conflict.packageName)}\` | \`${escapeTableCell(selected)}\` | ${escapeTableCell(detail)} |`);
+    }
+    lines.push("");
+  }
+
+  if (mergedPackages.skippedPackages.length > 0) {
+    lines.push(
+      "## Skipped Package Entries",
+      "",
+      "The following `packageVersions` entries could not be written as plain `name==version` pins in `requirements.txt` and `pyproject.toml`, and were omitted so automated installs stay valid. Install or review them manually if needed:",
+      "",
+      "| Card ID | Package | Version | Reason |",
+      "| --- | --- | --- | --- |",
+    );
+    for (const skipped of mergedPackages.skippedPackages) {
+      lines.push(
+        `| \`${escapeTableCell(skipped.cardId)}\` | \`${escapeTableCell(skipped.name)}\` | \`${escapeTableCell(skipped.version)}\` | ${escapeTableCell(skipped.reason)} |`,
+      );
+    }
+    lines.push("");
+  }
+
+  return lines.join("\n");
+}
+
+function buildReportMarkdown(params: {
+  title: string;
+  boardName: string;
+  exportedDate: string;
+  notes: string;
+  interestProfile: string;
+  synthesizedNarrative: string | undefined;
+  cards: readonly PreparedPinnedCard[];
+  mergedPackages: MergedPackages;
+}): string {
+  const { title, boardName, exportedDate, notes, interestProfile, synthesizedNarrative, cards, mergedPackages } = params;
+  const lines: string[] = [
+    `# ${title}`,
+    "",
+    `> **Board:** ${boardName}  `,
+    `> **Exported:** ${exportedDate}  `,
+    `> **Pinned cards:** ${cards.length}`,
+    "",
+  ];
+
+  if (notes !== "") {
+    lines.push("## Research Notes", "", notes, "");
+  }
+
+  if (interestProfile !== "") {
+    lines.push("## Research Focus", "", interestProfile, "");
+  }
+
+  if (synthesizedNarrative !== undefined) {
+    lines.push("## Synthesized Narrative", "", demoteTopLevelHeadings(synthesizedNarrative), "", "---", "", "## Provenance Appendix: Pinned Cards", "");
+  } else {
+    lines.push("## Pinned Cards", "");
+  }
+
+  cards.forEach((card, index) => {
+    const kind = card.fields.kind ?? "unknown";
+    lines.push(`### ${index + 1}. ${card.title}`, "");
+    const metaParts = [
+      `Card ID: \`${card.view.id}\``,
+      `Kind: \`${kind}\``,
+      `Origin: ${card.lineOfOrigin}`,
+    ];
+    if (card.fields.agentProgram !== undefined) {
+      const maker = card.fields.model ? `${card.fields.agentProgram} (${card.fields.model})` : card.fields.agentProgram;
+      metaParts.push(`Created by: ${maker}`);
+    }
+    if (card.fields.date !== undefined) {
+      metaParts.push(`Date: ${card.fields.date}`);
+    }
+    lines.push(`*${metaParts.join(" · ")}*`, "");
+
+    for (const figure of card.figures) {
+      lines.push(`![${escapeMarkdownAlt(card.title)}](${figure.relativePath})`, "");
+    }
+
+    if (card.summary !== "") {
+      lines.push(card.summary, "");
+    }
+
+    if (kind === "extracted") {
+      if (card.fields.source !== undefined) {
+        const pageText = card.fields.page !== undefined ? ` (page ${card.fields.page})` : "";
+        const figureText = card.fields.figure !== undefined ? ` — ${card.fields.figure}` : "";
+        lines.push(`- **Source:** \`sources/${card.fields.source}\`${pageText}${figureText}`);
+      }
+      if (card.fields.caption !== undefined) {
+        lines.push(`- **Caption:** ${card.fields.caption}`);
+      }
+      lines.push("");
+    } else if (kind === "computed") {
+      if (card.scriptPath !== undefined) {
+        lines.push(`- **Script:** \`${card.scriptPath}\``);
+      }
+      if (card.referencedSources.length > 0) {
+        lines.push(`- **Input files:** ${card.referencedSources.map((file) => `\`sources/${file}\``).join(", ")}`);
+      }
+      if (card.fields.originalFigure !== undefined) {
+        const orig = card.fields.originalFigure;
+        lines.push(`- **Recreates:** ${orig.figure} from \`sources/${orig.source}\` (page ${orig.page})`);
+      }
+      if (card.fields.packageVersions !== undefined) {
+        const pkgs = Object.entries(card.fields.packageVersions)
+          .map(([name, version]) => `\`${name}==${version}\``)
+          .join(", ");
+        lines.push(`- **Packages:** ${pkgs}`);
+      }
+      lines.push("");
+    } else if (kind === "insight") {
+      if (card.fields.restsOn !== undefined && card.fields.restsOn.length > 0) {
+        lines.push(`- **Rests on:** ${card.fields.restsOn.map((id) => `\`${id}\``).join(", ")}`);
+      }
+      if (card.fields.reasoning !== undefined) {
+        lines.push(`- **Reasoning:** ${card.fields.reasoning}`);
+      }
+      lines.push("");
+    } else if (kind === "suggestion") {
+      if (card.fields.reason !== undefined) {
+        lines.push(`- **Reason:** ${card.fields.reason}`);
+      }
+      if (card.fields.link !== undefined) {
+        lines.push(`- **Link:** ${card.fields.link}`);
+      }
+      lines.push("");
+    } else if (kind === "user") {
+      if (card.fields.imageName !== undefined) {
+        lines.push(`- **Uploaded figure:** \`${card.fields.imageName}\``);
+        lines.push("");
+      }
+    }
+
+    if (card.fields.followUpQuestion !== undefined && card.fields.followUpQuestion.trim() !== "") {
+      lines.push(`- **Follow-up question:** ${card.fields.followUpQuestion}`, "");
+    }
+  });
+
+  lines.push(
+    "## Methods and Reproducibility",
+    "",
+    "| # | Card ID | Kind | Origin | Sources | Script | Figure |",
+    "| --- | --- | --- | --- | --- | --- | --- |",
+  );
+  cards.forEach((card, index) => {
+    const sourcesCell =
+      card.referencedSources.length > 0 ? card.referencedSources.map((s) => `\`sources/${s}\``).join(", ") : "—";
+    const scriptCell = card.scriptPath !== undefined ? `\`${card.scriptPath}\`` : "—";
+    const figureCell = card.figures.length > 0 ? card.figures.map((f) => `\`${f.relativePath}\``).join(", ") : "—";
+    lines.push(
+      `| ${index + 1} | \`${escapeTableCell(card.view.id)}\` | ${escapeTableCell(card.fields.kind ?? "unknown")} | ${escapeTableCell(card.lineOfOrigin)} | ${escapeTableCell(sourcesCell)} | ${escapeTableCell(scriptCell)} | ${escapeTableCell(figureCell)} |`,
+    );
+  });
+  lines.push("");
+
+  const packageNames = Object.keys(mergedPackages.packages);
+  if (packageNames.length > 0 || Object.keys(mergedPackages.pythonVersions).length > 0) {
+    lines.push("### Python Environment", "");
+    lines.push(`- **Required Python:** \`${mergedPackages.requiresPython}\``);
+    if (Object.keys(mergedPackages.pythonVersions).length > 0) {
+      const pySummary = Object.entries(mergedPackages.pythonVersions)
+        .map(([cardId, version]) => `\`${cardId}\`: ${version}`)
+        .join(", ");
+      lines.push(`- **Recorded Python versions:** ${pySummary}`);
+    }
+    lines.push("");
+    if (packageNames.length > 0) {
+      const conflictSet = new Set(mergedPackages.conflicts.map((conflict) => conflict.packageName));
+      lines.push("| Package | Pinned Version | Cards | Notes |", "| --- | --- | --- | --- |");
+      for (const pkg of packageNames) {
+        const version = mergedPackages.packages[pkg]!;
+        const cardList = (mergedPackages.packageCards[pkg] ?? []).map((id) => `\`${id}\``).join(", ");
+        const note = conflictSet.has(pkg) ? "Version conflict (see README.md and manifest.json)" : "—";
+        lines.push(`| \`${escapeTableCell(pkg)}\` | \`${escapeTableCell(version)}\` | ${escapeTableCell(cardList)} | ${escapeTableCell(note)} |`);
+      }
+      lines.push("");
+    }
+  }
+
+  lines.push("See `README.md` for `uv` environment setup and `scripts/run_all.py` execution steps.", "");
+  return lines.join("\n");
+}
+
+function demoteTopLevelHeadings(markdown: string): string {
+  let inFence = false;
+  return markdown
+    .split("\n")
+    .map((line) => {
+      if (/^\s*```/.test(line)) {
+        inFence = !inFence;
+        return line;
+      }
+      if (!inFence && /^#\s+/.test(line)) {
+        return "#" + line;
+      }
+      return line;
+    })
+    .join("\n");
+}
+
+function escapeMarkdownAlt(text: string): string {
+  return text.replaceAll("\\", "\\\\").replaceAll("[", "\\[").replaceAll("]", "\\]");
+}
+
+function escapeTableCell(text: string): string {
+  return text.replaceAll("|", "\\|").replace(/[\r\n]+/g, " ");
+}
+
+async function initializeGitRepository(
+  exportFolder: string,
+  envOverride?: NodeJS.ProcessEnv,
+): Promise<{ initialized: boolean; warning?: string }> {
+  const env = envOverride ?? process.env;
+  const emptyHooksDir = await mkdtemp(path.join(tmpdir(), "deep-dive-git-hooks-"));
+  const runGit = (args: string[]) =>
+    execFileAsync("git", ["-c", `core.hooksPath=${emptyHooksDir}`, ...args], { cwd: exportFolder, env, timeout: GIT_TIMEOUT_MS });
+
+  try {
+    try {
+      await runGit(["-c", "init.templateDir=", "init"]);
+    } catch (error) {
+      if (hasErrorCode(error, "ENOENT")) {
+        return {
+          initialized: false,
+          warning: "git was not found on PATH; exported files without initializing a git repository.",
+        };
+      }
+      return {
+        initialized: false,
+        warning: `Could not initialize a git repository: ${formatExecError(error)}`,
+      };
+    }
+
+    try {
+      await runGit(["add", "--all"]);
+      const [hasName, hasEmail] = await Promise.all([
+        runGit(["config", "--get", "user.name"]).then(
+          ({ stdout }) => stdout.trim() !== "",
+          () => false,
+        ),
+        runGit(["config", "--get", "user.email"]).then(
+          ({ stdout }) => stdout.trim() !== "",
+          () => false,
+        ),
+      ]);
+      const commitArgs: string[] = ["-c", "commit.gpgsign=false"];
+      if (!hasName) commitArgs.push("-c", "user.name=Deep Dive");
+      if (!hasEmail) commitArgs.push("-c", "user.email=deep-dive@local");
+      commitArgs.push("commit", "--no-verify", "-m", INITIAL_COMMIT_MESSAGE);
+      await runGit(commitArgs);
+      return { initialized: true };
+    } catch (error) {
+      await rm(path.join(exportFolder, ".git"), { recursive: true, force: true }).catch(() => {});
+      return {
+        initialized: false,
+        warning: `Could not create the initial git commit: ${formatExecError(error)}`,
+      };
+    }
+  } finally {
+    await rm(emptyHooksDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+function formatExecError(error: unknown): string {
+  if (error instanceof Error) {
+    const stderr = "stderr" in error && typeof error.stderr === "string" ? error.stderr.trim() : "";
+    const firstLine = (stderr || error.message).split("\n")[0]?.trim();
+    if (firstLine) return firstLine;
+  }
+  return String(error);
+}
+
+function formatLocalDate(date: Date): string {
+  return [date.getFullYear(), date.getMonth() + 1, date.getDate()].map((part) => String(part).padStart(2, "0")).join("-");
+}
+
+function hasErrorCode(error: unknown, ...codes: string[]): boolean {
+  return error instanceof Error && "code" in error && codes.includes(error.code as string);
+}
