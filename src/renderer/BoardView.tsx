@@ -1,4 +1,4 @@
-import { AlertTriangle, Check, FileUp, FolderOpen, FolderOutput, Globe, Plus, SquarePlus, X } from "lucide-react";
+import { AlertTriangle, Check, FileUp, FolderOpen, FolderOutput, Globe, Loader2, Plus, SquarePlus, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import { createPortal } from "react-dom";
 import { CARD_DRAG_MESSAGE, type BoardReport, type CardAction, type Theme } from "../shared/api.ts";
@@ -29,7 +29,7 @@ import { MessageButton } from "./MessageButton.tsx";
 import { applyOptimisticBoardState, type OptimisticCardAction, type PendingCardAction, type PendingPromptState } from "./optimistic-board.ts";
 import { ProcessesDropdown } from "./ProcessesDropdown.tsx";
 import { PromptBox } from "./PromptBox.tsx";
-import { RunBar } from "./RunBar.tsx";
+import { ElapsedTime, RunBar } from "./RunBar.tsx";
 import { ThumbsDownPopover } from "./ThumbsDownPopover.tsx";
 import { WebSearchModal } from "./WebSearchModal.tsx";
 
@@ -499,12 +499,36 @@ export function BoardView({
     highlightTimerRef.current = window.setTimeout(() => setHighlightedCardId(undefined), 1500);
   }, []);
 
+  const isInitializingBoard = board !== undefined && orderedCards.length === 0 && board.run !== null;
+  const hasActiveProcesses = board !== undefined && (board.run !== null || board.activeProcesses.length > 0);
+  const activeStartedAt =
+    board?.run?.startedAt ?? board?.activeProcesses.find((process) => process.startedAt !== undefined)?.startedAt;
+
   return (
     <div
       ref={boardElement}
       className={areFramesLettingDragsThrough ? "board frames-let-drags-through" : "board"}
-      style={{ gridAutoRows: GRID_ROW_HEIGHT, columnGap: GRID_GAP }}
+      style={orderedCards.length > 0 ? { gridAutoRows: GRID_ROW_HEIGHT, columnGap: GRID_GAP } : { columnGap: GRID_GAP }}
     >
+      {board !== undefined && orderedCards.length === 0 && (
+        hasActiveProcesses ? (
+          <div className="board-initializing" role="status" aria-live="polite">
+            <div className="board-initializing-header">
+              <Loader2 size={18} strokeWidth={1.85} className="spin board-initializing-spinner" aria-hidden="true" />
+              <h2 className="board-initializing-title">Initializing board…</h2>
+            </div>
+            <p className="board-initializing-subtitle">Reading your sources and building the first cards.</p>
+            {activeStartedAt !== undefined && <ElapsedTime since={activeStartedAt} className="board-initializing-elapsed" />}
+          </div>
+        ) : (
+          <div className="board-empty">
+            <h2 className="board-empty-title">No cards yet</h2>
+            <p className="board-empty-subtitle">
+              {board.endOfRunMessage ?? "Click Update board or send a prompt to get started."}
+            </p>
+          </div>
+        )
+      )}
       {cardsById.map((card) => (
         <CardFrame
           key={card.id}
@@ -588,6 +612,7 @@ export function BoardView({
             <ProcessesDropdown
               boardId={boardId}
               processes={board.activeProcesses}
+              isInitializingBoard={isInitializingBoard}
               onFocusCard={scrollToCard}
               onBoardUpdated={setServerBoard}
             />

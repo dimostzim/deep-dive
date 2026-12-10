@@ -20,6 +20,7 @@ interface FocusMemory {
 export interface ProcessesDropdownProps {
   boardId: string;
   processes: readonly ActiveProcessReport[];
+  isInitializingBoard?: boolean;
   onFocusCard: (cardId: string) => void;
   onBoardUpdated?: (board: BoardReport) => void;
 }
@@ -38,7 +39,13 @@ function focusSafeTopBarControl(): void {
  * (general board run, targeted subagent runs, and running/waiting background analyses) with
  * kind badges, live status + tabular elapsed timers, jump-to-card, per-process Stop, and Stop all.
  */
-export function ProcessesDropdown({ boardId, processes, onFocusCard, onBoardUpdated }: ProcessesDropdownProps) {
+export function ProcessesDropdown({
+  boardId,
+  processes,
+  isInitializingBoard = false,
+  onFocusCard,
+  onBoardUpdated,
+}: ProcessesDropdownProps) {
   const [isOpen, setIsOpen] = useState(false);
   const [position, setPosition] = useState<{ top: number; left: number }>({ top: VIEWPORT_MARGIN, left: VIEWPORT_MARGIN });
   const [stoppingIds, setStoppingIds] = useState<ReadonlySet<string>>(new Set());
@@ -300,7 +307,10 @@ export function ProcessesDropdown({ boardId, processes, onFocusCard, onBoardUpda
 
   const waitingCount = processes.filter((process) => process.isWaiting).length;
   const runningCount = processes.length - waitingCount;
-  const triggerLabel = formatTriggerLabel(runningCount, waitingCount);
+  const triggerLabel =
+    isInitializingBoard && processes.length === 1 && processes[0]?.source === "board-run"
+      ? "Initializing board…"
+      : formatTriggerLabel(runningCount, waitingCount);
 
   return (
     <>

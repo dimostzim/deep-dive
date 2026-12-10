@@ -690,6 +690,56 @@ button svg {
   }
 }
 
+.board-initializing,
+.board-empty {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: calc(100vh - 220px);
+  padding: 40px 24px;
+  text-align: center;
+}
+
+.board-initializing-header {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.board-initializing-spinner {
+  flex: none;
+  color: var(--accent-text);
+}
+
+.board-initializing-title,
+.board-empty-title {
+  margin: 0;
+  color: var(--text);
+  font-size: 15px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+}
+
+.board-initializing-subtitle,
+.board-empty-subtitle {
+  margin: 0;
+  max-width: 440px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-line;
+}
+
+.board-initializing-elapsed {
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
 .card {
   position: relative;
   overflow: hidden;
@@ -1171,29 +1221,6 @@ button svg {
   margin-top: 6px;
 }
 
-.run-status {
-  flex: 0 0 auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  height: 28px;
-  padding: 0 9px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  color: var(--muted);
-  font-size: 12px;
-}
-
-.run-progress {
-  min-width: 0;
-  overflow: hidden;
-  max-width: 34vw;
-  color: var(--text-secondary);
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-
 .run-elapsed {
   flex: none;
   white-space: nowrap;
@@ -1264,8 +1291,8 @@ button svg {
   border-color: var(--border-strong);
 }
 
-.run-button--stop:hover:not(:disabled),
-.suggestion-action--stop:hover:not(:disabled) {
+.suggestion-action--stop:hover:not(:disabled),
+.suggestion-action--remove:hover:not(:disabled) {
   border-color: var(--error-border);
   color: var(--error-text);
   background: var(--error-soft);
@@ -1703,17 +1730,6 @@ button svg {
 .process-stop-button:disabled {
   opacity: 0.5;
   cursor: default;
-}
-
-.run-waiting {
-  flex: none;
-  padding: 1px 6px;
-  border-radius: var(--radius-xs);
-  background: var(--accent-soft);
-  color: var(--accent-text);
-  font-size: 11px;
-  font-weight: 500;
-  white-space: nowrap;
 }
 
 .prompt-dock-host {
@@ -3551,17 +3567,6 @@ button svg {
   .add-sources {
     width: 26px;
     height: 26px;
-  }
-
-  .run-status {
-    flex: 0 0 auto;
-    padding: 0 6px;
-    gap: 4px;
-    font-size: 11px;
-  }
-
-  .run-progress {
-    max-width: 68px;
   }
 }
 

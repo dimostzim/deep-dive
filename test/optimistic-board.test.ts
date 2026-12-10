@@ -215,6 +215,27 @@ describe("optimistic board updates", () => {
     assert.equal(areCardViewsEqual(makeCard("c2"), makeCard("c2", { isRemaking: true })), false);
     assert.equal(areSuggestionsEqual({ kind: "paper", link: "https://a.test" }, { kind: "paper", link: "https://a.test" }), true);
     assert.equal(areSuggestionsEqual({ kind: "paper", link: "https://a.test" }, { kind: "paper", link: "https://b.test" }), false);
+    assert.equal(
+      areSuggestionsEqual(
+        { kind: "paper", link: "https://a.test", addedSources: ["a.pdf"] },
+        { kind: "paper", link: "https://a.test", addedSources: ["a.pdf"] },
+      ),
+      true,
+    );
+    assert.equal(
+      areSuggestionsEqual(
+        { kind: "paper", link: "https://a.test" },
+        { kind: "paper", link: "https://a.test", addedSources: ["a.pdf"] },
+      ),
+      false,
+    );
+    assert.equal(
+      areSuggestionsEqual(
+        { kind: "paper", link: "https://a.test", addedSources: ["a.pdf"] },
+        { kind: "paper", link: "https://a.test", addedSources: ["b.pdf"] },
+      ),
+      false,
+    );
     assert.equal(areCardPlacementsEqual({ column: 1, span: 2, row: 1, rowSpan: 20 }, { column: 1, span: 2, row: 1, rowSpan: 20 }), true);
     assert.equal(areCardPlacementsEqual({ column: 1, span: 2, row: 1, rowSpan: 20 }, { column: 2, span: 2, row: 1, rowSpan: 20 }), false);
   });
