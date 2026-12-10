@@ -423,8 +423,9 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       const cardRequest = parseCreateUserCardRequest(
         await readJsonBody(request, MAX_USER_CARD_BODY_BYTES, "The uploaded panel is too large (maximum image size is 20 MiB)."),
       );
-      const createdCardId = await store.createUserCard(boardId, cardRequest, { skipBoardMirror: runs.isRunning(boardId) });
-      runs.recordConcurrentUserCard(boardId, createdCardId);
+      const skipBoardMirror = runs.isDeferringCardOrderMirror(boardId);
+      const createdCardId = await store.createUserCard(boardId, cardRequest, { skipBoardMirror });
+      await runs.recordConcurrentUserCard(boardId, createdCardId, skipBoardMirror);
       runs.events.emit(BOARD_CHANGED, boardId);
       return sendJson(response, await readBoard(boardId), 201);
     }

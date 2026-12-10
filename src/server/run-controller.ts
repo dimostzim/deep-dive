@@ -19,6 +19,7 @@ import {
   type TargetedRunReport,
 } from "../shared/api.ts";
 import {
+  BoardNotFound,
   CARDS_FOLDER,
   createRunLog,
   ensureConfinedFolder,
@@ -110,6 +111,8 @@ interface BoardRun {
   broughtBackCardIds: Set<string>;
   /** Targeted card-order updates completed while this general board run was active, replayed after it finishes so card-order.json never drops them. */
   concurrentTargetedUpdates: TargetedCardOrderUpdate[];
+  /** Set synchronously right before finalizing card-order.json so later targeted/user updates mirror directly instead of queuing behind an already-finished replay. */
+  hasFinalizedCardOrder: boolean;
   /** 1-based interaction log lines skipped by this general run because targeted runs were active for them. */
   skippedTargetedLogLines: number[];
   /** Failure messages from concurrent targeted runs that occurred while this general run was active, preserved when this run ends cleanly. */
@@ -417,9 +420,29 @@ export class RunController {
     return ids;
   }
 
+  /** True while a general run is still active and has not yet finalized `card-order.json`. */
+  isDeferringCardOrderMirror(boardId: string): boolean {
+    const activeRun = this.runs.get(boardId);
+    return activeRun !== undefined && !activeRun.hasFinalizedCardOrder;
+  }
+
   /** Registers a user-created card on any active general run so finishing the run keeps it at the top of `card-order.json`. */
-  recordConcurrentUserCard(boardId: string, cardId: string): void {
-    this.runs.get(boardId)?.concurrentTargetedUpdates.push({ outputCardIds: [cardId], targetRemoved: false });
+  async recordConcurrentUserCard(boardId: string, cardId: string, skippedBoardMirror = false): Promise<void> {
+    const orderUpdate: TargetedCardOrderUpdate = { outputCardIds: [cardId], targetRemoved: false };
+    const activeRun = this.runs.get(boardId);
+    if (activeRun !== undefined && !activeRun.hasFinalizedCardOrder) {
+      activeRun.concurrentTargetedUpdates.push(orderUpdate);
+      return;
+    }
+    if (skippedBoardMirror) {
+      try {
+        const boardFolder = await this.store.boardFolder(boardId);
+        await this.store.updateCardOrderForTargetedRun(boardFolder, orderUpdate, { skipBoardMirror: false });
+      } catch (error) {
+        if (error instanceof BoardNotFound) return;
+        throw error;
+      }
+    }
   }
 
   hasAnyActiveRun(boardId: string): boolean {
@@ -504,6 +527,7 @@ export class RunController {
       lastFinishedRun: undefined,
       broughtBackCardIds: new Set(),
       concurrentTargetedUpdates: [],
+      hasFinalizedCardOrder: false,
       skippedTargetedLogLines: [],
       concurrentTargetedFailures: [],
       agentRun: Promise.resolve(undefined),
@@ -562,12 +586,14 @@ export class RunController {
           if (!this.hasAnyActiveTargetedRunOfKind(boardId, "prompt")) {
             await removeCardsToBringBack(boardFolder, this.store.appDataFolder);
           }
-          if (failure === undefined && !boardRun.isStopRequested) {
-            await this.store.acceptProposedCardOrderFromRun(boardFolder, boardRun.concurrentTargetedUpdates);
-          } else {
-            for (const targetedUpdate of boardRun.concurrentTargetedUpdates) {
-              await this.store.updateCardOrderForTargetedRun(boardFolder, targetedUpdate);
-            }
+        }
+        boardRun.hasFinalizedCardOrder = true;
+        const replayUpdates = boardRun.concurrentTargetedUpdates.splice(0);
+        if (isPrepared && failure === undefined && !boardRun.isStopRequested) {
+          await this.store.acceptProposedCardOrderFromRun(boardFolder, replayUpdates);
+        } else if (replayUpdates.length > 0) {
+          for (const targetedUpdate of replayUpdates) {
+            await this.store.updateCardOrderForTargetedRun(boardFolder, targetedUpdate);
           }
         }
         const unreadSources = await readUnreadSources(boardFolder);
@@ -930,11 +956,14 @@ export class RunController {
               outputCardIds: mergedOutputIds,
               targetRemoved,
             };
+            const activeGeneralRun = this.runs.get(boardId);
+            const deferBoardMirror = activeGeneralRun !== undefined && !activeGeneralRun.hasFinalizedCardOrder;
+            if (deferBoardMirror) {
+              activeGeneralRun.concurrentTargetedUpdates.push(orderUpdate);
+            }
             await this.store.updateCardOrderForTargetedRun(boardFolder, orderUpdate, {
-              skipBoardMirror: this.isRunning(boardId),
+              skipBoardMirror: deferBoardMirror,
             });
-            // If a general board run is currently active, replay this update after it finishes so it cannot drop these cards.
-            this.runs.get(boardId)?.concurrentTargetedUpdates.push(orderUpdate);
           }
           if (spec.kind === "source-ingest" && (entry.isStopRequested || this.deletingBoards.has(boardId))) {
             return;

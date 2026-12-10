@@ -775,7 +775,7 @@ describe("sanitized command env, atomic no-follow command writes, lease serializ
           "try:",
           "    os.posix_spawn(sleep_bin, ['sleep', sys.argv[1]], {}, setsid=True)",
           "except NotImplementedError:",
-          "    subprocess.Popen([sleep_bin, sys.argv[1]], start_new_session=True)",
+          "    subprocess.Popen(['sleep', sys.argv[1]], executable=sleep_bin, start_new_session=True)",
           "pathlib.Path(sys.argv[2]).write_text('ready\\n', encoding='utf-8')",
           "time.sleep(60)",
         ].join("\n") + "\n",
@@ -792,12 +792,16 @@ describe("sanitized command env, atomic no-follow command writes, lease serializ
       let hasExited = false;
       const exited = new Promise<void>((resolve) => child.once("exit", () => { hasExited = true; resolve(); }));
       const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
-      await waitForFile(directReady).catch((error) => {
-        throw new Error(`${error instanceof Error ? error.message : String(error)} (exited=${hasExited}, stderr=${childStderr.trim()})`);
-      });
-      assert.ok(countProcessesRunning(`sleep ${directMarker}`) > 0);
-      await terminateProcessTree("setsid-test", child, () => hasExited, exited, closed, 150);
-      assert.equal(await waitUntilGone(`sleep ${directMarker}`), 0);
+      try {
+        await waitForFile(directReady).catch((error) => {
+          throw new Error(`${error instanceof Error ? error.message : String(error)} (exited=${hasExited}, stderr=${childStderr.trim()})`);
+        });
+        assert.ok(countProcessesRunning(`sleep ${directMarker}`) > 0);
+        await terminateProcessTree("setsid-test", child, () => hasExited, exited, closed, 150);
+        assert.equal(await waitUntilGone(`sleep ${directMarker}`), 0);
+      } finally {
+        await terminateProcessTree("setsid-test-cleanup", child, () => hasExited, exited, closed, 150).catch(() => {});
+      }
 
       // 2. End-to-end BoardPythonManager.runAnalysisScript abort with os.posix_spawn(..., setsid=True).
       const analysisMarker = String(4500 + (process.pid % 400));
@@ -824,7 +828,7 @@ describe("sanitized command env, atomic no-follow command writes, lease serializ
             "try:",
             `    os.posix_spawn(sleep_bin, ['sleep', '${analysisMarker}'], {}, setsid=True)`,
             "except NotImplementedError:",
-            `    subprocess.Popen([sleep_bin, '${analysisMarker}'], start_new_session=True)`,
+            `    subprocess.Popen(['sleep', '${analysisMarker}'], executable=sleep_bin, start_new_session=True)`,
             "pathlib.Path('setsid-ready').write_text('ready\\n', encoding='utf-8')",
             "time.sleep(60)",
           ].join("\n") + "\n",

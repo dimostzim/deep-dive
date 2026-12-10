@@ -865,6 +865,32 @@ describe("POST /api/boards/:boardId/web-search and parallel web-search runs", ()
     const webIds = settled.cards.filter((c) => c.suggestion?.kind === "paper").map((c) => c.id);
     assert.equal(webIds.length, 2);
     for (const id of webIds) assert.ok(savedOrder.includes(id), `Expected ${id} in card-order.json`);
+
+    // Exercise the tight boundary where the general run begins finalizing right as a concurrent web-search finishes.
+    for (let round = 0; round < 3; round++) {
+      isHolding = true;
+      const g = await apiFetch(`${server!.url}api/boards/${encodeURIComponent(board.id)}/run`, { method: "POST" });
+      assert.equal(g.status, 201);
+      while (releaseWaiters.length < 1) await new Promise((r) => setTimeout(r, 10));
+      const w = await apiFetch(`${server!.url}api/boards/${encodeURIComponent(board.id)}/web-search`, {
+        method: "POST",
+        body: JSON.stringify({ query: `boundary round ${round}` }),
+      });
+      assert.equal(w.status, 201);
+      while (releaseWaiters.length < 2) await new Promise((r) => setTimeout(r, 10));
+      isHolding = false;
+      const [releaseGeneral, releaseSearch] = releaseWaiters.splice(0);
+      releaseGeneral!();
+      if (round > 0) await new Promise((r) => setTimeout(r, round * 2));
+      releaseSearch!();
+      const afterRound = await waitUntilAllIdle(board.id);
+      const orderAfterRound = JSON.parse(await readFile(path.join(boardFolder, CARD_ORDER_FILE), "utf8")) as string[];
+      const roundIds = afterRound.cards.filter((c) => c.suggestion?.kind === "paper").map((c) => c.id);
+      assert.equal(roundIds.length, 2 + (round + 1) * 2);
+      for (const id of roundIds) {
+        assert.ok(orderAfterRound.includes(id), `Expected ${id} in card-order.json after boundary round ${round}`);
+      }
+    }
   });
 
   test("a general board run started while a web-search run is still active explicitly skips the active web-search log line", async () => {
