@@ -45,6 +45,8 @@ export interface CardHtmlCheck {
   leadPicture: LeadPicture;
   /** Raw content of the first `<meta name="card-width">` element parsed from the DOM, or undefined if absent. */
   widthText: string | undefined;
+  /** First `<h1>` (or `<title>`) text extracted from the card HTML for process labels, or undefined if absent. */
+  title?: string;
   /** Why a computed card's figure does not conform to the shared Nature figure style; checked only for computed cards. */
   figureStyleProblem: string | undefined;
   /** True only when user-card HTML safety checks were run during inspection. */
@@ -139,6 +141,7 @@ export function inspectCardHtml(html: string, options: { checkUserCard?: boolean
   const htmlElement = document.childNodes.find((node) => node.nodeName === "html") as DefaultTreeAdapterTypes.Element;
   // A frameset document has no body, and shows nothing of its own.
   const body = htmlElement.childNodes.find((node) => node.nodeName === "body") as DefaultTreeAdapterTypes.Element | undefined;
+  const title = readCardTitle(document, body);
   const lead = body === undefined ? undefined : findLeadNode(body, [htmlElement, body]);
   const leadPicture: LeadPicture =
     lead === undefined || lead.kind === "other" ? undefined : lead.kind === "image" ? "image" : "drawing";
@@ -149,8 +152,8 @@ export function inspectCardHtml(html: string, options: { checkUserCard?: boolean
         ? "it is a user card with no picture or text"
         : undefined);
     return userCardProblem === undefined
-      ? { leadPicture, widthText, figureStyleProblem: undefined, userCardChecked: true }
-      : { leadPicture, widthText, figureStyleProblem: undefined, userCardChecked: true, userCardProblem };
+      ? { leadPicture, widthText, ...(title === undefined ? {} : { title }), figureStyleProblem: undefined, userCardChecked: true }
+      : { leadPicture, widthText, ...(title === undefined ? {} : { title }), figureStyleProblem: undefined, userCardChecked: true, userCardProblem };
   }
   const figureStyleProblem =
     lead === undefined || lead.kind === "other" || lead.kind === "image"
@@ -158,7 +161,7 @@ export function inspectCardHtml(html: string, options: { checkUserCard?: boolean
       : lead.kind === "canvas"
         ? "its figure is a <canvas>, not an <svg> using the shared figure style"
         : findFigureStyleProblem(document, lead.element, lead.ancestors, widthText);
-  return { leadPicture, widthText, figureStyleProblem };
+  return { leadPicture, widthText, ...(title === undefined ? {} : { title }), figureStyleProblem };
 }
 
 /**
@@ -1066,6 +1069,18 @@ function readCardWidthMetaText(document: DefaultTreeAdapterTypes.Document): stri
   for (const meta of collectElements(document, "meta")) {
     if (getAttribute(meta, "name") !== "card-width") continue;
     return getAttribute(meta, "content") ?? "";
+  }
+  return undefined;
+}
+
+function readCardTitle(
+  document: DefaultTreeAdapterTypes.Document,
+  body: DefaultTreeAdapterTypes.Element | undefined,
+): string | undefined {
+  const candidates = [...(body === undefined ? [] : collectElements(body, "h1")), ...collectElements(document, "title")];
+  for (const element of candidates) {
+    const text = readTextContent(element).replace(/\s+/g, " ").trim();
+    if (text !== "") return text;
   }
   return undefined;
 }

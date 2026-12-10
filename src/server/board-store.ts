@@ -7,6 +7,7 @@ import { appendFile, copyFile, link, lstat, mkdir, mkdtemp, open, readdir, readF
 import path from "node:path";
 import {
   CARD_WIDTHS,
+  type ActiveProcessReport,
   type AgentProgramChoice,
   type AnalysisState,
   type BoardReport,
@@ -18,6 +19,7 @@ import {
   type CreateUserCardRequest,
   type RunReport,
   type SuggestionCardInfo,
+  type TargetedRunReport,
 } from "../shared/api.ts";
 import { findSourcePage, isPdfFileName, parseHttpUrl, readCardRecordFields } from "../shared/card-record.ts";
 import { findCardProblem, inspectCardHtml, type CardContext, type CardHtmlCheck } from "./card-checker.ts";
@@ -35,6 +37,8 @@ export const REMOVED_CARDS_FILE = "removed-cards.json";
 export const USER_CARDS_FILE = "user-cards.json";
 /** App-owned ordered list of card ids the user sent to the end of the board without deleting them. */
 export const DEMOTED_CARDS_FILE = "demoted-cards.json";
+/** App-owned record of completed targeted subagent runs (analysis conversions and card remakes) per board. */
+export const TARGETED_OUTCOMES_FILE = "targeted-outcomes.json";
 /** The cards shown when the last run started; the cards shown now that it does not list are New. */
 export const CARDS_BEFORE_LAST_RUN_FILE = "cards-before-last-run.json";
 /** What the last run reported at its end, as plain text, one sentence per line; missing when it reported nothing. */
@@ -197,10 +201,37 @@ export interface Prompt {
   cardId: string | undefined;
 }
 
+/** Outcome recorded when a targeted analysis-result run finishes cleanly for an interaction log line. */
+export interface TargetedAnalysisOutcome {
+  lineNumber: number;
+  succeeded: boolean;
+  reason?: string;
+}
+
+/** Outcome recorded when a targeted remake-card run finishes cleanly for an interaction log line. */
+export interface TargetedRemakeOutcome {
+  lineNumber: number;
+  outputCardIds: string[];
+}
+
+/** App-owned durable outcomes of completed targeted runs on a board. */
+export interface TargetedOutcomes {
+  analyses: Record<string, TargetedAnalysisOutcome>;
+  remakes: Record<string, TargetedRemakeOutcome>;
+}
+
+/** Atomic card-order splice performed by the server when a targeted run finishes. */
+export interface TargetedCardOrderUpdate {
+  targetCardId?: string;
+  outputCardIds: readonly string[];
+  targetRemoved: boolean;
+}
+
 interface ShownCard {
   width: CardWidth;
   /** A hash of the card file's content. */
   version: string;
+  title?: string;
   record: Record<string, unknown>;
 }
 
@@ -221,7 +252,7 @@ export function cardRecordPath(boardFolder: string, cardId: string): string {
 
 /** Records the cards shown now as the cards before the run that is starting, so that the cards this run makes are New. */
 export async function writeCardsBeforeRun(boardFolder: string): Promise<void> {
-  const cardIds = (await readShownCards(boardFolder)).map((card) => card.id);
+  const cardIds = (await readShownCards(boardFolder)).cards.map((card) => card.id);
   await writeFileWhole(path.join(boardFolder, CARDS_BEFORE_LAST_RUN_FILE), JSON.stringify(cardIds, null, 2) + "\n");
 }
 
@@ -280,12 +311,32 @@ export function isAgentProgramChoice(value: unknown): value is AgentProgramChoic
   );
 }
 
-/** Creates the empty log of the run that starts at `startedAt` and returns its path. */
-export async function createRunLog(boardFolder: string, startedAt: string): Promise<string> {
-  const runLogsFolder = await makeRealFolder(boardFolder, RUN_LOGS_FOLDER);
-  const runLogFile = path.join(runLogsFolder, startedAt.replace(/[:.]/g, "-") + ".jsonl");
-  await writeFile(runLogFile, "", { flag: "wx" });
-  return runLogFile;
+/** Creates the empty log of the run that starts at `startedAt` (optionally with `suffix`) and returns its path. */
+export async function createRunLog(boardFolder: string, startedAt: string, suffix?: string): Promise<string> {
+  const runLogsFolder = await ensureConfinedFolder(boardFolder, [RUN_LOGS_FOLDER]);
+  const stamp = startedAt.replace(/[:.]/g, "-");
+  const baseName = suffix !== undefined && suffix !== "" ? `${stamp}-${suffix}` : stamp;
+  for (let attempt = 0; ; attempt++) {
+    const fileName = attempt === 0 ? `${baseName}.jsonl` : `${baseName}-${randomBytes(4).toString("hex")}.jsonl`;
+    const candidate = path.join(runLogsFolder, fileName);
+    let handle: Awaited<ReturnType<typeof open>> | undefined;
+    try {
+      handle = await open(candidate, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o644);
+      if ((await realpath(runLogsFolder)) !== runLogsFolder || !(await handle.stat()).isFile()) {
+        await handle.close();
+        await unlink(candidate).catch(() => {});
+        throw new NotARealFolder(`"${runLogsFolder}" could not be verified inside "${boardFolder}".`);
+      }
+      await handle.close();
+      // Return a path rooted at the caller's `boardFolder` so `path.relative(boardFolder, runLogFile)` always
+      // yields `run-logs/<fileName>` even when `boardFolder` traverses a symlink (e.g. macOS `/var` -> `/private/var`).
+      return path.join(boardFolder, RUN_LOGS_FOLDER, fileName);
+    } catch (error) {
+      await handle?.close().catch(() => {});
+      if (hasErrorCode(error, "EEXIST")) continue;
+      throw error;
+    }
+  }
 }
 
 /**
@@ -475,8 +526,24 @@ export async function readDurableAnalysisStates(
   const lastFinishedRun = await readLastFinishedRun(boardFolder);
   const lastFinishedLines =
     lastFinishedRun === undefined || lastFinishedRun.interactionLogLines > lines.length ? 0 : lastFinishedRun.interactionLogLines;
+  const targetedOutcomes = await readTargetedOutcomes(boardFolder);
   const conversionFailedCandidates = new Map<string, FinishedAnalysisRecord>();
   for (const [cardId, record] of latestByCard) {
+    const targetedOutcome = targetedOutcomes.analyses[cardId];
+    if (targetedOutcome !== undefined && targetedOutcome.lineNumber >= record.lineNumber) {
+      if (!targetedOutcome.succeeded) {
+        if (targetedOutcome.reason !== undefined && targetedOutcome.reason.trim() !== "") {
+          states.set(cardId, {
+            status: "conversion-failed",
+            lineNumber: record.lineNumber,
+            reason: targetedOutcome.reason,
+          });
+        } else {
+          conversionFailedCandidates.set(cardId, record);
+        }
+      }
+      continue;
+    }
     if (record.lineNumber > lastFinishedLines) {
       states.set(cardId, { status: "waiting-for-result-card", lineNumber: record.lineNumber, resultFile: record.resultFile });
     } else {
@@ -679,7 +746,12 @@ export class BoardStore {
     return boardFolder;
   }
 
-  async readBoard(boardId: string, run: RunReport | null, analysisStates: ReadonlyMap<string, LiveAnalysisState> = new Map()): Promise<BoardReport> {
+  async readBoard(
+    boardId: string,
+    run: RunReport | null,
+    analysisStates: ReadonlyMap<string, LiveAnalysisState> = new Map(),
+    targetedRuns: TargetedRunReport[] = [],
+  ): Promise<BoardReport> {
     const boardFolder = await this.boardFolder(boardId);
     const board = await readBoardFile(boardFolder);
     if (board === undefined) throw new BoardNotFound(`The ${BOARD_FILE} of board "${boardId}" cannot be read.`);
@@ -687,15 +759,29 @@ export class BoardStore {
     const interestProfile = (await readTextFile(path.join(boardFolder, INTEREST_PROFILE_FILE))) ?? "";
     const endOfRunMessage = (await readTextFile(path.join(boardFolder, END_OF_RUN_MESSAGE_FILE)))?.trimEnd() || null;
     const agentProgramChoice = await readAgentProgramChoice(boardFolder, this.defaultAgentProgramChoice);
+    const activeTargetedRemakeCardIds = new Set(
+      targetedRuns
+        .filter((targeted) => targeted.kind === "remake-card" && targeted.targetCardId !== undefined)
+        .map((targeted) => targeted.targetCardId!),
+    );
+    const { cards, titles } = await readShownCards(boardFolder, analysisStates, activeTargetedRemakeCardIds);
+    const activeProcesses = buildActiveProcesses(run, targetedRuns, cards, titles);
     return {
       id: boardId,
       name: board.name,
       interestProfile,
       agentProgramChoice,
       run,
+      targetedRuns,
+      activeProcesses,
       endOfRunMessage,
-      cards: await readShownCards(boardFolder, analysisStates, run !== null),
+      cards,
     };
+  }
+
+  /** Returns the title (or undefined) of a currently shown card, throwing BoardNotFound if it is not shown. */
+  async readShownCardTitle(boardId: string, cardId: string): Promise<string | undefined> {
+    return (await this.readShownCardOfBoard(boardId, cardId)).title;
   }
 
   /** Returns the HTML of a card that is shown; a card that is not shown is not served. */
@@ -750,7 +836,7 @@ export class BoardStore {
   async readAnalysisSuggestion(
     boardId: string,
     cardId: string,
-  ): Promise<{ boardFolder: string; code: string; packages: string[]; durableState: DurableAnalysisState | undefined }> {
+  ): Promise<{ boardFolder: string; code: string; packages: string[]; durableState: DurableAnalysisState | undefined; title?: string }> {
     const boardFolder = await this.boardFolder(boardId);
     const context = await readCardContext(boardFolder);
     const card = await readShownCard(boardFolder, cardId, await readRemovedCards(boardFolder), context);
@@ -769,7 +855,13 @@ export class BoardStore {
       throw new InvalidBoardRequest(error instanceof Error ? error.message : String(error));
     }
     const durableStates = await readDurableAnalysisStates(boardFolder, new Set([cardId]));
-    return { boardFolder, code: fields.code, packages, durableState: durableStates.get(cardId) };
+    return {
+      boardFolder,
+      code: fields.code,
+      packages,
+      durableState: durableStates.get(cardId),
+      ...(card.title === undefined ? {} : { title: card.title }),
+    };
   }
 
   /** Returns the current runnable `code` for each shown analysis suggestion card on `boardId` (exact card ids). */
@@ -799,22 +891,23 @@ export class BoardStore {
   /**
    * Records in the board's log of interactions that a background analysis finished with its result at `resultFile`,
    * ONLY if `cardId` is still shown on the board as an analysis suggestion with the exact same `expectedCode`.
-   * Returns whether the line was recorded.
+   * Returns the 1-based log line number when recorded, or undefined when skipped.
    */
-  async recordAnalysisFinishedIfUnchanged(boardId: string, cardId: string, expectedCode: string, resultFile: string): Promise<boolean> {
+  async recordAnalysisFinishedIfUnchanged(boardId: string, cardId: string, expectedCode: string, resultFile: string): Promise<number | undefined> {
     const boardFolder = await this.boardFolder(boardId);
-    let recorded = false;
+    let lineNumber: number | undefined;
     await this.recordInOrder(async () => {
       const context = await readCardContext(boardFolder);
       const card = await readShownCard(boardFolder, cardId, await readRemovedCards(boardFolder), context);
       if (card === undefined) return;
       const fields = readCardRecordFields(card.record);
       if (fields.kind !== "suggestion" || fields.link !== undefined || fields.code !== expectedCode) return;
+      const logText = await readInteractionLog(boardFolder);
       const interaction: AnalysisFinishedInteraction = { time: new Date().toISOString(), action: "analysis-finished", cardId, resultFile };
-      await appendToInteractionLog(boardFolder, await readInteractionLog(boardFolder), interaction);
-      recorded = true;
+      await appendToInteractionLog(boardFolder, logText, interaction);
+      lineNumber = splitLogLines(logText).length + 1;
     });
-    return recorded;
+    return lineNumber;
   }
 
   /**
@@ -906,24 +999,30 @@ export class BoardStore {
 
   /**
    * Records a user request to remake a shown card according to `feedback` in `interaction-log.jsonl`.
+   * Returns the 1-based log line number and the card's title (if present).
    */
-  async recordRemakeCard(boardId: string, cardId: string, feedback: string): Promise<void> {
+  async recordRemakeCard(boardId: string, cardId: string, feedback: string): Promise<{ lineNumber: number; title?: string }> {
     const trimmedFeedback = feedback.trim();
     if (trimmedFeedback === "") throw new InvalidBoardRequest("Remaking a card needs feedback.");
     const boardFolder = await this.boardFolder(boardId);
-    return this.recordInOrder(async () => {
+    let result: { lineNumber: number; title?: string } = { lineNumber: 0 };
+    await this.recordInOrder(async () => {
       const removedCardIds = await readRemovedCards(boardFolder);
-      if ((await readShownCard(boardFolder, cardId, removedCardIds, await readCardContext(boardFolder))) === undefined) {
+      const card = await readShownCard(boardFolder, cardId, removedCardIds, await readCardContext(boardFolder));
+      if (card === undefined) {
         throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
       }
+      const logText = await readInteractionLog(boardFolder);
       const interaction: RemakeCardInteraction = {
         time: new Date().toISOString(),
         action: "remake-card",
         cardId,
         feedback: trimmedFeedback,
       };
-      await appendToInteractionLog(boardFolder, await readInteractionLog(boardFolder), interaction);
+      await appendToInteractionLog(boardFolder, logText, interaction);
+      result = { lineNumber: splitLogLines(logText).length + 1, ...(card.title === undefined ? {} : { title: card.title }) };
     });
+    return result;
   }
 
   /** Writes a prompt to the board's log of interactions at once: for the whole board, or about a shown card. */
@@ -1027,6 +1126,61 @@ export class BoardStore {
       const keptCardIds = removedCardIds.filter((cardId) => !newCardIds.includes(cardId));
       if (keptCardIds.length < removedCardIds.length) await writeRemovedCards(boardFolder, keptCardIds);
       for (const cardId of newCardIds) broughtBackCardIds.add(cardId);
+    });
+  }
+
+  /**
+   * Atomically updates `card-order.json` for a completed targeted run, serialized under the store's lock
+   * so concurrent targeted runs never clobber each other's card order edits.
+   */
+  updateCardOrderForTargetedRun(boardFolder: string, update: TargetedCardOrderUpdate): Promise<void> {
+    return this.recordInOrder(async () => {
+      const validOutputs = [...new Set(update.outputCardIds.filter(isValidCardId))];
+      if (validOutputs.length === 0 && !update.targetRemoved) return;
+      const existingOrder = (await readCardIdList(boardFolder, CARD_ORDER_FILE)) ?? (await readCardContext(boardFolder)).cardIds;
+      const outputSet = new Set(validOutputs);
+      const targetId = update.targetCardId;
+      let nextOrder: string[];
+      if (targetId !== undefined && existingOrder.includes(targetId)) {
+        nextOrder = [];
+        for (const id of existingOrder) {
+          if (id === targetId) {
+            if (!update.targetRemoved && !outputSet.has(targetId)) nextOrder.push(targetId);
+            for (const outId of validOutputs) {
+              if (!nextOrder.includes(outId)) nextOrder.push(outId);
+            }
+          } else if (!outputSet.has(id)) {
+            nextOrder.push(id);
+          }
+        }
+      } else {
+        const missingOutputs = validOutputs.filter((id) => !existingOrder.includes(id));
+        const rest = existingOrder.filter((id) => !(update.targetRemoved && id === targetId));
+        nextOrder = [...missingOutputs, ...rest];
+      }
+      await writeConfinedFile(boardFolder, [], CARD_ORDER_FILE, JSON.stringify(nextOrder, null, 2) + "\n");
+    });
+  }
+
+  /** Atomically records the completion outcome of a targeted analysis-result run. */
+  recordTargetedAnalysisOutcome(boardFolder: string, cardId: string, outcome: TargetedAnalysisOutcome): Promise<void> {
+    return this.recordInOrder(async () => {
+      const outcomes = await readTargetedOutcomes(boardFolder);
+      const existing = outcomes.analyses[cardId];
+      if (existing !== undefined && existing.lineNumber > outcome.lineNumber) return;
+      outcomes.analyses[cardId] = outcome;
+      await writeTargetedOutcomes(boardFolder, outcomes);
+    });
+  }
+
+  /** Atomically records the completion outcome of a targeted remake-card run. */
+  recordTargetedRemakeOutcome(boardFolder: string, cardId: string, outcome: TargetedRemakeOutcome): Promise<void> {
+    return this.recordInOrder(async () => {
+      const outcomes = await readTargetedOutcomes(boardFolder);
+      const existing = outcomes.remakes[cardId];
+      if (existing !== undefined && existing.lineNumber > outcome.lineNumber) return;
+      outcomes.remakes[cardId] = outcome;
+      await writeTargetedOutcomes(boardFolder, outcomes);
     });
   }
 
@@ -1152,8 +1306,8 @@ function makeSourceName(fileName: string, copy: number): string {
 async function readShownCards(
   boardFolder: string,
   analysisStates: ReadonlyMap<string, LiveAnalysisState> = new Map(),
-  isRunActive = false,
-): Promise<CardView[]> {
+  activeTargetedRemakeCardIds: ReadonlySet<string> = new Set(),
+): Promise<{ cards: CardView[]; titles: Map<string, string> }> {
   const context = await readCardContext(boardFolder);
   const cardIds = context.cardIds;
   const order = (await readCardIdList(boardFolder, CARD_ORDER_FILE)) ?? [];
@@ -1175,11 +1329,13 @@ async function readShownCards(
     if (card !== undefined) shownEntries.push({ cardId, card });
   }
   const durableStates = await readDurableAnalysisStates(boardFolder, new Set(shownEntries.map((entry) => entry.cardId)));
-  const remakingCardIds = isRunActive ? findPendingRemakeCardIds(logText, (await readLastFinishedRun(boardFolder))?.interactionLogLines) : new Set<string>();
+  const remakingCardIds = activeTargetedRemakeCardIds;
 
   const cards: CardView[] = [];
+  const titles = new Map<string, string>();
   let demotedOrder = 0;
   for (const { cardId, card } of shownEntries) {
+    if (card.title !== undefined) titles.set(cardId, card.title);
     const suggestion = readSuggestionInfo(card.record, analysisStates.get(cardId), durableStates.get(cardId));
     const isDemoted = demotedSet.has(cardId);
     cards.push({
@@ -1194,7 +1350,54 @@ async function readShownCards(
       ...(suggestion === undefined ? {} : { suggestion }),
     });
   }
-  return cards;
+  return { cards, titles };
+}
+
+function buildActiveProcesses(
+  run: RunReport | null,
+  targetedRuns: readonly TargetedRunReport[],
+  cards: readonly CardView[],
+  titles: ReadonlyMap<string, string>,
+): ActiveProcessReport[] {
+  const processes: ActiveProcessReport[] = [];
+  if (run !== null) {
+    processes.push({
+      id: "board-run",
+      kind: "run",
+      source: "board-run",
+      title: "Board update",
+      status: run.isNextRunWaiting ? `${run.progress} (next run waiting)` : run.progress,
+      startedAt: run.startedAt,
+    });
+  }
+  for (const targeted of targetedRuns) {
+    const title = (targeted.targetCardId !== undefined ? titles.get(targeted.targetCardId) : undefined) ?? targeted.label;
+    processes.push({
+      id: `targeted:${targeted.id}`,
+      kind: "run",
+      source: "targeted-run",
+      runId: targeted.id,
+      ...(targeted.targetCardId === undefined ? {} : { cardId: targeted.targetCardId }),
+      title,
+      status: targeted.progress,
+      startedAt: targeted.startedAt,
+    });
+  }
+  for (const card of cards) {
+    if (card.suggestion?.kind !== "analysis") continue;
+    const analysis = card.suggestion.analysis;
+    if (analysis.status !== "running" && analysis.status !== "waiting") continue;
+    processes.push({
+      id: `analysis:${card.id}`,
+      kind: "analysis",
+      source: "analysis",
+      cardId: card.id,
+      title: titles.get(card.id) ?? card.id,
+      status: analysis.status === "running" ? "Running" : "Waiting",
+      ...(analysis.status === "running" ? { startedAt: analysis.startedAt } : { isWaiting: true }),
+    });
+  }
+  return processes;
 }
 
 function readSuggestionInfo(
@@ -1255,7 +1458,9 @@ async function readShownCard(boardFolder: string, cardId: string, removedCardIds
     width === undefined ? `it asks for width "${widthText}", not 1, 2, 3 or 4` : await findCardProblem(context, check.htmlCheck, record, cardId);
   if (problem !== undefined && problem !== check.lastProblem) console.warn(`The card "${cardId}" in "${boardFolder}" is not shown: ${problem}.`);
   check.lastProblem = problem;
-  return problem === undefined ? { width: width!, version: check.version!, record } : undefined;
+  return problem === undefined
+    ? { width: width!, version: check.version!, ...(check.htmlCheck.title === undefined ? {} : { title: check.htmlCheck.title }), record }
+    : undefined;
 }
 
 /** Returns what is known about the card file, reading it only when it changed since the last read; undefined when it is missing. */
@@ -1387,6 +1592,56 @@ async function readDemotedCards(boardFolder: string): Promise<string[]> {
 
 async function writeDemotedCards(boardFolder: string, cardIds: string[]): Promise<void> {
   await writeConfinedFile(boardFolder, [], DEMOTED_CARDS_FILE, JSON.stringify(cardIds, null, 2) + "\n");
+}
+
+const MAX_TARGETED_OUTCOMES_BYTES = 1_048_576;
+
+/**
+ * Reads app-owned durable outcomes of completed targeted runs without following symlinks.
+ * Missing, symlinked, or malformed files fail closed to empty maps.
+ */
+export async function readTargetedOutcomes(boardFolder: string): Promise<TargetedOutcomes> {
+  const empty: TargetedOutcomes = { analyses: {}, remakes: {} };
+  const realRoot = await realpath(boardFolder).catch(() => undefined);
+  if (realRoot === undefined) return empty;
+  const targetPath = path.join(realRoot, TARGETED_OUTCOMES_FILE);
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(targetPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const stats = await handle.stat();
+    if (!stats.isFile() || stats.size > MAX_TARGETED_OUTCOMES_BYTES) return empty;
+    const parsed = parseJson(await handle.readFile("utf8"));
+    if (!isJsonObject(parsed)) return empty;
+    const analyses: Record<string, TargetedAnalysisOutcome> = {};
+    if (isJsonObject(parsed.analyses)) {
+      for (const [cardId, raw] of Object.entries(parsed.analyses)) {
+        if (!isValidCardId(cardId) || !isJsonObject(raw)) continue;
+        if (typeof raw.lineNumber !== "number" || !Number.isInteger(raw.lineNumber) || raw.lineNumber < 1) continue;
+        if (typeof raw.succeeded !== "boolean") continue;
+        const reason = typeof raw.reason === "string" && raw.reason.trim() !== "" ? raw.reason.trim() : undefined;
+        analyses[cardId] = { lineNumber: raw.lineNumber, succeeded: raw.succeeded, ...(reason === undefined ? {} : { reason }) };
+      }
+    }
+    const remakes: Record<string, TargetedRemakeOutcome> = {};
+    if (isJsonObject(parsed.remakes)) {
+      for (const [cardId, raw] of Object.entries(parsed.remakes)) {
+        if (!isValidCardId(cardId) || !isJsonObject(raw)) continue;
+        if (typeof raw.lineNumber !== "number" || !Number.isInteger(raw.lineNumber) || raw.lineNumber < 1) continue;
+        if (!isCardIdList(raw.outputCardIds)) continue;
+        remakes[cardId] = { lineNumber: raw.lineNumber, outputCardIds: raw.outputCardIds.filter(isValidCardId) };
+      }
+    }
+    return { analyses, remakes };
+  } catch (error) {
+    if (isMissingFileError(error) || hasErrorCode(error, "ELOOP", "EISDIR", "ENOTDIR")) return empty;
+    throw error;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
+async function writeTargetedOutcomes(boardFolder: string, outcomes: TargetedOutcomes): Promise<void> {
+  await writeConfinedFile(boardFolder, [], TARGETED_OUTCOMES_FILE, JSON.stringify(outcomes, null, 2) + "\n");
 }
 
 /**
@@ -1627,6 +1882,26 @@ function splitLogLines(text: string): string[] {
   return raw.at(-1) === "" ? raw.slice(0, -1) : raw;
 }
 
+/** Reads the latest `failedAnalysis` error logged for `cardId` in a single confined run log file, if any. */
+export async function readFailedAnalysisReasonFromLog(
+  boardFolder: string,
+  runLogRelativePath: string,
+  cardId: string,
+): Promise<string | undefined> {
+  const filePath = await verifyConfinedPath(boardFolder, runLogRelativePath, [RUN_LOGS_FOLDER]);
+  if (filePath === undefined) return undefined;
+  const text = await readTextFile(filePath);
+  if (text === undefined) return undefined;
+  const lines = splitLogLines(text);
+  for (let index = lines.length - 1; index >= 0; index--) {
+    const parsed = parseJson(lines[index]!);
+    if (!isJsonObject(parsed) || parsed.failedAnalysis !== cardId || typeof parsed.error !== "string") continue;
+    const trimmed = parsed.error.trim();
+    if (trimmed !== "") return trimmed;
+  }
+  return undefined;
+}
+
 /** Reads `failedAnalysis` entries from board run logs (excluding standalone background-analysis failure logs) for candidates whose run finished without replacing their suggestion card. */
 async function readRunConversionFailureReasons(
   boardFolder: string,
@@ -1699,23 +1974,6 @@ function findPinnedAndThumbsUpCards(logText: string, boardFolder: string): { pin
     if (action === "withdraw-thumbs-up" || action === "thumbs-down") thumbsUpCardIds.delete(cardId);
   }
   return { pinnedCardIds, thumbsUpCardIds };
-}
-
-/** Returns card ids that have a pending `remake-card` interaction after `lastFinishedLines`. */
-function findPendingRemakeCardIds(logText: string, lastFinishedLines: number | undefined): Set<string> {
-  const lines = splitLogLines(logText);
-  const start = lastFinishedLines !== undefined && lastFinishedLines > 0 && lastFinishedLines <= lines.length ? lastFinishedLines : 0;
-  const remaking = new Set<string>();
-  for (let index = start; index < lines.length; index++) {
-    const interaction = parseJson(lines[index]!);
-    if (!isJsonObject(interaction) || typeof interaction.cardId !== "string" || !isValidCardId(interaction.cardId)) continue;
-    if (interaction.action === "remake-card" && typeof interaction.feedback === "string" && interaction.feedback.trim() !== "") {
-      remaking.add(interaction.cardId);
-    } else if (interaction.action === "thumbs-down") {
-      remaking.delete(interaction.cardId);
-    }
-  }
-  return remaking;
 }
 
 function isJsonObject(value: unknown): value is Record<string, unknown> {

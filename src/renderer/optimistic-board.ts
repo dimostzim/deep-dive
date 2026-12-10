@@ -118,11 +118,27 @@ export function applyOptimisticBoardState(
           isNextRunWaiting: false,
           agentProgramChoice: next.agentProgramChoice,
         },
+        activeProcesses: [
+          {
+            id: "board-run",
+            kind: "run",
+            source: "board-run",
+            title: "Board update",
+            status: FIRST_PROGRESS,
+            startedAt: pendingPrompt.startedAt,
+          },
+          ...next.activeProcesses.filter((process) => process.id !== "board-run"),
+        ],
       };
     } else if (next.run.startedAt === pendingPrompt.runStartedAtOnSubmit && !next.run.isNextRunWaiting) {
       next = {
         ...next,
         run: { ...next.run, isNextRunWaiting: true },
+        activeProcesses: next.activeProcesses.map((process) =>
+          process.id === "board-run"
+            ? { ...process, status: `${next.run!.progress} (next run waiting)` }
+            : process,
+        ),
       };
     }
   }

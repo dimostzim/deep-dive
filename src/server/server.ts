@@ -45,7 +45,7 @@ import {
   ProviderStatusCache,
   type AgentProgramSnapshot,
 } from "./provider-status-cache.ts";
-import { BOARD_CHANGED, RunAlreadyGoing, RunController } from "./run-controller.ts";
+import { BOARD_CHANGED, RunAlreadyGoing, RunController, TargetedRunAlreadyGoing } from "./run-controller.ts";
 import { BoardPythonManager, type UvSetup } from "./python-environment.ts";
 import { InvalidSettings, SettingsStore } from "./settings-store.ts";
 import { isTerminalSetupPhase, SETUP_CHANGED, SetupBadRequest, SetupConflict, SetupController, SetupNotFound } from "./setup-controller.ts";
@@ -72,6 +72,8 @@ export interface ServerOptions {
   setupAttachGraceMs?: number;
   /** Called with the canonical path of each export folder created by POST /api/boards/:boardId/export-pinned. */
   onExportCreated?(exportFolder: string): void;
+  /** Optional override for the per-board background analysis concurrency ceiling (defaults to MAX_CONCURRENT_ANALYSES). */
+  maxConcurrentAnalyses?: number;
   /** Where uv is found or put, and the data folder that holds the package cache folder, shared by all boards. */
   uvSetup: UvSetup;
 }
@@ -116,10 +118,11 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
   const runs = new RunController(store, options.agentPrograms, options.cardCheckIntervalMs, options.uvSetup, python, (boardId) =>
     analyses.hasActiveAnalysis(boardId),
   );
-  analyses = new AnalysisController(store, runs, python);
+  analyses = new AnalysisController(store, runs, python, options.maxConcurrentAnalyses);
   const setup = new SetupController(options.agentPrograms, options.openSignInLink, options.setupAttachGraceMs);
   const statusCache = new ProviderStatusCache(options.agentPrograms, path.join(options.uvSetup.dataFolder, "provider-status-cache.json"));
   const boardEventListeners = new Map<string, number>();
+  const startingRemakes = new Set<string>();
   setup.events.on(SETUP_CHANGED, (report: AgentProgramSetupReport) => {
     if (isTerminalSetupPhase(report.phase)) statusCache.invalidate(report.agentProgram);
   });
@@ -130,7 +133,12 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
   const appOrigin = `http://${host}`;
 
   const readBoard = (boardId: string): Promise<BoardReport> =>
-    store.readBoard(boardId, runs.readRunReport(boardId), analyses.readBoardStates(boardId));
+    store.readBoard(
+      boardId,
+      runs.readRunReport(boardId),
+      analyses.readBoardStates(boardId),
+      runs.readTargetedRunReports(boardId),
+    );
 
   async function route(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const url = new URL(request.url ?? "/", appOrigin);
@@ -242,14 +250,16 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "actions") {
       const action = parseCardActionRequest(await readJsonBody(request)).action;
       await store.recordCardAction(boardId, cardId, action);
-      if (action === "thumbs-down") await analyses.stopAnalysis(boardId, cardId);
+      if (action === "thumbs-down") {
+        await Promise.all([analyses.stopAnalysis(boardId, cardId), runs.stopTargetedRunsForCard(boardId, cardId)]);
+      }
       runs.events.emit(BOARD_CHANGED, boardId);
       return sendJson(response, await readBoard(boardId));
     }
     if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "thumbs-down") {
       const { reason } = parseOptionalReasonRequest(await readOptionalJsonBody(request));
       await store.recordThumbsDown(boardId, cardId, reason);
-      await analyses.stopAnalysis(boardId, cardId);
+      await Promise.all([analyses.stopAnalysis(boardId, cardId), runs.stopTargetedRunsForCard(boardId, cardId)]);
       runs.events.emit(BOARD_CHANGED, boardId);
       return sendJson(response, await readBoard(boardId));
     }
@@ -260,9 +270,28 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       return sendJson(response, await readBoard(boardId));
     }
     if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "remake") {
+      if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
       const { feedback } = parseRemakeCardRequest(await readJsonBody(request));
-      await store.recordRemakeCard(boardId, cardId, feedback);
-      await runs.requestRun(boardId, await store.boardFolder(boardId));
+      const trimmedFeedback = feedback.trim();
+      if (trimmedFeedback === "") throw new InvalidBoardRequest("Remaking a card needs feedback.");
+      await store.readShownCardTitle(boardId, cardId);
+      const remakeKey = `${boardId}\0${cardId}`;
+      if (startingRemakes.has(remakeKey) || runs.hasActiveTargetedRunForCard(boardId, cardId)) {
+        throw new TargetedRunAlreadyGoing(`A targeted run for card "${cardId}" is already running on board "${boardId}".`);
+      }
+      startingRemakes.add(remakeKey);
+      try {
+        const { lineNumber, title } = await store.recordRemakeCard(boardId, cardId, trimmedFeedback);
+        await runs.startTargetedRun(boardId, await store.boardFolder(boardId), {
+          kind: "remake-card",
+          targetCardId: cardId,
+          label: title ?? cardId,
+          feedback: trimmedFeedback,
+          logLineNumber: lineNumber,
+        });
+      } finally {
+        startingRemakes.delete(remakeKey);
+      }
       return sendJson(response, await readBoard(boardId), 201);
     }
     // The button of an enlarged extracted card, or of a computed card that recreates a figure: the source at
@@ -316,12 +345,15 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     // environment outside any board run, or stops a working/waiting analysis.
     if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "run") {
       if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
-      const { boardFolder, code, packages, durableState } = await store.readAnalysisSuggestion(boardId, cardId);
+      const { boardFolder, code, packages, durableState, title } = await store.readAnalysisSuggestion(boardId, cardId);
       if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
-      analyses.startAnalysis(boardId, boardFolder, cardId, code, packages, durableState);
+      analyses.startAnalysis(boardId, boardFolder, cardId, code, packages, durableState, title);
       return sendJson(response, await readBoard(boardId), 201);
     }
-    if (method === "DELETE" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "run") {
+    if (
+      (method === "DELETE" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "run") ||
+      (method === "POST" && parts.length === 7 && item === "cards" && cardId !== undefined && cardItem === "analysis" && parts[6] === "stop")
+    ) {
       await store.boardFolder(boardId);
       await analyses.stopAnalysis(boardId, cardId);
       return sendJson(response, await readBoard(boardId));
@@ -376,14 +408,30 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       await runs.requestRun(boardId, await store.boardFolder(boardId));
       return sendJson(response, await readBoard(boardId), 201);
     }
-    // The run going on a board: POST starts one ("Update board"), DELETE stops it ("Stop").
+    // The run going on a board: POST starts one ("Update board"), DELETE (or POST /run/stop) stops it ("Stop").
     if (parts.length === 4 && item === "run" && method === "POST") {
       await runs.startRun(boardId, await store.boardFolder(boardId));
       return sendJson(response, await readBoard(boardId), 201);
     }
-    if (parts.length === 4 && item === "run" && method === "DELETE") {
+    if (
+      (parts.length === 4 && item === "run" && method === "DELETE") ||
+      (parts.length === 5 && item === "run" && cardId === "stop" && method === "POST")
+    ) {
       await store.boardFolder(boardId);
       await runs.stopRun(boardId);
+      return sendJson(response, await readBoard(boardId));
+    }
+    // Stop one active targeted subagent run by run id.
+    if (parts.length === 6 && item === "runs" && cardId !== undefined && cardItem === "stop" && method === "POST") {
+      await store.boardFolder(boardId);
+      const stopped = await runs.stopTargetedRun(boardId, cardId);
+      if (!stopped) throw new RequestError(404, `No active targeted run "${cardId}" on board "${boardId}".`);
+      return sendJson(response, await readBoard(boardId));
+    }
+    // Stop all active processes on the board (general run, targeted runs, and running/waiting analyses).
+    if (parts.length === 5 && item === "processes" && cardId === "stop-all" && method === "POST") {
+      await store.boardFolder(boardId);
+      await Promise.all([analyses.stopBoardAnalyses(boardId), runs.stopAllBoardRuns(boardId)]);
       return sendJson(response, await readBoard(boardId));
     }
     // A prompt, for the whole board or from an enlarged card, starts a run, or waits until the run that is going ends.
@@ -799,7 +847,14 @@ function errorStatus(error: unknown): number {
     return 400;
   }
   if (error instanceof BoardNotFound || error instanceof SetupNotFound) return 404;
-  if (error instanceof RunAlreadyGoing || error instanceof AnalysisAlreadyRunning || error instanceof SetupConflict) return 409;
+  if (
+    error instanceof RunAlreadyGoing ||
+    error instanceof TargetedRunAlreadyGoing ||
+    error instanceof AnalysisAlreadyRunning ||
+    error instanceof SetupConflict
+  ) {
+    return 409;
+  }
   return 500;
 }
 

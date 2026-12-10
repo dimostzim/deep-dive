@@ -18,6 +18,7 @@ import { EnlargedCardDetails } from "./EnlargedCardDetails.tsx";
 import { ExportPinnedModal } from "./ExportPinnedModal.tsx";
 import { MessageButton } from "./MessageButton.tsx";
 import { applyOptimisticBoardState, type OptimisticCardAction, type PendingCardAction, type PendingPromptState } from "./optimistic-board.ts";
+import { ProcessesDropdown } from "./ProcessesDropdown.tsx";
 import { PromptBox } from "./PromptBox.tsx";
 import { RunBar } from "./RunBar.tsx";
 import { ThumbsDownPopover } from "./ThumbsDownPopover.tsx";
@@ -63,7 +64,6 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
   const [cardHeights, setCardHeights] = useState<ReadonlyMap<string, { content: number; footer: number }>>(new Map());
   const [highlightedCardId, setHighlightedCardId] = useState<string>();
   const highlightTimerRef = useRef<number | undefined>(undefined);
-  const lastScrolledAnalysisRef = useRef<string | undefined>(undefined);
 
   const board = useMemo(
     () => applyOptimisticBoardState(serverBoard, pendingCardActions, pendingPrompt),
@@ -84,7 +84,6 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
     setStoppedCardIds(new Set());
     setCardHeights(new Map());
     setHighlightedCardId(undefined);
-    lastScrolledAnalysisRef.current = undefined;
     lastSettledOpIdRef.current = 0;
     window.clearTimeout(highlightTimerRef.current);
   }, [boardId]);
@@ -228,7 +227,7 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
         "remake-card",
         () => remakeCard(boardId, cardId, { feedback }),
         `Remaking card "${cardId}"`,
-        { startsRun: true, reportBoardError: false },
+        { reportBoardError: false },
       ),
     [boardId, dispatchOptimisticCardAction],
   );
@@ -427,15 +426,6 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
   // loads its card again; each card takes its place on the board from pinboard packing.
   const orderedCards = board?.cards ?? [];
   const pinnedCount = orderedCards.filter((card) => card.pinned).length;
-  const activeAnalysisCards = orderedCards.filter(
-    (card) => card.suggestion?.kind === "analysis" && (card.suggestion.analysis.status === "running" || card.suggestion.analysis.status === "waiting"),
-  );
-  const activeAnalysisCardIds = activeAnalysisCards.map((card) => card.id);
-  const runningAnalysisCount = activeAnalysisCards.filter(
-    (card) => card.suggestion?.kind === "analysis" && card.suggestion.analysis.status === "running",
-  ).length;
-  const waitingAnalysisCount = activeAnalysisCards.length - runningAnalysisCount;
-  const analysisCounterLabel = formatAnalysisCounterLabel(runningAnalysisCount, waitingAnalysisCount);
 
   const cardsById = useMemo(() => [...orderedCards].sort((a, b) => a.id.localeCompare(b.id)), [orderedCards]);
   const placements = useMemo(
@@ -461,20 +451,14 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
     [orderedCards, cardHeights, stoppedCardIds, columns],
   );
 
-  function scrollToActiveAnalysis() {
-    if (activeAnalysisCardIds.length === 0) return;
+  const scrollToCard = useCallback((cardId: string) => {
     setEnlargedCardId(undefined);
-    const currentIndex =
-      lastScrolledAnalysisRef.current === undefined ? -1 : activeAnalysisCardIds.indexOf(lastScrolledAnalysisRef.current);
-    const nextIndex = currentIndex === -1 ? 0 : (currentIndex + 1) % activeAnalysisCardIds.length;
-    const targetId = activeAnalysisCardIds[nextIndex]!;
-    lastScrolledAnalysisRef.current = targetId;
-    const targetElement = boardElement.current?.querySelector<HTMLElement>(`.card[data-card-id="${CSS.escape(targetId)}"]`);
+    const targetElement = boardElement.current?.querySelector<HTMLElement>(`.card[data-card-id="${CSS.escape(cardId)}"]`);
     targetElement?.scrollIntoView({ behavior: "smooth", block: "center" });
-    setHighlightedCardId(targetId);
+    setHighlightedCardId(cardId);
     window.clearTimeout(highlightTimerRef.current);
     highlightTimerRef.current = window.setTimeout(() => setHighlightedCardId(undefined), 1500);
-  }
+  }, []);
 
   return (
     <div
@@ -539,16 +523,12 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
             {actionError !== undefined && actionError.cardId !== enlargedCard?.id && (
               <MessageButton key={`action:${actionError.cardId}:${actionError.message}`} message={actionError.message} />
             )}
-            {activeAnalysisCardIds.length > 0 && (
-              <button
-                className="analysis-counter"
-                onClick={scrollToActiveAnalysis}
-                title={activeAnalysisCardIds.length === 1 ? "Scroll to running analysis" : "Scroll to running analyses"}
-              >
-                <span className="run-dot" aria-hidden="true" />
-                <span>{analysisCounterLabel}</span>
-              </button>
-            )}
+            <ProcessesDropdown
+              boardId={boardId}
+              processes={board.activeProcesses}
+              onFocusCard={scrollToCard}
+              onBoardUpdated={setServerBoard}
+            />
             <RunBar board={board} isPendingStart={isPendingPromptStart} />
             <button
               ref={exportPinnedButtonRef}
@@ -599,11 +579,4 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
       {board !== undefined && <PromptBox board={board} onBoardSaved={setServerBoard} onSendPrompt={handleSendPrompt} />}
     </div>
   );
-}
-
-function formatAnalysisCounterLabel(runningCount: number, waitingCount: number): string {
-  const runningLabel = `${runningCount} ${runningCount === 1 ? "analysis" : "analyses"} running`;
-  if (waitingCount === 0) return runningLabel;
-  if (runningCount === 0) return `${waitingCount} ${waitingCount === 1 ? "analysis" : "analyses"} waiting`;
-  return `${runningLabel}, ${waitingCount} waiting`;
 }

@@ -781,8 +781,10 @@ export interface StartHotSpareRunOptions {
 export function startHotSpareRun(options: StartHotSpareRunOptions): AgentRun {
   const { pool, name, boardFolder, sessionKey, createSession, buildTurnOptions } = options;
   const poolGenAtStart = pool.poolGeneration;
-  const boardGenAtStart = pool.bumpBoardGeneration(boardFolder);
-  const prewarmGenAtStart = pool.prewarmGenerationOf(boardFolder);
+  // Read (do not bump) boardGeneration so concurrent runs on the same board do not cancel each other's spare teardown;
+  // closeBoardSession / closeAll still bump boardGeneration and cancel any pending replacement spawn.
+  const boardGenAtStart = pool.generationOf(boardFolder);
+  const prewarmGenAtStart = pool.bumpPrewarmGeneration(boardFolder);
 
   const prewarmNextSpare = () => {
     if (

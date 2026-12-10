@@ -30,6 +30,8 @@ function makeBoard(cards: CardView[], overrides: Partial<BoardReport> = {}): Boa
     interestProfile: "",
     agentProgramChoice: { agentProgram: "Fake", model: "fake-model" },
     run: null,
+    targetedRuns: [],
+    activeProcesses: [],
     endOfRunMessage: null,
     cards,
     ...overrides,

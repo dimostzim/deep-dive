@@ -3,11 +3,11 @@
 
 import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, realpath, rm, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, realpath, rm, stat, unlink } from "node:fs/promises";
 import { EventEmitter } from "node:events";
 import path from "node:path";
 import { RunCutShort, type AgentModel, type AgentProgram, type AgentRun } from "../agent-programs/agent-program.ts";
-import { FIRST_PROGRESS, type AgentProgramChoice, type RunReport } from "../shared/api.ts";
+import { FIRST_PROGRESS, type AgentProgramChoice, type RunReport, type TargetedRunReport } from "../shared/api.ts";
 import {
   CARDS_FOLDER,
   createRunLog,
@@ -16,9 +16,11 @@ import {
   isValidCardId,
   NotARealFolder,
   readBoardAtRunStart,
+  readFailedAnalysisReasonFromLog,
   readLastFinishedRun,
   readAgentProgramChoice,
   readShownCardRecords,
+  readTargetedOutcomes,
   readUnreadSources,
   removeCardsToBringBack,
   removeEndOfRunMessage,
@@ -26,6 +28,7 @@ import {
   RUN_LOGS_FOLDER,
   type BoardAtRunStart,
   type BoardStore,
+  type TargetedCardOrderUpdate,
   verifyConfinedPath,
   watchRunFiles,
   WORK_FOLDER,
@@ -39,14 +42,29 @@ import {
   PYTHON_VERSION,
   type UvSetup,
 } from "./python-environment.ts";
-import { createRunInstruction, EXPORT_REPORT_FILE, EXPORT_REPORT_WORK_PATH } from "./run-instruction.ts";
+import {
+  createRunInstruction,
+  createTargetedRunInstruction,
+  EXPORT_REPORT_FILE,
+  EXPORT_REPORT_WORK_PATH,
+  TARGETED_RUN_OUTPUT_FILE,
+  TARGETED_RUNS_WORK_FOLDER,
+  type TargetedRunInstructionOptions,
+} from "./run-instruction.ts";
 
 export const BOARD_CHANGED = "board-changed";
 
 export class RunAlreadyGoing extends Error {}
+export class TargetedRunAlreadyGoing extends Error {}
 export class ExportSynthesisSecurityError extends Error {}
 
+export type TargetedRunSpec =
+  | { kind: "analysis-result"; targetCardId: string; label: string; resultFile: string; logLineNumber: number }
+  | { kind: "remake-card"; targetCardId: string; label: string; feedback: string; logLineNumber: number }
+  | { kind: "web-search"; targetCardId?: string; label: string; query: string };
+
 const MAX_EXPORT_REPORT_BYTES = 2 * 1024 * 1024;
+const MAX_TARGETED_MANIFEST_BYTES = 256 * 1024;
 
 export type ExportSynthesisResult =
   | { ok: true; markdown: string }
@@ -63,12 +81,23 @@ interface BoardRun {
   lastFinishedRun: BoardAtRunStart | undefined;
   /** The removed cards this run has brought back so far. */
   broughtBackCardIds: Set<string>;
+  /** Targeted card-order updates completed while this general board run was active, replayed after it finishes so card-order.json never drops them. */
+  concurrentTargetedUpdates: TargetedCardOrderUpdate[];
   /** The agent program's run; undefined when the run was stopped before the agent program started. */
   agentRun: Promise<AgentRun | undefined>;
   /** Resolves when the run has ended, however it ended. */
   ended: Promise<void>;
   /** Why the board's Python environment could not be brought to the packages of its computed cards, as a sentence of the end-of-run message. */
   environmentSentence?: string;
+}
+
+interface ActiveTargetedRun {
+  spec: TargetedRunSpec;
+  report: TargetedRunReport;
+  isStopRequested: boolean;
+  stopping: AbortController;
+  agentRun: Promise<AgentRun | undefined>;
+  ended: Promise<void>;
 }
 
 export class RunController {
@@ -95,6 +124,7 @@ export class RunController {
    */
   readonly events = new EventEmitter();
   private readonly runs = new Map<string, BoardRun>();
+  private readonly targetedRuns = new Map<string, Map<string, ActiveTargetedRun>>();
   private readonly exportSyntheses = new Map<string, { stop(): Promise<void> }>();
   /** Set once the runs are being stopped for good; no run starts after that. */
   private isClosing = false;
@@ -121,11 +151,35 @@ export class RunController {
     return this.runs.has(boardId);
   }
 
+  hasActiveTargetedRuns(boardId: string): boolean {
+    return (this.targetedRuns.get(boardId)?.size ?? 0) > 0;
+  }
+
+  hasActiveTargetedRunForCard(boardId: string, cardId: string): boolean {
+    const active = this.targetedRuns.get(boardId);
+    if (active === undefined) return false;
+    for (const entry of active.values()) {
+      if (entry.spec.targetCardId === cardId) return true;
+    }
+    return false;
+  }
+
+  hasAnyActiveRun(boardId: string): boolean {
+    return this.isRunning(boardId) || this.hasActiveTargetedRuns(boardId);
+  }
+
   /** Returns what the run going on the board reports now, or null when no run is going. */
   readRunReport(boardId: string): RunReport | null {
     const report = this.runs.get(boardId)?.report;
     // A copy, so that a board read that takes a while does not report progress from after it started.
     return report === undefined ? null : { ...report };
+  }
+
+  /** Returns copies of all currently active targeted runs on `boardId`, oldest first. */
+  readTargetedRunReports(boardId: string): TargetedRunReport[] {
+    const active = this.targetedRuns.get(boardId);
+    if (active === undefined) return [];
+    return [...active.values()].map((entry) => ({ ...entry.report }));
   }
 
   /**
@@ -176,6 +230,7 @@ export class RunController {
       boardAtStart: undefined,
       lastFinishedRun: undefined,
       broughtBackCardIds: new Set(),
+      concurrentTargetedUpdates: [],
       agentRun: Promise.resolve(undefined),
       ended: Promise.resolve(),
     };
@@ -222,6 +277,9 @@ export class RunController {
         if (isPrepared) {
           await bringBackCards();
           await removeCardsToBringBack(boardFolder);
+          for (const targetedUpdate of boardRun.concurrentTargetedUpdates) {
+            await this.store.updateCardOrderForTargetedRun(boardFolder, targetedUpdate);
+          }
         }
         const unreadSources = await readUnreadSources(boardFolder);
         const ownUnreadSentences = unreadSources.map(({ source, reason }) => makeSentence(`"${source}" could not be read`, reason));
@@ -273,17 +331,207 @@ export class RunController {
     return firstIndex === -1 ? undefined : defaultChoiceOf(firstIndex);
   }
 
+  /**
+   * Starts an independent targeted subagent run (analysis-result conversion, card remake, or web search)
+   * concurrently alongside any general board run and other targeted runs for different cards.
+   * Rejects with TargetedRunAlreadyGoing (409) when a targeted run is already active for the same `targetCardId`.
+   */
+  async startTargetedRun(boardId: string, boardFolder: string, spec: TargetedRunSpec): Promise<TargetedRunReport> {
+    if (this.isClosing) throw new Error(`No targeted run starts on board "${boardId}": the runs are being stopped for good.`);
+    if (spec.targetCardId !== undefined && this.hasActiveTargetedRunForCard(boardId, spec.targetCardId)) {
+      throw new TargetedRunAlreadyGoing(`A targeted run for card "${spec.targetCardId}" is already running on board "${boardId}".`);
+    }
+    const runId = `tr-${randomBytes(6).toString("hex")}`;
+    const report: TargetedRunReport = {
+      id: runId,
+      kind: spec.kind,
+      ...(spec.targetCardId === undefined ? {} : { targetCardId: spec.targetCardId }),
+      label: spec.label,
+      startedAt: new Date().toISOString(),
+      progress: FIRST_PROGRESS,
+      agentProgramChoice: null,
+    };
+    const emitBoardChanged = () => this.events.emit(BOARD_CHANGED, boardId);
+    let hasEnded = false;
+    const reportProgress = (message: string) => {
+      if (hasEnded) return;
+      report.progress = message;
+      emitBoardChanged();
+    };
+    const entry: ActiveTargetedRun = {
+      spec,
+      report,
+      isStopRequested: false,
+      stopping: new AbortController(),
+      agentRun: Promise.resolve(undefined),
+      ended: Promise.resolve(),
+    };
+    let boardTargeted = this.targetedRuns.get(boardId);
+    if (boardTargeted === undefined) {
+      boardTargeted = new Map();
+      this.targetedRuns.set(boardId, boardTargeted);
+    }
+    // Registered synchronously before any await so duplicate requests for the same targetCardId never race.
+    boardTargeted.set(runId, entry);
+
+    let runLogRelativePath: string | undefined;
+    let beforeSnapshot: TargetedCardsSnapshot = { cardIds: new Set(), targetStamp: undefined };
+    const prepared = (async () => {
+      beforeSnapshot = await snapshotCardsBeforeTargetedRun(boardFolder, spec.targetCardId);
+      return readAgentProgramChoice(boardFolder, this.store.defaultAgentProgramChoice);
+    })();
+    let stopWatching = () => {};
+    entry.agentRun = prepared.then((choice) => {
+      report.agentProgramChoice = choice;
+      stopWatching = watchRunFiles(boardFolder, this.cardCheckIntervalMs, emitBoardChanged);
+      return this.startTargetedAgentRun(boardFolder, entry, choice, reportProgress, (relPath) => {
+        runLogRelativePath = relPath;
+      });
+    });
+
+    const manifestRelativePath = `${TARGETED_RUNS_WORK_FOLDER}/${runId}/${TARGETED_RUN_OUTPUT_FILE}`;
+    entry.ended = entry.agentRun
+      .then((run) => run?.done)
+      .then(
+        () => undefined,
+        (error: unknown) => {
+          if (error instanceof RunCutShort) return makeSentence("The run was cut short", error.message);
+          console.error(`Targeted run "${runId}" (${spec.kind}) on board "${boardId}" failed:`, error);
+          return makeSentence("The run failed", error instanceof Error ? error.message : String(error));
+        },
+      )
+      .then(async (failure) => {
+        hasEnded = true;
+        stopWatching();
+        if (failure === undefined && !entry.isStopRequested) {
+          const outputCardIds = await resolveTargetedOutputCardIds(
+            boardFolder,
+            manifestRelativePath,
+            spec.targetCardId,
+            beforeSnapshot,
+          );
+          const targetRemoved =
+            spec.targetCardId !== undefined && !(await isCardPresentOnDisk(boardFolder, spec.targetCardId));
+          if (outputCardIds.length > 0 || targetRemoved) {
+            const orderUpdate: TargetedCardOrderUpdate = {
+              ...(spec.targetCardId === undefined ? {} : { targetCardId: spec.targetCardId }),
+              outputCardIds,
+              targetRemoved,
+            };
+            await this.store.updateCardOrderForTargetedRun(boardFolder, orderUpdate);
+            // If a general board run is currently active, replay this update after it finishes so it cannot drop these cards.
+            this.runs.get(boardId)?.concurrentTargetedUpdates.push(orderUpdate);
+          }
+          if (spec.kind === "analysis-result") {
+            if (targetRemoved) {
+              await this.store.recordTargetedAnalysisOutcome(boardFolder, spec.targetCardId, {
+                lineNumber: spec.logLineNumber,
+                succeeded: true,
+              });
+            } else {
+              const loggedReason =
+                runLogRelativePath === undefined
+                  ? undefined
+                  : await readFailedAnalysisReasonFromLog(boardFolder, runLogRelativePath, spec.targetCardId);
+              await this.store.recordTargetedAnalysisOutcome(boardFolder, spec.targetCardId, {
+                lineNumber: spec.logLineNumber,
+                succeeded: false,
+                ...(loggedReason === undefined ? {} : { reason: loggedReason }),
+              });
+            }
+          } else if (spec.kind === "remake-card") {
+            await this.store.recordTargetedRemakeOutcome(boardFolder, spec.targetCardId, {
+              lineNumber: spec.logLineNumber,
+              outputCardIds: outputCardIds.length > 0 ? outputCardIds : [spec.targetCardId],
+            });
+          }
+        } else if (entry.isStopRequested && !this.isClosing) {
+          if (spec.kind === "remake-card") {
+            // A stopped remake was explicitly cancelled by the user; do not let a later general board run re-run it.
+            await this.store.recordTargetedRemakeOutcome(boardFolder, spec.targetCardId, {
+              lineNumber: spec.logLineNumber,
+              outputCardIds: [],
+            });
+          } else if (spec.kind === "analysis-result") {
+            // Stopping an analysis conversion run leaves the card retryable ("Failed") instead of stuck at "Waiting for result card".
+            await this.store.recordTargetedAnalysisOutcome(boardFolder, spec.targetCardId, {
+              lineNumber: spec.logLineNumber,
+              succeeded: false,
+              reason: "Stopped before creating result card",
+            });
+          }
+        }
+      })
+      .catch((error: unknown) => console.error(`Recording the end of targeted run "${runId}" on board "${boardId}" failed:`, error))
+      .finally(async () => {
+        const workDir = await verifyConfinedPath(boardFolder, `${TARGETED_RUNS_WORK_FOLDER}/${runId}`, [WORK_FOLDER, "targeted-runs"]);
+        if (workDir !== undefined) await rm(workDir, { recursive: true, force: true }).catch(() => {});
+        const active = this.targetedRuns.get(boardId);
+        active?.delete(runId);
+        if (active !== undefined && active.size === 0) this.targetedRuns.delete(boardId);
+        emitBoardChanged();
+      });
+
+    await prepared.catch(async (error: unknown) => {
+      await entry.ended;
+      throw error;
+    });
+    emitBoardChanged();
+    return { ...report };
+  }
+
   /** Stops the run going on the board, if any, and waits until it has ended. */
   async stopRun(boardId: string): Promise<void> {
     const run = this.runs.get(boardId);
     if (run !== undefined) await stopBoardRun(run);
   }
 
+  /** Stops one active targeted run on `boardId` by `runId` and waits until it has ended. Returns whether it was active. */
+  async stopTargetedRun(boardId: string, runId: string): Promise<boolean> {
+    const entry = this.targetedRuns.get(boardId)?.get(runId);
+    if (entry === undefined) return false;
+    await stopActiveTargetedRun(entry);
+    return true;
+  }
+
+  /** Stops every active targeted run on `boardId` targeting `cardId` (for example on thumbs-down) and waits until each has ended. */
+  async stopTargetedRunsForCard(boardId: string, cardId: string): Promise<void> {
+    const active = this.targetedRuns.get(boardId);
+    if (active === undefined) return;
+    const matching = [...active.values()].filter((entry) => entry.spec.targetCardId === cardId);
+    await Promise.all(matching.map(stopActiveTargetedRun));
+  }
+
+  /** Stops the general board run (cancelling any queued next run) and every active targeted run on `boardId`. */
+  async stopAllBoardRuns(boardId: string): Promise<void> {
+    const pending: Promise<void>[] = [];
+    const run = this.runs.get(boardId);
+    if (run !== undefined) {
+      run.report.isNextRunWaiting = false;
+      pending.push(stopBoardRun(run));
+    }
+    const targeted = this.targetedRuns.get(boardId);
+    if (targeted !== undefined) {
+      for (const entry of [...targeted.values()]) {
+        pending.push(stopActiveTargetedRun(entry));
+      }
+    }
+    await Promise.all(pending);
+  }
+
   /** Stops every run that is going, closes all warm provider sessions, and waits until each has ended; no run starts from now on. */
   async stopRuns(): Promise<void> {
     this.isClosing = true;
+    const allTargeted: ActiveTargetedRun[] = [];
+    for (const boardMap of this.targetedRuns.values()) {
+      for (const entry of boardMap.values()) allTargeted.push(entry);
+    }
+    for (const run of this.runs.values()) {
+      run.report.isNextRunWaiting = false;
+    }
     await Promise.all([
       ...[...this.runs.values()].map(stopBoardRun),
+      ...allTargeted.map(stopActiveTargetedRun),
       ...[...this.exportSyntheses.values()].map((synthesis) => synthesis.stop()),
     ]);
     await Promise.allSettled(this.agentPrograms.map((agentProgram) => agentProgram.close?.()));
@@ -409,9 +657,9 @@ export class RunController {
     );
   }
 
-  /** Closes any warm provider sessions held for `boardFolder` when no run is currently active on `boardId`. */
+  /** Closes any warm provider sessions held for `boardFolder` when no run (general or targeted) is currently active on `boardId`. */
   async closeBoardSessionsIfIdle(boardId: string, boardFolder: string): Promise<void> {
-    if (this.isRunning(boardId)) {
+    if (this.hasAnyActiveRun(boardId)) {
       await this.retireBoardSpares(boardFolder);
       return;
     }
@@ -459,10 +707,27 @@ export class RunController {
     await Promise.allSettled(
       this.agentPrograms
         .filter((candidate) => candidate !== agentProgram)
-        .map((candidate) => candidate.closeBoardSession?.(boardFolder)),
+        .map((candidate) => candidate.retireBoardSpare?.(boardFolder)),
     );
     if (boardRun.isStopRequested) return undefined;
-    const instruction = createRunInstruction(name, model, new Date(boardRun.report.startedAt), boardRun.boardAtStart!, boardRun.lastFinishedRun, path.relative(boardFolder, runLogFile));
+    const activeTargetedCardIds = this.readTargetedRunReports(boardId)
+      .map((targeted) => targeted.targetCardId)
+      .filter((cardId): cardId is string => cardId !== undefined);
+    const targetedOutcomes = await readTargetedOutcomes(boardFolder);
+    const handledInteractionLines = [
+      ...Object.values(targetedOutcomes.analyses).map((outcome) => outcome.lineNumber),
+      ...Object.values(targetedOutcomes.remakes).map((outcome) => outcome.lineNumber),
+    ];
+    const instruction = createRunInstruction(
+      name,
+      model,
+      new Date(boardRun.report.startedAt),
+      boardRun.boardAtStart!,
+      boardRun.lastFinishedRun,
+      path.relative(boardFolder, runLogFile),
+      activeTargetedCardIds,
+      handledInteractionLines,
+    );
     const { packageCacheFolder, pythonsFolder } = this;
     return agentProgram.startRun(
       {
@@ -475,6 +740,94 @@ export class RunController {
         pythonsFolder,
         uvPath: uv,
         interactionLogLines: boardRun.boardAtStart!.interactionLogLines,
+        activeTargetedCardIds,
+      },
+      reportProgress,
+    );
+  }
+
+  private async startTargetedAgentRun(
+    boardFolder: string,
+    entry: ActiveTargetedRun,
+    choice: AgentProgramChoice,
+    reportProgress: (message: string) => void,
+    onRunLogCreated: (relativePath: string) => void,
+  ): Promise<AgentRun | undefined> {
+    await checkPdfToolsInstalled();
+    const uv = await this.python.ensureUv(entry.stopping.signal, () =>
+      reportProgress(`Downloading uv ${this.uvSetup.uvDownload.version}, which the board's Python environment needs`),
+    );
+    if (uv === undefined) return undefined;
+    try {
+      await this.python.ensurePython(uv, entry.stopping.signal, () =>
+        reportProgress(`Installing Python ${PYTHON_VERSION}, which the board's Python environment needs`),
+      );
+    } catch (error) {
+      if (entry.isStopRequested) return undefined;
+      throw error;
+    }
+    const { agentProgram: name, model, effort } = choice;
+    const agentProgram = this.agentPrograms.find((candidate) => candidate.name === name);
+    if (agentProgram === undefined) throw new Error(`The board chose the agent program "${name}", which this app does not run.`);
+    const problem = findModelChoiceProblem(choice, await agentProgram.listModels());
+    if (problem !== undefined) throw new Error(problem);
+    if (entry.isStopRequested) return undefined;
+    const [runLogFile] = await Promise.all([
+      createRunLog(boardFolder, entry.report.startedAt, `targeted-${entry.report.id}`),
+      this.python.writeCommands(boardFolder, uv, entry.stopping.signal),
+      ensureConfinedFolder(boardFolder, [WORK_FOLDER, "targeted-runs", entry.report.id]),
+    ]);
+    const runLogRelativePath = path.relative(boardFolder, runLogFile);
+    onRunLogCreated(runLogRelativePath);
+    if (entry.isStopRequested) return undefined;
+    await Promise.allSettled(
+      this.agentPrograms
+        .filter((candidate) => candidate !== agentProgram)
+        .map((candidate) => candidate.retireBoardSpare?.(boardFolder)),
+    );
+    if (entry.isStopRequested) return undefined;
+    const outputManifestPath = `${TARGETED_RUNS_WORK_FOLDER}/${entry.report.id}/${TARGETED_RUN_OUTPUT_FILE}`;
+    const instructionOptions: TargetedRunInstructionOptions =
+      entry.spec.kind === "analysis-result"
+        ? {
+            kind: "analysis-result",
+            runId: entry.report.id,
+            targetCardId: entry.spec.targetCardId,
+            resultFile: entry.spec.resultFile,
+            outputManifestPath,
+          }
+        : entry.spec.kind === "remake-card"
+          ? {
+              kind: "remake-card",
+              runId: entry.report.id,
+              targetCardId: entry.spec.targetCardId,
+              feedback: entry.spec.feedback,
+              outputManifestPath,
+            }
+          : {
+              kind: "web-search",
+              runId: entry.report.id,
+              query: entry.spec.query,
+              ...(entry.spec.targetCardId === undefined ? {} : { targetCardId: entry.spec.targetCardId }),
+              outputManifestPath,
+            };
+    const instruction = createTargetedRunInstruction(
+      name,
+      model,
+      new Date(entry.report.startedAt),
+      runLogRelativePath,
+      instructionOptions,
+    );
+    return agentProgram.startRun(
+      {
+        boardFolder,
+        instruction,
+        model,
+        effort,
+        runLogFile,
+        packageCacheFolder: this.packageCacheFolder,
+        pythonsFolder: this.pythonsFolder,
+        uvPath: uv,
       },
       reportProgress,
     );
@@ -482,10 +835,10 @@ export class RunController {
 
   /**
    * Writes the board's commands and brings the board's Python environment to the packages of its
-   * computed cards (skipped while any background analysis is active on the board so `python/env` is
-   * never destroyed under a working analysis). A failure of the trim does not stop the run: it becomes
-   * a sentence of the run's end-of-run message, and the agent program installs what it needs. A stop
-   * cancels the restoration without recording a failure.
+   * computed cards (skipped while any background analysis or targeted run is active on the board so
+   * `python/env` is never destroyed under a working process). A failure of the trim does not stop the
+   * run: it becomes a sentence of the run's end-of-run message, and the agent program installs what it
+   * needs. A stop cancels the restoration without recording a failure.
    */
   private async prepareUv(boardId: string, boardRun: BoardRun, boardFolder: string, uv: string, reportProgress: (message: string) => void): Promise<void> {
     try {
@@ -499,7 +852,7 @@ export class RunController {
         boardFolder,
         await readShownCardRecords(boardFolder),
         boardRun.stopping.signal,
-        () => this.hasActiveAnalyses(boardId),
+        () => this.hasActiveAnalyses(boardId) || this.hasActiveTargetedRuns(boardId),
         () => reportProgress("Restoring the board's Python environment"),
       );
     } catch (error) {
@@ -528,6 +881,104 @@ async function stopBoardRun(boardRun: BoardRun): Promise<void> {
   const run = await boardRun.agentRun.catch(() => undefined);
   await run?.stop();
   await boardRun.ended;
+}
+
+async function stopActiveTargetedRun(entry: ActiveTargetedRun): Promise<void> {
+  entry.isStopRequested = true;
+  entry.stopping.abort();
+  const run = await entry.agentRun.catch(() => undefined);
+  await run?.stop();
+  await entry.ended;
+}
+
+interface TargetedCardsSnapshot {
+  cardIds: Set<string>;
+  targetStamp: string | undefined;
+}
+
+async function readCardStamp(boardFolder: string, cardId: string): Promise<string | undefined> {
+  if (!isValidCardId(cardId)) return undefined;
+  const htmlPath = path.join(boardFolder, CARDS_FOLDER, `${cardId}.html`);
+  try {
+    const info = await stat(htmlPath);
+    return info.isFile() ? `${info.size} ${info.mtimeMs} ${info.ctimeMs} ${info.ino}` : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function isCardPresentOnDisk(boardFolder: string, cardId: string): Promise<boolean> {
+  if (!isValidCardId(cardId)) return false;
+  const htmlPath = await verifyConfinedPath(boardFolder, `${CARDS_FOLDER}/${cardId}.html`, [CARDS_FOLDER]);
+  const jsonPath = await verifyConfinedPath(boardFolder, `${CARDS_FOLDER}/${cardId}.json`, [CARDS_FOLDER]);
+  if (htmlPath === undefined || jsonPath === undefined) return false;
+  const [htmlStat, jsonStat] = await Promise.all([
+    stat(htmlPath).catch(() => undefined),
+    stat(jsonPath).catch(() => undefined),
+  ]);
+  return Boolean(htmlStat?.isFile() && jsonStat?.isFile());
+}
+
+async function snapshotCardsBeforeTargetedRun(
+  boardFolder: string,
+  targetCardId: string | undefined,
+): Promise<TargetedCardsSnapshot> {
+  const entries = await readdir(path.join(boardFolder, CARDS_FOLDER)).catch(() => []);
+  const cardIds = new Set(
+    entries.filter((name) => name.endsWith(".html")).map((name) => name.slice(0, -".html".length)),
+  );
+  const targetStamp = targetCardId === undefined ? undefined : await readCardStamp(boardFolder, targetCardId);
+  return { cardIds, targetStamp };
+}
+
+async function readTargetedOutputManifest(boardFolder: string, manifestRelativePath: string): Promise<string[] | undefined> {
+  const verified = await verifyConfinedPath(boardFolder, manifestRelativePath, [WORK_FOLDER, "targeted-runs"]);
+  if (verified === undefined) return undefined;
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(verified, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const info = await handle.stat();
+    if (!info.isFile() || info.size > MAX_TARGETED_MANIFEST_BYTES) return undefined;
+    const parsed = JSON.parse(await handle.readFile("utf8")) as unknown;
+    if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === "string")) return undefined;
+    const unique: string[] = [];
+    for (const cardId of parsed) {
+      if (!isValidCardId(cardId) || unique.includes(cardId)) continue;
+      if (await isCardPresentOnDisk(boardFolder, cardId)) unique.push(cardId);
+    }
+    return unique;
+  } catch {
+    return undefined;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
+async function resolveTargetedOutputCardIds(
+  boardFolder: string,
+  manifestRelativePath: string,
+  targetCardId: string | undefined,
+  before: TargetedCardsSnapshot,
+): Promise<string[]> {
+  const manifestIds = await readTargetedOutputManifest(boardFolder, manifestRelativePath);
+  if (manifestIds !== undefined) return manifestIds;
+  // Fallback when an agent omits the manifest: detect in-place update or newly written cards matching targetCardId.
+  const entries = await readdir(path.join(boardFolder, CARDS_FOLDER)).catch(() => []);
+  const afterIds = entries.filter((name) => name.endsWith(".html")).map((name) => name.slice(0, -".html".length)).sort();
+  const newlyAdded = afterIds.filter((id) => isValidCardId(id) && !before.cardIds.has(id));
+  const verifiedNew: string[] = [];
+  for (const id of newlyAdded) {
+    if (await isCardPresentOnDisk(boardFolder, id)) verifiedNew.push(id);
+  }
+  if (targetCardId !== undefined) {
+    const prefixed = verifiedNew.filter((id) => id.startsWith(`${targetCardId}-`));
+    if (prefixed.length > 0) return prefixed;
+    const currentStamp = await readCardStamp(boardFolder, targetCardId);
+    if (currentStamp !== undefined && currentStamp !== before.targetStamp) return [targetCardId];
+    // Never claim unrelated new cards created by concurrent processes when output-cards.json is absent.
+    return [];
+  }
+  return verifiedNew;
 }
 
 /** Makes one line of the end-of-run message, as "The run failed: no model offered." or, without a reason, "The run failed." */

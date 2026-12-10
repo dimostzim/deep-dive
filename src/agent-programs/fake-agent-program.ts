@@ -15,6 +15,7 @@ import {
   readPrompts,
   readRemakeRequests,
   readRemovedCardIds,
+  readTargetedOutcomes,
   readThumbsDownReasons,
   readUserCardIds,
   SOURCES_FOLDER,
@@ -26,7 +27,14 @@ import {
   type UnreadSource,
 } from "../server/board-store.ts";
 import { buildStyledSvg, CARD_STYLE, WONG_PALETTE } from "../server/figure-style.ts";
-import { EXPORT_REPORT_FILE, EXPORT_REPORT_INSTRUCTION_HEADER, type ExportReportInstructionOptions } from "../server/run-instruction.ts";
+import {
+  EXPORT_REPORT_FILE,
+  EXPORT_REPORT_INSTRUCTION_HEADER,
+  TARGETED_RUN_INSTRUCTION_HEADER,
+  TARGETED_RUN_OUTPUT_FILE,
+  type ExportReportInstructionOptions,
+  type TargetedRunInstructionOptions,
+} from "../server/run-instruction.ts";
 import { isPdfFileName, type CardRecord } from "../shared/card-record.ts";
 import type { AgentModel, AgentProgram, AgentRun, ModelChoice, RunRequest } from "./agent-program.ts";
 
@@ -62,6 +70,8 @@ export class FakeAgentProgram implements AgentProgram {
   synthesizeExportReport?: (request: RunRequest) => Promise<string | undefined>;
   /** Replacement cards written when a `remake-card` request targets the keyed card id. */
   remakeCards: Record<string, FakeCard[]> = {};
+  /** Optional cards written when a targeted `web-search` run executes. */
+  webSearchCards: FakeCard[] = [];
   readonly pause: FakePause;
 
   /** `name`: another name lets a test have two agent programs. */
@@ -90,7 +100,7 @@ export class FakeAgentProgram implements AgentProgram {
    * run at once, also during a pause.
    */
   startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
-    const { cards, unreadSources, cardsBroughtBack, failedAnalyses, analysisCards, remakeCards } = this;
+    const { cards, unreadSources, cardsBroughtBack, failedAnalyses, analysisCards, remakeCards, webSearchCards } = this;
     const explicitOrder = this.cardOrder;
     let stopped = false;
     let endPause = () => {};
@@ -111,16 +121,37 @@ export class FakeAgentProgram implements AgentProgram {
         await writeConfinedFile(request.boardFolder, [WORK_FOLDER], EXPORT_REPORT_FILE, markdown);
         return;
       }
+      if (request.instruction.startsWith(TARGETED_RUN_INSTRUCTION_HEADER)) {
+        await runFakeTargetedTask({
+          request,
+          agentProgram: this.name,
+          analysisCards,
+          remakeCards,
+          webSearchCards,
+          failedAnalyses,
+          reportProgress,
+          pauseUntilStopped,
+        });
+        return;
+      }
       const earlierLines = (await readLastFinishedRun(request.boardFolder))?.interactionLogLines ?? 0;
       const upToLine = request.interactionLogLines;
       await rewriteInterestProfile(request.boardFolder, earlierLines, upToLine, reportProgress);
       if (unreadSources.length > 0) {
         await writeFile(path.join(request.boardFolder, UNREAD_SOURCES_FILE), JSON.stringify(unreadSources, null, 2) + "\n");
       }
+      const targetedOutcomes = await readTargetedOutcomes(request.boardFolder);
+      const activeTargetedCardIdSet = new Set(request.activeTargetedCardIds ?? []);
       const allFinished = await readFinishedAnalyses(request.boardFolder, 0, upToLine);
-      const newFinished = await readFinishedAnalyses(request.boardFolder, earlierLines, upToLine);
+      const newFinished = (await readFinishedAnalyses(request.boardFolder, earlierLines, upToLine)).filter(
+        (entry) => !activeTargetedCardIdSet.has(entry.cardId),
+      );
       const allRemakes = await readRemakeRequests(request.boardFolder, 0, upToLine);
-      const newRemakes = await readRemakeRequests(request.boardFolder, earlierLines, upToLine);
+      const newRemakes = (await readRemakeRequests(request.boardFolder, earlierLines, upToLine)).filter((entry) => {
+        if (activeTargetedCardIdSet.has(entry.cardId)) return false;
+        const completed = targetedOutcomes.remakes[entry.cardId];
+        return completed === undefined || entry.lineNumber > completed.lineNumber;
+      });
       const removedCardIds = new Set(await readRemovedCardIds(request.boardFolder));
 
       const newReplacements = new Map<string, FakeCard>();
@@ -192,6 +223,14 @@ export class FakeAgentProgram implements AgentProgram {
       }
 
       const previousRemakes = new Map<string, string[]>();
+      for (const [cardId, outcome] of Object.entries(targetedOutcomes.remakes)) {
+        if (newReplacements.has(cardId) || remakeReplacements.has(cardId) || !isValidCardId(cardId)) continue;
+        const existingIds: string[] = [];
+        for (const outId of outcome.outputCardIds) {
+          if (await cardFileExists(outId)) existingIds.push(outId);
+        }
+        if (existingIds.length > 0) previousRemakes.set(cardId, existingIds);
+      }
       for (const { cardId } of allRemakes) {
         if (newReplacements.has(cardId) || remakeReplacements.has(cardId) || previousRemakes.has(cardId) || !isValidCardId(cardId)) {
           continue;
@@ -283,6 +322,13 @@ export class FakeAgentProgram implements AgentProgram {
       const order = explicitOrder ?? [...new Set([...extraReplacements.map((card) => card.id), ...derivedOrder])];
 
       for (const card of cardsToWrite) {
+        if (!suggestionByReplacementId.has(card.id) && !remakeReplacementIds.has(card.id)) {
+          if (activeTargetedCardIdSet.has(card.id)) continue;
+          const liveOutcomes = await readTargetedOutcomes(request.boardFolder);
+          if (liveOutcomes.analyses[card.id]?.succeeded || (liveOutcomes.remakes[card.id]?.outputCardIds.length ?? 0) > 0) {
+            continue;
+          }
+        }
         reportProgress(`Writing card ${card.id}`);
         await writeFile(cardFilePath(request.boardFolder, card.id), card.html);
         if (!(await pauseUntilStopped())) return;
@@ -331,6 +377,154 @@ export class FakeAgentProgram implements AgentProgram {
       },
     };
   }
+}
+
+/** Executes a focused targeted run (analysis-result, remake-card, or web-search) without touching card-order.json or interest-profile.md. */
+async function runFakeTargetedTask(options: {
+  request: RunRequest;
+  agentProgram: string;
+  analysisCards: Record<string, FakeCard | null>;
+  remakeCards: Record<string, FakeCard[]>;
+  webSearchCards: FakeCard[];
+  failedAnalyses: FailedAnalysis[];
+  reportProgress: (message: string) => void;
+  pauseUntilStopped: () => Promise<boolean>;
+}): Promise<void> {
+  const { request, agentProgram, analysisCards, remakeCards, webSearchCards, failedAnalyses, reportProgress, pauseUntilStopped } = options;
+  const match = /# Targeted task \(JSON\)\n```json\n([\s\S]*?)\n```/.exec(request.instruction);
+  if (match?.[1] === undefined) return;
+  let task: TargetedRunInstructionOptions;
+  try {
+    task = JSON.parse(match[1]) as TargetedRunInstructionOptions;
+  } catch {
+    return;
+  }
+  const writeManifest = async (cardIds: string[]) => {
+    await writeConfinedFile(
+      request.boardFolder,
+      [WORK_FOLDER, "targeted-runs", task.runId],
+      TARGETED_RUN_OUTPUT_FILE,
+      JSON.stringify(cardIds, null, 2) + "\n",
+    );
+  };
+  const removedCardIds = new Set(await readRemovedCardIds(request.boardFolder));
+
+  if (task.kind === "analysis-result") {
+    const { targetCardId, resultFile } = task;
+    reportProgress(`Turning analysis ${targetCardId} into a card`);
+    if (!(await pauseUntilStopped())) return;
+    if (!isValidCardId(targetCardId) || removedCardIds.has(targetCardId)) {
+      await writeManifest([]);
+      return;
+    }
+    const suggestionHtml = await verifyConfinedPath(request.boardFolder, `${CARDS_FOLDER}/${targetCardId}.html`, [CARDS_FOLDER]);
+    const suggestionJson = await verifyConfinedPath(request.boardFolder, `${CARDS_FOLDER}/${targetCardId}.json`, [CARDS_FOLDER]);
+    if (suggestionHtml === undefined || suggestionJson === undefined) {
+      await writeManifest([]);
+      return;
+    }
+    let replacement: FakeCard | undefined;
+    if (Object.prototype.hasOwnProperty.call(analysisCards, targetCardId)) {
+      const configured = analysisCards[targetCardId];
+      if (configured !== null && configured !== undefined) replacement = configured;
+    } else {
+      replacement = await buildFallbackAnalysisCard(request.boardFolder, targetCardId, resultFile, agentProgram, request.model);
+    }
+    if (replacement !== undefined) {
+      reportProgress(`Writing card ${replacement.id}`);
+      await writeConfinedFile(request.boardFolder, [CARDS_FOLDER], `${replacement.id}.html`, replacement.html);
+      if (!(await pauseUntilStopped())) return;
+      if (replacement.record !== undefined) {
+        const record = { ...replacement.record, agentProgram, model: request.model };
+        await writeConfinedFile(request.boardFolder, [CARDS_FOLDER], `${replacement.id}.json`, JSON.stringify(record, null, 2) + "\n");
+      }
+      // Re-check removed cards before removing the suggestion card and finishing.
+      const currentRemoved = new Set(await readRemovedCardIds(request.boardFolder));
+      if (!currentRemoved.has(targetCardId)) {
+        const verifiedHtml = await verifyConfinedPath(request.boardFolder, `${CARDS_FOLDER}/${targetCardId}.html`, [CARDS_FOLDER]);
+        if (verifiedHtml !== undefined) await unlink(verifiedHtml).catch(() => {});
+        const verifiedJson = await verifyConfinedPath(request.boardFolder, `${CARDS_FOLDER}/${targetCardId}.json`, [CARDS_FOLDER]);
+        if (verifiedJson !== undefined) await unlink(verifiedJson).catch(() => {});
+        await writeManifest([replacement.id]);
+      } else {
+        await writeManifest([]);
+      }
+      if (!(await pauseUntilStopped())) return;
+    } else {
+      await writeManifest([]);
+    }
+    for (const failedAnalysis of failedAnalyses) {
+      if (failedAnalysis.failedAnalysis === targetCardId) {
+        await appendFile(request.runLogFile, JSON.stringify(failedAnalysis) + "\n");
+      }
+    }
+    return;
+  }
+
+  if (task.kind === "remake-card") {
+    const { targetCardId, feedback } = task;
+    reportProgress(`Remaking card ${targetCardId}`);
+    if (!(await pauseUntilStopped())) return;
+    if (!isValidCardId(targetCardId) || removedCardIds.has(targetCardId)) {
+      await writeManifest([]);
+      return;
+    }
+    const existingHtmlPath = await verifyConfinedPath(request.boardFolder, `${CARDS_FOLDER}/${targetCardId}.html`, [CARDS_FOLDER]);
+    const existingJsonPath = await verifyConfinedPath(request.boardFolder, `${CARDS_FOLDER}/${targetCardId}.json`, [CARDS_FOLDER]);
+    if (existingHtmlPath === undefined || existingJsonPath === undefined) {
+      await writeManifest([]);
+      return;
+    }
+    const replacementList = Object.prototype.hasOwnProperty.call(remakeCards, targetCardId)
+      ? (remakeCards[targetCardId] ?? [])
+      : await buildFallbackRemakeCards(
+          request.boardFolder,
+          targetCardId,
+          existingHtmlPath,
+          existingJsonPath,
+          feedback,
+          agentProgram,
+          request.model,
+        );
+    if (replacementList.length === 0) {
+      await writeManifest([]);
+      return;
+    }
+    for (const replacement of replacementList) {
+      reportProgress(`Writing card ${replacement.id}`);
+      await writeConfinedFile(request.boardFolder, [CARDS_FOLDER], `${replacement.id}.html`, replacement.html);
+      if (!(await pauseUntilStopped())) return;
+      if (replacement.record !== undefined) {
+        const record = { ...replacement.record, agentProgram, model: request.model };
+        await writeConfinedFile(request.boardFolder, [CARDS_FOLDER], `${replacement.id}.json`, JSON.stringify(record, null, 2) + "\n");
+      }
+      if (!(await pauseUntilStopped())) return;
+    }
+    if (!replacementList.some((replacement) => replacement.id === targetCardId)) {
+      const verifiedHtml = await verifyConfinedPath(request.boardFolder, `${CARDS_FOLDER}/${targetCardId}.html`, [CARDS_FOLDER]);
+      if (verifiedHtml !== undefined) await unlink(verifiedHtml).catch(() => {});
+      const verifiedJson = await verifyConfinedPath(request.boardFolder, `${CARDS_FOLDER}/${targetCardId}.json`, [CARDS_FOLDER]);
+      if (verifiedJson !== undefined) await unlink(verifiedJson).catch(() => {});
+    }
+    await writeManifest(replacementList.map((card) => card.id));
+    return;
+  }
+
+  reportProgress(`Searching the web for ${task.query}`);
+  if (!(await pauseUntilStopped())) return;
+  const writtenIds: string[] = [];
+  for (const card of webSearchCards) {
+    reportProgress(`Writing card ${card.id}`);
+    await writeConfinedFile(request.boardFolder, [CARDS_FOLDER], `${card.id}.html`, card.html);
+    if (!(await pauseUntilStopped())) return;
+    if (card.record !== undefined) {
+      const record = { ...card.record, agentProgram, model: request.model };
+      await writeConfinedFile(request.boardFolder, [CARDS_FOLDER], `${card.id}.json`, JSON.stringify(record, null, 2) + "\n");
+    }
+    writtenIds.push(card.id);
+    if (!(await pauseUntilStopped())) return;
+  }
+  await writeManifest(writtenIds);
 }
 
 /** Synthesizes a deterministic narrative Markdown report from the JSON context in an export report instruction. */

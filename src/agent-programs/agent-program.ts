@@ -31,6 +31,8 @@ export interface RunRequest {
   uvPath: string;
   /** Number of lines in interaction-log.jsonl when this run started, matching the run instruction's upper bound. */
   interactionLogLines?: number;
+  /** Card ids currently being handled by parallel targeted runs when this general run started; the general run must leave them untouched. */
+  activeTargetedCardIds?: string[];
 }
 
 export interface AgentRun {

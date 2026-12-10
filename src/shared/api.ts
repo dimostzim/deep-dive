@@ -145,6 +145,51 @@ export interface RunReport {
   agentProgramChoice: AgentProgramChoice | null;
 }
 
+/** Kind of targeted subagent run that works concurrently without waiting behind unrelated runs. */
+export type TargetedRunKind = "analysis-result" | "remake-card" | "web-search";
+
+/** An active targeted subagent run on a board. */
+export interface TargetedRunReport {
+  id: string;
+  kind: TargetedRunKind;
+  /** The card this targeted run operates on, when tied to a specific card. */
+  targetCardId?: string;
+  /** Human-readable title or label shown in the Running processes dropdown. */
+  label: string;
+  /** When the targeted run started, as an ISO date. */
+  startedAt: string;
+  /** What the agent program last reported it is doing. */
+  progress: string;
+  /** The agent program, model and effort level this run uses, read from the board as it starts; null until then. */
+  agentProgramChoice: AgentProgramChoice | null;
+}
+
+/** Badge kind shown for an active process in the Running processes dropdown. */
+export type ActiveProcessKind = "analysis" | "run";
+
+/** Underlying source of an active process on a board. */
+export type ActiveProcessSource = "board-run" | "targeted-run" | "analysis";
+
+/** One active process on a board (general board run, targeted subagent run, or running/waiting background analysis). */
+export interface ActiveProcessReport {
+  /** Stable key across SSE updates. */
+  id: string;
+  kind: ActiveProcessKind;
+  source: ActiveProcessSource;
+  /** Targeted run id when `source` is "targeted-run". */
+  runId?: string;
+  /** Card id when linked to a card on the board. */
+  cardId?: string;
+  /** Human-readable title/label shown in the dropdown. */
+  title: string;
+  /** Live status text (progress line, "Running", or "Waiting"). */
+  status: string;
+  /** ISO timestamp when execution started; omitted while waiting in a queue. */
+  startedAt?: string;
+  /** True when the process is queued/waiting rather than actively executing. */
+  isWaiting?: boolean;
+}
+
 /** What the user can do to one card; each is written to the board's log of interactions. */
 export const CARD_ACTIONS = ["thumbs-up", "withdraw-thumbs-up", "thumbs-down", "pin", "unpin"] as const;
 export type CardAction = (typeof CARD_ACTIONS)[number];
@@ -235,6 +280,10 @@ export interface BoardReport {
   agentProgramChoice: AgentProgramChoice;
   /** The run that is going on the board, or null when none is. */
   run: RunReport | null;
+  /** Active targeted subagent runs executing concurrently on the board. */
+  targetedRuns: TargetedRunReport[];
+  /** Unified list of all active processes on the board (general run, targeted runs, and running/waiting analyses). */
+  activeProcesses: ActiveProcessReport[];
   /** What the last run reported at its end, such as why it failed or which sources it could not read; null when it reported nothing. */
   endOfRunMessage: string | null;
   /** The cards that are shown: the pinned cards, most recently pinned first, then the regular cards in the card order, then any sent-to-end cards last. */

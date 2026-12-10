@@ -18,8 +18,8 @@ import {
 import { extractOneLineError, type BoardPythonManager } from "./python-environment.ts";
 import { BOARD_CHANGED, type RunController } from "./run-controller.ts";
 
-/** Maximum number of background analyses that work at the same time on one board. */
-export const MAX_CONCURRENT_ANALYSES = 3;
+/** Safety ceiling for background analyses running concurrently on one board. */
+export const MAX_CONCURRENT_ANALYSES = 16;
 
 const ANALYSIS_SCRIPT_NAME = "analysis.py";
 const ANALYSIS_RESULT_NAME = "result.json";
@@ -29,6 +29,7 @@ export class AnalysisAlreadyRunning extends Error {}
 interface AnalysisJob {
   boardFolder: string;
   cardId: string;
+  title?: string;
   code: string;
   packages: string[];
   /** If retrying after a previous conversion failure at this 1-based log line, stopping clears that failure cleanly. */
@@ -54,15 +55,22 @@ export class AnalysisController {
   private readonly store: BoardStore;
   private readonly runs: RunController;
   private readonly python: BoardPythonManager;
+  private readonly maxConcurrentAnalyses: number;
   private readonly boards = new Map<string, BoardAnalyses>();
   private readonly reconciling = new Set<string>();
   private readonly onBoardChanged: (boardId: string) => void;
   private isClosing = false;
 
-  constructor(store: BoardStore, runs: RunController, python: BoardPythonManager) {
+  constructor(
+    store: BoardStore,
+    runs: RunController,
+    python: BoardPythonManager,
+    maxConcurrentAnalyses = MAX_CONCURRENT_ANALYSES,
+  ) {
     this.store = store;
     this.runs = runs;
     this.python = python;
+    this.maxConcurrentAnalyses = Math.max(1, Math.floor(maxConcurrentAnalyses));
     this.onBoardChanged = (boardId: string) => {
       if (!this.isClosing) void this.reconcileWithBoard(boardId);
     };
@@ -98,6 +106,7 @@ export class AnalysisController {
     code: string,
     packages: string[],
     durableState?: DurableAnalysisState,
+    title?: string,
   ): void {
     if (this.isClosing) throw new Error(`No analysis starts on board "${boardId}": the app is closing.`);
     if (durableState?.status === "waiting-for-result-card") {
@@ -112,11 +121,12 @@ export class AnalysisController {
     const job: AnalysisJob = {
       boardFolder,
       cardId,
+      ...(title === undefined ? {} : { title }),
       code,
       packages,
       retryAfterLogLine: durableState?.status === "conversion-failed" ? durableState.lineNumber : undefined,
     };
-    if (board.running.size < MAX_CONCURRENT_ANALYSES) {
+    if (board.running.size < this.maxConcurrentAnalyses) {
       this.launchAnalysis(boardId, board, job);
     } else {
       board.waiting.push(job);
@@ -191,6 +201,31 @@ export class AnalysisController {
     }
   }
 
+  /** Stops every running and waiting background analysis on one board without preventing future analyses. */
+  async stopBoardAnalyses(boardId: string): Promise<void> {
+    const board = this.boards.get(boardId);
+    if (board === undefined) return;
+    let changed = false;
+    while (board.waiting.length > 0) {
+      const removed = board.waiting.shift()!;
+      if (removed.retryAfterLogLine !== undefined) board.dismissed.set(removed.cardId, removed.retryAfterLogLine);
+      changed = true;
+    }
+    const active: RunningAnalysis[] = [];
+    for (const running of board.running.values()) {
+      if (running.retryAfterLogLine !== undefined) board.dismissed.set(running.cardId, running.retryAfterLogLine);
+      running.isStopRequested = true;
+      running.stopping.abort();
+      active.push(running);
+    }
+    if (active.length > 0) {
+      await Promise.all(active.map((running) => running.ended));
+      return;
+    }
+    this.pruneBoard(boardId, board);
+    if (changed) this.runs.events.emit(BOARD_CHANGED, boardId);
+  }
+
   /** Stops every working and waiting analysis across all boards; no analysis starts after this. */
   async stopAll(): Promise<void> {
     this.isClosing = true;
@@ -222,7 +257,8 @@ export class AnalysisController {
     board.running.set(job.cardId, entry);
 
     entry.ended = (async () => {
-      let succeeded = false;
+      let finishedLogLine: number | undefined;
+      let finishedResultFile: string | undefined;
       let releaseEnvLease: (() => Promise<void>) | undefined;
       try {
         if (verifyBeforeStart) {
@@ -272,7 +308,8 @@ export class AnalysisController {
         await writeConfinedFile(job.boardFolder, analysisSegments, ANALYSIS_RESULT_NAME, JSON.stringify(resultPayload, null, 2) + "\n");
         if (entry.isStopRequested || this.isClosing) return;
 
-        succeeded = await this.store.recordAnalysisFinishedIfUnchanged(boardId, job.cardId, job.code, resultRelativePath);
+        finishedLogLine = await this.store.recordAnalysisFinishedIfUnchanged(boardId, job.cardId, job.code, resultRelativePath);
+        finishedResultFile = resultRelativePath;
       } catch (error) {
         if (entry.isStopRequested || this.isClosing) return;
         const reason = extractOneLineError(error instanceof Error ? error.message : String(error), "The analysis failed");
@@ -292,9 +329,15 @@ export class AnalysisController {
         }
       }
 
-      if (succeeded && !entry.isStopRequested && !this.isClosing) {
+      if (finishedLogLine !== undefined && finishedResultFile !== undefined && !entry.isStopRequested && !this.isClosing) {
         try {
-          await this.runs.requestRun(boardId, job.boardFolder);
+          await this.runs.startTargetedRun(boardId, job.boardFolder, {
+            kind: "analysis-result",
+            targetCardId: job.cardId,
+            label: job.title ?? job.cardId,
+            resultFile: finishedResultFile,
+            logLineNumber: finishedLogLine,
+          });
         } catch (error) {
           if (!this.isClosing) {
             const reason = extractOneLineError(error instanceof Error ? error.message : String(error), "Could not start the run to turn the analysis result into a card");
@@ -318,7 +361,7 @@ export class AnalysisController {
   }
 
   private startNextWaiting(boardId: string, board: BoardAnalyses): void {
-    while (board.running.size < MAX_CONCURRENT_ANALYSES && board.waiting.length > 0) {
+    while (board.running.size < this.maxConcurrentAnalyses && board.waiting.length > 0) {
       const next = board.waiting.shift()!;
       this.launchAnalysis(boardId, board, next, true);
     }

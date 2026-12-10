@@ -95,6 +95,10 @@ export const exportPinned = (boardId: string, request: ExportPinnedRequest) =>
   });
 export const startRun = (boardId: string) => requestJson<BoardReport>(`${boardPath(boardId)}/run`, { method: "POST" });
 export const stopRun = (boardId: string) => requestJson<BoardReport>(`${boardPath(boardId)}/run`, { method: "DELETE" });
+export const stopTargetedRun = (boardId: string, runId: string) =>
+  requestJson<BoardReport>(`${boardPath(boardId)}/runs/${encodeURIComponent(runId)}/stop`, { method: "POST" });
+export const stopAllProcesses = (boardId: string) =>
+  requestJson<BoardReport>(`${boardPath(boardId)}/processes/stop-all`, { method: "POST" });
 export const sendCardAction = (boardId: string, cardId: string, action: CardAction) =>
   requestJson<BoardReport>(`${cardPath(boardId, cardId)}/actions`, { method: "POST", body: JSON.stringify({ action }) });
 export const thumbsDownCard = (boardId: string, cardId: string, request?: ThumbsDownRequest) =>
