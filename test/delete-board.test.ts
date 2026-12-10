@@ -139,7 +139,14 @@ def assert_layout_clean(page):
 with sync_playwright() as p:
     browser = p.chromium.launch(headless=True)
     page = browser.new_page(viewport={"width": 1440, "height": 900})
-    page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+    allow_simulated_500 = False
+    def on_console(msg):
+        if msg.type != "error":
+            return
+        if allow_simulated_500 and "status of 500" in msg.text:
+            return
+        console_errors.append(msg.text)
+    page.on("console", on_console)
     page.on("pageerror", lambda err: page_errors.append(str(err)))
 
     page.goto(launch_url, wait_until="networkidle")
@@ -171,11 +178,12 @@ with sync_playwright() as p:
     assert alpha_row.locator(".board-delete-confirm").count() == 0
     assert page.evaluate("() => document.activeElement?.classList.contains('board-delete')"), "Cancel must restore focus to delete button"
 
-    # Confirm deleting Alpha in dark mode at 800px.
+    # Confirm deleting Alpha in dark mode at 800px -> focus moves to a surviving row's open button (never BODY).
     alpha_delete.click()
     alpha_row.locator(".board-delete-confirm-button").click()
     page.wait_for_function("() => document.querySelectorAll('.board-row').length === 2")
     assert page.locator(f'.board-row[data-board-id="{alpha_id}"]').count() == 0
+    assert page.evaluate("() => document.activeElement?.classList.contains('board-open')"), "Successful delete must focus surviving board open button"
 
     # Switch to light mode and verify at 1440px and 800px with the long board name.
     page.locator(".theme-toggle").click()
@@ -191,16 +199,35 @@ with sync_playwright() as p:
     page.set_viewport_size({"width": 800, "height": 700})
     assert_layout_clean(page)
 
+    # Simulate one failed DELETE -> error banner renders and focus returns to that row's delete button.
+    def fail_once(route):
+        if route.request.method == "DELETE":
+            route.fulfill(status=500, content_type="application/json", body='{"error":"Simulated delete failure"}')
+        else:
+            route.continue_()
+
+    allow_simulated_500 = True
+    page.route("**/api/boards/*", fail_once)
+    long_row.locator(".board-delete-confirm-button").click()
+    page.wait_for_selector(".board-list-error")
+    assert "Simulated delete failure" in page.locator(".board-list-error").inner_text()
+    assert page.evaluate(f"""() => document.activeElement?.classList.contains('board-delete') && document.activeElement.closest('.board-row')?.dataset.boardId === {long_id!r}"""), "Failed delete must return focus to that row's delete button"
+    page.unroute("**/api/boards/*", fail_once)
+    allow_simulated_500 = False
+
     # Confirm deleting the long-named board in light mode.
+    long_row.locator(".board-delete").click()
     long_row.locator(".board-delete-confirm-button").click()
     page.wait_for_function("() => document.querySelectorAll('.board-row').length === 1")
+    assert page.evaluate("() => document.activeElement?.classList.contains('board-open')"), "Successful delete must focus surviving board open button"
 
-    # Confirm deleting the final board shows the empty state.
+    # Confirm deleting the final board shows the empty state and moves focus to the New board name input.
     gamma_row = page.locator(f'.board-row[data-board-id="{gamma_id}"]')
     gamma_row.locator(".board-delete").click()
     gamma_row.locator(".board-delete-confirm-button").click()
     page.wait_for_selector(".empty-boards")
     assert page.locator(".board-row").count() == 0
+    assert page.evaluate("() => document.activeElement?.tagName === 'INPUT' && document.activeElement.getAttribute('aria-label') === 'Name'"), "Deleting the last board must focus the New board name input"
 
     assert console_errors == [], f"Console errors: {console_errors}"
     assert page_errors == [], f"Page errors: {page_errors}"

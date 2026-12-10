@@ -16,7 +16,7 @@ import {
   type LiveAnalysisState,
 } from "./board-store.ts";
 import { extractOneLineError, type BoardPythonManager } from "./python-environment.ts";
-import { BOARD_CHANGED, TargetedRunAlreadyGoing, type RunController } from "./run-controller.ts";
+import { BOARD_CHANGED, BoardBeingDeleted, TargetedRunAlreadyGoing, type RunController } from "./run-controller.ts";
 
 /** Safety ceiling for background analyses running concurrently on one board. */
 export const MAX_CONCURRENT_ANALYSES = 16;
@@ -58,6 +58,7 @@ export class AnalysisController {
   private readonly maxConcurrentAnalyses: number;
   private readonly boards = new Map<string, BoardAnalyses>();
   private readonly reconciling = new Set<string>();
+  private readonly deletingBoards = new Set<string>();
   private readonly onBoardChanged: (boardId: string) => void;
   private isClosing = false;
 
@@ -75,6 +76,26 @@ export class AnalysisController {
       if (!this.isClosing) void this.reconcileWithBoard(boardId);
     };
     this.runs.events.on(BOARD_CHANGED, this.onBoardChanged);
+  }
+
+  /** Marks `boardId` as being deleted so no background analysis can start or advance on it. */
+  markBoardDeleting(boardId: string): void {
+    this.deletingBoards.add(boardId);
+  }
+
+  /** Clears the deleting guard for `boardId` once deletion has finished. */
+  clearBoardDeleting(boardId: string): void {
+    this.deletingBoards.delete(boardId);
+  }
+
+  /** Clears per-board cached failure and dismissal state after a board is permanently deleted. */
+  clearDeletedBoardState(boardId: string): void {
+    const board = this.boards.get(boardId);
+    if (board === undefined) return;
+    board.waiting.length = 0;
+    board.failed.clear();
+    board.dismissed.clear();
+    this.pruneBoard(boardId, board);
   }
 
   /** Reports whether at least one background analysis is currently working on the board. */
@@ -109,6 +130,7 @@ export class AnalysisController {
     title?: string,
   ): void {
     if (this.isClosing) throw new Error(`No analysis starts on board "${boardId}": the app is closing.`);
+    if (this.deletingBoards.has(boardId)) throw new BoardBeingDeleted(`Board "${boardId}" is being deleted.`);
     if (durableState?.status === "waiting-for-result-card" || this.runs.hasActiveTargetedRunForCard(boardId, cardId)) {
       throw new AnalysisAlreadyRunning(`The analysis "${cardId}" already finished and is waiting for its result card.`);
     }
@@ -165,6 +187,7 @@ export class AnalysisController {
    * code changed (for example, when a board run removes or replaces the suggestion card).
    */
   async reconcileWithBoard(boardId: string): Promise<void> {
+    if (this.deletingBoards.has(boardId)) return;
     const board = this.boards.get(boardId);
     if (board === undefined || (board.running.size === 0 && board.waiting.length === 0)) return;
     if (this.reconciling.has(boardId)) return;
@@ -311,7 +334,7 @@ export class AnalysisController {
         finishedLogLine = await this.store.recordAnalysisFinishedIfUnchanged(boardId, job.cardId, job.code, resultRelativePath);
         finishedResultFile = resultRelativePath;
       } catch (error) {
-        if (entry.isStopRequested || this.isClosing) return;
+        if (entry.isStopRequested || this.isClosing || this.deletingBoards.has(boardId)) return;
         const reason = extractOneLineError(error instanceof Error ? error.message : String(error), "The analysis failed");
         board.failed.set(job.cardId, reason);
         await writeFailedAnalysisLog(job.boardFolder, job.cardId, { failedAnalysis: job.cardId, error: reason }).catch((logError: unknown) =>
@@ -320,7 +343,7 @@ export class AnalysisController {
       } finally {
         if (releaseEnvLease !== undefined) await releaseEnvLease().catch(() => {});
         board.running.delete(job.cardId);
-        if (!this.isClosing) {
+        if (!this.isClosing && !this.deletingBoards.has(boardId)) {
           this.startNextWaiting(boardId, board);
           this.pruneBoard(boardId, board);
           this.runs.events.emit(BOARD_CHANGED, boardId);
@@ -329,7 +352,13 @@ export class AnalysisController {
         }
       }
 
-      if (finishedLogLine !== undefined && finishedResultFile !== undefined && !entry.isStopRequested && !this.isClosing) {
+      if (
+        finishedLogLine !== undefined &&
+        finishedResultFile !== undefined &&
+        !entry.isStopRequested &&
+        !this.isClosing &&
+        !this.deletingBoards.has(boardId)
+      ) {
         try {
           await this.runs.startTargetedRun(boardId, job.boardFolder, {
             kind: "analysis-result",
@@ -339,7 +368,7 @@ export class AnalysisController {
             logLineNumber: finishedLogLine,
           });
         } catch (error) {
-          if (!this.isClosing) {
+          if (!this.isClosing && !this.deletingBoards.has(boardId)) {
             const reason = extractOneLineError(error instanceof Error ? error.message : String(error), "Could not start the run to turn the analysis result into a card");
             const currentBoard = this.getOrCreateBoard(boardId);
             currentBoard.failed.set(job.cardId, reason);

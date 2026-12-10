@@ -48,7 +48,7 @@ import {
   ProviderStatusCache,
   type AgentProgramSnapshot,
 } from "./provider-status-cache.ts";
-import { BOARD_CHANGED, RunAlreadyGoing, RunController, TargetedRunAlreadyGoing } from "./run-controller.ts";
+import { BOARD_CHANGED, BoardBeingDeleted, RunAlreadyGoing, RunController, TargetedRunAlreadyGoing } from "./run-controller.ts";
 import { BoardPythonManager, type UvSetup } from "./python-environment.ts";
 import { InvalidSettings, SettingsStore } from "./settings-store.ts";
 import { isTerminalSetupPhase, SETUP_CHANGED, SetupBadRequest, SetupConflict, SetupController, SetupNotFound } from "./setup-controller.ts";
@@ -336,12 +336,17 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         throw new RequestError(409, `Board "${boardId}" is being deleted.`);
       }
       deletingBoards.add(boardId);
+      runs.markBoardDeleting(boardId);
+      analyses.markBoardDeleting(boardId);
       try {
         await Promise.all([analyses.stopBoardAnalyses(boardId), runs.stopAllBoardRuns(boardId)]);
-        await runs.retireBoardSpares(boardFolder);
+        await runs.closeBoardSessions(boardFolder);
+        analyses.clearDeletedBoardState(boardId);
         runs.clearDeletedBoardState(boardId);
         await store.deleteBoard(boardId);
       } finally {
+        analyses.clearBoardDeleting(boardId);
+        runs.clearBoardDeleting(boardId);
         deletingBoards.delete(boardId);
       }
       runs.events.emit(BOARD_CHANGED, boardId);
@@ -1127,6 +1132,7 @@ function errorStatus(error: unknown): number {
   if (
     error instanceof RunAlreadyGoing ||
     error instanceof TargetedRunAlreadyGoing ||
+    error instanceof BoardBeingDeleted ||
     error instanceof AnalysisAlreadyRunning ||
     error instanceof SetupConflict
   ) {

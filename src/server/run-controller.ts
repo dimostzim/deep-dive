@@ -68,6 +68,7 @@ export const BOARD_CHANGED = "board-changed";
 
 export class RunAlreadyGoing extends Error {}
 export class TargetedRunAlreadyGoing extends Error {}
+export class BoardBeingDeleted extends Error {}
 export class ExportSynthesisSecurityError extends Error {}
 
 export type TargetedRunSpec =
@@ -161,6 +162,7 @@ export class RunController {
   private readonly reservedExportSyntheses = new Set<string>();
   private readonly exportJobs = new Map<string, Map<string, ActiveExportJob>>();
   private readonly lastExports = new Map<string, ExportJobOutcome>();
+  private readonly deletingBoards = new Set<string>();
   /** Set once the runs are being stopped for good; no run starts after that. */
   private isClosing = false;
 
@@ -257,6 +259,16 @@ export class RunController {
     }
   }
 
+  /** Marks `boardId` as being deleted so no run, waiting run, export, or synthesis can start on it. */
+  markBoardDeleting(boardId: string): void {
+    this.deletingBoards.add(boardId);
+  }
+
+  /** Clears the deleting guard for `boardId` once deletion has finished. */
+  clearBoardDeleting(boardId: string): void {
+    this.deletingBoards.delete(boardId);
+  }
+
   /**
    * Starts a background export job on `boardId` so the modal can close immediately while progress
    * appears in the Running processes dropdown and completion surfaces in `board.lastExport`.
@@ -269,6 +281,7 @@ export class RunController {
     synthesizeReport = false,
   ): string {
     if (this.isClosing) throw new Error(`No export starts on board "${boardId}": the server is closing.`);
+    if (this.deletingBoards.has(boardId)) throw new BoardBeingDeleted(`Board "${boardId}" is being deleted.`);
     if (synthesizeReport) {
       if (this.hasActiveExportSynthesis(boardId)) {
         throw new RunAlreadyGoing("An export narrative synthesis is already running for this board.");
@@ -303,7 +316,7 @@ export class RunController {
     job.ended = execute(stopping.signal, reportProgress)
       .then((result) => {
         hasEnded = true;
-        if (job.isStopRequested || this.isClosing) {
+        if (job.isStopRequested || this.isClosing || this.deletingBoards.has(boardId)) {
           void rm(result.exportFolder, { recursive: true, force: true }).catch(() => {});
           return;
         }
@@ -318,7 +331,7 @@ export class RunController {
       })
       .catch((error: unknown) => {
         hasEnded = true;
-        if (job.isStopRequested || this.isClosing) return;
+        if (job.isStopRequested || this.isClosing || this.deletingBoards.has(boardId)) return;
         const message = error instanceof Error ? error.message : String(error);
         this.lastExports.set(boardId, {
           id: jobId,
@@ -390,6 +403,7 @@ export class RunController {
    * waiting run is for, such as a prompt, is already in the board folder when it starts.
    */
   async requestRun(boardId: string, boardFolder: string): Promise<void> {
+    if (this.deletingBoards.has(boardId)) throw new BoardBeingDeleted(`Board "${boardId}" is being deleted.`);
     const run = this.runs.get(boardId);
     if (run === undefined) return this.startRun(boardId, boardFolder);
     run.report.isNextRunWaiting = true;
@@ -414,6 +428,7 @@ export class RunController {
    */
   private async startBoardRun(boardId: string, boardFolder: string, earlierUnreadSentences: string[] | undefined): Promise<void> {
     if (this.isClosing) throw new Error(`No run starts on board "${boardId}": the runs are being stopped for good.`);
+    if (this.deletingBoards.has(boardId)) throw new BoardBeingDeleted(`Board "${boardId}" is being deleted.`);
     // The board is taken at once, so that a second start is refused while the first one gets ready.
     if (this.isRunning(boardId)) throw new RunAlreadyGoing(`A run is already going on board "${boardId}".`);
     const report: RunReport = { startedAt: new Date().toISOString(), progress: FIRST_PROGRESS, isNextRunWaiting: false, agentProgramChoice: null };
@@ -542,7 +557,7 @@ export class RunController {
         this.runs.delete(boardId);
         // The waiting run takes the board at once and reports it once the cards before it are recorded.
         // One that fails to start is reported where it ends, as every run is.
-        if (report.isNextRunWaiting && !this.isClosing) {
+        if (report.isNextRunWaiting && !this.isClosing && !this.deletingBoards.has(boardId)) {
           await this.startBoardRun(boardId, boardFolder, unreadSentences).catch(() => {});
         } else {
           emitBoardChanged();
@@ -589,6 +604,7 @@ export class RunController {
     options: { expectedStopGeneration?: number } = {},
   ): Promise<TargetedRunReport> {
     if (this.isClosing) throw new Error(`No targeted run starts on board "${boardId}": the runs are being stopped for good.`);
+    if (this.deletingBoards.has(boardId)) throw new BoardBeingDeleted(`Board "${boardId}" is being deleted.`);
     if (
       options.expectedStopGeneration !== undefined &&
       this.readStopGeneration(boardId) !== options.expectedStopGeneration
@@ -902,11 +918,10 @@ export class RunController {
     await Promise.all(pending);
   }
 
-  /** Clears per-board cached state after a board is permanently deleted. */
+  /** Clears per-board cached state after a board is permanently deleted (keeping `boardStopGenerations` monotonic). */
   clearDeletedBoardState(boardId: string): void {
     this.lastExports.delete(boardId);
     this.claimedTargetedCardIds.delete(boardId);
-    this.boardStopGenerations.delete(boardId);
     this.reservedExportSyntheses.delete(boardId);
     this.exportSyntheses.delete(boardId);
     this.exportJobs.delete(boardId);
@@ -954,6 +969,7 @@ export class RunController {
     reportProgress?: (message: string) => void,
   ): Promise<ExportSynthesisResult> {
     if (this.isClosing) throw new Error("The server is closing.");
+    if (this.deletingBoards.has(boardId)) throw new BoardBeingDeleted(`Board "${boardId}" is being deleted.`);
     if (this.exportSyntheses.has(boardId)) {
       throw new RunAlreadyGoing("An export narrative synthesis is already running for this board.");
     }
@@ -1054,6 +1070,17 @@ export class RunController {
   async retireBoardSpares(boardFolder: string): Promise<void> {
     await Promise.allSettled(
       this.agentPrograms.map((agentProgram) => agentProgram.retireBoardSpare?.(boardFolder)),
+    );
+  }
+
+  /** Closes all warm provider sessions and cancels pending replacement spawns for `boardFolder` (used when deleting a board). */
+  async closeBoardSessions(boardFolder: string): Promise<void> {
+    await Promise.allSettled(
+      this.agentPrograms.map((agentProgram) =>
+        agentProgram.closeBoardSession !== undefined
+          ? agentProgram.closeBoardSession(boardFolder)
+          : agentProgram.retireBoardSpare?.(boardFolder),
+      ),
     );
   }
 

@@ -4,6 +4,11 @@ import type { BoardSummary } from "../shared/api.ts";
 import { createBoard, deleteBoard, listBoards } from "./api.ts";
 import { readDroppedFiles } from "./dropped-files.ts";
 
+type PendingFocus =
+  | { kind: "delete-button"; boardId: string }
+  | { kind: "open-button"; boardId: string }
+  | { kind: "new-board-name" };
+
 export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void }) {
   const [boards, setBoards] = useState<BoardSummary[]>();
   const [name, setName] = useState("");
@@ -18,9 +23,13 @@ export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void })
   // Blocks a second submit that arrives before the disabled button is rendered.
   const isCreatingRef = useRef(false);
   const deletingBoardIdsRef = useRef<Set<string>>(new Set());
+  const confirmingBoardIdRef = useRef<string | undefined>(undefined);
+  confirmingBoardIdRef.current = confirmingBoardId;
   const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
+  const openButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const deleteButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
-  const returnFocusBoardIdRef = useRef<string | undefined>(undefined);
+  const newBoardNameRef = useRef<HTMLInputElement | null>(null);
+  const pendingFocusRef = useRef<PendingFocus | undefined>(undefined);
 
   useEffect(() => {
     listBoards().then(setBoards, (error: Error) => setBoardError(error.message));
@@ -29,14 +38,32 @@ export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void })
   useEffect(() => {
     if (confirmingBoardId !== undefined) {
       cancelButtonRef.current?.focus();
-      return;
-    }
-    const returnToBoardId = returnFocusBoardIdRef.current;
-    if (returnToBoardId !== undefined) {
-      returnFocusBoardIdRef.current = undefined;
-      deleteButtonRefs.current.get(returnToBoardId)?.focus();
     }
   }, [confirmingBoardId]);
+
+  useEffect(() => {
+    if (confirmingBoardId !== undefined) return;
+    const pendingFocus = pendingFocusRef.current;
+    if (pendingFocus === undefined) return;
+    if (pendingFocus.kind === "delete-button") {
+      if (deletingBoardIds.has(pendingFocus.boardId)) return;
+      const target = deleteButtonRefs.current.get(pendingFocus.boardId);
+      if (target !== undefined) {
+        pendingFocusRef.current = undefined;
+        target.focus();
+      }
+      return;
+    }
+    pendingFocusRef.current = undefined;
+    if (pendingFocus.kind === "open-button") {
+      const target = openButtonRefs.current.get(pendingFocus.boardId);
+      if (target !== undefined) {
+        target.focus();
+        return;
+      }
+    }
+    newBoardNameRef.current?.focus();
+  }, [confirmingBoardId, boards, deletingBoardIds]);
 
   /** Adds the files to the list; a file already in it is listed once. */
   function addSourcePaths(paths: string[], refusal: string | undefined) {
@@ -66,13 +93,13 @@ export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void })
   function startDeleteConfirm(boardId: string) {
     if (deletingBoardIdsRef.current.has(boardId)) return;
     setBoardError(undefined);
-    returnFocusBoardIdRef.current = undefined;
+    pendingFocusRef.current = undefined;
     setConfirmingBoardId(boardId);
   }
 
   function cancelDelete(boardId: string, restoreFocus: boolean) {
     if (deletingBoardIdsRef.current.has(boardId)) return;
-    returnFocusBoardIdRef.current = restoreFocus ? boardId : undefined;
+    pendingFocusRef.current = restoreFocus ? { kind: "delete-button", boardId } : undefined;
     setConfirmingBoardId((current) => (current === boardId ? undefined : current));
   }
 
@@ -81,13 +108,31 @@ export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void })
     deletingBoardIdsRef.current.add(boardId);
     setDeletingBoardIds(new Set(deletingBoardIdsRef.current));
     setBoardError(undefined);
-    returnFocusBoardIdRef.current = undefined;
+    pendingFocusRef.current = undefined;
     try {
       await deleteBoard(boardId);
-      setBoards((current) => current?.filter((item) => item.id !== boardId));
+      const shouldRestoreFocus =
+        confirmingBoardIdRef.current === undefined || confirmingBoardIdRef.current === boardId;
+      setBoards((current) => {
+        if (current === undefined) return current;
+        const removedIndex = current.findIndex((item) => item.id === boardId);
+        const next = current.filter((item) => item.id !== boardId);
+        if (shouldRestoreFocus) {
+          if (next.length > 0) {
+            const survivor = next[Math.min(Math.max(0, removedIndex), next.length - 1)]!;
+            pendingFocusRef.current = { kind: "open-button", boardId: survivor.id };
+          } else {
+            pendingFocusRef.current = { kind: "new-board-name" };
+          }
+        }
+        return next;
+      });
       setConfirmingBoardId((current) => (current === boardId ? undefined : current));
     } catch (error) {
       setBoardError((error as Error).message);
+      if (confirmingBoardIdRef.current === undefined || confirmingBoardIdRef.current === boardId) {
+        pendingFocusRef.current = { kind: "delete-button", boardId };
+      }
       setConfirmingBoardId((current) => (current === boardId ? undefined : current));
     } finally {
       deletingBoardIdsRef.current.delete(boardId);
@@ -141,6 +186,10 @@ export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void })
                 }
               >
                 <button
+                  ref={(element) => {
+                    if (element === null) openButtonRefs.current.delete(board.id);
+                    else openButtonRefs.current.set(board.id, element);
+                  }}
                   type="button"
                   className="board-open"
                   disabled={isDeleting}
@@ -201,7 +250,13 @@ export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void })
 
       <form className="new-board" onSubmit={submit}>
         <h2>New board</h2>
-        <input value={name} onChange={(event) => setName(event.target.value)} placeholder="Name" aria-label="Name" />
+        <input
+          ref={newBoardNameRef}
+          value={name}
+          onChange={(event) => setName(event.target.value)}
+          placeholder="Name"
+          aria-label="Name"
+        />
         <div
           className={isDragOver ? "drop-zone drag-over" : "drop-zone"}
           onDragOver={(event) => {
