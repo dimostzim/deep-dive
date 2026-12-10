@@ -65,12 +65,25 @@ function withAuthHeaders(init: RequestInit = {}): RequestInit {
   return { ...init, headers };
 }
 
-async function requestJson<T>(urlPath: string, init: RequestInit = {}): Promise<T> {
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function fetchJsonWithResponse<T>(urlPath: string, init: RequestInit = {}): Promise<{ response: Response; body: T }> {
   const response = await fetch(urlPath, withAuthHeaders(init));
-  if (response.status === 204) return undefined as T;
+  if (response.status === 204) return { response, body: undefined as T };
   const body = await response.json();
-  if (!response.ok) throw new Error(body.error);
-  return body as T;
+  if (!response.ok) throw new ApiError(response.status, body.error);
+  return { response, body: body as T };
+}
+
+async function requestJson<T>(urlPath: string, init: RequestInit = {}): Promise<T> {
+  return (await fetchJsonWithResponse<T>(urlPath, init)).body;
 }
 
 export function boardPath(boardId: string): string {
@@ -91,13 +104,11 @@ export const writeSettings = (settings: Settings) =>
   requestJson<Settings>("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
 export const listAgentPrograms = () => requestJson<AgentProgramReport[]>("/api/agent-programs");
 export async function listAgentProgramsSnapshot(): Promise<{ revision: number; agentPrograms: AgentProgramReport[] }> {
-  const response = await fetch("/api/agent-programs", withAuthHeaders());
-  const body = await response.json();
-  if (!response.ok) throw new Error(body.error);
+  const { response, body } = await fetchJsonWithResponse<AgentProgramReport[]>("/api/agent-programs");
   const revisionHeader = Number(response.headers.get("X-Agent-Programs-Revision"));
   return {
     revision: Number.isFinite(revisionHeader) ? revisionHeader : 0,
-    agentPrograms: body as AgentProgramReport[],
+    agentPrograms: body,
   };
 }
 export const startAgentProgramSetup = (agentProgram: string, action: AgentProgramSetupAction) =>
@@ -128,25 +139,17 @@ export async function addSourcesWithNames(
   boardId: string,
   request: AddSourcesRequest,
 ): Promise<{ board: BoardReport; addedSources: string[] }> {
-  const response = await fetch(
-    `${boardPath(boardId)}/sources`,
-    withAuthHeaders({ method: "POST", body: JSON.stringify(request) }),
-  );
-  const body = await response.json();
-  if (!response.ok) throw new Error(body.error);
-  let addedSources: string[] = [];
+  const { response, body } = await fetchJsonWithResponse<BoardReport>(`${boardPath(boardId)}/sources`, {
+    method: "POST",
+    body: JSON.stringify(request),
+  });
   const header = response.headers.get(ADDED_SOURCES_HEADER);
-  if (header !== null) {
-    try {
-      const parsed = JSON.parse(header);
-      if (Array.isArray(parsed) && parsed.every((name): name is string => typeof name === "string")) {
-        addedSources = parsed;
-      }
-    } catch {
-      addedSources = [];
-    }
+  if (header === null) return { board: body, addedSources: [] };
+  const parsed: unknown = JSON.parse(header);
+  if (!Array.isArray(parsed) || !parsed.every((name): name is string => typeof name === "string")) {
+    throw new Error(`Invalid ${ADDED_SOURCES_HEADER} response header.`);
   }
-  return { board: body as BoardReport, addedSources };
+  return { board: body, addedSources: parsed };
 }
 export const removeSource = (boardId: string, sourceName: string) =>
   requestJson<BoardReport>(`${boardPath(boardId)}/sources/${encodeURIComponent(sourceName)}`, { method: "DELETE" });

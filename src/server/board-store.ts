@@ -919,6 +919,7 @@ export class BoardStore {
       entries.find((entry) => entry === sourceName) ??
       entries.find((entry) => entry.normalize("NFC") === normalizedTarget);
     if (matchedEntry === undefined) {
+      await this.pruneMissingSuggestionSources(boardFolder);
       throw new BoardNotFound(`No source "${sourceName}" on board "${boardId}".`);
     }
     if (!isValidSourceFileName(matchedEntry)) {
@@ -930,6 +931,7 @@ export class BoardStore {
       stats = await lstat(candidatePath);
     } catch (error) {
       if (isMissingFileError(error)) {
+        await this.pruneMissingSuggestionSources(boardFolder);
         throw new BoardNotFound(`No source "${sourceName}" on board "${boardId}".`);
       }
       throw error;
@@ -1013,13 +1015,16 @@ export class BoardStore {
         .filter((targeted) => targeted.kind === "analysis-result" && targeted.targetCardId !== undefined)
         .map((targeted) => targeted.targetCardId!),
     );
-    const { cards, titles } = await readShownCards(
+    const { cards, titles, hasStaleSuggestionSources } = await readShownCards(
       boardFolder,
       analysisStates,
       activeTargetedRemakeCardIds,
       activeTargetedAnalysisCardIds,
       this.appDataFolder,
     );
+    if (hasStaleSuggestionSources) {
+      await this.pruneMissingSuggestionSources(boardFolder);
+    }
     const activeProcesses = [...buildActiveProcesses(run, targetedRuns, cards, titles), ...exportProcesses];
     return {
       id: boardId,
@@ -1601,6 +1606,35 @@ export class BoardStore {
     });
   }
 
+  /** Removes persisted paper-suggestion mappings for source files that no longer exist in `sources/`. */
+  private pruneMissingSuggestionSources(boardFolder: string): Promise<void> {
+    return this.recordInOrder(async () => {
+      const sourcesDir = await verifyConfinedPath(boardFolder, SOURCES_FOLDER);
+      if (sourcesDir === undefined) return;
+      const present = new Set(
+        (await readdir(sourcesDir, { withFileTypes: true }).catch(() => []))
+          .filter((entry) => entry.isFile())
+          .map((entry) => entry.name.normalize("NFC")),
+      );
+      const current = await readSuggestionSources(boardFolder, this.appDataFolder);
+      let changed = false;
+      for (const [cardId, names] of Object.entries(current)) {
+        const remaining = names.filter((name) => present.has(name.normalize("NFC")));
+        if (remaining.length !== names.length) {
+          changed = true;
+          if (remaining.length === 0) {
+            delete current[cardId];
+          } else {
+            current[cardId] = remaining;
+          }
+        }
+      }
+      if (changed) {
+        await writeSuggestionSources(boardFolder, current, this.appDataFolder);
+      }
+    });
+  }
+
   /** Records an action of the user after the actions sent before it. */
   private recordInOrder(record: () => Promise<void>): Promise<void> {
     const recorded = this.recording.then(record);
@@ -1641,6 +1675,9 @@ async function validateSourcePaths(sourcePaths: string[]): Promise<void> {
       throw new InvalidBoardRequest(`"${sourcePath}" is not a file.`);
     }
     const name = path.basename(sourcePath);
+    if (!isValidSourceFileName(name)) {
+      throw new InvalidBoardRequest(`"${name}" is not a valid source file name.`);
+    }
     if (names.has(name.toLowerCase())) throw new InvalidBoardRequest(`Two sources are named "${name}".`);
     names.add(name.toLowerCase());
   }
@@ -1693,6 +1730,9 @@ async function copySources(boardFolder: string, sourcePaths: string[], appDataFo
  * redirect the write outside the board folder. Returns the saved file name.
  */
 async function putIntoSources(copyPath: string, sourcesFolder: string, fileName: string, isPrivateStaging: boolean): Promise<string> {
+  if (!isValidSourceFileName(fileName)) {
+    throw new InvalidBoardRequest(`"${fileName}" is not a valid source file name.`);
+  }
   const initialStats = await lstat(sourcesFolder).catch(() => undefined);
   if (initialStats === undefined || initialStats.isSymbolicLink() || !initialStats.isDirectory()) {
     throw new NotARealFolder(`"${sourcesFolder}" is not a real folder.`);
@@ -1951,11 +1991,11 @@ async function readShownCards(
   activeTargetedRemakeCardIds: ReadonlySet<string> = new Set(),
   activeTargetedAnalysisCardIds: ReadonlySet<string> = new Set(),
   appDataFolder?: string,
-): Promise<{ cards: CardView[]; titles: Map<string, string> }> {
+): Promise<{ cards: CardView[]; titles: Map<string, string>; hasStaleSuggestionSources: boolean }> {
   if (appDataFolder !== undefined) {
     await ensureAppBoardStateInitialized(boardFolder, appDataFolder);
   }
-  const { context, userCardHashes } = await readCardContextWithHashes(boardFolder, appDataFolder);
+  const { context, userCardHashes, hasVerifiedSourcesDir } = await readCardContextWithHashes(boardFolder, appDataFolder);
   const cardIds = context.cardIds;
   const order = (await readCardOrder(boardFolder, appDataFolder)) ?? [];
   const cardsBeforeLastRun = await readCardIdList(boardFolder, CARDS_BEFORE_LAST_RUN_FILE);
@@ -1983,6 +2023,9 @@ async function readShownCards(
     appDataFolder,
   );
   const suggestionSources = await readSuggestionSources(boardFolder, appDataFolder);
+  const hasStaleSuggestionSources =
+    hasVerifiedSourcesDir &&
+    Object.values(suggestionSources).some((names) => names.some((name) => !context.sourceNames.has(name.normalize("NFC"))));
   const remakingCardIds = activeTargetedRemakeCardIds;
 
   const cards: CardView[] = [];
@@ -2016,7 +2059,7 @@ async function readShownCards(
       ...(suggestion === undefined ? {} : { suggestion }),
     });
   }
-  return { cards, titles };
+  return { cards, titles, hasStaleSuggestionSources };
 }
 
 export function buildActiveProcesses(
@@ -2098,7 +2141,7 @@ function resolveAnalysisState(liveState?: LiveAnalysisState, durableState?: Dura
 async function readCardContextWithHashes(
   boardFolder: string,
   appDataFolder?: string,
-): Promise<{ context: CardContext; userCardHashes: UserCardHashMap | undefined }> {
+): Promise<{ context: CardContext; userCardHashes: UserCardHashMap | undefined; hasVerifiedSourcesDir: boolean }> {
   const cardsDir = await verifyConfinedPath(boardFolder, CARDS_FOLDER);
   const cardIds =
     cardsDir === undefined
@@ -2121,7 +2164,7 @@ async function readCardContextWithHashes(
   const userCardIds = new Set(
     userCardHashes !== undefined ? Object.keys(userCardHashes) : await readUserCards(boardFolder),
   );
-  return { context: { sourcesFolder, sourceNames, cardIds, userCardIds }, userCardHashes };
+  return { context: { sourcesFolder, sourceNames, cardIds, userCardIds }, userCardHashes, hasVerifiedSourcesDir: sourcesDir !== undefined };
 }
 
 /**

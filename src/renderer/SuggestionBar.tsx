@@ -1,7 +1,8 @@
 import { AlertCircle, ExternalLink, FileText, FolderOpen, Loader2, Play, Plus, Square, Trash2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { AnalysisState, SuggestionCardInfo } from "../shared/api.ts";
 import {
+  ApiError,
   addSourcesWithNames,
   addSuggestedPaper,
   openSuggestionLink,
@@ -32,12 +33,27 @@ export function SuggestionBar({ boardId, cardId, suggestion }: { boardId: string
   const persistedAddedKey = persistedAddedSources.join("\0");
   const effectiveAddedSources = localAddedSources ?? persistedAddedSources;
   const hasAddedSources = effectiveAddedSources.length > 0;
+  const prevPersistedSourcesRef = useRef<readonly string[]>(persistedAddedSources);
+  const removedByUserRef = useRef(false);
 
   useEffect(() => {
+    const prev = prevPersistedSourcesRef.current;
+    prevPersistedSourcesRef.current = persistedAddedSources;
+    const shrankOrCleared = prev.some((name) => !persistedAddedSources.includes(name));
     setLocalAddedSources(undefined);
+    if (shrankOrCleared) {
+      if (removedByUserRef.current) {
+        removedByUserRef.current = false;
+      } else {
+        setStatus(undefined);
+        setError(undefined);
+      }
+    }
   }, [persistedAddedKey]);
 
   useEffect(() => {
+    prevPersistedSourcesRef.current = persistedAddedSources;
+    removedByUserRef.current = false;
     setLocalAddedSources(undefined);
     setNeedsManualAdd(false);
     setCanSaveWebSnapshot(false);
@@ -69,6 +85,7 @@ export function SuggestionBar({ boardId, cardId, suggestion }: { boardId: string
   }
 
   async function addPaper(allowWebSnapshot = false) {
+    removedByUserRef.current = false;
     setIsBusy(true);
     setStatus(undefined);
     setError(undefined);
@@ -97,6 +114,7 @@ export function SuggestionBar({ boardId, cardId, suggestion }: { boardId: string
   }
 
   async function chooseFileAction() {
+    removedByUserRef.current = false;
     setIsBusy(true);
     setError(undefined);
     try {
@@ -110,20 +128,29 @@ export function SuggestionBar({ boardId, cardId, suggestion }: { boardId: string
 
   async function removeAddedSources() {
     if (effectiveAddedSources.length === 0) return;
+    removedByUserRef.current = true;
     setIsBusy(true);
     setError(undefined);
     const remaining = [...effectiveAddedSources];
     try {
       for (const sourceName of effectiveAddedSources) {
-        await removeSource(boardId, sourceName);
+        try {
+          await removeSource(boardId, sourceName);
+        } catch (err) {
+          if (!(err instanceof ApiError && err.status === 404)) {
+            throw err;
+          }
+        }
         const index = remaining.indexOf(sourceName);
         if (index !== -1) remaining.splice(index, 1);
         setLocalAddedSources([...remaining]);
       }
       setNeedsManualAdd(false);
       setCanSaveWebSnapshot(false);
+      setError(undefined);
       setStatus("Removed source");
     } catch (err) {
+      removedByUserRef.current = false;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setIsBusy(false);

@@ -286,6 +286,45 @@ describe("POST /sources header, persisted suggestion sources, and confined DELET
     assert.equal(paperAAfterDel.addedSources, undefined);
     const remainingSources = await readdir(path.join(boardsFolder, board.id, "sources"));
     assert.ok(!remainingSources.includes("open.pdf"));
+
+    // External deletion prunes stale suggestion mapping on board read, so later dragging an unrelated file
+    // with the same name does NOT revive addedSources on paper-a.
+    const readdResp = await apiFetch(`${server!.url}api/boards/${enc}/cards/paper-a/add-source`, { method: "POST" });
+    assert.equal(readdResp.status, 201);
+    await waitUntilIdle(board.id);
+
+    await rm(path.join(boardsFolder, board.id, "sources", "open.pdf"));
+    const afterExternalDelete = (await (await apiFetch(`${server!.url}api/boards/${enc}`)).json()) as BoardReport;
+    const paperAAfterExternal = afterExternalDelete.cards.find((c) => c.id === "paper-a")?.suggestion;
+    assert.equal(paperAAfterExternal?.kind, "paper");
+    assert.equal(paperAAfterExternal.addedSources, undefined);
+
+    const unrelatedSameName = path.join(root, "open.pdf");
+    await writeFile(unrelatedSameName, validPdf);
+    const dragResp = await apiFetch(`${server!.url}api/boards/${enc}/sources`, {
+      method: "POST",
+      body: JSON.stringify({ sourcePaths: [unrelatedSameName] }),
+    });
+    assert.equal(dragResp.status, 201);
+    const afterUnrelatedDrag = (await dragResp.json()) as BoardReport;
+    const paperAAfterDrag = afterUnrelatedDrag.cards.find((c) => c.id === "paper-a")?.suggestion;
+    assert.equal(paperAAfterDrag?.kind, "paper");
+    assert.equal(paperAAfterDrag.addedSources, undefined, "Pruned mapping must not revive for an unrelated file with the same name");
+    await waitUntilIdle(board.id);
+
+    // POST /sources refuses filenames with backslashes or leading dots cleanly (matching DELETE/mapping rules).
+    const backslashFile = path.join(root, "bad\\name.pdf");
+    const hiddenFile = path.join(root, ".dotfile.pdf");
+    await writeFile(backslashFile, validPdf);
+    await writeFile(hiddenFile, validPdf);
+    assert.equal(
+      (await apiFetch(`${server!.url}api/boards/${enc}/sources`, { method: "POST", body: JSON.stringify({ sourcePaths: [backslashFile] }) })).status,
+      400,
+    );
+    assert.equal(
+      (await apiFetch(`${server!.url}api/boards/${enc}/sources`, { method: "POST", body: JSON.stringify({ sourcePaths: [hiddenFile] }) })).status,
+      400,
+    );
   });
 
   test("DELETE /sources/:sourceName strictly enforces confinement and refuses traversal, slashes, hidden names, symlinks, directories, case mismatches, and missing files", async () => {
@@ -509,10 +548,10 @@ describe("Ticket 32 headless Chromium UI: clean top bar, initial board state, ma
     while (releaseWaiters.length === 0) await new Promise((r) => setTimeout(r, 10));
 
     const pythonUiCheck = `
-import re, sys, urllib.request
+import os, re, sys, urllib.request
 from playwright.sync_api import sync_playwright
 
-launch_url, control_url, manual_pdf_path, raw_cmd = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+launch_url, control_url, manual_pdf_path, raw_cmd, sources_dir = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
 console_errors = []
 page_errors = []
 
@@ -662,10 +701,38 @@ with sync_playwright() as p:
     page.locator('.card[data-card-id="open-pdf-paper"] .suggestion-action', has_text="Add as source").wait_for(state="visible")
     assert "Removed source" in page.locator('.card[data-card-id="open-pdf-paper"] .suggestion-status').inner_text()
 
+    assert console_errors == [], f"Unexpected console errors before 404 regression test: {console_errors}"
+
+    # 6. External deletion regressions:
+    # 6a. Clicking "Remove source" on a file already deleted externally on disk treats 404 as already removed (no error, shows "Removed source", restores "Add as source").
+    os.remove(os.path.join(sources_dir, "paywall-abstract.md"))
+    paywall_card_after = page.locator('.card[data-card-id="paywall-paper"]')
+    paywall_card_after.locator(".suggestion-action", has_text="Remove source").click()
+    paywall_card_after.locator(".suggestion-action", has_text="Add as source").wait_for(state="visible")
+    assert paywall_card_after.locator(".suggestion-status.error").count() == 0, "404 on already-deleted source must not show an error"
+    assert "Removed source" in paywall_card_after.locator(".suggestion-status").inner_text()
+    # Chromium logs a console error for the intentional HTTP 404 response; ensure no other console errors occurred.
+    assert all("404" in msg for msg in console_errors), f"Unexpected console errors on 404 remove: {console_errors}"
+    console_errors.clear()
+
+    # 6b. Re-add open-pdf-paper (shows "Added as open-paper.pdf"), delete it externally on disk, then update board ->
+    #     server drops addedSources via SSE, stale "Added as open-paper.pdf" status is cleared, and "Add as source" is restored cleanly.
+    open_card_after = page.locator('.card[data-card-id="open-pdf-paper"]')
+    open_card_after.locator(".suggestion-action", has_text="Add as source").click()
+    open_card_after.locator(".suggestion-action", has_text="Remove source").wait_for(state="visible")
+    assert "Added as open-paper.pdf" in open_card_after.locator(".suggestion-status").inner_text()
+    page.wait_for_selector(".processes-trigger", state="detached")
+
+    os.remove(os.path.join(sources_dir, "open-paper.pdf"))
+    page.locator(".run-button", has_text="Update board").click()
+    open_card_after.locator(".suggestion-action", has_text="Add as source").wait_for(state="visible")
+    page.wait_for_selector(".processes-trigger", state="detached")
+    assert open_card_after.locator(".suggestion-status").count() == 0, "External deletion must clear stale Added as / error status"
+
     # Verify light mode renders cleanly with 0 console/page errors.
     page.locator(".theme-toggle").click()
     page.wait_for_function("() => document.documentElement.dataset.theme === 'light'")
-    assert page.locator('.card[data-card-id="paywall-paper"] .suggestion-action', has_text="Remove source").is_visible()
+    assert paywall_card_after.locator(".suggestion-action", has_text="Add as source").is_visible()
 
     assert console_errors == [], f"Console errors: {console_errors}"
     assert page_errors == [], f"Page errors: {page_errors}"
@@ -674,11 +741,11 @@ with sync_playwright() as p:
 
     await execFileAsync(
       "python3",
-      ["-c", pythonUiCheck, server.launchUrl, controlOrigin, manualPdfPath, rawShellCommand],
+      ["-c", pythonUiCheck, server.launchUrl, controlOrigin, manualPdfPath, rawShellCommand, path.join(boardsFolder, created.id, "sources")],
       { timeout: 30_000 },
     );
 
     const remainingSources = (await readdir(path.join(boardsFolder, created.id, "sources"))).sort();
-    assert.deepEqual(remainingSources, ["growth.csv", "paywall-abstract.md"]);
+    assert.deepEqual(remainingSources, ["growth.csv"]);
   });
 });
