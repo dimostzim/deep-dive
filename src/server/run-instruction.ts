@@ -239,11 +239,13 @@ function describeTargetedTask(options: TargetedRunInstructionOptions, runLogFile
       options.targetCardId !== undefined
         ? `Answer the user's prompt about card "${options.targetCardId}":`
         : `Answer the user's prompt for this board:`;
+    const runPrefix = `p-${options.runId.replace(/^tr-/, "").slice(0, 6)}-`;
     return [
       scopeLine,
       `Prompt: ${JSON.stringify(options.promptText)}`,
       `- Read ${SOURCES_FOLDER}/, ${INTEREST_PROFILE_FILE}, existing cards in ${CARDS_FOLDER}/, and ${REMOVED_CARDS_FILE} as needed${options.targetCardId !== undefined ? ` (starting from ${CARDS_FOLDER}/${options.targetCardId}.html and ${CARDS_FOLDER}/${options.targetCardId}.json)` : ""}.`,
       `- Make focused card(s) that directly answer the prompt (extracted crop, computed analysis with ${FIGURE_STYLE_MODULE}, insight card, or suggestion card for a long analysis or external paper/resource). Prefer 1 to 3 clear cards over clutter.`,
+      `- Prefix every new card id with "${runPrefix}" (for example "${runPrefix}summary") so parallel prompt runs never overwrite each other's card files.`,
       `- Never duplicate a card already on the board or recreate a removed card unless the prompt explicitly asks to bring it back (in which case write its id into ${CARDS_TO_BRING_BACK_FILE} and include it in ${options.outputManifestPath}).`,
       `- Write each new card's .html completely first and its .json card record after it, then write the JSON array of created (or brought-back) card ids to ${options.outputManifestPath} (write to ${options.outputManifestPath}.tmp and rename it into place).`,
     ].join("\n");

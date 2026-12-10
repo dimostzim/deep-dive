@@ -100,6 +100,7 @@ const FORBIDDEN_USER_CARD_TAGS = new Set([
   "base",
   "applet",
   "link",
+  "select",
   "animate",
   "animatemotion",
   "animatetransform",
@@ -278,6 +279,7 @@ function findCardRecordProblem(record: Record<string, unknown>): string | undefi
 /** A computed card is computed from data files, so a PDF, which holds a paper, is no input file. */
 async function findComputedCardProblem(context: CardContext, record: Record<string, unknown>): Promise<string | undefined> {
   for (const inputFile of record.inputFiles as string[]) {
+    if (inputFile.startsWith(".")) return `names the hidden input file "${inputFile}", which is not allowed`;
     if (!context.sourceNames.has(inputFile.normalize("NFC"))) return `names the input file "${inputFile}", which is not a file in the sources folder`;
     if (isPdfFileName(inputFile)) return `names the input file "${inputFile}", which is a PDF, not a data file`;
   }
@@ -288,6 +290,7 @@ async function findComputedCardProblem(context: CardContext, record: Record<stri
 }
 
 async function findPageProblem(context: CardContext, source: string, page: number): Promise<string | undefined> {
+  if (source.startsWith(".")) return `names the hidden source "${source}", which is not allowed`;
   const sourceName = context.sourceNames.get(source.normalize("NFC"));
   if (sourceName === undefined) return `names the source "${source}", which is not a file in the sources folder`;
   const pageCount = await countPdfPages(path.join(context.sourcesFolder, sourceName));

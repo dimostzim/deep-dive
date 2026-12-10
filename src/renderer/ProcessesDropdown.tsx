@@ -408,9 +408,9 @@ export function ProcessesDropdown({ boardId, processes, onFocusCard, onBoardUpda
                       <button
                         type="button"
                         className="process-stop-button"
-                        disabled={isStopping}
+                        disabled={isStopping || process.canStop === false}
                         aria-label={`Stop ${process.title}`}
-                        title={`Stop ${process.title}`}
+                        title={process.canStop === false ? "Starting…" : `Stop ${process.title}`}
                         onClick={() => void handleStopProcess(process, rowIndex)}
                       >
                         {isStopping ? (

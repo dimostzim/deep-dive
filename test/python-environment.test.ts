@@ -505,6 +505,27 @@ describe("analysis sandbox profile and command construction", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  test("macOS Seatbelt blocks reading other apps' preferences via cfprefsd (user-preference-read)", async (t) => {
+    if (process.platform !== "darwin") {
+      t.skip("macOS Seatbelt test");
+      return;
+    }
+    const root = await mkdtemp(path.join(tmpdir(), "deep-dive-seatbelt-pref-read-"));
+    try {
+      const boardDir = await realpath(root);
+      const cacheDir = path.join(boardDir, "cache");
+      await mkdir(cacheDir, { recursive: true });
+      const cmd = buildSandboxedCommand("analysis", boardDir, cacheDir, "/usr/bin/defaults", ["read", "com.apple.finder", "FXRecentFolders"]);
+      const result = await execFileAsync(cmd.command, cmd.args, { cwd: boardDir }).then(
+        (out) => ({ ok: true, stdout: out.stdout, stderr: out.stderr }),
+        (err: { stdout?: string; stderr?: string }) => ({ ok: false, stdout: String(err.stdout ?? ""), stderr: String(err.stderr ?? "") }),
+      );
+      assert.equal(result.ok, false, `expected Finder prefs read to be denied, got: ${result.stdout}`);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("sanitized command env, atomic no-follow command writes, lease serialization, and posix_spawn reaping", () => {

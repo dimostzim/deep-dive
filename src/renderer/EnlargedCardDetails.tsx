@@ -119,7 +119,7 @@ export function EnlargedCardDetails({
       <PromptForm
         className="prompt-box card-prompt"
         initialText={fields.followUpQuestion}
-        placeholder={board.run === null ? "Prompt about this card" : "Prompt about this card (waits for the run)"}
+        placeholder="Prompt about this card"
         label="Prompt about this card"
         send={(text) => onSendPrompt(text, cardId)}
         onError={setError}

@@ -27,7 +27,7 @@ export function PromptBox({
         <AgentProgramPicker board={board} onBoardSaved={onBoardSaved} />
         <PromptForm
           className="prompt-box"
-          placeholder={board.run === null ? "Prompt for the board" : "Prompt (waits for the run)"}
+          placeholder="Prompt for the board"
           label="Prompt for the board"
           send={onSendPrompt}
           onError={setError}

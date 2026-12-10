@@ -7,6 +7,7 @@ import { chmod, lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, writ
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { Parser as CommonMarkParser } from "commonmark";
 import { parse, type DefaultTreeAdapterTypes } from "parse5";
 import {
   MAX_USER_CARD_IMAGE_BYTES,
@@ -368,7 +369,8 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
       forbiddenFolders.push(path.dirname(resolvedBoard));
     }
   }
-  const realDest = await validateDestinationFolder(request.destinationFolder, forbiddenFolders);
+  const verifiedDest = await validateExportDestinationFolder(request.destinationFolder, forbiddenFolders);
+  const realDest = verifiedDest.realDest;
   const boardMetadata = await readConfinedBoardMetadata(boardFolder, boardReport.name);
   const interestProfile = await readConfinedOptionalText(boardFolder, INTEREST_PROFILE_FILE);
   const sourceIndex = await indexConfinedSources(boardFolder);
@@ -419,7 +421,12 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
           preparedCards.map((card) => card.view.id),
         );
         if (result.ok) {
-          synthesizedNarrative = toWellFormedString(result.markdown);
+          const sanitized = sanitizeSynthesizedNarrative(toWellFormedString(result.markdown));
+          if (hasUnsafeCommonMarkNodes(sanitized)) {
+            synthesisWarning = "Omitted synthesized narrative because it contained disallowed HTML or link schemes after sanitization.";
+          } else {
+            synthesizedNarrative = sanitized;
+          }
         } else {
           synthesisWarning = result.reason;
         }
@@ -560,7 +567,7 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
       throw new ExportAbortedError("Export was cancelled before completing.");
     }
 
-    exportFolder = await publishStagedExportFolder(stagingDir, realDest, slug);
+    exportFolder = await publishStagedExportFolder(stagingDir, verifiedDest, slug);
     const readmePath = path.join(exportFolder, "README.md");
     const reportPath = path.join(exportFolder, "REPORT.md");
     const manifestPath = path.join(exportFolder, "manifest.json");
@@ -613,7 +620,16 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
  * Validates that `rawDestination` is an absolute, existing, real (non-symlinked) directory that does
  * not contain `..` segments and is not the same as or inside any forbidden folder (board folder or app data folder).
  */
-async function validateDestinationFolder(rawDestination: string, forbiddenFolders: readonly string[]): Promise<string> {
+export interface VerifiedExportDestination {
+  realDest: string;
+  dev: number;
+  ino: number;
+}
+
+export async function validateExportDestinationFolder(
+  rawDestination: string,
+  forbiddenFolders: readonly string[],
+): Promise<VerifiedExportDestination> {
   const trimmed = rawDestination.trim();
   if (trimmed === "" || trimmed.includes("\0")) {
     throw new InvalidExportRequest("Choose an absolute destination folder path.");
@@ -668,6 +684,7 @@ async function validateDestinationFolder(rawDestination: string, forbiddenFolder
     throw new InvalidExportRequest("The destination path must be an existing directory.");
   }
 
+  const forbiddenInodes = new Set<string>();
   for (const forbidden of forbiddenFolders) {
     const realForbidden = await realpath(forbidden).catch(() => path.resolve(forbidden));
     if (isSameOrInside(realDest, realForbidden)) {
@@ -675,8 +692,28 @@ async function validateDestinationFolder(rawDestination: string, forbiddenFolder
         "The destination folder cannot be inside the boards folder or the Deep Dive app data folder.",
       );
     }
+    const fStats = await lstat(realForbidden).catch(() => undefined);
+    if (fStats !== undefined) {
+      forbiddenInodes.add(`${fStats.dev}:${fStats.ino}`);
+    }
   }
-  return realDest;
+  // Also compare (dev, ino) along every ancestor of realDest so firmlink/alias spellings
+  // such as macOS `/System/Volumes/Data/...` cannot bypass the forbidden-folder check.
+  if (forbiddenInodes.size > 0) {
+    let cursor = realDest;
+    for (;;) {
+      const cStats = await lstat(cursor).catch(() => undefined);
+      if (cStats !== undefined && forbiddenInodes.has(`${cStats.dev}:${cStats.ino}`)) {
+        throw new InvalidExportRequest(
+          "The destination folder cannot be inside the boards folder or the Deep Dive app data folder.",
+        );
+      }
+      const parent = path.dirname(cursor);
+      if (parent === cursor) break;
+      cursor = parent;
+    }
+  }
+  return { realDest, dev: finalStats.dev, ino: finalStats.ino };
 }
 
 function isSameOrInside(candidate: string, parent: string): boolean {
@@ -697,9 +734,21 @@ async function createPrivateExportStagingDir(appDataFolder: string): Promise<str
   return stagingDir;
 }
 
-async function publishStagedExportFolder(stagingDir: string, realDest: string, slug: string): Promise<string> {
+async function publishStagedExportFolder(
+  stagingDir: string,
+  verifiedDest: VerifiedExportDestination,
+  slug: string,
+): Promise<string> {
+  const { realDest, dev: expectedDev, ino: expectedIno } = verifiedDest;
   const destStats = await lstat(realDest).catch(() => undefined);
-  if (destStats === undefined || destStats.isSymbolicLink() || !destStats.isDirectory() || (await realpath(realDest).catch(() => undefined)) !== realDest) {
+  if (
+    destStats === undefined ||
+    destStats.isSymbolicLink() ||
+    !destStats.isDirectory() ||
+    destStats.dev !== expectedDev ||
+    destStats.ino !== expectedIno ||
+    (await realpath(realDest).catch(() => undefined)) !== realDest
+  ) {
     throw new InvalidExportRequest("The destination folder changed unexpectedly before publishing the export.");
   }
 
@@ -907,6 +956,7 @@ async function resolveReferencedSource(
     requestedName === "" ||
     requestedName === "." ||
     requestedName === ".." ||
+    requestedName.startsWith(".") ||
     requestedName.includes("/") ||
     requestedName.includes("\\") ||
     requestedName.includes("\0")
@@ -1999,16 +2049,29 @@ function sanitizeSynthesizedNarrative(markdown: string): string {
       pendingEmptyRefDef = undefined;
     }
 
-    const refDefMatch = /^( {0,3})\[([^\]\n]+)\]:[ \t]*(.*)$/.exec(rawLine);
+    const refDefMatch = /^((?:[ \t]*>[ \t]?|[ \t]*(?:[-*+]|\d+[.)])[ \t]+)*)( {0,3})\[((?:\\.|[^\]\n])+)\]:[ \t]*(.*)$/.exec(rawLine);
     if (refDefMatch !== null) {
-      const [, indent, label, rest] = refDefMatch as unknown as [string, string, string, string];
+      const [, containerPrefix, indent, label, rest] = refDefMatch as unknown as [string, string, string, string, string];
+      const fullIndent = `${containerPrefix}${indent}`;
       if (rest.trim() === "") {
-        pendingEmptyRefDef = { indent, label };
+        pendingEmptyRefDef = { indent: fullIndent, label };
         continue;
       }
       flushTextLines();
-      outputBlocks.push(sanitizeReferenceDefinition(indent, label, rest));
+      outputBlocks.push(sanitizeReferenceDefinition(fullIndent, label, rest));
       continue;
+    }
+
+    // Neutralize the closing line of any multi-line reference definition (e.g. "[ref\nC]: javascript:...")
+    const multiLineRefEnd = /^((?:[ \t]*>[ \t]?|[ \t]*(?:[-*+]|\d+[.)])[ \t]+)*)( {0,3})((?:\\.|[^\[\]\n])+)\]:[ \t]*(.*)$/.exec(rawLine);
+    if (multiLineRefEnd !== null) {
+      const [, containerPrefix, indent, tail, rest] = multiLineRefEnd as unknown as [string, string, string, string, string];
+      const { dest } = extractReferenceDestination(rest);
+      if (dest === undefined || !isSafeNarrativeUrl(dest)) {
+        flushTextLines();
+        outputBlocks.push(`${containerPrefix}${indent}${escapeMarkdownInline(tail)}\\]: (omitted unsafe link)`);
+        continue;
+      }
     }
 
     const line = /^#\s+/.test(rawLine) ? `#${rawLine}` : rawLine;
@@ -2020,6 +2083,34 @@ function sanitizeSynthesizedNarrative(markdown: string): string {
     outputBlocks.push(openFence.char.repeat(openFence.len));
   }
   return outputBlocks.join("\n");
+}
+
+const COMMONMARK_PARSER = new CommonMarkParser();
+
+/**
+ * Safety-net AST check using a real CommonMark parser: returns true if ANY raw HTML block/inline node
+ * or ANY link/image node with a disallowed destination survives sanitization (including multi-line
+ * reference labels, blockquote/list reference definitions, or parser edge cases).
+ */
+export function hasUnsafeCommonMarkNodes(markdown: string): boolean {
+  const doc = COMMONMARK_PARSER.parse(markdown);
+  const walker = doc.walker();
+  let step = walker.next();
+  while (step !== null) {
+    if (step.entering) {
+      const node = step.node;
+      if (node.type === "html_block" || node.type === "html_inline") {
+        return true;
+      }
+      if ((node.type === "link" || node.type === "image") && node.destination !== null && node.destination !== "") {
+        if (!isSafeNarrativeUrl(node.destination)) {
+          return true;
+        }
+      }
+    }
+    step = walker.next();
+  }
+  return false;
 }
 
 function sanitizeReferenceDefinition(indent: string, label: string, rest: string): string {
@@ -2105,9 +2196,20 @@ function sanitizeNarrativeInlineChunk(chunk: string): string {
             out += safeLabel.trim() === "" ? "(omitted unsafe link)" : `${safeLabel} (omitted unsafe link)`;
           }
         } else {
-          const cleanDest = parsed.dest.startsWith("<") && parsed.dest.endsWith(">") ? parsed.dest.slice(1, -1).trim() : parsed.dest.trim();
-          const safeTitle = parsed.title === "" ? "" : parsed.title.replaceAll("<", "&lt;");
-          out += `${parsed.isImage ? "!" : ""}[${safeLabel}](${cleanDest}${safeTitle})`;
+          const isAngleDest = parsed.dest.startsWith("<") && parsed.dest.endsWith(">");
+          const innerDest = isAngleDest ? parsed.dest.slice(1, -1).trim() : parsed.dest.trim();
+          // Never strip <...> when the destination contains parentheses or whitespace (would split the link
+          // and let a smuggled markdown link execute).
+          if (/[()\s<>]/.test(innerDest)) {
+            if (parsed.isImage) {
+              out += "(omitted unsafe image)";
+            } else {
+              out += safeLabel.trim() === "" ? "(omitted unsafe link)" : `${safeLabel} (omitted unsafe link)`;
+            }
+          } else {
+            const safeTitle = parsed.title === "" ? "" : parsed.title.replaceAll("<", "&lt;");
+            out += `${parsed.isImage ? "!" : ""}[${safeLabel}](${innerDest}${safeTitle})`;
+          }
         }
         i = parsed.endIndex;
         continue;
@@ -2125,6 +2227,9 @@ function findMatchingCodeSpanEnd(text: string, startIndex: number, tickLen: numb
   let i = startIndex;
   const len = text.length;
   while (i < len) {
+    // Disallow code spans crossing newlines so an unclosed backtick cannot shield a subsequent
+    // paragraph containing raw HTML or unsafe links.
+    if (text[i] === "\n") return -1;
     if (text[i] === "`") {
       let run = 1;
       while (i + run < len && text[i + run] === "`") run++;

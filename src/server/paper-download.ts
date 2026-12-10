@@ -1015,7 +1015,11 @@ function formatMarkdownSnapshot(
   wasInputTruncated: boolean,
 ): Buffer {
   const rawTitle =
-    title.replace(BIDI_CONTROL_PATTERN, "").replace(/[\r\n]+/g, " ").trim() || deriveTitleFromUrl(finalUrl, "web-resource");
+    title
+      .replace(BIDI_CONTROL_PATTERN, "")
+      .replace(/[\r\n]+/g, " ")
+      .replace(/[\\`*_{}[\]()#<>]/g, (ch) => `\\${ch}`)
+      .trim() || deriveTitleFromUrl(finalUrl, "web-resource");
   const cleanTitle = truncateCodePoints(rawTitle, MAX_SNAPSHOT_TITLE_CHARS);
   const displayUrl = truncateCodePoints(finalUrl.href, MAX_SNAPSHOT_URL_CHARS);
   const buildHeader = (titleText: string | null, urlText: string) =>

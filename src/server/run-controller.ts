@@ -118,6 +118,8 @@ interface ActiveTargetedRun {
   ended: Promise<void>;
 }
 
+const MAX_CONCURRENT_PROMPTS = 16;
+
 interface ActiveExportJob {
   id: string;
   label: string;
@@ -153,7 +155,10 @@ export class RunController {
   readonly events = new EventEmitter();
   private readonly runs = new Map<string, BoardRun>();
   private readonly targetedRuns = new Map<string, Map<string, ActiveTargetedRun>>();
+  private readonly claimedTargetedCardIds = new Map<string, Map<string, string>>();
+  private readonly boardStopGenerations = new Map<string, number>();
   private readonly exportSyntheses = new Map<string, { stop(): Promise<void> }>();
+  private readonly reservedExportSyntheses = new Set<string>();
   private readonly exportJobs = new Map<string, Map<string, ActiveExportJob>>();
   private readonly lastExports = new Map<string, ExportJobOutcome>();
   /** Set once the runs are being stopped for good; no run starts after that. */
@@ -203,8 +208,21 @@ export class RunController {
     return false;
   }
 
+  hasAnyActiveTargetedRunOfKind(boardId: string, kind: TargetedRunKind): boolean {
+    const active = this.targetedRuns.get(boardId);
+    if (active === undefined) return false;
+    for (const entry of active.values()) {
+      if (entry.spec.kind === kind) return true;
+    }
+    return false;
+  }
+
   hasActiveExportSynthesis(boardId: string): boolean {
-    return this.exportSyntheses.has(boardId);
+    return this.exportSyntheses.has(boardId) || this.reservedExportSyntheses.has(boardId);
+  }
+
+  readStopGeneration(boardId: string): number {
+    return this.boardStopGenerations.get(boardId) ?? 0;
   }
 
   hasActiveExportJobs(boardId: string): boolean {
@@ -248,8 +266,15 @@ export class RunController {
     label: string,
     execute: (signal: AbortSignal, reportProgress: (message: string) => void) => Promise<ExportPinnedResponse>,
     onCreated?: (exportFolder: string) => void,
+    synthesizeReport = false,
   ): string {
     if (this.isClosing) throw new Error(`No export starts on board "${boardId}": the server is closing.`);
+    if (synthesizeReport) {
+      if (this.hasActiveExportSynthesis(boardId)) {
+        throw new RunAlreadyGoing("An export narrative synthesis is already running for this board.");
+      }
+      this.reservedExportSyntheses.add(boardId);
+    }
     const jobId = `exp-${randomBytes(6).toString("hex")}`;
     const stopping = new AbortController();
     const emitBoardChanged = () => this.events.emit(BOARD_CHANGED, boardId);
@@ -304,6 +329,7 @@ export class RunController {
         });
       })
       .finally(() => {
+        if (synthesizeReport) this.reservedExportSyntheses.delete(boardId);
         const current = this.exportJobs.get(boardId);
         current?.delete(jobId);
         if (current !== undefined && current.size === 0) this.exportJobs.delete(boardId);
@@ -422,10 +448,12 @@ export class RunController {
       await this.store.syncMirrorsBeforeRun(boardFolder);
       boardRun.boardAtStart = await readBoardAtRunStart(boardFolder, this.store.appDataFolder);
       boardRun.lastFinishedRun = await readLastFinishedRun(boardFolder, this.store.appDataFolder);
-      if (earlierUnreadSentences === undefined) await removeEndOfRunMessage(boardFolder);
-      await removeUnreadSources(boardFolder);
-      // Also removed here, for a run that the app did not see end.
-      await removeCardsToBringBack(boardFolder);
+      if (earlierUnreadSentences === undefined) await removeEndOfRunMessage(boardFolder, this.store.appDataFolder);
+      await removeUnreadSources(boardFolder, this.store.appDataFolder);
+      // Also removed here, for a run that the app did not see end (unless a prompt run is actively using it).
+      if (!this.hasAnyActiveTargetedRunOfKind(boardId, "prompt")) {
+        await removeCardsToBringBack(boardFolder, this.store.appDataFolder);
+      }
       await writeCardsBeforeRun(boardFolder, this.store.appDataFolder);
       isPrepared = true;
       return readAgentProgramChoice(boardFolder, this.store.defaultAgentProgramChoice, this.store.appDataFolder);
@@ -455,7 +483,9 @@ export class RunController {
         // bring-back is ahead of this one in the store's queue.
         if (isPrepared) {
           await bringBackCards();
-          await removeCardsToBringBack(boardFolder);
+          if (!this.hasAnyActiveTargetedRunOfKind(boardId, "prompt")) {
+            await removeCardsToBringBack(boardFolder, this.store.appDataFolder);
+          }
           if (failure === undefined && !boardRun.isStopRequested) {
             await this.store.acceptProposedCardOrderFromRun(boardFolder, boardRun.concurrentTargetedUpdates);
           } else {
@@ -473,8 +503,8 @@ export class RunController {
           boardRun.environmentSentence,
           ...unreadSentences,
         ].filter((sentence): sentence is string => sentence !== undefined);
-        if (sentences.length > 0) await writeEndOfRunMessage(boardFolder, [...new Set(sentences)].join("\n"));
-        else await removeEndOfRunMessage(boardFolder);
+        if (sentences.length > 0) await writeEndOfRunMessage(boardFolder, [...new Set(sentences)].join("\n"), this.store.appDataFolder);
+        else await removeEndOfRunMessage(boardFolder, this.store.appDataFolder);
         // A stopped, failed or cut short run may not have followed what the user did, so the next run takes it as new.
         // A run that was not stopped and did not fail or end early has been prepared and has run its agent program.
         if (failure === undefined && !boardRun.isStopRequested) {
@@ -552,10 +582,32 @@ export class RunController {
    * concurrently alongside any general board run and other targeted runs for different cards.
    * Rejects with TargetedRunAlreadyGoing (409) when a targeted run is already active for the same `targetCardId`.
    */
-  async startTargetedRun(boardId: string, boardFolder: string, spec: TargetedRunSpec): Promise<TargetedRunReport> {
+  async startTargetedRun(
+    boardId: string,
+    boardFolder: string,
+    spec: TargetedRunSpec,
+    options: { expectedStopGeneration?: number } = {},
+  ): Promise<TargetedRunReport> {
     if (this.isClosing) throw new Error(`No targeted run starts on board "${boardId}": the runs are being stopped for good.`);
+    if (
+      options.expectedStopGeneration !== undefined &&
+      this.readStopGeneration(boardId) !== options.expectedStopGeneration
+    ) {
+      throw new TargetedRunAlreadyGoing(`Processes on board "${boardId}" were stopped while starting this task.`);
+    }
     if (spec.kind !== "prompt" && spec.targetCardId !== undefined && this.hasActiveTargetedRunForCard(boardId, spec.targetCardId)) {
       throw new TargetedRunAlreadyGoing(`A targeted run for card "${spec.targetCardId}" is already running on board "${boardId}".`);
+    }
+    if (spec.kind === "prompt") {
+      let activePrompts = 0;
+      for (const existing of this.targetedRuns.get(boardId)?.values() ?? []) {
+        if (existing.spec.kind === "prompt") activePrompts++;
+      }
+      if (activePrompts >= MAX_CONCURRENT_PROMPTS) {
+        throw new TargetedRunAlreadyGoing(
+          `At most ${MAX_CONCURRENT_PROMPTS} prompts can run at once on board "${boardId}". Wait for one to finish or stop one first.`,
+        );
+      }
     }
     const runId = `tr-${randomBytes(6).toString("hex")}`;
     const report: TargetedRunReport = {
@@ -598,7 +650,7 @@ export class RunController {
     let runLogRelativePath: string | undefined;
     let beforeSnapshot: TargetedCardsSnapshot = { cardIds: new Set(), targetStamp: undefined };
     const prepared = (async () => {
-      await this.store.syncMirrorsBeforeRun(boardFolder);
+      await this.store.syncMirrorsBeforeRun(boardFolder, { skipCardOrderMirror: this.isRunning(boardId) });
       beforeSnapshot = await snapshotCardsBeforeTargetedRun(boardFolder, spec.targetCardId);
       return readAgentProgramChoice(boardFolder, this.store.defaultAgentProgramChoice, this.store.appDataFolder);
     })();
@@ -626,7 +678,7 @@ export class RunController {
             ? makeSentence(`"${spec.label}" failed`, failure)
             : makeSentence(`Prompt "${spec.label}" failed`, failure);
       this.runs.get(boardId)?.concurrentTargetedFailures.push(sentence);
-      await appendEndOfRunMessage(boardFolder, sentence);
+      await appendEndOfRunMessage(boardFolder, sentence, this.store.appDataFolder);
     };
     entry.ended = entry.agentRun
       .then((run) => run?.done)
@@ -643,15 +695,35 @@ export class RunController {
         stopWatching();
         if (spec.kind === "prompt") {
           await bringBackCards();
-          if (!this.isRunning(boardId)) await removeCardsToBringBack(boardFolder);
+          const otherPromptRunning = [...(this.targetedRuns.get(boardId)?.entries() ?? [])].some(
+            ([id, other]) => id !== runId && other.spec.kind === "prompt",
+          );
+          if (!this.isRunning(boardId) && !otherPromptRunning) {
+            await removeCardsToBringBack(boardFolder, this.store.appDataFolder);
+          }
         }
         if (failure === undefined && !entry.isStopRequested) {
-          const outputCardIds = await resolveTargetedOutputCardIds(
+          const rawOutputCardIds = await resolveTargetedOutputCardIds(
             boardFolder,
             manifestRelativePath,
             spec.kind === "prompt" ? undefined : spec.targetCardId,
             beforeSnapshot,
           );
+          // Reject output card ids already claimed by another active targeted run on this board.
+          let boardClaims = this.claimedTargetedCardIds.get(boardId);
+          if (boardClaims === undefined) {
+            boardClaims = new Map();
+            this.claimedTargetedCardIds.set(boardId, boardClaims);
+          }
+          const outputCardIds: string[] = [];
+          for (const cardId of rawOutputCardIds) {
+            const owner = boardClaims.get(cardId);
+            if (owner !== undefined && owner !== runId && this.targetedRuns.get(boardId)?.has(owner)) {
+              continue;
+            }
+            boardClaims.set(cardId, runId);
+            outputCardIds.push(cardId);
+          }
           const mergedOutputIds = [
             ...new Set([...outputCardIds, ...(spec.kind === "prompt" ? [...entry.broughtBackCardIds] : [])]),
           ];
@@ -665,7 +737,9 @@ export class RunController {
               outputCardIds: mergedOutputIds,
               targetRemoved,
             };
-            await this.store.updateCardOrderForTargetedRun(boardFolder, orderUpdate);
+            await this.store.updateCardOrderForTargetedRun(boardFolder, orderUpdate, {
+              skipBoardMirror: this.isRunning(boardId),
+            });
             // If a general board run is currently active, replay this update after it finishes so it cannot drop these cards.
             this.runs.get(boardId)?.concurrentTargetedUpdates.push(orderUpdate);
           }
@@ -761,7 +835,10 @@ export class RunController {
         await removeConfinedTree(boardFolder, [WORK_FOLDER, "targeted-runs", runId], this.store.appDataFolder).catch(() => {});
         const active = this.targetedRuns.get(boardId);
         active?.delete(runId);
-        if (active !== undefined && active.size === 0) this.targetedRuns.delete(boardId);
+        if (active !== undefined && active.size === 0) {
+          this.targetedRuns.delete(boardId);
+          this.claimedTargetedCardIds.delete(boardId);
+        }
         emitBoardChanged();
       });
 
@@ -797,6 +874,7 @@ export class RunController {
 
   /** Stops the general board run (cancelling any queued next run), every active targeted run, and active export jobs on `boardId`. */
   async stopAllBoardRuns(boardId: string): Promise<void> {
+    this.boardStopGenerations.set(boardId, (this.boardStopGenerations.get(boardId) ?? 0) + 1);
     const pending: Promise<void>[] = [];
     const run = this.runs.get(boardId);
     if (run !== undefined) {

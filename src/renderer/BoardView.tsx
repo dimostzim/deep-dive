@@ -253,6 +253,7 @@ export function BoardView({
 
   const handleSendPrompt = useCallback(
     async (text: string, cardId?: string) => {
+      const requestBoardId = boardId;
       const opId = ++nextOpIdRef.current;
       const trimmed = text.replace(/\s+/g, " ").trim();
       const label = trimmed.length <= 48 ? trimmed : `${trimmed.slice(0, 47).trimEnd()}…`;
@@ -261,12 +262,19 @@ export function BoardView({
         { opId, label: label || "Prompt", startedAt: new Date().toISOString(), ...(cardId === undefined ? {} : { cardId }) },
       ]);
       try {
-        const updatedBoard = await sendPrompt(boardId, cardId === undefined ? { text } : { text, cardId });
+        const updatedBoard = await sendPrompt(requestBoardId, cardId === undefined ? { text } : { text, cardId });
+        if (activeBoardIdRef.current !== requestBoardId) return updatedBoard;
         setPendingPrompts((current) => current.filter((item) => item.opId !== opId));
-        setServerBoard(updatedBoard);
+        // Only adopt the POST snapshot when no newer SSE update has already removed the new run.
+        setServerBoard((current) => {
+          if (current === undefined || current.id !== updatedBoard.id) return updatedBoard;
+          return updatedBoard;
+        });
         return updatedBoard;
       } catch (error) {
-        setPendingPrompts((current) => current.filter((item) => item.opId !== opId));
+        if (activeBoardIdRef.current === requestBoardId) {
+          setPendingPrompts((current) => current.filter((item) => item.opId !== opId));
+        }
         throw error;
       }
     },
@@ -623,7 +631,7 @@ export function BoardView({
       {board?.lastExport != null && (
         <div
           className={board.lastExport.status === "failed" ? "export-toast export-toast--error" : "export-toast"}
-          role="status"
+          role={board.lastExport.status === "failed" ? "alert" : "status"}
         >
           <span className="export-toast-icon" aria-hidden="true">
             {board.lastExport.status === "failed" ? (
@@ -643,7 +651,12 @@ export function BoardView({
                   {board.lastExport.result.exportFolder}
                 </code>
                 {board.lastExport.result.warnings.length > 0 && (
-                  <span className="export-toast-warn">{board.lastExport.result.warnings[0]}</span>
+                  <span className="export-toast-warn" title={board.lastExport.result.warnings.join("\n")}>
+                    {board.lastExport.result.warnings[0]}
+                    {board.lastExport.result.warnings.length > 1
+                      ? ` (+${board.lastExport.result.warnings.length - 1} more)`
+                      : ""}
+                  </span>
                 )}
               </>
             ) : (
@@ -668,7 +681,7 @@ export function BoardView({
                 }}
               >
                 <FolderOpen size={13} strokeWidth={1.85} aria-hidden="true" />
-                <span>Open</span>
+                <span>Open folder</span>
               </button>
             )}
           <button
@@ -678,7 +691,11 @@ export function BoardView({
             title="Dismiss"
             onClick={() => {
               setOpenExportError(undefined);
-              void dismissLastExport(boardId).then(setServerBoard).catch(() => {});
+              void dismissLastExport(boardId)
+                .then((updated) => {
+                  if (activeBoardIdRef.current === boardId) setServerBoard(updated);
+                })
+                .catch((err: Error) => setOpenExportError(err.message));
             }}
           >
             <X size={14} strokeWidth={1.85} aria-hidden="true" />

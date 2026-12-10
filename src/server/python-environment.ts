@@ -101,6 +101,8 @@ export const ANALYSIS_SANDBOX_PROFILE = `${WRITE_SANDBOX_PROFILE}
 (deny lsopen)
 (deny appleevent-send)
 (deny user-preference-write)
+(deny user-preference-read)
+(allow user-preference-read (preference-domain "kCFPreferencesAnyApplication"))
 (deny mach-lookup
   (global-name "com.apple.coreservices.launchservicesd")
   (global-name-prefix "com.apple.coreservices.launchservices")

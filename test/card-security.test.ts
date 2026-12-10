@@ -371,4 +371,12 @@ describe("card-checker hardening for user cards and computed/agent cards", () =>
       InvalidUserCardRequest,
     );
   });
+
+  test("inspectCardHtml rejects <select> parser-differential elements in user cards", () => {
+    const check = inspectCardHtml(
+      '<!doctype html><html><head><meta name="card-width" content="1"></head><body><h1>Note</h1><select><button><img src="x" onerror="alert(1)"></button></select></body></html>',
+      { checkUserCard: true },
+    );
+    assert.ok(check.userCardProblem !== undefined, "expected user card to reject <select>");
+  });
 });

@@ -39,7 +39,7 @@ import {
 import { AnalysisAlreadyRunning, AnalysisController } from "./analysis-controller.ts";
 import { BoardNotFound, BoardStore, InvalidBoardRequest, isAgentProgramChoice, readAgentProgramChoice } from "./board-store.ts";
 import { addCardBridge, addFigureScript, CARD_CONTENT_SECURITY_POLICY } from "./card-page.ts";
-import { ExportAbortedError, exportPinnedCards, InvalidExportRequest } from "./export-pinned.ts";
+import { ExportAbortedError, exportPinnedCards, InvalidExportRequest, validateExportDestinationFolder } from "./export-pinned.ts";
 import { writeLineOfOrigin } from "./line-of-origin.ts";
 import { DEFAULT_PAPER_DOWNLOAD, downloadSuggestedPaper, type PaperDownloadOptions } from "./paper-download.ts";
 import {
@@ -330,7 +330,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       const cardRequest = parseCreateUserCardRequest(
         await readJsonBody(request, MAX_USER_CARD_BODY_BYTES, "The uploaded panel is too large (maximum image size is 20 MiB)."),
       );
-      const createdCardId = await store.createUserCard(boardId, cardRequest);
+      const createdCardId = await store.createUserCard(boardId, cardRequest, { skipBoardMirror: runs.isRunning(boardId) });
       runs.recordConcurrentUserCard(boardId, createdCardId);
       runs.events.emit(BOARD_CHANGED, boardId);
       return sendJson(response, await readBoard(boardId), 201);
@@ -478,15 +478,13 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         if (!boardReport.cards.some((card) => card.pinned)) {
           throw new InvalidExportRequest("Pin at least one card before exporting.");
         }
-        const trimmedDest = exportRequest.destinationFolder.trim();
-        if (!path.isAbsolute(trimmedDest)) {
-          throw new InvalidExportRequest("Choose an existing absolute destination folder.");
-        }
-        const destStats = await lstat(trimmedDest).catch(() => undefined);
-        if (destStats === undefined || destStats.isSymbolicLink() || !destStats.isDirectory()) {
-          throw new InvalidExportRequest("The chosen destination folder does not exist or is not a real folder.");
-        }
-        if (exportRequest.synthesizeReport === true && runs.hasActiveExportSynthesis(boardId)) {
+        await validateExportDestinationFolder(exportRequest.destinationFolder, [
+          boardFolder,
+          options.boardsFolder,
+          options.uvSetup.dataFolder,
+        ]);
+        const synthesize = exportRequest.synthesizeReport === true;
+        if (synthesize && runs.hasActiveExportSynthesis(boardId)) {
           throw new RunAlreadyGoing("An export narrative synthesis is already running for this board.");
         }
         const rawTitle = (exportRequest.title ?? boardReport.name).replace(/\s+/g, " ").trim() || boardReport.name;
@@ -499,6 +497,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
             return exportPinnedCards({
               boardId,
               boardFolder,
+              boardsFolder: options.boardsFolder,
               boardReport,
               appDataFolder: options.uvSetup.dataFolder,
               request: exportRequest,
@@ -517,6 +516,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
             });
           },
           (exportFolder) => options.onExportCreated?.(exportFolder),
+          synthesize,
         );
         const started: StartExportPinnedResponse = {
           jobId,
@@ -597,17 +597,23 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     // A prompt, for the whole board or from an enlarged card, runs immediately in parallel as its own process.
     if (parts.length === 4 && item === "prompts" && method === "POST") {
       if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
+      const stopGen = runs.readStopGeneration(boardId);
       const prompt = parsePromptRequest(await readJsonBody(request));
       const { lineNumber } = await store.recordPrompt(boardId, prompt.text, prompt.cardId);
       const trimmedPrompt = prompt.text.trim();
       const label = buildPromptProcessLabel(trimmedPrompt);
-      await runs.startTargetedRun(boardId, await store.boardFolder(boardId), {
-        kind: "prompt",
-        label,
-        promptText: trimmedPrompt,
-        ...(prompt.cardId === undefined ? {} : { targetCardId: prompt.cardId }),
-        logLineNumber: lineNumber,
-      });
+      await runs.startTargetedRun(
+        boardId,
+        await store.boardFolder(boardId),
+        {
+          kind: "prompt",
+          label,
+          promptText: trimmedPrompt,
+          ...(prompt.cardId === undefined ? {} : { targetCardId: prompt.cardId }),
+          logLineNumber: lineNumber,
+        },
+        { expectedStopGeneration: stopGen },
+      );
       return sendJson(response, await readBoard(boardId), 201);
     }
     // Parallel targeted web search for external papers and online resources.

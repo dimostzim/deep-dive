@@ -4,7 +4,7 @@
 // when the run ends, and (after a clean finish) pre-warms the next hot spare in the background.
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { closeSync, constants, createWriteStream, existsSync, fstatSync, openSync, realpathSync, type WriteStream } from "node:fs";
+import { closeSync, constants, createWriteStream, existsSync, fstatSync, lstatSync, openSync, realpathSync, type WriteStream } from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { finished, Writable } from "node:stream";
@@ -252,6 +252,7 @@ export class HotSpareSession {
   readonly key: string;
   readonly process: WarmAgentProcess;
   private readonly idleTimeoutMs: number;
+  private readonly cwd: string;
   private readonly onIdleRemoved: () => void;
   private readonly trackClose: (closing: Promise<void>) => Promise<void>;
   private readonly bufferedStdout: string[] = [];
@@ -277,6 +278,7 @@ export class HotSpareSession {
   }) {
     this.key = options.key;
     this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+    this.cwd = options.cwd;
     this.onIdleRemoved = options.onIdleRemoved;
     this.trackClose = options.trackClose;
     this.process = new WarmAgentProcess(
@@ -305,7 +307,7 @@ export class HotSpareSession {
   runOnce(options: SingleRunTurnOptions): AgentRun {
     this.isClaimed = true;
     this.clearIdleTimer();
-    const log = openRunLog(options.logFile);
+    const log = openRunLog(options.logFile, this.cwd);
     let resolveDone!: () => void;
     let rejectDone!: (error: Error) => void;
     const done = new Promise<void>((resolve, reject) => {
@@ -858,7 +860,7 @@ export interface VerifiedRunLogIdentity {
   registeredAt: number;
 }
 
-const VERIFIED_RUN_LOG_TTL_MS = 10 * 60_000;
+const VERIFIED_RUN_LOG_TTL_MS = 60 * 60_000;
 const verifiedRunLogs = new Map<string, VerifiedRunLogIdentity>();
 
 /** Registers the verified real path and inode of a run log created exclusively by `createRunLog`. */
@@ -872,7 +874,7 @@ export function registerVerifiedRunLog(logFile: string, identity: Omit<VerifiedR
   verifiedRunLogs.set(identity.realPath, record);
 }
 
-export function openRunLog(logFile: string): WriteStream {
+export function openRunLog(logFile: string, confinedBoardFolder?: string): WriteStream {
   let fd: number | undefined;
   try {
     const resolvedKey = path.resolve(logFile);
@@ -898,14 +900,30 @@ export function openRunLog(logFile: string): WriteStream {
         fd = undefined;
         throw new Error(`Run log "${logFile}" identity changed before opening.`);
       }
-    } else {
-      fd = openSync(logFile, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o644);
+    } else if (confinedBoardFolder !== undefined) {
+      // Unregistered callers (e.g., direct provider unit tests) may only create a brand-new exclusive file
+      // inside a verified non-symlink parent directory confined within `confinedBoardFolder`.
+      const realBoard = realpathSync(confinedBoardFolder);
+      const parentDir = path.dirname(resolvedKey);
+      const parentLstat = lstatSync(parentDir);
+      if (parentLstat.isSymbolicLink() || !parentLstat.isDirectory()) {
+        throw new Error(`Run log parent "${parentDir}" is not a real folder.`);
+      }
+      const realParent = realpathSync(parentDir);
+      const rel = path.relative(realBoard, realParent);
+      if (rel.startsWith("..") || path.isAbsolute(rel)) {
+        throw new Error(`Run log "${logFile}" points outside "${realBoard}".`);
+      }
+      const targetPath = path.join(realParent, path.basename(resolvedKey));
+      fd = openSync(targetPath, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o644);
       const stats = fstatSync(fd);
-      if (!stats.isFile() || stats.nlink !== 1) {
+      if (!stats.isFile() || stats.nlink !== 1 || realpathSync(parentDir) !== realParent) {
         closeSync(fd);
         fd = undefined;
-        throw new Error(`Run log "${logFile}" is not a single-link regular file.`);
+        throw new Error(`Run log "${logFile}" failed confinement verification.`);
       }
+    } else {
+      throw new Error(`Run log "${logFile}" has no verified registration; refusing unregistered open.`);
     }
     const log = createWriteStream("", { fd, autoClose: true });
     // A run log that cannot be written loses the agent program's output but does not end the run.

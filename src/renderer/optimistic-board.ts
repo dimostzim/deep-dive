@@ -109,20 +109,38 @@ export function applyOptimisticBoardState(
   if (board === undefined) return undefined;
   let next = applyOptimisticCardActions(board, pendingActions);
   if (pendingPrompts.length > 0) {
-    const optimisticProcesses = pendingPrompts.map((prompt) => ({
-      id: `pending-prompt:${prompt.opId}`,
-      kind: "run" as const,
-      source: "targeted-run" as const,
-      title: prompt.label,
-      status: FIRST_PROGRESS,
-      startedAt: prompt.startedAt,
-      ...(prompt.cardId === undefined ? {} : { cardId: prompt.cardId }),
-      canStop: false,
-    }));
-    next = {
-      ...next,
-      activeProcesses: [...next.activeProcesses, ...optimisticProcesses],
-    };
+    // Deduplicate optimistic prompts already reflected in the latest SSE activeProcesses snapshot.
+    const matchedServerIds = new Set<string>();
+    const unmatchedPrompts = pendingPrompts.filter((prompt) => {
+      const match = next.activeProcesses.find(
+        (proc) =>
+          proc.source === "targeted-run" &&
+          !matchedServerIds.has(proc.id) &&
+          proc.title === prompt.label &&
+          proc.cardId === prompt.cardId,
+      );
+      if (match !== undefined) {
+        matchedServerIds.add(match.id);
+        return false;
+      }
+      return true;
+    });
+    if (unmatchedPrompts.length > 0) {
+      const optimisticProcesses = unmatchedPrompts.map((prompt) => ({
+        id: `pending-prompt:${prompt.opId}`,
+        kind: "run" as const,
+        source: "targeted-run" as const,
+        title: prompt.label,
+        status: FIRST_PROGRESS,
+        startedAt: prompt.startedAt,
+        ...(prompt.cardId === undefined ? {} : { cardId: prompt.cardId }),
+        canStop: false,
+      }));
+      next = {
+        ...next,
+        activeProcesses: [...next.activeProcesses, ...optimisticProcesses],
+      };
+    }
   }
   return next;
 }

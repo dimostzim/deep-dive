@@ -553,7 +553,7 @@ async function runFakeTargetedTask(options: {
     const cardsToWrite =
       promptCards !== undefined
         ? promptCards
-        : await buildFallbackPromptCards(request.boardFolder, task.promptText, task.targetCardId, agentProgram, request.model);
+        : await buildFallbackPromptCards(request.boardFolder, task.runId, task.promptText, task.targetCardId, agentProgram, request.model);
     const writtenIds: string[] = [];
     for (const card of cardsToWrite) {
       reportProgress(`Writing card ${card.id}`);
@@ -606,6 +606,7 @@ async function runFakeTargetedTask(options: {
 /** Synthesizes one focused response card for a targeted prompt run. */
 async function buildFallbackPromptCards(
   boardFolder: string,
+  runId: string,
   promptText: string,
   targetCardId: string | undefined,
   agentProgram: string,
@@ -616,16 +617,17 @@ async function buildFallbackPromptCards(
       .filter((name) => name.endsWith(".html"))
       .map((name) => name.slice(0, -".html".length)),
   );
+  const runSuffix = runId.replace(/^tr-/, "").slice(0, 6);
   const slug =
     promptText
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-+|-+$/g, "")
-      .slice(0, 24) || "answer";
-  let cardId = `prompt-${slug}`;
+      .slice(0, 20) || "answer";
+  let cardId = `prompt-${runSuffix}-${slug}`;
   if (existing.has(cardId)) {
     for (let n = 2; ; n++) {
-      const candidate = `prompt-${slug}-${n}`;
+      const candidate = `prompt-${runSuffix}-${slug}-${n}`;
       if (!existing.has(candidate)) {
         cardId = candidate;
         break;

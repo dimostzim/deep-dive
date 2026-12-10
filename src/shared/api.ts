@@ -210,6 +210,8 @@ export interface ActiveProcessReport {
   status: string;
   /** ISO timestamp when execution started; omitted while waiting in a queue. */
   startedAt?: string;
+  /** False while an optimistic client process has not yet been assigned a server id. */
+  canStop?: boolean;
   /** True when the process is queued/waiting rather than actively executing. */
   isWaiting?: boolean;
 }

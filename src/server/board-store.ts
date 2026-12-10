@@ -1,10 +1,13 @@
 // The board folder format. A board is one folder; everything the app knows about a board is read
 // from that folder, so a board survives a restart and can be copied without the app.
 
+import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, createReadStream, existsSync } from "node:fs";
 import { chmod, copyFile, link, lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { createInterface } from "node:readline";
+import { promisify } from "node:util";
 import { registerVerifiedRunLog } from "../agent-programs/warm-session.ts";
 import {
   CARD_WIDTHS,
@@ -25,8 +28,11 @@ import {
 } from "../shared/api.ts";
 import { findSourcePage, isPdfFileName, parseHttpUrl, readCardRecordFields } from "../shared/card-record.ts";
 import { findCardProblem, inspectCardHtml, type CardContext, type CardHtmlCheck } from "./card-checker.ts";
-import { validateAnalysisPackages } from "./python-environment.ts";
+import { findSystemCommand } from "./platform.ts";
+import { buildSandboxedCommand, validateAnalysisPackages } from "./python-environment.ts";
 import { prepareUserCard } from "./user-card.ts";
+
+const execFileAsync = promisify(execFile);
 
 export const BOARD_FILE = "board.json";
 export const SOURCES_FOLDER = "sources";
@@ -620,34 +626,15 @@ export async function readDurableAnalysisStates(
   activeTargetedAnalysisCardIds: ReadonlySet<string> = new Set(),
   appDataFolder?: string,
 ): Promise<Map<string, DurableAnalysisState>> {
-  const lines = splitLogLines(await readInteractionLog(boardFolder, appDataFolder));
-  const latestByCard = new Map<string, FinishedAnalysisRecord>();
-  for (let index = 0; index < lines.length; index++) {
-    const interaction = parseJson(lines[index]!);
-    if (
-      !isJsonObject(interaction) ||
-      interaction.action !== "analysis-finished" ||
-      typeof interaction.cardId !== "string" ||
-      typeof interaction.resultFile !== "string" ||
-      !shownCardIds.has(interaction.cardId) ||
-      !isValidCardId(interaction.cardId) ||
-      !isCleanRelativePathInside(interaction.resultFile, [WORK_FOLDER, "analyses", interaction.cardId])
-    ) {
-      continue;
-    }
-    latestByCard.set(interaction.cardId, {
-      cardId: interaction.cardId,
-      resultFile: interaction.resultFile,
-      lineNumber: index + 1,
-      time: typeof interaction.time === "string" ? interaction.time : "",
-    });
-  }
+  const logPath = await resolveInteractionLogPath(boardFolder, appDataFolder);
+  const scanned = await scanInteractionLogFile(logPath, boardFolder, shownCardIds);
+  const latestByCard = scanned.latestFinishedByCard;
   const states = new Map<string, DurableAnalysisState>();
   if (latestByCard.size === 0) return states;
 
   const lastFinishedRun = await readLastFinishedRun(boardFolder, appDataFolder);
   const lastFinishedLines =
-    lastFinishedRun === undefined || lastFinishedRun.interactionLogLines > lines.length ? 0 : lastFinishedRun.interactionLogLines;
+    lastFinishedRun === undefined || lastFinishedRun.interactionLogLines > scanned.lineCount ? 0 : lastFinishedRun.interactionLogLines;
   const targetedOutcomes = await readTargetedOutcomes(boardFolder, appDataFolder);
   const conversionFailedCandidates = new Map<string, FinishedAnalysisRecord>();
   for (const [cardId, record] of latestByCard) {
@@ -819,7 +806,7 @@ export class BoardStore {
       }
     }
     if (this.appDataFolder !== undefined) {
-      for (const folder of [APP_STAGING_FOLDER, APP_QUARANTINE_FOLDER, "export-synthesis"]) {
+      for (const folder of [APP_STAGING_FOLDER, "export-synthesis", "export-staging"]) {
         const dir = path.join(this.appDataFolder, folder);
         for (const name of await readdir(dir).catch(() => [])) {
           await rm(path.join(dir, name), { recursive: true, force: true }).catch(() => {});
@@ -1269,7 +1256,11 @@ export class BoardStore {
    * `<id>.html` then `<id>.json`, recording their content hashes in app-private state, and prepending `<id>`
    * to `card-order.json`. Returns the new card id.
    */
-  async createUserCard(boardId: string, request: CreateUserCardRequest): Promise<string> {
+  async createUserCard(
+    boardId: string,
+    request: CreateUserCardRequest,
+    options: { skipBoardMirror?: boolean } = {},
+  ): Promise<string> {
     const prepared = prepareUserCard(request);
     const boardFolder = await this.boardFolder(boardId);
     let createdCardId = "";
@@ -1318,18 +1309,18 @@ export class BoardStore {
       }
       const currentOrder = (await readCardOrder(boardFolder, this.appDataFolder)) ?? [];
       const nextOrder = [cardId, ...currentOrder.filter((id) => id !== cardId)];
-      await writeCardOrder(boardFolder, nextOrder, this.appDataFolder);
+      await writeCardOrder(boardFolder, nextOrder, this.appDataFolder, options.skipBoardMirror ?? false);
       createdCardId = cardId;
     });
     return createdCardId;
   }
 
   /** Refreshes agent-readable board-folder mirrors from app-private authoritative state before a run starts. */
-  async syncMirrorsBeforeRun(boardFolder: string): Promise<void> {
+  async syncMirrorsBeforeRun(boardFolder: string, options: { skipCardOrderMirror?: boolean } = {}): Promise<void> {
     const appDataFolder = this.appDataFolder;
     if (appDataFolder === undefined) return;
     await this.recordInOrder(async () => {
-      await ensureAppBoardStateInitialized(boardFolder, appDataFolder);
+      const stateDir = await ensureAppBoardStateInitialized(boardFolder, appDataFolder);
       const removed = await readRemovedCards(boardFolder, appDataFolder);
       await clearPlantedNonFile(boardFolder, REMOVED_CARDS_FILE, appDataFolder);
       await writeConfinedFile(boardFolder, [], REMOVED_CARDS_FILE, JSON.stringify(removed, null, 2) + "\n").catch(() => {});
@@ -1342,15 +1333,21 @@ export class BoardStore {
       await clearPlantedNonFile(boardFolder, USER_CARDS_FILE, appDataFolder);
       await writeConfinedFile(boardFolder, [], USER_CARDS_FILE, JSON.stringify(Object.keys(hashes), null, 2) + "\n").catch(() => {});
 
-      const cardOrder = (await readCardOrder(boardFolder, appDataFolder)) ?? [];
-      if (cardOrder.length > 0) {
-        await clearPlantedNonFile(boardFolder, CARD_ORDER_FILE, appDataFolder);
-        await writeConfinedFile(boardFolder, [], CARD_ORDER_FILE, JSON.stringify(cardOrder, null, 2) + "\n").catch(() => {});
+      if (!options.skipCardOrderMirror) {
+        const cardOrder = (await readCardOrder(boardFolder, appDataFolder)) ?? [];
+        if (cardOrder.length > 0) {
+          await clearPlantedNonFile(boardFolder, CARD_ORDER_FILE, appDataFolder);
+          await writeConfinedFile(boardFolder, [], CARD_ORDER_FILE, JSON.stringify(cardOrder, null, 2) + "\n").catch(() => {});
+        }
       }
 
-      const logText = await readInteractionLog(boardFolder, appDataFolder);
-      await clearPlantedNonFile(boardFolder, INTERACTION_LOG_FILE, appDataFolder);
-      await writeConfinedFile(boardFolder, [], INTERACTION_LOG_FILE, logText).catch(() => {});
+      // Stream-copy private interaction-log.jsonl so boards whose log exceeds 16 MiB are NEVER wiped to 0 bytes.
+      const privateLogPath = path.join(stateDir, INTERACTION_LOG_FILE);
+      const privateLogStats = await lstat(privateLogPath).catch(() => undefined);
+      if (privateLogStats !== undefined && !privateLogStats.isSymbolicLink() && privateLogStats.isFile()) {
+        await clearPlantedNonFile(boardFolder, INTERACTION_LOG_FILE, appDataFolder);
+        await copyFileAtomicConfined(privateLogPath, boardFolder, INTERACTION_LOG_FILE).catch(() => {});
+      }
     });
   }
 
@@ -1362,7 +1359,20 @@ export class BoardStore {
     await this.recordInOrder(async () => {
       const proposed = await readCardIdList(boardFolder, CARD_ORDER_FILE);
       const previousPrivate = (await readCardOrder(boardFolder, this.appDataFolder)) ?? [];
-      let nextOrder = proposed !== undefined ? proposed.filter(isValidCardId) : [...previousPrivate];
+      const existingCardIds = new Set((await readCardContextWithHashes(boardFolder, this.appDataFolder)).context.cardIds);
+      const dedupeAndCap = (ids: readonly string[]): string[] => {
+        const seen = new Set<string>();
+        const out: string[] = [];
+        for (const id of ids) {
+          if (!isValidCardId(id) || seen.has(id)) continue;
+          if (existingCardIds.size > 0 && !existingCardIds.has(id)) continue;
+          seen.add(id);
+          out.push(id);
+          if (out.length >= 2000) break;
+        }
+        return out;
+      };
+      let nextOrder = proposed !== undefined ? dedupeAndCap(proposed) : [...previousPrivate];
       const removedSet = new Set(await readRemovedCards(boardFolder, this.appDataFolder));
       nextOrder = nextOrder.filter((id) => !removedSet.has(id));
       for (const update of replayUpdates) {
@@ -1426,7 +1436,11 @@ export class BoardStore {
    * Atomically updates `card-order.json` for a completed targeted run, serialized under the store's lock
    * so concurrent targeted runs never clobber each other's card order edits.
    */
-  updateCardOrderForTargetedRun(boardFolder: string, update: TargetedCardOrderUpdate): Promise<void> {
+  updateCardOrderForTargetedRun(
+    boardFolder: string,
+    update: TargetedCardOrderUpdate,
+    options: { skipBoardMirror?: boolean } = {},
+  ): Promise<void> {
     return this.recordInOrder(async () => {
       const removedSet = new Set(await readRemovedCards(boardFolder, this.appDataFolder));
       const validOutputs = [...new Set(update.outputCardIds.filter((id) => isValidCardId(id) && !removedSet.has(id)))];
@@ -1435,7 +1449,7 @@ export class BoardStore {
         (await readCardOrder(boardFolder, this.appDataFolder)) ??
         (await readCardContextWithHashes(boardFolder, this.appDataFolder)).context.cardIds;
       const nextOrder = applyCardOrderUpdate(existingOrder, { ...update, outputCardIds: validOutputs });
-      await writeCardOrder(boardFolder, nextOrder, this.appDataFolder);
+      await writeCardOrder(boardFolder, nextOrder, this.appDataFolder, options.skipBoardMirror ?? false);
     });
   }
 
@@ -1578,7 +1592,9 @@ async function copySources(boardFolder: string, sourcePaths: string[], appDataFo
 /**
  * Puts the copied file into the verified real sources folder under its own name, or with the first number
  * that makes the name free, as "paper 2.pdf"; neither a link nor an exclusive copy replaces an existing
- * file, so no source is overwritten. Returns the saved file name.
+ * file, so no source is overwritten. Uses kernel `dir_fd` operations (`O_DIRECTORY | O_NOFOLLOW` +
+ * `F_GETPATH` / `/proc/self/fd`) so a concurrent `renamex_np(RENAME_SWAP)` on `sources/` can NEVER
+ * redirect the write outside the board folder. Returns the saved file name.
  */
 async function putIntoSources(copyPath: string, sourcesFolder: string, fileName: string, isPrivateStaging: boolean): Promise<string> {
   const initialStats = await lstat(sourcesFolder).catch(() => undefined);
@@ -1588,6 +1604,24 @@ async function putIntoSources(copyPath: string, sourcesFolder: string, fileName:
   if ((await realpath(sourcesFolder)) !== sourcesFolder) {
     throw new NotARealFolder(`"${sourcesFolder}" changed while adding sources.`);
   }
+  const boardFolder = path.dirname(sourcesFolder);
+  const realBoard = await realpath(boardFolder).catch(() => undefined);
+  if (realBoard === undefined || path.join(realBoard, SOURCES_FOLDER) !== sourcesFolder) {
+    throw new NotARealFolder(`"${sourcesFolder}" changed while adding sources.`);
+  }
+  const pythonBin = findTrustedSystemPython();
+  if (pythonBin !== undefined) {
+    return await placeFileIntoSourcesDirFd(
+      pythonBin,
+      realBoard,
+      copyPath,
+      fileName,
+      initialStats.dev,
+      initialStats.ino,
+      isPrivateStaging,
+    );
+  }
+  // Fallback when no system python3 is present on host.
   for (let copy = 1; ; copy++) {
     const targetName = makeSourceName(fileName, copy);
     const beforeStats = await lstat(sourcesFolder).catch(() => undefined);
@@ -1619,6 +1653,136 @@ async function putIntoSources(copyPath: string, sourcesFolder: string, fileName:
     } catch (error) {
       if (!hasErrorCode(error, "EEXIST")) throw error;
     }
+  }
+}
+
+function findTrustedSystemPython(): string | undefined {
+  const candidates =
+    process.platform === "darwin"
+      ? ["/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"]
+      : ["/usr/bin/python3", "/usr/local/bin/python3"];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return findSystemCommand("python3", []);
+}
+
+const DIR_FD_PLACE_SOURCE_SCRIPT = `
+import errno, fcntl, os, shutil, stat, sys
+
+real_board = sys.argv[1]
+copy_path = sys.argv[2]
+file_name = sys.argv[3]
+expected_dev = int(sys.argv[4])
+expected_ino = int(sys.argv[5])
+is_private = sys.argv[6] == "1"
+
+def fd_real_path(fd):
+    if sys.platform == "darwin":
+        return fcntl.fcntl(fd, 50, bytes(1024)).split(b"\\0", 1)[0].decode("utf-8", "surrogateescape")
+    return os.readlink(f"/proc/self/fd/{fd}")
+
+def make_source_name(name, copy):
+    number = "" if copy == 1 else f" {copy}"
+    base, ext = os.path.splitext(name)
+    stem = list(base)
+    extension = list(ext)
+    while len(("".join(stem) + number + "".join(extension)).encode("utf-8")) > 255:
+        if len(stem) > 1:
+            stem.pop()
+        else:
+            extension.pop()
+    return "".join(stem) + number + "".join(extension)
+
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+board_fd = -1
+sources_fd = -1
+try:
+    board_fd = os.open(real_board, flags)
+    if fd_real_path(board_fd) != real_board:
+        sys.stderr.write("CONFINEMENT_CHANGED\\n")
+        sys.exit(42)
+    sources_fd = os.open("sources", flags, dir_fd=board_fd)
+    st = os.fstat(sources_fd)
+    expected_path = os.path.join(real_board, "sources")
+    if not stat.S_ISDIR(st.st_mode) or st.st_dev != expected_dev or st.st_ino != expected_ino or fd_real_path(sources_fd) != expected_path:
+        sys.stderr.write("CONFINEMENT_CHANGED\\n")
+        sys.exit(42)
+    copy = 1
+    while True:
+        target = make_source_name(file_name, copy)
+        if is_private:
+            try:
+                os.link(copy_path, target, dst_dir_fd=sources_fd)
+                sys.stdout.write(target)
+                sys.exit(0)
+            except OSError as exc:
+                if exc.errno == errno.EEXIST:
+                    copy += 1
+                    continue
+                if exc.errno not in (errno.EXDEV, errno.EPERM, errno.EACCES, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EMLINK):
+                    raise
+        try:
+            dst_fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=sources_fd)
+        except OSError as exc:
+            if exc.errno == errno.EEXIST:
+                copy += 1
+                continue
+            raise
+        try:
+            with os.fdopen(dst_fd, "wb") as out_f, open(copy_path, "rb") as in_f:
+                shutil.copyfileobj(in_f, out_f, 65536)
+        except BaseException:
+            try:
+                os.unlink(target, dir_fd=sources_fd)
+            except OSError:
+                pass
+            raise
+        sys.stdout.write(target)
+        sys.exit(0)
+except OSError as exc:
+    if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.ENOENT):
+        sys.stderr.write("CONFINEMENT_CHANGED\\n")
+        sys.exit(42)
+    raise
+finally:
+    if sources_fd >= 0:
+        os.close(sources_fd)
+    if board_fd >= 0:
+        os.close(board_fd)
+`;
+
+async function placeFileIntoSourcesDirFd(
+  pythonBin: string,
+  realBoard: string,
+  copyPath: string,
+  fileName: string,
+  expectedDev: number,
+  expectedIno: number,
+  isPrivateStaging: boolean,
+): Promise<string> {
+  try {
+    const { stdout } = await execFileAsync(
+      pythonBin,
+      [
+        "-c",
+        DIR_FD_PLACE_SOURCE_SCRIPT,
+        realBoard,
+        copyPath,
+        fileName,
+        String(expectedDev),
+        String(expectedIno),
+        isPrivateStaging && process.env.DEEP_DIVE_DISABLE_SOURCE_HARDLINK !== "1" ? "1" : "0",
+      ],
+      { maxBuffer: 64 * 1024 },
+    );
+    return stdout;
+  } catch (error) {
+    const err = error as { code?: unknown; stderr?: unknown };
+    if (err.code === 42 || String(err.stderr ?? "").includes("CONFINEMENT_CHANGED")) {
+      throw new NotARealFolder(`"${path.join(realBoard, SOURCES_FOLDER)}" changed while adding sources.`);
+    }
+    throw error;
   }
 }
 
@@ -2139,13 +2303,24 @@ async function readCardOrder(boardFolder: string, appDataFolder?: string): Promi
   return readCardIdList(boardFolder, CARD_ORDER_FILE);
 }
 
-async function writeCardOrder(boardFolder: string, cardIds: string[], appDataFolder?: string): Promise<void> {
+async function writeCardOrder(
+  boardFolder: string,
+  cardIds: string[],
+  appDataFolder?: string,
+  skipBoardMirror = false,
+): Promise<void> {
   const content = JSON.stringify(cardIds, null, 2) + "\n";
   if (appDataFolder !== undefined) {
+    if (skipBoardMirror) {
+      await writeAppStatePrivateOnly(boardFolder, CARD_ORDER_FILE, content, appDataFolder, true);
+      return;
+    }
     await writeAppStateText(boardFolder, CARD_ORDER_FILE, content, appDataFolder);
     return;
   }
-  await writeConfinedFile(boardFolder, [], CARD_ORDER_FILE, content);
+  if (!skipBoardMirror) {
+    await writeConfinedFile(boardFolder, [], CARD_ORDER_FILE, content);
+  }
 }
 
 /**
@@ -2189,10 +2364,18 @@ async function writeFolderStateIndex(appDataFolder: string, index: Record<string
   await writeConfinedFile(indexRoot, [], APP_STATE_INDEX_FILE, JSON.stringify(index, null, 2) + "\n", 0o600);
 }
 
+async function boardFolderInodeKey(realBoard: string): Promise<string | undefined> {
+  const stats = await lstat(realBoard).catch(() => undefined);
+  if (stats === undefined || stats.isSymbolicLink() || !stats.isDirectory()) return undefined;
+  return `inode:${stats.dev}:${stats.ino}`;
+}
+
 async function registerBoardStateId(boardFolder: string, stateId: string, appDataFolder: string): Promise<string> {
   const realBoard = await realpath(boardFolder).catch(() => path.resolve(boardFolder));
   const index = await readFolderStateIndex(appDataFolder);
   index[realBoard] = stateId;
+  const inodeKey = await boardFolderInodeKey(realBoard);
+  if (inodeKey !== undefined) index[inodeKey] = stateId;
   await writeFolderStateIndex(appDataFolder, index);
   return path.join(appDataFolder, APP_STATE_FOLDER, stateId);
 }
@@ -2202,9 +2385,28 @@ async function appBoardStateFolder(boardFolder: string, appDataFolder: string): 
   const index = await readFolderStateIndex(appDataFolder);
   const indexedId = index[realBoard];
   if (indexedId !== undefined) {
+    const inodeKey = await boardFolderInodeKey(realBoard);
+    if (inodeKey !== undefined && index[inodeKey] !== indexedId) {
+      index[inodeKey] = indexedId;
+      await writeFolderStateIndex(appDataFolder, index).catch(() => {});
+    }
     return path.join(appDataFolder, APP_STATE_FOLDER, indexedId);
   }
-  // Support manual folder rename: adopt board.json's stateId ONLY if its private state directory already exists
+  // Recover existing private state by folder (dev, ino) even if an agent stripped stateId from board.json before rename.
+  const inodeKey = await boardFolderInodeKey(realBoard);
+  if (inodeKey !== undefined) {
+    const byInodeId = index[inodeKey];
+    if (byInodeId !== undefined) {
+      const candidateDir = path.join(appDataFolder, APP_STATE_FOLDER, byInodeId);
+      const exists = await lstat(candidateDir).then((s) => !s.isSymbolicLink() && s.isDirectory(), () => false);
+      if (exists) {
+        index[realBoard] = byInodeId;
+        await writeFolderStateIndex(appDataFolder, index).catch(() => {});
+        return candidateDir;
+      }
+    }
+  }
+  // Support manual folder rename/copy: adopt board.json's stateId ONLY if its private state directory already exists
   // and is not owned by a different still-existing board folder.
   const board = await readBoardFile(boardFolder);
   if (board?.stateId !== undefined && STATE_ID_PATTERN.test(board.stateId)) {
@@ -2213,6 +2415,7 @@ async function appBoardStateFolder(boardFolder: string, appDataFolder: string): 
     if (exists) {
       let ownedElsewhere = false;
       for (const [otherPath, otherId] of Object.entries(index)) {
+        if (otherPath.startsWith("inode:")) continue;
         if (otherId === board.stateId && otherPath !== realBoard) {
           const otherExists = await lstat(otherPath).then((s) => s.isDirectory(), () => false);
           if (otherExists) {
@@ -2223,12 +2426,13 @@ async function appBoardStateFolder(boardFolder: string, appDataFolder: string): 
       }
       if (!ownedElsewhere) {
         index[realBoard] = board.stateId;
+        if (inodeKey !== undefined) index[inodeKey] = board.stateId;
         await writeFolderStateIndex(appDataFolder, index).catch(() => {});
         return candidateDir;
       }
     }
   }
-  // Fall back to legacy v0.1.1 realpath-hashed directory key if present or for migration.
+  // Fall back to legacy v0.1.1 realpath-hashed directory key if present or for one-time migration.
   const legacyKey = createHash("sha256").update(realBoard).digest("hex").slice(0, 32);
   return path.join(appDataFolder, APP_STATE_FOLDER, legacyKey);
 }
@@ -2277,7 +2481,18 @@ async function ensureAppBoardStateInitialized(boardFolder: string, appDataFolder
         await writePrivateStateFile(stateDir, AGENT_PROGRAM_CHOICE_FILE, legacyChoice, true);
       }
     }
-    const logText = await ensureFile(INTERACTION_LOG_FILE, "", false);
+    // Migrate legacy interaction-log.jsonl by streaming so >16 MiB logs are NEVER truncated or wiped to 0 bytes.
+    const privateLogPath = path.join(stateDir, INTERACTION_LOG_FILE);
+    const privateLogExists = await lstat(privateLogPath).then((s) => !s.isSymbolicLink() && s.isFile(), () => false);
+    if (!privateLogExists) {
+      const legacyLogPath = await verifyConfinedPath(boardFolder, INTERACTION_LOG_FILE);
+      const legacyLogStats = legacyLogPath === undefined ? undefined : await lstat(legacyLogPath).catch(() => undefined);
+      if (legacyLogPath !== undefined && legacyLogStats !== undefined && !legacyLogStats.isSymbolicLink() && legacyLogStats.isFile()) {
+        await copyFileAtomicConfined(legacyLogPath, stateDir, INTERACTION_LOG_FILE, 0o600);
+      } else {
+        await writePrivateStateFile(stateDir, INTERACTION_LOG_FILE, "", false);
+      }
+    }
 
     // Migrate legacy v0.1.0 user-cards.json (array of card ids) into hashed app-private user-cards.json.
     const existingPrivateUserCards = await readConfinedTextFile(stateDir, [USER_CARDS_FILE], MAX_METADATA_BYTES);
@@ -2297,7 +2512,7 @@ async function ensureAppBoardStateInitialized(boardFolder: string, appDataFolder
             let safe = false;
             try {
               const check = inspectCardHtml(html, { checkUserCard: true });
-              safe = check.figureStyleProblem === undefined;
+              safe = check.figureStyleProblem === undefined && check.userCardProblem === undefined;
             } catch {
               safe = false;
             }
@@ -2309,16 +2524,31 @@ async function ensureAppBoardStateInitialized(boardFolder: string, appDataFolder
       await writePrivateStateFile(stateDir, USER_CARDS_FILE, JSON.stringify(hashes, null, 2) + "\n", true);
     }
 
-    // Seed durable interaction-derived state so pins, thumbs-up, and line counts survive >16 MiB logs.
+    // Seed durable interaction-derived state via streaming line scan so pins, thumbs-up, and line counts survive >16 MiB logs.
     const existingDerived = await readConfinedTextFile(stateDir, [INTERACTION_STATE_FILE], MAX_METADATA_BYTES);
     if (existingDerived === undefined) {
-      const { pinnedCardIds, thumbsUpCardIds } = findPinnedAndThumbsUpCards(logText, boardFolder);
+      const scanned = await scanInteractionLogFile(privateLogPath, boardFolder);
       const derived: InteractionDerivedState = {
-        pinnedCardIds,
-        thumbsUpCardIds: [...thumbsUpCardIds],
-        lineCount: splitLogLines(logText).length,
+        pinnedCardIds: scanned.pinnedCardIds,
+        thumbsUpCardIds: [...scanned.thumbsUpCardIds],
+        lineCount: scanned.lineCount,
       };
       await writePrivateStateFile(stateDir, INTERACTION_STATE_FILE, JSON.stringify(derived, null, 2) + "\n", true);
+    }
+
+    // Register folder path + (dev, ino) AND stamp stateId into board.json so renaming the board later never re-migrates.
+    const stateId = path.basename(stateDir);
+    if (STATE_ID_PATTERN.test(stateId)) {
+      await registerBoardStateId(boardFolder, stateId, appDataFolder).catch(() => {});
+      const boardFile = await readBoardFile(boardFolder);
+      if (boardFile !== undefined && boardFile.stateId !== stateId) {
+        await writeConfinedFile(
+          boardFolder,
+          [],
+          BOARD_FILE,
+          JSON.stringify({ name: boardFile.name, createdAt: boardFile.createdAt, stateId }, null, 2) + "\n",
+        ).catch(() => {});
+      }
     }
 
     await writePrivateStateFile(stateDir, APP_STATE_INIT_MARKER, "1\n", false);
@@ -2413,39 +2643,40 @@ async function preserveCorruptPrivateFile(stateDir: string, fileName: string, da
 async function readAppUserCardHashes(boardFolder: string, appDataFolder: string): Promise<UserCardHashMap> {
   const stateDir = await ensureAppBoardStateInitialized(boardFolder, appDataFolder);
   const text = await readConfinedTextFile(stateDir, [USER_CARDS_FILE], MAX_METADATA_BYTES);
-  if (text === undefined) return {};
-  const parsed = parseUserCardHashMap(text);
+  const parsed = text === undefined ? undefined : parseUserCardHashMap(text);
   if (parsed !== undefined) return parsed;
-  // Primary registry is malformed: preserve a copy and try recovering from the known-good .bak copy.
+  // Primary registry is missing or malformed: try recovering from the known-good .bak copy.
   const backupText = await readConfinedTextFile(stateDir, [`${USER_CARDS_FILE}.bak`], MAX_METADATA_BYTES);
   if (backupText !== undefined) {
     const recovered = parseUserCardHashMap(backupText);
     if (recovered !== undefined) {
-      console.warn(`Recovered malformed private ${USER_CARDS_FILE} in "${stateDir}" from backup.`);
-      await preserveCorruptPrivateFile(stateDir, USER_CARDS_FILE, text);
+      console.warn(`Recovered ${text === undefined ? "missing" : "malformed"} private ${USER_CARDS_FILE} in "${stateDir}" from backup.`);
+      if (text !== undefined) await preserveCorruptPrivateFile(stateDir, USER_CARDS_FILE, text);
       await writePrivateStateFile(stateDir, USER_CARDS_FILE, JSON.stringify(recovered, null, 2) + "\n", true).catch(() => {});
       return recovered;
     }
   }
-  console.warn(`Private ${USER_CARDS_FILE} in "${stateDir}" is malformed and has no valid backup; existing user panels are hidden until recovered.`);
+  if (text !== undefined) {
+    console.warn(`Private ${USER_CARDS_FILE} in "${stateDir}" is malformed and has no valid backup; existing user panels are hidden until recovered.`);
+  }
   return {};
 }
 
 async function readAppUserCardHashesForMutation(boardFolder: string, appDataFolder: string): Promise<UserCardHashMap> {
   const stateDir = await ensureAppBoardStateInitialized(boardFolder, appDataFolder);
   const text = await readConfinedTextFile(stateDir, [USER_CARDS_FILE], MAX_METADATA_BYTES);
-  if (text === undefined) return {};
-  const parsed = parseUserCardHashMap(text);
+  const parsed = text === undefined ? undefined : parseUserCardHashMap(text);
   if (parsed !== undefined) return parsed;
   const backupText = await readConfinedTextFile(stateDir, [`${USER_CARDS_FILE}.bak`], MAX_METADATA_BYTES);
   if (backupText !== undefined) {
     const recovered = parseUserCardHashMap(backupText);
     if (recovered !== undefined) {
-      await preserveCorruptPrivateFile(stateDir, USER_CARDS_FILE, text);
+      if (text !== undefined) await preserveCorruptPrivateFile(stateDir, USER_CARDS_FILE, text);
       await writePrivateStateFile(stateDir, USER_CARDS_FILE, JSON.stringify(recovered, null, 2) + "\n", true);
       return recovered;
     }
   }
+  if (text === undefined) return {};
   await preserveCorruptPrivateFile(stateDir, USER_CARDS_FILE, text);
   throw new Error(
     `The app-private user-panel registry (${path.join(stateDir, USER_CARDS_FILE)}) is damaged; preserved a copy and refused to overwrite it.`,
@@ -2750,31 +2981,188 @@ export async function writeConfinedFile(
   }
 }
 
+const SANDBOXED_DIR_FD_REMOVE_SCRIPT = `
+import errno, fcntl, os, stat, sys
+
+real_root = sys.argv[1]
+mode = sys.argv[2]  # "remove-tree" or "clear-contents"
+segments = sys.argv[3:]
+
+def fd_real_path(fd):
+    if sys.platform == "darwin":
+        return fcntl.fcntl(fd, 50, bytes(1024)).split(b"\\0", 1)[0].decode("utf-8", "surrogateescape")
+    return os.readlink(f"/proc/self/fd/{fd}")
+
+def assert_inside_root(fd, allow_root=False):
+    p = fd_real_path(fd)
+    if p == real_root:
+        if allow_root:
+            return
+        sys.stderr.write("CONFINEMENT_CHANGED\\n")
+        sys.exit(42)
+    if not p.startswith(real_root + os.sep):
+        sys.stderr.write("CONFINEMENT_CHANGED\\n")
+        sys.exit(42)
+
+def clear_dir_fd(dfd):
+    assert_inside_root(dfd, allow_root=False)
+    try:
+        names = os.listdir(dfd)
+    except PermissionError:
+        try:
+            os.fchmod(dfd, 0o700)
+        except OSError:
+            pass
+        names = os.listdir(dfd)
+    for name in names:
+        try:
+            st = os.lstat(name, dir_fd=dfd)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+            sub_fd = -1
+            try:
+                try:
+                    sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+                except PermissionError:
+                    os.chmod(name, 0o700, dir_fd=dfd)
+                    sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+                clear_dir_fd(sub_fd)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    try:
+                        os.unlink(name, dir_fd=dfd)
+                    except FileNotFoundError:
+                        pass
+                    continue
+                raise
+            finally:
+                if sub_fd >= 0:
+                    os.close(sub_fd)
+            try:
+                os.rmdir(name, dir_fd=dfd)
+            except FileNotFoundError:
+                pass
+        else:
+            try:
+                os.unlink(name, dir_fd=dfd)
+            except FileNotFoundError:
+                pass
+
+if not segments:
+    sys.exit(0)
+
+dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+cur_fd = -1
+try:
+    cur_fd = os.open(real_root, dir_flags)
+    assert_inside_root(cur_fd, allow_root=True)
+    for seg in segments[:-1]:
+        next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+        os.close(cur_fd)
+        cur_fd = next_fd
+        assert_inside_root(cur_fd, allow_root=False)
+    leaf = segments[-1]
+    try:
+        leaf_st = os.lstat(leaf, dir_fd=cur_fd)
+    except FileNotFoundError:
+        sys.exit(0)
+    if stat.S_ISLNK(leaf_st.st_mode) or not stat.S_ISDIR(leaf_st.st_mode):
+        if mode == "clear-contents":
+            sys.stderr.write("NOT_A_REAL_FOLDER\\n")
+            sys.exit(43)
+        try:
+            os.unlink(leaf, dir_fd=cur_fd)
+        except FileNotFoundError:
+            pass
+        sys.exit(0)
+    target_fd = -1
+    try:
+        try:
+            target_fd = os.open(leaf, dir_flags, dir_fd=cur_fd)
+        except PermissionError:
+            os.chmod(leaf, 0o700, dir_fd=cur_fd)
+            target_fd = os.open(leaf, dir_flags, dir_fd=cur_fd)
+        clear_dir_fd(target_fd)
+    finally:
+        if target_fd >= 0:
+            os.close(target_fd)
+    if mode == "remove-tree":
+        try:
+            os.rmdir(leaf, dir_fd=cur_fd)
+        except FileNotFoundError:
+            pass
+except OSError as exc:
+    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+        sys.stderr.write("CONFINEMENT_CHANGED\\n")
+        sys.exit(42)
+    if exc.errno == errno.ENOENT:
+        sys.exit(0)
+    raise
+finally:
+    if cur_fd >= 0:
+        os.close(cur_fd)
+`;
+
+async function runSandboxedDirFdRemoval(
+  rootFolder: string,
+  folderSegments: readonly string[],
+  mode: "remove-tree" | "clear-contents",
+): Promise<boolean> {
+  const pythonBin = findTrustedSystemPython();
+  if (pythonBin === undefined) return false;
+  const realRoot = await realpath(rootFolder);
+  let cmd;
+  try {
+    cmd = buildSandboxedCommand("write", realRoot, realRoot, pythonBin, [
+      "-c",
+      SANDBOXED_DIR_FD_REMOVE_SCRIPT,
+      realRoot,
+      mode,
+      ...folderSegments,
+    ]);
+  } catch {
+    return false;
+  }
+  try {
+    await execFileAsync(cmd.command, cmd.args, { cwd: realRoot, maxBuffer: 64 * 1024 });
+    return true;
+  } catch (error) {
+    const err = error as { code?: unknown; stderr?: unknown };
+    const stderr = String(err.stderr ?? "");
+    if (err.code === 42 || err.code === 43 || stderr.includes("CONFINEMENT_CHANGED") || stderr.includes("NOT_A_REAL_FOLDER")) {
+      throw new NotARealFolder(
+        `"${path.join(realRoot, ...folderSegments)}" is not a real confined folder, so it is not used.`,
+      );
+    }
+    throw error;
+  }
+}
+
 /**
- * Safely removes a directory tree inside `rootFolder`: when `appDataFolder` is given on the same volume,
- * atomically renames the target into an app-private `0o700` quarantine folder before recursive deletion so a
- * concurrent agent cannot swap a subdirectory for a symlink during traversal.
+ * Safely removes a directory tree (or file/symlink) inside `rootFolder` using kernel `dir_fd` operations
+ * (`O_DIRECTORY | O_NOFOLLOW` + `unlink`/`rmdir` with `dir_fd`) executed inside the OS write sandbox
+ * (macOS Seatbelt / Linux bubblewrap) so a concurrent `renamex_np(RENAME_SWAP)` race can NEVER move or
+ * delete any file or directory outside `rootFolder`.
  */
 export async function removeConfinedTree(
   rootFolder: string,
   folderSegments: readonly string[],
-  appDataFolder?: string,
+  _appDataFolder?: string,
 ): Promise<void> {
   if (folderSegments.length === 0 || !folderSegments.every(isSafePathSegment)) return;
   const targetPath = await verifyConfinedPath(rootFolder, folderSegments.join("/"));
   if (targetPath === undefined) return;
   const stats = await lstat(targetPath).catch(() => undefined);
   if (stats === undefined) return;
+  if (await runSandboxedDirFdRemoval(rootFolder, folderSegments, "remove-tree")) {
+    return;
+  }
   if (stats.isSymbolicLink() || !stats.isDirectory()) {
     await unlink(targetPath).catch(() => {});
     return;
-  }
-  if (appDataFolder !== undefined) {
-    const quarantined = await moveToQuarantine(targetPath, appDataFolder, stats.dev, stats.ino);
-    if (quarantined !== undefined) {
-      await removeQuarantinedTree(quarantined);
-      return;
-    }
   }
   await clearDirectoryNoFollow(targetPath);
   await rmdir(targetPath).catch(() => {});
@@ -2784,81 +3172,155 @@ export async function removeConfinedTree(
 export async function clearConfinedFolder(
   rootFolder: string,
   folderSegments: readonly string[],
-  appDataFolder?: string,
+  _appDataFolder?: string,
 ): Promise<void> {
-  if (folderSegments.length > 0 && appDataFolder !== undefined) {
-    const parentDir = await ensureConfinedFolder(rootFolder, folderSegments.slice(0, -1));
-    const leaf = folderSegments.at(-1)!;
-    if (!isSafePathSegment(leaf)) throw new NotARealFolder(`"${leaf}" is not a valid folder name.`);
-    const targetPath = path.join(parentDir, leaf);
-    const existing = await lstat(targetPath).catch(() => undefined);
-    if (existing !== undefined) {
-      if (existing.isSymbolicLink() || !existing.isDirectory()) {
-        throw new NotARealFolder(`"${targetPath}" is not a real folder, so it is not used.`);
-      }
-      if ((await realpath(targetPath)) !== targetPath) {
-        throw new NotARealFolder(`"${targetPath}" resolves outside "${parentDir}", so it is not used.`);
-      }
-      const quarantined = await moveToQuarantine(targetPath, appDataFolder, existing.dev, existing.ino);
-      if (quarantined !== undefined) {
-        await mkdir(targetPath).catch((error: NodeJS.ErrnoException) => {
-          if (error.code !== "EEXIST") throw error;
-        });
-        await removeQuarantinedTree(quarantined);
-        await ensureConfinedFolder(rootFolder, folderSegments);
-        return;
-      }
-    }
+  if (folderSegments.length === 0) {
+    const dir = await ensureConfinedFolder(rootFolder, folderSegments);
+    await clearDirectoryNoFollow(dir);
+    return;
+  }
+  if (!folderSegments.every(isSafePathSegment)) {
+    throw new NotARealFolder(`"${folderSegments.join("/")}" is not a valid folder name.`);
+  }
+  // Ensure parent + target exist as real confined directories first, then clear strictly via sandboxed dir_fd.
+  await ensureConfinedFolder(rootFolder, folderSegments);
+  if (await runSandboxedDirFdRemoval(rootFolder, folderSegments, "clear-contents")) {
+    await ensureConfinedFolder(rootFolder, folderSegments);
+    return;
   }
   const dir = await ensureConfinedFolder(rootFolder, folderSegments);
   await clearDirectoryNoFollow(dir);
 }
 
-async function moveToQuarantine(
-  targetPath: string,
-  appDataFolder: string,
-  expectedDev: number,
-  expectedIno: number,
-): Promise<string | undefined> {
-  const quarantineRoot = path.join(appDataFolder, APP_QUARANTINE_FOLDER);
-  await mkdir(quarantineRoot, { recursive: true, mode: 0o700 });
-  const quarantinedPath = path.join(quarantineRoot, `q-${process.pid}-${randomBytes(8).toString("hex")}`);
+async function resolveInteractionLogPath(boardFolder: string, appDataFolder?: string): Promise<string | undefined> {
+  if (appDataFolder !== undefined) {
+    const stateDir = await ensureAppBoardStateInitialized(boardFolder, appDataFolder);
+    return path.join(stateDir, INTERACTION_LOG_FILE);
+  }
+  return await verifyConfinedPath(boardFolder, INTERACTION_LOG_FILE);
+}
+
+interface ScannedInteractionLog {
+  pinnedCardIds: string[];
+  thumbsUpCardIds: Set<string>;
+  lineCount: number;
+  latestFinishedByCard: Map<string, FinishedAnalysisRecord>;
+}
+
+/**
+ * Streams `interaction-log.jsonl` line-by-line (no 16 MiB string cap) to derive pins, thumbs-up, line count,
+ * and latest `analysis-finished` records for shown cards.
+ */
+async function scanInteractionLogFile(
+  filePath: string | undefined,
+  boardFolder: string,
+  shownCardIds?: ReadonlySet<string>,
+): Promise<ScannedInteractionLog> {
+  const pinnedCardIds: string[] = [];
+  const thumbsUpCardIds = new Set<string>();
+  const latestFinishedByCard = new Map<string, FinishedAnalysisRecord>();
+  let lineCount = 0;
+  if (filePath === undefined) {
+    return { pinnedCardIds, thumbsUpCardIds, lineCount, latestFinishedByCard };
+  }
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
-    await rename(targetPath, quarantinedPath);
+    handle = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const stats = await handle.stat();
+    if (!stats.isFile() || stats.nlink !== 1) {
+      return { pinnedCardIds, thumbsUpCardIds, lineCount, latestFinishedByCard };
+    }
+    const stream = createReadStream("", { fd: handle.fd, autoClose: false, encoding: "utf8" });
+    const rl = createInterface({ input: stream, crlfDelay: Infinity });
+    for await (const rawLine of rl) {
+      if (rawLine === "") continue;
+      lineCount++;
+      const interaction = parseJson(rawLine);
+      if (!isJsonObject(interaction) || typeof interaction.action !== "string") {
+        if (shownCardIds === undefined) {
+          console.error(`A line of the interaction log in "${boardFolder}" could not be read: ${rawLine.slice(0, 200)}`);
+        }
+        continue;
+      }
+      if (typeof interaction.cardId === "string" && isValidCardId(interaction.cardId)) {
+        const cardId = interaction.cardId;
+        if (interaction.action === "pin") {
+          const i = pinnedCardIds.indexOf(cardId);
+          if (i !== -1) pinnedCardIds.splice(i, 1);
+          pinnedCardIds.unshift(cardId);
+        } else if (interaction.action === "unpin" || interaction.action === "send-to-end" || interaction.action === "thumbs-down") {
+          const i = pinnedCardIds.indexOf(cardId);
+          if (i !== -1) pinnedCardIds.splice(i, 1);
+          if (interaction.action === "thumbs-down") thumbsUpCardIds.delete(cardId);
+        } else if (interaction.action === "thumbs-up") {
+          thumbsUpCardIds.add(cardId);
+        } else if (interaction.action === "un-thumbs-up") {
+          thumbsUpCardIds.delete(cardId);
+        } else if (
+          interaction.action === "analysis-finished" &&
+          typeof interaction.resultFile === "string" &&
+          (shownCardIds === undefined || shownCardIds.has(cardId)) &&
+          isCleanRelativePathInside(interaction.resultFile, [WORK_FOLDER, "analyses", cardId])
+        ) {
+          latestFinishedByCard.set(cardId, {
+            cardId,
+            resultFile: interaction.resultFile,
+            lineNumber: lineCount,
+            time: typeof interaction.time === "string" ? interaction.time : "",
+          });
+        }
+      }
+    }
   } catch (error) {
-    if (hasErrorCode(error, "EXDEV", "ENOENT")) return undefined;
-    throw error;
+    if (!isMissingFileError(error)) {
+      console.error(`Reading interaction log "${filePath}" failed:`, error);
+    }
+  } finally {
+    await handle?.close().catch(() => {});
   }
-  // Post-rename inode verification: if a concurrent symlink swap on an ancestor made rename() move an
-  // outside folder into quarantine, restore it immediately and NEVER delete it.
-  const movedStats = await lstat(quarantinedPath).catch(() => undefined);
-  if (
-    movedStats === undefined ||
-    movedStats.isSymbolicLink() ||
-    !movedStats.isDirectory() ||
-    movedStats.dev !== expectedDev ||
-    movedStats.ino !== expectedIno
-  ) {
-    await rename(quarantinedPath, targetPath).catch(() => {});
-    throw new NotARealFolder(`"${targetPath}" changed identity during quarantine move; deletion aborted.`);
-  }
-  return quarantinedPath;
+  return { pinnedCardIds, thumbsUpCardIds, lineCount, latestFinishedByCard };
 }
 
-async function makeTreeWritableForRemoval(dirPath: string): Promise<void> {
-  await chmod(dirPath, 0o700).catch(() => {});
-  for (const entry of await readdir(dirPath, { withFileTypes: true }).catch(() => [])) {
-    if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
-    await makeTreeWritableForRemoval(path.join(dirPath, entry.name));
-  }
-}
-
-async function removeQuarantinedTree(quarantinedPath: string): Promise<void> {
+/**
+ * Atomically stream-copies a verified single-link regular file into `destDir/destFileName` without loading
+ * the file into memory (works for >16 MiB interaction logs).
+ */
+async function copyFileAtomicConfined(
+  srcPath: string,
+  destDir: string,
+  destFileName: string,
+  mode = 0o644,
+): Promise<void> {
+  const realDestDir = await realpath(destDir);
+  const tmpPath = path.join(realDestDir, `${destFileName}.${process.pid}.${randomBytes(6).toString("hex")}.app-tmp`);
+  let srcHandle: Awaited<ReturnType<typeof open>> | undefined;
+  let dstHandle: Awaited<ReturnType<typeof open>> | undefined;
   try {
-    await rm(quarantinedPath, { recursive: true, force: true });
-  } catch {
-    await makeTreeWritableForRemoval(quarantinedPath);
-    await rm(quarantinedPath, { recursive: true, force: true }).catch(() => {});
+    srcHandle = await open(srcPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const srcStats = await srcHandle.stat();
+    if (!srcStats.isFile() || srcStats.nlink !== 1) {
+      throw new NotARealFolder(`"${srcPath}" is not a regular single-link file.`);
+    }
+    dstHandle = await open(tmpPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, mode);
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+    for (;;) {
+      const { bytesRead } = await srcHandle.read(chunk, 0, chunk.length, null);
+      if (bytesRead === 0) break;
+      await dstHandle.write(chunk, 0, bytesRead);
+    }
+    await dstHandle.close();
+    dstHandle = undefined;
+    await srcHandle.close();
+    srcHandle = undefined;
+    if ((await realpath(destDir)) !== realDestDir) {
+      throw new NotARealFolder(`"${destDir}" changed while copying "${destFileName}".`);
+    }
+    await rename(tmpPath, path.join(realDestDir, destFileName));
+  } catch (error) {
+    await srcHandle?.close().catch(() => {});
+    await dstHandle?.close().catch(() => {});
+    await unlink(tmpPath).catch(() => {});
+    throw error;
   }
 }
 

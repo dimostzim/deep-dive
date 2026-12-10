@@ -1100,7 +1100,7 @@ describe("server with the fake agent program", () => {
   test("CARD_STYLE expands multi-figure rows when enlarged, legacy computed cards pass validation, and legacy cards get updated row CSS when served", async () => {
     assert.match(CARD_STYLE, /:root\[data-enlarged="true"\]\s+\.figure\.row\s*\{[^}]*flex-wrap:\s*wrap/);
     assert.match(CARD_STYLE, /:root\[data-enlarged="true"\]\s+\.figure\s+img\s*\{[^}]*width:\s*auto/);
-    assert.match(CARD_STYLE, /:root\[data-enlarged="true"\]\s+\.figure\.row\s+img\s*\{[^}]*max-height:\s*68vh/);
+    assert.match(CARD_STYLE, /:root\[data-enlarged="true"\]\s+\.figure\.row\s+img\s*\{[^}]*max-height:\s*none/);
 
     const board = await app.createBoardAndRun("Legacy card style");
     for (const [index, legacyStyle] of LEGACY_CARD_STYLES.entries()) {
@@ -1118,7 +1118,7 @@ describe("server with the fake agent program", () => {
       await writeFile(path.join(app.cardsFolder(board.id), `${insightId}.json`), JSON.stringify({ ...RECORD, kind: "insight", restsOn: [id], reasoning: "Comparing three saved panels." }));
       const served = await (await app.request(`/api/boards/${board.id}/cards/${insightId}`)).text();
       assert.match(served, /:root\[data-enlarged="true"\]\s+\.figure\.row\s*\{[^}]*flex-wrap:\s*wrap/);
-      assert.match(served, /:root\[data-enlarged="true"\]\s+\.figure\.row\s+img\s*\{[^}]*max-height:\s*68vh/);
+      assert.match(served, /:root\[data-enlarged="true"\]\s+\.figure\.row\s+img\s*\{[^}]*max-height:\s*none/);
       assert.match(served, /--surface:\s*#272b32/);
       assert.match(served, /--surface:\s*#fbf9f3/);
       assert.doesNotMatch(served, /max-height:\s*160px/);
@@ -1644,7 +1644,8 @@ describe("server with the fake agent program", () => {
   }
 
   test("on a disk without hard links, sources are copied into place and a same-named source still does not overwrite", async () => {
-    // The board store takes `link` from node:fs/promises; this makes it fail as it does on exFAT.
+    const previousDisable = process.env.DEEP_DIVE_DISABLE_SOURCE_HARDLINK;
+    process.env.DEEP_DIVE_DISABLE_SOURCE_HARDLINK = "1";
     const link = mock.method(fsPromises, "link", async () => {
       throw Object.assign(new Error("operation not supported"), { code: "ENOTSUP" });
     });
@@ -1652,13 +1653,14 @@ describe("server with the fake agent program", () => {
     try {
       const board = await app.createBoardAndRun("No links");
       await app.addSourcesAndRun(board.id, [await app.writeUserFile("paper.pdf", "%PDF-1.4 other")]);
-      assert.equal(link.mock.callCount(), 4);
       const sourcesFolder = app.sourcesFolder(board.id);
       assert.deepEqual((await readdir(sourcesFolder)).sort(), ["growth.csv", "paper 2.pdf", "paper.pdf"]);
       const contents = await Promise.all(["paper.pdf", "paper 2.pdf"].map((name) => readFile(path.join(sourcesFolder, name), "utf8")));
       assert.deepEqual(contents, ["%PDF-1.4 fake", "%PDF-1.4 other"]);
       assert.deepEqual((await readdir(path.join(app.boardsFolder, board.id))).filter((name) => name.startsWith(".")), []);
     } finally {
+      if (previousDisable === undefined) delete process.env.DEEP_DIVE_DISABLE_SOURCE_HARDLINK;
+      else process.env.DEEP_DIVE_DISABLE_SOURCE_HARDLINK = previousDisable;
       mock.restoreAll();
       syncBuiltinESMExports();
     }

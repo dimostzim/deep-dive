@@ -2,6 +2,7 @@
 
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { HtmlRenderer as CommonMarkHtmlRenderer, Parser as CommonMarkParser } from "commonmark";
 import { chmod, link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -1578,5 +1579,81 @@ assert not page_errors, f"Page errors: {page_errors}"
   test("makeExportSlug normalizes diacritics, punctuation, and empty titles safely", () => {
     assert.equal(makeExportSlug("Bacterial Growth — Café Study!"), "bacterial-growth-cafe-study");
     assert.equal(makeExportSlug("   !!!   "), "deep-dive-export");
+  });
+
+  test("blocks CommonMark narrative bypasses (multi-line code spans, angle-bracket smuggling, blockquote/list/multi-line/escaped ref defs) and refuses hidden .git sources", async () => {
+    const boardFolder = path.join(boardsFolder, boardId);
+    const initialBoard = (await (await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}`)).json()) as BoardReport;
+    await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/cards/${encodeURIComponent(initialBoard.cards[0]!.id)}/actions`, {
+      method: "POST",
+      body: JSON.stringify({ action: "pin" }),
+    });
+    const boardBefore = (await (await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}`)).json()) as BoardReport;
+
+    const payloads = [
+      "`x\n\n<img src=x onerror=alert(1)>\n\n`",
+      "[safe](<https://example.com/)[pwnA](javascript:alert(1))>)",
+      "> [refB]: javascript:alert(2)\n>\n> Payload B: [pwnB][refB]",
+      "- [refL]: javascript:alert(5)\n\nPayload L: [pwnL][refL]",
+      "[ref\nC]: javascript:alert(3)\n\nPayload C: [pwnC][ref C]",
+      "[ref\\]D]: javascript:alert(4)\n\nPayload D: [pwnD][ref\\]D]",
+    ].join("\n\n");
+
+    const exportDest = await mkdtemp(path.join(rootDir, "export-cm-"));
+    const exported = await exportPinnedCards({
+      boardId,
+      boardFolder,
+      boardsFolder,
+      boardReport: boardBefore,
+      appDataFolder: dataFolder,
+      request: { destinationFolder: exportDest, title: "CommonMark Safety", initGit: false, synthesizeReport: true },
+      synthesizeNarrative: async () => ({ ok: true, markdown: payloads }),
+    });
+    const reportMd = await readFile(exported.reportPath, "utf8");
+    const renderedHtml = new CommonMarkHtmlRenderer().render(new CommonMarkParser().parse(reportMd));
+    const narrativeHtml = renderedHtml.slice(
+      renderedHtml.indexOf("<h2>Synthesized Narrative</h2>"),
+      renderedHtml.indexOf("<h2>Provenance Appendix: Pinned Cards</h2>"),
+    );
+    assert.doesNotMatch(narrativeHtml, /<img\b|<script\b|<[^>]+onerror\s*=/i, `narrative HTML leaked active tag/handler: ${narrativeHtml}`);
+    assert.doesNotMatch(renderedHtml, /<script\b|<[^>]+onerror\s*=/i, `rendered HTML leaked active script/handler: ${renderedHtml}`);
+    assert.doesNotMatch(renderedHtml, /href=["']\s*javascript:/i, `rendered HTML leaked javascript: href: ${renderedHtml}`);
+
+    // Hidden dot-prefixed source name (e.g. .git) must be refused by export even if present in sources/.
+    await writeFile(path.join(boardFolder, SOURCES_FOLDER, ".git"), "gitdir: ../work/evil\n");
+    const dotCardId = "dot-source-card";
+    await writeFile(
+      path.join(boardFolder, CARDS_FOLDER, `${dotCardId}.html`),
+      `<!doctype html><html><head><meta name="card-width" content="1"><style>${CARD_STYLE}</style></head><body><div class="figure"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 180" width="300" height="180"><rect width="300" height="180" fill="#ffffff"/></svg></div><h1>Dot</h1><p>Test.</p></body></html>`,
+    );
+    await writeFile(
+      path.join(boardFolder, CARDS_FOLDER, `${dotCardId}.json`),
+      JSON.stringify({
+        kind: "computed",
+        code: "print(1)\n",
+        inputFiles: [".git"],
+        packageVersions: { python: "3.12.7" },
+        agentProgram: "fake",
+        model: "m",
+        date: "2026-12-10",
+        followUpQuestion: "Q?",
+      }),
+    );
+    const badBoard: BoardReport = {
+      ...boardBefore,
+      cards: [{ ...boardBefore.cards[0]!, id: dotCardId, pinned: true }],
+    };
+    const dotDest = await mkdtemp(path.join(rootDir, "export-dot-"));
+    await assert.rejects(
+      exportPinnedCards({
+        boardId,
+        boardFolder,
+        boardsFolder,
+        boardReport: badBoard,
+        appDataFolder: dataFolder,
+        request: { destinationFolder: dotDest, title: "Dot Refusal", initGit: false },
+      }),
+      InvalidExportRequest,
+    );
   });
 });

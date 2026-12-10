@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { link, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, test } from "node:test";
@@ -784,5 +784,74 @@ describe("security, confinement, and targeted-run concurrency hardening", () => 
     });
     assert.equal(dismissRes.status, 200);
     assert.equal(((await dismissRes.json()) as BoardReport).lastExport ?? null, null);
+
+    // Async export pre-flight refuses destination inside boardsFolder synchronously with 400 (not 202).
+    const badAsyncRes = await fetch(new URL(`/api/boards/${encodeURIComponent(created.id)}/export-pinned`, ctx.server.url), {
+      method: "POST",
+      headers: ctx.server.authHeaders,
+      body: JSON.stringify({ destinationFolder: ctx.boardsFolder, initGit: false, async: true }),
+    });
+    assert.equal(badAsyncRes.status, 400);
+
+    // Unregistered openRunLog without a confined board folder refuses to create any file on disk.
+    const unregLog = path.join(ctx.root, "unregistered-run-log.jsonl");
+    const nullStream = openRunLog(unregLog);
+    nullStream.write("should not be written\n");
+    nullStream.end();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(await stat(unregLog).then(() => true, () => false), false, "unregistered openRunLog must not create a file");
+  });
+
+  test("crossing 16 MiB interaction log preserves board mirror on syncMirrorsBeforeRun and survives board rename even without stateId", async () => {
+    const fake = new FakeAgentProgram([makeInsightCard("card-a", "Card A")]);
+    const ctx = await createTestServer([fake]);
+    cleanups.push(() => ctx.cleanup());
+
+    const createRes = await fetch(new URL("/api/boards", ctx.server.url), {
+      method: "POST",
+      headers: ctx.server.authHeaders,
+      body: JSON.stringify({ name: "Big Log & Rename", sourcePaths: [ctx.sourceFile], interestLine: "" }),
+    });
+    const created = (await createRes.json()) as BoardReport;
+    await ctx.waitForIdle(created.id);
+
+    await fetch(new URL(`/api/boards/${encodeURIComponent(created.id)}/cards/card-a/actions`, ctx.server.url), {
+      method: "POST",
+      headers: ctx.server.authHeaders,
+      body: JSON.stringify({ action: "pin" }),
+    });
+
+    // Pad private interaction-log.jsonl past 16 MiB and trigger a board update (which runs syncMirrorsBeforeRun).
+    const boardStateRoot = path.join(ctx.dataFolder, "board-state");
+    const stateDir = path.join(
+      boardStateRoot,
+      (await readdir(boardStateRoot)).find((name) => !name.endsWith(".json") && !name.endsWith(".bak"))!,
+    );
+    const padLine = JSON.stringify({ time: "2026-12-10T00:00:00Z", action: "prompt", text: "x".repeat(950_000) }) + "\n";
+    await writeFile(path.join(stateDir, INTERACTION_LOG_FILE), padLine.repeat(18));
+
+    const runRes = await fetch(new URL(`/api/boards/${encodeURIComponent(created.id)}/run`, ctx.server.url), {
+      method: "POST",
+      headers: ctx.server.authHeaders,
+    });
+    assert.equal(runRes.status, 201);
+    await ctx.waitForIdle(created.id);
+
+    const mirrorStats = await stat(path.join(ctx.boardsFolder, created.id, INTERACTION_LOG_FILE));
+    assert.ok(mirrorStats.size > 16 * 1024 * 1024, `board mirror interaction-log.jsonl was wiped to ${mirrorStats.size} bytes`);
+
+    // Strip stateId from board.json and rename the board folder; (dev, ino) index must still recover private state!
+    const oldFolder = path.join(ctx.boardsFolder, created.id);
+    const renamedId = "Big Log Renamed";
+    const newFolder = path.join(ctx.boardsFolder, renamedId);
+    const boardJson = JSON.parse(await readFile(path.join(oldFolder, "board.json"), "utf8")) as Record<string, unknown>;
+    delete boardJson.stateId;
+    await writeFile(path.join(oldFolder, "board.json"), JSON.stringify(boardJson, null, 2) + "\n");
+    await rename(oldFolder, newFolder);
+
+    const afterRename = (await (
+      await fetch(new URL(`/api/boards/${encodeURIComponent(renamedId)}`, ctx.server.url), { headers: ctx.server.authHeaders })
+    ).json()) as BoardReport;
+    assert.equal(afterRename.cards.find((c) => c.id === "card-a")?.pinned, true, "pin must survive rename even if stateId was stripped");
   });
 });
