@@ -16,7 +16,10 @@ import type {
   ExportPinnedRequest,
   ExportPinnedResponse,
   PromptRequest,
+  RemakeCardRequest,
+  SendToEndRequest,
   Settings,
+  ThumbsDownRequest,
 } from "../shared/api.ts";
 
 async function requestJson<T>(urlPath: string, init: RequestInit = {}): Promise<T> {
@@ -94,6 +97,12 @@ export const startRun = (boardId: string) => requestJson<BoardReport>(`${boardPa
 export const stopRun = (boardId: string) => requestJson<BoardReport>(`${boardPath(boardId)}/run`, { method: "DELETE" });
 export const sendCardAction = (boardId: string, cardId: string, action: CardAction) =>
   requestJson<BoardReport>(`${cardPath(boardId, cardId)}/actions`, { method: "POST", body: JSON.stringify({ action }) });
+export const thumbsDownCard = (boardId: string, cardId: string, request?: ThumbsDownRequest) =>
+  requestJson<BoardReport>(`${cardPath(boardId, cardId)}/thumbs-down`, { method: "POST", body: JSON.stringify(request ?? {}) });
+export const sendCardToEnd = (boardId: string, cardId: string, request?: SendToEndRequest) =>
+  requestJson<BoardReport>(`${cardPath(boardId, cardId)}/send-to-end`, { method: "POST", body: JSON.stringify(request ?? {}) });
+export const remakeCard = (boardId: string, cardId: string, request: RemakeCardRequest) =>
+  requestJson<BoardReport>(`${cardPath(boardId, cardId)}/remake`, { method: "POST", body: JSON.stringify(request) });
 export const readCardRecord = (boardId: string, cardId: string) => requestJson<CardRecordReport>(`${cardPath(boardId, cardId)}/record`);
 export const openSourcePage = (boardId: string, cardId: string) =>
   requestJson<void>(`${cardPath(boardId, cardId)}/source-page`, { method: "POST" });

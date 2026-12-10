@@ -13,7 +13,9 @@ import {
   readFinishedAnalyses,
   readLastFinishedRun,
   readPrompts,
+  readRemakeRequests,
   readRemovedCardIds,
+  readThumbsDownReasons,
   readUserCardIds,
   SOURCES_FOLDER,
   UNREAD_SOURCES_FILE,
@@ -58,6 +60,8 @@ export class FakeAgentProgram implements AgentProgram {
   analysisCards: Record<string, FakeCard | null>;
   /** Optional custom Markdown (or callback) used when an export requests narrative report synthesis. */
   synthesizeExportReport?: (request: RunRequest) => Promise<string | undefined>;
+  /** Replacement cards written when a `remake-card` request targets the keyed card id. */
+  remakeCards: Record<string, FakeCard[]> = {};
   readonly pause: FakePause;
 
   /** `name`: another name lets a test have two agent programs. */
@@ -86,7 +90,7 @@ export class FakeAgentProgram implements AgentProgram {
    * run at once, also during a pause.
    */
   startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
-    const { cards, unreadSources, cardsBroughtBack, failedAnalyses, analysisCards } = this;
+    const { cards, unreadSources, cardsBroughtBack, failedAnalyses, analysisCards, remakeCards } = this;
     const explicitOrder = this.cardOrder;
     let stopped = false;
     let endPause = () => {};
@@ -107,14 +111,16 @@ export class FakeAgentProgram implements AgentProgram {
         await writeConfinedFile(request.boardFolder, [WORK_FOLDER], EXPORT_REPORT_FILE, markdown);
         return;
       }
-      await rewriteInterestProfile(request.boardFolder, reportProgress);
+      const earlierLines = (await readLastFinishedRun(request.boardFolder))?.interactionLogLines ?? 0;
+      const upToLine = request.interactionLogLines;
+      await rewriteInterestProfile(request.boardFolder, earlierLines, upToLine, reportProgress);
       if (unreadSources.length > 0) {
         await writeFile(path.join(request.boardFolder, UNREAD_SOURCES_FILE), JSON.stringify(unreadSources, null, 2) + "\n");
       }
-      const earlierLines = (await readLastFinishedRun(request.boardFolder))?.interactionLogLines ?? 0;
-      const upToLine = request.interactionLogLines;
       const allFinished = await readFinishedAnalyses(request.boardFolder, 0, upToLine);
       const newFinished = await readFinishedAnalyses(request.boardFolder, earlierLines, upToLine);
+      const allRemakes = await readRemakeRequests(request.boardFolder, 0, upToLine);
+      const newRemakes = await readRemakeRequests(request.boardFolder, earlierLines, upToLine);
       const removedCardIds = new Set(await readRemovedCardIds(request.boardFolder));
 
       const newReplacements = new Map<string, FakeCard>();
@@ -133,28 +139,93 @@ export class FakeAgentProgram implements AgentProgram {
         if (card !== undefined) newReplacements.set(cardId, card);
       }
 
+      const latestRemakeFeedback = new Map<string, string>();
+      for (const { cardId, feedback } of newRemakes) {
+        if (!isValidCardId(cardId) || removedCardIds.has(cardId)) continue;
+        latestRemakeFeedback.set(cardId, feedback);
+      }
+      const remakeReplacements = new Map<string, FakeCard[]>();
+      const remadeOriginalsToRemove = new Set<string>();
+      for (const [cardId, feedback] of latestRemakeFeedback) {
+        if (newReplacements.has(cardId)) continue;
+        const existingHtmlPath = await verifyConfinedPath(request.boardFolder, `${CARDS_FOLDER}/${cardId}.html`, [CARDS_FOLDER]);
+        const existingJsonPath = await verifyConfinedPath(request.boardFolder, `${CARDS_FOLDER}/${cardId}.json`, [CARDS_FOLDER]);
+        if (existingHtmlPath === undefined || existingJsonPath === undefined) continue;
+        let replacementList: FakeCard[];
+        if (Object.prototype.hasOwnProperty.call(remakeCards, cardId)) {
+          replacementList = remakeCards[cardId] ?? [];
+        } else {
+          replacementList = await buildFallbackRemakeCards(
+            request.boardFolder,
+            cardId,
+            existingHtmlPath,
+            existingJsonPath,
+            feedback,
+            this.name,
+            request.model,
+          );
+        }
+        if (replacementList.length === 0) continue;
+        remakeReplacements.set(cardId, replacementList);
+        if (!replacementList.some((replacement) => replacement.id === cardId)) {
+          remadeOriginalsToRemove.add(cardId);
+        }
+      }
+
+      const cardFileExists = async (candidateId: string): Promise<boolean> => {
+        if (!isValidCardId(candidateId)) return false;
+        const verified = await verifyConfinedPath(request.boardFolder, `${CARDS_FOLDER}/${candidateId}.html`, [CARDS_FOLDER]);
+        if (verified === undefined) return false;
+        return stat(verified).then(
+          (stats) => stats.isFile(),
+          () => false,
+        );
+      };
+
       const previousReplacements = new Map<string, string>();
       for (const { cardId } of allFinished) {
         if (newReplacements.has(cardId) || previousReplacements.has(cardId) || !isValidCardId(cardId)) continue;
         const configured = analysisCards[cardId];
         if (configured === null) continue;
         const replacementId = configured?.id ?? `${cardId}-result`;
-        if (!isValidCardId(replacementId)) continue;
-        const verifiedReplacement = await verifyConfinedPath(request.boardFolder, `${CARDS_FOLDER}/${replacementId}.html`, [CARDS_FOLDER]);
-        const exists =
-          verifiedReplacement !== undefined &&
-          (await stat(verifiedReplacement).then(
-            (stats) => stats.isFile(),
-            () => false,
-          ));
-        if (exists) previousReplacements.set(cardId, replacementId);
+        if (await cardFileExists(replacementId)) previousReplacements.set(cardId, replacementId);
+      }
+
+      const previousRemakes = new Map<string, string[]>();
+      for (const { cardId } of allRemakes) {
+        if (newReplacements.has(cardId) || remakeReplacements.has(cardId) || previousRemakes.has(cardId) || !isValidCardId(cardId)) {
+          continue;
+        }
+        const existingIds: string[] = [];
+        if (Object.prototype.hasOwnProperty.call(remakeCards, cardId)) {
+          for (const configured of remakeCards[cardId] ?? []) {
+            if (await cardFileExists(configured.id)) existingIds.push(configured.id);
+          }
+        } else {
+          const splitCandidates = [`${cardId}-part-1`, `${cardId}-part-2`];
+          const existingSplits: string[] = [];
+          for (const splitId of splitCandidates) {
+            if (await cardFileExists(splitId)) existingSplits.push(splitId);
+          }
+          if (existingSplits.length > 0 && !(await cardFileExists(cardId))) {
+            existingIds.push(...existingSplits);
+          } else if (await cardFileExists(cardId)) {
+            existingIds.push(cardId);
+          }
+        }
+        if (existingIds.length > 0) previousRemakes.set(cardId, existingIds);
       }
 
       const allCards: FakeCard[] = [];
       const derivedOrder: string[] = [];
       const placedReplacements = new Set<string>();
+      const placedRemakes = new Set<string>();
       const suggestionByReplacementId = new Map<string, string>();
       for (const [suggestionId, replacement] of newReplacements) suggestionByReplacementId.set(replacement.id, suggestionId);
+      const remakeReplacementIds = new Set<string>();
+      for (const replacementList of remakeReplacements.values()) {
+        for (const replacement of replacementList) remakeReplacementIds.add(replacement.id);
+      }
 
       for (const card of cards) {
         const replacement = newReplacements.get(card.id);
@@ -164,12 +235,37 @@ export class FakeAgentProgram implements AgentProgram {
           placedReplacements.add(card.id);
           continue;
         }
+        const remade = remakeReplacements.get(card.id);
+        if (remade !== undefined) {
+          for (const remadeCard of remade) {
+            allCards.push(remadeCard);
+            derivedOrder.push(remadeCard.id);
+          }
+          placedRemakes.add(card.id);
+          continue;
+        }
         const previousReplacementId = previousReplacements.get(card.id);
         if (previousReplacementId !== undefined) {
           derivedOrder.push(previousReplacementId);
           continue;
         }
-        if (suggestionByReplacementId.has(card.id)) continue;
+        const previousRemadeIds = previousRemakes.get(card.id);
+        if (previousRemadeIds !== undefined) {
+          for (const remadeId of previousRemadeIds) {
+            const chained = remakeReplacements.get(remadeId);
+            if (chained !== undefined) {
+              for (const chainedCard of chained) {
+                allCards.push(chainedCard);
+                derivedOrder.push(chainedCard.id);
+              }
+              placedRemakes.add(remadeId);
+            } else if (!remadeOriginalsToRemove.has(remadeId)) {
+              derivedOrder.push(remadeId);
+            }
+          }
+          continue;
+        }
+        if (suggestionByReplacementId.has(card.id) || remakeReplacementIds.has(card.id)) continue;
         allCards.push(card);
         derivedOrder.push(card.id);
       }
@@ -179,8 +275,12 @@ export class FakeAgentProgram implements AgentProgram {
         if (placedReplacements.has(suggestionId)) continue;
         extraReplacements.push(replacement);
       }
+      for (const [originalId, remade] of remakeReplacements) {
+        if (placedRemakes.has(originalId)) continue;
+        for (const remadeCard of remade) extraReplacements.push(remadeCard);
+      }
       const cardsToWrite = [...extraReplacements, ...allCards];
-      const order = explicitOrder ?? [...extraReplacements.map((card) => card.id), ...derivedOrder];
+      const order = explicitOrder ?? [...new Set([...extraReplacements.map((card) => card.id), ...derivedOrder])];
 
       for (const card of cardsToWrite) {
         reportProgress(`Writing card ${card.id}`);
@@ -198,6 +298,12 @@ export class FakeAgentProgram implements AgentProgram {
           if (verifiedJson !== undefined) await unlink(verifiedJson).catch(() => {});
         }
         if (!(await pauseUntilStopped())) return;
+      }
+      for (const originalId of remadeOriginalsToRemove) {
+        const verifiedHtml = await verifyConfinedPath(request.boardFolder, `${CARDS_FOLDER}/${originalId}.html`, [CARDS_FOLDER]);
+        if (verifiedHtml !== undefined) await unlink(verifiedHtml).catch(() => {});
+        const verifiedJson = await verifyConfinedPath(request.boardFolder, `${CARDS_FOLDER}/${originalId}.json`, [CARDS_FOLDER]);
+        if (verifiedJson !== undefined) await unlink(verifiedJson).catch(() => {});
       }
       if (cardsBroughtBack.length > 0) {
         await bringBackCards(request.boardFolder, cardsBroughtBack);
@@ -284,7 +390,12 @@ async function readExistingCardOrder(boardFolder: string): Promise<string[]> {
   }
 }
 
-async function rewriteInterestProfile(boardFolder: string, reportProgress: (message: string) => void): Promise<void> {
+async function rewriteInterestProfile(
+  boardFolder: string,
+  earlierLines: number,
+  upToLine: number | undefined,
+  reportProgress: (message: string) => void,
+): Promise<void> {
   const profilePath = path.join(boardFolder, INTEREST_PROFILE_FILE);
   // A missing interest profile is empty, as the board store reads it.
   const profile = await readFile(profilePath, "utf8").catch((error: NodeJS.ErrnoException) => {
@@ -293,11 +404,84 @@ async function rewriteInterestProfile(boardFolder: string, reportProgress: (mess
   });
   const lines = new Set(profile.split("\n"));
   const promptLines = (await readPrompts(boardFolder)).map(({ text, cardId }) => (cardId === undefined ? text : `${text} (about card ${cardId})`));
-  const newPrompts = [...new Set(promptLines)].filter((prompt) => !lines.has(prompt));
-  if (newPrompts.length === 0) return;
+  const thumbsDownLines = (await readThumbsDownReasons(boardFolder, earlierLines, upToLine)).map(({ reason }) => `Leave out: ${reason}`);
+  const newLines = [...new Set([...promptLines, ...thumbsDownLines])].filter((line) => !lines.has(line));
+  if (newLines.length === 0) return;
   reportProgress("Rewriting the interest profile");
   const lineBreak = profile === "" || profile.endsWith("\n") ? "" : "\n";
-  await writeFile(profilePath, profile + lineBreak + newPrompts.map((prompt) => prompt + "\n").join(""));
+  await writeFile(profilePath, profile + lineBreak + newLines.map((line) => line + "\n").join(""));
+}
+
+/** Synthesizes valid remade (or split) card(s) from an existing card on disk when no fixed `remakeCards` override was configured. */
+async function buildFallbackRemakeCards(
+  boardFolder: string,
+  cardId: string,
+  htmlPath: string,
+  jsonPath: string,
+  feedback: string,
+  agentProgram: string,
+  model: string,
+): Promise<FakeCard[]> {
+  const originalHtml = await readFile(htmlPath, "utf8").catch(() => undefined);
+  const originalRecordText = await readFile(jsonPath, "utf8").catch(() => undefined);
+  if (originalHtml === undefined || originalRecordText === undefined) return [];
+  let parsedRecord: CardRecord;
+  try {
+    parsedRecord = JSON.parse(originalRecordText) as CardRecord;
+  } catch {
+    return [];
+  }
+  const escapeHtml = (text: string) => text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+  const updateParagraph = (html: string, summary: string, headingSuffix?: string): string => {
+    let next = html;
+    if (headingSuffix !== undefined) {
+      next = next.replace(/<h1>([\s\S]*?)<\/h1>/i, (_, inner: string) => `<h1>${inner} (${escapeHtml(headingSuffix)})</h1>`);
+    }
+    if (/<p>[\s\S]*?<\/p>/i.test(next)) {
+      return next.replace(/<p>[\s\S]*?<\/p>/i, `<p>${escapeHtml(summary)}</p>`);
+    }
+    return next.replace(/<\/body>/i, `<p>${escapeHtml(summary)}</p>\n</body>`);
+  };
+  const baseRecord: CardRecord = { ...parsedRecord, agentProgram, model };
+
+  const shouldSplit = /\bsplit\b/i.test(feedback) && !(await isReferencedByInsightCard(boardFolder, cardId));
+  if (shouldSplit) {
+    return [
+      {
+        id: `${cardId}-part-1`,
+        html: updateParagraph(originalHtml, `Remade panel 1: ${feedback}`, "Panel 1"),
+        record: baseRecord,
+      },
+      {
+        id: `${cardId}-part-2`,
+        html: updateParagraph(originalHtml, `Remade panel 2: ${feedback}`, "Panel 2"),
+        record: baseRecord,
+      },
+    ];
+  }
+  return [
+    {
+      id: cardId,
+      html: updateParagraph(originalHtml, `Remade: ${feedback}`),
+      record: baseRecord,
+    },
+  ];
+}
+
+async function isReferencedByInsightCard(boardFolder: string, targetCardId: string): Promise<boolean> {
+  const entries = await readdir(path.join(boardFolder, CARDS_FOLDER)).catch(() => []);
+  for (const name of entries) {
+    if (!name.endsWith(".json") || name === `${targetCardId}.json`) continue;
+    const text = await readFile(path.join(boardFolder, CARDS_FOLDER, name), "utf8").catch(() => undefined);
+    if (text === undefined) continue;
+    try {
+      const record = JSON.parse(text) as { restsOn?: unknown };
+      if (Array.isArray(record.restsOn) && record.restsOn.includes(targetCardId)) return true;
+    } catch {
+      // Ignore malformed records.
+    }
+  }
+  return false;
 }
 
 /** Synthesizes a valid computed card for a finished background analysis when no fixed replacement card was configured. */

@@ -2,23 +2,46 @@ import { Pin, ThumbsDown, ThumbsUp } from "lucide-react";
 import type { CardAction, CardView } from "../shared/api.ts";
 
 /** The thumbs up, thumbs down and pin of one card; dispatches optimistically through BoardView. */
-export function CardActions({ card, onAction }: { card: CardView; onAction: (cardId: string, action: CardAction) => void }) {
+export function CardActions({
+  card,
+  isThumbsDownOpen,
+  onAction,
+  onOpenThumbsDown,
+}: {
+  card: CardView;
+  isThumbsDownOpen: boolean;
+  onAction: (cardId: string, action: CardAction) => void;
+  onOpenThumbsDown: (cardId: string, anchor: HTMLButtonElement) => void;
+}) {
+  // On a sent-to-end card (even if previously thumbed up), one click sends "thumbs-up" to restore it immediately.
+  const thumbsUpAction: CardAction = card.thumbsUp && !card.isDemoted ? "withdraw-thumbs-up" : "thumbs-up";
+  const thumbsUpLabel = card.isDemoted
+    ? "Thumbs up: restore from the end"
+    : card.thumbsUp
+      ? "Withdraw the thumbs up"
+      : "Thumbs up";
+
   return (
     <div className="card-actions">
       <button
         className={card.thumbsUp ? "active" : undefined}
-        onClick={() => onAction(card.id, card.thumbsUp ? "withdraw-thumbs-up" : "thumbs-up")}
-        aria-label={card.thumbsUp ? "Withdraw the thumbs up" : "Thumbs up"}
+        onClick={() => onAction(card.id, thumbsUpAction)}
+        aria-label={thumbsUpLabel}
         aria-pressed={card.thumbsUp}
-        title={card.thumbsUp ? "Withdraw the thumbs up" : "Thumbs up"}
+        title={thumbsUpLabel}
       >
         <ThumbsUp size={14} strokeWidth={1.75} fill={card.thumbsUp ? "currentColor" : "none"} aria-hidden="true" />
       </button>
       <button
-        className="thumbs-down"
-        onClick={() => onAction(card.id, "thumbs-down")}
-        aria-label="Thumbs down: remove the card"
-        title="Thumbs down: remove the card"
+        className={isThumbsDownOpen ? "thumbs-down open" : "thumbs-down"}
+        onClick={(event) => {
+          event.stopPropagation();
+          onOpenThumbsDown(card.id, event.currentTarget);
+        }}
+        aria-label="Thumbs down"
+        aria-haspopup="dialog"
+        aria-expanded={isThumbsDownOpen}
+        title="Thumbs down"
       >
         <ThumbsDown size={14} strokeWidth={1.75} aria-hidden="true" />
       </button>

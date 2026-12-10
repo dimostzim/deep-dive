@@ -115,6 +115,12 @@ export interface CardView {
   thumbsUp: boolean;
   /** Made in the last run. */
   isNew: boolean;
+  /** True when the user sent the card to the end of the board without deleting it. */
+  isDemoted?: boolean;
+  /** 0-based order among shown demoted cards when `isDemoted` is true. */
+  demotedOrder?: number;
+  /** True while a remake request for this card is pending in an active or queued board run. */
+  isRemaking?: boolean;
   /** Present only for a suggestion card. */
   suggestion?: SuggestionCardInfo;
 }
@@ -145,6 +151,18 @@ export type CardAction = (typeof CARD_ACTIONS)[number];
 
 export interface CardActionRequest {
   action: CardAction;
+}
+
+export interface ThumbsDownRequest {
+  reason?: string;
+}
+
+export interface SendToEndRequest {
+  reason?: string;
+}
+
+export interface RemakeCardRequest {
+  feedback: string;
 }
 
 export interface PromptRequest {
@@ -219,7 +237,7 @@ export interface BoardReport {
   run: RunReport | null;
   /** What the last run reported at its end, such as why it failed or which sources it could not read; null when it reported nothing. */
   endOfRunMessage: string | null;
-  /** The cards that are shown: the pinned cards, most recently pinned first, then the others in the card order. */
+  /** The cards that are shown: the pinned cards, most recently pinned first, then the regular cards in the card order, then any sent-to-end cards last. */
   cards: CardView[];
 }
 

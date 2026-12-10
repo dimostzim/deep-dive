@@ -1,0 +1,368 @@
+import { ArrowDownToLine, RefreshCw, Trash2, X } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { createPortal } from "react-dom";
+
+export type ThumbsDownMode = "remove" | "send-to-end" | "remake";
+
+export interface ThumbsDownPopoverProps {
+  cardId: string;
+  anchor: HTMLButtonElement;
+  onRemove: (cardId: string, reason?: string) => Promise<void>;
+  onSendToEnd: (cardId: string, reason?: string) => Promise<void>;
+  onRemake: (cardId: string, feedback: string) => Promise<void>;
+  onClose: (returnFocus: boolean) => void;
+}
+
+interface ModeConfig {
+  id: ThumbsDownMode;
+  label: string;
+  hint: string;
+  chips: readonly string[];
+  placeholder: string;
+  textareaLabel: string;
+  submitLabel: string;
+  submittingLabel: string;
+  requiresText: boolean;
+}
+
+const MODES: readonly ModeConfig[] = [
+  {
+    id: "remove",
+    label: "Remove",
+    hint: "Drop & update memory",
+    chips: ["Not interested in this topic", "Duplicate or redundant"],
+    placeholder: "Optional: what should future runs leave out?",
+    textareaLabel: "Optional reason for removing this card",
+    submitLabel: "Remove card",
+    submittingLabel: "Removing…",
+    requiresText: false,
+  },
+  {
+    id: "send-to-end",
+    label: "Send to end",
+    hint: "Keep at bottom",
+    chips: ["Keep as background context", "Low priority for now"],
+    placeholder: "Optional: note why this card is lower priority",
+    textareaLabel: "Optional note for sending this card to the end",
+    submitLabel: "Send to end",
+    submittingLabel: "Sending…",
+    requiresText: false,
+  },
+  {
+    id: "remake",
+    label: "Remake",
+    hint: "Revise with prompt",
+    chips: ["Too crammed — split into clearer panels", "Fix crop or readability", "Use a clearer plot or angle"],
+    placeholder: "Tell the agent how to remake or split this card…",
+    textareaLabel: "Feedback for remaking this card",
+    submitLabel: "Remake card",
+    submittingLabel: "Remaking…",
+    requiresText: true,
+  },
+];
+
+const VIEWPORT_MARGIN = 12;
+const ANCHOR_GAP = 8;
+const MAX_TEXTAREA_HEIGHT = 120;
+
+/**
+ * Anchored feedback dialog opened from a card's Thumbs down button. Rendered in a body portal
+ * with viewport-clamped fixed positioning so card/modal `overflow: hidden` never clips it and
+ * card iframes never reload.
+ */
+export function ThumbsDownPopover({ cardId, anchor, onRemove, onSendToEnd, onRemake, onClose }: ThumbsDownPopoverProps) {
+  const [mode, setMode] = useState<ThumbsDownMode>("remove");
+  const [notes, setNotes] = useState<Record<ThumbsDownMode, string>>({
+    remove: "",
+    "send-to-end": "",
+    remake: "",
+  });
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string>();
+  const [position, setPosition] = useState<{ top: number; left: number }>({ top: VIEWPORT_MARGIN, left: VIEWPORT_MARGIN });
+  const popoverRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const modeButtonRefs = useRef<Partial<Record<ThumbsDownMode, HTMLButtonElement | null>>>({});
+  const isSubmittingRef = useRef(false);
+  const isMountedRef = useRef(true);
+
+  const activeConfig = MODES.find((item) => item.id === mode)!;
+  const activeText = notes[mode];
+  const canSubmit = !isSubmitting && (!activeConfig.requiresText || activeText.trim() !== "");
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  const updatePosition = useCallback(() => {
+    const popover = popoverRef.current;
+    if (popover === null) return;
+    const anchorRect = anchor.getBoundingClientRect();
+    const popoverRect = popover.getBoundingClientRect();
+    const width = popoverRect.width || 340;
+    const height = popoverRect.height || 240;
+
+    const maxLeft = Math.max(VIEWPORT_MARGIN, window.innerWidth - width - VIEWPORT_MARGIN);
+    const preferredLeft = anchorRect.right - width;
+    const left = Math.min(Math.max(VIEWPORT_MARGIN, preferredLeft), maxLeft);
+
+    const belowTop = anchorRect.bottom + ANCHOR_GAP;
+    const aboveTop = anchorRect.top - height - ANCHOR_GAP;
+    const maxTop = Math.max(VIEWPORT_MARGIN, window.innerHeight - height - VIEWPORT_MARGIN);
+    const preferredTop =
+      belowTop + height <= window.innerHeight - VIEWPORT_MARGIN
+        ? belowTop
+        : aboveTop >= VIEWPORT_MARGIN
+          ? aboveTop
+          : belowTop;
+    const top = Math.min(Math.max(VIEWPORT_MARGIN, preferredTop), maxTop);
+    setPosition((current) => (current.top === top && current.left === left ? current : { top, left }));
+  }, [anchor]);
+
+  const resizeTextarea = useCallback(() => {
+    const element = textareaRef.current;
+    if (element === null) return;
+    element.style.height = "auto";
+    const nextHeight = Math.min(element.scrollHeight, MAX_TEXTAREA_HEIGHT);
+    element.style.height = `${nextHeight}px`;
+    element.style.overflowY = element.scrollHeight > MAX_TEXTAREA_HEIGHT ? "auto" : "hidden";
+  }, []);
+
+  useLayoutEffect(() => {
+    resizeTextarea();
+    updatePosition();
+  }, [activeText, mode, submitError, resizeTextarea, updatePosition]);
+
+  useEffect(() => {
+    const popover = popoverRef.current;
+    if (popover === null) return;
+    const observer = new ResizeObserver(updatePosition);
+    observer.observe(popover);
+    window.addEventListener("resize", updatePosition);
+    window.addEventListener("scroll", updatePosition, true);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", updatePosition);
+      window.removeEventListener("scroll", updatePosition, true);
+    };
+  }, [updatePosition]);
+
+  // Focus the initial active mode option on open so keyboard users can switch modes or press Escape immediately.
+  useEffect(() => {
+    modeButtonRefs.current.remove?.focus({ preventScroll: true });
+  }, []);
+
+  // Capture Escape before BoardView's enlarged-card Escape listener so closing the popover leaves an enlarged card open.
+  useEffect(() => {
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!isSubmittingRef.current) onClose(true);
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [onClose]);
+
+  function selectMode(nextMode: ThumbsDownMode) {
+    if (isSubmittingRef.current) return;
+    setSubmitError(undefined);
+    setMode(nextMode);
+    if (nextMode === "remake") {
+      queueMicrotask(() => textareaRef.current?.focus({ preventScroll: true }));
+    }
+  }
+
+  function handleModeKeyDown(event: KeyboardEvent<HTMLButtonElement>, index: number) {
+    if (isSubmittingRef.current) return;
+    if (event.key !== "ArrowRight" && event.key !== "ArrowLeft" && event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    event.preventDefault();
+    const delta = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 : -1;
+    const next = MODES[(index + delta + MODES.length) % MODES.length]!;
+    setSubmitError(undefined);
+    setMode(next.id);
+    modeButtonRefs.current[next.id]?.focus({ preventScroll: true });
+  }
+
+  function applyChip(chip: string) {
+    if (isSubmittingRef.current) return;
+    setSubmitError(undefined);
+    setNotes((current) => {
+      const trimmed = current[mode].trim();
+      let nextValue: string;
+      if (trimmed === chip) {
+        nextValue = "";
+      } else if (trimmed === "" || activeConfig.chips.includes(trimmed)) {
+        nextValue = chip;
+      } else if (trimmed.includes(chip)) {
+        nextValue = trimmed;
+      } else {
+        nextValue = `${trimmed}\n${chip}`;
+      }
+      return { ...current, [mode]: nextValue };
+    });
+    textareaRef.current?.focus({ preventScroll: true });
+  }
+
+  async function submitActiveAction() {
+    if (isSubmittingRef.current || !canSubmit) return;
+    const trimmed = activeText.trim();
+    isSubmittingRef.current = true;
+    setIsSubmitting(true);
+    setSubmitError(undefined);
+    try {
+      if (mode === "remove") {
+        await onRemove(cardId, trimmed === "" ? undefined : trimmed);
+        if (isMountedRef.current) onClose(false);
+        return;
+      }
+      if (mode === "send-to-end") {
+        await onSendToEnd(cardId, trimmed === "" ? undefined : trimmed);
+        if (isMountedRef.current) onClose(true);
+        return;
+      }
+      await onRemake(cardId, trimmed);
+      if (isMountedRef.current) onClose(true);
+    } catch (error) {
+      if (!isMountedRef.current) return;
+      setSubmitError(error instanceof Error ? error.message : String(error));
+    } finally {
+      isSubmittingRef.current = false;
+      if (isMountedRef.current) setIsSubmitting(false);
+    }
+  }
+
+  useEffect(() => {
+    if (submitError !== undefined && !isSubmitting) {
+      textareaRef.current?.focus({ preventScroll: true });
+    }
+  }, [submitError, isSubmitting]);
+
+  function handleSubmit(event: FormEvent) {
+    event.preventDefault();
+    void submitActiveAction();
+  }
+
+  function handleTextareaKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    void submitActiveAction();
+  }
+
+  return createPortal(
+    <>
+      <div className="thumbs-down-backdrop" onClick={() => !isSubmittingRef.current && onClose(true)} aria-hidden="true" />
+      <div
+        ref={popoverRef}
+        className="thumbs-down-popover"
+        role="dialog"
+        aria-label="Thumbs down options"
+        aria-busy={isSubmitting || undefined}
+        data-card-id={cardId}
+        style={{ top: position.top, left: position.left }}
+      >
+        <div className="thumbs-down-header">
+          <span className="thumbs-down-title">What would you like to do?</span>
+          <button
+            type="button"
+            className="thumbs-down-close"
+            disabled={isSubmitting}
+            onClick={() => onClose(true)}
+            aria-label="Cancel"
+            title="Cancel"
+          >
+            <X size={14} strokeWidth={1.85} aria-hidden="true" />
+          </button>
+        </div>
+
+        <div className="thumbs-down-modes" role="radiogroup" aria-label="Thumbs down action">
+          {MODES.map((option, index) => {
+            const isSelected = option.id === mode;
+            const Icon = option.id === "remove" ? Trash2 : option.id === "send-to-end" ? ArrowDownToLine : RefreshCw;
+            return (
+              <button
+                key={option.id}
+                ref={(element) => {
+                  modeButtonRefs.current[option.id] = element;
+                }}
+                type="button"
+                role="radio"
+                aria-checked={isSelected}
+                tabIndex={isSelected ? 0 : -1}
+                disabled={isSubmitting}
+                className={isSelected ? `thumbs-down-mode thumbs-down-mode--${option.id} active` : `thumbs-down-mode thumbs-down-mode--${option.id}`}
+                onClick={() => selectMode(option.id)}
+                onKeyDown={(event) => handleModeKeyDown(event, index)}
+              >
+                <span className="thumbs-down-mode-top">
+                  <Icon size={13} strokeWidth={1.85} aria-hidden="true" />
+                  <span className="thumbs-down-mode-label">{option.label}</span>
+                </span>
+                <span className="thumbs-down-mode-hint">{option.hint}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        <form className="thumbs-down-form" onSubmit={handleSubmit}>
+          <div className="thumbs-down-chips" role="group" aria-label="Quick suggestions">
+            {activeConfig.chips.map((chip) => {
+              const isChipSelected = activeText.trim() === chip;
+              return (
+                <button
+                  key={chip}
+                  type="button"
+                  disabled={isSubmitting}
+                  className={isChipSelected ? "thumbs-down-chip active" : "thumbs-down-chip"}
+                  aria-pressed={isChipSelected}
+                  onClick={() => applyChip(chip)}
+                >
+                  {chip}
+                </button>
+              );
+            })}
+          </div>
+
+          <textarea
+            ref={textareaRef}
+            className="thumbs-down-textarea"
+            rows={mode === "remake" ? 2 : 1}
+            disabled={isSubmitting}
+            value={activeText}
+            onChange={(event) => {
+              setSubmitError(undefined);
+              setNotes((current) => ({ ...current, [mode]: event.target.value }));
+            }}
+            onKeyDown={handleTextareaKeyDown}
+            placeholder={activeConfig.placeholder}
+            aria-label={activeConfig.textareaLabel}
+          />
+
+          {submitError !== undefined && (
+            <p className="thumbs-down-error" role="alert">
+              {submitError}
+            </p>
+          )}
+
+          <div className="thumbs-down-footer">
+            <button type="button" className="thumbs-down-cancel" disabled={isSubmitting} onClick={() => onClose(true)}>
+              Cancel
+            </button>
+            <button
+              key={mode}
+              type="submit"
+              className={mode === "remove" ? "thumbs-down-submit thumbs-down-submit--danger" : "thumbs-down-submit"}
+              disabled={!canSubmit}
+            >
+              {isSubmitting ? activeConfig.submittingLabel : activeConfig.submitLabel}
+            </button>
+          </div>
+        </form>
+      </div>
+    </>,
+    document.body,
+  );
+}

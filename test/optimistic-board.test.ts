@@ -87,6 +87,75 @@ describe("optimistic board updates", () => {
     assert.equal(applyOptimisticCardActions(base, []), base);
   });
 
+  test("optimistically sends cards to the end, unpins them, marks remaking, and clears demoted status on pin or thumbs-up", () => {
+    const base = makeBoard([
+      makeCard("pinned-1", { pinned: true }),
+      makeCard("card-a"),
+      makeCard("card-b"),
+      makeCard("card-c"),
+    ]);
+
+    // Sending a pinned card to the end unpins it and puts it at the end with demotedOrder 0.
+    const sentPinned = applyOptimisticCardActions(base, [{ opId: 1, cardId: "pinned-1", action: "send-to-end" }]);
+    assert.deepEqual(
+      sentPinned.cards.map((c) => [c.id, c.pinned, c.isDemoted, c.demotedOrder]),
+      [
+        ["card-a", false, undefined, undefined],
+        ["card-b", false, undefined, undefined],
+        ["card-c", false, undefined, undefined],
+        ["pinned-1", false, true, 0],
+      ],
+    );
+
+    // Sending a second card to the end places it after the first demoted card.
+    const sentTwo = applyOptimisticCardActions(sentPinned, [{ opId: 2, cardId: "card-a", action: "send-to-end" }]);
+    assert.deepEqual(
+      sentTwo.cards.map((c) => [c.id, c.isDemoted, c.demotedOrder]),
+      [
+        ["card-b", undefined, undefined],
+        ["card-c", undefined, undefined],
+        ["pinned-1", true, 0],
+        ["card-a", true, 1],
+      ],
+    );
+
+    // Pinning a demoted card clears its demoted status, moves it to index 0, and re-indexes remaining demoted cards.
+    const restoredByPin = applyOptimisticCardActions(sentTwo, [{ opId: 3, cardId: "pinned-1", action: "pin" }]);
+    assert.deepEqual(
+      restoredByPin.cards.map((c) => [c.id, c.pinned, c.isDemoted, c.demotedOrder]),
+      [
+        ["pinned-1", true, undefined, undefined],
+        ["card-b", false, undefined, undefined],
+        ["card-c", false, undefined, undefined],
+        ["card-a", false, true, 0],
+      ],
+    );
+
+    // Thumbs-upping a demoted card clears its demoted status and moves it out of the demoted section.
+    const restoredByThumbsUp = applyOptimisticCardActions(sentTwo, [{ opId: 4, cardId: "pinned-1", action: "thumbs-up" }]);
+    assert.deepEqual(
+      restoredByThumbsUp.cards.map((c) => [c.id, c.thumbsUp, c.isDemoted, c.demotedOrder]),
+      [
+        ["card-b", false, undefined, undefined],
+        ["card-c", false, undefined, undefined],
+        ["pinned-1", true, undefined, undefined],
+        ["card-a", false, true, 0],
+      ],
+    );
+
+    // Remake keeps the card in place with isRemaking: true.
+    const remaking = applyOptimisticCardActions(base, [{ opId: 5, cardId: "card-b", action: "remake-card" }]);
+    assert.deepEqual(
+      remaking.cards.map((c) => [c.id, c.isRemaking]),
+      [
+        ["pinned-1", undefined],
+        ["card-a", undefined],
+        ["card-b", true],
+        ["card-c", undefined],
+      ],
+    );
+  });
+
   test("marks an idle board as starting and an active run as next-run-waiting on optimistic prompt submit", () => {
     const idle = makeBoard([makeCard("card-a")]);
     const starting = applyOptimisticBoardState(idle, [], {
@@ -141,6 +210,12 @@ describe("optimistic board updates", () => {
 
     assert.equal(areCardViewsEqual(cardA, cardAClone), true);
     assert.equal(areCardViewsEqual(cardA, cardChanged), false);
+    assert.equal(areCardViewsEqual(makeCard("c2"), makeCard("c2", { isDemoted: true, demotedOrder: 0 })), false);
+    assert.equal(
+      areCardViewsEqual(makeCard("c2", { isDemoted: true, demotedOrder: 0 }), makeCard("c2", { isDemoted: true, demotedOrder: 1 })),
+      false,
+    );
+    assert.equal(areCardViewsEqual(makeCard("c2"), makeCard("c2", { isRemaking: true })), false);
     assert.equal(areSuggestionsEqual({ kind: "paper", link: "https://a.test" }, { kind: "paper", link: "https://a.test" }), true);
     assert.equal(areSuggestionsEqual({ kind: "paper", link: "https://a.test" }, { kind: "paper", link: "https://b.test" }), false);
     assert.equal(areCardPlacementsEqual({ column: 1, span: 2, row: 1, rowSpan: 20 }, { column: 1, span: 2, row: 1, rowSpan: 20 }), true);

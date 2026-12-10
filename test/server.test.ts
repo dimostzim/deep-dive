@@ -419,17 +419,38 @@ class App {
     return (await response.json()) as BoardReport;
   }
 
+  sendThumbsDown(boardId: string, cardId: string, body?: unknown): Promise<Response> {
+    const urlPath = `/api/boards/${encodeURIComponent(boardId)}/cards/${encodeURIComponent(cardId)}/thumbs-down`;
+    return this.request(urlPath, { method: "POST", ...(body === undefined ? {} : { body: typeof body === "string" ? body : JSON.stringify(body) }) });
+  }
+
+  sendCardToEnd(boardId: string, cardId: string, body?: unknown): Promise<Response> {
+    const urlPath = `/api/boards/${encodeURIComponent(boardId)}/cards/${encodeURIComponent(cardId)}/send-to-end`;
+    return this.request(urlPath, { method: "POST", ...(body === undefined ? {} : { body: typeof body === "string" ? body : JSON.stringify(body) }) });
+  }
+
+  sendRemakeCard(boardId: string, cardId: string, body: unknown): Promise<Response> {
+    const urlPath = `/api/boards/${encodeURIComponent(boardId)}/cards/${encodeURIComponent(cardId)}/remake`;
+    return this.request(urlPath, { method: "POST", body: typeof body === "string" ? body : JSON.stringify(body) });
+  }
+
   interactionLogPath(boardId: string): string {
     return path.join(this.boardsFolder, boardId, "interaction-log.jsonl");
   }
 
-  async readInteractionLog(boardId: string): Promise<{ time: string; action: string; cardId?: string; text?: string; resultFile?: string }[]> {
+  async readInteractionLog(
+    boardId: string,
+  ): Promise<{ time: string; action: string; cardId?: string; text?: string; reason?: string; feedback?: string; resultFile?: string }[]> {
     const logText = await readFile(this.interactionLogPath(boardId), "utf8");
     return logText.trimEnd().split("\n").map((line) => JSON.parse(line));
   }
 
   removedCardsPath(boardId: string): string {
     return path.join(this.boardsFolder, boardId, "removed-cards.json");
+  }
+
+  demotedCardsPath(boardId: string): string {
+    return path.join(this.boardsFolder, boardId, "demoted-cards.json");
   }
 }
 
@@ -4875,5 +4896,241 @@ describe("renderer bundled asset serving", () => {
       await server.close();
       await rm(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe("thumbs-down feedback popover API (remove, send to end, remake)", () => {
+  let app: App;
+  let pauses: Pauses;
+
+  beforeEach(async () => {
+    pauses = new Pauses();
+    pauses.letGo();
+    app = await App.start(pauses.pause);
+  });
+
+  afterEach(async () => {
+    pauses.letGo();
+    await app.stop();
+  });
+
+  test("thumbs-down with reason logs the reason, updates interest-profile on the next run, preserves empty-body compatibility, and validates input", async () => {
+    const instructions = keepInstructions(app.agentProgram);
+    const board = await app.createBoardAndRun("Thumbs down reasons");
+
+    // Empty body remains backwards-compatible.
+    const emptyResp = await app.sendThumbsDown(board.id, "plain");
+    assert.equal(emptyResp.status, 200);
+    const afterEmpty = (await emptyResp.json()) as BoardReport;
+    assert.deepEqual(afterEmpty.cards.map((c) => c.id), ["wide-table", "figure"]);
+
+    // Reason is trimmed and logged, and honored on the next run.
+    const withReasonResp = await app.sendThumbsDown(board.id, "figure", { reason: "  Not interested in this topic  " });
+    assert.equal(withReasonResp.status, 200);
+    const afterReason = (await withReasonResp.json()) as BoardReport;
+    assert.deepEqual(afterReason.cards.map((c) => c.id), ["wide-table"]);
+    assert.deepEqual(JSON.parse(await readFile(app.removedCardsPath(board.id), "utf8")), ["plain", "figure"]);
+
+    const log = await app.readInteractionLog(board.id);
+    assert.deepEqual(
+      log.map(({ action, cardId, reason }) => ({ action, cardId, reason })),
+      [
+        { action: "thumbs-down", cardId: "plain", reason: undefined },
+        { action: "thumbs-down", cardId: "figure", reason: "Not interested in this topic" },
+      ],
+    );
+    assert.equal("reason" in log[0]!, false);
+
+    // Invalid payloads and already-removed cards are rejected cleanly.
+    assert.equal((await app.sendThumbsDown(board.id, "wide-table", "{not-json")).status, 400);
+    assert.equal((await app.sendThumbsDown(board.id, "wide-table", { reason: 42 })).status, 400);
+    assert.equal((await app.sendThumbsDown(board.id, "wide-table", "[]")).status, 400);
+    assert.equal((await app.sendThumbsDown(board.id, "figure", { reason: "again" })).status, 404);
+
+    // Next run updates interest-profile.md from the new thumbs-down reason and carries updated run instructions.
+    assert.equal((await app.startRun(board.id)).status, 201);
+    const afterNextRun = await app.waitForRunEnd(board.id);
+    assert.match(afterNextRun.interestProfile, /Leave out: Not interested in this topic/);
+    assert.match(instructions.at(-1)!, /demoted-cards\.json/);
+    assert.match(instructions.at(-1)!, /"remake-card"/);
+    assert.match(instructions.at(-1)!, /"send-to-end"/);
+    assert.match(instructions.at(-1)!, /When "reason" is present/);
+    assert.match(instructions.at(-1)!, /do not recreate a card that was already replaced or split for a "remake-card" line/);
+  });
+
+  test("thumbs-down endpoint stops an active background analysis on the removed card", async () => {
+    const analysisCard: FakeCard = {
+      id: "slow-analysis",
+      html: `<!doctype html><html><head><meta name="card-width" content="1"><style>${CARD_STYLE}</style></head><body><div class="figure"><svg width="100" height="40"></svg></div><h1>Slow analysis</h1><p>Runs long.</p></body></html>`,
+      record: {
+        kind: "suggestion",
+        agentProgram: "fake agent program",
+        model: "fake-model",
+        date: "2026-12-08",
+        followUpQuestion: "Wait?",
+        reason: "Worth running.",
+        code: "import time\ntime.sleep(30)\n",
+      },
+    };
+    app.agentProgram.cards = [CARDS[0]!, analysisCard];
+    const board = await app.createBoardAndRun("Stop analysis on thumbs-down");
+    const runResp = await app.runSuggestedAnalysis(board.id, "slow-analysis");
+    assert.equal(runResp.status, 201);
+    const runningBoard = (await runResp.json()) as BoardReport;
+    const suggestion = runningBoard.cards.find((c) => c.id === "slow-analysis")?.suggestion;
+    assert.equal(suggestion?.kind === "analysis" && (suggestion.analysis.status === "running" || suggestion.analysis.status === "waiting"), true);
+
+    const removedResp = await app.sendThumbsDown(board.id, "slow-analysis", { reason: "Not needed" });
+    assert.equal(removedResp.status, 200);
+    const afterRemove = (await removedResp.json()) as BoardReport;
+    assert.deepEqual(afterRemove.cards.map((c) => c.id), ["wide-table"]);
+  });
+
+  test("send-to-end unpins, persists demoted order across reloads and runs, refuses symlinks, and clears on pin or thumbs-up", async () => {
+    const board = await app.createBoardAndRun("Send to end");
+
+    // Pin "figure" first, then send it to end with a reason -> unpins it and moves it to the end.
+    await app.actOnCard(board.id, "figure", "pin");
+    const demote1Resp = await app.sendCardToEnd(board.id, "figure", { reason: "Keep as background context" });
+    assert.equal(demote1Resp.status, 200);
+    const demote1 = (await demote1Resp.json()) as BoardReport;
+    assert.deepEqual(
+      demote1.cards.map((c) => [c.id, c.pinned, c.isDemoted, c.demotedOrder]),
+      [
+        ["wide-table", false, undefined, undefined],
+        ["plain", false, undefined, undefined],
+        ["figure", false, true, 0],
+      ],
+    );
+
+    // Send "wide-table" to end with empty body -> sits after "figure" at the very end.
+    const demote2Resp = await app.sendCardToEnd(board.id, "wide-table");
+    assert.equal(demote2Resp.status, 200);
+    const demote2 = (await demote2Resp.json()) as BoardReport;
+    assert.deepEqual(
+      demote2.cards.map((c) => [c.id, c.isDemoted, c.demotedOrder]),
+      [
+        ["plain", undefined, undefined],
+        ["figure", true, 0],
+        ["wide-table", true, 1],
+      ],
+    );
+    assert.deepEqual(JSON.parse(await readFile(app.demotedCardsPath(board.id), "utf8")), ["figure", "wide-table"]);
+
+    // Even when a later run rewrites card-order.json putting demoted cards first, server keeps them last and does not add "Leave out:".
+    app.agentProgram.cardOrder = ["wide-table", "figure", "plain"];
+    assert.equal((await app.startRun(board.id)).status, 201);
+    const afterRun = await app.waitForRunEnd(board.id);
+    assert.deepEqual(
+      afterRun.cards.map((c) => [c.id, c.isDemoted, c.demotedOrder]),
+      [
+        ["plain", undefined, undefined],
+        ["figure", true, 0],
+        ["wide-table", true, 1],
+      ],
+    );
+    assert.doesNotMatch(afterRun.interestProfile, /Leave out:/);
+
+    // Pinning a demoted card clears its demoted status cleanly and keeps it non-demoted even after unpinning.
+    const pinnedBack = await app.actOnCard(board.id, "figure", "pin");
+    assert.deepEqual(
+      pinnedBack.cards.map((c) => [c.id, c.pinned, c.isDemoted, c.demotedOrder]),
+      [
+        ["figure", true, undefined, undefined],
+        ["plain", false, undefined, undefined],
+        ["wide-table", false, true, 0],
+      ],
+    );
+    assert.deepEqual(JSON.parse(await readFile(app.demotedCardsPath(board.id), "utf8")), ["wide-table"]);
+    const afterUnpin = await app.actOnCard(board.id, "figure", "unpin");
+    assert.equal(afterUnpin.cards.find((c) => c.id === "figure")?.isDemoted, undefined);
+
+    // Thumbs-upping a demoted card (even one that already had thumbsUp before demotion) clears its demoted status cleanly.
+    await app.actOnCard(board.id, "plain", "thumbs-up");
+    await app.sendCardToEnd(board.id, "plain");
+    assert.equal((await app.readBoard(board.id)).cards.find((c) => c.id === "plain")?.isDemoted, true);
+    const restoredByThumbsUp = await app.actOnCard(board.id, "plain", "thumbs-up");
+    assert.equal(restoredByThumbsUp.cards.find((c) => c.id === "plain")?.isDemoted, undefined);
+    assert.equal(restoredByThumbsUp.cards.find((c) => c.id === "plain")?.thumbsUp, true);
+    assert.deepEqual(JSON.parse(await readFile(app.demotedCardsPath(board.id), "utf8")), ["wide-table"]);
+
+    // Symlink confinement: a planted symlink at demoted-cards.json is never followed on read and is replaced atomically on write.
+    const outsideTarget = path.join(app.folder, "outside-demoted.json");
+    await writeFile(outsideTarget, JSON.stringify(["plain"]) + "\n");
+    await rm(app.demotedCardsPath(board.id));
+    await symlink(outsideTarget, app.demotedCardsPath(board.id));
+    const readWithSymlink = await app.readBoard(board.id);
+    assert.equal(readWithSymlink.cards.every((c) => c.isDemoted === undefined), true);
+    const replaceResp = await app.sendCardToEnd(board.id, "wide-table");
+    assert.equal(replaceResp.status, 200);
+    // Outside file was never modified, and demoted-cards.json is now a regular file inside the board folder.
+    assert.equal(await readFile(outsideTarget, "utf8"), JSON.stringify(["plain"]) + "\n");
+    assert.deepEqual(JSON.parse(await readFile(app.demotedCardsPath(board.id), "utf8")), ["wide-table"]);
+  });
+
+  test("remake keeps the card visible with isRemaking during the run, updates in place or splits, and queues behind an active run", async () => {
+    const board = await app.createBoardAndRun("Remake cards");
+    const originalFigureVersion = board.cards.find((c) => c.id === "figure")!.version;
+
+    // Validation errors.
+    assert.equal((await app.sendRemakeCard(board.id, "figure", { feedback: "   " })).status, 400);
+    assert.equal((await app.sendRemakeCard(board.id, "figure", {})).status, 400);
+    assert.equal((await app.sendRemakeCard(board.id, "no-such-card", { feedback: "Fix crop" })).status, 404);
+
+    // Hold the remake run so we can inspect the in-flight isRemaking state.
+    pauses.holdAgain();
+    const remakeResp = await app.sendRemakeCard(board.id, "figure", { feedback: "Fix crop or readability" });
+    assert.equal(remakeResp.status, 201);
+    const remakingBoard = (await remakeResp.json()) as BoardReport;
+    assert.notEqual(remakingBoard.run, null);
+    assert.equal(remakingBoard.cards.find((c) => c.id === "figure")?.isRemaking, true);
+    assert.equal(remakingBoard.cards.find((c) => c.id === "plain")?.isRemaking, undefined);
+
+    const log = await app.readInteractionLog(board.id);
+    assert.equal(log.at(-1)?.action, "remake-card");
+    assert.equal(log.at(-1)?.cardId, "figure");
+    assert.equal(log.at(-1)?.feedback, "Fix crop or readability");
+
+    pauses.letGo();
+    const afterRemake = await app.waitForRunEnd(board.id);
+    const updatedFigure = afterRemake.cards.find((c) => c.id === "figure")!;
+    assert.equal(updatedFigure.isRemaking, undefined);
+    assert.notEqual(updatedFigure.version, originalFigureVersion);
+    const updatedHtml = await (await app.request(`/api/boards/${encodeURIComponent(board.id)}/cards/figure`)).text();
+    assert.match(updatedHtml, /Remade: Fix crop or readability/);
+
+    // Queued remake while another run is already active, asking to split into clearer panels.
+    pauses.holdAgain();
+    assert.equal((await app.startRun(board.id)).status, 201);
+    await pauses.waitUntilHeld();
+
+    const splitResp = await app.sendRemakeCard(board.id, "plain", { feedback: "Too crammed — split into clearer panels" });
+    assert.equal(splitResp.status, 201);
+    const queuedBoard = (await splitResp.json()) as BoardReport;
+    assert.equal(queuedBoard.run?.isNextRunWaiting, true);
+    assert.equal(queuedBoard.cards.find((c) => c.id === "plain")?.isRemaking, true);
+
+    pauses.letGo();
+    const afterSplit = await app.waitForRunEnd(board.id);
+    assert.equal(afterSplit.run, null);
+    assert.equal(afterSplit.cards.some((c) => c.id === "plain"), false);
+    assert.equal(afterSplit.cards.some((c) => c.id === "plain-part-1"), true);
+    assert.equal(afterSplit.cards.some((c) => c.id === "plain-part-2"), true);
+    const splitHtml = await (await app.request(`/api/boards/${encodeURIComponent(board.id)}/cards/plain-part-1`)).text();
+    assert.match(splitHtml, /Remade panel 1: Too crammed — split into clearer panels/);
+
+    // A later board run must NOT overwrite the in-place remade card or recreate the split original.
+    assert.equal((await app.startRun(board.id)).status, 201);
+    const afterLaterRun = await app.waitForRunEnd(board.id);
+    assert.equal(afterLaterRun.run, null);
+    assert.deepEqual(
+      afterLaterRun.cards.map((c) => c.id),
+      ["wide-table", "plain-part-1", "plain-part-2", "figure"],
+    );
+    assert.equal(afterLaterRun.cards.find((c) => c.id === "figure")?.version, updatedFigure.version);
+    const figureAfterLaterRun = await (await app.request(`/api/boards/${encodeURIComponent(board.id)}/cards/figure`)).text();
+    assert.match(figureAfterLaterRun, /Remade: Fix crop or readability/);
+    const splitAfterLaterRun = await (await app.request(`/api/boards/${encodeURIComponent(board.id)}/cards/plain-part-2`)).text();
+    assert.match(splitAfterLaterRun, /Remade panel 2: Too crammed — split into clearer panels/);
   });
 });

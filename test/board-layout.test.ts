@@ -162,4 +162,47 @@ describe("pinboard board layout", () => {
       ],
     );
   });
+
+  test("places pinned cards first, regular cards next, and sent-to-end (demoted) cards strictly last", () => {
+    const cards: PinboardCardInput[] = [
+      { id: "pin-wide", width: 3, rows: 30, pinned: true },
+      { id: "regular-wide", width: 3, rows: 30, pinned: false },
+      { id: "regular-tall", width: 2, rows: 40, pinned: false },
+      { id: "demoted-narrow-1", width: 1, rows: 20, pinned: false, isDemoted: true },
+      { id: "demoted-narrow-2", width: 1, rows: 20, pinned: false, isDemoted: true },
+      { id: "demoted-wide", width: 2, rows: 25, pinned: false, isDemoted: true },
+    ];
+    const placements = placeBoardCards(cards, 4);
+    assertNoOverlap(placements, 4);
+
+    const pin = placements.get("pin-wide")!;
+    const regWide = placements.get("regular-wide")!;
+    const regTall = placements.get("regular-tall")!;
+    const dem1 = placements.get("demoted-narrow-1")!;
+    const dem2 = placements.get("demoted-narrow-2")!;
+    const demWide = placements.get("demoted-wide")!;
+
+    assert.equal(pin.row, 1);
+    assert.ok(regWide.row >= pin.row);
+    const nonDemotedEnd = Math.max(pin.row + pin.rowSpan, regWide.row + regWide.rowSpan, regTall.row + regTall.rowSpan);
+    // Even narrow demoted cards never sneak into gaps beside pinned or regular cards.
+    assert.equal(dem1.row, nonDemotedEnd);
+    assert.equal(dem1.column, 1);
+    // Multiple demoted cards pack cleanly side by side at the bottom.
+    assert.equal(dem2.row, nonDemotedEnd);
+    assert.equal(dem2.column, 2);
+    assert.equal(demWide.row, nonDemotedEnd);
+    assert.equal(demWide.column, 3);
+  });
+
+  test("packs a board with only demoted cards starting at row 1", () => {
+    const cards: PinboardCardInput[] = [
+      { id: "d1", width: 2, rows: 20, pinned: false, isDemoted: true },
+      { id: "d2", width: 2, rows: 20, pinned: false, isDemoted: true },
+    ];
+    const placements = placeBoardCards(cards, 4);
+    assertNoOverlap(placements, 4);
+    assert.deepEqual(placements.get("d1"), { column: 1, span: 2, row: 1, rowSpan: 20 });
+    assert.deepEqual(placements.get("d2"), { column: 3, span: 2, row: 1, rowSpan: 20 });
+  });
 });

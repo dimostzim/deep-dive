@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } fro
 import { createPortal } from "react-dom";
 import { CARD_DRAG_MESSAGE, type BoardReport, type CardAction, type Theme } from "../shared/api.ts";
 import { AddCardModal } from "./AddCardModal.tsx";
-import { addSources, boardPath, sendCardAction, sendPrompt } from "./api.ts";
+import { addSources, boardPath, remakeCard, sendCardAction, sendCardToEnd, sendPrompt, thumbsDownCard } from "./api.ts";
 import {
   countBoardColumns,
   FOUR_COLUMN_MIN_WIDTH,
@@ -17,9 +17,10 @@ import { readDroppedFiles } from "./dropped-files.ts";
 import { EnlargedCardDetails } from "./EnlargedCardDetails.tsx";
 import { ExportPinnedModal } from "./ExportPinnedModal.tsx";
 import { MessageButton } from "./MessageButton.tsx";
-import { applyOptimisticBoardState, type PendingCardAction, type PendingPromptState } from "./optimistic-board.ts";
+import { applyOptimisticBoardState, type OptimisticCardAction, type PendingCardAction, type PendingPromptState } from "./optimistic-board.ts";
 import { PromptBox } from "./PromptBox.tsx";
 import { RunBar } from "./RunBar.tsx";
+import { ThumbsDownPopover } from "./ThumbsDownPopover.tsx";
 
 // A card on the board that takes the keyboard focus this many times within this time is no longer shown:
 // a card may take it once or twice by accident, while one that takes it in a loop would keep catching keys.
@@ -33,6 +34,8 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
   const [actionError, setActionError] = useState<{ cardId: string; message: string }>();
   const nextOpIdRef = useRef(0);
   const lastSettledOpIdRef = useRef(0);
+  const activeBoardIdRef = useRef(boardId);
+  activeBoardIdRef.current = boardId;
   const serverRunStartedAtRef = useRef<string | null>(null);
   serverRunStartedAtRef.current = serverBoard?.run?.startedAt ?? null;
   const boardElement = useRef<HTMLDivElement>(null);
@@ -53,6 +56,7 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
   const isExportModalOpenRef = useRef(false);
   isExportModalOpenRef.current = isExportModalOpen;
   const exportPinnedButtonRef = useRef<HTMLButtonElement>(null);
+  const [thumbsDownTarget, setThumbsDownTarget] = useState<{ cardId: string; anchor: HTMLButtonElement }>();
   // The cards that kept taking the keyboard focus, while the board is open; their frames are removed from the page.
   const [stoppedCardIds, setStoppedCardIds] = useState<ReadonlySet<string>>(new Set());
   const [columns, setColumns] = useState<BoardColumns>(() => countBoardColumns(window.innerWidth));
@@ -76,6 +80,7 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
     setEnlargedCardId(undefined);
     setIsAddCardOpen(false);
     setIsExportModalOpen(false);
+    setThumbsDownTarget(undefined);
     setStoppedCardIds(new Set());
     setCardHeights(new Map());
     setHighlightedCardId(undefined);
@@ -119,28 +124,113 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
     });
   }, []);
 
-  const handleCardAction = useCallback(
-    (cardId: string, action: CardAction) => {
+  const dispatchOptimisticCardAction = useCallback(
+    async (
+      cardId: string,
+      action: OptimisticCardAction,
+      request: () => Promise<BoardReport>,
+      errorContext: string,
+      options: { startsRun?: boolean; applyOptimistic?: boolean; reportBoardError?: boolean } = {},
+    ): Promise<void> => {
+      const { startsRun = false, applyOptimistic = true, reportBoardError = true } = options;
+      const requestBoardId = boardId;
       const opId = ++nextOpIdRef.current;
       setActionError(undefined);
-      setPendingCardActions((current) => [...current, { opId, cardId, action }]);
-      sendCardAction(boardId, cardId, action).then(
-        (updatedBoard) => {
+      if (applyOptimistic) {
+        setPendingCardActions((current) => [...current, { opId, cardId, action }]);
+      }
+      if (startsRun) {
+        setPendingPrompt({ opId, startedAt: new Date().toISOString(), runStartedAtOnSubmit: serverRunStartedAtRef.current });
+      }
+      try {
+        const updatedBoard = await request();
+        if (activeBoardIdRef.current !== requestBoardId) return;
+        if (applyOptimistic) {
           setPendingCardActions((current) => current.filter((item) => !(item.cardId === cardId && item.opId <= opId)));
-          setActionError(undefined);
-          if (opId > lastSettledOpIdRef.current) {
-            lastSettledOpIdRef.current = opId;
-            setServerBoard(updatedBoard);
-          }
-        },
-        (error: Error) => {
-          console.error(`The ${action} on card "${cardId}" failed:`, error.message);
+        }
+        if (startsRun) setPendingPrompt((current) => (current?.opId === opId ? undefined : current));
+        setActionError(undefined);
+        if (opId > lastSettledOpIdRef.current) {
+          lastSettledOpIdRef.current = opId;
+          setServerBoard(updatedBoard);
+        }
+      } catch (error) {
+        if (activeBoardIdRef.current !== requestBoardId) throw error;
+        const message = error instanceof Error ? error.message : String(error);
+        console.error(`${errorContext} failed:`, message);
+        if (applyOptimistic) {
           setPendingCardActions((current) => current.filter((item) => item.opId !== opId));
-          setActionError({ cardId, message: error.message });
-        },
-      );
+        }
+        if (startsRun) setPendingPrompt((current) => (current?.opId === opId ? undefined : current));
+        if (reportBoardError) setActionError({ cardId, message });
+        throw error;
+      }
     },
     [boardId],
+  );
+
+  const handleCardAction = useCallback(
+    (cardId: string, action: CardAction) => {
+      void dispatchOptimisticCardAction(
+        cardId,
+        action,
+        () => sendCardAction(boardId, cardId, action),
+        `The ${action} on card "${cardId}"`,
+      ).catch(() => {});
+    },
+    [boardId, dispatchOptimisticCardAction],
+  );
+
+  const handleOpenThumbsDown = useCallback((cardId: string, anchor: HTMLButtonElement) => {
+    setThumbsDownTarget((current) => (current?.cardId === cardId ? undefined : { cardId, anchor }));
+  }, []);
+
+  const handleCloseThumbsDown = useCallback((returnFocus: boolean) => {
+    setThumbsDownTarget((current) => {
+      if (returnFocus && current !== undefined && current.anchor.isConnected) {
+        const anchor = current.anchor;
+        queueMicrotask(() => {
+          if (anchor.isConnected) anchor.focus({ preventScroll: true });
+        });
+      }
+      return undefined;
+    });
+  }, []);
+
+  const handleRemoveCard = useCallback(
+    (cardId: string, reason?: string) =>
+      dispatchOptimisticCardAction(
+        cardId,
+        "thumbs-down",
+        () => thumbsDownCard(boardId, cardId, reason === undefined ? {} : { reason }),
+        `Removing card "${cardId}"`,
+        { applyOptimistic: false, reportBoardError: false },
+      ),
+    [boardId, dispatchOptimisticCardAction],
+  );
+
+  const handleSendCardToEnd = useCallback(
+    (cardId: string, reason?: string) =>
+      dispatchOptimisticCardAction(
+        cardId,
+        "send-to-end",
+        () => sendCardToEnd(boardId, cardId, reason === undefined ? {} : { reason }),
+        `Sending card "${cardId}" to the end`,
+        { reportBoardError: false },
+      ),
+    [boardId, dispatchOptimisticCardAction],
+  );
+
+  const handleRemakeCard = useCallback(
+    (cardId: string, feedback: string) =>
+      dispatchOptimisticCardAction(
+        cardId,
+        "remake-card",
+        () => remakeCard(boardId, cardId, { feedback }),
+        `Remaking card "${cardId}"`,
+        { startsRun: true, reportBoardError: false },
+      ),
+    [boardId, dispatchOptimisticCardAction],
   );
 
   const handleSendPrompt = useCallback(
@@ -170,6 +260,7 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
 
   const handleCloseEnlarged = useCallback(() => {
     setActionError(undefined);
+    setThumbsDownTarget(undefined);
     setEnlargedCardId(undefined);
     const previous = returnFocusRef.current;
     returnFocusRef.current = null;
@@ -317,6 +408,11 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
     if (!isCardEnlarged) setEnlargedCardId(undefined);
   }, [isCardEnlarged]);
 
+  const isThumbsDownCardPresent = thumbsDownTarget !== undefined && (board?.cards.some((card) => card.id === thumbsDownTarget.cardId) ?? false);
+  useEffect(() => {
+    if (thumbsDownTarget !== undefined && !isThumbsDownCardPresent) setThumbsDownTarget(undefined);
+  }, [thumbsDownTarget, isThumbsDownCardPresent]);
+
   useEffect(() => {
     if (!isCardEnlarged) return;
     const onKeyDown = (event: KeyboardEvent) => {
@@ -351,7 +447,13 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
             id: card.id,
             width: card.width,
             pinned: card.pinned,
-            rows: calculateCardRows(measured?.content ?? DEFAULT_CARD_HEIGHT, measured?.footer ?? 0, card.isNew, stoppedCardIds.has(card.id)),
+            isDemoted: Boolean(card.isDemoted),
+            rows: calculateCardRows(
+              measured?.content ?? DEFAULT_CARD_HEIGHT,
+              measured?.footer ?? 0,
+              card.isNew || Boolean(card.isRemaking),
+              stoppedCardIds.has(card.id),
+            ),
           };
         }),
         columns,
@@ -390,9 +492,11 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
           isEnlarged={card.id === enlargedCard?.id}
           isStopped={stoppedCardIds.has(card.id)}
           isHighlighted={card.id === highlightedCardId}
+          isThumbsDownOpen={thumbsDownTarget?.cardId === card.id}
           actionError={actionError?.cardId === card.id ? actionError.message : undefined}
           onBoardHeightChange={handleBoardHeightChange}
           onCardAction={handleCardAction}
+          onOpenThumbsDown={handleOpenThumbsDown}
           onEnlarge={handleEnlarge}
           onClose={handleCloseEnlarged}
           onShowAgain={handleShowAgain}
@@ -403,6 +507,17 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
         </CardFrame>
       ))}
       {isCardEnlarged && <div className="enlarged-backdrop" onClick={handleCloseEnlarged} />}
+      {thumbsDownTarget !== undefined && isThumbsDownCardPresent && (
+        <ThumbsDownPopover
+          key={thumbsDownTarget.cardId}
+          cardId={thumbsDownTarget.cardId}
+          anchor={thumbsDownTarget.anchor}
+          onRemove={handleRemoveCard}
+          onSendToEnd={handleSendCardToEnd}
+          onRemake={handleRemakeCard}
+          onClose={handleCloseThumbsDown}
+        />
+      )}
       {isDragOver && (
         <div
           className="drop-cover"

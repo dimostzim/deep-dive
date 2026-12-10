@@ -33,6 +33,8 @@ export const INTERACTION_LOG_FILE = "interaction-log.jsonl";
 export const REMOVED_CARDS_FILE = "removed-cards.json";
 /** The ids of custom panels added directly by the user; written only by the server. */
 export const USER_CARDS_FILE = "user-cards.json";
+/** App-owned ordered list of card ids the user sent to the end of the board without deleting them. */
+export const DEMOTED_CARDS_FILE = "demoted-cards.json";
 /** The cards shown when the last run started; the cards shown now that it does not list are New. */
 export const CARDS_BEFORE_LAST_RUN_FILE = "cards-before-last-run.json";
 /** What the last run reported at its end, as plain text, one sentence per line; missing when it reported nothing. */
@@ -117,6 +119,41 @@ interface CardInteraction {
   time: string;
   action: CardAction;
   cardId: string;
+  reason?: string;
+}
+
+/** A line of the log of interactions recording that the user sent a card to the end of the board without deleting it. */
+interface SendToEndInteraction {
+  time: string;
+  action: "send-to-end";
+  cardId: string;
+  reason?: string;
+}
+
+/** A line of the log of interactions recording that the user asked to remake a card with feedback. */
+interface RemakeCardInteraction {
+  time: string;
+  action: "remake-card";
+  cardId: string;
+  feedback: string;
+}
+
+/** A thumbs-down reason entry read from the board's interaction log. */
+export interface ThumbsDownReasonRecord {
+  cardId: string;
+  reason: string;
+  /** 1-based line number in interaction-log.jsonl. */
+  lineNumber: number;
+  time: string;
+}
+
+/** A remake-card request entry read from the board's interaction log. */
+export interface RemakeCardRecord {
+  cardId: string;
+  feedback: string;
+  /** 1-based line number in interaction-log.jsonl. */
+  lineNumber: number;
+  time: string;
 }
 
 /** A line of the log of interactions holding a prompt the user sent, for the whole board or, from an enlarged card, about one card. */
@@ -469,6 +506,74 @@ export async function readUserCardIds(boardFolder: string): Promise<string[]> {
   return readUserCards(boardFolder);
 }
 
+/** Reads the ordered card ids currently listed in `demoted-cards.json` without following symlinks. */
+export async function readDemotedCardIds(boardFolder: string): Promise<string[]> {
+  return readDemotedCards(boardFolder);
+}
+
+/**
+ * Returns every "thumbs-down" record with a non-empty reason in the board's interaction log in the 0-based
+ * slice `[afterLine, upToLine)`.
+ */
+export async function readThumbsDownReasons(boardFolder: string, afterLine = 0, upToLine?: number): Promise<ThumbsDownReasonRecord[]> {
+  const lines = splitLogLines(await readInteractionLog(boardFolder));
+  const end = upToLine === undefined ? lines.length : Math.min(Math.max(0, upToLine), lines.length);
+  const start = afterLine > 0 && afterLine <= end ? afterLine : 0;
+  const entries: ThumbsDownReasonRecord[] = [];
+  for (let index = start; index < end; index++) {
+    const interaction = parseJson(lines[index]!);
+    if (
+      !isJsonObject(interaction) ||
+      interaction.action !== "thumbs-down" ||
+      typeof interaction.cardId !== "string" ||
+      typeof interaction.reason !== "string"
+    ) {
+      continue;
+    }
+    const reason = interaction.reason.trim();
+    if (reason === "") continue;
+    entries.push({
+      cardId: interaction.cardId,
+      reason,
+      lineNumber: index + 1,
+      time: typeof interaction.time === "string" ? interaction.time : "",
+    });
+  }
+  return entries;
+}
+
+/**
+ * Returns every valid "remake-card" record in the board's interaction log in the 0-based slice
+ * `[afterLine, upToLine)`.
+ */
+export async function readRemakeRequests(boardFolder: string, afterLine = 0, upToLine?: number): Promise<RemakeCardRecord[]> {
+  const lines = splitLogLines(await readInteractionLog(boardFolder));
+  const end = upToLine === undefined ? lines.length : Math.min(Math.max(0, upToLine), lines.length);
+  const start = afterLine > 0 && afterLine <= end ? afterLine : 0;
+  const entries: RemakeCardRecord[] = [];
+  for (let index = start; index < end; index++) {
+    const interaction = parseJson(lines[index]!);
+    if (
+      !isJsonObject(interaction) ||
+      interaction.action !== "remake-card" ||
+      typeof interaction.cardId !== "string" ||
+      !isValidCardId(interaction.cardId) ||
+      typeof interaction.feedback !== "string"
+    ) {
+      continue;
+    }
+    const feedback = interaction.feedback.trim();
+    if (feedback === "") continue;
+    entries.push({
+      cardId: interaction.cardId,
+      feedback,
+      lineNumber: index + 1,
+      time: typeof interaction.time === "string" ? interaction.time : "",
+    });
+  }
+  return entries;
+}
+
 export class BoardStore {
   readonly boardsFolder: string;
   /** What the runs of a board use until the user chooses in the picker. */
@@ -582,7 +687,15 @@ export class BoardStore {
     const interestProfile = (await readTextFile(path.join(boardFolder, INTEREST_PROFILE_FILE))) ?? "";
     const endOfRunMessage = (await readTextFile(path.join(boardFolder, END_OF_RUN_MESSAGE_FILE)))?.trimEnd() || null;
     const agentProgramChoice = await readAgentProgramChoice(boardFolder, this.defaultAgentProgramChoice);
-    return { id: boardId, name: board.name, interestProfile, agentProgramChoice, run, endOfRunMessage, cards: await readShownCards(boardFolder, analysisStates) };
+    return {
+      id: boardId,
+      name: board.name,
+      interestProfile,
+      agentProgramChoice,
+      run,
+      endOfRunMessage,
+      cards: await readShownCards(boardFolder, analysisStates, run !== null),
+    };
   }
 
   /** Returns the HTML of a card that is shown; a card that is not shown is not served. */
@@ -707,9 +820,11 @@ export class BoardStore {
   /**
    * Writes the action on a shown card to the board's log of interactions at once, unless it changes
    * nothing, such as a pin on a pinned card. A thumbs down also adds the card to the list of removed
-   * cards; the files of a removed card are kept.
+   * cards; the files of a removed card are kept. Pinning or thumbs-upping a demoted card clears its
+   * demoted status.
    */
   async recordCardAction(boardId: string, cardId: string, action: CardAction): Promise<void> {
+    if (action === "thumbs-down") return this.recordThumbsDown(boardId, cardId);
     const boardFolder = await this.boardFolder(boardId);
     return this.recordInOrder(async () => {
       const removedCardIds = await readRemovedCards(boardFolder);
@@ -718,16 +833,96 @@ export class BoardStore {
       }
       const logText = await readInteractionLog(boardFolder);
       const { pinnedCardIds, thumbsUpCardIds } = findPinnedAndThumbsUpCards(logText, boardFolder);
+      const demotedCardIds = await readDemotedCards(boardFolder);
+      const isDemoted = demotedCardIds.includes(cardId);
       const changesNothing =
-        (action === "thumbs-up" && thumbsUpCardIds.has(cardId)) ||
+        (action === "thumbs-up" && thumbsUpCardIds.has(cardId) && !isDemoted) ||
         (action === "withdraw-thumbs-up" && !thumbsUpCardIds.has(cardId)) ||
-        (action === "pin" && pinnedCardIds.includes(cardId)) ||
+        (action === "pin" && pinnedCardIds.includes(cardId) && !isDemoted) ||
         (action === "unpin" && !pinnedCardIds.includes(cardId));
       if (changesNothing) return;
 
       const interaction: CardInteraction = { time: new Date().toISOString(), action, cardId };
       await appendToInteractionLog(boardFolder, logText, interaction);
-      if (action === "thumbs-down") await writeRemovedCards(boardFolder, [...removedCardIds, cardId]);
+      if ((action === "pin" || action === "thumbs-up") && isDemoted) {
+        await writeDemotedCards(boardFolder, demotedCardIds.filter((id) => id !== cardId));
+      }
+    });
+  }
+
+  /**
+   * Records a thumbs-down removal on a shown card (with an optional reason), adds it to `removed-cards.json`,
+   * and clears it from `demoted-cards.json` if present. The files of a removed card are kept.
+   */
+  async recordThumbsDown(boardId: string, cardId: string, reason?: string): Promise<void> {
+    const boardFolder = await this.boardFolder(boardId);
+    const trimmedReason = reason?.trim();
+    return this.recordInOrder(async () => {
+      const removedCardIds = await readRemovedCards(boardFolder);
+      if ((await readShownCard(boardFolder, cardId, removedCardIds, await readCardContext(boardFolder))) === undefined) {
+        throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
+      }
+      const logText = await readInteractionLog(boardFolder);
+      const interaction: CardInteraction = {
+        time: new Date().toISOString(),
+        action: "thumbs-down",
+        cardId,
+        ...(trimmedReason ? { reason: trimmedReason } : {}),
+      };
+      await appendToInteractionLog(boardFolder, logText, interaction);
+      await writeRemovedCards(boardFolder, [...removedCardIds, cardId]);
+      const demotedCardIds = await readDemotedCards(boardFolder);
+      if (demotedCardIds.includes(cardId)) {
+        await writeDemotedCards(boardFolder, demotedCardIds.filter((id) => id !== cardId));
+      }
+    });
+  }
+
+  /**
+   * Sends a shown card to the end of the board without deleting it: unpins it if pinned, appends it to
+   * the confined app-owned `demoted-cards.json`, and logs `{ action: "send-to-end", cardId, reason? }`.
+   */
+  async recordSendToEnd(boardId: string, cardId: string, reason?: string): Promise<void> {
+    const boardFolder = await this.boardFolder(boardId);
+    const trimmedReason = reason?.trim();
+    return this.recordInOrder(async () => {
+      const removedCardIds = await readRemovedCards(boardFolder);
+      if ((await readShownCard(boardFolder, cardId, removedCardIds, await readCardContext(boardFolder))) === undefined) {
+        throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
+      }
+      const logText = await readInteractionLog(boardFolder);
+      const interaction: SendToEndInteraction = {
+        time: new Date().toISOString(),
+        action: "send-to-end",
+        cardId,
+        ...(trimmedReason ? { reason: trimmedReason } : {}),
+      };
+      await appendToInteractionLog(boardFolder, logText, interaction);
+      const demotedCardIds = await readDemotedCards(boardFolder);
+      const nextDemoted = [...demotedCardIds.filter((id) => id !== cardId), cardId];
+      await writeDemotedCards(boardFolder, nextDemoted);
+    });
+  }
+
+  /**
+   * Records a user request to remake a shown card according to `feedback` in `interaction-log.jsonl`.
+   */
+  async recordRemakeCard(boardId: string, cardId: string, feedback: string): Promise<void> {
+    const trimmedFeedback = feedback.trim();
+    if (trimmedFeedback === "") throw new InvalidBoardRequest("Remaking a card needs feedback.");
+    const boardFolder = await this.boardFolder(boardId);
+    return this.recordInOrder(async () => {
+      const removedCardIds = await readRemovedCards(boardFolder);
+      if ((await readShownCard(boardFolder, cardId, removedCardIds, await readCardContext(boardFolder))) === undefined) {
+        throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
+      }
+      const interaction: RemakeCardInteraction = {
+        time: new Date().toISOString(),
+        action: "remake-card",
+        cardId,
+        feedback: trimmedFeedback,
+      };
+      await appendToInteractionLog(boardFolder, await readInteractionLog(boardFolder), interaction);
     });
   }
 
@@ -949,19 +1144,30 @@ function makeSourceName(fileName: string, copy: number): string {
 }
 
 /**
- * Returns the cards that are shown: the pinned cards, most recently pinned first, then the others in
- * the card order. Shown cards missing from the card order follow it, by id. Without a list of the
- * cards before the last run, no card is New.
+ * Returns the cards that are shown: the pinned cards, most recently pinned first, then the regular
+ * cards in the card order (with shown cards missing from the card order following by id), then any
+ * sent-to-end cards last in their demoted order. Without a list of the cards before the last run,
+ * no card is New.
  */
-async function readShownCards(boardFolder: string, analysisStates: ReadonlyMap<string, LiveAnalysisState> = new Map()): Promise<CardView[]> {
+async function readShownCards(
+  boardFolder: string,
+  analysisStates: ReadonlyMap<string, LiveAnalysisState> = new Map(),
+  isRunActive = false,
+): Promise<CardView[]> {
   const context = await readCardContext(boardFolder);
   const cardIds = context.cardIds;
   const order = (await readCardIdList(boardFolder, CARD_ORDER_FILE)) ?? [];
   const cardsBeforeLastRun = await readCardIdList(boardFolder, CARDS_BEFORE_LAST_RUN_FILE);
-  const { pinnedCardIds, thumbsUpCardIds } = findPinnedAndThumbsUpCards(await readInteractionLog(boardFolder), boardFolder);
+  const logText = await readInteractionLog(boardFolder);
+  const { pinnedCardIds, thumbsUpCardIds } = findPinnedAndThumbsUpCards(logText, boardFolder);
   const removedCardIds = await readRemovedCards(boardFolder);
+  const demotedCardIds = await readDemotedCards(boardFolder);
   const cardIdSet = new Set(cardIds);
-  const orderedIds = new Set([...pinnedCardIds, ...order, ...cardIds].filter((cardId) => cardIdSet.has(cardId)));
+  const pinnedSet = new Set(pinnedCardIds);
+  const activeDemotedIds = demotedCardIds.filter((cardId) => cardIdSet.has(cardId) && !pinnedSet.has(cardId));
+  const demotedSet = new Set(activeDemotedIds);
+  const normalIds = [...order, ...cardIds].filter((cardId) => cardIdSet.has(cardId) && !pinnedSet.has(cardId) && !demotedSet.has(cardId));
+  const orderedIds = new Set([...pinnedCardIds.filter((cardId) => cardIdSet.has(cardId)), ...normalIds, ...activeDemotedIds]);
 
   const shownEntries: { cardId: string; card: ShownCard }[] = [];
   for (const cardId of orderedIds) {
@@ -969,17 +1175,22 @@ async function readShownCards(boardFolder: string, analysisStates: ReadonlyMap<s
     if (card !== undefined) shownEntries.push({ cardId, card });
   }
   const durableStates = await readDurableAnalysisStates(boardFolder, new Set(shownEntries.map((entry) => entry.cardId)));
+  const remakingCardIds = isRunActive ? findPendingRemakeCardIds(logText, (await readLastFinishedRun(boardFolder))?.interactionLogLines) : new Set<string>();
 
   const cards: CardView[] = [];
+  let demotedOrder = 0;
   for (const { cardId, card } of shownEntries) {
     const suggestion = readSuggestionInfo(card.record, analysisStates.get(cardId), durableStates.get(cardId));
+    const isDemoted = demotedSet.has(cardId);
     cards.push({
       id: cardId,
       width: card.width,
       version: card.version,
-      pinned: pinnedCardIds.includes(cardId),
+      pinned: pinnedSet.has(cardId),
       thumbsUp: thumbsUpCardIds.has(cardId),
       isNew: cardsBeforeLastRun !== undefined && !cardsBeforeLastRun.includes(cardId),
+      ...(isDemoted ? { isDemoted: true, demotedOrder: demotedOrder++ } : {}),
+      ...(remakingCardIds.has(cardId) ? { isRemaking: true } : {}),
       ...(suggestion === undefined ? {} : { suggestion }),
     });
   }
@@ -1128,6 +1339,54 @@ async function readRemovedCards(boardFolder: string): Promise<string[]> {
 
 async function writeRemovedCards(boardFolder: string, cardIds: string[]): Promise<void> {
   await writeFileWhole(path.join(boardFolder, REMOVED_CARDS_FILE), JSON.stringify(cardIds, null, 2) + "\n");
+}
+
+const MAX_DEMOTED_FILE_BYTES = 1_048_576;
+
+/**
+ * Reads the ordered list of demoted (sent-to-end) cards from the app-owned `demoted-cards.json` without
+ * ever following symlinks. A missing, non-regular, symlinked, or malformed file counts as empty.
+ */
+async function readDemotedCards(boardFolder: string): Promise<string[]> {
+  const realRoot = await realpath(boardFolder).catch(() => undefined);
+  if (realRoot === undefined) return [];
+  const targetPath = path.join(realRoot, DEMOTED_CARDS_FILE);
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(targetPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const stats = await handle.stat();
+    if (!stats.isFile() || stats.size > MAX_DEMOTED_FILE_BYTES) {
+      console.warn(`The ${DEMOTED_CARDS_FILE} in "${boardFolder}" is not a regular file of bounded size; it counts as empty.`);
+      return [];
+    }
+    const text = await handle.readFile("utf8");
+    const parsed = parseJson(text);
+    if (!isCardIdList(parsed)) {
+      console.warn(`The ${DEMOTED_CARDS_FILE} in "${boardFolder}" is not a JSON list of card ids; it counts as empty.`);
+      return [];
+    }
+    const unique: string[] = [];
+    const seen = new Set<string>();
+    for (const cardId of parsed) {
+      if (!isValidCardId(cardId) || seen.has(cardId)) continue;
+      seen.add(cardId);
+      unique.push(cardId);
+    }
+    return unique;
+  } catch (error) {
+    if (isMissingFileError(error)) return [];
+    if (hasErrorCode(error, "ELOOP", "EISDIR", "ENOTDIR")) {
+      console.warn(`The ${DEMOTED_CARDS_FILE} in "${boardFolder}" is a link or folder, not a regular file; it is ignored.`);
+      return [];
+    }
+    throw error;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
+async function writeDemotedCards(boardFolder: string, cardIds: string[]): Promise<void> {
+  await writeConfinedFile(boardFolder, [], DEMOTED_CARDS_FILE, JSON.stringify(cardIds, null, 2) + "\n");
 }
 
 /**
@@ -1407,7 +1666,7 @@ async function readInteractionLog(boardFolder: string): Promise<string> {
 async function appendToInteractionLog(
   boardFolder: string,
   logText: string,
-  interaction: CardInteraction | PromptInteraction | AnalysisFinishedInteraction,
+  interaction: CardInteraction | SendToEndInteraction | RemakeCardInteraction | PromptInteraction | AnalysisFinishedInteraction,
 ): Promise<void> {
   // A last line without a line break, from an interrupted write or an edit by hand, keeps its own line.
   const lineBreak = logText === "" || logText.endsWith("\n") ? "" : "\n";
@@ -1417,7 +1676,7 @@ async function appendToInteractionLog(
 /**
  * Replays the log of interactions into the pinned cards, most recently pinned first, and the cards
  * with a thumbs up. A thumbs down takes away the card's pin and thumbs up, so a card brought back
- * starts without them.
+ * starts without them. Sending a card to the end also takes away its pin.
  */
 function findPinnedAndThumbsUpCards(logText: string, boardFolder: string): { pinnedCardIds: string[]; thumbsUpCardIds: Set<string> } {
   let pinnedCardIds: string[] = [];
@@ -1428,15 +1687,35 @@ function findPinnedAndThumbsUpCards(logText: string, boardFolder: string): { pin
       console.warn(`A line of the ${INTERACTION_LOG_FILE} in "${boardFolder}" is not a JSON object and is left out: ${line}`);
       continue;
     }
-    const { action, cardId } = interaction as Partial<CardInteraction>;
+    const action = interaction.action;
+    const cardId = interaction.cardId;
     // A line about no card changes no pin and no thumbs up.
     if (typeof cardId !== "string") continue;
     if (action === "pin") pinnedCardIds = [cardId, ...pinnedCardIds.filter((pinnedId) => pinnedId !== cardId)];
-    if (action === "unpin" || action === "thumbs-down") pinnedCardIds = pinnedCardIds.filter((pinnedId) => pinnedId !== cardId);
+    if (action === "unpin" || action === "thumbs-down" || action === "send-to-end") {
+      pinnedCardIds = pinnedCardIds.filter((pinnedId) => pinnedId !== cardId);
+    }
     if (action === "thumbs-up") thumbsUpCardIds.add(cardId);
     if (action === "withdraw-thumbs-up" || action === "thumbs-down") thumbsUpCardIds.delete(cardId);
   }
   return { pinnedCardIds, thumbsUpCardIds };
+}
+
+/** Returns card ids that have a pending `remake-card` interaction after `lastFinishedLines`. */
+function findPendingRemakeCardIds(logText: string, lastFinishedLines: number | undefined): Set<string> {
+  const lines = splitLogLines(logText);
+  const start = lastFinishedLines !== undefined && lastFinishedLines > 0 && lastFinishedLines <= lines.length ? lastFinishedLines : 0;
+  const remaking = new Set<string>();
+  for (let index = start; index < lines.length; index++) {
+    const interaction = parseJson(lines[index]!);
+    if (!isJsonObject(interaction) || typeof interaction.cardId !== "string" || !isValidCardId(interaction.cardId)) continue;
+    if (interaction.action === "remake-card" && typeof interaction.feedback === "string" && interaction.feedback.trim() !== "") {
+      remaking.add(interaction.cardId);
+    } else if (interaction.action === "thumbs-down") {
+      remaking.delete(interaction.cardId);
+    }
+  }
+  return remaking;
 }
 
 function isJsonObject(value: unknown): value is Record<string, unknown> {

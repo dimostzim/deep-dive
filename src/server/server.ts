@@ -5,7 +5,7 @@ import { lstat, readFile, rm } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
-import { json } from "node:stream/consumers";
+import { json, text } from "node:stream/consumers";
 import type { AgentProgram } from "../agent-programs/agent-program.ts";
 import {
   AGENT_PROGRAM_SETUP_ACTIONS,
@@ -28,8 +28,10 @@ import {
   type ExportPinnedRequest,
   type InterestProfileRequest,
   type PromptRequest,
+  type RemakeCardRequest,
   type StartAgentProgramSetupRequest,
   type SubmitAgentProgramSetupCodeRequest,
+  type ThumbsDownRequest,
 } from "../shared/api.ts";
 import { AnalysisAlreadyRunning, AnalysisController } from "./analysis-controller.ts";
 import { BoardNotFound, BoardStore, InvalidBoardRequest, isAgentProgramChoice, readAgentProgramChoice } from "./board-store.ts";
@@ -243,6 +245,25 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       if (action === "thumbs-down") await analyses.stopAnalysis(boardId, cardId);
       runs.events.emit(BOARD_CHANGED, boardId);
       return sendJson(response, await readBoard(boardId));
+    }
+    if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "thumbs-down") {
+      const { reason } = parseOptionalReasonRequest(await readOptionalJsonBody(request));
+      await store.recordThumbsDown(boardId, cardId, reason);
+      await analyses.stopAnalysis(boardId, cardId);
+      runs.events.emit(BOARD_CHANGED, boardId);
+      return sendJson(response, await readBoard(boardId));
+    }
+    if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "send-to-end") {
+      const { reason } = parseOptionalReasonRequest(await readOptionalJsonBody(request));
+      await store.recordSendToEnd(boardId, cardId, reason);
+      runs.events.emit(BOARD_CHANGED, boardId);
+      return sendJson(response, await readBoard(boardId));
+    }
+    if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "remake") {
+      const { feedback } = parseRemakeCardRequest(await readJsonBody(request));
+      await store.recordRemakeCard(boardId, cardId, feedback);
+      await runs.requestRun(boardId, await store.boardFolder(boardId));
+      return sendJson(response, await readBoard(boardId), 201);
     }
     // The button of an enlarged extracted card, or of a computed card that recreates a figure: the source at
     // the page its card record names.
@@ -645,6 +666,17 @@ function parseCreateUserCardRequest(body: unknown): CreateUserCardRequest {
   };
 }
 
+async function readOptionalJsonBody(request: IncomingMessage): Promise<unknown> {
+  const raw = await text(request);
+  if (raw.trim() === "") return {};
+  try {
+    return JSON.parse(raw);
+  } catch (error) {
+    if (error instanceof SyntaxError) throw new RequestError(400, "The request body is not JSON.");
+    throw error;
+  }
+}
+
 function parseCreateBoardRequest(body: unknown): CreateBoardRequest {
   const request = body as Partial<CreateBoardRequest> | null;
   const isValid =
@@ -668,6 +700,26 @@ function parseCardActionRequest(body: unknown): CardActionRequest {
   const action = (body as Partial<CardActionRequest> | null)?.action;
   if (!CARD_ACTIONS.includes(action as CardAction)) throw new RequestError(400, `A card action is one of: ${CARD_ACTIONS.join(", ")}.`);
   return { action: action as CardAction };
+}
+
+function parseOptionalReasonRequest(body: unknown): ThumbsDownRequest {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    throw new RequestError(400, "The request body must be a JSON object.");
+  }
+  const reason = (body as Partial<ThumbsDownRequest>).reason;
+  if (reason !== undefined && typeof reason !== "string") {
+    throw new RequestError(400, "The reason must be text.");
+  }
+  return reason === undefined ? {} : { reason };
+}
+
+function parseRemakeCardRequest(body: unknown): RemakeCardRequest {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    throw new RequestError(400, "Remaking a card needs feedback.");
+  }
+  const feedback = (body as Partial<RemakeCardRequest>).feedback;
+  if (typeof feedback !== "string") throw new RequestError(400, "Remaking a card needs feedback.");
+  return { feedback };
 }
 
 function parsePromptRequest(body: unknown): PromptRequest {

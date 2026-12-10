@@ -26,9 +26,9 @@ const NEW_STRIP_HEIGHT = 24;
 // The notice in the place of a card that kept taking the keyboard focus.
 const STOPPED_NOTICE_HEIGHT = 96;
 
-/** How many board grid rows a card spans on the board, including its border, New strip, suggestion bar and vertical gap. */
-export function calculateCardRows(boardHeight: number, footerHeight: number, isNew: boolean, isStopped: boolean): number {
-  return Math.ceil(((isStopped ? STOPPED_NOTICE_HEIGHT : boardHeight) + (isNew ? NEW_STRIP_HEIGHT : 0) + footerHeight + 2 * CARD_BORDER + GRID_GAP) / GRID_ROW_HEIGHT);
+/** How many board grid rows a card spans on the board, including its border, status strip (New / Remaking), suggestion bar and vertical gap. */
+export function calculateCardRows(boardHeight: number, footerHeight: number, hasStatusStrip: boolean, isStopped: boolean): number {
+  return Math.ceil(((isStopped ? STOPPED_NOTICE_HEIGHT : boardHeight) + (hasStatusStrip ? NEW_STRIP_HEIGHT : 0) + footerHeight + 2 * CARD_BORDER + GRID_GAP) / GRID_ROW_HEIGHT);
 }
 
 interface CardFrameProps {
@@ -39,9 +39,11 @@ interface CardFrameProps {
   isEnlarged: boolean;
   isStopped: boolean;
   isHighlighted?: boolean;
+  isThumbsDownOpen: boolean;
   actionError?: string;
   onBoardHeightChange: (cardId: string, contentHeight: number, footerHeight: number) => void;
   onCardAction: (cardId: string, action: CardAction) => void;
+  onOpenThumbsDown: (cardId: string, anchor: HTMLButtonElement) => void;
   onEnlarge: (cardId: string) => void;
   onClose: () => void;
   onShowAgain: (cardId: string) => void;
@@ -62,9 +64,11 @@ function CardFrameInner({
   isEnlarged,
   isStopped,
   isHighlighted = false,
+  isThumbsDownOpen,
   actionError,
   onBoardHeightChange,
   onCardAction,
+  onOpenThumbsDown,
   onEnlarge,
   onClose,
   onShowAgain,
@@ -159,7 +163,7 @@ function CardFrameInner({
     >
       <div ref={panel} className={isEnlarged ? "card-panel enlarged" : "card-panel"} tabIndex={-1} aria-modal={isEnlarged || undefined} role={isEnlarged ? "dialog" : undefined}>
         <div className={isEnlarged ? "enlarged-card-header" : "card-actions-slot"}>
-          <CardActions card={card} onAction={onCardAction} />
+          <CardActions card={card} isThumbsDownOpen={isThumbsDownOpen} onAction={onCardAction} onOpenThumbsDown={onOpenThumbsDown} />
           {isEnlarged && (
             <button className="close-card" onClick={onClose} aria-label="Close the enlarged card" title="Close">
               <X size={15} strokeWidth={1.85} aria-hidden="true" />
@@ -172,9 +176,15 @@ function CardFrameInner({
           </p>
         )}
         <div ref={bodyScroll} className="card-body-scroll">
-          {card.isNew && (
+          {(card.isNew || card.isRemaking) && (
             <div className="new-strip" style={{ height: NEW_STRIP_HEIGHT }}>
-              <span className="new-label">New</span>
+              {card.isNew && <span className="new-label">New</span>}
+              {card.isRemaking && (
+                <span className="remaking-label" role="status">
+                  <span className="run-dot" aria-hidden="true" />
+                  <span>Remaking…</span>
+                </span>
+              )}
             </div>
           )}
           {/* On the board, a card does not get the pointer, so it has no say in being enlarged; the board takes back the keyboard focus that its script takes. */}
@@ -216,9 +226,11 @@ function areCardFramePropsEqual(prev: CardFrameProps, next: CardFrameProps): boo
     prev.isEnlarged !== next.isEnlarged ||
     prev.isStopped !== next.isStopped ||
     prev.isHighlighted !== next.isHighlighted ||
+    prev.isThumbsDownOpen !== next.isThumbsDownOpen ||
     prev.actionError !== next.actionError ||
     prev.onBoardHeightChange !== next.onBoardHeightChange ||
     prev.onCardAction !== next.onCardAction ||
+    prev.onOpenThumbsDown !== next.onOpenThumbsDown ||
     prev.onEnlarge !== next.onEnlarge ||
     prev.onClose !== next.onClose ||
     prev.onShowAgain !== next.onShowAgain

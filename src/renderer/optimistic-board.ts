@@ -4,10 +4,12 @@
 import { FIRST_PROGRESS, type BoardReport, type CardAction, type CardView, type SuggestionCardInfo } from "../shared/api.ts";
 import type { CardPlacement } from "./board-layout.ts";
 
+export type OptimisticCardAction = CardAction | "send-to-end" | "remake-card";
+
 export interface PendingCardAction {
   opId: number;
   cardId: string;
-  action: CardAction;
+  action: OptimisticCardAction;
 }
 
 export interface PendingPromptState {
@@ -17,9 +19,25 @@ export interface PendingPromptState {
   runStartedAtOnSubmit: string | null;
 }
 
+function clearDemoted(card: CardView): CardView {
+  if (!card.isDemoted && card.demotedOrder === undefined) return card;
+  const { isDemoted: _isDemoted, demotedOrder: _demotedOrder, ...rest } = card;
+  return rest;
+}
+
+function reindexDemoted(cards: CardView[]): CardView[] {
+  let order = 0;
+  return cards.map((card) => {
+    if (!card.isDemoted) return card;
+    const nextOrder = order++;
+    return card.demotedOrder === nextOrder ? card : { ...card, demotedOrder: nextOrder };
+  });
+}
+
 /**
- * Applies in-flight card actions (thumbs up/down, pin/unpin) on top of the latest authoritative board
- * snapshot so the UI responds immediately and reconciles without flicker when SSE updates arrive.
+ * Applies in-flight card actions (thumbs up/down, pin/unpin, send-to-end, remake-card) on top of the
+ * latest authoritative board snapshot so the UI responds immediately and reconciles without flicker
+ * when SSE updates arrive.
  */
 export function applyOptimisticCardActions(board: BoardReport, pendingActions: readonly PendingCardAction[]): BoardReport {
   if (pendingActions.length === 0) return board;
@@ -29,20 +47,32 @@ export function applyOptimisticCardActions(board: BoardReport, pendingActions: r
     if (index === -1) continue;
     const target = cards[index]!;
     if (action === "thumbs-down") {
-      cards = cards.filter((card) => card.id !== cardId);
+      cards = reindexDemoted(cards.filter((card) => card.id !== cardId));
       continue;
     }
-    if (action === "thumbs-up" || action === "withdraw-thumbs-up") {
-      const thumbsUp = action === "thumbs-up";
-      if (target.thumbsUp === thumbsUp) continue;
-      cards = cards.map((card, i) => (i === index ? { ...card, thumbsUp } : card));
+    if (action === "thumbs-up") {
+      if (target.thumbsUp && !target.isDemoted) continue;
+      const updated = clearDemoted({ ...target, thumbsUp: true });
+      if (!target.isDemoted) {
+        cards = cards.map((card, i) => (i === index ? updated : card));
+      } else {
+        const rest = cards.filter((_, i) => i !== index);
+        const firstDemoted = rest.findIndex((card) => card.isDemoted);
+        const insertAt = firstDemoted === -1 ? rest.length : firstDemoted;
+        cards = reindexDemoted([...rest.slice(0, insertAt), updated, ...rest.slice(insertAt)]);
+      }
+      continue;
+    }
+    if (action === "withdraw-thumbs-up") {
+      if (!target.thumbsUp) continue;
+      cards = cards.map((card, i) => (i === index ? { ...card, thumbsUp: false } : card));
       continue;
     }
     if (action === "pin") {
-      const updated = { ...target, pinned: true };
+      const updated = clearDemoted({ ...target, pinned: true });
       const rest = cards.filter((_, i) => i !== index);
       // Matches server order: pinned cards come first, most recently pinned at index 0.
-      cards = [updated, ...rest];
+      cards = reindexDemoted([updated, ...rest]);
       continue;
     }
     if (action === "unpin") {
@@ -52,6 +82,17 @@ export function applyOptimisticCardActions(board: BoardReport, pendingActions: r
       const firstUnpinned = rest.findIndex((card) => !card.pinned);
       const insertAt = firstUnpinned === -1 ? rest.length : firstUnpinned;
       cards = [...rest.slice(0, insertAt), updated, ...rest.slice(insertAt)];
+      continue;
+    }
+    if (action === "send-to-end") {
+      const updated: CardView = { ...target, pinned: false, isDemoted: true };
+      const rest = cards.filter((_, i) => i !== index);
+      cards = reindexDemoted([...rest, updated]);
+      continue;
+    }
+    if (action === "remake-card") {
+      if (target.isRemaking) continue;
+      cards = cards.map((card, i) => (i === index ? { ...card, isRemaking: true } : card));
     }
   }
   return cards === board.cards ? board : { ...board, cards };
@@ -114,6 +155,9 @@ export function areCardViewsEqual(a: CardView, b: CardView): boolean {
       a.pinned === b.pinned &&
       a.thumbsUp === b.thumbsUp &&
       a.isNew === b.isNew &&
+      Boolean(a.isDemoted) === Boolean(b.isDemoted) &&
+      a.demotedOrder === b.demotedOrder &&
+      Boolean(a.isRemaking) === Boolean(b.isRemaking) &&
       areSuggestionsEqual(a.suggestion, b.suggestion))
   );
 }
