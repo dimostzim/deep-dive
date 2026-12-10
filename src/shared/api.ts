@@ -170,20 +170,24 @@ export interface RunReport {
 }
 
 /** Kind of targeted subagent run that works concurrently without waiting behind unrelated runs. */
-export type TargetedRunKind = "analysis-result" | "remake-card" | "web-search" | "prompt";
+export type TargetedRunKind = "analysis-result" | "remake-card" | "web-search" | "prompt" | "source-ingest";
 
-/** An active targeted subagent run on a board. */
+/** An active or queued targeted subagent run on a board. */
 export interface TargetedRunReport {
   id: string;
   kind: TargetedRunKind;
   /** The card this targeted run operates on, when tied to a specific card. */
   targetCardId?: string;
+  /** Source file name being ingested when `kind` is `"source-ingest"`. */
+  sourceName?: string;
   /** Human-readable title or label shown in the Running processes dropdown. */
   label: string;
-  /** When the targeted run started, as an ISO date. */
-  startedAt: string;
-  /** What the agent program last reported it is doing. */
+  /** When the targeted run started, as an ISO date; omitted while waiting in a FIFO queue. */
+  startedAt?: string;
+  /** What the agent program last reported it is doing (or `"Waiting"` while queued). */
   progress: string;
+  /** True when the targeted run is waiting in a queue behind a concurrency ceiling. */
+  isWaiting?: boolean;
   /** The agent program, model and effort level this run uses, read from the board as it starts; null until then. */
   agentProgramChoice: AgentProgramChoice | null;
 }

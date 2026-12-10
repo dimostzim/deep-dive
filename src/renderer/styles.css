@@ -591,6 +591,18 @@ button svg {
   padding: 20px 24px 96px;
 }
 
+.board-initializing {
+  grid-column: 1 / -1;
+  grid-row: 1 / span 12;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 200px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
 @media (min-width: 640px) {
   .board {
     --columns: 2;

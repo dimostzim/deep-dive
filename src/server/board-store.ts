@@ -274,12 +274,19 @@ export interface TargetedPromptOutcome {
   outputCardIds: string[];
 }
 
+/** Outcome recorded when a targeted per-source ingestion worker succeeds for a source file. */
+export interface TargetedSourceIngestOutcome {
+  sourceName: string;
+  outputCardIds: string[];
+}
+
 /** App-owned durable outcomes of completed targeted runs on a board. */
 export interface TargetedOutcomes {
   analyses: Record<string, TargetedAnalysisOutcome>;
   remakes: Record<string, TargetedRemakeOutcome>;
   webSearches: Record<string, TargetedWebSearchOutcome>;
   prompts: Record<string, TargetedPromptOutcome>;
+  sourceIngests: Record<string, TargetedSourceIngestOutcome>;
   /** All interaction-log line numbers handled (succeeded, failed, or stopped) by any targeted run. */
   handledLines: number[];
 }
@@ -815,8 +822,8 @@ export class BoardStore {
     }
   }
 
-  /** Creates the board folder, copies the dropped or chosen files into it as sources and returns the board id. */
-  async createBoard(request: CreateBoardRequest): Promise<string> {
+  /** Creates the board folder, copies the dropped or chosen files into it as sources and returns the board id and saved source names. */
+  async createBoard(request: CreateBoardRequest): Promise<{ id: string; sourceNames: string[] }> {
     const name = request.name.trim();
     // Codex 0.172.0 cannot build its sandbox for a folder whose name holds a double quote.
     const folderName = name.replace(/[/\\:"]/g, "-").replace(/^[.\s]+/, "");
@@ -827,10 +834,11 @@ export class BoardStore {
 
     const id = await this.makeBoardFolder(folderName);
     const boardFolder = path.join(this.boardsFolder, id);
+    let sourceNames: string[];
     try {
       await mkdir(path.join(boardFolder, SOURCES_FOLDER));
       await mkdir(path.join(boardFolder, CARDS_FOLDER));
-      await copySources(boardFolder, request.sourcePaths, this.appDataFolder);
+      sourceNames = await copySources(boardFolder, request.sourcePaths, this.appDataFolder);
       const interestLine = request.interestLine.trim();
       await writeFile(path.join(boardFolder, INTEREST_PROFILE_FILE), interestLine === "" ? "" : interestLine + "\n");
       const stateId = randomBytes(16).toString("hex");
@@ -842,18 +850,18 @@ export class BoardStore {
       await rm(boardFolder, { recursive: true, force: true });
       throw error;
     }
-    return id;
+    return { id, sourceNames };
   }
 
   /**
-   * Copies the dropped or chosen files into the board folder as sources. A source never overwrites
-   * another: a name already taken gets a number, as "paper 2.pdf" next to "paper.pdf".
+   * Copies the dropped or chosen files into the board folder as sources and returns their saved file names.
+   * A source never overwrites another: a name already taken gets a number, as "paper 2.pdf" next to "paper.pdf".
    */
-  async addSources(boardId: string, sourcePaths: string[]): Promise<void> {
+  async addSources(boardId: string, sourcePaths: string[]): Promise<string[]> {
     const boardFolder = await this.boardFolder(boardId);
     if (sourcePaths.length === 0) throw new InvalidBoardRequest("No sources to add.");
     await validateSourcePaths(sourcePaths);
-    await copySources(boardFolder, sourcePaths, this.appDataFolder);
+    return copySources(boardFolder, sourcePaths, this.appDataFolder);
   }
 
   /**
@@ -1507,6 +1515,20 @@ export class BoardStore {
     });
   }
 
+  /** Atomically records a completed per-source ingestion worker so synthesis does not re-extract that source. */
+  recordTargetedSourceIngestOutcome(
+    boardFolder: string,
+    runId: string,
+    outcome: TargetedSourceIngestOutcome,
+  ): Promise<void> {
+    return this.recordInOrder(async () => {
+      if (!isValidCardId(runId)) return;
+      const outcomes = await readTargetedOutcomes(boardFolder, this.appDataFolder);
+      outcomes.sourceIngests[runId] = outcome;
+      await writeTargetedOutcomes(boardFolder, outcomes, this.appDataFolder);
+    });
+  }
+
   /** Records an action of the user after the actions sent before it. */
   private recordInOrder(record: () => Promise<void>): Promise<void> {
     const recorded = this.recording.then(record);
@@ -1567,7 +1589,7 @@ async function createStagingFolder(boardFolder: string, appDataFolder?: string):
  * real `sources/` folder, so that `sources/` never holds a half-copied file and agents cannot swap
  * symlinks into staging to forge hard links.
  */
-async function copySources(boardFolder: string, sourcePaths: string[], appDataFolder?: string): Promise<void> {
+async function copySources(boardFolder: string, sourcePaths: string[], appDataFolder?: string): Promise<string[]> {
   const sourcesFolder = await ensureConfinedFolder(boardFolder, [SOURCES_FOLDER]);
   const copyFolder = await createStagingFolder(boardFolder, appDataFolder);
   try {
@@ -1581,9 +1603,11 @@ async function copySources(boardFolder: string, sourcePaths: string[], appDataFo
       }
     }
     const isPrivateStaging = appDataFolder !== undefined;
+    const savedNames: string[] = [];
     for (const [index, sourcePath] of sourcePaths.entries()) {
-      await putIntoSources(copyPaths[index]!, sourcesFolder, path.basename(sourcePath), isPrivateStaging);
+      savedNames.push(await putIntoSources(copyPaths[index]!, sourcesFolder, path.basename(sourcePath), isPrivateStaging));
     }
+    return savedNames;
   } finally {
     await rm(copyFolder, { recursive: true, force: true });
   }
@@ -1936,8 +1960,12 @@ function buildActiveProcesses(
       runId: targeted.id,
       ...(targeted.targetCardId === undefined ? {} : { cardId: targeted.targetCardId }),
       title,
-      status: targeted.progress,
-      startedAt: targeted.startedAt,
+      status: targeted.isWaiting ? "Waiting" : targeted.progress,
+      ...(targeted.isWaiting
+        ? { isWaiting: true }
+        : targeted.startedAt !== undefined
+          ? { startedAt: targeted.startedAt }
+          : {}),
     });
   }
   for (const card of cards) {
@@ -2194,7 +2222,7 @@ async function writeDemotedCards(boardFolder: string, cardIds: string[], appData
 }
 
 function emptyTargetedOutcomes(): TargetedOutcomes {
-  return { analyses: {}, remakes: {}, webSearches: {}, prompts: {}, handledLines: [] };
+  return { analyses: {}, remakes: {}, webSearches: {}, prompts: {}, sourceIngests: {}, handledLines: [] };
 }
 
 function addHandledTargetedLine(outcomes: TargetedOutcomes, lineNumber: number): void {
@@ -2280,12 +2308,21 @@ export async function readTargetedOutcomes(boardFolder: string, appDataFolder?: 
       handledSet.add(raw.lineNumber);
     }
   }
+  const sourceIngests: Record<string, TargetedSourceIngestOutcome> = {};
+  if (isJsonObject(parsed.sourceIngests)) {
+    for (const [runId, raw] of Object.entries(parsed.sourceIngests)) {
+      if (!isValidCardId(runId) || !isJsonObject(raw)) continue;
+      if (typeof raw.sourceName !== "string" || raw.sourceName.trim() === "") continue;
+      if (!isCardIdList(raw.outputCardIds)) continue;
+      sourceIngests[runId] = { sourceName: raw.sourceName, outputCardIds: raw.outputCardIds.filter(isValidCardId) };
+    }
+  }
   if (Array.isArray(parsed.handledLines)) {
     for (const line of parsed.handledLines) {
       if (typeof line === "number" && Number.isInteger(line) && line >= 1) handledSet.add(line);
     }
   }
-  return { analyses, remakes, webSearches, prompts, handledLines: [...handledSet].sort((a, b) => a - b) };
+  return { analyses, remakes, webSearches, prompts, sourceIngests, handledLines: [...handledSet].sort((a, b) => a - b) };
 }
 
 async function writeTargetedOutcomes(boardFolder: string, outcomes: TargetedOutcomes, appDataFolder?: string): Promise<void> {

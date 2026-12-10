@@ -77,6 +77,8 @@ export interface ServerOptions {
   onExportCreated?(exportFolder: string): void;
   /** Optional override for the per-board background analysis concurrency ceiling (defaults to MAX_CONCURRENT_ANALYSES). */
   maxConcurrentAnalyses?: number;
+  /** Optional override for the per-board parallel per-source ingestion concurrency ceiling (defaults to MAX_CONCURRENT_SOURCE_INGESTS). */
+  maxConcurrentSourceIngests?: number;
   /** Whether authenticated `GET /` responses embed the API token in `<meta>` for standalone browsers (false in Electron, where preload supplies it). Defaults to true. */
   embedTokenInHtml?: boolean;
   /** Where uv is found or put, and the data folder that holds the package cache folder, shared by all boards. */
@@ -159,8 +161,14 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
   const python = new BoardPythonManager(options.uvSetup);
   await python.clearStaleActiveGuards();
   let analyses!: AnalysisController;
-  const runs = new RunController(store, options.agentPrograms, options.cardCheckIntervalMs, options.uvSetup, python, (boardId) =>
-    analyses.hasActiveAnalysis(boardId),
+  const runs = new RunController(
+    store,
+    options.agentPrograms,
+    options.cardCheckIntervalMs,
+    options.uvSetup,
+    python,
+    (boardId) => analyses.hasActiveAnalysis(boardId),
+    options.maxConcurrentSourceIngests,
   );
   analyses = new AnalysisController(store, runs, python, options.maxConcurrentAnalyses);
   const setup = new SetupController(options.agentPrograms, options.openSignInLink, options.setupAttachGraceMs);
@@ -315,11 +323,16 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     }
     if (url.pathname === "/api/boards" && method === "GET") return sendJson(response, await store.listBoards());
     if (url.pathname === "/api/boards" && method === "POST") {
-      const boardId = await store.createBoard(parseCreateBoardRequest(await readJsonBody(request)));
+      const { id: boardId, sourceNames } = await store.createBoard(parseCreateBoardRequest(await readJsonBody(request)));
       // None is written when no agent program is available, so that the first run fails with the reason.
       const newBoardChoice = await runs.chooseForNewBoard((await settings.read()).lastAgentProgramChoice);
       if (newBoardChoice !== undefined) await store.writeAgentProgramChoice(boardId, newBoardChoice);
-      await runs.startRun(boardId, await store.boardFolder(boardId));
+      const boardFolder = await store.boardFolder(boardId);
+      if (sourceNames.length >= 2) {
+        await runs.startSourceIngestionBatch(boardId, boardFolder, sourceNames);
+      } else {
+        await runs.startRun(boardId, boardFolder);
+      }
       return sendJson(response, await readBoard(boardId), 201);
     }
 
@@ -562,10 +575,16 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         response.off("close", onResponseClose);
       }
     }
-    // Sources dropped on the board or chosen with "+": they start a run, or one more run when a run is going.
+    // Sources dropped on the board or chosen with "+": 2+ sources run parallel per-source ingestion followed by synthesis;
+    // 1 source uses the single board-run path (or queues one waiting run if a board run is already going).
     if (parts.length === 4 && item === "sources" && method === "POST") {
-      await store.addSources(boardId, parseAddSourcesRequest(await readJsonBody(request)).sourcePaths);
-      await runs.requestRun(boardId, await store.boardFolder(boardId));
+      const addedSourceNames = await store.addSources(boardId, parseAddSourcesRequest(await readJsonBody(request)).sourcePaths);
+      const boardFolder = await store.boardFolder(boardId);
+      if (addedSourceNames.length >= 2) {
+        await runs.startSourceIngestionBatch(boardId, boardFolder, addedSourceNames);
+      } else {
+        await runs.requestRun(boardId, boardFolder);
+      }
       return sendJson(response, await readBoard(boardId), 201);
     }
     // The run going on a board: POST starts one ("Update board"), DELETE (or POST /run/stop) stops it ("Stop").

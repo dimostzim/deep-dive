@@ -174,7 +174,7 @@ async function waitForRunEnd(server: RunningServer, boardId: string): Promise<Bo
     const res = await fetch(`${server.url}api/boards/${encodeURIComponent(boardId)}`, { headers: server.authHeaders });
     assert.equal(res.status, 200);
     const board = (await res.json()) as BoardReport;
-    if (board.run === null) return board;
+    if (board.run === null && board.targetedRuns.length === 0) return board;
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   throw new Error("Timed out waiting for board run to finish.");

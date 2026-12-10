@@ -505,6 +505,14 @@ export function BoardView({
       className={areFramesLettingDragsThrough ? "board frames-let-drags-through" : "board"}
       style={{ gridAutoRows: GRID_ROW_HEIGHT, columnGap: GRID_GAP }}
     >
+      {board !== undefined &&
+        orderedCards.length === 0 &&
+        board.targetedRuns.some((targeted) => targeted.kind === "source-ingest") && (
+          <div className="board-initializing" role="status" aria-live="polite">
+            <span className="run-dot" aria-hidden="true" />
+            <span>Initializing board…</span>
+          </div>
+        )}
       {cardsById.map((card) => (
         <CardFrame
           key={card.id}
