@@ -79,7 +79,7 @@ At 16:09 on 2026-12-09 the user switched the Opus reviewer from Antigravity back
 | 27 Add your own custom panel (figure or text card) | 21 | done, merged into `main` on 2026-12-10 after two review rounds (Claude Opus 5.5; reports in `/Users/nucleotaid/deep-dive-review-fable/reports/ticket-27-round-{1,2}-report.md`; orchestrator applied round 2 Matplotlib DOCTYPE/`<metadata>` stripping, string-aware CSS comment tokenizer, registered-id kind check, `fig..v2.png` filename allowance, and hidden file input `tabIndex=-1` on merge) |
 | 28 Web-search recommendations for external papers and online resources | 26 | queued for wave 2 on Gemini 4 Neon (high), reviewed by GPT-6.2-Astra |
 | 29 Export pinned cards into a reproducible repository and scientific report | 27 | queued for wave 2 on Gemini 4 Neon (high), reviewed by GPT-6.2-Astra |
-| 30 Softer charcoal-gray dark mode, warm off-white beige light mode, and top-left Deep Dive brand mark | 19, 23, 24 | queued for wave 2 on Gemini 4 Neon (high), reviewed by GPT-6.2-Astra |
+| 30 Softer charcoal-gray dark mode, warm off-white beige light mode, and top-left Deep Dive brand mark | 19, 23, 24 | done, merged into `main` on 2026-12-10 after review round 1 (Claude Opus 5.5, ready to merge with 0 must-fix items; report `/Users/nucleotaid/deep-dive-review-fable/reports/ticket-30-round-1-report.md`; orchestrator applied 3 tiny CSS spacing/token polish nits on merge) |
 
 ## Threads
 
@@ -187,7 +187,7 @@ At 16:09 on 2026-12-09 the user switched the Opus reviewer from Antigravity back
 - Decided by the user on 2026-12-10 at 00:29: add ticket 29 (export pinned cards into a reproducible git repository and scientific report) into this batch before rebuilding the final Mac `.dmg` and Linux `.deb`, and publish both packages to the GitHub Releases page of `dimostzim/deep-dive` for download once all tickets (19, 23–30) are merged.
 - Decided by the user on 2026-12-10 at 00:36: soften dark mode to charcoal-gray (less contrast against white figures), warm light mode to off-white/beige, and show the Deep Dive icon + name in the top-left of the top bar (ticket 30).
 - Decided by the user on 2026-12-10 at 00:32: reviewer fallback order is GPT-6.2-Astra first; if Astra hits limits, fall back to Claude Opus 5.5 + Gemini 4 Neon; when Opus is exhausted, Gemini 4 Neon alone.
-- Decided by the user on 2026-12-09 at 18:04: do NOT start the final whole-repository review automatically after packaging (Ticket 19); wait until the user explicitly says so, after they test the built app and any extra requested changes are done.
+- Decided by the user on 2026-12-10 at 01:24: launch the full whole-repository review automatically after all tickets (19, 23–30) are done (uploading `.dmg`/`.deb` to GitHub Releases when tickets finish and refreshing them once the full review's fixes land).
 - No pull requests are opened. Reason: the user asked for commits and pushes, not for pull requests.
 - The implementing subagents skip the `code-review` step of the `implement` skill. Reason: the user set the review to be the duo of two reviewers.
 - The duo for round 2 of a ticket uses the same two reviewer threads as round 1. Reason: the reviewers already hold the context of round 1.

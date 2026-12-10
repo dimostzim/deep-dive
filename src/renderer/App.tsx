@@ -1,5 +1,6 @@
-import { ChevronLeft, Moon, Sun } from "lucide-react";
+import { Moon, Sun } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import brandIconUrl from "../../assets/icon/deep-dive-icon.svg";
 import type { Theme } from "../shared/api.ts";
 import { writeSettings } from "./api.ts";
 import { BoardList } from "./BoardList.tsx";
@@ -40,19 +41,29 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
     <>
       <header className="top-bar">
         {board === undefined ? (
-          <span className="app-name">Deep Dive</span>
+          <span className="brand-mark">
+            <img className="brand-icon" src={brandIconUrl} width={22} height={22} alt="" aria-hidden="true" draggable={false} />
+            <span className="app-name">Deep Dive</span>
+          </span>
         ) : (
           <>
-            <button className="back" onClick={() => setBoard(undefined)} aria-label="Back to the boards">
-              <ChevronLeft size={14} strokeWidth={1.85} aria-hidden="true" />
-              <span>Boards</span>
+            <button
+              type="button"
+              className="brand-mark brand-button"
+              onClick={() => setBoard(undefined)}
+              aria-label="Back to the boards"
+              title="Back to the boards"
+            >
+              <img className="brand-icon" src={brandIconUrl} width={22} height={22} alt="" aria-hidden="true" draggable={false} />
+              <span className="app-name">Deep Dive</span>
             </button>
             <span className="topbar-sep" aria-hidden="true">/</span>
-            <span className="board-name">{board.name}</span>
+            <span className="board-name" title={board.name}>{board.name}</span>
             <div className="run-bar" ref={setRunBarSlot} />
           </>
         )}
         <button
+          type="button"
           className="theme-toggle"
           onClick={toggleTheme}
           aria-label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}

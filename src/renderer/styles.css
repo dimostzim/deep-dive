@@ -1,4 +1,4 @@
-/* T3 Code-inspired layered neutral design system for Deep Dive (dark default + crisp light mode). */
+/* T3 Code-inspired layered neutral design system for Deep Dive (charcoal-gray dark default + warm off-white light mode). */
 
 :root {
   --font-sans: -apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI", system-ui, sans-serif;
@@ -19,86 +19,88 @@
 :root,
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --background: #0a0a0a;
-  --surface: #111111;
-  --card-bg: #16181c;
-  --surface-elevated: #151517;
-  --surface-hover: #1b1c1e;
-  --surface-subtle: #0e0e10;
-  --border: #202023;
-  --border-subtle: #19191b;
-  --border-strong: rgba(255, 255, 255, 0.14);
-  --input-border: #252528;
-  --text: #f5f5f5;
-  --text-secondary: #c8c8cc;
-  --muted: #8a8a8e;
+  --background: #1f2228;
+  --surface: #262a31;
+  --card-bg: #272b32;
+  --surface-elevated: #2d313a;
+  --surface-hover: #333842;
+  --surface-subtle: #23262d;
+  --border: #363b45;
+  --border-subtle: #2d323b;
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --input-border: #3d434f;
+  --text: #f0f2f5;
+  --text-secondary: #cbd0d8;
+  --muted: #9ba1ae;
   --accent: #346bf1;
   --accent-hover: #4678f5;
-  --accent-text: #51a2ff;
-  --accent-soft: rgba(52, 107, 241, 0.15);
-  --accent-soft-hover: rgba(52, 107, 241, 0.24);
-  --accent-border: rgba(81, 162, 255, 0.36);
-  --ring: rgba(52, 107, 241, 0.32);
-  --error: #fb414a;
-  --error-text: #ff6467;
-  --error-soft: #301214;
-  --error-border: rgba(251, 65, 74, 0.32);
-  --success-text: #4ade80;
-  --success-soft: rgba(74, 222, 128, 0.12);
-  --control-highlight: inset 0 1px rgba(255, 255, 255, 0.06);
-  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.45);
-  --shadow-card-hover: 0 6px 20px -12px rgba(0, 0, 0, 0.85);
-  --shadow-composer: inset 0 1px rgba(255, 255, 255, 0.05), 0 14px 32px -14px rgba(0, 0, 0, 0.9);
-  --shadow-popover: inset 0 1px rgba(255, 255, 255, 0.06), 0 18px 44px -16px rgba(0, 0, 0, 0.92);
-  --shadow-dialog: inset 0 1px rgba(255, 255, 255, 0.05), 0 24px 72px -20px rgba(0, 0, 0, 0.95);
-  --topbar-bg: color-mix(in srgb, #0a0a0a 84%, transparent);
-  --popover-bg: color-mix(in srgb, #141416 90%, transparent);
-  --actions-bg: color-mix(in srgb, #141416 92%, transparent);
-  --backdrop: rgba(0, 0, 0, 0.66);
+  --accent-text: #6cb0ff;
+  --accent-soft: rgba(68, 124, 255, 0.18);
+  --accent-soft-hover: rgba(68, 124, 255, 0.26);
+  --accent-border: rgba(108, 176, 255, 0.38);
+  --ring: rgba(68, 124, 255, 0.36);
+  --error: #fb4b54;
+  --error-text: #ff7a7d;
+  --error-soft: #3a2226;
+  --error-border: rgba(255, 108, 114, 0.36);
+  --success-text: #5ee28d;
+  --success-soft: rgba(74, 222, 128, 0.14);
+  --control-highlight: inset 0 1px rgba(255, 255, 255, 0.07);
+  --brand-icon-shadow: 0 0 0 1px rgba(255, 255, 255, 0.1);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-card-hover: 0 8px 22px -12px rgba(0, 0, 0, 0.56);
+  --shadow-composer: inset 0 1px rgba(255, 255, 255, 0.06), 0 12px 28px -12px rgba(0, 0, 0, 0.6);
+  --shadow-popover: inset 0 1px rgba(255, 255, 255, 0.07), 0 18px 40px -14px rgba(0, 0, 0, 0.64);
+  --shadow-dialog: inset 0 1px rgba(255, 255, 255, 0.06), 0 24px 64px -18px rgba(0, 0, 0, 0.68);
+  --topbar-bg: color-mix(in srgb, #1f2228 86%, transparent);
+  --popover-bg: color-mix(in srgb, #2e323b 92%, transparent);
+  --actions-bg: color-mix(in srgb, #2b2f38 92%, transparent);
+  --backdrop: rgba(14, 16, 20, 0.62);
   --scrollbar-thumb: rgba(255, 255, 255, 0.22);
   --scrollbar-thumb-hover: rgba(255, 255, 255, 0.36);
 }
 
 :root[data-theme="light"] {
   color-scheme: light;
-  --background: #fcfcfc;
-  --surface: #ffffff;
-  --card-bg: #ffffff;
-  --surface-elevated: #ffffff;
-  --surface-hover: #f4f4f5;
-  --surface-subtle: #fafafa;
-  --border: #e4e4e7;
-  --border-subtle: #ececef;
-  --border-strong: #d4d4d8;
-  --input-border: #d4d4d8;
-  --text: #18181b;
-  --text-secondary: #3f3f46;
-  --muted: #71717b;
+  --background: #f5f1e8;
+  --surface: #fbf9f3;
+  --card-bg: #fbf9f3;
+  --surface-elevated: #fdfbf7;
+  --surface-hover: #ebe5d9;
+  --surface-subtle: #efeae0;
+  --border: #e2dbd0;
+  --border-subtle: #eae4d9;
+  --border-strong: #cfc6b8;
+  --input-border: #d4cbbd;
+  --text: #1f1d1a;
+  --text-secondary: #47423b;
+  --muted: #686157;
   --accent: #1b4ed8;
   --accent-hover: #2558e0;
   --accent-text: #1b4ed8;
-  --accent-soft: #e8eefc;
-  --accent-soft-hover: #dae4fb;
-  --accent-border: rgba(27, 78, 216, 0.32);
+  --accent-soft: #e6ecf8;
+  --accent-soft-hover: #d8e2f6;
+  --accent-border: rgba(27, 78, 216, 0.3);
   --ring: rgba(27, 78, 216, 0.22);
-  --error: #fb2c36;
-  --error-text: #c10007;
-  --error-soft: #fcebec;
-  --error-border: rgba(193, 0, 7, 0.24);
-  --success-text: #15803d;
-  --success-soft: rgba(21, 128, 61, 0.1);
-  --control-highlight: inset 0 1px rgba(255, 255, 255, 0.9);
-  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.04);
-  --shadow-card-hover: 0 8px 24px -14px rgba(0, 0, 0, 0.14);
-  --shadow-composer: 0 10px 28px -12px rgba(0, 0, 0, 0.14), 0 1px 3px rgba(0, 0, 0, 0.05);
-  --shadow-popover: 0 16px 40px -16px rgba(0, 0, 0, 0.18), 0 1px 3px rgba(0, 0, 0, 0.06);
-  --shadow-dialog: 0 24px 64px -20px rgba(0, 0, 0, 0.24), 0 2px 8px rgba(0, 0, 0, 0.06);
-  --topbar-bg: color-mix(in srgb, #fcfcfc 86%, transparent);
-  --popover-bg: color-mix(in srgb, #ffffff 92%, transparent);
-  --actions-bg: color-mix(in srgb, #ffffff 94%, transparent);
-  --backdrop: rgba(15, 23, 42, 0.36);
-  --scrollbar-thumb: rgba(24, 24, 27, 0.18);
-  --scrollbar-thumb-hover: rgba(24, 24, 27, 0.3);
+  --error: #e52e37;
+  --error-text: #b8141a;
+  --error-soft: #f8e9e6;
+  --error-border: rgba(184, 20, 26, 0.24);
+  --success-text: #15733a;
+  --success-soft: rgba(21, 115, 58, 0.1);
+  --control-highlight: inset 0 1px rgba(255, 255, 255, 0.72);
+  --brand-icon-shadow: 0 1px 2px rgba(45, 36, 22, 0.18);
+  --shadow-card: 0 1px 2px rgba(45, 36, 22, 0.05);
+  --shadow-card-hover: 0 8px 24px -14px rgba(45, 36, 22, 0.16);
+  --shadow-composer: 0 10px 28px -12px rgba(45, 36, 22, 0.14), 0 1px 3px rgba(45, 36, 22, 0.06);
+  --shadow-popover: 0 16px 40px -16px rgba(45, 36, 22, 0.18), 0 1px 3px rgba(45, 36, 22, 0.06);
+  --shadow-dialog: 0 24px 64px -20px rgba(45, 36, 22, 0.24), 0 2px 8px rgba(45, 36, 22, 0.06);
+  --topbar-bg: color-mix(in srgb, #f5f1e8 88%, transparent);
+  --popover-bg: color-mix(in srgb, #fdfbf7 94%, transparent);
+  --actions-bg: color-mix(in srgb, #fdfbf7 94%, transparent);
+  --backdrop: rgba(34, 28, 20, 0.34);
+  --scrollbar-thumb: rgba(45, 36, 22, 0.2);
+  --scrollbar-thumb-hover: rgba(45, 36, 22, 0.34);
 }
 
 * {
@@ -243,6 +245,36 @@ button svg {
   -webkit-app-region: no-drag;
 }
 
+.brand-mark {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 28px;
+  padding: 0 5px;
+  border-radius: var(--radius-sm);
+  white-space: nowrap;
+}
+
+.brand-icon {
+  flex: none;
+  display: block;
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  box-shadow: var(--brand-icon-shadow);
+  pointer-events: none;
+}
+
+.brand-button {
+  color: var(--text-secondary);
+}
+
+.brand-button:hover {
+  color: var(--text);
+  background: var(--surface-hover);
+}
+
 .app-name,
 .board-name {
   font-size: 13.5px;
@@ -251,35 +283,19 @@ button svg {
 }
 
 .topbar-sep {
+  flex: none;
   color: var(--border-strong);
   font-size: 13px;
-  margin: 0 -2px;
+  margin: 0 1px 0 -4px;
 }
 
-/* A long board name gives way before the run bar, whose buttons cannot shrink. */
+/* A long board name gives way before the brand mark and run bar, whose controls cannot shrink. */
 .board-name {
-  flex-shrink: 100;
-  min-width: 4em;
+  flex: 0 100 auto;
+  min-width: 0;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-}
-
-.back {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 28px;
-  padding: 0 8px 0 5px;
-  border-radius: var(--radius-sm);
-  color: var(--muted);
-  font-size: 13px;
-  font-weight: 500;
-}
-
-.back:hover {
-  color: var(--text);
-  background: var(--surface-hover);
 }
 
 .theme-toggle,

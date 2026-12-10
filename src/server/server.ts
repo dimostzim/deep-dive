@@ -81,6 +81,7 @@ const RENDERER_FILES: Record<string, { file: string; type: string }> = {
 };
 const RENDERER_ASSET_TYPES: Record<string, string> = {
   ".woff2": "font/woff2",
+  ".svg": "image/svg+xml",
 };
 const SAFE_ASSET_NAME = /^[A-Za-z0-9._-]+$/;
 const APP_CONTENT_SECURITY_POLICY = "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'";
@@ -164,11 +165,15 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         const assetPath = path.join(options.rendererFolder, "assets", assetName);
         if (!(await lstat(assetPath)).isFile()) throw new RequestError(404, "Not found.");
         const body = await readFile(assetPath);
-        response.writeHead(200, {
+        const headers: Record<string, string> = {
           "Content-Type": assetType,
           "X-Content-Type-Options": "nosniff",
           "Cache-Control": "public, max-age=31536000, immutable",
-        });
+        };
+        if (assetType === "image/svg+xml") {
+          headers["Content-Security-Policy"] = "default-src 'none'; sandbox";
+        }
+        response.writeHead(200, headers);
         response.end(body);
         return;
       } catch (error) {

@@ -23,7 +23,7 @@ import {
 } from "./window-state.ts";
 
 // The window paints this colour before its page loads; it matches the page background.
-const WINDOW_BACKGROUNDS = { dark: "#0a0a0a", light: "#fcfcfc" };
+const WINDOW_BACKGROUNDS = { dark: "#1f2228", light: "#f5f1e8" };
 const CARD_CHECK_INTERVAL_MS = 500;
 
 let startupOptions: StartupOptions;

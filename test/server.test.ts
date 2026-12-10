@@ -1030,7 +1030,10 @@ describe("server with the fake agent program", () => {
       const served = await (await app.request(`/api/boards/${board.id}/cards/${insightId}`)).text();
       assert.match(served, /:root\[data-enlarged="true"\]\s+\.figure\.row\s*\{[^}]*flex-wrap:\s*wrap/);
       assert.match(served, /:root\[data-enlarged="true"\]\s+\.figure\.row\s+img\s*\{[^}]*max-height:\s*none/);
+      assert.match(served, /--surface:\s*#272b32/);
+      assert.match(served, /--surface:\s*#fbf9f3/);
       assert.doesNotMatch(served, /max-height:\s*160px/);
+      assert.doesNotMatch(served, /--surface:\s*#16181c/);
     }
   });
 
@@ -4821,6 +4824,7 @@ describe("renderer bundled asset serving", () => {
     ]);
     await writeFile(path.join(rendererFolder, "index.html"), '<html data-theme="{{theme}}"></html>');
     await writeFile(path.join(assetsFolder, "inter-latin-test.woff2"), Buffer.from("wOF2test"));
+    await writeFile(path.join(assetsFolder, "deep-dive-icon-test.svg"), '<svg xmlns="http://www.w3.org/2000/svg"></svg>');
     await writeFile(path.join(assetsFolder, "secret.txt"), "nope");
     await writeFile(outsideFile, Buffer.from("secret-outside"));
     await symlink(outsideFile, path.join(assetsFolder, "linked.woff2"));
@@ -4844,6 +4848,14 @@ describe("renderer bundled asset serving", () => {
       assert.equal(ok.headers.get("x-content-type-options"), "nosniff");
       assert.match(ok.headers.get("cache-control") ?? "", /immutable/);
       assert.equal(await ok.text(), "wOF2test");
+
+      const svgOk = await fetch(new URL("/assets/deep-dive-icon-test.svg", server.url));
+      assert.equal(svgOk.status, 200);
+      assert.equal(svgOk.headers.get("content-type"), "image/svg+xml");
+      assert.equal(svgOk.headers.get("x-content-type-options"), "nosniff");
+      assert.match(svgOk.headers.get("cache-control") ?? "", /immutable/);
+      assert.equal(svgOk.headers.get("content-security-policy"), "default-src 'none'; sandbox");
+      assert.equal(await svgOk.text(), '<svg xmlns="http://www.w3.org/2000/svg"></svg>');
 
       const missing = await fetch(new URL("/assets/does-not-exist.woff2", server.url));
       assert.equal(missing.status, 404);

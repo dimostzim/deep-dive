@@ -17,7 +17,7 @@ await Promise.all([
     format: "esm",
     target: "chrome130",
     jsx: "automatic",
-    loader: { ".woff2": "file" },
+    loader: { ".woff2": "file", ".svg": "file" },
     assetNames: "assets/[name]-[hash]",
     publicPath: "/",
     define: { "process.env.NODE_ENV": '"production"' },
