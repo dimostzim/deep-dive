@@ -64,6 +64,8 @@ const MODES: readonly ModeConfig[] = [
 const VIEWPORT_MARGIN = 12;
 const ANCHOR_GAP = 8;
 const MAX_TEXTAREA_HEIGHT = 120;
+const FOCUSABLE_SELECTOR =
+  'button:not(:disabled):not([tabindex="-1"]), input:not(:disabled):not([tabindex="-1"]), textarea:not(:disabled):not([tabindex="-1"]), select:not(:disabled):not([tabindex="-1"]), a[href]:not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])';
 
 /**
  * Anchored feedback dialog opened from a card's Thumbs down button. Rendered in a body portal
@@ -155,13 +157,36 @@ export function ThumbsDownPopover({ cardId, anchor, onRemove, onSendToEnd, onRem
     modeButtonRefs.current.remove?.focus({ preventScroll: true });
   }, []);
 
-  // Capture Escape before BoardView's enlarged-card Escape listener so closing the popover leaves an enlarged card open.
+  // Capture Escape and Tab before BoardView's enlarged-card listeners so closing the popover leaves an enlarged card open
+  // and Tab / Shift+Tab stay trapped cleanly inside the popover.
   useEffect(() => {
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!isSubmittingRef.current) onClose(true);
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const popover = popoverRef.current;
+      if (popover === null) return;
       event.preventDefault();
       event.stopPropagation();
-      if (!isSubmittingRef.current) onClose(true);
+      const focusables = [...popover.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)].filter(
+        (element) => element.offsetParent !== null,
+      );
+      if (focusables.length === 0) {
+        popover.focus({ preventScroll: true });
+        return;
+      }
+      const active = document.activeElement as HTMLElement | null;
+      const currentIndex = active === null ? -1 : focusables.indexOf(active);
+      if (currentIndex === -1) {
+        (event.shiftKey ? focusables[focusables.length - 1] : focusables[0])!.focus({ preventScroll: true });
+        return;
+      }
+      const nextIndex = (currentIndex + (event.shiftKey ? -1 : 1) + focusables.length) % focusables.length;
+      focusables[nextIndex]!.focus({ preventScroll: true });
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
@@ -259,8 +284,10 @@ export function ThumbsDownPopover({ cardId, anchor, onRemove, onSendToEnd, onRem
         ref={popoverRef}
         className="thumbs-down-popover"
         role="dialog"
+        aria-modal="true"
         aria-label="Thumbs down options"
         aria-busy={isSubmitting || undefined}
+        tabIndex={-1}
         data-card-id={cardId}
         style={{ top: position.top, left: position.left }}
       >

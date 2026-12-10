@@ -1,7 +1,7 @@
 // Tests of platform-aware paths, install hints, pinned uv downloads, and OS-backed sandbox command building for macOS and Linux.
 
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -33,11 +33,26 @@ test("pinUvDownload returns official pinned archives and SHA-256 checksums for m
   assert.throws(() => pinUvDownload("win32", "x64"), /No release of uv is pinned for win32\/x64/);
 });
 
-test("listProgramInstallFolders and mergeProgramPath use platform-specific install locations while preserving existing PATH precedence", () => {
-  const macFolders = listProgramInstallFolders("darwin", {}, "/Users/scientist");
-  assert.ok(macFolders.includes("/Users/scientist/.local/bin"));
-  assert.ok(macFolders.includes("/opt/homebrew/bin"));
-  assert.ok(macFolders.includes("/usr/local/bin"));
+test("listProgramInstallFolders and mergeProgramPath use platform-specific install locations while preserving existing PATH precedence", async () => {
+  const fakeMacHome = await mkdtemp(path.join(tmpdir(), "deep-dive-mac-nvm-"));
+  try {
+    const nvm20Bin = path.join(fakeMacHome, ".nvm", "versions", "node", "v20.11.0", "bin");
+    const nvm22Bin = path.join(fakeMacHome, ".nvm", "versions", "node", "v22.4.0", "bin");
+    await Promise.all([mkdir(nvm20Bin, { recursive: true }), mkdir(nvm22Bin, { recursive: true })]);
+
+    const macFolders = listProgramInstallFolders("darwin", {}, fakeMacHome);
+    assert.ok(macFolders.includes(path.join(fakeMacHome, ".local", "bin")));
+    assert.ok(macFolders.includes(path.join(fakeMacHome, ".volta", "bin")));
+    assert.ok(macFolders.includes(path.join(fakeMacHome, ".npm-global", "bin")));
+    assert.ok(macFolders.includes(path.join(fakeMacHome, ".local", "share", "fnm", "aliases", "default", "bin")));
+    assert.ok(macFolders.includes(nvm22Bin));
+    assert.ok(macFolders.includes(nvm20Bin));
+    assert.ok(macFolders.indexOf(nvm22Bin) < macFolders.indexOf(nvm20Bin), "newer nvm node version should take precedence");
+    assert.ok(macFolders.includes("/opt/homebrew/bin"));
+    assert.ok(macFolders.includes("/usr/local/bin"));
+  } finally {
+    await rm(fakeMacHome, { recursive: true, force: true });
+  }
 
   const linuxFolders = listProgramInstallFolders("linux", { NVM_BIN: "/home/scientist/.nvm/versions/node/v24.0.0/bin" }, "/home/scientist");
   assert.ok(linuxFolders.includes("/home/scientist/.local/bin"));
@@ -81,15 +96,23 @@ test("buildSandboxedCommand builds sandbox-exec on macOS, bubblewrap on Linux, a
   const linuxCmd = buildSandboxedCommand("analysis", "/boards/b1", "/data/cache", "/boards/b1/python/python", ["script.py"], {
     platform: "linux",
     bwrapPath: "/usr/bin/bwrap",
+    homeDir: "/nonexistent/home",
   });
   assert.equal(linuxCmd.command, "/usr/bin/bwrap");
   assert.equal(linuxCmd.isBubblewrap, true);
-  assert.deepEqual(linuxCmd.args, [
+  assert.deepEqual(linuxCmd.args.slice(0, 12), [
     "--ro-bind", "/", "/",
     "--dev", "/dev",
     "--proc", "/proc",
+    "--tmpfs", "/run",
+    "--tmpfs", "/tmp",
+    "--unshare-ipc",
+  ]);
+  assert.deepEqual(linuxCmd.args.slice(-17), [
     "--bind", "/boards/b1", "/boards/b1",
     "--bind", "/data/cache", "/data/cache",
+    "--remount-ro", "/run",
+    "--remount-ro", "/tmp",
     "--unshare-pid",
     "--die-with-parent",
     "--chdir", "/boards/b1",

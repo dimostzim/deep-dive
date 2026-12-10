@@ -98,7 +98,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
 }
 
 async function readBoard(boardId: string): Promise<BoardReport> {
-  const response = await fetch(new URL(`/api/boards/${encodeURIComponent(boardId)}`, server.url));
+  const response = await fetch(new URL(`/api/boards/${encodeURIComponent(boardId)}`, server.url), { headers: server.authHeaders });
   if (!response.ok) throw new Error(`Reading the board failed: ${response.status} ${await response.text()}`);
   return (await response.json()) as BoardReport;
 }
@@ -107,6 +107,7 @@ async function readBoard(boardId: string): Promise<BoardReport> {
 async function followRun(): Promise<BoardReport> {
   const created = await fetch(new URL("/api/boards", server.url), {
     method: "POST",
+    headers: server.authHeaders,
     body: JSON.stringify({ name: BOARD_NAME, sourcePaths: [paperPath, tablePath], interestLine: "" }),
   });
   if (created.status !== 201) throw new Error(`Creating the board failed: ${created.status} ${await created.text()}`);

@@ -50,7 +50,7 @@ try {
   await removeDataFolder();
   throw error;
 }
-console.log(server.url);
+console.log(server.launchUrl);
 // The runs' agent programs are in process groups of their own and would outlive this script.
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => void server.close().finally(removeDataFolder).finally(() => process.exit(0)));

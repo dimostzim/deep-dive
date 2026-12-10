@@ -11,6 +11,7 @@ describe("verify-bundle", () => {
       var electron = require("electron");
       electron.contextBridge.exposeInMainWorld("deepDive", {
         platform: process.platform,
+        apiToken: "mock-token",
         pathForFile: function () { return ""; },
         chooseFiles: function () { return electron.ipcRenderer.invoke("choose-files"); },
         chooseExportFolder: function () { return electron.ipcRenderer.invoke("choose-export-folder"); },
@@ -49,6 +50,7 @@ describe("verify-bundle", () => {
     const missingChooseFiles = `
       require("electron").contextBridge.exposeInMainWorld("deepDive", {
         platform: process.platform,
+        apiToken: "mock-token",
         pathForFile: () => ""
       });
     `;

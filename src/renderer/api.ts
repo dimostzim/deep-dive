@@ -24,8 +24,47 @@ import type {
   WebSearchRequest,
 } from "../shared/api.ts";
 
+const API_TOKEN_HEADER = "X-Deep-Dive-Token";
+
+let cachedApiToken: string | undefined;
+
+function readApiToken(): string {
+  if (cachedApiToken !== undefined) return cachedApiToken;
+  const fromPreload = typeof window !== "undefined" ? window.deepDive?.apiToken : undefined;
+  if (typeof fromPreload === "string" && fromPreload !== "") {
+    cachedApiToken = fromPreload;
+    return cachedApiToken;
+  }
+  if (typeof document !== "undefined") {
+    const meta = document.querySelector<HTMLMetaElement>('meta[name="deep-dive-api-token"]');
+    if (meta !== null) {
+      const value = meta.content;
+      meta.remove();
+      if (value !== "") {
+        cachedApiToken = value;
+        if (typeof window !== "undefined" && window.location.search.includes("token=")) {
+          const cleaned = new URL(window.location.href);
+          cleaned.searchParams.delete("token");
+          window.history.replaceState(null, "", cleaned.pathname + cleaned.search + cleaned.hash);
+        }
+        return cachedApiToken;
+      }
+    }
+  }
+  cachedApiToken = "";
+  return cachedApiToken;
+}
+
+function withAuthHeaders(init: RequestInit = {}): RequestInit {
+  const token = readApiToken();
+  if (token === "") return init;
+  const headers = new Headers(init.headers);
+  headers.set(API_TOKEN_HEADER, token);
+  return { ...init, headers };
+}
+
 async function requestJson<T>(urlPath: string, init: RequestInit = {}): Promise<T> {
-  const response = await fetch(urlPath, init);
+  const response = await fetch(urlPath, withAuthHeaders(init));
   if (response.status === 204) return undefined as T;
   const body = await response.json();
   if (!response.ok) throw new Error(body.error);
@@ -50,7 +89,7 @@ export const writeSettings = (settings: Settings) =>
   requestJson<Settings>("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
 export const listAgentPrograms = () => requestJson<AgentProgramReport[]>("/api/agent-programs");
 export async function listAgentProgramsSnapshot(): Promise<{ revision: number; agentPrograms: AgentProgramReport[] }> {
-  const response = await fetch("/api/agent-programs");
+  const response = await fetch("/api/agent-programs", withAuthHeaders());
   const body = await response.json();
   if (!response.ok) throw new Error(body.error);
   const revisionHeader = Number(response.headers.get("X-Agent-Programs-Revision"));
@@ -89,11 +128,12 @@ export const createUserCard = (boardId: string, request: CreateUserCardRequest) 
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(request),
   });
-export const exportPinned = (boardId: string, request: ExportPinnedRequest) =>
+export const exportPinned = (boardId: string, request: ExportPinnedRequest, signal?: AbortSignal) =>
   requestJson<ExportPinnedResponse>(`${boardPath(boardId)}/export-pinned`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(request),
+    ...(signal === undefined ? {} : { signal }),
   });
 export const startRun = (boardId: string) => requestJson<BoardReport>(`${boardPath(boardId)}/run`, { method: "POST" });
 export const stopRun = (boardId: string) => requestJson<BoardReport>(`${boardPath(boardId)}/run`, { method: "DELETE" });

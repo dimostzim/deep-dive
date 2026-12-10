@@ -107,7 +107,11 @@ async function startHarness(
     openedExternalLinks,
     consoleOutput,
     async fetchJson<T>(urlPath: string, init?: RequestInit) {
-      const response = await fetch(new URL(urlPath, server.url), init);
+      const headers = new Headers(init?.headers);
+      for (const [key, value] of Object.entries(server.authHeaders)) {
+        if (!headers.has(key)) headers.set(key, value);
+      }
+      const response = await fetch(new URL(urlPath, server.url), { ...init, headers });
       const body = (await response.json()) as T;
       return { status: response.status, body };
     },
@@ -115,7 +119,7 @@ async function startHarness(
       const controller = new AbortController();
       const events: AgentProgramSetupReport[] = [];
       try {
-        const response = await fetch(new URL(urlPath, server.url), { signal: controller.signal });
+        const response = await fetch(new URL(urlPath, server.url), { signal: controller.signal, headers: server.authHeaders });
         assert.equal(response.status, 200);
         const reader = response.body!.getReader();
         const decoder = new TextDecoder();

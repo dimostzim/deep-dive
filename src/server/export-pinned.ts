@@ -31,7 +31,7 @@ import { writeLineOfOrigin } from "./line-of-origin.ts";
 import { PYTHON_VERSION } from "./python-environment.ts";
 import { ExportSynthesisSecurityError, type ExportSynthesisResult } from "./run-controller.ts";
 import { createExportReportInstruction, type ExportCardBrief } from "./run-instruction.ts";
-import { matchesRasterMagicBytes } from "./user-card.ts";
+import { InvalidUserCardRequest, matchesRasterMagicBytes, validateAndNormalizeSvg } from "./user-card.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -77,6 +77,11 @@ interface ExtractedFigure {
   bytes: Buffer;
 }
 
+interface OmittedFigure {
+  cardId: string;
+  reason: string;
+}
+
 interface PreparedPinnedCard {
   view: CardView;
   record: Record<string, unknown>;
@@ -86,9 +91,10 @@ interface PreparedPinnedCard {
   summary: string;
   lineOfOrigin: string;
   figures: ExtractedFigure[];
+  omittedFigures: OmittedFigure[];
   /** Disk file names inside `sources/` referenced by this card. */
   referencedSources: string[];
-  /** Export-relative script path (`scripts/<cardId>.py`), set only for computed cards. */
+  /** Export-relative script path (`scripts/<stem>.py`), set only for computed cards. */
   scriptPath?: string;
   scriptContent?: string;
 }
@@ -155,12 +161,15 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
 
   const preparedCards: PreparedPinnedCard[] = [];
   const referencedSourceNames = new Set<string>();
+  const usedScriptStems = new Set<string>(["run_all", FIGURE_STYLE_MODULE.toLowerCase()]);
+  const usedFigureNames = new Set<string>();
 
   for (const view of pinnedViews) {
-    const card = await preparePinnedCard(boardFolder, view, sourceIndex, referencedSourceNames);
+    const card = await preparePinnedCard(boardFolder, view, sourceIndex, referencedSourceNames, usedScriptStems, usedFigureNames);
     preparedCards.push(card);
   }
 
+  const allOmittedFigures: OmittedFigure[] = preparedCards.flatMap((card) => card.omittedFigures);
   const mergedPackages = mergePackageVersions(preparedCards);
   const exportedSources = [...referencedSourceNames].sort((a, b) => a.localeCompare(b));
   const computedCards = preparedCards.filter((card) => card.scriptPath !== undefined);
@@ -312,6 +321,7 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
         lineOfOrigin: card.lineOfOrigin,
         width: card.view.width,
         figures: card.figures.map((figure) => figure.relativePath),
+        ...(card.omittedFigures.length === 0 ? {} : { omittedFigures: card.omittedFigures.map((item) => item.reason) }),
         ...(card.scriptPath === undefined ? {} : { script: card.scriptPath }),
         sources: card.referencedSources.map((name) => `${SOURCES_FOLDER}/${name}`),
         record: card.record,
@@ -319,6 +329,7 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
       sources: exportedSources.map((sourceName) => `${SOURCES_FOLDER}/${sourceName}`),
       scripts: exportedScripts,
       figures: allFigurePaths,
+      omittedFigures: allOmittedFigures,
       pythonVersions: mergedPackages.pythonVersions,
       packages: mergedPackages.packages,
       packageConflicts: mergedPackages.conflicts,
@@ -341,6 +352,9 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
     const warnings: string[] = [];
     if (gitWarning !== undefined) warnings.push(gitWarning);
     if (synthesisWarning !== undefined) warnings.push(synthesisWarning);
+    for (const omitted of allOmittedFigures) {
+      warnings.push(`Omitted unsafe SVG figure from card "${omitted.cardId}": ${omitted.reason}`);
+    }
     if (mergedPackages.skippedPackages.length > 0) {
       const names = mergedPackages.skippedPackages.map((entry) => `${entry.name} (${entry.version})`).join(", ");
       warnings.push(
@@ -610,11 +624,42 @@ async function writeExclusiveFile(filePath: string, content: string | Buffer, mo
   await writeFile(filePath, content, { flag: "wx", mode });
 }
 
+function allocateUniqueFileStem(desiredStem: string, usedLower: Set<string>): string {
+  if (!usedLower.has(desiredStem.toLowerCase())) {
+    usedLower.add(desiredStem.toLowerCase());
+    return desiredStem;
+  }
+  for (let suffix = 2; ; suffix++) {
+    const candidate = `${desiredStem}-${suffix}`;
+    if (!usedLower.has(candidate.toLowerCase())) {
+      usedLower.add(candidate.toLowerCase());
+      return candidate;
+    }
+  }
+}
+
+function allocateUniqueFigureFileName(desiredStem: string, ext: string, usedLower: Set<string>): string {
+  const initial = `${desiredStem}.${ext}`;
+  if (!usedLower.has(initial.toLowerCase())) {
+    usedLower.add(initial.toLowerCase());
+    return initial;
+  }
+  for (let suffix = 2; ; suffix++) {
+    const candidate = `${desiredStem}-${suffix}.${ext}`;
+    if (!usedLower.has(candidate.toLowerCase())) {
+      usedLower.add(candidate.toLowerCase());
+      return candidate;
+    }
+  }
+}
+
 async function preparePinnedCard(
   boardFolder: string,
   view: CardView,
   sourceIndex: { exact: Map<string, { diskName: string; isSymlink: boolean; isFile: boolean }>; byNfc: Map<string, string> },
   referencedSourceNames: Set<string>,
+  usedScriptStems: Set<string>,
+  usedFigureNames: Set<string>,
 ): Promise<PreparedPinnedCard> {
   if (!isValidCardId(view.id)) {
     throw new InvalidExportRequest(`Refused invalid card id "${view.id}".`);
@@ -636,7 +681,7 @@ async function preparePinnedCard(
   const record = parsedRecord as Record<string, unknown>;
   const fields = readCardRecordFields(record);
 
-  const parsedHtml = extractCardHtmlContent(html, view.id);
+  const parsedHtml = extractCardHtmlContent(html, view.id, usedFigureNames);
   const title = parsedHtml.title || view.id;
   const paragraphs = parsedHtml.paragraphs;
   const summary = paragraphs.join("\n\n");
@@ -667,8 +712,10 @@ async function preparePinnedCard(
   let scriptPath: string | undefined;
   let scriptContent: string | undefined;
   if (fields.kind === "computed" && fields.code !== undefined) {
-    scriptPath = `scripts/${view.id}.py`;
-    scriptContent = buildStandalonePythonScript(view.id, title, cardSources, fields.code);
+    const scriptStem = allocateUniqueFileStem(view.id, usedScriptStems);
+    const scriptFileName = `${scriptStem}.py`;
+    scriptPath = `scripts/${scriptFileName}`;
+    scriptContent = buildStandalonePythonScript(view.id, scriptFileName, title, cardSources, fields.code);
   }
 
   return {
@@ -680,12 +727,17 @@ async function preparePinnedCard(
     summary,
     lineOfOrigin,
     figures: parsedHtml.figures,
+    omittedFigures: parsedHtml.omittedFigures,
     referencedSources: cardSources,
     ...(scriptPath === undefined ? {} : { scriptPath, scriptContent }),
   };
 }
 
-function extractCardHtmlContent(html: string, cardId: string): { title: string; paragraphs: string[]; figures: ExtractedFigure[] } {
+function extractCardHtmlContent(
+  html: string,
+  cardId: string,
+  usedFigureNames: Set<string>,
+): { title: string; paragraphs: string[]; figures: ExtractedFigure[]; omittedFigures: OmittedFigure[] } {
   const doc = parse(html);
   const htmlEl = findChildElement(doc, "html");
   const headEl = htmlEl === undefined ? undefined : findChildElement(htmlEl, "head");
@@ -703,22 +755,57 @@ function extractCardHtmlContent(html: string, cardId: string): { title: string; 
     }
   }
 
-  const figures = bodyEl === undefined ? [] : extractFiguresFromBody(bodyEl, cardId);
-  return { title, paragraphs, figures };
+  const { figures, omittedFigures } =
+    bodyEl === undefined ? { figures: [], omittedFigures: [] } : extractFiguresFromBody(bodyEl, cardId, usedFigureNames);
+  return { title, paragraphs, figures, omittedFigures };
 }
 
-function extractFiguresFromBody(bodyEl: DefaultTreeAdapterTypes.Element, cardId: string): ExtractedFigure[] {
+function sanitizeExportedSvg(bytes: Buffer): { ok: true; bytes: Buffer } | { ok: false; reason: string } {
+  try {
+    let safeSvg = validateAndNormalizeSvg(bytes);
+    if (!/^<\?xml\b/i.test(safeSvg)) {
+      safeSvg = XML_HEADER + safeSvg;
+    }
+    if (!safeSvg.endsWith("\n")) {
+      safeSvg += "\n";
+    }
+    return { ok: true, bytes: Buffer.from(safeSvg, "utf8") };
+  } catch (error) {
+    if (error instanceof InvalidUserCardRequest) {
+      return { ok: false, reason: error.message };
+    }
+    throw error;
+  }
+}
+
+function extractFiguresFromBody(
+  bodyEl: DefaultTreeAdapterTypes.Element,
+  cardId: string,
+  usedFigureNames: Set<string>,
+): { figures: ExtractedFigure[]; omittedFigures: OmittedFigure[] } {
   const figureContainer = findFigureContainer(bodyEl) ?? bodyEl;
+  const omittedFigures: OmittedFigure[] = [];
   const svgs = collectDescendants(figureContainer, "svg");
   if (svgs.length > 0) {
-    return svgs.map((svgEl, index) => {
+    const validSvgs: Buffer[] = [];
+    for (const svgEl of svgs) {
       const svgXml = serializeSvgNodeToXml(svgEl);
-      const fileName = svgs.length === 1 ? `${cardId}.svg` : `${cardId}-${index + 1}.svg`;
+      const checked = sanitizeExportedSvg(Buffer.from(svgXml, "utf8"));
+      if (checked.ok) {
+        validSvgs.push(checked.bytes);
+      } else {
+        omittedFigures.push({ cardId, reason: checked.reason });
+      }
+    }
+    const figures = validSvgs.map((bytes, index) => {
+      const desiredStem = validSvgs.length === 1 ? cardId : `${cardId}-${index + 1}`;
+      const fileName = allocateUniqueFigureFileName(desiredStem, "svg", usedFigureNames);
       return {
         relativePath: `figures/${fileName}`,
-        bytes: Buffer.from(XML_HEADER + svgXml + "\n", "utf8"),
+        bytes,
       };
     });
+    return { figures, omittedFigures };
   }
 
   const imgs = collectDescendants(figureContainer, "img");
@@ -727,18 +814,28 @@ function extractFiguresFromBody(bodyEl: DefaultTreeAdapterTypes.Element, cardId:
     const src = getAttr(imgEl, "src");
     if (src === undefined) continue;
     const decoded = decodeEmbeddedImageDataUri(src, cardId);
-    if (decoded !== undefined) decodedImages.push(decoded);
+    if (decoded === undefined) continue;
+    if ("omittedReason" in decoded) {
+      omittedFigures.push({ cardId, reason: decoded.omittedReason });
+    } else {
+      decodedImages.push(decoded);
+    }
   }
-  return decodedImages.map((image, index) => {
-    const fileName = decodedImages.length === 1 ? `${cardId}.${image.ext}` : `${cardId}-${index + 1}.${image.ext}`;
+  const figures = decodedImages.map((image, index) => {
+    const desiredStem = decodedImages.length === 1 ? cardId : `${cardId}-${index + 1}`;
+    const fileName = allocateUniqueFigureFileName(desiredStem, image.ext, usedFigureNames);
     return {
       relativePath: `figures/${fileName}`,
       bytes: image.bytes,
     };
   });
+  return { figures, omittedFigures };
 }
 
-function decodeEmbeddedImageDataUri(src: string, cardId: string): { ext: string; bytes: Buffer } | undefined {
+function decodeEmbeddedImageDataUri(
+  src: string,
+  cardId: string,
+): { ext: string; bytes: Buffer } | { omittedReason: string } | undefined {
   const trimmed = src.trim();
   if (!trimmed.toLowerCase().startsWith("data:")) return undefined;
   const commaIndex = trimmed.indexOf(",");
@@ -769,8 +866,11 @@ function decodeEmbeddedImageDataUri(src: string, cardId: string): { ext: string;
         throw new InvalidExportRequest(`Card "${cardId}" embedded SVG image has an invalid size.`);
       }
     }
-    const normalizedSvg = ensureStandaloneSvgDocument(svgBytes, cardId);
-    return { ext: "svg", bytes: Buffer.from(normalizedSvg, "utf8") };
+    const checked = sanitizeExportedSvg(svgBytes);
+    if (!checked.ok) {
+      return { omittedReason: checked.reason };
+    }
+    return { ext: "svg", bytes: checked.bytes };
   }
 
   if (!isBase64) {
@@ -800,31 +900,6 @@ function decodeStrictBase64(rawBase64: string, cardId: string): Buffer {
   return bytes;
 }
 
-function ensureStandaloneSvgDocument(bytes: Buffer, cardId: string): string {
-  if (bytes.includes(0)) {
-    throw new InvalidExportRequest(`Card "${cardId}" contains an invalid UTF-8 SVG image.`);
-  }
-  let text: string;
-  try {
-    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  } catch {
-    throw new InvalidExportRequest(`Card "${cardId}" contains an invalid UTF-8 SVG image.`);
-  }
-  text = text.replace(/^\uFEFF/, "").trim();
-  const svgTagMatch = /<svg\b[^>]*>/i.exec(text);
-  if (svgTagMatch === null) {
-    throw new InvalidExportRequest(`Card "${cardId}" embedded SVG image is missing an <svg> root element.`);
-  }
-  if (!/\bxmlns\s*=/i.test(svgTagMatch[0])) {
-    const insertAt = svgTagMatch.index + 4;
-    text = text.slice(0, insertAt) + ` xmlns="${SVG_NAMESPACE}"` + text.slice(insertAt);
-  }
-  if (!/^<\?xml\b/i.test(text)) {
-    text = XML_HEADER + text;
-  }
-  return text.endsWith("\n") ? text : text + "\n";
-}
-
 /** Serializes a parse5 `<svg>` element node into clean, well-formed standalone XML with `xmlns`. */
 function serializeSvgNodeToXml(svgEl: DefaultTreeAdapterTypes.Element): string {
   let needsXlinkNamespace = false;
@@ -845,7 +920,7 @@ function serializeSvgNodeToXml(svgEl: DefaultTreeAdapterTypes.Element): string {
       return escapeXmlText((node as DefaultTreeAdapterTypes.TextNode).value);
     }
     if (node.nodeName === "#comment") {
-      const comment = (node as DefaultTreeAdapterTypes.CommentNode).data.replace(/--+/g, "-");
+      const comment = (node as DefaultTreeAdapterTypes.CommentNode).data.replace(/--+/g, "-").replace(/-+$/, "");
       return `<!--${comment}-->`;
     }
     if (!("tagName" in node)) return "";
@@ -962,7 +1037,13 @@ function normalizeWhitespace(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
 
-function buildStandalonePythonScript(cardId: string, title: string, inputFiles: readonly string[], code: string): string {
+function buildStandalonePythonScript(
+  cardId: string,
+  scriptFileName: string,
+  title: string,
+  inputFiles: readonly string[],
+  code: string,
+): string {
   const normalizedCode = code.replace(/\r\n?/g, "\n");
   const lines = normalizedCode.split("\n");
   const hasShebang = lines[0]?.startsWith("#!") ?? false;
@@ -974,7 +1055,7 @@ function buildStandalonePythonScript(cardId: string, title: string, inputFiles: 
     `# Deep Dive computed card: ${cardId}`,
     `# Title: ${title.replace(/[\r\n]+/g, " ")}`,
     `# Input files: ${inputsComment}`,
-    `# Run from the repository root with: PYTHONPATH=scripts python scripts/${cardId}.py`,
+    `# Run from the repository root with: PYTHONPATH=scripts python scripts/${scriptFileName}`,
     "",
   ].join("\n");
   const trimmedBody = body.replace(/^\n+/, "");
@@ -1188,14 +1269,14 @@ function buildReadmeMarkdown(params: {
 }): string {
   const { title, boardName, exportedDate, notes, pinnedCount, sourcesCount, computedCount, figuresCount, mergedPackages } = params;
   const lines: string[] = [
-    `# ${title}`,
+    `# ${escapeMarkdownInline(title)}`,
     "",
-    `Exported from Deep Dive board **${boardName}** on ${exportedDate} (${pinnedCount} pinned ${pinnedCount === 1 ? "card" : "cards"}, ${sourcesCount} ${sourcesCount === 1 ? "source" : "sources"}, ${computedCount} computed ${computedCount === 1 ? "script" : "scripts"}, ${figuresCount} ${figuresCount === 1 ? "figure" : "figures"}).`,
+    `Exported from Deep Dive board **${escapeMarkdownInline(boardName)}** on ${exportedDate} (${pinnedCount} pinned ${pinnedCount === 1 ? "card" : "cards"}, ${sourcesCount} ${sourcesCount === 1 ? "source" : "sources"}, ${computedCount} computed ${computedCount === 1 ? "script" : "scripts"}, ${figuresCount} ${figuresCount === 1 ? "figure" : "figures"}).`,
     "",
   ];
 
   if (notes !== "") {
-    lines.push("## Notes", "", notes, "");
+    lines.push("## Notes", "", escapeMarkdownBlock(notes), "");
   }
 
   lines.push(
@@ -1275,20 +1356,20 @@ function buildReportMarkdown(params: {
 }): string {
   const { title, boardName, exportedDate, notes, interestProfile, synthesizedNarrative, cards, mergedPackages } = params;
   const lines: string[] = [
-    `# ${title}`,
+    `# ${escapeMarkdownInline(title)}`,
     "",
-    `> **Board:** ${boardName}  `,
+    `> **Board:** ${escapeMarkdownInline(boardName)}  `,
     `> **Exported:** ${exportedDate}  `,
     `> **Pinned cards:** ${cards.length}`,
     "",
   ];
 
   if (notes !== "") {
-    lines.push("## Research Notes", "", notes, "");
+    lines.push("## Research Notes", "", escapeMarkdownBlock(notes), "");
   }
 
   if (interestProfile !== "") {
-    lines.push("## Research Focus", "", interestProfile, "");
+    lines.push("## Research Focus", "", escapeMarkdownBlock(interestProfile), "");
   }
 
   if (synthesizedNarrative !== undefined) {
@@ -1299,82 +1380,86 @@ function buildReportMarkdown(params: {
 
   cards.forEach((card, index) => {
     const kind = card.fields.kind ?? "unknown";
-    lines.push(`### ${index + 1}. ${card.title}`, "");
+    lines.push(`### ${index + 1}. ${escapeMarkdownInline(card.title)}`, "");
     const metaParts = [
-      `Card ID: \`${card.view.id}\``,
-      `Kind: \`${kind}\``,
-      `Origin: ${card.lineOfOrigin}`,
+      `Card ID: ${formatInlineCode(card.view.id)}`,
+      `Kind: ${formatInlineCode(kind)}`,
+      `Origin: ${escapeMarkdownInline(card.lineOfOrigin)}`,
     ];
     if (card.fields.agentProgram !== undefined) {
       const maker = card.fields.model ? `${card.fields.agentProgram} (${card.fields.model})` : card.fields.agentProgram;
-      metaParts.push(`Created by: ${maker}`);
+      metaParts.push(`Created by: ${escapeMarkdownInline(maker)}`);
     }
     if (card.fields.date !== undefined) {
-      metaParts.push(`Date: ${card.fields.date}`);
+      metaParts.push(`Date: ${escapeMarkdownInline(card.fields.date)}`);
     }
     lines.push(`*${metaParts.join(" · ")}*`, "");
 
     for (const figure of card.figures) {
       lines.push(`![${escapeMarkdownAlt(card.title)}](${figure.relativePath})`, "");
     }
+    for (const omitted of card.omittedFigures) {
+      lines.push(`> *Figure omitted during export for safety: ${escapeMarkdownInline(omitted.reason)}*`, "");
+    }
 
     if (card.summary !== "") {
-      lines.push(card.summary, "");
+      lines.push(escapeMarkdownBlock(card.summary), "");
     }
 
     if (kind === "extracted") {
       if (card.fields.source !== undefined) {
         const pageText = card.fields.page !== undefined ? ` (page ${card.fields.page})` : "";
-        const figureText = card.fields.figure !== undefined ? ` — ${card.fields.figure}` : "";
-        lines.push(`- **Source:** \`sources/${card.fields.source}\`${pageText}${figureText}`);
+        const figureText = card.fields.figure !== undefined ? ` — ${escapeMarkdownInline(card.fields.figure)}` : "";
+        lines.push(`- **Source:** ${formatInlineCode(`sources/${card.fields.source}`)}${pageText}${figureText}`);
       }
       if (card.fields.caption !== undefined) {
-        lines.push(`- **Caption:** ${card.fields.caption}`);
+        lines.push(`- **Caption:** ${escapeMarkdownInline(card.fields.caption)}`);
       }
       lines.push("");
     } else if (kind === "computed") {
       if (card.scriptPath !== undefined) {
-        lines.push(`- **Script:** \`${card.scriptPath}\``);
+        lines.push(`- **Script:** ${formatInlineCode(card.scriptPath)}`);
       }
       if (card.referencedSources.length > 0) {
-        lines.push(`- **Input files:** ${card.referencedSources.map((file) => `\`sources/${file}\``).join(", ")}`);
+        lines.push(`- **Input files:** ${card.referencedSources.map((file) => formatInlineCode(`sources/${file}`)).join(", ")}`);
       }
       if (card.fields.originalFigure !== undefined) {
         const orig = card.fields.originalFigure;
-        lines.push(`- **Recreates:** ${orig.figure} from \`sources/${orig.source}\` (page ${orig.page})`);
+        lines.push(`- **Recreates:** ${escapeMarkdownInline(orig.figure)} from ${formatInlineCode(`sources/${orig.source}`)} (page ${orig.page})`);
       }
       if (card.fields.packageVersions !== undefined) {
         const pkgs = Object.entries(card.fields.packageVersions)
-          .map(([name, version]) => `\`${name}==${version}\``)
+          .map(([name, version]) => formatInlineCode(`${name}==${version}`))
           .join(", ");
         lines.push(`- **Packages:** ${pkgs}`);
       }
       lines.push("");
     } else if (kind === "insight") {
       if (card.fields.restsOn !== undefined && card.fields.restsOn.length > 0) {
-        lines.push(`- **Rests on:** ${card.fields.restsOn.map((id) => `\`${id}\``).join(", ")}`);
+        lines.push(`- **Rests on:** ${card.fields.restsOn.map((id) => formatInlineCode(id)).join(", ")}`);
       }
       if (card.fields.reasoning !== undefined) {
-        lines.push(`- **Reasoning:** ${card.fields.reasoning}`);
+        lines.push(`- **Reasoning:** ${escapeMarkdownInline(card.fields.reasoning)}`);
       }
       lines.push("");
     } else if (kind === "suggestion") {
       if (card.fields.reason !== undefined) {
-        lines.push(`- **Reason:** ${card.fields.reason}`);
+        lines.push(`- **Reason:** ${escapeMarkdownInline(card.fields.reason)}`);
       }
-      if (card.fields.link !== undefined) {
-        lines.push(`- **Link:** ${card.fields.link}`);
+      const rawLink = card.fields.link ?? (typeof card.record.link === "string" ? card.record.link : undefined);
+      if (rawLink !== undefined) {
+        lines.push(`- **Link:** ${formatSafeExternalUrl(rawLink)}`);
       }
       lines.push("");
     } else if (kind === "user") {
       if (card.fields.imageName !== undefined) {
-        lines.push(`- **Uploaded figure:** \`${card.fields.imageName}\``);
+        lines.push(`- **Uploaded figure:** ${formatInlineCode(card.fields.imageName)}`);
         lines.push("");
       }
     }
 
     if (card.fields.followUpQuestion !== undefined && card.fields.followUpQuestion.trim() !== "") {
-      lines.push(`- **Follow-up question:** ${card.fields.followUpQuestion}`, "");
+      lines.push(`- **Follow-up question:** ${escapeMarkdownInline(card.fields.followUpQuestion)}`, "");
     }
   });
 
@@ -1440,12 +1525,92 @@ function demoteTopLevelHeadings(markdown: string): string {
     .join("\n");
 }
 
+function escapeMarkdownInline(text: string): string {
+  return toWellFormedString(text)
+    .replace(/[\r\n]+/g, " ")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll("[", "\\[")
+    .replaceAll("]", "\\]")
+    .replaceAll("`", "\\`")
+    .replaceAll("*", "\\*");
+}
+
+function escapeMarkdownBlock(text: string): string {
+  return toWellFormedString(text)
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => {
+      let safe = line
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll("[", "\\[")
+        .replaceAll("]", "\\]");
+      if (/^\s{0,3}(?:#{1,6}(?:\s|$)|`{3,}|~{3,}|(?:=+|-+)\s*$)/.test(safe)) {
+        safe = safe.replace(/^(\s{0,3})([#`~=-])/, "$1\\$2");
+      }
+      return safe;
+    })
+    .join("\n");
+}
+
+function formatInlineCode(text: string): string {
+  const singleLine = toWellFormedString(text).replace(/[\r\n]+/g, " ");
+  let maxRun = 0;
+  for (const match of singleLine.matchAll(/`+/g)) {
+    if (match[0].length > maxRun) maxRun = match[0].length;
+  }
+  const fence = "`".repeat(maxRun + 1);
+  const needsPad =
+    singleLine.startsWith("`") ||
+    singleLine.endsWith("`") ||
+    (singleLine.startsWith(" ") && singleLine.endsWith(" ") && singleLine.trim() !== "");
+  return needsPad ? `${fence} ${singleLine} ${fence}` : `${fence}${singleLine}${fence}`;
+}
+
+function formatSafeExternalUrl(rawUrl: string): string {
+  const wellFormed = toWellFormedString(rawUrl);
+  const rawTrimmed = wellFormed.trim();
+  const hasForbiddenChars = /[\u0000-\u0020\u007f<>]/.test(rawTrimmed);
+  const strippedControl = rawTrimmed.replace(/[\u0000-\u001f\u007f]+/g, "").trim();
+  if (strippedControl === "") {
+    return "(omitted invalid link)";
+  }
+  if (!hasForbiddenChars) {
+    try {
+      const parsed = new URL(strippedControl);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        const href = parsed.href;
+        if (!/[\u0000-\u0020\u007f<>]/.test(href)) {
+          return `<${href}>`;
+        }
+      }
+    } catch {
+      // Fall through to safe escaping below.
+    }
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(strippedControl) && !/^https?:/i.test(strippedControl)) {
+    return "(omitted unsafe link)";
+  }
+  return escapeMarkdownInline(strippedControl);
+}
+
 function escapeMarkdownAlt(text: string): string {
-  return text.replaceAll("\\", "\\\\").replaceAll("[", "\\[").replaceAll("]", "\\]");
+  return toWellFormedString(text)
+    .replace(/[\r\n]+/g, " ")
+    .replaceAll("\\", "\\\\")
+    .replaceAll("[", "\\[")
+    .replaceAll("]", "\\]")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
 }
 
 function escapeTableCell(text: string): string {
-  return text.replaceAll("|", "\\|").replace(/[\r\n]+/g, " ");
+  return toWellFormedString(text)
+    .replace(/[\r\n]+/g, " ")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll("|", "\\|");
 }
 
 async function initializeGitRepository(

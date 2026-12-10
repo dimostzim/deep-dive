@@ -188,6 +188,7 @@ At 16:09 on 2026-12-09 the user switched the Opus reviewer from Antigravity back
 - Decided by the user on 2026-12-10 at 00:36: soften dark mode to charcoal-gray (less contrast against white figures), warm light mode to off-white/beige, and show the Deep Dive icon + name in the top-left of the top bar (ticket 30).
 - Decided by the user on 2026-12-10 at 00:32: reviewer fallback order is GPT-6.2-Astra first; if Astra hits limits, fall back to Claude Opus 5.5 + Gemini 4 Neon; when Opus is exhausted, Gemini 4 Neon alone.
 - Decided by the user on 2026-12-10 at 01:24: launch the full whole-repository review automatically after all tickets (19, 23–30) are done (uploading `.dmg`/`.deb` to GitHub Releases when tickets finish and refreshing them once the full review's fixes land).
+- Decided by the user on 2026-12-10 at 08:30: ship `v0.1.1` on GitHub Releases with all Full Review Round 1 security, sandbox, confinement, concurrency, and UI hardening fixes right away (verified on both macOS and Ubuntu 24.04 `biogemt-4`), run Full Review Round 2 with GPT-6.2-Astra (refreshed limits) + Claude Opus 5.5, and then bump to `v0.1.2` once Round 2 (and any follow-up fixes) passes cleanly.
 - No pull requests are opened. Reason: the user asked for commits and pushes, not for pull requests.
 - The implementing subagents skip the `code-review` step of the `implement` skill. Reason: the user set the review to be the duo of two reviewers.
 - The duo for round 2 of a ticket uses the same two reviewer threads as round 1. Reason: the reviewers already hold the context of round 1.

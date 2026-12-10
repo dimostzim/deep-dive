@@ -13,7 +13,13 @@ import { writeLineOfOrigin } from "../src/server/line-of-origin.ts";
 import { pinUvDownload } from "../src/server/python-environment.ts";
 import { createRunInstruction } from "../src/server/run-instruction.ts";
 import { startServer, type RunningServer } from "../src/server/server.ts";
-import { InvalidUserCardRequest, MAX_USER_CARD_BODY_BYTES, prepareUserCard } from "../src/server/user-card.ts";
+import {
+  InvalidUserCardRequest,
+  MAX_USER_CARD_BODY_BYTES,
+  prepareUserCard,
+  stripCssComments,
+  validateAndNormalizeSvg,
+} from "../src/server/user-card.ts";
 import { MAX_USER_CARD_IMAGE_BYTES, type BoardReport, type CardRecordReport } from "../src/shared/api.ts";
 
 const RENDERER_FOLDER = fileURLToPath(new URL("../src/renderer", import.meta.url));
@@ -309,6 +315,13 @@ describe("user-card preparation, strict XML SVG sanitization, and card-checker",
       '<!doctype html><html><body><img src="https://evil.example/a.png"><h1>Hi</h1></body></html>',
       '<!doctype html><html><body><a href="https://evil.example">link</a></body></html>',
       '<!doctype html><html><head><style>@import url("https://evil.example/a.css");</style></head><body><h1>Hi</h1></body></html>',
+      '<!doctype html><html><head><style>a[title="/*"]{color:red}body{background:url(https://evil.example/a.png)}/**/</style></head><body><h1>Hi</h1></body></html>',
+      '<!doctype html><html><head><style>body{background:\\75rl(https://evil.example/a.png)}</style></head><body><h1>Hi</h1></body></html>',
+      '<!doctype html><html><head><style>body{background:image-set("https://evil.example/a.png" 1x)}</style></head><body><h1>Hi</h1></body></html>',
+      '<!doctype html><html><body><svg><animate attributeName="x" to="1"/></svg><h1>Hi</h1></body></html>',
+      '<!doctype html><html><body><svg><set attributeName="fill" to="red"/></svg><h1>Hi</h1></body></html>',
+      '<!doctype html><html><body><audio></audio><h1>Hi</h1></body></html>',
+      '<!doctype html><html><body><video></video><h1>Hi</h1></body></html>',
       "<!doctype html><html><body>   </body></html>",
     ]) {
       const problem = await findCardProblem(
@@ -319,6 +332,19 @@ describe("user-card preparation, strict XML SVG sanitization, and card-checker",
       );
       assert.ok(problem !== undefined, `expected card-checker to reject: ${unsafeHtml}`);
     }
+
+    // Exported helpers validateAndNormalizeSvg and stripCssComments work directly as shared primitives.
+    const normalizedSvg = validateAndNormalizeSvg(Buffer.from(CLEAN_SVG, "utf8"));
+    assert.match(normalizedSvg, /xmlns="http:\/\/www\.w3\.org\/2000\/svg"/);
+    assert.throws(
+      () => validateAndNormalizeSvg(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>', "utf8")),
+      InvalidUserCardRequest,
+    );
+    const stripped = stripCssComments('a[title="/*"] { color: red; } /* comment */ b { color: blue; }');
+    assert.equal(stripped.unterminatedString, false);
+    assert.equal(stripped.unclosedComment, false);
+    assert.ok(stripped.stripped.includes('a[title="/*"]'));
+    assert.ok(!stripped.stripped.includes("comment"));
   });
 
   test("run instruction protects kind: user panels and marks user-cards.json as app-owned", () => {
@@ -341,6 +367,14 @@ describe("POST /api/boards/:boardId/cards server endpoint", () => {
   let boardsFolder: string;
   let server: RunningServer;
   let boardId: string;
+  function apiFetch(input: string | URL, init: RequestInit = {}): Promise<Response> {
+    const headers = new Headers(init.headers);
+    for (const [k, v] of Object.entries(server.authHeaders)) {
+      if (!headers.has(k)) headers.set(k, v);
+    }
+    return fetch(input, { ...init, headers });
+  }
+
   let agentProgram: FakeAgentProgram;
 
   beforeEach(async () => {
@@ -378,7 +412,7 @@ describe("POST /api/boards/:boardId/cards server endpoint", () => {
       openSignInLink: async () => {},
       uvSetup: { uvFolders: [STAND_IN_UV_FOLDER], dataFolder, uvDownload: pinUvDownload() },
     });
-    const created = await fetch(new URL("/api/boards", server.url), {
+    const created = await apiFetch(new URL("/api/boards", server.url), {
       method: "POST",
       body: JSON.stringify({ name: "Custom Panels", sourcePaths: [sourceFile], interestLine: "" }),
     });
@@ -387,7 +421,7 @@ describe("POST /api/boards/:boardId/cards server endpoint", () => {
     boardId = board.id;
     // Wait for initial fake run to settle.
     for (let attempt = 0; attempt < 100; attempt++) {
-      const current = (await (await fetch(new URL(`/api/boards/${encodeURIComponent(boardId)}`, server.url))).json()) as BoardReport;
+      const current = (await (await apiFetch(new URL(`/api/boards/${encodeURIComponent(boardId)}`, server.url))).json()) as BoardReport;
       if (current.run === null) break;
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
@@ -400,7 +434,7 @@ describe("POST /api/boards/:boardId/cards server endpoint", () => {
 
   test("creates panels, writes user-cards.json, prepends card-order.json, preserves order across runs, and supports actions", async () => {
     const sseController = new AbortController();
-    const sseResponse = await fetch(new URL(`/api/boards/${encodeURIComponent(boardId)}/events`, server.url), {
+    const sseResponse = await apiFetch(new URL(`/api/boards/${encodeURIComponent(boardId)}/events`, server.url), {
       signal: sseController.signal,
     });
     assert.equal(sseResponse.status, 200);
@@ -427,7 +461,7 @@ describe("POST /api/boards/:boardId/cards server endpoint", () => {
       assert.equal(initialBoard.cards[0]?.id, "agent-insight");
 
       // 1. Text-only panel (defaults to width 1).
-      const textResp = await fetch(new URL(`/api/boards/${encodeURIComponent(boardId)}/cards`, server.url), {
+      const textResp = await apiFetch(new URL(`/api/boards/${encodeURIComponent(boardId)}/cards`, server.url), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ title: "Key Observation", note: "Paragraph 1.\n\nParagraph 2." }),
@@ -442,14 +476,14 @@ describe("POST /api/boards/:boardId/cards server endpoint", () => {
       const sseAfterText = await readNextSseBoard();
       assert.equal(sseAfterText.cards[0]?.id, textCard.id);
 
-      const cardHtmlResp = await fetch(new URL(`/api/boards/${encodeURIComponent(boardId)}/cards/${textCard.id}`, server.url));
+      const cardHtmlResp = await apiFetch(new URL(`/api/boards/${encodeURIComponent(boardId)}/cards/${textCard.id}`, server.url));
       assert.equal(cardHtmlResp.status, 200);
       const cardHtml = await cardHtmlResp.text();
       assert.match(cardHtml, /<h1>Key Observation<\/h1>/);
       assert.match(cardHtml, /<p>Paragraph 1\.<\/p>/);
       assert.match(cardHtml, /<p>Paragraph 2\.<\/p>/);
 
-      const recordResp = await fetch(new URL(`/api/boards/${encodeURIComponent(boardId)}/cards/${textCard.id}/record`, server.url));
+      const recordResp = await apiFetch(new URL(`/api/boards/${encodeURIComponent(boardId)}/cards/${textCard.id}/record`, server.url));
       assert.equal(recordResp.status, 200);
       const recordReport = (await recordResp.json()) as CardRecordReport;
       assert.equal(recordReport.record.kind, "user");
@@ -458,7 +492,7 @@ describe("POST /api/boards/:boardId/cards server endpoint", () => {
       assert.match(recordReport.lineOfOrigin, /^Added by you on \d{4}-\d{2}-\d{2}$/);
 
       // 2. PNG figure + text panel (defaults to width 2).
-      const pngResp = await fetch(new URL(`/api/boards/${encodeURIComponent(boardId)}/cards`, server.url), {
+      const pngResp = await apiFetch(new URL(`/api/boards/${encodeURIComponent(boardId)}/cards`, server.url), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -473,12 +507,12 @@ describe("POST /api/boards/:boardId/cards server endpoint", () => {
       assert.equal(pngCard.width, 2);
 
       const pngRecord = (await (
-        await fetch(new URL(`/api/boards/${encodeURIComponent(boardId)}/cards/${pngCard.id}/record`, server.url))
+        await apiFetch(new URL(`/api/boards/${encodeURIComponent(boardId)}/cards/${pngCard.id}/record`, server.url))
       ).json()) as CardRecordReport;
       assert.match(pngRecord.lineOfOrigin, /^Added by you on \d{4}-\d{2}-\d{2}, blot\.png$/);
 
       // 3. JPEG + explicit width 3, and SVG panel.
-      const jpegResp = await fetch(new URL(`/api/boards/${encodeURIComponent(boardId)}/cards`, server.url), {
+      const jpegResp = await apiFetch(new URL(`/api/boards/${encodeURIComponent(boardId)}/cards`, server.url), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -491,7 +525,7 @@ describe("POST /api/boards/:boardId/cards server endpoint", () => {
       const jpegCard = ((await jpegResp.json()) as BoardReport).cards[0]!;
       assert.equal(jpegCard.width, 3);
 
-      const svgResp = await fetch(new URL(`/api/boards/${encodeURIComponent(boardId)}/cards`, server.url), {
+      const svgResp = await apiFetch(new URL(`/api/boards/${encodeURIComponent(boardId)}/cards`, server.url), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -510,10 +544,10 @@ describe("POST /api/boards/:boardId/cards server endpoint", () => {
       assert.deepEqual(order, [svgCard.id, jpegCard.id, pngCard.id, textCard.id, "agent-insight"]);
 
       // Starting a subsequent agent run preserves existing user card IDs in card-order.json.
-      const runResp = await fetch(new URL(`/api/boards/${encodeURIComponent(boardId)}/run`, server.url), { method: "POST" });
+      const runResp = await apiFetch(new URL(`/api/boards/${encodeURIComponent(boardId)}/run`, server.url), { method: "POST" });
       assert.equal(runResp.status, 201);
       for (let attempt = 0; attempt < 100; attempt++) {
-        const current = (await (await fetch(new URL(`/api/boards/${encodeURIComponent(boardId)}`, server.url))).json()) as BoardReport;
+        const current = (await (await apiFetch(new URL(`/api/boards/${encodeURIComponent(boardId)}`, server.url))).json()) as BoardReport;
         if (current.run === null) break;
         await new Promise((resolve) => setTimeout(resolve, 10));
       }
@@ -521,7 +555,7 @@ describe("POST /api/boards/:boardId/cards server endpoint", () => {
       assert.deepEqual(orderAfterRun, [svgCard.id, jpegCard.id, pngCard.id, textCard.id, "agent-insight"]);
 
       // Pin and thumbs-down actions work cleanly on user cards.
-      const pinResp = await fetch(new URL(`/api/boards/${encodeURIComponent(boardId)}/cards/${textCard.id}/actions`, server.url), {
+      const pinResp = await apiFetch(new URL(`/api/boards/${encodeURIComponent(boardId)}/cards/${textCard.id}/actions`, server.url), {
         method: "POST",
         body: JSON.stringify({ action: "pin" }),
       });
@@ -530,7 +564,7 @@ describe("POST /api/boards/:boardId/cards server endpoint", () => {
       assert.equal(pinnedBoard.cards[0]?.id, textCard.id);
       assert.equal(pinnedBoard.cards[0]?.pinned, true);
 
-      const thumbDownResp = await fetch(new URL(`/api/boards/${encodeURIComponent(boardId)}/cards/${svgCard.id}/actions`, server.url), {
+      const thumbDownResp = await apiFetch(new URL(`/api/boards/${encodeURIComponent(boardId)}/cards/${svgCard.id}/actions`, server.url), {
         method: "POST",
         body: JSON.stringify({ action: "thumbs-down" }),
       });
@@ -554,16 +588,17 @@ describe("POST /api/boards/:boardId/cards server endpoint", () => {
       JSON.stringify({ kind: "user", agentProgram: "User", model: "", date: "2026-12-10", followUpQuestion: "" }) + "\n",
     );
 
-    const board = (await (await fetch(new URL(`/api/boards/${encodeURIComponent(boardId)}`, server.url))).json()) as BoardReport;
+    const board = (await (await apiFetch(new URL(`/api/boards/${encodeURIComponent(boardId)}`, server.url))).json()) as BoardReport;
     assert.ok(!board.cards.some((c) => c.id === "forged-user-card"), "forged kind: user card must be rejected");
 
     // Even if an attacker symlinks user-cards.json to an outside file naming forged-user-card, the server ignores the symlink.
     const outsideList = path.join(root, "evil-user-cards.json");
     await writeFile(outsideList, JSON.stringify(["forged-user-card"]) + "\n");
+    await rm(path.join(boardsFolder, boardId, USER_CARDS_FILE), { force: true });
     await symlink(outsideList, path.join(boardsFolder, boardId, USER_CARDS_FILE));
 
     const boardAfterSymlink = (await (
-      await fetch(new URL(`/api/boards/${encodeURIComponent(boardId)}`, server.url))
+      await apiFetch(new URL(`/api/boards/${encodeURIComponent(boardId)}`, server.url))
     ).json()) as BoardReport;
     assert.ok(!boardAfterSymlink.cards.some((c) => c.id === "forged-user-card"), "symlinked user-cards.json must never be followed");
   });
@@ -571,7 +606,7 @@ describe("POST /api/boards/:boardId/cards server endpoint", () => {
   test("rejects invalid payloads, traversal imageName, magic-byte mismatches, unsafe SVGs, oversized uploads, and missing boards", async () => {
     const endpoint = new URL(`/api/boards/${encodeURIComponent(boardId)}/cards`, server.url);
     const post = (body: unknown) =>
-      fetch(endpoint, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      apiFetch(endpoint, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 
     assert.equal((await post({ title: "   ", note: "hello" })).status, 400);
     assert.equal((await post({ title: "No body" })).status, 400);
@@ -610,7 +645,7 @@ describe("POST /api/boards/:boardId/cards server endpoint", () => {
 
     // HTTP body > MAX_USER_CARD_BODY_BYTES (28 MiB) -> 413.
     const overBodyLimit = JSON.stringify({ title: "Huge", note: "x".repeat(MAX_USER_CARD_BODY_BYTES + 1024) });
-    const hugeResp = await fetch(endpoint, {
+    const hugeResp = await apiFetch(endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: overBodyLimit,
@@ -618,14 +653,14 @@ describe("POST /api/boards/:boardId/cards server endpoint", () => {
     assert.equal(hugeResp.status, 413);
 
     // Unknown / traversal board ids -> 404.
-    const missingBoardResp = await fetch(new URL("/api/boards/no-such-board/cards", server.url), {
+    const missingBoardResp = await apiFetch(new URL("/api/boards/no-such-board/cards", server.url), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ title: "Note", note: "hello" }),
     });
     assert.equal(missingBoardResp.status, 404);
 
-    const traversalResp = await fetch(new URL("/api/boards/..%2Fetc/cards", server.url), {
+    const traversalResp = await apiFetch(new URL("/api/boards/..%2Fetc/cards", server.url), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ title: "Note", note: "hello" }),

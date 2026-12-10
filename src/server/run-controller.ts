@@ -14,7 +14,6 @@ import {
   ensureConfinedFolder,
   INTEREST_PROFILE_FILE,
   isValidCardId,
-  NotARealFolder,
   readBoardAtRunStart,
   readFailedAnalysisReasonFromLog,
   readLastFinishedRun,
@@ -23,6 +22,7 @@ import {
   readTargetedOutcomes,
   readUnreadSources,
   removeCardsToBringBack,
+  removeConfinedTree,
   removeEndOfRunMessage,
   removeUnreadSources,
   RUN_LOGS_FOLDER,
@@ -83,6 +83,8 @@ interface BoardRun {
   broughtBackCardIds: Set<string>;
   /** Targeted card-order updates completed while this general board run was active, replayed after it finishes so card-order.json never drops them. */
   concurrentTargetedUpdates: TargetedCardOrderUpdate[];
+  /** 1-based interaction log lines skipped by this general run because targeted runs were active for them. */
+  skippedTargetedLogLines: number[];
   /** The agent program's run; undefined when the run was stopped before the agent program started. */
   agentRun: Promise<AgentRun | undefined>;
   /** Resolves when the run has ended, however it ended. */
@@ -164,6 +166,22 @@ export class RunController {
     return false;
   }
 
+  /** Returns the card ids that currently have an active targeted `analysis-result` conversion run on `boardId`. */
+  readActiveAnalysisResultCardIds(boardId: string): ReadonlySet<string> {
+    const active = this.targetedRuns.get(boardId);
+    const ids = new Set<string>();
+    if (active === undefined) return ids;
+    for (const entry of active.values()) {
+      if (entry.spec.kind === "analysis-result") ids.add(entry.spec.targetCardId);
+    }
+    return ids;
+  }
+
+  /** Registers a user-created card on any active general run so finishing the run keeps it at the top of `card-order.json`. */
+  recordConcurrentUserCard(boardId: string, cardId: string): void {
+    this.runs.get(boardId)?.concurrentTargetedUpdates.push({ outputCardIds: [cardId], targetRemoved: false });
+  }
+
   hasAnyActiveRun(boardId: string): boolean {
     return this.isRunning(boardId) || this.hasActiveTargetedRuns(boardId);
   }
@@ -231,6 +249,7 @@ export class RunController {
       lastFinishedRun: undefined,
       broughtBackCardIds: new Set(),
       concurrentTargetedUpdates: [],
+      skippedTargetedLogLines: [],
       agentRun: Promise.resolve(undefined),
       ended: Promise.resolve(),
     };
@@ -241,15 +260,16 @@ export class RunController {
     let isPrepared = false;
     const prepared = (async () => {
       // Read when the run takes the board, so that what comes during the checks before the agent program starts is new to the next run.
-      boardRun.boardAtStart = await readBoardAtRunStart(boardFolder);
-      boardRun.lastFinishedRun = await readLastFinishedRun(boardFolder);
+      await this.store.syncMirrorsBeforeRun(boardFolder);
+      boardRun.boardAtStart = await readBoardAtRunStart(boardFolder, this.store.appDataFolder);
+      boardRun.lastFinishedRun = await readLastFinishedRun(boardFolder, this.store.appDataFolder);
       if (earlierUnreadSentences === undefined) await removeEndOfRunMessage(boardFolder);
       await removeUnreadSources(boardFolder);
       // Also removed here, for a run that the app did not see end.
       await removeCardsToBringBack(boardFolder);
-      await writeCardsBeforeRun(boardFolder);
+      await writeCardsBeforeRun(boardFolder, this.store.appDataFolder);
       isPrepared = true;
-      return readAgentProgramChoice(boardFolder, this.store.defaultAgentProgramChoice);
+      return readAgentProgramChoice(boardFolder, this.store.defaultAgentProgramChoice, this.store.appDataFolder);
     })();
     let stopWatching = () => {};
     boardRun.agentRun = prepared.then((choice) => {
@@ -289,7 +309,29 @@ export class RunController {
         else await removeEndOfRunMessage(boardFolder);
         // A stopped, failed or cut short run may not have followed what the user did, so the next run takes it as new.
         // A run that was not stopped and did not fail or end early has been prepared and has run its agent program.
-        if (failure === undefined && !boardRun.isStopRequested) await writeLastFinishedRun(boardFolder, boardRun.boardAtStart!);
+        if (failure === undefined && !boardRun.isStopRequested) {
+          let interactionLogLines = boardRun.boardAtStart!.interactionLogLines;
+          const activeTargetedLines = [...(this.targetedRuns.get(boardId)?.values() ?? [])].map((entry) => entry.spec.logLineNumber);
+          const outcomes = await readTargetedOutcomes(boardFolder, this.store.appDataFolder);
+          const settledTargetedLines = new Set<number>([
+            ...Object.values(outcomes.analyses).map((outcome) => outcome.lineNumber),
+            ...Object.values(outcomes.remakes).map((outcome) => outcome.lineNumber),
+            ...Object.values(outcomes.webSearches).map((outcome) => outcome.lineNumber),
+          ]);
+          const unsettledLines = [
+            ...activeTargetedLines,
+            ...boardRun.skippedTargetedLogLines.filter((line) => !settledTargetedLines.has(line)),
+          ];
+          if (unsettledLines.length > 0) {
+            const minUnsettledLine = Math.min(...unsettledLines);
+            interactionLogLines = Math.min(interactionLogLines, Math.max(0, minUnsettledLine - 1));
+          }
+          await writeLastFinishedRun(
+            boardFolder,
+            { interactionLogLines, sources: boardRun.boardAtStart!.sources },
+            this.store.appDataFolder,
+          );
+        }
       })
       .catch((error: unknown) => console.error(`Recording the end of the run on board "${boardId}" failed:`, error))
       .finally(async () => {
@@ -377,8 +419,9 @@ export class RunController {
     let runLogRelativePath: string | undefined;
     let beforeSnapshot: TargetedCardsSnapshot = { cardIds: new Set(), targetStamp: undefined };
     const prepared = (async () => {
+      await this.store.syncMirrorsBeforeRun(boardFolder);
       beforeSnapshot = await snapshotCardsBeforeTargetedRun(boardFolder, spec.targetCardId);
-      return readAgentProgramChoice(boardFolder, this.store.defaultAgentProgramChoice);
+      return readAgentProgramChoice(boardFolder, this.store.defaultAgentProgramChoice, this.store.appDataFolder);
     })();
     let stopWatching = () => {};
     entry.agentRun = prepared.then((choice) => {
@@ -471,12 +514,31 @@ export class RunController {
               reason: "Stopped before creating result card",
             });
           }
+        } else if (failure !== undefined && !this.isClosing) {
+          if (spec.kind === "analysis-result") {
+            await this.store.recordTargetedAnalysisOutcome(boardFolder, spec.targetCardId, {
+              lineNumber: spec.logLineNumber,
+              succeeded: false,
+              reason: failure,
+            });
+          } else if (spec.kind === "remake-card") {
+            await this.store.recordTargetedRemakeOutcome(boardFolder, spec.targetCardId, {
+              lineNumber: spec.logLineNumber,
+              outputCardIds: [],
+            });
+            await writeEndOfRunMessage(boardFolder, failure);
+          } else if (spec.kind === "web-search") {
+            await this.store.recordTargetedWebSearchOutcome(boardFolder, runId, {
+              lineNumber: spec.logLineNumber,
+              outputCardIds: [],
+            });
+            await writeEndOfRunMessage(boardFolder, failure);
+          }
         }
       })
       .catch((error: unknown) => console.error(`Recording the end of targeted run "${runId}" on board "${boardId}" failed:`, error))
       .finally(async () => {
-        const workDir = await verifyConfinedPath(boardFolder, `${TARGETED_RUNS_WORK_FOLDER}/${runId}`, [WORK_FOLDER, "targeted-runs"]);
-        if (workDir !== undefined) await rm(workDir, { recursive: true, force: true }).catch(() => {});
+        await removeConfinedTree(boardFolder, [WORK_FOLDER, "targeted-runs", runId], this.store.appDataFolder).catch(() => {});
         const active = this.targetedRuns.get(boardId);
         active?.delete(runId);
         if (active !== undefined && active.size === 0) this.targetedRuns.delete(boardId);
@@ -588,7 +650,7 @@ export class RunController {
     this.exportSyntheses.set(boardId, { stop });
 
     try {
-      const choice = await readAgentProgramChoice(boardFolder, this.store.defaultAgentProgramChoice);
+      const choice = await readAgentProgramChoice(boardFolder, this.store.defaultAgentProgramChoice, this.store.appDataFolder);
       const { agentProgram: name, model, effort } = choice;
       const agentProgram = this.agentPrograms.find((candidate) => candidate.name === name);
       if (agentProgram === undefined) {
@@ -612,14 +674,11 @@ export class RunController {
         mkdir(this.pythonsFolder, { recursive: true }),
       ]);
 
-      let workFolder: string;
-      try {
-        workFolder = await ensureConfinedFolder(boardFolder, [WORK_FOLDER]);
-      } catch (error) {
-        if (error instanceof NotARealFolder) throw new ExportSynthesisSecurityError(error.message);
-        throw error;
-      }
-      ephemeralFolder = await createEphemeralSynthesisWorkspace(boardFolder, workFolder, pinnedCardIds);
+      // Keep the ephemeral synthesis workspace in app-private userData outside the live agent-writable board folder.
+      const synthesisParent = path.join(this.uvSetup.dataFolder, "export-synthesis");
+      await mkdir(synthesisParent, { recursive: true, mode: 0o700 });
+      const realSynthesisParent = await realpath(synthesisParent);
+      ephemeralFolder = await createEphemeralSynthesisWorkspace(boardFolder, realSynthesisParent, pinnedCardIds);
       const runLogFile = await createExportSynthesisLog(ephemeralFolder);
       if (isStopped) return { ok: false, reason: "Export narrative synthesis was cancelled." };
 
@@ -726,7 +785,8 @@ export class RunController {
       .map((entry) => entry.spec.targetCardId)
       .filter((cardId): cardId is string => cardId !== undefined);
     const activeTargetedLogLines = activeTargeted.map((entry) => entry.spec.logLineNumber);
-    const targetedOutcomes = await readTargetedOutcomes(boardFolder);
+    boardRun.skippedTargetedLogLines = activeTargetedLogLines;
+    const targetedOutcomes = await readTargetedOutcomes(boardFolder, this.store.appDataFolder);
     const handledInteractionLines = [
       ...Object.values(targetedOutcomes.analyses).map((outcome) => outcome.lineNumber),
       ...Object.values(targetedOutcomes.remakes).map((outcome) => outcome.lineNumber),
@@ -865,7 +925,7 @@ export class RunController {
     try {
       await this.python.trimForRun(
         boardFolder,
-        await readShownCardRecords(boardFolder),
+        await readShownCardRecords(boardFolder, this.store.appDataFolder),
         boardRun.stopping.signal,
         () => this.hasActiveAnalyses(boardId) || this.hasActiveTargetedRuns(boardId),
         () => reportProgress("Restoring the board's Python environment"),
@@ -1084,10 +1144,10 @@ async function copyConfinedFileForSynthesis(
   let srcHandle: Awaited<ReturnType<typeof open>> | undefined;
   let dstHandle: Awaited<ReturnType<typeof open>> | undefined;
   try {
-    srcHandle = await open(verified, constants.O_RDONLY | constants.O_NOFOLLOW);
+    srcHandle = await open(verified, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const stats = await srcHandle.stat();
-    if (!stats.isFile()) {
-      throw new ExportSynthesisSecurityError(`Refused to copy "${relativePath}" into synthesis workspace: not a regular file.`);
+    if (!stats.isFile() || stats.size > 32 * 1024 * 1024) {
+      throw new ExportSynthesisSecurityError(`Refused to copy "${relativePath}" into synthesis workspace: not a bounded regular file.`);
     }
     dstHandle = await open(destinationPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
     const data = await srcHandle.readFile();
@@ -1151,7 +1211,7 @@ async function readConfinedExportReport(boardFolder: string): Promise<ExportSynt
   }
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
-    handle = await open(verifiedPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    handle = await open(verifiedPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const stats = await handle.stat();
     if (!stats.isFile()) {
       throw new ExportSynthesisSecurityError(`Refused to read ${EXPORT_REPORT_WORK_PATH}: not a regular file.`);

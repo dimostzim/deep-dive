@@ -8,3 +8,6 @@ export const CHOOSE_EXPORT_FOLDER_CHANNEL = "choose-export-folder";
 
 /** Opens a previously exported folder in the OS file manager; strictly limited to folders created by the server in this session. */
 export const OPEN_EXPORT_FOLDER_CHANNEL = "open-export-folder";
+
+/** Synchronously returns the per-launch local server API token to the main app frame only. */
+export const GET_API_TOKEN_CHANNEL = "get-api-token";

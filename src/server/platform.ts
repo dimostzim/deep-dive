@@ -22,12 +22,24 @@ export function listProgramInstallFolders(
 ): string[] {
   const candidates: string[] = [path.join(home, ".local", "bin")];
   if (platform === "darwin") {
-    candidates.push("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin");
+    candidates.push(
+      path.join(home, ".volta", "bin"),
+      path.join(home, ".npm-global", "bin"),
+      path.join(home, ".local", "share", "fnm", "aliases", "default", "bin"),
+      path.join(home, "Library", "Application Support", "fnm", "aliases", "default", "bin"),
+      path.join(home, ".fnm", "current", "bin"),
+      ...discoverNvmNodeBinFolders(env, home),
+      "/opt/homebrew/bin",
+      "/usr/local/bin",
+      "/usr/bin",
+      "/bin",
+    );
   } else {
     candidates.push(
       path.join(home, ".npm-global", "bin"),
       path.join(home, ".volta", "bin"),
       path.join(home, ".fnm", "current", "bin"),
+      path.join(home, ".local", "share", "fnm", "aliases", "default", "bin"),
       path.join(home, ".asdf", "shims"),
       path.join(home, ".mise", "shims"),
       ...discoverNvmNodeBinFolders(env, home),

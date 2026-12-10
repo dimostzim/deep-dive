@@ -146,6 +146,7 @@ describe("Running processes dropdown UI", () => {
     // Create the board and wait for the initial run to populate all 5 cards.
     const createResp = await fetch(`${server.url}api/boards`, {
       method: "POST",
+      headers: server.authHeaders,
       body: JSON.stringify({ name: "Parallel Processes Board", sourcePaths: [sourceCsv], interestLine: "" }),
     });
     assert.equal(createResp.status, 201);
@@ -153,7 +154,9 @@ describe("Running processes dropdown UI", () => {
 
     // Wait until initial run completes.
     for (let attempt = 0; attempt < 100; attempt++) {
-      const current = (await (await fetch(`${server.url}api/boards/${encodeURIComponent(created.id)}`)).json()) as BoardReport;
+      const current = (
+        await (await fetch(`${server.url}api/boards/${encodeURIComponent(created.id)}`, { headers: server.authHeaders })).json()
+      ) as BoardReport;
       if (current.run === null && current.cards.length === 5) break;
       await new Promise((resolve) => setTimeout(resolve, 40));
     }
@@ -165,16 +168,19 @@ describe("Running processes dropdown UI", () => {
 import json, re, sys, urllib.parse, urllib.request
 from playwright.sync_api import sync_playwright
 
-url, board_id = sys.argv[1], sys.argv[2]
+url, launch_url, token, board_id = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 console_errors = []
 page_errors = []
 
 def api_post(path, body=None):
     data = None if body is None else json.dumps(body).encode()
+    headers = {"X-Deep-Dive-Token": token}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
     req = urllib.request.Request(
         f"{url}{path}",
         data=data,
-        headers={"Content-Type": "application/json"} if data is not None else {},
+        headers=headers,
         method="POST",
     )
     with urllib.request.urlopen(req) as resp:
@@ -186,7 +192,7 @@ with sync_playwright() as p:
     page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
     page.on("pageerror", lambda err: page_errors.append(str(err)))
 
-    page.goto(url, wait_until="networkidle")
+    page.goto(launch_url, wait_until="networkidle")
     page.get_by_role("button", name="Parallel Processes Board").click()
     page.wait_for_selector('.card[data-card-id="an-4"]')
     # Wait until every card iframe has finished its initial load before counting reloads.
@@ -314,6 +320,6 @@ with sync_playwright() as p:
     browser.close()
 `;
 
-    await execFileAsync("python3", ["-c", pythonUiCheck, server.url, created.id], { timeout: 25_000 });
+    await execFileAsync("python3", ["-c", pythonUiCheck, server.url, server.launchUrl, server.token, created.id], { timeout: 25_000 });
   });
 });

@@ -2,6 +2,8 @@
 interface Window {
   deepDive: {
     platform?: string;
+    /** Per-launch API token provided exclusively to the main app frame by preload. */
+    apiToken?: string;
     pathForFile(file: File): string;
     /** Opens the file chooser; resolves with the chosen file paths, none when the user cancels. */
     chooseFiles(): Promise<string[]>;

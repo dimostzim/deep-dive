@@ -29,16 +29,28 @@ const SHORT_COMMAND_MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
 export const PIPE_CLOSE_GRACE_MS = 1000;
 /** How long a stop waits for the run to end after every process of it was killed. */
 export const KILL_WAIT_MS = 3000;
+/** Brief settle pause before the post-kill sweep that catches late-spawning or setsid-orphaned children. */
+const POST_KILL_SWEEP_DELAY_MS = 40;
+
+/** Sends `signal` to every process group leader and PID in `snapshot`; when `includeRootGroup` is false, leaves `rootPid` alone. */
+export function signalSnapshot(
+  rootPid: number,
+  snapshot: ProcessTreeSnapshot,
+  signal: NodeJS.Signals,
+  includeRootGroup: boolean,
+): void {
+  if (includeRootGroup && rootPid > 1 && rootPid !== process.pid) killGroup(rootPid, signal);
+  for (const pgid of snapshot.groupLeaders) {
+    if (pgid > 1 && pgid !== process.pid && (includeRootGroup || pgid !== rootPid)) killGroup(pgid, signal);
+  }
+  for (const pid of snapshot.pids) {
+    if (pid > 1 && pid !== process.pid && (includeRootGroup || pid !== rootPid)) signalProcess(pid, signal);
+  }
+}
 
 /** Kills every process group leader and PID in `snapshot`; when `includeRootGroup` is false, leaves `rootPid` alive. */
 export function killSnapshot(rootPid: number, snapshot: ProcessTreeSnapshot, includeRootGroup: boolean): void {
-  if (includeRootGroup) killGroup(rootPid, "SIGKILL");
-  for (const pgid of snapshot.groupLeaders) {
-    if (pgid !== process.pid && (includeRootGroup || pgid !== rootPid)) killGroup(pgid, "SIGKILL");
-  }
-  for (const pid of snapshot.pids) {
-    if (pid !== process.pid && (includeRootGroup || pid !== rootPid)) killProcess(pid);
-  }
+  signalSnapshot(rootPid, snapshot, "SIGKILL", includeRootGroup);
 }
 
 /** Kills any leftover descendant processes of `rootPid` (and subgroups they lead) without killing `rootPid` itself. */
@@ -50,10 +62,63 @@ export function killDescendants(name: string, rootPid: number): void {
 }
 
 /**
+ * Kills `rootPid`, any already-known descendants/groups from `initialSnapshot`, and any newly discovered
+ * descendants or session members, then pauses briefly and runs a post-kill SIGKILL sweep so children launched
+ * with `posix_spawn(setsid=True)` or spawned during teardown cannot survive.
+ */
+export async function sweepAndKillProcessTree(
+  rootPid: number,
+  initialSnapshot: ProcessTreeSnapshot = { pids: [], groupLeaders: [] },
+  options: { delayMs?: number } = {},
+): Promise<void> {
+  const knownPids = new Set<number>([rootPid, ...initialSnapshot.pids]);
+  const knownGroups = new Set<number>([rootPid, ...initialSnapshot.groupLeaders]);
+  const collectAndKill = () => {
+    const fresh = snapshotProcessTree([...knownPids], [...knownPids, ...knownGroups]);
+    for (const pid of fresh.pids) knownPids.add(pid);
+    for (const pgid of fresh.groupLeaders) knownGroups.add(pgid);
+    killSnapshot(rootPid, { pids: [...knownPids], groupLeaders: [...knownGroups] }, true);
+  };
+  let firstError: Error | undefined;
+  try {
+    collectAndKill();
+  } catch (error) {
+    firstError = toError(error);
+    try {
+      killSnapshot(rootPid, { pids: [...knownPids], groupLeaders: [...knownGroups] }, true);
+    } catch {
+      try {
+        killGroup(rootPid, "SIGKILL");
+      } catch {
+        // Best-effort fallback kill of the root group.
+      }
+    }
+  }
+  const delayMs = options.delayMs ?? POST_KILL_SWEEP_DELAY_MS;
+  if (delayMs > 0) await sleep(delayMs);
+  try {
+    collectAndKill();
+  } catch (error) {
+    firstError ??= toError(error);
+    try {
+      killSnapshot(rootPid, { pids: [...knownPids], groupLeaders: [...knownGroups] }, true);
+    } catch {
+      try {
+        killGroup(rootPid, "SIGKILL");
+      } catch {
+        // Best-effort fallback kill of the root group.
+      }
+    }
+  }
+  if (firstError !== undefined) throw firstError;
+}
+
+/**
  * Stops a detached child process and every process in its OS session, process group, and descendant tree within
- * bounded time. Captures a snapshot BEFORE closing stdin, optionally closes stdin and waits briefly for a clean
- * exit before sending SIGTERM and waiting `stopGraceMs`, and ALWAYS sends SIGKILL to `-pid` plus every captured
- * subgroup and PID inside a `finally` block (even if `ps` fails or stdin close already exited the root process).
+ * bounded time. Captures a full `ppid` + `pgid` + `sid` snapshot BEFORE closing stdin or sending SIGTERM (which
+ * catches children created via `posix_spawn(setsid=True)` while still parented under the tree), sends SIGTERM to
+ * every captured group and PID, waits `stopGraceMs`, and ALWAYS sends SIGKILL followed by a brief post-kill sweep
+ * inside `finally` so no late-spawning or session-orphaned descendants can survive.
  * Propagates any snapshot/kill/close failure so callers never silently treat a failed teardown as clean.
  */
 export async function terminateChildTree(
@@ -68,13 +133,19 @@ export async function terminateChildTree(
   const pid = child.pid;
   let teardownError: Error | undefined;
   if (pid !== undefined) {
-    let before: ProcessTreeSnapshot = { pids: [], groupLeaders: [] };
-    try {
+    const knownPids = new Set<number>([pid]);
+    const knownGroups = new Set<number>([pid]);
+    const recordSnapshot = () => {
       try {
-        before = snapshotProcessTree([pid], [pid]);
+        const snap = snapshotProcessTree([...knownPids], [...knownPids, ...knownGroups]);
+        for (const entry of snap.pids) knownPids.add(entry);
+        for (const pgid of snap.groupLeaders) knownGroups.add(pgid);
       } catch (error) {
         teardownError ??= toError(error);
       }
+    };
+    try {
+      recordSnapshot();
       if (!isExited() && options.gracefulStdinCloseMs !== undefined && options.gracefulStdinCloseMs > 0) {
         try {
           child.stdin?.end();
@@ -84,32 +155,20 @@ export async function terminateChildTree(
         await settlesWithin(exited, options.gracefulStdinCloseMs);
       }
       if (!isExited()) {
-        killGroup(pid, "SIGTERM");
+        recordSnapshot();
+        try {
+          signalSnapshot(pid, { pids: [...knownPids], groupLeaders: [...knownGroups] }, "SIGTERM", true);
+        } catch (error) {
+          teardownError ??= toError(error);
+        }
         await settlesWithin(exited, stopGraceMs);
       }
     } finally {
-      // Guaranteed cleanup path: always SIGKILL `-pid` even if `ps` fails, plus every captured session/group/tree member.
-      let after: ProcessTreeSnapshot = { pids: [], groupLeaders: [] };
+      // Guaranteed cleanup path: SIGKILL `-pid` plus every captured session/group/tree member, then wait briefly
+      // and run a post-kill sweep to reap any newly spawned descendants or session orphans.
       try {
-        after = snapshotProcessTree([pid, ...before.pids], [pid]);
+        await sweepAndKillProcessTree(pid, { pids: [...knownPids], groupLeaders: [...knownGroups] });
       } catch (error) {
-        teardownError ??= toError(error);
-      }
-      try {
-        killSnapshot(
-          pid,
-          {
-            pids: [...new Set([...before.pids, ...after.pids])],
-            groupLeaders: [...new Set([...before.groupLeaders, ...after.groupLeaders])],
-          },
-          true,
-        );
-      } catch (error) {
-        try {
-          killGroup(pid, "SIGKILL");
-        } catch {
-          // Best-effort fallback kill of the root group.
-        }
         teardownError ??= toError(error);
       }
     }
@@ -121,6 +180,8 @@ export async function terminateChildTree(
     throw new Error(`${name} (process ${pid}) cleanup failed: ${oneLine(teardownError.message)}`);
   }
 }
+
+export const terminateProcessTree = terminateChildTree;
 
 /**
  * Runs a short command of the agent program, such as one that lists its models, to its end. A command that
@@ -168,6 +229,7 @@ export async function settlesWithin(promise: Promise<unknown>, ms: number): Prom
 }
 
 export function killGroup(groupId: number, signal: NodeJS.Signals): void {
+  if (groupId <= 1 || groupId === process.pid) return;
   try {
     process.kill(-groupId, signal);
   } catch (error) {
@@ -177,14 +239,19 @@ export function killGroup(groupId: number, signal: NodeJS.Signals): void {
   }
 }
 
-export function killProcess(pid: number): void {
+export function signalProcess(pid: number, signal: NodeJS.Signals): void {
+  if (pid <= 1 || pid === process.pid) return;
   try {
-    process.kill(pid, "SIGKILL");
+    process.kill(pid, signal);
   } catch (error) {
     // ESRCH: the process is already gone; EPERM: on macOS, it has exited and is not yet reaped, or it is not ours.
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== "ESRCH" && code !== "EPERM") throw error;
   }
+}
+
+export function killProcess(pid: number): void {
+  signalProcess(pid, "SIGKILL");
 }
 
 export interface ProcessTreeSnapshot {
@@ -256,12 +323,12 @@ export function snapshotProcessTree(rootPids: readonly number[], sessionIds: rea
   const pids: number[] = [];
   const seenPgids = new Set<number>();
   const enqueuePid = (pid: number) => {
-    if (pid <= 0 || pid === process.pid || seen.has(pid)) return;
+    if (pid <= 1 || pid === process.pid || seen.has(pid)) return;
     seen.add(pid);
     pids.push(pid);
   };
   const enqueueGroup = (pgid: number) => {
-    if (pgid <= 0 || pgid === process.pid || pgid === ownPgid || seenPgids.has(pgid)) return;
+    if (pgid <= 1 || pgid === process.pid || pgid === ownPgid || seenPgids.has(pgid)) return;
     seenPgids.add(pgid);
     for (const member of membersByPgid.get(pgid) ?? []) enqueuePid(member);
   };

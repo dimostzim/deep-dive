@@ -396,3 +396,29 @@ test("Stop called during post-turn teardown suppresses pre-warming the next hot 
   const spares = (await readFile(path.join(boardFolder, "stand-in-spares.jsonl"), "utf8")).trim().split("\n").filter(Boolean);
   assert.equal(spares.length, 1, "Stop during teardown must not pre-warm a next hot spare");
 });
+
+test("listModels spawns a detached process group and kills grandchildren on timeout so none are orphaned", async () => {
+  const marker = String(7600 + (process.pid % 200));
+  const script = path.join(boardFolder, "hanging-claude-models.sh");
+  await writeFile(
+    script,
+    [
+      "#!/bin/sh",
+      'if [ "$1" = "auth" ] && [ "$2" = "status" ]; then',
+      '  printf \'{"loggedIn":true}\\n\'',
+      "  exit 0",
+      "fi",
+      `sleep ${marker} </dev/null >/dev/null 2>&1 &`,
+      "wait",
+    ].join("\n") + "\n",
+    { mode: 0o755 },
+  );
+  await chmod(script, 0o755);
+  const slow = new ClaudeCodeConnection(script, { stopGraceMs: STOP_GRACE_MS, listModelsTimeoutMs: 250 });
+  try {
+    await assert.rejects(slow.listModels(), /did not answer within 250 ms/);
+    assert.equal(await waitUntilGone(`sleep ${marker}`), 0);
+  } finally {
+    await slow.close();
+  }
+});

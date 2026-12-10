@@ -167,10 +167,10 @@ function makeTestCards(): FakeCard[] {
   ];
 }
 
-async function waitForRunEnd(baseUrl: string, boardId: string): Promise<BoardReport> {
+async function waitForRunEnd(server: RunningServer, boardId: string): Promise<BoardReport> {
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
-    const res = await fetch(`${baseUrl}api/boards/${encodeURIComponent(boardId)}`);
+    const res = await fetch(`${server.url}api/boards/${encodeURIComponent(boardId)}`, { headers: server.authHeaders });
     assert.equal(res.status, 200);
     const board = (await res.json()) as BoardReport;
     if (board.run === null) return board;
@@ -179,10 +179,10 @@ async function waitForRunEnd(baseUrl: string, boardId: string): Promise<BoardRep
   throw new Error("Timed out waiting for board run to finish.");
 }
 
-async function pinCard(baseUrl: string, boardId: string, cardId: string): Promise<BoardReport> {
-  const res = await fetch(`${baseUrl}api/boards/${encodeURIComponent(boardId)}/cards/${encodeURIComponent(cardId)}/actions`, {
+async function pinCard(server: RunningServer, boardId: string, cardId: string): Promise<BoardReport> {
+  const res = await fetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/cards/${encodeURIComponent(cardId)}/actions`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...server.authHeaders },
     body: JSON.stringify({ action: "pin" }),
   });
   assert.equal(res.status, 200);
@@ -199,6 +199,14 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
   let server: RunningServer;
   let recordedExports: string[];
   let boardId: string;
+  function apiFetch(input: string | URL, init: RequestInit = {}): Promise<Response> {
+    const headers = new Headers(init.headers);
+    for (const [k, v] of Object.entries(server.authHeaders)) {
+      if (!headers.has(k)) headers.set(k, v);
+    }
+    return fetch(input, { ...init, headers });
+  }
+
 
   beforeEach(async () => {
     rootDir = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-export-test-")));
@@ -235,7 +243,7 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
       uvSetup: { uvFolders: [STAND_IN_UV_FOLDER], dataFolder, uvDownload: pinUvDownload() },
     });
 
-    const createRes = await fetch(`${server.url}api/boards`, {
+    const createRes = await apiFetch(`${server.url}api/boards`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -252,7 +260,7 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     assert.equal(createRes.status, 201);
     const created = (await createRes.json()) as BoardReport;
     boardId = created.id;
-    await waitForRunEnd(server.url, boardId);
+    await waitForRunEnd(server, boardId);
   });
 
   afterEach(async () => {
@@ -262,7 +270,7 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
 
   test("exports complete repository structure, extracts SVG and PNG figures, merges package conflicts, and runs scripts/run_all.py", async () => {
     // Also add a user custom card with a PNG image and pin it.
-    const addUserRes = await fetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/cards`, {
+    const addUserRes = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/cards`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -276,13 +284,13 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     const userCardId = boardWithUser.cards.find((c) => c.id.startsWith("user-"))!.id;
 
     // Pin in reverse display order (most recently pinned appears first on the board).
-    await pinCard(server.url, boardId, userCardId);
-    await pinCard(server.url, boardId, "insight-link");
-    await pinCard(server.url, boardId, "computed-b");
-    await pinCard(server.url, boardId, "computed-a");
-    await pinCard(server.url, boardId, "extracted-fig");
+    await pinCard(server, boardId, userCardId);
+    await pinCard(server, boardId, "insight-link");
+    await pinCard(server, boardId, "computed-b");
+    await pinCard(server, boardId, "computed-a");
+    await pinCard(server, boardId, "extracted-fig");
 
-    const exportRes = await fetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
+    const exportRes = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -421,8 +429,8 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
   });
 
   test("omits figure_style.py when no computed cards are pinned and still runs scripts/run_all.py cleanly", async () => {
-    await pinCard(server.url, boardId, "extracted-fig");
-    const res = await fetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
+    await pinCard(server, boardId, "extracted-fig");
+    const res = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ destinationFolder: exportDest, initGit: false }),
@@ -436,13 +444,13 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
   });
 
   test("never overwrites existing export folders or files, appending -2, -3, ...", async () => {
-    await pinCard(server.url, boardId, "extracted-fig");
+    await pinCard(server, boardId, "extracted-fig");
     // Pre-create a regular file with the exact slug name so export must skip to -2.
     const existingFile = path.join(exportDest, "duplicate-title");
     await writeFile(existingFile, "do not overwrite me\n");
 
     const first = (await (
-      await fetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
+      await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ destinationFolder: exportDest, title: "Duplicate Title", initGit: false }),
@@ -452,7 +460,7 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     assert.equal(await readFile(existingFile, "utf8"), "do not overwrite me\n");
 
     const second = (await (
-      await fetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
+      await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ destinationFolder: exportDest, title: "Duplicate Title", initGit: false }),
@@ -465,14 +473,14 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
 
   test("rejects 0 pinned cards, invalid/relative/symlinked destinations, and destinations inside board or app data folders", async () => {
     // 0 pinned cards -> 400
-    const noPinnedRes = await fetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
+    const noPinnedRes = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ destinationFolder: exportDest }),
     });
     assert.equal(noPinnedRes.status, 400);
 
-    await pinCard(server.url, boardId, "extracted-fig");
+    await pinCard(server, boardId, "extracted-fig");
 
     const regularFile = path.join(rootDir, "not-a-dir.txt");
     await writeFile(regularFile, "hi");
@@ -502,7 +510,7 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     ];
 
     for (const badDest of invalidDestinations) {
-      const res = await fetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
+      const res = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ destinationFolder: badDest, initGit: false }),
@@ -512,9 +520,9 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
   });
 
   test("refuses symlinked board files and path traversal in source references without creating an export", async () => {
-    await pinCard(server.url, boardId, "computed-a");
+    await pinCard(server, boardId, "computed-a");
     const boardFolder = path.join(boardsFolder, boardId);
-    const boardReport = (await (await fetch(`${server.url}api/boards/${encodeURIComponent(boardId)}`)).json()) as BoardReport;
+    const boardReport = (await (await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}`)).json()) as BoardReport;
 
     // Replace sources/growth.csv with a symlink pointing outside the board folder.
     const outsideSecret = path.join(rootDir, "outside-secret.csv");
@@ -560,9 +568,9 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
   });
 
   test("initializes a clean git repository with local author fallback, disables global hooks, keeps working tree clean after run_all.py, and falls back gracefully when git is missing", async () => {
-    await pinCard(server.url, boardId, "computed-a");
+    await pinCard(server, boardId, "computed-a");
     const boardFolder = path.join(boardsFolder, boardId);
-    const boardReport = (await (await fetch(`${server.url}api/boards/${encodeURIComponent(boardId)}`)).json()) as BoardReport;
+    const boardReport = (await (await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}`)).json()) as BoardReport;
 
     // Configure a global git config with malicious prepare-commit-msg, post-commit, and post-index-change hooks.
     const hooksDir = path.join(rootDir, "global-hooks");
@@ -624,8 +632,8 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
   });
 
   test("synthesizes narrative report in an isolated ephemeral sandbox, protects live board files, does not block prompts/sources, guards concurrent synthesis, and refuses symlinked export-report.md", async () => {
-    await pinCard(server.url, boardId, "extracted-fig");
-    await pinCard(server.url, boardId, "computed-a");
+    await pinCard(server, boardId, "extracted-fig");
+    await pinCard(server, boardId, "computed-a");
     const boardFolder = path.join(boardsFolder, boardId);
 
     // Snapshot live board files before synthesis.
@@ -643,7 +651,7 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
       return "## Executive Summary\n\nSynthesized from `computed-a` and `extracted-fig` (Focus on strain A kinetics.).\n";
     };
 
-    const synthRes = await fetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
+    const synthRes = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -660,10 +668,10 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     assert.equal(synthExport.synthesisWarning, undefined);
     assert.equal(synthExport.gitInitialized, true);
 
-    // Agent ran in an isolated ephemeral subfolder under work/export-synthesis-*, which was cleaned up afterwards.
+    // Agent ran in an isolated ephemeral subfolder under app-private dataFolder/export-synthesis/export-synthesis-*, cleaned up afterwards.
     assert.ok(synthesisSandboxDir !== undefined);
     assert.notEqual(synthesisSandboxDir, boardFolder);
-    assert.ok(synthesisSandboxDir.startsWith(path.join(boardFolder, WORK_FOLDER, "export-synthesis-")));
+    assert.ok(synthesisSandboxDir.startsWith(path.join(dataFolder, "export-synthesis", "export-synthesis-")));
     assert.equal(await lstat(synthesisSandboxDir).catch(() => undefined), undefined, "ephemeral synthesis workspace must be removed");
 
     // Live board files remain completely untouched!
@@ -689,7 +697,7 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
       await symlink(outsideSecret, path.join(req.boardFolder, WORK_FOLDER, EXPORT_REPORT_FILE));
       return undefined;
     };
-    const symlinkSynthRes = await fetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
+    const symlinkSynthRes = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -703,7 +711,7 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
 
     // Missing work/export-report.md falls back cleanly with synthesisWarning and warnings[].
     fakeAgent.synthesizeExportReport = async () => undefined;
-    const fallbackRes = await fetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
+    const fallbackRes = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -735,7 +743,7 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
       return "## Executive Summary\n\nCompleted while live board kept accepting prompts and sources.\n";
     };
 
-    const firstSynthPromise = fetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
+    const firstSynthPromise = apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -748,7 +756,7 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     await synthesisStartedPromise;
 
     // A second concurrent synthesizeReport on the same board returns 409 Conflict.
-    const secondSynthRes = await fetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
+    const secondSynthRes = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -761,7 +769,7 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     assert.equal(secondSynthRes.status, 409);
 
     // Sending a prompt and adding a source during the paused synthesis BOTH succeed (201, NOT 409)!
-    const promptRes = await fetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/prompts`, {
+    const promptRes = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/prompts`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ text: "Check lag phase across temperatures." }),
@@ -770,14 +778,14 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
 
     const extraSource = path.join(sourcesDir, "followup.csv");
     await writeFile(extraSource, "temp,od600\n37,0.91\n");
-    const addSourceRes = await fetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/sources`, {
+    const addSourceRes = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/sources`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ sourcePaths: [extraSource] }),
     });
     assert.equal(addSourceRes.status, 201, "adding a source during synthesis must succeed and not return 409");
 
-    await waitForRunEnd(server.url, boardId);
+    await waitForRunEnd(server, boardId);
     const updatedProfile = await readFile(path.join(boardFolder, INTEREST_PROFILE_FILE), "utf8");
     assert.ok(updatedProfile.includes("Check lag phase across temperatures."), "board run must have processed the prompt while synthesis ran");
 
@@ -790,9 +798,9 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
   });
 
   test("escapes control characters (U+007F) and lone surrogates into valid TOML parsed by Python tomllib", async () => {
-    await pinCard(server.url, boardId, "computed-a");
+    await pinCard(server, boardId, "computed-a");
     const weirdTitle = `Control \x7f DEL and lone surrogate \ud800 "quoted" \\ slash`;
-    const res = await fetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
+    const res = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -839,9 +847,9 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
         2,
       ),
     );
-    await pinCard(server.url, boardId, "computed-a");
+    await pinCard(server, boardId, "computed-a");
 
-    const res = await fetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
+    const res = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -927,7 +935,7 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
 import json, sys, urllib.parse, urllib.request
 from playwright.sync_api import sync_playwright
 
-url, board_id, export_dest = sys.argv[1], sys.argv[2], sys.argv[3]
+url, launch_url, token, board_id, export_dest = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
 console_errors = []
 page_errors = []
 
@@ -937,7 +945,7 @@ with sync_playwright() as p:
     page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
     page.on("pageerror", lambda err: page_errors.append(str(err)))
 
-    page.goto(url, wait_until="networkidle")
+    page.goto(launch_url, wait_until="networkidle")
     page.get_by_role("button", name="Bacterial Growth Study").click()
     page.wait_for_selector(".export-pinned-button")
 
@@ -949,7 +957,7 @@ with sync_playwright() as p:
         req = urllib.request.Request(
             f"{url}api/boards/{urllib.parse.quote(board_id)}/cards/{cid}/actions",
             data=json.dumps({"action": "pin"}).encode(),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "X-Deep-Dive-Token": token},
             method="POST",
         )
         urllib.request.urlopen(req).read()
@@ -1003,7 +1011,7 @@ assert not page_errors, f"Page errors: {page_errors}"
 `;
 
     try {
-      const uiResult = await execFileAsync("python3", ["-c", pythonUiCheck, uiServer.url, boardId, exportDest], {
+      const uiResult = await execFileAsync("python3", ["-c", pythonUiCheck, uiServer.url, uiServer.launchUrl, uiServer.token, boardId, exportDest], {
         timeout: 25_000,
       });
       const synthesizedExportFolder = uiResult.stdout.trim();
@@ -1020,7 +1028,7 @@ assert not page_errors, f"Page errors: {page_errors}"
     const tinyWebpBytes = Buffer.from("524946461a00000057454250565038200e0000003001009d012a010001000200", "hex");
     const rawSvg = '<svg viewBox="0 0 80 40"><rect width="80" height="40" fill="#0072b2"/></svg>';
 
-    const jpegCardRes = await fetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/cards`, {
+    const jpegCardRes = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/cards`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -1029,7 +1037,7 @@ assert not page_errors, f"Page errors: {page_errors}"
       }),
     });
     assert.equal(jpegCardRes.status, 201);
-    const webpCardRes = await fetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/cards`, {
+    const webpCardRes = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/cards`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -1038,7 +1046,7 @@ assert not page_errors, f"Page errors: {page_errors}"
       }),
     });
     assert.equal(webpCardRes.status, 201);
-    const svgCardRes = await fetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/cards`, {
+    const svgCardRes = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/cards`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -1051,10 +1059,10 @@ assert not page_errors, f"Page errors: {page_errors}"
     const userCards = boardNow.cards.filter((c) => c.id.startsWith("user-"));
     assert.equal(userCards.length, 3);
     for (const card of userCards) {
-      await pinCard(server.url, boardId, card.id);
+      await pinCard(server, boardId, card.id);
     }
 
-    const res = await fetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
+    const res = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ destinationFolder: exportDest, title: "Multi Format Figures", initGit: false }),
@@ -1075,7 +1083,7 @@ assert not page_errors, f"Page errors: {page_errors}"
 
     // Path traversal inside a computed card's inputFiles is rejected with InvalidExportRequest.
     const boardFolder = path.join(boardsFolder, boardId);
-    const boardBeforeTamper = (await (await fetch(`${server.url}api/boards/${encodeURIComponent(boardId)}`)).json()) as BoardReport;
+    const boardBeforeTamper = (await (await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}`)).json()) as BoardReport;
     const cardRecordFile = path.join(boardFolder, CARDS_FOLDER, "computed-a.json");
     const originalRecord = JSON.parse(await readFile(cardRecordFile, "utf8")) as Record<string, unknown>;
     await writeFile(cardRecordFile, JSON.stringify({ ...originalRecord, inputFiles: ["../board.json"] }, null, 2));
@@ -1094,6 +1102,198 @@ assert not page_errors, f"Page errors: {page_errors}"
         }),
       InvalidExportRequest,
     );
+  });
+
+  test("sanitizes exported SVGs (omitting untrusted SVGs with warnings), escapes raw HTML/Markdown in REPORT.md, formats external links safely, and prevents script and figure filename collisions", async () => {
+    const boardFolder = path.join(boardsFolder, boardId);
+    const cardsDir = path.join(boardFolder, CARDS_FOLDER);
+    const baseRecord = {
+      agentProgram: FAKE_AGENT_PROGRAM_NAME,
+      model: FAKE_MODEL.name,
+      date: "2026-12-10",
+      followUpQuestion: "Check <img src=x onerror=alert(1)>?",
+    };
+
+    // 1. Unsafe inline SVG (with <script>) and unsafe data-URI SVG (with onload=) must be omitted, never written to figures/.
+    const unsafeInlineSvgHtml = cardHtml(
+      1,
+      "Title &lt;img src=x onerror=alert(1)&gt; &amp; [click](javascript:alert(1))",
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50"><script>alert(1)</script><rect width="100" height="50" fill="#0072b2"/></svg>',
+      'Summary with &lt;iframe src="https://evil.example"&gt;&lt;/iframe&gt; and ![tracker](https://evil.example/p.png).',
+    );
+    await writeFile(path.join(cardsDir, "unsafe-inline-svg.html"), unsafeInlineSvgHtml);
+    await writeFile(
+      path.join(cardsDir, "unsafe-inline-svg.json"),
+      JSON.stringify({
+        ...baseRecord,
+        kind: "insight",
+        restsOn: ["extracted-fig"],
+        reasoning: 'Reasoning <iframe src="https://evil.example"></iframe> and <script>alert(1)</script>.',
+      }),
+    );
+
+    const unsafeDataSvg = '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><rect width="10" height="10"/></svg>';
+    const unsafeDataSvgHtml = cardHtml(
+      1,
+      "Unsafe Data SVG",
+      `<img src="data:image/svg+xml;base64,${Buffer.from(unsafeDataSvg, "utf8").toString("base64")}" alt="bad">`,
+      "Should omit embedded unsafe SVG.",
+    );
+    await writeFile(path.join(cardsDir, "unsafe-data-svg.html"), unsafeDataSvgHtml);
+    await writeFile(
+      path.join(cardsDir, "unsafe-data-svg.json"),
+      JSON.stringify({
+        ...baseRecord,
+        kind: "extracted",
+        source: "paper.pdf",
+        page: 1,
+        figure: "Figure <script>x</script>",
+        caption: "Caption with <img src=x onerror=alert(1)> tag.",
+      }),
+    );
+
+    // 2. Paper suggestion cards with safe https URL, unsafe javascript: URL, and angle-bracket injection URL.
+    const safeLinkHtml = cardHtml(1, "Safe Link Suggestion", '<svg viewBox="0 0 80 40"><rect width="80" height="40" fill="#0072b2"/></svg>', "Paper link.");
+    await writeFile(path.join(cardsDir, "safe-link.html"), safeLinkHtml);
+    await writeFile(
+      path.join(cardsDir, "safe-link.json"),
+      JSON.stringify({ ...baseRecord, kind: "suggestion", reason: "Good <img src=x> paper.", link: "https://example.org/paper?id=1" }),
+    );
+
+    await writeFile(path.join(cardsDir, "bad-link-js.html"), safeLinkHtml);
+    await writeFile(
+      path.join(cardsDir, "bad-link-js.json"),
+      JSON.stringify({ ...baseRecord, kind: "suggestion", reason: "Bad link.", link: "javascript:alert(1)" }),
+    );
+
+    await writeFile(path.join(cardsDir, "bad-link-angle.html"), safeLinkHtml);
+    await writeFile(
+      path.join(cardsDir, "bad-link-angle.json"),
+      JSON.stringify({ ...baseRecord, kind: "suggestion", reason: "Angle link.", link: "https://example.org/a><img src=x onerror=alert(1)>" }),
+    );
+
+    // 3. Reserved script names: computed cards named `run_all` and `figure_style` must NOT collide with scripts/run_all.py or scripts/figure_style.py.
+    await writeFile(path.join(cardsDir, "run_all.html"), cardHtml(1, "Run All Card", makeComputedSvg("RunAll"), "Reserved name test."));
+    await writeFile(
+      path.join(cardsDir, "run_all.json"),
+      JSON.stringify({
+        ...baseRecord,
+        kind: "computed",
+        code: 'from pathlib import Path\nPath("work/run-all-card.txt").write_text("ok-run-all", encoding="utf-8")\n',
+        inputFiles: ["growth.csv"],
+        packageVersions: { python: "3.12.7" },
+      }),
+    );
+    await writeFile(path.join(cardsDir, "figure_style.html"), cardHtml(1, "Figure Style Card", makeComputedSvg("FigStyle"), "Reserved name test."));
+    await writeFile(
+      path.join(cardsDir, "figure_style.json"),
+      JSON.stringify({
+        ...baseRecord,
+        kind: "computed",
+        code: 'from pathlib import Path\nimport figure_style\nPath("work/figure-style-card.txt").write_text(figure_style.STYLE_ID, encoding="utf-8")\n',
+        inputFiles: ["growth.csv"],
+        packageVersions: { python: "3.12.7" },
+      }),
+    );
+
+    // 4. Figure filename collision: card `a` (2 SVGs -> a-1.svg, a-2.svg) and card `a-1` (1 SVG -> a-1-2.svg).
+    const twoSvgHtml = cardHtml(
+      2,
+      "Card A Two Figures",
+      '<svg viewBox="0 0 80 40"><rect width="80" height="40" fill="#0072b2"/></svg><svg viewBox="0 0 80 40"><rect width="80" height="40" fill="#e69f00"/></svg>',
+      "Two figures in card a.",
+    );
+    await writeFile(path.join(cardsDir, "a.html"), twoSvgHtml);
+    await writeFile(
+      path.join(cardsDir, "a.json"),
+      JSON.stringify({ ...baseRecord, kind: "insight", restsOn: ["extracted-fig"], reasoning: "Card a." }),
+    );
+    const oneSvgHtml = cardHtml(1, "Card A-1 Single Figure", '<svg viewBox="0 0 80 40"><rect width="80" height="40" fill="#009e73"/></svg>', "One figure in card a-1.");
+    await writeFile(path.join(cardsDir, "a-1.html"), oneSvgHtml);
+    await writeFile(
+      path.join(cardsDir, "a-1.json"),
+      JSON.stringify({ ...baseRecord, kind: "insight", restsOn: ["extracted-fig"], reasoning: "Card a-1." }),
+    );
+
+    const boardBefore = (await (await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}`)).json()) as BoardReport;
+    const pinnedIds = [
+      "unsafe-inline-svg",
+      "unsafe-data-svg",
+      "safe-link",
+      "bad-link-js",
+      "bad-link-angle",
+      "run_all",
+      "figure_style",
+      "a",
+      "a-1",
+    ];
+    const customReport: BoardReport = {
+      ...boardBefore,
+      cards: pinnedIds.map((id) => ({ id, width: 1 as const, version: "v1", pinned: true, thumbsUp: false, isNew: false })),
+    };
+
+    const exported = await exportPinnedCards({
+      boardId,
+      boardFolder,
+      boardReport: customReport,
+      appDataFolder: dataFolder,
+      request: {
+        destinationFolder: exportDest,
+        title: "Security <img src=x onerror=alert(1)> Export",
+        notes: 'Notes with <iframe src="https://evil.example"></iframe> and [bad](javascript:alert(1)).',
+        initGit: false,
+      },
+    });
+
+    // Unsafe SVGs were NOT written to figures/ and were recorded in warnings, manifest.json, and REPORT.md.
+    const figures = (await readdir(path.join(exported.exportFolder, "figures"))).sort();
+    assert.ok(!figures.includes("unsafe-inline-svg.svg"), "unsafe inline SVG must never be written to figures/");
+    assert.ok(!figures.includes("unsafe-data-svg.svg"), "unsafe data-URI SVG must never be written to figures/");
+    assert.ok(exported.warnings.some((w) => w.includes("unsafe-inline-svg")), `expected warning for unsafe-inline-svg in ${JSON.stringify(exported.warnings)}`);
+    assert.ok(exported.warnings.some((w) => w.includes("unsafe-data-svg")), `expected warning for unsafe-data-svg in ${JSON.stringify(exported.warnings)}`);
+
+    // Card `a` (2 SVGs) and card `a-1` (1 SVG) did not collide: all 3 figure files exist!
+    assert.ok(figures.includes("a-1.svg"));
+    assert.ok(figures.includes("a-2.svg"));
+    assert.ok(figures.includes("a-1-2.svg"));
+
+    // Reserved script names `run_all` and `figure_style` were renamed cleanly without clobbering scripts/run_all.py or scripts/figure_style.py.
+    const scripts = (await readdir(path.join(exported.exportFolder, "scripts"))).sort();
+    assert.deepEqual(scripts, ["figure_style-2.py", "figure_style.py", "run_all-2.py", "run_all.py"]);
+    const runResult = await execFileAsync("python3", ["scripts/run_all.py"], { cwd: exported.exportFolder, timeout: 15_000 });
+    assert.match(runResult.stdout, /Finished 2 script\(s\)\./);
+    assert.equal(await readFile(path.join(exported.exportFolder, "work", "run-all-card.txt"), "utf8"), "ok-run-all");
+    assert.equal(await readFile(path.join(exported.exportFolder, "work", "figure-style-card.txt"), "utf8"), "deep-dive-nature-v2");
+
+    // REPORT.md and README.md escape raw HTML tags and Markdown injection, and format external URLs safely.
+    const report = await readFile(exported.reportPath, "utf8");
+    const readme = await readFile(exported.readmePath, "utf8");
+    assert.doesNotMatch(report, /<img\b/i, "REPORT.md must not contain raw <img> HTML tags");
+    assert.doesNotMatch(report, /<iframe\b/i, "REPORT.md must not contain raw <iframe> HTML tags");
+    assert.doesNotMatch(report, /<script\b/i, "REPORT.md must not contain raw <script> HTML tags");
+    assert.doesNotMatch(readme, /<img\b|<iframe\b|<script\b/i, "README.md must not contain raw HTML tags");
+    assert.ok(report.includes("&lt;img src=x onerror=alert(1)&gt;"));
+    assert.ok(report.includes('&lt;iframe src="https://evil.example"&gt;&lt;/iframe&gt;'));
+    assert.ok(report.includes("\\[click\\](javascript:alert(1))"));
+    assert.ok(report.includes("!\\[tracker\\](https://evil.example/p.png)"));
+    assert.ok(report.includes("Figure omitted during export for safety:"));
+    assert.ok(report.includes("- **Link:** <https://example.org/paper?id=1>"));
+    assert.ok(report.includes("- **Link:** (omitted unsafe link)"));
+    assert.doesNotMatch(report, /<javascript:/i);
+
+    const manifest = JSON.parse(await readFile(exported.manifestPath, "utf8")) as {
+      omittedFigures: { cardId: string; reason: string }[];
+      cards: { id: string; figures: string[]; script?: string }[];
+    };
+    assert.equal(manifest.omittedFigures.length, 2);
+    assert.deepEqual(
+      manifest.omittedFigures.map((item) => item.cardId).sort(),
+      ["unsafe-data-svg", "unsafe-inline-svg"],
+    );
+    assert.deepEqual(manifest.cards.find((c) => c.id === "a")?.figures, ["figures/a-1.svg", "figures/a-2.svg"]);
+    assert.deepEqual(manifest.cards.find((c) => c.id === "a-1")?.figures, ["figures/a-1-2.svg"]);
+    assert.equal(manifest.cards.find((c) => c.id === "run_all")?.script, "scripts/run_all-2.py");
+    assert.equal(manifest.cards.find((c) => c.id === "figure_style")?.script, "scripts/figure_style-2.py");
   });
 
   test("makeExportSlug normalizes diacritics, punctuation, and empty titles safely", () => {

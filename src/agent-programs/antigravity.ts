@@ -62,7 +62,7 @@ const PERMISSION_MODE = "request-review";
  * hook outside its sandbox was not checked again. So a run (and hot-spare pre-warming) is refused while the
  * board folder holds one. A run of any agent program, also of Antigravity, can make them.
  */
-const WORKSPACE_CUSTOMIZATION_NAMES = [".agents", ".agent", "_agents", "_agent", "AGENTS.md", "GEMINI.md"];
+const WORKSPACE_CUSTOMIZATION_NAMES = [".agents", ".codex", ".agent", "_agents", "_agent", ".gemini", "AGENTS.md", "GEMINI.md"];
 /**
  * The folders and files outside the working folder that Antigravity's sandbox leaves writable by default,
  * relative to the home folder and to Antigravity's own folder. macOS uses ~/Library/Caches and
@@ -299,7 +299,10 @@ export function createAntigravitySettings(
   const home = options.home ?? homedir();
   const defaultAppDataFolder = path.join(home, ".gemini", "antigravity-cli");
   const packageCachePlaces = resolvePlaces([request.packageCacheFolder]);
-  const readOnlyPlaces = resolvePlaces([request.pythonsFolder, request.uvPath]);
+  const readOnlyPlaces = resolvePlaces([
+    request.pythonsFolder,
+    ...(request.uvPath.trim() !== "" ? [request.uvPath] : []),
+  ]);
   const appDataFolders = [...new Set([defaultAppDataFolder, env.ANTIGRAVITY_APP_DATA_DIR].filter((folder): folder is string => !!folder))];
   const platformWritableByDefault =
     platform === "darwin"
@@ -337,9 +340,16 @@ export function createAntigravitySettings(
   };
 }
 
-/** Each path with its resolved real path when it exists, without duplicates. */
+/** Each non-empty path with its resolved real path when it exists, without duplicates. */
 function resolvePlaces(places: string[]): string[] {
-  return [...new Set(places.flatMap((place) => (existsSync(place) ? [place, realpathSync(place)] : [place])))];
+  return [
+    ...new Set(
+      places
+        .map((place) => place.trim())
+        .filter((place) => place !== "")
+        .flatMap((place) => (existsSync(place) ? [place, realpathSync(place)] : [place])),
+    ),
+  ];
 }
 
 /** Says whether `child` is the same path as `parent` or lies inside it. */

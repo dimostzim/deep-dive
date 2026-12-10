@@ -348,7 +348,11 @@ test("server uses hot spares across runs, tears them down on agent program switc
   });
 
   const api = async <T>(urlPath: string, init?: RequestInit): Promise<T> => {
-    const response = await fetch(new URL(urlPath, server.url), init);
+    const headers = new Headers(init?.headers);
+    for (const [key, value] of Object.entries(server.authHeaders)) {
+      if (!headers.has(key)) headers.set(key, value);
+    }
+    const response = await fetch(new URL(urlPath, server.url), { ...init, headers });
     if (!response.ok) {
       assert.fail(`${init?.method ?? "GET"} ${urlPath} failed with ${response.status}: ${await response.text()}`);
     }
@@ -486,14 +490,14 @@ test("GET /api/agent-programs/events emits current warm snapshot on connect and 
   const controller = new AbortController();
   try {
     // Prime cache with initial model list and check revision header.
-    const initialRes = await fetch(new URL("/api/agent-programs", server.url));
+    const initialRes = await fetch(new URL("/api/agent-programs", server.url), { headers: server.authHeaders });
     const initialRev = Number(initialRes.headers.get(AGENT_PROGRAMS_REVISION_HEADER));
     assert.ok(initialRev >= 1);
     const initial = (await initialRes.json()) as AgentProgramReport[];
     assert.equal(initial[0]!.models.length, 1);
 
     // Connect SSE listener before triggering a warm cached fetch whose background refresh finds m2.
-    const sseResponse = await fetch(new URL("/api/agent-programs/events", server.url), { signal: controller.signal });
+    const sseResponse = await fetch(new URL("/api/agent-programs/events", server.url), { signal: controller.signal, headers: server.authHeaders });
     assert.equal(sseResponse.status, 200);
     const reader = sseResponse.body!.getReader();
     const decoder = new TextDecoder();
@@ -522,7 +526,7 @@ test("GET /api/agent-programs/events emits current warm snapshot on connect and 
 
     phase = "updated";
     const warmStart = Date.now();
-    const warmRes = await fetch(new URL("/api/agent-programs", server.url));
+    const warmRes = await fetch(new URL("/api/agent-programs", server.url), { headers: server.authHeaders });
     const warmRev = Number(warmRes.headers.get(AGENT_PROGRAMS_REVISION_HEADER));
     const warm = (await warmRes.json()) as AgentProgramReport[];
     assert.ok(Date.now() - warmStart < 80, `warm fetch took ${Date.now() - warmStart} ms`);
@@ -540,7 +544,7 @@ test("GET /api/agent-programs/events emits current warm snapshot on connect and 
     await utimes(commandPath, future, future);
     const staleController = new AbortController();
     try {
-      const staleSse = await fetch(new URL("/api/agent-programs/events", server.url), { signal: staleController.signal });
+      const staleSse = await fetch(new URL("/api/agent-programs/events", server.url), { signal: staleController.signal, headers: server.authHeaders });
       const staleReader = staleSse.body!.getReader();
       const firstChunk = await staleReader.read();
       const text = new TextDecoder().decode(firstChunk.value);
@@ -577,7 +581,11 @@ test("mid-run choice change finishes active run without pre-warming obsolete spa
   });
 
   const api = async <T>(urlPath: string, init?: RequestInit): Promise<T> => {
-    const response = await fetch(new URL(urlPath, server.url), init);
+    const headers = new Headers(init?.headers);
+    for (const [key, value] of Object.entries(server.authHeaders)) {
+      if (!headers.has(key)) headers.set(key, value);
+    }
+    const response = await fetch(new URL(urlPath, server.url), { ...init, headers });
     if (!response.ok) assert.fail(`${init?.method ?? "GET"} ${urlPath} failed with ${response.status}: ${await response.text()}`);
     return (await response.json()) as T;
   };
@@ -624,6 +632,7 @@ test("mid-run choice change finishes active run without pre-warming obsolete spa
     // 2. Leaving a board (closing /api/boards/:id/events SSE stream): open board SSE, run Codex to pre-warm a Codex spare, then close SSE -> Codex spare exits!
     const boardSse = await fetch(new URL(`/api/boards/${encodeURIComponent(board.id)}/events`, server.url), {
       signal: boardEventsController.signal,
+      headers: server.authHeaders,
     });
     assert.equal(boardSse.status, 200);
     const sseReader = boardSse.body!.getReader();
@@ -674,18 +683,19 @@ test("server.close() kills reparented backgrounded child processes left by an ac
     const board = (await (
       await fetch(new URL("/api/boards", server.url), {
         method: "POST",
+        headers: server.authHeaders,
         body: JSON.stringify({ name: "Reparented Board", sourcePaths: [sampleSource], interestLine: "" }),
       })
     ).json()) as BoardReport;
     for (let i = 0; i < 100; i++) {
-      const current = (await (await fetch(new URL(`/api/boards/${encodeURIComponent(board.id)}`, server.url))).json()) as BoardReport;
+      const current = (await (await fetch(new URL(`/api/boards/${encodeURIComponent(board.id)}`, server.url), { headers: server.authHeaders })).json()) as BoardReport;
       if (current.run === null) break;
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
 
     const marker = String(9200 + (process.pid % 500));
     await writeFile(path.join(boardsFolder, board.id, "stand-in-scenario.txt"), `reparented-hang ${marker}`);
-    await fetch(new URL(`/api/boards/${encodeURIComponent(board.id)}/run`, server.url), { method: "POST" });
+    await fetch(new URL(`/api/boards/${encodeURIComponent(board.id)}/run`, server.url), { method: "POST", headers: server.authHeaders });
     for (let i = 0; i < 100 && countProcessesRunning(`sleep ${marker}`) === 0; i++) {
       await new Promise((resolve) => setTimeout(resolve, 25));
     }

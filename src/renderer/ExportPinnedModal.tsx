@@ -28,6 +28,8 @@ export function ExportPinnedModal({
   const [openFolderError, setOpenFolderError] = useState<string>();
 
   const isSubmittingRef = useRef(false);
+  const isMountedRef = useRef(true);
+  const abortControllerRef = useRef<AbortController | null>(null);
   const modalRef = useRef<HTMLDivElement>(null);
   const titleInputRef = useRef<HTMLInputElement>(null);
   const destinationInputRef = useRef<HTMLInputElement>(null);
@@ -36,6 +38,21 @@ export function ExportPinnedModal({
   const canChooseNativeFolder = typeof window.deepDive?.chooseExportFolder === "function";
   const canOpenNativeFolder = typeof window.deepDive?.openExportFolder === "function";
 
+  function handleRequestClose() {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    onClose();
+  }
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+    };
+  }, []);
+
   useEffect(() => {
     titleInputRef.current?.focus();
     titleInputRef.current?.select();
@@ -43,8 +60,10 @@ export function ExportPinnedModal({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !isSubmittingRef.current) {
+      if (event.key === "Escape") {
         event.preventDefault();
+        abortControllerRef.current?.abort();
+        abortControllerRef.current = null;
         onClose();
         return;
       }
@@ -92,13 +111,13 @@ export function ExportPinnedModal({
     setError(undefined);
     try {
       const chosen = await window.deepDive.chooseExportFolder!();
-      if (chosen !== null && chosen.trim() !== "") {
+      if (isMountedRef.current && chosen !== null && chosen.trim() !== "") {
         setDestinationFolder(chosen);
       }
     } catch (err) {
-      setError((err as Error).message);
+      if (isMountedRef.current) setError((err as Error).message);
     } finally {
-      setIsChoosingFolder(false);
+      if (isMountedRef.current) setIsChoosingFolder(false);
     }
   }
 
@@ -108,7 +127,7 @@ export function ExportPinnedModal({
     try {
       await window.deepDive.openExportFolder!(result.exportFolder);
     } catch (err) {
-      setOpenFolderError((err as Error).message);
+      if (isMountedRef.current) setOpenFolderError((err as Error).message);
     }
   }
 
@@ -124,22 +143,29 @@ export function ExportPinnedModal({
     isSubmittingRef.current = true;
     setIsSubmitting(true);
     setError(undefined);
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
     try {
       const trimmedTitle = title.trim();
       const trimmedNotes = notes.trim();
-      const response = await exportPinned(board.id, {
-        destinationFolder: trimmedDest,
-        ...(trimmedTitle === "" ? {} : { title: trimmedTitle }),
-        ...(trimmedNotes === "" ? {} : { notes }),
-        initGit,
-        synthesizeReport,
-      });
-      setResult(response);
+      const response = await exportPinned(
+        board.id,
+        {
+          destinationFolder: trimmedDest,
+          ...(trimmedTitle === "" ? {} : { title: trimmedTitle }),
+          ...(trimmedNotes === "" ? {} : { notes }),
+          initGit,
+          synthesizeReport,
+        },
+        controller.signal,
+      );
+      if (isMountedRef.current && !controller.signal.aborted) setResult(response);
     } catch (err) {
-      setError((err as Error).message);
+      if (isMountedRef.current && !controller.signal.aborted) setError((err as Error).message);
     } finally {
+      if (abortControllerRef.current === controller) abortControllerRef.current = null;
       isSubmittingRef.current = false;
-      setIsSubmitting(false);
+      if (isMountedRef.current) setIsSubmitting(false);
     }
   }
 
@@ -149,7 +175,7 @@ export function ExportPinnedModal({
     <div
       className="add-card-backdrop"
       onClick={(event) => {
-        if (event.target === event.currentTarget && !isSubmittingRef.current) onClose();
+        if (event.target === event.currentTarget && !isSubmittingRef.current) handleRequestClose();
       }}
       onDragOver={(event) => event.preventDefault()}
       onDrop={(event) => event.preventDefault()}
@@ -174,8 +200,7 @@ export function ExportPinnedModal({
           <button
             type="button"
             className="add-card-close"
-            onClick={onClose}
-            disabled={isSubmitting}
+            onClick={handleRequestClose}
             aria-label="Close export pinned dialog"
             title="Close"
           >
@@ -293,7 +318,7 @@ export function ExportPinnedModal({
             )}
 
             <footer className="add-card-footer">
-              <button type="button" className="secondary" onClick={onClose} disabled={isSubmitting}>
+              <button type="button" className="secondary" onClick={handleRequestClose}>
                 Cancel
               </button>
               <button type="submit" className="primary" disabled={!canSubmit}>
@@ -366,6 +391,20 @@ export function ExportPinnedModal({
                 </span>
               </div>
             )}
+
+            {result.warnings
+              .filter(
+                (warning) =>
+                  warning !== result.gitWarning &&
+                  warning !== result.synthesisWarning &&
+                  !warning.startsWith("Skipped "),
+              )
+              .map((warning) => (
+                <div key={warning} className="export-warning-box" role="status">
+                  <AlertTriangle size={14} strokeWidth={1.9} aria-hidden="true" />
+                  <span>{warning}</span>
+                </div>
+              ))}
 
             {openFolderError !== undefined && (
               <p className="error add-card-error" role="alert">

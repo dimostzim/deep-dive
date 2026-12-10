@@ -3,7 +3,7 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
-import { appendFile, copyFile, link, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { copyFile, link, lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   CARD_WIDTHS,
@@ -76,6 +76,23 @@ const CARD_FILE_END_PATTERN = /<\/html>\s*$/i;
 const MAX_FILE_NAME_BYTES = 255;
 // This leaves room in the Mac's 255 bytes for the number added to a repeated name.
 const MAX_FOLDER_NAME_BYTES = 200;
+const APP_STATE_FOLDER = "board-state";
+const APP_STAGING_FOLDER = "staging";
+const APP_QUARANTINE_FOLDER = "quarantine";
+const MAX_SMALL_METADATA_BYTES = 256 * 1024;
+const MAX_METADATA_BYTES = 2 * 1024 * 1024;
+const MAX_CARD_RECORD_BYTES = 4 * 1024 * 1024;
+const MAX_INTERACTION_LOG_BYTES = 16 * 1024 * 1024;
+/** User cards may embed a 20 MiB image as base64 (~27 MiB HTML); 32 MiB accommodates it while bounding OOM risk. */
+const MAX_CARD_HTML_BYTES = 32 * 1024 * 1024;
+const MAX_RUN_LOG_BYTES = 32 * 1024 * 1024;
+
+interface UserCardHashEntry {
+  htmlSha256: string;
+  jsonSha256: string;
+}
+
+type UserCardHashMap = Record<string, UserCardHashEntry>;
 
 interface BoardFile {
   name: string;
@@ -109,6 +126,8 @@ interface CardFileCheck {
   stamp: string;
   /** A hash of the card file's content, so that a card file written again unchanged keeps its version; undefined while it is not complete. */
   version: string | undefined;
+  /** Hex SHA-256 of the raw HTML bytes, used to verify app-owned user panels against tampering. */
+  htmlSha256: string;
   isComplete: boolean;
   htmlCheck: CardHtmlCheck;
   /** Why the card was not shown at the last board read; a warning is logged only when this changes. */
@@ -265,13 +284,13 @@ export function cardRecordPath(boardFolder: string, cardId: string): string {
 }
 
 /** Records the cards shown now as the cards before the run that is starting, so that the cards this run makes are New. */
-export async function writeCardsBeforeRun(boardFolder: string): Promise<void> {
-  const cardIds = (await readShownCards(boardFolder)).cards.map((card) => card.id);
+export async function writeCardsBeforeRun(boardFolder: string, appDataFolder?: string): Promise<void> {
+  const cardIds = (await readShownCards(boardFolder, new Map(), new Set(), new Set(), appDataFolder)).cards.map((card) => card.id);
   await writeFileWhole(path.join(boardFolder, CARDS_BEFORE_LAST_RUN_FILE), JSON.stringify(cardIds, null, 2) + "\n");
 }
 
 export async function writeEndOfRunMessage(boardFolder: string, message: string): Promise<void> {
-  await writeFileWhole(path.join(boardFolder, END_OF_RUN_MESSAGE_FILE), message + "\n");
+  await writeConfinedFile(boardFolder, [], END_OF_RUN_MESSAGE_FILE, message + "\n");
 }
 
 export async function removeEndOfRunMessage(boardFolder: string): Promise<void> {
@@ -288,7 +307,7 @@ export async function removeCardsToBringBack(boardFolder: string): Promise<void>
 
 /** Reads the sources the agent program could not read; a missing file means none, and one that is not such a list is left out. */
 export async function readUnreadSources(boardFolder: string): Promise<UnreadSource[]> {
-  const unreadText = await readTextFile(path.join(boardFolder, UNREAD_SOURCES_FILE));
+  const unreadText = await readConfinedTextFile(boardFolder, [UNREAD_SOURCES_FILE], MAX_METADATA_BYTES);
   if (unreadText === undefined) return [];
   const unreadSources = parseJson(unreadText);
   const isUnreadSource = (value: unknown): value is UnreadSource => isJsonObject(value) && typeof value.source === "string" && typeof value.reason === "string";
@@ -300,8 +319,12 @@ export async function readUnreadSources(boardFolder: string): Promise<UnreadSour
 }
 
 /** Reads what the board's runs use; a board on which the user has not chosen, or whose choice file is not valid, uses `defaultChoice`. */
-export async function readAgentProgramChoice(boardFolder: string, defaultChoice: AgentProgramChoice): Promise<AgentProgramChoice> {
-  const choiceText = await readTextFile(path.join(boardFolder, AGENT_PROGRAM_CHOICE_FILE));
+export async function readAgentProgramChoice(
+  boardFolder: string,
+  defaultChoice: AgentProgramChoice,
+  appDataFolder?: string,
+): Promise<AgentProgramChoice> {
+  const choiceText = await readAppStateText(boardFolder, AGENT_PROGRAM_CHOICE_FILE, MAX_SMALL_METADATA_BYTES, appDataFolder);
   if (choiceText === undefined) return defaultChoice;
   const choice = parseJson(choiceText);
   if (isAgentProgramChoice(choice)) return copyAgentProgramChoice(choice);
@@ -387,19 +410,23 @@ export async function writeFailedAnalysisLog(boardFolder: string, cardId: string
 }
 
 /** Reads what a later run needs to tell what is new: the number of lines of the log of interactions and the sources. */
-export async function readBoardAtRunStart(boardFolder: string): Promise<BoardAtRunStart> {
-  const lines = (await readInteractionLog(boardFolder)).split("\n");
+export async function readBoardAtRunStart(boardFolder: string, appDataFolder?: string): Promise<BoardAtRunStart> {
+  const lines = (await readInteractionLog(boardFolder, appDataFolder)).split("\n");
   const interactionLogLines = lines.at(-1) === "" ? lines.length - 1 : lines.length;
-  const sources = (await readdir(path.join(boardFolder, SOURCES_FOLDER), { withFileTypes: true }))
-    .filter((entry) => entry.isFile())
-    .map((entry) => entry.name)
-    .sort();
+  const sourcesDir = await verifyConfinedPath(boardFolder, SOURCES_FOLDER);
+  const sources =
+    sourcesDir === undefined
+      ? []
+      : (await readdir(sourcesDir, { withFileTypes: true }).catch(() => []))
+          .filter((entry) => entry.isFile())
+          .map((entry) => entry.name)
+          .sort();
   return { interactionLogLines, sources };
 }
 
 /** Reads what the board held when the last finished run took it; undefined when no run has finished on the board, or when the file does not hold it. */
-export async function readLastFinishedRun(boardFolder: string): Promise<BoardAtRunStart | undefined> {
-  const lastRunText = await readTextFile(path.join(boardFolder, LAST_FINISHED_RUN_FILE));
+export async function readLastFinishedRun(boardFolder: string, appDataFolder?: string): Promise<BoardAtRunStart | undefined> {
+  const lastRunText = await readAppStateText(boardFolder, LAST_FINISHED_RUN_FILE, MAX_METADATA_BYTES, appDataFolder);
   if (lastRunText === undefined) return undefined;
   const lastRun = parseJson(lastRunText);
   const isLastRun =
@@ -416,8 +443,8 @@ export async function readLastFinishedRun(boardFolder: string): Promise<BoardAtR
 }
 
 /** Records what the board held when the run that has just finished took it. */
-export async function writeLastFinishedRun(boardFolder: string, lastRun: BoardAtRunStart): Promise<void> {
-  await writeFileWhole(path.join(boardFolder, LAST_FINISHED_RUN_FILE), JSON.stringify(lastRun, null, 2) + "\n");
+export async function writeLastFinishedRun(boardFolder: string, lastRun: BoardAtRunStart, appDataFolder?: string): Promise<void> {
+  await writeAppStateText(boardFolder, LAST_FINISHED_RUN_FILE, JSON.stringify(lastRun, null, 2) + "\n", appDataFolder);
 }
 
 /**
@@ -452,20 +479,20 @@ export function watchRunFiles(boardFolder: string, intervalMs: number, onChange:
 }
 
 /** Returns the card records of the cards shown on the board. */
-export async function readShownCardRecords(boardFolder: string): Promise<Record<string, unknown>[]> {
-  const context = await readCardContext(boardFolder);
-  const removedCardIds = await readRemovedCards(boardFolder);
+export async function readShownCardRecords(boardFolder: string, appDataFolder?: string): Promise<Record<string, unknown>[]> {
+  const { context, userCardHashes } = await readCardContextWithHashes(boardFolder, appDataFolder);
+  const removedCardIds = await readRemovedCards(boardFolder, appDataFolder);
   const records: Record<string, unknown>[] = [];
   for (const cardId of context.cardIds) {
-    const card = await readShownCard(boardFolder, cardId, removedCardIds, context);
+    const card = await readShownCard(boardFolder, cardId, removedCardIds, context, userCardHashes);
     if (card !== undefined) records.push(card.record);
   }
   return records;
 }
 
 /** Returns every prompt in the board's log of interactions, oldest first; lines that are not JSON objects are left out. */
-export async function readPrompts(boardFolder: string): Promise<Prompt[]> {
-  return (await readInteractionLog(boardFolder))
+export async function readPrompts(boardFolder: string, appDataFolder?: string): Promise<Prompt[]> {
+  return (await readInteractionLog(boardFolder, appDataFolder))
     .split("\n")
     .map(parseJson)
     .flatMap((interaction) =>
@@ -480,8 +507,13 @@ export async function readPrompts(boardFolder: string): Promise<Prompt[]> {
  * `[afterLine, upToLine)` (matching the run instruction's range). Entries with invalid card ids or
  * result paths outside `work/analyses/<cardId>/` are ignored.
  */
-export async function readFinishedAnalyses(boardFolder: string, afterLine = 0, upToLine?: number): Promise<FinishedAnalysisRecord[]> {
-  const lines = splitLogLines(await readInteractionLog(boardFolder));
+export async function readFinishedAnalyses(
+  boardFolder: string,
+  afterLine = 0,
+  upToLine?: number,
+  appDataFolder?: string,
+): Promise<FinishedAnalysisRecord[]> {
+  const lines = splitLogLines(await readInteractionLog(boardFolder, appDataFolder));
   const end = upToLine === undefined ? lines.length : Math.min(Math.max(0, upToLine), lines.length);
   const start = afterLine > 0 && afterLine <= end ? afterLine : 0;
   const entries: FinishedAnalysisRecord[] = [];
@@ -511,8 +543,10 @@ export async function readFinishedAnalyses(boardFolder: string, afterLine = 0, u
 export async function readDurableAnalysisStates(
   boardFolder: string,
   shownCardIds: ReadonlySet<string>,
+  activeTargetedAnalysisCardIds: ReadonlySet<string> = new Set(),
+  appDataFolder?: string,
 ): Promise<Map<string, DurableAnalysisState>> {
-  const lines = splitLogLines(await readInteractionLog(boardFolder));
+  const lines = splitLogLines(await readInteractionLog(boardFolder, appDataFolder));
   const latestByCard = new Map<string, FinishedAnalysisRecord>();
   for (let index = 0; index < lines.length; index++) {
     const interaction = parseJson(lines[index]!);
@@ -537,12 +571,17 @@ export async function readDurableAnalysisStates(
   const states = new Map<string, DurableAnalysisState>();
   if (latestByCard.size === 0) return states;
 
-  const lastFinishedRun = await readLastFinishedRun(boardFolder);
+  const lastFinishedRun = await readLastFinishedRun(boardFolder, appDataFolder);
   const lastFinishedLines =
     lastFinishedRun === undefined || lastFinishedRun.interactionLogLines > lines.length ? 0 : lastFinishedRun.interactionLogLines;
-  const targetedOutcomes = await readTargetedOutcomes(boardFolder);
+  const targetedOutcomes = await readTargetedOutcomes(boardFolder, appDataFolder);
   const conversionFailedCandidates = new Map<string, FinishedAnalysisRecord>();
   for (const [cardId, record] of latestByCard) {
+    // An actively running targeted analysis-result conversion always remains waiting-for-result-card even if a general run finished first.
+    if (activeTargetedAnalysisCardIds.has(cardId)) {
+      states.set(cardId, { status: "waiting-for-result-card", lineNumber: record.lineNumber, resultFile: record.resultFile });
+      continue;
+    }
     const targetedOutcome = targetedOutcomes.analyses[cardId];
     if (targetedOutcome !== undefined && targetedOutcome.lineNumber >= record.lineNumber) {
       if (!targetedOutcome.succeeded) {
@@ -578,26 +617,31 @@ export async function readDurableAnalysisStates(
 }
 
 /** Reads the card ids currently listed in `removed-cards.json`. */
-export async function readRemovedCardIds(boardFolder: string): Promise<string[]> {
-  return readRemovedCards(boardFolder);
+export async function readRemovedCardIds(boardFolder: string, appDataFolder?: string): Promise<string[]> {
+  return readRemovedCards(boardFolder, appDataFolder);
 }
 
 /** Reads the card ids registered by the server in `user-cards.json` (never following symlinks). */
-export async function readUserCardIds(boardFolder: string): Promise<string[]> {
-  return readUserCards(boardFolder);
+export async function readUserCardIds(boardFolder: string, appDataFolder?: string): Promise<string[]> {
+  return readUserCards(boardFolder, appDataFolder);
 }
 
 /** Reads the ordered card ids currently listed in `demoted-cards.json` without following symlinks. */
-export async function readDemotedCardIds(boardFolder: string): Promise<string[]> {
-  return readDemotedCards(boardFolder);
+export async function readDemotedCardIds(boardFolder: string, appDataFolder?: string): Promise<string[]> {
+  return readDemotedCards(boardFolder, appDataFolder);
 }
 
 /**
  * Returns every "thumbs-down" record with a non-empty reason in the board's interaction log in the 0-based
  * slice `[afterLine, upToLine)`.
  */
-export async function readThumbsDownReasons(boardFolder: string, afterLine = 0, upToLine?: number): Promise<ThumbsDownReasonRecord[]> {
-  const lines = splitLogLines(await readInteractionLog(boardFolder));
+export async function readThumbsDownReasons(
+  boardFolder: string,
+  afterLine = 0,
+  upToLine?: number,
+  appDataFolder?: string,
+): Promise<ThumbsDownReasonRecord[]> {
+  const lines = splitLogLines(await readInteractionLog(boardFolder, appDataFolder));
   const end = upToLine === undefined ? lines.length : Math.min(Math.max(0, upToLine), lines.length);
   const start = afterLine > 0 && afterLine <= end ? afterLine : 0;
   const entries: ThumbsDownReasonRecord[] = [];
@@ -627,8 +671,13 @@ export async function readThumbsDownReasons(boardFolder: string, afterLine = 0, 
  * Returns every valid "remake-card" record in the board's interaction log in the 0-based slice
  * `[afterLine, upToLine)`.
  */
-export async function readRemakeRequests(boardFolder: string, afterLine = 0, upToLine?: number): Promise<RemakeCardRecord[]> {
-  const lines = splitLogLines(await readInteractionLog(boardFolder));
+export async function readRemakeRequests(
+  boardFolder: string,
+  afterLine = 0,
+  upToLine?: number,
+  appDataFolder?: string,
+): Promise<RemakeCardRecord[]> {
+  const lines = splitLogLines(await readInteractionLog(boardFolder, appDataFolder));
   const end = upToLine === undefined ? lines.length : Math.min(Math.max(0, upToLine), lines.length);
   const start = afterLine > 0 && afterLine <= end ? afterLine : 0;
   const entries: RemakeCardRecord[] = [];
@@ -659,12 +708,15 @@ export class BoardStore {
   readonly boardsFolder: string;
   /** What the runs of a board use until the user chooses in the picker. */
   readonly defaultAgentProgramChoice: AgentProgramChoice;
+  /** App-private data directory outside agent-writable board folders for authoritative board state, staging, and quarantine. */
+  readonly appDataFolder: string | undefined;
   /** The user's actions are recorded one after another, so that two quick actions cannot overwrite each other. */
   private recording: Promise<void> = Promise.resolve();
 
-  constructor(boardsFolder: string, defaultAgentProgramChoice: AgentProgramChoice) {
+  constructor(boardsFolder: string, defaultAgentProgramChoice: AgentProgramChoice, appDataFolder?: string) {
     this.boardsFolder = boardsFolder;
     this.defaultAgentProgramChoice = defaultAgentProgramChoice;
+    this.appDataFolder = appDataFolder;
   }
 
   /** Lists the boards, newest first. A folder whose board file cannot be read is left out. */
@@ -687,7 +739,17 @@ export class BoardStore {
     for (const folderName of await this.listBoardFolders()) {
       const boardFolder = path.join(this.boardsFolder, folderName);
       for (const name of await readdir(boardFolder)) {
-        if (name.startsWith(SOURCES_BEING_COPIED_PREFIX)) await rm(path.join(boardFolder, name), { recursive: true, force: true });
+        if (name.startsWith(SOURCES_BEING_COPIED_PREFIX)) {
+          await removeConfinedTree(boardFolder, [name], this.appDataFolder);
+        }
+      }
+    }
+    if (this.appDataFolder !== undefined) {
+      for (const folder of [APP_STAGING_FOLDER, APP_QUARANTINE_FOLDER, "export-synthesis"]) {
+        const dir = path.join(this.appDataFolder, folder);
+        for (const name of await readdir(dir).catch(() => [])) {
+          await rm(path.join(dir, name), { recursive: true, force: true }).catch(() => {});
+        }
       }
     }
   }
@@ -707,11 +769,13 @@ export class BoardStore {
     try {
       await mkdir(path.join(boardFolder, SOURCES_FOLDER));
       await mkdir(path.join(boardFolder, CARDS_FOLDER));
-      await copySources(boardFolder, request.sourcePaths);
+      await copySources(boardFolder, request.sourcePaths, this.appDataFolder);
       const interestLine = request.interestLine.trim();
       await writeFile(path.join(boardFolder, INTEREST_PROFILE_FILE), interestLine === "" ? "" : interestLine + "\n");
       const board: BoardFile = { name, createdAt: new Date().toISOString() };
       await writeFile(path.join(boardFolder, BOARD_FILE), JSON.stringify(board, null, 2) + "\n");
+      // Initialize authoritative app-private state so a freshly created board never trusts tampered board files.
+      await this.initializeAuthoritativeState(boardFolder);
     } catch (error) {
       await rm(boardFolder, { recursive: true, force: true });
       throw error;
@@ -727,7 +791,7 @@ export class BoardStore {
     const boardFolder = await this.boardFolder(boardId);
     if (sourcePaths.length === 0) throw new InvalidBoardRequest("No sources to add.");
     await validateSourcePaths(sourcePaths);
-    await copySources(boardFolder, sourcePaths);
+    await copySources(boardFolder, sourcePaths, this.appDataFolder);
   }
 
   /**
@@ -739,22 +803,28 @@ export class BoardStore {
     if (fileName === "" || fileName !== path.basename(fileName) || fileName.startsWith(".") || fileName.includes("\\")) {
       throw new InvalidBoardRequest(`"${fileName}" is not a valid source file name.`);
     }
-    await makeRealFolder(boardFolder, SOURCES_FOLDER);
-    const copyFolder = await mkdtemp(path.join(boardFolder, SOURCES_BEING_COPIED_PREFIX));
+    const sourcesFolder = await ensureConfinedFolder(boardFolder, [SOURCES_FOLDER]);
+    const copyFolder = await createStagingFolder(boardFolder, this.appDataFolder);
     try {
       const copyPath = path.join(copyFolder, "0");
       await writeFile(copyPath, bytes, { flag: "wx" });
-      return await putIntoSources(copyPath, boardFolder, fileName);
+      return await putIntoSources(copyPath, sourcesFolder, fileName, this.appDataFolder !== undefined);
     } finally {
       await rm(copyFolder, { recursive: true, force: true });
     }
   }
 
-  /** Returns the folder of an existing board, refusing any id that is not a board folder in the boards folder. */
+  /** Returns the folder of an existing board, refusing any id that is not a real board folder in the boards folder. */
   async boardFolder(boardId: string): Promise<string> {
     const isFolderName = boardId !== "" && !boardId.startsWith(".") && !/[/\\]/.test(boardId);
+    if (!isFolderName) throw new BoardNotFound(`No board "${boardId}".`);
     const boardFolder = path.join(this.boardsFolder, boardId);
-    if (!isFolderName || !(await isFile(path.join(boardFolder, BOARD_FILE)))) {
+    const dirStats = await lstat(boardFolder).catch(() => undefined);
+    if (dirStats === undefined || dirStats.isSymbolicLink() || !dirStats.isDirectory()) {
+      throw new BoardNotFound(`No board "${boardId}".`);
+    }
+    const boardFileText = await readConfinedTextFile(boardFolder, [BOARD_FILE], MAX_SMALL_METADATA_BYTES);
+    if (boardFileText === undefined) {
       throw new BoardNotFound(`No board "${boardId}".`);
     }
     return boardFolder;
@@ -770,15 +840,26 @@ export class BoardStore {
     const board = await readBoardFile(boardFolder);
     if (board === undefined) throw new BoardNotFound(`The ${BOARD_FILE} of board "${boardId}" cannot be read.`);
     // An agent program may delete the interest profile before it writes it again; until then it is empty.
-    const interestProfile = (await readTextFile(path.join(boardFolder, INTEREST_PROFILE_FILE))) ?? "";
-    const endOfRunMessage = (await readTextFile(path.join(boardFolder, END_OF_RUN_MESSAGE_FILE)))?.trimEnd() || null;
-    const agentProgramChoice = await readAgentProgramChoice(boardFolder, this.defaultAgentProgramChoice);
+    const interestProfile = (await readConfinedTextFile(boardFolder, [INTEREST_PROFILE_FILE], MAX_CARD_RECORD_BYTES)) ?? "";
+    const endOfRunMessage = (await readConfinedTextFile(boardFolder, [END_OF_RUN_MESSAGE_FILE], MAX_METADATA_BYTES))?.trimEnd() || null;
+    const agentProgramChoice = await readAgentProgramChoice(boardFolder, this.defaultAgentProgramChoice, this.appDataFolder);
     const activeTargetedRemakeCardIds = new Set(
       targetedRuns
         .filter((targeted) => targeted.kind === "remake-card" && targeted.targetCardId !== undefined)
         .map((targeted) => targeted.targetCardId!),
     );
-    const { cards, titles } = await readShownCards(boardFolder, analysisStates, activeTargetedRemakeCardIds);
+    const activeTargetedAnalysisCardIds = new Set(
+      targetedRuns
+        .filter((targeted) => targeted.kind === "analysis-result" && targeted.targetCardId !== undefined)
+        .map((targeted) => targeted.targetCardId!),
+    );
+    const { cards, titles } = await readShownCards(
+      boardFolder,
+      analysisStates,
+      activeTargetedRemakeCardIds,
+      activeTargetedAnalysisCardIds,
+      this.appDataFolder,
+    );
     const activeProcesses = buildActiveProcesses(run, targetedRuns, cards, titles);
     return {
       id: boardId,
@@ -801,7 +882,10 @@ export class BoardStore {
   /** Returns the HTML of a card that is shown; a card that is not shown is not served. */
   async readCardHtml(boardId: string, cardId: string): Promise<string> {
     await this.readShownCardOfBoard(boardId, cardId);
-    return await readFile(cardFilePath(await this.boardFolder(boardId), cardId), "utf8");
+    const boardFolder = await this.boardFolder(boardId);
+    const html = await readConfinedTextFile(boardFolder, [CARDS_FOLDER, cardId + CARD_FILE_EXTENSION], MAX_CARD_HTML_BYTES);
+    if (html === undefined) throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
+    return html;
   }
 
   /** Returns the card record of a card that is shown, as it is in the board folder. */
@@ -850,10 +934,11 @@ export class BoardStore {
   async readAnalysisSuggestion(
     boardId: string,
     cardId: string,
+    activeTargetedAnalysisCardIds: ReadonlySet<string> = new Set(),
   ): Promise<{ boardFolder: string; code: string; packages: string[]; durableState: DurableAnalysisState | undefined; title?: string }> {
     const boardFolder = await this.boardFolder(boardId);
-    const context = await readCardContext(boardFolder);
-    const card = await readShownCard(boardFolder, cardId, await readRemovedCards(boardFolder), context);
+    const { context, userCardHashes } = await readCardContextWithHashes(boardFolder, this.appDataFolder);
+    const card = await readShownCard(boardFolder, cardId, await readRemovedCards(boardFolder, this.appDataFolder), context, userCardHashes);
     if (card === undefined) throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
     const fields = readCardRecordFields(card.record);
     if (fields.kind !== "suggestion" || fields.link !== undefined) {
@@ -868,7 +953,7 @@ export class BoardStore {
     } catch (error) {
       throw new InvalidBoardRequest(error instanceof Error ? error.message : String(error));
     }
-    const durableStates = await readDurableAnalysisStates(boardFolder, new Set([cardId]));
+    const durableStates = await readDurableAnalysisStates(boardFolder, new Set([cardId]), activeTargetedAnalysisCardIds, this.appDataFolder);
     return {
       boardFolder,
       code: fields.code,
@@ -881,11 +966,11 @@ export class BoardStore {
   /** Returns the current runnable `code` for each shown analysis suggestion card on `boardId` (exact card ids). */
   async readShownAnalysisCodes(boardId: string): Promise<Map<string, string>> {
     const boardFolder = await this.boardFolder(boardId);
-    const context = await readCardContext(boardFolder);
-    const removedCardIds = await readRemovedCards(boardFolder);
+    const { context, userCardHashes } = await readCardContextWithHashes(boardFolder, this.appDataFolder);
+    const removedCardIds = await readRemovedCards(boardFolder, this.appDataFolder);
     const codes = new Map<string, string>();
     for (const cardId of context.cardIds) {
-      const card = await readShownCard(boardFolder, cardId, removedCardIds, context);
+      const card = await readShownCard(boardFolder, cardId, removedCardIds, context, userCardHashes);
       if (card === undefined) continue;
       const fields = readCardRecordFields(card.record);
       if (fields.kind === "suggestion" && fields.link === undefined && fields.code !== undefined) {
@@ -896,9 +981,13 @@ export class BoardStore {
   }
 
   /** Returns the current durable analysis state for a shown card, or undefined if none. */
-  async readCardDurableAnalysisState(boardId: string, cardId: string): Promise<DurableAnalysisState | undefined> {
+  async readCardDurableAnalysisState(
+    boardId: string,
+    cardId: string,
+    activeTargetedAnalysisCardIds: ReadonlySet<string> = new Set(),
+  ): Promise<DurableAnalysisState | undefined> {
     const boardFolder = await this.boardFolder(boardId);
-    const durable = await readDurableAnalysisStates(boardFolder, new Set([cardId]));
+    const durable = await readDurableAnalysisStates(boardFolder, new Set([cardId]), activeTargetedAnalysisCardIds, this.appDataFolder);
     return durable.get(cardId);
   }
 
@@ -911,14 +1000,14 @@ export class BoardStore {
     const boardFolder = await this.boardFolder(boardId);
     let lineNumber: number | undefined;
     await this.recordInOrder(async () => {
-      const context = await readCardContext(boardFolder);
-      const card = await readShownCard(boardFolder, cardId, await readRemovedCards(boardFolder), context);
+      const { context, userCardHashes } = await readCardContextWithHashes(boardFolder, this.appDataFolder);
+      const card = await readShownCard(boardFolder, cardId, await readRemovedCards(boardFolder, this.appDataFolder), context, userCardHashes);
       if (card === undefined) return;
       const fields = readCardRecordFields(card.record);
       if (fields.kind !== "suggestion" || fields.link !== undefined || fields.code !== expectedCode) return;
-      const logText = await readInteractionLog(boardFolder);
+      const logText = await readInteractionLog(boardFolder, this.appDataFolder);
       const interaction: AnalysisFinishedInteraction = { time: new Date().toISOString(), action: "analysis-finished", cardId, resultFile };
-      await appendToInteractionLog(boardFolder, logText, interaction);
+      await appendToInteractionLog(boardFolder, logText, interaction, this.appDataFolder);
       lineNumber = splitLogLines(logText).length + 1;
     });
     return lineNumber;
@@ -934,13 +1023,14 @@ export class BoardStore {
     if (action === "thumbs-down") return this.recordThumbsDown(boardId, cardId);
     const boardFolder = await this.boardFolder(boardId);
     return this.recordInOrder(async () => {
-      const removedCardIds = await readRemovedCards(boardFolder);
-      if ((await readShownCard(boardFolder, cardId, removedCardIds, await readCardContext(boardFolder))) === undefined) {
+      const removedCardIds = await readRemovedCards(boardFolder, this.appDataFolder);
+      const { context, userCardHashes } = await readCardContextWithHashes(boardFolder, this.appDataFolder);
+      if ((await readShownCard(boardFolder, cardId, removedCardIds, context, userCardHashes)) === undefined) {
         throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
       }
-      const logText = await readInteractionLog(boardFolder);
+      const logText = await readInteractionLog(boardFolder, this.appDataFolder);
       const { pinnedCardIds, thumbsUpCardIds } = findPinnedAndThumbsUpCards(logText, boardFolder);
-      const demotedCardIds = await readDemotedCards(boardFolder);
+      const demotedCardIds = await readDemotedCards(boardFolder, this.appDataFolder);
       const isDemoted = demotedCardIds.includes(cardId);
       const changesNothing =
         (action === "thumbs-up" && thumbsUpCardIds.has(cardId) && !isDemoted) ||
@@ -950,9 +1040,9 @@ export class BoardStore {
       if (changesNothing) return;
 
       const interaction: CardInteraction = { time: new Date().toISOString(), action, cardId };
-      await appendToInteractionLog(boardFolder, logText, interaction);
+      await appendToInteractionLog(boardFolder, logText, interaction, this.appDataFolder);
       if ((action === "pin" || action === "thumbs-up") && isDemoted) {
-        await writeDemotedCards(boardFolder, demotedCardIds.filter((id) => id !== cardId));
+        await writeDemotedCards(boardFolder, demotedCardIds.filter((id) => id !== cardId), this.appDataFolder);
       }
     });
   }
@@ -965,22 +1055,23 @@ export class BoardStore {
     const boardFolder = await this.boardFolder(boardId);
     const trimmedReason = reason?.trim();
     return this.recordInOrder(async () => {
-      const removedCardIds = await readRemovedCards(boardFolder);
-      if ((await readShownCard(boardFolder, cardId, removedCardIds, await readCardContext(boardFolder))) === undefined) {
+      const removedCardIds = await readRemovedCards(boardFolder, this.appDataFolder);
+      const { context, userCardHashes } = await readCardContextWithHashes(boardFolder, this.appDataFolder);
+      if ((await readShownCard(boardFolder, cardId, removedCardIds, context, userCardHashes)) === undefined) {
         throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
       }
-      const logText = await readInteractionLog(boardFolder);
+      const logText = await readInteractionLog(boardFolder, this.appDataFolder);
       const interaction: CardInteraction = {
         time: new Date().toISOString(),
         action: "thumbs-down",
         cardId,
         ...(trimmedReason ? { reason: trimmedReason } : {}),
       };
-      await appendToInteractionLog(boardFolder, logText, interaction);
-      await writeRemovedCards(boardFolder, [...removedCardIds, cardId]);
-      const demotedCardIds = await readDemotedCards(boardFolder);
+      await appendToInteractionLog(boardFolder, logText, interaction, this.appDataFolder);
+      await writeRemovedCards(boardFolder, [...removedCardIds, cardId], this.appDataFolder);
+      const demotedCardIds = await readDemotedCards(boardFolder, this.appDataFolder);
       if (demotedCardIds.includes(cardId)) {
-        await writeDemotedCards(boardFolder, demotedCardIds.filter((id) => id !== cardId));
+        await writeDemotedCards(boardFolder, demotedCardIds.filter((id) => id !== cardId), this.appDataFolder);
       }
     });
   }
@@ -993,21 +1084,22 @@ export class BoardStore {
     const boardFolder = await this.boardFolder(boardId);
     const trimmedReason = reason?.trim();
     return this.recordInOrder(async () => {
-      const removedCardIds = await readRemovedCards(boardFolder);
-      if ((await readShownCard(boardFolder, cardId, removedCardIds, await readCardContext(boardFolder))) === undefined) {
+      const removedCardIds = await readRemovedCards(boardFolder, this.appDataFolder);
+      const { context, userCardHashes } = await readCardContextWithHashes(boardFolder, this.appDataFolder);
+      if ((await readShownCard(boardFolder, cardId, removedCardIds, context, userCardHashes)) === undefined) {
         throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
       }
-      const logText = await readInteractionLog(boardFolder);
+      const logText = await readInteractionLog(boardFolder, this.appDataFolder);
       const interaction: SendToEndInteraction = {
         time: new Date().toISOString(),
         action: "send-to-end",
         cardId,
         ...(trimmedReason ? { reason: trimmedReason } : {}),
       };
-      await appendToInteractionLog(boardFolder, logText, interaction);
-      const demotedCardIds = await readDemotedCards(boardFolder);
+      await appendToInteractionLog(boardFolder, logText, interaction, this.appDataFolder);
+      const demotedCardIds = await readDemotedCards(boardFolder, this.appDataFolder);
       const nextDemoted = [...demotedCardIds.filter((id) => id !== cardId), cardId];
-      await writeDemotedCards(boardFolder, nextDemoted);
+      await writeDemotedCards(boardFolder, nextDemoted, this.appDataFolder);
     });
   }
 
@@ -1021,19 +1113,20 @@ export class BoardStore {
     const boardFolder = await this.boardFolder(boardId);
     let result: { lineNumber: number; title?: string } = { lineNumber: 0 };
     await this.recordInOrder(async () => {
-      const removedCardIds = await readRemovedCards(boardFolder);
-      const card = await readShownCard(boardFolder, cardId, removedCardIds, await readCardContext(boardFolder));
+      const removedCardIds = await readRemovedCards(boardFolder, this.appDataFolder);
+      const { context, userCardHashes } = await readCardContextWithHashes(boardFolder, this.appDataFolder);
+      const card = await readShownCard(boardFolder, cardId, removedCardIds, context, userCardHashes);
       if (card === undefined) {
         throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
       }
-      const logText = await readInteractionLog(boardFolder);
+      const logText = await readInteractionLog(boardFolder, this.appDataFolder);
       const interaction: RemakeCardInteraction = {
         time: new Date().toISOString(),
         action: "remake-card",
         cardId,
         feedback: trimmedFeedback,
       };
-      await appendToInteractionLog(boardFolder, logText, interaction);
+      await appendToInteractionLog(boardFolder, logText, interaction, this.appDataFolder);
       result = { lineNumber: splitLogLines(logText).length + 1, ...(card.title === undefined ? {} : { title: card.title }) };
     });
     return result;
@@ -1048,13 +1141,13 @@ export class BoardStore {
     const boardFolder = await this.boardFolder(boardId);
     let lineNumber = 0;
     await this.recordInOrder(async () => {
-      const logText = await readInteractionLog(boardFolder);
+      const logText = await readInteractionLog(boardFolder, this.appDataFolder);
       const interaction: WebSearchInteraction = {
         time: new Date().toISOString(),
         action: "web-search",
         ...(trimmedQuery === undefined ? {} : { query: trimmedQuery }),
       };
-      await appendToInteractionLog(boardFolder, logText, interaction);
+      await appendToInteractionLog(boardFolder, logText, interaction, this.appDataFolder);
       lineNumber = splitLogLines(logText).length + 1;
     });
     return { lineNumber, ...(trimmedQuery === undefined ? {} : { query: trimmedQuery }) };
@@ -1066,30 +1159,34 @@ export class BoardStore {
     if (promptText === "") throw new InvalidBoardRequest("A prompt needs text.");
     const boardFolder = await this.boardFolder(boardId);
     return this.recordInOrder(async () => {
-      if (cardId !== undefined && (await readShownCard(boardFolder, cardId, await readRemovedCards(boardFolder), await readCardContext(boardFolder))) === undefined) {
-        throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
+      if (cardId !== undefined) {
+        const { context, userCardHashes } = await readCardContextWithHashes(boardFolder, this.appDataFolder);
+        if ((await readShownCard(boardFolder, cardId, await readRemovedCards(boardFolder, this.appDataFolder), context, userCardHashes)) === undefined) {
+          throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
+        }
       }
       const interaction: PromptInteraction = { time: new Date().toISOString(), action: "prompt", text: promptText, cardId };
-      await appendToInteractionLog(boardFolder, await readInteractionLog(boardFolder), interaction);
+      await appendToInteractionLog(boardFolder, await readInteractionLog(boardFolder, this.appDataFolder), interaction, this.appDataFolder);
     });
   }
 
   /** Replaces the interest profile with the user's edit, after the actions sent before it. */
   async writeInterestProfile(boardId: string, text: string): Promise<void> {
     const boardFolder = await this.boardFolder(boardId);
-    return this.recordInOrder(() => writeFileWhole(path.join(boardFolder, INTEREST_PROFILE_FILE), text));
+    return this.recordInOrder(() => writeConfinedFile(boardFolder, [], INTEREST_PROFILE_FILE, text).then(() => {}));
   }
 
   /** Keeps the agent program, model and effort level the user chose in the picker for the board's next runs. */
   async writeAgentProgramChoice(boardId: string, choice: AgentProgramChoice): Promise<void> {
     const boardFolder = await this.boardFolder(boardId);
     const choiceText = JSON.stringify(copyAgentProgramChoice(choice), null, 2) + "\n";
-    return this.recordInOrder(() => writeFileWhole(path.join(boardFolder, AGENT_PROGRAM_CHOICE_FILE), choiceText));
+    return this.recordInOrder(() => writeAppStateText(boardFolder, AGENT_PROGRAM_CHOICE_FILE, choiceText, this.appDataFolder));
   }
 
   /**
    * Creates a user-authored custom panel inside the board's confined `cards/` folder, atomically writing
-   * `<id>.html` then `<id>.json` and prepending `<id>` to `card-order.json`. Returns the new card id.
+   * `<id>.html` then `<id>.json`, recording their content hashes in app-private state, and prepending `<id>`
+   * to `card-order.json`. Returns the new card id.
    */
   async createUserCard(boardId: string, request: CreateUserCardRequest): Promise<string> {
     const prepared = prepareUserCard(request);
@@ -1114,18 +1211,25 @@ export class BoardStore {
         }
       }
       if (cardId === "") throw new Error("Could not allocate a unique card id.");
+      const jsonText = JSON.stringify(prepared.record, null, 2) + "\n";
       const htmlPath = await writeConfinedFile(boardFolder, [CARDS_FOLDER], cardId + CARD_FILE_EXTENSION, prepared.html);
       const jsonPath = path.join(cardsFolder, cardId + CARD_RECORD_EXTENSION);
       try {
-        await writeConfinedFile(
-          boardFolder,
-          [CARDS_FOLDER],
-          cardId + CARD_RECORD_EXTENSION,
-          JSON.stringify(prepared.record, null, 2) + "\n",
-        );
-        const existingUserCards = await readUserCardsForWrite(boardFolder);
-        const nextUserCards = existingUserCards.includes(cardId) ? existingUserCards : [...existingUserCards, cardId];
-        await writeConfinedFile(boardFolder, [], USER_CARDS_FILE, JSON.stringify(nextUserCards, null, 2) + "\n");
+        await writeConfinedFile(boardFolder, [CARDS_FOLDER], cardId + CARD_RECORD_EXTENSION, jsonText);
+        const entry: UserCardHashEntry = {
+          htmlSha256: sha256Text(prepared.html),
+          jsonSha256: sha256Text(jsonText),
+        };
+        if (this.appDataFolder !== undefined) {
+          const hashes = await readAppUserCardHashes(boardFolder, this.appDataFolder);
+          hashes[cardId] = entry;
+          await writeAppUserCardHashes(boardFolder, hashes, this.appDataFolder);
+          await writeConfinedFile(boardFolder, [], USER_CARDS_FILE, JSON.stringify(Object.keys(hashes), null, 2) + "\n").catch(() => {});
+        } else {
+          const existingUserCards = await readUserCards(boardFolder);
+          const nextUserCards = existingUserCards.includes(cardId) ? existingUserCards : [...existingUserCards, cardId];
+          await writeConfinedFile(boardFolder, [], USER_CARDS_FILE, JSON.stringify(nextUserCards, null, 2) + "\n");
+        }
       } catch (error) {
         await unlink(jsonPath).catch(() => {});
         await unlink(htmlPath).catch(() => {});
@@ -1139,9 +1243,44 @@ export class BoardStore {
     return createdCardId;
   }
 
+  /** Refreshes agent-readable board-folder mirrors from app-private authoritative state before a run starts. */
+  async syncMirrorsBeforeRun(boardFolder: string): Promise<void> {
+    const appDataFolder = this.appDataFolder;
+    if (appDataFolder === undefined) return;
+    await this.recordInOrder(async () => {
+      const removed = await readRemovedCards(boardFolder, appDataFolder);
+      if (removed.length > 0 || (await hasAppStateFile(boardFolder, REMOVED_CARDS_FILE, appDataFolder))) {
+        await writeConfinedFile(boardFolder, [], REMOVED_CARDS_FILE, JSON.stringify(removed, null, 2) + "\n").catch(() => {});
+      }
+      const demoted = await readDemotedCards(boardFolder, appDataFolder);
+      if (demoted.length > 0 || (await hasAppStateFile(boardFolder, DEMOTED_CARDS_FILE, appDataFolder))) {
+        await writeConfinedFile(boardFolder, [], DEMOTED_CARDS_FILE, JSON.stringify(demoted, null, 2) + "\n").catch(() => {});
+      }
+      const hashes = await readAppUserCardHashes(boardFolder, appDataFolder);
+      if (Object.keys(hashes).length > 0 || (await hasAppStateFile(boardFolder, USER_CARDS_FILE, appDataFolder))) {
+        await writeConfinedFile(boardFolder, [], USER_CARDS_FILE, JSON.stringify(Object.keys(hashes), null, 2) + "\n").catch(() => {});
+      }
+      if (await hasAppStateFile(boardFolder, INTERACTION_LOG_FILE, appDataFolder)) {
+        const logText = await readInteractionLog(boardFolder, appDataFolder);
+        if (logText !== "") {
+          await writeConfinedFile(boardFolder, [], INTERACTION_LOG_FILE, logText).catch(() => {});
+        }
+      }
+    });
+  }
+
+  private async initializeAuthoritativeState(boardFolder: string): Promise<void> {
+    if (this.appDataFolder === undefined) return;
+    await writeAppStatePrivateOnly(boardFolder, REMOVED_CARDS_FILE, "[]\n", this.appDataFolder);
+    await writeAppStatePrivateOnly(boardFolder, DEMOTED_CARDS_FILE, "[]\n", this.appDataFolder);
+    await writeAppStatePrivateOnly(boardFolder, USER_CARDS_FILE, "{}\n", this.appDataFolder);
+    await writeAppStatePrivateOnly(boardFolder, INTERACTION_LOG_FILE, "", this.appDataFolder);
+  }
+
   private async readShownCardOfBoard(boardId: string, cardId: string): Promise<ShownCard> {
     const boardFolder = await this.boardFolder(boardId);
-    const card = await readShownCard(boardFolder, cardId, await readRemovedCards(boardFolder), await readCardContext(boardFolder));
+    const { context, userCardHashes } = await readCardContextWithHashes(boardFolder, this.appDataFolder);
+    const card = await readShownCard(boardFolder, cardId, await readRemovedCards(boardFolder, this.appDataFolder), context, userCardHashes);
     if (card === undefined) throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
     return card;
   }
@@ -1157,9 +1296,9 @@ export class BoardStore {
       const cardIds = (await readCardIdList(boardFolder, CARDS_TO_BRING_BACK_FILE)) ?? [];
       const newCardIds = cardIds.filter((cardId) => !broughtBackCardIds.has(cardId));
       if (newCardIds.length === 0) return;
-      const removedCardIds = await readRemovedCards(boardFolder);
+      const removedCardIds = await readRemovedCards(boardFolder, this.appDataFolder);
       const keptCardIds = removedCardIds.filter((cardId) => !newCardIds.includes(cardId));
-      if (keptCardIds.length < removedCardIds.length) await writeRemovedCards(boardFolder, keptCardIds);
+      if (keptCardIds.length < removedCardIds.length) await writeRemovedCards(boardFolder, keptCardIds, this.appDataFolder);
       for (const cardId of newCardIds) broughtBackCardIds.add(cardId);
     });
   }
@@ -1172,7 +1311,8 @@ export class BoardStore {
     return this.recordInOrder(async () => {
       const validOutputs = [...new Set(update.outputCardIds.filter(isValidCardId))];
       if (validOutputs.length === 0 && !update.targetRemoved) return;
-      const existingOrder = (await readCardIdList(boardFolder, CARD_ORDER_FILE)) ?? (await readCardContext(boardFolder)).cardIds;
+      const existingOrder =
+        (await readCardIdList(boardFolder, CARD_ORDER_FILE)) ?? (await readCardContextWithHashes(boardFolder, this.appDataFolder)).context.cardIds;
       const outputSet = new Set(validOutputs);
       const targetId = update.targetCardId;
       let nextOrder: string[];
@@ -1200,22 +1340,22 @@ export class BoardStore {
   /** Atomically records the completion outcome of a targeted analysis-result run. */
   recordTargetedAnalysisOutcome(boardFolder: string, cardId: string, outcome: TargetedAnalysisOutcome): Promise<void> {
     return this.recordInOrder(async () => {
-      const outcomes = await readTargetedOutcomes(boardFolder);
+      const outcomes = await readTargetedOutcomes(boardFolder, this.appDataFolder);
       const existing = outcomes.analyses[cardId];
       if (existing !== undefined && existing.lineNumber > outcome.lineNumber) return;
       outcomes.analyses[cardId] = outcome;
-      await writeTargetedOutcomes(boardFolder, outcomes);
+      await writeTargetedOutcomes(boardFolder, outcomes, this.appDataFolder);
     });
   }
 
   /** Atomically records the completion outcome of a targeted remake-card run. */
   recordTargetedRemakeOutcome(boardFolder: string, cardId: string, outcome: TargetedRemakeOutcome): Promise<void> {
     return this.recordInOrder(async () => {
-      const outcomes = await readTargetedOutcomes(boardFolder);
+      const outcomes = await readTargetedOutcomes(boardFolder, this.appDataFolder);
       const existing = outcomes.remakes[cardId];
       if (existing !== undefined && existing.lineNumber > outcome.lineNumber) return;
       outcomes.remakes[cardId] = outcome;
-      await writeTargetedOutcomes(boardFolder, outcomes);
+      await writeTargetedOutcomes(boardFolder, outcomes, this.appDataFolder);
     });
   }
 
@@ -1223,11 +1363,11 @@ export class BoardStore {
   recordTargetedWebSearchOutcome(boardFolder: string, runId: string, outcome: TargetedWebSearchOutcome): Promise<void> {
     return this.recordInOrder(async () => {
       if (!isValidCardId(runId)) return;
-      const outcomes = await readTargetedOutcomes(boardFolder);
+      const outcomes = await readTargetedOutcomes(boardFolder, this.appDataFolder);
       const existing = outcomes.webSearches[runId];
       if (existing !== undefined && existing.lineNumber > outcome.lineNumber) return;
       outcomes.webSearches[runId] = outcome;
-      await writeTargetedOutcomes(boardFolder, outcomes);
+      await writeTargetedOutcomes(boardFolder, outcomes, this.appDataFolder);
     });
   }
 
@@ -1243,7 +1383,9 @@ export class BoardStore {
   private async listBoardFolders(): Promise<string[]> {
     const folderNames: string[] = [];
     for (const entry of await readdir(this.boardsFolder, { withFileTypes: true })) {
-      if (entry.isDirectory() && (await isFile(path.join(this.boardsFolder, entry.name, BOARD_FILE)))) folderNames.push(entry.name);
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      const boardFile = await readConfinedTextFile(path.join(this.boardsFolder, entry.name), [BOARD_FILE], MAX_SMALL_METADATA_BYTES);
+      if (boardFile !== undefined) folderNames.push(entry.name);
     }
     return folderNames;
   }
@@ -1274,13 +1416,24 @@ async function validateSourcePaths(sourcePaths: string[]): Promise<void> {
   }
 }
 
+async function createStagingFolder(boardFolder: string, appDataFolder?: string): Promise<string> {
+  if (appDataFolder !== undefined) {
+    const stagingRoot = path.join(appDataFolder, APP_STAGING_FOLDER);
+    await mkdir(stagingRoot, { recursive: true, mode: 0o700 });
+    return await mkdtemp(path.join(stagingRoot, SOURCES_BEING_COPIED_PREFIX));
+  }
+  return await mkdtemp(path.join(boardFolder, SOURCES_BEING_COPIED_PREFIX));
+}
+
 /**
- * Copies the files into the sources folder. All of them are copied outside it first, and only when every
- * copy has succeeded are they put into it, so that the sources folder never holds a half-copied file and
- * gets nothing when one copy fails.
+ * Copies the files into the sources folder. All of them are copied into an app-private staging folder
+ * outside the board first, and only when every copy has succeeded are they placed into the verified
+ * real `sources/` folder, so that `sources/` never holds a half-copied file and agents cannot swap
+ * symlinks into staging to forge hard links.
  */
-async function copySources(boardFolder: string, sourcePaths: string[]): Promise<void> {
-  const copyFolder = await mkdtemp(path.join(boardFolder, SOURCES_BEING_COPIED_PREFIX));
+async function copySources(boardFolder: string, sourcePaths: string[], appDataFolder?: string): Promise<void> {
+  const sourcesFolder = await ensureConfinedFolder(boardFolder, [SOURCES_FOLDER]);
+  const copyFolder = await createStagingFolder(boardFolder, appDataFolder);
   try {
     const copyPaths = sourcePaths.map((_, index) => path.join(copyFolder, String(index)));
     for (const [index, sourcePath] of sourcePaths.entries()) {
@@ -1291,22 +1444,28 @@ async function copySources(boardFolder: string, sourcePaths: string[]): Promise<
         throw error;
       }
     }
-    for (const [index, sourcePath] of sourcePaths.entries()) await putIntoSources(copyPaths[index]!, boardFolder, path.basename(sourcePath));
+    const isPrivateStaging = appDataFolder !== undefined;
+    for (const [index, sourcePath] of sourcePaths.entries()) {
+      await putIntoSources(copyPaths[index]!, sourcesFolder, path.basename(sourcePath), isPrivateStaging);
+    }
   } finally {
     await rm(copyFolder, { recursive: true, force: true });
   }
 }
 
 /**
- * Puts the copied file into the sources folder under its own name, or with the first number that makes
- * the name free, as "paper 2.pdf"; neither a link nor a copy that refuses an existing name replaces a
+ * Puts the copied file into the verified real sources folder under its own name, or with the first number
+ * that makes the name free, as "paper 2.pdf"; neither a link nor an exclusive copy replaces an existing
  * file, so no source is overwritten. Returns the saved file name.
  */
-async function putIntoSources(copyPath: string, boardFolder: string, fileName: string): Promise<string> {
+async function putIntoSources(copyPath: string, sourcesFolder: string, fileName: string, isPrivateStaging: boolean): Promise<string> {
   for (let copy = 1; ; copy++) {
     const targetName = makeSourceName(fileName, copy);
+    if ((await realpath(sourcesFolder)) !== sourcesFolder) {
+      throw new NotARealFolder(`"${sourcesFolder}" changed while adding sources.`);
+    }
     try {
-      await placeFile(copyPath, path.join(boardFolder, SOURCES_FOLDER, targetName));
+      await placeFile(copyPath, path.join(sourcesFolder, targetName), isPrivateStaging);
       return targetName;
     } catch (error) {
       if (!hasErrorCode(error, "EEXIST")) throw error;
@@ -1315,15 +1474,42 @@ async function putIntoSources(copyPath: string, boardFolder: string, fileName: s
 }
 
 /**
- * Links the file to its new path, or, on a disk without hard links such as exFAT, copies it there, where
- * it can then be seen while it is written. Neither replaces an existing file; both fail with EEXIST.
+ * Places a staged file at `newPath` without ever overwriting an existing file or following a symlink.
+ * Uses `link()` only when `filePath` lives in an app-private staging folder; otherwise (or across volumes
+ * / filesystems without hard links) copies bytes through an exclusive `O_CREAT | O_EXCL | O_NOFOLLOW` handle.
  */
-async function placeFile(filePath: string, newPath: string): Promise<void> {
+async function placeFile(filePath: string, newPath: string, isPrivateStaging: boolean): Promise<void> {
+  if (isPrivateStaging) {
+    try {
+      await link(filePath, newPath);
+      return;
+    } catch (error) {
+      if (!hasErrorCode(error, "EXDEV", "ENOTSUP", "EPERM")) throw error;
+    }
+  }
+  let srcHandle: Awaited<ReturnType<typeof open>> | undefined;
+  let dstHandle: Awaited<ReturnType<typeof open>> | undefined;
+  let created = false;
   try {
-    await link(filePath, newPath);
+    srcHandle = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const srcStats = await srcHandle.stat();
+    if (!srcStats.isFile()) throw new NotARealFolder(`"${filePath}" is not a regular file.`);
+    dstHandle = await open(newPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o644);
+    created = true;
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    for (;;) {
+      const { bytesRead } = await srcHandle.read(buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      await dstHandle.write(buffer, 0, bytesRead);
+    }
   } catch (error) {
-    if (!hasErrorCode(error, "ENOTSUP", "EPERM")) throw error;
-    await copyFile(filePath, newPath, constants.COPYFILE_EXCL);
+    await dstHandle?.close().catch(() => {});
+    dstHandle = undefined;
+    if (created) await unlink(newPath).catch(() => {});
+    throw error;
+  } finally {
+    await srcHandle?.close().catch(() => {});
+    await dstHandle?.close().catch(() => {});
   }
 }
 
@@ -1354,15 +1540,17 @@ async function readShownCards(
   boardFolder: string,
   analysisStates: ReadonlyMap<string, LiveAnalysisState> = new Map(),
   activeTargetedRemakeCardIds: ReadonlySet<string> = new Set(),
+  activeTargetedAnalysisCardIds: ReadonlySet<string> = new Set(),
+  appDataFolder?: string,
 ): Promise<{ cards: CardView[]; titles: Map<string, string> }> {
-  const context = await readCardContext(boardFolder);
+  const { context, userCardHashes } = await readCardContextWithHashes(boardFolder, appDataFolder);
   const cardIds = context.cardIds;
   const order = (await readCardIdList(boardFolder, CARD_ORDER_FILE)) ?? [];
   const cardsBeforeLastRun = await readCardIdList(boardFolder, CARDS_BEFORE_LAST_RUN_FILE);
-  const logText = await readInteractionLog(boardFolder);
+  const logText = await readInteractionLog(boardFolder, appDataFolder);
   const { pinnedCardIds, thumbsUpCardIds } = findPinnedAndThumbsUpCards(logText, boardFolder);
-  const removedCardIds = await readRemovedCards(boardFolder);
-  const demotedCardIds = await readDemotedCards(boardFolder);
+  const removedCardIds = await readRemovedCards(boardFolder, appDataFolder);
+  const demotedCardIds = await readDemotedCards(boardFolder, appDataFolder);
   const cardIdSet = new Set(cardIds);
   const pinnedSet = new Set(pinnedCardIds);
   const activeDemotedIds = demotedCardIds.filter((cardId) => cardIdSet.has(cardId) && !pinnedSet.has(cardId));
@@ -1372,10 +1560,15 @@ async function readShownCards(
 
   const shownEntries: { cardId: string; card: ShownCard }[] = [];
   for (const cardId of orderedIds) {
-    const card = await readShownCard(boardFolder, cardId, removedCardIds, context);
+    const card = await readShownCard(boardFolder, cardId, removedCardIds, context, userCardHashes);
     if (card !== undefined) shownEntries.push({ cardId, card });
   }
-  const durableStates = await readDurableAnalysisStates(boardFolder, new Set(shownEntries.map((entry) => entry.cardId)));
+  const durableStates = await readDurableAnalysisStates(
+    boardFolder,
+    new Set(shownEntries.map((entry) => entry.cardId)),
+    activeTargetedAnalysisCardIds,
+    appDataFolder,
+  );
   const remakingCardIds = activeTargetedRemakeCardIds;
 
   const cards: CardView[] = [];
@@ -1468,19 +1661,34 @@ function resolveAnalysisState(liveState?: LiveAnalysisState, durableState?: Dura
   return { status: "not-started" };
 }
 
-/** Lists the card files and the sources of the board, once per board read. */
-async function readCardContext(boardFolder: string): Promise<CardContext> {
-  const cardIds = (await readdir(path.join(boardFolder, CARDS_FOLDER)))
-    .filter((fileName) => fileName.endsWith(CARD_FILE_EXTENSION))
-    .map((fileName) => fileName.slice(0, -CARD_FILE_EXTENSION.length))
-    .sort();
-  const sourcesFolder = path.join(boardFolder, SOURCES_FOLDER);
+/** Lists the card files and the sources of the board, once per board read, verifying both folders are real confined directories. */
+async function readCardContextWithHashes(
+  boardFolder: string,
+  appDataFolder?: string,
+): Promise<{ context: CardContext; userCardHashes: UserCardHashMap | undefined }> {
+  const cardsDir = await verifyConfinedPath(boardFolder, CARDS_FOLDER);
+  const cardIds =
+    cardsDir === undefined
+      ? []
+      : (await readdir(cardsDir, { withFileTypes: true }).catch(() => []))
+          .filter((entry) => entry.isFile() && entry.name.endsWith(CARD_FILE_EXTENSION))
+          .map((entry) => entry.name.slice(0, -CARD_FILE_EXTENSION.length))
+          .sort();
+  const sourcesDir = await verifyConfinedPath(boardFolder, SOURCES_FOLDER);
+  const sourcesFolder = sourcesDir ?? path.join(boardFolder, SOURCES_FOLDER);
   // Mac programs write some names with separate accents; an agent program may write them composed.
   const sourceNames = new Map(
-    (await readdir(sourcesFolder, { withFileTypes: true })).filter((entry) => entry.isFile()).map((entry) => [entry.name.normalize("NFC"), entry.name]),
+    sourcesDir === undefined
+      ? []
+      : (await readdir(sourcesDir, { withFileTypes: true }).catch(() => []))
+          .filter((entry) => entry.isFile())
+          .map((entry) => [entry.name.normalize("NFC"), entry.name]),
   );
-  const userCardIds = new Set(await readUserCards(boardFolder));
-  return { sourcesFolder, sourceNames, cardIds, userCardIds };
+  const userCardHashes = appDataFolder !== undefined ? await readAppUserCardHashes(boardFolder, appDataFolder) : undefined;
+  const userCardIds = new Set(
+    userCardHashes !== undefined ? Object.keys(userCardHashes) : await readUserCards(boardFolder),
+  );
+  return { context: { sourcesFolder, sourceNames, cardIds, userCardIds }, userCardHashes };
 }
 
 /**
@@ -1490,46 +1698,82 @@ async function readCardContext(boardFolder: string): Promise<CardContext> {
  * change times and inode) changed, and why a card is not shown is logged only when that changes.
  * Returns undefined for a card that is not shown.
  */
-async function readShownCard(boardFolder: string, cardId: string, removedCardIds: string[], context: CardContext): Promise<ShownCard | undefined> {
+async function readShownCard(
+  boardFolder: string,
+  cardId: string,
+  removedCardIds: string[],
+  context: CardContext,
+  userCardHashes?: UserCardHashMap,
+): Promise<ShownCard | undefined> {
   // Exact match against context.cardIds prevents case-insensitive APFS lookups (e.g. "SLOW-A" matching "slow-a").
   if (!CARD_ID_PATTERN.test(cardId) || !context.cardIds.includes(cardId) || removedCardIds.includes(cardId)) return undefined;
-  const check = await readCardFileCheck(cardFilePath(boardFolder, cardId), context.userCardIds.has(cardId));
-  const recordText = await readTextFile(cardRecordPath(boardFolder, cardId));
-  if (check === undefined || recordText === undefined || !check.isComplete) return undefined;
+  const recordText = await readConfinedTextFile(boardFolder, [CARDS_FOLDER, cardId + CARD_RECORD_EXTENSION], MAX_CARD_RECORD_BYTES);
+  if (recordText === undefined) return undefined;
+  const expectedHashes = userCardHashes?.[cardId];
+  const candidateUserCard =
+    userCardHashes !== undefined
+      ? expectedHashes !== undefined && sha256Text(recordText) === expectedHashes.jsonSha256
+      : context.userCardIds.has(cardId);
+  const check = await readCardFileCheck(boardFolder, cardId, candidateUserCard);
+  if (check === undefined || !check.isComplete) return undefined;
+  const verifiedUserCard =
+    userCardHashes !== undefined
+      ? candidateUserCard && expectedHashes !== undefined && check.htmlSha256 === expectedHashes.htmlSha256
+      : candidateUserCard;
+  const finalCheck =
+    verifiedUserCard === candidateUserCard ? check : await readCardFileCheck(boardFolder, cardId, false);
+  if (finalCheck === undefined || !finalCheck.isComplete) return undefined;
   const record = parseJson(recordText);
   if (!isJsonObject(record)) return undefined;
 
-  const widthText = check.htmlCheck.widthText;
+  const effectiveContext =
+    verifiedUserCard === context.userCardIds.has(cardId)
+      ? context
+      : {
+          ...context,
+          userCardIds: new Set([...context.userCardIds].filter((id) => id !== cardId)),
+        };
+
+  const widthText = finalCheck.htmlCheck.widthText;
   const width = widthText === undefined ? 1 : CARD_WIDTHS.find((width) => String(width) === widthText.trim());
   const problem =
-    width === undefined ? `it asks for width "${widthText}", not 1, 2, 3 or 4` : await findCardProblem(context, check.htmlCheck, record, cardId);
-  if (problem !== undefined && problem !== check.lastProblem) console.warn(`The card "${cardId}" in "${boardFolder}" is not shown: ${problem}.`);
-  check.lastProblem = problem;
+    width === undefined
+      ? `it asks for width "${widthText}", not 1, 2, 3 or 4`
+      : await findCardProblem(effectiveContext, finalCheck.htmlCheck, record, cardId);
+  if (problem !== undefined && problem !== finalCheck.lastProblem) {
+    console.warn(`The card "${cardId}" in "${boardFolder}" is not shown: ${problem}.`);
+  }
+  finalCheck.lastProblem = problem;
   return problem === undefined
-    ? { width: width!, version: check.version!, ...(check.htmlCheck.title === undefined ? {} : { title: check.htmlCheck.title }), record }
+    ? { width: width!, version: finalCheck.version!, ...(finalCheck.htmlCheck.title === undefined ? {} : { title: finalCheck.htmlCheck.title }), record }
     : undefined;
 }
 
-/** Returns what is known about the card file, reading it only when it changed since the last read; undefined when it is missing. */
-async function readCardFileCheck(filePath: string, checkUserCard: boolean): Promise<CardFileCheck | undefined> {
-  const fileStamp = await readFileStamp(filePath);
+/** Returns what is known about the card file, reading it safely without following symlinks only when it changed since the last read; undefined when missing or invalid. */
+async function readCardFileCheck(boardFolder: string, cardId: string, checkUserCard: boolean): Promise<CardFileCheck | undefined> {
+  const verifiedPath = await verifyConfinedPath(boardFolder, `${CARDS_FOLDER}/${cardId}${CARD_FILE_EXTENSION}`, [CARDS_FOLDER]);
+  if (verifiedPath === undefined) return undefined;
+  const fileStamp = await readFileStamp(verifiedPath);
   if (fileStamp === undefined) return undefined;
   const stamp = `${fileStamp} ${checkUserCard ? "user" : "agent"}`;
-  const known = cardFileChecks.get(filePath);
+  const known = cardFileChecks.get(verifiedPath);
   if (known?.stamp === stamp) return known;
-  const html = await readTextFile(filePath);
+  const html = await readConfinedTextFile(boardFolder, [CARDS_FOLDER, cardId + CARD_FILE_EXTENSION], MAX_CARD_HTML_BYTES);
   if (html === undefined) return undefined;
   const isComplete = CARD_FILE_END_PATTERN.test(html);
+  const hashDigest = createHash("sha256").update(html);
+  const hashBuffer = hashDigest.digest();
   const check: CardFileCheck = {
     stamp,
-    version: isComplete ? createHash("sha256").update(html).digest("base64url") : undefined,
+    version: isComplete ? hashBuffer.toString("base64url") : undefined,
+    htmlSha256: hashBuffer.toString("hex"),
     isComplete,
     htmlCheck: isComplete
       ? inspectCardHtml(html, { checkUserCard })
       : { leadPicture: undefined, widthText: undefined, figureStyleProblem: undefined },
     lastProblem: known?.lastProblem,
   };
-  cardFileChecks.set(filePath, check);
+  cardFileChecks.set(verifiedPath, check);
   return check;
 }
 
@@ -1538,35 +1782,36 @@ async function readCardFileCheck(filePath: string, checkUserCard: boolean): Prom
  * file in the cards folder, as one text.
  */
 async function readRunFilesState(boardFolder: string): Promise<string> {
-  const cardsFolder = path.join(boardFolder, CARDS_FOLDER);
-  const cardFileNames = (await readdir(cardsFolder)).sort();
+  const cardsFolder = await verifyConfinedPath(boardFolder, CARDS_FOLDER);
+  const cardFileNames = cardsFolder === undefined ? [] : (await readdir(cardsFolder).catch(() => [])).sort();
   const filePaths = [
     path.join(boardFolder, CARD_ORDER_FILE),
     path.join(boardFolder, INTEREST_PROFILE_FILE),
     path.join(boardFolder, CARDS_TO_BRING_BACK_FILE),
-    ...cardFileNames.map((name) => path.join(cardsFolder, name)),
+    ...(cardsFolder === undefined ? [] : cardFileNames.map((name) => path.join(cardsFolder, name))),
   ];
   const stamps = await Promise.all(filePaths.map(async (filePath) => `${filePath} ${(await readFileStamp(filePath)) ?? "missing"}`));
   return stamps.join("\n");
 }
 
 /**
- * Returns the size, change times and inode of a file, which change when the file is written or replaced, also
- * by a write of the same size within the disk clock's tick that a rename brings; undefined when it is missing.
+ * Returns the size, change times and inode of a regular non-symlink file, which change when the file is
+ * written or replaced; undefined when missing, symlinked, or not a regular file.
  */
 async function readFileStamp(filePath: string): Promise<string | undefined> {
   try {
-    const { size, mtimeMs, ctimeMs, ino } = await stat(filePath);
-    return `${size} ${mtimeMs} ${ctimeMs} ${ino}`;
+    const info = await lstat(filePath);
+    if (info.isSymbolicLink() || !info.isFile()) return undefined;
+    return `${info.size} ${info.mtimeMs} ${info.ctimeMs} ${info.ino}`;
   } catch (error) {
-    if (isMissingFileError(error)) return undefined;
+    if (isMissingFileError(error) || hasErrorCode(error, "ENOTDIR", "ELOOP")) return undefined;
     throw error;
   }
 }
 
 /** Reads a file that holds a JSON list of card ids; one that is missing, or is not such a list, counts as missing. */
 async function readCardIdList(boardFolder: string, fileName: string): Promise<string[] | undefined> {
-  const listText = await readTextFile(path.join(boardFolder, fileName));
+  const listText = await readConfinedTextFile(boardFolder, [fileName], MAX_CARD_RECORD_BYTES);
   if (listText === undefined) return undefined;
   const cardIds = parseJson(listText);
   if (!isCardIdList(cardIds)) {
@@ -1577,139 +1822,105 @@ async function readCardIdList(boardFolder: string, fileName: string): Promise<st
 }
 
 /**
- * Reads the list of removed cards, which only the server writes: it adds a card at a thumbs down and takes
- * out the cards a run brings back. A list that cannot be read is an error, so that removed cards never come
- * back by accident.
+ * Reads the list of removed cards from app-private state (falling back to the board folder on first open).
+ * A missing, symlinked, or malformed file recovers gracefully to empty instead of bricking the board.
  */
-async function readRemovedCards(boardFolder: string): Promise<string[]> {
-  const removedText = await readTextFile(path.join(boardFolder, REMOVED_CARDS_FILE));
+async function readRemovedCards(boardFolder: string, appDataFolder?: string): Promise<string[]> {
+  const removedText = await readAppStateText(boardFolder, REMOVED_CARDS_FILE, MAX_METADATA_BYTES, appDataFolder);
   if (removedText === undefined) return [];
   const removed = parseJson(removedText);
-  if (!isCardIdList(removed)) throw new Error(`The ${REMOVED_CARDS_FILE} in "${boardFolder}" is not a JSON list of card ids.`);
+  if (!isCardIdList(removed)) {
+    console.warn(`The ${REMOVED_CARDS_FILE} in "${boardFolder}" is not a JSON list of card ids; ignoring malformed data.`);
+    return [];
+  }
   return removed;
 }
 
-async function writeRemovedCards(boardFolder: string, cardIds: string[]): Promise<void> {
-  await writeFileWhole(path.join(boardFolder, REMOVED_CARDS_FILE), JSON.stringify(cardIds, null, 2) + "\n");
+async function writeRemovedCards(boardFolder: string, cardIds: string[], appDataFolder?: string): Promise<void> {
+  await writeAppStateText(boardFolder, REMOVED_CARDS_FILE, JSON.stringify(cardIds, null, 2) + "\n", appDataFolder);
 }
-
-const MAX_DEMOTED_FILE_BYTES = 1_048_576;
 
 /**
- * Reads the ordered list of demoted (sent-to-end) cards from the app-owned `demoted-cards.json` without
- * ever following symlinks. A missing, non-regular, symlinked, or malformed file counts as empty.
+ * Reads the ordered list of demoted (sent-to-end) cards without ever following symlinks.
+ * A missing, non-regular, symlinked, or malformed file counts as empty.
  */
-async function readDemotedCards(boardFolder: string): Promise<string[]> {
-  const realRoot = await realpath(boardFolder).catch(() => undefined);
-  if (realRoot === undefined) return [];
-  const targetPath = path.join(realRoot, DEMOTED_CARDS_FILE);
-  let handle: Awaited<ReturnType<typeof open>> | undefined;
-  try {
-    handle = await open(targetPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const stats = await handle.stat();
-    if (!stats.isFile() || stats.size > MAX_DEMOTED_FILE_BYTES) {
-      console.warn(`The ${DEMOTED_CARDS_FILE} in "${boardFolder}" is not a regular file of bounded size; it counts as empty.`);
-      return [];
-    }
-    const text = await handle.readFile("utf8");
-    const parsed = parseJson(text);
-    if (!isCardIdList(parsed)) {
-      console.warn(`The ${DEMOTED_CARDS_FILE} in "${boardFolder}" is not a JSON list of card ids; it counts as empty.`);
-      return [];
-    }
-    const unique: string[] = [];
-    const seen = new Set<string>();
-    for (const cardId of parsed) {
-      if (!isValidCardId(cardId) || seen.has(cardId)) continue;
-      seen.add(cardId);
-      unique.push(cardId);
-    }
-    return unique;
-  } catch (error) {
-    if (isMissingFileError(error)) return [];
-    if (hasErrorCode(error, "ELOOP", "EISDIR", "ENOTDIR")) {
-      console.warn(`The ${DEMOTED_CARDS_FILE} in "${boardFolder}" is a link or folder, not a regular file; it is ignored.`);
-      return [];
-    }
-    throw error;
-  } finally {
-    await handle?.close().catch(() => {});
+async function readDemotedCards(boardFolder: string, appDataFolder?: string): Promise<string[]> {
+  const text = await readAppStateText(boardFolder, DEMOTED_CARDS_FILE, MAX_METADATA_BYTES, appDataFolder);
+  if (text === undefined) return [];
+  const parsed = parseJson(text);
+  if (!isCardIdList(parsed)) {
+    console.warn(`The ${DEMOTED_CARDS_FILE} in "${boardFolder}" is not a JSON list of card ids; it counts as empty.`);
+    return [];
   }
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const cardId of parsed) {
+    if (!isValidCardId(cardId) || seen.has(cardId)) continue;
+    seen.add(cardId);
+    unique.push(cardId);
+  }
+  return unique;
 }
 
-async function writeDemotedCards(boardFolder: string, cardIds: string[]): Promise<void> {
-  await writeConfinedFile(boardFolder, [], DEMOTED_CARDS_FILE, JSON.stringify(cardIds, null, 2) + "\n");
+async function writeDemotedCards(boardFolder: string, cardIds: string[], appDataFolder?: string): Promise<void> {
+  await writeAppStateText(boardFolder, DEMOTED_CARDS_FILE, JSON.stringify(cardIds, null, 2) + "\n", appDataFolder);
 }
-
-const MAX_TARGETED_OUTCOMES_BYTES = 1_048_576;
 
 /**
  * Reads app-owned durable outcomes of completed targeted runs without following symlinks.
  * Missing, symlinked, or malformed files fail closed to empty maps.
  */
-export async function readTargetedOutcomes(boardFolder: string): Promise<TargetedOutcomes> {
+export async function readTargetedOutcomes(boardFolder: string, appDataFolder?: string): Promise<TargetedOutcomes> {
   const empty: TargetedOutcomes = { analyses: {}, remakes: {}, webSearches: {} };
-  const realRoot = await realpath(boardFolder).catch(() => undefined);
-  if (realRoot === undefined) return empty;
-  const targetPath = path.join(realRoot, TARGETED_OUTCOMES_FILE);
-  let handle: Awaited<ReturnType<typeof open>> | undefined;
-  try {
-    handle = await open(targetPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const stats = await handle.stat();
-    if (!stats.isFile() || stats.size > MAX_TARGETED_OUTCOMES_BYTES) return empty;
-    const parsed = parseJson(await handle.readFile("utf8"));
-    if (!isJsonObject(parsed)) return empty;
-    const analyses: Record<string, TargetedAnalysisOutcome> = {};
-    if (isJsonObject(parsed.analyses)) {
-      for (const [cardId, raw] of Object.entries(parsed.analyses)) {
-        if (!isValidCardId(cardId) || !isJsonObject(raw)) continue;
-        if (typeof raw.lineNumber !== "number" || !Number.isInteger(raw.lineNumber) || raw.lineNumber < 1) continue;
-        if (typeof raw.succeeded !== "boolean") continue;
-        const reason = typeof raw.reason === "string" && raw.reason.trim() !== "" ? raw.reason.trim() : undefined;
-        analyses[cardId] = { lineNumber: raw.lineNumber, succeeded: raw.succeeded, ...(reason === undefined ? {} : { reason }) };
-      }
+  const text = await readAppStateText(boardFolder, TARGETED_OUTCOMES_FILE, MAX_METADATA_BYTES, appDataFolder);
+  if (text === undefined) return empty;
+  const parsed = parseJson(text);
+  if (!isJsonObject(parsed)) return empty;
+  const analyses: Record<string, TargetedAnalysisOutcome> = {};
+  if (isJsonObject(parsed.analyses)) {
+    for (const [cardId, raw] of Object.entries(parsed.analyses)) {
+      if (!isValidCardId(cardId) || !isJsonObject(raw)) continue;
+      if (typeof raw.lineNumber !== "number" || !Number.isInteger(raw.lineNumber) || raw.lineNumber < 1) continue;
+      if (typeof raw.succeeded !== "boolean") continue;
+      const reason = typeof raw.reason === "string" && raw.reason.trim() !== "" ? raw.reason.trim() : undefined;
+      analyses[cardId] = { lineNumber: raw.lineNumber, succeeded: raw.succeeded, ...(reason === undefined ? {} : { reason }) };
     }
-    const remakes: Record<string, TargetedRemakeOutcome> = {};
-    if (isJsonObject(parsed.remakes)) {
-      for (const [cardId, raw] of Object.entries(parsed.remakes)) {
-        if (!isValidCardId(cardId) || !isJsonObject(raw)) continue;
-        if (typeof raw.lineNumber !== "number" || !Number.isInteger(raw.lineNumber) || raw.lineNumber < 1) continue;
-        if (!isCardIdList(raw.outputCardIds)) continue;
-        remakes[cardId] = { lineNumber: raw.lineNumber, outputCardIds: raw.outputCardIds.filter(isValidCardId) };
-      }
-    }
-    const webSearches: Record<string, TargetedWebSearchOutcome> = {};
-    if (isJsonObject(parsed.webSearches)) {
-      for (const [runId, raw] of Object.entries(parsed.webSearches)) {
-        if (!isValidCardId(runId) || !isJsonObject(raw)) continue;
-        if (typeof raw.lineNumber !== "number" || !Number.isInteger(raw.lineNumber) || raw.lineNumber < 1) continue;
-        if (!isCardIdList(raw.outputCardIds)) continue;
-        webSearches[runId] = { lineNumber: raw.lineNumber, outputCardIds: raw.outputCardIds.filter(isValidCardId) };
-      }
-    }
-    return { analyses, remakes, webSearches };
-  } catch (error) {
-    if (isMissingFileError(error) || hasErrorCode(error, "ELOOP", "EISDIR", "ENOTDIR")) return empty;
-    throw error;
-  } finally {
-    await handle?.close().catch(() => {});
   }
+  const remakes: Record<string, TargetedRemakeOutcome> = {};
+  if (isJsonObject(parsed.remakes)) {
+    for (const [cardId, raw] of Object.entries(parsed.remakes)) {
+      if (!isValidCardId(cardId) || !isJsonObject(raw)) continue;
+      if (typeof raw.lineNumber !== "number" || !Number.isInteger(raw.lineNumber) || raw.lineNumber < 1) continue;
+      if (!isCardIdList(raw.outputCardIds)) continue;
+      remakes[cardId] = { lineNumber: raw.lineNumber, outputCardIds: raw.outputCardIds.filter(isValidCardId) };
+    }
+  }
+  const webSearches: Record<string, TargetedWebSearchOutcome> = {};
+  if (isJsonObject(parsed.webSearches)) {
+    for (const [runId, raw] of Object.entries(parsed.webSearches)) {
+      if (!isValidCardId(runId) || !isJsonObject(raw)) continue;
+      if (typeof raw.lineNumber !== "number" || !Number.isInteger(raw.lineNumber) || raw.lineNumber < 1) continue;
+      if (!isCardIdList(raw.outputCardIds)) continue;
+      webSearches[runId] = { lineNumber: raw.lineNumber, outputCardIds: raw.outputCardIds.filter(isValidCardId) };
+    }
+  }
+  return { analyses, remakes, webSearches };
 }
 
-async function writeTargetedOutcomes(boardFolder: string, outcomes: TargetedOutcomes): Promise<void> {
-  await writeConfinedFile(boardFolder, [], TARGETED_OUTCOMES_FILE, JSON.stringify(outcomes, null, 2) + "\n");
+async function writeTargetedOutcomes(boardFolder: string, outcomes: TargetedOutcomes, appDataFolder?: string): Promise<void> {
+  await writeAppStateText(boardFolder, TARGETED_OUTCOMES_FILE, JSON.stringify(outcomes, null, 2) + "\n", appDataFolder);
 }
 
 /**
- * Reads the server-owned list of user-added card ids in `user-cards.json` without ever following symlinks.
- * Missing, symlinked, or malformed files fail closed to an empty list so forged `kind: "user"` cards are rejected.
+ * Reads the server-owned list of user-added card ids without ever following symlinks.
+ * When `appDataFolder` is provided, only cards recorded in app-private state are returned so agents
+ * cannot forge `"Added by you"` panels by rewriting `<board>/user-cards.json`.
  */
-async function readUserCards(boardFolder: string): Promise<string[]> {
-  const verifiedPath = await verifyConfinedPath(boardFolder, USER_CARDS_FILE);
-  if (verifiedPath === undefined) return [];
-  const stats = await lstat(verifiedPath).catch(() => undefined);
-  if (stats === undefined || stats.isSymbolicLink() || !stats.isFile()) return [];
-  const text = await readTextFile(verifiedPath);
+async function readUserCards(boardFolder: string, appDataFolder?: string): Promise<string[]> {
+  if (appDataFolder !== undefined) {
+    return Object.keys(await readAppUserCardHashes(boardFolder, appDataFolder));
+  }
+  const text = await readConfinedTextFile(boardFolder, [USER_CARDS_FILE], MAX_METADATA_BYTES);
   if (text === undefined) return [];
   const parsed = parseJson(text);
   if (!isCardIdList(parsed)) {
@@ -1719,29 +1930,141 @@ async function readUserCards(boardFolder: string): Promise<string[]> {
   return parsed.filter(isValidCardId);
 }
 
+async function appBoardStateFolder(boardFolder: string, appDataFolder: string): Promise<string> {
+  const realBoard = await realpath(boardFolder).catch(() => path.resolve(boardFolder));
+  const boardKey = createHash("sha256").update(realBoard).digest("hex").slice(0, 32);
+  return path.join(appDataFolder, APP_STATE_FOLDER, boardKey);
+}
+
+async function hasAppStateFile(boardFolder: string, fileName: string, appDataFolder: string): Promise<boolean> {
+  const stateDir = await appBoardStateFolder(boardFolder, appDataFolder);
+  const info = await lstat(path.join(stateDir, fileName)).catch(() => undefined);
+  return info !== undefined && !info.isSymbolicLink() && info.isFile();
+}
+
+async function readAppStateText(
+  boardFolder: string,
+  fileName: string,
+  maxBytes: number,
+  appDataFolder?: string,
+): Promise<string | undefined> {
+  if (appDataFolder !== undefined) {
+    const stateDir = await appBoardStateFolder(boardFolder, appDataFolder);
+    const privateText = await readConfinedTextFile(stateDir, [fileName], maxBytes);
+    if (privateText !== undefined) return privateText;
+  }
+  return await readConfinedTextFile(boardFolder, [fileName], maxBytes);
+}
+
+async function writeAppStatePrivateOnly(
+  boardFolder: string,
+  fileName: string,
+  content: string,
+  appDataFolder: string,
+): Promise<void> {
+  const stateDir = await appBoardStateFolder(boardFolder, appDataFolder);
+  await mkdir(stateDir, { recursive: true, mode: 0o700 });
+  await writeConfinedFile(stateDir, [], fileName, content, 0o600);
+}
+
+async function writeAppStateText(
+  boardFolder: string,
+  fileName: string,
+  content: string,
+  appDataFolder?: string,
+): Promise<void> {
+  if (appDataFolder !== undefined) {
+    await writeAppStatePrivateOnly(boardFolder, fileName, content, appDataFolder);
+    // Keep the board-folder mirror up to date for agents; ignore tampering errors on the mirror so app state never breaks.
+    await writeConfinedFile(boardFolder, [], fileName, content).catch((error: unknown) => {
+      console.warn(`Updating board mirror ${fileName} in "${boardFolder}" failed:`, error);
+    });
+    return;
+  }
+  await writeConfinedFile(boardFolder, [], fileName, content);
+}
+
+async function readAppUserCardHashes(boardFolder: string, appDataFolder: string): Promise<UserCardHashMap> {
+  const stateDir = await appBoardStateFolder(boardFolder, appDataFolder);
+  const text = await readConfinedTextFile(stateDir, [USER_CARDS_FILE], MAX_METADATA_BYTES);
+  if (text === undefined) return {};
+  const parsed = parseJson(text);
+  if (!isJsonObject(parsed)) return {};
+  const result: UserCardHashMap = {};
+  for (const [cardId, raw] of Object.entries(parsed)) {
+    if (
+      !isValidCardId(cardId) ||
+      !isJsonObject(raw) ||
+      typeof raw.htmlSha256 !== "string" ||
+      typeof raw.jsonSha256 !== "string"
+    ) {
+      continue;
+    }
+    result[cardId] = { htmlSha256: raw.htmlSha256, jsonSha256: raw.jsonSha256 };
+  }
+  return result;
+}
+
+async function writeAppUserCardHashes(
+  boardFolder: string,
+  hashes: UserCardHashMap,
+  appDataFolder: string,
+): Promise<void> {
+  await writeAppStatePrivateOnly(boardFolder, USER_CARDS_FILE, JSON.stringify(hashes, null, 2) + "\n", appDataFolder);
+}
+
+function sha256Text(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
 /**
- * Reads `user-cards.json` strictly for updating it in `createUserCard`: refuses symlinks, directories, or
- * malformed files rather than silently overwriting tampered state.
+ * Safely reads a confined regular file inside `rootFolder` without following symlinks, blocking on FIFOs,
+ * crashing on directories, or loading unbounded files into memory. Returns undefined on missing, symlinked,
+ * non-regular, or oversized files.
  */
-async function readUserCardsForWrite(boardFolder: string): Promise<string[]> {
-  const filePath = path.join(boardFolder, USER_CARDS_FILE);
-  const stats = await lstat(filePath).catch((error: unknown) => {
-    if (isMissingFileError(error)) return undefined;
+export async function readConfinedTextFile(
+  rootFolder: string,
+  segments: readonly string[],
+  maxBytes: number,
+): Promise<string | undefined> {
+  if (segments.length === 0 || !segments.every(isSafePathSegment)) return undefined;
+  const realRoot = await realpath(rootFolder).catch(() => undefined);
+  if (realRoot === undefined) return undefined;
+  let current = realRoot;
+  for (let index = 0; index < segments.length - 1; index++) {
+    const next = path.join(current, segments[index]!);
+    const stats = await lstat(next).catch(() => undefined);
+    if (stats === undefined || stats.isSymbolicLink() || !stats.isDirectory()) return undefined;
+    const resolved = await realpath(next).catch(() => undefined);
+    if (resolved !== next) return undefined;
+    current = resolved;
+  }
+  const targetPath = path.join(current, segments.at(-1)!);
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(targetPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const stats = await handle.stat();
+    if (!stats.isFile() || stats.size > maxBytes) return undefined;
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    const chunkSize = Math.min(64 * 1024, Math.max(4096, stats.size + 1));
+    for (;;) {
+      const buffer = Buffer.allocUnsafe(chunkSize);
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      totalBytes += bytesRead;
+      if (totalBytes > maxBytes) return undefined;
+      chunks.push(bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead));
+    }
+    return Buffer.concat(chunks, totalBytes).toString("utf8");
+  } catch (error) {
+    if (isMissingFileError(error) || hasErrorCode(error, "ELOOP", "EISDIR", "ENOTDIR", "ENXIO", "EAGAIN", "EACCES", "EPERM")) {
+      return undefined;
+    }
     throw error;
-  });
-  if (stats === undefined) return [];
-  if (stats.isSymbolicLink() || !stats.isFile()) {
-    throw new NotARealFolder(`"${filePath}" is not a real file, so it is not used.`);
+  } finally {
+    await handle?.close().catch(() => {});
   }
-  const verifiedPath = await verifyConfinedPath(boardFolder, USER_CARDS_FILE);
-  if (verifiedPath === undefined) {
-    throw new NotARealFolder(`"${filePath}" could not be verified inside "${boardFolder}".`);
-  }
-  const parsed = parseJson(await readFile(verifiedPath, "utf8"));
-  if (!isCardIdList(parsed)) {
-    throw new Error(`The ${USER_CARDS_FILE} in "${boardFolder}" is not a JSON list of card ids.`);
-  }
-  return parsed.filter(isValidCardId);
 }
 
 /**
@@ -1781,6 +2104,10 @@ export async function makeRealFolder(parentFolder: string, name: string): Promis
  */
 export async function ensureConfinedFolder(rootFolder: string, segments: readonly string[]): Promise<string> {
   let current = await realpath(rootFolder);
+  const rootStats = await lstat(current);
+  if (rootStats.isSymbolicLink() || !rootStats.isDirectory()) {
+    throw new NotARealFolder(`"${rootFolder}" is not a real folder, so it is not used.`);
+  }
   for (const segment of segments) {
     if (!isSafePathSegment(segment)) throw new NotARealFolder(`"${segment}" is not a valid folder name.`);
     const next = path.join(current, segment);
@@ -1866,29 +2193,105 @@ export async function writeConfinedFile(
   }
 }
 
-/** Safely removes all entries inside a confined folder without ever following symlinks. */
-export async function clearConfinedFolder(rootFolder: string, folderSegments: readonly string[]): Promise<void> {
-  const dir = await ensureConfinedFolder(rootFolder, folderSegments);
-  async function clearDir(currentDir: string): Promise<void> {
-    if ((await realpath(currentDir)) !== currentDir) {
-      throw new NotARealFolder(`"${currentDir}" changed while clearing.`);
+/**
+ * Safely removes a directory tree inside `rootFolder`: when `appDataFolder` is given on the same volume,
+ * atomically renames the target into an app-private `0o700` quarantine folder before recursive deletion so a
+ * concurrent agent cannot swap a subdirectory for a symlink during traversal.
+ */
+export async function removeConfinedTree(
+  rootFolder: string,
+  folderSegments: readonly string[],
+  appDataFolder?: string,
+): Promise<void> {
+  if (folderSegments.length === 0 || !folderSegments.every(isSafePathSegment)) return;
+  const targetPath = await verifyConfinedPath(rootFolder, folderSegments.join("/"));
+  if (targetPath === undefined) return;
+  const stats = await lstat(targetPath).catch(() => undefined);
+  if (stats === undefined) return;
+  if (stats.isSymbolicLink() || !stats.isDirectory()) {
+    await unlink(targetPath).catch(() => {});
+    return;
+  }
+  if (appDataFolder !== undefined) {
+    const quarantined = await moveToQuarantine(targetPath, appDataFolder);
+    if (quarantined !== undefined) {
+      await rm(quarantined, { recursive: true, force: true }).catch(() => {});
+      return;
     }
-    for (const entry of await readdir(currentDir, { withFileTypes: true })) {
-      const entryPath = path.join(currentDir, entry.name);
-      const stats = await lstat(entryPath).catch(() => undefined);
-      if (stats === undefined) continue;
-      if ((await realpath(currentDir)) !== currentDir) {
-        throw new NotARealFolder(`"${currentDir}" changed while clearing.`);
+  }
+  await clearDirectoryNoFollow(targetPath);
+  await rmdir(targetPath).catch(() => {});
+}
+
+/** Safely removes all entries inside a confined folder without ever following symlinks or racing recursive deletes. */
+export async function clearConfinedFolder(
+  rootFolder: string,
+  folderSegments: readonly string[],
+  appDataFolder?: string,
+): Promise<void> {
+  if (folderSegments.length > 0 && appDataFolder !== undefined) {
+    const parentDir = await ensureConfinedFolder(rootFolder, folderSegments.slice(0, -1));
+    const leaf = folderSegments.at(-1)!;
+    if (!isSafePathSegment(leaf)) throw new NotARealFolder(`"${leaf}" is not a valid folder name.`);
+    const targetPath = path.join(parentDir, leaf);
+    const existing = await lstat(targetPath).catch(() => undefined);
+    if (existing !== undefined) {
+      if (existing.isSymbolicLink() || !existing.isDirectory()) {
+        throw new NotARealFolder(`"${targetPath}" is not a real folder, so it is not used.`);
       }
-      if (stats.isSymbolicLink() || !stats.isDirectory()) {
-        await unlink(entryPath);
-      } else {
-        await clearDir(entryPath);
-        await rmdir(entryPath);
+      if ((await realpath(targetPath)) !== targetPath) {
+        throw new NotARealFolder(`"${targetPath}" resolves outside "${parentDir}", so it is not used.`);
+      }
+      const quarantined = await moveToQuarantine(targetPath, appDataFolder);
+      if (quarantined !== undefined) {
+        await mkdir(targetPath).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "EEXIST") throw error;
+        });
+        await rm(quarantined, { recursive: true, force: true }).catch(() => {});
+        await ensureConfinedFolder(rootFolder, folderSegments);
+        return;
       }
     }
   }
-  await clearDir(dir);
+  const dir = await ensureConfinedFolder(rootFolder, folderSegments);
+  await clearDirectoryNoFollow(dir);
+}
+
+async function moveToQuarantine(targetPath: string, appDataFolder: string): Promise<string | undefined> {
+  const quarantineRoot = path.join(appDataFolder, APP_QUARANTINE_FOLDER);
+  await mkdir(quarantineRoot, { recursive: true, mode: 0o700 });
+  const quarantinedPath = path.join(quarantineRoot, `q-${process.pid}-${randomBytes(8).toString("hex")}`);
+  try {
+    await rename(targetPath, quarantinedPath);
+    return quarantinedPath;
+  } catch (error) {
+    if (hasErrorCode(error, "EXDEV", "ENOENT")) return undefined;
+    throw error;
+  }
+}
+
+async function clearDirectoryNoFollow(dir: string): Promise<void> {
+  if ((await realpath(dir)) !== dir) {
+    throw new NotARealFolder(`"${dir}" changed while clearing.`);
+  }
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    const entryPath = path.join(dir, entry.name);
+    const stats = await lstat(entryPath).catch(() => undefined);
+    if (stats === undefined) continue;
+    if ((await realpath(dir)) !== dir) {
+      throw new NotARealFolder(`"${dir}" changed while clearing.`);
+    }
+    if (stats.isSymbolicLink() || !stats.isDirectory()) {
+      await unlink(entryPath).catch((error: unknown) => {
+        if (!isMissingFileError(error)) throw error;
+      });
+    } else {
+      await clearDirectoryNoFollow(entryPath);
+      await rmdir(entryPath).catch((error: unknown) => {
+        if (!isMissingFileError(error)) throw error;
+      });
+    }
+  }
 }
 
 /** Lists all regular files inside a confined folder (relative to `rootFolder`), skipping any symlinks and verifying confinement at every step. */
@@ -1944,9 +2347,8 @@ export async function readFailedAnalysisReasonFromLog(
   runLogRelativePath: string,
   cardId: string,
 ): Promise<string | undefined> {
-  const filePath = await verifyConfinedPath(boardFolder, runLogRelativePath, [RUN_LOGS_FOLDER]);
-  if (filePath === undefined) return undefined;
-  const text = await readTextFile(filePath);
+  if (!isCleanRelativePathInside(runLogRelativePath, [RUN_LOGS_FOLDER])) return undefined;
+  const text = await readConfinedTextFile(boardFolder, runLogRelativePath.split("/"), MAX_RUN_LOG_BYTES);
   if (text === undefined) return undefined;
   const lines = splitLogLines(text);
   for (let index = lines.length - 1; index >= 0; index--) {
@@ -1971,9 +2373,7 @@ async function readRunConversionFailureReasons(
     .sort();
   for (let index = names.length - 1; index >= 0 && reasons.size < candidates.size; index--) {
     const fileName = names[index]!;
-    const filePath = await verifyConfinedPath(boardFolder, `${RUN_LOGS_FOLDER}/${fileName}`, [RUN_LOGS_FOLDER]);
-    if (filePath === undefined) continue;
-    const text = await readTextFile(filePath);
+    const text = await readConfinedTextFile(boardFolder, [RUN_LOGS_FOLDER, fileName], MAX_RUN_LOG_BYTES);
     if (text === undefined) continue;
     const lines = splitLogLines(text);
     for (let lineIdx = lines.length - 1; lineIdx >= 0; lineIdx--) {
@@ -1989,8 +2389,29 @@ async function readRunConversionFailureReasons(
   return reasons;
 }
 
-async function readInteractionLog(boardFolder: string): Promise<string> {
-  return (await readTextFile(path.join(boardFolder, INTERACTION_LOG_FILE))) ?? "";
+async function readInteractionLog(boardFolder: string, appDataFolder?: string): Promise<string> {
+  return (await readAppStateText(boardFolder, INTERACTION_LOG_FILE, MAX_INTERACTION_LOG_BYTES, appDataFolder)) ?? "";
+}
+
+/** Appends one line safely using O_NOFOLLOW + regular-file verification (never following planted symlinks). */
+async function appendConfinedLine(dirPath: string, fileName: string, chunk: string, mode = 0o644): Promise<void> {
+  const realDir = await realpath(dirPath);
+  const targetPath = path.join(realDir, fileName);
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(
+      targetPath,
+      constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+      mode,
+    );
+    const stats = await handle.stat();
+    if (!stats.isFile() || (await realpath(realDir)) !== realDir) {
+      throw new NotARealFolder(`"${targetPath}" is not a real file inside "${dirPath}".`);
+    }
+    await handle.writeFile(chunk, "utf8");
+  } finally {
+    await handle?.close().catch(() => {});
+  }
 }
 
 /** Appends one line to the log of interactions, whose text now is `logText`. */
@@ -2004,10 +2425,29 @@ async function appendToInteractionLog(
     | WebSearchInteraction
     | PromptInteraction
     | AnalysisFinishedInteraction,
+  appDataFolder?: string,
 ): Promise<void> {
   // A last line without a line break, from an interrupted write or an edit by hand, keeps its own line.
   const lineBreak = logText === "" || logText.endsWith("\n") ? "" : "\n";
-  await appendFile(path.join(boardFolder, INTERACTION_LOG_FILE), lineBreak + JSON.stringify(interaction) + "\n");
+  const line = lineBreak + JSON.stringify(interaction) + "\n";
+  if (appDataFolder !== undefined) {
+    const stateDir = await appBoardStateFolder(boardFolder, appDataFolder);
+    await mkdir(stateDir, { recursive: true, mode: 0o700 });
+    const hasPrivate = await hasAppStateFile(boardFolder, INTERACTION_LOG_FILE, appDataFolder);
+    if (!hasPrivate && logText !== "") {
+      await writeConfinedFile(stateDir, [], INTERACTION_LOG_FILE, logText + line, 0o600);
+    } else {
+      await appendConfinedLine(stateDir, INTERACTION_LOG_FILE, line, 0o600);
+    }
+    // Mirror safely into the board folder for agents without ever following a planted symlink.
+    await appendConfinedLine(boardFolder, INTERACTION_LOG_FILE, line, 0o644).catch(async () => {
+      await writeConfinedFile(boardFolder, [], INTERACTION_LOG_FILE, logText + line).catch((error: unknown) => {
+        console.warn(`Updating board mirror ${INTERACTION_LOG_FILE} in "${boardFolder}" failed:`, error);
+      });
+    });
+    return;
+  }
+  await appendConfinedLine(boardFolder, INTERACTION_LOG_FILE, line, 0o644);
 }
 
 /**
@@ -2046,9 +2486,11 @@ function isCardIdList(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((cardId) => typeof cardId === "string");
 }
 
-/** Reads the board file, or returns undefined when it is not a JSON object with a name and a creation time. */
+/** Reads the board file safely, or returns undefined when it is not a JSON object with a name and a creation time. */
 async function readBoardFile(boardFolder: string): Promise<BoardFile | undefined> {
-  const board = parseJson(await readFile(path.join(boardFolder, BOARD_FILE), "utf8"));
+  const text = await readConfinedTextFile(boardFolder, [BOARD_FILE], MAX_SMALL_METADATA_BYTES);
+  if (text === undefined) return undefined;
+  const board = parseJson(text);
   if (typeof board !== "object" || board === null || !("name" in board) || !("createdAt" in board)) return undefined;
   if (typeof board.name !== "string" || typeof board.createdAt !== "string") return undefined;
   return { name: board.name, createdAt: board.createdAt };
@@ -2060,15 +2502,6 @@ function parseJson(text: string): unknown {
     return JSON.parse(text);
   } catch (error) {
     if (error instanceof SyntaxError) return undefined;
-    throw error;
-  }
-}
-
-async function readTextFile(filePath: string): Promise<string | undefined> {
-  try {
-    return await readFile(filePath, "utf8");
-  } catch (error) {
-    if (isMissingFileError(error)) return undefined;
     throw error;
   }
 }

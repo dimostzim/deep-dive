@@ -8,12 +8,21 @@
 
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, existsSync, realpathSync, statSync } from "node:fs";
 import { access, chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import {
+  killGroup,
+  killSnapshot,
+  snapshotProcessTree,
+  sweepAndKillProcessTree,
+  terminateProcessTree,
+  type ProcessTreeSnapshot,
+} from "../agent-programs/agent-process.ts";
 import { readCardRecordFields } from "../shared/card-record.ts";
-import { makeRealFolder, verifyConfinedPath, writeFileWhole } from "./board-store.ts";
+import { ensureConfinedFolder, makeRealFolder, verifyConfinedPath, writeConfinedFile } from "./board-store.ts";
 import { createFigureStylePythonModule, FIGURE_STYLE_LIB_FOLDER, FIGURE_STYLE_MODULE } from "./figure-style.ts";
 import { bwrapInstallHint, findSystemCommand, mergeProgramPath, uvInstallHint } from "./platform.ts";
 
@@ -38,19 +47,44 @@ const LOWEST_UV_VERSION = [0, 8, 0];
 /** A package name as Python packaging writes it, in lower case: nothing that uv could read as an option, a file or an address. */
 const PACKAGE_NAME_PATTERN = /^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$/;
 const PACKAGE_VERSION_PATTERN = /^[a-z0-9][a-z0-9.!+_-]*$/i;
+/** Sensitive credential folders under the user's home folder hidden from sandboxed analysis runs. */
+const LINUX_SENSITIVE_HOME_DIRS = [".ssh", ".aws", ".gnupg", ".config/gh", ".codex", ".claude", ".gemini"] as const;
+const MACOS_SENSITIVE_HOME_DIRS = [...LINUX_SENSITIVE_HOME_DIRS, "Library/Keychains"] as const;
+/** Non-abortable signal used for lease cleanup so releasing an active guard always runs to completion. */
+const NEVER_ABORT_SIGNAL = new AbortController().signal;
+
 /** Lets a command write only into the board folder, the package cache folder and devices such as /dev/null; it does not stop other actions. */
 export const WRITE_SANDBOX_PROFILE = `(version 1)
 (allow default)
 (deny file-write* (require-not (require-any (subpath (param "BOARD")) (subpath (param "CACHE")) (subpath "/dev"))))`;
 
 /**
- * Write boundary plus OS-backed process-group confinement for background analysis scripts on macOS:
- * denies macOS SYS_setpgid (82) and SYS_setsid (147) so normal child processes stay in the
- * analysis's process group and are reaped on exit, Stop, or shutdown, while keeping posix_spawn
- * allowed so os.system and runtime C compilation (e.g. PyMC, Stan, make) work normally.
+ * Write boundary plus OS-backed process-group, LaunchServices/AppleEvents/XPC, loopback-network, and
+ * launchd ssh-agent socket confinement for background analysis scripts on macOS:
+ * - Denies SYS_setpgid (82) and SYS_setsid (147) so normal child processes stay in the analysis's process group
+ *   while keeping posix_spawn allowed for os.system and runtime C compilation.
+ * - Denies lsopen, appleevent-send, and LaunchServices/Dock/pasteboard/distributed-notification Mach services so
+ *   sandboxed code cannot build an .app bundle and launch it via /usr/bin/open to escape the sandbox.
+ * - Denies loopback network connections ((remote ip "localhost:*") matches both IPv4 127.0.0.0/8 and IPv6 ::1 in
+ *   macOS Seatbelt; numeric IPs are rejected by Seatbelt's SBPL compiler) so analyses cannot hit Deep Dive's local API.
+ * - Denies outbound connections to launchd's ssh-agent listener sockets under /private/tmp/com.apple.launchd.*.
+ * Per-invocation credential-folder read denials and SSH_AUTH_SOCK denials are appended dynamically in
+ * `buildSandboxedCommand` after checking that none overlap board/cache/python/uv paths.
  */
 export const ANALYSIS_SANDBOX_PROFILE = `${WRITE_SANDBOX_PROFILE}
-(deny syscall-unix (syscall-number 82 147))`;
+(deny syscall-unix (syscall-number 82 147))
+(deny lsopen)
+(deny appleevent-send)
+(deny mach-lookup
+  (global-name "com.apple.coreservices.launchservicesd")
+  (global-name-prefix "com.apple.coreservices.launchservices")
+  (global-name-prefix "com.apple.lsd.")
+  (global-name-prefix "com.apple.dock.")
+  (global-name "com.apple.distributed_notifications@Uv3")
+  (global-name "com.apple.distributed_notifications@1v3")
+  (global-name "com.apple.pasteboard.1"))
+(deny network-outbound (remote ip "localhost:*"))
+(deny network-outbound (regex #"^/private/tmp/com\\.apple\\.launchd\\."))`;
 
 export type SandboxKind = "write" | "analysis";
 
@@ -60,12 +94,69 @@ export interface SandboxedCommand {
   isBubblewrap: boolean;
 }
 
+export interface BuildSandboxedCommandOptions {
+  platform?: NodeJS.Platform;
+  bwrapPath?: string | null;
+  homeDir?: string;
+  pythonsFolder?: string;
+  uvPath?: string;
+  tmpDir?: string;
+  sshAuthSock?: string | null;
+}
+
 export class SandboxUnavailableError extends Error {}
+
+function tryRealpathSync(target: string): string {
+  try {
+    return realpathSync(target);
+  } catch {
+    return path.resolve(target);
+  }
+}
+
+function isSameOrInside(child: string, parent: string): boolean {
+  const relative = path.relative(parent, child);
+  return relative === "" || (relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative));
+}
+
+function pathsOverlap(a: string, b: string): boolean {
+  return isSameOrInside(a, b) || isSameOrInside(b, a);
+}
+
+function expandPathVariants(rawPaths: readonly (string | undefined)[]): string[] {
+  const expanded = new Set<string>();
+  for (const raw of rawPaths) {
+    if (raw === undefined) continue;
+    const trimmed = raw.trim();
+    if (trimmed === "" || !path.isAbsolute(trimmed)) continue;
+    expanded.add(path.resolve(trimmed));
+    if (existsSync(trimmed)) expanded.add(tryRealpathSync(trimmed));
+  }
+  return [...expanded];
+}
+
+function overlapsAny(candidate: string, protectedPaths: readonly string[]): boolean {
+  return protectedPaths.some((protectedPath) => pathsOverlap(candidate, protectedPath));
+}
+
+function isUnderTmpOrRun(target: string): boolean {
+  return isSameOrInside(target, "/tmp") || isSameOrInside(target, "/run");
+}
+
+function tryExistingRealDir(target: string): string | undefined {
+  try {
+    const resolved = realpathSync(target);
+    return statSync(resolved).isDirectory() ? resolved : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * Wraps `command` and `args` in an OS-backed write sandbox confining writes to `realBoardFolder`,
  * `realCacheFolder` (when given), and `/dev`: macOS `/usr/bin/sandbox-exec`, or Linux `bwrap`
- * (bubblewrap) with read-only root `/`, writable bind mounts for the board and cache folders,
+ * (bubblewrap) with read-only root `/`, isolated `/run`, `/tmp`, and IPC (`--tmpfs /run --tmpfs /tmp --unshare-ipc`),
+ * hidden credential folders under `$HOME`, writable bind mounts for the board and cache folders,
  * and a dedicated PID namespace (`--unshare-pid --die-with-parent`) so all descendants are reaped
  * on exit, Stop, or shutdown. Refuses with `SandboxUnavailableError` rather than running unsandboxed.
  */
@@ -75,23 +166,63 @@ export function buildSandboxedCommand(
   realCacheFolder: string | undefined,
   command: string,
   args: string[],
-  options: { platform?: NodeJS.Platform; bwrapPath?: string | null } = {},
+  options: BuildSandboxedCommandOptions = {},
 ): SandboxedCommand {
   const platform = options.platform ?? process.platform;
+  const homeDir = options.homeDir ?? homedir();
+  const realHomeDir = existsSync(homeDir) ? tryRealpathSync(homeDir) : path.resolve(homeDir);
+  const protectedPaths = expandPathVariants([
+    realBoardFolder,
+    realCacheFolder,
+    options.pythonsFolder,
+    options.uvPath,
+    options.tmpDir,
+  ]);
+
   if (platform === "darwin") {
-    const profile = kind === "analysis" ? ANALYSIS_SANDBOX_PROFILE : WRITE_SANDBOX_PROFILE;
+    let profile = kind === "analysis" ? ANALYSIS_SANDBOX_PROFILE : WRITE_SANDBOX_PROFILE;
+    const params: string[] = [
+      "-D",
+      `BOARD=${realBoardFolder}`,
+      "-D",
+      `CACHE=${realCacheFolder ?? realBoardFolder}`,
+    ];
+    if (kind === "analysis") {
+      params.push("-D", `HOME_DIR=${realHomeDir}`);
+      const deniedReadPaths = new Set<string>();
+      for (const rel of MACOS_SENSITIVE_HOME_DIRS) {
+        const candidates = new Set<string>([path.join(homeDir, rel), path.join(realHomeDir, rel)]);
+        for (const candidate of [...candidates]) {
+          if (existsSync(candidate)) candidates.add(tryRealpathSync(candidate));
+        }
+        for (const candidate of candidates) {
+          const normalized = path.resolve(candidate);
+          if (normalized === "/" || normalized === path.resolve(homeDir) || normalized === realHomeDir) continue;
+          if (overlapsAny(normalized, protectedPaths)) continue;
+          deniedReadPaths.add(normalized);
+        }
+      }
+      let credIndex = 0;
+      for (const credPath of deniedReadPaths) {
+        const paramName = `CRED_${credIndex++}`;
+        params.push("-D", `${paramName}=${credPath}`);
+        profile += `\n(deny file-read* (subpath (param "${paramName}")))`;
+      }
+      const rawSshSock = options.sshAuthSock === undefined ? process.env.SSH_AUTH_SOCK : options.sshAuthSock;
+      if (typeof rawSshSock === "string" && path.isAbsolute(rawSshSock.trim())) {
+        const sockVariants = expandPathVariants([rawSshSock]).filter((sockPath) => !overlapsAny(sockPath, protectedPaths));
+        let sockIndex = 0;
+        for (const sockPath of sockVariants) {
+          const paramName = `SSH_SOCK_${sockIndex++}`;
+          params.push("-D", `${paramName}=${sockPath}`);
+          profile += `\n(deny network-outbound (literal (param "${paramName}")))`;
+          profile += `\n(deny file-read* (literal (param "${paramName}")))`;
+        }
+      }
+    }
     return {
       command: "/usr/bin/sandbox-exec",
-      args: [
-        "-p",
-        profile,
-        "-D",
-        `BOARD=${realBoardFolder}`,
-        "-D",
-        `CACHE=${realCacheFolder ?? realBoardFolder}`,
-        command,
-        ...args,
-      ],
+      args: ["-p", profile, ...params, command, ...args],
       isBubblewrap: false,
     };
   }
@@ -105,7 +236,7 @@ export function buildSandboxedCommand(
         `The Linux write sandbox requires bubblewrap (bwrap), which was not found. ${bwrapInstallHint()}`,
       );
     }
-    const bwrapArgs = [
+    const bwrapArgs: string[] = [
       "--ro-bind",
       "/",
       "/",
@@ -113,10 +244,97 @@ export function buildSandboxedCommand(
       "/dev",
       "--proc",
       "/proc",
-      "--bind",
-      realBoardFolder,
-      realBoardFolder,
-      ...(realCacheFolder !== undefined && realCacheFolder !== realBoardFolder ? ["--bind", realCacheFolder, realCacheFolder] : []),
+      "--tmpfs",
+      "/run",
+      "--tmpfs",
+      "/tmp",
+      "--unshare-ipc",
+    ];
+
+    // Preserve DNS resolution on systemd-resolved Linux hosts where /etc/resolv.conf symlinks into /run/systemd/resolve/,
+    // without exposing /run/user/$UID or any systemd/D-Bus sockets.
+    if (platform === process.platform) {
+      try {
+        const resolvedResolv = realpathSync("/etc/resolv.conf");
+        if (
+          isSameOrInside(resolvedResolv, "/run") &&
+          !isSameOrInside(resolvedResolv, "/run/user") &&
+          statSync(resolvedResolv).isFile()
+        ) {
+          bwrapArgs.push("--ro-bind", resolvedResolv, resolvedResolv);
+        }
+      } catch {
+        // /etc/resolv.conf is absent or does not live under /run.
+      }
+    }
+
+    // Re-expose read-only runtime inputs that live under /tmp or /run (shadowed by --tmpfs /tmp / --tmpfs /run).
+    const roMounts = new Set<string>();
+    const writableTargets = expandPathVariants([realBoardFolder, realCacheFolder]);
+    const maybeAddRoMount = (target: string) => {
+      const normalized = path.resolve(target);
+      if (normalized === "/tmp" || normalized === "/run" || !isUnderTmpOrRun(normalized)) return;
+      if (overlapsAny(normalized, writableTargets)) return;
+      roMounts.add(normalized);
+    };
+    if (options.pythonsFolder !== undefined && options.pythonsFolder.trim() !== "") {
+      for (const variant of expandPathVariants([options.pythonsFolder])) {
+        maybeAddRoMount(variant);
+      }
+    }
+    if (options.uvPath !== undefined && options.uvPath.trim() !== "") {
+      for (const variant of expandPathVariants([options.uvPath])) {
+        const parent = path.dirname(variant);
+        if (parent !== "/tmp" && parent !== "/run" && isUnderTmpOrRun(parent) && !overlapsAny(parent, writableTargets)) {
+          maybeAddRoMount(parent);
+        } else {
+          maybeAddRoMount(variant);
+        }
+      }
+    }
+    for (const roPath of roMounts) {
+      bwrapArgs.push("--ro-bind", roPath, roPath);
+    }
+
+    bwrapArgs.push("--bind", realBoardFolder, realBoardFolder);
+    if (realCacheFolder !== undefined && realCacheFolder !== realBoardFolder) {
+      bwrapArgs.push("--bind", realCacheFolder, realCacheFolder);
+    }
+    if (options.tmpDir !== undefined && options.tmpDir.trim() !== "") {
+      const realTmp = existsSync(options.tmpDir) ? tryRealpathSync(options.tmpDir) : path.resolve(options.tmpDir);
+      if (
+        realTmp !== "/tmp" &&
+        realTmp !== "/run" &&
+        isUnderTmpOrRun(realTmp) &&
+        !isSameOrInside(realTmp, realBoardFolder) &&
+        (realCacheFolder === undefined || !isSameOrInside(realTmp, realCacheFolder))
+      ) {
+        bwrapArgs.push("--bind", realTmp, realTmp);
+      }
+    }
+
+    // Hide existing sensitive credential folders under $HOME with empty tmpfs mounts unless they overlap runtime paths.
+    const hiddenCredDirs = new Set<string>();
+    for (const rel of LINUX_SENSITIVE_HOME_DIRS) {
+      const credPath = path.join(homeDir, rel);
+      const realCredDir = tryExistingRealDir(credPath);
+      if (realCredDir === undefined) continue;
+      if (realCredDir === "/" || realCredDir === path.resolve(homeDir) || realCredDir === realHomeDir) continue;
+      if (overlapsAny(path.resolve(credPath), protectedPaths) || overlapsAny(realCredDir, protectedPaths)) continue;
+      hiddenCredDirs.add(realCredDir);
+    }
+    for (const credDir of hiddenCredDirs) {
+      bwrapArgs.push("--tmpfs", credDir, "--remount-ro", credDir);
+    }
+
+    // Remount the private /run and /tmp tmpfs mountpoints read-only after child bind mounts are in place
+    // (--remount-ro is non-recursive, so realBoardFolder/realCacheFolder/tmpDir remain writable while
+    // /tmp, /run, and any intermediate parent directories created inside them stay strictly read-only).
+    bwrapArgs.push(
+      "--remount-ro",
+      "/run",
+      "--remount-ro",
+      "/tmp",
       "--unshare-pid",
       "--die-with-parent",
       "--chdir",
@@ -124,7 +342,7 @@ export function buildSandboxedCommand(
       "--",
       command,
       ...args,
-    ];
+    );
     return { command: bwrap, args: bwrapArgs, isBubblewrap: true };
   }
   throw new SandboxUnavailableError(`No OS-backed write sandbox is available on ${platform}.`);
@@ -213,7 +431,10 @@ export async function findUv(folders: string[]): Promise<string | undefined> {
 
 /** Says whether `uv --version` names the lowest version the app needs or a newer one. */
 async function isNewEnough(uv: string): Promise<boolean> {
-  const printed = await promisify(execFile)(uv, ["--version"], { timeout: 10_000 }).catch(() => undefined);
+  const printed = await promisify(execFile)(uv, ["--version"], {
+    timeout: 10_000,
+    env: sanitizePythonCommandEnv(process.env),
+  }).catch(() => undefined);
   const version = /^uv (\d+)\.(\d+)\.(\d+)/.exec(printed?.stdout ?? "")?.slice(1).map(Number);
   if (version === undefined) return false;
   const differing = version.findIndex((part, index) => part !== LOWEST_UV_VERSION[index]);
@@ -341,23 +562,54 @@ export async function writeBoardCommands(boardFolder: string, uv: string, dataFo
   await mkdir(dataFolder, { recursive: true });
   const packageCacheFolder = await makeRealFolder(dataFolder, PACKAGE_CACHE_FOLDER_NAME);
   const pythonsFolder = await makeRealFolder(dataFolder, PYTHONS_FOLDER_NAME);
-  const pythonFolder = await makeRealFolder(boardFolder, PYTHON_FOLDER);
-  const libFolder = await makeRealFolder(pythonFolder, FIGURE_STYLE_LIB_FOLDER);
+  const pythonFolder = await ensureConfinedFolder(boardFolder, [PYTHON_FOLDER]);
+  await ensureConfinedFolder(boardFolder, [PYTHON_FOLDER, FIGURE_STYLE_LIB_FOLDER]);
   const activeGuardFile = activeAnalysisGuardPath(await realpath(pythonsFolder), await realpath(boardFolder));
   const linkMode = (await supportsFileCloning(packageCacheFolder, pythonFolder)) ? "clone" : "copy";
-  await writeFileWhole(path.join(boardFolder, UV_COMMAND), createUvCommandScript(uv, packageCacheFolder, pythonsFolder, activeGuardFile, linkMode), 0o755);
-  await writeFileWhole(path.join(boardFolder, PYTHON_COMMAND), createPythonCommandScript(), 0o755);
-  await writeFileWhole(path.join(libFolder, `${FIGURE_STYLE_MODULE}.py`), createFigureStylePythonModule());
+  await writeConfinedFile(
+    boardFolder,
+    [PYTHON_FOLDER],
+    "uv",
+    createUvCommandScript(uv, packageCacheFolder, pythonsFolder, activeGuardFile, linkMode),
+    0o755,
+  );
+  await writeConfinedFile(boardFolder, [PYTHON_FOLDER], "python", createPythonCommandScript(), 0o755);
+  await writeConfinedFile(
+    boardFolder,
+    [PYTHON_FOLDER, FIGURE_STYLE_LIB_FOLDER],
+    `${FIGURE_STYLE_MODULE}.py`,
+    createFigureStylePythonModule(),
+    0o644,
+  );
+}
+
+/** Stable filename for the per-board guard file under `<dataFolder>/python/.active-analyses`. */
+function activeAnalysisGuardKey(realBoardFolder: string): string {
+  return createHash("sha256").update(realBoardFolder).digest("hex");
 }
 
 /** Path of the app-owned, read-only guard file indicating that at least one background analysis is using this board's python/env. */
 function activeAnalysisGuardPath(realPythonsFolder: string, realBoardFolder: string): string {
-  const key = createHash("sha256").update(realBoardFolder).digest("hex");
-  return path.join(realPythonsFolder, ACTIVE_ANALYSES_GUARD_FOLDER, key);
+  return path.join(realPythonsFolder, ACTIVE_ANALYSES_GUARD_FOLDER, activeAnalysisGuardKey(realBoardFolder));
 }
 
 /** The variables that a command of the app keeps from the shell that started it: the PATH, the language and the proxy settings. */
 const KEPT_VARIABLE_PATTERN = /^(PATH|LANG|LC_.*|TERM|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|http_proxy|https_proxy|all_proxy|no_proxy|SSL_CERT_FILE|SSL_CERT_DIR)$/;
+
+/** Allowlist of safe runtime, locale, Python, uv, and proxy variables forwarded when spawning board `python/python` or `python/uv`. */
+const SANITIZED_PYTHON_ENV_PATTERN =
+  /^(PATH|HOME|USER|LOGNAME|TMPDIR|LANG|LC_.*|TERM|TZ|UV_.*|VIRTUAL_ENV|PYTHON.*|MPLCONFIGDIR|XDG_CACHE_HOME|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|http_proxy|https_proxy|all_proxy|no_proxy|SSL_CERT_FILE|SSL_CERT_DIR|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE|NODE_EXTRA_CA_CERTS)$/;
+
+/** Constructs a minimal allowlisted environment for spawning board `python/python` and `python/uv`, stripping secrets and agent sockets. */
+export function sanitizePythonCommandEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const sanitized: NodeJS.ProcessEnv = {};
+  for (const [name, value] of Object.entries(baseEnv)) {
+    if (value !== undefined && SANITIZED_PYTHON_ENV_PATTERN.test(name)) {
+      sanitized[name] = value;
+    }
+  }
+  return sanitized;
+}
 
 /**
  * The start of both commands: finds its own folder, refuses to run when the environment or the temporary
@@ -526,6 +778,8 @@ export class BoardPythonManager {
   private readonly boardEnvLocks = new Map<string, Promise<void>>();
   /** Reference count of active background analysis leases per resolved board folder, backing the read-only guard file. */
   private readonly activeEnvLeases = new Map<string, number>();
+  /** Last resolved `uv` path written into board commands, so Linux `bwrap` keeps it mounted read-only if it lives under `/tmp`. */
+  private lastUvPath: string | undefined;
 
   constructor(uvSetup: UvSetup) {
     this.uvSetup = uvSetup;
@@ -624,6 +878,7 @@ export class BoardPythonManager {
    * short per-board command lock so concurrent runs never wait for an analysis's slow `uv pip install`.
    */
   async writeCommands(boardFolder: string, uv: string, signal: AbortSignal): Promise<void> {
+    this.lastUvPath = uv;
     await this.withKeyedLock(this.boardCommandLocks, boardFolder, signal, () => writeBoardCommands(boardFolder, uv, this.uvSetup.dataFolder));
   }
 
@@ -662,15 +917,24 @@ export class BoardPythonManager {
     return this.withKeyedLock(this.boardEnvLocks, boardFolder, signal, async () => {
       const realBoardFolder = await realpath(boardFolder);
       const realCacheFolder = await realpath(this.packageCacheFolder);
+      const realPythonsFolder = await realpath(this.pythonsFolder).catch(() => this.pythonsFolder);
       const uvCommand = path.join(realBoardFolder, UV_COMMAND);
+      const sandboxOpts: BuildSandboxedCommandOptions = { pythonsFolder: realPythonsFolder, uvPath: uv };
       const hasEnv = (await lstat(path.join(realBoardFolder, PYTHON_ENVIRONMENT, "pyvenv.cfg")).catch(() => undefined)) !== undefined;
       if (!hasEnv) {
-        const cmd = buildSandboxedCommand("write", realBoardFolder, realCacheFolder, uvCommand, ["venv"]);
+        const cmd = buildSandboxedCommand("write", realBoardFolder, realCacheFolder, uvCommand, ["venv"], sandboxOpts);
         await runCommandWithAbort(cmd.command, cmd.args, realBoardFolder, signal, { isBubblewrap: cmd.isBubblewrap });
       }
       if (packages.length > 0) {
         try {
-          const cmd = buildSandboxedCommand("write", realBoardFolder, realCacheFolder, uvCommand, ["pip", "install", "--quiet", "--", ...packages]);
+          const cmd = buildSandboxedCommand(
+            "write",
+            realBoardFolder,
+            realCacheFolder,
+            uvCommand,
+            ["pip", "install", "--quiet", "--", ...packages],
+            sandboxOpts,
+          );
           await runCommandWithAbort(cmd.command, cmd.args, realBoardFolder, signal, { isBubblewrap: cmd.isBubblewrap });
         } catch (error) {
           if (!signal.aborted && (this.activeEnvLeases.get(realBoardFolder) ?? 0) > 0) {
@@ -694,6 +958,13 @@ export class BoardPythonManager {
     if (signal.aborted) throw abortError(signal);
     const realBoardFolder = await realpath(boardFolder);
     const realCacheFolder = await realpath(this.packageCacheFolder);
+    const realPythonsFolder = await realpath(this.pythonsFolder).catch(() => this.pythonsFolder);
+    const uvCommand = path.join(realBoardFolder, UV_COMMAND);
+    const uvPath = this.lastUvPath ?? (await readUvPathFromCommandScript(uvCommand));
+    const sandboxOpts: BuildSandboxedCommandOptions = {
+      pythonsFolder: realPythonsFolder,
+      ...(uvPath !== undefined ? { uvPath } : {}),
+    };
     let pythonVersion = await readPyvenvPythonVersion(realBoardFolder);
     if (pythonVersion === undefined) {
       const versionCmd = buildSandboxedCommand(
@@ -702,6 +973,7 @@ export class BoardPythonManager {
         realCacheFolder,
         path.join(realBoardFolder, PYTHON_COMMAND),
         ["-c", "import platform; print(platform.python_version())"],
+        sandboxOpts,
       );
       const versionOutput = await runCommandWithAbort(versionCmd.command, versionCmd.args, realBoardFolder, signal, {
         captureStdoutChars: 128,
@@ -719,8 +991,9 @@ export class BoardPythonManager {
       "write",
       realBoardFolder,
       realCacheFolder,
-      path.join(realBoardFolder, UV_COMMAND),
+      uvCommand,
       ["pip", "list", "--format", "json"],
+      sandboxOpts,
     );
     const listOutput = await runCommandWithAbort(listCmd.command, listCmd.args, realBoardFolder, signal, {
       captureStdoutChars: MAX_ANALYSIS_STDOUT_CHARS,
@@ -763,7 +1036,15 @@ export class BoardPythonManager {
     if (signal.aborted) throw abortError(signal);
     const realBoardFolder = await realpath(boardFolder);
     const realCacheFolder = await realpath(this.packageCacheFolder);
-    const cmd = buildSandboxedCommand("analysis", realBoardFolder, realCacheFolder, path.join(realBoardFolder, PYTHON_COMMAND), [scriptRelativePath]);
+    const realPythonsFolder = await realpath(this.pythonsFolder).catch(() => this.pythonsFolder);
+    const cmd = buildSandboxedCommand(
+      "analysis",
+      realBoardFolder,
+      realCacheFolder,
+      path.join(realBoardFolder, PYTHON_COMMAND),
+      [scriptRelativePath],
+      { pythonsFolder: realPythonsFolder, ...(this.lastUvPath !== undefined ? { uvPath: this.lastUvPath } : {}) },
+    );
     return runCommandWithAbort(cmd.command, cmd.args, realBoardFolder, signal, {
       captureStdoutChars: MAX_ANALYSIS_STDOUT_CHARS,
       captureStderrChars: MAX_ANALYSIS_STDERR_CHARS,
@@ -774,32 +1055,34 @@ export class BoardPythonManager {
 
   private async acquireAnalysisEnvLease(realBoardFolder: string): Promise<() => Promise<void>> {
     const realPythonsFolder = await realpath(await makeRealFolder(this.uvSetup.dataFolder, PYTHONS_FOLDER_NAME));
-    const guardDir = await makeRealFolder(realPythonsFolder, ACTIVE_ANALYSES_GUARD_FOLDER);
+    await makeRealFolder(realPythonsFolder, ACTIVE_ANALYSES_GUARD_FOLDER);
+    const guardKey = activeAnalysisGuardKey(realBoardFolder);
     const guardFile = activeAnalysisGuardPath(realPythonsFolder, realBoardFolder);
-    const nextCount = (this.activeEnvLeases.get(realBoardFolder) ?? 0) + 1;
-    this.activeEnvLeases.set(realBoardFolder, nextCount);
-    if (nextCount === 1) {
-      await mkdir(guardDir, { recursive: true });
-      await writeFileWhole(guardFile, `${process.pid}\n`);
+    const currentCount = this.activeEnvLeases.get(realBoardFolder) ?? 0;
+    if (currentCount === 0) {
+      await writeConfinedFile(realPythonsFolder, [ACTIVE_ANALYSES_GUARD_FOLDER], guardKey, `${process.pid}\n`, 0o644);
     }
-    let released = false;
-    return async () => {
-      if (released) return;
-      released = true;
-      const remaining = (this.activeEnvLeases.get(realBoardFolder) ?? 1) - 1;
-      if (remaining <= 0) {
-        this.activeEnvLeases.delete(realBoardFolder);
-        await rm(guardFile, { force: true }).catch(() => {});
-      } else {
-        this.activeEnvLeases.set(realBoardFolder, remaining);
-      }
+    // Increment only after writing the guard file succeeds so a write failure never leaks a phantom lease.
+    this.activeEnvLeases.set(realBoardFolder, currentCount + 1);
+    let releasePromise: Promise<void> | undefined;
+    return () => {
+      releasePromise ??= this.withKeyedLock(this.boardEnvLocks, realBoardFolder, NEVER_ABORT_SIGNAL, async () => {
+        const remaining = (this.activeEnvLeases.get(realBoardFolder) ?? 1) - 1;
+        if (remaining <= 0) {
+          this.activeEnvLeases.delete(realBoardFolder);
+          await rm(guardFile, { force: true }).catch(() => {});
+        } else {
+          this.activeEnvLeases.set(realBoardFolder, remaining);
+        }
+      });
+      return releasePromise;
     };
   }
 
   /** Serializes operations on one board key in `lockMap` while allowing waiting callers to abort immediately. */
   private async withKeyedLock<T>(lockMap: Map<string, Promise<void>>, boardFolder: string, signal: AbortSignal, action: () => Promise<T>): Promise<T> {
     if (signal.aborted) throw abortError(signal);
-    const key = path.resolve(boardFolder);
+    const key = tryRealpathSync(boardFolder);
     const previous = lockMap.get(key) ?? Promise.resolve();
     let release!: () => void;
     const current = new Promise<void>((resolve) => (release = resolve));
@@ -844,9 +1127,15 @@ export async function trimPythonEnvironment(
   onStart?.();
   const realBoardFolder = await realpath(boardFolder);
   const realCacheFolder = await realpath(path.join(dataFolder, PACKAGE_CACHE_FOLDER_NAME));
+  const realPythonsFolder = await realpath(path.join(dataFolder, PYTHONS_FOLDER_NAME)).catch(() => undefined);
   const uvCommand = path.join(realBoardFolder, UV_COMMAND);
+  const uvPath = await readUvPathFromCommandScript(uvCommand);
+  const sandboxOpts: BuildSandboxedCommandOptions = {
+    ...(realPythonsFolder !== undefined ? { pythonsFolder: realPythonsFolder } : {}),
+    ...(uvPath !== undefined ? { uvPath } : {}),
+  };
   const runUv = (args: string[]) => {
-    const cmd = buildSandboxedCommand("write", realBoardFolder, realCacheFolder, uvCommand, args);
+    const cmd = buildSandboxedCommand("write", realBoardFolder, realCacheFolder, uvCommand, args, sandboxOpts);
     return runCommandWithAbort(cmd.command, cmd.args, realBoardFolder, signal, { isBubblewrap: cmd.isBubblewrap });
   };
   const versions = listRecordedVersions(records);
@@ -866,6 +1155,13 @@ export async function trimPythonEnvironment(
   }
   await runUv(["venv", "--clear"]);
   throw failure instanceof Error ? failure : new Error(String(failure));
+}
+
+async function readUvPathFromCommandScript(uvCommandPath: string): Promise<string | undefined> {
+  const script = await readFile(uvCommandPath, "utf8").catch(() => undefined);
+  if (script === undefined) return undefined;
+  const match = /^uv='((?:[^']|'\\'')*)'$/m.exec(script);
+  return match?.[1]?.replaceAll("'\\''", "'");
 }
 
 function abortError(signal: AbortSignal): unknown {
@@ -891,13 +1187,15 @@ interface CommandRunOptions {
   captureStderrChars?: number;
   singleLineError?: boolean;
   isBubblewrap?: boolean;
+  env?: NodeJS.ProcessEnv;
 }
 
 const BWRAP_NAMESPACE_ERROR = /^bwrap:\s+.*(?:namespace|uid map|Can't mount proc)/im;
 
 /**
- * Runs a command in its own process group so that aborting `signal` or normal exit terminates every
- * process in the group and waits until the group is reaped, resolving or rejecting only once no child remains.
+ * Runs a command in its own process group with a minimal allowlisted environment so that aborting `signal`
+ * or normal exit terminates every process in the group, OS session, and descendant tree (including children
+ * spawned with `posix_spawn(setsid=True)`) using the shared `agent-process.ts` teardown and post-kill sweep.
  */
 function runCommandWithAbort(
   command: string,
@@ -910,8 +1208,14 @@ function runCommandWithAbort(
   const captureStdout = options.captureStdoutChars !== undefined && options.captureStdoutChars > 0;
   const maxStdoutChars = options.captureStdoutChars ?? 0;
   const maxStderrChars = options.captureStderrChars ?? MAX_ANALYSIS_STDERR_CHARS;
+  const env = options.env ?? sanitizePythonCommandEnv(process.env);
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { cwd, detached: true, stdio: ["ignore", captureStdout ? "pipe" : "ignore", "pipe"] });
+    const child = spawn(command, args, {
+      cwd,
+      detached: true,
+      env,
+      stdio: ["ignore", captureStdout ? "pipe" : "ignore", "pipe"],
+    });
     const groupPid = child.pid;
     let stdout = "";
     let stderr = "";
@@ -926,32 +1230,43 @@ function runCommandWithAbort(
       // Keep the tail of stderr so a Python traceback's final exception line is always preserved.
       stderr = (stderr + chunk).slice(-maxStderrChars);
     });
-    let killTimer: NodeJS.Timeout | undefined;
+    let hasExited = false;
+    let resolveExited!: () => void;
+    let resolveClosed!: () => void;
+    const exited = new Promise<void>((res) => (resolveExited = res));
+    const closed = new Promise<void>((res) => (resolveClosed = res));
     let pipeTimer: NodeJS.Timeout | undefined;
-    const killGroup = (sig: NodeJS.Signals) => {
-      if (groupPid === undefined) return;
-      try {
-        process.kill(-groupPid, sig);
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code !== "ESRCH" && code !== "EPERM") throw error;
-      }
-    };
+    let teardownPromise: Promise<void> | undefined;
+    let preExitSnapshot: ProcessTreeSnapshot = { pids: [], groupLeaders: [] };
+
     const onAbort = () => {
-      killGroup("SIGTERM");
-      killTimer ??= setTimeout(() => killGroup("SIGKILL"), ABORT_KILL_GRACE_MS);
-      killTimer.unref();
+      teardownPromise ??= terminateProcessTree(
+        command,
+        child,
+        () => hasExited,
+        exited,
+        closed,
+        ABORT_KILL_GRACE_MS,
+      ).catch(() => {
+        if (groupPid !== undefined) killGroup(groupPid, "SIGKILL");
+      });
     };
     const cleanup = () => {
       signal.removeEventListener("abort", onAbort);
-      clearTimeout(killTimer);
       clearTimeout(pipeTimer);
     };
     signal.addEventListener("abort", onAbort, { once: true });
     child.once("exit", () => {
-      clearTimeout(killTimer);
-      // Reap every remaining child in the process group on both normal exit and abort.
-      killGroup("SIGKILL");
+      hasExited = true;
+      resolveExited();
+      if (groupPid !== undefined && teardownPromise === undefined) {
+        try {
+          preExitSnapshot = snapshotProcessTree([groupPid], [groupPid]);
+          killSnapshot(groupPid, preExitSnapshot, true);
+        } catch {
+          killGroup(groupPid, "SIGKILL");
+        }
+      }
       pipeTimer = setTimeout(() => {
         child.stdout?.destroy();
         child.stderr!.destroy();
@@ -959,14 +1274,26 @@ function runCommandWithAbort(
       pipeTimer.unref();
     });
     child.once("error", (error) => {
+      hasExited = true;
+      resolveExited();
+      resolveClosed();
       cleanup();
       reject(signal.aborted ? abortError(signal) : error);
     });
     child.once("close", (code, exitSignal) => {
+      hasExited = true;
+      resolveExited();
+      resolveClosed();
       cleanup();
       const finish = async () => {
+        if (teardownPromise !== undefined) {
+          await teardownPromise;
+        } else if (groupPid !== undefined) {
+          await sweepAndKillProcessTree(groupPid, preExitSnapshot, { delayMs: 25 }).catch(() => {
+            killGroup(groupPid, "SIGKILL");
+          });
+        }
         if (groupPid !== undefined) {
-          killGroup("SIGKILL");
           await waitForGroupExit(groupPid, GROUP_REAP_TIMEOUT_MS);
         }
         if (signal.aborted) return reject(abortError(signal));

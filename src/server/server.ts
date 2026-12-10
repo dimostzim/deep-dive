@@ -1,11 +1,11 @@
 // The built-in local server. The window sends the user's actions here and reads boards from here;
 // the board folders hold all board state.
 
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { lstat, readFile, rm } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
-import { json, text } from "node:stream/consumers";
 import type { AgentProgram } from "../agent-programs/agent-program.ts";
 import {
   AGENT_PROGRAM_SETUP_ACTIONS,
@@ -76,14 +76,27 @@ export interface ServerOptions {
   onExportCreated?(exportFolder: string): void;
   /** Optional override for the per-board background analysis concurrency ceiling (defaults to MAX_CONCURRENT_ANALYSES). */
   maxConcurrentAnalyses?: number;
+  /** Whether authenticated `GET /` responses embed the API token in `<meta>` for standalone browsers (false in Electron, where preload supplies it). Defaults to true. */
+  embedTokenInHtml?: boolean;
   /** Where uv is found or put, and the data folder that holds the package cache folder, shared by all boards. */
   uvSetup: UvSetup;
 }
 
+export const API_TOKEN_HEADER = "X-Deep-Dive-Token";
+export const SESSION_COOKIE_NAME = "deep_dive_session";
+
 export interface RunningServer {
   url: string;
+  /** Authenticated browser launch URL (`/?token=...`) for standalone/browser sessions. */
+  launchUrl: string;
+  /** Per-launch secret token required on API requests; kept only in memory. */
+  token: string;
+  /** Convenience header map containing `{ [API_TOKEN_HEADER]: token }` for callers and tests. */
+  authHeaders: Record<string, string>;
   close(): Promise<void>;
 }
+
+const DEFAULT_MAX_JSON_BODY_BYTES = 1024 * 1024;
 
 const RENDERER_FILES: Record<string, { file: string; type: string }> = {
   "/app.js": { file: "app.js", type: "text/javascript; charset=utf-8" },
@@ -109,9 +122,37 @@ class RequestError extends Error {
 }
 
 export async function startServer(options: ServerOptions): Promise<RunningServer> {
+  // Per-launch cryptographic secret kept strictly in process memory so other local processes cannot drive the API.
+  const apiToken = randomBytes(32).toString("hex");
+  const apiTokenBuffer = Buffer.from(apiToken, "utf8");
+  const isValidToken = (candidate: string | undefined): boolean => {
+    if (candidate === undefined || candidate.length !== apiToken.length) return false;
+    const candidateBuffer = Buffer.from(candidate, "utf8");
+    return candidateBuffer.length === apiTokenBuffer.length && timingSafeEqual(candidateBuffer, apiTokenBuffer);
+  };
+  const readHeaderToken = (request: IncomingMessage): string | undefined => {
+    const raw = request.headers[API_TOKEN_HEADER.toLowerCase()];
+    return typeof raw === "string" ? raw : undefined;
+  };
+  const readCookieToken = (request: IncomingMessage): string | undefined => {
+    const cookieHeader = request.headers.cookie;
+    if (typeof cookieHeader !== "string" || cookieHeader === "") return undefined;
+    for (const part of cookieHeader.split(";")) {
+      const eq = part.indexOf("=");
+      if (eq === -1) continue;
+      if (part.slice(0, eq).trim() === SESSION_COOKIE_NAME) return part.slice(eq + 1).trim();
+    }
+    return undefined;
+  };
+  const sessionCookieHeader = `${SESSION_COOKIE_NAME}=${apiToken}; HttpOnly; SameSite=Strict; Path=/`;
+
   // A board that has no choice of its own, from before the picker, runs the first agent program with its default.
   const [firstAgentProgram] = options.agentPrograms;
-  const store = new BoardStore(options.boardsFolder, { agentProgram: firstAgentProgram!.name, ...firstAgentProgram!.defaultChoice });
+  const store = new BoardStore(
+    options.boardsFolder,
+    { agentProgram: firstAgentProgram!.name, ...firstAgentProgram!.defaultChoice },
+    options.uvSetup.dataFolder,
+  );
   const settings = new SettingsStore(options.settingsFile);
   await store.removeUnfinishedSourceCopies();
   const python = new BoardPythonManager(options.uvSetup);
@@ -158,10 +199,29 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     const parts = url.pathname.split("/").slice(1).map(decodePathPart);
 
     if (method === "GET" && url.pathname === "/") {
+      const queryToken = url.searchParams.get("token") ?? undefined;
+      const hasValidQuery = isValidToken(queryToken);
+      const hasValidHeader = isValidToken(readHeaderToken(request));
+      const hasValidCookie = isValidToken(readCookieToken(request));
+      if (!hasValidQuery && !hasValidHeader && !hasValidCookie) {
+        throw new RequestError(403, "Requests require the per-launch app token.");
+      }
       const page = await readFile(path.join(options.rendererFolder, "index.html"), "utf8");
       const { theme } = await settings.read();
-      response.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": APP_CONTENT_SECURITY_POLICY });
-      response.end(page.replace(THEME_PLACEHOLDER, theme));
+      let html = page.replace(THEME_PLACEHOLDER, theme);
+      if (options.embedTokenInHtml !== false) {
+        html = html.replace("</head>", `<meta name="deep-dive-api-token" content="${apiToken}">\n</head>`);
+      }
+      const headers: Record<string, string> = {
+        "Content-Type": "text/html; charset=utf-8",
+        "Content-Security-Policy": APP_CONTENT_SECURITY_POLICY,
+        "Cache-Control": "no-store",
+      };
+      if (hasValidQuery || hasValidHeader) {
+        headers["Set-Cookie"] = sessionCookieHeader;
+      }
+      response.writeHead(200, headers);
+      response.end(html);
       return;
     }
     const rendererFile = RENDERER_FILES[url.pathname];
@@ -199,9 +259,23 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     }
     if (parts[0] !== "api") throw new RequestError(404, "Not found.");
 
+    // Authenticate every /api request with the per-launch secret. SSE streams and card iframe HTML loads
+    // cannot send custom headers from standard browser APIs, so they accept the HttpOnly SameSite=Strict
+    // session cookie as well as the header; every JSON API read and every mutation strictly requires the header.
+    const isBrowserStreamOrFrame =
+      method === "GET" &&
+      (url.pathname === "/api/agent-programs/events" ||
+        (parts.length === 4 && parts[1] === "boards" && parts[3] === "events") ||
+        (parts.length === 6 && parts[1] === "agent-programs" && parts[3] === "setup" && parts[5] === "events") ||
+        (parts.length === 5 && parts[1] === "boards" && parts[3] === "cards"));
+    const headerAuthorized = isValidToken(readHeaderToken(request));
+    const cookieAuthorized = isBrowserStreamOrFrame && isValidToken(readCookieToken(request));
+    if (!headerAuthorized && !cookieAuthorized) {
+      throw new RequestError(403, "Requests require the per-launch app token.");
+    }
+
     if (url.pathname === "/api/settings" && method === "PUT") {
       await settings.writeTheme(await readJsonBody(request));
-      statusCache.invalidate();
       return sendJson(response, await settings.read());
     }
     if (url.pathname === "/api/agent-programs" && method === "GET") {
@@ -244,8 +318,11 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     if (section !== "boards" || boardId === undefined) throw new RequestError(404, "Not found.");
     // Custom panel added directly by the user (note, uploaded image/figure, or both).
     if (method === "POST" && parts.length === 4 && item === "cards") {
-      const cardRequest = parseCreateUserCardRequest(await readJsonBody(request, MAX_USER_CARD_BODY_BYTES));
-      await store.createUserCard(boardId, cardRequest);
+      const cardRequest = parseCreateUserCardRequest(
+        await readJsonBody(request, MAX_USER_CARD_BODY_BYTES, "The uploaded panel is too large (maximum image size is 20 MiB)."),
+      );
+      const createdCardId = await store.createUserCard(boardId, cardRequest);
+      runs.recordConcurrentUserCard(boardId, createdCardId);
       runs.events.emit(BOARD_CHANGED, boardId);
       return sendJson(response, await readBoard(boardId), 201);
     }
@@ -359,7 +436,11 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     // environment outside any board run, or stops a working/waiting analysis.
     if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "run") {
       if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
-      const { boardFolder, code, packages, durableState, title } = await store.readAnalysisSuggestion(boardId, cardId);
+      const { boardFolder, code, packages, durableState, title } = await store.readAnalysisSuggestion(
+        boardId,
+        cardId,
+        runs.readActiveAnalysisResultCardIds(boardId),
+      );
       if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
       analyses.startAnalysis(boardId, boardFolder, cardId, code, packages, durableState, title);
       return sendJson(response, await readBoard(boardId), 201);
@@ -476,7 +557,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     if (parts.length === 4 && item === "agent-program-choice" && method === "PUT") {
       const choice = parseAgentProgramChoice(await readJsonBody(request), options.agentPrograms);
       const boardFolder = await store.boardFolder(boardId);
-      const previousChoice = await readAgentProgramChoice(boardFolder, store.defaultAgentProgramChoice);
+      const previousChoice = await readAgentProgramChoice(boardFolder, store.defaultAgentProgramChoice, store.appDataFolder);
       await store.writeAgentProgramChoice(boardId, choice);
       if (
         previousChoice.agentProgram !== choice.agentProgram ||
@@ -647,6 +728,9 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
   let closing: Promise<void> | undefined;
   return {
     url: `${appOrigin}/`,
+    launchUrl: `${appOrigin}/?token=${apiToken}`,
+    token: apiToken,
+    authHeaders: { [API_TOKEN_HEADER]: apiToken },
     // A second close, as from a signal during the first, waits for the first.
     close: () => {
       closing ??= (async () => {
@@ -672,36 +756,35 @@ function decodePathPart(part: string): string {
   }
 }
 
-async function readJsonBody(request: IncomingMessage, maxBytes?: number): Promise<unknown> {
-  if (maxBytes === undefined) {
-    try {
-      return await json(request);
-    } catch (error) {
-      if (error instanceof SyntaxError) throw new RequestError(400, "The request body is not JSON.");
-      throw error;
-    }
-  }
+async function readRawBody(request: IncomingMessage, maxBytes: number, tooLargeMessage: string): Promise<string> {
   const declaredLength = Number(request.headers["content-length"]);
   if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
     request.resume();
-    throw new RequestError(413, "The uploaded panel is too large (maximum image size is 20 MiB).");
+    throw new RequestError(413, tooLargeMessage);
   }
   const chunks: Buffer[] = [];
   let totalBytes = 0;
-  let exceeded = false;
   for await (const chunk of request) {
     const buffer = typeof chunk === "string" ? Buffer.from(chunk) : (chunk as Buffer);
     totalBytes += buffer.length;
     if (totalBytes > maxBytes) {
-      exceeded = true;
       chunks.length = 0;
-      continue;
+      request.resume();
+      throw new RequestError(413, tooLargeMessage);
     }
-    if (!exceeded) chunks.push(buffer);
+    chunks.push(buffer);
   }
-  if (exceeded) throw new RequestError(413, "The uploaded panel is too large (maximum image size is 20 MiB).");
+  return Buffer.concat(chunks, totalBytes).toString("utf8");
+}
+
+async function readJsonBody(
+  request: IncomingMessage,
+  maxBytes = DEFAULT_MAX_JSON_BODY_BYTES,
+  tooLargeMessage = `The request body is too large (maximum size is ${Math.round(maxBytes / (1024 * 1024))} MiB).`,
+): Promise<unknown> {
+  const raw = await readRawBody(request, maxBytes, tooLargeMessage);
   try {
-    return JSON.parse(Buffer.concat(chunks, totalBytes).toString("utf8"));
+    return JSON.parse(raw);
   } catch (error) {
     if (error instanceof SyntaxError) throw new RequestError(400, "The request body is not JSON.");
     throw error;
@@ -745,8 +828,12 @@ function parseCreateUserCardRequest(body: unknown): CreateUserCardRequest {
   };
 }
 
-async function readOptionalJsonBody(request: IncomingMessage): Promise<unknown> {
-  const raw = await text(request);
+async function readOptionalJsonBody(request: IncomingMessage, maxBytes = DEFAULT_MAX_JSON_BODY_BYTES): Promise<unknown> {
+  const raw = await readRawBody(
+    request,
+    maxBytes,
+    `The request body is too large (maximum size is ${Math.round(maxBytes / (1024 * 1024))} MiB).`,
+  );
   if (raw.trim() === "") return {};
   try {
     return JSON.parse(raw);

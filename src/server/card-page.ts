@@ -3,6 +3,7 @@
 // the window to close the enlarged card on Escape, and keeps links from navigating the frame, and, in a
 // computed card, with the script of its figure.
 
+import { parse, type DefaultTreeAdapterTypes } from "parse5";
 import { CARD_CLOSE_MESSAGE, CARD_DRAG_MESSAGE, CARD_ENLARGED_MESSAGE, CARD_HEIGHT_MESSAGE, CARD_THEME_MESSAGE } from "../shared/api.ts";
 import { CARD_STYLE, LEGACY_CARD_STYLES, normaliseCssWhitespace } from "./figure-style.ts";
 
@@ -65,18 +66,74 @@ const CARD_BRIDGE_SCRIPT = `<script>(function () {
   }, true);
 })();</script>`;
 
-/** Replaces any recognized legacy CARD_STYLE block with the current CARD_STYLE so older saved cards receive updated row/enlarged rules. */
+function findChildElement(
+  parent: DefaultTreeAdapterTypes.ParentNode,
+  tagName: string,
+): DefaultTreeAdapterTypes.Element | undefined {
+  for (const child of parent.childNodes) {
+    if ("tagName" in child && child.tagName === tagName) return child;
+  }
+  return undefined;
+}
+
+function collectStyleElements(
+  root: DefaultTreeAdapterTypes.ParentNode,
+  found: DefaultTreeAdapterTypes.Element[] = [],
+): DefaultTreeAdapterTypes.Element[] {
+  for (const child of root.childNodes) {
+    if (!("tagName" in child)) continue;
+    if (child.tagName.toLowerCase() === "style") found.push(child);
+    collectStyleElements(child, found);
+  }
+  return found;
+}
+
+/** Replaces any recognized legacy CARD_STYLE block inside real <style> elements with the current CARD_STYLE. */
 function upgradeLegacyCardStyle(cardHtml: string): string {
-  return cardHtml.replace(/<style\b([^>]*)>([\s\S]*?)<\/style>/gi, (match, attrs: string, css: string) =>
-    LEGACY_CARD_STYLE_SET.has(normaliseCssWhitespace(css)) ? `<style${attrs}>${CARD_STYLE}</style>` : match,
+  const document = parse(cardHtml, { sourceCodeLocationInfo: true });
+  const spans: { start: number; end: number }[] = [];
+  for (const styleEl of collectStyleElements(document)) {
+    const startTag = styleEl.sourceCodeLocation?.startTag;
+    const endTag = styleEl.sourceCodeLocation?.endTag;
+    if (startTag === undefined || endTag === undefined) continue;
+    const css = cardHtml.slice(startTag.endOffset, endTag.startOffset);
+    if (LEGACY_CARD_STYLE_SET.has(normaliseCssWhitespace(css))) {
+      spans.push({ start: startTag.endOffset, end: endTag.startOffset });
+    }
+  }
+  if (spans.length === 0) return cardHtml;
+  spans.sort((a, b) => b.start - a.start);
+  let upgraded = cardHtml;
+  for (const span of spans) {
+    upgraded = upgraded.slice(0, span.start) + CARD_STYLE + upgraded.slice(span.end);
+  }
+  return upgraded;
+}
+
+function findBridgeInsertOffset(html: string): number {
+  const document = parse(html, { sourceCodeLocationInfo: true });
+  const htmlEl = findChildElement(document, "html");
+  const headEl = htmlEl === undefined ? undefined : findChildElement(htmlEl, "head");
+  const bodyEl = htmlEl === undefined ? undefined : findChildElement(htmlEl, "body");
+  const doctype = document.childNodes.find(
+    (node): node is DefaultTreeAdapterTypes.DocumentType => node.nodeName === "#documentType",
+  );
+  return (
+    headEl?.sourceCodeLocation?.startTag?.endOffset ??
+    htmlEl?.sourceCodeLocation?.startTag?.endOffset ??
+    bodyEl?.sourceCodeLocation?.startTag?.endOffset ??
+    doctype?.sourceCodeLocation?.endOffset ??
+    0
   );
 }
 
-/** Puts the bridge script first in the card's head, or after the doctype when the card has no head tag, and upgrades any recognized legacy CARD_STYLE block. */
+/**
+ * Puts the bridge script first in the card's real <head> (or after <html>, <body>, or <!doctype> when <head>
+ * is absent, else prepends outside any leading comment), and upgrades any recognized legacy CARD_STYLE block.
+ */
 export function addCardBridge(cardHtml: string): string {
   const upgraded = upgradeLegacyCardStyle(cardHtml);
-  const anchor = /<head\b[^>]*>/i.exec(upgraded) ?? /^\s*<!doctype[^>]*>/i.exec(upgraded);
-  const at = anchor === null ? 0 : anchor.index + anchor[0].length;
+  const at = findBridgeInsertOffset(upgraded);
   return upgraded.slice(0, at) + CARD_BRIDGE_SCRIPT + upgraded.slice(at);
 }
 

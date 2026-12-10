@@ -215,7 +215,7 @@ export function matchesRasterMagicBytes(bytes: Buffer, mimeType: Exclude<UserCar
  * non-standard prefixed attributes, scripts, event handlers, foreignObject, CSS escapes,
  * image-set(), and external URLs, and ensures the root <svg> carries xmlns for <img> rendering.
  */
-function validateAndNormalizeSvg(bytes: Buffer): string {
+export function validateAndNormalizeSvg(bytes: Buffer): string {
   if (bytes.includes(0)) {
     throw new InvalidUserCardRequest("The uploaded SVG is not valid UTF-8 text.");
   }
@@ -619,28 +619,48 @@ function validateEmbeddedRasterDataUri(value: string): void {
   }
 }
 
-function checkSafeSvgCss(css: string): void {
-  if (css.includes("\\")) {
-    throw new InvalidUserCardRequest("The uploaded SVG contains disallowed CSS escape sequences.");
-  }
-  // String-aware CSS comment stripping so quoted "/*" never hides subsequent rules or URLs.
+export interface StripCssCommentsResult {
+  stripped: string;
+  unterminatedString: boolean;
+  unclosedComment: boolean;
+}
+
+/**
+ * Strips CSS block comments while respecting single- and double-quoted strings (including escaped
+ * quotes inside strings), so a quoted "/*" never swallows subsequent rules, declarations, or URLs.
+ */
+export function stripCssComments(css: string): StripCssCommentsResult {
   let cursor = 0;
   let stripped = "";
   while (cursor < css.length) {
     const ch = css[cursor]!;
     if (ch === '"' || ch === "'") {
-      const close = css.indexOf(ch, cursor + 1);
-      if (close === -1) {
-        throw new InvalidUserCardRequest("The uploaded SVG contains an unterminated CSS string.");
+      const start = cursor;
+      cursor++;
+      let closed = false;
+      while (cursor < css.length) {
+        const inner = css[cursor]!;
+        if (inner === "\\" && cursor + 1 < css.length) {
+          cursor += 2;
+          continue;
+        }
+        if (inner === ch) {
+          cursor++;
+          closed = true;
+          break;
+        }
+        cursor++;
       }
-      stripped += css.slice(cursor, close + 1);
-      cursor = close + 1;
+      if (!closed) {
+        return { stripped: stripped + css.slice(start), unterminatedString: true, unclosedComment: false };
+      }
+      stripped += css.slice(start, cursor);
       continue;
     }
     if (ch === "/" && css[cursor + 1] === "*") {
       const end = css.indexOf("*/", cursor + 2);
       if (end === -1) {
-        throw new InvalidUserCardRequest("The uploaded SVG contains an unclosed CSS comment.");
+        return { stripped, unterminatedString: false, unclosedComment: true };
       }
       stripped += " ";
       cursor = end + 2;
@@ -648,6 +668,20 @@ function checkSafeSvgCss(css: string): void {
     }
     stripped += ch;
     cursor++;
+  }
+  return { stripped, unterminatedString: false, unclosedComment: false };
+}
+
+function checkSafeSvgCss(css: string): void {
+  if (css.includes("\\")) {
+    throw new InvalidUserCardRequest("The uploaded SVG contains disallowed CSS escape sequences.");
+  }
+  const { stripped, unterminatedString, unclosedComment } = stripCssComments(css);
+  if (unterminatedString) {
+    throw new InvalidUserCardRequest("The uploaded SVG contains an unterminated CSS string.");
+  }
+  if (unclosedComment) {
+    throw new InvalidUserCardRequest("The uploaded SVG contains an unclosed CSS comment.");
   }
   if (/@import\b/i.test(stripped)) {
     throw new InvalidUserCardRequest("The uploaded SVG contains disallowed CSS @import.");

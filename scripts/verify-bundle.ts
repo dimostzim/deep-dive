@@ -78,6 +78,7 @@ export function verifyPreloadBundle(source: string): void {
     },
     ipcRenderer: {
       invoke: () => Promise.resolve([]),
+      sendSync: () => "mock-api-token",
     },
     webUtils: {
       getPathForFile: () => "",
@@ -125,6 +126,9 @@ export function verifyPreloadBundle(source: string): void {
   }
   if (typeof deepDive.platform !== "string") {
     throw new Error("Preload bundle window.deepDive.platform is not a string.");
+  }
+  if (typeof deepDive.apiToken !== "string" || deepDive.apiToken === "") {
+    throw new Error("Preload bundle window.deepDive.apiToken is missing.");
   }
   for (const apiName of EXPECTED_PRELOAD_FUNCTIONS) {
     if (typeof deepDive[apiName] !== "function") {

@@ -7,10 +7,10 @@ import path from "node:path";
 import { createAppAgentPrograms } from "../agent-programs/app-agent-program.ts";
 import { initializeDesktopPath } from "../server/platform.ts";
 import { listUvFolders, pinUvDownload } from "../server/python-environment.ts";
-import { startServer } from "../server/server.ts";
+import { SESSION_COOKIE_NAME, startServer } from "../server/server.ts";
 import { readSettings } from "../server/settings-store.ts";
 import { parseHttpUrl } from "../shared/card-record.ts";
-import { CHOOSE_EXPORT_FOLDER_CHANNEL, CHOOSE_FILES_CHANNEL, OPEN_EXPORT_FOLDER_CHANNEL } from "./ipc-channels.ts";
+import { CHOOSE_EXPORT_FOLDER_CHANNEL, CHOOSE_FILES_CHANNEL, GET_API_TOKEN_CHANNEL, OPEN_EXPORT_FOLDER_CHANNEL } from "./ipc-channels.ts";
 import { InvalidStartupOptionError, parseStartupOptions, type StartupOptions } from "./startup-options.ts";
 import {
   clampWindowState,
@@ -25,6 +25,7 @@ import {
 // The window paints this colour before its page loads; it matches the page background.
 const WINDOW_BACKGROUNDS = { dark: "#1f2228", light: "#f5f1e8" };
 const CARD_CHECK_INTERVAL_MS = 500;
+const SERVER_CLOSE_TIMEOUT_MS = 5_000;
 
 let startupOptions: StartupOptions;
 try {
@@ -102,6 +103,7 @@ async function openWindow(): Promise<void> {
     onExportCreated: (exportFolder) => {
       allowedExportFolders.add(exportFolder);
     },
+    embedTokenInHtml: false,
     uvSetup: { uvFolders: listUvFolders(), dataFolder, uvDownload: pinUvDownload() },
   });
   const window = new BrowserWindow({
@@ -143,10 +145,30 @@ async function openWindow(): Promise<void> {
   // the server, and no new windows open. Electron does not report a navigation that a sandboxed
   // card starts itself; the card's own script stops its links, and the app's policy blocks other pages.
   const serverOrigin = new URL(server.url).origin;
+  window.webContents.setWebRTCIPHandlingPolicy("disable_non_proxied_udp");
   window.webContents.on("will-frame-navigate", (event) => {
-    if (event.isMainFrame || new URL(event.url).origin !== serverOrigin) event.preventDefault();
+    let targetOrigin: string | undefined;
+    try {
+      targetOrigin = new URL(event.url).origin;
+    } catch {
+      targetOrigin = undefined;
+    }
+    if (event.isMainFrame || targetOrigin !== serverOrigin) event.preventDefault();
   });
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  // Deliver the per-launch API token exclusively to the main app frame via synchronous preload IPC, never to card iframes.
+  window.webContents.ipc.on(GET_API_TOKEN_CHANNEL, (event) => {
+    event.returnValue = event.senderFrame === window.webContents.mainFrame ? server.token : "";
+  });
+  // Set the HttpOnly SameSite=Strict session cookie in Electron's session so EventSource streams and card iframes authenticate cleanly.
+  await window.webContents.session.cookies.set({
+    url: server.url,
+    name: SESSION_COOKIE_NAME,
+    value: server.token,
+    httpOnly: true,
+    sameSite: "strict",
+    path: "/",
+  });
   // The windows that show sources close with the app's window.
   window.on("closed", () => {
     windowStatePersister.dispose();
@@ -200,19 +222,24 @@ async function openWindow(): Promise<void> {
     const errorMessage = await shell.openPath(folderPath);
     if (errorMessage !== "") throw new Error(errorMessage);
   });
-  // Quitting waits until the runs are stopped and the server is closed, so that no agent program is left writing in a board folder.
+  // Quitting waits until the runs are stopped and the server is closed, bounded by a timeout so wedged I/O never hangs shutdown.
   let closing: Promise<void> | undefined;
   let isServerClosed = false;
   app.on("will-quit", (event) => {
     if (isServerClosed) return;
     event.preventDefault();
-    closing ??= server
-      .close()
-      .catch((error: unknown) => console.error("Closing the server failed:", error))
-      .finally(() => {
-        isServerClosed = true;
-        app.quit();
-      });
+    closing ??= Promise.race([
+      server.close().catch((error: unknown) => console.error("Closing the server failed:", error)),
+      new Promise<void>((resolve) =>
+        setTimeout(() => {
+          console.error(`Closing the server timed out after ${SERVER_CLOSE_TIMEOUT_MS} ms; forcing quit.`);
+          resolve();
+        }, SERVER_CLOSE_TIMEOUT_MS).unref(),
+      ),
+    ]).finally(() => {
+      isServerClosed = true;
+      app.quit();
+    });
   });
   await window.loadURL(server.url);
   if (focusRequestedBeforeWindowReady) {
@@ -234,6 +261,7 @@ async function openSourcePage(filePath: string, page: number): Promise<void> {
     webPreferences: { plugins: true, contextIsolation: true, sandbox: true },
   });
   viewer.webContents.on("will-navigate", (event) => event.preventDefault());
+  viewer.webContents.on("will-frame-navigate", (event) => event.preventDefault());
   viewer.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   await viewer.loadFile(filePath, { hash: `page=${page}` }).catch((error: unknown) => {
     viewer.destroy();

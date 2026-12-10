@@ -7,7 +7,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import { oneLine, parseJson, runShortCommand, type LineParser, type OutputEvent } from "./agent-process.ts";
+import { killGroup, killSnapshot, listDescendantSnapshot, oneLine, parseJson, runShortCommand, type LineParser, type OutputEvent } from "./agent-process.ts";
 import {
   AgentProgramUnavailable,
   type AgentModel,
@@ -93,6 +93,7 @@ export class ClaudeCodeConnection implements AgentProgram {
   readonly setup: AgentProgramSetup;
   private readonly stopGraceMs: number;
   private readonly idleTimeoutMs: number;
+  private readonly listModelsTimeoutMs: number;
   private readonly pool = new HotSparePool();
   private interruptCounter = 0;
 
@@ -103,13 +104,21 @@ export class ClaudeCodeConnection implements AgentProgram {
       defaultChoice = CLAUDE_CODE_DEFAULT_CHOICE,
       stopGraceMs = STOP_GRACE_MS,
       idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS,
+      listModelsTimeoutMs = LIST_MODELS_TIMEOUT_MS,
       setup,
-    }: { defaultChoice?: ModelChoice; stopGraceMs?: number; idleTimeoutMs?: number; setup?: SetupOptions } = {},
+    }: {
+      defaultChoice?: ModelChoice;
+      stopGraceMs?: number;
+      idleTimeoutMs?: number;
+      listModelsTimeoutMs?: number;
+      setup?: SetupOptions;
+    } = {},
   ) {
     this.command = command;
     this.defaultChoice = defaultChoice;
     this.stopGraceMs = stopGraceMs;
     this.idleTimeoutMs = idleTimeoutMs;
+    this.listModelsTimeoutMs = listModelsTimeoutMs;
     const setupOptions: SetupOptions = { stopGraceMs, ...setup };
     const canInstall = this.command === "claude" || setupOptions.installCommand !== undefined;
     this.setup = {
@@ -132,14 +141,14 @@ export class ClaudeCodeConnection implements AgentProgram {
     // Its output names the account, so only its loggedIn field is read. Signed out, it reports
     // "loggedIn": false and exits with 1 (seen with an empty CLAUDE_CONFIG_DIR); the initialize answer then
     // still lists models, and its account still names an API provider.
-    const status = await runShortCommand(this.name, this.command, ["auth", "status", "--json"], LIST_MODELS_TIMEOUT_MS);
+    const status = await runShortCommand(this.name, this.command, ["auth", "status", "--json"], this.listModelsTimeoutMs);
     const loggedIn = parseJson(status.stdout)?.loggedIn;
     if (loggedIn === false) throw this.unavailable('not signed in: run "claude auth login" in a terminal', "not-signed-in");
     if (status.exitCode !== 0 || loggedIn !== true) {
       throw this.unavailable(`claude auth status failed (exit code ${status.exitCode}): ${oneLine(status.stderr)}`);
     }
     const args = ["-p", ...WITHOUT_USER_SETUP, "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence"];
-    const child = spawn(this.command, args, { stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(this.command, args, { detached: true, stdio: ["pipe", "pipe", "pipe"] });
     child.stdin!.on("error", () => {}); // An EPIPE when claude is missing is reported through the child's own error event.
     child.stdin!.write(JSON.stringify({ type: "control_request", request_id: "models", request: { subtype: "initialize" } }) + "\n");
     const answer = await this.readAnswer(child);
@@ -259,7 +268,7 @@ export class ClaudeCodeConnection implements AgentProgram {
             error.code === "ENOENT" ? "not-installed" : undefined,
           ),
         ));
-      timer = setTimeout(() => reject(this.unavailable(`${this.command} did not answer within ${LIST_MODELS_TIMEOUT_MS} ms`)), LIST_MODELS_TIMEOUT_MS);
+      timer = setTimeout(() => reject(this.unavailable(`${this.command} did not answer within ${this.listModelsTimeoutMs} ms`)), this.listModelsTimeoutMs);
     });
     const answered = (async () => {
       for await (const line of createInterface({ input: child.stdout! })) {
@@ -272,7 +281,24 @@ export class ClaudeCodeConnection implements AgentProgram {
       return await Promise.race([answered, failed]);
     } finally {
       clearTimeout(timer);
-      child.kill();
+      const pid = child.pid;
+      if (pid !== undefined) {
+        try {
+          const descendants = listDescendantSnapshot(this.name, pid);
+          killSnapshot(pid, descendants, true);
+        } catch {
+          try {
+            killGroup(pid, "SIGKILL");
+          } catch {
+            child.kill("SIGKILL");
+          }
+        }
+      } else {
+        child.kill("SIGKILL");
+      }
+      child.stdin?.destroy();
+      child.stdout?.destroy();
+      child.stderr?.destroy();
     }
   }
 

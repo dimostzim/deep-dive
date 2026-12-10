@@ -16,7 +16,7 @@ import {
   type LiveAnalysisState,
 } from "./board-store.ts";
 import { extractOneLineError, type BoardPythonManager } from "./python-environment.ts";
-import { BOARD_CHANGED, type RunController } from "./run-controller.ts";
+import { BOARD_CHANGED, TargetedRunAlreadyGoing, type RunController } from "./run-controller.ts";
 
 /** Safety ceiling for background analyses running concurrently on one board. */
 export const MAX_CONCURRENT_ANALYSES = 16;
@@ -109,7 +109,7 @@ export class AnalysisController {
     title?: string,
   ): void {
     if (this.isClosing) throw new Error(`No analysis starts on board "${boardId}": the app is closing.`);
-    if (durableState?.status === "waiting-for-result-card") {
+    if (durableState?.status === "waiting-for-result-card" || this.runs.hasActiveTargetedRunForCard(boardId, cardId)) {
       throw new AnalysisAlreadyRunning(`The analysis "${cardId}" already finished and is waiting for its result card.`);
     }
     const board = this.getOrCreateBoard(boardId);
@@ -272,7 +272,7 @@ export class AnalysisController {
 
         // Re-check card state before clearing outputs so a stale or newly pending job never wipes files.
         if (!(await this.isJobStillValid(boardId, job)) || entry.isStopRequested || this.isClosing) return;
-        await clearConfinedFolder(job.boardFolder, analysisSegments);
+        await clearConfinedFolder(job.boardFolder, analysisSegments, this.store.appDataFolder);
 
         const scriptRelativePath = path.join(ANALYSES_WORK_FOLDER, job.cardId, ANALYSIS_SCRIPT_NAME);
         await writeConfinedFile(job.boardFolder, analysisSegments, ANALYSIS_SCRIPT_NAME, job.code);
@@ -343,6 +343,17 @@ export class AnalysisController {
             const reason = extractOneLineError(error instanceof Error ? error.message : String(error), "Could not start the run to turn the analysis result into a card");
             const currentBoard = this.getOrCreateBoard(boardId);
             currentBoard.failed.set(job.cardId, reason);
+            if (!(error instanceof TargetedRunAlreadyGoing)) {
+              await this.store
+                .recordTargetedAnalysisOutcome(job.boardFolder, job.cardId, {
+                  lineNumber: finishedLogLine,
+                  succeeded: false,
+                  reason,
+                })
+                .catch((recordError: unknown) =>
+                  console.error(`Recording failed conversion outcome for "${job.cardId}" on board "${boardId}" failed:`, recordError),
+                );
+            }
             await writeFailedAnalysisLog(job.boardFolder, job.cardId, { failedAnalysis: job.cardId, error: reason }).catch((logError: unknown) =>
               console.error(`Logging failed analysis "${job.cardId}" on board "${boardId}" failed:`, logError),
             );
@@ -354,9 +365,12 @@ export class AnalysisController {
   }
 
   private async isJobStillValid(boardId: string, job: AnalysisJob): Promise<boolean> {
+    if (this.runs.hasActiveTargetedRunForCard(boardId, job.cardId)) return false;
     const shownCodes = await this.store.readShownAnalysisCodes(boardId).catch(() => undefined);
     if (shownCodes === undefined || shownCodes.get(job.cardId) !== job.code) return false;
-    const durable = await this.store.readCardDurableAnalysisState(boardId, job.cardId).catch(() => undefined);
+    const durable = await this.store
+      .readCardDurableAnalysisState(boardId, job.cardId, this.runs.readActiveAnalysisResultCardIds(boardId))
+      .catch(() => undefined);
     return durable?.status !== "waiting-for-result-card";
   }
 

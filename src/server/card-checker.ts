@@ -36,6 +36,7 @@ import {
   WONG_PALETTE,
 } from "./figure-style.ts";
 import { countPdfPages } from "./pdf-tools.ts";
+import { stripCssComments } from "./user-card.ts";
 
 /** What a card's body shows first: an image inside the card file, a drawing (<svg> or <canvas>), or something else or nothing. */
 export type LeadPicture = "image" | "drawing" | undefined;
@@ -49,6 +50,8 @@ export interface CardHtmlCheck {
   title?: string;
   /** Why a computed card's figure does not conform to the shared Nature figure style; checked only for computed cards. */
   figureStyleProblem: string | undefined;
+  /** Why a non-user card's HTML fails basic safety checks (inline event handlers or scripts inside SVG). */
+  cardSafetyProblem?: string;
   /** True only when user-card HTML safety checks were run during inspection. */
   userCardChecked?: boolean;
   /** Why a user card's HTML fails basic safety or content checks; checked only for registered user cards. */
@@ -76,10 +79,36 @@ const DIMENSION_TOLERANCE = 0.5;
 const MIN_TEXT_OPACITY = 0.55;
 const ALLOWED_FIGURE_COLOURS = new Set<string>([...Object.values(WONG_PALETTE), FIGURE_BACKGROUND]);
 const ALLOWED_FONT_FAMILIES = new Set(["arial", "helvetica", "sans-serif"]);
-const FORBIDDEN_SVG_TAGS = new Set(["filter", "pattern", "foreignobject"]);
-const FORBIDDEN_USER_CARD_TAGS = new Set(["script", "iframe", "object", "embed", "foreignobject", "base", "applet", "link"]);
+const FORBIDDEN_SVG_TAGS = new Set([
+  "filter",
+  "pattern",
+  "foreignobject",
+  "script",
+  "animate",
+  "animatemotion",
+  "animatetransform",
+  "set",
+]);
+const FORBIDDEN_USER_CARD_TAGS = new Set([
+  "script",
+  "iframe",
+  "object",
+  "embed",
+  "foreignobject",
+  "base",
+  "applet",
+  "link",
+  "animate",
+  "animatemotion",
+  "animatetransform",
+  "set",
+  "audio",
+  "video",
+]);
 const USER_CARD_URL_ATTRS = new Set(["src", "href", "xlink:href", "action", "formaction", "poster", "data", "srcset", "background"]);
 const USER_CARD_CSS_URL_ATTRS = new Set(["fill", "stroke", "clip-path", "mask", "filter", "marker-start", "marker-mid", "marker-end"]);
+const SAFE_FRAGMENT_REF = /^#[^\s"'()<>\\]+$/;
+const IMAGE_SET_PATTERN = /(?:^|[^a-z0-9_-])(?:-[a-z]+-)?image-set\s*\(/i;
 const FILTER_PRIMITIVE_TAG = /^fe[a-z]/;
 const PANEL_LABEL_TEXT = /^[a-z]$/;
 const SCALE_OR_MATRIX_TRANSFORM = /\b(?:scale|scalex|scaley|scale3d|matrix|matrix3d)\s*\(/i;
@@ -155,13 +184,20 @@ export function inspectCardHtml(html: string, options: { checkUserCard?: boolean
       ? { leadPicture, widthText, ...(title === undefined ? {} : { title }), figureStyleProblem: undefined, userCardChecked: true }
       : { leadPicture, widthText, ...(title === undefined ? {} : { title }), figureStyleProblem: undefined, userCardChecked: true, userCardProblem };
   }
+  const cardSafetyProblem = findAgentCardSafetyProblem(document, false);
   const figureStyleProblem =
     lead === undefined || lead.kind === "other" || lead.kind === "image"
       ? undefined
       : lead.kind === "canvas"
         ? "its figure is a <canvas>, not an <svg> using the shared figure style"
         : findFigureStyleProblem(document, lead.element, lead.ancestors, widthText);
-  return { leadPicture, widthText, ...(title === undefined ? {} : { title }), figureStyleProblem };
+  return {
+    leadPicture,
+    widthText,
+    ...(title === undefined ? {} : { title }),
+    figureStyleProblem,
+    ...(cardSafetyProblem === undefined ? {} : { cardSafetyProblem }),
+  };
 }
 
 /**
@@ -188,6 +224,7 @@ export async function findCardProblem(
   if (context.userCardIds.has(cardId)) {
     return `its card id "${cardId}" is registered in user-cards.json as a user panel, not kind "${String(record.kind)}"`;
   }
+  if (htmlCheck.cardSafetyProblem !== undefined) return htmlCheck.cardSafetyProblem;
   if (htmlCheck.leadPicture === undefined) return "it does not lead with a picture: an <img> with an image data: address, an <svg> or a <canvas>, before any text";
   if (record.kind === "extracted") {
     if (htmlCheck.leadPicture !== "image") return "it is an extracted card that does not lead with an image, the crop";
@@ -342,6 +379,11 @@ function findFigureStyleProblem(
   for (let index = 0; index < ancestors.length; index++) {
     const ancestor = ancestors[index]!;
     const ancestorAncestors = ancestors.slice(0, index);
+    const rawAncestorInlineStyle = getAttribute(ancestor, "style");
+    if (rawAncestorInlineStyle !== undefined) {
+      const inlineCssProblem = findMalformedOrEscapedFigureCss(rawAncestorInlineStyle, "its figure container inline style");
+      if (inlineCssProblem !== undefined) return inlineCssProblem;
+    }
     const ancestorStyle = collectElementCssDeclarations(ancestor, ancestorAncestors, addedRules);
     const ancestorClasses = readClassSet(ancestor);
     const filterValue = ancestorStyle.get("filter");
@@ -409,7 +451,7 @@ function checkSvgElement(
 ): string | undefined {
   const tag = element.tagName.toLowerCase();
   if (FORBIDDEN_SVG_TAGS.has(tag) || FILTER_PRIMITIVE_TAG.test(tag)) {
-    return `its figure uses disallowed <${tag}> (no drop shadows, patterns or embedded HTML)`;
+    return `its figure uses disallowed <${tag}> (no drop shadows, patterns, animations, scripts or embedded HTML)`;
   }
   if (!isRoot && tag === "svg" && getAttribute(element, "viewbox") !== undefined) {
     return "its figure uses a nested <svg> with a viewBox";
@@ -423,7 +465,12 @@ function checkSvgElement(
     return `its figure uses disallowed filter "${filterAttr}"`;
   }
 
-  const inlineStyle = parseDeclarations(getAttribute(element, "style") ?? "");
+  const rawInlineStyle = getAttribute(element, "style");
+  if (rawInlineStyle !== undefined) {
+    const inlineCssProblem = findMalformedOrEscapedFigureCss(rawInlineStyle, "its figure inline style");
+    if (inlineCssProblem !== undefined) return inlineCssProblem;
+  }
+  const inlineStyle = parseDeclarations(rawInlineStyle ?? "");
   const classes = readClassSet(element);
   const isTextElement = tag === "text" || tag === "tspan";
   const isPanelLabel = inherited.inPanelLabel || classes.has("panel-label");
@@ -615,12 +662,30 @@ function findGradientProblem(
  * that match only an ancestor are kept for container checks without applying SVG typography/colour rules to
  * unrelated card chrome.
  */
+function findMalformedOrEscapedFigureCss(css: string, label: string): string | undefined {
+  if (css.includes("\\")) {
+    return `${label} uses disallowed CSS escape sequences`;
+  }
+  const { unterminatedString, unclosedComment } = stripCssComments(css);
+  if (unterminatedString) {
+    return `${label} contains an unterminated CSS string`;
+  }
+  if (unclosedComment) {
+    return `${label} contains an unclosed CSS comment`;
+  }
+  return undefined;
+}
+
 function parseAndCheckStylesheet(
   css: string,
   allFigureTargets: readonly ElementWithAncestors[] | undefined,
   svgTargets: readonly ElementWithAncestors[] | undefined,
 ): { problem: string | undefined; rules: ParsedCssRule[] } {
-  const stripped = css.replace(/\/\*[\s\S]*?\*\//g, "");
+  const cssSyntaxProblem = findMalformedOrEscapedFigureCss(css, "its figure stylesheet");
+  if (cssSyntaxProblem !== undefined) {
+    return { problem: cssSyntaxProblem, rules: [] };
+  }
+  const { stripped } = stripCssComments(css);
   if (/@import\b|@font-face\b/i.test(stripped)) {
     return { problem: "its figure stylesheet loads external resources with @import or @font-face", rules: [] };
   }
@@ -1123,7 +1188,7 @@ function isBoldWeight(weight: string): boolean {
 }
 
 function parseDeclarations(raw: string): Map<string, string> {
-  const stripped = raw.replace(/\/\*[\s\S]*?\*\//g, "");
+  const { stripped } = stripCssComments(raw);
   const declarations = new Map<string, string>();
   for (const part of stripped.split(";")) {
     const colon = part.indexOf(":");
@@ -1170,6 +1235,25 @@ function hasVisibleText(node: DefaultTreeAdapterTypes.ParentNode): boolean {
   return false;
 }
 
+/** Checks that a non-user card contains no inline event handlers and no <script> elements inside <svg>. */
+function findAgentCardSafetyProblem(root: DefaultTreeAdapterTypes.ParentNode, insideSvg: boolean): string | undefined {
+  for (const child of root.childNodes) {
+    if (!("tagName" in child)) continue;
+    const tag = child.tagName.toLowerCase();
+    if (insideSvg && tag === "script") {
+      return "it contains a disallowed <script> inside <svg>";
+    }
+    for (const attr of child.attrs) {
+      if (attr.name.toLowerCase().startsWith("on")) {
+        return `it contains a disallowed inline event handler "${attr.name}"`;
+      }
+    }
+    const childProblem = findAgentCardSafetyProblem(child, insideSvg || tag === "svg");
+    if (childProblem !== undefined) return childProblem;
+  }
+  return undefined;
+}
+
 /** Checks that a user card contains no scripts, event handlers, embedded active elements, or external URLs. */
 function findUserCardSafetyProblem(root: DefaultTreeAdapterTypes.ParentNode): string | undefined {
   for (const child of root.childNodes) {
@@ -1194,19 +1278,26 @@ function findUserCardSafetyProblem(root: DefaultTreeAdapterTypes.ParentNode): st
       if (name === "style") {
         const cssProblem = findUnsafeCssInUserCard(value);
         if (cssProblem !== undefined) return cssProblem;
+      } else if (IMAGE_SET_PATTERN.test(value)) {
+        return `it is a user card with disallowed image-set() in ${attr.name}`;
       }
       if (USER_CARD_URL_ATTRS.has(name)) {
         if (tag === "img" && name === "src") {
           if (!IMAGE_DATA_ADDRESS.test(value)) {
             return "it is a user card whose <img> src is not an embedded image data URI";
           }
-        } else if (!value.startsWith("#")) {
+        } else if (!SAFE_FRAGMENT_REF.test(value)) {
           return `it is a user card with disallowed URL in ${attr.name}`;
         }
       }
-      if (USER_CARD_CSS_URL_ATTRS.has(name) && /\burl\s*\(/i.test(value)) {
-        const urlProblem = findUnsafeCssUrls(value);
-        if (urlProblem !== undefined) return urlProblem;
+      if (USER_CARD_CSS_URL_ATTRS.has(name)) {
+        if (value.includes("\\")) {
+          return `it is a user card with disallowed CSS escape sequence in ${attr.name}`;
+        }
+        if (/\burl\s*\(/i.test(value)) {
+          const urlProblem = findUnsafeCssUrls(value);
+          if (urlProblem !== undefined) return urlProblem;
+        }
       }
     }
     const childProblem = findUserCardSafetyProblem(child);
@@ -1216,9 +1307,24 @@ function findUserCardSafetyProblem(root: DefaultTreeAdapterTypes.ParentNode): st
 }
 
 function findUnsafeCssInUserCard(css: string): string | undefined {
-  const stripped = css.replace(/\/\*[\s\S]*?\*\//g, "");
+  if (css.includes("\\")) {
+    return "it is a user card with disallowed CSS escape sequences";
+  }
+  const { stripped, unterminatedString, unclosedComment } = stripCssComments(css);
+  if (unterminatedString) {
+    return "it is a user card with an unterminated CSS string";
+  }
+  if (unclosedComment) {
+    return "it is a user card with an unclosed CSS comment";
+  }
   if (/@import\b/i.test(stripped)) {
     return "it is a user card with disallowed CSS @import";
+  }
+  if (IMAGE_SET_PATTERN.test(stripped)) {
+    return "it is a user card with disallowed CSS image-set()";
+  }
+  if (/\bexpression\s*\(/i.test(stripped) || /\bbehavior\s*:/i.test(stripped)) {
+    return "it is a user card with disallowed CSS expressions";
   }
   return findUnsafeCssUrls(stripped);
 }
@@ -1229,7 +1335,7 @@ function findUnsafeCssUrls(text: string): string | undefined {
     const rest = text.slice(match.index + match[0].length);
     const closed = /^\s*(?:"([^"]*)"|'([^']*)'|([^)\s]*))\s*\)/.exec(rest);
     const target = (closed?.[1] ?? closed?.[2] ?? closed?.[3])?.trim();
-    if (target === undefined || !target.startsWith("#")) {
+    if (target === undefined || !SAFE_FRAGMENT_REF.test(target)) {
       return "it is a user card with an external or disallowed CSS url()";
     }
   }

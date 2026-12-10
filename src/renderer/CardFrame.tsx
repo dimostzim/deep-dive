@@ -25,6 +25,8 @@ const MAX_CARD_HEIGHT = 1200;
 const NEW_STRIP_HEIGHT = 24;
 // The notice in the place of a card that kept taking the keyboard focus.
 const STOPPED_NOTICE_HEIGHT = 96;
+const FOCUSABLE_SELECTOR =
+  'button:not(:disabled):not([tabindex="-1"]), input:not(:disabled):not(.visually-hidden):not([type="hidden"]):not([tabindex="-1"]), textarea:not(:disabled):not([tabindex="-1"]), select:not(:disabled):not([tabindex="-1"]), a[href]:not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])';
 
 /** How many board grid rows a card spans on the board, including its border, status strip (New / Remaking), suggestion bar and vertical gap. */
 export function calculateCardRows(boardHeight: number, footerHeight: number, hasStatusStrip: boolean, isStopped: boolean): number {
@@ -97,11 +99,11 @@ function CardFrameInner({
         setHeight(reportedHeight);
         if (!isEnlarged) onBoardHeightChange(card.id, reportedHeight, footerHeightRef.current);
       }
-      if (type === CARD_CLOSE_MESSAGE && isEnlarged) onClose();
+      if (type === CARD_CLOSE_MESSAGE && isEnlarged && !isThumbsDownOpen) onClose();
     }
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [card.id, isEnlarged, onBoardHeightChange, onClose]);
+  }, [card.id, isEnlarged, isThumbsDownOpen, onBoardHeightChange, onClose]);
 
   useEffect(() => {
     const element = footer.current;
@@ -130,12 +132,47 @@ function CardFrameInner({
   // with Escape pressed inside it still holds the keyboard focus, so the focus is taken out of its frame.
   useEffect(() => {
     if (isEnlarged) {
-      panel.current?.focus();
+      panel.current?.focus({ preventScroll: true });
       return;
     }
     onBoardHeightChange(card.id, heightRef.current, footerHeightRef.current);
     if (frame.current !== null && document.activeElement === frame.current) frame.current.blur();
   }, [card.id, isEnlarged, onBoardHeightChange]);
+
+  // Trap Tab and Shift+Tab strictly inside the enlarged card dialog while leaving nested popovers in charge.
+  useEffect(() => {
+    if (!isEnlarged) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Tab" || event.defaultPrevented || isThumbsDownOpen) return;
+      const dialog = panel.current;
+      if (dialog === null) return;
+      const focusables = [...dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)].filter(
+        (element) => element.offsetParent !== null,
+      );
+      if (focusables.length === 0) {
+        event.preventDefault();
+        dialog.focus({ preventScroll: true });
+        return;
+      }
+      const first = focusables[0]!;
+      const last = focusables[focusables.length - 1]!;
+      const active = document.activeElement;
+      if (active === null || !dialog.contains(active)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus({ preventScroll: true });
+        return;
+      }
+      if (event.shiftKey && (active === first || active === dialog)) {
+        event.preventDefault();
+        last.focus({ preventScroll: true });
+      } else if (!event.shiftKey && active === last) {
+        event.preventDefault();
+        first.focus({ preventScroll: true });
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isEnlarged, isThumbsDownOpen]);
 
   const postTheme = () => frame.current?.contentWindow?.postMessage({ type: CARD_THEME_MESSAGE, theme }, "*");
   useEffect(postTheme, [theme]);

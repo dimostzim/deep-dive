@@ -265,6 +265,15 @@ class App {
 
   request(urlPath: string, init: RequestInit = {}): Promise<Response> {
     assert.ok(this.server);
+    const headers = new Headers(init.headers);
+    for (const [key, value] of Object.entries(this.server.authHeaders)) {
+      if (!headers.has(key)) headers.set(key, value);
+    }
+    return fetch(new URL(urlPath, this.server.url), { ...init, headers });
+  }
+
+  rawRequest(urlPath: string, init: RequestInit = {}): Promise<Response> {
+    assert.ok(this.server);
     return fetch(new URL(urlPath, this.server.url), init);
   }
 
@@ -1268,16 +1277,27 @@ describe("server with the fake agent program", () => {
     await app.actOnCard(board.id, "figure", "pin");
     await app.actOnCard(board.id, "figure", "thumbs-up");
     await app.actOnCard(board.id, "figure", "thumbs-down");
-    // Taking a card out of the list of removed cards brings it back.
-    await writeFile(app.removedCardsPath(board.id), "[]");
-    assert.deepEqual(cardsOf(await app.json<BoardReport>(`/api/boards/${board.id}`)), SHOWN_CARDS);
+    // Tampering with the board-folder mirror cannot un-remove the card or break the board.
+    await writeFile(app.removedCardsPath(board.id), "{corrupt json");
+    assert.ok(!(await app.shownCardIds(board.id)).includes("figure"));
+    // Bringing the card back through the server's cards-to-bring-back flow restores it without pin or thumbs up.
+    app.agentProgram.cardsBroughtBack = ["figure"];
+    const restored = await app.updateBoard(board.id);
+    const restoredFigure = restored.cards.find((c) => c.id === "figure");
+    assert.ok(restoredFigure !== undefined);
+    assert.equal(restoredFigure.pinned, false);
+    assert.equal(restoredFigure.thumbsUp, false);
   });
 
   test("a line of the log of interactions that is not a JSON object is left out, and the lines around it still count", async () => {
     const board = await app.createBoardAndRun("Broken log");
-    await app.actOnCard(board.id, "figure", "pin");
-    // A broken line in the middle, and a last line cut off without a line break.
-    await appendFile(app.interactionLogPath(board.id), 'not json\n{"time":"2026-12-08T20:00:00.000Z","action":"thumbs-up","cardId":"plain"}\n{"time":"2026-12-');
+    // Simulate an imported board folder (no app-private log yet) with a corrupt middle line and truncated last line.
+    const boardFolder = path.join(app.boardsFolder, board.id);
+    await rm(path.join(app.dataFolder, "board-state"), { recursive: true, force: true });
+    await writeFile(
+      app.interactionLogPath(board.id),
+      '{"time":"2026-12-08T19:59:00.000Z","action":"pin","cardId":"figure"}\nnot json\n{"time":"2026-12-08T20:00:00.000Z","action":"thumbs-up","cardId":"plain"}\n{"time":"2026-12-',
+    );
     const reported = await app.json<BoardReport>(`/api/boards/${board.id}`);
     assert.deepEqual(reported.cards.map((c) => [c.id, c.pinned, c.thumbsUp]), [["figure", true, false], ["wide-table", false, false], ["plain", false, true]]);
 
@@ -1285,6 +1305,7 @@ describe("server with the fake agent program", () => {
     assert.deepEqual(await app.shownCardIds(board.id), ["wide-table", "figure", "plain"]);
     const lastLine = (await readFile(app.interactionLogPath(board.id), "utf8")).trimEnd().split("\n").at(-1)!;
     assert.deepEqual(JSON.parse(lastLine).action, "pin");
+    void boardFolder;
   });
 
   test("two thumbs down sent together both remove their cards", async () => {
@@ -1817,7 +1838,7 @@ describe("server with the fake agent program", () => {
     await rm(path.join(boardFolder, "python", FIGURE_STYLE_LIB_FOLDER), { recursive: true });
     await symlink(outsideFolder, path.join(boardFolder, "python", FIGURE_STYLE_LIB_FOLDER));
     const linkedRun = await app.updateBoard(board.id);
-    assert.match(linkedRun.endOfRunMessage ?? "", /^The run failed: ".*python\/lib" is not a folder but a link or a file, so it is not used\.$/);
+    assert.match(linkedRun.endOfRunMessage ?? "", /^The run failed: ".*python\/lib" is not a (?:real folder|folder but a link or a file), so it is not used\.$/);
     assert.deepEqual(await readdir(outsideFolder), []);
 
     // Restoring python/lib and running a trim (which recreates python/env) keeps figure_style.py intact.
@@ -2037,7 +2058,7 @@ describe("server with the fake agent program", () => {
     await rm(path.join(boardFolder, "python"), { recursive: true });
     await symlink(outsideFolder, path.join(boardFolder, "python"));
     const ended = await app.updateBoard(board.id);
-    assert.match(ended.endOfRunMessage ?? "", /^The run failed: ".*python" is not a folder but a link or a file, so it is not used\.$/);
+    assert.match(ended.endOfRunMessage ?? "", /^The run failed: ".*python" is not a (?:real folder|folder but a link or a file), so it is not used\.$/);
     assert.deepEqual(await readdir(outsideFolder), []);
   });
 
@@ -2124,7 +2145,10 @@ describe("server with the fake agent program", () => {
       );
       assert.equal(runCount(), 0);
       await assert.rejects(stat(copyPath()));
-      assert.deepEqual((await readdir(app.dataFolder)).filter((name) => name !== "package-cache"), []);
+      assert.deepEqual(
+        (await readdir(app.dataFolder)).filter((name) => !["package-cache", "board-state", "staging", "quarantine"].includes(name)),
+        [],
+      );
     });
 
     /** Starts a run on a new board and waits until its status line says that it downloads uv. */
@@ -3159,6 +3183,8 @@ describe("server with two agent programs to choose from", () => {
   for (const [what, choice, endOfRunMessage] of failedChoices) {
     test(`a run on a board whose choice file names ${what} fails with the reason, and starts no agent program`, async () => {
       const board = await app.createBoardAndRun("Failed");
+      // Simulate an imported board folder (no app-private choice yet) carrying an unavailable/removed choice.
+      await rm(path.join(app.dataFolder, "board-state"), { recursive: true, force: true });
       await writeFile(path.join(app.boardsFolder, board.id, "agent-program-choice.json"), JSON.stringify(choice));
       assert.equal((await app.updateBoard(board.id)).endOfRunMessage, endOfRunMessage);
       assert.deepEqual([firstRequests.length, secondRequests.length], [1, 0]);
@@ -3172,6 +3198,8 @@ describe("server with two agent programs to choose from", () => {
     test(`a choice file that ${what} gives the default`, async () => {
       const board = await app.createBoardAndRun("Not valid");
       await choose(board.id, SECOND_CHOICE);
+      // Simulate an imported board folder whose choice file is malformed.
+      await rm(path.join(app.dataFolder, "board-state"), { recursive: true, force: true });
       await writeFile(path.join(app.boardsFolder, board.id, "agent-program-choice.json"), choiceText!);
       assert.deepEqual((await app.readBoard(board.id)).agentProgramChoice, FIRST_CHOICE);
     });
@@ -5158,13 +5186,14 @@ describe("thumbs-down feedback popover API (remove, send to end, remake)", () =>
     assert.equal(restoredByThumbsUp.cards.find((c) => c.id === "plain")?.thumbsUp, true);
     assert.deepEqual(JSON.parse(await readFile(app.demotedCardsPath(board.id), "utf8")), ["wide-table"]);
 
-    // Symlink confinement: a planted symlink at demoted-cards.json is never followed on read and is replaced atomically on write.
+    // Symlink confinement: a planted symlink at demoted-cards.json is never followed on read (authoritative app-private state keeps wide-table demoted and never reads outsideTarget's "plain") and is replaced atomically on write.
     const outsideTarget = path.join(app.folder, "outside-demoted.json");
     await writeFile(outsideTarget, JSON.stringify(["plain"]) + "\n");
     await rm(app.demotedCardsPath(board.id));
     await symlink(outsideTarget, app.demotedCardsPath(board.id));
     const readWithSymlink = await app.readBoard(board.id);
-    assert.equal(readWithSymlink.cards.every((c) => c.isDemoted === undefined), true);
+    assert.equal(readWithSymlink.cards.find((c) => c.id === "plain")?.isDemoted, undefined);
+    assert.equal(readWithSymlink.cards.find((c) => c.id === "wide-table")?.isDemoted, true);
     const replaceResp = await app.sendCardToEnd(board.id, "wide-table");
     assert.equal(replaceResp.status, 200);
     // Outside file was never modified, and demoted-cards.json is now a regular file inside the board folder.
@@ -5546,6 +5575,7 @@ describe("parallel targeted runs, atomic card-order updates, and process stop en
     try {
       const createdResp = await fetch(new URL("/api/boards", symServer.url), {
         method: "POST",
+        headers: symServer.authHeaders,
         body: JSON.stringify({ name: "Symlinked", sourcePaths: app.droppedFiles, interestLine: "" }),
       });
       assert.equal(createdResp.status, 201);
@@ -5553,7 +5583,7 @@ describe("parallel targeted runs, atomic card-order updates, and process stop en
 
       // Wait for initial run to finish.
       for (let i = 0; i < 100; i++) {
-        const current = (await (await fetch(new URL(`/api/boards/${encodeURIComponent(created.id)}`, symServer.url))).json()) as BoardReport;
+        const current = (await (await fetch(new URL(`/api/boards/${encodeURIComponent(created.id)}`, symServer.url), { headers: symServer.authHeaders })).json()) as BoardReport;
         if (current.run === null) break;
         await new Promise((r) => setTimeout(r, 20));
       }
@@ -5564,11 +5594,12 @@ describe("parallel targeted runs, atomic card-order updates, and process stop en
       // Run background analysis whose targeted conversion logs failedAnalysis; verify readFailedAnalysisReasonFromLog reads it cleanly.
       const runAnResp = await fetch(new URL(`/api/boards/${encodeURIComponent(created.id)}/cards/sym-an/run`, symServer.url), {
         method: "POST",
+        headers: symServer.authHeaders,
       });
       assert.equal(runAnResp.status, 201);
       let failedReason: string | undefined;
       for (let i = 0; i < 150; i++) {
-        const current = (await (await fetch(new URL(`/api/boards/${encodeURIComponent(created.id)}`, symServer.url))).json()) as BoardReport;
+        const current = (await (await fetch(new URL(`/api/boards/${encodeURIComponent(created.id)}`, symServer.url), { headers: symServer.authHeaders })).json()) as BoardReport;
         const sugg = current.cards.find((c) => c.id === "sym-an")?.suggestion;
         if (current.targetedRuns.length === 0 && sugg?.kind === "analysis" && sugg.analysis.status === "failed") {
           failedReason = sugg.analysis.reason;

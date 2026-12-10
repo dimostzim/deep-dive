@@ -289,10 +289,10 @@ button svg {
   margin: 0 1px 0 -4px;
 }
 
-/* A long board name gives way before the brand mark and run bar, whose controls cannot shrink. */
+/* A long board name truncates with ellipsis before crowding out top-bar controls while staying readable. */
 .board-name {
   flex: 0 100 auto;
-  min-width: 0;
+  min-width: 72px;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -914,6 +914,7 @@ button svg {
 }
 
 .card:hover .card-actions,
+.card-actions:focus-within,
 .card-actions:has(:focus-visible),
 .card-actions:has(.active),
 .card-actions:has(.open) {
@@ -921,8 +922,16 @@ button svg {
   pointer-events: auto;
 }
 
-.card:not(:hover):not(:has(> .card-panel.enlarged)) .card-actions:has(.active):not(:has(:focus-visible)):not(:has(.open)) button:not(.active) {
-  display: none;
+/* Keep inactive actions in the keyboard Tab order on unhovered pinned cards while visually hiding them until hover or focus. */
+.card:not(:hover):not(:has(> .card-panel.enlarged)) .card-actions:has(.active):not(:focus-within):not(:has(:focus-visible)):not(:has(.open)) button:not(.active) {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: 0;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
 }
 
 .card-actions button {
@@ -1053,10 +1062,10 @@ button svg {
 }
 
 .run-status {
+  flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  min-width: 0;
   height: 28px;
   padding: 0 9px;
   background: var(--surface);
@@ -1067,6 +1076,7 @@ button svg {
 }
 
 .run-progress {
+  min-width: 0;
   overflow: hidden;
   max-width: 34vw;
   color: var(--text-secondary);
@@ -2468,6 +2478,10 @@ button svg {
   animation: popover-in var(--duration-fast) var(--ease-drawer);
 }
 
+.thumbs-down-popover:focus {
+  outline: none;
+}
+
 .thumbs-down-header {
   display: flex;
   align-items: center;
@@ -3244,14 +3258,33 @@ button svg {
   }
 
   .run-status {
+    flex: 0 0 auto;
     padding: 0 6px;
     gap: 4px;
     font-size: 11px;
-    max-width: 120px;
   }
 
   .run-progress {
-    max-width: 60px;
+    max-width: 68px;
+  }
+}
+
+@media (max-width: 900px) {
+  .web-search-button,
+  .add-panel-button {
+    width: 26px;
+    padding: 0;
+  }
+
+  .web-search-button > span,
+  .add-panel-button > span,
+  .export-pinned-button > span:not(.export-pinned-count) {
+    display: none;
+  }
+
+  .export-pinned-button {
+    min-width: 26px;
+    padding: 0 6px;
   }
 }
 

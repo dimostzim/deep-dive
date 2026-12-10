@@ -4,9 +4,9 @@
 // when the run ends, and (after a clean finish) pre-warms the next hot spare in the background.
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { createWriteStream, existsSync, realpathSync, type WriteStream } from "node:fs";
+import { closeSync, constants, createWriteStream, existsSync, fstatSync, openSync, realpathSync, type WriteStream } from "node:fs";
 import { createInterface } from "node:readline";
-import { finished } from "node:stream";
+import { finished, Writable } from "node:stream";
 import { RunCutShort, type AgentRun } from "./agent-program.ts";
 import {
   killGroup,
@@ -850,10 +850,33 @@ export function startHotSpareRun(options: StartHotSpareRunOptions): AgentRun {
 }
 
 export function openRunLog(logFile: string): WriteStream {
-  const log = createWriteStream(logFile, { flags: "a" });
-  // A run log that cannot be written loses the agent program's output but does not end the run.
-  log.on("error", (error) => console.error(`The run log "${logFile}" could not be written:`, error));
-  return log;
+  let fd: number | undefined;
+  try {
+    fd = openSync(logFile, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o644);
+    if (!fstatSync(fd).isFile()) {
+      closeSync(fd);
+      fd = undefined;
+      throw new Error(`Run log "${logFile}" is not a regular file.`);
+    }
+    const log = createWriteStream("", { fd, autoClose: true });
+    // A run log that cannot be written loses the agent program's output but does not end the run.
+    log.on("error", (error) => console.error(`The run log "${logFile}" could not be written:`, error));
+    return log;
+  } catch (error) {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors while handling an open failure.
+      }
+    }
+    console.error(`The run log "${logFile}" could not be opened safely:`, error);
+    return new Writable({
+      write(_chunk, _encoding, callback) {
+        callback();
+      },
+    }) as unknown as WriteStream;
+  }
 }
 
 export function flushRunLog(log: WriteStream): Promise<void> {
