@@ -2,6 +2,7 @@
 
 import type {
   AddSourcesRequest,
+  AddSuggestedPaperRequest,
   AddSuggestedPaperResponse,
   AgentProgramChoice,
   AgentProgramReport,
@@ -20,6 +21,7 @@ import type {
   SendToEndRequest,
   Settings,
   ThumbsDownRequest,
+  WebSearchRequest,
 } from "../shared/api.ts";
 
 async function requestJson<T>(urlPath: string, init: RequestInit = {}): Promise<T> {
@@ -112,8 +114,16 @@ export const openSourcePage = (boardId: string, cardId: string) =>
   requestJson<void>(`${cardPath(boardId, cardId)}/source-page`, { method: "POST" });
 export const openSuggestionLink = (boardId: string, cardId: string) =>
   requestJson<void>(`${cardPath(boardId, cardId)}/link`, { method: "POST" });
-export const addSuggestedPaper = (boardId: string, cardId: string) =>
-  requestJson<AddSuggestedPaperResponse>(`${cardPath(boardId, cardId)}/add-source`, { method: "POST" });
+export const addSuggestedPaper = (boardId: string, cardId: string, request?: AddSuggestedPaperRequest) =>
+  requestJson<AddSuggestedPaperResponse>(
+    `${cardPath(boardId, cardId)}/add-source`,
+    request === undefined ? { method: "POST" } : { method: "POST", body: JSON.stringify(request) },
+  );
+export const startWebSearch = (boardId: string, request?: WebSearchRequest) =>
+  requestJson<BoardReport>(`${boardPath(boardId)}/web-search`, {
+    method: "POST",
+    body: JSON.stringify(request ?? {}),
+  });
 export const runSuggestedAnalysis = (boardId: string, cardId: string) =>
   requestJson<BoardReport>(`${cardPath(boardId, cardId)}/run`, { method: "POST" });
 export const stopSuggestedAnalysis = (boardId: string, cardId: string) =>

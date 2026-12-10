@@ -70,8 +70,8 @@ export class FakeAgentProgram implements AgentProgram {
   synthesizeExportReport?: (request: RunRequest) => Promise<string | undefined>;
   /** Replacement cards written when a `remake-card` request targets the keyed card id. */
   remakeCards: Record<string, FakeCard[]> = {};
-  /** Optional cards written when a targeted `web-search` run executes. */
-  webSearchCards: FakeCard[] = [];
+  /** Optional cards written when a targeted `web-search` run executes; when undefined, synthesizes a paper PDF + online web resource pair. */
+  webSearchCards: FakeCard[] | undefined;
   readonly pause: FakePause;
 
   /** `name`: another name lets a test have two agent programs. */
@@ -358,12 +358,28 @@ export class FakeAgentProgram implements AgentProgram {
       for (const failedAnalysis of failedAnalyses) await appendFile(request.runLogFile, JSON.stringify(failedAnalysis) + "\n");
       const userCardIdSet = new Set(await readUserCardIds(request.boardFolder));
       const currentRemovedIds = new Set(await readRemovedCardIds(request.boardFolder));
+      const latestOutcomes = await readTargetedOutcomes(request.boardFolder);
       const existingOrder = await readExistingCardOrder(request.boardFolder);
       const preservedUserCardIds = [
         ...existingOrder.filter((id) => userCardIdSet.has(id)),
         ...[...userCardIdSet].filter((id) => !existingOrder.includes(id)),
       ].filter((id) => !currentRemovedIds.has(id) && !order.includes(id));
-      const finalOrder = [...preservedUserCardIds, ...order];
+      const webSearchIdSet = new Set(
+        Object.values(latestOutcomes.webSearches).flatMap((outcome) => outcome.outputCardIds),
+      );
+      const preservedWebSearchIds: string[] = [];
+      for (const id of [...existingOrder.filter((item) => webSearchIdSet.has(item)), ...webSearchIdSet]) {
+        if (
+          preservedWebSearchIds.includes(id) ||
+          preservedUserCardIds.includes(id) ||
+          order.includes(id) ||
+          currentRemovedIds.has(id)
+        ) {
+          continue;
+        }
+        if (await cardFileExists(id)) preservedWebSearchIds.push(id);
+      }
+      const finalOrder = [...preservedUserCardIds, ...preservedWebSearchIds, ...order];
       reportProgress("Writing the card order");
       await writeFile(path.join(request.boardFolder, CARD_ORDER_FILE), JSON.stringify(finalOrder, null, 2) + "\n");
     })();
@@ -385,7 +401,7 @@ async function runFakeTargetedTask(options: {
   agentProgram: string;
   analysisCards: Record<string, FakeCard | null>;
   remakeCards: Record<string, FakeCard[]>;
-  webSearchCards: FakeCard[];
+  webSearchCards: FakeCard[] | undefined;
   failedAnalyses: FailedAnalysis[];
   reportProgress: (message: string) => void;
   pauseUntilStopped: () => Promise<boolean>;
@@ -510,10 +526,19 @@ async function runFakeTargetedTask(options: {
     return;
   }
 
-  reportProgress(`Searching the web for ${task.query}`);
+  const queryText = task.query?.trim();
+  reportProgress(
+    queryText !== undefined && queryText !== ""
+      ? `Searching the web for "${queryText}"`
+      : "Searching the web for related papers & resources",
+  );
   if (!(await pauseUntilStopped())) return;
+  const cardsToWrite =
+    webSearchCards !== undefined
+      ? webSearchCards
+      : await buildFallbackWebSearchCards(request.boardFolder, queryText, agentProgram, request.model);
   const writtenIds: string[] = [];
-  for (const card of webSearchCards) {
+  for (const card of cardsToWrite) {
     reportProgress(`Writing card ${card.id}`);
     await writeConfinedFile(request.boardFolder, [CARDS_FOLDER], `${card.id}.html`, card.html);
     if (!(await pauseUntilStopped())) return;
@@ -525,6 +550,120 @@ async function runFakeTargetedTask(options: {
     if (!(await pauseUntilStopped())) return;
   }
   await writeManifest(writtenIds);
+}
+
+/** Synthesizes one open-access paper suggestion card and one non-PDF online resource suggestion card for a targeted web search. */
+async function buildFallbackWebSearchCards(
+  boardFolder: string,
+  query: string | undefined,
+  agentProgram: string,
+  model: string,
+): Promise<FakeCard[]> {
+  const existing = new Set(
+    (await readdir(path.join(boardFolder, CARDS_FOLDER)).catch(() => []))
+      .filter((name) => name.endsWith(".html"))
+      .map((name) => name.slice(0, -".html".length)),
+  );
+  const pickUniqueId = (base: string): string => {
+    if (!existing.has(base)) {
+      existing.add(base);
+      return base;
+    }
+    for (let n = 2; ; n++) {
+      const candidate = `${base}-${n}`;
+      if (!existing.has(candidate)) {
+        existing.add(candidate);
+        return candidate;
+      }
+    }
+  };
+  const escapeHtml = (text: string) =>
+    text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+  const slug =
+    (query ?? "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 24) || "related";
+  const topicLabel = query !== undefined && query !== "" ? query : "board sources & interest profile";
+
+  const truncate = (text: string, max: number) => (text.length <= max ? text : `${text.slice(0, max - 1).trimEnd()}…`);
+
+  const paperId = pickUniqueId(`web-paper-${slug}`);
+  const paperTitle = query ? `Open-access preprint: ${query}` : "Related open-access preprint";
+  const paperSummary = `Recent open-access preprint matched to ${topicLabel}, with benchmark comparisons not yet in this board's sources.`;
+  const paperSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 132" width="320" height="132" role="img" aria-label="Open-access paper suggestion">
+<rect width="320" height="132" rx="8" fill="#ffffff"/>
+<rect x="16" y="16" width="96" height="22" rx="11" fill="#e6f2fa"/>
+<text x="64" y="31" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="11" font-weight="700" fill="#0072b2">PREPRINT PDF</text>
+<text x="16" y="64" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="700" fill="#000000">${escapeHtml(truncate(paperTitle, 38))}</text>
+<text x="16" y="86" font-family="Arial, Helvetica, sans-serif" font-size="11" fill="#444444">bioRxiv / arXiv open-access PDF</text>
+<line x1="16" y1="104" x2="304" y2="104" stroke="#e5e7eb" stroke-width="1"/>
+<text x="16" y="120" font-family="Arial, Helvetica, sans-serif" font-size="10.5" fill="#555555">Query: ${escapeHtml(truncate(topicLabel, 42))}</text>
+</svg>`;
+
+  const resourceId = pickUniqueId(`web-resource-${slug}`);
+  const resourceTitle = query ? `Benchmark repository: ${query}` : "Public benchmark & dataset repository";
+  const resourceSummary = `Public GitHub repository and dataset documentation relevant to ${topicLabel}, ready to save as a web snapshot.`;
+  const resourceSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 132" width="320" height="132" role="img" aria-label="Online resource suggestion">
+<rect width="320" height="132" rx="8" fill="#ffffff"/>
+<rect x="16" y="16" width="112" height="22" rx="11" fill="#e6f6f0"/>
+<text x="72" y="31" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="11" font-weight="700" fill="#009e73">GITHUB / DATASET</text>
+<text x="16" y="64" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="700" fill="#000000">${escapeHtml(truncate(resourceTitle, 38))}</text>
+<text x="16" y="86" font-family="Arial, Helvetica, sans-serif" font-size="11" fill="#444444">Public benchmark scripts &amp; documentation</text>
+<line x1="16" y1="104" x2="304" y2="104" stroke="#e5e7eb" stroke-width="1"/>
+<text x="16" y="120" font-family="Arial, Helvetica, sans-serif" font-size="10.5" fill="#555555">Query: ${escapeHtml(truncate(topicLabel, 42))}</text>
+</svg>`;
+
+  const buildCardHtml = (title: string, summary: string, svg: string) => `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="card-width" content="1">
+<title>${escapeHtml(title)}</title>
+<style>${CARD_STYLE}</style>
+</head>
+<body>
+<div class="figure">${svg}</div>
+<h1>${escapeHtml(title)}</h1>
+<p>${escapeHtml(summary)}</p>
+</body>
+</html>
+`;
+
+  const today = formatLocalDate(new Date());
+  return [
+    {
+      id: paperId,
+      html: buildCardHtml(paperTitle, paperSummary, paperSvg),
+      record: {
+        kind: "suggestion",
+        agentProgram,
+        model,
+        date: today,
+        reason: `Open-access preprint relevant to ${topicLabel}.`,
+        link: `https://arxiv.org/pdf/2501.${slug}.pdf`,
+        followUpQuestion: `How do the results of ${paperTitle} compare with the current board sources?`,
+      },
+    },
+    {
+      id: resourceId,
+      html: buildCardHtml(resourceTitle, resourceSummary, resourceSvg),
+      record: {
+        kind: "suggestion",
+        agentProgram,
+        model,
+        date: today,
+        reason: `Public GitHub benchmark repository and dataset page relevant to ${topicLabel}.`,
+        link: `https://github.com/example-lab/${slug}-benchmarks`,
+        followUpQuestion: `Which benchmark datasets from ${resourceTitle} should be brought into this board?`,
+      },
+    },
+  ];
+}
+
+function formatLocalDate(date: Date): string {
+  return [date.getFullYear(), date.getMonth() + 1, date.getDate()].map((part) => String(part).padStart(2, "0")).join("-");
 }
 
 /** Synthesizes a deterministic narrative Markdown report from the JSON context in an export report instruction. */

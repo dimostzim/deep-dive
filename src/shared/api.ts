@@ -125,10 +125,18 @@ export interface CardView {
   suggestion?: SuggestionCardInfo;
 }
 
-/** Result of pressing "Add as source" on a suggested paper card: either an open-access PDF was saved and a run requested, or the window must ask the user for the file. */
+/** Whether an added external resource was downloaded as a PDF or saved as a Markdown web snapshot. */
+export type DownloadedSourceKind = "pdf" | "web-snapshot";
+
+export interface AddSuggestedPaperRequest {
+  /** When true, saves a readable non-PDF web page as a Markdown snapshot even when paywall/short-page checks would otherwise ask for a file. */
+  allowWebSnapshot?: boolean;
+}
+
+/** Result of pressing "Add as source" on a suggested paper or web resource card: either a PDF or web snapshot was saved and a run requested, or the window must ask the user for the file. */
 export type AddSuggestedPaperResponse =
-  | { status: "added"; sourceName: string; board: BoardReport }
-  | { status: "needs-file"; reason: string };
+  | { status: "added"; sourceName: string; sourceKind: DownloadedSourceKind; board: BoardReport }
+  | { status: "needs-file"; reason: string; canSaveWebSnapshot?: boolean };
 
 /** Progress text shown when a run starts before the agent program reports its own progress. */
 export const FIRST_PROGRESS = "Starting the agent program";
@@ -208,6 +216,10 @@ export interface SendToEndRequest {
 
 export interface RemakeCardRequest {
   feedback: string;
+}
+
+export interface WebSearchRequest {
+  query?: string;
 }
 
 export interface PromptRequest {

@@ -1101,6 +1101,7 @@ button svg {
 }
 
 .run-button,
+.web-search-button,
 .export-pinned-button,
 .add-panel-button,
 .source-page,
@@ -1123,6 +1124,7 @@ button svg {
 }
 
 .run-button:hover:not(:disabled),
+.web-search-button:hover:not(:disabled),
 .export-pinned-button:hover:not(:disabled),
 .add-panel-button:hover:not(:disabled),
 .source-page:hover:not(:disabled),
@@ -1139,6 +1141,7 @@ button svg {
 }
 
 .run-button:disabled,
+.web-search-button:disabled,
 .export-pinned-button:disabled,
 .suggestion-action:disabled {
   opacity: 0.45;
@@ -1221,6 +1224,21 @@ button svg {
   font-size: 12px;
   line-height: 1.4;
   overflow-wrap: anywhere;
+}
+
+.suggestion-fallback-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.suggestion-action--secondary {
+  height: 25px;
+  padding: 0 8px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
 }
 
 .analysis-state {
@@ -3146,6 +3164,95 @@ button svg {
 
 .export-warning-box code {
   font-size: 11.5px;
+}
+
+/* Find online (web search) modal */
+.web-search-modal {
+  width: min(480px, 100%);
+}
+
+.web-search-modal-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.web-search-hint {
+  margin: 2px 0 0;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.web-search-submit {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+/* Keep the board top bar single-row with no overflow on narrow 800px windows (including macOS inset titlebar). */
+@media (max-width: 960px) {
+  .top-bar {
+    gap: 4px;
+    padding: 0 8px;
+  }
+
+  :root[data-platform="darwin"] .top-bar {
+    padding-left: 76px;
+  }
+
+  .brand-mark {
+    gap: 5px;
+    padding: 0 3px;
+  }
+
+  .brand-icon {
+    width: 20px;
+    height: 20px;
+  }
+
+  .app-name,
+  .board-name {
+    font-size: 12.5px;
+  }
+
+  .run-bar {
+    gap: 4px;
+  }
+
+  .run-button,
+  .web-search-button,
+  .export-pinned-button,
+  .add-panel-button,
+  .processes-trigger {
+    padding: 0 6px;
+    gap: 3px;
+    font-size: 11px;
+  }
+
+  .export-pinned-count {
+    min-width: 15px;
+    height: 15px;
+    padding: 0 4px;
+    font-size: 10px;
+  }
+
+  .theme-toggle,
+  .add-sources {
+    width: 26px;
+    height: 26px;
+  }
+
+  .run-status {
+    padding: 0 6px;
+    gap: 4px;
+    font-size: 11px;
+    max-width: 120px;
+  }
+
+  .run-progress {
+    max-width: 60px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

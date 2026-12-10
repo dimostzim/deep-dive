@@ -61,7 +61,7 @@ export class ExportSynthesisSecurityError extends Error {}
 export type TargetedRunSpec =
   | { kind: "analysis-result"; targetCardId: string; label: string; resultFile: string; logLineNumber: number }
   | { kind: "remake-card"; targetCardId: string; label: string; feedback: string; logLineNumber: number }
-  | { kind: "web-search"; targetCardId?: string; label: string; query: string };
+  | { kind: "web-search"; targetCardId?: string; label: string; query?: string; logLineNumber: number };
 
 const MAX_EXPORT_REPORT_BYTES = 2 * 1024 * 1024;
 const MAX_TARGETED_MANIFEST_BYTES = 256 * 1024;
@@ -444,11 +444,22 @@ export class RunController {
               lineNumber: spec.logLineNumber,
               outputCardIds: outputCardIds.length > 0 ? outputCardIds : [spec.targetCardId],
             });
+          } else if (spec.kind === "web-search") {
+            await this.store.recordTargetedWebSearchOutcome(boardFolder, runId, {
+              lineNumber: spec.logLineNumber,
+              outputCardIds,
+            });
           }
         } else if (entry.isStopRequested && !this.isClosing) {
           if (spec.kind === "remake-card") {
             // A stopped remake was explicitly cancelled by the user; do not let a later general board run re-run it.
             await this.store.recordTargetedRemakeOutcome(boardFolder, spec.targetCardId, {
+              lineNumber: spec.logLineNumber,
+              outputCardIds: [],
+            });
+          } else if (spec.kind === "web-search") {
+            // A stopped web search was explicitly cancelled by the user; do not let a later general board run re-run it.
+            await this.store.recordTargetedWebSearchOutcome(boardFolder, runId, {
               lineNumber: spec.logLineNumber,
               outputCardIds: [],
             });
@@ -710,13 +721,17 @@ export class RunController {
         .map((candidate) => candidate.retireBoardSpare?.(boardFolder)),
     );
     if (boardRun.isStopRequested) return undefined;
-    const activeTargetedCardIds = this.readTargetedRunReports(boardId)
-      .map((targeted) => targeted.targetCardId)
+    const activeTargeted = [...(this.targetedRuns.get(boardId)?.values() ?? [])];
+    const activeTargetedCardIds = activeTargeted
+      .map((entry) => entry.spec.targetCardId)
       .filter((cardId): cardId is string => cardId !== undefined);
+    const activeTargetedLogLines = activeTargeted.map((entry) => entry.spec.logLineNumber);
     const targetedOutcomes = await readTargetedOutcomes(boardFolder);
     const handledInteractionLines = [
       ...Object.values(targetedOutcomes.analyses).map((outcome) => outcome.lineNumber),
       ...Object.values(targetedOutcomes.remakes).map((outcome) => outcome.lineNumber),
+      ...Object.values(targetedOutcomes.webSearches).map((outcome) => outcome.lineNumber),
+      ...activeTargetedLogLines,
     ];
     const instruction = createRunInstruction(
       name,
@@ -807,7 +822,7 @@ export class RunController {
           : {
               kind: "web-search",
               runId: entry.report.id,
-              query: entry.spec.query,
+              ...(entry.spec.query === undefined ? {} : { query: entry.spec.query }),
               ...(entry.spec.targetCardId === undefined ? {} : { targetCardId: entry.spec.targetCardId }),
               outputManifestPath,
             };
@@ -962,6 +977,8 @@ async function resolveTargetedOutputCardIds(
 ): Promise<string[]> {
   const manifestIds = await readTargetedOutputManifest(boardFolder, manifestRelativePath);
   if (manifestIds !== undefined) return manifestIds;
+  // Without a targetCardId (e.g. web-search), never claim unrelated cards created concurrently when output-cards.json is absent.
+  if (targetCardId === undefined) return [];
   // Fallback when an agent omits the manifest: detect in-place update or newly written cards matching targetCardId.
   const entries = await readdir(path.join(boardFolder, CARDS_FOLDER)).catch(() => []);
   const afterIds = entries.filter((name) => name.endsWith(".html")).map((name) => name.slice(0, -".html".length)).sort();
@@ -970,15 +987,12 @@ async function resolveTargetedOutputCardIds(
   for (const id of newlyAdded) {
     if (await isCardPresentOnDisk(boardFolder, id)) verifiedNew.push(id);
   }
-  if (targetCardId !== undefined) {
-    const prefixed = verifiedNew.filter((id) => id.startsWith(`${targetCardId}-`));
-    if (prefixed.length > 0) return prefixed;
-    const currentStamp = await readCardStamp(boardFolder, targetCardId);
-    if (currentStamp !== undefined && currentStamp !== before.targetStamp) return [targetCardId];
-    // Never claim unrelated new cards created by concurrent processes when output-cards.json is absent.
-    return [];
-  }
-  return verifiedNew;
+  const prefixed = verifiedNew.filter((id) => id.startsWith(`${targetCardId}-`));
+  if (prefixed.length > 0) return prefixed;
+  const currentStamp = await readCardStamp(boardFolder, targetCardId);
+  if (currentStamp !== undefined && currentStamp !== before.targetStamp) return [targetCardId];
+  // Never claim unrelated new cards created by concurrent processes when output-cards.json is absent.
+  return [];
 }
 
 /** Makes one line of the end-of-run message, as "The run failed: no model offered." or, without a reason, "The run failed." */

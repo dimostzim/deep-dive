@@ -1,8 +1,18 @@
-// Downloads an open-access PDF from a suggested paper's link. Only http and https addresses are followed,
-// with a redirect cap, size limit, raw PDF-header byte check, one-hop citation_pdf_url discovery on HTML
-// landing pages, safe file naming and cancellation through AbortSignal and a time limit.
+// Downloads an open-access PDF or extracts a bounded Markdown snapshot of a non-PDF web resource
+// from a suggestion card's link. Only http and https addresses are followed, with connect-time
+// IP-pinned private/loopback SSRF checks on every hop, a redirect cap, size limits, raw PDF-header
+// byte check, one-hop citation_pdf_url discovery on HTML landing pages, paywall/login fallback,
+// safe file naming, and cancellation through AbortSignal and a time limit.
 
+import type { LookupAddress } from "node:dns";
+import { lookup as dnsLookup } from "node:dns/promises";
+import { request as httpRequest, type IncomingHttpHeaders, type IncomingMessage } from "node:http";
+import { request as httpsRequest } from "node:https";
+import { isIP, type LookupFunction } from "node:net";
+import type { Readable } from "node:stream";
+import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 import { parse, type DefaultTreeAdapterTypes } from "parse5";
+import type { DownloadedSourceKind } from "../shared/api.ts";
 import { parseHttpUrl } from "../shared/card-record.ts";
 
 export interface PaperDownloadOptions {
@@ -10,81 +20,257 @@ export interface PaperDownloadOptions {
   timeoutMs: number;
   /** Maximum size of a downloaded PDF in bytes. */
   maxPdfBytes: number;
+  /** Maximum UTF-8 byte size of a saved non-PDF web snapshot (defaults to 512 KiB). */
+  maxWebSnapshotBytes?: number;
+  /** Permits loopback/private addresses; false by default, enabled only by local test fixtures. */
+  allowPrivateAddresses?: boolean;
+  /** Optional DNS lookup override for testing connect-time SSRF checks without external DNS traffic. */
+  lookupHost?: (hostname: string) => Promise<{ address: string }[]>;
 }
+
+export interface PaperDownloadRequestOptions {
+  /** When true, saves a readable non-PDF web page even if paywall/short-page checks would otherwise ask for a file. */
+  allowWebSnapshot?: boolean;
+}
+
+export const DEFAULT_MAX_WEB_SNAPSHOT_BYTES = 512 * 1024;
+const MIN_WEB_SNAPSHOT_BYTES = 64;
+const MIN_TRUNCATED_CONTENT_BYTES = 16;
 
 export const DEFAULT_PAPER_DOWNLOAD: PaperDownloadOptions = {
   timeoutMs: 30_000,
   maxPdfBytes: 100 * 1024 * 1024,
+  maxWebSnapshotBytes: DEFAULT_MAX_WEB_SNAPSHOT_BYTES,
+  allowPrivateAddresses: false,
 };
 
 export type PaperDownloadResult =
-  | { ok: true; fileName: string; bytes: Buffer }
-  | { ok: false; reason: string };
+  | { ok: true; fileName: string; bytes: Buffer; sourceKind: DownloadedSourceKind }
+  | { ok: false; reason: string; canSaveWebSnapshot?: boolean };
 
 const MAX_REDIRECTS = 5;
 const MAX_HTML_BYTES = 2 * 1024 * 1024;
+const MIN_AUTO_HTML_TEXT_CHARS = 120;
+const MIN_AUTO_PLAIN_TEXT_CHARS = 80;
+const MIN_EXPLICIT_SNAPSHOT_CHARS = 20;
+const MAX_SNAPSHOT_STEM_CHARS = 100;
+const TRUNCATION_NOTE = "\n\n[Truncated to size limit]\n";
+const BLOCKED_ADDRESS_MESSAGE = "the link points to a blocked local or private address";
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const HTML_MEDIA_TYPES = new Set(["text/html", "application/xhtml+xml"]);
+const MARKDOWN_MEDIA_TYPES = new Set(["text/markdown", "text/x-markdown"]);
+const PLAIN_TEXT_MEDIA_TYPES = new Set(["text/plain"]);
 /** Exact first 5 bytes of a PDF file (`%PDF-`). Compared byte-for-byte so high bits are never stripped. */
 const PDF_HEADER_BYTES = [0x25, 0x50, 0x44, 0x46, 0x2d] as const;
-const REQUEST_HEADERS = { Accept: "application/pdf, text/html;q=0.9, */*;q=0.1", "User-Agent": "DeepDive/0.1" };
+const REQUEST_HEADERS = {
+  Accept: "application/pdf, text/html;q=0.9, text/markdown;q=0.8, text/plain;q=0.7, */*;q=0.1",
+  "Accept-Encoding": "gzip, deflate, br",
+  "User-Agent": "DeepDive/0.1",
+};
+const MAX_CONTENT_ENCODINGS = 4;
+const ZLIB_CHUNK_SIZE = 16 * 1024;
+
+const SKIP_HTML_TAGS = new Set([
+  "script",
+  "style",
+  "noscript",
+  "svg",
+  "template",
+  "iframe",
+  "object",
+  "embed",
+  "canvas",
+  "audio",
+  "video",
+  "head",
+  "meta",
+  "link",
+  "button",
+  "input",
+  "select",
+  "textarea",
+]);
+const CHROME_HTML_TAGS = new Set(["nav", "footer", "aside"]);
+const BLOCK_HTML_TAGS = new Set([
+  "p",
+  "div",
+  "section",
+  "article",
+  "main",
+  "header",
+  "ul",
+  "ol",
+  "dl",
+  "dt",
+  "dd",
+  "table",
+  "figure",
+  "figcaption",
+  "address",
+]);
+const GENERIC_URL_SEGMENTS = new Set(["index", "index.html", "index.htm", "readme", "readme.md", "docs", "about", "latest", "main", "master", "page", "article", "view"]);
+
+const PURE_GATE_TITLE_PATTERN = /^(?:sign in|log in|login|access denied|403 forbidden|just a moment|attention required|verify you are human|captcha)\b/i;
+const PURE_GATE_BODY_PATTERN =
+  /\b(?:please enable javascript|javascript is required|you need to enable javascript|checking your browser before accessing|verify you are human|enable cookies to continue)\b/i;
+const PAYWALL_BODY_PATTERN =
+  /\b(?:paywall(?:ed)?|subscribe to (?:read|continue|access|view)|purchase (?:this article|full access|pdf|access)|rent or buy this article|access through your institution|institutional (?:access|login|sign in)|get full access|sign in to (?:access|read|continue|view)|log ?in to (?:access|read|continue|view)|create (?:a free )?account to (?:read|continue))\b/i;
+
+class BlockedAddressError extends Error {
+  constructor(message = BLOCKED_ADDRESS_MESSAGE) {
+    super(message);
+  }
+}
 
 /**
- * Attempts to download an open-access PDF from `link`. Returns the validated PDF bytes and a safe `.pdf`
- * file name on success, or `{ ok: false, reason }` when no open-access PDF could be downloaded.
+ * Attempts to download an open-access PDF or extract a bounded Markdown snapshot of a non-PDF web
+ * resource from `link`. Returns the validated bytes, safe file name, and source kind on success, or
+ * `{ ok: false, reason }` when the user should supply a file instead.
  */
 export async function downloadSuggestedPaper(
   link: string,
   fallbackStem: string,
   signal: AbortSignal,
   options: PaperDownloadOptions = DEFAULT_PAPER_DOWNLOAD,
+  requestOptions: PaperDownloadRequestOptions = {},
 ): Promise<PaperDownloadResult> {
   const initialUrl = parseHttpUrl(link);
   if (initialUrl === undefined) return { ok: false, reason: "the link is not an http or https address" };
 
   const timeoutSignal = AbortSignal.timeout(options.timeoutMs);
   const combinedSignal = AbortSignal.any([signal, timeoutSignal]);
+  const maxWebSnapshotBytes = Math.max(MIN_WEB_SNAPSHOT_BYTES, options.maxWebSnapshotBytes ?? DEFAULT_MAX_WEB_SNAPSHOT_BYTES);
+  const allowWebSnapshot = requestOptions.allowWebSnapshot === true;
 
-  const fetched = await fetchWithRedirects(initialUrl, combinedSignal, signal, timeoutSignal);
+  const fetched = await fetchWithRedirects(initialUrl, combinedSignal, signal, timeoutSignal, options);
   if ("error" in fetched) return { ok: false, reason: fetched.error };
 
   const { response, finalUrl } = fetched;
-  if (response.status !== 200) {
-    await cancelBody(response);
-    return { ok: false, reason: `the server answered ${response.status}` };
+  if (response.statusCode !== 200) {
+    destroyResponse(response);
+    return { ok: false, reason: `the server answered ${response.statusCode ?? "unknown"}` };
   }
 
-  const mediaType = parseMediaType(response.headers.get("content-type"));
+  const mediaType = parseMediaType(readHeader(response.headers, "content-type"));
+  const contentDisposition = readHeader(response.headers, "content-disposition");
+
   if (HTML_MEDIA_TYPES.has(mediaType)) {
-    const htmlBody = await readBoundedBytes(response, MAX_HTML_BYTES, signal, timeoutSignal);
+    const htmlBody = await readBoundedStream(response, MAX_HTML_BYTES, true, combinedSignal, signal, timeoutSignal);
     if ("error" in htmlBody) return { ok: false, reason: htmlBody.error };
-    const discovered = findCitationPdfUrl(htmlBody.bytes.toString("utf8"), finalUrl);
-    if (discovered === undefined) return { ok: false, reason: "the link is a web page with no open-access PDF link" };
+    const htmlText = decodeUtf8Prefix(htmlBody.bytes, htmlBody.truncated);
+    const document = parse(htmlText);
+    const discovered = findCitationPdfUrl(document, finalUrl);
 
-    const pdfFetched = await fetchWithRedirects(discovered, combinedSignal, signal, timeoutSignal);
-    if ("error" in pdfFetched) return { ok: false, reason: pdfFetched.error };
-    if (pdfFetched.response.status !== 200) {
-      await cancelBody(pdfFetched.response);
-      return { ok: false, reason: `the PDF link answered ${pdfFetched.response.status}` };
+    if (discovered !== undefined && !allowWebSnapshot) {
+      const pdfFetched = await fetchWithRedirects(discovered, combinedSignal, signal, timeoutSignal, options);
+      if ("error" in pdfFetched) return { ok: false, reason: pdfFetched.error };
+      if (pdfFetched.response.statusCode !== 200) {
+        destroyResponse(pdfFetched.response);
+        const fallbackSnapshot = extractHtmlWebSnapshot(
+          document,
+          finalUrl,
+          contentDisposition,
+          fallbackStem,
+          maxWebSnapshotBytes,
+          htmlBody.truncated,
+        );
+        return {
+          ok: false,
+          reason: `the PDF link answered ${pdfFetched.response.statusCode ?? "unknown"}`,
+          ...(fallbackSnapshot.canExplicitSave ? { canSaveWebSnapshot: true } : {}),
+        };
+      }
+      return readValidatedPdf(
+        pdfFetched.response,
+        pdfFetched.finalUrl,
+        fallbackStem,
+        options.maxPdfBytes,
+        combinedSignal,
+        signal,
+        timeoutSignal,
+      );
     }
-    return readValidatedPdf(pdfFetched.response, pdfFetched.finalUrl, fallbackStem, options.maxPdfBytes, signal, timeoutSignal);
+
+    const extracted = extractHtmlWebSnapshot(
+      document,
+      finalUrl,
+      contentDisposition,
+      fallbackStem,
+      maxWebSnapshotBytes,
+      htmlBody.truncated,
+    );
+    if (extracted.bytes !== undefined && (extracted.autoSave || (allowWebSnapshot && extracted.canExplicitSave))) {
+      return { ok: true, fileName: extracted.fileName, bytes: extracted.bytes, sourceKind: "web-snapshot" };
+    }
+    return {
+      ok: false,
+      reason: "the link is a web page with no open-access PDF link",
+      ...(extracted.canExplicitSave ? { canSaveWebSnapshot: true } : {}),
+    };
   }
 
-  return readValidatedPdf(response, finalUrl, fallbackStem, options.maxPdfBytes, signal, timeoutSignal);
+  if (MARKDOWN_MEDIA_TYPES.has(mediaType) || PLAIN_TEXT_MEDIA_TYPES.has(mediaType)) {
+    const body = await readBoundedStream(response, MAX_HTML_BYTES, true, combinedSignal, signal, timeoutSignal);
+    if ("error" in body) return { ok: false, reason: body.error };
+    if (isPdfBytes(body.bytes)) {
+      if (body.truncated || body.bytes.byteLength > options.maxPdfBytes) {
+        return { ok: false, reason: "the file is too large" };
+      }
+      return {
+        ok: true,
+        fileName: choosePdfFileName(contentDisposition, finalUrl, fallbackStem),
+        bytes: body.bytes,
+        sourceKind: "pdf",
+      };
+    }
+    if (hasBinaryBytes(body.bytes)) {
+      return { ok: false, reason: "the link did not return a PDF or readable text file" };
+    }
+    const text = normalizePlainText(decodeUtf8Prefix(body.bytes, body.truncated));
+    const isMarkdown = MARKDOWN_MEDIA_TYPES.has(mediaType);
+    const minAutoChars = isMarkdown ? MIN_EXPLICIT_SNAPSHOT_CHARS : MIN_AUTO_PLAIN_TEXT_CHARS;
+    const isPureGate = isPureGateContent("", text);
+    const isPaywalled = isPaywalledContent("", text, false);
+    const canExplicitSave = text.length >= MIN_EXPLICIT_SNAPSHOT_CHARS && !isPureGate;
+    const canAutoSave = text.length >= minAutoChars && !isPaywalled;
+    if (canAutoSave || (allowWebSnapshot && canExplicitSave)) {
+      const title = deriveTitleFromUrl(finalUrl, fallbackStem);
+      const snapshot = formatMarkdownSnapshot(title, finalUrl, text, isMarkdown, maxWebSnapshotBytes, body.truncated);
+      return {
+        ok: true,
+        fileName: chooseWebSnapshotFileName(contentDisposition, finalUrl, undefined, fallbackStem),
+        bytes: snapshot,
+        sourceKind: "web-snapshot",
+      };
+    }
+    return {
+      ok: false,
+      reason: "the link did not return a PDF file",
+      ...(canExplicitSave ? { canSaveWebSnapshot: true } : {}),
+    };
+  }
+
+  return readValidatedPdf(response, finalUrl, fallbackStem, options.maxPdfBytes, combinedSignal, signal, timeoutSignal);
 }
 
 async function readValidatedPdf(
-  response: Response,
+  response: IncomingMessage,
   finalUrl: URL,
   fallbackStem: string,
   maxPdfBytes: number,
+  combinedSignal: AbortSignal,
   callerSignal: AbortSignal,
   timeoutSignal: AbortSignal,
 ): Promise<PaperDownloadResult> {
-  const body = await readBoundedBytes(response, maxPdfBytes, callerSignal, timeoutSignal);
+  const body = await readBoundedStream(response, maxPdfBytes, false, combinedSignal, callerSignal, timeoutSignal);
   if ("error" in body) return { ok: false, reason: body.error };
   if (!isPdfBytes(body.bytes)) return { ok: false, reason: "the link did not return a PDF file" };
-  return { ok: true, fileName: choosePdfFileName(response.headers.get("content-disposition"), finalUrl, fallbackStem), bytes: body.bytes };
+  return {
+    ok: true,
+    fileName: choosePdfFileName(readHeader(response.headers, "content-disposition"), finalUrl, fallbackStem),
+    bytes: body.bytes,
+    sourceKind: "pdf",
+  };
 }
 
 async function fetchWithRedirects(
@@ -92,19 +278,18 @@ async function fetchWithRedirects(
   signal: AbortSignal,
   callerSignal: AbortSignal,
   timeoutSignal: AbortSignal,
-): Promise<{ response: Response; finalUrl: URL } | { error: string }> {
+  options: PaperDownloadOptions,
+): Promise<{ response: IncomingMessage; finalUrl: URL } | { error: string }> {
   let currentUrl = startUrl;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    let response: Response;
-    try {
-      response = await fetch(currentUrl, { redirect: "manual", credentials: "omit", headers: REQUEST_HEADERS, signal });
-    } catch (error) {
-      return { error: describeFetchError(error, callerSignal, timeoutSignal) };
-    }
-    if (!REDIRECT_STATUSES.has(response.status)) return { response, finalUrl: currentUrl };
+    const attempt = await requestOnce(currentUrl, signal, callerSignal, timeoutSignal, options);
+    if ("error" in attempt) return attempt;
+    const { response } = attempt;
+    const status = response.statusCode ?? 0;
+    if (!REDIRECT_STATUSES.has(status)) return { response, finalUrl: currentUrl };
 
-    await cancelBody(response);
-    const location = response.headers.get("location");
+    destroyResponse(response);
+    const location = readHeader(response.headers, "location");
     if (location === null || location.trim() === "") return { error: "the server redirected without a target address" };
     if (hop === MAX_REDIRECTS) return { error: "the link redirected too many times" };
 
@@ -121,51 +306,691 @@ async function fetchWithRedirects(
   return { error: "the link redirected too many times" };
 }
 
-async function readBoundedBytes(
-  response: Response,
-  maxBytes: number,
+/**
+ * Issues one HTTP/HTTPS GET request without automatic redirects or connection pooling, pinning socket
+ * creation to validated public IP addresses inside Node's connect-time `lookup` callback so DNS rebinding
+ * between check and connect cannot occur.
+ */
+function requestOnce(
+  targetUrl: URL,
+  signal: AbortSignal,
   callerSignal: AbortSignal,
   timeoutSignal: AbortSignal,
-): Promise<{ bytes: Buffer } | { error: string }> {
-  const contentLength = response.headers.get("content-length");
-  if (contentLength !== null) {
-    const parsedLength = Number(contentLength);
-    if (Number.isFinite(parsedLength) && parsedLength > maxBytes) {
-      await cancelBody(response);
-      return { error: "the file is too large" };
+  options: PaperDownloadOptions,
+): Promise<{ response: IncomingMessage } | { error: string }> {
+  if (signal.aborted) {
+    return Promise.resolve({ error: describeFetchError(signal.reason, callerSignal, timeoutSignal) });
+  }
+  const normalizedHost = normalizeHostname(targetUrl.hostname);
+  if (options.allowPrivateAddresses !== true) {
+    if (normalizedHost === "" || normalizedHost.includes("%") || isBlockedHostname(normalizedHost)) {
+      return Promise.resolve({ error: BLOCKED_ADDRESS_MESSAGE });
+    }
+    if (isIP(normalizedHost) !== 0 && isPrivateOrReservedIp(normalizedHost)) {
+      return Promise.resolve({ error: BLOCKED_ADDRESS_MESSAGE });
     }
   }
-  if (response.body === null) return { bytes: Buffer.alloc(0) };
 
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
-        return { error: "the file is too large" };
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (result: { response: IncomingMessage } | { error: string }) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+
+    const requestFn = targetUrl.protocol === "https:" ? httpsRequest : httpRequest;
+    const lookup = createPinnedLookup(signal, options);
+    const requestOptions = {
+      method: "GET",
+      headers: REQUEST_HEADERS,
+      signal,
+      agent: false as const,
+      lookup,
+      ...(targetUrl.protocol === "https:" && isIP(normalizedHost) === 0 ? { servername: normalizedHost } : {}),
+    };
+
+    const req = requestFn(targetUrl, requestOptions, (response) => {
+      done({ response });
+    });
+    req.on("error", (error) => {
+      if (error instanceof BlockedAddressError) {
+        done({ error: error.message });
+        return;
       }
-      chunks.push(value);
+      done({ error: describeFetchError(error, callerSignal, timeoutSignal) });
+    });
+    req.end();
+  });
+}
+
+function createPinnedLookup(signal: AbortSignal, options: PaperDownloadOptions): LookupFunction {
+  const allowPrivate = options.allowPrivateAddresses === true;
+  const lookupFn = options.lookupHost ?? defaultLookupHost;
+
+  return (hostname, lookupOptions, callback) => {
+    const all = typeof lookupOptions === "object" && lookupOptions !== null && lookupOptions.all === true;
+    const requestedFamily = typeof lookupOptions === "number" ? lookupOptions : (lookupOptions?.family ?? 0);
+    const normalized = normalizeHostname(hostname);
+
+    const fail = (error: Error) => {
+      if (all) callback(error as NodeJS.ErrnoException, []);
+      else callback(error as NodeJS.ErrnoException, "", 0);
+    };
+
+    if (!allowPrivate && (normalized === "" || normalized.includes("%") || isBlockedHostname(normalized))) {
+      fail(new BlockedAddressError());
+      return;
     }
-    return { bytes: Buffer.concat(chunks, total) };
-  } catch (error) {
-    await reader.cancel().catch(() => {});
-    return { error: describeFetchError(error, callerSignal, timeoutSignal) };
-  } finally {
-    reader.releaseLock();
+
+    const literalFamily = isIP(normalized);
+    if (literalFamily !== 0) {
+      if (!allowPrivate && isPrivateOrReservedIp(normalized)) {
+        fail(new BlockedAddressError());
+        return;
+      }
+      if (all) callback(null, [{ address: normalized, family: literalFamily }]);
+      else callback(null, normalized, literalFamily);
+      return;
+    }
+
+    void raceWithAbort(lookupFn(normalized), signal).then(
+      (records) => {
+        if (records.length === 0) {
+          fail(new Error("the host address could not be resolved"));
+          return;
+        }
+        const validated: LookupAddress[] = [];
+        for (const record of records) {
+          const family = isIP(record.address);
+          if (family !== 4 && family !== 6) {
+            fail(new BlockedAddressError());
+            return;
+          }
+          if (!allowPrivate && isPrivateOrReservedIp(record.address)) {
+            fail(new BlockedAddressError());
+            return;
+          }
+          validated.push({ address: record.address, family });
+        }
+        const matching =
+          requestedFamily === 4 || requestedFamily === 6
+            ? validated.filter((entry) => entry.family === requestedFamily)
+            : validated;
+        if (matching.length === 0) {
+          fail(new Error("the host address could not be resolved"));
+          return;
+        }
+        if (all) callback(null, matching);
+        else callback(null, matching[0]!.address, matching[0]!.family);
+      },
+      (error: unknown) => {
+        fail(error instanceof Error ? error : new Error(String(error)));
+      },
+    );
+  };
+}
+
+function normalizeHostname(raw: string): string {
+  const lowered = raw.trim().toLowerCase();
+  const unbracketed = lowered.startsWith("[") && lowered.endsWith("]") ? lowered.slice(1, -1) : lowered;
+  return unbracketed.replace(/\.+$/, "");
+}
+
+async function defaultLookupHost(hostname: string): Promise<{ address: string }[]> {
+  const results = await dnsLookup(hostname, { all: true, verbatim: true });
+  return results.map((entry) => ({ address: entry.address }));
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason ?? new Error("Aborted"));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new Error("Aborted"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+function isBlockedHostname(hostname: string): boolean {
+  return (
+    hostname === "localhost" ||
+    hostname.endsWith(".localhost") ||
+    hostname.endsWith(".local") ||
+    hostname.endsWith(".internal") ||
+    hostname.endsWith(".home.arpa")
+  );
+}
+
+/** Returns true for loopback, private, link-local, CGNAT, tunnel, multicast, unspecified, or reserved IPv4/IPv6 addresses. */
+export function isPrivateOrReservedIp(address: string): boolean {
+  const trimmed = address.trim().toLowerCase();
+  if (trimmed.includes("%")) return true;
+  const version = isIP(trimmed);
+  if (version === 4) return isPrivateOrReservedIpv4(trimmed);
+  if (version === 6) return isPrivateOrReservedIpv6(trimmed);
+  return true;
+}
+
+function isPrivateOrReservedIpv4(address: string): boolean {
+  const octets = address.split(".").map((part) => Number(part));
+  if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  const [a, b, c] = octets as [number, number, number, number];
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local & cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // 192.0.0.0/24, 192.0.2.0/24
+  if (a === 192 && b === 88 && c === 99) return true; // 192.88.99.0/24 6to4 relay anycast
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15
+  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24
+  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24
+  if (a >= 224) return true; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
+  return false;
+}
+
+function isPrivateOrReservedIpv6(address: string): boolean {
+  const groups = parseIpv6Groups(address);
+  if (groups === undefined) return true;
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = groups as [number, number, number, number, number, number, number, number];
+  const allZeroPrefix6 = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0;
+  // Unspecified (::) and loopback (::1)
+  if (allZeroPrefix6 && g6 === 0 && (g7 === 0 || g7 === 1)) return true;
+  // IPv4-mapped (::ffff:0:0/96) and deprecated IPv4-compatible (::/96)
+  if ((g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) || allZeroPrefix6) {
+    const ipv4 = `${g6 >> 8}.${g6 & 0xff}.${g7 >> 8}.${g7 & 0xff}`;
+    return isPrivateOrReservedIpv4(ipv4);
   }
+  // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+  if (g0 === 0x0064 && g1 === 0xff9b) {
+    if (g2 === 0x0001) return true;
+    if (g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
+      const ipv4 = `${g6 >> 8}.${g6 & 0xff}.${g7 >> 8}.${g7 & 0xff}`;
+      return isPrivateOrReservedIpv4(ipv4);
+    }
+  }
+  if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return true; // 100::/64 discard
+  if (g0 === 0x2001 && g1 === 0x0000) return true; // 2001::/32 Teredo
+  if (g0 === 0x2001 && g1 === 0x0db8) return true; // 2001:db8::/32 documentation
+  if (g0 === 0x2002) return true; // 2002::/16 6to4
+  if ((g0 & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+  if ((g0 & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+  if ((g0 & 0xffc0) === 0xfec0) return true; // fec0::/10 site-local
+  if ((g0 & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+  return false;
+}
+
+function parseIpv6Groups(address: string): number[] | undefined {
+  let normalized = address;
+  const lastColon = normalized.lastIndexOf(":");
+  if (lastColon !== -1 && normalized.slice(lastColon + 1).includes(".")) {
+    const ipv4Part = normalized.slice(lastColon + 1);
+    const octets = ipv4Part.split(".").map((part) => Number(part));
+    if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return undefined;
+    const hi = ((octets[0]! << 8) | octets[1]!).toString(16);
+    const lo = ((octets[2]! << 8) | octets[3]!).toString(16);
+    normalized = `${normalized.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const halves = normalized.split("::");
+  if (halves.length > 2) return undefined;
+  const parsePart = (part: string): number[] | undefined => {
+    if (part === "") return [];
+    const tokens = part.split(":");
+    const parsed: number[] = [];
+    for (const token of tokens) {
+      if (!/^[0-9a-f]{1,4}$/i.test(token)) return undefined;
+      parsed.push(parseInt(token, 16));
+    }
+    return parsed;
+  };
+  if (halves.length === 1) {
+    const groups = parsePart(halves[0]!);
+    return groups !== undefined && groups.length === 8 ? groups : undefined;
+  }
+  const left = parsePart(halves[0]!);
+  const right = parsePart(halves[1]!);
+  if (left === undefined || right === undefined) return undefined;
+  const missing = 8 - left.length - right.length;
+  if (missing < 1) return undefined;
+  return [...left, ...Array<number>(missing).fill(0), ...right];
+}
+
+function buildDecodedStream(
+  response: IncomingMessage,
+): { stream: Readable; decoders: Readable[]; isEncoded: boolean } | { error: string } {
+  const rawEncoding = readHeader(response.headers, "content-encoding");
+  if (rawEncoding === null || rawEncoding.trim() === "") {
+    return { stream: response, decoders: [], isEncoded: false };
+  }
+  const encodings = rawEncoding
+    .split(",")
+    .map((token) => token.trim().toLowerCase())
+    .filter((token) => token !== "" && token !== "identity");
+  if (encodings.length === 0) {
+    return { stream: response, decoders: [], isEncoded: false };
+  }
+  if (encodings.length > MAX_CONTENT_ENCODINGS) {
+    destroyResponse(response);
+    return { error: "the server used too many content encodings" };
+  }
+  const decoders: Readable[] = [];
+  let current: Readable = response;
+  // HTTP Content-Encoding lists encodings in the order applied; decode in reverse order.
+  for (let i = encodings.length - 1; i >= 0; i--) {
+    const encoding = encodings[i]!;
+    let decoder: NodeJS.ReadWriteStream & Readable;
+    if (encoding === "gzip" || encoding === "x-gzip") {
+      decoder = createGunzip({ chunkSize: ZLIB_CHUNK_SIZE });
+    } else if (encoding === "deflate") {
+      decoder = createInflate({ chunkSize: ZLIB_CHUNK_SIZE });
+    } else if (encoding === "br") {
+      decoder = createBrotliDecompress({ chunkSize: ZLIB_CHUNK_SIZE });
+    } else {
+      for (const stream of decoders) stream.destroy();
+      destroyResponse(response);
+      return { error: `the server used an unsupported content encoding (${encoding})` };
+    }
+    current.pipe(decoder);
+    decoders.push(decoder);
+    current = decoder;
+  }
+  return { stream: current, decoders, isEncoded: true };
+}
+
+function readBoundedStream(
+  response: IncomingMessage,
+  maxBytes: number,
+  truncateOnLimit: boolean,
+  combinedSignal: AbortSignal,
+  callerSignal: AbortSignal,
+  timeoutSignal: AbortSignal,
+): Promise<{ bytes: Buffer; truncated: boolean } | { error: string }> {
+  if (combinedSignal.aborted) {
+    destroyResponse(response);
+    return Promise.resolve({ error: describeFetchError(combinedSignal.reason, callerSignal, timeoutSignal) });
+  }
+
+  const decoded = buildDecodedStream(response);
+  if ("error" in decoded) return Promise.resolve(decoded);
+  const { stream, decoders, isEncoded } = decoded;
+
+  if (!truncateOnLimit && !isEncoded) {
+    const contentLength = readHeader(response.headers, "content-length");
+    if (contentLength !== null) {
+      const parsedLength = Number(contentLength);
+      if (Number.isFinite(parsedLength) && parsedLength > maxBytes) {
+        destroyResponse(response);
+        return Promise.resolve({ error: "the file is too large" });
+      }
+    }
+  }
+
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+
+    const destroyAll = () => {
+      for (const decoder of decoders) decoder.destroy();
+      destroyResponse(response);
+    };
+
+    const finish = (result: { bytes: Buffer; truncated: boolean } | { error: string }) => {
+      if (settled) return;
+      settled = true;
+      combinedSignal.removeEventListener("abort", onAbort);
+      stream.off("data", onData);
+      stream.off("end", onEnd);
+      response.off("close", onResponseClose);
+      resolve(result);
+    };
+
+    const onAbort = () => {
+      destroyAll();
+      finish({ error: describeFetchError(combinedSignal.reason, callerSignal, timeoutSignal) });
+    };
+
+    const onData = (rawChunk: Buffer | string) => {
+      const chunk = typeof rawChunk === "string" ? Buffer.from(rawChunk) : rawChunk;
+      if (total + chunk.byteLength > maxBytes) {
+        if (truncateOnLimit) {
+          const remaining = maxBytes - total;
+          if (remaining > 0) chunks.push(chunk.subarray(0, remaining));
+          destroyAll();
+          finish({ bytes: Buffer.concat(chunks, maxBytes), truncated: true });
+        } else {
+          destroyAll();
+          finish({ error: "the file is too large" });
+        }
+        return;
+      }
+      total += chunk.byteLength;
+      chunks.push(chunk);
+    };
+
+    const onEnd = () => {
+      finish({ bytes: Buffer.concat(chunks, total), truncated: false });
+    };
+
+    const onResponseError = (error: Error) => {
+      if (settled) return;
+      destroyAll();
+      finish({ error: describeFetchError(error, callerSignal, timeoutSignal) });
+    };
+
+    const onStreamError = (error: Error) => {
+      if (settled) return;
+      destroyAll();
+      if (isEncoded && !combinedSignal.aborted) {
+        finish({ error: "the compressed response could not be decoded" });
+        return;
+      }
+      finish({ error: describeFetchError(error, callerSignal, timeoutSignal) });
+    };
+
+    const onResponseClose = () => {
+      if (settled) return;
+      if (combinedSignal.aborted) {
+        destroyAll();
+        finish({ error: describeFetchError(combinedSignal.reason, callerSignal, timeoutSignal) });
+      } else if (!response.complete) {
+        destroyAll();
+        finish({ error: "the connection closed before the download finished" });
+      }
+    };
+
+    combinedSignal.addEventListener("abort", onAbort, { once: true });
+    response.on("error", onResponseError);
+    response.on("close", onResponseClose);
+    for (const decoder of decoders) {
+      if (decoder !== stream) decoder.on("error", onStreamError);
+    }
+    stream.on("data", onData);
+    stream.on("end", onEnd);
+    stream.on("error", onStreamError);
+    stream.resume();
+  });
+}
+
+function readHeader(headers: IncomingHttpHeaders, name: string): string | null {
+  const value = headers[name.toLowerCase()];
+  if (value === undefined) return null;
+  return Array.isArray(value) ? value.join(", ") : value;
+}
+
+function destroyResponse(response: IncomingMessage): void {
+  response.destroy();
+}
+
+/** Decodes a UTF-8 buffer, dropping any incomplete trailing multi-byte sequence when `wasTruncated` is true. */
+function decodeUtf8Prefix(bytes: Buffer, wasTruncated: boolean): string {
+  if (!wasTruncated || bytes.byteLength === 0) return bytes.toString("utf8");
+  let start = bytes.byteLength - 1;
+  const floor = Math.max(0, bytes.byteLength - 4);
+  while (start > floor && (bytes[start]! & 0xc0) === 0x80) {
+    start--;
+  }
+  const lead = bytes[start]!;
+  const expectedLength =
+    (lead & 0x80) === 0x00 ? 1 : (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : (lead & 0xf8) === 0xf0 ? 4 : 1;
+  const safeEnd = start + expectedLength > bytes.byteLength ? start : bytes.byteLength;
+  return bytes.subarray(0, safeEnd).toString("utf8");
+}
+
+interface ExtractedHtmlSnapshot {
+  fileName: string;
+  bytes: Buffer | undefined;
+  autoSave: boolean;
+  canExplicitSave: boolean;
+}
+
+/** Extracts a bounded, sanitized Markdown snapshot from a parsed HTML document and classifies paywall/gate signals. */
+function extractHtmlWebSnapshot(
+  document: DefaultTreeAdapterTypes.Document,
+  finalUrl: URL,
+  contentDisposition: string | null,
+  fallbackStem: string,
+  maxWebSnapshotBytes: number,
+  wasInputTruncated: boolean,
+): ExtractedHtmlSnapshot {
+  const rawTitle = extractHtmlTitle(document);
+  const title = rawTitle ?? deriveTitleFromUrl(finalUrl, fallbackStem);
+  const hasCitationMeta =
+    collectMetaContents(document, "citation_title").length > 0 || collectMetaContents(document, "citation_doi").length > 0;
+  const contentMarkdown = extractReadableMarkdownFromHtml(document);
+  const plainLength = contentMarkdown.replace(/[#*`>_~|-]/g, "").trim().length;
+  const isPureGate = isPureGateContent(rawTitle ?? "", contentMarkdown);
+  const isPaywalled = isPaywalledContent(rawTitle ?? "", contentMarkdown, hasCitationMeta);
+  const canExplicitSave = plainLength >= MIN_EXPLICIT_SNAPSHOT_CHARS && !isPureGate;
+  const autoSave = plainLength >= MIN_AUTO_HTML_TEXT_CHARS && !isPaywalled;
+  const fileName = chooseWebSnapshotFileName(contentDisposition, finalUrl, rawTitle, fallbackStem);
+  if (!canExplicitSave && !autoSave) {
+    return { fileName, bytes: undefined, autoSave: false, canExplicitSave: false };
+  }
+  const bytes = formatMarkdownSnapshot(title, finalUrl, contentMarkdown, false, maxWebSnapshotBytes, wasInputTruncated);
+  return { fileName, bytes, autoSave, canExplicitSave };
+}
+
+function isPureGateContent(title: string, bodyText: string): boolean {
+  if (PURE_GATE_TITLE_PATTERN.test(title.trim())) return true;
+  return PURE_GATE_BODY_PATTERN.test(bodyText) && bodyText.length < 800;
+}
+
+function isPaywalledContent(title: string, bodyText: string, hasCitationMeta: boolean): boolean {
+  if (isPureGateContent(title, bodyText)) return true;
+  if (PAYWALL_BODY_PATTERN.test(title) || PAYWALL_BODY_PATTERN.test(bodyText)) return true;
+  if (hasCitationMeta && bodyText.length < 600) return true;
+  return false;
+}
+
+function extractHtmlTitle(document: DefaultTreeAdapterTypes.Document): string | undefined {
+  const titleElement = findFirstElement(document, "title");
+  const titleText = titleElement === undefined ? "" : collapseInlineWhitespace(extractPlainText(titleElement));
+  if (titleText !== "") return titleText;
+  const citationTitle = collectMetaContents(document, "citation_title")[0];
+  if (citationTitle !== undefined && citationTitle.trim() !== "") return collapseInlineWhitespace(citationTitle);
+  const ogTitle = collectMetaPropertyContents(document, "og:title")[0];
+  if (ogTitle !== undefined && ogTitle.trim() !== "") return collapseInlineWhitespace(ogTitle);
+  const h1 = findFirstElement(document, "h1");
+  const h1Text = h1 === undefined ? "" : collapseInlineWhitespace(extractPlainText(h1));
+  return h1Text !== "" ? h1Text : undefined;
+}
+
+function extractReadableMarkdownFromHtml(document: DefaultTreeAdapterTypes.Document): string {
+  const primary = findFirstElement(document, "main") ?? findFirstElement(document, "article");
+  if (primary !== undefined) {
+    const primaryText = renderNodeToMarkdown(primary, true);
+    if (primaryText.length >= MIN_AUTO_HTML_TEXT_CHARS) return primaryText;
+  }
+  const body = findFirstElement(document, "body") ?? document;
+  const withoutChrome = renderNodeToMarkdown(body, true);
+  if (withoutChrome.length >= MIN_AUTO_HTML_TEXT_CHARS) return withoutChrome;
+  return renderNodeToMarkdown(body, false);
+}
+
+function renderNodeToMarkdown(root: DefaultTreeAdapterTypes.ParentNode, skipChrome: boolean, includeRoot = true): string {
+  const parts: string[] = [];
+
+  function walk(node: DefaultTreeAdapterTypes.Node, inPre: boolean): void {
+    if ("value" in node && node.nodeName === "#text") {
+      if (inPre) {
+        parts.push(node.value);
+      } else {
+        parts.push(node.value.replace(/[ \t\r\n]+/g, " "));
+      }
+      return;
+    }
+    if (!("childNodes" in node)) return;
+    if ("tagName" in node) {
+      const tag = node.tagName.toLowerCase();
+      if (SKIP_HTML_TAGS.has(tag)) return;
+      if (skipChrome && CHROME_HTML_TAGS.has(tag)) return;
+      if (tag === "br") {
+        parts.push("\n");
+        return;
+      }
+      if (tag === "hr") {
+        parts.push("\n\n---\n\n");
+        return;
+      }
+      if (/^h[1-6]$/.test(tag)) {
+        const level = Number(tag.slice(1));
+        const headingText = collapseInlineWhitespace(extractPlainText(node));
+        if (headingText !== "") parts.push(`\n\n${"#".repeat(level)} ${headingText}\n\n`);
+        return;
+      }
+      if (tag === "pre") {
+        const codeText = extractPlainText(node).replace(/\r\n?/g, "\n").trim();
+        if (codeText !== "") parts.push(`\n\n\`\`\`\n${codeText}\n\`\`\`\n\n`);
+        return;
+      }
+      if (tag === "code" && !inPre) {
+        const inlineCode = collapseInlineWhitespace(extractPlainText(node));
+        if (inlineCode !== "") parts.push(`\`${inlineCode.replace(/`/g, "'")}\``);
+        return;
+      }
+      if (tag === "li") {
+        const itemText = renderNodeToMarkdown(node, skipChrome, false).replace(/\n+/g, " ").trim();
+        if (itemText !== "") parts.push(`\n- ${itemText}\n`);
+        return;
+      }
+      if (tag === "blockquote") {
+        const quoted = renderNodeToMarkdown(node, skipChrome, false);
+        if (quoted !== "") {
+          parts.push(`\n\n${quoted.split("\n").map((line) => `> ${line}`).join("\n")}\n\n`);
+        }
+        return;
+      }
+      if (tag === "tr") {
+        const cells = node.childNodes
+          .filter((child): child is DefaultTreeAdapterTypes.Element => "tagName" in child && (child.tagName === "td" || child.tagName === "th"))
+          .map((cell) => collapseInlineWhitespace(extractPlainText(cell)))
+          .filter((cell) => cell !== "");
+        if (cells.length > 0) parts.push(`\n${cells.join(" | ")}\n`);
+        return;
+      }
+      const isBlock = BLOCK_HTML_TAGS.has(tag);
+      if (isBlock) parts.push("\n\n");
+      for (const child of node.childNodes) walk(child, inPre);
+      if (isBlock) parts.push("\n\n");
+      return;
+    }
+    for (const child of node.childNodes) walk(child, inPre);
+  }
+
+  if (includeRoot) {
+    walk(root, false);
+  } else {
+    for (const child of root.childNodes) walk(child, false);
+  }
+  return normalizeMarkdownSpacing(parts.join(""));
+}
+
+function extractPlainText(node: DefaultTreeAdapterTypes.ParentNode): string {
+  const chunks: string[] = [];
+  for (const child of node.childNodes) {
+    if ("value" in child && child.nodeName === "#text") {
+      chunks.push(child.value);
+    } else if ("tagName" in child) {
+      if (SKIP_HTML_TAGS.has(child.tagName.toLowerCase())) continue;
+      chunks.push(extractPlainText(child));
+    }
+  }
+  return chunks.join("");
+}
+
+function findFirstElement(node: DefaultTreeAdapterTypes.ParentNode, targetTag: string): DefaultTreeAdapterTypes.Element | undefined {
+  for (const child of node.childNodes) {
+    if (!("tagName" in child)) continue;
+    if (child.tagName.toLowerCase() === targetTag) return child;
+    const nested = findFirstElement(child, targetTag);
+    if (nested !== undefined) return nested;
+  }
+  return undefined;
+}
+
+function collapseInlineWhitespace(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function normalizePlainText(text: string): string {
+  return text.replace(/\r\n?/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+function normalizeMarkdownSpacing(text: string): string {
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  const cleaned: string[] = [];
+  let inFence = false;
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (trimmed.startsWith("```")) {
+      inFence = !inFence;
+      cleaned.push(trimmed);
+      continue;
+    }
+    cleaned.push(inFence ? rawLine.replace(/[ \t]+$/, "") : trimmed);
+  }
+  return cleaned.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+function formatMarkdownSnapshot(
+  title: string,
+  finalUrl: URL,
+  body: string,
+  isAlreadyMarkdown: boolean,
+  maxBytes: number,
+  wasInputTruncated: boolean,
+): Buffer {
+  const cleanTitle = title.replace(/[\r\n]+/g, " ").trim() || deriveTitleFromUrl(finalUrl, "web-resource");
+  const header = isAlreadyMarkdown && body.startsWith("# ")
+    ? `Source: ${finalUrl.href}\n\n`
+    : `# ${cleanTitle}\n\nSource: ${finalUrl.href}\n\n`;
+  const fullText = `${header}${body}${wasInputTruncated ? TRUNCATION_NOTE : "\n"}`;
+  return truncateUtf8Bytes(fullText, maxBytes);
+}
+
+/** Truncates UTF-8 text cleanly on a character boundary so the resulting buffer never exceeds `maxBytes`. */
+function truncateUtf8Bytes(text: string, maxBytes: number): Buffer {
+  const fullBuffer = Buffer.from(text, "utf8");
+  if (fullBuffer.byteLength <= maxBytes) return fullBuffer;
+  const suffixBytes = Buffer.byteLength(TRUNCATION_NOTE, "utf8");
+  const hasRoomForNote = maxBytes > suffixBytes + MIN_TRUNCATED_CONTENT_BYTES;
+  const contentBudget = hasRoomForNote ? maxBytes - suffixBytes : maxBytes;
+  const suffixToUse = hasRoomForNote ? TRUNCATION_NOTE : "";
+
+  // Slice UTF-8 cleanly without splitting a multi-byte character.
+  let end = contentBudget;
+  while (end > 0 && (fullBuffer[end]! & 0xc0) === 0x80) {
+    end--;
+  }
+  const head = fullBuffer.subarray(0, end).toString("utf8").trimEnd();
+  return Buffer.from(head + suffixToUse, "utf8");
+}
+
+function hasBinaryBytes(bytes: Buffer): boolean {
+  const sampleLength = Math.min(bytes.byteLength, 8192);
+  for (let i = 0; i < sampleLength; i++) {
+    if (bytes[i] === 0x00) return true;
+  }
+  return false;
 }
 
 /**
- * Finds the first `<meta name="citation_pdf_url" content="...">` in an HTML page that resolves (against
- * the document's first `<base href>`, if present, or `pageUrl`) to a valid http or https URL.
+ * Finds the first `<meta name="citation_pdf_url" content="...">` in a parsed HTML document that resolves
+ * (against the document's first `<base href>`, if present, or `pageUrl`) to a valid http or https URL.
  */
-function findCitationPdfUrl(html: string, pageUrl: URL): URL | undefined {
-  const document = parse(html);
+function findCitationPdfUrl(document: DefaultTreeAdapterTypes.Document, pageUrl: URL): URL | undefined {
   const baseUrl = findBaseUrl(document, pageUrl);
   for (const content of collectMetaContents(document, "citation_pdf_url")) {
     try {
@@ -215,6 +1040,20 @@ function collectMetaContents(node: DefaultTreeAdapterTypes.ParentNode, targetNam
   return contents;
 }
 
+function collectMetaPropertyContents(node: DefaultTreeAdapterTypes.ParentNode, targetProperty: string): string[] {
+  const contents: string[] = [];
+  for (const child of node.childNodes) {
+    if (!("tagName" in child)) continue;
+    if (child.tagName === "meta") {
+      const prop = child.attrs.find((attr) => attr.name === "property")?.value.trim().toLowerCase();
+      const content = child.attrs.find((attr) => attr.name === "content")?.value.trim();
+      if (prop === targetProperty && content !== undefined && content !== "") contents.push(content);
+    }
+    contents.push(...collectMetaPropertyContents(child, targetProperty));
+  }
+  return contents;
+}
+
 function isPdfBytes(bytes: Buffer): boolean {
   return bytes.byteLength >= PDF_HEADER_BYTES.length && PDF_HEADER_BYTES.every((byte, index) => bytes[index] === byte);
 }
@@ -238,6 +1077,47 @@ function choosePdfFileName(contentDisposition: string | null, finalUrl: URL, fal
   return `${sanitizeStem(fallbackStem) || "paper"}.pdf`;
 }
 
+function chooseWebSnapshotFileName(
+  contentDisposition: string | null,
+  finalUrl: URL,
+  pageTitle: string | undefined,
+  fallbackStem: string,
+): string {
+  const fromHeader = parseContentDispositionFileName(contentDisposition);
+  if (fromHeader !== undefined) {
+    const sanitized = sanitizeMarkdownFileName(fromHeader);
+    if (sanitized !== undefined) return sanitized;
+  }
+  const segments = finalUrl.pathname
+    .split("/")
+    .filter((part) => part !== "")
+    .map(decodeSafely);
+  const lastSegment = segments.at(-1);
+  if (segments.length >= 2 && /^(?:www\.)?(?:github\.com|gitlab\.com|bitbucket\.org)$/i.test(finalUrl.hostname)) {
+    const repoCandidate = sanitizeMarkdownFileName(`${segments[0]}-${segments[1]}`);
+    if (repoCandidate !== undefined) return repoCandidate;
+  }
+  if (lastSegment !== undefined && !GENERIC_URL_SEGMENTS.has(lastSegment.toLowerCase())) {
+    const sanitized = sanitizeMarkdownFileName(lastSegment);
+    if (sanitized !== undefined) return sanitized;
+  }
+  if (pageTitle !== undefined) {
+    const sanitized = sanitizeMarkdownFileName(pageTitle);
+    if (sanitized !== undefined) return sanitized;
+  }
+  const fallback = sanitizeMarkdownFileName(fallbackStem);
+  return fallback ?? "web-resource.md";
+}
+
+function deriveTitleFromUrl(finalUrl: URL, fallbackStem: string): string {
+  const segments = finalUrl.pathname
+    .split("/")
+    .filter((part) => part !== "")
+    .map(decodeSafely);
+  if (segments.length > 0) return `${finalUrl.host}/${segments.join("/")}`;
+  return finalUrl.host || fallbackStem || "Web resource";
+}
+
 function parseContentDispositionFileName(header: string | null): string | undefined {
   if (header === null) return undefined;
   const extended = /filename\*\s*=\s*(?:utf-8|iso-8859-1)?'[^']*'([^;\s]+)/i.exec(header);
@@ -254,6 +1134,13 @@ function sanitizePdfFileName(raw: string): string | undefined {
   const withoutExtension = base.replace(/\.pdf$/i, "");
   const stem = sanitizeStem(withoutExtension);
   return stem === "" ? undefined : `${stem}.pdf`;
+}
+
+function sanitizeMarkdownFileName(raw: string): string | undefined {
+  const base = raw.replace(/\\/g, "/").split("/").at(-1) ?? "";
+  const withoutExtension = base.replace(/\.(?:html?|xhtml|md|markdown|txt)$/i, "");
+  const stem = sanitizeStem(withoutExtension).replace(/\s+/g, "-").replace(/-+/g, "-").slice(0, MAX_SNAPSHOT_STEM_CHARS).replace(/[.-]+$/, "");
+  return stem === "" ? undefined : `${stem}.md`;
 }
 
 function sanitizeStem(raw: string): string {
@@ -277,8 +1164,4 @@ function describeFetchError(error: unknown, callerSignal: AbortSignal, timeoutSi
   if (timeoutSignal.aborted) return "the download timed out";
   if (error instanceof Error) return error.cause instanceof Error ? error.cause.message : error.message;
   return String(error);
-}
-
-async function cancelBody(response: Response): Promise<void> {
-  await response.body?.cancel().catch(() => {});
 }

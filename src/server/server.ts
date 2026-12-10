@@ -12,6 +12,7 @@ import {
   CARD_ACTIONS,
   CARD_WIDTHS,
   type AddSourcesRequest,
+  type AddSuggestedPaperRequest,
   type AddSuggestedPaperResponse,
   type AgentProgramChoice,
   type AgentProgramReport,
@@ -32,6 +33,7 @@ import {
   type StartAgentProgramSetupRequest,
   type SubmitAgentProgramSetupCodeRequest,
   type ThumbsDownRequest,
+  type WebSearchRequest,
 } from "../shared/api.ts";
 import { AnalysisAlreadyRunning, AnalysisController } from "./analysis-controller.ts";
 import { BoardNotFound, BoardStore, InvalidBoardRequest, isAgentProgramChoice, readAgentProgramChoice } from "./board-store.ts";
@@ -311,9 +313,10 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       response.end();
       return;
     }
-    // "Add as source" on a paper suggestion card: downloads an open-access PDF into sources/ and requests a run,
-    // or reports that the window must ask the user for the file.
+    // "Add as source" on a paper or web resource suggestion card: downloads an open-access PDF or saves a
+    // clean Markdown web snapshot into sources/ and requests a run, or reports that the window must ask for a file.
     if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "add-source") {
+      const { allowWebSnapshot } = parseAddSuggestedPaperRequest(await readOptionalJsonBody(request));
       const clientDisconnected = new AbortController();
       const onResponseClose = () => {
         if (!response.writableEnded) clientDisconnected.abort();
@@ -326,19 +329,30 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
         if (clientDisconnected.signal.aborted) return;
         const signal = AbortSignal.any([closingController.signal, clientDisconnected.signal]);
-        downloaded = await downloadSuggestedPaper(link, cardId, signal, options.paperDownload ?? DEFAULT_PAPER_DOWNLOAD);
+        downloaded = await downloadSuggestedPaper(link, cardId, signal, options.paperDownload ?? DEFAULT_PAPER_DOWNLOAD, {
+          allowWebSnapshot,
+        });
       } finally {
         response.off("close", onResponseClose);
       }
       if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
       if (clientDisconnected.signal.aborted) return;
       if (!downloaded.ok) {
-        const result: AddSuggestedPaperResponse = { status: "needs-file", reason: downloaded.reason };
+        const result: AddSuggestedPaperResponse = {
+          status: "needs-file",
+          reason: downloaded.reason,
+          ...(downloaded.canSaveWebSnapshot ? { canSaveWebSnapshot: true } : {}),
+        };
         return sendJson(response, result);
       }
       const sourceName = await store.addDownloadedSource(boardId, downloaded.fileName, downloaded.bytes);
       await runs.requestRun(boardId, await store.boardFolder(boardId));
-      const result: AddSuggestedPaperResponse = { status: "added", sourceName, board: await readBoard(boardId) };
+      const result: AddSuggestedPaperResponse = {
+        status: "added",
+        sourceName,
+        sourceKind: downloaded.sourceKind,
+        board: await readBoard(boardId),
+      };
       return sendJson(response, result, 201);
     }
     // "Run" / "Stop" on an analysis suggestion card: runs the analysis in the background in the board's Python
@@ -439,6 +453,23 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       const prompt = parsePromptRequest(await readJsonBody(request));
       await store.recordPrompt(boardId, prompt.text, prompt.cardId);
       await runs.requestRun(boardId, await store.boardFolder(boardId));
+      return sendJson(response, await readBoard(boardId), 201);
+    }
+    // Parallel targeted web search for external papers and online resources.
+    if (parts.length === 4 && item === "web-search" && method === "POST") {
+      if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
+      const { query } = parseWebSearchRequest(await readOptionalJsonBody(request));
+      const { lineNumber, query: trimmedQuery } = await store.recordWebSearch(boardId, query);
+      const label =
+        trimmedQuery === undefined
+          ? "Find related papers & resources"
+          : `Web search: ${trimmedQuery.length > MAX_WEB_SEARCH_LABEL_CHARS ? `${trimmedQuery.slice(0, MAX_WEB_SEARCH_LABEL_CHARS - 1)}…` : trimmedQuery}`;
+      await runs.startTargetedRun(boardId, await store.boardFolder(boardId), {
+        kind: "web-search",
+        label,
+        ...(trimmedQuery === undefined ? {} : { query: trimmedQuery }),
+        logLineNumber: lineNumber,
+      });
       return sendJson(response, await readBoard(boardId), 201);
     }
     // The picker: the choice counts from the next run that starts, also when a run is going.
@@ -768,6 +799,34 @@ function parseRemakeCardRequest(body: unknown): RemakeCardRequest {
   const feedback = (body as Partial<RemakeCardRequest>).feedback;
   if (typeof feedback !== "string") throw new RequestError(400, "Remaking a card needs feedback.");
   return { feedback };
+}
+
+const MAX_WEB_SEARCH_QUERY_CHARS = 500;
+const MAX_WEB_SEARCH_LABEL_CHARS = 48;
+
+function parseWebSearchRequest(body: unknown): WebSearchRequest {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    throw new RequestError(400, "The request body must be a JSON object.");
+  }
+  const query = (body as Partial<WebSearchRequest>).query;
+  if (query !== undefined && typeof query !== "string") {
+    throw new RequestError(400, "The web search query must be text.");
+  }
+  if (query !== undefined && query.trim().length > MAX_WEB_SEARCH_QUERY_CHARS) {
+    throw new RequestError(400, `The web search query must be at most ${MAX_WEB_SEARCH_QUERY_CHARS} characters.`);
+  }
+  return query === undefined ? {} : { query };
+}
+
+function parseAddSuggestedPaperRequest(body: unknown): AddSuggestedPaperRequest {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    throw new RequestError(400, "The request body must be a JSON object.");
+  }
+  const allowWebSnapshot = (body as Partial<AddSuggestedPaperRequest>).allowWebSnapshot;
+  if (allowWebSnapshot !== undefined && typeof allowWebSnapshot !== "boolean") {
+    throw new RequestError(400, "allowWebSnapshot must be a boolean.");
+  }
+  return allowWebSnapshot === undefined ? {} : { allowWebSnapshot };
 }
 
 function parsePromptRequest(body: unknown): PromptRequest {

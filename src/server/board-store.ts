@@ -142,6 +142,13 @@ interface RemakeCardInteraction {
   feedback: string;
 }
 
+/** A line of the log of interactions recording that the user requested a web search for external papers and resources. */
+interface WebSearchInteraction {
+  time: string;
+  action: "web-search";
+  query?: string;
+}
+
 /** A thumbs-down reason entry read from the board's interaction log. */
 export interface ThumbsDownReasonRecord {
   cardId: string;
@@ -214,10 +221,17 @@ export interface TargetedRemakeOutcome {
   outputCardIds: string[];
 }
 
+/** Outcome recorded when a targeted web-search run finishes or is stopped for an interaction log line. */
+export interface TargetedWebSearchOutcome {
+  lineNumber: number;
+  outputCardIds: string[];
+}
+
 /** App-owned durable outcomes of completed targeted runs on a board. */
 export interface TargetedOutcomes {
   analyses: Record<string, TargetedAnalysisOutcome>;
   remakes: Record<string, TargetedRemakeOutcome>;
+  webSearches: Record<string, TargetedWebSearchOutcome>;
 }
 
 /** Atomic card-order splice performed by the server when a targeted run finishes. */
@@ -1025,6 +1039,27 @@ export class BoardStore {
     return result;
   }
 
+  /**
+   * Records a user request to search the web for related external papers and online resources in
+   * `interaction-log.jsonl`. Returns the 1-based log line number and trimmed query (if provided).
+   */
+  async recordWebSearch(boardId: string, query?: string): Promise<{ lineNumber: number; query?: string }> {
+    const trimmedQuery = query?.trim() || undefined;
+    const boardFolder = await this.boardFolder(boardId);
+    let lineNumber = 0;
+    await this.recordInOrder(async () => {
+      const logText = await readInteractionLog(boardFolder);
+      const interaction: WebSearchInteraction = {
+        time: new Date().toISOString(),
+        action: "web-search",
+        ...(trimmedQuery === undefined ? {} : { query: trimmedQuery }),
+      };
+      await appendToInteractionLog(boardFolder, logText, interaction);
+      lineNumber = splitLogLines(logText).length + 1;
+    });
+    return { lineNumber, ...(trimmedQuery === undefined ? {} : { query: trimmedQuery }) };
+  }
+
   /** Writes a prompt to the board's log of interactions at once: for the whole board, or about a shown card. */
   async recordPrompt(boardId: string, text: string, cardId: string | undefined): Promise<void> {
     const promptText = text.trim();
@@ -1180,6 +1215,18 @@ export class BoardStore {
       const existing = outcomes.remakes[cardId];
       if (existing !== undefined && existing.lineNumber > outcome.lineNumber) return;
       outcomes.remakes[cardId] = outcome;
+      await writeTargetedOutcomes(boardFolder, outcomes);
+    });
+  }
+
+  /** Atomically records the completion outcome of a targeted web-search run. */
+  recordTargetedWebSearchOutcome(boardFolder: string, runId: string, outcome: TargetedWebSearchOutcome): Promise<void> {
+    return this.recordInOrder(async () => {
+      if (!isValidCardId(runId)) return;
+      const outcomes = await readTargetedOutcomes(boardFolder);
+      const existing = outcomes.webSearches[runId];
+      if (existing !== undefined && existing.lineNumber > outcome.lineNumber) return;
+      outcomes.webSearches[runId] = outcome;
       await writeTargetedOutcomes(boardFolder, outcomes);
     });
   }
@@ -1601,7 +1648,7 @@ const MAX_TARGETED_OUTCOMES_BYTES = 1_048_576;
  * Missing, symlinked, or malformed files fail closed to empty maps.
  */
 export async function readTargetedOutcomes(boardFolder: string): Promise<TargetedOutcomes> {
-  const empty: TargetedOutcomes = { analyses: {}, remakes: {} };
+  const empty: TargetedOutcomes = { analyses: {}, remakes: {}, webSearches: {} };
   const realRoot = await realpath(boardFolder).catch(() => undefined);
   if (realRoot === undefined) return empty;
   const targetPath = path.join(realRoot, TARGETED_OUTCOMES_FILE);
@@ -1631,7 +1678,16 @@ export async function readTargetedOutcomes(boardFolder: string): Promise<Targete
         remakes[cardId] = { lineNumber: raw.lineNumber, outputCardIds: raw.outputCardIds.filter(isValidCardId) };
       }
     }
-    return { analyses, remakes };
+    const webSearches: Record<string, TargetedWebSearchOutcome> = {};
+    if (isJsonObject(parsed.webSearches)) {
+      for (const [runId, raw] of Object.entries(parsed.webSearches)) {
+        if (!isValidCardId(runId) || !isJsonObject(raw)) continue;
+        if (typeof raw.lineNumber !== "number" || !Number.isInteger(raw.lineNumber) || raw.lineNumber < 1) continue;
+        if (!isCardIdList(raw.outputCardIds)) continue;
+        webSearches[runId] = { lineNumber: raw.lineNumber, outputCardIds: raw.outputCardIds.filter(isValidCardId) };
+      }
+    }
+    return { analyses, remakes, webSearches };
   } catch (error) {
     if (isMissingFileError(error) || hasErrorCode(error, "ELOOP", "EISDIR", "ENOTDIR")) return empty;
     throw error;
@@ -1941,7 +1997,13 @@ async function readInteractionLog(boardFolder: string): Promise<string> {
 async function appendToInteractionLog(
   boardFolder: string,
   logText: string,
-  interaction: CardInteraction | SendToEndInteraction | RemakeCardInteraction | PromptInteraction | AnalysisFinishedInteraction,
+  interaction:
+    | CardInteraction
+    | SendToEndInteraction
+    | RemakeCardInteraction
+    | WebSearchInteraction
+    | PromptInteraction
+    | AnalysisFinishedInteraction,
 ): Promise<void> {
   // A last line without a line break, from an interrupted write or an edit by hand, keeps its own line.
   const lineBreak = logText === "" || logText.endsWith("\n") ? "" : "\n";

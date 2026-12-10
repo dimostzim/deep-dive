@@ -1,4 +1,4 @@
-import { FileUp, FolderOutput, Plus, SquarePlus } from "lucide-react";
+import { FileUp, FolderOutput, Globe, Plus, SquarePlus } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import { createPortal } from "react-dom";
 import { CARD_DRAG_MESSAGE, type BoardReport, type CardAction, type Theme } from "../shared/api.ts";
@@ -22,6 +22,7 @@ import { ProcessesDropdown } from "./ProcessesDropdown.tsx";
 import { PromptBox } from "./PromptBox.tsx";
 import { RunBar } from "./RunBar.tsx";
 import { ThumbsDownPopover } from "./ThumbsDownPopover.tsx";
+import { WebSearchModal } from "./WebSearchModal.tsx";
 
 // A card on the board that takes the keyboard focus this many times within this time is no longer shown:
 // a card may take it once or twice by accident, while one that takes it in a loop would keep catching keys.
@@ -57,6 +58,10 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
   const isExportModalOpenRef = useRef(false);
   isExportModalOpenRef.current = isExportModalOpen;
   const exportPinnedButtonRef = useRef<HTMLButtonElement>(null);
+  const [isWebSearchOpen, setIsWebSearchOpen] = useState(false);
+  const isWebSearchOpenRef = useRef(false);
+  isWebSearchOpenRef.current = isWebSearchOpen;
+  const findOnlineButtonRef = useRef<HTMLButtonElement>(null);
   const [thumbsDownTarget, setThumbsDownTarget] = useState<{ cardId: string; anchor: HTMLButtonElement }>();
   // The cards that kept taking the keyboard focus, while the board is open; their frames are removed from the page.
   const [stoppedCardIds, setStoppedCardIds] = useState<ReadonlySet<string>>(new Set());
@@ -80,6 +85,7 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
     setEnlargedCardId(undefined);
     setIsAddCardOpen(false);
     setIsExportModalOpen(false);
+    setIsWebSearchOpen(false);
     setThumbsDownTarget(undefined);
     setStoppedCardIds(new Set());
     setCardHeights(new Map());
@@ -286,6 +292,13 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
     });
   }, []);
 
+  const handleCloseWebSearch = useCallback(() => {
+    setIsWebSearchOpen(false);
+    queueMicrotask(() => {
+      if (findOnlineButtonRef.current?.isConnected) findOnlineButtonRef.current.focus({ preventScroll: true });
+    });
+  }, []);
+
   const handleShowAgain = useCallback((cardId: string) => {
     setStoppedCardIds((current) => {
       if (!current.has(cardId)) return current;
@@ -315,11 +328,11 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
   useEffect(() => {
     // Once the frames let drags through, a drag held still over a card may bring the window a dragover without a dragenter.
     const onDragEnterOrOver = (event: globalThis.DragEvent) => {
-      if (isAddCardOpenRef.current || isExportModalOpenRef.current) return;
+      if (isAddCardOpenRef.current || isExportModalOpenRef.current || isWebSearchOpenRef.current) return;
       if (event.dataTransfer?.types.includes("Files")) setIsDragOver(true);
     };
     const onMessage = (event: MessageEvent) => {
-      if (isAddCardOpenRef.current || isExportModalOpenRef.current) return;
+      if (isAddCardOpenRef.current || isExportModalOpenRef.current || isWebSearchOpenRef.current) return;
       const frames = [...(boardElement.current?.querySelectorAll("iframe") ?? [])];
       if (event.data?.type === CARD_DRAG_MESSAGE && frames.some((frame) => frame.contentWindow === event.source)) {
         setAreFramesLettingDragsThrough(true);
@@ -531,11 +544,27 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
             />
             <RunBar board={board} isPendingStart={isPendingPromptStart} />
             <button
+              ref={findOnlineButtonRef}
+              className="web-search-button"
+              onClick={() => {
+                setEnlargedCardId(undefined);
+                setIsAddCardOpen(false);
+                setIsExportModalOpen(false);
+                setIsWebSearchOpen(true);
+              }}
+              aria-label="Find online"
+              title="Search the web for related papers, preprints, datasets, and online resources"
+            >
+              <Globe size={14} strokeWidth={1.85} aria-hidden="true" />
+              <span>Find online</span>
+            </button>
+            <button
               ref={exportPinnedButtonRef}
               className="export-pinned-button"
               onClick={() => {
                 setEnlargedCardId(undefined);
                 setIsAddCardOpen(false);
+                setIsWebSearchOpen(false);
                 setIsExportModalOpen(true);
               }}
               disabled={pinnedCount === 0}
@@ -556,6 +585,7 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
               onClick={() => {
                 setEnlargedCardId(undefined);
                 setIsExportModalOpen(false);
+                setIsWebSearchOpen(false);
                 setIsAddCardOpen(true);
               }}
               aria-label="Add panel"
@@ -570,6 +600,9 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
           </>,
           runBarSlot,
         )}
+      {board !== undefined && isWebSearchOpen && (
+        <WebSearchModal boardId={boardId} onClose={handleCloseWebSearch} onStarted={setServerBoard} />
+      )}
       {board !== undefined && isAddCardOpen && (
         <AddCardModal boardId={boardId} onClose={handleCloseAddCard} onCreated={setServerBoard} />
       )}

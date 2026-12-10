@@ -23,7 +23,7 @@ import { FIXED_ANALYSIS_CARDS, FIXED_CARDS } from "../src/agent-programs/fake-ca
 import type { FailedAnalysis, UnreadSource } from "../src/server/board-store.ts";
 import { inspectCardHtml } from "../src/server/card-checker.ts";
 import { buildStyledSvg, CARD_STYLE, FIGURE_STYLE_ID, FIGURE_STYLE_LIB_FOLDER, FIGURE_STYLE_MODULE, LEGACY_CARD_STYLES, WONG_PALETTE } from "../src/server/figure-style.ts";
-import type { PaperDownloadOptions } from "../src/server/paper-download.ts";
+import { DEFAULT_PAPER_DOWNLOAD, type PaperDownloadOptions } from "../src/server/paper-download.ts";
 import { defaultUserDataParent, findSystemCommand, uvInstallHint } from "../src/server/platform.ts";
 import { buildSandboxedCommand, FIGURE_STYLE_PATH, pinUvDownload, supportsFileCloning, type UvDownload } from "../src/server/python-environment.ts";
 import type { CardRecord } from "../src/shared/card-record.ts";
@@ -244,7 +244,10 @@ class App {
         this.openedExternalLinks.push(url);
       },
       openSignInLink: async () => {},
-      paperDownload: this.paperDownload,
+      paperDownload:
+        this.paperDownload === undefined
+          ? { ...DEFAULT_PAPER_DOWNLOAD, allowPrivateAddresses: true }
+          : { allowPrivateAddresses: true, ...this.paperDownload },
       maxConcurrentAnalyses: this.maxConcurrentAnalyses,
     });
   }
@@ -407,9 +410,20 @@ class App {
     return this.request(`/api/boards/${encodeURIComponent(boardId)}/cards/${encodeURIComponent(cardId)}/link`, { method: "POST" });
   }
 
-  /** Presses "Add as source" on a paper suggestion card. */
-  addSuggestedPaper(boardId: string, cardId: string): Promise<Response> {
-    return this.request(`/api/boards/${encodeURIComponent(boardId)}/cards/${encodeURIComponent(cardId)}/add-source`, { method: "POST" });
+  /** Presses "Add as source" on a paper or web resource suggestion card. */
+  addSuggestedPaper(boardId: string, cardId: string, body?: unknown): Promise<Response> {
+    return this.request(
+      `/api/boards/${encodeURIComponent(boardId)}/cards/${encodeURIComponent(cardId)}/add-source`,
+      body === undefined ? { method: "POST" } : { method: "POST", body: JSON.stringify(body) },
+    );
+  }
+
+  /** Launches a parallel targeted web search for external papers and online resources. */
+  sendWebSearch(boardId: string, body?: unknown): Promise<Response> {
+    return this.request(
+      `/api/boards/${encodeURIComponent(boardId)}/web-search`,
+      body === undefined ? { method: "POST" } : { method: "POST", body: JSON.stringify(body) },
+    );
   }
 
   /** Presses "Run" on an analysis suggestion card. */
@@ -5499,7 +5513,7 @@ describe("parallel targeted runs, atomic card-order updates, and process stop en
       // General board update instruction must explicitly tell real agents to skip lines 1, 2, 3.
       await app.updateBoard(board.id);
       const updateInstruction = instructions.at(-1)!;
-      assert.match(updateInstruction, /Skip lines 1, 2, 3: already handled by a targeted run \(see targeted-outcomes\.json\)\./);
+      assert.match(updateInstruction, /Skip lines 1, 2, 3: handled or being handled by a targeted run \(see targeted-outcomes\.json\)\./);
     } finally {
       await events.return(undefined);
     }
