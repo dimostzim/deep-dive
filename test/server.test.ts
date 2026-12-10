@@ -6058,7 +6058,7 @@ describe("parallel targeted runs, atomic card-order updates, and process stop en
 
 describe("built-in scientific standards in run instructions", () => {
   const PERSONAL_OR_PROVIDER_LEAK_PATTERN =
-    /\/Users\/|\/SCRATCH|\/homes\/|\bbiogemt\b|\bnucleotaid\b|\bdtzim01\b|um\.edu\.mt|\bParaDISM\b|\bsiRBench\b|\bPHACT\b|\bagentomics\b|\bWebSearch\b|\bWebFetch\b|\bTodoWrite\b|\bNotebookEdit\b|\bapply_patch\b|\brun_command\b|\bmcp_|\bClaude Code\b|\bCodex\b|\bAntigravity\b|\bBash\b|\bGrep\b|\bGlob\b/;
+    /\/Users\/|\/home\/|\/homes\/|\/SCRATCH|http:\/\/proxy\.|\bssh\s+\S+|\bWebSearch\b|\bWebFetch\b|\bTodoWrite\b|\bNotebookEdit\b|\bapply_patch\b|\brun_command\b|\bmcp_|\bClaude Code\b|\bCodex\b|\bAntigravity\b|\bBash\b|\bGrep\b|\bGlob\b/;
 
   test("board-run instruction includes lean scientific standards without personal paths or provider tool names", () => {
     const instruction = createRunInstruction(

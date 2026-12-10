@@ -1659,7 +1659,7 @@ assert not page_errors, f"Page errors: {page_errors}"
 
   test("export-report synthesis instruction enforces scientific writing standards without personal paths or provider tool names", async () => {
     const personalOrProviderLeakPattern =
-      /\/Users\/|\/SCRATCH|\/homes\/|\bbiogemt\b|\bnucleotaid\b|\bdtzim01\b|um\.edu\.mt|\bParaDISM\b|\bsiRBench\b|\bPHACT\b|\bagentomics\b|\bWebSearch\b|\bWebFetch\b|\bTodoWrite\b|\bNotebookEdit\b|\bapply_patch\b|\brun_command\b|\bmcp_|\bClaude Code\b|\bCodex\b|\bAntigravity\b|\bBash\b|\bGrep\b|\bGlob\b/;
+      /\/Users\/|\/home\/|\/homes\/|\/SCRATCH|http:\/\/proxy\.|\bssh\s+\S+|\bWebSearch\b|\bWebFetch\b|\bTodoWrite\b|\bNotebookEdit\b|\bapply_patch\b|\brun_command\b|\bmcp_|\bClaude Code\b|\bCodex\b|\bAntigravity\b|\bBash\b|\bGrep\b|\bGlob\b/;
 
     const directInstruction = createExportReportInstruction({
       reportTitle: "Growth Kinetics Summary",
