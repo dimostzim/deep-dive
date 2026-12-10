@@ -4,6 +4,9 @@
 // computed card, with the script of its figure.
 
 import { CARD_CLOSE_MESSAGE, CARD_DRAG_MESSAGE, CARD_ENLARGED_MESSAGE, CARD_HEIGHT_MESSAGE, CARD_THEME_MESSAGE } from "../shared/api.ts";
+import { CARD_STYLE, LEGACY_CARD_STYLES, normaliseCssWhitespace } from "./figure-style.ts";
+
+const LEGACY_CARD_STYLE_SET = new Set(LEGACY_CARD_STYLES.map(normaliseCssWhitespace));
 
 /** Minimum scale (relative to viewBox width) for an enlarged computed figure so labels stay readable in narrow windows. */
 export const MIN_ENLARGED_FIGURE_SCALE = 0.8;
@@ -62,11 +65,19 @@ const CARD_BRIDGE_SCRIPT = `<script>(function () {
   }, true);
 })();</script>`;
 
-/** Puts the bridge script first in the card's head, or after the doctype when the card has no head tag. */
+/** Replaces any recognized legacy CARD_STYLE block with the current CARD_STYLE so older saved cards receive updated row/enlarged rules. */
+function upgradeLegacyCardStyle(cardHtml: string): string {
+  return cardHtml.replace(/<style\b([^>]*)>([\s\S]*?)<\/style>/gi, (match, attrs: string, css: string) =>
+    LEGACY_CARD_STYLE_SET.has(normaliseCssWhitespace(css)) ? `<style${attrs}>${CARD_STYLE}</style>` : match,
+  );
+}
+
+/** Puts the bridge script first in the card's head, or after the doctype when the card has no head tag, and upgrades any recognized legacy CARD_STYLE block. */
 export function addCardBridge(cardHtml: string): string {
-  const anchor = /<head\b[^>]*>/i.exec(cardHtml) ?? /^\s*<!doctype[^>]*>/i.exec(cardHtml);
+  const upgraded = upgradeLegacyCardStyle(cardHtml);
+  const anchor = /<head\b[^>]*>/i.exec(upgraded) ?? /^\s*<!doctype[^>]*>/i.exec(upgraded);
   const at = anchor === null ? 0 : anchor.index + anchor[0].length;
-  return cardHtml.slice(0, at) + CARD_BRIDGE_SCRIPT + cardHtml.slice(at);
+  return upgraded.slice(0, at) + CARD_BRIDGE_SCRIPT + upgraded.slice(at);
 }
 
 /**

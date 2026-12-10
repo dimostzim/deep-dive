@@ -1,5 +1,5 @@
 import { X } from "lucide-react";
-import { memo, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import {
   CARD_CLOSE_MESSAGE,
   CARD_ENLARGED_MESSAGE,
@@ -39,6 +39,7 @@ interface CardFrameProps {
   isEnlarged: boolean;
   isStopped: boolean;
   isHighlighted?: boolean;
+  actionError?: string;
   onBoardHeightChange: (cardId: string, contentHeight: number, footerHeight: number) => void;
   onCardAction: (cardId: string, action: CardAction) => void;
   onEnlarge: (cardId: string) => void;
@@ -61,6 +62,7 @@ function CardFrameInner({
   isEnlarged,
   isStopped,
   isHighlighted = false,
+  actionError,
   onBoardHeightChange,
   onCardAction,
   onEnlarge,
@@ -70,6 +72,7 @@ function CardFrameInner({
 }: CardFrameProps) {
   const frame = useRef<HTMLIFrameElement>(null);
   const panel = useRef<HTMLDivElement>(null);
+  const bodyScroll = useRef<HTMLDivElement>(null);
   const footer = useRef<HTMLDivElement>(null);
   const [height, setHeight] = useState(DEFAULT_CARD_HEIGHT);
   const heightRef = useRef(DEFAULT_CARD_HEIGHT);
@@ -114,6 +117,10 @@ function CardFrameInner({
     return () => observer.disconnect();
   }, [card.id, card.suggestion !== undefined, isEnlarged, onBoardHeightChange]);
 
+  useLayoutEffect(() => {
+    if (isEnlarged && bodyScroll.current !== null) bodyScroll.current.scrollTop = 0;
+  }, [isEnlarged]);
+
   // The keyboard focus goes to the enlarged card, so that Escape reaches the window. A card that grew while
   // enlarged, at a height that does not depend on its width, reports no new height when closed. A card closed
   // with Escape pressed inside it still holds the keyboard focus, so the focus is taken out of its frame.
@@ -151,43 +158,52 @@ function CardFrameInner({
       onClick={enlargeOnClick}
     >
       <div ref={panel} className={isEnlarged ? "card-panel enlarged" : "card-panel"} tabIndex={-1} aria-modal={isEnlarged || undefined} role={isEnlarged ? "dialog" : undefined}>
-        <CardActions card={card} onAction={onCardAction} />
-        {isEnlarged && (
-          <button className="close-card" onClick={onClose} aria-label="Close the enlarged card" title="Close">
-            <X size={15} strokeWidth={1.85} aria-hidden="true" />
-          </button>
-        )}
-        {card.isNew && (
-          <div className="new-strip" style={{ height: NEW_STRIP_HEIGHT }}>
-            <span className="new-label">New</span>
-          </div>
-        )}
-        {/* On the board, a card does not get the pointer, so it has no say in being enlarged; the board takes back the keyboard focus that its script takes. */}
-        {isStopped ? (
-          <div className="stopped-card" style={{ height: STOPPED_NOTICE_HEIGHT }}>
-            <p>This card kept taking the keyboard focus from the window, so it is not shown.</p>
-            <button className="secondary" onClick={() => onShowAgain(card.id)}>
-              Show the card again
+        <div className={isEnlarged ? "enlarged-card-header" : "card-actions-slot"}>
+          <CardActions card={card} onAction={onCardAction} />
+          {isEnlarged && (
+            <button className="close-card" onClick={onClose} aria-label="Close the enlarged card" title="Close">
+              <X size={15} strokeWidth={1.85} aria-hidden="true" />
             </button>
-          </div>
-        ) : (
-          <iframe
-            ref={frame}
-            src={source}
-            sandbox="allow-scripts"
-            title={card.id}
-            data-card-id={card.id}
-            height={height}
-            onLoad={onFrameLoad}
-            inert={!isEnlarged}
-          />
+          )}
+        </div>
+        {isEnlarged && actionError !== undefined && (
+          <p className="enlarged-card-error" role="alert">
+            {actionError}
+          </p>
         )}
-        {card.suggestion !== undefined && (
-          <div ref={footer}>
-            <SuggestionBar boardId={boardId} cardId={card.id} suggestion={card.suggestion} />
-          </div>
-        )}
-        {children}
+        <div ref={bodyScroll} className="card-body-scroll">
+          {card.isNew && (
+            <div className="new-strip" style={{ height: NEW_STRIP_HEIGHT }}>
+              <span className="new-label">New</span>
+            </div>
+          )}
+          {/* On the board, a card does not get the pointer, so it has no say in being enlarged; the board takes back the keyboard focus that its script takes. */}
+          {isStopped ? (
+            <div className="stopped-card" style={{ height: STOPPED_NOTICE_HEIGHT }}>
+              <p>This card kept taking the keyboard focus from the window, so it is not shown.</p>
+              <button className="secondary" onClick={() => onShowAgain(card.id)}>
+                Show the card again
+              </button>
+            </div>
+          ) : (
+            <iframe
+              ref={frame}
+              src={source}
+              sandbox="allow-scripts"
+              title={card.id}
+              data-card-id={card.id}
+              height={height}
+              onLoad={onFrameLoad}
+              inert={!isEnlarged}
+            />
+          )}
+          {card.suggestion !== undefined && (
+            <div ref={footer}>
+              <SuggestionBar boardId={boardId} cardId={card.id} suggestion={card.suggestion} />
+            </div>
+          )}
+          {children}
+        </div>
       </div>
     </div>
   );
@@ -200,6 +216,7 @@ function areCardFramePropsEqual(prev: CardFrameProps, next: CardFrameProps): boo
     prev.isEnlarged !== next.isEnlarged ||
     prev.isStopped !== next.isStopped ||
     prev.isHighlighted !== next.isHighlighted ||
+    prev.actionError !== next.actionError ||
     prev.onBoardHeightChange !== next.onBoardHeightChange ||
     prev.onCardAction !== next.onCardAction ||
     prev.onEnlarge !== next.onEnlarge ||

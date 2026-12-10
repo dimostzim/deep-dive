@@ -28,7 +28,7 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
   const [serverBoard, setServerBoard] = useState<BoardReport>();
   const [pendingCardActions, setPendingCardActions] = useState<PendingCardAction[]>([]);
   const [pendingPrompt, setPendingPrompt] = useState<PendingPromptState>();
-  const [actionError, setActionError] = useState<string>();
+  const [actionError, setActionError] = useState<{ cardId: string; message: string }>();
   const nextOpIdRef = useRef(0);
   const lastSettledOpIdRef = useRef(0);
   const serverRunStartedAtRef = useRef<string | null>(null);
@@ -75,10 +75,11 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
   useEffect(() => () => window.clearTimeout(highlightTimerRef.current), []);
 
   useEffect(() => {
-    if (actionError === undefined) return;
+    // When the failing card is enlarged, its error stays visible in the modal until closed or retried.
+    if (actionError === undefined || actionError.cardId === enlargedCardId) return;
     const timer = window.setTimeout(() => setActionError(undefined), 8000);
     return () => window.clearTimeout(timer);
-  }, [actionError]);
+  }, [actionError, enlargedCardId]);
 
   useEffect(() => {
     const twoColumns = window.matchMedia(`(min-width: ${TWO_COLUMN_MIN_WIDTH}px)`);
@@ -123,7 +124,7 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
         (error: Error) => {
           console.error(`The ${action} on card "${cardId}" failed:`, error.message);
           setPendingCardActions((current) => current.filter((item) => item.opId !== opId));
-          setActionError(error.message);
+          setActionError({ cardId, message: error.message });
         },
       );
     },
@@ -151,10 +152,12 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
     const active = document.activeElement;
     returnFocusRef.current =
       active instanceof HTMLElement && active !== document.body && !(active instanceof HTMLIFrameElement) ? active : null;
+    setActionError((current) => (current?.cardId === cardId ? current : undefined));
     setEnlargedCardId(cardId);
   }, []);
 
   const handleCloseEnlarged = useCallback(() => {
+    setActionError(undefined);
     setEnlargedCardId(undefined);
     const previous = returnFocusRef.current;
     returnFocusRef.current = null;
@@ -356,6 +359,7 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
           isEnlarged={card.id === enlargedCard?.id}
           isStopped={stoppedCardIds.has(card.id)}
           isHighlighted={card.id === highlightedCardId}
+          actionError={actionError?.cardId === card.id ? actionError.message : undefined}
           onBoardHeightChange={handleBoardHeightChange}
           onCardAction={handleCardAction}
           onEnlarge={handleEnlarge}
@@ -386,7 +390,9 @@ export function BoardView({ boardId, theme, runBarSlot }: { boardId: string; the
         createPortal(
           <>
             {addSourcesError !== undefined && <MessageButton key={addSourcesError} message={addSourcesError} />}
-            {actionError !== undefined && <MessageButton key={`action:${actionError}`} message={actionError} />}
+            {actionError !== undefined && actionError.cardId !== enlargedCard?.id && (
+              <MessageButton key={`action:${actionError.cardId}:${actionError.message}`} message={actionError.message} />
+            )}
             {activeAnalysisCardIds.length > 0 && (
               <button
                 className="analysis-counter"

@@ -24,11 +24,13 @@ import {
   FIGURE_SVG_STYLE,
   FIGURE_TEXT_COLOUR,
   FIGURE_WIDTH_TOLERANCE_RATIO,
+  LEGACY_CARD_STYLES,
   MAX_FIGURE_ASPECT_RATIO,
   MAX_FIGURE_HEIGHT,
   MAX_TEXT_PX,
   MIN_FIGURE_HEIGHT,
   MIN_TEXT_PX,
+  normaliseCssWhitespace,
   PANEL_LABEL_PX,
   TEXT_PX,
   TICK_LABEL_PX,
@@ -71,7 +73,7 @@ const FORBIDDEN_SVG_TAGS = new Set(["filter", "pattern", "foreignobject"]);
 const FILTER_PRIMITIVE_TAG = /^fe[a-z]/;
 const PANEL_LABEL_TEXT = /^[a-z]$/;
 const SCALE_OR_MATRIX_TRANSFORM = /\b(?:scale|scalex|scaley|scale3d|matrix|matrix3d)\s*\(/i;
-const CANONICAL_CARD_STYLE = normaliseCssWhitespace(CARD_STYLE);
+const CANONICAL_CARD_STYLES = new Set([CARD_STYLE, ...LEGACY_CARD_STYLES].map(normaliseCssWhitespace));
 const CANONICAL_SVG_STYLE = FIGURE_SVG_STYLE.trim();
 
 type LeadNode =
@@ -288,7 +290,7 @@ function findFigureStyleProblem(
   }
   for (const styleElement of outsideStyles) {
     const cssText = readTextContent(styleElement);
-    if (normaliseCssWhitespace(cssText) === CANONICAL_CARD_STYLE) continue;
+    if (CANONICAL_CARD_STYLES.has(normaliseCssWhitespace(cssText))) continue;
     const cssResult = parseAndCheckStylesheet(cssText, allFigureTargets, svgTargets);
     if (cssResult.problem !== undefined) return cssResult.problem;
     addedRules.push(...cssResult.rules);
@@ -991,40 +993,6 @@ function selectorMatchesWithAncestors(
     return false;
   };
   return matchAt(selector.parts.length - 1, element, ancestors);
-}
-
-/** Collapses runs of whitespace outside quoted strings without changing quoted strings. */
-function normaliseCssWhitespace(css: string): string {
-  let result = "";
-  let quote: '"' | "'" | undefined;
-  let pendingSpace = false;
-  for (let i = 0; i < css.length; i++) {
-    const ch = css[i]!;
-    if (quote !== undefined) {
-      result += ch;
-      if (ch === "\\" && i + 1 < css.length) {
-        result += css[++i]!;
-      } else if (ch === quote) {
-        quote = undefined;
-      }
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      if (pendingSpace && result.length > 0) result += " ";
-      pendingSpace = false;
-      quote = ch;
-      result += ch;
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      pendingSpace = true;
-      continue;
-    }
-    if (pendingSpace && result.length > 0) result += " ";
-    pendingSpace = false;
-    result += ch;
-  }
-  return result;
 }
 
 function collectElementsWithAncestors(

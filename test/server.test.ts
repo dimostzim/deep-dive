@@ -22,7 +22,7 @@ import { FakeAgentProgram, type FakeCard, type FakePause } from "../src/agent-pr
 import { FIXED_ANALYSIS_CARDS, FIXED_CARDS } from "../src/agent-programs/fake-cards.ts";
 import type { FailedAnalysis, UnreadSource } from "../src/server/board-store.ts";
 import { inspectCardHtml } from "../src/server/card-checker.ts";
-import { buildStyledSvg, CARD_STYLE, FIGURE_STYLE_ID, FIGURE_STYLE_LIB_FOLDER, FIGURE_STYLE_MODULE, WONG_PALETTE } from "../src/server/figure-style.ts";
+import { buildStyledSvg, CARD_STYLE, FIGURE_STYLE_ID, FIGURE_STYLE_LIB_FOLDER, FIGURE_STYLE_MODULE, LEGACY_CARD_STYLES, WONG_PALETTE } from "../src/server/figure-style.ts";
 import type { PaperDownloadOptions } from "../src/server/paper-download.ts";
 import { defaultUserDataParent, findSystemCommand, uvInstallHint } from "../src/server/platform.ts";
 import { buildSandboxedCommand, FIGURE_STYLE_PATH, pinUvDownload, supportsFileCloning, type UvDownload } from "../src/server/python-environment.ts";
@@ -1007,6 +1007,31 @@ describe("server with the fake agent program", () => {
     assert.match(served, /data-enlarged/);
     assert.match(served, /overflowX = "auto"/);
     assert.match(served, /Math\.ceil\(whole\.width \* 0\.8\)/);
+  });
+
+  test("CARD_STYLE expands multi-figure rows when enlarged, legacy computed cards pass validation, and legacy cards get updated row CSS when served", async () => {
+    assert.match(CARD_STYLE, /:root\[data-enlarged="true"\]\s+\.figure\.row\s*\{[^}]*flex-wrap:\s*wrap/);
+    assert.match(CARD_STYLE, /:root\[data-enlarged="true"\]\s+\.figure\.row\s+img\s*\{[^}]*max-height:\s*none/);
+
+    const board = await app.createBoardAndRun("Legacy card style");
+    for (const [index, legacyStyle] of LEGACY_CARD_STYLES.entries()) {
+      const id = `legacy-computed-${index}`;
+      const html = `<!doctype html><html><head><meta name="card-width" content="1"><style>${legacyStyle}</style></head><body><div class="figure">${STYLED_PLOT}</div></body></html>`;
+      await writeFile(path.join(app.cardsFolder(board.id), `${id}.html`), html);
+      await writeFile(path.join(app.cardsFolder(board.id), `${id}.json`), JSON.stringify(COMPUTED_RECORD));
+      assert.ok((await app.shownCardIds(board.id)).includes(id));
+
+      // A saved multi-panel insight card with a recognized previous CARD_STYLE gets the updated enlarged row CSS when served.
+      const insightId = `legacy-insight-${index}`;
+      const reindentedLegacy = `\n${legacyStyle.split("\n").map((line) => `  ${line}`).join("\n")}\n`;
+      const insightHtml = `<!doctype html><html><head><meta name="card-width" content="2"><style>${reindentedLegacy}</style></head><body><div class="figure row"><img src="${PNG_DATA_URL}"><img src="${PNG_DATA_URL}"><img src="${PNG_DATA_URL}"></div><h1>Legacy multi-panel</h1><p>Saved with previous style.</p></body></html>`;
+      await writeFile(path.join(app.cardsFolder(board.id), `${insightId}.html`), insightHtml);
+      await writeFile(path.join(app.cardsFolder(board.id), `${insightId}.json`), JSON.stringify({ ...RECORD, kind: "insight", restsOn: [id], reasoning: "Comparing three saved panels." }));
+      const served = await (await app.request(`/api/boards/${board.id}/cards/${insightId}`)).text();
+      assert.match(served, /:root\[data-enlarged="true"\]\s+\.figure\.row\s*\{[^}]*flex-wrap:\s*wrap/);
+      assert.match(served, /:root\[data-enlarged="true"\]\s+\.figure\.row\s+img\s*\{[^}]*max-height:\s*none/);
+      assert.doesNotMatch(served, /max-height:\s*160px/);
+    }
   });
 
   const unusableRecords: [string, string | undefined][] = [

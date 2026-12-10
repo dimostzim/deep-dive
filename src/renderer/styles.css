@@ -220,7 +220,7 @@ button svg {
 .top-bar {
   position: sticky;
   top: 0;
-  /* Above the enlarged card, so that the whole message it shows below itself is not covered. */
+  /* Above the board and floating prompt dock; below the full-screen enlarged card modal. */
   z-index: 5;
   display: flex;
   align-items: center;
@@ -636,49 +636,35 @@ button svg {
   font-size: 12px;
 }
 
-/* Over the board, below the top bar; a click on it closes the enlarged card. */
+/* Over the whole window; a click on it closes the enlarged card. */
 .enlarged-backdrop {
   position: fixed;
-  inset: 44px 0 0;
-  z-index: 3;
+  inset: 0;
+  z-index: 10;
   background: var(--backdrop);
   -webkit-backdrop-filter: blur(6px);
   backdrop-filter: blur(6px);
   animation: fade-in var(--duration-normal) var(--ease-out);
 }
 
-/* The enlarged card floats over the board, while its frame stays where it is in the page; a wider card gets more room. */
+/* The enlarged card floats over the board at near full viewport size, while its frame stays where it is in the page. */
 .card-panel.enlarged {
   position: fixed;
-  top: 64px;
+  top: 16px;
   left: 0;
   right: 0;
   margin-inline: auto;
-  z-index: 4;
-  width: min(var(--enlarged-width), calc(100vw - 48px));
-  max-height: calc(100vh - 88px);
-  overflow-y: auto;
+  z-index: 11;
+  display: flex;
+  flex-direction: column;
+  width: min(1600px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+  overflow: hidden;
   background: var(--card-bg);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-2xl);
   box-shadow: var(--shadow-dialog);
   animation: dialog-in var(--duration-normal) var(--ease-drawer);
-}
-
-.card.width-1 {
-  --enlarged-width: 640px;
-}
-
-.card.width-2 {
-  --enlarged-width: 900px;
-}
-
-.card.width-3 {
-  --enlarged-width: 1120px;
-}
-
-.card.width-4 {
-  --enlarged-width: 1396px;
 }
 
 /* The place the enlarged card keeps on the board stays empty. */
@@ -688,28 +674,68 @@ button svg {
   box-shadow: none;
 }
 
-.card-panel.enlarged .card-actions {
-  top: 8px;
-  right: 46px;
+/* Keeps board tile actions positioned relative to .card without adding a layout box, while preserving the same DOM slot for the enlarged header. */
+.card-actions-slot {
+  display: contents;
+}
+
+.enlarged-card-header {
+  flex: none;
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  background: var(--card-bg);
+  border-bottom: 1px solid var(--border);
+}
+
+.enlarged-card-error {
+  flex: none;
+  margin: 0;
+  padding: 8px 14px;
+  background: var(--error-soft);
+  border-bottom: 1px solid var(--error-border);
+  color: var(--error-text);
+  font-size: 12.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.card-panel.enlarged .card-body-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.enlarged-card-header .card-actions {
+  position: static;
+  top: auto;
+  right: auto;
   opacity: 1;
   pointer-events: auto;
+  gap: 4px;
+  padding: 0;
+  background: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  border: none;
+  box-shadow: none;
+}
+
+.enlarged-card-header .card-actions button {
+  width: 28px;
+  height: 28px;
 }
 
 .close-card {
-  position: absolute;
-  top: 8px;
-  right: 8px;
-  z-index: 2;
   display: grid;
   place-items: center;
-  width: 32px;
-  height: 32px;
+  width: 28px;
+  height: 28px;
   border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: var(--actions-bg);
-  -webkit-backdrop-filter: blur(10px);
-  backdrop-filter: blur(10px);
-  box-shadow: var(--shadow-card);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
   color: var(--muted);
 }
 
@@ -1237,19 +1263,19 @@ button svg {
 
 .prompt-row {
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   gap: 6px;
   max-width: 100%;
 }
 
 .prompt-box {
   display: flex;
-  align-items: center;
-  gap: 4px;
+  align-items: flex-end;
+  gap: 6px;
   width: 336px;
   min-width: 168px;
-  height: 36px;
-  padding: 0 4px 0 12px;
+  min-height: 36px;
+  padding: 4px 4px 4px 12px;
   background: var(--popover-bg);
   -webkit-backdrop-filter: blur(14px);
   backdrop-filter: blur(14px);
@@ -1270,20 +1296,27 @@ button svg {
   box-shadow: 0 0 0 3px var(--ring);
 }
 
-.prompt-box input {
+.prompt-box textarea {
   flex: 1;
   min-width: 0;
-  padding: 0;
+  margin: 0;
+  padding: 3px 0;
   background: none;
   border: none;
+  resize: none;
+  overflow-x: hidden;
+  overflow-y: hidden;
+  overflow-wrap: anywhere;
+  max-height: 160px;
   font-size: 13px;
+  line-height: 20px;
 }
 
-.prompt-box input::placeholder {
+.prompt-box textarea::placeholder {
   color: var(--muted);
 }
 
-.prompt-box input:focus {
+.prompt-box textarea:focus {
   outline: none;
 }
 
@@ -2070,7 +2103,7 @@ button svg {
   position: fixed;
   inset: 0;
   /* Above everything that floats over the board, the enlarged card and the top bar too. */
-  z-index: 6;
+  z-index: 20;
   display: grid;
   place-items: center;
   padding: 24px;

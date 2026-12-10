@@ -1,7 +1,9 @@
 import { ArrowUp } from "lucide-react";
-import { useRef, useState, type FormEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 
-/** A one-line prompt with its send button; clears optimistically on submit and restores the text on error. */
+const MAX_PROMPT_HEIGHT = 160;
+
+/** An auto-growing prompt with its send button; Enter sends, Shift+Enter adds a newline, clears optimistically on submit and restores text on error. */
 export function PromptForm({
   className,
   initialText = "",
@@ -18,13 +20,39 @@ export function PromptForm({
   onError: (message: string | undefined) => void;
 }) {
   const [text, setText] = useState(initialText);
+  const [isSending, setIsSending] = useState(false);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
   // Blocks a second send that arrives before the first one is answered.
   const isSendingRef = useRef(false);
 
-  async function submit(event: FormEvent) {
-    event.preventDefault();
+  const resizeTextarea = () => {
+    const element = textareaRef.current;
+    if (element === null) return;
+    element.style.height = "auto";
+    const nextHeight = Math.min(element.scrollHeight, MAX_PROMPT_HEIGHT);
+    element.style.height = `${nextHeight}px`;
+    element.style.overflowY = element.scrollHeight > MAX_PROMPT_HEIGHT ? "auto" : "hidden";
+  };
+
+  useLayoutEffect(resizeTextarea, [text]);
+
+  useEffect(() => {
+    const element = textareaRef.current;
+    if (element === null) return;
+    let lastWidth = element.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (element.clientWidth === lastWidth) return;
+      lastWidth = element.clientWidth;
+      resizeTextarea();
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+
+  async function submitPrompt() {
     if (isSendingRef.current || text.trim() === "") return;
     isSendingRef.current = true;
+    setIsSending(true);
     onError(undefined);
     const sentText = text;
     // Clear immediately for instant feedback; on failure the sent text comes back, in front of anything typed meanwhile.
@@ -36,13 +64,33 @@ export function PromptForm({
       onError((error as Error).message);
     } finally {
       isSendingRef.current = false;
+      setIsSending(false);
     }
+  }
+
+  function submit(event: FormEvent) {
+    event.preventDefault();
+    void submitPrompt();
+  }
+
+  function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    void submitPrompt();
   }
 
   return (
     <form className={className} onSubmit={submit}>
-      <input value={text} onChange={(event) => setText(event.target.value)} placeholder={placeholder} aria-label={label} />
-      <button type="submit" disabled={text.trim() === ""} aria-label="Send the prompt" title="Send the prompt">
+      <textarea
+        ref={textareaRef}
+        rows={1}
+        value={text}
+        onChange={(event) => setText(event.target.value)}
+        onKeyDown={handleKeyDown}
+        placeholder={placeholder}
+        aria-label={label}
+      />
+      <button type="submit" disabled={isSending || text.trim() === ""} aria-label="Send the prompt" title="Send the prompt">
         <ArrowUp size={14} strokeWidth={2.1} aria-hidden="true" />
       </button>
     </form>
