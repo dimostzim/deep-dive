@@ -13,6 +13,7 @@ import { FakeAgentProgram, FAKE_AGENT_PROGRAM_NAME, FAKE_MODEL, type FakeCard } 
 import {
   CARD_ORDER_FILE,
   CARDS_FOLDER,
+  FINDINGS_FILE,
   INTEREST_PROFILE_FILE,
   SOURCES_FOLDER,
   WORK_FOLDER,
@@ -176,6 +177,16 @@ function makeTestCards(): FakeCard[] {
       },
     },
   ];
+}
+
+/** Fails unless each text occurs in the report after the one before it. */
+function assertInOrder(report: string, texts: readonly string[]): void {
+  let position = -1;
+  texts.forEach((text, index) => {
+    const next = report.indexOf(text, position + 1);
+    assert.ok(next > position, `expected "${text}" after "${texts[index - 1] ?? "the start"}" in REPORT.md:\n${report}`);
+    position = next;
+  });
 }
 
 async function waitForRunEnd(server: RunningServer, boardId: string): Promise<BoardReport> {
@@ -393,7 +404,8 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     assert.match(readme, /## Package Version Conflicts/);
     assert.match(readme, /`numpy`/);
 
-    // REPORT.md has deterministic board order, figures, provenance, captions, reasoning, and methods table.
+    // REPORT.md follows the board's findings note: each finding that names a pinned card, with its card as a figure,
+    // then the pinned cards that no finding names, the findings left out, and the methods in figure order.
     const report = await readFile(exported.reportPath, "utf8");
     assert.match(report, /^# Growth Kinetics Report/m);
     assert.ok(report.includes("Primary findings from our December replicates."));
@@ -405,13 +417,29 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     assert.ok(report.includes("## Methods and Reproducibility"));
     assert.ok(!report.includes("unpinned-computed"), "Unpinned card must not appear in REPORT.md");
 
-    // Verify board order in REPORT.md: extracted-fig before computed-a before computed-b before insight-link before userCardId.
-    const posExtracted = report.indexOf("### 1. Figure 1a: optical density crop");
-    const posComputedA = report.indexOf("### 2. Computed growth rate A");
-    const posComputedB = report.indexOf("### 3. Computed validation B");
-    const posInsight = report.indexOf("### 4. Growth rates align across datasets");
-    const posUser = report.indexOf("### 5. Bench Replicate Note");
-    assert.ok(posExtracted > 0 && posExtracted < posComputedA && posComputedA < posComputedB && posComputedB < posInsight && posInsight < posUser);
+    assertInOrder(report, [
+      "## Research Notes",
+      "## Question\n\nCompare strain doubling times across datasets.",
+      "## Results",
+      "### Computed growth rate A holds.\n\n#### Figure 1. Computed growth rate A",
+      "### Computed validation B holds.\n\n#### Figure 2. Computed validation B",
+      "### Growth rates align across datasets holds.\n\n#### Figure 3. Growth rates align across datasets",
+      "### Other pinned cards",
+      "#### Figure 4. Figure 1a: optical density crop",
+      "#### Figure 5. Bench Replicate Note",
+      "## Not included in this report",
+      "- Unpinned extra analysis holds.",
+      "## Methods and Reproducibility",
+      "| 1 | `computed-a` | computed | Computed from growth.csv | fake agent program \\(fake-model\\) | 2026-12-10 | `sources/growth.csv` | `scripts/computed-a.py` | `figures/computed-a.svg` |",
+      "| 4 | `extracted-fig` |",
+      "### Card Details",
+      "- `insight-link`: **Rests on:** `extracted-fig`, `computed-a`; **Reasoning:** The computed slope matches the slope seen in Figure 1a.",
+    ]);
+    // A figure shows its picture, its text and, for an extracted card, its source; how it was made goes to the methods.
+    assert.ok(report.includes("#### Figure 4. Figure 1a: optical density crop\n\n![Figure 1a: optical density crop](figures/extracted-fig.png)\n\nCropped from the main paper.\n\n- **Source:** `sources/paper.pdf` (page 1) — Figure 1a\n- **Source caption:** Figure 1. Growth kinetics."));
+    assert.ok(!report.includes("Card ID:") && !report.includes("Follow-up question") && !report.includes("**Packages:**"));
+    assert.ok(!report.includes("## Negative results"));
+    assert.ok(!report.includes("## Discussion and next steps"));
 
     // manifest.json is complete and valid.
     const manifest = JSON.parse(await readFile(exported.manifestPath, "utf8")) as {
@@ -465,9 +493,172 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     const exported = (await res.json()) as ExportPinnedResponse;
     assert.equal(exported.figuresCount, 0);
     const report = await readFile(exported.reportPath, "utf8");
-    assert.ok(report.includes("### 1. Growth rates hold across datasets"));
-    assert.ok(report.includes("Both datasets give the slope of Figure 1a.\n\nNext: test strain C."));
-    assert.ok(report.includes("- **Rests on:** `extracted-fig`, `computed-a`, `insight-link`"));
+    // A direction card is text: a titled paragraph without a figure number, and no figure in the methods.
+    assertInOrder(report, [
+      "## Discussion and next steps",
+      "#### Growth rates hold across datasets\n\nBoth datasets give the slope of Figure 1a.\n\nNext: test strain C.",
+      "| — | `growth-direction` | direction |",
+      "- `growth-direction`: **Rests on:** `extracted-fig`, `computed-a`, `insight-link`",
+    ]);
+    assert.ok(!report.includes("Figure 1."));
+  });
+
+  test("builds REPORT.md from the findings note: findings that name a pinned card with their cards as figures, the other findings by title", async () => {
+    const boardFolder = path.join(boardsFolder, boardId);
+    await writeFile(
+      path.join(boardFolder, FINDINGS_FILE),
+      [
+        "## Established",
+        "- Strain A grows fastest. (cards: computed-a, unpinned-computed)",
+        "- Strain B matches the paper. (cards: computed-b)",
+        "- [disputed] Strain A lags longest. (cards: computed-a)",
+        "- Both datasets give one slope. (cards: computed-a)",
+        "## Negative results",
+        "- Replicates do not differ. (cards: extracted-fig)",
+        "## Dead ends",
+        "- Fitting a logistic model failed.",
+        "",
+      ].join("\n"),
+    );
+    await writeFile(
+      path.join(boardFolder, INTEREST_PROFILE_FILE),
+      "## Goal\n- [stated] Which strain doubles fastest?\n## Open questions\n- Does strain C follow?\n## Out of scope\n- Plate reader artefacts.\n",
+    );
+    for (const cardId of ["growth-direction", "insight-link", "extracted-fig", "computed-a"]) await pinCard(server, boardId, cardId);
+
+    const res = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ destinationFolder: exportDest, title: "Doubling Times", initGit: false, synthesizeReport: true }),
+    });
+    assert.equal(res.status, 201);
+    const exported = (await res.json()) as ExportPinnedResponse;
+    assert.equal(exported.reportSynthesized, true);
+    assert.deepEqual(exported.warnings, []);
+    const report = await readFile(exported.reportPath, "utf8");
+    assertInOrder(report, [
+      "## Question\n\nWhich strain doubles fastest?",
+      "## Summary\n\nThe 4 pinned cards support 3 findings.",
+      "## Results",
+      // A finding with some of its cards pinned goes in, showing only its pinned cards.
+      "### Strain A grows fastest.\n\n*Also rests on 1 card not in this export.*\n\nStrain A grows fastest. Figure 1 shows it.",
+      "#### Figure 1. Computed growth rate A",
+      // A card already shown is referred to, not repeated.
+      "### Both datasets give one slope.\n\n*See Figure 1 above.*\n\nBoth datasets give one slope. Figure 1 shows it.",
+      "### Other pinned cards\n\n#### Figure 2. Growth rates align across datasets",
+      "## Negative results",
+      "### Replicates do not differ.\n\nReplicates do not differ. Figure 3 shows it.\n\n#### Figure 3. Figure 1a: optical density crop",
+      "## Discussion and next steps\n\nThe findings rest only on the pinned cards.",
+      "#### Growth rates hold across datasets\n\nBoth datasets give the slope of Figure 1a.",
+      "**Open questions**\n\n- Does strain C follow?",
+      "## Not included in this report",
+      "- Strain B matches the paper.\n- Strain A lags longest. *(disputed)*\n- Fitting a logistic model failed.",
+      "## Methods and Reproducibility",
+      "| 1 | `computed-a` |",
+      "| 2 | `insight-link` |",
+      "| 3 | `extracted-fig` |",
+      "| — | `growth-direction` |",
+    ]);
+    assert.equal(report.split("#### Figure 1.").length, 2, "a card named by two findings is shown once");
+    assert.ok(!report.includes("unpinned-computed") && !report.includes("computed-b"), "unpinned cards must not appear in REPORT.md");
+    assert.ok(!report.includes("Plate reader artefacts."), "only the Goal and the Open questions of the interest profile go into the report");
+
+    // Without a pinned direction card, the discussion holds the open questions alone.
+    const withoutDirection = await exportPinnedCards({
+      boardId,
+      boardFolder,
+      boardsFolder,
+      boardReport: { ...(await waitForRunEnd(server, boardId)), cards: [{ id: "computed-a", width: 1, version: "v1", pinned: true, thumbsUp: false, isNew: false }] },
+      appDataFolder: dataFolder,
+      request: { destinationFolder: exportDest, title: "No Direction", initGit: false },
+    });
+    const reportWithoutDirection = await readFile(withoutDirection.reportPath, "utf8");
+    assertInOrder(reportWithoutDirection, [
+      "### Strain A grows fastest.\n\n*Also rests on 1 card not in this export.*\n\n#### Figure 1. Computed growth rate A",
+      "## Discussion and next steps\n\n**Open questions**\n\n- Does strain C follow?",
+      "## Not included in this report",
+      "- Replicates do not differ.",
+    ]);
+    assert.ok(!reportWithoutDirection.includes("Other pinned cards") && !reportWithoutDirection.includes("## Negative results"));
+  });
+
+  for (const [label, emptyFindingsNote] of [
+    ["a missing findings note", undefined],
+    ["a findings note with only its headings", "## Established\n\n## Negative results\n\n## Dead ends\n"],
+  ] as const) {
+    test(`exports every pinned card in board order, as before the findings note, with ${label}`, async () => {
+      const boardFolder = path.join(boardsFolder, boardId);
+      if (emptyFindingsNote === undefined) await rm(path.join(boardFolder, FINDINGS_FILE), { force: true });
+      else await writeFile(path.join(boardFolder, FINDINGS_FILE), emptyFindingsNote);
+      await pinCard(server, boardId, "computed-a");
+      await pinCard(server, boardId, "extracted-fig");
+      const res = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ destinationFolder: exportDest, initGit: false }),
+      });
+      assert.equal(res.status, 201);
+      const report = await readFile(((await res.json()) as ExportPinnedResponse).reportPath, "utf8");
+      assertInOrder(report, [
+        "## Research Focus\n\nCompare strain doubling times across datasets.",
+        "## Pinned Cards",
+        "### 1. Figure 1a: optical density crop",
+        "### 2. Computed growth rate A",
+        "## Methods and Reproducibility",
+      ]);
+      assert.ok(!report.includes("## Results") && !report.includes("## Not included in this report"));
+    });
+  }
+
+  test("escapes the findings, the question and the open questions, and sanitizes and places each synthesized part", async () => {
+    const boardFolder = path.join(boardsFolder, boardId);
+    await writeFile(
+      path.join(boardFolder, FINDINGS_FILE),
+      "## Established\n- <img src=x onerror=alert(1)> [x](javascript:alert(1)) holds. (cards: computed-a)\n## Dead ends\n- <script>alert(2)</script> failed.\n",
+    );
+    await writeFile(
+      path.join(boardFolder, INTEREST_PROFILE_FILE),
+      "## Goal\n- # <script>alert(3)</script> goal?\n## Open questions\n- <iframe src=\"https://evil.example\"></iframe>?\n",
+    );
+    await pinCard(server, boardId, "computed-a");
+    const narrative = [
+      "## Summary",
+      "",
+      "<script>alert(4)</script> [pwn](javascript:alert(5))",
+      "",
+      "## Result 1",
+      "",
+      "Written up. ![x](javascript:alert(6))",
+      "",
+      "## Extra",
+      "",
+      "Text under an unknown heading.",
+      "",
+    ].join("\n");
+    const exported = await exportPinnedCards({
+      boardId,
+      boardFolder,
+      boardsFolder,
+      boardReport: await waitForRunEnd(server, boardId),
+      appDataFolder: dataFolder,
+      request: { destinationFolder: exportDest, title: "Escaping", initGit: false, synthesizeReport: true },
+      synthesizeNarrative: async () => ({ ok: true, markdown: narrative }),
+    });
+    assert.equal(exported.reportSynthesized, true);
+    assert.deepEqual(exported.warnings, ['Left out synthesized text under headings that are not parts of the report: "Extra".']);
+    const report = await readFile(exported.reportPath, "utf8");
+    assertInOrder(report, [
+      "## Question\n\n\\# &lt;script&gt;alert\\(3\\)&lt;/script&gt; goal?",
+      "## Summary",
+      "### &lt;img src=x onerror=alert\\(1\\)&gt; \\[x\\]\\(javascript:alert\\(1\\)\\) holds.\n\nWritten up.",
+      "#### Figure 1. Computed growth rate A",
+      '- &lt;iframe src="https://evil.example"&gt;&lt;/iframe&gt;?',
+      "- &lt;script&gt;alert\\(2\\)&lt;/script&gt; failed.",
+    ]);
+    assert.ok(!report.includes("Text under an unknown heading."));
+    const renderedHtml = new CommonMarkHtmlRenderer().render(new CommonMarkParser().parse(report));
+    assert.doesNotMatch(renderedHtml, /<script\b|<iframe\b|<img\b[^>]*onerror|<[^>]+onerror\s*=/i, renderedHtml);
+    assert.doesNotMatch(renderedHtml, /(?:href|src)=["']\s*javascript:/i, renderedHtml);
   });
 
   test("never overwrites existing export folders or files, appending -2, -3, ...", async () => {
@@ -671,11 +862,13 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     // Regression (a): a malicious agent that tries to overwrite cards/<id>.html and interest-profile.md
     // inside its sandboxed boardFolder cannot alter any file in the live board folder!
     let synthesisSandboxDir: string | undefined;
+    let sandboxHasFindingsNote: boolean | undefined;
     fakeAgent.synthesizeExportReport = async (req) => {
       synthesisSandboxDir = req.boardFolder;
+      sandboxHasFindingsNote = (await lstat(path.join(req.boardFolder, FINDINGS_FILE)).catch(() => undefined)) !== undefined;
       await writeFile(path.join(req.boardFolder, CARDS_FOLDER, "computed-a.html"), "<html><body>TAMPERED</body></html>");
       await writeFile(path.join(req.boardFolder, INTEREST_PROFILE_FILE), "TAMPERED PROFILE\n");
-      return "## Executive Summary\n\nSynthesized from `computed-a` and `extracted-fig` (Focus on strain A kinetics.).\n";
+      return "## Summary\n\nSynthesized from `computed-a` and `extracted-fig` (Focus on strain A kinetics.).\n";
     };
 
     const synthRes = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
@@ -700,22 +893,22 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     assert.notEqual(synthesisSandboxDir, boardFolder);
     assert.ok(synthesisSandboxDir.startsWith(path.join(dataFolder, "export-synthesis", "export-synthesis-")));
     assert.equal(await lstat(synthesisSandboxDir).catch(() => undefined), undefined, "ephemeral synthesis workspace must be removed");
+    assert.equal(sandboxHasFindingsNote, false, "the findings note, which names unpinned cards, must stay out of the synthesis workspace");
 
     // Live board files remain completely untouched!
     assert.equal(await readFile(path.join(boardFolder, CARD_ORDER_FILE), "utf8"), orderBefore);
     assert.equal(await readFile(path.join(boardFolder, INTEREST_PROFILE_FILE), "utf8"), profileBefore);
     assert.equal(await readFile(path.join(boardFolder, CARDS_FOLDER, "computed-a.html"), "utf8"), cardBefore);
 
-    // Exported REPORT.md embeds the synthesized narrative AND retains the provenance appendix.
+    // Exported REPORT.md puts the synthesized summary before the findings and their cards.
     const report = await readFile(synthExport.reportPath, "utf8");
-    assert.ok(report.includes("## Synthesized Narrative"));
-    assert.ok(report.includes("## Executive Summary"));
-    assert.ok(report.includes("Focus on strain A kinetics."));
-    assert.ok(report.includes("## Provenance Appendix: Pinned Cards"));
-    assert.ok(report.includes("`computed-a`"));
-    assert.ok(report.includes("`extracted-fig`"));
-    assert.ok(report.includes("## Methods and Reproducibility"));
-    assert.ok(report.indexOf("## Synthesized Narrative") < report.indexOf("## Provenance Appendix: Pinned Cards"));
+    assertInOrder(report, [
+      "## Summary\n\nSynthesized from `computed-a` and `extracted-fig` (Focus on strain A kinetics.).",
+      "## Results",
+      "#### Figure 1. Computed growth rate A",
+      "#### Figure 2. Figure 1a: optical density crop",
+      "## Methods and Reproducibility",
+    ]);
 
     // Symlinked work/export-report.md written by a misbehaving agent is refused with 400 and never read!
     const outsideSecret = path.join(rootDir, "secret-narrative.md");
@@ -767,7 +960,7 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     fakeAgent.synthesizeExportReport = async () => {
       synthesisStarted();
       await synthesisGate;
-      return "## Executive Summary\n\nCompleted while live board kept accepting prompts and sources.\n";
+      return "## Summary\n\nCompleted while live board kept accepting prompts and sources.\n";
     };
 
     const firstSynthPromise = apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
@@ -1074,8 +1267,7 @@ assert not page_errors, f"Page errors: {page_errors}"
       });
       const synthesizedExportFolder = uiResult.stdout.trim();
       const reportText = await readFile(path.join(synthesizedExportFolder, "REPORT.md"), "utf8");
-      assert.ok(reportText.includes("## Synthesized Narrative"));
-      assert.ok(reportText.includes("## Provenance Appendix: Pinned Cards"));
+      assertInOrder(reportText, ["## Summary", "## Results", "### Computed growth rate A holds.\n\nComputed growth rate A holds. Figure 1 shows it."]);
     } finally {
       await uiServer.close();
     }
@@ -1446,6 +1638,8 @@ assert not page_errors, f"Page errors: {page_errors}"
 
   test("hardens Markdown/table escaping, packageVersions.python, synthesized narrative sanitization, 250-char card IDs, and Python stdlib card IDs", async () => {
     const boardFolder = path.join(boardsFolder, boardId);
+    // An empty findings note gives the report in board order, with the whole synthesized narrative in one section.
+    await writeFile(path.join(boardFolder, FINDINGS_FILE), "");
     const cardsDir = path.join(boardFolder, CARDS_FOLDER);
     const baseRecord = {
       agentProgram: FAKE_AGENT_PROGRAM_NAME,
@@ -1637,6 +1831,8 @@ assert not page_errors, f"Page errors: {page_errors}"
 
   test("blocks CommonMark narrative bypasses (multi-line code spans, angle-bracket smuggling, blockquote/list/multi-line/escaped ref defs) and refuses hidden .git sources", async () => {
     const boardFolder = path.join(boardsFolder, boardId);
+    // An empty findings note gives the report in board order, with the whole synthesized narrative in one section.
+    await writeFile(path.join(boardFolder, FINDINGS_FILE), "");
     const initialBoard = (await (await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}`)).json()) as BoardReport;
     await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/cards/${encodeURIComponent(initialBoard.cards[0]!.id)}/actions`, {
       method: "POST",
@@ -1720,7 +1916,6 @@ assert not page_errors, f"Page errors: {page_errors}"
       boardName: "Strain A Study",
       notes: "Focus on replicate consistency.",
       interestProfile: "Compare growth rates across strains.",
-      findings: "",
       pinnedCards: [
         {
           id: "computed-a",
@@ -1736,7 +1931,7 @@ assert not page_errors, f"Page errors: {page_errors}"
     });
 
     const boardFolder = path.join(boardsFolder, boardId);
-    await writeFile(path.join(boardFolder, "findings.md"), "## Established\n- Strain A grows fastest. (cards: computed-a)\n");
+    await writeFile(path.join(boardFolder, FINDINGS_FILE), "## Established\n- Strain A grows fastest. (cards: computed-a)\n");
     await pinCard(server, boardId, "computed-a");
     const boardBefore = (await (await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}`)).json()) as BoardReport;
 
@@ -1765,8 +1960,10 @@ assert not page_errors, f"Page errors: {page_errors}"
       assert.match(instruction, /never fabricate references/i);
       assert.match(instruction, /never invent numbers/i);
       assert.doesNotMatch(instruction, personalOrProviderLeakPattern);
-      assert.match(instruction, /use only its findings that name a pinned card/);
     }
-    assert.match(capturedInstruction, /"findings": "## Established\\n- Strain A grows fastest\. \(cards: computed-a\)"/);
+    assert.doesNotMatch(directInstruction, /"parts"/);
+    assert.match(capturedInstruction, /The findings are decided: write them up, do not decide what was found\./);
+    assert.match(capturedInstruction, /"heading": "Result 1",\s*"finding": "Strain A grows fastest\.",\s*"cards": \[\s*"computed-a"\s*\]/);
+    assert.match(capturedInstruction, /"figureNumber": 1/);
   });
 });

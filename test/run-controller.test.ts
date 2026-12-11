@@ -565,7 +565,7 @@ test("run instructions define the direction card, allow insight cards a few sent
   assert.match(remakeInstruction, /- direction: "restsOn" \(list of at least two existing card ids\)/);
   assert.match(remakeInstruction, shortTextRule);
 
-  const exportInstruction = createExportReportInstruction({ reportTitle: "Report", boardName: "Board", notes: "", interestProfile: "", findings: "", pinnedCards: [] });
+  const exportInstruction = createExportReportInstruction({ reportTitle: "Report", boardName: "Board", notes: "", interestProfile: "", pinnedCards: [] });
   assert.match(exportInstruction, shortTextRule);
 });
 

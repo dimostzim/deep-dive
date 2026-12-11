@@ -27,7 +27,6 @@ import {
   countUserStatements,
   createRunLog,
   ensureConfinedFolder,
-  FINDINGS_FILE,
   INTEREST_PROFILE_FILE,
   isValidCardId,
   MEMORY_FILES,
@@ -2176,17 +2175,17 @@ async function createEphemeralSynthesisWorkspace(
         path.join(ephemeralFolder, CARDS_FOLDER, `${cardId}.json`),
       );
     }
+    // The findings note stays out: the instruction carries only the findings whose cards the user pinned.
     const realBoard = await realpath(boardFolder);
-    for (const fileName of [INTEREST_PROFILE_FILE, FINDINGS_FILE]) {
-      const fileStats = await lstat(path.join(realBoard, fileName)).catch((error: unknown) => {
-        if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
-        throw error;
-      });
-      if (fileStats === undefined) continue;
-      if (fileStats.isSymbolicLink() || !fileStats.isFile()) {
-        throw new ExportSynthesisSecurityError(`Refused to copy ${fileName}: expected a regular file.`);
+    const profileStats = await lstat(path.join(realBoard, INTEREST_PROFILE_FILE)).catch((error: unknown) => {
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
+      throw error;
+    });
+    if (profileStats !== undefined) {
+      if (profileStats.isSymbolicLink() || !profileStats.isFile()) {
+        throw new ExportSynthesisSecurityError(`Refused to copy ${INTEREST_PROFILE_FILE}: expected a regular file.`);
       }
-      await copyConfinedFileForSynthesis(boardFolder, fileName, [], path.join(ephemeralFolder, fileName));
+      await copyConfinedFileForSynthesis(boardFolder, INTEREST_PROFILE_FILE, [], path.join(ephemeralFolder, INTEREST_PROFILE_FILE));
     }
     return ephemeralFolder;
   } catch (error) {

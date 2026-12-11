@@ -7,7 +7,7 @@ import { chmod, lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, writ
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { Parser as CommonMarkParser } from "commonmark";
+import { Parser as CommonMarkParser, type Node as CommonMarkNode } from "commonmark";
 import { parse, type DefaultTreeAdapterTypes } from "parse5";
 import {
   MAX_USER_CARD_IMAGE_BYTES,
@@ -19,6 +19,7 @@ import {
   type ExportSkippedPackage,
   type UserCardImageMimeType,
 } from "../shared/api.ts";
+import { FINDINGS_SECTIONS_WITH_CARDS, parseMemoryFile, type MemoryLine } from "../shared/board-memory.ts";
 import { readCardRecordFields, type CardRecordFields } from "../shared/card-record.ts";
 import {
   BOARD_FILE,
@@ -33,7 +34,13 @@ import { createFigureStylePythonModule, FIGURE_STYLE_MODULE } from "./figure-sty
 import { writeLineOfOrigin } from "./line-of-origin.ts";
 import { PYTHON_VERSION } from "./python-environment.ts";
 import { ExportSynthesisSecurityError, type ExportSynthesisResult } from "./run-controller.ts";
-import { createExportReportInstruction, type ExportCardBrief } from "./run-instruction.ts";
+import {
+  createExportReportInstruction,
+  EXPORT_DISCUSSION_PART,
+  EXPORT_SUMMARY_PART,
+  type ExportCardBrief,
+  type ExportReportPart,
+} from "./run-instruction.ts";
 import { InvalidUserCardRequest, matchesRasterMagicBytes, validateAndNormalizeSvg } from "./user-card.ts";
 
 const execFileAsync = promisify(execFile);
@@ -306,6 +313,37 @@ interface PreparedPinnedCard {
   scriptContent?: string;
 }
 
+/** A finding in a report built from the findings note. */
+interface ReportFinding {
+  /** The heading of the part of the agent's text that writes it up, such as "Result 2". */
+  partHeading: string;
+  /** The finding without its marks and card ids. */
+  text: string;
+  /** The pinned cards it names, in its order. */
+  cards: PreparedPinnedCard[];
+  /** How many of the cards it names are not pinned. */
+  unpinnedCardCount: number;
+}
+
+/** What goes into each section of a report built from the findings note. */
+interface FindingsReport {
+  /** The Goal of the interest profile; empty when it has none. */
+  question: string;
+  results: ReportFinding[];
+  negativeResults: ReportFinding[];
+  /** Pinned cards that no finding in the report names, other than direction cards. */
+  otherCards: PreparedPinnedCard[];
+  /** Pinned direction cards that no finding in the report names. */
+  directionCards: PreparedPinnedCard[];
+  openQuestions: string[];
+  /** Findings of the note that are not in the report. */
+  notIncluded: MemoryLine[];
+  /** Every pinned card, in the order it appears in the report. */
+  cardsInOrder: PreparedPinnedCard[];
+  /** The figure number of every pinned card with a picture, counted in the order the cards appear. */
+  figureNumbers: Map<PreparedPinnedCard, number>;
+}
+
 interface MergedPackages {
   requiresPython: string;
   pythonVersions: Record<string, string>;
@@ -391,8 +429,10 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
   const mergedPackages = mergePackageVersions(preparedCards);
   const exportedSources = [...referencedSourceNames].sort((a, b) => a.localeCompare(b));
   const computedCards = preparedCards.filter((card) => card.scriptPath !== undefined);
+  const findingsReport = planFindingsReport(findings, interestProfile, preparedCards);
 
   let synthesizedNarrative: string | undefined;
+  let narrativeParts = new Map<string, string>();
   let synthesisWarning: string | undefined;
   if (synthesizeReport) {
     if (synthesizeNarrative === undefined) {
@@ -409,14 +449,16 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
         sources: card.referencedSources.map((name) => `${SOURCES_FOLDER}/${name}`),
         ...(card.fields.caption === undefined ? {} : { caption: card.fields.caption }),
         ...(card.fields.reasoning === undefined ? {} : { reasoning: card.fields.reasoning }),
+        ...(findingsReport?.figureNumbers.has(card) ? { figureNumber: findingsReport.figureNumbers.get(card)! } : {}),
       }));
+      const parts = findingsReport === undefined ? undefined : listReportParts(findingsReport);
       const instruction = createExportReportInstruction({
         reportTitle: title,
         boardName: boardMetadata.name,
         notes,
         interestProfile,
-        findings,
         pinnedCards: briefs,
+        ...(parts === undefined ? {} : { parts }),
       });
       try {
         const result = await synthesizeNarrative(
@@ -425,10 +467,16 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
         );
         if (result.ok) {
           const sanitized = sanitizeSynthesizedNarrative(toWellFormedString(result.markdown));
-          if (hasUnsafeCommonMarkNodes(sanitized)) {
+          const split = parts === undefined ? undefined : splitNarrativeParts(sanitized, parts.map((part) => part.heading));
+          if (hasUnsafeCommonMarkNodes(sanitized) || [...(split?.parts.values() ?? [])].some(hasUnsafeCommonMarkNodes)) {
             synthesisWarning = "Omitted synthesized narrative because it contained disallowed HTML or link schemes after sanitization.";
-          } else {
+          } else if (split === undefined) {
             synthesizedNarrative = sanitized;
+          } else {
+            narrativeParts = split.parts;
+            if (split.leftOutHeadings.length > 0) {
+              synthesisWarning = `Left out synthesized text under headings that are not parts of the report: ${split.leftOutHeadings.map((heading) => `"${heading}"`).join(", ")}.`;
+            }
           }
         } else {
           synthesisWarning = result.reason;
@@ -441,6 +489,8 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
       }
     }
   }
+
+  const reportSynthesized = synthesizedNarrative !== undefined || narrativeParts.size > 0;
 
   if (signal?.aborted) {
     throw new ExportAbortedError("Export was cancelled before writing files.");
@@ -517,6 +567,8 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
         notes,
         interestProfile,
         synthesizedNarrative,
+        findingsReport,
+        narrativeParts,
         cards: preparedCards,
         mergedPackages,
       }),
@@ -533,7 +585,7 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
       },
       notes,
       interestProfile,
-      reportSynthesized: synthesizedNarrative !== undefined,
+      reportSynthesized,
       cards: preparedCards.map((card) => ({
         id: card.view.id,
         kind: card.fields.kind ?? "unknown",
@@ -603,7 +655,7 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
       figuresCount: allFigurePaths.length,
       gitInitialized,
       ...(gitWarning === undefined ? {} : { gitWarning }),
-      reportSynthesized: synthesizedNarrative !== undefined,
+      reportSynthesized,
       ...(synthesisWarning === undefined ? {} : { synthesisWarning }),
       packageConflicts: mergedPackages.conflicts,
       skippedPackages: mergedPackages.skippedPackages,
@@ -1760,7 +1812,7 @@ function buildReadmeMarkdown(params: {
   lines.push(
     "## Directory Guide",
     "",
-    "- `REPORT.md` — Structured scientific report of all pinned cards in board order, with figures, provenance, and reproducibility tables.",
+    "- `REPORT.md` — Scientific report of the pinned cards, built from the board's findings note with the cards as figures (or in board order when the findings note is empty), with provenance and reproducibility tables.",
     "- `manifest.json` — Machine-readable manifest of exported board metadata, cards, sources, scripts, figures, and package versions.",
     "- `sources/` — Copies of the source files referenced by the pinned cards.",
     "- `figures/` — Extracted figures (`.svg`, `.png`, `.jpg`, `.webp`) from the pinned cards.",
@@ -1830,11 +1882,15 @@ function buildReportMarkdown(params: {
   exportedDate: string;
   notes: string;
   interestProfile: string;
+  /** The agent's text of a report in board order. */
   synthesizedNarrative: string | undefined;
+  findingsReport: FindingsReport | undefined;
+  /** The agent's text of a report built from the findings note, by part heading. */
+  narrativeParts: ReadonlyMap<string, string>;
   cards: readonly PreparedPinnedCard[];
   mergedPackages: MergedPackages;
 }): string {
-  const { title, boardName, exportedDate, notes, interestProfile, synthesizedNarrative, cards, mergedPackages } = params;
+  const { title, boardName, exportedDate, notes, interestProfile, synthesizedNarrative, findingsReport, narrativeParts, cards, mergedPackages } = params;
   const lines: string[] = [
     `# ${escapeMarkdownInline(title)}`,
     "",
@@ -1848,108 +1904,23 @@ function buildReportMarkdown(params: {
     lines.push("## Research Notes", "", escapeMarkdownBlock(notes), "");
   }
 
-  if (interestProfile !== "") {
-    lines.push("## Research Focus", "", escapeMarkdownBlock(interestProfile), "");
-  }
-
-  if (synthesizedNarrative !== undefined) {
-    lines.push("## Synthesized Narrative", "", sanitizeSynthesizedNarrative(synthesizedNarrative), "", "---", "", "## Provenance Appendix: Pinned Cards", "");
+  if (findingsReport === undefined) {
+    pushBoardOrderReport(lines, interestProfile, synthesizedNarrative, cards);
   } else {
-    lines.push("## Pinned Cards", "");
+    pushFindingsReport(lines, findingsReport, narrativeParts);
   }
-
-  cards.forEach((card, index) => {
-    const kind = card.fields.kind ?? "unknown";
-    lines.push(`### ${index + 1}. ${escapeMarkdownInline(card.title)}`, "");
-    const metaParts = [
-      `Card ID: ${formatInlineCode(card.view.id)}`,
-      `Kind: ${formatInlineCode(kind)}`,
-      `Origin: ${escapeMarkdownInline(card.lineOfOrigin)}`,
-    ];
-    if (card.fields.agentProgram !== undefined) {
-      const maker = card.fields.model ? `${card.fields.agentProgram} (${card.fields.model})` : card.fields.agentProgram;
-      metaParts.push(`Created by: ${escapeMarkdownInline(maker)}`);
-    }
-    if (card.fields.date !== undefined) {
-      metaParts.push(`Date: ${escapeMarkdownInline(card.fields.date)}`);
-    }
-    lines.push(`*${metaParts.join(" · ")}*`, "");
-
-    for (const figure of card.figures) {
-      lines.push(`![${escapeMarkdownAlt(card.title)}](${figure.relativePath})`, "");
-    }
-    for (const omitted of card.omittedFigures) {
-      lines.push(`> *Figure omitted during export for safety: ${escapeMarkdownInline(omitted.reason)}*`, "");
-    }
-
-    if (card.summary !== "") {
-      lines.push(escapeMarkdownBlock(card.summary), "");
-    }
-
-    if (kind === "extracted") {
-      if (card.fields.source !== undefined) {
-        const pageText = card.fields.page !== undefined ? ` (page ${card.fields.page})` : "";
-        const figureText = card.fields.figure !== undefined ? ` — ${escapeMarkdownInline(card.fields.figure)}` : "";
-        lines.push(`- **Source:** ${formatInlineCode(`sources/${card.fields.source}`)}${pageText}${figureText}`);
-      }
-      if (card.fields.caption !== undefined) {
-        lines.push(`- **Caption:** ${escapeMarkdownInline(card.fields.caption)}`);
-      }
-      lines.push("");
-    } else if (kind === "computed") {
-      if (card.scriptPath !== undefined) {
-        lines.push(`- **Script:** ${formatInlineCode(card.scriptPath)}`);
-      }
-      if (card.referencedSources.length > 0) {
-        lines.push(`- **Input files:** ${card.referencedSources.map((file) => formatInlineCode(`sources/${file}`)).join(", ")}`);
-      }
-      if (card.fields.originalFigure !== undefined) {
-        const orig = card.fields.originalFigure;
-        lines.push(`- **Recreates:** ${escapeMarkdownInline(orig.figure)} from ${formatInlineCode(`sources/${orig.source}`)} (page ${orig.page})`);
-      }
-      if (card.fields.packageVersions !== undefined) {
-        const pkgs = Object.entries(card.fields.packageVersions)
-          .map(([name, version]) => formatInlineCode(`${name}==${version}`))
-          .join(", ");
-        lines.push(`- **Packages:** ${pkgs}`);
-      }
-      lines.push("");
-    } else if (kind === "insight" || kind === "direction") {
-      if (card.fields.restsOn !== undefined && card.fields.restsOn.length > 0) {
-        lines.push(`- **Rests on:** ${card.fields.restsOn.map((id) => formatInlineCode(id)).join(", ")}`);
-      }
-      if (card.fields.reasoning !== undefined) {
-        lines.push(`- **Reasoning:** ${escapeMarkdownInline(card.fields.reasoning)}`);
-      }
-      lines.push("");
-    } else if (kind === "suggestion") {
-      if (card.fields.reason !== undefined) {
-        lines.push(`- **Reason:** ${escapeMarkdownInline(card.fields.reason)}`);
-      }
-      const rawLink = card.fields.link ?? (typeof card.record.link === "string" ? card.record.link : undefined);
-      if (rawLink !== undefined) {
-        lines.push(`- **Link:** ${formatSafeExternalUrl(rawLink)}`);
-      }
-      lines.push("");
-    } else if (kind === "user") {
-      if (card.fields.imageName !== undefined) {
-        lines.push(`- **Uploaded figure:** ${formatInlineCode(card.fields.imageName)}`);
-        lines.push("");
-      }
-    }
-
-    if (card.fields.followUpQuestion !== undefined && card.fields.followUpQuestion.trim() !== "") {
-      lines.push(`- **Follow-up question:** ${escapeMarkdownInline(card.fields.followUpQuestion)}`, "");
-    }
-  });
 
   lines.push(
     "## Methods and Reproducibility",
     "",
-    "| # | Card ID | Kind | Origin | Sources | Script | Figure |",
-    "| --- | --- | --- | --- | --- | --- | --- |",
+    "| # | Card ID | Kind | Origin | Created by | Date | Sources | Script | Figure |",
+    "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
   );
-  cards.forEach((card, index) => {
+  const methodsCards = findingsReport === undefined ? cards : findingsReport.cardsInOrder;
+  // The number is the card's place in a report in board order, and its figure number in a report built from the findings note.
+  const numberCard = (card: PreparedPinnedCard, index: number) =>
+    findingsReport === undefined ? String(index + 1) : String(findingsReport.figureNumbers.get(card) ?? "—");
+  methodsCards.forEach((card, index) => {
     const sourcesCell =
       card.referencedSources.length > 0
         ? card.referencedSources.map((s) => formatTableInlineCode(`sources/${s}`)).join(", ")
@@ -1957,11 +1928,18 @@ function buildReportMarkdown(params: {
     const scriptCell = card.scriptPath !== undefined ? formatTableInlineCode(card.scriptPath) : "—";
     const figureCell =
       card.figures.length > 0 ? card.figures.map((f) => formatTableInlineCode(f.relativePath)).join(", ") : "—";
+    const { agentProgram, model, date } = card.fields;
+    const makerCell = agentProgram === undefined ? "—" : escapeTableCell(model ? `${agentProgram} (${model})` : agentProgram);
     lines.push(
-      `| ${index + 1} | ${formatTableInlineCode(card.view.id)} | ${escapeTableCell(card.fields.kind ?? "unknown")} | ${escapeTableCell(card.lineOfOrigin)} | ${sourcesCell} | ${scriptCell} | ${figureCell} |`,
+      `| ${numberCard(card, index)} | ${formatTableInlineCode(card.view.id)} | ${escapeTableCell(card.fields.kind ?? "unknown")} | ${escapeTableCell(card.lineOfOrigin)} | ${makerCell} | ${date === undefined ? "—" : escapeTableCell(date)} | ${sourcesCell} | ${scriptCell} | ${figureCell} |`,
     );
   });
   lines.push("");
+
+  const cardMethods = methodsCards.map((card) => ({ card, details: describeCardMethods(card) })).filter(({ details }) => details.length > 0);
+  if (cardMethods.length > 0) {
+    lines.push("### Card Details", "", ...cardMethods.map(({ card, details }) => `- ${formatInlineCode(card.view.id)}: ${details.join("; ")}`), "");
+  }
 
   const packageNames = Object.keys(mergedPackages.packages);
   if (packageNames.length > 0 || Object.keys(mergedPackages.pythonVersions).length > 0) {
@@ -1989,6 +1967,256 @@ function buildReportMarkdown(params: {
 
   lines.push("See `README.md` for `uv` environment setup and `scripts/run_all.py` execution steps.", "");
   return lines.join("\n");
+}
+
+/** The report when the findings note is empty: the interest profile, the agent's text if any, and every pinned card in board order. */
+function pushBoardOrderReport(
+  lines: string[],
+  interestProfile: string,
+  synthesizedNarrative: string | undefined,
+  cards: readonly PreparedPinnedCard[],
+): void {
+  if (interestProfile !== "") {
+    lines.push("## Research Focus", "", escapeMarkdownBlock(interestProfile), "");
+  }
+
+  if (synthesizedNarrative !== undefined) {
+    lines.push("## Synthesized Narrative", "", sanitizeSynthesizedNarrative(synthesizedNarrative), "", "---", "", "## Provenance Appendix: Pinned Cards", "");
+  } else {
+    lines.push("## Pinned Cards", "");
+  }
+
+  cards.forEach((card, index) => {
+    lines.push(`### ${index + 1}. ${escapeMarkdownInline(card.title)}`, "");
+    pushCardBody(lines, card);
+  });
+}
+
+/**
+ * The report as the results of a short paper: the question, the findings with their pinned cards as figures, the
+ * negative results, the discussion, and the findings left out. The agent's text of each part goes under its heading.
+ */
+function pushFindingsReport(lines: string[], report: FindingsReport, narrativeParts: ReadonlyMap<string, string>): void {
+  const { figureNumbers } = report;
+  const shownCards = new Set<PreparedPinnedCard>();
+  const pushPart = (heading: string) => {
+    const text = narrativeParts.get(heading);
+    if (text !== undefined) lines.push(text, "");
+  };
+  // A card with a picture is a numbered figure; a text card, such as a direction card, is a titled paragraph.
+  const pushCard = (card: PreparedPinnedCard) => {
+    shownCards.add(card);
+    const figureNumber = figureNumbers.get(card);
+    const title = escapeMarkdownInline(card.title);
+    lines.push(figureNumber === undefined ? `#### ${title}` : `#### Figure ${figureNumber}. ${title}`, "");
+    pushCardBody(lines, card);
+  };
+  const nameShownCard = (card: PreparedPinnedCard) => {
+    const figureNumber = figureNumbers.get(card);
+    return figureNumber === undefined ? `"${escapeMarkdownInline(card.title)}"` : `Figure ${figureNumber}`;
+  };
+  const pushFinding = (finding: ReportFinding) => {
+    lines.push(`### ${escapeMarkdownInline(finding.text)}`, "");
+    const shownCardNames = finding.cards.filter((card) => shownCards.has(card)).map(nameShownCard);
+    const notes = [
+      ...(shownCardNames.length === 0 ? [] : [`See ${shownCardNames.join(", ")} above.`]),
+      ...(finding.unpinnedCardCount === 0
+        ? []
+        : [`Also rests on ${finding.unpinnedCardCount} ${finding.unpinnedCardCount === 1 ? "card" : "cards"} not in this export.`]),
+    ];
+    if (notes.length > 0) lines.push(`*${notes.join(" ")}*`, "");
+    pushPart(finding.partHeading);
+    for (const card of finding.cards) {
+      if (!shownCards.has(card)) pushCard(card);
+    }
+  };
+
+  if (report.question !== "") {
+    lines.push("## Question", "", escapeMarkdownBlock(report.question), "");
+  }
+  if (narrativeParts.has(EXPORT_SUMMARY_PART)) {
+    lines.push("## Summary", "");
+    pushPart(EXPORT_SUMMARY_PART);
+  }
+  if (report.results.length > 0 || report.otherCards.length > 0) {
+    lines.push("## Results", "");
+    report.results.forEach(pushFinding);
+    if (report.otherCards.length > 0) {
+      lines.push("### Other pinned cards", "");
+      report.otherCards.forEach(pushCard);
+    }
+  }
+  if (report.negativeResults.length > 0) {
+    lines.push("## Negative results", "");
+    report.negativeResults.forEach(pushFinding);
+  }
+  if (narrativeParts.has(EXPORT_DISCUSSION_PART) || report.directionCards.length > 0 || report.openQuestions.length > 0) {
+    lines.push("## Discussion and next steps", "");
+    pushPart(EXPORT_DISCUSSION_PART);
+    report.directionCards.forEach(pushCard);
+    if (report.openQuestions.length > 0) {
+      lines.push("**Open questions**", "", ...report.openQuestions.map((question) => `- ${escapeMarkdownInline(question)}`), "");
+    }
+  }
+  if (report.notIncluded.length > 0) {
+    lines.push(
+      "## Not included in this report",
+      "",
+      "Findings of the board that name no pinned card, or that the user disputed:",
+      "",
+      ...report.notIncluded.map((line) => `- ${escapeMarkdownInline(line.textWithoutCards)}${line.isDisputed ? " *(disputed)*" : ""}`),
+      "",
+    );
+  }
+}
+
+/** The card below its heading: its pictures, its text, and the citation of the source it was cut from or suggests. */
+function pushCardBody(lines: string[], card: PreparedPinnedCard): void {
+  for (const figure of card.figures) {
+    lines.push(`![${escapeMarkdownAlt(card.title)}](${figure.relativePath})`, "");
+  }
+  for (const omitted of card.omittedFigures) {
+    lines.push(`> *Figure omitted during export for safety: ${escapeMarkdownInline(omitted.reason)}*`, "");
+  }
+  if (card.summary !== "") {
+    lines.push(escapeMarkdownBlock(card.summary), "");
+  }
+  if (card.fields.kind === "extracted") {
+    if (card.fields.source !== undefined) {
+      const pageText = card.fields.page !== undefined ? ` (page ${card.fields.page})` : "";
+      const figureText = card.fields.figure !== undefined ? ` — ${escapeMarkdownInline(card.fields.figure)}` : "";
+      lines.push(`- **Source:** ${formatInlineCode(`sources/${card.fields.source}`)}${pageText}${figureText}`);
+    }
+    if (card.fields.caption !== undefined) {
+      lines.push(`- **Source caption:** ${escapeMarkdownInline(card.fields.caption)}`);
+    }
+    lines.push("");
+  } else if (card.fields.kind === "suggestion") {
+    const rawLink = card.fields.link ?? (typeof card.record.link === "string" ? card.record.link : undefined);
+    if (rawLink !== undefined) {
+      lines.push(`- **Link:** ${formatSafeExternalUrl(rawLink)}`, "");
+    }
+  }
+}
+
+/** How the card was made, beyond the columns of the methods table: the cards it rests on, its reasoning, the figure it recreates, why it was suggested. */
+function describeCardMethods(card: PreparedPinnedCard): string[] {
+  const { restsOn, reasoning, originalFigure, reason } = card.fields;
+  return [
+    ...(restsOn === undefined || restsOn.length === 0 ? [] : [`**Rests on:** ${restsOn.map((id) => formatInlineCode(id)).join(", ")}`]),
+    ...(reasoning === undefined ? [] : [`**Reasoning:** ${escapeMarkdownInline(reasoning)}`]),
+    ...(originalFigure === undefined
+      ? []
+      : [`**Recreates:** ${escapeMarkdownInline(originalFigure.figure)} from ${formatInlineCode(`sources/${originalFigure.source}`)} (page ${originalFigure.page})`]),
+    ...(card.fields.kind === "suggestion" && reason !== undefined ? [`**Reason:** ${escapeMarkdownInline(reason)}`] : []),
+  ];
+}
+
+/**
+ * Plans a report built from the findings note, or returns undefined when the note has no lines. A finding goes in
+ * when it names at least one pinned card and the user did not dispute it; every other line of the note is listed as
+ * not included. The question is the Goal of the interest profile, or, when it has none, its lines outside the
+ * sections, as the interest line a board starts with.
+ */
+function planFindingsReport(findingsText: string, interestProfileText: string, cards: readonly PreparedPinnedCard[]): FindingsReport | undefined {
+  const findings = parseMemoryFile("findings", findingsText).lines;
+  if (findings.length === 0) return undefined;
+  const cardsById = new Map(cards.map((card) => [card.view.id, card]));
+  const isIncluded = (line: MemoryLine) =>
+    !line.isDisputed &&
+    line.section !== undefined &&
+    FINDINGS_SECTIONS_WITH_CARDS.includes(line.section) &&
+    line.cardIds.some((cardId) => cardsById.has(cardId));
+  const planFindings = (section: string, partName: string): ReportFinding[] =>
+    findings
+      .filter((line) => line.section === section && isIncluded(line))
+      .map((line, index) => {
+        const cardIds = [...new Set(line.cardIds)];
+        return {
+          partHeading: `${partName} ${index + 1}`,
+          text: line.textWithoutCards,
+          cards: cardIds.flatMap((cardId) => cardsById.get(cardId) ?? []),
+          unpinnedCardCount: cardIds.filter((cardId) => !cardsById.has(cardId)).length,
+        };
+      });
+  const results = planFindings("Established", "Result");
+  const negativeResults = planFindings("Negative results", "Negative result");
+  const namedCards = new Set([...results, ...negativeResults].flatMap((finding) => finding.cards));
+  const unnamedCards = cards.filter((card) => !namedCards.has(card));
+  const directionCards = unnamedCards.filter((card) => card.fields.kind === "direction");
+  const otherCards = unnamedCards.filter((card) => card.fields.kind !== "direction");
+
+  const profile = parseMemoryFile("interest-profile", interestProfileText).lines;
+  const goal = profile.filter((line) => line.section === "Goal");
+  const question = (goal.length > 0 ? goal : profile.filter((line) => line.section === undefined)).map((line) => line.text).join(" ");
+
+  const cardsInOrder = [
+    ...new Set([...results.flatMap((finding) => finding.cards), ...otherCards, ...negativeResults.flatMap((finding) => finding.cards), ...directionCards]),
+  ];
+  return {
+    question,
+    results,
+    negativeResults,
+    otherCards,
+    directionCards,
+    openQuestions: profile.filter((line) => line.section === "Open questions").map((line) => line.text),
+    notIncluded: findings.filter((line) => !isIncluded(line)),
+    cardsInOrder,
+    figureNumbers: new Map(
+      cardsInOrder.filter((card) => card.figures.length > 0 || card.omittedFigures.length > 0).map((card, index) => [card, index + 1]),
+    ),
+  };
+}
+
+/** The parts of the agent's text for a report built from the findings note, in report order. */
+function listReportParts(report: FindingsReport): ExportReportPart[] {
+  const describeFinding = (finding: ReportFinding): ExportReportPart => ({
+    heading: finding.partHeading,
+    finding: finding.text,
+    cards: finding.cards.map((card) => card.view.id),
+  });
+  return [
+    { heading: EXPORT_SUMMARY_PART },
+    ...report.results.map(describeFinding),
+    ...report.negativeResults.map(describeFinding),
+    { heading: EXPORT_DISCUSSION_PART },
+  ];
+}
+
+/**
+ * Splits the agent's sanitized text at its first- and second-level headings outside containers and code: the text
+ * under each part heading, and the headings of text that is not a part, a repeated part, or before the first heading.
+ */
+function splitNarrativeParts(markdown: string, partHeadings: readonly string[]): { parts: Map<string, string>; leftOutHeadings: string[] } {
+  const sourceLines = markdown.split("\n");
+  const parts = new Map<string, string>();
+  const leftOutHeadings: string[] = [];
+  const keepText = (heading: string | undefined, fromLine: number, toLine: number) => {
+    const text = sourceLines.slice(fromLine, toLine).join("\n").trim();
+    if (text === "") return;
+    if (heading !== undefined && partHeadings.includes(heading) && !parts.has(heading)) parts.set(heading, text);
+    else leftOutHeadings.push(heading ?? "(no heading)");
+  };
+  let heading: string | undefined;
+  let textStartLine = 0;
+  for (let node = COMMONMARK_PARSER.parse(markdown).firstChild; node !== null; node = node.next) {
+    if (node.type !== "heading" || node.level > 2) continue;
+    const [[startLine], [endLine]] = node.sourcepos;
+    keepText(heading, textStartLine, startLine - 1);
+    heading = collectCommonMarkText(node).trim();
+    textStartLine = endLine;
+  }
+  keepText(heading, textStartLine, sourceLines.length);
+  return { parts, leftOutHeadings };
+}
+
+function collectCommonMarkText(root: CommonMarkNode): string {
+  const texts: string[] = [];
+  const walker = root.walker();
+  for (let step = walker.next(); step !== null; step = walker.next()) {
+    if (step.entering && step.node.literal !== null) texts.push(step.node.literal);
+  }
+  return texts.join("");
 }
 
 /**
