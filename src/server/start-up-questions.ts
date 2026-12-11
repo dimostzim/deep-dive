@@ -52,6 +52,20 @@ export function reportStartUpQuestions(questions: readonly StartUpQuestion[], pr
 }
 
 /**
+ * Writes revision `revision` of the start-up answers file that the first board run of a board with one source reads:
+ * each start-up question with its options, its recommended answer and, once the user answered it, the user's latest
+ * answer from `answers`, by card id.
+ */
+export function writeStartUpAnswersText(revision: number, questions: readonly StartUpQuestion[], answers: ReadonlyMap<string, string>): string {
+  const listed = questions.map(({ question, about, options, recommendedAnswer }, index) => {
+    const cardId = nameStartUpQuestionCard(index);
+    const answer = answers.get(cardId);
+    return { cardId, question, about, options, recommendedAnswer, ...(answer === undefined ? {} : { answer }) };
+  });
+  return JSON.stringify({ revision, questions: listed }, null, 2) + "\n";
+}
+
+/**
  * Reads the questions from the text of the start-up questions file: a JSON array of questions. A question that is not
  * in the form the run instruction asks for, or names no source of the board, is left out, with a warning, as the card
  * checker leaves out a card that breaks a rule; the questions after the first MAX_START_UP_QUESTIONS are left out too.

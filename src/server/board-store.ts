@@ -49,6 +49,7 @@ import {
   makeStartUpQuestionCards,
   nameStartUpQuestionCard,
   START_UP_QUESTION_CARD_ID_PREFIX,
+  writeStartUpAnswersText,
   type StartUpQuestion,
 } from "./start-up-questions.ts";
 import { prepareUserCard } from "./user-card.ts";
@@ -123,6 +124,10 @@ const MAX_FOLDER_NAME_BYTES = 200;
 const APP_STATE_FOLDER = "board-state";
 const APP_STATE_INDEX_FILE = "folder-index.json";
 const APP_STATE_INIT_MARKER = ".initialized";
+/** In a board's app-private state: one record per ended run of a spec, `<spec-id>.<run-id>.json`, owned by the job store. */
+export const SPEC_RUNS_STATE_FOLDER = "spec-runs";
+/** In a board's app-private state: present once the board's spec runs are recorded only privately, so board-folder manifests are never imported again. */
+export const SPEC_RUNS_MIGRATED_MARKER = "spec-runs-migrated";
 const INTERACTION_STATE_FILE = "interaction-state.json";
 const STATE_ID_PATTERN = /^[0-9a-f]{32}$/;
 const APP_STAGING_FOLDER = "staging";
@@ -2301,6 +2306,19 @@ export class BoardStore {
   }
 
   /**
+   * Writes revision `revision` of the start-up answers file `file` (board-relative) whole, after the answers recorded
+   * before it, so that it holds every answer recorded so far.
+   */
+  async writeStartUpAnswers(boardFolder: string, file: string, revision: number, questions: readonly StartUpQuestion[]): Promise<void> {
+    await this.recordInOrder(async () => {
+      if (!(await isExistingBoardFolder(boardFolder))) return;
+      const { latestAnswers } = await scanInteractionLogFile(await resolveInteractionLogPath(boardFolder, this.appDataFolder), boardFolder);
+      const answers = new Map([...latestAnswers].map(([cardId, { answer }]) => [cardId, answer]));
+      await writeConfinedFile(boardFolder, path.dirname(file).split("/"), path.basename(file), writeStartUpAnswersText(revision, questions, answers));
+    });
+  }
+
+  /**
    * Replaces the interest profile or the findings note with the user's edit, after the actions sent before it, and
    * keeps it as a version. In new text the lines the user added or changed are marked stated; a version the user goes
    * back to is written as it was kept, with its own marks. The edit is recorded in the log of interactions.
@@ -2548,6 +2566,7 @@ export class BoardStore {
       true,
     );
     await writePrivateStateFile(stateDir, INTERACTION_LOG_FILE, "", false);
+    await writePrivateStateFile(stateDir, SPEC_RUNS_MIGRATED_MARKER, "1\n", false);
     await writePrivateStateFile(stateDir, APP_STATE_INIT_MARKER, "1\n", false);
   }
 
@@ -3801,7 +3820,7 @@ async function isAppStateInitialized(stateDir: string): Promise<boolean> {
  * board state files into app-private storage). Once `.initialized` is written, board-folder copies are
  * never trusted again.
  */
-async function ensureAppBoardStateInitialized(boardFolder: string, appDataFolder: string): Promise<string> {
+export async function ensureAppBoardStateInitialized(boardFolder: string, appDataFolder: string): Promise<string> {
   const stateDir = await appBoardStateFolder(boardFolder, appDataFolder);
   if (await isAppStateInitialized(stateDir)) return stateDir;
   const lockKey = `${appDataFolder}::${stateDir}`;

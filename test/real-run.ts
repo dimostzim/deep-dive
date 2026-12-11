@@ -1,6 +1,6 @@
 // The real-run test of one agent program, started by hand: it creates a board from one short PDF and one
-// small table on the server, lets the agent program fill it, and checks that the run finishes, that every
-// card it wrote passes the card checker, that at least one of them is a computed card, and that packages
+// small table on the server, lets the agent program fill it (a source ingest per source and the start-up questions
+// run, then the board run after them), and checks that the runs finish, that every card written passes the card checker, that at least one of them is a computed card, and that packages
 // went into the board's Python environment and into no other. The boards of all real-run tests in one runs
 // folder share one data folder with the package cache folder, as the boards of the app do. It uses the
 // subscription of the signed-in user and takes minutes. The run's folder is kept, so that the cards can be
@@ -15,17 +15,20 @@ import type { AgentProgram, ModelChoice } from "../src/agent-programs/agent-prog
 import { ANTIGRAVITY_DEFAULT_CHOICE, AntigravityConnection } from "../src/agent-programs/antigravity.ts";
 import { CLAUDE_CODE_DEFAULT_CHOICE, ClaudeCodeConnection } from "../src/agent-programs/claude-code.ts";
 import { CODEX_DEFAULT_CHOICE, CodexConnection } from "../src/agent-programs/codex.ts";
-import { CARD_ORDER_FILE, CARDS_FOLDER, INTEREST_PROFILE_FILE, RUN_LOGS_FOLDER } from "../src/server/board-store.ts";
+import { CARD_ORDER_FILE, CARDS_FOLDER, INTEREST_PROFILE_FILE, REMOVED_CARDS_FILE, RUN_LOGS_FOLDER } from "../src/server/board-store.ts";
 import { mergeProgramPath } from "../src/server/platform.ts";
 import { listUvFolders, PACKAGE_CACHE_FOLDER_NAME, pinUvDownload, PYTHON_COMMAND, PYTHON_ENVIRONMENT, PYTHON_FOLDER, UV_COMMAND } from "../src/server/python-environment.ts";
 
 process.env.PATH = mergeProgramPath(process.env).PATH;
 import { startServer } from "../src/server/server.ts";
-import type { BoardReport } from "../src/shared/api.ts";
+import { START_UP_QUESTION_CARD_ID_PREFIX } from "../src/server/start-up-questions.ts";
+import type { BoardReport, TargetedRunKind } from "../src/shared/api.ts";
 import { writeTinyPaper } from "./tiny-paper.ts";
 import { writeTinyTable } from "./tiny-table.ts";
 
 const POLL_INTERVAL_MS = 1000;
+/** How long no run may go on the board, without a board run having started, before the test stops waiting for one: none starts when every source ingest failed. */
+const BOARD_RUN_START_WAIT_MS = 60_000;
 /** By the value of --agent-program: each agent program's default model and effort level, and its connection with the chosen ones. */
 const AGENT_PROGRAMS: Record<string, { defaultChoice: ModelChoice; connect: (choice: ModelChoice) => AgentProgram }> = {
   "claude-code": { defaultChoice: CLAUDE_CODE_DEFAULT_CHOICE, connect: (defaultChoice) => new ClaudeCodeConnection("claude", { defaultChoice }) },
@@ -103,8 +106,11 @@ async function readBoard(boardId: string): Promise<BoardReport> {
   return (await response.json()) as BoardReport;
 }
 
-/** Creates the board, prints the status line whenever it changes, and returns the board once the run has ended. */
-async function followRun(): Promise<BoardReport> {
+/**
+ * Creates the board, prints the status line of each of its runs whenever it changes, and returns the board once the
+ * board run after the source ingests and the start-up questions run has ended, with the kind of every targeted run seen, by id.
+ */
+async function followRuns(): Promise<{ board: BoardReport; targetedRunKinds: Map<string, TargetedRunKind> }> {
   const created = await fetch(new URL("/api/boards", server.url), {
     method: "POST",
     headers: server.authHeaders,
@@ -112,16 +118,30 @@ async function followRun(): Promise<BoardReport> {
   });
   if (created.status !== 201) throw new Error(`Creating the board failed: ${created.status} ${await created.text()}`);
   let board = (await created.json()) as BoardReport;
-  let lastProgress = "";
-  while (board.run !== null) {
-    if (board.run.progress !== lastProgress) {
-      lastProgress = board.run.progress;
-      console.log(`[${((Date.now() - startedAt) / 1000).toFixed(0).padStart(4)} s] ${lastProgress} (${board.cards.length} cards shown)`);
+  const targetedRunKinds = new Map<string, TargetedRunKind>();
+  const lastProgress = new Map<string, string>();
+  let hasBoardRunStarted = false;
+  let idleSince: number | undefined;
+  for (;;) {
+    for (const run of board.targetedRuns) targetedRunKinds.set(run.id, run.kind);
+    const progress: [string, string][] = [
+      ...(board.run === null ? [] : [["board run", board.run.progress] as [string, string]]),
+      ...board.targetedRuns.map((run): [string, string] => [`${run.kind} ${run.sourceName ?? ""}`.trim(), run.progress]),
+    ];
+    for (const [runName, message] of progress) {
+      if (lastProgress.get(runName) === message) continue;
+      lastProgress.set(runName, message);
+      console.log(`[${((Date.now() - startedAt) / 1000).toFixed(0).padStart(4)} s] ${runName}: ${message} (${board.cards.length} cards shown)`);
     }
+    hasBoardRunStarted ||= board.run !== null;
+    const isIdle = board.run === null && board.targetedRuns.length === 0;
+    // The board run starts a moment after the last source ingest ends, so an idle board before it is not the end.
+    if (isIdle && hasBoardRunStarted) return { board, targetedRunKinds };
+    idleSince = isIdle ? (idleSince ?? Date.now()) : undefined;
+    if (idleSince !== undefined && Date.now() - idleSince > BOARD_RUN_START_WAIT_MS) return { board, targetedRunKinds };
     await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
     board = await readBoard(board.id);
   }
-  return board;
 }
 
 function parseJsonLine(line: string): any {
@@ -207,7 +227,7 @@ async function readBoardPython(boardFolder: string): Promise<{ environments: str
   return { environments, packages, pythonVersion };
 }
 
-/** The command lines of the run that call the board's uv command, from the run log of either agent program. */
+/** The command lines of the runs that call the board's uv command, from their run logs. */
 function findUvCommands(runLog: string): string[] {
   return [...new Set(runLog.match(new RegExp(`${UV_COMMAND.replace("/", "\\/")} [a-z-]+( [a-z]+)?[^"\\\\]*`, "g")) ?? [])];
 }
@@ -215,8 +235,9 @@ function findUvCommands(runLog: string): string[] {
 console.log(`Run folder: ${runFolder}\n${agentProgramName}, model ${model}, effort ${effort ?? "none"}`);
 const startedAt = Date.now();
 let board: BoardReport | undefined;
+let targetedRunKinds = new Map<string, TargetedRunKind>();
 try {
-  board = await followRun();
+  ({ board, targetedRunKinds } = await followRuns());
 } catch (error) {
   // A signal closes the server, so following the run fails; that is a stop, not an error of the script.
   if (stoppedBy === undefined) throw error;
@@ -236,11 +257,23 @@ const runLogs = await readdir(path.join(boardFolder, RUN_LOGS_FOLDER)).catch((er
   if (error.code === "ENOENT") return [];
   throw error;
 });
-const runLog = runLogs.length === 1 ? await readFile(path.join(boardFolder, RUN_LOGS_FOLDER, runLogs[0]!), "utf8") : "";
+const runLogTexts = new Map(await Promise.all(runLogs.map(async (name) => [name, await readFile(path.join(boardFolder, RUN_LOGS_FOLDER, name), "utf8")] as const)));
+// A targeted run's log ends with "-targeted-<run id>.jsonl"; the board run's has no such ending.
+const targetedRunLogIds = new Set(runLogs.map((name) => /-targeted-(.+)\.jsonl$/.exec(name)?.[1]).filter((id) => id !== undefined));
+const boardRunLogs = runLogs.filter((name) => !/-targeted-.+\.jsonl$/.test(name));
+const runLog = [...runLogTexts.values()].join("\n");
+const countTargetedRuns = (kind: TargetedRunKind) => [...targetedRunKinds.values()].filter((seen) => seen === kind).length;
+// Question cards beyond the open ones the board shows wait, written but not shown, until one is answered.
+const removedCardIds: unknown = await readJson(path.join(boardFolder, REMOVED_CARDS_FILE));
 const writtenCardIds = (await readdir(path.join(boardFolder, CARDS_FOLDER))).filter((name) => name.endsWith(".html")).map((name) => name.slice(0, -".html".length));
 const shownCards = await Promise.all(
   board.cards.map(async (card) => ({ ...card, record: await readJson(path.join(boardFolder, CARDS_FOLDER, card.id + ".json")) })),
 );
+const waitingQuestionCardIds: string[] = [];
+for (const id of writtenCardIds) {
+  if (board.cards.some((card) => card.id === id) || (Array.isArray(removedCardIds) && removedCardIds.includes(id))) continue;
+  if ((await readJson(path.join(boardFolder, CARDS_FOLDER, id + ".json")))?.kind === "question") waitingQuestionCardIds.push(id);
+}
 for (const { id, width, record } of shownCards) {
   const cardBytes = (await stat(path.join(boardFolder, CARDS_FOLDER, id + ".html"))).size;
   const origins: Record<string, string> = {
@@ -249,6 +282,7 @@ for (const { id, width, record } of shownCards) {
       (record.originalFigure === undefined ? "" : `, recreating ${record.originalFigure.figure} of ${record.originalFigure.source} page ${record.originalFigure.page}`),
     insight: `rests on ${record.restsOn?.join(", ")}`,
     direction: `rests on ${record.restsOn?.join(", ")}`,
+    question: `asks ${JSON.stringify(record.question)}, rests on ${record.restsOn?.join(", ")}`,
   };
   console.log(`${id}: ${record.kind}, width ${width}, ${cardBytes} bytes, ${origins[record.kind]}; ${record.agentProgram}, ${record.model}, ${record.date}`);
 }
@@ -272,7 +306,7 @@ const boardFolders = await readdir(boardsFolder);
 const changedUserFiles = await findChangedUserFiles(startMarker);
 const linkedEnvironmentFiles = await findLinkedEnvironmentFiles(boardFolder);
 const measureSize = async (folder: string) => (await promisify(execFile)("du", ["-sh", folder]).catch(() => ({ stdout: "none" }))).stdout.split("\t")[0];
-console.log(`uv commands of the run: ${findUvCommands(runLog).join("; ") || "none"}`);
+console.log(`uv commands of the runs: ${findUvCommands(runLog).join("; ") || "none"}`);
 console.log(
   `Python environments in the board folder: ${boardPython.environments.join(", ") || "none"}; ${boardPython.packages.size} packages; ` +
     `size of ${PYTHON_FOLDER}/: ${await measureSize(path.join(boardFolder, PYTHON_FOLDER))}, of the package cache: ${await measureSize(packageCacheFolder)} (clones of the cache count in both)`,
@@ -280,10 +314,15 @@ console.log(
 const cardOrder: unknown = await readJson(path.join(boardFolder, CARD_ORDER_FILE));
 const interestProfile = (await readFile(path.join(boardFolder, INTEREST_PROFILE_FILE), "utf8").catch(() => "")).trim();
 const shownCardIds = shownCards.map((card) => card.id);
+// The app writes the question cards of the start-up questions, always at the same width.
+const agentWidthCards = shownCards.filter((card) => !card.id.startsWith(START_UP_QUESTION_CARD_ID_PREFIX));
 
 const failures = [
-  runLogs.length !== 1 && `${runLogs.length} run logs`,
-  runLog.trim() === "" && "the run log is empty",
+  boardRunLogs.length !== 1 && `${boardRunLogs.length} board run logs`,
+  countTargetedRuns("source-ingest") !== 2 && `${countTargetedRuns("source-ingest")} source ingests, not one per source`,
+  countTargetedRuns("start-up-questions") !== 1 && `${countTargetedRuns("start-up-questions")} start-up questions runs`,
+  ...[...targetedRunKinds].filter(([id]) => !targetedRunLogIds.has(id)).map(([id, kind]) => `the ${kind} run ${id} has no run log`),
+  ...[...runLogTexts].filter(([, text]) => text.trim() === "").map(([name]) => `the run log ${name} is empty`),
   // A run that failed, or ended without saying how it ended, leaves its reason in the end-of-run message.
   board.endOfRunMessage !== null && `the end-of-run message is: ${board.endOfRunMessage}`,
   writtenCardIds.length === 0 && "no card was written",
@@ -294,11 +333,11 @@ const failures = [
   ...wrongPackageVersions,
   ...changedUserFiles.map((filePath) => `a file of the user's Pythons, uv, pip or conda changed: ${filePath}`),
   linkedEnvironmentFiles.length > 0 && `files of the board's Python environment are links: ${linkedEnvironmentFiles.slice(0, 5).join(", ")}`,
-  ...writtenCardIds.filter((id) => !shownCardIds.includes(id)).map((id) => `the card ${id} does not pass the card checker`),
+  ...writtenCardIds.filter((id) => !shownCardIds.includes(id) && !waitingQuestionCardIds.includes(id)).map((id) => `the card ${id} does not pass the card checker`),
   ...shownCards.filter((card) => card.record.agentProgram !== agentProgram.name).map((card) => `the card record of ${card.id} does not name ${agentProgram.name}`),
-  shownCards.length >= 3 && new Set(shownCards.map((card) => card.width)).size === 1 && `every card has the same width (${shownCards[0]!.width})`,
+  agentWidthCards.length >= 3 && new Set(agentWidthCards.map((card) => card.width)).size === 1 && `every card has the same width (${agentWidthCards[0]!.width})`,
   interestProfile === "" && "the interest profile is empty",
-  !(Array.isArray(cardOrder) && JSON.stringify([...cardOrder].sort()) === JSON.stringify([...shownCardIds].sort())) &&
+  !(Array.isArray(cardOrder) && JSON.stringify(cardOrder.filter((id) => !waitingQuestionCardIds.includes(id)).sort()) === JSON.stringify([...shownCardIds].sort())) &&
     "the card order does not list exactly the cards shown",
 ].filter((failure) => failure !== false);
 const countKind = (kind: string) => shownCards.filter((card) => card.record.kind === kind).length;

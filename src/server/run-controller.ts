@@ -93,6 +93,7 @@ import {
   specRunCardIdPrefix,
   TARGETED_RUN_OUTPUT_FILE,
   TARGETED_RUN_UNREAD_SOURCE_FILE,
+  START_UP_ANSWERS_WORK_FOLDER,
   TARGETED_RUNS_WORK_FOLDER,
   type FindingsRebuild,
   type TargetedRunInstructionOptions,
@@ -195,6 +196,10 @@ interface BoardRun {
   nextRunUnreadSentences: string[];
   /** Set when this run stopped the rebuild of the findings note that the user asked for, which it then carries out. */
   isFindingsRebuildAsked: boolean;
+  /** Set for the first board run of a board with one source, which reads the start-up answers before it chooses its analyses. */
+  readsStartUpAnswers: boolean;
+  /** The board-relative start-up answers file of the run and its last published revision, once the agent program is about to start. */
+  startUpAnswers?: { boardFolder: string; file: string; revision: number };
 }
 
 interface ActiveTargetedRun {
@@ -590,8 +595,8 @@ export class RunController {
    * and the cards made before the run are recorded, so that the board read afterwards shows them as no
    * longer New; rejects, and starts no run, when that fails.
    */
-  async startRun(boardId: string, boardFolder: string): Promise<void> {
-    await this.startBoardRun(boardId, boardFolder, undefined);
+  async startRun(boardId: string, boardFolder: string, options: { readsStartUpAnswers?: boolean } = {}): Promise<void> {
+    await this.startBoardRun(boardId, boardFolder, undefined, options);
   }
 
   /**
@@ -605,7 +610,7 @@ export class RunController {
     boardId: string,
     boardFolder: string,
     earlierUnreadSentences: string[] | undefined,
-    options: { preserveCardsBeforeRun?: boolean; synthesisOnly?: boolean } = {},
+    options: { preserveCardsBeforeRun?: boolean; synthesisOnly?: boolean; readsStartUpAnswers?: boolean } = {},
   ): Promise<void> {
     if (this.isClosing) throw new Error(`No run starts on board "${boardId}": the runs are being stopped for good.`);
     if (this.deletingBoards.has(boardId)) throw new BoardBeingDeleted(`Board "${boardId}" is being deleted.`);
@@ -638,6 +643,7 @@ export class RunController {
       nextRunSynthesisOnly: false,
       nextRunUnreadSentences: [],
       isFindingsRebuildAsked: false,
+      readsStartUpAnswers: options.readsStartUpAnswers ?? false,
     };
     const bringBackCards = () =>
       this.store
@@ -944,6 +950,19 @@ export class RunController {
   /** The start-up questions of the board while they are shown, most important first; empty when none are. */
   readStartUpQuestions(boardId: string): StartUpQuestion[] {
     return this.startUpQuestions.get(boardId)?.questions ?? [];
+  }
+
+  /**
+   * Publishes a new revision of the start-up answers file of the board run going on the board, when it reads one. A
+   * failed write leaves the run with the revision before, so it is only logged.
+   */
+  async publishStartUpAnswers(boardId: string): Promise<void> {
+    const startUpAnswers = this.runs.get(boardId)?.startUpAnswers;
+    if (startUpAnswers === undefined) return;
+    startUpAnswers.revision++;
+    await this.store
+      .writeStartUpAnswers(startUpAnswers.boardFolder, startUpAnswers.file, startUpAnswers.revision, this.readStartUpQuestions(boardId))
+      .catch((error: unknown) => console.error(`Publishing the start-up answers to the run on board "${boardId}" failed:`, error));
   }
 
   /**
@@ -1447,6 +1466,7 @@ export class RunController {
     }
     state.questions = questions;
     state.choice = choice;
+    await this.publishStartUpAnswers(boardId);
     if (state.isStartUpOver) await this.makeStartUpQuestionsIntoCards(boardId, state);
   }
 
@@ -2087,6 +2107,10 @@ export class RunController {
       ...Object.values(targetedOutcomes.prompts).map((outcome) => outcome.lineNumber),
       ...activeTargetedLogLines,
     ];
+    if (boardRun.readsStartUpAnswers) {
+      boardRun.startUpAnswers = { boardFolder, file: `${START_UP_ANSWERS_WORK_FOLDER}/${path.basename(runLogFile, path.extname(runLogFile))}.json`, revision: 0 };
+      await this.publishStartUpAnswers(boardId);
+    }
     const findingsAtStart = boardRun.memoryAtStart!.find((snapshot) => snapshot.kind === "findings")!.text ?? "";
     const isFindingsNoteFull = parseMemoryFile("findings", findingsAtStart).lines.length >= MAX_FINDINGS_LINES;
     const findingsRebuild: FindingsRebuild | undefined =
@@ -2117,6 +2141,7 @@ export class RunController {
       await readRejectedReasons(boardFolder, this.store.appDataFolder),
       findingsRebuild,
       memoryCandidatePaths,
+      boardRun.startUpAnswers?.file,
     );
     const { packageCacheFolder, pythonsFolder } = this;
     return agentProgram.startRun(

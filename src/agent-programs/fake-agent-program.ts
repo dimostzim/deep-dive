@@ -54,6 +54,7 @@ import {
   FINDINGS_REBUILD_START,
   formatSourceIngestLabel,
   INTEREST_PROFILE_UPDATE_INSTRUCTION_HEADER,
+  START_UP_ANSWERS_WORK_FOLDER,
   START_UP_QUESTIONS_INSTRUCTION_HEADER,
   TARGETED_RUN_INSTRUCTION_HEADER,
   TARGETED_RUN_OUTPUT_FILE,
@@ -129,6 +130,8 @@ export class FakeAgentProgram implements AgentProgram {
   specRunWork: Record<string, FakeSpecRunWork> = {};
   /** The questions the next start-up questions run writes. */
   startUpQuestions: StartUpQuestion[] = [];
+  /** Waited for by a board run told to read the start-up answers, as it examines the sources, before it reads them. */
+  startUpAnswersPause: FakePause = async () => {};
   readonly pause: FakePause;
 
   /** `name`: another name lets a test have two agent programs. */
@@ -153,7 +156,8 @@ export class FakeAgentProgram implements AgentProgram {
    * of interactions that the interest profile learns from when it is not yet a line of it, a prompt about a card as
    * "<prompt> (about card <card id>)", each thumbs-down reason as a stated line of Out of scope, and each answer to a
    * question card as a stated line of Open questions that replaces the line of an earlier answer to the same question; an
-   * interest profile update ends there. A board run then reports the unread sources, writes every card file and card record,
+   * interest profile update ends there. A board run told to read the start-up answers waits for `startUpAnswersPause` and then records the answers
+   * it chooses its analyses with (see `chooseStartUpAnalyses`). A board run then reports the unread sources, writes every card file and card record,
    * pausing after each, asks to bring back the removed cards it is to bring back and pauses, reports the failed
    * analyses in the run's log, writes the card order, and adds a finding to the findings note for each computed or
    * insight card it wrote, or rebuilds the note from the cards when the instruction asks for a rebuild, as a run that
@@ -224,6 +228,12 @@ export class FakeAgentProgram implements AgentProgram {
         request.memoryCandidatePaths?.["interest-profile"],
       );
       if (request.instruction.startsWith(INTEREST_PROFILE_UPDATE_INSTRUCTION_HEADER)) return;
+      const startUpAnswersFile = new RegExp(`${START_UP_ANSWERS_WORK_FOLDER}/\\S+?\\.json`).exec(request.instruction)?.[0];
+      if (startUpAnswersFile !== undefined) {
+        await Promise.race([this.startUpAnswersPause(), stopping]);
+        if (stopped) return;
+        await chooseStartUpAnalyses(request.boardFolder, startUpAnswersFile, request.runLogFile);
+      }
       if (unreadSources.length > 0) {
         await writeFile(path.join(request.boardFolder, UNREAD_SOURCES_FILE), JSON.stringify(unreadSources, null, 2) + "\n");
       }
@@ -1313,6 +1323,29 @@ async function addFindings(
  * card on the board that no stated line names, pinned cards first, then cards with a thumbs up, then the rest in the
  * card order, until the note is full. A finding on a card that a disputed finding named is disputed.
  */
+/** The spec in which a board run that reads the start-up answers records the answer it chose its analyses with for each start-up question. */
+export const START_UP_ANALYSES_SPEC_ID = "start-up-analyses";
+
+/**
+ * Reads the start-up answers file once and writes the spec START_UP_ANALYSES_SPEC_ID with one line per question: the
+ * user's answer, marked stated, or else the recommended answer, marked inferred; it writes no spec when there are no
+ * questions. Then appends the file's revision to the run's log.
+ */
+async function chooseStartUpAnalyses(boardFolder: string, startUpAnswersFile: string, runLogFile: string): Promise<void> {
+  const snapshot = JSON.parse(await readFile(path.join(boardFolder, startUpAnswersFile), "utf8")) as {
+    revision: number;
+    questions: { question: string; recommendedAnswer: string; answer?: string }[];
+  };
+  if (snapshot.questions.length > 0) {
+    const lines = snapshot.questions.map(({ question, recommendedAnswer, answer }) =>
+      answer === undefined ? `- ${question}: ${recommendedAnswer} (inferred)` : `- ${question}: ${answer} (stated)`,
+    );
+    const text = `# Analyses chosen with the start-up answers\n\n## Question\n${lines.join("\n")}\n\n## Estimate\nabout 10-20 min\n`;
+    await writeConfinedFile(boardFolder, JOBS_WORK_FOLDER.split("/"), START_UP_ANALYSES_SPEC_ID + SPEC_FILE_EXTENSION, text);
+  }
+  await appendFile(runLogFile, JSON.stringify({ startUpAnswersRevision: snapshot.revision }) + "\n");
+}
+
 async function rebuildFindings(
   boardFolder: string,
   reportProgress: (message: string) => void,

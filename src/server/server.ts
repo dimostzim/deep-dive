@@ -250,6 +250,29 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     })();
   }
 
+  /** The reads of each board going on. A board read also writes (the Jobs state, migrations), so a deletion waits for them. */
+  const boardReads = new Map<string, Set<Promise<unknown>>>();
+
+  /** Runs a read of the board, refused once the board is being deleted, and kept until it ends so that a deletion waits for it. */
+  function trackBoardRead<T>(boardId: string, read: () => Promise<T>): Promise<T> {
+    if (deletingBoards.has(boardId)) return Promise.reject(new RequestError(409, `Board "${boardId}" is being deleted.`));
+    const reading = read();
+    let reads = boardReads.get(boardId);
+    if (reads === undefined) {
+      reads = new Set();
+      boardReads.set(boardId, reads);
+    }
+    const ownReads = reads;
+    ownReads.add(reading);
+    void reading
+      .finally(() => {
+        ownReads.delete(reading);
+        if (ownReads.size === 0 && boardReads.get(boardId) === ownReads) boardReads.delete(boardId);
+      })
+      .catch(() => {});
+    return reading;
+  }
+
   async function abortBoardOperations(boardId: string): Promise<void> {
     const ops = boardOperations.get(boardId);
     if (ops === undefined || ops.size === 0) return;
@@ -266,7 +289,8 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
   const host = `127.0.0.1:${(server.address() as AddressInfo).port}`;
   const appOrigin = `http://${host}`;
 
-  const readBoard = async (boardId: string): Promise<BoardReport> => {
+  const readBoard = (boardId: string): Promise<BoardReport> => trackBoardRead(boardId, () => readBoardUntracked(boardId));
+  const readBoardUntracked = async (boardId: string): Promise<BoardReport> => {
     await migrateAnalysisSuggestionCardsOnLoad(boardId);
     const startUpQuestions = runs.readStartUpQuestions(boardId);
     const board = await store.readBoard(
@@ -491,7 +515,8 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       if (sourceNames.length >= 2) {
         await runs.startSourceIngestionBatch(boardId, boardFolder, sourceNames);
       } else {
-        await runs.startRun(boardId, boardFolder);
+        // With no source ingests to wait for, the first board run reads the start-up answers given while it examines the source.
+        await runs.startRun(boardId, boardFolder, { readsStartUpAnswers: sourceNames.length === 1 });
       }
       if (sourceNames.length > 0) await runs.startStartUpQuestions(boardId, boardFolder);
       return sendJson(response, await readBoard(boardId), 201);
@@ -514,6 +539,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       try {
         await Promise.all([
           abortBoardOperations(boardId),
+          Promise.allSettled(boardReads.get(boardId) ?? []),
           analyses.stopBoardAnalyses(boardId),
           runs.stopAllBoardRuns(boardId),
         ]);
@@ -565,6 +591,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       return await trackBoardOperation(boardId, async (deleteSignal) => {
         const lineNumber = await store.recordAnswer(boardId, cardId, answer, findStartUpQuestion(runs.readStartUpQuestions(boardId), cardId)?.question);
         if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+        await runs.publishStartUpAnswers(boardId);
         await runs.learnStatement(boardId, await store.boardFolder(boardId), lineNumber);
         runs.events.emit(BOARD_CHANGED, boardId);
         return sendJson(response, await readBoard(boardId));
@@ -575,6 +602,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         const lineNumber = await store.recordRecommendedStartUpAnswers(boardId, runs.readStartUpQuestions(boardId));
         if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
         if (lineNumber !== undefined) {
+          await runs.publishStartUpAnswers(boardId);
           await runs.learnStatement(boardId, await store.boardFolder(boardId), lineNumber);
           runs.events.emit(BOARD_CHANGED, boardId);
         }
@@ -1057,7 +1085,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       return sendJson(response, report);
     }
     if (parts.length === 5 && item === "jobs" && cardId !== undefined) {
-      const report: SpecTextReport = { text: await jobs.readSpecText(boardId, cardId) };
+      const report: SpecTextReport = { text: await trackBoardRead(boardId, () => jobs.readSpecText(boardId, cardId)) };
       return sendJson(response, report);
     }
     if (parts.length === 5 && item === "cards" && cardId !== undefined) {

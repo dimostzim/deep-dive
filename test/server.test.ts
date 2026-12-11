@@ -27,7 +27,7 @@ import { buildStyledSvg, CARD_STYLE, FIGURE_STYLE_ID, FIGURE_STYLE_LIB_FOLDER, F
 import { DEFAULT_PAPER_DOWNLOAD, type PaperDownloadOptions } from "../src/server/paper-download.ts";
 import { defaultUserDataParent, findSystemCommand, uvInstallHint } from "../src/server/platform.ts";
 import { BACKGROUND_CHANNELS_FOLDER_NAME, buildSandboxedCommand, FIGURE_STYLE_PATH, pinUvDownload, supportsFileCloning, type UvDownload } from "../src/server/python-environment.ts";
-import { readEstimateRange } from "../src/server/job-store.ts";
+import { JobStore, readEstimateRange } from "../src/server/job-store.ts";
 import { formatEstimate } from "../src/renderer/format-estimate.ts";
 import {
   createInterestProfileUpdateInstruction,
@@ -2386,7 +2386,8 @@ describe("server with the fake agent program", () => {
     const runLogs = (await readdir(path.join(boardFolder, "run-logs"))).filter((name) => !name.includes("-targeted-"));
     assert.equal(runLogs.length, 1);
     const runLogFile = path.join(boardFolder, "run-logs", runLogs[0]!);
-    assert.deepEqual((await readFile(runLogFile, "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line)), [failedAnalysis]);
+    // The first run of a board with one source also records the revision of the start-up answers it read; this board's run asks none.
+    assert.deepEqual((await readFile(runLogFile, "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line)), [{ startUpAnswersRevision: 1 }, failedAnalysis]);
     assert.equal(requests.length, 1);
     assert.equal(await realpath(requests[0]!.runLogFile), await realpath(runLogFile));
     assert.ok(requests[0]!.instruction.includes(`>> run-logs/${runLogs[0]}`));
@@ -6231,6 +6232,63 @@ describe("parallel targeted runs, atomic card-order updates, and process stop en
     }
   });
 
+  test("DELETE /api/boards/:id waits for a board read in flight, which ends without an error once the board is gone", async () => {
+    const board = await app.createBoardAndRun("Held Read Board");
+    const boardFolder = path.join(app.boardsFolder, board.id);
+    const events = app.readBoardEvents(board.id);
+    const consoleErrors: unknown[][] = [];
+    const errorMock = mock.method(console, "error", (...args: unknown[]) => {
+      consoleErrors.push(args);
+    });
+    // The next board read is held in its Jobs read until `releaseRead`.
+    let isArmed = false;
+    let markReadHeld!: () => void;
+    const readIsHeld = new Promise<void>((resolve) => (markReadHeld = resolve));
+    let releaseRead!: () => void;
+    const readReleased = new Promise<void>((resolve) => (releaseRead = resolve));
+    const readJobs = JobStore.prototype.readJobs;
+    const readJobsMock = mock.method(JobStore.prototype, "readJobs", async function (this: JobStore, ...args: Parameters<JobStore["readJobs"]>) {
+      if (isArmed) {
+        isArmed = false;
+        markReadHeld();
+        await readReleased;
+      }
+      return readJobs.apply(this, args);
+    });
+    try {
+      assert.equal((await events.next()).done, false);
+      isArmed = true;
+      // A thumbs up changes the board, so both its own response and the event stream read the board; one of the reads is held.
+      const thumbsUp = app.actOnCard(board.id, SHOWN_CARDS[0]!.id, "thumbs-up");
+      await readIsHeld;
+      const deletion = app.request(`/api/boards/${encodeURIComponent(board.id)}`, { method: "DELETE" });
+      let isDeletedWhileHeld = false;
+      for (const deadline = Date.now() + 2000; Date.now() < deadline && !isDeletedWhileHeld; ) {
+        isDeletedWhileHeld = !existsSync(boardFolder);
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      assert.equal(isDeletedWhileHeld, false, "the board was deleted while a read of it was going");
+
+      releaseRead();
+      assert.equal((await deletion).status, 204);
+      await thumbsUp;
+      try {
+        for await (const _report of events) {
+          // Drain the events sent before the deletion; the server closes the stream once the board is gone.
+        }
+      } catch {
+        // A stream the server closes ends the read with an error on this side.
+      }
+      assert.equal(existsSync(boardFolder), false);
+      assert.deepEqual(consoleErrors, []);
+    } finally {
+      releaseRead();
+      readJobsMock.mock.restore();
+      errorMock.mock.restore();
+      await events.return(undefined).catch(() => {});
+    }
+  });
+
   test("DELETE /api/boards/:id cancels queued waiting runs, refuses racing POST /sources, closes warm sessions, and clears stale analysis state", async () => {
     const board = await app.createBoardAndRun("Race Delete Board");
     const boardFolder = path.join(app.boardsFolder, board.id);
@@ -7149,11 +7207,12 @@ describe("analysis specs in the Jobs queue", () => {
     assert.equal(indexedA?.summary, "Authentic summary A.");
     assert.deepEqual(indexedA?.cardIds, [authenticCardId]);
 
-    // Pre-upgrade legacy board: removing private spec-run-manifests.json performs a one-time bounded import.
+    // Pre-upgrade legacy board: without the private run records and their import marker, a one-time bounded import runs.
     const boardJson = JSON.parse(await readFile(path.join(boardFolder, "board.json"), "utf8")) as { stateId: string };
-    const privateManifestsPath = path.join(app.dataFolder, "board-state", boardJson.stateId, "spec-run-manifests.json");
+    const stateDir = path.join(app.dataFolder, "board-state", boardJson.stateId);
     await writeFile(manifestAPath, JSON.stringify({ ...origManifestA, cardIds: ["legacy-imported-card"] }, null, 2) + "\n");
-    await rm(privateManifestsPath);
+    await rm(path.join(stateDir, "spec-runs"), { recursive: true });
+    await rm(path.join(stateDir, "spec-runs-migrated"));
     const importedReport = (await (await app.request(`/api/boards/${encodeURIComponent(board.id)}`)).json()) as BoardReport;
     assert.deepEqual(importedReport.queuedJobs.find((job) => job.id === specA)?.lastRun?.cardIds, ["legacy-imported-card"]);
     // After one-time import, further edits to manifest.json are ignored.

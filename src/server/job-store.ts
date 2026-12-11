@@ -1,20 +1,26 @@
 // The specs of a board's Jobs queue: one plain-language `<spec-id>.md` file per spec in the board's jobs
 // folder, written by runs (and by the migration of analysis suggestion cards), the state of each spec in
 // the app-private `jobs-state.json`, and what the runs of the specs saved: one run folder per run under
-// `work/analyses/<spec-id>/runs/`, each with the app's manifest, and the analyses index that lists them all.
+// `work/analyses/<spec-id>/runs/`, and the app's record of each ended run: kept privately, one file per run, and
+// copied into the run folder as its manifest and into the analyses index that lists them all.
 
 import { createHash } from "node:crypto";
 import path from "node:path";
 import {
   ANALYSES_WORK_FOLDER,
   BoardNotFound,
+  ensureAppBoardStateInitialized,
   ensureConfinedFolder,
   InvalidBoardRequest,
   JOBS_WORK_FOLDER,
   listConfinedDirectoryEntries,
   listConfinedFiles,
+  NotARealFolder,
   readAppStateText,
+  readConfinedFileResult,
   readConfinedTextFile,
+  SPEC_RUNS_MIGRATED_MARKER,
+  SPEC_RUNS_STATE_FOLDER,
   verifyConfinedPath,
   writeAppStatePrivateOnly,
   writeConfinedFile,
@@ -32,12 +38,12 @@ import {
 } from "../shared/api.ts";
 
 export const JOBS_STATE_FILE = "jobs-state.json";
-/** App-private authoritative store of completed spec run manifests; the board-folder manifests and analyses index are mirrors. */
-export const SPEC_RUN_MANIFESTS_FILE = "spec-run-manifests.json";
 /** Largest spec file the app reads or writes. */
 export const MAX_SPEC_BYTES = 256 * 1024;
 const MAX_JOBS_STATE_BYTES = 2 * 1024 * 1024;
-const MAX_LEGACY_MANIFEST_IMPORT = 500;
+/** The import of an older board's board-folder manifests examines at most this many folders and reads at most MAX_LEGACY_IMPORT_BYTES. */
+export const MAX_LEGACY_RUN_ENTRIES_EXAMINED = 1000;
+const MAX_LEGACY_IMPORT_BYTES = 64 * 1024 * 1024;
 export const SPEC_FILE_EXTENSION = ".md";
 // The shape of a card id, since a spec migrated from an analysis suggestion card keeps the card's id.
 const SPEC_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
@@ -51,7 +57,7 @@ export const ANALYSES_INDEX_FILE = `${ANALYSES_WORK_FOLDER}/index.json`;
 export const SPEC_RUN_SPEC_FILE = "spec.md";
 /** In a run folder: the agent's summary and list of outputs, `{"summary", "outputs": [{"file", "description", "scripts"}]}`. */
 export const SPEC_RUN_OUTPUTS_FILE = "outputs.json";
-/** In a run folder: the app's record of the run, written when the run ends; the analyses index is rebuilt from these. */
+/** In a run folder: a copy of the app's private record of the run, written when the run ends. */
 export const SPEC_RUN_MANIFEST_FILE = "manifest.json";
 /** In a run folder: every script that ran. */
 export const SPEC_RUN_SCRIPTS_FOLDER = "scripts";
@@ -64,8 +70,11 @@ export const SPEC_OVERTIME_FACTOR = 3;
 /** Upper end of the estimate, in minutes, for a spec whose estimate gives none or is out of date. */
 export const FALLBACK_ESTIMATE_UPPER_MINUTES = 90;
 const MAX_SPEC_RUN_OUTPUTS_BYTES = 256 * 1024;
+/** Largest record of one ended run; a record that would be larger lists fewer of the run's files. */
 const MAX_SPEC_RUN_MANIFEST_BYTES = 1024 * 1024;
+/** The analyses index lists the last run of every spec, and other runs only while it stays under this size. */
 const MAX_ANALYSES_INDEX_BYTES = 8 * 1024 * 1024;
+const SPEC_RUN_RECORD_EXTENSION = ".json";
 const SPEC_RUNS_FOLDER_NAME = "runs";
 
 export class SpecIsRunning extends Error {}
@@ -107,10 +116,14 @@ interface SpecRunManifest {
   scripts: string[];
   outputs: { file: string; description: string | null; scripts: string[] }[];
   cardIds: string[];
+  /** How many scripts and outputs without a description the manifest leaves out to stay under its size limit. */
+  filesLeftOut?: number;
 }
 
 interface JobStateEntry {
   state: JobState;
+  /** The run going while the state is "running"; its private record, once written, tells how it ended. */
+  runId?: string;
   /** When the app first saw the spec file, as an ISO date; the queue lists the newest first. */
   addedAt: string;
   estimateOutOfDate?: true;
@@ -228,6 +241,8 @@ export class JobStore {
   private recording: Promise<void> = Promise.resolve();
   /** The specs whose run this app started and has not seen end, as `<board folder>\0<spec id>`; any other "running" spec was cut off when the app last quit. */
   private readonly runningSpecs = new Set<string>();
+  /** Each private run record read, by its path, with its stamp; undefined when it is damaged. */
+  private readonly runRecords = new Map<string, { stamp: string; manifest: SpecRunManifest | undefined }>();
 
   constructor(boards: BoardStore, appDataFolder: string) {
     this.boards = boards;
@@ -243,14 +258,16 @@ export class JobStore {
       const boardFolder = await this.boards.boardFolder(boardId);
       const specs = await this.readSpecSummaries(boardFolder);
       const state = await this.readState(boardFolder);
+      const records = await this.readRunRecords(boardFolder);
       const unseen = specs.filter((spec) => !state.has(spec.id));
-      const isStateChanged = this.markCutOffRuns(boardFolder, state);
+      const { isChanged: isStateChanged, recovered } = this.markCutOffRuns(boardFolder, state, records);
       if (unseen.length > 0) {
         const addedAt = new Date().toISOString();
         for (const spec of unseen) state.set(spec.id, { state: "proposed", addedAt });
       }
       if (unseen.length > 0 || isStateChanged) await this.writeState(boardFolder, state);
-      const lastRuns = lastRunsBySpecFromManifests(await this.readPrivateManifests(boardFolder));
+      if (recovered.length > 0) await this.writeMirrors(boardFolder, recovered);
+      const lastRuns = lastRunsBySpecFromManifests(records);
       const queuedJobs = specs
         .filter((spec) => state.get(spec.id)!.state !== "dismissed")
         .sort((a, b) => state.get(b.id)!.addedAt.localeCompare(state.get(a.id)!.addedAt) || a.id.localeCompare(b.id))
@@ -325,7 +342,7 @@ export class JobStore {
       }
       const state = await this.readState(boardFolder);
       const key = runningSpecKey(boardFolder, specId);
-      state.set(specId, { ...entry, state: "running" });
+      state.set(specId, { ...entry, state: "running", runId });
       await this.writeState(boardFolder, state);
       this.runningSpecs.add(key);
       try {
@@ -351,31 +368,33 @@ export class JobStore {
   }
 
   /**
-   * Records the end of a run of a spec, once: writes the run's manifest from what its folder holds and what the agent
-   * said of it, sets the spec's state to the outcome, clears the "estimate out of date" mark when the run rewrote the
-   * estimate, and rebuilds the analyses index. Does nothing for a spec whose run already ended.
+   * Records the end of a run of a spec, once: writes the run's private record from what its folder holds and what the
+   * agent said of it, sets the spec's state to the outcome, clears the "estimate out of date" mark when the run
+   * rewrote the estimate, and copies the record into the run folder and the analyses index. Does nothing for a spec
+   * whose run already ended.
    */
   async finishSpecRun(boardId: string, specId: string, started: StartedSpecRun, ending: SpecRunEnding): Promise<void> {
     await this.recordInOrder(async () => {
       const boardFolder = await this.boards.boardFolder(boardId);
-      if (!this.runningSpecs.delete(runningSpecKey(boardFolder, specId))) return;
-      const manifest = await buildSpecRunManifest(boardFolder, specId, started, ending);
-      await writeConfinedFile(boardFolder, started.runFolder.split("/"), SPEC_RUN_MANIFEST_FILE, JSON.stringify(manifest, null, 2) + "\n");
-      const manifests = await this.recordPrivateManifest(boardFolder, manifest);
+      const key = runningSpecKey(boardFolder, specId);
+      if (!this.runningSpecs.has(key)) return;
+      let manifest: SpecRunManifest;
+      try {
+        manifest = fitManifestInSize(await buildSpecRunManifest(boardFolder, specId, started, ending));
+        // Once the record is written, a spec left "running" by an interruption takes the record's outcome.
+        await this.writeRunRecord(boardFolder, manifest);
+      } finally {
+        this.runningSpecs.delete(key);
+      }
       const state = await this.readState(boardFolder);
       const entry = state.get(specId);
       if (entry !== undefined) {
         const text = await readConfinedTextFile(boardFolder, [...JOBS_WORK_FOLDER.split("/"), specId + SPEC_FILE_EXTENSION], MAX_SPEC_BYTES);
         const isEstimateRewritten = text !== undefined && readSpecEstimate(text) !== started.estimate;
-        const { estimateOutOfDate, ...rest } = entry;
-        state.set(specId, {
-          ...rest,
-          state: ending.outcome,
-          ...(estimateOutOfDate === true && !isEstimateRewritten ? { estimateOutOfDate } : {}),
-        });
+        state.set(specId, endedEntry(entry, ending.outcome, entry.estimateOutOfDate === true && !isEstimateRewritten));
         await this.writeState(boardFolder, state);
       }
-      await writeAnalysesIndexMirror(boardFolder, manifests);
+      await this.writeMirrors(boardFolder, [manifest]);
     });
   }
 
@@ -413,15 +432,22 @@ export class JobStore {
     await this.writeState(boardFolder, state);
   }
 
-  /** Sets each "running" spec whose run this app did not start to "failed": the app quit during its run. Returns whether any was. */
-  private markCutOffRuns(boardFolder: string, state: JobsState): boolean {
+  /**
+   * Ends each "running" spec whose run this app is not running: with the outcome of the run's private record when the
+   * app recorded the run's end before it was interrupted, and otherwise as "failed", since the app quit during the run.
+   * Returns whether any spec was ended, and the records of the runs ended from their record.
+   */
+  private markCutOffRuns(boardFolder: string, state: JobsState, records: readonly SpecRunManifest[]): { isChanged: boolean; recovered: SpecRunManifest[] } {
     let isChanged = false;
+    const recovered: SpecRunManifest[] = [];
     for (const [specId, entry] of state.entries()) {
       if (entry.state !== "running" || this.runningSpecs.has(runningSpecKey(boardFolder, specId))) continue;
-      state.set(specId, { ...entry, state: "failed" });
+      const record = records.find((manifest) => manifest.specId === specId && manifest.runId === entry.runId);
+      if (record !== undefined) recovered.push(record);
+      state.set(specId, endedEntry(entry, record?.outcome ?? "failed", entry.estimateOutOfDate === true));
       isChanged = true;
     }
-    return isChanged;
+    return { isChanged, recovered };
   }
 
   /**
@@ -455,7 +481,7 @@ export class JobStore {
     if (!isValidSpecId(specId)) throw notFound;
     const text = await readConfinedTextFile(boardFolder, [...JOBS_WORK_FOLDER.split("/"), specId + SPEC_FILE_EXTENSION], MAX_SPEC_BYTES);
     const state = await this.readState(boardFolder);
-    this.markCutOffRuns(boardFolder, state);
+    this.markCutOffRuns(boardFolder, state, await this.readRunRecords(boardFolder));
     const entry = state.get(specId);
     if (text === undefined || entry === undefined || entry.state === "dismissed") throw notFound;
     return { text, entry };
@@ -473,37 +499,78 @@ export class JobStore {
   }
 
   /**
-   * Returns the authoritative completed run manifests from app-private state. On pre-upgrade boards without a
-   * private store yet, performs a bounded one-time confined import of existing board-folder manifests.
+   * Returns the private records of the board's ended spec runs, newest first, leaving out damaged ones with a warning.
+   * On an older board that has no records yet, first imports its board-folder manifests once.
    */
-  private async readPrivateManifests(boardFolder: string): Promise<SpecRunManifest[]> {
-    const text = await readAppStateText(boardFolder, SPEC_RUN_MANIFESTS_FILE, MAX_ANALYSES_INDEX_BYTES, this.appDataFolder);
-    if (text !== undefined) {
-      const parsed = parsePrivateManifests(text);
-      if (parsed !== undefined) return parsed;
+  private async readRunRecords(boardFolder: string): Promise<SpecRunManifest[]> {
+    const stateDir = await ensureAppBoardStateInitialized(boardFolder, this.appDataFolder);
+    const marker = await readConfinedFileResult(stateDir, [SPEC_RUNS_MIGRATED_MARKER], 16);
+    if (marker.status === "missing") await this.importLegacyManifests(boardFolder, stateDir);
+    const records: SpecRunManifest[] = [];
+    for (const entry of (await listConfinedDirectoryEntries(stateDir, [SPEC_RUNS_STATE_FOLDER])) ?? []) {
+      if (!entry.name.endsWith(SPEC_RUN_RECORD_EXTENSION)) continue;
+      const cacheKey = `${stateDir}\0${entry.name}`;
+      let cached = this.runRecords.get(cacheKey);
+      if (cached === undefined || cached.stamp !== entry.stamp) {
+        cached = { stamp: entry.stamp ?? "", manifest: await readRunRecord(stateDir, entry.name) };
+        this.runRecords.set(cacheKey, cached);
+      }
+      if (cached.manifest !== undefined) records.push(cached.manifest);
     }
-    const imported = await importLegacySpecRunManifests(boardFolder);
-    await this.writePrivateManifests(boardFolder, imported);
-    return imported;
+    sortManifestsNewestFirst(records);
+    return records;
   }
 
-  private async recordPrivateManifest(boardFolder: string, manifest: SpecRunManifest): Promise<SpecRunManifest[]> {
-    const existing = await this.readPrivateManifests(boardFolder);
-    const updated = existing.filter((entry) => !(entry.specId === manifest.specId && entry.runId === manifest.runId));
-    updated.push(manifest);
-    sortManifestsNewestFirst(updated);
-    return this.writePrivateManifests(boardFolder, updated);
+  private async writeRunRecord(boardFolder: string, manifest: SpecRunManifest): Promise<void> {
+    const stateDir = await ensureAppBoardStateInitialized(boardFolder, this.appDataFolder);
+    await writeConfinedFile(stateDir, [SPEC_RUNS_STATE_FOLDER], runRecordName(manifest.specId, manifest.runId), serializeManifest(manifest), 0o600);
   }
 
-  private async writePrivateManifests(boardFolder: string, manifests: SpecRunManifest[]): Promise<SpecRunManifest[]> {
-    const kept = [...manifests];
-    let serialized = JSON.stringify({ importedLegacy: true, runs: kept }, null, 2) + "\n";
-    while (kept.length > 1 && Buffer.byteLength(serialized) > MAX_ANALYSES_INDEX_BYTES) {
-      kept.pop();
-      serialized = JSON.stringify({ importedLegacy: true, runs: kept }, null, 2) + "\n";
+  /**
+   * Imports the manifests that an older board kept only in its board folder as private records, examining at most
+   * MAX_LEGACY_RUN_ENTRIES_EXAMINED folders in name order and reading at most MAX_LEGACY_IMPORT_BYTES, then marks the
+   * board as imported. A run that already has a private record, even a damaged one, keeps it.
+   */
+  private async importLegacyManifests(boardFolder: string, stateDir: string): Promise<void> {
+    const recorded = new Set(((await listConfinedDirectoryEntries(stateDir, [SPEC_RUNS_STATE_FOLDER])) ?? []).map((entry) => entry.name));
+    const analysesSegments = ANALYSES_WORK_FOLDER.split("/");
+    let entriesLeft = MAX_LEGACY_RUN_ENTRIES_EXAMINED;
+    let bytesLeft = MAX_LEGACY_IMPORT_BYTES;
+    const listSorted = async (segments: string[]) =>
+      ((await listConfinedDirectoryEntries(boardFolder, segments)) ?? []).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    examine: for (const specEntry of await listSorted(analysesSegments)) {
+      if (entriesLeft-- <= 0 || bytesLeft <= 0) break;
+      if (specEntry.kind !== "dir" || !isValidSpecId(specEntry.name)) continue;
+      const runsSegments = [...analysesSegments, specEntry.name, SPEC_RUNS_FOLDER_NAME];
+      for (const runEntry of await listSorted(runsSegments)) {
+        if (entriesLeft-- <= 0 || bytesLeft <= 0) break examine;
+        if (runEntry.kind !== "dir" || !isValidRunId(runEntry.name) || recorded.has(runRecordName(specEntry.name, runEntry.name))) continue;
+        const read = await readConfinedFileResult(boardFolder, [...runsSegments, runEntry.name, SPEC_RUN_MANIFEST_FILE], MAX_SPEC_RUN_MANIFEST_BYTES);
+        if (read.status !== "ok") continue;
+        bytesLeft -= read.data.length;
+        const manifest = parseSpecRunManifest(parseJsonObject(read.data.toString("utf8")));
+        if (manifest !== undefined && manifest.specId === specEntry.name && manifest.runId === runEntry.name) {
+          await this.writeRunRecord(boardFolder, manifest);
+        }
+      }
     }
-    await writeAppStatePrivateOnly(boardFolder, SPEC_RUN_MANIFESTS_FILE, serialized, this.appDataFolder, true);
-    return kept;
+    if (entriesLeft < 0 || bytesLeft <= 0) {
+      console.warn(`Importing the spec run manifests of "${boardFolder}" stopped at its limit; later runs are not listed in Jobs.`);
+    }
+    await writeConfinedFile(stateDir, [], SPEC_RUNS_MIGRATED_MARKER, "1\n", 0o600);
+  }
+
+  /** Copies the records of `ended` into their run folders and rebuilds the analyses index from the private records; a copy that fails is only warned about. */
+  private async writeMirrors(boardFolder: string, ended: readonly SpecRunManifest[]): Promise<void> {
+    for (const manifest of ended) {
+      await writeConfinedFile(boardFolder, specRunFolder(manifest.specId, manifest.runId).split("/"), SPEC_RUN_MANIFEST_FILE, serializeManifest(manifest)).catch(
+        (error: unknown) => console.warn(`Copying the record of the run "${manifest.runId}" of the spec "${manifest.specId}" into its run folder failed:`, error),
+      );
+    }
+    const index = serializeAnalysesIndex(await this.readRunRecords(boardFolder));
+    await writeConfinedFile(boardFolder, ANALYSES_WORK_FOLDER.split("/"), path.basename(ANALYSES_INDEX_FILE), index).catch((error: unknown) =>
+      console.warn(`Rebuilding the analyses index of "${boardFolder}" failed:`, error),
+    );
   }
 
   private recordInOrder<T>(change: () => Promise<T>): Promise<T> {
@@ -520,6 +587,72 @@ function runningSpecKey(boardFolder: string, specId: string): string {
   return `${boardFolder}\0${specId}`;
 }
 
+/** Run ids have the shape of spec ids, so a record's file name `<spec-id>.<run-id>.json` names both. */
+function isValidRunId(runId: string): boolean {
+  return isValidSpecId(runId);
+}
+
+function runRecordName(specId: string, runId: string): string {
+  return `${specId}.${runId}${SPEC_RUN_RECORD_EXTENSION}`;
+}
+
+/** Reads one private run record; undefined, with a warning, when it is not a readable file of a run of its name. */
+async function readRunRecord(stateDir: string, name: string): Promise<SpecRunManifest | undefined> {
+  const read = await readConfinedFileResult(stateDir, [SPEC_RUNS_STATE_FOLDER, name], MAX_SPEC_RUN_MANIFEST_BYTES);
+  const manifest = read.status === "ok" ? parseSpecRunManifest(parseJsonObject(read.data.toString("utf8"))) : undefined;
+  if (manifest !== undefined && runRecordName(manifest.specId, manifest.runId) === name) return manifest;
+  console.warn(`The record "${path.join(stateDir, SPEC_RUNS_STATE_FOLDER, name)}" of an ended spec run is damaged (${read.status === "ok" ? "not a run record" : read.status}), so Jobs leaves it out.`);
+  return undefined;
+}
+
+/** Returns the entry of a spec whose run ended with `outcome`, with the "estimate out of date" mark only when `isEstimateOutOfDate`. */
+function endedEntry(entry: JobStateEntry, outcome: JobState, isEstimateOutOfDate: boolean): JobStateEntry {
+  return {
+    state: outcome,
+    addedAt: entry.addedAt,
+    ...(isEstimateOutOfDate ? { estimateOutOfDate: true } : {}),
+    ...(entry.migratedFromCardId !== undefined ? { migratedFromCardId: entry.migratedFromCardId } : {}),
+  };
+}
+
+function serializeManifest(manifest: SpecRunManifest): string {
+  return JSON.stringify(manifest, null, 2) + "\n";
+}
+
+/**
+ * Returns the manifest with as many of its scripts and of its outputs without a description as fit under the size
+ * limit, counting those left out; the run folder still holds them all.
+ */
+function fitManifestInSize(manifest: SpecRunManifest): SpecRunManifest {
+  const fits = (candidate: SpecRunManifest) => Buffer.byteLength(serializeManifest(candidate)) <= MAX_SPEC_RUN_MANIFEST_BYTES;
+  if (fits(manifest)) return manifest;
+  const undescribed = manifest.outputs.filter((output) => output.description === null);
+  const listable = manifest.scripts.length + undescribed.length;
+  for (let kept = Math.floor(listable / 2); ; kept = Math.floor(kept / 2)) {
+    const scripts = manifest.scripts.slice(0, kept);
+    const keptUndescribed = new Set(undescribed.slice(0, kept - scripts.length));
+    const outputs = manifest.outputs.filter((output) => output.description !== null || keptUndescribed.has(output));
+    const fitted = { ...manifest, scripts, outputs, filesLeftOut: listable - kept };
+    if (kept === 0 || fits(fitted)) return fitted;
+  }
+}
+
+/** Serializes the analyses index: the last run of every spec, and the other runs while the index stays under its size limit, newest first. */
+function serializeAnalysesIndex(records: readonly SpecRunManifest[]): string {
+  const lastRuns = new Set([...lastRunsBySpecFromManifests(records).entries()].map(([specId, run]) => runRecordName(specId, run.runId)));
+  const isLastRun = (manifest: SpecRunManifest) => lastRuns.has(runRecordName(manifest.specId, manifest.runId));
+  // Sizes are those of the records on their own, a close estimate of their size in the index.
+  let bytes = records.filter(isLastRun).reduce((total, manifest) => total + Buffer.byteLength(serializeManifest(manifest)), 0);
+  const runs = records.filter((manifest) => {
+    if (isLastRun(manifest)) return true;
+    const size = Buffer.byteLength(serializeManifest(manifest));
+    if (bytes + size > MAX_ANALYSES_INDEX_BYTES) return false;
+    bytes += size;
+    return true;
+  });
+  return JSON.stringify({ runs }, null, 2) + "\n";
+}
+
 /**
  * Builds the manifest of an ended run of a spec: the scripts in its scripts folder, the files in its outputs folder
  * and any other file of the run folder that the agent listed in its outputs file, each with the agent's description
@@ -530,7 +663,13 @@ async function buildSpecRunManifest(boardFolder: string, specId: string, started
   const reported = parseReportedOutputs(
     await readConfinedTextFile(boardFolder, [...runSegments, SPEC_RUN_OUTPUTS_FILE], MAX_SPEC_RUN_OUTPUTS_BYTES),
   );
-  const runFiles = new Set(await listConfinedFiles(boardFolder, runSegments));
+  const runFiles = new Set(
+    await listConfinedFiles(boardFolder, runSegments).catch((error: unknown) => {
+      if (!(error instanceof NotARealFolder)) throw error;
+      console.warn(`The run folder "${started.runFolder}" of the spec "${specId}" is not a real folder, so its record lists no files:`, error);
+      return [];
+    }),
+  );
   const inRunFolder = (file: string) => `${started.runFolder}/${file.startsWith(`${started.runFolder}/`) ? file.slice(started.runFolder.length + 1) : file}`;
   const scripts = [...runFiles].filter((file) => file.startsWith(`${started.runFolder}/${SPEC_RUN_SCRIPTS_FOLDER}/`));
   const described = new Map(
@@ -585,46 +724,6 @@ function sortManifestsNewestFirst(manifests: SpecRunManifest[]): void {
   manifests.sort((a, b) => b.startedAt.localeCompare(a.startedAt) || a.runId.localeCompare(b.runId));
 }
 
-function parsePrivateManifests(text: string): SpecRunManifest[] | undefined {
-  const parsed = parseJsonObject(text);
-  if (parsed === undefined || parsed.importedLegacy !== true || !Array.isArray(parsed.runs)) return undefined;
-  const manifests: SpecRunManifest[] = [];
-  for (const raw of parsed.runs) {
-    const manifest = parseSpecRunManifest(raw);
-    if (manifest !== undefined) manifests.push(manifest);
-  }
-  sortManifestsNewestFirst(manifests);
-  return manifests;
-}
-
-/** Bounded one-time confined import of legacy run manifests from the board folder for pre-upgrade boards. */
-async function importLegacySpecRunManifests(boardFolder: string): Promise<SpecRunManifest[]> {
-  const manifests: SpecRunManifest[] = [];
-  const analysesSegments = ANALYSES_WORK_FOLDER.split("/");
-  const specEntries = (await listConfinedDirectoryEntries(boardFolder, analysesSegments)) ?? [];
-  for (const specEntry of specEntries) {
-    if (manifests.length >= MAX_LEGACY_MANIFEST_IMPORT) break;
-    if (specEntry.kind !== "dir" || !isValidSpecId(specEntry.name)) continue;
-    const runsSegments = [...analysesSegments, specEntry.name, SPEC_RUNS_FOLDER_NAME];
-    const runEntries = (await listConfinedDirectoryEntries(boardFolder, runsSegments)) ?? [];
-    for (const runEntry of runEntries) {
-      if (manifests.length >= MAX_LEGACY_MANIFEST_IMPORT) break;
-      if (runEntry.kind !== "dir") continue;
-      const text = await readConfinedTextFile(boardFolder, [...runsSegments, runEntry.name, SPEC_RUN_MANIFEST_FILE], MAX_SPEC_RUN_MANIFEST_BYTES);
-      const manifest = parseSpecRunManifest(parseJsonObject(text));
-      if (manifest !== undefined && manifest.specId === specEntry.name && manifest.runId === runEntry.name) manifests.push(manifest);
-    }
-  }
-  sortManifestsNewestFirst(manifests);
-  return manifests;
-}
-
-/** Writes the board-folder analyses index mirror strictly from authoritative app-private manifests. */
-async function writeAnalysesIndexMirror(boardFolder: string, manifests: readonly SpecRunManifest[]): Promise<void> {
-  const analysesSegments = ANALYSES_WORK_FOLDER.split("/");
-  await writeConfinedFile(boardFolder, analysesSegments, path.basename(ANALYSES_INDEX_FILE), JSON.stringify({ runs: manifests }, null, 2) + "\n");
-}
-
 /** Returns the last ended run of each spec from authoritative manifests (newest first), by spec id. */
 function lastRunsBySpecFromManifests(manifests: readonly SpecRunManifest[]): Map<string, SpecRunReport> {
   const lastRuns = new Map<string, SpecRunReport>();
@@ -661,7 +760,8 @@ function parseSpecRunManifest(raw: unknown): SpecRunManifest | undefined {
     isTextOrNull(manifest.summary) &&
     isTextList(manifest.scripts) &&
     isOutputList &&
-    isTextList(manifest.cardIds);
+    isTextList(manifest.cardIds) &&
+    (manifest.filesLeftOut === undefined || (Number.isInteger(manifest.filesLeftOut) && (manifest.filesLeftOut as number) > 0));
   return isValid ? (manifest as unknown as SpecRunManifest) : undefined;
 }
 
@@ -696,10 +796,11 @@ function parseJobsState(text: string): JobsState {
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return state;
   for (const [specId, raw] of Object.entries(parsed)) {
     if (!isValidSpecId(specId) || typeof raw !== "object" || raw === null) continue;
-    const { state: jobState, addedAt, estimateOutOfDate, migratedFromCardId } = raw as Record<string, unknown>;
+    const { state: jobState, runId, addedAt, estimateOutOfDate, migratedFromCardId } = raw as Record<string, unknown>;
     if (!JOB_STATES.includes(jobState as JobState) || typeof addedAt !== "string") continue;
     state.set(specId, {
       state: jobState as JobState,
+      ...(typeof runId === "string" ? { runId } : {}),
       addedAt,
       ...(estimateOutOfDate === true ? { estimateOutOfDate: true } : {}),
       ...(typeof migratedFromCardId === "string" ? { migratedFromCardId } : {}),
