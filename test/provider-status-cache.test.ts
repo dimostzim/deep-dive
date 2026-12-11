@@ -377,7 +377,8 @@ test("server uses hot spares across runs, tears them down on agent program switc
     assert.ok(Date.now() - warmStart < 150, `warm /api/agent-programs took ${Date.now() - warmStart} ms`);
     assert.equal(warmReports.length, 3);
 
-    // 2. Create board1 and run twice on Claude Code: run 2 claims the hot spare pre-warmed after run 1!
+    // 2. Create board1 and run twice on Claude Code. A board run may write its own folder for its rewrites of the board's
+    // memory, which a spare pre-warmed before it cannot know: run 2 starts afresh, and the spare after it has no such folder.
     const sampleSource = path.join(rootDir, "notes.txt");
     await writeFile(sampleSource, "sample notes\n");
     const board1 = await api<BoardReport>("/api/boards", {
@@ -393,8 +394,9 @@ test("server uses hot spares across runs, tears them down on agent program switc
     await waitForIdle(board1.id);
     // Initial failed runs + first finish run + its pre-warmed spare.
     const sparesAfterFinish1 = await waitForSpares(initialSpares + 2, board1Folder);
-    const claudeSpareForRun2 = sparesAfterFinish1[initialSpares + 1]!.pid;
-    assert.equal(isPidAlive(claudeSpareForRun2), true);
+    const claudeSpareAfterRun1 = sparesAfterFinish1[initialSpares + 1]!;
+    assert.equal(isPidAlive(claudeSpareAfterRun1.pid), true);
+    assert.ok(!claudeSpareAfterRun1.args.join(" ").includes("memory-staging"));
 
     await api<BoardReport>(`/api/boards/${encodeURIComponent(board1.id)}/run`, { method: "POST" });
     await waitForIdle(board1.id);
@@ -402,11 +404,12 @@ test("server uses hot spares across runs, tears them down on agent program switc
       .trim()
       .split("\n")
       .map((line) => JSON.parse(line) as { pid: number; turnCount: number });
-    assert.equal(claudeTurns.at(-1)!.pid, claudeSpareForRun2);
+    const sparesAfterFinish2 = await waitForSpares(initialSpares + 4, board1Folder);
+    assert.equal(claudeTurns.at(-1)!.pid, sparesAfterFinish2[initialSpares + 2]!.pid);
     assert.equal(claudeTurns.at(-1)!.turnCount, 1);
-    assert.equal(isPidAlive(claudeSpareForRun2), false);
+    assert.equal(isPidAlive(claudeSpareAfterRun1.pid), false);
 
-    const claudeNextSparePid = (await waitForSpares(initialSpares + 3, board1Folder))[initialSpares + 2]!.pid;
+    const claudeNextSparePid = sparesAfterFinish2[initialSpares + 3]!.pid;
     assert.equal(isPidAlive(claudeNextSparePid), true);
 
     // 3. Switch board1 from Claude Code to Codex in the picker -> Claude's idle hot spare exits immediately!
@@ -419,7 +422,7 @@ test("server uses hot spares across runs, tears them down on agent program switc
     // Run Codex on board1 and Antigravity on board2, then verify server.close() tears down ALL idle hot spares.
     await api<BoardReport>(`/api/boards/${encodeURIComponent(board1.id)}/run`, { method: "POST" });
     await waitForIdle(board1.id);
-    const codexSparePid = (await waitForSpares(initialSpares + 5, board1Folder))[initialSpares + 4]!.pid;
+    const codexSparePid = (await waitForSpares(initialSpares + 6, board1Folder))[initialSpares + 5]!.pid;
     assert.equal(isPidAlive(codexSparePid), true);
 
     const board2 = await api<BoardReport>("/api/boards", {

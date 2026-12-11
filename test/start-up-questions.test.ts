@@ -3,10 +3,12 @@
 
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
+import fsPromises, { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, test } from "node:test";
+import { afterEach, beforeEach, describe, mock, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { FakeAgentProgram } from "../src/agent-programs/fake-agent-program.ts";
@@ -368,6 +370,43 @@ with sync_playwright() as p:
       ["start-up-question-1", "Lag phase"],
       ["start-up-question-3", "Recreate the figures"],
     ]);
+  });
+
+  test("retrying an accept of the recommended answers that failed after its first answer takes every answered question card off the board", async () => {
+    gate.release();
+    const created = await createBoard("Interrupted accept", ["paper.pdf", "growth.csv"]);
+    const questionCardIds = (board: BoardReport) => board.cards.filter((card) => card.question !== undefined).map((card) => card.id);
+    assert.deepEqual(questionCardIds(await waitForStartUpEnd(created.id)), ["start-up-question-1", "start-up-question-2"]);
+
+    // The second answer of the batch fails: the app's log of interactions cannot be opened once it holds the first answer.
+    const realOpen = fsPromises.open;
+    let isFailureArmed = true;
+    mock.method(fsPromises, "open", async (...args: Parameters<typeof fsPromises.open>) => {
+      const file = String(args[0]);
+      if (isFailureArmed && file.endsWith(`${path.sep}${INTERACTION_LOG_FILE}`) && !file.startsWith(path.join(root, "boards")) && readFileSync(file, "utf8").includes('"answer-question"')) {
+        isFailureArmed = false;
+        throw Object.assign(new Error("input/output error"), { code: "EIO" });
+      }
+      return realOpen(...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      await request(`api/boards/${encodeURIComponent(created.id)}/start-up-questions/accept-recommended`, {}, 500);
+    } finally {
+      mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+    assert.equal(isFailureArmed, false);
+    assert.deepEqual((await readJsonLines(created.id)).map((line) => line.cardId), ["start-up-question-1"]);
+
+    const retried = await request<BoardReport>(`api/boards/${encodeURIComponent(created.id)}/start-up-questions/accept-recommended`, {});
+    assert.deepEqual((await readJsonLines(created.id)).map((line) => [line.cardId, line.answer]), [
+      ["start-up-question-1", "Lag phase"],
+      ["start-up-question-2", "Log scale"],
+      ["start-up-question-3", "Recreate the figures"],
+    ]);
+    assert.deepEqual(questionCardIds(retried), []);
+    assert.deepEqual((await readRemovedCards(created.id)).sort(), ["start-up-question-1", "start-up-question-2", "start-up-question-3"]);
   });
 
   test("accepting recommended answers runs atomically under the answer queue and never overwrites an explicit answer", async () => {

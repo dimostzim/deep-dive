@@ -1,7 +1,8 @@
 // Tests of the run controller that need an agent program which is slow to start.
 
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -14,6 +15,7 @@ import { BoardPythonManager, pinUvDownload } from "../src/server/python-environm
 import { BOARD_CHANGED, BoardBeingDeleted, RunAlreadyGoing, RunController, TargetedRunAlreadyGoing } from "../src/server/run-controller.ts";
 import {
   createExportReportInstruction,
+  createFindingsRebuildInstruction,
   createInterestProfileUpdateInstruction,
   createRunInstruction,
   createTargetedRunInstruction,
@@ -538,6 +540,22 @@ test("two prompts that finish together start exactly one interest profile update
   }
 });
 
+test("the board run and the runs that only rewrite the interest profile or the findings note say alike where to read the file and where to write the rewrite", () => {
+  const rule = (file: string, candidatePath: string) =>
+    `\nRead ${file} in the board folder, but write your rewrite of it to ${candidatePath}, never to ${file} in the board folder: the app checks the rewrite there and then puts it in the board folder.`;
+  const profilePath = "/data/memory-staging/board/run-a/interest-profile.md";
+  const findingsPath = "/data/memory-staging/board/run-a/findings.md";
+  const boardInstruction = createRunInstruction("Codex", "gpt-6.2-sol", new Date(2026, 11, 11), { interactionLogLines: 0, sources: [] }, undefined, "run-logs/run.jsonl", [], [], [], [], [], false, {}, undefined, {
+    "interest-profile": profilePath,
+    findings: findingsPath,
+  });
+  assert.match(boardInstruction, /Write only inside the board folder, except your rewrites of interest-profile\.md and findings\.md, as "Files to write at the end" says\./);
+  assert.ok(boardInstruction.includes(rule("interest-profile.md", profilePath)));
+  assert.ok(boardInstruction.includes(rule("findings.md", findingsPath)));
+  assert.ok(createInterestProfileUpdateInstruction(0, 2, undefined, profilePath).includes(rule("interest-profile.md", profilePath)));
+  assert.ok(createFindingsRebuildInstruction({ pinnedCardIds: [], thumbsUpCardIds: [] }, undefined, findingsPath).includes(rule("findings.md", findingsPath)));
+});
+
 test("run instructions define the question card, its record and its cap, say what an answer and a declined question mean, and make an answer a stated line of the interest profile", () => {
   const boardInstruction = createRunInstruction("Codex", "gpt-6.2-sol", new Date(2026, 11, 11), { interactionLogLines: 0, sources: [] }, undefined, "run-logs/run.jsonl");
   assert.match(boardInstruction, /Question card: one question to the user at a real fork in the work, when the results support two directions and the user's answer changes what you do next\./);
@@ -885,6 +903,72 @@ test("a board run's rewrites that break the rules are not accepted: the files ar
     await runToEnd();
     assert.equal((await store.readBoard(boardId, null)).rejectedRewrites, undefined);
   } finally {
+    await cleanUp();
+  }
+});
+
+test("a memory writer that changes the board folder's copy instead of writing its rewrite where it was told fails its submission and keeps the lines to learn, while one with nothing to change moves on", async () => {
+  const { dataFolder, store, runs, agentProgram, boardId, boardFolder, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([INSIGHT_CARD]);
+  try {
+    await runToEnd();
+    const acceptedProfile = (await readBoardFile("interest-profile.md"))!;
+    const profileVersions = (await store.listMemoryVersions(boardId, "interest-profile")).length;
+
+    // Nothing to change: a pin teaches the fake agent program nothing, so it writes no rewrite, and the run moves on.
+    await store.recordCardAction(boardId, "slow-strain", "pin");
+    await runToEnd();
+    assert.equal((await store.readBoard(boardId, null)).rejectedRewrites, undefined);
+    assert.deepEqual(await readLastFinishedRun(boardFolder, dataFolder), { interactionLogLines: 1, sources: ["input.csv"] });
+
+    // A board run that writes the board folder's copy, as runs were told before: nothing is accepted, the copy is
+    // written back, the failure is reported, and the interest profile learns the prompt's line again.
+    const origStartRun = agentProgram.startRun.bind(agentProgram);
+    const writeBoardCopy = (header?: string) => {
+      agentProgram.startRun = (req, progress) =>
+        origStartRun(header === undefined || req.instruction.startsWith(header) ? { ...req, memoryCandidatePaths: undefined } : req, progress);
+    };
+    writeBoardCopy();
+    await store.recordPrompt(boardId, "compare the strains", undefined);
+    await runToEnd();
+    const boardCopyReason = /^interest-profile\.md in the board folder was changed, and no rewrite was written where the run was told to write it\.$/;
+    assert.match((await store.readBoard(boardId, null)).rejectedRewrites?.["interest-profile"] ?? "", boardCopyReason);
+    assert.equal(await readBoardFile("interest-profile.md"), acceptedProfile);
+    assert.equal((await store.listMemoryVersions(boardId, "interest-profile")).length, profileVersions);
+    assert.deepEqual(await readLastFinishedRun(boardFolder, dataFolder), { interactionLogLines: 2, sources: ["input.csv"], interestProfileLines: 1 });
+
+    // The next board run writes its rewrite where it is told, and learns the prompt.
+    agentProgram.startRun = origStartRun;
+    await runToEnd();
+    assert.ok((await readBoardFile("interest-profile.md"))!.includes("[stated] compare the strains"));
+    assert.equal((await store.readBoard(boardId, null)).rejectedRewrites, undefined);
+
+    // An interest profile update whose change of the board folder's copy another run writes back before the update ends.
+    const learned = (await readLastFinishedRun(boardFolder, dataFolder))!;
+    const profileBefore = (await readBoardFile("interest-profile.md"))!;
+    writeBoardCopy(INTEREST_PROFILE_UPDATE_INSTRUCTION_HEADER);
+    agentProgram.holdsInterestProfileUpdates = true;
+    const { lineNumber } = await store.recordPrompt(boardId, "why is strain C slow", undefined);
+    await runs.learnStatement(boardId, boardFolder, lineNumber);
+    await waitUntil(() => agentProgram.isUpdateHeld());
+    assert.ok((await readBoardFile("interest-profile.md"))!.includes("why is strain C slow"));
+    await runs.startFindingsRebuild(boardId, boardFolder);
+    await waitUntil(() => runs.readTargetedRunReports(boardId).every((run) => run.kind === "interest-profile"));
+    assert.equal(await readBoardFile("interest-profile.md"), profileBefore);
+    agentProgram.letGoUpdates();
+    await waitUntil(() => !runs.hasAnyActiveRun(boardId));
+    assert.match((await store.readBoard(boardId, null)).rejectedRewrites?.["interest-profile"] ?? "", boardCopyReason);
+    assert.equal(await readBoardFile("interest-profile.md"), profileBefore);
+    assert.deepEqual(await readLastFinishedRun(boardFolder, dataFolder), learned);
+
+    // A rewrite too large to read is a failed submission too; the second in a row over the same lines moves on.
+    agentProgram.startRun = origStartRun;
+    agentProgram.profile = "x".repeat(4 * 1024 * 1024 + 1);
+    await runToEnd();
+    assert.equal((await store.readBoard(boardId, null)).rejectedRewrites?.["interest-profile"], "the rewrite where the run was told to write it is larger than 4 MiB.");
+    assert.equal(await readBoardFile("interest-profile.md"), profileBefore);
+    assert.deepEqual(await readLastFinishedRun(boardFolder, dataFolder), { interactionLogLines: 3, sources: ["input.csv"] });
+  } finally {
+    agentProgram.letGoUpdates();
     await cleanUp();
   }
 });
@@ -1305,6 +1389,44 @@ test("an interrupted or failed board run or findings rebuild that truncates find
     assert.equal((await store.listMemoryVersions(boardId, "findings")).length, versionsBefore.length);
     assert.equal(await readBoardFile(FINDINGS_ARCHIVE_FILE), undefined);
   } finally {
+    await cleanUp();
+  }
+});
+
+test("an interest profile update and a findings rebuild going at once each write their rewrite in a private folder of their own, removed when they end", async () => {
+  const { dataFolder, store, runs, agentProgram, boardId, boardFolder, runToEnd, cleanUp } = await startMemoryBoard([INSIGHT_CARD, FAST_CARD]);
+  try {
+    await runToEnd();
+    const memoryRequests: RunRequest[] = [];
+    const origStartRun = agentProgram.startRun.bind(agentProgram);
+    agentProgram.startRun = (req, progress) => {
+      if (req.memoryCandidatePaths !== undefined) memoryRequests.push(req);
+      return origStartRun(req, progress);
+    };
+    agentProgram.holdsInterestProfileUpdates = true;
+    agentProgram.holdsFindingsRebuilds = true;
+    const { lineNumber } = await store.recordPrompt(boardId, "compare the strains", undefined);
+    await runs.learnStatement(boardId, boardFolder, lineNumber);
+    await runs.startFindingsRebuild(boardId, boardFolder);
+    const candidatePaths = () => memoryRequests.flatMap((req) => Object.values(req.memoryCandidatePaths ?? {}));
+    await waitUntil(() => candidatePaths().length === 2 && candidatePaths().every((candidatePath) => existsSync(candidatePath)));
+
+    const stagingRoot = await realpath(path.join(dataFolder, "memory-staging"));
+    const folders = memoryRequests.map((req) => req.extraWritableFolders ?? []);
+    assert.deepEqual(folders.map((granted) => granted.length), [1, 1]);
+    const [profileFolder, findingsFolder] = folders.map((granted) => granted[0]!);
+    assert.notEqual(profileFolder, findingsFolder);
+    for (const [folder, req] of [profileFolder, findingsFolder].map((folder, index) => [folder!, memoryRequests[index]!] as const)) {
+      assert.ok((await realpath(folder)).startsWith(stagingRoot + path.sep), folder);
+      for (const candidatePath of Object.values(req.memoryCandidatePaths!)) assert.equal(path.dirname(candidatePath), folder);
+    }
+
+    agentProgram.letGoUpdates();
+    await waitUntil(() => !runs.hasAnyActiveRun(boardId));
+    assert.equal(existsSync(profileFolder!), false);
+    assert.equal(existsSync(findingsFolder!), false);
+  } finally {
+    agentProgram.letGoUpdates();
     await cleanUp();
   }
 });

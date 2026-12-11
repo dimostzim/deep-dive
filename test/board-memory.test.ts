@@ -305,6 +305,25 @@ test("two findings citing the same card cannot collapse silently, bypass pinned 
   );
 });
 
+test("two findings whose cards overlap without either holding the other cannot be merged into one line", () => {
+  const overlapping = `## Established
+- Growth rate increased in strain A. (cards: fig-2a, growth-rates)
+- Lag time was unchanged in strain A. (cards: growth-rates, lag-times)
+`;
+  // One line citing every card, whose wording keeps only the first result, holds only the first finding.
+  const merged = `## Established
+- Growth rate increased in strain A. (cards: fig-2a, growth-rates, lag-times)
+`;
+  assert.deepEqual(
+    findDroppedFindings(parseMemoryFile("findings", overlapping).lines, parseMemoryFile("findings", merged).lines).map((line) => line.text),
+    ["Lag time was unchanged in strain A. (cards: growth-rates, lag-times)"],
+  );
+  assertRejected(
+    () => check("findings", overlapping, merged, { pinnedCardIds: new Set(["lag-times"]) }),
+    /"Lag time was unchanged in strain A\..*" was dropped, but it names the pinned card "lag-times"/,
+  );
+});
+
 test("the history marks each line of a version against the version before it and sums up the change", () => {
   const before = "## Open questions\n- Is the lag longer?\n- Does C grow slower?\n- Is it the medium?\n";
   const after = "## Open questions\n- Is the lag much longer?\n- Does C grow slower?\n\n- Is it the strain?\n- Is it the plate?\n- Is it the reader?\n";

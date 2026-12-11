@@ -810,8 +810,16 @@ async function readMemoryVersionsRaw(boardFolder: string, kind: MemoryFileKind, 
   return Array.isArray(versions) ? (versions as MemoryVersion[]) : [];
 }
 
-/** The versions of the file that the app accepted, oldest first; the last one is what the file must hold. Empty until the first is kept. */
+/**
+ * The versions of the file that the app accepted, oldest first; the last one is what the file must hold. Empty until
+ * the first is kept. Every read and write of a file's history, its journal and the findings archive runs in the board's
+ * queue named after the file, so that a recovery of an interrupted commit never interleaves with another.
+ */
 export async function readMemoryVersions(boardFolder: string, kind: MemoryFileKind, appDataFolder?: string): Promise<MemoryVersion[]> {
+  return queueBoardWork(boardFolder, appDataFolder, kind, () => readMemoryVersionsInQueue(boardFolder, kind, appDataFolder));
+}
+
+async function readMemoryVersionsInQueue(boardFolder: string, kind: MemoryFileKind, appDataFolder: string | undefined): Promise<MemoryVersion[]> {
   if (kind === "findings") await replayPendingFindingsCommit(boardFolder, appDataFolder);
   return readMemoryVersionsRaw(boardFolder, kind, appDataFolder);
 }
@@ -821,7 +829,11 @@ export async function readMemoryVersions(boardFolder: string, kind: MemoryFileKi
  * history. On pre-upgrade boards without version history yet, seeds version 1 once from the board-folder file.
  */
 export async function readAcceptedMemoryFile(boardFolder: string, kind: MemoryFileKind, appDataFolder?: string): Promise<string> {
-  const versions = await readMemoryVersions(boardFolder, kind, appDataFolder);
+  return queueBoardWork(boardFolder, appDataFolder, kind, () => readAcceptedMemoryFileInQueue(boardFolder, kind, appDataFolder));
+}
+
+async function readAcceptedMemoryFileInQueue(boardFolder: string, kind: MemoryFileKind, appDataFolder: string | undefined): Promise<string> {
+  const versions = await readMemoryVersionsInQueue(boardFolder, kind, appDataFolder);
   if (versions.length > 0) return versions.at(-1)!.text;
   const text = (await readMemoryFile(boardFolder, kind)) ?? "";
   if (appDataFolder !== undefined && (await isExistingBoardFolder(boardFolder))) {
@@ -854,7 +866,18 @@ export async function recordMemoryVersion(
   cause: MemoryVersionCause,
   appDataFolder?: string,
 ): Promise<void> {
-  const versions = await readMemoryVersionsRaw(boardFolder, kind, appDataFolder);
+  return queueBoardWork(boardFolder, appDataFolder, kind, () => recordMemoryVersionInQueue(boardFolder, kind, previousText, text, cause, appDataFolder));
+}
+
+async function recordMemoryVersionInQueue(
+  boardFolder: string,
+  kind: MemoryFileKind,
+  previousText: string,
+  text: string,
+  cause: MemoryVersionCause,
+  appDataFolder: string | undefined,
+): Promise<void> {
+  const versions = await readMemoryVersionsInQueue(boardFolder, kind, appDataFolder);
   if (versions.length === 0) versions.push(makeMemoryVersion(1, previousText, { by: "history-start" }));
   versions.push(makeMemoryVersion(versions.at(-1)!.number + 1, text, cause));
   await writeMemoryVersions(boardFolder, kind, versions, appDataFolder);
@@ -874,12 +897,20 @@ export async function commitAcceptedMemoryVersion(
   cause: MemoryVersionCause,
   appDataFolder?: string,
 ): Promise<void> {
-  if (kind !== "findings") {
-    await recordMemoryVersion(boardFolder, kind, previousText, newText, cause, appDataFolder);
-    return;
-  }
-  await replayPendingFindingsCommit(boardFolder, appDataFolder);
-  const versions = await readMemoryVersionsRaw(boardFolder, "findings", appDataFolder);
+  return queueBoardWork(boardFolder, appDataFolder, kind, async () => {
+    if (kind === "findings") await commitFindingsVersionInQueue(boardFolder, previousText, newText, cause, appDataFolder);
+    else await recordMemoryVersionInQueue(boardFolder, kind, previousText, newText, cause, appDataFolder);
+  });
+}
+
+async function commitFindingsVersionInQueue(
+  boardFolder: string,
+  previousText: string,
+  newText: string,
+  cause: MemoryVersionCause,
+  appDataFolder: string | undefined,
+): Promise<void> {
+  const versions = await readMemoryVersionsInQueue(boardFolder, "findings", appDataFolder);
   const nextNumber = versions.length === 0 ? 2 : versions.at(-1)!.number + 1;
   const dropped = findDroppedFindings(parseMemoryFile("findings", previousText).lines, parseMemoryFile("findings", newText).lines);
   const droppedEntries = [...new Set(dropped.map((line) => `${line.section ?? "Outside the sections"}: ${formatMemoryLine(line)}`))];
@@ -920,8 +951,8 @@ async function writePendingFindingsCommit(boardFolder: string, text: string, app
   else await writeAppStatePrivateOnly(boardFolder, PENDING_FINDINGS_COMMIT_FILE, text, appDataFolder);
 }
 
-/** Replays any incomplete findings commit (archive delta + version update) idempotently and clears the journal. */
-export async function replayPendingFindingsCommit(boardFolder: string, appDataFolder?: string): Promise<void> {
+/** Replays any incomplete findings commit (archive delta + version update) idempotently and clears the journal; run in the board's "findings" queue. */
+async function replayPendingFindingsCommit(boardFolder: string, appDataFolder?: string): Promise<void> {
   const pending = await readPendingFindingsCommit(boardFolder, appDataFolder);
   if (pending === undefined) return;
   await applyPendingFindingsCommit(boardFolder, pending, appDataFolder);
@@ -959,8 +990,17 @@ export async function restoreAcceptedMemoryFile(
   appDataFolder?: string,
   options: { recordNotice?: boolean } = {},
 ): Promise<boolean> {
+  return queueBoardWork(boardFolder, appDataFolder, kind, () => restoreAcceptedMemoryFileInQueue(boardFolder, kind, appDataFolder, options));
+}
+
+async function restoreAcceptedMemoryFileInQueue(
+  boardFolder: string,
+  kind: MemoryFileKind,
+  appDataFolder: string | undefined,
+  options: { recordNotice?: boolean },
+): Promise<boolean> {
   const text = (await readMemoryFile(boardFolder, kind)) ?? "";
-  const accepted = (await readMemoryVersions(boardFolder, kind, appDataFolder)).at(-1);
+  const accepted = (await readMemoryVersionsInQueue(boardFolder, kind, appDataFolder)).at(-1);
   if (accepted === undefined) {
     await writeMemoryVersions(boardFolder, kind, [makeMemoryVersion(1, text, { by: "history-start" })], appDataFolder);
     return false;
@@ -991,17 +1031,9 @@ async function writeMemoryVersions(boardFolder: string, kind: MemoryFileKind, ve
 const FINDINGS_ARCHIVE_HEADING = "# Findings archive\n\nFindings that runs dropped from the findings note, oldest first, with the date they were dropped.\n\n";
 
 /**
- * Adds to the findings archive each finding of the previous version of the findings note that the new version no
- * longer holds (see `findDroppedFindings`), unless the archive already holds that line in that section.
+ * Adds to the findings archive each of `candidateEntries` that it does not hold yet; run in the board's "findings" queue.
  * Streams the existing archive in O(1) memory so crossing 16 MiB never blocks appends or later runs.
  */
-export async function archiveDroppedFindings(boardFolder: string, previousText: string, newText: string, appDataFolder?: string): Promise<void> {
-  const dropped = findDroppedFindings(parseMemoryFile("findings", previousText).lines, parseMemoryFile("findings", newText).lines);
-  if (dropped.length === 0) return;
-  const entries = [...new Set(dropped.map((line) => `${line.section ?? "Outside the sections"}: ${formatMemoryLine(line)}`))];
-  await appendFindingsArchiveEntries(boardFolder, entries, new Date().toLocaleDateString("en-CA"), appDataFolder);
-}
-
 async function appendFindingsArchiveEntries(
   boardFolder: string,
   candidateEntries: readonly string[],
@@ -1469,6 +1501,13 @@ export class BoardStore {
         for (const name of await readdir(dir).catch(() => [])) {
           await rm(path.join(dir, name), { recursive: true, force: true }).catch(() => {});
         }
+      }
+      // The runs' folders for their rewrites of the board's memory, left by an app that ended during a run; runs could write in them.
+      const memoryStaging = path.join(this.appDataFolder, MEMORY_STAGING_FOLDER);
+      for (const name of await readdir(memoryStaging).catch(() => [])) {
+        await removeConfinedTree(memoryStaging, [name], this.appDataFolder).catch((error: unknown) =>
+          console.error(`A folder of runs' rewrites of a board's memory, "${name}", could not be removed:`, error),
+        );
       }
     }
   }
@@ -2210,7 +2249,8 @@ export class BoardStore {
           candidates.push({ cardId, question, recommendedAnswer, isOpenCard: true });
         }
       }
-      const newlyRemoved: string[] = [];
+      // An answer already in the log takes its open card off the board too, as after a batch that failed part way.
+      const newlyRemoved = candidates.filter((candidate) => candidate.isOpenCard && latestAnswers.has(candidate.cardId)).map((candidate) => candidate.cardId);
       for (const candidate of candidates) {
         if (latestAnswers.has(candidate.cardId)) continue;
         const trimmedAnswer = candidate.recommendedAnswer.trim();
@@ -2269,26 +2309,28 @@ export class BoardStore {
     await this.boardFolder(boardId);
     return this.recordInOrder(async () => {
       const boardFolder = await this.boardFolder(boardId);
-      const previousText = await readAcceptedMemoryFile(boardFolder, kind, this.appDataFolder);
-      let text: string;
-      if ("goBackTo" in edit) {
-        const version = (await readMemoryVersions(boardFolder, kind, this.appDataFolder)).find((candidate) => candidate.number === edit.goBackTo);
-        if (version === undefined) throw new InvalidBoardRequest(`The ${MEMORY_FILE_NAMES[kind]} has no version ${edit.goBackTo}.`);
-        text = version.text;
-      } else {
-        text = markUserEdit(kind, previousText, edit.text);
-      }
-      if (text === previousText) {
-        if (((await readMemoryFile(boardFolder, kind)) ?? "") !== text) {
-          await writeConfinedFile(boardFolder, [], MEMORY_FILES[kind], text);
+      await queueBoardWork(boardFolder, this.appDataFolder, kind, async () => {
+        const previousText = await readAcceptedMemoryFileInQueue(boardFolder, kind, this.appDataFolder);
+        let text: string;
+        if ("goBackTo" in edit) {
+          const version = (await readMemoryVersionsInQueue(boardFolder, kind, this.appDataFolder)).find((candidate) => candidate.number === edit.goBackTo);
+          if (version === undefined) throw new InvalidBoardRequest(`The ${MEMORY_FILE_NAMES[kind]} has no version ${edit.goBackTo}.`);
+          text = version.text;
+        } else {
+          text = markUserEdit(kind, previousText, edit.text);
         }
-        return;
-      }
-      await writeConfinedFile(boardFolder, [], MEMORY_FILES[kind], text);
-      await appendInteractionAndState(boardFolder, { time: new Date().toISOString(), action: MEMORY_EDIT_ACTIONS[kind] }, this.appDataFolder);
-      const cause: MemoryVersionCause = "goBackTo" in edit ? { by: "user", goBackTo: edit.goBackTo } : { by: "user" };
-      await recordMemoryVersion(boardFolder, kind, previousText, text, cause, this.appDataFolder);
-      await clearRejectedRewrite(boardFolder, kind, this.appDataFolder);
+        if (text === previousText) {
+          if (((await readMemoryFile(boardFolder, kind)) ?? "") !== text) {
+            await writeConfinedFile(boardFolder, [], MEMORY_FILES[kind], text);
+          }
+          return;
+        }
+        await writeConfinedFile(boardFolder, [], MEMORY_FILES[kind], text);
+        await appendInteractionAndState(boardFolder, { time: new Date().toISOString(), action: MEMORY_EDIT_ACTIONS[kind] }, this.appDataFolder);
+        const cause: MemoryVersionCause = "goBackTo" in edit ? { by: "user", goBackTo: edit.goBackTo } : { by: "user" };
+        await recordMemoryVersionInQueue(boardFolder, kind, previousText, text, cause, this.appDataFolder);
+        await clearRejectedRewrite(boardFolder, kind, this.appDataFolder);
+      });
     });
   }
 
@@ -2419,14 +2461,16 @@ export class BoardStore {
         }
       }
 
-      await replayPendingFindingsCommit(boardFolder, appDataFolder);
-      // Stream-copy private findings-archive.md so archives past 16 MiB never fail mirror synchronization.
-      const privateArchivePath = path.join(stateDir, FINDINGS_ARCHIVE_FILE);
-      const privateArchiveStats = await lstat(privateArchivePath).catch(() => undefined);
-      if (privateArchiveStats !== undefined && !privateArchiveStats.isSymbolicLink() && privateArchiveStats.isFile() && privateArchiveStats.size > 0) {
-        await clearPlantedNonFile(boardFolder, FINDINGS_ARCHIVE_FILE, appDataFolder);
-        await copyFileAtomicConfined(privateArchivePath, boardFolder, FINDINGS_ARCHIVE_FILE).catch(() => {});
-      }
+      await queueBoardWork(boardFolder, appDataFolder, "findings", async () => {
+        await replayPendingFindingsCommit(boardFolder, appDataFolder);
+        // Stream-copy private findings-archive.md so archives past 16 MiB never fail mirror synchronization.
+        const privateArchivePath = path.join(stateDir, FINDINGS_ARCHIVE_FILE);
+        const privateArchiveStats = await lstat(privateArchivePath).catch(() => undefined);
+        if (privateArchiveStats !== undefined && !privateArchiveStats.isSymbolicLink() && privateArchiveStats.isFile() && privateArchiveStats.size > 0) {
+          await clearPlantedNonFile(boardFolder, FINDINGS_ARCHIVE_FILE, appDataFolder);
+          await copyFileAtomicConfined(privateArchivePath, boardFolder, FINDINGS_ARCHIVE_FILE).catch(() => {});
+        }
+      });
 
       // Stream-copy private interaction-log.jsonl so boards whose log exceeds 16 MiB are NEVER wiped to 0 bytes.
       const privateLogPath = path.join(stateDir, INTERACTION_LOG_FILE);
@@ -3525,6 +3569,36 @@ async function readUserCards(boardFolder: string, appDataFolder?: string): Promi
 
 const boardStateMigrationLocks = new Map<string, Promise<void>>();
 
+/** The work queued on the app-private files of each board, by the folder that holds them and the queue's name. */
+const boardWorkQueues = new Map<string, Promise<void>>();
+
+/**
+ * Runs `work` after the work queued before it in the queue `queueName` of the board, so that a read that repairs a
+ * file and a write of that file never interleave. Work in a queue never queues work in the same queue: it would wait for itself.
+ */
+async function queueBoardWork<T>(
+  boardFolder: string,
+  appDataFolder: string | undefined,
+  queueName: "interaction-state" | MemoryFileKind,
+  work: () => Promise<T>,
+): Promise<T> {
+  const folder =
+    appDataFolder === undefined
+      ? await realpath(boardFolder).catch(() => path.resolve(boardFolder))
+      : await ensureAppBoardStateInitialized(boardFolder, appDataFolder);
+  const key = `${queueName}\0${folder}`;
+  const result = (boardWorkQueues.get(key) ?? Promise.resolve()).then(work);
+  const tail = result.then(
+    () => {},
+    () => {},
+  );
+  boardWorkQueues.set(key, tail);
+  void tail.then(() => {
+    if (boardWorkQueues.get(key) === tail) boardWorkQueues.delete(key);
+  });
+  return result;
+}
+
 async function readFolderStateIndex(appDataFolder: string): Promise<Record<string, string>> {
   const indexRoot = path.join(appDataFolder, APP_STATE_FOLDER);
   const text = await readConfinedTextFile(indexRoot, [APP_STATE_INDEX_FILE], MAX_METADATA_BYTES);
@@ -3563,30 +3637,30 @@ async function registerBoardStateId(boardFolder: string, stateId: string, appDat
 const MEMORY_STAGING_FOLDER = "memory-staging";
 
 /**
- * Ensures an app-private per-board staging directory outside `boardFolder` where ONLY authorized memory-writer
- * runs receive OS sandbox write access for their run-specific candidate files.
+ * Creates a fresh app-private folder outside `boardFolder` for one run's rewrites of the board's memory, the only folder
+ * outside the board that the run may write to besides the package cache. It lies in the board's folder under the app's
+ * memory staging folder; `removeMemoryCandidateFolder` removes it once the run's agent program has ended.
  */
-export async function ensureMemoryStagingFolder(
-  boardFolder: string,
-  appDataFolder?: string,
-  fallbackDataFolder?: string,
-): Promise<string> {
-  if (appDataFolder !== undefined) {
-    const stateDir = await ensureAppBoardStateInitialized(boardFolder, appDataFolder);
-    const stateId = path.basename(stateDir);
-    const stagingRoot = path.join(appDataFolder, MEMORY_STAGING_FOLDER);
-    await mkdir(stagingRoot, { recursive: true, mode: 0o700 });
-    const stagingDir = path.join(stagingRoot, stateId);
-    await mkdir(stagingDir, { recursive: true, mode: 0o700 });
-    return realpath(stagingDir);
-  }
-  const realBoard = await requireRealDirectory(boardFolder);
-  const stagingRoot = path.join(fallbackDataFolder ?? tmpdir(), MEMORY_STAGING_FOLDER);
+export async function createMemoryCandidateFolder(boardFolder: string, appDataFolder?: string, fallbackDataFolder?: string): Promise<string> {
+  const stagingRoot = path.join(appDataFolder ?? fallbackDataFolder ?? tmpdir(), MEMORY_STAGING_FOLDER);
   await mkdir(stagingRoot, { recursive: true, mode: 0o700 });
-  const boardKey = createHash("sha256").update(realBoard).digest("hex").slice(0, 32);
-  const stagingDir = path.join(stagingRoot, boardKey);
-  await mkdir(stagingDir, { recursive: true, mode: 0o700 });
-  return realpath(stagingDir);
+  const boardKey =
+    appDataFolder === undefined
+      ? createHash("sha256").update(await requireRealDirectory(boardFolder)).digest("hex").slice(0, 32)
+      : path.basename(await ensureAppBoardStateInitialized(boardFolder, appDataFolder));
+  const realStagingRoot = await requireRealDirectory(stagingRoot);
+  await mkdir(path.join(realStagingRoot, boardKey), { recursive: true, mode: 0o700 });
+  const boardStagingFolder = await requireRealDirectory(path.join(realStagingRoot, boardKey));
+  const runFolder = await realpath(await mkdtemp(path.join(boardStagingFolder, "run-")));
+  if (path.dirname(boardStagingFolder) !== realStagingRoot || path.dirname(runFolder) !== boardStagingFolder) {
+    throw new NotARealFolder(`The folder for a run's rewrites of the board's memory, "${runFolder}", is not inside "${realStagingRoot}".`);
+  }
+  return runFolder;
+}
+
+/** Removes a folder that `createMemoryCandidateFolder` made, with what the run wrote in it. */
+export async function removeMemoryCandidateFolder(runFolder: string): Promise<void> {
+  await removeConfinedTree(path.dirname(runFolder), [path.basename(runFolder)]);
 }
 
 /** Removes a deleted board's entries from `folder-index.json` and deletes its confined `<appDataFolder>/board-state/<stateId>` folder. */
@@ -4095,7 +4169,8 @@ async function reconcileInteractionDerivedState(
           lineCount: checkpoint.lineCount,
           logByteOffset: checkpoint.logByteOffset,
         };
-        const stream = createReadStream("", { fd: handle.fd, start: checkpoint.logByteOffset, autoClose: false, encoding: "utf8" });
+        // Bounded to the size read above, which the saved offset records: a line appended meanwhile is the next reader's.
+        const stream = createReadStream("", { fd: handle.fd, start: checkpoint.logByteOffset, end: stats.size - 1, autoClose: false, encoding: "utf8" });
         const rl = createInterface({ input: stream, crlfDelay: Infinity });
         for await (const rawLine of rl) {
           if (rawLine === "") continue;
@@ -4159,18 +4234,7 @@ function applyRawInteractionToDerivedState(
 async function readInteractionDerivedState(boardFolder: string, appDataFolder?: string): Promise<InteractionDerivedState> {
   if (appDataFolder !== undefined) {
     const stateDir = await ensureAppBoardStateInitialized(boardFolder, appDataFolder);
-    const privateLogPath = path.join(stateDir, INTERACTION_LOG_FILE);
-    const text = await readConfinedTextFile(stateDir, [INTERACTION_STATE_FILE], MAX_METADATA_BYTES);
-    let checkpoint = text === undefined ? undefined : parseInteractionDerivedState(text);
-    if (checkpoint === undefined) {
-      const backupText = await readConfinedTextFile(stateDir, [`${INTERACTION_STATE_FILE}.bak`], MAX_METADATA_BYTES);
-      checkpoint = backupText === undefined ? undefined : parseInteractionDerivedState(backupText);
-    }
-    const { state, changed } = await reconcileInteractionDerivedState(privateLogPath, boardFolder, checkpoint);
-    if (changed) {
-      await writePrivateStateFile(stateDir, INTERACTION_STATE_FILE, JSON.stringify(state, null, 2) + "\n", true);
-    }
-    return state;
+    return queueBoardWork(boardFolder, appDataFolder, "interaction-state", () => readPrivateInteractionDerivedState(boardFolder, stateDir));
   }
   const scanned = await scanInteractionLogFile(await verifyConfinedPath(boardFolder, INTERACTION_LOG_FILE), boardFolder);
   return {
@@ -4179,6 +4243,22 @@ async function readInteractionDerivedState(boardFolder: string, appDataFolder?: 
     lineCount: scanned.lineCount,
     logByteOffset: scanned.logByteOffset,
   };
+}
+
+/** Reads the checkpoint of the app-private log of interactions, brings it up to the log and saves it; run in the board's "interaction-state" queue. */
+async function readPrivateInteractionDerivedState(boardFolder: string, stateDir: string): Promise<InteractionDerivedState> {
+  const privateLogPath = path.join(stateDir, INTERACTION_LOG_FILE);
+  const text = await readConfinedTextFile(stateDir, [INTERACTION_STATE_FILE], MAX_METADATA_BYTES);
+  let checkpoint = text === undefined ? undefined : parseInteractionDerivedState(text);
+  if (checkpoint === undefined) {
+    const backupText = await readConfinedTextFile(stateDir, [`${INTERACTION_STATE_FILE}.bak`], MAX_METADATA_BYTES);
+    checkpoint = backupText === undefined ? undefined : parseInteractionDerivedState(backupText);
+  }
+  const { state, changed } = await reconcileInteractionDerivedState(privateLogPath, boardFolder, checkpoint);
+  if (changed) {
+    await writePrivateStateFile(stateDir, INTERACTION_STATE_FILE, JSON.stringify(state, null, 2) + "\n", true);
+  }
+  return state;
 }
 
 function applyInteractionToDerivedState(
@@ -4227,20 +4307,23 @@ async function appendInteractionAndState(
     | MemoryEditInteraction,
   appDataFolder?: string,
 ): Promise<number> {
-  const derived = await readInteractionDerivedState(boardFolder, appDataFolder);
   const line = JSON.stringify(interaction) + "\n";
   if (appDataFolder !== undefined) {
     const stateDir = await ensureAppBoardStateInitialized(boardFolder, appDataFolder);
-    const endOffset = await appendConfinedLine(stateDir, INTERACTION_LOG_FILE, line, 0o600, { ensureLeadingNewline: true });
-    const nextDerived: InteractionDerivedState = {
-      ...applyInteractionToDerivedState(derived, interaction),
-      logByteOffset: endOffset,
-    };
-    await writePrivateStateFile(stateDir, INTERACTION_STATE_FILE, JSON.stringify(nextDerived, null, 2) + "\n", true);
-    // Mirror safely into the board folder for agents without ever following symlinks or hardlinks.
-    await appendConfinedLine(boardFolder, INTERACTION_LOG_FILE, line, 0o644, { ensureLeadingNewline: true }).catch(() => {});
-    return nextDerived.lineCount;
+    return queueBoardWork(boardFolder, appDataFolder, "interaction-state", async () => {
+      const derived = await readPrivateInteractionDerivedState(boardFolder, stateDir);
+      const endOffset = await appendConfinedLine(stateDir, INTERACTION_LOG_FILE, line, 0o600, { ensureLeadingNewline: true });
+      const nextDerived: InteractionDerivedState = {
+        ...applyInteractionToDerivedState(derived, interaction),
+        logByteOffset: endOffset,
+      };
+      await writePrivateStateFile(stateDir, INTERACTION_STATE_FILE, JSON.stringify(nextDerived, null, 2) + "\n", true);
+      // Mirror safely into the board folder for agents without ever following symlinks or hardlinks.
+      await appendConfinedLine(boardFolder, INTERACTION_LOG_FILE, line, 0o644, { ensureLeadingNewline: true }).catch(() => {});
+      return nextDerived.lineCount;
+    });
   }
+  const derived = await readInteractionDerivedState(boardFolder, appDataFolder);
   await appendConfinedLine(boardFolder, INTERACTION_LOG_FILE, line, 0o644, { ensureLeadingNewline: true });
   return derived.lineCount + 1;
 }
@@ -4586,7 +4669,11 @@ async function scanInteractionLogFile(
       return { pinnedCardIds, thumbsUpCardIds, lineCount, logByteOffset, latestFinishedByCard, recentPrompts, latestAnswers };
     }
     logByteOffset = stats.size;
-    const stream = createReadStream("", { fd: handle.fd, autoClose: false, encoding: "utf8" });
+    if (stats.size === 0) {
+      return { pinnedCardIds, thumbsUpCardIds, lineCount, logByteOffset, latestFinishedByCard, recentPrompts, latestAnswers };
+    }
+    // Bounded to the size read above, which `logByteOffset` records: a line appended meanwhile is not counted.
+    const stream = createReadStream("", { fd: handle.fd, end: stats.size - 1, autoClose: false, encoding: "utf8" });
     const rl = createInterface({ input: stream, crlfDelay: Infinity });
     for await (const rawLine of rl) {
       if (rawLine === "") continue;

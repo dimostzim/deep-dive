@@ -287,6 +287,31 @@ test("hot-spare single-run lifecycle pre-warms an idle codex exec spare after tu
   assert.match(await readFile(path.join(boardFolder, "turn2.jsonl"), "utf8"), /"type":"turn.completed"/);
 });
 
+test("a spare Codex session pre-started after a run with an extra writable folder does not get that folder, and a run with another one takes no spare", async () => {
+  const firstFolder = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-candidates-a-")));
+  const secondFolder = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-candidates-b-")));
+  try {
+    await startRun("finish", { extraWritableFolders: [firstFolder] }).done;
+    const spares = await waitForSpares(2);
+    assert.ok(spares[0]!.args.join(" ").includes(firstFolder));
+    assert.ok(!spares[1]!.args.join(" ").includes(firstFolder));
+    // A run without an extra folder takes the spare.
+    await startRun("finish").done;
+    assert.equal((await readTurns())[1]!.pid, spares[1]!.pid);
+    // A run with another extra folder takes no spare, and gets only its own folder.
+    const sparePid = (await waitForSpares(3))[2]!.pid;
+    await startRun("finish", { extraWritableFolders: [secondFolder] }).done;
+    const lastRun = (await waitForSpares(4))[3]!;
+    assert.notEqual((await readTurns())[2]!.pid, sparePid);
+    assert.equal((await readTurns())[2]!.pid, lastRun.pid);
+    assert.ok(lastRun.args.join(" ").includes(secondFolder));
+    assert.ok(!lastRun.args.join(" ").includes(firstFolder));
+  } finally {
+    await rm(firstFolder, { recursive: true, force: true });
+    await rm(secondFolder, { recursive: true, force: true });
+  }
+});
+
 test("switching model or effort kills the idle Codex hot spare and starts a fresh process", async () => {
   await startRun("finish", { model: "gpt-stand-in", effort: "medium" }).done;
   const spare1Pid = (await waitForSpares(2))[1]!.pid;

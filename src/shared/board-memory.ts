@@ -113,9 +113,9 @@ export interface FindingMatch {
  * Matches each line of the previous version of the findings note to the line of the new version that holds it.
  * Exact text matches are paired one-to-one first so unchanged lines consume themselves and cannot mask a dropped
  * sibling citing the same card. Remaining lines match unconsumed new lines one-to-one; a single new line holds
- * multiple previous lines only when every pair of those previous lines cites disjoint non-empty card sets
- * (neither a subset of the other) that the new line unites. When multiple previous lines with overlapping card
- * sets compete for one unconsumed new line, at most one matches if it uniquely meets the word-overlap threshold;
+ * multiple previous lines only when every pair of those previous lines cites disjoint non-empty card sets (no
+ * card in common) that the new line unites. When multiple previous lines whose card sets share a card compete for
+ * one unconsumed new line, at most one matches if it uniquely meets the word-overlap threshold;
  * otherwise they remain unmatched so protected originals are retained and unmatched wording is archived.
  */
 export function matchFindings(previousLines: readonly MemoryLine[], lines: readonly MemoryLine[]): FindingMatch[] {
@@ -162,7 +162,7 @@ export function matchFindings(previousLines: readonly MemoryLine[], lines: reado
         madeProgress = true;
         continue;
       }
-      if (areDistinctNonSubsetCardSets(availablePrevs.map((idx) => previousLines[idx]!))) {
+      if (areDisjointCardSets(availablePrevs.map((idx) => previousLines[idx]!))) {
         for (const prevIdx of availablePrevs) {
           matchedNewIdx[prevIdx] = newIdx;
           assignedPrev.add(prevIdx);
@@ -210,15 +210,13 @@ export function isSameFinding(previousLine: MemoryLine, line: MemoryLine): boole
   return wordOverlapShare(previousLine, line) >= SAME_FINDING_WORD_SHARE;
 }
 
-function areDistinctNonSubsetCardSets(lines: readonly MemoryLine[]): boolean {
+function areDisjointCardSets(lines: readonly MemoryLine[]): boolean {
   if (lines.some((line) => line.cardIds.length === 0)) return false;
-  for (let i = 0; i < lines.length; i++) {
-    const a = lines[i]!.cardIds;
-    for (let j = i + 1; j < lines.length; j++) {
-      const b = lines[j]!.cardIds;
-      const aSubsetOfB = a.every((cardId) => b.includes(cardId));
-      const bSubsetOfA = b.every((cardId) => a.includes(cardId));
-      if (aSubsetOfB || bSubsetOfA) return false;
+  const seen = new Set<string>();
+  for (const line of lines) {
+    for (const cardId of new Set(line.cardIds)) {
+      if (seen.has(cardId)) return false;
+      seen.add(cardId);
     }
   }
   return true;

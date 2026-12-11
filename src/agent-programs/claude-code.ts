@@ -174,13 +174,13 @@ export class ClaudeCodeConnection implements AgentProgram {
   }
 
   startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
-    const prepareLaunch = () => {
+    const prepareLaunch = (isSpare: boolean) => {
       // Claude Code names files by their real path, as the shell's working folder is.
       if (!existsSync(request.boardFolder)) throw new Error(`${this.name} was not started: the board folder does not exist.`);
       if (!existsSync(request.packageCacheFolder)) throw new Error(`${this.name} was not started: the package cache folder does not exist.`);
       const boardFolder = realpathSync(request.boardFolder);
       const packageCacheFolder = realpathSync(request.packageCacheFolder);
-      const extraWritableFolders = (request.extraWritableFolders ?? []).map((folder) => (existsSync(folder) ? realpathSync(folder) : folder));
+      const extraWritableFolders = (isSpare ? [] : (request.extraWritableFolders ?? [])).map((folder) => (existsSync(folder) ? realpathSync(folder) : folder));
       const sessionKey = JSON.stringify({
         boardFolder,
         model: request.model,
@@ -211,14 +211,14 @@ export class ClaudeCodeConnection implements AgentProgram {
       const env = { ...process.env, CLAUDE_CODE_TMPDIR: path.join(boardFolder, TEMP_FOLDER_NAME) };
       return { boardFolder, sessionKey, args, env };
     };
-    const initial = prepareLaunch();
+    const initial = prepareLaunch(false);
     return startHotSpareRun({
       pool: this.pool,
       name: this.name,
       boardFolder: initial.boardFolder,
       sessionKey: initial.sessionKey,
       createSession: ({ isSpare }) => {
-        const launch = prepareLaunch();
+        const launch = prepareLaunch(isSpare);
         const session: HotSpareSession = new HotSpareSession({
           key: launch.sessionKey,
           name: this.name,

@@ -560,6 +560,32 @@ test("hot-spare single-run lifecycle pre-warms an idle Antigravity spare after t
   assert.match(await readFile(path.join(boardFolder, "turn2.jsonl"), "utf8"), /"event":"result"/);
 });
 
+test("a spare Antigravity session pre-started after a run with an extra writable folder does not get that folder, and a run with another one takes no spare", async () => {
+  const firstFolder = path.join(dataFolder, "memory-staging", "run-a");
+  const secondFolder = path.join(dataFolder, "memory-staging", "run-b");
+  await mkdir(firstFolder, { recursive: true });
+  await mkdir(secondFolder, { recursive: true });
+  try {
+    await startRun("finish", { extraWritableFolders: [firstFolder] }).done;
+    const spares = await waitForSpares(2);
+    assert.ok(spares[0]!.args.join(" ").includes(firstFolder));
+    assert.ok(!spares[1]!.args.join(" ").includes(firstFolder));
+    // A run without an extra folder takes the spare.
+    await startRun("finish").done;
+    assert.equal((await readTurns())[1]!.pid, spares[1]!.pid);
+    // A run with another extra folder takes no spare, and gets only its own folder.
+    const sparePid = (await waitForSpares(3))[2]!.pid;
+    await startRun("finish", { extraWritableFolders: [secondFolder] }).done;
+    const lastRun = (await waitForSpares(4))[3]!;
+    assert.notEqual((await readTurns())[2]!.pid, sparePid);
+    assert.equal((await readTurns())[2]!.pid, lastRun.pid);
+    assert.ok(lastRun.args.join(" ").includes(secondFolder));
+    assert.ok(!lastRun.args.join(" ").includes(firstFolder));
+  } finally {
+    // The folders are removed with the data folder.
+  }
+});
+
 test("switching model or effort kills the idle Antigravity hot spare and starts a fresh process", async () => {
   await startRun("finish", { model: "gemini-stand-in", effort: "medium" }).done;
   const spare1Pid = (await waitForSpares(2))[1]!.pid;

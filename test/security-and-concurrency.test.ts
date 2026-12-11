@@ -4,10 +4,11 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { chmod, link, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import fsPromises, { chmod, link, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, test } from "node:test";
+import { afterEach, describe, mock, test } from "node:test";
 import { promisify } from "node:util";
 import type { AgentModel, AgentProgram, AgentRun, RunRequest } from "../src/agent-programs/agent-program.ts";
 import { FakeAgentProgram } from "../src/agent-programs/fake-agent-program.ts";
@@ -26,11 +27,15 @@ import {
   SOURCES_FOLDER,
   USER_CARDS_FILE,
   countUserStatements,
+  commitAcceptedMemoryVersion,
   ensureConfinedFolder,
+  FINDINGS_ARCHIVE_FILE,
+  readAcceptedMemorySnapshot,
   readBoardAtRunStart,
   readConfinedTextFile,
   readKnownCardIds,
   readLastFinishedRun,
+  readMemoryVersions,
   readPinnedAndThumbsUpCardIds,
   removeConfinedTree,
   verifyConfinedPath,
@@ -1146,6 +1151,136 @@ while True:
     assert.equal(upgradedCheckpoint.lineCount, 3);
     assert.deepEqual(upgradedCheckpoint.pinnedCardIds, ["card-a"]);
     assert.equal(upgradedCheckpoint.logByteOffset, (await stat(privateLog)).size);
+  });
+
+  test("a reader that recovers the interaction-log checkpoint while a line is appended saves a line count that matches its byte offset", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "deep-dive-log-checkpoint-race-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const boardsFolder = path.join(root, "boards");
+    const appDataFolder = path.join(root, "data");
+    const srcFile = path.join(root, "notes.txt");
+    await Promise.all([mkdir(boardsFolder), mkdir(appDataFolder), writeFile(srcFile, "hello\n")]);
+    const store = new BoardStore(boardsFolder, { agentProgram: "fake", model: "m" }, appDataFolder);
+    const created = await store.createBoard({ name: "Checkpoint Race", sourcePaths: [srcFile], interestLine: "" });
+    const boardFolder = path.join(boardsFolder, created.id);
+    assert.equal((await store.recordPrompt(created.id, "First prompt", undefined)).lineNumber, 1);
+    const boardJson = JSON.parse(await readFile(path.join(boardFolder, BOARD_FILE), "utf8")) as { stateId: string };
+    const privateLog = path.join(appDataFolder, "board-state", boardJson.stateId, INTERACTION_LOG_FILE);
+    // A crash left line 2 in the log after the checkpoint.
+    await writeFile(privateLog, JSON.stringify({ action: "pin", cardId: "card-a", time: new Date().toISOString() }) + "\n", { flag: "a" });
+
+    // The next open of the log is a reader's recovery: it is held after it has read the log's size.
+    const realOpen = fsPromises.open;
+    let isGateArmed = true;
+    let reachGate = () => {};
+    const gateReached = new Promise<void>((resolve) => (reachGate = resolve));
+    let releaseGate = () => {};
+    const gateReleased = new Promise<void>((resolve) => (releaseGate = resolve));
+    mock.method(fsPromises, "open", async (...args: Parameters<typeof fsPromises.open>) => {
+      const handle = await realOpen(...args);
+      if (isGateArmed && String(args[0]) === privateLog) {
+        isGateArmed = false;
+        const realStat = handle.stat.bind(handle);
+        handle.stat = (async (...statArgs: Parameters<typeof handle.stat>) => {
+          const stats = await realStat(...statArgs);
+          reachGate();
+          await gateReleased;
+          return stats;
+        }) as typeof handle.stat;
+      }
+      return handle;
+    });
+    syncBuiltinESMExports();
+    try {
+      const reading = readPinnedAndThumbsUpCardIds(boardFolder, appDataFolder);
+      await gateReached;
+      // The user's next action appends line 3 while the reader is held. Without serialization it ends first; with it, it
+      // waits for the reader, which the time limit then lets go.
+      const appending = store.recordPrompt(created.id, "Third interaction", undefined);
+      await Promise.race([appending, new Promise((resolve) => setTimeout(resolve, 2000))]);
+      releaseGate();
+      assert.deepEqual((await reading).pinnedCardIds, ["card-a"]);
+      assert.equal((await appending).lineNumber, 3);
+    } finally {
+      releaseGate();
+      mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+
+    const reopened = new BoardStore(boardsFolder, { agentProgram: "fake", model: "m" }, appDataFolder);
+    assert.equal((await readBoardAtRunStart(boardFolder, appDataFolder)).interactionLogLines, 3);
+    assert.deepEqual((await readPinnedAndThumbsUpCardIds(boardFolder, appDataFolder)).pinnedCardIds, ["card-a"]);
+    assert.equal((await reopened.recordPrompt(created.id, "Fourth interaction", undefined)).lineNumber, 4);
+  });
+
+  test("a board report that recovers an interrupted findings commit while the next version is committed archives each dropped finding once and keeps the newer commit", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "deep-dive-findings-recovery-race-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const boardsFolder = path.join(root, "boards");
+    const appDataFolder = path.join(root, "data");
+    const srcFile = path.join(root, "notes.txt");
+    await Promise.all([mkdir(boardsFolder), mkdir(appDataFolder), writeFile(srcFile, "hello\n")]);
+    const store = new BoardStore(boardsFolder, { agentProgram: "fake", model: "m" }, appDataFolder);
+    const created = await store.createBoard({ name: "Findings Recovery Race", sourcePaths: [srcFile], interestLine: "" });
+    const boardFolder = path.join(boardsFolder, created.id);
+    const boardJson = JSON.parse(await readFile(path.join(boardFolder, BOARD_FILE), "utf8")) as { stateId: string };
+    const stateDir = path.join(appDataFolder, "board-state", boardJson.stateId);
+    const privateArchive = path.join(stateDir, FINDINGS_ARCHIVE_FILE);
+    const cause = { by: "run", runKind: "board", agentProgram: "fake", model: "m", afterLine: 0, upToLine: 0 } as const;
+    const note = (lines: string[]) => `## Established\n${lines.map((line) => `- ${line}\n`).join("")}\n## Negative results\n\n## Dead ends\n`;
+    const [first, second, third] = ["Strain A grows fastest. (cards: card-a)", "Strain B grows slowest. (cards: card-b)", "Strain C lags. (cards: card-c)"];
+    await commitAcceptedMemoryVersion(boardFolder, "findings", "", note([first!, second!, third!]), cause, appDataFolder);
+    await writeFile(privateArchive, "# Findings archive\n\n- 2026-12-01 Established: Older finding. (cards: card-z)\n");
+    const versionNumber = (await readMemoryVersions(boardFolder, "findings", appDataFolder)).at(-1)!.number + 1;
+    // A commit that drops the first finding was interrupted after its journal was written.
+    await writeFile(
+      path.join(stateDir, "pending-findings-commit.json"),
+      JSON.stringify({
+        previousText: note([first!, second!, third!]),
+        newText: note([second!, third!]),
+        cause,
+        versionNumber,
+        date: "2026-12-11",
+        droppedEntries: [`Established: ${first}`],
+      }),
+    );
+
+    // The first scan of the archive is held until a second one starts; when work on the findings is queued, no second
+    // one starts while it is held, and the time limit lets it go.
+    const realOpen = fsPromises.open;
+    let opensOfArchive = 0;
+    let startSecondScan = () => {};
+    const secondScanStarted = new Promise<void>((resolve) => (startSecondScan = resolve));
+    mock.method(fsPromises, "open", async (...args: Parameters<typeof fsPromises.open>) => {
+      if (String(args[0]) === privateArchive) {
+        opensOfArchive += 1;
+        if (opensOfArchive === 1) await Promise.race([secondScanStarted, new Promise((resolve) => setTimeout(resolve, 2000))]);
+        else startSecondScan();
+      }
+      return realOpen(...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      await Promise.all([
+        readAcceptedMemorySnapshot(boardFolder, appDataFolder),
+        commitAcceptedMemoryVersion(boardFolder, "findings", note([second!, third!]), note([third!]), cause, appDataFolder),
+      ]);
+    } finally {
+      startSecondScan();
+      mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+
+    const archive = await readFile(privateArchive, "utf8");
+    assert.equal(archive.split(first!).length - 1, 1, archive);
+    assert.equal(archive.split(second!).length - 1, 1, archive);
+    const versions = await readMemoryVersions(boardFolder, "findings", appDataFolder);
+    assert.deepEqual(versions.slice(-2).map((version) => [version.number, version.text]), [
+      [versionNumber, note([second!, third!])],
+      [versionNumber + 1, note([third!])],
+    ]);
+    assert.equal(JSON.parse(await readFile(path.join(stateDir, "pending-findings-commit.json"), "utf8")), null);
+    assert.equal((await readAcceptedMemorySnapshot(boardFolder, appDataFolder)).findings, note([third!]));
   });
 
   test("countUserStatements streams interaction logs past 16 MiB and throws on I/O or confinement errors instead of returning zero", async () => {

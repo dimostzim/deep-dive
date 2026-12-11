@@ -1696,14 +1696,18 @@ describe("server with the fake agent program", () => {
     }
   });
 
-  test("files left half copied by an add of sources that the app did not finish are removed when the app starts", async () => {
+  test("files left half copied by an add of sources that the app did not finish, and runs' folders for their rewrites of the board's memory, are removed when the app starts", async () => {
     const board = await app.createBoardAndRun("Left over");
     const leftOver = path.join(app.boardsFolder, board.id, ".sources-being-copied-AbC123");
     await mkdir(leftOver);
     await writeFile(path.join(leftOver, "0"), "half");
+    const leftOverRunFolder = path.join(app.dataFolder, "memory-staging", "a-board", "run-AbC123");
+    await mkdir(leftOverRunFolder, { recursive: true });
+    await writeFile(path.join(leftOverRunFolder, "findings.md"), "## Established\n");
     await app.restart();
     assert.ok(!(await readdir(path.join(app.boardsFolder, board.id))).includes(".sources-being-copied-AbC123"));
     assert.deepEqual((await readdir(app.sourcesFolder(board.id))).sort(), ["growth.csv"]);
+    assert.deepEqual(await readdir(path.join(app.dataFolder, "memory-staging")), []);
   });
 
   test("adding sources to a board that does not exist is refused", async () => {
@@ -3325,7 +3329,7 @@ describe("server with two agent programs to choose from", () => {
         .replace(/^(Lines \d|Every line of the log).*$/m, "")
         .replaceAll(/run-logs\/[^ ]+\.jsonl/g, "")
         .replaceAll(/j-[0-9a-f]{6}-/g, "")
-        .replaceAll(/board-[0-9a-f]{16}-/g, "");
+        .replaceAll(/\/run-[^/]+\/(interest-profile|findings)\.md/g, "/$1.md");
     assert.equal(withoutRunDetails(secondRequest.instruction.replaceAll(SECOND, FIRST)), withoutRunDetails(firstRequest.instruction));
   });
 

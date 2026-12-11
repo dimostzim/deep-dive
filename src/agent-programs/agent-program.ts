@@ -36,7 +36,10 @@ export interface RunRequest {
   interactionLogLines?: number;
   /** Card ids currently being handled by parallel targeted runs when this general run started; the general run must leave them untouched. */
   activeTargetedCardIds?: string[];
-  /** Extra app-private folders (outside the board folder) that ONLY this run's OS sandbox may write to (e.g. memory staging). */
+  /**
+   * Extra app-private folders (outside the board folder) that ONLY this run's OS sandbox may write to (e.g. memory
+   * staging). A spare session pre-started after the run does not get them, so a run that gets them never takes a spare.
+   */
   extraWritableFolders?: string[];
   /** Run-specific candidate file paths (inside `extraWritableFolders`) where an authorized memory writer submits rewrites. */
   memoryCandidatePaths?: Partial<Record<MemoryFileKind, string>>;

@@ -298,7 +298,7 @@ export class AntigravityConnection implements AgentProgram {
   }
 
   startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
-    const prepareLaunch = () => {
+    const prepareLaunch = (isSpare: boolean) => {
       // Antigravity names files by their real path.
       if (!existsSync(request.boardFolder)) throw new Error(`${this.name} was not started: the board folder does not exist.`);
       const boardFolder = realpathSync(request.boardFolder);
@@ -313,7 +313,7 @@ export class AntigravityConnection implements AgentProgram {
       }
       let settings;
       try {
-        settings = createAntigravitySettings(request);
+        settings = createAntigravitySettings(isSpare ? { ...request, extraWritableFolders: [] } : request);
       } catch (error) {
         void this.pool.retireBoardSpare(boardFolder);
         throw error;
@@ -340,14 +340,14 @@ export class AntigravityConnection implements AgentProgram {
       ];
       return { boardFolder, env, sessionKey, args };
     };
-    const initial = prepareLaunch();
+    const initial = prepareLaunch(false);
     return startHotSpareRun({
       pool: this.pool,
       name: this.name,
       boardFolder: initial.boardFolder,
       sessionKey: initial.sessionKey,
       createSession: ({ isSpare }) => {
-        const launch = prepareLaunch();
+        const launch = prepareLaunch(isSpare);
         const session: HotSpareSession = new HotSpareSession({
           key: launch.sessionKey,
           name: this.name,
