@@ -290,6 +290,11 @@ export function listDescendantSnapshot(name: string, pid: number): ProcessTreeSn
   }
 }
 
+/** The `ps -A -o` columns that snapshotProcessTree reads on `platform`, for a caller that reads the process list itself. */
+export function choosePsFormat(platform: NodeJS.Platform): string {
+  return platform === "linux" ? "pid=,ppid=,pgid=,sid=,uid=" : "pid=,ppid=,pgid=,uid=";
+}
+
 /**
  * Finds the root process(es), every process sharing any of their process groups (`pgid`), every process in any
  * specified detached OS session (`sessionIds`, e.g. a detached child that called `setpgrp(0, 0)` without `setsid`
@@ -319,7 +324,7 @@ export function snapshotProcessTree(
   const sidByPid = new Map<number, number>();
   const uidByPid = new Map<number, number>();
 
-  const psFormat = isLinux ? "pid=,ppid=,pgid=,sid=,uid=" : "pid=,ppid=,pgid=,uid=";
+  const psFormat = choosePsFormat(platform);
   const expectedColumns = isLinux ? 5 : 4;
   for (const row of readPsOutput(psFormat).trim().split("\n")) {
     const parts = row.trim().split(/\s+/);

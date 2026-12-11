@@ -4625,7 +4625,7 @@ export async function ensureConfinedFolder(rootFolder: string, segments: readonl
 export async function statConfinedPath(
   rootFolder: string,
   segments: readonly string[],
-): Promise<{ kind: "file" | "dir" | "other"; size: number; nlink: number; stamp: string | null; path: string } | undefined> {
+): Promise<{ kind: "file" | "dir" | "other"; size: number; nlink: number; stamp: string | null; path: string; dev: string; ino: string } | undefined> {
   if (segments.length === 0 || !segments.every(isSafePathSegment)) return undefined;
   const realRoot = await resolveRealDirectory(rootFolder);
   if (realRoot === undefined) return undefined;
@@ -4641,9 +4641,11 @@ export async function statConfinedPath(
       (res.kind === "file" || res.kind === "dir" || res.kind === "other") &&
       typeof res.size === "number" &&
       typeof res.nlink === "number" &&
-      typeof res.path === "string"
+      typeof res.path === "string" &&
+      typeof res.dev === "string" &&
+      typeof res.ino === "string"
     ) {
-      return { kind: res.kind, size: res.size, nlink: res.nlink, stamp: res.stamp ?? null, path: res.path };
+      return { kind: res.kind, size: res.size, nlink: res.nlink, stamp: res.stamp ?? null, path: res.path, dev: res.dev, ino: res.ino };
     }
     return undefined;
   }
@@ -4659,7 +4661,7 @@ export async function statConfinedPath(
     if (index === segments.length - 1) {
       const kind = stats.isDirectory() ? "dir" : stats.isFile() ? "file" : "other";
       const stamp = kind === "file" ? `${stats.size} ${stats.mtimeMs} ${stats.ctimeMs} ${stats.ino}` : null;
-      return { kind, size: stats.size, nlink: stats.nlink, stamp, path: current };
+      return { kind, size: stats.size, nlink: stats.nlink, stamp, path: current, dev: String(stats.dev), ino: String(stats.ino) };
     }
   }
   return undefined;

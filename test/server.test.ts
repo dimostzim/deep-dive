@@ -26,7 +26,7 @@ import { inspectCardHtml } from "../src/server/card-checker.ts";
 import { buildStyledSvg, CARD_STYLE, FIGURE_STYLE_ID, FIGURE_STYLE_LIB_FOLDER, FIGURE_STYLE_MODULE, LEGACY_CARD_STYLES, WONG_PALETTE } from "../src/server/figure-style.ts";
 import { DEFAULT_PAPER_DOWNLOAD, type PaperDownloadOptions } from "../src/server/paper-download.ts";
 import { defaultUserDataParent, findSystemCommand, uvInstallHint } from "../src/server/platform.ts";
-import { buildSandboxedCommand, FIGURE_STYLE_PATH, pinUvDownload, supportsFileCloning, type UvDownload } from "../src/server/python-environment.ts";
+import { BACKGROUND_CHANNELS_FOLDER_NAME, buildSandboxedCommand, FIGURE_STYLE_PATH, pinUvDownload, supportsFileCloning, type UvDownload } from "../src/server/python-environment.ts";
 import { readEstimateRange } from "../src/server/job-store.ts";
 import { formatEstimate } from "../src/renderer/format-estimate.ts";
 import {
@@ -6942,6 +6942,12 @@ describe("analysis specs in the Jobs queue", () => {
       { id: specA, text: SPEC_TEXT.replace("# Bootstrap lag phase", "# Spec A") },
       { id: specB, text: SPEC_TEXT.replace("# Bootstrap lag phase", "# Spec B") },
     ];
+    const runRequests: RunRequest[] = [];
+    const startRun = app.agentProgram.startRun.bind(app.agentProgram);
+    app.agentProgram.startRun = (request, reportProgress) => {
+      runRequests.push(request);
+      return startRun(request, reportProgress);
+    };
     pauses.letGo();
     const board = await app.createBoardAndRun("Concurrent specs board");
     pauses.holdAgain();
@@ -6966,6 +6972,11 @@ describe("analysis specs in the Jobs queue", () => {
     const recordB = JSON.parse(await readFile(pidFileB, "utf8")) as { pid: number };
     assert.equal(isProcessAlive(recordA.pid), true);
     assert.equal(isProcessAlive(recordB.pid), true);
+    // Each spec run may write its own launch channel, outside the board folder; no other run, such as the board run, gets one.
+    const channelsFolder = path.join(await realpath(app.dataFolder), BACKGROUND_CHANNELS_FOLDER_NAME);
+    const grantedChannels = runRequests.map((request) => (request.extraWritableFolders ?? []).filter((folder) => folder.startsWith(channelsFolder + path.sep)));
+    assert.ok(runRequests.length > 2);
+    assert.deepEqual(grantedChannels.filter((channels) => channels.length > 0), [[path.join(channelsFolder, runIdA)], [path.join(channelsFolder, runIdB)]]);
 
     // Delete Spec A's own .pid record and plant Spec B's .pid record in Spec A's folder.
     await rm(pidFileA);

@@ -70,7 +70,7 @@ import {
   writeLastFinishedRun,
 } from "./board-store.ts";
 import { MAX_FINDINGS_LINES, MEMORY_FILE_KINDS, MEMORY_FILE_NAMES, parseMemoryFile, type MemoryFileKind } from "../shared/board-memory.ts";
-import { SPEC_FILE_EXTENSION, type SpecRunEnding } from "./job-store.ts";
+import { SPEC_FILE_EXTENSION, SPEC_RUN_LOGS_FOLDER, type SpecRunEnding } from "./job-store.ts";
 import { MemoryRewriteRejected, validateMemoryRewrite } from "./memory-check.ts";
 import { checkPdfToolsInstalled } from "./pdf-tools.ts";
 import {
@@ -2165,11 +2165,12 @@ export class RunController {
         .map((candidate) => candidate.retireBoardSpare?.(boardFolder)),
     );
     if (entry.isStopRequested) return undefined;
+    let backgroundChannelFolder: string | undefined;
     if (entry.spec.kind === "spec") {
       // Held for the whole run, so that no other run clears the environment or changes a version its scripts use.
       entry.releaseEnvLease = await this.python.prepareForAnalysis(boardFolder, [], entry.stopping.signal);
       if (entry.isStopRequested) return undefined;
-      await this.python.registerBackgroundRun(boardFolder, entry.report.id);
+      backgroundChannelFolder = await this.python.registerBackgroundRun(boardFolder, entry.report.id, `${entry.spec.runFolder}/${SPEC_RUN_LOGS_FOLDER}`);
       if (entry.isStopRequested) return undefined;
     }
     const outputManifestPath = `${TARGETED_RUNS_WORK_FOLDER}/${entry.report.id}/${TARGETED_RUN_OUTPUT_FILE}`;
@@ -2254,8 +2255,10 @@ export class RunController {
     }
     const memoryCandidatePaths =
       entry.memoryAtStart === undefined ? undefined : { [entry.memoryAtStart.kind]: entry.memoryAtStart.candidatePath };
-    const extraWritableFolders =
-      entry.memoryAtStart === undefined ? undefined : [entry.memoryAtStart.candidateFolder];
+    const extraWritableFolders = [
+      ...(entry.memoryAtStart === undefined ? [] : [entry.memoryAtStart.candidateFolder]),
+      ...(backgroundChannelFolder === undefined ? [] : [backgroundChannelFolder]),
+    ];
     return agentProgram.startRun(
       {
         boardFolder,
@@ -2267,7 +2270,7 @@ export class RunController {
         pythonsFolder: this.pythonsFolder,
         uvPath: uv,
         ...(entry.spec.kind === "interest-profile" ? { interactionLogLines: entry.spec.interactionLogLines } : {}),
-        ...(extraWritableFolders === undefined ? {} : { extraWritableFolders }),
+        ...(extraWritableFolders.length === 0 ? {} : { extraWritableFolders }),
         ...(memoryCandidatePaths === undefined ? {} : { memoryCandidatePaths }),
       },
       reportProgress,

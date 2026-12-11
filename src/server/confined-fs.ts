@@ -435,7 +435,7 @@ def handle_stat_confined(req):
             return {"status": "symlink"}
         kind = "dir" if stat.S_ISDIR(st.st_mode) else ("file" if stat.S_ISREG(st.st_mode) else "other")
         stamp = f"{st.st_size} {st.st_mtime_ns} {st.st_ctime_ns} {st.st_ino}" if kind == "file" else None
-        return {"status": "ok", "kind": kind, "size": st.st_size, "nlink": st.st_nlink, "stamp": stamp, "path": os.path.join(parent_path, leaf)}
+        return {"status": "ok", "kind": kind, "size": st.st_size, "nlink": st.st_nlink, "stamp": stamp, "path": os.path.join(parent_path, leaf), "dev": str(st.st_dev), "ino": str(st.st_ino)}
     except ConfinementError as exc:
         return {"status": "confinement", "message": str(exc)}
     except OSError as exc:
@@ -488,6 +488,9 @@ interface WorkerResponse {
   size?: number;
   nlink?: number;
   stamp?: string | null;
+  /** Device and inode numbers, in decimal, of what stat_confined found. */
+  dev?: string;
+  ino?: string;
 }
 
 export interface ConfinedDirectoryEntry {

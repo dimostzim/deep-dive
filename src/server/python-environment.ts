@@ -6,14 +6,15 @@
 // and keep the packages that uv downloads in the package cache folder, shared by all boards. The Python
 // itself comes from a folder of the app that no run can write, into which the app installs it with uv.
 
-import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { constants, existsSync, realpathSync, statSync } from "node:fs";
-import { access, chmod, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { access, chmod, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, stat, writeFile, type FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
+  choosePsFormat,
   killGroup,
   killSnapshot,
   snapshotProcessTree,
@@ -25,11 +26,11 @@ import { readCardRecordFields } from "../shared/card-record.ts";
 import {
   ensureConfinedFolder,
   listConfinedDirectoryEntries,
-  listConfinedFiles,
   makeRealFolder,
   readConfinedFileResult,
   readConfinedTextFile,
   removeConfinedTree,
+  statConfinedPath,
   verifyConfinedPath,
   writeConfinedFile,
 } from "./board-store.ts";
@@ -45,15 +46,19 @@ export const UV_COMMAND = `${PYTHON_FOLDER}/uv`;
 /** The board's Python command: the Python of the board's Python environment. */
 export const PYTHON_COMMAND = `${PYTHON_FOLDER}/python`;
 /**
- * The board's background command, `python/background <log file> <script> [arguments]`: runs the board's Python
- * command on the script in a session of its own, which outlives the shell command that started it, with its output in
- * the log file and, once it ends, its exit code in `<log file>.exit`. What it started is recorded in `<log file>.pid`.
+ * The board's background command, `python/background <log file> <script> [arguments]`: during a run of a spec, asks
+ * the app to run the board's Python command on the script in a session of its own, which outlives the shell command
+ * that started it, with its output in the log file, which must be in the run's logs folder, and, once it ends, its
+ * exit code in `<log file>.exit`. What it started is recorded in `<log file>.pid`.
  */
 export const BACKGROUND_COMMAND = `${PYTHON_FOLDER}/background`;
-/** Added to the log file's name for the informational record of what the background command started: {"pid", "processGroup", "startedAt", "runId?"}. */
+/** Added to the log file's name for the informational record of what the background command started: {"pid", "processGroup", "startedAt", "runId"}. */
 export const BACKGROUND_RECORD_EXTENSION = ".pid";
-/** Subfolder under `work/targeted-runs/<runId>` through which `python/background` asks the app supervisor to launch scripts owned by that run. */
-export const BACKGROUND_SUPERVISOR_DIR = ".background-requests";
+/**
+ * The name of the folder in the app's data folder that holds the launch channel of each running spec run, a folder
+ * named by its run id: the background command of that run leaves its launch requests there, and only that run may write it.
+ */
+export const BACKGROUND_CHANNELS_FOLDER_NAME = "background-launches";
 /** The shared figure style module written before every run outside python/env so uv venv --clear keeps it. */
 export const FIGURE_STYLE_PATH = `${PYTHON_FOLDER}/${FIGURE_STYLE_LIB_FOLDER}/${FIGURE_STYLE_MODULE}.py`;
 /** The Python version of every board's Python environment: not the newest, so that most packages have builds for it. */
@@ -670,6 +675,7 @@ export async function writeBoardCommands(boardFolder: string, uv: string, dataFo
   await mkdir(dataFolder, { recursive: true });
   const packageCacheFolder = await makeRealFolder(dataFolder, PACKAGE_CACHE_FOLDER_NAME);
   const pythonsFolder = await makeRealFolder(dataFolder, PYTHONS_FOLDER_NAME);
+  const backgroundChannelsFolder = await realpath(await makeRealFolder(dataFolder, BACKGROUND_CHANNELS_FOLDER_NAME));
   const pythonFolder = await ensureConfinedFolder(boardFolder, [PYTHON_FOLDER]);
   await ensureConfinedFolder(boardFolder, [PYTHON_FOLDER, FIGURE_STYLE_LIB_FOLDER]);
   const activeGuardFile = activeAnalysisGuardPath(await realpath(pythonsFolder), await realpath(boardFolder));
@@ -682,7 +688,7 @@ export async function writeBoardCommands(boardFolder: string, uv: string, dataFo
     0o755,
   );
   await writeConfinedFile(boardFolder, [PYTHON_FOLDER], "python", createPythonCommandScript(), 0o755);
-  await writeConfinedFile(boardFolder, [PYTHON_FOLDER], path.basename(BACKGROUND_COMMAND), createBackgroundCommandScript(), 0o755);
+  await writeConfinedFile(boardFolder, [PYTHON_FOLDER], path.basename(BACKGROUND_COMMAND), createBackgroundCommandScript(backgroundChannelsFolder), 0o755);
   await writeConfinedFile(
     boardFolder,
     [PYTHON_FOLDER, FIGURE_STYLE_LIB_FOLDER],
@@ -851,42 +857,11 @@ exec "$folder/env/bin/python" "$@"
 }
 
 /**
- * The board's background command. Its launcher, a Python of its own, leaves the session and the output of the shell
- * command that started it, so that the command returns at once and an agent program that kills that command's
- * processes when it returns leaves the launcher alone; the launcher waits for the script and writes its exit code.
+ * The board's background command. It finds the run from the log file, which must be in the logs folder of a running
+ * spec run's folder, leaves the launch request in that run's launch channel, a folder in `channelsFolder` that only that
+ * run may write, and prints the app's answer; so the command returns at once, and the app runs the script.
  */
-function createBackgroundCommandScript(): string {
-  const launcher = [
-    "import json, os, subprocess, sys, time",
-    "python, log_path, *arguments = sys.argv[1:]",
-    'exit_path = log_path + ".exit"',
-    `record_path = log_path + "${BACKGROUND_RECORD_EXTENSION}"`,
-    'log = open(log_path, "w")',
-    "if os.path.exists(exit_path): os.remove(exit_path)",
-    "ready_r, ready_w = os.pipe()",
-    "started_at = time.time()",
-    "pid = os.fork()",
-    "if pid == 0:",
-    "    os.setsid()",
-    "    os.close(ready_r)",
-    "    os.close(ready_w)",
-    // The shell command's output stays open while any process holds it, so the launcher lets go of it.
-    '    devnull = os.open(os.devnull, os.O_RDONLY)',
-    "    os.dup2(devnull, 0)",
-    "    os.dup2(log.fileno(), 1)",
-    "    os.dup2(log.fileno(), 2)",
-    "    status = subprocess.call([python, *arguments])",
-    '    with open(exit_path + ".tmp", "w") as exit_file: exit_file.write(f"{status}\\n")',
-    '    os.replace(exit_path + ".tmp", exit_path)',
-    "    os._exit(0)",
-    "os.close(ready_w)",
-    "os.read(ready_r, 1)",
-    "os.close(ready_r)",
-    // Written after setsid and before the command returns, so the run can stop what it started at once.
-    'with open(record_path + ".tmp", "w") as record_file: json.dump({"pid": pid, "processGroup": pid, "startedAt": started_at}, record_file)',
-    'os.replace(record_path + ".tmp", record_path)',
-    'print(f"Started in the background: its output goes to {log_path}, and its exit code to {exit_path} once it ends.")',
-  ].join("\n");
+function createBackgroundCommandScript(channelsFolder: string): string {
   return `#!/bin/sh
 # The board's background command, written by Deep Dive before every run.
 if [ "$#" -lt 2 ]; then
@@ -895,142 +870,59 @@ if [ "$#" -lt 2 ]; then
 fi
 folder=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P) || exit 2
 board_folder=$(dirname -- "$folder")
-log_arg=$1
-rel_log=$log_arg
-case "$rel_log" in
+log=\${1#./}
+case "$log" in
   /*)
-    log_dir=$(dirname -- "$rel_log")
-    log_base=$(basename -- "$rel_log")
-    if [ -d "$log_dir" ]; then
-      real_log_dir=$(CDPATH= cd -- "$log_dir" && pwd -P) && rel_log="$real_log_dir/$log_base"
+    log_folder=$(dirname -- "$log")
+    if [ -d "$log_folder" ]; then
+      log="$(CDPATH= cd -- "$log_folder" && pwd -P)/$(basename -- "$log")"
     fi
-    case "$rel_log" in
-      "$board_folder"/*) rel_log=\${rel_log#"$board_folder"/} ;;
-    esac
-    ;;
-  ./*) rel_log=\${rel_log#./} ;;
-esac
-req_dir=""
-case "$rel_log" in
-  work/analyses/*/runs/*/*)
-    rest=\${rel_log#work/analyses/*/runs/}
-    run_id=\${rest%%/*}
-    if [ -d "$board_folder/work/targeted-runs/$run_id/${BACKGROUND_SUPERVISOR_DIR}" ]; then
-      req_dir="$board_folder/work/targeted-runs/$run_id/${BACKGROUND_SUPERVISOR_DIR}"
-    fi
-    ;;
-  work/targeted-runs/*/*)
-    rest=\${rel_log#work/targeted-runs/}
-    run_id=\${rest%%/*}
-    if [ -d "$board_folder/work/targeted-runs/$run_id/${BACKGROUND_SUPERVISOR_DIR}" ]; then
-      req_dir="$board_folder/work/targeted-runs/$run_id/${BACKGROUND_SUPERVISOR_DIR}"
-    fi
+    log=\${log#"$board_folder"/}
     ;;
 esac
-active_count=0
-only_req_dir=""
-for candidate in "$board_folder"/work/targeted-runs/*/${BACKGROUND_SUPERVISOR_DIR}; do
-  if [ -d "$candidate" ]; then
-    only_req_dir=$candidate
-    active_count=$((active_count + 1))
-  fi
-done
-if [ -z "$req_dir" ]; then
-  if [ "$active_count" -eq 1 ]; then
-    req_dir=$only_req_dir
-  elif [ "$active_count" -gt 1 ]; then
-    printf '%s\\n' "${BACKGROUND_COMMAND} needs a log path inside your run folder while multiple specs are running." >&2
+run_id=""
+case "$log" in
+  work/analyses/*/runs/*/logs/*)
+    rest=\${log#work/analyses/*/runs/}
+    run_id=\${rest%%/*}
+    ;;
+esac
+case "$run_id" in
+  "" | *[!A-Za-z0-9_-]*)
+    printf '%s\\n' "${BACKGROUND_COMMAND} takes a log file in the logs folder of a running spec run, not $1." >&2
     exit 2
-  fi
+    ;;
+esac
+channel=${quoteForShell(channelsFolder)}/$run_id
+if [ ! -d "$channel" ]; then
+  printf '%s\\n' "${BACKGROUND_COMMAND} works only while the run $run_id runs." >&2
+  exit 2
 fi
-if [ -n "$req_dir" ]; then
-  tmp_req=$(mktemp "$req_dir/req.XXXXXX") || exit 1
-  if ! printf '%s\\0' "$@" > "$tmp_req"; then
-    rm -f "$tmp_req"
-    exit 1
-  fi
-  req_file="$tmp_req.req"
-  res_file="$tmp_req.res"
-  if ! mv "$tmp_req" "$req_file"; then
-    rm -f "$tmp_req"
-    exit 1
-  fi
-  i=0
-  while [ "$i" -lt 400 ] && [ ! -f "$res_file" ]; do
-    sleep 0.05
-    i=$((i + 1))
-  done
-  if [ ! -f "$res_file" ]; then
-    rm -f "$req_file"
-    printf '%s\\n' "The board's background command timed out waiting for the app supervisor." >&2
-    exit 1
-  fi
-  status=$(sed -n '1p' "$res_file")
-  body=$(sed '1d' "$res_file")
-  rm -f "$res_file" "$req_file"
-  if [ "$status" = "0" ]; then
-    printf '%s\\n' "$body"
-    exit 0
-  fi
-  printf '%s\\n' "$body" >&2
-  exit "\${status:-1}"
+request=$(mktemp "$channel/request.XXXXXX") || exit 1
+if ! printf '%s\\0' "$@" > "$request" || ! mv "$request" "$request.req"; then
+  rm -f "$request"
+  exit 1
 fi
-exec "$folder/python" -c '${launcher}' "$folder/python" "$@"
+i=0
+while [ ! -f "$request.res" ]; do
+  if [ "$i" -ge 400 ] || [ ! -d "$channel" ]; then
+    rm -f "$request.req"
+    printf '%s\\n' "The app did not answer the request to start the script: the run $run_id may have ended." >&2
+    exit 1
+  fi
+  sleep 0.05
+  i=$((i + 1))
+done
+status=$(sed -n '1p' "$request.res")
+body=$(sed '1d' "$request.res")
+rm -f "$request.res" "$request.req"
+if [ "$status" = "0" ]; then
+  printf '%s\\n' "$body"
+  exit 0
+fi
+printf '%s\\n' "$body" >&2
+exit "\${status:-1}"
 `;
-}
-
-/**
- * Kills each process group that the board's background command started with its log in the board-relative `folder`,
- * as recorded next to the log, when the record was made at or after `notBefore` and its process is still that
- * launcher: alive, leading its process group, running the board's own Python command, and started no later than the
- * record says. So a process that the app did not start, such as a viewer the user opened on a saved file, is never killed.
- */
-export async function stopBackgroundScripts(boardFolder: string, folder: string, notBefore: Date): Promise<void> {
-  if ((await verifyConfinedPath(boardFolder, folder)) === undefined) return;
-  const boardPythonCommand = path.join(await realpath(boardFolder), PYTHON_COMMAND);
-  const folderSegments = folder.split("/");
-  for (const file of await listConfinedFiles(boardFolder, folderSegments)) {
-    if (!file.endsWith(BACKGROUND_RECORD_EXTENSION)) continue;
-    const record = parseBackgroundRecord(await readConfinedTextFile(boardFolder, file.split("/"), 1024));
-    if (record === undefined || record.startedAt * 1000 < notBefore.getTime()) continue;
-    const running = readProcess(record.pid);
-    if (running === undefined || running.processGroup !== record.processGroup || !running.args.includes(boardPythonCommand)) continue;
-    // The process's start is known to the second; reject both a reused pid started later and an older process.
-    const startDeltaMs = running.startedAt - record.startedAt * 1000;
-    if (startDeltaMs > 2000 || startDeltaMs < -5000) continue;
-    const snapshot = snapshotProcessTree([record.pid], [record.pid]);
-    killSnapshot(record.pid, snapshot, true);
-  }
-}
-
-function parseBackgroundRecord(text: string | undefined): { pid: number; processGroup: number; startedAt: number } | undefined {
-  if (text === undefined) return undefined;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    return undefined;
-  }
-  const { pid, processGroup, startedAt } = (typeof parsed === "object" && parsed !== null ? parsed : {}) as Record<string, unknown>;
-  if (!Number.isInteger(pid) || (pid as number) <= 1 || processGroup !== pid || typeof startedAt !== "number") return undefined;
-  return { pid: pid as number, processGroup: processGroup as number, startedAt };
-}
-
-/** The process group, start time (ms, to the second) and command line of a process of this user; undefined when it does not run. */
-function readProcess(pid: number): { processGroup: number; startedAt: number; args: string } | undefined {
-  let row: string;
-  try {
-    row = execFileSync("ps", ["-ww", "-o", "uid=,pgid=,etime=,args=", "-p", String(pid)], { encoding: "utf8" });
-  } catch (error) {
-    // ps exits with 1 when no process has the id.
-    if ((error as { status?: number }).status === 1) return undefined;
-    throw error;
-  }
-  const match = /^\s*(\d+)\s+(\d+)\s+(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)\s+(.*)$/s.exec(row.trim());
-  if (match === null || Number(match[1]) !== process.getuid?.()) return undefined;
-  const [, , processGroup, days, hours, minutes, seconds, args] = match;
-  const elapsedSeconds = Number(days ?? 0) * 86400 + Number(hours ?? 0) * 3600 + Number(minutes) * 60 + Number(seconds);
-  return { processGroup: Number(processGroup), startedAt: Date.now() - elapsedSeconds * 1000, args: args! };
 }
 
 /** How long an aborted command waits after SIGTERM before its process group is killed with SIGKILL. */
@@ -1039,6 +931,10 @@ const ABORT_KILL_GRACE_MS = 500;
 const ABORT_PIPE_GRACE_MS = 200;
 /** How long we poll for the process group to disappear after SIGKILL so no survivor remains on return. */
 const GROUP_REAP_TIMEOUT_MS = 500;
+/** How many background scripts one run may have running or starting at once. */
+const MAX_OUTSTANDING_BACKGROUND_LAUNCHES = 16;
+/** How often the supervisor records what the background scripts of each run have started. */
+const BACKGROUND_TRACK_INTERVAL_MS = 250;
 /** Maximum stdout and stderr characters kept from a background analysis run. */
 const MAX_ANALYSIS_STDOUT_CHARS = 64 * 1024;
 const MAX_ANALYSIS_STDERR_CHARS = 16 * 1024;
@@ -1087,60 +983,85 @@ export function extractOneLineError(stderr: string, fallback: string): string {
 }
 
 interface ManagedBackgroundProcess {
+  /** The launcher: the sandboxed command that runs the script, leading a process group and a session of its own. */
   pid: number;
-  processGroup: number;
-  startedAt: number;
-  child: ChildProcess;
+  hasExited: boolean;
   killedBySupervisor: boolean;
+  /** The processes last seen under the launcher, kept after it ends, so that cleanup reaches those that outlive it or left its process group. */
+  descendants: Set<number>;
 }
 
 interface SupervisedBackgroundRun {
   key: string;
   boardFolder: string;
   runId: string;
-  requestSegments: string[];
+  /** The board-relative folder, as segments, that holds every log of this run's scripts. */
+  logFolderSegments: string[];
   seenRequests: Set<string>;
   inFlightLaunches: Set<Promise<void>>;
+  /** Launches past the limit check that have not yet registered their process or failed. */
+  startingLaunchCount: number;
   processes: Set<ManagedBackgroundProcess>;
   closed: boolean;
 }
 
 /**
  * Trusted app-owned supervisor for background Python scripts started by spec runs via `python/background`.
- * Every spawned process handle is registered strictly under its owning `runId`; cleanup terminates only
- * processes registered to that run and treats board-folder `.pid` records as purely informational.
+ * Each registered run gets a launch channel of its own outside the board folder, which only that run's agent
+ * program may write, so a request found there is that run's. Every process that a launch starts stays registered
+ * under its run, with what it started, until the run's cleanup kills them; `.pid` records in the board are informational.
  */
 export class BackgroundScriptSupervisor {
   private readonly runs = new Map<string, SupervisedBackgroundRun>();
+  private readonly dataFolder: string;
+  /** The folder that holds every registered run's launch channel. */
+  private readonly channelsFolder: string;
   private readonly getSandboxConfig: () => Promise<{ packageCacheFolder: string; pythonsFolder: string; uvPath?: string }>;
   private pollTimer: ReturnType<typeof setInterval> | undefined;
   private isPolling = false;
+  private lastTrackedAt = 0;
+  /** Set at this process's first registration, which empties the channels folder before any channel is made. */
+  private emptyingChannelsFolder: Promise<void> | undefined;
 
-  constructor(getSandboxConfig: () => Promise<{ packageCacheFolder: string; pythonsFolder: string; uvPath?: string }>) {
+  constructor(dataFolder: string, getSandboxConfig: () => Promise<{ packageCacheFolder: string; pythonsFolder: string; uvPath?: string }>) {
+    this.dataFolder = dataFolder;
+    this.channelsFolder = path.join(dataFolder, BACKGROUND_CHANNELS_FOLDER_NAME);
     this.getSandboxConfig = getSandboxConfig;
   }
 
-  /** Registers an active spec run so `python/background` launches are owned by `runId`. */
-  async registerRun(boardFolder: string, runId: string): Promise<void> {
+  /**
+   * Registers an active spec run, whose scripts write their logs in the board-relative `logFolder`, and returns its
+   * launch channel: the folder that the run's agent program must be allowed to write, and no other run.
+   */
+  async registerRun(boardFolder: string, runId: string, logFolder: string): Promise<string> {
     const realBoardFolder = await realpath(boardFolder);
-    const requestSegments = ["work", "targeted-runs", runId, BACKGROUND_SUPERVISOR_DIR];
-    await ensureConfinedFolder(realBoardFolder, requestSegments);
+    const channelsFolder = await realpath(await makeRealFolder(this.dataFolder, BACKGROUND_CHANNELS_FOLDER_NAME));
+    const channelFolder = path.join(channelsFolder, runId);
     const key = `${realBoardFolder}\0${runId}`;
-    if (this.runs.has(key)) return;
+    if (this.runs.has(key)) return channelFolder;
+    // No run outlives the app, so whatever is in the folder before this process's first channel is left from an app that ended without cleanup.
+    this.emptyingChannelsFolder ??= emptyFolder(channelsFolder).catch((error: unknown) => {
+      this.emptyingChannelsFolder = undefined;
+      throw error;
+    });
+    await this.emptyingChannelsFolder;
+    await mkdir(channelFolder, { mode: 0o700 });
     this.runs.set(key, {
       key,
       boardFolder: realBoardFolder,
       runId,
-      requestSegments,
+      logFolderSegments: logFolder.split("/"),
       seenRequests: new Set(),
       inFlightLaunches: new Set(),
+      startingLaunchCount: 0,
       processes: new Set(),
       closed: false,
     });
     this.ensurePolling();
+    return channelFolder;
   }
 
-  /** Terminates every background process owned by `runId` and removes the run from the supervisor registry. */
+  /** Refuses further launches of `runId`, removes its launch channel, and kills every process that its launches started. */
   async stopRun(boardFolder: string, runId: string): Promise<void> {
     const resolved = await realpath(boardFolder).catch(() => path.resolve(boardFolder));
     const key = `${resolved}\0${runId}`;
@@ -1152,26 +1073,8 @@ export class BackgroundScriptSupervisor {
     this.runs.delete(run.key);
     this.maybeStopPolling();
     await Promise.allSettled([...run.inFlightLaunches]);
-    const pids: number[] = [];
-    for (const proc of run.processes) {
-      proc.killedBySupervisor = true;
-      pids.push(proc.pid);
-      const snapshot = snapshotProcessTree([proc.pid], [proc.pid]);
-      killSnapshot(proc.pid, snapshot, true);
-    }
-    const deadline = Date.now() + GROUP_REAP_TIMEOUT_MS;
-    while (pids.length > 0 && Date.now() < deadline) {
-      const stillAlive = pids.some((pid) => {
-        try {
-          process.kill(pid, 0);
-          return true;
-        } catch {
-          return false;
-        }
-      });
-      if (!stillAlive) break;
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
+    await rm(path.join(this.channelsFolder, run.runId), { recursive: true, force: true });
+    await killBackgroundProcesses([...run.processes]);
     run.processes.clear();
   }
 
@@ -1199,9 +1102,13 @@ export class BackgroundScriptSupervisor {
     if (this.isPolling || this.runs.size === 0) return;
     this.isPolling = true;
     try {
+      if (Date.now() - this.lastTrackedAt >= BACKGROUND_TRACK_INTERVAL_MS) {
+        this.lastTrackedAt = Date.now();
+        await this.trackAllProcesses();
+      }
       for (const run of [...this.runs.values()]) {
         if (run.closed) continue;
-        const entries = await listConfinedDirectoryEntries(run.boardFolder, run.requestSegments).catch(() => undefined);
+        const entries = await listConfinedDirectoryEntries(this.channelsFolder, [run.runId]).catch(() => undefined);
         if (entries === undefined) continue;
         for (const entry of entries) {
           if (run.closed) break;
@@ -1218,12 +1125,53 @@ export class BackgroundScriptSupervisor {
     }
   }
 
-  private async handleRequest(run: SupervisedBackgroundRun, reqFileName: string): Promise<void> {
-    const resFileName = reqFileName.slice(0, -".req".length) + ".res";
+  /** Brings every run's record of what its launches started up to date, reading the process list once without blocking. */
+  private async trackAllProcesses(): Promise<void> {
+    if (![...this.runs.values()].some((run) => run.processes.size > 0)) return;
+    let psOutput: string;
+    try {
+      ({ stdout: psOutput } = await promisify(execFile)("ps", ["-A", "-o", choosePsFormat(process.platform)], { encoding: "utf8" }));
+    } catch (error) {
+      // Such as at the user's limit of processes; the processes seen before stay each run's.
+      console.error("The processes of the background scripts could not be listed:", error);
+      return;
+    }
+    // A run stopped while the list was read is no longer in `runs`: what it owned is its cleanup's alone.
+    for (const run of this.runs.values()) {
+      for (const proc of run.processes) trackBackgroundProcess(run, proc, !proc.hasExited, () => psOutput);
+    }
+  }
+
+  private async handleRequest(run: SupervisedBackgroundRun, requestName: string): Promise<void> {
+    const responseName = requestName.slice(0, -".req".length) + ".res";
     const respond = async (status: number, body: string) => {
-      await writeConfinedFile(run.boardFolder, run.requestSegments, resFileName, `${status}\n${body}\n`, 0o600).catch(() => {});
+      await writeConfinedFile(this.channelsFolder, [run.runId], responseName, `${status}\n${body}\n`, 0o600).catch(() => {});
     };
-    const raw = await readConfinedFileResult(run.boardFolder, [...run.requestSegments, reqFileName], 64 * 1024).catch(() => undefined);
+    if (run.processes.size + run.startingLaunchCount >= MAX_OUTSTANDING_BACKGROUND_LAUNCHES) {
+      await respond(1, `A run may have at most ${MAX_OUTSTANDING_BACKGROUND_LAUNCHES} background scripts running or starting; wait until one has ended.`);
+      return;
+    }
+    run.startingLaunchCount++;
+    let isStarting = true;
+    const endStarting = () => {
+      if (isStarting) run.startingLaunchCount--;
+      isStarting = false;
+    };
+    try {
+      await this.launchRequest(run, requestName, respond, endStarting);
+    } finally {
+      endStarting();
+    }
+  }
+
+  /** Runs what a launch request asks for, calling `endStarting` once its process is registered. */
+  private async launchRequest(
+    run: SupervisedBackgroundRun,
+    requestName: string,
+    respond: (status: number, body: string) => Promise<void>,
+    endStarting: () => void,
+  ): Promise<void> {
+    const raw = await readConfinedFileResult(this.channelsFolder, [run.runId, requestName], 64 * 1024).catch(() => undefined);
     if (raw === undefined || raw.status !== "ok") {
       await respond(1, "The background launch request could not be read.");
       return;
@@ -1236,22 +1184,22 @@ export class BackgroundScriptSupervisor {
     }
     const [logArg, ...scriptArgs] = parts as [string, ...string[]];
     const logSegments = await this.resolveConfinedLogSegments(run.boardFolder, logArg);
-    if (logSegments === undefined || logSegments.length === 0) {
-      await respond(2, `${BACKGROUND_COMMAND} refuses a log path outside the board folder: ${logArg}`);
+    if (
+      logSegments === undefined ||
+      logSegments.length !== run.logFolderSegments.length + 1 ||
+      run.logFolderSegments.some((segment, index) => logSegments[index] !== segment)
+    ) {
+      await respond(2, `${BACKGROUND_COMMAND} takes a log file in this run's folder ${run.logFolderSegments.join("/")}/, not ${logArg}.`);
       return;
     }
-    const logParentSegments = logSegments.slice(0, -1);
     const logFileName = logSegments.at(-1)!;
     const exitFileName = `${logFileName}.exit`;
-    let logHandle: Awaited<ReturnType<typeof open>> | undefined;
+    let logHandle: FileHandle | undefined;
     try {
-      await ensureConfinedFolder(run.boardFolder, logParentSegments);
-      await removeConfinedTree(run.boardFolder, [...logParentSegments, exitFileName]).catch(() => {});
-      const logPath = await writeConfinedFile(run.boardFolder, logParentSegments, logFileName, "", 0o644);
-      logHandle = await open(logPath, constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-      const logStat = await logHandle.stat();
-      if (!logStat.isFile() || logStat.nlink !== 1) {
-        await respond(2, `${BACKGROUND_COMMAND} refuses a non-regular log path: ${logArg}`);
+      await removeConfinedTree(run.boardFolder, [...run.logFolderSegments, exitFileName]).catch(() => {});
+      logHandle = await openBackgroundLog(run.boardFolder, logSegments);
+      if (logHandle === undefined) {
+        await respond(2, `${BACKGROUND_COMMAND} refuses a log that is not a regular file in this run's folder: ${logArg}`);
         return;
       }
       const pythonCmdPath = await verifyConfinedPath(run.boardFolder, PYTHON_COMMAND, [PYTHON_FOLDER]);
@@ -1275,42 +1223,37 @@ export class BackgroundScriptSupervisor {
       const child = spawn(cmd.command, cmd.args, {
         cwd: run.boardFolder,
         detached: true,
+        env: sanitizePythonCommandEnv(process.env),
         stdio: ["ignore", logHandle.fd, logHandle.fd],
       });
+      // Listened to before any await, so that a failed start is never an unhandled error.
+      const started = new Promise<boolean>((resolve) => {
+        child.once("spawn", () => resolve(true));
+        child.on("error", () => resolve(false));
+      });
+      if (child.pid !== undefined) {
+        const managed: ManagedBackgroundProcess = { pid: child.pid, hasExited: false, killedBySupervisor: false, descendants: new Set() };
+        run.processes.add(managed);
+        endStarting();
+        child.once("exit", (code, signal) => {
+          managed.hasExited = true;
+          // At its exit, its process group cannot have been reused yet, so what is left in it is still its own.
+          trackBackgroundProcess(run, managed, true);
+          if (managed.killedBySupervisor || run.closed) return;
+          const status = code ?? (signal !== null ? 128 : 1);
+          void writeConfinedFile(run.boardFolder, run.logFolderSegments, exitFileName, `${status}\n`).catch(() => {});
+        });
+      }
+      child.unref();
       await logHandle.close();
       logHandle = undefined;
-      if (child.pid === undefined) {
+      if (!(await started) || child.pid === undefined) {
         await respond(1, "Could not start the background script.");
         return;
       }
-      const managed: ManagedBackgroundProcess = {
-        pid: child.pid,
-        processGroup: child.pid,
-        startedAt,
-        child,
-        killedBySupervisor: false,
-      };
-      if (run.closed) {
-        managed.killedBySupervisor = true;
-        const snapshot = snapshotProcessTree([managed.pid], [managed.pid]);
-        killSnapshot(managed.pid, snapshot, true);
-        await respond(1, "The run ended before the background script could be registered.");
-        return;
-      }
-      run.processes.add(managed);
-      child.unref();
-      child.once("exit", (code, signal) => {
-        run.processes.delete(managed);
-        if (managed.killedBySupervisor || run.closed) return;
-        const status = code ?? (signal !== null ? 128 : 1);
-        void writeConfinedFile(run.boardFolder, logParentSegments, exitFileName, `${status}\n`).catch(() => {});
-      });
-      child.once("error", () => {
-        run.processes.delete(managed);
-      });
       // Informational record only: cleanup never reads `.pid` files from the board folder.
-      const record = { pid: managed.pid, processGroup: managed.processGroup, startedAt: managed.startedAt, runId: run.runId };
-      await writeConfinedFile(run.boardFolder, logParentSegments, `${logFileName}${BACKGROUND_RECORD_EXTENSION}`, JSON.stringify(record)).catch(() => {});
+      const record = { pid: child.pid, processGroup: child.pid, startedAt, runId: run.runId };
+      await writeConfinedFile(run.boardFolder, run.logFolderSegments, `${logFileName}${BACKGROUND_RECORD_EXTENSION}`, JSON.stringify(record)).catch(() => {});
       await respond(0, `Started in the background: its output goes to ${logArg}, and its exit code to ${logArg}.exit once it ends.`);
     } catch (error) {
       await respond(1, error instanceof Error ? error.message : String(error));
@@ -1338,6 +1281,80 @@ export class BackgroundScriptSupervisor {
   }
 }
 
+/** Removes everything in `folder`, removing links themselves and never what they point to. */
+async function emptyFolder(folder: string): Promise<void> {
+  await Promise.all((await readdir(folder)).map((name) => rm(path.join(folder, name), { recursive: true, force: true })));
+}
+
+/**
+ * Updates what runs under a launcher, from the launcher's process group and session when `walkLauncherGroup` and from
+ * the processes seen before; a launcher that has ended and left nothing running is no longer the run's.
+ */
+function trackBackgroundProcess(
+  run: SupervisedBackgroundRun,
+  proc: ManagedBackgroundProcess,
+  walkLauncherGroup: boolean,
+  readPsOutput?: (format: string) => string,
+): void {
+  const roots = [...(walkLauncherGroup ? [proc.pid] : []), ...[...proc.descendants].filter(isProcessAlive)];
+  if (roots.length === 0) {
+    proc.descendants.clear();
+  } else {
+    let snapshot: ProcessTreeSnapshot;
+    try {
+      snapshot = snapshotProcessTree(roots, [], readPsOutput === undefined ? {} : { readPsOutput });
+    } catch (error) {
+      // Such as at the user's limit of processes; the processes seen before stay the run's.
+      console.error(`The processes of a background script of run ${run.runId} could not be listed:`, error);
+      return;
+    }
+    proc.descendants = new Set(snapshot.pids.filter((pid) => pid !== proc.pid && isProcessAlive(pid)));
+  }
+  if (proc.hasExited && proc.descendants.size === 0) run.processes.delete(proc);
+}
+
+/** Kills the launchers that still run and every process seen under them, with what they started meanwhile, and waits until they are gone. */
+async function killBackgroundProcesses(processes: readonly ManagedBackgroundProcess[]): Promise<void> {
+  for (const proc of processes) proc.killedBySupervisor = true;
+  const launchers = processes.filter((proc) => !proc.hasExited).map((proc) => proc.pid);
+  let known = [...launchers, ...processes.flatMap((proc) => [...proc.descendants].filter(isProcessAlive))];
+  if (known.length === 0) return;
+  // A second pass catches what a process started while the first one went out.
+  for (const sessionIds of [launchers, []]) {
+    const snapshot = snapshotProcessTree(known, sessionIds);
+    // No root process is spared: every process and process group in the snapshot is the run's.
+    killSnapshot(0, snapshot, false);
+    known = [...new Set([...known, ...snapshot.pids])];
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  }
+  const deadline = Date.now() + GROUP_REAP_TIMEOUT_MS;
+  while (known.some(isProcessAlive) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+}
+
+/**
+ * Creates the empty log in its folder of the board and opens it for appending without following a link at its own
+ * name. The handle is returned only when it is still that file: a regular file with one link, with the device and inode
+ * of the file that the confined walk finds at the log's place, so a folder on the way that was swapped for a link
+ * cannot send the script's output outside the board. Undefined when it is not.
+ */
+async function openBackgroundLog(boardFolder: string, logSegments: readonly string[]): Promise<FileHandle | undefined> {
+  const logPath = await writeConfinedFile(boardFolder, logSegments.slice(0, -1), logSegments.at(-1)!, "", 0o644);
+  // Without O_CREAT or O_TRUNC, so that opening a file elsewhere changes nothing.
+  const handle = await open(logPath, constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK | constants.O_NOCTTY);
+  try {
+    const opened = await handle.stat({ bigint: true });
+    const placed = await statConfinedPath(boardFolder, logSegments);
+    if (opened.isFile() && opened.nlink === 1n && placed?.kind === "file" && placed.dev === String(opened.dev) && placed.ino === String(opened.ino)) {
+      return handle;
+    }
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
+  await handle.close();
+  return undefined;
+}
+
 /**
  * Coordinates uv discovery/download, shared Python installation, per-board Python environment mutations,
  * and sandboxed background analysis execution so board runs and concurrent background analyses never
@@ -1363,16 +1380,16 @@ export class BoardPythonManager {
     this.uvSetup = uvSetup;
     this.packageCacheFolder = path.join(uvSetup.dataFolder, PACKAGE_CACHE_FOLDER_NAME);
     this.pythonsFolder = path.join(uvSetup.dataFolder, PYTHONS_FOLDER_NAME);
-    this.backgroundSupervisor = new BackgroundScriptSupervisor(async () => ({
+    this.backgroundSupervisor = new BackgroundScriptSupervisor(uvSetup.dataFolder, async () => ({
       packageCacheFolder: await realpath(this.packageCacheFolder).catch(() => this.packageCacheFolder),
       pythonsFolder: await realpath(this.pythonsFolder).catch(() => this.pythonsFolder),
       ...(this.lastUvPath === undefined ? {} : { uvPath: this.lastUvPath }),
     }));
   }
 
-  /** Registers an active spec run with the app's background script supervisor. */
-  async registerBackgroundRun(boardFolder: string, runId: string): Promise<void> {
-    await this.backgroundSupervisor.registerRun(boardFolder, runId);
+  /** Registers an active spec run, whose scripts log to the board-relative `logFolder`, and returns the launch channel that only this run may write. */
+  registerBackgroundRun(boardFolder: string, runId: string, logFolder: string): Promise<string> {
+    return this.backgroundSupervisor.registerRun(boardFolder, runId, logFolder);
   }
 
   /** Terminates all background scripts owned by `runId` from the app's private supervisor registry. */
