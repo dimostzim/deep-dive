@@ -1336,6 +1336,16 @@ export class RunController {
   }
 
   /**
+   * Has the interest profile learn a statement the user made outside any run, such as an answer to a question card, at
+   * line `lineNumber` of the log: an interest profile update starts once no run is going on the board, or, on a board on
+   * which no run has finished, the next board run learns it.
+   */
+  async learnStatement(boardId: string, boardFolder: string, lineNumber: number): Promise<void> {
+    this.interestProfileDueLines.set(boardId, Math.max(this.interestProfileDueLines.get(boardId) ?? 0, lineNumber));
+    await this.updateInterestProfileWhenDue(boardId, boardFolder);
+  }
+
+  /**
    * Saves the user's edit of the interest profile or the findings note, refused while a board run is going, since
    * only board runs rewrite the findings note and a board run rewrites both. A save of the interest profile stops the
    * interest profile update going on the board and starts none until the edit is written; the lines that update or a

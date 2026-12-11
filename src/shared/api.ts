@@ -2,6 +2,7 @@
 
 import type { AgentModel, ModelChoice } from "../agent-programs/agent-program.ts";
 import type { MemoryFileKind } from "./board-memory.ts";
+import type { QuestionOption } from "./card-record.ts";
 
 export type Theme = "dark" | "light";
 
@@ -125,6 +126,14 @@ export type SuggestionCardInfo =
   | { kind: "paper"; link: string; addedSources?: string[] }
   | { kind: "analysis"; analysis: AnalysisState };
 
+/** What the window needs to ask a question card's question: the question and its options, the recommended one marked. */
+export interface QuestionCardInfo {
+  /** The question, as the card record's "question" holds it. */
+  text: string;
+  options: QuestionOption[];
+  recommendedAnswer: string;
+}
+
 export interface CardView {
   id: string;
   width: CardWidth;
@@ -143,6 +152,8 @@ export interface CardView {
   isRemaking?: boolean;
   /** Present only for a suggestion card. */
   suggestion?: SuggestionCardInfo;
+  /** Present only for a question card. */
+  question?: QuestionCardInfo;
 }
 
 /** Whether an added external resource was downloaded as a PDF or saved as a Markdown web snapshot. */
@@ -271,6 +282,11 @@ export interface SendToEndRequest {
   reason?: string;
 }
 
+/** The user's answer to a question card: one of its options or a line the user typed. */
+export interface AnswerQuestionRequest {
+  answer: string;
+}
+
 export interface RemakeCardRequest {
   feedback: string;
 }
@@ -285,7 +301,10 @@ export interface PromptRequest {
   cardId?: string;
 }
 
-/** One asked question recorded in the board's interaction log, paired with any currently shown cards it produced. */
+/**
+ * One asked question recorded in the board's interaction log, paired with any currently shown cards it produced: a
+ * prompt the user sent, or a question card the user answered, with its question as the text.
+ */
 export interface PromptHistoryItem {
   id: string;
   text: string;
@@ -294,6 +313,16 @@ export interface PromptHistoryItem {
   cardId?: string;
   /** Currently shown card ids produced by this prompt. */
   outputCardIds: string[];
+  /** Present only for an answered question card. */
+  answeredQuestion?: AnsweredQuestion;
+}
+
+/** A question card the user answered, with the latest answer, which the user can change. */
+export interface AnsweredQuestion {
+  cardId: string;
+  answer: string;
+  /** Undefined when the card record no longer holds the options; the user can then still type an answer. */
+  question?: QuestionCardInfo;
 }
 
 /** The user's edit of the interest profile or the findings note: new text, or going back to the version with this number. */

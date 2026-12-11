@@ -26,6 +26,7 @@ import {
   type MemoryVersion,
   type MemoryVersionCause,
   type PromptHistoryItem,
+  type QuestionCardInfo,
   type QueuedJobReport,
   type RunReport,
   type SuggestionCardInfo,
@@ -115,6 +116,8 @@ const MAX_CARD_RECORD_BYTES = 4 * 1024 * 1024;
 const MAX_INTERACTION_LOG_BYTES = 16 * 1024 * 1024;
 /** Maximum number of recent asked questions returned in `BoardReport.promptHistory`. */
 const MAX_PROMPT_HISTORY_ITEMS = 100;
+/** Question cards open on a board at a time, shown and neither answered nor declined; the app shows no more. */
+export const MAX_OPEN_QUESTION_CARDS = 2;
 /** User cards may embed a 20 MiB image as base64 (~27 MiB HTML); 32 MiB accommodates it while bounding OOM risk. */
 const MAX_CARD_HTML_BYTES = 32 * 1024 * 1024;
 const MAX_RUN_LOG_BYTES = 32 * 1024 * 1024;
@@ -256,6 +259,15 @@ interface PromptInteraction {
   action: "prompt";
   text: string;
   cardId?: string;
+}
+
+/** A line of the log of interactions holding the user's answer to a question card, in the user's own words, with the card's question. */
+interface AnswerQuestionInteraction {
+  time: string;
+  action: "answer-question";
+  cardId: string;
+  question: string;
+  answer: string;
 }
 
 /** A line of the log of interactions recording that a background analysis finished and its result is ready for a computed card. */
@@ -619,7 +631,8 @@ export function countInterestProfileLines(lastFinishedRun: BoardAtRunStart | und
 /**
  * Counts the user's statements in the 0-based slice `[afterLine, upToLine)` of the log, all of them and those after
  * the user's last edit of the file of the board's memory in that slice. A statement is a line in the user's own
- * words: a prompt, remake feedback, a web search query, or the reason of a thumbs down or of a send to end.
+ * words: a prompt, an answer to a question card, remake feedback, a web search query, or the reason of a thumbs down
+ * or of a send to end.
  */
 export async function countUserStatements(
   boardFolder: string,
@@ -641,13 +654,15 @@ function isUserStatement(interaction: unknown): boolean {
   const words =
     interaction.action === "prompt"
       ? interaction.text
-      : interaction.action === "remake-card"
-        ? interaction.feedback
-        : interaction.action === "web-search"
-          ? interaction.query
-          : interaction.action === "thumbs-down" || interaction.action === "send-to-end"
-            ? interaction.reason
-            : undefined;
+      : interaction.action === "answer-question"
+        ? interaction.answer
+        : interaction.action === "remake-card"
+          ? interaction.feedback
+          : interaction.action === "web-search"
+            ? interaction.query
+            : interaction.action === "thumbs-down" || interaction.action === "send-to-end"
+              ? interaction.reason
+              : undefined;
   return typeof words === "string" && words.trim() !== "";
 }
 
@@ -883,6 +898,27 @@ export async function readPrompts(boardFolder: string, afterLine = 0, upToLine?:
     );
 }
 
+/** Returns every answer to a question card in the 0-based slice `[afterLine, upToLine)` of the board's log of interactions, oldest first. */
+export async function readQuestionAnswers(
+  boardFolder: string,
+  afterLine = 0,
+  upToLine?: number,
+  appDataFolder?: string,
+): Promise<{ cardId: string; question: string; answer: string }[]> {
+  return splitLogLines(await readInteractionLog(boardFolder, appDataFolder))
+    .slice(afterLine, upToLine)
+    .map(parseJson)
+    .flatMap((interaction) =>
+      isJsonObject(interaction) &&
+      interaction.action === "answer-question" &&
+      typeof interaction.cardId === "string" &&
+      typeof interaction.question === "string" &&
+      typeof interaction.answer === "string"
+        ? [{ cardId: interaction.cardId, question: interaction.question, answer: interaction.answer }]
+        : [],
+    );
+}
+
 /**
  * Returns every valid "analysis-finished" record in the board's log of interactions in the 0-based slice
  * `[afterLine, upToLine)` (matching the run instruction's range). Entries with invalid card ids or
@@ -996,14 +1032,15 @@ async function readDurableAnalysisStatesFromScan(
   return states;
 }
 
+/** The prompts and the answered question cards, newest first, at most MAX_PROMPT_HISTORY_ITEMS of them. */
 function buildPromptHistory(
   recentPrompts: readonly ScannedPromptRecord[],
-  targetedOutcomes: TargetedOutcomes,
+  answeredQuestions: readonly AnsweredQuestionRecord[],
+  targetedOutcomes: TargetedOutcomes | undefined,
   shownCardIds: ReadonlySet<string>,
 ): PromptHistoryItem[] {
-  if (recentPrompts.length === 0) return [];
   const outputsByLine = new Map<number, string[]>();
-  for (const outcome of Object.values(targetedOutcomes.prompts)) {
+  for (const outcome of Object.values(targetedOutcomes?.prompts ?? {})) {
     const shownOutputs = outcome.outputCardIds.filter((cardId) => shownCardIds.has(cardId));
     if (shownOutputs.length === 0) continue;
     const existing = outputsByLine.get(outcome.lineNumber);
@@ -1015,18 +1052,32 @@ function buildPromptHistory(
       }
     }
   }
-  const items: PromptHistoryItem[] = [];
-  for (let index = recentPrompts.length - 1; index >= 0; index--) {
-    const prompt = recentPrompts[index]!;
-    items.push({
-      id: `prompt:${prompt.lineNumber}`,
-      text: prompt.text,
-      time: prompt.time,
-      ...(prompt.cardId === undefined ? {} : { cardId: prompt.cardId }),
-      outputCardIds: outputsByLine.get(prompt.lineNumber) ?? [],
-    });
-  }
-  return items;
+  const items: { lineNumber: number; item: PromptHistoryItem }[] = [
+    ...recentPrompts.map((prompt) => ({
+      lineNumber: prompt.lineNumber,
+      item: {
+        id: `prompt:${prompt.lineNumber}`,
+        text: prompt.text,
+        time: prompt.time,
+        ...(prompt.cardId === undefined ? {} : { cardId: prompt.cardId }),
+        outputCardIds: outputsByLine.get(prompt.lineNumber) ?? [],
+      },
+    })),
+    ...answeredQuestions.map(({ lineNumber, time, cardId, questionText, answer, question }) => ({
+      lineNumber,
+      item: {
+        id: `question:${cardId}`,
+        text: questionText,
+        time,
+        outputCardIds: [],
+        answeredQuestion: { cardId, answer, ...(question === undefined ? {} : { question }) },
+      },
+    })),
+  ];
+  return items
+    .sort((a, b) => b.lineNumber - a.lineNumber)
+    .slice(0, MAX_PROMPT_HISTORY_ITEMS)
+    .map(({ item }) => item);
 }
 
 /** Reads the card ids currently listed in `removed-cards.json`. */
@@ -1830,6 +1881,41 @@ export class BoardStore {
       result = { lineNumber, ...(title === undefined ? {} : { title }) };
     });
     return result;
+  }
+
+  /**
+   * Writes the user's answer to a question card to the board's log of interactions, with the card's question, and takes
+   * the card off the board by adding it to the list of removed cards. The card is an open question card, or one the user
+   * answered before, whose answer this one replaces. Returns the 1-based line number of the answer.
+   */
+  async recordAnswer(boardId: string, cardId: string, answer: string): Promise<number> {
+    const trimmedAnswer = answer.trim();
+    if (trimmedAnswer === "") throw new InvalidBoardRequest("An answer needs text.");
+    await this.boardFolder(boardId);
+    let lineNumber = 0;
+    await this.recordInOrder(async () => {
+      const boardFolder = await this.boardFolder(boardId);
+      const openQuestion = (await readShownCards(boardFolder, new Map(), new Set(), new Set(), this.appDataFolder)).cards.find(
+        (card) => card.id === cardId,
+      )?.question;
+      const questionText =
+        openQuestion?.text ??
+        (await scanInteractionLogFile(await resolveInteractionLogPath(boardFolder, this.appDataFolder), boardFolder)).latestAnswers.get(cardId)
+          ?.questionText;
+      if (questionText === undefined) throw new BoardNotFound(`No question card "${cardId}" is open or answered on board "${boardId}".`);
+      const interaction: AnswerQuestionInteraction = {
+        time: new Date().toISOString(),
+        action: "answer-question",
+        cardId,
+        question: questionText,
+        answer: trimmedAnswer,
+      };
+      lineNumber = await appendInteractionAndState(boardFolder, interaction, this.appDataFolder);
+      if (openQuestion !== undefined) {
+        await writeRemovedCards(boardFolder, [...(await readRemovedCards(boardFolder, this.appDataFolder)), cardId], this.appDataFolder);
+      }
+    });
+    return lineNumber;
   }
 
   /**
@@ -2653,12 +2739,14 @@ async function readShownCards(
   const normalIds = [...order, ...cardIds].filter((cardId) => cardIdSet.has(cardId) && !pinnedSet.has(cardId) && !demotedSet.has(cardId));
   const orderedIds = new Set([...pinnedCardIds.filter((cardId) => cardIdSet.has(cardId)), ...normalIds, ...activeDemotedIds]);
 
-  const shownEntries: { cardId: string; card: ShownCard }[] = [];
+  const checkedEntries: { cardId: string; card: ShownCard }[] = [];
   for (const cardId of orderedIds) {
     if (migratedCardIds.has(cardId)) continue;
     const card = await readShownCard(boardFolder, cardId, removedCardIds, context, userCardHashes);
-    if (card !== undefined) shownEntries.push({ cardId, card });
+    if (card !== undefined) checkedEntries.push({ cardId, card });
   }
+  const waitingQuestionCardIds = findWaitingQuestionCardIds(checkedEntries, cardsBeforeLastRun);
+  const shownEntries = checkedEntries.filter(({ cardId }) => !waitingQuestionCardIds.has(cardId));
   const shownCardIds = new Set(shownEntries.map((entry) => entry.cardId));
   const logPath = await resolveInteractionLogPath(boardFolder, appDataFolder);
   const scanned = await scanInteractionLogFile(logPath, boardFolder, shownCardIds);
@@ -2666,6 +2754,7 @@ async function readShownCards(
     scanned.latestFinishedByCard.size > 0 || scanned.recentPrompts.length > 0
       ? await readTargetedOutcomes(boardFolder, appDataFolder)
       : undefined;
+  const answeredQuestions = await readAnsweredQuestions(boardFolder, scanned.latestAnswers);
   const durableStates = await readDurableAnalysisStatesFromScan(
     boardFolder,
     scanned,
@@ -2677,10 +2766,7 @@ async function readShownCards(
   const hasStaleSuggestionSources =
     hasVerifiedSourcesDir &&
     Object.values(suggestionSources).some((names) => names.some((name) => !context.sourceNames.has(name.normalize("NFC"))));
-  const promptHistory =
-    scanned.recentPrompts.length > 0 && targetedOutcomes !== undefined
-      ? buildPromptHistory(scanned.recentPrompts, targetedOutcomes, shownCardIds)
-      : [];
+  const promptHistory = buildPromptHistory(scanned.recentPrompts, answeredQuestions, targetedOutcomes, shownCardIds);
   const remakingCardIds = activeTargetedRemakeCardIds;
 
   const cards: CardView[] = [];
@@ -2712,9 +2798,50 @@ async function readShownCards(
       ...(isDemoted ? { isDemoted: true, demotedOrder: demotedOrder++ } : {}),
       ...(remakingCardIds.has(cardId) ? { isRemaking: true } : {}),
       ...(suggestion === undefined ? {} : { suggestion }),
+      ...(card.record.kind === "question" ? { question: readQuestionCardInfo(card.record)! } : {}),
     });
   }
   return { cards, titles, hasStaleSuggestionSources, promptHistory };
+}
+
+/**
+ * The question cards beyond the first MAX_OPEN_QUESTION_CARDS, which wait, not shown, until the user answers or declines
+ * an open one. The question cards shown when the last run started come first, so a new one never hides one the user saw.
+ */
+function findWaitingQuestionCardIds(
+  entries: readonly { cardId: string; card: ShownCard }[],
+  cardsBeforeLastRun: readonly string[] | undefined,
+): Set<string> {
+  const questionCardIds = entries.filter(({ card }) => card.record.kind === "question").map(({ cardId }) => cardId);
+  const seenCardIds = questionCardIds.filter((cardId) => cardsBeforeLastRun?.includes(cardId));
+  const rankedCardIds = [...seenCardIds, ...questionCardIds.filter((cardId) => !seenCardIds.includes(cardId))];
+  return new Set(rankedCardIds.slice(MAX_OPEN_QUESTION_CARDS));
+}
+
+/** The question and options of a question card's record; undefined when the record is not a question card's or lacks them. */
+function readQuestionCardInfo(record: Record<string, unknown>): QuestionCardInfo | undefined {
+  const { kind, question, options, recommendedAnswer } = readCardRecordFields(record);
+  return kind === "question" && question !== undefined && options !== undefined && recommendedAnswer !== undefined
+    ? { text: question, options, recommendedAnswer }
+    : undefined;
+}
+
+/** A question card the user answered, as the last answer to it in the log gives it, with its options from its card record. */
+interface AnsweredQuestionRecord extends ScannedAnswerRecord {
+  cardId: string;
+  question: QuestionCardInfo | undefined;
+}
+
+/** Reads the options of the answered question cards from their card records, which stay in the cards folder. */
+async function readAnsweredQuestions(boardFolder: string, latestAnswers: ReadonlyMap<string, ScannedAnswerRecord>): Promise<AnsweredQuestionRecord[]> {
+  const newestAnswers = [...latestAnswers].sort(([, a], [, b]) => b.lineNumber - a.lineNumber).slice(0, MAX_PROMPT_HISTORY_ITEMS);
+  return Promise.all(
+    newestAnswers.map(async ([cardId, answer]) => {
+      const recordText = await readConfinedTextFile(boardFolder, [CARDS_FOLDER, cardId + CARD_RECORD_EXTENSION], MAX_CARD_RECORD_BYTES);
+      const record = recordText === undefined ? undefined : parseJson(recordText);
+      return { ...answer, cardId, question: isJsonObject(record) ? readQuestionCardInfo(record) : undefined };
+    }),
+  );
 }
 
 export function buildActiveProcesses(
@@ -3687,6 +3814,7 @@ function applyInteractionToDerivedState(
     | RemakeCardInteraction
     | WebSearchInteraction
     | PromptInteraction
+    | AnswerQuestionInteraction
     | AnalysisFinishedInteraction
     | SpecInteraction
     | MemoryEditInteraction,
@@ -3737,6 +3865,7 @@ async function appendInteractionAndState(
     | RemakeCardInteraction
     | WebSearchInteraction
     | PromptInteraction
+    | AnswerQuestionInteraction
     | AnalysisFinishedInteraction
     | SpecInteraction
     | MemoryEditInteraction,
@@ -4212,17 +4341,29 @@ interface ScannedPromptRecord {
   cardId?: string;
 }
 
+/** The last answer to one question card in the log of interactions. */
+interface ScannedAnswerRecord {
+  lineNumber: number;
+  time: string;
+  /** The question as the user saw it when answering. */
+  questionText: string;
+  answer: string;
+}
+
 interface ScannedInteractionLog {
   pinnedCardIds: string[];
   thumbsUpCardIds: Set<string>;
   lineCount: number;
   latestFinishedByCard: Map<string, FinishedAnalysisRecord>;
   recentPrompts: ScannedPromptRecord[];
+  /** The last answer to each answered question card, by card id. */
+  latestAnswers: Map<string, ScannedAnswerRecord>;
 }
 
 /**
  * Streams `interaction-log.jsonl` line-by-line (no 16 MiB string cap) to derive pins, thumbs-up, line count,
- * latest `analysis-finished` records for shown cards, and the last `MAX_PROMPT_HISTORY_ITEMS` prompt entries.
+ * latest `analysis-finished` records for shown cards, the last `MAX_PROMPT_HISTORY_ITEMS` prompt entries, and the last
+ * answer to each question card.
  */
 async function scanInteractionLogFile(
   filePath: string | undefined,
@@ -4233,16 +4374,17 @@ async function scanInteractionLogFile(
   const thumbsUpCardIds = new Set<string>();
   const latestFinishedByCard = new Map<string, FinishedAnalysisRecord>();
   const recentPrompts: ScannedPromptRecord[] = [];
+  const latestAnswers = new Map<string, ScannedAnswerRecord>();
   let lineCount = 0;
   if (filePath === undefined) {
-    return { pinnedCardIds, thumbsUpCardIds, lineCount, latestFinishedByCard, recentPrompts };
+    return { pinnedCardIds, thumbsUpCardIds, lineCount, latestFinishedByCard, recentPrompts, latestAnswers };
   }
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
     handle = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const stats = await handle.stat();
     if (!stats.isFile() || stats.nlink !== 1) {
-      return { pinnedCardIds, thumbsUpCardIds, lineCount, latestFinishedByCard, recentPrompts };
+      return { pinnedCardIds, thumbsUpCardIds, lineCount, latestFinishedByCard, recentPrompts, latestAnswers };
     }
     const stream = createReadStream("", { fd: handle.fd, autoClose: false, encoding: "utf8" });
     const rl = createInterface({ input: stream, crlfDelay: Infinity });
@@ -4268,6 +4410,21 @@ async function scanInteractionLogFile(
             ...(cardId === undefined ? {} : { cardId }),
           });
         }
+        continue;
+      }
+      if (
+        interaction.action === "answer-question" &&
+        typeof interaction.cardId === "string" &&
+        isValidCardId(interaction.cardId) &&
+        typeof interaction.question === "string" &&
+        typeof interaction.answer === "string"
+      ) {
+        latestAnswers.set(interaction.cardId, {
+          lineNumber: lineCount,
+          time: typeof interaction.time === "string" ? interaction.time : "",
+          questionText: interaction.question,
+          answer: interaction.answer,
+        });
         continue;
       }
       if (typeof interaction.cardId === "string" && isValidCardId(interaction.cardId)) {
@@ -4306,7 +4463,7 @@ async function scanInteractionLogFile(
   } finally {
     await handle?.close().catch(() => {});
   }
-  return { pinnedCardIds, thumbsUpCardIds, lineCount, latestFinishedByCard, recentPrompts };
+  return { pinnedCardIds, thumbsUpCardIds, lineCount, latestFinishedByCard, recentPrompts, latestAnswers };
 }
 
 /**

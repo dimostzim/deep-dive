@@ -418,7 +418,7 @@ describe("card-checker hardening for user cards and computed/agent cards", () =>
       widthText: "1",
       title: "Valid",
       figureStyleProblem: undefined,
-      directionCardChecked: true,
+      textCardChecked: true,
     });
     assert.equal(await findCardProblem(makeContext(), validCheck, computedRecord, "valid-computed"), undefined);
 
@@ -508,6 +508,52 @@ describe("card-checker hardening for user cards and computed/agent cards", () =>
     }
   });
 
+  test("accepts a text-only question card about a card on the board with 2 to 4 options and a recommended one and no follow-up question, and rejects bad records and HTML", async () => {
+    const questionRecord: Record<string, unknown> = {
+      kind: "question",
+      agentProgram: "Claude Code",
+      model: "claude",
+      date: "2026-12-11",
+      question: "Lag phase or exponential phase next?",
+      options: [
+        { answer: "Lag phase", effect: "Queue the bootstrap lag-phase spec." },
+        { answer: "Exponential phase", effect: "Fit growth rates per replicate." },
+      ],
+      recommendedAnswer: "Lag phase",
+      restsOn: ["card-a"],
+    };
+    const context = makeContext({ cardIds: ["card-a", "question"] });
+    const questionHtml = (body: string, head = "") =>
+      `<!doctype html><html><head><meta name="card-width" content="2"><style>${CARD_STYLE}</style>${head}</head><body>${body}</body></html>`;
+    const validBody = "<h1>Lag phase or exponential phase next?</h1><p>Card A shows strain C last; the answer decides the next analysis.</p>";
+    assert.equal(await findCardProblem(context, inspectCardHtml(questionHtml(validBody)), questionRecord, "question"), undefined);
+    const fourOptions = ["A", "B", "C", "D"].map((answer) => ({ answer, effect: `Do ${answer}.` }));
+    assert.equal(
+      await findCardProblem(context, inspectCardHtml(questionHtml(validBody)), { ...questionRecord, options: fourOptions, recommendedAnswer: "D" }, "question"),
+      undefined,
+    );
+
+    const option = (answer: string) => ({ answer, effect: "Something." });
+    const rejected: [string, string, Record<string, unknown>, RegExp][] = [
+      ["one option", questionHtml(validBody), { ...questionRecord, options: [option("Lag phase")] }, /needs options as a list of 2 to 4 options/],
+      ["five options", questionHtml(validBody), { ...questionRecord, options: ["A", "B", "C", "D", "E"].map(option) }, /needs options/],
+      ["the same answer twice", questionHtml(validBody), { ...questionRecord, options: [option("Lag phase"), option("Lag phase ")] }, /needs options/],
+      ["an option without an effect", questionHtml(validBody), { ...questionRecord, options: [{ answer: "Lag phase" }, option("Other")] }, /needs options/],
+      ["a recommendation that is no option", questionHtml(validBody), { ...questionRecord, recommendedAnswer: "Stationary phase" }, /recommends "Stationary phase", which is not the answer of one of its options/],
+      ["no question", questionHtml(validBody), { ...questionRecord, question: "" }, /needs question as a text/],
+      ["no card", questionHtml(validBody), { ...questionRecord, restsOn: [] }, /needs restsOn/],
+      ["only itself", questionHtml(validBody), { ...questionRecord, restsOn: ["question"] }, /rests on no card other than itself/],
+      ["a card not on the board", questionHtml(validBody), { ...questionRecord, restsOn: ["gone"] }, /not on the board: gone/],
+      ["no text", questionHtml("<div></div>"), questionRecord, /question card with no text/],
+      ["a form field", questionHtml(`${validBody}<input type="text">`), questionRecord, /question card with disallowed <input>/],
+      ["a button", questionHtml(`${validBody}<button>Lag phase</button>`), questionRecord, /question card with disallowed <button>/],
+      ["a script", questionHtml(validBody, "<script>alert(1)</script>"), questionRecord, /question card with disallowed <script>/],
+    ];
+    for (const [label, html, record, problem] of rejected) {
+      assert.match((await findCardProblem(context, inspectCardHtml(html), record, "question")) ?? "", problem, label);
+    }
+  });
+
   test("hides a direction card whose HTML was not inspected or that counts itself among the cards it rests on", async () => {
     const directionRecord: Record<string, unknown> = {
       kind: "direction",
@@ -520,7 +566,7 @@ describe("card-checker hardening for user cards and computed/agent cards", () =>
     const context = makeContext({ cardIds: ["card-a", "card-b", "direction"] });
     // What the board store keeps when inspecting the card file throws: no lead picture, no width, and no direction check.
     const uninspected = { leadPicture: undefined, widthText: undefined, figureStyleProblem: "its HTML could not be inspected safely (boom)" };
-    assert.match((await findCardProblem(context, uninspected, directionRecord, "direction")) ?? "", /has not passed the direction-card HTML checks/);
+    assert.match((await findCardProblem(context, uninspected, directionRecord, "direction")) ?? "", /has not passed the text-card HTML checks/);
     const inspectionThrew = describeUninspectedHtml(new RangeError("Maximum call stack size exceeded"));
     assert.match((await findCardProblem(context, inspectionThrew, directionRecord, "direction")) ?? "", /could not be inspected safely \(Maximum call stack/);
 

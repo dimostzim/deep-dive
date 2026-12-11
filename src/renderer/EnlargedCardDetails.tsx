@@ -21,6 +21,9 @@ const FIELD_LABELS: Record<CardRecordField, string> = {
   packageVersions: "Package versions",
   originalFigure: "Original figure",
   restsOn: "Rests on",
+  question: "Question",
+  options: "Options",
+  recommendedAnswer: "Recommended answer",
   reasoning: "Reasoning",
   reason: "Reason",
   link: "Link",
@@ -32,8 +35,8 @@ const FIELD_LABELS: Record<CardRecordField, string> = {
 /**
  * What the enlarged card shows below the card: the caption of an extracted card, one line of origin, which
  * opens the full card record, the button that opens the source of an extracted card or the original figure
- * of a recreated figure, the cards an insight or direction card rests on, and a prompt box that holds the card's
- * follow-up question.
+ * of a recreated figure, the cards an insight, direction or question card rests on, and, except on a question card, a
+ * prompt box that holds the card's follow-up question.
  */
 export function EnlargedCardDetails({
   board,
@@ -69,7 +72,7 @@ export function EnlargedCardDetails({
   if (report === undefined) return <div className="card-details">{error !== undefined && <p className="error">{error}</p>}</div>;
   const fields = readCardRecordFields(report.record);
   const sourcePage = findSourcePage(fields);
-  const restsOn = fields.kind === "insight" || fields.kind === "direction" ? [...new Set(fields.restsOn)] : [];
+  const restsOn = fields.kind === "insight" || fields.kind === "direction" || fields.kind === "question" ? [...new Set(fields.restsOn)] : [];
   const shownCardIds = new Set(board.cards.map((card) => card.id));
 
   return (
@@ -134,14 +137,17 @@ export function EnlargedCardDetails({
           )}
         </div>
       )}
-      <PromptForm
-        className="prompt-box card-prompt"
-        initialText={fields.followUpQuestion}
-        placeholder="Prompt about this card"
-        label="Prompt about this card"
-        send={(text) => onSendPrompt(text, cardId)}
-        onError={setError}
-      />
+      {/* A question card is answered below the card, so it has no prompt box of its own. */}
+      {fields.kind !== "question" && (
+        <PromptForm
+          className="prompt-box card-prompt"
+          initialText={fields.followUpQuestion}
+          placeholder="Prompt about this card"
+          label="Prompt about this card"
+          send={(text) => onSendPrompt(text, cardId)}
+          onError={setError}
+        />
+      )}
       {error !== undefined && <p className="error">{error}</p>}
     </div>
   );

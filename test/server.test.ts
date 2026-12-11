@@ -504,6 +504,11 @@ class App {
     return this.request(urlPath, { method: "POST", body: typeof body === "string" ? body : JSON.stringify(body) });
   }
 
+  sendAnswer(boardId: string, cardId: string, body: unknown): Promise<Response> {
+    const urlPath = `/api/boards/${encodeURIComponent(boardId)}/cards/${encodeURIComponent(cardId)}/answer`;
+    return this.request(urlPath, { method: "POST", body: typeof body === "string" ? body : JSON.stringify(body) });
+  }
+
   interactionLogPath(boardId: string): string {
     return path.join(this.boardsFolder, boardId, "interaction-log.jsonl");
   }
@@ -2014,7 +2019,7 @@ describe("server with the fake agent program", () => {
       const html = await readFile(path.join(app.cardsFolder(board.id), `${cardId}.html`), "utf8");
       assert.deepEqual(
         inspectCardHtml(html),
-        { leadPicture: "drawing", widthText: expectedWidth, title: expectedTitle, figureStyleProblem: undefined, directionCardChecked: true },
+        { leadPicture: "drawing", widthText: expectedWidth, title: expectedTitle, figureStyleProblem: undefined, textCardChecked: true },
         `${cardId} passes inspectCardHtml`,
       );
       await writeFile(path.join(app.cardsFolder(board.id), `${cardId}.json`), JSON.stringify(COMPUTED_RECORD));
@@ -2381,6 +2386,11 @@ describe("server with the fake agent program", () => {
   /** Creates a board with the fixed cards of the fake agent program in the app, one of each card kind, whose source paper.pdf is a PDF. */
   async function createFixedCardsBoard(name: string): Promise<BoardReport> {
     app.agentProgram.cards = [...FIXED_CARDS, LEGACY_ANALYSIS_SUGGESTION_CARD];
+    return createFixedCardsBoardWith(name);
+  }
+
+  /** Creates a board as `createFixedCardsBoard` does, with the cards the fake agent program is given. */
+  async function createFixedCardsBoardWith(name: string): Promise<BoardReport> {
     app.agentProgram.analysisCards = FIXED_ANALYSIS_CARDS;
     const board = await app.createBoardAndRun(name);
     const tinyPaperPath = path.join(app.folder, "user-files", "paper.pdf");
@@ -2419,6 +2429,7 @@ describe("server with the fake agent program", () => {
     ["lag-phase-paper", "Suggested: https://example.org/lag-phase"],
     ["bootstrap-growth-fit", "Suggested: Estimates 95% confidence intervals for each strain's lag phase with 10,000 bootstrap fits on growth.csv."],
     ["growth-direction", "Rests on 3 cards"],
+    ["growth-question", "Rests on 2 cards"],
   ];
   for (const [cardId, lineOfOrigin] of linesOfOrigin) {
     const record = [...FIXED_CARDS, LEGACY_ANALYSIS_SUGGESTION_CARD].find((fixedCard) => fixedCard.id === cardId)!.record!;
@@ -2448,6 +2459,86 @@ describe("server with the fake agent program", () => {
       );
     }
     assert.match(await readFile(path.join(app.cardsFolder(board.id), "growth-direction-2.html"), "utf8"), /Changed next step:/);
+  });
+
+  test("an answer to a question card is logged with the question, takes the card off the board for good, becomes a stated line of the interest profile, and stays in the prompt history, where a changed answer replaces it", async () => {
+    const board = await createFixedCardsBoard("Question");
+    const questionRecord = FIXED_CARDS.find((card) => card.id === "growth-question")!.record as Extract<CardRecord, { kind: "question" }>;
+    const questionInfo = { text: questionRecord.question, options: questionRecord.options, recommendedAnswer: questionRecord.recommendedAnswer };
+    assert.deepEqual(board.cards.find((card) => card.id === "growth-question")?.question, questionInfo);
+    assert.equal(board.cards.find((card) => card.id === "growth-direction")?.question, undefined);
+
+    const answered = (await (await app.sendAnswer(board.id, "growth-question", { answer: " Lag phase " })).json()) as BoardReport;
+    assert.ok(!answered.cards.some((card) => card.id === "growth-question"));
+    assert.deepEqual(JSON.parse(await readFile(app.removedCardsPath(board.id), "utf8")), ["growth-question"]);
+    const { time, ...answerLine } = (await app.readInteractionLog(board.id)).at(-1)!;
+    assert.deepEqual(answerLine, { action: "answer-question", cardId: "growth-question", question: questionRecord.question, answer: "Lag phase" });
+    const answerProfileLine = `- [stated] Answer to "${questionRecord.question}": Lag phase`;
+    assert.ok((await app.waitForTargetedRunsEnd(board.id)).interestProfile.includes(answerProfileLine));
+    const history = (await app.readBoard(board.id)).promptHistory!;
+    assert.deepEqual(history[0], {
+      id: "question:growth-question",
+      text: questionRecord.question,
+      time,
+      outputCardIds: [],
+      answeredQuestion: { cardId: "growth-question", answer: "Lag phase", question: questionInfo },
+    });
+
+    // A changed answer, typed by the user, is a new statement that replaces the line of the old one.
+    assert.equal((await app.sendAnswer(board.id, "growth-question", { answer: "Neither: the stationary phase" })).status, 200);
+    const changedProfile = (await app.waitForTargetedRunsEnd(board.id)).interestProfile;
+    assert.ok(changedProfile.includes(`- [stated] Answer to "${questionRecord.question}": Neither: the stationary phase`), changedProfile);
+    assert.ok(!changedProfile.includes(answerProfileLine), changedProfile);
+    const changedHistory = (await app.readBoard(board.id)).promptHistory!;
+    assert.deepEqual(changedHistory.map((item) => item.answeredQuestion?.answer), ["Neither: the stationary phase"]);
+    assert.deepEqual(JSON.parse(await readFile(app.removedCardsPath(board.id), "utf8")), ["growth-question"]);
+
+    // The next run writes the question card again, as the fake agent program writes every card each run, and it stays off the board.
+    assert.ok(!(await app.updateBoard(board.id)).cards.some((card) => card.id === "growth-question"));
+  });
+
+  test("an answer is refused when it is empty or when the card is neither an open nor an answered question card", async () => {
+    const board = await createFixedCardsBoard("Bad answers");
+    assert.equal((await app.sendAnswer(board.id, "growth-question", { answer: "  " })).status, 400);
+    assert.equal((await app.sendAnswer(board.id, "growth-question", { reply: "Lag phase" })).status, 400);
+    assert.equal((await app.sendAnswer(board.id, "growth-direction", { answer: "Lag phase" })).status, 404);
+    assert.equal((await app.sendAnswer(board.id, "no-such-card", { answer: "Lag phase" })).status, 404);
+    await app.actOnCard(board.id, "growth-question", "thumbs-down");
+    assert.equal((await app.sendAnswer(board.id, "growth-question", { answer: "Lag phase" })).status, 404);
+    assert.ok(!(await app.readInteractionLog(board.id)).some((line) => line.action === "answer-question"));
+  });
+
+  test("a thumbs down on a question card declines it: the log records it, the card stays off the board, and the prompt history does not list it", async () => {
+    const board = await createFixedCardsBoard("Declined question");
+    const declined = await app.actOnCard(board.id, "growth-question", "thumbs-down");
+    assert.ok(!declined.cards.some((card) => card.id === "growth-question"));
+    assert.deepEqual((await app.readInteractionLog(board.id)).at(-1)?.action, "thumbs-down");
+    assert.equal((await app.readInteractionLog(board.id)).at(-1)?.cardId, "growth-question");
+    const afterRun = await app.updateBoard(board.id);
+    assert.ok(!afterRun.cards.some((card) => card.id === "growth-question"));
+    assert.equal(afterRun.promptHistory, undefined);
+  });
+
+  test("at most two question cards are open: the app shows no more, keeps the ones shown before a run, and shows a waiting one once an open one is answered", async () => {
+    const questionCard = (id: string): FakeCard => {
+      const fixed = FIXED_CARDS.find((card) => card.id === "growth-question")!;
+      return { ...fixed, id, record: { ...fixed.record!, question: `Question ${id}?` } as CardRecord };
+    };
+    const growthCurves = FIXED_CARDS.find((card) => card.id === "growth-curves")!;
+    const doublingTimes = FIXED_CARDS.find((card) => card.id === "doubling-times")!;
+    app.agentProgram.cards = [growthCurves, doublingTimes, questionCard("question-a"), questionCard("question-b")];
+    const board = await createFixedCardsBoardWith("Question cap");
+    const questionIds = (report: BoardReport) => report.cards.filter((card) => card.question !== undefined).map((card) => card.id);
+    assert.deepEqual(questionIds(board), ["question-a", "question-b"]);
+
+    // A new question card that the run puts first in the card order waits behind the two shown before the run.
+    app.agentProgram.cards = [questionCard("question-c"), growthCurves, doublingTimes, questionCard("question-a"), questionCard("question-b")];
+    assert.deepEqual(questionIds(await app.updateBoard(board.id)), ["question-a", "question-b"]);
+    assert.ok((await readFile(path.join(app.cardsFolder(board.id), "question-c.json"), "utf8")).includes("Question question-c?"));
+
+    const afterAnswer = (await (await app.sendAnswer(board.id, "question-a", { answer: "Lag phase" })).json()) as BoardReport;
+    assert.deepEqual(questionIds(afterAnswer), ["question-c", "question-b"]);
+    await app.waitForTargetedRunsEnd(board.id);
   });
 
   test("an enlarged extracted card gets its caption with its card record", async () => {

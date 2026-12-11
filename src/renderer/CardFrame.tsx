@@ -9,10 +9,11 @@ import {
   type CardView,
   type Theme,
 } from "../shared/api.ts";
-import { cardPath } from "./api.ts";
+import { answerQuestion, cardPath } from "./api.ts";
 import type { CardPlacement } from "./board-layout.ts";
 import { CardActions } from "./CardActions.tsx";
 import { areCardPlacementsEqual, areCardViewsEqual } from "./optimistic-board.ts";
+import { QuestionAnswers } from "./QuestionAnswers.tsx";
 import { SuggestionBar } from "./SuggestionBar.tsx";
 
 // The board grid has rows of this height; a card spans as many as its content needs.
@@ -28,7 +29,7 @@ const STOPPED_NOTICE_HEIGHT = 96;
 const FOCUSABLE_SELECTOR =
   'button:not(:disabled):not([tabindex="-1"]), input:not(:disabled):not(.visually-hidden):not([type="hidden"]):not([tabindex="-1"]), textarea:not(:disabled):not([tabindex="-1"]), select:not(:disabled):not([tabindex="-1"]), a[href]:not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])';
 
-/** How many board grid rows a card spans on the board, including its border, status strip (New / Remaking), suggestion bar and vertical gap. */
+/** How many board grid rows a card spans on the board, including its border, status strip (New / Remaking), suggestion or question bar and vertical gap. */
 export function calculateCardRows(boardHeight: number, footerHeight: number, hasStatusStrip: boolean, isStopped: boolean): number {
   return Math.ceil(((isStopped ? STOPPED_NOTICE_HEIGHT : boardHeight) + (hasStatusStrip ? NEW_STRIP_HEIGHT : 0) + footerHeight + 2 * CARD_BORDER + GRID_GAP) / GRID_ROW_HEIGHT);
 }
@@ -123,7 +124,7 @@ function CardFrameInner({
     const observer = new ResizeObserver(measure);
     observer.observe(element);
     return () => observer.disconnect();
-  }, [card.id, card.suggestion !== undefined, isEnlarged, onBoardHeightChange]);
+  }, [card.id, card.suggestion !== undefined, card.question !== undefined, isEnlarged, onBoardHeightChange]);
 
   useLayoutEffect(() => {
     if (isEnlarged && bodyScroll.current !== null) bodyScroll.current.scrollTop = 0;
@@ -187,7 +188,7 @@ function CardFrameInner({
 
   /** A click anywhere on a card on the board enlarges it, since its frame lets the pointer through to the card. */
   function enlargeOnClick(event: MouseEvent) {
-    if (!isEnlarged && !isStopped && !(event.target as Element).closest("button, .suggestion-bar")) onEnlarge(card.id);
+    if (!isEnlarged && !isStopped && !(event.target as Element).closest("button, .suggestion-bar, .question-bar")) onEnlarge(card.id);
   }
 
   return (
@@ -257,6 +258,17 @@ function CardFrameInner({
           {card.suggestion !== undefined && (
             <div ref={footer}>
               <SuggestionBar boardId={boardId} cardId={card.id} suggestion={card.suggestion} />
+            </div>
+          )}
+          {card.question !== undefined && (
+            <div ref={footer} className="question-bar">
+              <QuestionAnswers
+                question={card.question}
+                onAnswer={async (answer) => {
+                  // The board without the card arrives with the board's next change.
+                  await answerQuestion(boardId, card.id, { answer });
+                }}
+              />
             </div>
           )}
           {children}

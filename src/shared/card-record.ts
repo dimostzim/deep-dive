@@ -1,6 +1,6 @@
 // The card record: what is kept about where a card came from and how it was made, one JSON file per card.
 
-export const CARD_KINDS = ["extracted", "computed", "insight", "direction", "suggestion", "user"] as const;
+export const CARD_KINDS = ["extracted", "computed", "insight", "direction", "question", "suggestion", "user"] as const;
 export type CardKind = (typeof CARD_KINDS)[number];
 
 /** What the card record of every card holds. */
@@ -10,7 +10,7 @@ interface CommonFields {
   model: string;
   /** When the card was made. */
   date: string;
-  /** The one follow-up question that fills the prompt box of the enlarged card. */
+  /** The one follow-up question that fills the prompt box of the enlarged card; a question card, itself a question, has none. */
   followUpQuestion: string;
 }
 
@@ -58,6 +58,28 @@ interface DirectionFields {
   restsOn: string[];
 }
 
+interface QuestionFields {
+  /** The question to the user, in one sentence. */
+  question: string;
+  /** The answers the user can pick, 2 to 4, each with what the app does next when the user picks it. */
+  options: QuestionOption[];
+  /** The answer of the option the run recommends. */
+  recommendedAnswer: string;
+  /** The ids of the cards the question is about; the card checker asks for at least one. */
+  restsOn: string[];
+}
+
+/** One answer of a question card that the user can pick. */
+export interface QuestionOption {
+  answer: string;
+  /** What the app does next when the user picks this answer. */
+  effect: string;
+}
+
+/** The fewest and most options of a question card. */
+export const MIN_QUESTION_OPTIONS = 2;
+export const MAX_QUESTION_OPTIONS = 4;
+
 interface SuggestionFields {
   reason: string;
   /** The paper's web address (http or https) for a suggested paper; absent for a suggested analysis. */
@@ -75,18 +97,22 @@ interface UserFields {
   imageName?: string;
 }
 
-export type CardRecord = Omit<CommonFields, "kind"> &
-  (
-    | ({ kind: "extracted" } & ExtractedFields)
-    | ({ kind: "computed" } & ComputedFields)
-    | ({ kind: "insight" } & InsightFields)
-    | ({ kind: "direction" } & DirectionFields)
-    | ({ kind: "suggestion" } & SuggestionFields)
-    | ({ kind: "user" } & UserFields)
-  );
+export type CardRecord =
+  | (Omit<CommonFields, "kind"> &
+      (
+        | ({ kind: "extracted" } & ExtractedFields)
+        | ({ kind: "computed" } & ComputedFields)
+        | ({ kind: "insight" } & InsightFields)
+        | ({ kind: "direction" } & DirectionFields)
+        | ({ kind: "suggestion" } & SuggestionFields)
+        | ({ kind: "user" } & UserFields)
+      ))
+  | (Omit<CommonFields, "kind" | "followUpQuestion"> & { kind: "question" } & QuestionFields);
 
 /** The fields of a card record that have the type their name asks for; an empty text counts as missing. */
-export type CardRecordFields = Partial<CommonFields & ExtractedFields & ComputedFields & InsightFields & DirectionFields & SuggestionFields & UserFields>;
+export type CardRecordFields = Partial<
+  CommonFields & ExtractedFields & ComputedFields & InsightFields & DirectionFields & QuestionFields & SuggestionFields & UserFields
+>;
 export type CardRecordField = keyof CardRecordFields;
 
 /** The type of a field of the card record: its name in messages, and the check of a value. */
@@ -130,6 +156,15 @@ const NON_EMPTY_TEXT_MAP: FieldCheck = {
     typeof value === "object" && value !== null && !Array.isArray(value) && Object.keys(value).length > 0 &&
     Object.entries(value).every(([key, text]) => isText(key) && isText(text)),
 };
+const QUESTION_OPTIONS: FieldCheck = {
+  type: `list of ${MIN_QUESTION_OPTIONS} to ${MAX_QUESTION_OPTIONS} options, each {"answer": a text, "effect": a text}, with different answers`,
+  hasType: (value) => {
+    if (!Array.isArray(value) || value.length < MIN_QUESTION_OPTIONS || value.length > MAX_QUESTION_OPTIONS) return false;
+    const isOption = (option: unknown) =>
+      typeof option === "object" && option !== null && !Array.isArray(option) && isText((option as Record<string, unknown>).answer) && isText((option as Record<string, unknown>).effect);
+    return value.every(isOption) && new Set(value.map((option: QuestionOption) => option.answer.trim())).size === value.length;
+  },
+};
 const ORIGINAL_FIGURE_IF_PRESENT: FieldCheck = {
   type: 'figure of a PDF source, {"source": a text, "page": a page number, "figure": a text}, when it is there',
   hasType: (value) => {
@@ -158,6 +193,7 @@ export const KIND_FIELD_CHECKS: {
   computed: Record<keyof ComputedFields, FieldCheck>;
   insight: Record<keyof InsightFields, FieldCheck>;
   direction: Record<keyof DirectionFields, FieldCheck>;
+  question: Record<keyof QuestionFields, FieldCheck>;
   suggestion: Record<keyof SuggestionFields, FieldCheck>;
   user: Record<keyof UserFields, FieldCheck>;
 } = {
@@ -165,11 +201,15 @@ export const KIND_FIELD_CHECKS: {
   computed: { code: TEXT, inputFiles: NON_EMPTY_TEXT_LIST, packageVersions: NON_EMPTY_TEXT_MAP, originalFigure: ORIGINAL_FIGURE_IF_PRESENT },
   insight: { restsOn: NON_EMPTY_TEXT_LIST, reasoning: TEXT },
   direction: { restsOn: NON_EMPTY_TEXT_LIST },
+  question: { question: TEXT, options: QUESTION_OPTIONS, recommendedAnswer: TEXT, restsOn: NON_EMPTY_TEXT_LIST },
   suggestion: { reason: TEXT, link: HTTP_LINK_IF_PRESENT, code: TEXT_IF_PRESENT, packages: TEXT_LIST_IF_PRESENT },
   user: { note: TEXT_IF_PRESENT, imageName: TEXT_IF_PRESENT },
 };
 
-/** Returns the field checks for a card record of the given kind. User cards allow empty model and followUpQuestion strings. */
+/**
+ * Returns the field checks for a card record of the given kind. User cards allow empty model and followUpQuestion
+ * strings, and a question card's record needs no followUpQuestion.
+ */
 export function cardRecordFieldChecks(kind: CardKind): Record<string, FieldCheck> {
   if (kind === "user") {
     return {
@@ -178,6 +218,10 @@ export function cardRecordFieldChecks(kind: CardKind): Record<string, FieldCheck
       followUpQuestion: ANY_STRING,
       ...KIND_FIELD_CHECKS.user,
     };
+  }
+  if (kind === "question") {
+    const { followUpQuestion, ...checks } = COMMON_FIELD_CHECKS;
+    return { ...checks, ...KIND_FIELD_CHECKS.question };
   }
   return { ...COMMON_FIELD_CHECKS, ...KIND_FIELD_CHECKS[kind] };
 }
@@ -189,6 +233,7 @@ const FIELD_CHECKS: Record<Exclude<CardRecordField, "kind">, FieldCheck> = {
   ...KIND_FIELD_CHECKS.computed,
   ...KIND_FIELD_CHECKS.insight,
   ...KIND_FIELD_CHECKS.direction,
+  ...KIND_FIELD_CHECKS.question,
   ...KIND_FIELD_CHECKS.user,
 };
 

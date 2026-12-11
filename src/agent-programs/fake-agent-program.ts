@@ -17,6 +17,7 @@ import {
   readLastFinishedRun,
   readPinnedCardIds,
   readPrompts,
+  readQuestionAnswers,
   readRemakeRequests,
   readRemovedCardIds,
   readTargetedOutcomes,
@@ -120,8 +121,9 @@ export class FakeAgentProgram implements AgentProgram {
   /**
    * Rewrites the interest profile by adding, as a stated line of Open questions, each prompt in the lines of the log
    * of interactions that the interest profile learns from when it is not yet a line of it, a prompt about a card as
-   * "<prompt> (about card <card id>)", and each thumbs-down reason as a stated line of Out of scope; an interest
-   * profile update ends there. A board run then reports the unread sources, writes every card file and card record,
+   * "<prompt> (about card <card id>)", each thumbs-down reason as a stated line of Out of scope, and each answer to a
+   * question card as a stated line of Open questions that replaces the line of an earlier answer to the same question; an
+   * interest profile update ends there. A board run then reports the unread sources, writes every card file and card record,
    * pausing after each, asks to bring back the removed cards it is to bring back and pauses, reports the failed
    * analyses in the run's log, writes the card order, and adds a finding to the findings note for each computed or
    * insight card it wrote. A card record names this agent program and the model of the run, as the run instruction
@@ -1153,14 +1155,20 @@ async function rewriteInterestProfile(
     throw error;
   });
   // The lines of an old free-text interest profile become stated open questions.
-  const lines = parseMemoryFile("interest-profile", profile).lines.map((line) => (line.section === undefined ? { ...line, section: "Open questions" } : line));
+  const parsedLines = parseMemoryFile("interest-profile", profile).lines.map((line) => (line.section === undefined ? { ...line, section: "Open questions" } : line));
+  // The last answer to each question; its line replaces the line of an earlier answer to the same question.
+  const lastAnswers = new Map((await readQuestionAnswers(boardFolder, learnedLines, upToLine)).map(({ question, answer }) => [question, answer]));
+  const answerLines = [...lastAnswers].map(([question, answer]) => makeStatedLine("Open questions", `Answer to "${question}": ${answer}`));
+  const isReplacedAnswer = (line: MemoryLine) =>
+    [...lastAnswers.keys()].some((question) => line.text.startsWith(`Answer to "${question}":`)) && !answerLines.some(({ text }) => text === line.text);
+  const lines = parsedLines.filter((line) => !isReplacedAnswer(line));
   const texts = new Set(lines.map((line) => line.text));
   const promptLines = (await readPrompts(boardFolder, learnedLines, upToLine)).map(({ text, cardId }) =>
     makeStatedLine("Open questions", cardId === undefined ? text : `${text} (about card ${cardId})`),
   );
   const thumbsDownLines = (await readThumbsDownReasons(boardFolder, learnedLines, upToLine)).map(({ reason }) => makeStatedLine("Out of scope", reason));
   const newLines: MemoryLine[] = [];
-  for (const line of [...promptLines, ...thumbsDownLines]) {
+  for (const line of [...promptLines, ...thumbsDownLines, ...answerLines]) {
     if (texts.has(line.text)) continue;
     texts.add(line.text);
     newLines.push(line);

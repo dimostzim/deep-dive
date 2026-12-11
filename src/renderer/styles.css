@@ -1885,6 +1885,175 @@ button svg {
   color: var(--text-secondary);
 }
 
+/* The answers under a question card: option buttons that wrap, the recommended one in the accent colour, and a one-line field. */
+.question-bar {
+  padding: 10px 12px 12px;
+  cursor: default;
+}
+
+.card-panel.enlarged .question-bar {
+  padding-inline: 16px;
+}
+
+.question-answers {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.question-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.question-option {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  max-width: 100%;
+  min-height: 30px;
+  padding: 5px 11px;
+  border: none;
+  border-radius: var(--radius-md);
+  background: var(--surface-hover);
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  text-align: left;
+  overflow-wrap: anywhere;
+  transition: background-color var(--duration-fast) var(--ease-out);
+}
+
+.question-option:hover:not(:disabled) {
+  background: var(--surface-active);
+}
+
+.question-option.recommended {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.question-option.recommended:hover:not(:disabled) {
+  background: var(--accent-soft-hover);
+}
+
+.question-option.current {
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+
+.question-option:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.question-recommended {
+  font-size: 11.5px;
+  font-weight: 400;
+  opacity: 0.8;
+}
+
+.question-typed {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 3px 3px 3px 10px;
+  border: 1px solid var(--input-border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  transition: border-color var(--duration-fast) var(--ease-out);
+}
+
+.question-typed:focus-within {
+  border-color: var(--accent);
+}
+
+.question-typed input {
+  flex: 1;
+  min-width: 0;
+  padding: 3px 0;
+  border: none;
+  background: none;
+  color: var(--text);
+  font-size: 13.5px;
+}
+
+.question-typed input::placeholder {
+  color: var(--muted);
+}
+
+.question-typed input:focus {
+  outline: none;
+}
+
+.question-typed button {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.question-typed button:disabled {
+  background: transparent;
+  color: var(--muted);
+  opacity: 0.55;
+  cursor: default;
+}
+
+.question-status {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+/* An answered question in the prompt history: the answer below the question, and the answers to change it. */
+.prompt-history-answer {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--accent-text);
+}
+
+.prompt-history-answer-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.prompt-history-reuse.active {
+  opacity: 1;
+  color: var(--text);
+  background: var(--surface-hover);
+}
+
+.prompt-history-row .question-answers {
+  padding-top: 2px;
+}
+
+.prompt-history-row .question-option {
+  min-height: 26px;
+  padding: 3px 9px;
+  font-size: 12.5px;
+}
+
+.prompt-history-row .question-typed input {
+  font-size: 12.5px;
+}
+
 .analysis-state {
   display: inline-flex;
   align-items: center;

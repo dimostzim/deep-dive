@@ -43,6 +43,26 @@ ${points.map((point) => `<li>${point}</li>`).join("\n")}
 `;
 }
 
+/** A question card is text only: the question and what it is about, with no picture and no options, which the app draws. */
+function questionCardHtml(width: number, question: string, text: string): string {
+  return `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="card-width" content="${width}">
+<title>${question}</title>
+<style>${CARD_STYLE}</style>
+</head>
+<body>
+<h1>${question}</h1>
+<p>${text}</p>
+</body>
+</html>
+`;
+}
+
+const GROWTH_QUESTION = "Should the next analyses study strain C's lag phase or its exponential phase?";
+
 // An extracted card leads with an image, as a crop does; this one is an SVG image, so that it needs no PNG here.
 const GROWTH_FIGURE = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 150" font-family="Arial, Helvetica, sans-serif">
 <g stroke="#000" stroke-width="1" fill="none"><path d="M30 10 V120 H230"/></g>
@@ -197,6 +217,25 @@ export const FIXED_CARDS: FakeCard[] = [
       kind: "direction",
       restsOn: ["growth-curves", "doubling-times", "doubling-matches-figure"],
       followUpQuestion: "Does strain C have a longer lag phase than strains A and B?",
+    },
+  },
+  {
+    id: "growth-question",
+    html: questionCardHtml(
+      2,
+      GROWTH_QUESTION,
+      "Figure 2b and the computed doubling times both put strain C last, but neither tells the two phases apart. Lag phase queues the bootstrap lag-phase spec; exponential phase fits growth rates per replicate instead.",
+    ),
+    record: {
+      ...RECORD_BASE,
+      kind: "question",
+      question: GROWTH_QUESTION,
+      options: [
+        { answer: "Lag phase", effect: "Queue the bootstrap lag-phase intervals on growth.csv as a spec." },
+        { answer: "Exponential phase", effect: "Fit growth rates per replicate and compare strain C with strains A and B." },
+      ],
+      recommendedAnswer: "Lag phase",
+      restsOn: ["growth-curves", "doubling-times"],
     },
   },
 ];

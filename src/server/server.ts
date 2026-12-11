@@ -18,6 +18,7 @@ import {
   type AgentProgramReport,
   type AgentProgramSetupAction,
   type AgentProgramSetupReport,
+  type AnswerQuestionRequest,
   type BoardReport,
   type CardAction,
   type CardActionRequest,
@@ -511,6 +512,17 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       await Promise.all([analyses.stopAnalysis(boardId, cardId), runs.stopTargetedRunsForCard(boardId, cardId)]);
       runs.events.emit(BOARD_CHANGED, boardId);
       return sendJson(response, await readBoard(boardId));
+    }
+    // The user's answer to an open question card, or a changed answer to one answered before: a statement the interest profile learns.
+    if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "answer") {
+      const { answer } = parseAnswerQuestionRequest(await readJsonBody(request));
+      return await trackBoardOperation(boardId, async (deleteSignal) => {
+        const lineNumber = await store.recordAnswer(boardId, cardId, answer);
+        if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+        await runs.learnStatement(boardId, await store.boardFolder(boardId), lineNumber);
+        runs.events.emit(BOARD_CHANGED, boardId);
+        return sendJson(response, await readBoard(boardId));
+      });
     }
     if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "send-to-end") {
       const { reason } = parseOptionalReasonRequest(await readOptionalJsonBody(request));
@@ -1271,6 +1283,12 @@ function parseOptionalReasonRequest(body: unknown): ThumbsDownRequest {
     throw new RequestError(400, "The reason must be text.");
   }
   return reason === undefined ? {} : { reason };
+}
+
+function parseAnswerQuestionRequest(body: unknown): AnswerQuestionRequest {
+  const answer = typeof body === "object" && body !== null && !Array.isArray(body) ? (body as Partial<AnswerQuestionRequest>).answer : undefined;
+  if (typeof answer !== "string") throw new RequestError(400, "An answer needs text.");
+  return { answer };
 }
 
 function parseRemakeCardRequest(body: unknown): RemakeCardRequest {

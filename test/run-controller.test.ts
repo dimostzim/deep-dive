@@ -536,10 +536,33 @@ test("two prompts that finish together start exactly one interest profile update
   }
 });
 
+test("run instructions define the question card, its record and its cap, say what an answer and a declined question mean, and make an answer a stated line of the interest profile", () => {
+  const boardInstruction = createRunInstruction("Codex", "gpt-6.2-sol", new Date(2026, 11, 11), { interactionLogLines: 0, sources: [] }, undefined, "run-logs/run.jsonl");
+  assert.match(boardInstruction, /Question card: one question to the user at a real fork in the work, when the results support two directions and the user's answer changes what you do next\./);
+  assert.match(boardInstruction, /Its text names the specific cards or results the question is about and what changes depending on the answer\. No fork, no question card\./);
+  assert.match(boardInstruction, /Never ask what you can find out yourself from the sources, the cards, the interest profile or the findings note, never ask a generic question/);
+  assert.match(boardInstruction, /At most 2 question cards are open at a time, shown on the board and neither answered nor declined; the app shows no more/);
+  assert.match(boardInstruction, /the app draws the options and a field for a typed answer below the card, so put neither in the card file/);
+  assert.match(
+    boardInstruction,
+    /A question card's record also has:\n- "question": the question, as in its <h1>\n- "options": 2 to 4 answers the user can pick, each \{"answer": "<a few words>", "effect": "<what you do next when the user picks it>"\}\n- "recommendedAnswer": the "answer" of the option you recommend, copied exactly\n- "restsOn": a list of the ids of the cards on the board the question is about, at least one/,
+  );
+  assert.match(boardInstruction, /- "answer-question": the user answered the question card "cardId": "question" is its question, and "answer" the user's answer/);
+  assert.match(boardInstruction, /Do what the chosen option's "effect" says, or what the typed answer asks, such as writing the specs it calls for/);
+  assert.match(boardInstruction, /On a question card, it means the user declined the question: never ask it, or a question like it, again\./);
+  assert.match(boardInstruction, /removed-cards\.json, if it exists: the ids of cards the user removed, and of question cards the user answered/);
+  assert.match(boardInstruction, /- "followUpQuestion": one question the user could ask next about this card; a question card's record has none, since the card is itself a question/);
+  const statedAnswerRule = /- "answer-question": a \[stated\] line that states the "answer" to the "question" as where the work goes, .*; a later answer to the same question card replaces that line\./;
+  assert.match(boardInstruction, statedAnswerRule);
+  const updateInstruction = createInterestProfileUpdateInstruction(0, 2);
+  assert.match(updateInstruction, statedAnswerRule);
+  assert.match(updateInstruction, /An "answer-question" line holds the "question" of a question card and the user's "answer"\./);
+});
+
 test("run instructions define the direction card, allow insight cards a few sentences or bullet points, ask for short insightful text everywhere, and move superseded cards to the bottom", () => {
   const shortTextRule = /Short, insightful text: .*write no filler, and never restate in words what a figure already shows/;
   const boardInstruction = createRunInstruction("Codex", "gpt-6.2-sol", new Date(2026, 11, 10), { interactionLogLines: 0, sources: [] }, undefined, "run-logs/run.jsonl");
-  assert.match(boardInstruction, /Make cards of these five kinds only/);
+  assert.match(boardInstruction, /Make cards of these six kinds only/);
   assert.match(boardInstruction, /Make one only when enough results support it, such as several pinned or thumbs-up cards that connect/);
   assert.match(boardInstruction, /Keep at most one current direction card, and rewrite it under its card id when the direction changes/);
   assert.match(boardInstruction, /Never overwrite or remove a pinned direction card: it stays as a snapshot, and a changed direction goes into a new direction card beside it/);

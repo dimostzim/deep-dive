@@ -8,6 +8,7 @@ import type {
   AgentProgramReport,
   AgentProgramSetupAction,
   AgentProgramSetupReport,
+  AnswerQuestionRequest,
   AppUpdateReport,
   BoardReport,
   BoardSummary,
@@ -199,6 +200,8 @@ export const thumbsDownCard = (boardId: string, cardId: string, request?: Thumbs
   requestJson<BoardReport>(`${cardPath(boardId, cardId)}/thumbs-down`, { method: "POST", body: JSON.stringify(request ?? {}) });
 export const sendCardToEnd = (boardId: string, cardId: string, request?: SendToEndRequest) =>
   requestJson<BoardReport>(`${cardPath(boardId, cardId)}/send-to-end`, { method: "POST", body: JSON.stringify(request ?? {}) });
+export const answerQuestion = (boardId: string, cardId: string, request: AnswerQuestionRequest) =>
+  requestJson<BoardReport>(`${cardPath(boardId, cardId)}/answer`, { method: "POST", body: JSON.stringify(request) });
 export const remakeCard = (boardId: string, cardId: string, request: RemakeCardRequest) =>
   requestJson<BoardReport>(`${cardPath(boardId, cardId)}/remake`, { method: "POST", body: JSON.stringify(request) });
 export const readCardRecord = (boardId: string, cardId: string) => requestJson<CardRecordReport>(`${cardPath(boardId, cardId)}/record`);

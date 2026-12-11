@@ -96,7 +96,7 @@ function validateNewLine(kind: MemoryFileKind, line: MemoryLine, knownCardIds: R
 
 /**
  * Which stated lines a run may add, change or drop. The check cannot read meaning, so it counts statements: lines of
- * the log in the user's own words (a prompt, a reason, remake feedback, a search query) that the run learned from.
+ * the log in the user's own words (a prompt, an answer to a question card, a reason, remake feedback, a search query) that the run learned from.
  * Each statement may add a few stated lines, since one prompt can state a goal, an exclusion and a way to show
  * results at once. A stated line changes or goes only by a statement newer than the user's last edit of the file,
  * since that edit already holds what the user stated before it; each such statement may change or drop a few. With

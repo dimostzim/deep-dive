@@ -3,13 +3,14 @@
 
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { appendFile, mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { FakeAgentProgram, type FakeCard } from "../src/agent-programs/fake-agent-program.ts";
+import { FIXED_CARDS } from "../src/agent-programs/fake-cards.ts";
 import { INTERACTION_LOG_FILE, TARGETED_OUTCOMES_FILE } from "../src/server/board-store.ts";
 import { CARD_STYLE } from "../src/server/figure-style.ts";
 import { pinUvDownload } from "../src/server/python-environment.ts";
@@ -580,5 +581,146 @@ with sync_playwright() as p:
 `;
 
     await execFileAsync("python3", ["-c", pythonUiCheck, server.launchUrl], { timeout: 25_000 });
+  });
+});
+
+describe("Question card answers UI", () => {
+  let root: string;
+  let server: RunningServer | undefined;
+
+  beforeEach(async () => {
+    root = await mkdtemp(path.join(tmpdir(), "deep-dive-question-ui-"));
+  });
+
+  afterEach(async () => {
+    await server?.close();
+    server = undefined;
+    await rm(root, { recursive: true, force: true });
+  });
+
+  test("a question card shows its options, the recommended one marked, and a field below the card; an answer takes the card off the board and the prompt history changes it, in dark and light mode at 1440px and 800px", async (t) => {
+    const hasDistRenderer = await stat(path.join(DIST_RENDERER_FOLDER, "index.html"))
+      .then((info) => info.isFile())
+      .catch(() => false);
+    if (!hasDistRenderer) {
+      t.skip("dist/renderer is not built yet; run npm run build first");
+      return;
+    }
+    const hasPlaywright = await execFileAsync("python3", ["-c", "import playwright.sync_api"], { timeout: 10_000 })
+      .then(() => true)
+      .catch(() => false);
+    if (!hasPlaywright) {
+      t.skip("Python Playwright is not installed on this host");
+      return;
+    }
+    const boardsFolder = path.join(root, "boards");
+    const dataFolder = path.join(root, "data");
+    await Promise.all([mkdir(boardsFolder, { recursive: true }), mkdir(dataFolder, { recursive: true })]);
+    const sourceCsv = path.join(root, "growth.csv");
+    await writeFile(sourceCsv, "strain,od\nA,0.5\nB,0.9\n");
+    server = await startServer({
+      boardsFolder,
+      settingsFile: path.join(dataFolder, "settings.json"),
+      rendererFolder: DIST_RENDERER_FOLDER,
+      agentPrograms: [new FakeAgentProgram(FIXED_CARDS)],
+      cardCheckIntervalMs: 20,
+      openSourcePage: async () => {},
+      openExternalLink: async () => {},
+      openSignInLink: async () => {},
+      uvSetup: { uvFolders: [STAND_IN_UV_FOLDER], dataFolder, uvDownload: pinUvDownload() },
+    });
+    const createResp = await fetch(`${server.url}api/boards`, {
+      method: "POST",
+      headers: server.authHeaders,
+      body: JSON.stringify({ name: "Question UI Board", sourcePaths: [sourceCsv], interestLine: "" }),
+    });
+    assert.equal(createResp.status, 201);
+    const created = (await createResp.json()) as BoardReport;
+    await waitForBoard(server, created.id, (b) => b.run === null && b.cards.some((card) => card.id === "growth-question"));
+
+    const pythonUiCheck = `
+import sys
+from playwright.sync_api import sync_playwright
+
+errors = []
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True)
+    page = browser.new_page(viewport={"width": 1440, "height": 900})
+    page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    page.goto(sys.argv[1], wait_until="networkidle")
+    page.get_by_role("button", name="Question UI Board", exact=True).click()
+    card = page.locator('.card[data-card-id="growth-question"]')
+    card.locator(".question-bar").wait_for()
+
+    def set_theme(theme):
+        if page.evaluate("() => document.documentElement.dataset.theme") != theme:
+            page.locator(".theme-toggle").click()
+            page.wait_for_function(f"() => document.documentElement.dataset.theme === '{theme}'")
+
+    for theme in ["dark", "light"]:
+        set_theme(theme)
+        for width in [1440, 800]:
+            page.set_viewport_size({"width": width, "height": 900})
+            page.wait_for_timeout(50)
+            card.scroll_into_view_if_needed()
+            # Only the thumbs down, which declines the question; the answers are the app's, below the card.
+            assert card.locator(".card-actions button").count() == 1
+            options = card.locator(".question-option")
+            assert [options.nth(i).inner_text().replace("\\n", " ").strip() for i in range(options.count())] == ["Lag phase recommended", "Exponential phase"]
+            assert options.nth(1).get_attribute("title") == "Fit growth rates per replicate and compare strain C with strains A and B."
+            card_box, bar_box = card.bounding_box(), card.locator(".question-bar").bounding_box()
+            assert bar_box["y"] + bar_box["height"] <= card_box["y"] + card_box["height"] + 1, (width, card_box, bar_box)
+            card.locator(".question-typed input").click()
+            assert page.locator(".card-panel.enlarged").count() == 0
+            assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth"), width
+
+    # The enlarged question card has the answer field and no prompt box of its own.
+    card.locator("iframe").click(position={"x": 30, "y": 20}, force=True)
+    page.wait_for_selector(".card-panel.enlarged .question-bar")
+    page.locator(".card-panel.enlarged .line-of-origin").wait_for()
+    assert page.locator(".card-panel.enlarged .card-prompt").count() == 0
+    assert page.locator(".card-panel.enlarged input, .card-panel.enlarged textarea").count() == 1
+    page.keyboard.press("Escape")
+    page.wait_for_selector(".card-panel.enlarged", state="detached")
+
+    set_theme("dark")
+    page.set_viewport_size({"width": 1440, "height": 900})
+    card.locator(".question-option", has_text="Lag phase").click()
+    card.wait_for(state="detached")
+
+    history_btn = page.locator('button[aria-label="Asked questions"]')
+    popover = page.locator(".prompt-history-popover")
+    row = popover.locator('.prompt-history-row[data-prompt-id="question:growth-question"]')
+    for theme, width in [("dark", 1440), ("light", 800)]:
+        set_theme(theme)
+        page.set_viewport_size({"width": width, "height": 900})
+        history_btn.click()
+        popover.wait_for(state="visible")
+        assert row.locator(".prompt-history-text").inner_text().strip() == "Should the next analyses study strain C's lag phase or its exponential phase?"
+        assert row.locator(".prompt-history-answer-text").inner_text().strip() == "Lag phase"
+        row.locator('button[aria-label="Change the answer"]').click()
+        assert row.locator('.question-option[aria-pressed="true"]').inner_text().startswith("Lag phase")
+        box = popover.bounding_box()
+        assert box["x"] >= 11 and box["x"] + box["width"] <= width - 11 and box["y"] >= 11, (width, box)
+        if theme == "dark":
+            page.keyboard.press("Escape")
+            popover.wait_for(state="detached")
+
+    row.locator(".question-typed input").fill("Neither: the stationary phase")
+    row.locator(".question-typed input").press("Enter")
+    page.wait_for_function("""() => document.querySelector('.prompt-history-row[data-prompt-id="question:growth-question"] .prompt-history-answer-text')?.textContent === 'Neither: the stationary phase'""")
+    assert row.locator(".question-answers").count() == 0
+    assert errors == [], errors
+    browser.close()
+`;
+    await execFileAsync("python3", ["-c", pythonUiCheck, server.launchUrl], { timeout: 25_000 });
+    const answers = (await readFile(path.join(boardsFolder, created.id, INTERACTION_LOG_FILE), "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+      .filter((line) => line.action === "answer-question")
+      .map((line) => line.answer);
+    assert.deepEqual(answers, ["Lag phase", "Neither: the stationary phase"]);
   });
 });

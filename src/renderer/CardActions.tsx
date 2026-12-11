@@ -1,7 +1,7 @@
 import { Pin, ThumbsDown, ThumbsUp } from "lucide-react";
 import type { CardAction, CardView } from "../shared/api.ts";
 
-/** The thumbs up, thumbs down and pin of one card; dispatches optimistically through BoardView. */
+/** The thumbs up, thumbs down and pin of one card, or only the thumbs down of a question card; dispatches optimistically through BoardView. */
 export function CardActions({
   card,
   isThumbsDownOpen,
@@ -20,6 +20,25 @@ export function CardActions({
     : card.thumbsUp
       ? "Withdraw the thumbs up"
       : "Thumbs up";
+
+  // A question card is answered under the card; its thumbs down declines the question at once.
+  if (card.question !== undefined) {
+    return (
+      <div className="card-actions">
+        <button
+          className="thumbs-down"
+          onClick={(event) => {
+            event.stopPropagation();
+            onAction(card.id, "thumbs-down");
+          }}
+          aria-label="Thumbs down: do not ask this"
+          title="Thumbs down: do not ask this"
+        >
+          <ThumbsDown size={14} strokeWidth={1.75} aria-hidden="true" />
+        </button>
+      </div>
+    );
+  }
 
   return (
     <div className="card-actions">

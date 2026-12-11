@@ -66,6 +66,10 @@ _Avoid_: Association, link card
 A text card stating the general direction that follows from several results together, citing the cards it rests on.
 _Avoid_: Summary card, conclusion, roadmap
 
+**Question card**:
+A text card that asks the user one question at a fork in the work, with options to pick, one of them recommended, and a field to type an answer; the answer goes into the interest profile.
+_Avoid_: Prompt card, poll, survey
+
 **Suggestion card**:
 A card proposing a paper or online resource not yet on the board to add as a source, with the reason.
 _Avoid_: Recommendation, idea card

@@ -1,10 +1,12 @@
-import { CornerDownLeft, FileText, History } from "lucide-react";
+import { CornerDownLeft, CornerDownRight, FileText, History, Pencil } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import type { BoardReport, PromptHistoryItem } from "../shared/api.ts";
+import type { AnsweredQuestion, BoardReport, PromptHistoryItem } from "../shared/api.ts";
 import { AgentProgramPicker } from "./AgentProgramPicker.tsx";
+import { answerQuestion } from "./api.ts";
 import { BoardMemory } from "./BoardMemory.tsx";
 import { PromptForm } from "./PromptForm.tsx";
+import { QuestionAnswers } from "./QuestionAnswers.tsx";
 
 const VIEWPORT_MARGIN = 12;
 const ANCHOR_GAP = 8;
@@ -98,6 +100,11 @@ export function PromptBox({
     [closeHistory],
   );
 
+  const handleChangeAnswer = useCallback(
+    async (cardId: string, answer: string) => onBoardSaved(await answerQuestion(board.id, cardId, { answer })),
+    [board.id, onBoardSaved],
+  );
+
   const handleJumpToCard = useCallback(
     (cardId: string) => {
       onFocusCard(cardId);
@@ -166,6 +173,7 @@ export function PromptBox({
           onClose={closeHistory}
           onJumpToCard={handleJumpToCard}
           onReusePrompt={handleReusePrompt}
+          onChangeAnswer={handleChangeAnswer}
         />
       )}
     </div>
@@ -179,6 +187,7 @@ function PromptHistoryPopover({
   onClose,
   onJumpToCard,
   onReusePrompt,
+  onChangeAnswer,
 }: {
   items: readonly PromptHistoryItem[];
   shownCardIds: ReadonlySet<string>;
@@ -186,6 +195,7 @@ function PromptHistoryPopover({
   onClose: (returnFocus: boolean) => void;
   onJumpToCard: (cardId: string) => void;
   onReusePrompt: (text: string) => void;
+  onChangeAnswer: (cardId: string, answer: string) => Promise<void>;
 }) {
   const popoverRef = useRef<HTMLDivElement>(null);
   const [layout, setLayout] = useState<{ top: number; left: number; maxHeight: number }>({
@@ -298,6 +308,17 @@ function PromptHistoryPopover({
         </div>
         <ul className="prompt-history-list">
           {items.map((item) => {
+            if (item.answeredQuestion !== undefined) {
+              return (
+                <AnsweredQuestionRow
+                  key={item.id}
+                  item={item}
+                  answeredQuestion={item.answeredQuestion}
+                  timeInfo={formatRelativeTime(item.time, nowMs)}
+                  onChangeAnswer={onChangeAnswer}
+                />
+              );
+            }
             const visibleCardIds = item.outputCardIds.filter((cardId) => shownCardIds.has(cardId));
             const timeInfo = formatRelativeTime(item.time, nowMs);
             return (
@@ -359,5 +380,60 @@ function PromptHistoryPopover({
       </div>
     </>,
     document.body,
+  );
+}
+
+/** A question card the user answered: the question, the answer, and the answers to change it with. */
+function AnsweredQuestionRow({
+  item,
+  answeredQuestion,
+  timeInfo,
+  onChangeAnswer,
+}: {
+  item: PromptHistoryItem;
+  answeredQuestion: AnsweredQuestion;
+  timeInfo: { label: string; full: string } | undefined;
+  onChangeAnswer: (cardId: string, answer: string) => Promise<void>;
+}) {
+  const [isChanging, setIsChanging] = useState(false);
+  return (
+    <li className="prompt-history-row" data-prompt-id={item.id}>
+      <p className="prompt-history-text" title={item.text}>
+        {item.text}
+      </p>
+      <div className="prompt-history-answer">
+        <CornerDownRight size={13} strokeWidth={1.85} aria-hidden="true" />
+        <span className="prompt-history-answer-text" title={answeredQuestion.answer}>
+          {answeredQuestion.answer}
+        </span>
+        <button
+          type="button"
+          className={isChanging ? "prompt-history-reuse active" : "prompt-history-reuse"}
+          aria-label="Change the answer"
+          aria-expanded={isChanging}
+          title="Change the answer"
+          onClick={() => setIsChanging((current) => !current)}
+        >
+          <Pencil size={13} strokeWidth={1.85} aria-hidden="true" />
+        </button>
+      </div>
+      {isChanging && (
+        <QuestionAnswers
+          question={answeredQuestion.question}
+          currentAnswer={answeredQuestion.answer}
+          onAnswer={async (answer) => {
+            await onChangeAnswer(answeredQuestion.cardId, answer);
+            setIsChanging(false);
+          }}
+        />
+      )}
+      {timeInfo !== undefined && (
+        <div className="prompt-history-meta">
+          <time className="prompt-history-time" dateTime={item.time} title={timeInfo.full}>
+            {timeInfo.label}
+          </time>
+        </div>
+      )}
+    </li>
   );
 }
