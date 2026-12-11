@@ -1,6 +1,6 @@
 // The card record: what is kept about where a card came from and how it was made, one JSON file per card.
 
-export const CARD_KINDS = ["extracted", "computed", "insight", "suggestion", "user"] as const;
+export const CARD_KINDS = ["extracted", "computed", "insight", "direction", "suggestion", "user"] as const;
 export type CardKind = (typeof CARD_KINDS)[number];
 
 /** What the card record of every card holds. */
@@ -53,6 +53,11 @@ interface InsightFields {
   reasoning: string;
 }
 
+interface DirectionFields {
+  /** The ids of the cards the direction card rests on; the card checker asks for at least two. */
+  restsOn: string[];
+}
+
 interface SuggestionFields {
   reason: string;
   /** The paper's web address (http or https) for a suggested paper; absent for a suggested analysis. */
@@ -75,12 +80,13 @@ export type CardRecord = Omit<CommonFields, "kind"> &
     | ({ kind: "extracted" } & ExtractedFields)
     | ({ kind: "computed" } & ComputedFields)
     | ({ kind: "insight" } & InsightFields)
+    | ({ kind: "direction" } & DirectionFields)
     | ({ kind: "suggestion" } & SuggestionFields)
     | ({ kind: "user" } & UserFields)
   );
 
 /** The fields of a card record that have the type their name asks for; an empty text counts as missing. */
-export type CardRecordFields = Partial<CommonFields & ExtractedFields & ComputedFields & InsightFields & SuggestionFields & UserFields>;
+export type CardRecordFields = Partial<CommonFields & ExtractedFields & ComputedFields & InsightFields & DirectionFields & SuggestionFields & UserFields>;
 export type CardRecordField = keyof CardRecordFields;
 
 /** The type of a field of the card record: its name in messages, and the check of a value. */
@@ -151,12 +157,14 @@ export const KIND_FIELD_CHECKS: {
   extracted: Record<keyof ExtractedFields, FieldCheck>;
   computed: Record<keyof ComputedFields, FieldCheck>;
   insight: Record<keyof InsightFields, FieldCheck>;
+  direction: Record<keyof DirectionFields, FieldCheck>;
   suggestion: Record<keyof SuggestionFields, FieldCheck>;
   user: Record<keyof UserFields, FieldCheck>;
 } = {
   extracted: { source: TEXT, page: PAGE_NUMBER, figure: TEXT, caption: TEXT_IF_PRESENT },
   computed: { code: TEXT, inputFiles: NON_EMPTY_TEXT_LIST, packageVersions: NON_EMPTY_TEXT_MAP, originalFigure: ORIGINAL_FIGURE_IF_PRESENT },
   insight: { restsOn: NON_EMPTY_TEXT_LIST, reasoning: TEXT },
+  direction: { restsOn: NON_EMPTY_TEXT_LIST },
   suggestion: { reason: TEXT, link: HTTP_LINK_IF_PRESENT, code: TEXT_IF_PRESENT, packages: TEXT_LIST_IF_PRESENT },
   user: { note: TEXT_IF_PRESENT, imageName: TEXT_IF_PRESENT },
 };
@@ -180,6 +188,7 @@ const FIELD_CHECKS: Record<Exclude<CardRecordField, "kind">, FieldCheck> = {
   ...KIND_FIELD_CHECKS.suggestion,
   ...KIND_FIELD_CHECKS.computed,
   ...KIND_FIELD_CHECKS.insight,
+  ...KIND_FIELD_CHECKS.direction,
   ...KIND_FIELD_CHECKS.user,
 };
 

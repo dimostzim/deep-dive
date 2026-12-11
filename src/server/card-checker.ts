@@ -2,7 +2,8 @@
 // card record is a card record of its card kind, it leads with a picture, and, for an extracted card, its
 // card record points at a page that exists in a PDF source, and, for a computed card, it leads with an <svg>
 // using the shared Nature figure style and its card record names data files among the sources and, for a
-// recreated figure, an original figure on a page of a PDF source.
+// recreated figure, an original figure on a page of a PDF source. A direction card needs no picture: it shows
+// text, passes the strict HTML checks of a user card, and rests on at least two cards on the board.
 
 import path from "node:path";
 import { parse, type DefaultTreeAdapterTypes } from "parse5";
@@ -12,6 +13,7 @@ import {
   cardRecordFieldChecks,
   isCardKind,
   isPdfFileName,
+  type CardKind,
   type OriginalFigure,
 } from "../shared/card-record.ts";
 import {
@@ -52,6 +54,10 @@ export interface CardHtmlCheck {
   figureStyleProblem: string | undefined;
   /** Why a non-user card's HTML fails basic safety checks (inline event handlers or scripts inside SVG). */
   cardSafetyProblem?: string;
+  /** Why a non-user card's HTML shows no text or fails the strict safety checks; used only when its card record is a direction card's. */
+  directionCardProblem?: string;
+  /** True only when the text and strict safety checks of a direction card were run during inspection. */
+  directionCardChecked?: boolean;
   /** True only when user-card HTML safety checks were run during inspection. */
   userCardChecked?: boolean;
   /** Why a user card's HTML fails basic safety or content checks; checked only for registered user cards. */
@@ -69,6 +75,10 @@ export interface CardContext {
   userCardIds: ReadonlySet<string>;
 }
 
+/** The card kinds whose HTML passes the strict safety checks: no scripts, no active elements and no external addresses. */
+type StrictlyCheckedKind = Extract<CardKind, "user" | "direction">;
+/** The fewest cards a direction card rests on. */
+const MIN_DIRECTION_RESTS_ON = 2;
 /** Elements whose content is not shown as the card's content. */
 const UNSHOWN_ELEMENTS = new Set(["script", "style", "template", "noscript"]);
 /** Maximum HTML DOM nesting depth accepted before rejecting a card without traversing deeply nested trees. */
@@ -91,7 +101,7 @@ const FORBIDDEN_SVG_TAGS = new Set([
   "animatetransform",
   "set",
 ]);
-const FORBIDDEN_USER_CARD_TAGS = new Set([
+const STRICT_FORBIDDEN_TAGS = new Set([
   "script",
   "iframe",
   "object",
@@ -108,9 +118,9 @@ const FORBIDDEN_USER_CARD_TAGS = new Set([
   "audio",
   "video",
 ]);
-const FORBIDDEN_USER_CARD_ATTRS = new Set(["ping", "cursor"]);
-const USER_CARD_URL_ATTRS = new Set(["src", "href", "xlink:href", "action", "formaction", "poster", "data", "srcset", "background", "ping"]);
-const USER_CARD_CSS_URL_ATTRS = new Set(["fill", "stroke", "clip-path", "mask", "filter", "marker-start", "marker-mid", "marker-end", "cursor"]);
+const STRICT_FORBIDDEN_ATTRS = new Set(["ping", "cursor"]);
+const STRICT_URL_ATTRS = new Set(["src", "href", "xlink:href", "action", "formaction", "poster", "data", "srcset", "background", "ping"]);
+const STRICT_CSS_URL_ATTRS = new Set(["fill", "stroke", "clip-path", "mask", "filter", "marker-start", "marker-mid", "marker-end", "cursor"]);
 const SAFE_FRAGMENT_REF = /^#[^\s"'()<>\\]+$/;
 const IMAGE_SET_PATTERN = /(?:^|[^a-z0-9_-])(?:-[a-z]+-)?image-set\s*\(/i;
 const FILTER_PRIMITIVE_TAG = /^fe[a-z]/;
@@ -197,7 +207,7 @@ export function inspectCardHtml(html: string, options: { checkUserCard?: boolean
     lead === undefined || lead.kind === "other" ? undefined : lead.kind === "image" ? "image" : "drawing";
   if (options.checkUserCard) {
     const userCardProblem =
-      findUserCardSafetyProblem(document) ??
+      findStrictSafetyProblem(document, "user") ??
       (leadPicture === undefined && (body === undefined || !hasVisibleText(body))
         ? "it is a user card with no picture or text"
         : undefined);
@@ -206,6 +216,9 @@ export function inspectCardHtml(html: string, options: { checkUserCard?: boolean
       : { leadPicture, widthText, ...(title === undefined ? {} : { title }), figureStyleProblem: undefined, userCardChecked: true, userCardProblem };
   }
   const cardSafetyProblem = findAgentCardSafetyProblem(document);
+  const directionCardProblem =
+    findStrictSafetyProblem(document, "direction") ??
+    (body === undefined || !hasVisibleText(body) ? "it is a direction card with no text" : undefined);
   const figureStyleProblem =
     lead === undefined || lead.kind === "other" || lead.kind === "image"
       ? undefined
@@ -218,6 +231,18 @@ export function inspectCardHtml(html: string, options: { checkUserCard?: boolean
     ...(title === undefined ? {} : { title }),
     figureStyleProblem,
     ...(cardSafetyProblem === undefined ? {} : { cardSafetyProblem }),
+    ...(directionCardProblem === undefined ? {} : { directionCardProblem }),
+    directionCardChecked: true,
+  };
+}
+
+/** The check kept for a card file whose inspection threw; it hides the card whatever its card kind. */
+export function describeUninspectedHtml(error: unknown): CardHtmlCheck {
+  return {
+    leadPicture: undefined,
+    widthText: undefined,
+    figureStyleProblem: undefined,
+    cardSafetyProblem: `its HTML could not be inspected safely (${error instanceof Error ? error.message : String(error)})`,
   };
 }
 
@@ -246,6 +271,16 @@ export async function findCardProblem(
     return `its card id "${cardId}" is registered in user-cards.json as a user panel, not kind "${String(record.kind)}"`;
   }
   if (htmlCheck.cardSafetyProblem !== undefined) return htmlCheck.cardSafetyProblem;
+  if (record.kind === "direction") {
+    if (!htmlCheck.directionCardChecked) return "it is a direction card that has not passed the direction-card HTML checks";
+    if (htmlCheck.directionCardProblem !== undefined) return htmlCheck.directionCardProblem;
+    const restsOn = (record.restsOn as string[]).filter((restsOnId) => restsOnId !== cardId);
+    const cardCount = new Set(restsOn).size;
+    if (cardCount < MIN_DIRECTION_RESTS_ON) {
+      return `its card record rests on ${cardCount} card, not on at least ${MIN_DIRECTION_RESTS_ON} cards`;
+    }
+    return findRestsOnProblem(context, restsOn);
+  }
   if (htmlCheck.leadPicture === undefined) return "it does not lead with a picture: an <img> with an image data: address, an <svg> or a <canvas>, before any text";
   if (record.kind === "extracted") {
     if (htmlCheck.leadPicture !== "image") return "it is an extracted card that does not lead with an image, the crop";
@@ -259,13 +294,18 @@ export async function findCardProblem(
     if (computedProblem !== undefined) return `its card record ${computedProblem}`;
   }
   if (record.kind === "insight") {
-    const missing = (record.restsOn as string[]).filter((cardId) => !context.cardIds.includes(cardId));
-    if (missing.length > 0) return `its card record rests on cards that are not on the board: ${missing.join(", ")}`;
+    const restsOnProblem = findRestsOnProblem(context, record.restsOn as string[]);
+    if (restsOnProblem !== undefined) return restsOnProblem;
   }
   if (record.kind === "suggestion" && record.link !== undefined && (record.code !== undefined || record.packages !== undefined)) {
     return "its card record mixes a paper suggestion link with analysis code or packages";
   }
   return undefined;
+}
+
+function findRestsOnProblem(context: CardContext, restsOn: string[]): string | undefined {
+  const missing = restsOn.filter((cardId) => !context.cardIds.includes(cardId));
+  return missing.length > 0 ? `its card record rests on cards that are not on the board: ${missing.join(", ")}` : undefined;
 }
 
 function findCardRecordProblem(record: Record<string, unknown>): string | undefined {
@@ -1378,10 +1418,10 @@ function findAgentCardSafetyProblem(root: DefaultTreeAdapterTypes.ParentNode): s
 }
 
 /**
- * Checks that a user card contains no scripts, event handlers, embedded active elements, or external URLs,
- * including inside <template> document fragments and declarative shadow roots.
+ * Checks that a user or direction card contains no scripts, event handlers, embedded active elements, or
+ * external URLs, including inside <template> document fragments and declarative shadow roots.
  */
-function findUserCardSafetyProblem(root: DefaultTreeAdapterTypes.ParentNode): string | undefined {
+function findStrictSafetyProblem(root: DefaultTreeAdapterTypes.ParentNode, kind: StrictlyCheckedKind): string | undefined {
   const stack: DefaultTreeAdapterTypes.Node[] = [];
   for (let index = root.childNodes.length - 1; index >= 0; index--) {
     stack.push(root.childNodes[index]!);
@@ -1390,46 +1430,46 @@ function findUserCardSafetyProblem(root: DefaultTreeAdapterTypes.ParentNode): st
     const node = stack.pop()!;
     if (!("tagName" in node)) continue;
     const tag = node.tagName.toLowerCase();
-    if (FORBIDDEN_USER_CARD_TAGS.has(tag)) {
-      return `it is a user card with disallowed <${tag}>`;
+    if (STRICT_FORBIDDEN_TAGS.has(tag)) {
+      return `it is a ${kind} card with disallowed <${tag}>`;
     }
     if (tag === "meta" && getAttribute(node, "http-equiv")?.trim().toLowerCase() === "refresh") {
-      return "it is a user card with disallowed meta refresh";
+      return `it is a ${kind} card with disallowed meta refresh`;
     }
     if (tag === "style") {
-      const cssProblem = findUnsafeCssInUserCard(readTextContent(node));
+      const cssProblem = findUnsafeCss(readTextContent(node), kind);
       if (cssProblem !== undefined) return cssProblem;
     }
     for (const attr of node.attrs) {
       const name = attr.name.toLowerCase();
       const value = attr.value.trim();
       if (name.startsWith("on")) {
-        return `it is a user card with disallowed event handler "${attr.name}"`;
+        return `it is a ${kind} card with disallowed event handler "${attr.name}"`;
       }
-      if (FORBIDDEN_USER_CARD_ATTRS.has(name)) {
-        return `it is a user card with disallowed attribute "${attr.name}"`;
+      if (STRICT_FORBIDDEN_ATTRS.has(name)) {
+        return `it is a ${kind} card with disallowed attribute "${attr.name}"`;
       }
       if (name === "style") {
-        const cssProblem = findUnsafeCssInUserCard(value);
+        const cssProblem = findUnsafeCss(value, kind);
         if (cssProblem !== undefined) return cssProblem;
       } else if (IMAGE_SET_PATTERN.test(value)) {
-        return `it is a user card with disallowed image-set() in ${attr.name}`;
+        return `it is a ${kind} card with disallowed image-set() in ${attr.name}`;
       }
-      if (USER_CARD_URL_ATTRS.has(name)) {
+      if (STRICT_URL_ATTRS.has(name)) {
         if (tag === "img" && name === "src") {
           if (!IMAGE_DATA_ADDRESS.test(value)) {
-            return "it is a user card whose <img> src is not an embedded image data URI";
+            return `it is a ${kind} card whose <img> src is not an embedded image data URI`;
           }
         } else if (!SAFE_FRAGMENT_REF.test(value)) {
-          return `it is a user card with disallowed URL in ${attr.name}`;
+          return `it is a ${kind} card with disallowed URL in ${attr.name}`;
         }
       }
-      if (USER_CARD_CSS_URL_ATTRS.has(name)) {
+      if (STRICT_CSS_URL_ATTRS.has(name)) {
         if (value.includes("\\")) {
-          return `it is a user card with disallowed CSS escape sequence in ${attr.name}`;
+          return `it is a ${kind} card with disallowed CSS escape sequence in ${attr.name}`;
         }
         if (/\burl\s*\(/i.test(value)) {
-          const urlProblem = findUnsafeCssUrls(value);
+          const urlProblem = findUnsafeCssUrls(value, kind);
           if (urlProblem !== undefined) return urlProblem;
         }
       }
@@ -1447,37 +1487,37 @@ function findUserCardSafetyProblem(root: DefaultTreeAdapterTypes.ParentNode): st
   return undefined;
 }
 
-function findUnsafeCssInUserCard(css: string): string | undefined {
+function findUnsafeCss(css: string, kind: StrictlyCheckedKind): string | undefined {
   if (css.includes("\\")) {
-    return "it is a user card with disallowed CSS escape sequences";
+    return `it is a ${kind} card with disallowed CSS escape sequences`;
   }
   const { stripped, unterminatedString, unclosedComment } = stripCssComments(css);
   if (unterminatedString) {
-    return "it is a user card with an unterminated CSS string";
+    return `it is a ${kind} card with an unterminated CSS string`;
   }
   if (unclosedComment) {
-    return "it is a user card with an unclosed CSS comment";
+    return `it is a ${kind} card with an unclosed CSS comment`;
   }
   if (/@import\b/i.test(stripped)) {
-    return "it is a user card with disallowed CSS @import";
+    return `it is a ${kind} card with disallowed CSS @import`;
   }
   if (IMAGE_SET_PATTERN.test(stripped)) {
-    return "it is a user card with disallowed CSS image-set()";
+    return `it is a ${kind} card with disallowed CSS image-set()`;
   }
   if (/\bexpression\s*\(/i.test(stripped) || /\bbehavior\s*:/i.test(stripped)) {
-    return "it is a user card with disallowed CSS expressions";
+    return `it is a ${kind} card with disallowed CSS expressions`;
   }
-  return findUnsafeCssUrls(stripped);
+  return findUnsafeCssUrls(stripped, kind);
 }
 
-function findUnsafeCssUrls(text: string): string | undefined {
+function findUnsafeCssUrls(text: string, kind: StrictlyCheckedKind): string | undefined {
   const urlCall = /\burl\s*\(/gi;
   for (const match of text.matchAll(urlCall)) {
     const rest = text.slice(match.index + match[0].length);
     const closed = /^\s*(?:"([^"]*)"|'([^']*)'|([^)\s]*))\s*\)/.exec(rest);
     const target = (closed?.[1] ?? closed?.[2] ?? closed?.[3])?.trim();
     if (target === undefined || !SAFE_FRAGMENT_REF.test(target)) {
-      return "it is a user card with an external or disallowed CSS url()";
+      return `it is a ${kind} card with an external or disallowed CSS url()`;
     }
   }
   return undefined;

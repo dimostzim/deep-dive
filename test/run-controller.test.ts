@@ -13,6 +13,7 @@ import { BoardStore, readLastFinishedRun } from "../src/server/board-store.ts";
 import { BoardPythonManager, pinUvDownload } from "../src/server/python-environment.ts";
 import { BOARD_CHANGED, BoardBeingDeleted, RunController, TargetedRunAlreadyGoing } from "../src/server/run-controller.ts";
 import {
+  createExportReportInstruction,
   createInterestProfileUpdateInstruction,
   createRunInstruction,
   createTargetedRunInstruction,
@@ -498,6 +499,39 @@ test("two prompts that finish together start exactly one interest profile update
     await runs.stopRuns();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("run instructions define the direction card, allow insight cards a few sentences or bullet points, ask for short insightful text everywhere, and move superseded cards to the bottom", () => {
+  const shortTextRule = /Short, insightful text: .*write no filler, and never restate in words what a figure already shows/;
+  const boardInstruction = createRunInstruction("Codex", "gpt-6.2-sol", new Date(2026, 11, 10), { interactionLogLines: 0, sources: [] }, undefined, "run-logs/run.jsonl");
+  assert.match(boardInstruction, /Make cards of these five kinds only/);
+  assert.match(boardInstruction, /Make one only when enough results support it, such as several pinned or thumbs-up cards that connect/);
+  assert.match(boardInstruction, /Keep at most one current direction card, and rewrite it under its card id when the direction changes/);
+  assert.match(boardInstruction, /Never overwrite or remove a pinned direction card: it stays as a snapshot, and a changed direction goes into a new direction card beside it/);
+  assert.match(boardInstruction, /After the user gave a direction card a thumbs down, make no direction card again until new sources or new cards arrive/);
+  assert.match(boardInstruction, /make each next step worth taking a suggestion card/);
+  assert.match(boardInstruction, /A direction card's record also has:\n- "restsOn": a list of the ids of the cards on the board it rests on, at least two/);
+  assert.match(boardInstruction, /Insight card: what you conclude from connecting sources or cards, in a few sentences or bullet points/);
+  assert.doesNotMatch(boardInstruction, /Insight card:[^\n]*at most two sentences/);
+  assert.match(boardInstruction, shortTextRule);
+  assert.match(
+    boardInstruction,
+    /A card that a newer card shows better or supersedes goes to the bottom of the card order, which keeps it above the cards the user sent to the end; never delete it, and never move a pinned card or a user card for this reason\./,
+  );
+
+  const remakeInstruction = createTargetedRunInstruction("Claude Code", "sonnet", new Date(2026, 11, 10), "run-logs/targeted-remake.jsonl", {
+    kind: "remake-card",
+    runId: "tr-remake01",
+    targetCardId: "growth-direction",
+    feedback: "Shorter",
+    outputManifestPath: "work/targeted-runs/tr-remake01/output-cards.json",
+  });
+  assert.match(remakeInstruction, /A direction card is the one card without a picture/);
+  assert.match(remakeInstruction, /- direction: "restsOn" \(list of at least two existing card ids\)/);
+  assert.match(remakeInstruction, shortTextRule);
+
+  const exportInstruction = createExportReportInstruction({ reportTitle: "Report", boardName: "Board", notes: "", interestProfile: "", pinnedCards: [] });
+  assert.match(exportInstruction, shortTextRule);
 });
 
 test("Stop all during AnalysisController handoff between running.delete and startTargetedRun never starts a stray analysis-result run", async () => {

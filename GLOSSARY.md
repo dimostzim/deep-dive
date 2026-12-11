@@ -46,6 +46,10 @@ _Avoid_: Analysis card, result card
 A card stating what the model concludes from connecting sources or cards, including that no connection exists.
 _Avoid_: Association, finding, link card
 
+**Direction card**:
+A text card stating the general direction that follows from several results together, citing the cards it rests on.
+_Avoid_: Summary card, conclusion, roadmap
+
 **Suggestion card**:
 A card proposing something not yet on the board, either a paper to add as a source or an analysis to run, with the reason.
 _Avoid_: Recommendation, idea card

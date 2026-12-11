@@ -4,8 +4,8 @@ import { nameFigure, readCardRecordFields, type CardRecordFields } from "../shar
 
 /**
  * Returns where the card came from, by its card kind: the figure, source and page of an extracted card,
- * the data files of a computed card and the figure it recreates, the number of cards an insight card rests
- * on, and the link or reason of a suggestion card. A card record that lacks these says who made the card instead.
+ * the data files of a computed card and the figure it recreates, the number of cards an insight or direction
+ * card rests on, and the link or reason of a suggestion card. A card record that lacks these says who made the card instead.
  */
 export function writeLineOfOrigin(record: Record<string, unknown>): string {
   const fields = readCardRecordFields(record);
@@ -27,7 +27,8 @@ function findOriginParts(fields: CardRecordFields): string[] {
       const computedFrom = `Computed from ${fields.inputFiles.join(", ")}`;
       return [fields.originalFigure === undefined ? computedFrom : `${computedFrom}, recreating ${nameFigure(fields.originalFigure)}`];
     }
-    case "insight": {
+    case "insight":
+    case "direction": {
       const cardCount = new Set(fields.restsOn).size;
       return cardCount === 0 ? [] : [`Rests on ${cardCount} ${cardCount === 1 ? "card" : "cards"}`];
     }

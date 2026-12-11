@@ -90,11 +90,33 @@ code, pre { font-family: ui-monospace, "SF Mono", "SFMono-Regular", Menlo, Conso
 :root[data-enlarged="true"] .figure.row img { flex: 0 1 auto; width: auto; max-width: 100%; max-height: none; margin: 0; object-fit: contain; }
 h1 { margin: 12px 0 4px; font-size: 16px; font-weight: 600; line-height: 1.35; letter-spacing: -0.012em; }
 p { margin: 0; color: var(--muted); line-height: 1.52; }
+ul, ol { margin: 0; padding-left: 18px; color: var(--muted); line-height: 1.52; }
+p + p, p + ul, p + ol, ul + p, ol + p, li + li { margin-top: 6px; }
+h1:first-child { margin-top: 0; }
 a { color: var(--accent); }
 `;
 
 /** Earlier canonical CARD_STYLE versions still accepted by the card checker on pre-existing boards. */
 export const LEGACY_CARD_STYLES: readonly string[] = [
+  `
+:root { color-scheme: dark; --text: #edf0f5; --muted: #a1a8b5; --surface: #272b32; --accent: #6cb0ff; }
+:root[data-theme="light"] { color-scheme: light; --text: #1f1d1a; --muted: #686157; --surface: #fbf9f3; --accent: #1b4ed8; }
+body { margin: 0; padding: 14px 16px 16px; background: var(--surface); color: var(--text);
+  font: 14.5px/1.52 "Inter Variable", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }
+code, pre { font-family: ui-monospace, "SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace; }
+.figure { background: #ffffff; border-radius: 8px; padding: 8px; position: relative; }
+:root[data-theme="light"] .figure { box-shadow: inset 0 0 0 1px rgba(31, 29, 26, 0.08); }
+.figure svg, .figure img { display: block; width: 100%; height: auto; font-family: Arial, Helvetica, sans-serif; }
+:root[data-enlarged="true"] .figure img { width: auto; max-width: 100%; max-height: none; height: auto; margin: 0 auto; object-fit: contain; }
+.figure.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: center; }
+.figure.row img { width: auto; min-width: 0; flex: 1 1 140px; max-width: 100%; max-height: 220px; object-fit: contain; }
+:root[data-enlarged="true"] .figure.row { flex-wrap: wrap; gap: 12px; align-items: flex-start; }
+:root[data-enlarged="true"] .figure.row img { flex: 0 1 auto; width: auto; max-width: 100%; max-height: none; margin: 0; object-fit: contain; }
+h1 { margin: 12px 0 4px; font-size: 16px; font-weight: 600; line-height: 1.35; letter-spacing: -0.012em; }
+p { margin: 0; color: var(--muted); line-height: 1.52; }
+a { color: var(--accent); }
+`,
   `
 :root { color-scheme: dark; --text: #edf0f5; --muted: #a1a8b5; --surface: #272b32; --accent: #6cb0ff; }
 :root[data-theme="light"] { color-scheme: light; --text: #1f1d1a; --muted: #686157; --surface: #fbf9f3; --accent: #1b4ed8; }

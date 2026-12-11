@@ -2006,7 +2006,7 @@ describe("server with the fake agent program", () => {
       const html = await readFile(path.join(app.cardsFolder(board.id), `${cardId}.html`), "utf8");
       assert.deepEqual(
         inspectCardHtml(html),
-        { leadPicture: "drawing", widthText: expectedWidth, title: expectedTitle, figureStyleProblem: undefined },
+        { leadPicture: "drawing", widthText: expectedWidth, title: expectedTitle, figureStyleProblem: undefined, directionCardChecked: true },
         `${cardId} passes inspectCardHtml`,
       );
       await writeFile(path.join(app.cardsFolder(board.id), `${cardId}.json`), JSON.stringify(COMPUTED_RECORD));
@@ -2387,7 +2387,7 @@ describe("server with the fake agent program", () => {
     const computed = await served("doubling-times");
     assert.equal(computed.split("elementsFromPoint").length, 2);
     assert.match(computed, /<\/html>\s*<script>[\s\S]*elementsFromPoint[\s\S]*<\/script>$/);
-    for (const cardId of ["growth-curves", "doubling-matches-figure", "lag-phase-paper", "bootstrap-growth-fit"]) {
+    for (const cardId of ["growth-curves", "doubling-matches-figure", "lag-phase-paper", "bootstrap-growth-fit", "growth-direction"]) {
       assert.ok(!(await served(cardId)).includes("elementsFromPoint"), cardId);
     }
 
@@ -2410,6 +2410,7 @@ describe("server with the fake agent program", () => {
     ["doubling-matches-figure", "Rests on 2 cards"],
     ["lag-phase-paper", "Suggested: https://example.org/lag-phase"],
     ["bootstrap-growth-fit", "Suggested: Estimates 95% confidence intervals for each strain's lag phase with 10,000 bootstrap fits on growth.csv."],
+    ["growth-direction", "Rests on 3 cards"],
   ];
   for (const [cardId, lineOfOrigin] of linesOfOrigin) {
     const record = FIXED_CARDS.find((fixedCard) => fixedCard.id === cardId)!.record!;
@@ -2420,6 +2421,26 @@ describe("server with the fake agent program", () => {
       assert.deepEqual(await response.json(), { lineOfOrigin, record });
     });
   }
+
+  test("a run leaves a pinned direction card as it is and keeps one current direction card beside it", async () => {
+    const board = await createFixedCardsBoard("Pinned direction");
+    const pinnedPath = path.join(app.cardsFolder(board.id), "growth-direction.html");
+    const pinnedHtml = await readFile(pinnedPath, "utf8");
+    await app.actOnCard(board.id, "growth-direction", "pin");
+    const changedDirection = FIXED_CARDS.find((card) => card.id === "growth-direction")!;
+    app.agentProgram.cards = FIXED_CARDS.map((card) =>
+      card === changedDirection ? { ...card, html: card.html.replace("Next step:", "Changed next step:") } : card,
+    );
+    for (let run = 0; run < 2; run++) {
+      const updated = await app.updateBoard(board.id);
+      assert.equal(await readFile(pinnedPath, "utf8"), pinnedHtml);
+      assert.deepEqual(
+        updated.cards.filter((card) => card.id.startsWith("growth-direction")).map(({ id, pinned }) => ({ id, pinned })),
+        [{ id: "growth-direction", pinned: true }, { id: "growth-direction-2", pinned: false }],
+      );
+    }
+    assert.match(await readFile(path.join(app.cardsFolder(board.id), "growth-direction-2.html"), "utf8"), /Changed next step:/);
+  });
 
   test("an enlarged extracted card gets its caption with its card record", async () => {
     const board = await createFixedCardsBoard("Caption");

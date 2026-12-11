@@ -1155,7 +1155,7 @@ function extractCardHtmlContent(
 
   const paragraphs: string[] = [];
   if (bodyEl !== undefined) {
-    for (const p of collectDescendants(bodyEl, "p")) {
+    for (const p of collectDescendants(bodyEl, "p", "li")) {
       const text = collectParagraphText(p).trim();
       if (text !== "") paragraphs.push(text);
     }
@@ -1428,7 +1428,7 @@ function findFirstDescendant(
   return undefined;
 }
 
-function collectDescendants(root: DefaultTreeAdapterTypes.ParentNode, tagName: string): DefaultTreeAdapterTypes.Element[] {
+function collectDescendants(root: DefaultTreeAdapterTypes.ParentNode, ...tagNames: string[]): DefaultTreeAdapterTypes.Element[] {
   const results: DefaultTreeAdapterTypes.Element[] = [];
   const stack: DefaultTreeAdapterTypes.Node[] = [];
   for (let index = root.childNodes.length - 1; index >= 0; index--) {
@@ -1439,7 +1439,7 @@ function collectDescendants(root: DefaultTreeAdapterTypes.ParentNode, tagName: s
     if (!("tagName" in child)) continue;
     const el = child as DefaultTreeAdapterTypes.Element;
     if (el.tagName === "script" || el.tagName === "style") continue;
-    if (el.tagName === tagName) {
+    if (tagNames.includes(el.tagName)) {
       results.push(el);
     } else {
       for (let index = el.childNodes.length - 1; index >= 0; index--) {
@@ -1911,7 +1911,7 @@ function buildReportMarkdown(params: {
         lines.push(`- **Packages:** ${pkgs}`);
       }
       lines.push("");
-    } else if (kind === "insight") {
+    } else if (kind === "insight" || kind === "direction") {
       if (card.fields.restsOn !== undefined && card.fields.restsOn.length > 0) {
         lines.push(`- **Rests on:** ${card.fields.restsOn.map((id) => formatInlineCode(id)).join(", ")}`);
       }

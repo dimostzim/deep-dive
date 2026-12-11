@@ -13,6 +13,7 @@ import {
   isValidCardId,
   readFinishedAnalyses,
   readLastFinishedRun,
+  readPinnedCardIds,
   readPrompts,
   readRemakeRequests,
   readRemovedCardIds,
@@ -106,7 +107,8 @@ export class FakeAgentProgram implements AgentProgram {
    * an interest profile update ends there. A board run then reports the unread sources, writes
    * every card file and card record, pausing after each, asks to bring back the removed cards it is to
    * bring back and pauses, reports the failed analyses in the run's log, then writes the card order. A card
-   * record names this agent program and the model of the run, as the run instruction asks. A stop ends the
+   * record names this agent program and the model of the run, as the run instruction asks. A pinned direction
+   * card is left as it is, and the run writes its direction card beside it under a new card id. A stop ends the
    * run at once, also during a pause.
    */
   startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
@@ -169,6 +171,7 @@ export class FakeAgentProgram implements AgentProgram {
         return completed === undefined || entry.lineNumber > completed.lineNumber;
       });
       const removedCardIds = new Set(await readRemovedCardIds(request.boardFolder));
+      const pinnedCardIds = new Set(await readPinnedCardIds(request.boardFolder));
 
       const newReplacements = new Map<string, FakeCard>();
       for (const { cardId, resultFile } of newFinished) {
@@ -321,6 +324,13 @@ export class FakeAgentProgram implements AgentProgram {
           continue;
         }
         if (suggestionByReplacementId.has(card.id) || remakeReplacementIds.has(card.id)) continue;
+        if (card.record?.kind === "direction" && pinnedCardIds.has(card.id)) {
+          // A pinned direction card stays as a snapshot; the current direction card goes beside it.
+          const currentCard = { ...card, id: findUnpinnedCardId(card.id, pinnedCardIds) };
+          allCards.push(currentCard);
+          derivedOrder.push(card.id, currentCard.id);
+          continue;
+        }
         allCards.push(card);
         derivedOrder.push(card.id);
       }
@@ -1067,6 +1077,14 @@ async function bringBackCards(boardFolder: string, cardIds: string[]): Promise<v
   const cardsToBringBackPath = path.join(boardFolder, CARDS_TO_BRING_BACK_FILE);
   await writeFile(cardsToBringBackPath + ".tmp", JSON.stringify(cardIds) + "\n");
   await rename(cardsToBringBackPath + ".tmp", cardsToBringBackPath);
+}
+
+/** Returns the first of "<cardId>-2", "<cardId>-3", … that is not pinned. */
+function findUnpinnedCardId(cardId: string, pinnedCardIds: ReadonlySet<string>): string {
+  for (let suffix = 2; ; suffix++) {
+    const candidate = `${cardId}-${suffix}`;
+    if (!pinnedCardIds.has(candidate)) return candidate;
+  }
 }
 
 async function readExistingCardOrder(boardFolder: string): Promise<string[]> {

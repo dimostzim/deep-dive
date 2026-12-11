@@ -32,7 +32,7 @@ const FIELD_LABELS: Record<CardRecordField, string> = {
 /**
  * What the enlarged card shows below the card: the caption of an extracted card, one line of origin, which
  * opens the full card record, the button that opens the source of an extracted card or the original figure
- * of a recreated figure, the cards an insight card rests on, and a prompt box that holds the card's
+ * of a recreated figure, the cards an insight or direction card rests on, and a prompt box that holds the card's
  * follow-up question.
  */
 export function EnlargedCardDetails({
@@ -69,7 +69,7 @@ export function EnlargedCardDetails({
   if (report === undefined) return <div className="card-details">{error !== undefined && <p className="error">{error}</p>}</div>;
   const fields = readCardRecordFields(report.record);
   const sourcePage = findSourcePage(fields);
-  const restsOn = fields.kind === "insight" ? [...new Set(fields.restsOn)] : [];
+  const restsOn = fields.kind === "insight" || fields.kind === "direction" ? [...new Set(fields.restsOn)] : [];
   const shownCardIds = new Set(board.cards.map((card) => card.id));
 
   return (

@@ -154,6 +154,16 @@ function makeTestCards(): FakeCard[] {
       },
     },
     {
+      id: "growth-direction",
+      html: `<!doctype html><html><head><meta charset="utf-8"><meta name="card-width" content="2"><style>${CARD_STYLE}</style></head><body><h1>Growth rates hold across datasets</h1><ul><li>Both datasets give the slope of Figure 1a.</li><li>Next: test strain C.</li></ul></body></html>\n`,
+      record: {
+        ...base,
+        kind: "direction",
+        restsOn: ["extracted-fig", "computed-a", "insight-link"],
+        followUpQuestion: "Does strain C follow?",
+      },
+    },
+    {
       id: "unpinned-computed",
       html: cardHtml(1, "Unpinned extra analysis", makeComputedSvg("Unpinned"), "Should not be exported."),
       record: {
@@ -442,6 +452,22 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     assert.deepEqual(scripts, ["run_all.py"]);
     const runResult = await execFileAsync("python3", ["scripts/run_all.py"], { cwd: exported.exportFolder, timeout: 10_000 });
     assert.match(runResult.stdout, /No computed card scripts to run\./);
+  });
+
+  test("exports a pinned direction card with every bullet point and the cards it rests on", async () => {
+    await pinCard(server, boardId, "growth-direction");
+    const res = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ destinationFolder: exportDest, initGit: false }),
+    });
+    assert.equal(res.status, 201);
+    const exported = (await res.json()) as ExportPinnedResponse;
+    assert.equal(exported.figuresCount, 0);
+    const report = await readFile(exported.reportPath, "utf8");
+    assert.ok(report.includes("### 1. Growth rates hold across datasets"));
+    assert.ok(report.includes("Both datasets give the slope of Figure 1a.\n\nNext: test strain C."));
+    assert.ok(report.includes("- **Rests on:** `extracted-fig`, `computed-a`, `insight-link`"));
   });
 
   test("never overwrites existing export folders or files, appending -2, -3, ...", async () => {

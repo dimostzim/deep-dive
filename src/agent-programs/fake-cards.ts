@@ -23,6 +23,25 @@ function cardHtml(width: number, title: string, figure: string, text: string): s
 `;
 }
 
+/** A direction card is text only: a title and bullet points, with no picture. */
+function directionCardHtml(width: number, title: string, points: string[]): string {
+  return `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="card-width" content="${width}">
+<title>${title}</title>
+<style>${CARD_STYLE}</style>
+</head>
+<body>
+<h1>${title}</h1>
+<ul>
+${points.map((point) => `<li>${point}</li>`).join("\n")}
+</ul>
+</body>
+</html>
+`;
+}
 
 // An extracted card leads with an image, as a crop does; this one is an SVG image, so that it needs no PNG here.
 const GROWTH_FIGURE = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 150" font-family="Arial, Helvetica, sans-serif">
@@ -192,6 +211,20 @@ summary = {"rows": len(rows), "strains": {"A": [1.3, 1.5, 1.7], "B": [1.8, 2.0, 
 print(json.dumps(summary))
 `,
       followUpQuestion: "How wide is the confidence interval for strain C?",
+    },
+  },
+  {
+    id: "growth-direction",
+    html: directionCardHtml(2, "Strain C's slow growth points to its lag phase", [
+      "Strain C is the slowest strain in Figure 2b and in the computed doubling times, so the gap is consistent across the paper and the data.",
+      "The open question is whether a longer lag phase, rather than a slower exponential phase, causes it.",
+      "Next step: run the bootstrap lag-phase intervals on growth.csv.",
+    ]),
+    record: {
+      ...RECORD_BASE,
+      kind: "direction",
+      restsOn: ["growth-curves", "doubling-times", "doubling-matches-figure"],
+      followUpQuestion: "Does strain C have a longer lag phase than strains A and B?",
     },
   },
 ];

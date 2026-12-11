@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { parse, type DefaultTreeAdapterTypes } from "parse5";
 import { FakeAgentProgram } from "../src/agent-programs/fake-agent-program.ts";
-import { findCardProblem, inspectCardHtml, type CardContext } from "../src/server/card-checker.ts";
+import { describeUninspectedHtml, findCardProblem, inspectCardHtml, type CardContext } from "../src/server/card-checker.ts";
 import { addCardBridge, CARD_CONTENT_SECURITY_POLICY, loadCardFontStyle } from "../src/server/card-page.ts";
 import { buildStyledSvg, CARD_STYLE, LEGACY_CARD_STYLES, WONG_PALETTE } from "../src/server/figure-style.ts";
 import { pinUvDownload } from "../src/server/python-environment.ts";
@@ -418,6 +418,7 @@ describe("card-checker hardening for user cards and computed/agent cards", () =>
       widthText: "1",
       title: "Valid",
       figureStyleProblem: undefined,
+      directionCardChecked: true,
     });
     assert.equal(await findCardProblem(makeContext(), validCheck, computedRecord, "valid-computed"), undefined);
 
@@ -475,6 +476,57 @@ describe("card-checker hardening for user cards and computed/agent cards", () =>
 
     const badPingInsight = `<!doctype html><html><body><div class="figure"><img src="${PNG_DATA_URL}"></div><a href="#top" ping="https://evil.example/p">Ref</a><h1>Insight</h1></body></html>`;
     assert.ok((await findCardProblem(makeContext(), inspectCardHtml(badPingInsight), insightRecord, "bad-ping-insight")) !== undefined);
+  });
+
+  test("accepts a text-only direction card resting on at least two cards on the board, and rejects unsafe HTML, no text and too few cards", async () => {
+    const directionRecord: Record<string, unknown> = {
+      kind: "direction",
+      agentProgram: "Claude Code",
+      model: "claude",
+      date: "2026-12-10",
+      followUpQuestion: "What next?",
+      restsOn: ["card-a", "card-b"],
+    };
+    const context = makeContext({ cardIds: ["card-a", "card-b"] });
+    const directionHtml = (body: string, head = "") =>
+      `<!doctype html><html><head><meta name="card-width" content="2"><style>${CARD_STYLE}</style>${head}</head><body>${body}</body></html>`;
+    const validBody = "<h1>Lag phase drives the gap</h1><ul><li>Strain C lags in both cards.</li><li>Test the lag phase next.</li></ul>";
+    assert.equal(await findCardProblem(context, inspectCardHtml(directionHtml(validBody)), directionRecord, "direction"), undefined);
+
+    const rejected: [string, string, Record<string, unknown>, RegExp][] = [
+      ["one card", directionHtml(validBody), { ...directionRecord, restsOn: ["card-a"] }, /rests on 1 card, not on at least 2 cards/],
+      ["one card named twice", directionHtml(validBody), { ...directionRecord, restsOn: ["card-a", "card-a"] }, /rests on 1 card/],
+      ["a card not on the board", directionHtml(validBody), { ...directionRecord, restsOn: ["card-a", "gone"] }, /not on the board: gone/],
+      ["no text", directionHtml("<div></div>"), directionRecord, /direction card with no text/],
+      ["a script", directionHtml(validBody, "<script>alert(1)</script>"), directionRecord, /direction card with disallowed <script>/],
+      ["an event handler", directionHtml(`<h1 onclick="alert(1)">Title</h1>`), directionRecord, /disallowed inline event handler/],
+      ["an external image", directionHtml(`${validBody}<img src="https://evil.example/x.png">`), directionRecord, /not an embedded image data URI/],
+      ["an external CSS url()", directionHtml(validBody, "<style>body { background: url(https://evil.example/x.png); }</style>"), directionRecord, /external or disallowed CSS url/],
+    ];
+    for (const [label, html, record, problem] of rejected) {
+      assert.match((await findCardProblem(context, inspectCardHtml(html), record, "direction")) ?? "", problem, label);
+    }
+  });
+
+  test("hides a direction card whose HTML was not inspected or that counts itself among the cards it rests on", async () => {
+    const directionRecord: Record<string, unknown> = {
+      kind: "direction",
+      agentProgram: "Claude Code",
+      model: "claude",
+      date: "2026-12-10",
+      followUpQuestion: "What next?",
+      restsOn: ["card-a", "card-b"],
+    };
+    const context = makeContext({ cardIds: ["card-a", "card-b", "direction"] });
+    // What the board store keeps when inspecting the card file throws: no lead picture, no width, and no direction check.
+    const uninspected = { leadPicture: undefined, widthText: undefined, figureStyleProblem: "its HTML could not be inspected safely (boom)" };
+    assert.match((await findCardProblem(context, uninspected, directionRecord, "direction")) ?? "", /has not passed the direction-card HTML checks/);
+    const inspectionThrew = describeUninspectedHtml(new RangeError("Maximum call stack size exceeded"));
+    assert.match((await findCardProblem(context, inspectionThrew, directionRecord, "direction")) ?? "", /could not be inspected safely \(Maximum call stack/);
+
+    const selfCounting = { ...directionRecord, restsOn: ["direction", "card-a"] };
+    const validHtml = `<!doctype html><html><head><style>${CARD_STYLE}</style></head><body><h1>Title</h1><p>Text.</p></body></html>`;
+    assert.match((await findCardProblem(context, inspectCardHtml(validHtml), selfCounting, "direction")) ?? "", /rests on 1 card, not on at least 2 cards/);
   });
 
   test("rejects deeply nested HTML (5,000+ divs) cleanly without throwing RangeError", async () => {

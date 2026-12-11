@@ -248,6 +248,7 @@ for (const { id, width, record } of shownCards) {
     computed: `computed from ${record.inputFiles?.join(", ")} with ${JSON.stringify(record.packageVersions)}` +
       (record.originalFigure === undefined ? "" : `, recreating ${record.originalFigure.figure} of ${record.originalFigure.source} page ${record.originalFigure.page}`),
     insight: `rests on ${record.restsOn?.join(", ")}`,
+    direction: `rests on ${record.restsOn?.join(", ")}`,
   };
   console.log(`${id}: ${record.kind}, width ${width}, ${cardBytes} bytes, ${origins[record.kind]}; ${record.agentProgram}, ${record.model}, ${record.date}`);
 }

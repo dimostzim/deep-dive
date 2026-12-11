@@ -28,7 +28,7 @@ import {
   type TargetedRunReport,
 } from "../shared/api.ts";
 import { findSourcePage, isPdfFileName, parseHttpUrl, readCardRecordFields } from "../shared/card-record.ts";
-import { findCardProblem, inspectCardHtml, type CardContext, type CardHtmlCheck } from "./card-checker.ts";
+import { describeUninspectedHtml, findCardProblem, inspectCardHtml, type CardContext, type CardHtmlCheck } from "./card-checker.ts";
 import { findSystemCommand } from "./platform.ts";
 import { buildSandboxedCommand, validateAnalysisPackages } from "./python-environment.ts";
 import { prepareUserCard } from "./user-card.ts";
@@ -769,6 +769,11 @@ function buildPromptHistory(
 /** Reads the card ids currently listed in `removed-cards.json`. */
 export async function readRemovedCardIds(boardFolder: string, appDataFolder?: string): Promise<string[]> {
   return readRemovedCards(boardFolder, appDataFolder);
+}
+
+/** Returns the ids of the pinned cards, most recently pinned first, replayed from the board's log of interactions. */
+export async function readPinnedCardIds(boardFolder: string, appDataFolder?: string): Promise<string[]> {
+  return findPinnedAndThumbsUpCards(await readInteractionLog(boardFolder, appDataFolder), boardFolder).pinnedCardIds;
 }
 
 /** Reads the card ids registered by the server in `user-cards.json` (never following symlinks). */
@@ -2574,11 +2579,7 @@ async function readCardFileCheck(boardFolder: string, cardId: string, checkUserC
     try {
       htmlCheck = inspectCardHtml(html, { checkUserCard });
     } catch (error) {
-      htmlCheck = {
-        leadPicture: undefined,
-        widthText: undefined,
-        figureStyleProblem: `its HTML could not be inspected safely (${error instanceof Error ? error.message : String(error)})`,
-      };
+      htmlCheck = describeUninspectedHtml(error);
     }
   }
   const check: CardFileCheck = {
