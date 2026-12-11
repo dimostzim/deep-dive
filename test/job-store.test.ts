@@ -82,6 +82,28 @@ test("a completed run of a spec that the app recorded privately before it quit i
   assert.deepEqual(await readIndexRunIds(boardFolder), ["tr-quit1"]);
 });
 
+test("a completed run of a spec whose private record could not be written at its end keeps its outcome, and the next read of Jobs writes the record", async (t) => {
+  const { boardId, boardFolder, jobs, restart } = await makeBoard(t);
+  await writeSpec(boardFolder, "spec-a");
+  await jobs.readJobs(boardId);
+  const started = await jobs.startSpecRun(boardId, "spec-a", "tr-unwritten1");
+  const writeRunRecord = mock.method(
+    JobStore.prototype as unknown as { writeRunRecord: () => Promise<void> },
+    "writeRunRecord",
+    async () => {
+      throw new Error("The disk is full.");
+    },
+    { times: 1 },
+  );
+  t.after(() => writeRunRecord.mock.restore());
+  await assert.rejects(jobs.finishSpecRun(boardId, "spec-a", started, ending("tr-unwritten1", "2026-12-11T10:00:00.000Z")), /The disk is full\./);
+
+  const expected = { state: "done", lastRunId: "tr-unwritten1", lastOutcome: "done" };
+  assert.deepEqual(await readJob(jobs, boardId, "spec-a"), expected);
+  assert.deepEqual(await readJob(restart(), boardId, "spec-a"), expected);
+  assert.deepEqual(await readIndexRunIds(boardFolder), ["tr-unwritten1"]);
+});
+
 test("a spec's last run stays in Jobs and in the analyses index after many large runs of another spec", { timeout: 300_000 }, async (t) => {
   const { boardId, boardFolder, jobs, restart } = await makeBoard(t);
   await writeSpec(boardFolder, "spec-old");

@@ -803,6 +803,7 @@ class ConfinedFsWorker {
   private inFlight: { id: number; resolve: (response: WorkerResponse) => void; reject: (error: Error) => void; timer: NodeJS.Timeout } | undefined;
   private buffer = "";
   private retired = false;
+  private hasExited = false;
 
   constructor(program: string) {
     this.program = program;
@@ -811,9 +812,13 @@ class ConfinedFsWorker {
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.exited = new Promise<void>((resolve) => {
-      this.child.once("exit", () => resolve());
+      const markExited = () => {
+        this.hasExited = true;
+        resolve();
+      };
+      this.child.once("exit", markExited);
       this.child.once("error", () => {
-        if (this.child.pid === undefined) resolve();
+        if (this.child.pid === undefined) markExited();
       });
     });
     this.child.stdout.setEncoding("utf8");
@@ -844,7 +849,14 @@ class ConfinedFsWorker {
   /** Stops the worker for good and waits until its process is gone. */
   async dispose(): Promise<void> {
     this.retire("was stopped");
-    await this.exited;
+    if (this.hasExited) return;
+    // Reference the child while awaiting its exit so Node keeps the event loop alive until dispose() settles.
+    this.child.ref();
+    try {
+      await this.exited;
+    } finally {
+      this.setReferenced(false);
+    }
   }
 
   /**
@@ -911,6 +923,7 @@ class ConfinedFsWorker {
 /** A bounded queue of operations served by one worker at a time; a stopped worker is replaced for the next operation. */
 class WorkerLane {
   private readonly queue: QueuedOperation[] = [];
+  private readonly retiring = new Set<Promise<void>>();
   private worker: ConfinedFsWorker | undefined;
   private isServing = false;
   private readonly timeoutMs: () => number;
@@ -935,7 +948,7 @@ class WorkerLane {
     for (const operation of waiting) operation.reject(new FilesystemWorkerBusy("The filesystem worker was stopped before the operation started."));
     const worker = this.worker;
     this.worker = undefined;
-    await worker?.dispose();
+    await Promise.all([worker?.dispose(), ...this.retiring]);
   }
 
   private async serve(): Promise<void> {
@@ -948,7 +961,12 @@ class WorkerLane {
           if (this.worker === undefined || !this.worker.isUsable() || this.worker.program !== program) {
             const previous = this.worker;
             this.worker = new ConfinedFsWorker(program);
-            void previous?.dispose();
+            if (previous !== undefined) {
+              const closing = previous.dispose().finally(() => {
+                this.retiring.delete(closing);
+              });
+              this.retiring.add(closing);
+            }
           }
           operation.resolve(await this.worker.run(operation.payload, this.timeoutMs()));
         } catch (error) {

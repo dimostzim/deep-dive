@@ -653,6 +653,20 @@ with sync_playwright() as p:
     card = page.locator('.card[data-card-id="growth-question"]')
     card.locator(".question-bar").wait_for()
 
+    def measure_when_still():
+        # After a resize the layout can still move: the card and its answer bar are measured together until two measurements agree.
+        measure = """card => [card, card.querySelector('.question-bar')].map((element) => {
+            const { x, y, width, height } = element.getBoundingClientRect();
+            return { x, y, width, height };
+        })"""
+        previous = None
+        while True:
+            boxes = card.evaluate(measure)
+            if boxes == previous:
+                return boxes
+            previous = boxes
+            page.wait_for_timeout(50)
+
     def set_theme(theme):
         if page.evaluate("() => document.documentElement.dataset.theme") != theme:
             page.locator(".theme-toggle").click()
@@ -662,14 +676,13 @@ with sync_playwright() as p:
         set_theme(theme)
         for width in [1440, 800]:
             page.set_viewport_size({"width": width, "height": 900})
-            page.wait_for_timeout(50)
             card.scroll_into_view_if_needed()
             # Only the thumbs down, which declines the question; the answers are the app's, below the card.
             assert card.locator(".card-actions button").count() == 1
             options = card.locator(".question-option")
             assert [options.nth(i).inner_text().replace("\\n", " ").strip() for i in range(options.count())] == ["Lag phase recommended", "Exponential phase"]
             assert options.nth(1).get_attribute("title") == "Fit growth rates per replicate and compare strain C with strains A and B."
-            card_box, bar_box = card.bounding_box(), card.locator(".question-bar").bounding_box()
+            card_box, bar_box = measure_when_still()
             assert bar_box["y"] + bar_box["height"] <= card_box["y"] + card_box["height"] + 1, (width, card_box, bar_box)
             card.locator(".question-typed input").click()
             assert page.locator(".card-panel.enlarged").count() == 0
@@ -707,10 +720,17 @@ with sync_playwright() as p:
             page.keyboard.press("Escape")
             popover.wait_for(state="detached")
 
+    # The answer's own request returns after the board the server pushes, as it can on a busy machine: the answers close when it returns.
+    answer_requests = []
+    page.route("**/answer", lambda route: answer_requests.append((route, route.fetch())))
     row.locator(".question-typed input").fill("Neither: the stationary phase")
     row.locator(".question-typed input").press("Enter")
     page.wait_for_function("""() => document.querySelector('.prompt-history-row[data-prompt-id="question:growth-question"] .prompt-history-answer-text')?.textContent === 'Neither: the stationary phase'""")
-    assert row.locator(".question-answers").count() == 0
+    while not answer_requests:
+        page.wait_for_timeout(20)
+    route, response = answer_requests[0]
+    route.fulfill(response=response)
+    row.locator(".question-answers").wait_for(state="detached")
     assert errors == [], errors
     browser.close()
 `;

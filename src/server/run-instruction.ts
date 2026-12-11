@@ -102,6 +102,9 @@ const INTEREST_PROFILE_DESCRIPTION = `where the research on this board should go
 /** What the findings note is, in a list of files to read. */
 const FINDINGS_FILE_TO_READ = `${FINDINGS_FILE}, if it exists: the findings note, what this board has established, each finding naming the cards behind it. Read it for what is known instead of rereading every card.`;
 
+/** What a computed card's record holds in "packageVersions": the same rule in every run that makes computed cards. */
+const PACKAGE_VERSIONS_RULE = `"packageVersions": {"<package>": "<version>"} for python and every installed package the code imported, with the names and versions that \`${UV_COMMAND} pip list\` reports; leave out Python's standard library and the board's built-in ${FIGURE_STYLE_MODULE} module`;
+
 /** What the findings archive is, in a list of files to read. */
 const FINDINGS_ARCHIVE_TO_READ = `${FINDINGS_ARCHIVE_FILE}, if it exists: the findings that runs dropped from the findings note, each with the date it was dropped (app-owned; never modify it). Do not read it whole; search it when you need to know whether the board found something before.`;
 
@@ -469,6 +472,7 @@ A card record is a JSON object with:
 Plus the kind-specific fields:
 - extracted: "source", "page", "figure", optional "caption"
 - computed: "code", "inputFiles" (non-PDF data files in ${SOURCES_FOLDER}/), "packageVersions", optional "originalFigure"
+  - ${PACKAGE_VERSIONS_RULE}
 - insight: "restsOn" (list of existing card ids), "reasoning"
 - direction: "restsOn" (list of at least two existing card ids)
 - suggestion: "reason", "link" (external paper or online resource)
@@ -686,7 +690,7 @@ An extracted card's record also has:
 A computed card's record also has:
 - "code": the whole code that read the input files and calculated the result, as one text
 - "inputFiles": a list of the file names in ${SOURCES_FOLDER}/ of the data files the code read, at least one; a PDF is not a data file
-- "packageVersions": {"<package>": "<version>"} for python and every installed package the code imported, with the names and versions that \`${UV_COMMAND} pip list\` reports (leave out Python's standard library and the board's built-in ${FIGURE_STYLE_MODULE} module)
+- ${PACKAGE_VERSIONS_RULE}
 - "originalFigure", only when the card recreates a figure of a paper, which is then reachable from the card: {"source": "<the PDF in ${SOURCES_FOLDER}/>", "page": <its page>, "figure": "<the figure as the source names it>"}, as an extracted card's record names them
 An insight card's record also has:
 - "restsOn": a list of the ids of the cards on the board it rests on, at least one

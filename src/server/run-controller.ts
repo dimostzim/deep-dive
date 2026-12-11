@@ -1797,6 +1797,8 @@ export class RunController {
   async stopRuns(): Promise<void> {
     this.isClosing = true;
     this.stoppingAll ??= (async () => {
+      // First: each run stops its own scripts only after its agent program has ended, which can take longer than quitting waits.
+      const backgroundRunsStopped = this.python.stopAllBackgroundRuns().catch(() => {});
       this.pendingSourceSyntheses.clear();
       this.queuedSourceIngests.clear();
       for (const run of this.runs.values()) {
@@ -1821,13 +1823,13 @@ export class RunController {
         }
       }
       await Promise.all([
+        backgroundRunsStopped,
         ...[...this.runs.values()].map(stopBoardRun),
         ...allTargeted.map(stopActiveTargetedRun),
         ...allExports.map((job) => job.ended),
         ...[...this.exportSyntheses.values()].map((synthesis) => synthesis.stop()),
       ]);
       // Close every provider pool after all runs/targeted/exports/syntheses have settled so no warm spare can survive or respawn.
-      await this.python.stopAllBackgroundRuns().catch(() => {});
       await Promise.allSettled(this.agentPrograms.map((agentProgram) => agentProgram.close?.()));
     })();
     return this.stoppingAll;

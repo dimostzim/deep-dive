@@ -19,7 +19,7 @@ import {
   killSnapshot,
   snapshotProcessTree,
   sweepAndKillProcessTree,
-  terminateProcessTree,
+  terminateChildTree,
   type ProcessTreeSnapshot,
 } from "../agent-programs/agent-process.ts";
 import { readCardRecordFields } from "../shared/card-record.ts";
@@ -33,7 +33,7 @@ import {
   verifyConfinedPath,
   writeConfinedFile,
 } from "./board-store.ts";
-import { createFigureStylePythonModule, FIGURE_STYLE_LIB_FOLDER, FIGURE_STYLE_MODULE } from "./figure-style.ts";
+import { createFigureStylePythonModule, FIGURE_STYLE_LIB_FOLDER, FIGURE_STYLE_MODULE, namesFigureStyleModule } from "./figure-style.ts";
 import { bwrapInstallHint, findSystemCommand, mergeProgramPath, uvInstallHint } from "./platform.ts";
 
 /** The folder of the board folder that holds the board's Python environment, its temporary folder and the board's commands. */
@@ -1233,10 +1233,16 @@ export class BackgroundScriptSupervisor {
           void writeConfinedFile(run.boardFolder, run.logFolderSegments, exitFileName, `${status}\n`).catch(() => {});
         });
       }
-      child.unref();
-      await logHandle.close();
-      logHandle = undefined;
-      if (!(await started) || child.pid === undefined) {
+      let isStarted: boolean;
+      try {
+        await logHandle.close();
+        logHandle = undefined;
+        // Keep the child referenced until spawn settles so stopping the supervisor while a launch is starting keeps the event loop alive.
+        isStarted = await started;
+      } finally {
+        child.unref();
+      }
+      if (!isStarted || child.pid === undefined) {
         await respond(1, "Could not start the background script.");
         return;
       }
@@ -1599,7 +1605,8 @@ export class BoardPythonManager {
  * Brings the board's Python environment, if it exists, to exactly the packages that the computed cards
  * of `records` name and their dependencies, which removes the packages that no computed card uses any
  * more: first at the versions the cards record, then, when those cannot be installed together, by name
- * only, and when that fails too, an empty environment, which an analysis can use. A package that the
+ * only, and when that fails too, each package on its own, at its recorded version or else by name, so that
+ * one package that cannot be installed does not keep out the others. A package that the
  * cards record at different versions is installed at the version uv chooses; a name or version that is
  * not one is left out. Only ready-built packages are installed, so that no code of a package runs. It
  * invokes the app's trusted `uv` binary directly inside the hardened OS-backed sandbox (never executing
@@ -1607,8 +1614,8 @@ export class BoardPythonManager {
  * cache folder, and `/dev`. Recreating the environment with `venv --clear` before
  * installing also removes any links left deeper inside `python/env`. With the packages in the cache this
  * takes well under a second. Aborting `signal` kills the running command's process group and propagates
- * the cancellation without trying another installation. Throws with uv's reason when the environment ends
- * up empty although the cards name packages.
+ * the cancellation without trying another installation. Throws with uv's reason for the first package that
+ * could not be installed.
  */
 export async function trimPythonEnvironment(
   boardFolder: string,
@@ -1653,20 +1660,37 @@ export async function trimPythonEnvironment(
   const versions = listRecordedVersions(records);
   const pinned = [...versions].map(([name, recorded]) => (recorded.size === 1 ? `${name}==${[...recorded][0]}` : name));
   const byName = [...versions.keys()];
-  let failure: unknown;
+  /** Installs the first of the lists of requirements that uv can install; returns uv's error when it can install none. */
+  const installFirstPossible = async (alternatives: string[][]): Promise<Error | undefined> => {
+    let failure: Error | undefined;
+    for (const requirements of alternatives) {
+      try {
+        await runUv(["pip", "install", "--python", envPython, "--quiet", "--only-binary", ":all:", "--", ...requirements]);
+        return undefined;
+      } catch (error) {
+        if (signal.aborted) throw error;
+        failure = error as Error;
+      }
+    }
+    return failure;
+  };
+  let failure: Error | undefined;
   for (const requirements of pinned.join() === byName.join() ? [pinned] : [pinned, byName]) {
     await runUv(["venv", "--clear", envDir, "--python", PYTHON_VERSION]);
     if (requirements.length === 0) return;
-    try {
-      await runUv(["pip", "install", "--python", envPython, "--quiet", "--only-binary", ":all:", "--", ...requirements]);
-      return;
-    } catch (error) {
-      if (signal.aborted) throw error;
-      failure = error;
-    }
+    failure = await installFirstPossible([requirements]);
+    if (failure === undefined) return;
   }
   await runUv(["venv", "--clear", envDir, "--python", PYTHON_VERSION]);
-  throw failure instanceof Error ? failure : new Error(String(failure));
+  if (byName.length > 1) {
+    const failures = [];
+    for (const [index, name] of byName.entries()) {
+      failures.push(await installFirstPossible(pinned[index] === name ? [[name]] : [[pinned[index]!], [name]]));
+    }
+    failure = failures.find((packageFailure) => packageFailure !== undefined);
+    if (failure === undefined) return;
+  }
+  throw failure;
 }
 
 function abortError(signal: AbortSignal): unknown {
@@ -1745,7 +1769,7 @@ function runCommandWithAbort(
     let preExitSnapshot: ProcessTreeSnapshot = { pids: [], groupLeaders: [] };
 
     const onAbort = () => {
-      teardownPromise ??= terminateProcessTree(
+      teardownPromise ??= terminateChildTree(
         command,
         child,
         () => hasExited,
@@ -1843,8 +1867,9 @@ function isProcessAlive(pid: number): boolean {
 }
 
 /**
- * The versions that the computed cards record, by package name in lower case, without Python, sorted by
- * name. A run writes the card records, so a name or a version that is not one is left out.
+ * The versions that the computed cards record, by package name in lower case, without Python and the
+ * board's own figure style module, sorted by name. A run writes the card records, so a name or a version
+ * that is not one is left out.
  */
 function listRecordedVersions(records: Record<string, unknown>[]): Map<string, Set<string>> {
   const versions = new Map<string, Set<string>>();
@@ -1853,8 +1878,8 @@ function listRecordedVersions(records: Record<string, unknown>[]): Map<string, S
     if (kind !== "computed" || packageVersions === undefined) continue;
     for (const [name, version] of Object.entries(packageVersions)) {
       const key = name.toLowerCase();
-      // The Python version is the environment's own, not a package.
-      if (key === "python" || !PACKAGE_NAME_PATTERN.test(key) || !PACKAGE_VERSION_PATTERN.test(version)) continue;
+      // The Python version is the environment's own, and the figure style module is the board's own; neither is a package.
+      if (key === "python" || namesFigureStyleModule(key) || !PACKAGE_NAME_PATTERN.test(key) || !PACKAGE_VERSION_PATTERN.test(version)) continue;
       versions.set(key, (versions.get(key) ?? new Set()).add(version));
     }
   }

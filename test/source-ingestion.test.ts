@@ -75,6 +75,7 @@ class GatedSourceIngestAgent extends FakeAgentProgram {
   readonly sourceGates = new Map<string, Deferred>();
   generalGate: Deferred | undefined;
   generalStarted: Deferred | undefined;
+  startUpQuestionsGate: Deferred | undefined;
 
   constructor(cards: FakeCard[] = [makeSynthesisInsightCard()]) {
     super(cards);
@@ -101,9 +102,39 @@ class GatedSourceIngestAgent extends FakeAgentProgram {
     this.generalGate?.resolve();
   }
 
+  holdStartUpQuestions(): void {
+    this.startUpQuestionsGate = createDeferred();
+  }
+
+  /** Starts the run once `gate` opens; a stop before then ends it without starting it. */
+  private startRunAfter(gate: Deferred, request: RunRequest, reportProgress: (message: string) => void): AgentRun {
+    let stopped = false;
+    let innerRun: AgentRun | undefined;
+    let cancelGate!: () => void;
+    const stopSignal = new Promise<void>((resolve) => {
+      cancelGate = resolve;
+    });
+    const done = (async () => {
+      await Promise.race([gate.promise, stopSignal]);
+      if (stopped) return;
+      innerRun = super.startRun(request, reportProgress);
+      await innerRun.done;
+    })();
+    return {
+      done,
+      stop: async () => {
+        stopped = true;
+        cancelGate();
+        await innerRun?.stop();
+        await done.catch(() => {});
+      },
+    };
+  }
+
   override startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
     if (request.instruction.startsWith(START_UP_QUESTIONS_INSTRUCTION_HEADER)) {
-      return super.startRun(request, reportProgress);
+      const gate = this.startUpQuestionsGate;
+      return gate === undefined ? super.startRun(request, reportProgress) : this.startRunAfter(gate, request, reportProgress);
     }
     const task = parseTargetedTask(request.instruction);
     if (task?.kind === "source-ingest") {
@@ -111,29 +142,7 @@ class GatedSourceIngestAgent extends FakeAgentProgram {
       this.sourceInstructions.set(task.sourceName, request.instruction);
       this.sourceStarted.get(task.sourceName)?.resolve();
       const gate = this.sourceGates.get(task.sourceName);
-      if (gate !== undefined) {
-        let stopped = false;
-        let innerRun: AgentRun | undefined;
-        let cancelGate!: () => void;
-        const stopSignal = new Promise<void>((resolve) => {
-          cancelGate = resolve;
-        });
-        const done = (async () => {
-          await Promise.race([gate.promise, stopSignal]);
-          if (stopped) return;
-          innerRun = super.startRun(request, reportProgress);
-          await innerRun.done;
-        })();
-        return {
-          done,
-          stop: async () => {
-            stopped = true;
-            cancelGate();
-            await innerRun?.stop();
-            await done.catch(() => {});
-          },
-        };
-      }
+      if (gate !== undefined) return this.startRunAfter(gate, request, reportProgress);
       return super.startRun(request, reportProgress);
     }
 
@@ -141,29 +150,7 @@ class GatedSourceIngestAgent extends FakeAgentProgram {
       this.generalInstructions.push(request.instruction);
       this.generalStarted?.resolve();
       const gate = this.generalGate;
-      if (gate !== undefined) {
-        let stopped = false;
-        let innerRun: AgentRun | undefined;
-        let cancelGate!: () => void;
-        const stopSignal = new Promise<void>((resolve) => {
-          cancelGate = resolve;
-        });
-        const done = (async () => {
-          await Promise.race([gate.promise, stopSignal]);
-          if (stopped) return;
-          innerRun = super.startRun(request, reportProgress);
-          await innerRun.done;
-        })();
-        return {
-          done,
-          stop: async () => {
-            stopped = true;
-            cancelGate();
-            await innerRun?.stop();
-            await done.catch(() => {});
-          },
-        };
-      }
+      if (gate !== undefined) return this.startRunAfter(gate, request, reportProgress);
     }
 
     return super.startRun(request, reportProgress);
@@ -532,6 +519,8 @@ describe("parallel per-source ingestion workers and synthesis pass", () => {
     const hold2 = gated.holdSource("s2.csv");
     const hold3 = gated.holdSource("s3.csv");
     const hold4 = gated.holdSource("s4.csv");
+    // The new board's start-up questions run is listed with the targeted runs; it goes on while they are counted, as it can on a busy machine.
+    gated.holdStartUpQuestions();
     const srv = await boot(gated, { maxConcurrentSourceIngests: 2 });
 
     const createRes = await fetch(`${srv.url}api/boards`, {
@@ -548,8 +537,9 @@ describe("parallel per-source ingestion workers and synthesis pass", () => {
     await hold3.started;
 
     const beforeStop = (await (await fetch(`${srv.url}api/boards/${encodeURIComponent(created.id)}`, { headers: srv.authHeaders })).json()) as BoardReport;
-    assert.equal(beforeStop.targetedRuns.length, 3, "s2 + s3 active, s4 queued");
-    assert.equal(beforeStop.targetedRuns.filter((r) => r.isWaiting).length, 1);
+    const sourceIngestsBeforeStop = beforeStop.targetedRuns.filter((r) => r.kind === "source-ingest");
+    assert.equal(sourceIngestsBeforeStop.length, 3, "s2 + s3 active, s4 queued");
+    assert.equal(sourceIngestsBeforeStop.filter((r) => r.isWaiting).length, 1);
 
     // Call Stop all -> cancels s2, s3, and queued s4, and suppresses synthesis even though s1 succeeded!
     const stopAllRes = await fetch(`${srv.url}api/boards/${encodeURIComponent(created.id)}/processes/stop-all`, {

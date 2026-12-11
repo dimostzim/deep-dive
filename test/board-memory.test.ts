@@ -219,8 +219,16 @@ test("a reworded finding is the same finding, and a finding that leaves the note
     { change: "gains a card", newText: FINDINGS.replace("(cards: final-od)", "(cards: final-od, fig-2a)"), expected: [] },
     {
       change: "two merged into one",
-      newText: FINDINGS.replace("- [disputed] The lag phase explains it. (cards: lag-times)\n", "").replace("(cards: growth-rates, fig-2a)", "(cards: growth-rates, fig-2a, lag-times)"),
+      newText: FINDINGS.replace("- [disputed] The lag phase explains it. (cards: lag-times)\n", "").replace(
+        "Strain C doubles 1.4 times slower than strain A. (cards: growth-rates, fig-2a)",
+        "Strain C doubles 1.4 times slower than strain A, and the lag phase explains it. (cards: growth-rates, fig-2a, lag-times)",
+      ),
       expected: [],
+    },
+    {
+      change: "one takes over the card of another",
+      newText: FINDINGS.replace("- [disputed] The lag phase explains it. (cards: lag-times)\n", "").replace("(cards: growth-rates, fig-2a)", "(cards: growth-rates, fig-2a, lag-times)"),
+      expected: ["The lag phase explains it. (cards: lag-times)"],
     },
     {
       change: "moved to another section",
@@ -322,6 +330,32 @@ test("two findings whose cards overlap without either holding the other cannot b
     () => check("findings", overlapping, merged, { pinnedCardIds: new Set(["lag-times"]) }),
     /"Lag time was unchanged in strain A\..*" was dropped, but it names the pinned card "lag-times"/,
   );
+});
+
+test("a line that takes over the card of another finding holds only the findings whose words it keeps", () => {
+  const findings = `## Established
+- Senescent cells secrete more IL-6 than proliferating cells. (cards: il6)
+- Rapamycin lowers SASP secretion by half. (cards: rapamycin)
+`;
+  const takenOver = `## Established
+- Senescent cells secrete more IL-6 than proliferating cells. (cards: il6, rapamycin)
+`;
+  const knownCardIds = new Set(["il6", "rapamycin"]);
+  assert.deepEqual(
+    findDroppedFindings(parseMemoryFile("findings", findings).lines, parseMemoryFile("findings", takenOver).lines).map((line) => line.text),
+    ["Rapamycin lowers SASP secretion by half. (cards: rapamycin)"],
+  );
+  assertRejected(
+    () => check("findings", findings, takenOver, { knownCardIds, pinnedCardIds: new Set(["rapamycin"]) }),
+    /"Rapamycin lowers SASP secretion by half\. \(cards: rapamycin\)" was dropped, but it names the pinned card "rapamycin"/,
+  );
+  check("findings", findings, takenOver, { knownCardIds });
+  // A line that keeps the words of both findings holds both, also when one of them names a pinned card.
+  const merged = `## Established
+- Senescent cells secrete more IL-6 than proliferating cells, and rapamycin lowers SASP secretion by half. (cards: il6, rapamycin)
+`;
+  assert.deepEqual(findDroppedFindings(parseMemoryFile("findings", findings).lines, parseMemoryFile("findings", merged).lines), []);
+  check("findings", findings, merged, { knownCardIds, pinnedCardIds: new Set(["rapamycin"]) });
 });
 
 test("the history marks each line of a version against the version before it and sums up the change", () => {

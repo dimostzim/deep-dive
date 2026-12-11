@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import fsPromises, { appendFile, chmod, copyFile, link, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer, request as httpRequest, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
+import { Socket, type AddressInfo } from "node:net";
 import { syncBuiltinESMExports } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
@@ -1032,15 +1032,15 @@ describe("server with the fake agent program", () => {
     },
     { description: "a paper suggestion card that leads with a fetched key figure image", body: CROP, record: PAPER_SUGGESTION_RECORD, isShown: true },
     { description: "a paper suggestion card that leads with an svg and has an http link", body: "<svg></svg>", record: { ...PAPER_SUGGESTION_RECORD, link: "http://example.org/paper" }, isShown: true },
-    { description: "a suggestion card without a link that leads with an svg", body: "<svg></svg>", record: SUGGESTION_RECORD_WITHOUT_LINK, isShown: true },
+    { description: "a suggestion card without a link", body: "<svg></svg>", record: SUGGESTION_RECORD_WITHOUT_LINK, isShown: false },
     { description: "a suggestion card that carries analysis code and packages", body: "<svg></svg>", record: { ...SUGGESTION_RECORD_WITHOUT_LINK, code: "print(1)", packages: ["numpy"] }, isShown: false },
     { description: "a suggestion card that carries analysis code", body: "<svg></svg>", record: { ...SUGGESTION_RECORD_WITHOUT_LINK, code: "print(1)" }, isShown: false },
     { description: "a suggestion card that carries analysis packages", body: "<svg></svg>", record: { ...SUGGESTION_RECORD_WITHOUT_LINK, packages: ["numpy"] }, isShown: false },
     { description: "a suggestion card with blank code", body: "<svg></svg>", record: { ...SUGGESTION_RECORD_WITHOUT_LINK, code: "   " }, isShown: false },
     { description: "a paper suggestion card that also carries analysis code", body: "<svg></svg>", record: { ...PAPER_SUGGESTION_RECORD, code: "print(1)" }, isShown: false },
     { description: "a paper suggestion card that also carries analysis packages", body: "<svg></svg>", record: { ...PAPER_SUGGESTION_RECORD, packages: ["numpy"] }, isShown: false },
-    { description: "a suggestion card without a reason", body: "<svg></svg>", record: { ...SUGGESTION_RECORD_WITHOUT_LINK, reason: undefined }, isShown: false },
-    { description: "a suggestion card with a blank reason", body: "<svg></svg>", record: { ...SUGGESTION_RECORD_WITHOUT_LINK, reason: "  " }, isShown: false },
+    { description: "a suggestion card without a reason", body: "<svg></svg>", record: { ...PAPER_SUGGESTION_RECORD, reason: undefined }, isShown: false },
+    { description: "a suggestion card with a blank reason", body: "<svg></svg>", record: { ...PAPER_SUGGESTION_RECORD, reason: "  " }, isShown: false },
     { description: "a suggestion card with an empty link", body: "<svg></svg>", record: { ...PAPER_SUGGESTION_RECORD, link: "" }, isShown: false },
     { description: "a suggestion card with a null link", body: "<svg></svg>", record: { ...PAPER_SUGGESTION_RECORD, link: null }, isShown: false },
     { description: "a suggestion card with a javascript link", body: "<svg></svg>", record: { ...PAPER_SUGGESTION_RECORD, link: "javascript:alert(1)" }, isShown: false },
@@ -1049,7 +1049,7 @@ describe("server with the fake agent program", () => {
     { description: "a suggestion card with a link holding credentials", body: "<svg></svg>", record: { ...PAPER_SUGGESTION_RECORD, link: "https://user:pass@example.org/paper.pdf" }, isShown: false },
     { description: "a suggestion card with a link without a scheme", body: "<svg></svg>", record: { ...PAPER_SUGGESTION_RECORD, link: "example.org/paper.pdf" }, isShown: false },
     { description: "a suggestion card with a link holding whitespace", body: "<svg></svg>", record: { ...PAPER_SUGGESTION_RECORD, link: "https://example.org/a b.pdf" }, isShown: false },
-    { description: "a suggestion card with no picture", body: "<p>Suggested analysis.</p>", record: SUGGESTION_RECORD_WITHOUT_LINK, isShown: false },
+    { description: "a suggestion card with no picture", body: "<p>Suggested paper.</p>", record: PAPER_SUGGESTION_RECORD, isShown: false },
   ];
   for (const { description, width, body, cardFile, record, isShown, addSource } of checkedCards) {
     test(`the card checker: ${description} is ${isShown ? "shown" : "not shown"}`, async () => {
@@ -2291,6 +2291,39 @@ describe("server with the fake agent program", () => {
     await writeComputedCard(board.id, "doubling", { numpy: "9.9.9", scipy: "1.18.1" });
     assert.equal((await app.updateBoard(board.id)).endOfRunMessage, null);
     assert.deepEqual(await readUvCalls(board.id), [CLEAR, `${INSTALL} numpy==9.9.9 scipy==1.18.1`, CLEAR, `${INSTALL} numpy scipy`]);
+  });
+
+  for (const moduleName of ["figure_style", "figure-style", "Figure_Style"]) {
+    test(`the trim leaves out the board's own figure style module, recorded as ${moduleName}`, async () => {
+      const board = await createBoardWithEnvironment("Figure style recorded");
+      await writeComputedCard(board.id, "doubling", { python: "3.12.13", [moduleName]: "deep-dive-nature-v2", numpy: "2.5.5" });
+      assert.equal((await app.updateBoard(board.id)).endOfRunMessage, null);
+      assert.deepEqual(await readUvCalls(board.id), [CLEAR, `${INSTALL} numpy==2.5.5`]);
+    });
+  }
+
+  test("a package that cannot be installed does not stop the packages of the other computed cards from being restored, and is reported", async () => {
+    const board = await createBoardWithEnvironment("One package fails");
+    await writeComputedCard(board.id, "doubling", { numpy: "2.5.5", scipy: "1.18.1" });
+    await writeComputedCard(board.id, "broken", { "unavailable-package": "1.0" });
+    const ended = await app.updateBoard(board.id);
+    assert.equal(
+      ended.endOfRunMessage,
+      "The board's Python environment could not be brought to the packages of its computed cards: error: unavailable-package was not found in the package registry.",
+    );
+    assert.deepEqual(await readUvCalls(board.id), [
+      CLEAR,
+      `${INSTALL} numpy==2.5.5 scipy==1.18.1 unavailable-package==1.0`,
+      CLEAR,
+      `${INSTALL} numpy scipy unavailable-package`,
+      CLEAR,
+      `${INSTALL} numpy==2.5.5`,
+      `${INSTALL} scipy==1.18.1`,
+      `${INSTALL} unavailable-package==1.0`,
+      `${INSTALL} unavailable-package`,
+    ]);
+    const installed = await readFile(path.join(app.boardsFolder, board.id, "python", "env", "installed-packages.txt"), "utf8");
+    assert.deepEqual(installed.trim().split("\n"), ["numpy==2.5.5", "scipy==1.18.1"]);
   });
 
   const unsafeRecords: [Record<string, string>, string[]][] = [
@@ -5303,14 +5336,42 @@ describe("analysis specs in the Jobs queue", () => {
     const overlapping = await Promise.all(Array.from({ length: 6 }, () => app.readBoard(board.id)));
     for (const read of overlapping) assert.ok(!read.cards.some((card) => card.id === "late-fit"));
     assert.deepEqual((await app.readBoard(board.id)).queuedJobs.map((job) => job.id).filter((id) => id.startsWith("late-fit")), ["late-fit"]);
+    // So does a card that was read before and that an agent then rewrites into an analysis suggestion card.
+    await writeAnalysisSuggestionCard(boardFolder, CARDS[0]!.id, "Rewritten fit");
+    assert.ok((await app.readBoard(board.id)).queuedJobs.some((job) => job.id === CARDS[0]!.id && job.title === "Rewritten fit"));
 
     // Reading again changes nothing, also after a restart and a dismissed spec.
     assert.equal((await specRequest(board.id, "fresh-fit", "/dismiss", { method: "POST" })).status, 200);
     await app.restart();
     const again = await app.readBoard(board.id);
-    assert.deepEqual(again.queuedJobs.map((job) => job.id).sort(), ["lag-check", "lag-check-2", "late-fit", "partial-fit"]);
-    assert.ok(!again.cards.some((card) => ["fresh-fit", "lag-check", "late-fit", "partial-fit"].includes(card.id)));
-    assert.deepEqual((await readdir(path.join(boardFolder, "work/jobs"))).sort(), ["fresh-fit.md", "lag-check-2.md", "lag-check.md", "late-fit.md", "partial-fit.md"]);
+    assert.deepEqual(again.queuedJobs.map((job) => job.id).sort(), [CARDS[0]!.id, "lag-check", "lag-check-2", "late-fit", "partial-fit"].sort());
+    assert.ok(!again.cards.some((card) => [CARDS[0]!.id, "fresh-fit", "lag-check", "late-fit", "partial-fit"].includes(card.id)));
+    assert.deepEqual(
+      (await readdir(path.join(boardFolder, "work/jobs"))).sort(),
+      [`${CARDS[0]!.id}.md`, "fresh-fit.md", "lag-check-2.md", "lag-check.md", "late-fit.md", "partial-fit.md"].sort(),
+    );
+  });
+
+  test("a board read reads each card record at most once, also when the board holds an analysis suggestion card", async () => {
+    app.agentProgram.cards = [CARDS[0]!, FIXED_CARDS.find((card) => card.id === "lag-phase-paper")!];
+    const board = await app.createBoardAndRun("Card record reads");
+    const boardFolder = path.join(app.boardsFolder, board.id);
+    await writeAnalysisSuggestionCard(boardFolder, "lag-check", "Lag check");
+    await app.readBoard(board.id);
+    // Each request to the filesystem worker is one line of JSON written to its input.
+    const writes = mock.method(Socket.prototype, "write");
+    try {
+      await app.readBoard(board.id);
+    } finally {
+      writes.mock.restore();
+    }
+    const recordReads = writes.mock.calls
+      .map((call) => call.arguments[0])
+      .filter((chunk): chunk is string => typeof chunk === "string" && chunk.startsWith('{"op":"read_file"'))
+      .map((line) => (JSON.parse(line) as { segments: string[] }).segments)
+      .filter((segments) => segments[0] === "cards" && segments.at(-1)!.endsWith(".json"))
+      .map((segments) => segments.at(-1)!);
+    assert.deepEqual(recordReads.sort(), [`${CARDS[0]!.id}.json`, "lag-check.json", "lag-phase-paper.json"].sort());
   });
 
   test("a spec edit or dismissal while the board is being deleted is refused and writes nothing", async () => {
@@ -5621,6 +5682,40 @@ describe("analysis specs in the Jobs queue", () => {
       }
     } finally {
       for (const pid of userProcesses) process.kill(-pid, "SIGKILL");
+    }
+  });
+
+  test("closing the app ends a script that a run of a spec started with the background command before the run itself has ended", async () => {
+    const { pauses, board } = await startHeldAppWithBoard(SPEC_TEXT);
+    const boardFolder = path.join(app.boardsFolder, board.id);
+    await installRealPythonInBoardEnv(boardFolder);
+    app.agentProgram.specRunWork[SPEC_ID] = { outputs: [], cards: [], startsBackgroundProcess: true };
+    // The agent program takes long to end after it is told to stop.
+    let letStopEnd!: () => void;
+    const stopEnds = new Promise<void>((resolve) => (letStopEnd = resolve));
+    const startRun = app.agentProgram.startRun.bind(app.agentProgram);
+    app.agentProgram.startRun = (request, reportProgress) => {
+      const run = startRun(request, reportProgress);
+      return { done: run.done, stop: () => stopEnds.then(() => run.stop()) };
+    };
+    const started = (await (await specRequest(board.id, SPEC_ID, "/run", { method: "POST" })).json()) as BoardReport;
+    const runFolder = path.join(boardFolder, `work/analyses/${SPEC_ID}/runs/${started.queuedJobs.find((job) => job.id === SPEC_ID)!.run!.id}`);
+    await pauses.waitUntilHeld();
+    const record = JSON.parse(await readFile(path.join(runFolder, "logs/sleep.log.pid"), "utf8")) as { pid: number };
+    let processIds = findProcessAndChildren(record.pid);
+    for (let attempt = 0; attempt < 50 && processIds.length < 2; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      processIds = findProcessAndChildren(record.pid);
+    }
+    assert.ok(processIds.length >= 2, `the background python and its sleep: ${processIds.join(", ")}`);
+    const closing = app.server!.close();
+    app.server = undefined;
+    try {
+      for (let attempt = 0; attempt < 100 && processIds.some(isProcessAlive); attempt++) await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.deepEqual(processIds.filter(isProcessAlive), []);
+    } finally {
+      letStopEnd();
+      await closing;
     }
   });
 

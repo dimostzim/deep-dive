@@ -22,6 +22,7 @@ import {
   FINDINGS_REBUILD_START,
   INTEREST_PROFILE_UPDATE_INSTRUCTION_HEADER,
   TARGETED_RUN_INSTRUCTION_HEADER,
+  type TargetedRunInstructionOptions,
 } from "../src/server/run-instruction.ts";
 
 const DEFAULT_CHOICE = { agentProgram: FAKE_AGENT_PROGRAM_NAME, model: "fake-model", effort: "none" };
@@ -274,6 +275,23 @@ test("run instructions guide tool-name-free subagent fan-out across board update
   assert.match(webSearchInstruction, /multiple topics, venues/i);
   assert.match(webSearchInstruction, /fan out parallel subagents/i);
   assert.doesNotMatch(webSearchInstruction, forbiddenToolNames);
+});
+
+test("every run that can make a computed card leaves the board's own figure style module out of packageVersions", () => {
+  const packageVersionsRule =
+    /"packageVersions": \{"<package>": "<version>"\} for python and every installed package the code imported, with the names and versions that `python\/uv pip list` reports; leave out Python's standard library and the board's built-in figure_style module/;
+  const date = new Date(2026, 11, 11);
+  const outputManifestPath = "work/targeted-runs/tr-1/output-cards.json";
+  const targetedOptions: TargetedRunInstructionOptions[] = [
+    { kind: "prompt", runId: "tr-1", promptText: "compare the strains", outputManifestPath },
+    { kind: "source-ingest", runId: "tr-1", sourceName: "growth.csv", cardIdPrefix: "growth-", outputManifestPath },
+    { kind: "remake-card", runId: "tr-1", targetCardId: "doubling", feedback: "Shorter", outputManifestPath },
+    { kind: "spec", runId: "tr-1", specId: "spec-1", specFile: "specs/spec-1.md", runFolder: "spec-runs/tr-1", estimateOutOfDate: false, cardIdPrefix: "s-", outputManifestPath },
+  ];
+  for (const options of targetedOptions) {
+    assert.match(createTargetedRunInstruction("Codex", "gpt-6.2-sol", date, "run-logs/run.jsonl", options), packageVersionsRule, options.kind);
+  }
+  assert.match(createRunInstruction("Codex", "gpt-6.2-sol", date, { interactionLogLines: 0, sources: [] }, undefined, "run-logs/run.jsonl"), packageVersionsRule);
 });
 
 test("a board run acts only on the new lines no targeted run handled, and the interest profile learns from every line after those it learned from", () => {
@@ -1067,6 +1085,36 @@ async function readArchivedFindings(readBoardFile: (name: string) => Promise<str
   assert.ok(lines.every((line) => line.startsWith(`- ${today} `)));
   return lines.map((line) => line.slice(`- ${today} `.length));
 }
+
+test("a finding whose card a run moves to another finding's line is dropped: it goes to the findings archive, and cannot be dropped when it names a pinned card", async () => {
+  const { store, boardId, agentProgram, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([INSIGHT_CARD, FAST_CARD]);
+  try {
+    await runToEnd();
+    const findings = (await readBoardFile("findings.md"))!;
+    const fastFinding = "- Strain A grows fastest holds. (cards: fast-strain)\n";
+    // The two findings share three of their five words, so the line that takes over the card is reworded.
+    const takenOver = findings
+      .replace(fastFinding, "")
+      .replace("Strain C grows slowest holds. (cards: slow-strain)", "Strain C is the slowest grower. (cards: slow-strain, fast-strain)");
+    assert.notEqual(takenOver, findings);
+
+    await store.recordCardAction(boardId, "fast-strain", "pin");
+    agentProgram.findings = takenOver;
+    await runToEnd();
+    assert.equal(await readBoardFile("findings.md"), findings);
+    assert.equal(
+      (await store.readBoard(boardId, null)).rejectedRewrites?.findings,
+      `"Strain A grows fastest holds. (cards: fast-strain)" was dropped, but it names the pinned card "fast-strain".`,
+    );
+
+    await store.recordCardAction(boardId, "fast-strain", "unpin");
+    await runToEnd();
+    assert.equal(await readBoardFile("findings.md"), takenOver);
+    assert.deepEqual(await readArchivedFindings(readBoardFile), ["Established: Strain A grows fastest holds. (cards: fast-strain)"]);
+  } finally {
+    await cleanUp();
+  }
+});
 
 test("a finding that a run drops goes to the findings archive once, a reworded one does not, and one that names a pinned card cannot be dropped", async () => {
   const { store, boardId, agentProgram, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([INSIGHT_CARD, FAST_CARD]);

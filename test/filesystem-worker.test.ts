@@ -2,12 +2,14 @@
 // that stalls, answers out of order or is shut down fails its operations instead of freezing every board.
 
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { FakeAgentProgram } from "../src/agent-programs/fake-agent-program.ts";
 import { BoardStore, NotARealFolder, readConfinedTextFile, removeConfinedTree } from "../src/server/board-store.ts";
 import {
@@ -353,5 +355,51 @@ describe("filesystem worker", () => {
     assert.equal(listed.status, 200);
     assert.deepEqual(await listed.json(), []);
     assert.equal(existsSync(pathPythonMarker), false, "a python3 found on the PATH was run");
+  });
+
+  test("top-level await of server.close() settles after using both filesystem worker lanes and exits with code 0", async () => {
+    const root = await makeRoot();
+    const boardsFolder = path.join(root, "boards");
+    const dataFolder = path.join(root, "data");
+    const existingBoard = path.join(boardsFolder, "board-1");
+    await Promise.all([mkdir(existingBoard, { recursive: true }), mkdir(dataFolder, { recursive: true })]);
+    await writeFile(path.join(existingBoard, "board.json"), JSON.stringify({ name: "Board 1", createdAt: new Date().toISOString() }));
+    const serverModuleUrl = pathToFileURL(fileURLToPath(new URL("../src/server/server.ts", import.meta.url))).href;
+    const fakeProgramModuleUrl = pathToFileURL(fileURLToPath(new URL("../src/agent-programs/fake-agent-program.ts", import.meta.url))).href;
+    const scriptPath = path.join(root, "close-server.mts");
+    await writeFile(
+      scriptPath,
+      [
+        `import { startServer } from ${JSON.stringify(serverModuleUrl)};`,
+        `import { FakeAgentProgram } from ${JSON.stringify(fakeProgramModuleUrl)};`,
+        `const server = await startServer({`,
+        `  boardsFolder: ${JSON.stringify(boardsFolder)},`,
+        `  settingsFile: ${JSON.stringify(path.join(dataFolder, "settings.json"))},`,
+        `  rendererFolder: ${JSON.stringify(RENDERER_FOLDER)},`,
+        `  agentPrograms: [new FakeAgentProgram([])],`,
+        `  uvSetup: { uvFolders: [], dataFolder: ${JSON.stringify(dataFolder)} },`,
+        `  openSourcePage: async () => {},`,
+        `  openExternalLink: async () => {},`,
+        `  openSignInLink: async () => {},`,
+        `});`,
+        `const listed = await fetch(new URL("/api/boards", server.url), { headers: server.authHeaders });`,
+        `if (listed.status !== 200) throw new Error("GET /api/boards failed: " + listed.status);`,
+        `const deleted = await fetch(new URL("/api/boards/board-1", server.url), { method: "DELETE", headers: server.authHeaders });`,
+        `if (deleted.status !== 204) throw new Error("DELETE /api/boards/board-1 failed: " + deleted.status);`,
+        `await server.close();`,
+        `console.log("SERVER_CLOSED_CLEANLY");`,
+      ].join("\n") + "\n",
+    );
+
+    const outcome = await promisify(execFile)(process.execPath, [scriptPath], { timeout: 20_000 }).then(
+      ({ stdout, stderr }) => ({ code: 0, stdout, stderr }),
+      (error: NodeJS.ErrnoException & { code?: number | string; stdout?: string; stderr?: string }) => ({
+        code: error.code,
+        stdout: error.stdout ?? "",
+        stderr: error.stderr ?? "",
+      }),
+    );
+    assert.equal(outcome.code, 0, `expected exit code 0, got ${String(outcome.code)}; stderr:\n${outcome.stderr}`);
+    assert.match(outcome.stdout, /^SERVER_CLOSED_CLEANLY$/m);
   });
 });

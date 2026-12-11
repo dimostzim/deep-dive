@@ -11,6 +11,11 @@ export const FIGURE_STYLE_LIB_FOLDER = "lib";
 /** Name of the shared Python module importable from python/python. */
 export const FIGURE_STYLE_MODULE = "figure_style";
 
+/** Whether a package name in a card record names the board's own figure style module, which no package index has. */
+export function namesFigureStyleModule(packageName: string): boolean {
+  return packageName.trim().toLowerCase().replace(/[-_.]+/g, "-") === FIGURE_STYLE_MODULE.replace(/_/g, "-");
+}
+
 /**
  * Standard SVG canvas widths (in SVG user units, ~1 display px on a 4-column desktop board) for each card width (1..4).
  * Sizing the figure's coordinate width to match its card keeps axis and label text at a consistent, readable on-screen size.

@@ -253,6 +253,8 @@ export class JobStore {
   private readonly runningSpecs = new Set<string>();
   /** Each private run record read, by its path, with its stamp; undefined when it is damaged. */
   private readonly runRecords = new Map<string, { stamp: string; manifest: SpecRunManifest | undefined }>();
+  /** The records of ended runs that could not be written yet, as `<board folder>\0<record name>`; the next read of Jobs writes them. */
+  private readonly unwrittenRunRecords = new Map<string, SpecRunManifest>();
 
   constructor(boards: BoardStore, appDataFolder: string) {
     this.boards = boards;
@@ -266,6 +268,9 @@ export class JobStore {
   async readJobs(boardId: string, activeRuns: ReadonlyMap<string, QueuedJobReport["run"]> = new Map()): Promise<QueuedJobReport[]> {
     return this.recordInOrder(async () => {
       const boardFolder = await this.boards.boardFolder(boardId);
+      await this.writeUnwrittenRunRecords(boardFolder).catch((error: unknown) =>
+        console.warn(`Writing the record of an ended spec run of "${boardFolder}" failed again:`, error),
+      );
       const specs = await this.readSpecSummaries(boardFolder);
       const state = await this.readState(boardFolder);
       const records = await this.readRunRecords(boardFolder);
@@ -375,7 +380,8 @@ export class JobStore {
    * Records the end of a run of a spec, once: writes the run's private record from what its folder holds and what the
    * agent said of it, sets the spec's state to the outcome, clears the "estimate out of date" mark when the run
    * rewrote the estimate, and copies the record into the run folder and the analyses index. Does nothing for a spec
-   * whose run already ended.
+   * whose run already ended. A record that cannot be written is kept in memory and written at the next read of Jobs;
+   * the error is thrown after the rest is done.
    */
   async finishSpecRun(boardId: string, specId: string, started: StartedSpecRun, ending: SpecRunEnding): Promise<void> {
     await this.recordInOrder(async () => {
@@ -385,11 +391,14 @@ export class JobStore {
       let manifest: SpecRunManifest;
       try {
         manifest = fitManifestInSize(await buildSpecRunManifest(boardFolder, specId, started, ending));
-        // Once the record is written, a spec left "running" by an interruption takes the record's outcome.
-        await this.writeRunRecord(boardFolder, manifest);
-      } finally {
+      } catch (error) {
         this.runningSpecs.delete(key);
+        throw error;
       }
+      // A spec left "running" by an interruption or a failed write takes the outcome of its record, written or kept here.
+      this.unwrittenRunRecords.set(unwrittenRunRecordKey(boardFolder, manifest), manifest);
+      this.runningSpecs.delete(key);
+      const recordFailure = await this.writeUnwrittenRunRecords(boardFolder).catch((error: unknown) => error);
       const state = await this.readState(boardFolder);
       const entry = state.get(specId);
       if (entry !== undefined) {
@@ -399,6 +408,7 @@ export class JobStore {
         await this.writeState(boardFolder, state);
       }
       await this.writeMirrors(boardFolder, [manifest]);
+      if (recordFailure !== undefined) throw recordFailure;
     });
   }
 
@@ -521,8 +531,26 @@ export class JobStore {
       }
       if (cached.manifest !== undefined) records.push(cached.manifest);
     }
+    for (const [key, manifest] of this.unwrittenRunRecords) {
+      if (key.startsWith(`${boardFolder}\0`)) records.push(manifest);
+    }
     sortManifestsNewestFirst(records);
     return records;
+  }
+
+  /** Writes the kept records of the board's ended runs; one that fails stays kept, and the first failure is thrown. */
+  private async writeUnwrittenRunRecords(boardFolder: string): Promise<void> {
+    let failure: unknown;
+    for (const [key, manifest] of this.unwrittenRunRecords) {
+      if (!key.startsWith(`${boardFolder}\0`)) continue;
+      try {
+        await this.writeRunRecord(boardFolder, manifest);
+        this.unwrittenRunRecords.delete(key);
+      } catch (error) {
+        failure ??= error;
+      }
+    }
+    if (failure !== undefined) throw failure;
   }
 
   private async writeRunRecord(boardFolder: string, manifest: SpecRunManifest): Promise<void> {
@@ -585,6 +613,10 @@ export class JobStore {
     );
     return result;
   }
+}
+
+function unwrittenRunRecordKey(boardFolder: string, manifest: SpecRunManifest): string {
+  return `${boardFolder}\0${runRecordName(manifest.specId, manifest.runId)}`;
 }
 
 function runningSpecKey(boardFolder: string, specId: string): string {

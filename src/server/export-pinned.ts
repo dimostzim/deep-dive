@@ -32,7 +32,7 @@ import {
   SOURCES_FOLDER,
   verifyConfinedPath,
 } from "./board-store.ts";
-import { createFigureStylePythonModule, FIGURE_STYLE_MODULE } from "./figure-style.ts";
+import { createFigureStylePythonModule, FIGURE_STYLE_MODULE, namesFigureStyleModule } from "./figure-style.ts";
 import { writeLineOfOrigin } from "./line-of-origin.ts";
 import { PYTHON_VERSION } from "./python-environment.ts";
 import { ExportSynthesisSecurityError, type ExportSynthesisResult } from "./run-controller.ts";
@@ -1623,8 +1623,8 @@ function mergePackageVersions(cards: readonly PreparedPinnedCard[]): MergedPacka
         });
         continue;
       }
+      if (namesFigureStyleModule(trimmedName)) continue;
       const normalized = normalizePackageName(trimmedName);
-      if (normalized === FIGURE_STYLE_MODULE.replace(/_/g, "-")) continue;
       const list = entriesByPkg.get(normalized) ?? [];
       list.push({ cardId: card.view.id, version: trimmedVersion });
       entriesByPkg.set(normalized, list);

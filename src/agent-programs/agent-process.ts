@@ -181,8 +181,6 @@ export async function terminateChildTree(
   }
 }
 
-export const terminateProcessTree = terminateChildTree;
-
 /**
  * Runs a short command of the agent program, such as one that lists its models, to its end. A command that
  * is not found or does not end within `timeoutMs` makes the agent program unavailable; any exit code is returned.

@@ -114,7 +114,8 @@ export interface FindingMatch {
  * Exact text matches are paired one-to-one first so unchanged lines consume themselves and cannot mask a dropped
  * sibling citing the same card. Remaining lines match unconsumed new lines one-to-one; a single new line holds
  * multiple previous lines only when every pair of those previous lines cites disjoint non-empty card sets (no
- * card in common) that the new line unites. When multiple previous lines whose card sets share a card compete for
+ * card in common) that the new line unites, and then only those whose words it keeps (at least
+ * SAME_FINDING_WORD_SHARE of them); the others stay unmatched. When multiple previous lines whose card sets share a card compete for
  * one unconsumed new line, at most one matches if it uniquely meets the word-overlap threshold;
  * otherwise they remain unmatched so protected originals are retained and unmatched wording is archived.
  */
@@ -163,7 +164,10 @@ export function matchFindings(previousLines: readonly MemoryLine[], lines: reado
         continue;
       }
       if (areDisjointCardSets(availablePrevs.map((idx) => previousLines[idx]!))) {
-        for (const prevIdx of availablePrevs) {
+        // A line that only took over the cards of a finding hides that the finding was dropped.
+        const heldPrevs = availablePrevs.filter((prevIdx) => wordOverlapShare(previousLines[prevIdx]!, newLine) >= SAME_FINDING_WORD_SHARE);
+        if (heldPrevs.length === 0) continue;
+        for (const prevIdx of heldPrevs) {
           matchedNewIdx[prevIdx] = newIdx;
           assignedPrev.add(prevIdx);
         }

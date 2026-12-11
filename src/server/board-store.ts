@@ -1279,6 +1279,11 @@ export class BoardStore {
   readonly appDataFolder: string | undefined;
   /** The user's actions are recorded one after another, so that two quick actions cannot overwrite each other. */
   private recording: Promise<void> = Promise.resolve();
+  /**
+   * What each card record read for `readAnalysisSuggestions` holds of an analysis suggestion card (undefined for any
+   * other card), with the record file's stamp, by `<board folder>\0<card id>`.
+   */
+  private readonly analysisSuggestionRecords = new Map<string, { stamp: string; suggestion: Omit<AnalysisSuggestion, "cardId" | "title"> | undefined }>();
 
   constructor(boardsFolder: string, defaultAgentProgramChoice: AgentProgramChoice, appDataFolder?: string) {
     this.boardsFolder = boardsFolder;
@@ -1712,28 +1717,30 @@ export class BoardStore {
   /**
    * Returns each analysis suggestion card of an earlier version on `boardId` that the user did not remove: a card with a
    * complete card file whose card record is a suggestion's with "code" and no "link". The card checker never shows one.
+   * A card record is read again only when its stamp (size, change times and inode) changed.
    */
   async readAnalysisSuggestions(boardId: string): Promise<AnalysisSuggestion[]> {
     const boardFolder = await this.boardFolder(boardId);
     const { context } = await readCardContextWithHashes(boardFolder, this.appDataFolder);
     const removedCardIds = await readRemovedCards(boardFolder, this.appDataFolder);
+    const recordStamps = new Map(
+      ((await listConfinedDirectoryEntries(boardFolder, [CARDS_FOLDER])) ?? []).filter((entry) => entry.kind === "file").map((entry) => [entry.name, entry.stamp]),
+    );
     const suggestions: AnalysisSuggestion[] = [];
     for (const cardId of context.cardIds) {
       if (!CARD_ID_PATTERN.test(cardId) || removedCardIds.includes(cardId) || context.userCardIds.has(cardId)) continue;
-      const recordText = await readConfinedTextFile(boardFolder, [CARDS_FOLDER, cardId + CARD_RECORD_EXTENSION], MAX_CARD_RECORD_BYTES);
-      const record = recordText === undefined ? undefined : parseJson(recordText);
-      if (!isJsonObject(record)) continue;
-      const fields = readCardRecordFields(record);
-      if (fields.kind !== "suggestion" || fields.link !== undefined || fields.code === undefined) continue;
+      const stamp = recordStamps.get(cardId + CARD_RECORD_EXTENSION);
+      if (stamp === undefined || stamp === null) continue;
+      const cacheKey = `${boardFolder}\0${cardId}`;
+      let known = this.analysisSuggestionRecords.get(cacheKey);
+      if (known?.stamp !== stamp) {
+        known = { stamp, suggestion: await readAnalysisSuggestionRecord(boardFolder, cardId) };
+        this.analysisSuggestionRecords.set(cacheKey, known);
+      }
+      if (known.suggestion === undefined) continue;
       const check = await readCardFileCheck(boardFolder, cardId, false);
       if (check === undefined || !check.isComplete) continue;
-      suggestions.push({
-        cardId,
-        code: fields.code,
-        ...(check.htmlCheck.title === undefined ? {} : { title: check.htmlCheck.title }),
-        ...(fields.reason === undefined ? {} : { reason: fields.reason }),
-        ...(fields.packages === undefined ? {} : { packages: fields.packages }),
-      });
+      suggestions.push({ cardId, ...known.suggestion, ...(check.htmlCheck.title === undefined ? {} : { title: check.htmlCheck.title }) });
     }
     return suggestions;
   }
@@ -2971,6 +2978,20 @@ async function readShownCard(
         record,
       }
     : undefined;
+}
+
+/** What the card record holds of an analysis suggestion card: "code" and no "link"; undefined for any other card record. */
+async function readAnalysisSuggestionRecord(boardFolder: string, cardId: string): Promise<Omit<AnalysisSuggestion, "cardId" | "title"> | undefined> {
+  const recordText = await readConfinedTextFile(boardFolder, [CARDS_FOLDER, cardId + CARD_RECORD_EXTENSION], MAX_CARD_RECORD_BYTES);
+  const record = recordText === undefined ? undefined : parseJson(recordText);
+  if (!isJsonObject(record)) return undefined;
+  const fields = readCardRecordFields(record);
+  if (fields.kind !== "suggestion" || fields.link !== undefined || fields.code === undefined) return undefined;
+  return {
+    code: fields.code,
+    ...(fields.reason === undefined ? {} : { reason: fields.reason }),
+    ...(fields.packages === undefined ? {} : { packages: fields.packages }),
+  };
 }
 
 /** Returns what is known about the card file, reading it safely without following symlinks only when it changed since the last read; undefined when missing or invalid. */
@@ -4653,34 +4674,6 @@ async function appendConfinedLine(
     throw new NotARealFolder(`"${path.join(realDir, fileName)}" is not a single-link regular file inside "${dirPath}".`);
   }
   throw new Error(res.message ?? `Could not append to "${fileName}".`);
-}
-
-/**
- * Replays the log of interactions into the pinned cards, most recently pinned first, and the cards
- * with a thumbs up. A thumbs down takes away the card's pin and thumbs up, so a card brought back
- * starts without them. Sending a card to the end also takes away its pin.
- */
-function findPinnedAndThumbsUpCards(logText: string, boardFolder: string): { pinnedCardIds: string[]; thumbsUpCardIds: Set<string> } {
-  let pinnedCardIds: string[] = [];
-  const thumbsUpCardIds = new Set<string>();
-  for (const line of logText.split("\n").filter((line) => line !== "")) {
-    const interaction = parseJson(line);
-    if (!isJsonObject(interaction)) {
-      console.warn(`A line of the ${INTERACTION_LOG_FILE} in "${boardFolder}" is not a JSON object and is left out: ${line}`);
-      continue;
-    }
-    const action = interaction.action;
-    const cardId = interaction.cardId;
-    // A line about no card changes no pin and no thumbs up.
-    if (typeof cardId !== "string") continue;
-    if (action === "pin") pinnedCardIds = [cardId, ...pinnedCardIds.filter((pinnedId) => pinnedId !== cardId)];
-    if (action === "unpin" || action === "thumbs-down" || action === "send-to-end") {
-      pinnedCardIds = pinnedCardIds.filter((pinnedId) => pinnedId !== cardId);
-    }
-    if (action === "thumbs-up") thumbsUpCardIds.add(cardId);
-    if (action === "withdraw-thumbs-up" || action === "thumbs-down") thumbsUpCardIds.delete(cardId);
-  }
-  return { pinnedCardIds, thumbsUpCardIds };
 }
 
 function isJsonObject(value: unknown): value is Record<string, unknown> {

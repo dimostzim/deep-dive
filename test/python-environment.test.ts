@@ -12,7 +12,7 @@ import path from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { terminateProcessTree } from "../src/agent-programs/agent-process.ts";
+import { terminateChildTree } from "../src/agent-programs/agent-process.ts";
 import { NotARealFolder } from "../src/server/board-store.ts";
 import {
   ANALYSIS_SANDBOX_PROFILE,
@@ -687,10 +687,10 @@ describe("sanitized command env, atomic no-follow command writes, lease serializ
     }
   });
 
-  test("terminateProcessTree reaps children launched via Python os.posix_spawn(setsid=True)", async () => {
+  test("terminateChildTree reaps children launched via Python os.posix_spawn(setsid=True)", async () => {
     const root = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-setsid-reap-")));
     try {
-      // Direct terminateProcessTree test with Python os.posix_spawn(..., setsid=True).
+      // Direct terminateChildTree test with Python os.posix_spawn(..., setsid=True).
       const directMarker = String(4100 + (process.pid % 400));
       const directReady = path.join(root, "direct-ready");
       const directScript = path.join(root, "spawn_setsid.py");
@@ -725,10 +725,10 @@ describe("sanitized command env, atomic no-follow command writes, lease serializ
           throw new Error(`${error instanceof Error ? error.message : String(error)} (exited=${hasExited}, stderr=${childStderr.trim()})`);
         });
         assert.ok(countProcessesRunning(`sleep ${directMarker}`) > 0);
-        await terminateProcessTree("setsid-test", child, () => hasExited, exited, closed, 150);
+        await terminateChildTree("setsid-test", child, () => hasExited, exited, closed, 150);
         assert.equal(await waitUntilGone(`sleep ${directMarker}`), 0);
       } finally {
-        await terminateProcessTree("setsid-test-cleanup", child, () => hasExited, exited, closed, 150).catch(() => {});
+        await terminateChildTree("setsid-test-cleanup", child, () => hasExited, exited, closed, 150).catch(() => {});
       }
     } finally {
       await rm(root, { recursive: true, force: true });

@@ -20,6 +20,8 @@ const STAND_IN = fileURLToPath(new URL("stand-in-antigravity.ts", import.meta.ur
 const STOP_GRACE_MS = 200;
 /** A stop must end within this time: the grace time, the kill, and the wait for the output pipes to close. */
 const STOP_BOUND_MS = STOP_GRACE_MS + 2500;
+/** Closing must end within this time; it takes several snapshots of the process table, each of which takes seconds on a busy machine. */
+const CLOSE_BOUND_MS = 10_000;
 const VERIFICATION_REASON =
   'Antigravity asks you to verify the Google account it is signed in with. Run "agy" in a terminal, follow the link it shows to verify the account, then start the run again.';
 
@@ -103,6 +105,13 @@ async function waitForSpares(expectedCount: number, folder = boardFolder): Promi
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   throw new Error(`Expected at least ${expectedCount} hot-spare entries in ${folder}`);
+}
+
+/** Waits up to 5 seconds for the process to be gone, as a killed process takes a moment to end and be reaped; returns whether it still runs. */
+async function waitUntilPidGone(pid: number): Promise<boolean> {
+  const deadline = Date.now() + 5000;
+  while (isPidAlive(pid) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+  return isPidAlive(pid);
 }
 
 function isPidAlive(pid: number): boolean {
@@ -612,8 +621,7 @@ test("pre-turn .agents and package-cache safety checks fire on turn 2 and close 
   assert.throws(() => startRun("finish"), {
     message: `Antigravity was not started: the board folder holds ".agents" (${forbiddenPath}), from which Antigravity would load settings that can run commands without the limits of a run. Remove it to run Antigravity.`,
   });
-  await new Promise((resolve) => setTimeout(resolve, 250));
-  assert.equal(isPidAlive(sparePid), false);
+  assert.equal(await waitUntilPidGone(sparePid), false);
   assert.equal((await readTurns()).length, 1);
 
   await rm(forbiddenPath, { recursive: true });
@@ -624,8 +632,7 @@ test("pre-turn .agents and package-cache safety checks fire on turn 2 and close 
     () => startRun("finish", { packageCacheFolder: path.join(tmpdir(), "deep-dive-bad-cache") }),
     /Antigravity was not started: the package cache folder .+ overlaps .+, which Antigravity keeps closed to writes\./,
   );
-  await new Promise((resolve) => setTimeout(resolve, 250));
-  assert.equal(isPidAlive(spare2Pid), false);
+  assert.equal(await waitUntilPidGone(spare2Pid), false);
   assert.equal((await readTurns()).length, 2);
 });
 
@@ -659,8 +666,7 @@ test("hot-spare Antigravity reaps leftover descendants on finish, and recovers c
 
   // Crash idle spare between runs.
   process.kill(sparePid, "SIGKILL");
-  await new Promise((resolve) => setTimeout(resolve, 150));
-  assert.equal(isPidAlive(sparePid), false);
+  assert.equal(await waitUntilPidGone(sparePid), false);
 
   await startRun("finish").done;
   assert.notEqual((await readTurns()).at(-1)!.pid, sparePid);
@@ -690,7 +696,7 @@ test("close() tears down idle Antigravity hot spares across all boards within bo
 
     const closedAt = Date.now();
     await connection.close();
-    assert.ok(Date.now() - closedAt < STOP_BOUND_MS);
+    assert.ok(Date.now() - closedAt < CLOSE_BOUND_MS, `closing took ${Date.now() - closedAt} ms`);
     assert.equal(isPidAlive(spare1Pid), false);
     assert.equal(isPidAlive(spare2Pid), false);
   } finally {

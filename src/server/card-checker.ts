@@ -319,6 +319,9 @@ export async function findCardProblem(
   if (record.kind === "suggestion" && (record.code !== undefined || record.packages !== undefined)) {
     return "its card record carries analysis code or packages, but a suggestion card is for a paper or online resource and an analysis is written as a spec";
   }
+  if (record.kind === "suggestion" && record.link === undefined) {
+    return "its card record has no link, but a suggestion card proposes a paper or online resource to add as a source";
+  }
   return undefined;
 }
 
