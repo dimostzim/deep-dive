@@ -1097,12 +1097,12 @@ with sync_playwright() as p:
     page.wait_for_selector(".board-initializing")
     assert "Initializing board" in page.locator(".board-initializing").inner_text()
 
-    # ProcessesDropdown trigger reports "2 running, 2 waiting".
-    page.wait_for_function("() => document.querySelector('.processes-trigger')?.textContent?.includes('2 running, 2 waiting')")
-    page.locator(".processes-trigger").click()
-    page.wait_for_selector(".processes-popover")
+    # The Jobs button reports "2 running · 2 waiting".
+    page.wait_for_function("() => document.querySelector('.jobs-trigger')?.textContent?.includes('2 running · 2 waiting')")
+    page.locator(".jobs-trigger").click()
+    page.wait_for_selector(".jobs-popover")
     assert page.locator(".process-row").count() == 4
-    popover_text = page.locator(".processes-popover").inner_text()
+    popover_text = page.locator(".jobs-popover").inner_text()
     for label in ("Analyzing alpha.csv", "Analyzing beta.csv", "Analyzing gamma.csv", "Analyzing delta.csv"):
         assert label in popover_text, f"Missing {label}"
     assert page.locator(".process-dot--waiting").count() == 2
@@ -1113,8 +1113,8 @@ with sync_playwright() as p:
     page.wait_for_selector(".board-initializing", state="detached")
 
     # Click Stop all -> clears active + queued workers cleanly.
-    page.locator(".processes-stop-all").click()
-    page.wait_for_selector(".processes-trigger", state="detached")
+    page.locator(".jobs-stop-all").click()
+    page.wait_for_selector(".jobs-trigger.is-active", state="detached")
 
     assert console_errors == [], f"Console errors: {console_errors}"
     assert page_errors == [], f"Page errors: {page_errors}"

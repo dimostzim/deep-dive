@@ -948,11 +948,18 @@ with sync_playwright() as p:
 
     page.goto(launch_url, wait_until="networkidle")
     page.get_by_role("button", name="Bacterial Growth Study", exact=True).click()
-    page.wait_for_selector(".export-pinned-button")
+    page.wait_for_selector(".actions-trigger")
 
-    export_btn = page.locator(".export-pinned-button")
-    assert export_btn.is_disabled(), "Export pinned must be disabled when 0 cards are pinned"
-    assert export_btn.get_attribute("title") == "Pin at least one card to export"
+    def open_export():
+        page.locator(".actions-trigger").click()
+        page.get_by_role("menuitem", name="Export pinned").click()
+
+    page.locator(".actions-trigger").click()
+    export_item = page.get_by_role("menuitem", name="Export pinned")
+    assert export_item.is_disabled(), "Export pinned must be disabled when 0 cards are pinned"
+    assert export_item.get_attribute("title") == "Pin at least one card to export"
+    page.keyboard.press("Escape")
+    page.wait_for_selector(".actions-menu", state="detached")
 
     for cid in ("extracted-fig", "computed-a"):
         req = urllib.request.Request(
@@ -963,12 +970,16 @@ with sync_playwright() as p:
         )
         urllib.request.urlopen(req).read()
 
-    page.wait_for_function("() => !document.querySelector('.export-pinned-button')?.disabled")
-    assert page.locator(".export-pinned-count").inner_text().strip() == "2"
+    page.locator(".actions-trigger").click()
+    page.get_by_role("menuitem", name="Export pinned (2)").wait_for()
+    assert page.get_by_role("menuitem", name="Export pinned (2)").is_enabled()
+    assert page.locator(".actions-menu .export-pinned-count").inner_text().strip() == "2"
+    page.keyboard.press("Escape")
+    page.wait_for_selector(".actions-menu", state="detached")
 
     # Open modal in dark mode, verify focus trap & Escape focus restoration.
     assert page.evaluate("() => document.documentElement.dataset.theme") == "dark"
-    export_btn.click()
+    open_export()
     page.wait_for_selector(".export-modal")
     assert page.evaluate("() => document.activeElement?.id") == "export-title-input"
     for _ in range(10):
@@ -976,13 +987,10 @@ with sync_playwright() as p:
         assert page.evaluate("() => document.querySelector('.export-modal')?.contains(document.activeElement)"), "Tab must stay trapped in modal"
     page.keyboard.press("Escape")
     page.wait_for_selector(".export-modal", state="detached")
-    assert page.evaluate("() => document.activeElement?.classList.contains('export-pinned-button')"), "Escape must restore focus to Export pinned button"
-
-    # Export pinned sits right next to the board title on the left side of the top bar.
-    assert page.locator(".title-actions-slot .export-pinned-button").count() == 1, "Export pinned must sit inside .title-actions-slot next to the board title"
+    assert page.evaluate("() => document.activeElement?.classList.contains('actions-trigger')"), "Escape must restore focus to the Actions button"
 
     # Re-open in dark mode, verify defaults, and launch a background deterministic export.
-    export_btn.click()
+    open_export()
     page.wait_for_selector(".export-modal")
     checkboxes = page.locator(".export-options input[type='checkbox']")
     assert checkboxes.nth(0).is_checked(), "initGit should be checked by default"
@@ -994,7 +1002,8 @@ with sync_playwright() as p:
     page.wait_for_selector(".export-toast")
     assert "Exported 2 cards" in page.locator(".export-toast-title").inner_text()
     # While the export toast is visible, opening a modal must layer .add-card-backdrop above .export-toast.
-    page.locator('button.add-panel-button[aria-label="Add panel"]').click()
+    page.locator(".actions-trigger").click()
+    page.get_by_role("menuitem", name="Add panel").click()
     page.wait_for_selector(".add-card-backdrop")
     z_check = page.evaluate("""() => {
       const toast = document.querySelector('.export-toast');
@@ -1018,7 +1027,7 @@ with sync_playwright() as p:
     # Switch to light mode and launch a background synthesized export.
     page.locator("button[aria-label*='light' i], button[title*='light' i], .theme-toggle").first.click()
     page.wait_for_function("() => document.documentElement.dataset.theme === 'light'")
-    export_btn.click()
+    open_export()
     page.wait_for_selector(".export-modal")
     page.locator("#export-destination-input").fill(export_dest)
     checkboxes.nth(1).check()

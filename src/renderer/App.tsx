@@ -13,8 +13,7 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
   const [appUpdate, setAppUpdate] = useState<AppUpdateReport>();
   const [isOpeningUpdate, setIsOpeningUpdate] = useState(false);
   const [updateError, setUpdateError] = useState<string>();
-  // The open board puts its title-adjacent actions (Export pinned) and run bar in these top-bar slots.
-  const [titleActionsSlot, setTitleActionsSlot] = useState<HTMLDivElement | null>(null);
+  // The open board puts its run bar in this top-bar slot.
   const [runBarSlot, setRunBarSlot] = useState<HTMLDivElement | null>(null);
   const themeToggleSeqRef = useRef(0);
   const lastSavedThemeRef = useRef<Theme>(initialTheme);
@@ -93,7 +92,6 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
             </button>
             <span className="topbar-sep" aria-hidden="true">/</span>
             <span className="board-name" title={board.name}>{board.name}</span>
-            <div className="title-actions-slot" ref={setTitleActionsSlot} />
             <div className="run-bar" ref={setRunBarSlot} />
           </>
         )}
@@ -127,7 +125,7 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
         {board === undefined ? (
           <BoardList onOpen={setBoard} />
         ) : (
-          <BoardView boardId={board.id} theme={theme} titleActionsSlot={titleActionsSlot} runBarSlot={runBarSlot} />
+          <BoardView boardId={board.id} theme={theme} runBarSlot={runBarSlot} />
         )}
       </main>
     </>

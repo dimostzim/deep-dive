@@ -183,7 +183,7 @@ export interface TargetedRunReport {
   targetCardId?: string;
   /** Source file name being ingested when `kind` is `"source-ingest"`. */
   sourceName?: string;
-  /** Human-readable title or label shown in the Running processes dropdown. */
+  /** Human-readable title or label shown in the Running section of the Jobs dropdown. */
   label: string;
   /** When the targeted run started, as an ISO date; omitted while waiting in a FIFO queue. */
   startedAt?: string;
@@ -195,7 +195,7 @@ export interface TargetedRunReport {
   agentProgramChoice: AgentProgramChoice | null;
 }
 
-/** Badge kind shown for an active process in the Running processes dropdown. */
+/** Badge kind shown for an active process in the Running section of the Jobs dropdown. */
 export type ActiveProcessKind = "analysis" | "run" | "export";
 
 /** Underlying source of an active process on a board. */
@@ -221,6 +221,13 @@ export interface ActiveProcessReport {
   canStop?: boolean;
   /** True when the process is queued/waiting rather than actively executing. */
   isWaiting?: boolean;
+}
+
+/** One job waiting in the Queued section of the Jobs dropdown until the user runs it. */
+export interface QueuedJobReport {
+  /** Stable key across SSE updates. */
+  id: string;
+  title: string;
 }
 
 /** What the user can do to one card; each is written to the board's log of interactions. */
@@ -332,6 +339,8 @@ export interface BoardReport {
   targetedRuns: TargetedRunReport[];
   /** Unified list of all active processes on the board (general run, targeted runs, exports, and running/waiting analyses). */
   activeProcesses: ActiveProcessReport[];
+  /** Jobs waiting for the user to run them, in the order they are shown. */
+  queuedJobs: QueuedJobReport[];
   /** Outcome of the latest finished background export job on this board, if any (cleared on dismiss or restart). */
   lastExport?: ExportJobOutcome | null;
   /** What the last run reported at its end, such as why it failed or which sources it could not read; null when it reported nothing. */

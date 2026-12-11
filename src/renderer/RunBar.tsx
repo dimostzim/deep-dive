@@ -6,7 +6,7 @@ import { MessageButton } from "./MessageButton.tsx";
 
 /**
  * When idle: what the last run reported at its end, and "Update board".
- * During a run: ProcessesDropdown is the single top-bar indicator, so RunBar shows only any start error.
+ * During a run: the Jobs dropdown is the single top-bar indicator, so RunBar shows only any start error.
  */
 export function RunBar({ board }: { board: BoardReport }) {
   const [isSending, setIsSending] = useState(false);

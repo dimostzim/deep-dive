@@ -1,4 +1,4 @@
-// Headless Chromium UI verification for the Running processes dropdown in dark and light modes.
+// Headless Chromium UI verification for the Jobs dropdown in dark and light modes.
 
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -63,7 +63,7 @@ function sleeperAnalysisCode(cardId: string): string {
   ].join("\n") + "\n";
 }
 
-describe("Running processes dropdown UI", () => {
+describe("Jobs dropdown UI", () => {
   let root: string;
   let boardsFolder: string;
   let dataFolder: string;
@@ -72,7 +72,7 @@ describe("Running processes dropdown UI", () => {
   let isHolding = false;
 
   beforeEach(async () => {
-    root = await mkdtemp(path.join(tmpdir(), "deep-dive-processes-ui-"));
+    root = await mkdtemp(path.join(tmpdir(), "deep-dive-jobs-ui-"));
     boardsFolder = path.join(root, "boards");
     dataFolder = path.join(root, "data");
     await Promise.all([mkdir(boardsFolder, { recursive: true }), mkdir(dataFolder, { recursive: true })]);
@@ -88,7 +88,7 @@ describe("Running processes dropdown UI", () => {
     await rm(root, { recursive: true, force: true });
   });
 
-  test("Running processes dropdown lists parallel analyses and runs, updates live via SSE, jumps to cards without iframe reloads, stops one or all, and renders cleanly in dark and light modes", async (t) => {
+  test("Jobs dropdown shows counts, lists parallel analyses and runs under Running and queued jobs under Queued, updates live via SSE, jumps to cards without iframe reloads, stops one or all, and renders cleanly in dark and light modes", async (t) => {
     const hasDistRenderer = await stat(path.join(DIST_RENDERER_FOLDER, "index.html"))
       .then((info) => info.isFile())
       .catch(() => false);
@@ -206,8 +206,15 @@ with sync_playwright() as p:
       return frames.length === 5 && frames.every((f) => Number(f.getAttribute('height')) !== 240);
     }""")
 
-    # 0 processes running -> trigger pill must not exist.
-    assert page.locator(".processes-trigger").count() == 0, "Trigger must be hidden when 0 processes run"
+    # 0 processes running and nothing queued -> the Jobs button is there and says just "Jobs"; both sections show their empty state.
+    assert page.locator(".jobs-trigger").inner_text().strip() == "Jobs"
+    assert page.locator(".jobs-trigger.is-active").count() == 0
+    page.locator(".jobs-trigger").click()
+    page.wait_for_selector(".jobs-popover")
+    assert page.locator('.jobs-section[aria-label="Queued"] .jobs-empty').inner_text() == "Nothing queued"
+    assert page.locator('.jobs-section[aria-label="Running"] .jobs-empty').inner_text() == "Nothing running"
+    page.keyboard.press("Escape")
+    page.wait_for_selector(".jobs-popover", state="detached")
     assert page.evaluate("() => document.documentElement.dataset.theme") == "dark"
 
     # Track iframe load counts to verify 0 iframe reloads during dropdown open/close/jump/SSE updates.
@@ -226,30 +233,30 @@ with sync_playwright() as p:
     status, _ = api_post(f"api/boards/{enc}/cards/overview/remake", {"feedback": "Make labels clearer"})
     assert status == 201
 
-    page.wait_for_function("() => document.querySelector('.processes-trigger')?.textContent?.includes('5 processes running')")
-    trigger = page.locator(".processes-trigger")
+    page.wait_for_function("() => document.querySelector('.jobs-trigger')?.textContent?.includes('5 running')")
+    trigger = page.locator(".jobs-trigger")
 
     # Keyboard open: focus trigger and press Enter -> opens popover and moves focus inside popover.
     trigger.focus()
     page.keyboard.press("Enter")
-    page.wait_for_selector(".processes-popover")
-    assert page.evaluate("() => document.querySelector('.processes-popover')?.contains(document.activeElement) && document.activeElement?.tagName === 'BUTTON'"), "Opening popover must move focus to a control inside the popover"
+    page.wait_for_selector(".jobs-popover")
+    assert page.evaluate("() => document.querySelector('.jobs-popover')?.contains(document.activeElement) && document.activeElement?.tagName === 'BUTTON'"), "Opening popover must move focus to a control inside the popover"
 
     # Tab, Shift+Tab, ArrowDown, and ArrowUp navigate cleanly and wrap inside the popover while open.
     for _ in range(14):
         page.keyboard.press("Tab")
-        assert page.evaluate("() => document.querySelector('.processes-popover')?.contains(document.activeElement)"), "Tab must stay trapped inside .processes-popover"
+        assert page.evaluate("() => document.querySelector('.jobs-popover')?.contains(document.activeElement)"), "Tab must stay trapped inside .jobs-popover"
     for _ in range(5):
         page.keyboard.press("Shift+Tab")
-        assert page.evaluate("() => document.querySelector('.processes-popover')?.contains(document.activeElement)"), "Shift+Tab must stay trapped inside .processes-popover"
+        assert page.evaluate("() => document.querySelector('.jobs-popover')?.contains(document.activeElement)"), "Shift+Tab must stay trapped inside .jobs-popover"
 
     focusable_count = page.evaluate("""() => {
-      const popover = document.querySelector('.processes-popover');
+      const popover = document.querySelector('.jobs-popover');
       return [...popover.querySelectorAll('button:not(:disabled)')].filter((el) => el.offsetParent !== null).length;
     }""")
     assert focusable_count >= 3
     first_focus_index = page.evaluate("""() => {
-      const popover = document.querySelector('.processes-popover');
+      const popover = document.querySelector('.jobs-popover');
       const btns = [...popover.querySelectorAll('button:not(:disabled)')].filter((el) => el.offsetParent !== null);
       btns[0].focus();
       return btns.indexOf(document.activeElement);
@@ -257,43 +264,44 @@ with sync_playwright() as p:
     assert first_focus_index == 0
     page.keyboard.press("ArrowDown")
     assert page.evaluate("""() => {
-      const popover = document.querySelector('.processes-popover');
+      const popover = document.querySelector('.jobs-popover');
       const btns = [...popover.querySelectorAll('button:not(:disabled)')].filter((el) => el.offsetParent !== null);
       return btns.indexOf(document.activeElement);
     }""") == 1, "ArrowDown must advance focus to the next control"
     page.keyboard.press("ArrowUp")
     assert page.evaluate("""() => {
-      const popover = document.querySelector('.processes-popover');
+      const popover = document.querySelector('.jobs-popover');
       const btns = [...popover.querySelectorAll('button:not(:disabled)')].filter((el) => el.offsetParent !== null);
       return btns.indexOf(document.activeElement);
     }""") == 0, "ArrowUp must move focus back to the previous control"
     page.keyboard.press("ArrowUp")
     assert page.evaluate("""() => {
-      const popover = document.querySelector('.processes-popover');
+      const popover = document.querySelector('.jobs-popover');
       const btns = [...popover.querySelectorAll('button:not(:disabled)')].filter((el) => el.offsetParent !== null);
       return btns.indexOf(document.activeElement);
     }""") == focusable_count - 1, "ArrowUp at first control must wrap to the last control"
     page.keyboard.press("ArrowDown")
     assert page.evaluate("""() => {
-      const popover = document.querySelector('.processes-popover');
+      const popover = document.querySelector('.jobs-popover');
       const btns = [...popover.querySelectorAll('button:not(:disabled)')].filter((el) => el.offsetParent !== null);
       return btns.indexOf(document.activeElement);
     }""") == 0, "ArrowDown at last control must wrap to the first control"
 
     # Verify viewport clamping in dark mode.
-    box = page.locator(".processes-popover").bounding_box()
+    box = page.locator(".jobs-popover").bounding_box()
     assert box is not None
     assert box["x"] >= 11 and box["y"] >= 11
     assert box["x"] + box["width"] <= 1360 - 11
     assert box["y"] + box["height"] <= 860 - 11
 
-    assert page.locator(".processes-count").inner_text().strip() == "5"
-    assert page.locator(".processes-stop-all").is_visible()
+    assert page.locator('.jobs-section[aria-label="Running"] .jobs-count').inner_text().strip() == "5"
+    assert page.locator('.jobs-section[aria-label="Queued"] .jobs-count').inner_text().strip() == "0"
+    assert page.locator(".jobs-stop-all").is_visible()
     rows = page.locator(".process-row")
     assert rows.count() == 5
 
     # Verify badges, titles, and tabular elapsed timers (m:ss).
-    popover_text = page.locator(".processes-popover").inner_text()
+    popover_text = page.locator(".jobs-popover").inner_text()
     for expected_title in ("Nonlinear Growth Fit", "Lag Phase Bootstrap", "Strain Interaction ANOVA", "Residual Diagnostics", "Growth Overview"):
         assert expected_title in popover_text, f"Missing {expected_title} in dropdown"
     assert page.locator(".process-badge--analysis").count() == 4
@@ -306,57 +314,73 @@ with sync_playwright() as p:
     status, _ = api_post(f"api/boards/{enc}/run")
     assert status == 201
     page.wait_for_function("() => document.querySelectorAll('.process-row').length === 6")
-    assert page.locator(".processes-popover").is_visible(), "Dropdown must stay open across SSE updates"
-    assert "Board update" in page.locator(".processes-popover").inner_text()
+    assert page.locator(".jobs-popover").is_visible(), "Dropdown must stay open across SSE updates"
+    assert "Board update" in page.locator(".jobs-popover").inner_text()
 
     # Escape closes dropdown and restores focus to trigger.
     page.keyboard.press("Escape")
-    page.wait_for_selector(".processes-popover", state="detached")
-    assert page.evaluate("() => document.activeElement?.classList.contains('processes-trigger')"), "Escape must restore focus to trigger"
+    page.wait_for_selector(".jobs-popover", state="detached")
+    assert page.evaluate("() => document.activeElement?.classList.contains('jobs-trigger')"), "Escape must restore focus to trigger"
 
     # Re-open and click a card-linked row -> scrolls & highlights that card and closes dropdown.
     trigger.click()
-    page.wait_for_selector(".processes-popover")
+    page.wait_for_selector(".jobs-popover")
     page.locator('.process-row[data-process-id="analysis:an-4"] .process-row-main--link').click()
-    page.wait_for_selector(".processes-popover", state="detached")
+    page.wait_for_selector(".jobs-popover", state="detached")
     page.wait_for_selector('.card[data-card-id="an-4"].card-highlight')
 
     # Re-open and close on outside click (backdrop).
     trigger.click()
-    page.wait_for_selector(".processes-popover")
-    page.locator(".processes-backdrop").click(position={"x": 20, "y": 500})
-    page.wait_for_selector(".processes-popover", state="detached")
+    page.wait_for_selector(".jobs-popover")
+    page.locator(".jobs-backdrop").click(position={"x": 20, "y": 500})
+    page.wait_for_selector(".jobs-popover", state="detached")
 
     # Re-open and press Enter on inline Stop of one analysis -> stops only that process, dropdown stays open with 5 remaining, and focus moves cleanly inside popover (never BODY).
     trigger.click()
-    page.wait_for_selector(".processes-popover")
+    page.wait_for_selector(".jobs-popover")
     stop_an1 = page.locator('.process-row[data-process-id="analysis:an-1"] .process-stop-button')
     stop_an1.focus()
     page.keyboard.press("Enter")
     page.wait_for_function("() => document.querySelectorAll('.process-row').length === 5")
-    assert page.locator(".processes-popover").is_visible()
+    assert page.locator(".jobs-popover").is_visible()
     assert page.locator('.process-row[data-process-id="analysis:an-1"]').count() == 0
-    assert page.evaluate("() => document.querySelector('.processes-popover')?.contains(document.activeElement) && document.activeElement?.tagName === 'BUTTON'"), "Stopping focused row must move focus to a surviving button inside popover"
+    assert page.evaluate("() => document.querySelector('.jobs-popover')?.contains(document.activeElement) && document.activeElement?.tagName === 'BUTTON'"), "Stopping focused row must move focus to a surviving button inside popover"
 
     # Close, switch to light mode, re-open, verify viewport clamping & keyboard Stop all clears all remaining processes without dropping focus to BODY.
     page.keyboard.press("Escape")
-    page.wait_for_selector(".processes-popover", state="detached")
+    page.wait_for_selector(".jobs-popover", state="detached")
     page.locator(".theme-toggle").click()
     page.wait_for_function("() => document.documentElement.dataset.theme === 'light'")
 
     trigger.click()
-    page.wait_for_selector(".processes-popover")
-    light_box = page.locator(".processes-popover").bounding_box()
+    page.wait_for_selector(".jobs-popover")
+    light_box = page.locator(".jobs-popover").bounding_box()
     assert light_box is not None and light_box["x"] >= 11 and light_box["x"] + light_box["width"] <= 1360 - 11
-    stop_all_btn = page.locator(".processes-stop-all")
+    stop_all_btn = page.locator(".jobs-stop-all")
     stop_all_btn.focus()
     page.keyboard.press("Enter")
-    page.wait_for_selector(".processes-popover", state="detached")
-    page.wait_for_selector(".processes-trigger", state="detached")
-    assert page.evaluate("() => document.activeElement !== null && document.activeElement.tagName !== 'BODY' && document.querySelector('.top-bar')?.contains(document.activeElement)"), "Stop all must move focus to a surviving top-bar control instead of BODY"
+    page.wait_for_selector(".jobs-trigger.is-active", state="detached")
+    assert page.locator('.jobs-section[aria-label="Running"] .jobs-empty').inner_text() == "Nothing running"
+    assert page.evaluate("() => document.activeElement?.classList.contains('jobs-popover')"), "Stop all must keep focus inside the open popover instead of BODY"
+    assert page.locator(".jobs-trigger").inner_text().strip() == "Jobs"
+    page.keyboard.press("Escape")
+    page.wait_for_selector(".jobs-popover", state="detached")
 
     iframe_loads = page.evaluate("() => window.__iframeLoads")
     assert iframe_loads == [], f"Expected 0 iframe reloads, got {iframe_loads}"
+
+    # Queued jobs come from the board report: serve a report with two of them and check the count and the Queued list.
+    board = json.loads(urllib.request.urlopen(urllib.request.Request(f"{url}api/boards/{enc}", headers={"X-Deep-Dive-Token": token})).read().decode())
+    board["queuedJobs"] = [{"id": "job-1", "title": "Bootstrap lag-phase intervals"}, {"id": "job-2", "title": "Strain by medium model"}]
+    page.route("**/events", lambda route: route.fulfill(status=200, headers={"Content-Type": "text/event-stream"}, body="retry: 600000\\ndata: " + json.dumps(board) + "\\n\\n"))
+    page.reload(wait_until="networkidle")
+    page.get_by_role("button", name="Parallel Processes Board", exact=True).click()
+    page.wait_for_function("() => document.querySelector('.jobs-trigger')?.textContent === '2 queued'")
+    page.locator(".jobs-trigger").click()
+    page.wait_for_selector(".jobs-popover")
+    assert page.locator('.jobs-section[aria-label="Queued"] .jobs-count').inner_text().strip() == "2"
+    assert page.locator(".queued-job-row").all_inner_texts() == ["Bootstrap lag-phase intervals", "Strain by medium model"]
+
     assert console_errors == [], f"Console errors: {console_errors}"
     assert page_errors == [], f"Page errors: {page_errors}"
     browser.close()

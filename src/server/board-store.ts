@@ -1172,6 +1172,8 @@ export class BoardStore {
       run,
       targetedRuns,
       activeProcesses,
+      // Nothing queues jobs yet.
+      queuedJobs: [],
       ...(lastExport === null ? {} : { lastExport }),
       endOfRunMessage,
       cards,

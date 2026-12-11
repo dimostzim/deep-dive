@@ -33,6 +33,7 @@ function makeBoard(cards: CardView[], overrides: Partial<BoardReport> = {}): Boa
     run: null,
     targetedRuns: [],
     activeProcesses: [],
+    queuedJobs: [],
     endOfRunMessage: null,
     cards,
     ...overrides,

@@ -1,7 +1,8 @@
-import { AlertTriangle, Check, FileUp, FolderOpen, FolderOutput, Globe, Loader2, Plus, SquarePlus, X } from "lucide-react";
+import { AlertTriangle, Check, FileUp, FolderOpen, Loader2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import { createPortal } from "react-dom";
 import { CARD_DRAG_MESSAGE, type BoardReport, type CardAction, type Theme } from "../shared/api.ts";
+import { ActionsMenu } from "./ActionsMenu.tsx";
 import { AddCardModal } from "./AddCardModal.tsx";
 import {
   addSources,
@@ -25,6 +26,7 @@ import { calculateCardRows, CardFrame, DEFAULT_CARD_HEIGHT, GRID_GAP, GRID_ROW_H
 import { readDroppedFiles } from "./dropped-files.ts";
 import { EnlargedCardDetails } from "./EnlargedCardDetails.tsx";
 import { ExportPinnedModal } from "./ExportPinnedModal.tsx";
+import { JobsDropdown } from "./JobsDropdown.tsx";
 import { MessageButton } from "./MessageButton.tsx";
 import {
   applyOptimisticBoardState,
@@ -33,7 +35,6 @@ import {
   type PendingCardAction,
   type PendingPromptState,
 } from "./optimistic-board.ts";
-import { ProcessesDropdown } from "./ProcessesDropdown.tsx";
 import { PromptBox } from "./PromptBox.tsx";
 import { ElapsedTime, RunBar } from "./RunBar.tsx";
 import { ThumbsDownPopover } from "./ThumbsDownPopover.tsx";
@@ -47,12 +48,10 @@ const FOCUS_TAKINGS_SPAN_MS = 10_000;
 export function BoardView({
   boardId,
   theme,
-  titleActionsSlot,
   runBarSlot,
 }: {
   boardId: string;
   theme: Theme;
-  titleActionsSlot: HTMLElement | null;
   runBarSlot: HTMLElement | null;
 }) {
   const [serverBoard, setServerBoard] = useState<BoardReport>();
@@ -80,15 +79,14 @@ export function BoardView({
   const [isAddCardOpen, setIsAddCardOpen] = useState(false);
   const isAddCardOpenRef = useRef(false);
   isAddCardOpenRef.current = isAddCardOpen;
-  const addPanelButtonRef = useRef<HTMLButtonElement>(null);
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
   const isExportModalOpenRef = useRef(false);
   isExportModalOpenRef.current = isExportModalOpen;
-  const exportPinnedButtonRef = useRef<HTMLButtonElement>(null);
   const [isWebSearchOpen, setIsWebSearchOpen] = useState(false);
   const isWebSearchOpenRef = useRef(false);
   isWebSearchOpenRef.current = isWebSearchOpen;
-  const findOnlineButtonRef = useRef<HTMLButtonElement>(null);
+  // The dialogs opened from the Actions menu give the focus back to its button when they close.
+  const actionsButtonRef = useRef<HTMLButtonElement>(null);
   const [thumbsDownTarget, setThumbsDownTarget] = useState<{ cardId: string; anchor: HTMLButtonElement }>();
   // The cards that kept taking the keyboard focus, while the board is open; their frames are removed from the page.
   const [stoppedCardIds, setStoppedCardIds] = useState<ReadonlySet<string>>(new Set());
@@ -320,28 +318,24 @@ export function BoardView({
     }
   }, []);
 
+  const focusActionsButton = useCallback(() => {
+    queueMicrotask(() => actionsButtonRef.current?.focus({ preventScroll: true }));
+  }, []);
+
   const handleCloseAddCard = useCallback(() => {
     setIsAddCardOpen(false);
-    queueMicrotask(() => {
-      if (addPanelButtonRef.current?.isConnected) addPanelButtonRef.current.focus({ preventScroll: true });
-    });
-  }, []);
+    focusActionsButton();
+  }, [focusActionsButton]);
 
   const handleCloseExportModal = useCallback(() => {
     setIsExportModalOpen(false);
-    queueMicrotask(() => {
-      if (exportPinnedButtonRef.current?.isConnected && !exportPinnedButtonRef.current.disabled) {
-        exportPinnedButtonRef.current.focus({ preventScroll: true });
-      }
-    });
-  }, []);
+    focusActionsButton();
+  }, [focusActionsButton]);
 
   const handleCloseWebSearch = useCallback(() => {
     setIsWebSearchOpen(false);
-    queueMicrotask(() => {
-      if (findOnlineButtonRef.current?.isConnected) findOnlineButtonRef.current.focus({ preventScroll: true });
-    });
-  }, []);
+    focusActionsButton();
+  }, [focusActionsButton]);
 
   const handleShowAgain = useCallback((cardId: string) => {
     setStoppedCardIds((current) => {
@@ -617,28 +611,6 @@ export function BoardView({
         </div>
       )}
       {board !== undefined &&
-        titleActionsSlot !== null &&
-        createPortal(
-          <button
-            ref={exportPinnedButtonRef}
-            className="export-pinned-button"
-            onClick={() => {
-              setEnlargedCardId(undefined);
-              setIsAddCardOpen(false);
-              setIsWebSearchOpen(false);
-              setIsExportModalOpen(true);
-            }}
-            disabled={pinnedCount === 0}
-            aria-label={pinnedCount > 0 ? `Export pinned (${pinnedCount})` : "Export pinned"}
-            title={pinnedCount === 0 ? "Pin at least one card to export" : `Export ${pinnedCount} pinned`}
-          >
-            <FolderOutput size={14} strokeWidth={1.85} aria-hidden="true" />
-            <span>Export pinned</span>
-            {pinnedCount > 0 && <span className="export-pinned-count">{pinnedCount}</span>}
-          </button>,
-          titleActionsSlot,
-        )}
-      {board !== undefined &&
         runBarSlot !== null &&
         createPortal(
           <>
@@ -646,48 +618,38 @@ export function BoardView({
             {actionError !== undefined && actionError.cardId !== enlargedCard?.id && (
               <MessageButton key={`action:${actionError.cardId}:${actionError.message}`} message={actionError.message} />
             )}
-            <ProcessesDropdown
+            <JobsDropdown
               boardId={boardId}
               processes={board.activeProcesses}
+              queuedJobs={board.queuedJobs}
               isInitializingBoard={isInitializingBoard}
               onFocusCard={scrollToCard}
               onBoardUpdated={setServerBoard}
             />
             <RunBar board={board} />
-            <button
-              ref={findOnlineButtonRef}
-              className="web-search-button"
-              onClick={() => {
-                setEnlargedCardId(undefined);
-                setIsAddCardOpen(false);
-                setIsExportModalOpen(false);
-                setIsWebSearchOpen(true);
-              }}
-              aria-label="Find online"
-              title="Find online"
-            >
-              <Globe size={14} strokeWidth={1.85} aria-hidden="true" />
-              <span>Find online</span>
-            </button>
-            <button
-              ref={addPanelButtonRef}
-              className="add-panel-button"
-              onClick={() => {
+            <ActionsMenu
+              triggerRef={actionsButtonRef}
+              pinnedCount={pinnedCount}
+              onAddData={chooseFiles}
+              onAddPanel={() => {
                 setEnlargedCardId(undefined);
                 setIsExportModalOpen(false);
                 setIsWebSearchOpen(false);
                 setIsAddCardOpen(true);
               }}
-              aria-label="Add panel"
-              title="Add panel"
-            >
-              <SquarePlus size={14} strokeWidth={1.85} aria-hidden="true" />
-              <span>Add panel</span>
-            </button>
-            <button className="add-sources" onClick={chooseFiles} aria-label="Add data" title="Add data">
-              <Plus size={14} strokeWidth={1.9} aria-hidden="true" />
-              <span>Add data</span>
-            </button>
+              onFindOnline={() => {
+                setEnlargedCardId(undefined);
+                setIsAddCardOpen(false);
+                setIsExportModalOpen(false);
+                setIsWebSearchOpen(true);
+              }}
+              onExportPinned={() => {
+                setEnlargedCardId(undefined);
+                setIsAddCardOpen(false);
+                setIsWebSearchOpen(false);
+                setIsExportModalOpen(true);
+              }}
+            />
           </>,
           runBarSlot,
         )}

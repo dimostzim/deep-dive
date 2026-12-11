@@ -1,25 +1,23 @@
-import { ChevronDown, Loader2, Square } from "lucide-react";
+import { ChevronDown, ListTodo, Loader2, Square } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FocusEvent } from "react";
 import { createPortal } from "react-dom";
-import type { ActiveProcessReport, BoardReport } from "../shared/api.ts";
+import type { ActiveProcessReport, BoardReport, QueuedJobReport } from "../shared/api.ts";
 import { stopAllProcesses, stopRun, stopSuggestedAnalysis, stopTargetedRun } from "./api.ts";
+import { placePopover } from "./popover-position.ts";
 import { ElapsedTime } from "./RunBar.tsx";
 
-const VIEWPORT_MARGIN = 12;
-const ANCHOR_GAP = 8;
 const FOCUSABLE_SELECTOR =
   'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
-const FALLBACK_TOPBAR_SELECTOR =
-  ".top-bar .run-button:not(:disabled), .top-bar .web-search-button:not(:disabled), .top-bar .add-panel-button:not(:disabled), .top-bar .add-sources:not(:disabled), .top-bar .limits-trigger:not(:disabled), .top-bar .theme-toggle:not(:disabled)";
 
 interface FocusMemory {
   index: number;
   role: "main" | "stop" | "stop-all";
 }
 
-export interface ProcessesDropdownProps {
+export interface JobsDropdownProps {
   boardId: string;
   processes: readonly ActiveProcessReport[];
+  queuedJobs: readonly QueuedJobReport[];
   isInitializingBoard?: boolean;
   onFocusCard: (cardId: string) => void;
   onBoardUpdated?: (board: BoardReport) => void;
@@ -29,25 +27,21 @@ function getFocusableElements(container: HTMLElement): HTMLElement[] {
   return [...container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)].filter((el) => el.offsetParent !== null);
 }
 
-function focusSafeTopBarControl(): void {
-  const fallback = document.querySelector<HTMLElement>(FALLBACK_TOPBAR_SELECTOR);
-  fallback?.focus({ preventScroll: true });
-}
-
 /**
- * Top-bar pill trigger and viewport-clamped popover listing every active process on the board
- * (general board run, targeted subagent runs, and running/waiting background analyses) with
+ * Top-bar Jobs button and viewport-clamped popover with two sections: Queued (jobs waiting for the user to run them)
+ * and Running (general board run, targeted subagent runs, exports, and running/waiting background analyses) with
  * kind badges, live status + tabular elapsed timers, jump-to-card, per-process Stop, and Stop all.
  */
-export function ProcessesDropdown({
+export function JobsDropdown({
   boardId,
   processes,
+  queuedJobs,
   isInitializingBoard = false,
   onFocusCard,
   onBoardUpdated,
-}: ProcessesDropdownProps) {
+}: JobsDropdownProps) {
   const [isOpen, setIsOpen] = useState(false);
-  const [position, setPosition] = useState<{ top: number; left: number }>({ top: VIEWPORT_MARGIN, left: VIEWPORT_MARGIN });
+  const [position, setPosition] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const [stoppingIds, setStoppingIds] = useState<ReadonlySet<string>>(new Set());
   const [isStoppingAll, setIsStoppingAll] = useState(false);
   const [error, setError] = useState<string>();
@@ -55,7 +49,6 @@ export function ProcessesDropdown({
   const popoverRef = useRef<HTMLDivElement>(null);
   const isMountedRef = useRef(true);
   const lastFocusRef = useRef<FocusMemory | null>(null);
-  const needsFallbackFocusRef = useRef(false);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -71,14 +64,12 @@ export function ProcessesDropdown({
     setIsStoppingAll(false);
     setError(undefined);
     lastFocusRef.current = null;
-    needsFallbackFocusRef.current = false;
   }, [boardId]);
 
   const focusFirstInPopover = useCallback(() => {
     const popover = popoverRef.current;
     if (popover === null) return;
-    const list = popover.querySelector<HTMLElement>(".processes-list");
-    const listTarget = list === null ? undefined : getFocusableElements(list)[0];
+    const listTarget = [...popover.querySelectorAll<HTMLElement>(".jobs-list")].flatMap(getFocusableElements)[0];
     const target = listTarget ?? getFocusableElements(popover)[0] ?? popover;
     target.focus({ preventScroll: true });
   }, []);
@@ -106,37 +97,12 @@ export function ProcessesDropdown({
     [focusFirstInPopover],
   );
 
-  // When all processes end and both popover and trigger unmount, move focus to a safe surviving top-bar control.
-  useEffect(() => {
-    if (processes.length > 0) return;
-    const shouldRestoreFallback = isOpen || needsFallbackFocusRef.current;
-    if (isOpen) {
-      setIsOpen(false);
-      setError(undefined);
-    }
-    lastFocusRef.current = null;
-    needsFallbackFocusRef.current = false;
-    if (shouldRestoreFallback) {
-      const active = document.activeElement;
-      if (active === null || active === document.body || !active.isConnected) {
-        focusSafeTopBarControl();
-      }
-    }
-  }, [processes.length, isOpen]);
-
   const close = useCallback((returnFocus: boolean) => {
     setIsOpen(false);
     setError(undefined);
     lastFocusRef.current = null;
-    needsFallbackFocusRef.current = false;
     if (returnFocus) {
-      queueMicrotask(() => {
-        if (triggerRef.current?.isConnected) {
-          triggerRef.current.focus({ preventScroll: true });
-        } else {
-          focusSafeTopBarControl();
-        }
-      });
+      queueMicrotask(() => triggerRef.current?.focus({ preventScroll: true }));
     }
   }, []);
 
@@ -144,43 +110,24 @@ export function ProcessesDropdown({
     const trigger = triggerRef.current;
     const popover = popoverRef.current;
     if (trigger === null || popover === null) return;
-    const anchorRect = trigger.getBoundingClientRect();
-    const popoverRect = popover.getBoundingClientRect();
-    const width = popoverRect.width || 360;
-    const height = popoverRect.height || 180;
-
-    const maxLeft = Math.max(VIEWPORT_MARGIN, window.innerWidth - width - VIEWPORT_MARGIN);
-    const preferredLeft = anchorRect.right - width;
-    const left = Math.min(Math.max(VIEWPORT_MARGIN, preferredLeft), maxLeft);
-
-    const belowTop = anchorRect.bottom + ANCHOR_GAP;
-    const aboveTop = anchorRect.top - height - ANCHOR_GAP;
-    const maxTop = Math.max(VIEWPORT_MARGIN, window.innerHeight - height - VIEWPORT_MARGIN);
-    const preferredTop =
-      belowTop + height <= window.innerHeight - VIEWPORT_MARGIN
-        ? belowTop
-        : aboveTop >= VIEWPORT_MARGIN
-          ? aboveTop
-          : belowTop;
-    const top = Math.min(Math.max(VIEWPORT_MARGIN, preferredTop), maxTop);
+    const { top, left } = placePopover(trigger, popover);
     setPosition((current) => (current.top === top && current.left === left ? current : { top, left }));
   }, []);
 
   useLayoutEffect(() => {
     if (!isOpen) return;
     updatePosition();
-  }, [isOpen, processes.length, error, updatePosition]);
+  }, [isOpen, processes.length, queuedJobs.length, error, updatePosition]);
 
   // Move focus inside the portal popover on open so keyboard users immediately navigate within it.
   useEffect(() => {
-    if (!isOpen || processes.length === 0) return;
-    needsFallbackFocusRef.current = true;
+    if (!isOpen) return;
     focusFirstInPopover();
   }, [isOpen, focusFirstInPopover]);
 
   // Keep focus inside the popover whenever a focused row disappears (Stop or SSE completion) or becomes disabled.
   useLayoutEffect(() => {
-    if (!isOpen || processes.length === 0) return;
+    if (!isOpen) return;
     const popover = popoverRef.current;
     if (popover === null) return;
     const active = document.activeElement;
@@ -242,8 +189,7 @@ export function ProcessesDropdown({
   function handlePopoverFocusCapture(event: FocusEvent<HTMLDivElement>) {
     const target = event.target;
     if (!(target instanceof HTMLElement)) return;
-    needsFallbackFocusRef.current = true;
-    if (target.classList.contains("processes-stop-all")) {
+    if (target.classList.contains("jobs-stop-all")) {
       lastFocusRef.current = { index: 0, role: "stop-all" };
       return;
     }
@@ -259,7 +205,6 @@ export function ProcessesDropdown({
   async function handleStopProcess(process: ActiveProcessReport, rowIndex: number) {
     if (stoppingIds.has(process.id) || isStoppingAll) return;
     lastFocusRef.current = { index: rowIndex, role: "stop" };
-    needsFallbackFocusRef.current = true;
     setError(undefined);
     setStoppingIds((current) => new Set(current).add(process.id));
     try {
@@ -293,7 +238,6 @@ export function ProcessesDropdown({
   async function handleStopAll() {
     if (isStoppingAll) return;
     lastFocusRef.current = { index: 0, role: "stop-all" };
-    needsFallbackFocusRef.current = true;
     setError(undefined);
     setIsStoppingAll(true);
     try {
@@ -306,137 +250,157 @@ export function ProcessesDropdown({
     }
   }
 
-  if (processes.length === 0) return null;
-
   const waitingCount = processes.filter((process) => process.isWaiting).length;
   const runningCount = processes.length - waitingCount;
   const triggerLabel =
     isInitializingBoard && processes.length === 1 && processes[0]?.source === "board-run"
       ? "Initializing board…"
-      : formatTriggerLabel(runningCount, waitingCount);
+      : formatTriggerLabel(runningCount, waitingCount, queuedJobs.length);
+  const triggerClassName = ["jobs-trigger", processes.length > 0 ? "is-active" : "", isOpen ? "open" : ""].filter(Boolean).join(" ");
 
   return (
     <>
       <button
         ref={triggerRef}
         type="button"
-        className={isOpen ? "processes-trigger open" : "processes-trigger"}
+        className={triggerClassName}
         aria-haspopup="dialog"
         aria-expanded={isOpen}
-        aria-label={`Running processes: ${triggerLabel}`}
-        title="Show running processes"
-        onFocus={() => {
-          needsFallbackFocusRef.current = true;
-        }}
-        onBlur={() => {
-          if (!isOpen) needsFallbackFocusRef.current = false;
-        }}
+        aria-label={triggerLabel === "Jobs" ? "Jobs" : `Jobs: ${triggerLabel}`}
+        title="Show jobs"
         onClick={() => (isOpen ? close(true) : setIsOpen(true))}
       >
-        <span className={runningCount > 0 ? "run-dot" : "process-dot process-dot--waiting"} aria-hidden="true" />
+        {processes.length === 0 ? (
+          <ListTodo size={14} strokeWidth={1.85} aria-hidden="true" />
+        ) : (
+          <span className={runningCount > 0 ? "run-dot" : "process-dot process-dot--waiting"} aria-hidden="true" />
+        )}
         <span>{triggerLabel}</span>
-        <ChevronDown size={12} strokeWidth={2} className={isOpen ? "processes-chevron open" : "processes-chevron"} aria-hidden="true" />
+        <ChevronDown size={12} strokeWidth={2} className={isOpen ? "jobs-chevron open" : "jobs-chevron"} aria-hidden="true" />
       </button>
       {isOpen &&
         createPortal(
           <>
-            <div className="processes-backdrop" onClick={() => close(false)} aria-hidden="true" />
+            <div className="jobs-backdrop" onClick={() => close(false)} aria-hidden="true" />
             <div
               ref={popoverRef}
-              className="processes-popover"
+              className="jobs-popover"
               role="dialog"
-              aria-label="Running processes"
+              aria-label="Jobs"
               tabIndex={-1}
               style={{ top: position.top, left: position.left }}
               onFocusCapture={handlePopoverFocusCapture}
             >
-              <div className="processes-header">
-                <div className="processes-heading">
-                  <span className="processes-title">Running processes</span>
-                  <span className="processes-count">{processes.length}</span>
+              <section className="jobs-section" aria-label="Queued">
+                <div className="jobs-section-header">
+                  <div className="jobs-heading">
+                    <span className="jobs-section-title">Queued</span>
+                    <span className="jobs-count">{queuedJobs.length}</span>
+                  </div>
                 </div>
-                {processes.length >= 2 && (
-                  <button
-                    type="button"
-                    className="processes-stop-all"
-                    disabled={isStoppingAll}
-                    onClick={() => void handleStopAll()}
-                  >
-                    {isStoppingAll ? (
-                      <Loader2 size={11} strokeWidth={2} className="spin" aria-hidden="true" />
-                    ) : (
-                      <Square size={9} strokeWidth={2} fill="currentColor" aria-hidden="true" />
-                    )}
-                    <span>{isStoppingAll ? "Stopping…" : "Stop all"}</span>
-                  </button>
+                {queuedJobs.length === 0 ? (
+                  <p className="jobs-empty">Nothing queued</p>
+                ) : (
+                  <ul className="jobs-list">
+                    {queuedJobs.map((job) => (
+                      <li key={job.id} className="queued-job-row" data-job-id={job.id}>
+                        <span className="queued-job-title" title={job.title}>
+                          {job.title}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
                 )}
-              </div>
+              </section>
 
-              {error !== undefined && (
-                <p className="processes-error" role="alert">
-                  {error}
-                </p>
-              )}
-
-              <ul className="processes-list">
-                {processes.map((process, rowIndex) => {
-                  const isStopping = isStoppingAll || stoppingIds.has(process.id);
-                  const badgeLabel =
-                    process.kind === "analysis" ? "Analysis" : process.kind === "export" ? "Export" : "Run";
-                  const mainContent = (
-                    <>
-                      <span className="process-row-header">
-                        <span className={process.isWaiting ? "process-dot process-dot--waiting" : "run-dot"} aria-hidden="true" />
-                        <span className="process-title" title={process.title}>
-                          {process.title}
-                        </span>
-                        <span className={`process-badge process-badge--${process.kind}`}>{badgeLabel}</span>
-                      </span>
-                      <span className="process-row-meta">
-                        <span className="process-status" title={process.status}>
-                          {process.status}
-                        </span>
-                        {process.startedAt !== undefined && <ElapsedTime since={process.startedAt} className="process-elapsed" />}
-                      </span>
-                    </>
-                  );
-
-                  return (
-                    <li key={process.id} className="process-row" data-process-id={process.id}>
-                      {process.cardId !== undefined ? (
-                        <button
-                          type="button"
-                          className="process-row-main process-row-main--link"
-                          title={`Jump to ${process.title}`}
-                          onClick={() => {
-                            onFocusCard(process.cardId!);
-                            close(true);
-                          }}
-                        >
-                          {mainContent}
-                        </button>
+              <section className="jobs-section" aria-label="Running">
+                <div className="jobs-section-header">
+                  <div className="jobs-heading">
+                    <span className="jobs-section-title">Running</span>
+                    <span className="jobs-count">{processes.length}</span>
+                  </div>
+                  {processes.length >= 2 && (
+                    <button type="button" className="jobs-stop-all" disabled={isStoppingAll} onClick={() => void handleStopAll()}>
+                      {isStoppingAll ? (
+                        <Loader2 size={11} strokeWidth={2} className="spin" aria-hidden="true" />
                       ) : (
-                        <div className="process-row-main">{mainContent}</div>
+                        <Square size={9} strokeWidth={2} fill="currentColor" aria-hidden="true" />
                       )}
-                      <button
-                        type="button"
-                        className="process-stop-button"
-                        disabled={isStopping || process.canStop === false}
-                        aria-label={`Stop ${process.title}`}
-                        title={process.canStop === false ? "Starting…" : `Stop ${process.title}`}
-                        onClick={() => void handleStopProcess(process, rowIndex)}
-                      >
-                        {isStopping ? (
-                          <Loader2 size={11} strokeWidth={2} className="spin" aria-hidden="true" />
-                        ) : (
-                          <Square size={9} strokeWidth={2} fill="currentColor" aria-hidden="true" />
-                        )}
-                        <span>{isStopping ? "Stopping…" : "Stop"}</span>
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
+                      <span>{isStoppingAll ? "Stopping…" : "Stop all"}</span>
+                    </button>
+                  )}
+                </div>
+
+                {error !== undefined && (
+                  <p className="jobs-error" role="alert">
+                    {error}
+                  </p>
+                )}
+
+                {processes.length === 0 ? (
+                  <p className="jobs-empty">Nothing running</p>
+                ) : (
+                  <ul className="jobs-list">
+                    {processes.map((process, rowIndex) => {
+                      const isStopping = isStoppingAll || stoppingIds.has(process.id);
+                      const badgeLabel =
+                        process.kind === "analysis" ? "Analysis" : process.kind === "export" ? "Export" : "Run";
+                      const mainContent = (
+                        <>
+                          <span className="process-row-header">
+                            <span className={process.isWaiting ? "process-dot process-dot--waiting" : "run-dot"} aria-hidden="true" />
+                            <span className="process-title" title={process.title}>
+                              {process.title}
+                            </span>
+                            <span className={`process-badge process-badge--${process.kind}`}>{badgeLabel}</span>
+                          </span>
+                          <span className="process-row-meta">
+                            <span className="process-status" title={process.status}>
+                              {process.status}
+                            </span>
+                            {process.startedAt !== undefined && <ElapsedTime since={process.startedAt} className="process-elapsed" />}
+                          </span>
+                        </>
+                      );
+
+                      return (
+                        <li key={process.id} className="process-row" data-process-id={process.id}>
+                          {process.cardId !== undefined ? (
+                            <button
+                              type="button"
+                              className="process-row-main process-row-main--link"
+                              title={`Jump to ${process.title}`}
+                              onClick={() => {
+                                onFocusCard(process.cardId!);
+                                close(true);
+                              }}
+                            >
+                              {mainContent}
+                            </button>
+                          ) : (
+                            <div className="process-row-main">{mainContent}</div>
+                          )}
+                          <button
+                            type="button"
+                            className="process-stop-button"
+                            disabled={isStopping || process.canStop === false}
+                            aria-label={`Stop ${process.title}`}
+                            title={process.canStop === false ? "Starting…" : `Stop ${process.title}`}
+                            onClick={() => void handleStopProcess(process, rowIndex)}
+                          >
+                            {isStopping ? (
+                              <Loader2 size={11} strokeWidth={2} className="spin" aria-hidden="true" />
+                            ) : (
+                              <Square size={9} strokeWidth={2} fill="currentColor" aria-hidden="true" />
+                            )}
+                            <span>{isStopping ? "Stopping…" : "Stop"}</span>
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </section>
             </div>
           </>,
           document.body,
@@ -445,12 +409,11 @@ export function ProcessesDropdown({
   );
 }
 
-function formatTriggerLabel(runningCount: number, waitingCount: number): string {
-  if (waitingCount === 0) {
-    return runningCount === 1 ? "1 process running" : `${runningCount} processes running`;
-  }
-  if (runningCount === 0) {
-    return waitingCount === 1 ? "1 process waiting" : `${waitingCount} processes waiting`;
-  }
-  return `${runningCount} running, ${waitingCount} waiting`;
+function formatTriggerLabel(runningCount: number, waitingCount: number, queuedCount: number): string {
+  const parts = [
+    runningCount > 0 ? `${runningCount} running` : undefined,
+    waitingCount > 0 ? `${waitingCount} waiting` : undefined,
+    queuedCount > 0 ? `${queuedCount} queued` : undefined,
+  ].filter((part) => part !== undefined);
+  return parts.length === 0 ? "Jobs" : parts.join(" · ");
 }

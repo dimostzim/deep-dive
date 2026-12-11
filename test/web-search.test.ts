@@ -1214,9 +1214,11 @@ with sync_playwright() as p:
 
     # Dark mode: open Find online modal, verify autofocus, blank submit label, focus trap, Escape & outside click focus return.
     assert page.evaluate("() => document.documentElement.dataset.theme") == "dark"
-    find_btn = page.locator(".web-search-button")
-    assert find_btn.is_visible()
-    find_btn.click()
+    def open_find_online():
+        page.locator(".actions-trigger").click()
+        page.get_by_role("menuitem", name="Find online").click()
+
+    open_find_online()
     page.wait_for_selector(".web-search-modal")
     assert page.evaluate("() => document.activeElement?.id === 'web-search-query-input'")
     assert "Search" in page.locator(".web-search-submit").inner_text()
@@ -1229,27 +1231,27 @@ with sync_playwright() as p:
         page.keyboard.press("Shift+Tab")
         assert page.evaluate("() => document.querySelector('.web-search-modal')?.contains(document.activeElement)")
 
-    # Escape closes and restores focus to Find online button.
+    # Escape closes and restores focus to the Actions button.
     page.keyboard.press("Escape")
     page.wait_for_selector(".web-search-modal", state="detached")
-    assert page.evaluate("() => document.activeElement?.classList.contains('web-search-button')")
+    assert page.evaluate("() => document.activeElement?.classList.contains('actions-trigger')")
 
-    # Outside click closes and restores focus to Find online button.
-    find_btn.click()
+    # Outside click closes and restores focus to the Actions button.
+    open_find_online()
     page.wait_for_selector(".web-search-modal")
     page.locator(".add-card-backdrop").click(position={"x": 12, "y": 12})
     page.wait_for_selector(".web-search-modal", state="detached")
-    assert page.evaluate("() => document.activeElement?.classList.contains('web-search-button')")
+    assert page.evaluate("() => document.activeElement?.classList.contains('actions-trigger')")
 
     # Hold the fake agent so we can inspect the live web-search process AND narrow 800px top bar with pill visible!
     urllib.request.urlopen(f"{control_url}/hold").read()
-    find_btn.click()
+    open_find_online()
     page.wait_for_selector(".web-search-modal")
     page.locator("#web-search-query-input").fill("miRNA target benchmarks")
     assert "Search" in page.locator(".web-search-submit").inner_text()
     page.locator(".web-search-submit").click()
     page.wait_for_selector(".web-search-modal", state="detached")
-    page.wait_for_function("() => document.querySelector('.processes-trigger')?.textContent?.includes('1 process running')")
+    page.wait_for_function("() => document.querySelector('.jobs-trigger')?.textContent?.includes('1 running')")
 
     # Check narrow 800px top-bar layout (both standard and macOS darwin inset titlebar): single row, zero horizontal overflow!
     page.set_viewport_size({"width": 800, "height": 720})
@@ -1273,19 +1275,19 @@ with sync_playwright() as p:
 
     page.set_viewport_size({"width": 1280, "height": 840})
 
-    # Inspect the live web-search entry inside Running processes dropdown.
-    page.locator(".processes-trigger").click()
-    page.wait_for_selector(".processes-popover")
-    assert "Web search: miRNA target benchmarks" in page.locator(".processes-popover").inner_text()
+    # Inspect the live web-search entry inside the Jobs dropdown.
+    page.locator(".jobs-trigger").click()
+    page.wait_for_selector(".jobs-popover")
+    assert "Web search: miRNA target benchmarks" in page.locator(".jobs-popover").inner_text()
     page.keyboard.press("Escape")
-    page.wait_for_selector(".processes-popover", state="detached")
+    page.wait_for_selector(".jobs-popover", state="detached")
 
     # Release the web-search run -> resulting suggestion cards appear on the board!
     urllib.request.urlopen(f"{control_url}/release").read()
     page.wait_for_selector('.card[data-card-id="web-pdf-paper"]')
     page.wait_for_selector('.card[data-card-id="web-github-repo"]')
     page.wait_for_selector('.card[data-card-id="web-paywall-card"]')
-    page.wait_for_selector(".processes-trigger", state="detached")
+    page.wait_for_selector(".jobs-trigger.is-active", state="detached")
 
     # Add non-PDF GitHub/dataset web resource -> auto-saves .md snapshot!
     page.locator('.card[data-card-id="web-github-repo"] .suggestion-action').click()
@@ -1305,7 +1307,7 @@ with sync_playwright() as p:
     # Switch to light mode and verify WebSearchModal renders cleanly inside viewport.
     page.locator(".theme-toggle").click()
     page.wait_for_function("() => document.documentElement.dataset.theme === 'light'")
-    find_btn.click()
+    open_find_online()
     page.wait_for_selector(".web-search-modal")
     modal_box = page.locator(".web-search-modal").bounding_box()
     assert modal_box is not None and modal_box["x"] >= 0 and modal_box["x"] + modal_box["width"] <= 1280

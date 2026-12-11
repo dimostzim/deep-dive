@@ -9,7 +9,7 @@ const FOCUSABLE_SELECTOR =
 /**
  * Compact modal dialog for launching a background export of pinned cards into a reproducible
  * repository and report. Submits asynchronously and closes immediately so the user can keep
- * working while progress appears in the Running processes dropdown.
+ * working while progress appears in the Jobs dropdown.
  */
 export function ExportPinnedModal({
   board,

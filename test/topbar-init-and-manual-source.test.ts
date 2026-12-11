@@ -566,7 +566,7 @@ with sync_playwright() as p:
 
     # 1. 0-card initializing state: pill & centered board state show "Initializing board…" with NO raw shell command.
     page.wait_for_selector(".board-initializing")
-    page.wait_for_function("() => document.querySelector('.processes-trigger')?.textContent?.includes('Initializing board…')")
+    page.wait_for_function("() => document.querySelector('.jobs-trigger')?.textContent?.includes('Initializing board…')")
     assert page.locator(".run-status").count() == 0, "Raw .run-status must be removed from top bar"
     assert page.locator(".run-button--stop").count() == 0, "Standalone Stop button must be removed from top bar"
     top_bar_text = page.locator(".top-bar").inner_text()
@@ -581,17 +581,20 @@ with sync_playwright() as p:
     assert re.match(r"^\\d+:\\d{2}(:\\d{2})?$", elapsed), f"Unexpected init timer: {elapsed}"
 
     # Open dropdown -> raw command, "Initializing board", elapsed timer, and Stop ARE inside popover.
-    page.locator(".processes-trigger").click()
-    page.wait_for_selector(".processes-popover")
-    popover_text = page.locator(".processes-popover").inner_text()
+    page.locator(".jobs-trigger").click()
+    page.wait_for_selector(".jobs-popover")
+    popover_text = page.locator(".jobs-popover").inner_text()
     assert "Initializing board" in popover_text
     assert raw_cmd in popover_text
     assert page.locator(".process-stop-button").is_visible()
 
-    # Stop the 0-card run -> idle 0-card board shows clean .board-empty and "Update board" button.
+    # Stop the 0-card run -> idle 0-card board shows clean .board-empty and "Update board" button; the open Jobs dropdown shows nothing running.
     page.locator(".process-stop-button").click()
     page.wait_for_selector(".board-empty")
-    page.wait_for_selector(".processes-trigger", state="detached")
+    page.wait_for_selector(".jobs-trigger.is-active", state="detached")
+    assert page.locator('.jobs-section[aria-label="Running"] .jobs-empty').inner_text() == "Nothing running"
+    page.keyboard.press("Escape")
+    page.wait_for_selector(".jobs-popover", state="detached")
     empty_text = page.locator(".board-empty").inner_text()
     assert "No cards yet" in empty_text
     assert "Click Update board or send a prompt to get started." in empty_text
@@ -603,26 +606,26 @@ with sync_playwright() as p:
     page.wait_for_selector('.card[data-card-id="open-pdf-paper"]')
     page.wait_for_selector(".board-initializing", state="detached")
     page.wait_for_selector(".board-empty", state="detached")
-    page.wait_for_selector(".processes-trigger", state="detached")
+    page.wait_for_selector(".jobs-trigger.is-active", state="detached")
 
-    # 2. Subsequent board update with cards present: pill says "1 process running", top bar has no raw commands, dropdown has "Board update" + raw command.
+    # 2. Subsequent board update with cards present: pill says "1 running", top bar has no raw commands, dropdown has "Board update" + raw command.
     urllib.request.urlopen(f"{control_url}/hold").read()
     page.locator(".run-button", has_text="Update board").click()
-    page.wait_for_function("() => document.querySelector('.processes-trigger')?.textContent?.includes('1 process running')")
+    page.wait_for_function("() => document.querySelector('.jobs-trigger')?.textContent?.includes('1 running')")
     assert page.locator(".run-status").count() == 0
     assert page.locator(".run-button--stop").count() == 0
     assert raw_cmd not in page.locator(".top-bar").inner_text()
-    page.locator(".processes-trigger").click()
-    page.wait_for_selector(".processes-popover")
-    page.wait_for_function("(cmd) => document.querySelector('.processes-popover')?.textContent?.includes(cmd)", arg=raw_cmd)
-    update_popover = page.locator(".processes-popover").inner_text()
+    page.locator(".jobs-trigger").click()
+    page.wait_for_selector(".jobs-popover")
+    page.wait_for_function("(cmd) => document.querySelector('.jobs-popover')?.textContent?.includes(cmd)", arg=raw_cmd)
+    update_popover = page.locator(".jobs-popover").inner_text()
     assert "Board update" in update_popover
     assert raw_cmd in update_popover
     assert raw_cmd not in page.locator(".top-bar").inner_text()
     page.keyboard.press("Escape")
-    page.wait_for_selector(".processes-popover", state="detached")
+    page.wait_for_selector(".jobs-popover", state="detached")
     urllib.request.urlopen(f"{control_url}/release").read()
-    page.wait_for_selector(".processes-trigger", state="detached")
+    page.wait_for_selector(".jobs-trigger.is-active", state="detached")
 
     # 3. Paper suggestion manual-add copy, "Manually add" button, desktop-app hint, and "Remove source" replacement.
     page.evaluate(f"""() => {{
@@ -659,7 +662,7 @@ with sync_playwright() as p:
     assert blocked_card.locator(".suggestion-action", has_text="Add as source").count() == 0
     assert blocked_card.locator(".suggestion-action", has_text="Manually add").count() == 0
     assert "Added as manual-paper.pdf" in blocked_card.locator(".suggestion-status").inner_text()
-    page.wait_for_selector(".processes-trigger", state="detached")
+    page.wait_for_selector(".jobs-trigger.is-active", state="detached")
 
     # 3b. Paywalled abstract (canSaveWebSnapshot=true): shows manual copy + ", or save the web page as a note." + "Manually add" + "Save web page".
     paywall_card = page.locator('.card[data-card-id="paywall-paper"]')
@@ -676,14 +679,14 @@ with sync_playwright() as p:
     paywall_card.locator(".suggestion-action", has_text="Remove source").wait_for(state="visible")
     assert paywall_card.locator(".suggestion-fallback-actions").count() == 0
     assert "Saved web page as paywall-abstract.md" in paywall_card.locator(".suggestion-status").inner_text()
-    page.wait_for_selector(".processes-trigger", state="detached")
+    page.wait_for_selector(".jobs-trigger.is-active", state="detached")
 
     # 3c. Open-access PDF: auto-downloads and switches directly to "Remove source".
     open_card = page.locator('.card[data-card-id="open-pdf-paper"]')
     open_card.locator(".suggestion-action", has_text="Add as source").click()
     open_card.locator(".suggestion-action", has_text="Remove source").wait_for(state="visible")
     assert "Added as open-paper.pdf" in open_card.locator(".suggestion-status").inner_text()
-    page.wait_for_selector(".processes-trigger", state="detached")
+    page.wait_for_selector(".jobs-trigger.is-active", state="detached")
 
     # 4. Persistence across board close and reopen: all three added paper cards still show "Remove source".
     page.get_by_role("button", name="Back to the boards").click()
@@ -721,12 +724,12 @@ with sync_playwright() as p:
     open_card_after.locator(".suggestion-action", has_text="Add as source").click()
     open_card_after.locator(".suggestion-action", has_text="Remove source").wait_for(state="visible")
     assert "Added as open-paper.pdf" in open_card_after.locator(".suggestion-status").inner_text()
-    page.wait_for_selector(".processes-trigger", state="detached")
+    page.wait_for_selector(".jobs-trigger.is-active", state="detached")
 
     os.remove(os.path.join(sources_dir, "open-paper.pdf"))
     page.locator(".run-button", has_text="Update board").click()
     open_card_after.locator(".suggestion-action", has_text="Add as source").wait_for(state="visible")
-    page.wait_for_selector(".processes-trigger", state="detached")
+    page.wait_for_selector(".jobs-trigger.is-active", state="detached")
     assert open_card_after.locator(".suggestion-status").count() == 0, "External deletion must clear stale Added as / error status"
 
     # Verify light mode renders cleanly with 0 console/page errors.

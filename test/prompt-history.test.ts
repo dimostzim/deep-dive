@@ -394,7 +394,8 @@ with sync_playwright() as p:
     }""")
 
     # Standalone browser guard on Board: Add data must show inline message without crashing.
-    page.locator('button.add-sources[aria-label="Add data"]').click()
+    page.locator(".actions-trigger").click()
+    page.get_by_role("menuitem", name="Add data").click()
     assert "Open the desktop app" in page.locator(".top-bar .run-message").inner_text()
 
     # Interest profile drawer closes on Escape and restores focus to its trigger button.
