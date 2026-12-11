@@ -1,4 +1,4 @@
-import { AlertCircle, ChevronUp } from "lucide-react";
+import { AlertCircle, ChevronDown, ChevronUp, Loader2 } from "lucide-react";
 import {
   useEffect,
   useLayoutEffect,
@@ -7,38 +7,119 @@ import {
   type CSSProperties,
   type FocusEvent,
   type KeyboardEvent,
+  type ReactNode,
 } from "react";
 import type { AgentProgramChoice, AgentProgramSetupAction, BoardReport } from "../shared/api.ts";
 import { AgentProgramSplitPane } from "./AgentProgramSplitPane.tsx";
 import { writeAgentProgramChoice } from "./api.ts";
 import {
-  computePopoverMaxHeight,
   computePopoverShiftX,
   describeChoice,
   endSentence,
   findChoiceProblem,
   isSameChoice,
+  placePopoverVertically,
   resolveFocusedProvider,
   type Point,
+  type PopoverSide,
 } from "./picker-state.ts";
 import { ProviderLogo } from "./ProviderLogos.tsx";
-import { useAgentProgramSetup } from "./useAgentProgramSetup.ts";
+import { useAgentProgramSetup, type AgentProgramSetupController } from "./useAgentProgramSetup.ts";
 
-/**
- * The two-pane picker beside the prompt box: one compact trigger button that shows the agent program, the
- * model and the effort level the board's next run uses, and opens a T3 Code-style split popover with providers
- * on the left rail and the focused provider's models, effort selector, or inline Install / Sign in setup on
- * the right pane. The list is refreshed via cached snapshot + SSE each time it opens, so an agent program
- * installed or signed in meanwhile updates live. Closing the picker cancels any install or sign-in in progress.
- */
-export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport; onBoardSaved: (board: BoardReport) => void }) {
+/** The picker beside the board's prompt box; a choice is saved to the board and counts from the next run. */
+export function BoardAgentProgramPicker({ board, onBoardSaved }: { board: BoardReport; onBoardSaved: (board: BoardReport) => void }) {
   const [isOpen, setIsOpen] = useState(false);
-  const [focusedProvider, setFocusedProvider] = useState<string>();
-  const [popoverShiftX, setPopoverShiftX] = useState(0);
-  const [popoverMaxHeight, setPopoverMaxHeight] = useState<number>();
   const [choiceError, setChoiceError] = useState<string>();
   const [pendingChoice, setPendingChoice] = useState<{ opId: number; choice: AgentProgramChoice }>();
   const choiceOpIdRef = useRef(0);
+  const setup = useAgentProgramSetup({ subscribeEvents: isOpen });
+
+  const choice = pendingChoice?.choice ?? board.agentProgramChoice;
+
+  useEffect(() => {
+    setPendingChoice(undefined);
+    setChoiceError(undefined);
+  }, [board.id]);
+
+  async function choose(nextChoice: AgentProgramChoice) {
+    const opId = ++choiceOpIdRef.current;
+    setChoiceError(undefined);
+    setPendingChoice({ opId, choice: nextChoice });
+    try {
+      const updated = await writeAgentProgramChoice(board.id, nextChoice);
+      if (choiceOpIdRef.current === opId) {
+        setPendingChoice(undefined);
+        onBoardSaved(updated);
+      }
+    } catch (error) {
+      if (choiceOpIdRef.current === opId) {
+        setPendingChoice(undefined);
+        setChoiceError((error as Error).message);
+      }
+    }
+  }
+
+  const runChoice = board.run?.agentProgramChoice ?? null;
+  const isRunChoiceOther = runChoice !== null && !isSameChoice(runChoice, choice);
+
+  return (
+    <AgentProgramPicker
+      setup={setup}
+      preferredSide="above"
+      choice={choice}
+      onChoose={(nextChoice) => void choose(nextChoice)}
+      onOpenChange={(nextIsOpen) => {
+        if (nextIsOpen) setChoiceError(undefined);
+        setIsOpen(nextIsOpen);
+      }}
+      problemLead="The next run cannot start"
+      choiceError={choiceError}
+      footerNote={
+        board.run === null ? undefined : (
+          <>
+            {isRunChoiceOther && <>The run going now uses {describeChoice(runChoice, setup.reports)}. </>}A change counts from the next run.
+          </>
+        )
+      }
+    />
+  );
+}
+
+interface AgentProgramPickerProps {
+  setup: AgentProgramSetupController;
+  /** The side of the button the popover opens on when its full height fits there; else the other side if it fits there. */
+  preferredSide: PopoverSide;
+  /** Undefined until a model is chosen, as on the home page before the user picks one. */
+  choice: AgentProgramChoice | undefined;
+  onChoose: (choice: AgentProgramChoice) => void;
+  onOpenChange?: (isOpen: boolean) => void;
+  /** The start of the banner that names a problem with the chosen model, such as "The next run cannot start". */
+  problemLead: string;
+  choiceError?: string;
+  footerNote?: ReactNode;
+}
+
+/**
+ * The model picker: one compact button that shows the agent program, the model and the effort level, and opens a
+ * T3 Code-style split popover with providers on the left rail and the focused provider's models, effort selector,
+ * or Install / Sign in setup on the right pane. The popover opens on the preferred side of the button where it fits.
+ * Closing the picker cancels any install or sign-in in progress.
+ */
+export function AgentProgramPicker({
+  setup,
+  preferredSide,
+  choice,
+  onChoose,
+  onOpenChange,
+  problemLead,
+  choiceError,
+  footerNote,
+}: AgentProgramPickerProps) {
+  const [isOpen, setIsOpen] = useState(false);
+  const [focusedProvider, setFocusedProvider] = useState<string>();
+  const [popoverShiftX, setPopoverShiftX] = useState(0);
+  const [popoverSide, setPopoverSide] = useState<PopoverSide>(preferredSide);
+  const [popoverMaxHeight, setPopoverMaxHeight] = useState<number>();
   const pickerElement = useRef<HTMLDivElement>(null);
   const buttonElement = useRef<HTMLButtonElement>(null);
   const listElement = useRef<HTMLDivElement>(null);
@@ -50,24 +131,17 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
   // Shared with AgentProgramSplitPane so stationary pointers ignore layout shifts on open.
   const lastPointerRef = useRef<Point | null>(null);
 
-  const setup = useAgentProgramSetup({ subscribeEvents: isOpen });
   const { reports, listingError, setups, isSetupActive, cancelAllAndReset } = setup;
 
-  const choice = pendingChoice?.choice ?? board.agentProgramChoice;
-  const problem = findChoiceProblem(choice, reports);
-  const effectiveFocusedName = resolveFocusedProvider(reports, focusedProvider, choice.agentProgram);
-
-  useEffect(() => {
-    setPendingChoice(undefined);
-    setChoiceError(undefined);
-  }, [board.id]);
+  const problem = choice === undefined ? undefined : findChoiceProblem(choice, reports);
+  const effectiveFocusedName = resolveFocusedProvider(reports, focusedProvider, choice?.agentProgram);
 
   function open() {
     isFocusWaiting.current = true;
     hadFocusInsideRef.current = true;
     setFocusedProvider(undefined);
-    setChoiceError(undefined);
     setIsOpen(true);
+    onOpenChange?.(true);
   }
 
   function close(isFocusReturned: boolean) {
@@ -76,7 +150,9 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
     setFocusedProvider(undefined);
     setPopoverShiftX(0);
     setPopoverMaxHeight(undefined);
+    setPopoverSide(preferredSide);
     setIsOpen(false);
+    onOpenChange?.(false);
     if (isFocusReturned) buttonElement.current?.focus();
   }
 
@@ -115,9 +191,18 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
     };
   }, [isOpen, isSetupActive]);
 
-  const label = describeChoice(choice, reports);
+  const label =
+    choice !== undefined
+      ? describeChoice(choice, reports)
+      : reports === undefined
+        ? listingError === undefined
+          ? "Checking providers…"
+          : "Could not check providers"
+        : reports.some((report) => report.unavailableReason === null)
+          ? "Choose a model"
+          : "Set up a model";
 
-  // Recalculate horizontal shift and vertical cap whenever the anchor, composer dock, or viewport moves/resizes while open.
+  // Recalculate side, horizontal shift and vertical cap whenever the anchor, composer dock, or viewport moves/resizes while open.
   useLayoutEffect(() => {
     if (!isOpen) return;
     const updatePosition = () => {
@@ -126,8 +211,20 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
       if (anchor === null || popover === null) return;
       const anchorRect = anchor.getBoundingClientRect();
       const nextShiftX = computePopoverShiftX(anchorRect.left, popover.offsetWidth, window.innerWidth);
-      const nextMaxHeight = computePopoverMaxHeight(anchorRect.top);
+      // The full height is the popover's height without any height limit.
+      const currentMaxHeight = popover.style.maxHeight;
+      popover.style.maxHeight = "none";
+      const fullHeight = popover.offsetHeight;
+      popover.style.maxHeight = currentMaxHeight;
+      const { side: nextSide, maxHeight: nextMaxHeight } = placePopoverVertically(
+        anchorRect.top,
+        anchorRect.bottom,
+        window.innerHeight,
+        fullHeight,
+        preferredSide,
+      );
       setPopoverShiftX((current) => (current === nextShiftX ? current : nextShiftX));
+      setPopoverSide(nextSide);
       setPopoverMaxHeight((current) => (current === nextMaxHeight ? current : nextMaxHeight));
     };
     updatePosition();
@@ -173,7 +270,7 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
       window.removeEventListener("resize", updatePosition);
       window.removeEventListener("scroll", updatePosition, true);
     };
-  }, [isOpen, label, reports, choiceError, problem]);
+  }, [isOpen, label, reports, choiceError, problem, preferredSide]);
 
   function listProviders(): HTMLButtonElement[] {
     return [...(listElement.current?.querySelectorAll<HTMLButtonElement>(".picker-provider") ?? [])];
@@ -241,24 +338,6 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
     if (isOpen && next !== null && !pickerElement.current?.contains(next)) close(false);
   }
 
-  async function choose(nextChoice: AgentProgramChoice) {
-    const opId = ++choiceOpIdRef.current;
-    setChoiceError(undefined);
-    setPendingChoice({ opId, choice: nextChoice });
-    try {
-      const updated = await writeAgentProgramChoice(board.id, nextChoice);
-      if (choiceOpIdRef.current === opId) {
-        setPendingChoice(undefined);
-        onBoardSaved(updated);
-      }
-    } catch (error) {
-      if (choiceOpIdRef.current === opId) {
-        setPendingChoice(undefined);
-        setChoiceError((error as Error).message);
-      }
-    }
-  }
-
   function handleBeginSetup(agentProgram: string, action: AgentProgramSetupAction) {
     listElement.current?.focus({ preventScroll: true });
     void setup.beginSetup(agentProgram, action);
@@ -269,8 +348,6 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
     void setup.cancelSetup(agentProgram);
   }
 
-  const runChoice = board.run?.agentProgramChoice ?? null;
-  const isRunChoiceOther = runChoice !== null && !isSameChoice(runChoice, choice);
   const popoverStyle: CSSProperties | undefined =
     popoverShiftX !== 0 || popoverMaxHeight !== undefined
       ? {
@@ -294,19 +371,26 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
         aria-label={`Agent program, model and effort: ${label}`}
         title={problem === undefined ? label : `${label}: ${problem}`}
       >
-        {problem !== undefined ? (
-          <AlertCircle size={14} strokeWidth={2} className="picker-warning-icon" aria-hidden="true" />
-        ) : (
-          <ProviderLogo name={choice.agentProgram} size={15} />
-        )}
+        {problem !== undefined || (reports === undefined && listingError !== undefined) ? (
+          <AlertCircle size={16} strokeWidth={2} className="picker-warning-icon" aria-hidden="true" />
+        ) : choice !== undefined ? (
+          <ProviderLogo name={choice.agentProgram} size={18} />
+        ) : reports === undefined ? (
+          <Loader2 size={16} strokeWidth={2} className="spin picker-spinner" aria-hidden="true" />
+        ) : null}
         <span className="picker-label">{label}</span>
-        <ChevronUp size={14} strokeWidth={1.85} className={isOpen ? "picker-chevron open" : "picker-chevron"} aria-hidden="true" />
+        {/* Points the way the popover opens, and turns while it is open. */}
+        {(isOpen ? popoverSide : preferredSide) === "above" ? (
+          <ChevronUp size={14} strokeWidth={1.85} className={isOpen ? "picker-chevron open" : "picker-chevron"} aria-hidden="true" />
+        ) : (
+          <ChevronDown size={14} strokeWidth={1.85} className={isOpen ? "picker-chevron open" : "picker-chevron"} aria-hidden="true" />
+        )}
       </button>
       {isOpen && (
         // Focusable, so that a click on its text keeps the focus inside the picker.
         <div
           ref={listElement}
-          className="picker-list"
+          className={popoverSide === "below" ? "picker-list below" : "picker-list"}
           role="dialog"
           aria-label="Agent program, model and effort"
           tabIndex={-1}
@@ -315,17 +399,21 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
             if (event.pointerType !== "touch") lastPointerRef.current = { x: event.clientX, y: event.clientY };
           }}
         >
-          {problem !== undefined && <p className="picker-banner error">The next run cannot start: {endSentence(problem)}</p>}
+          {problem !== undefined && (
+            <p className="picker-banner error">
+              {problemLead}: {endSentence(problem)}
+            </p>
+          )}
           {listingError !== undefined && <p className="picker-banner error">{listingError}</p>}
           {reports === undefined ? (
-            listingError === undefined && <p className="picker-loading muted">Looking for the agent programs…</p>
+            listingError === undefined && <p className="picker-loading muted">Checking providers…</p>
           ) : (
             <AgentProgramSplitPane
               reports={reports}
               choice={choice}
               focusedProvider={focusedProvider}
               onFocusProvider={setFocusedProvider}
-              onSelectChoice={(nextChoice) => void choose(nextChoice)}
+              onSelectChoice={onChoose}
               setups={setups}
               codeInputs={setup.codeInputs}
               codeErrors={setup.codeErrors}
@@ -339,11 +427,7 @@ export function AgentProgramPicker({ board, onBoardSaved }: { board: BoardReport
               activePaneRef={activePaneElement}
             />
           )}
-          {board.run !== null && (
-            <p className="picker-footer-note muted">
-              {isRunChoiceOther && <>The run going now uses {describeChoice(runChoice, reports)}. </>}A change counts from the next run.
-            </p>
-          )}
+          {footerNote !== undefined && <p className="picker-footer-note muted">{footerNote}</p>}
           {choiceError !== undefined && <p className="picker-banner error">{choiceError}</p>}
         </div>
       )}

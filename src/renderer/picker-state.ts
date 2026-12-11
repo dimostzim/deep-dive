@@ -54,7 +54,10 @@ export function classifyProviderStatus(report: AgentProgramReport): ProviderStat
   return { kind: "unavailable", label: "Unavailable" };
 }
 
-/** Resolves which provider is focused in the left rail: explicit focus if still present, else the active provider, else the first ready provider, else the first provider. */
+/**
+ * Resolves which provider is focused in the left rail: explicit focus if still present, else the active provider,
+ * else the first ready provider, else the first provider that can be installed or signed in to, else the first provider.
+ */
 export function resolveFocusedProvider(
   reports: AgentProgramReport[] | undefined,
   focusedProvider: string | undefined,
@@ -66,7 +69,11 @@ export function resolveFocusedProvider(
     const active = reports.find((report) => report.name === activeAgentProgram);
     if (active !== undefined) return active.name;
   }
-  return reports.find((report) => report.unavailableReason === null)?.name ?? reports[0]?.name;
+  return (
+    reports.find((report) => report.unavailableReason === null)?.name ??
+    reports.find((report) => report.setupAction !== null)?.name ??
+    reports[0]?.name
+  );
 }
 
 function defaultChoiceForReport(report: AgentProgramReport): AgentProgramChoice | undefined {
@@ -163,9 +170,37 @@ export function computePopoverShiftX(anchorLeft: number, popoverWidth: number, v
   return Math.round(shiftX);
 }
 
-/** Maximum height (px) available above the anchor without overlapping the top bar. */
-export function computePopoverMaxHeight(anchorTop: number, topClearance = 52, gap = 8, cap = 440): number {
-  return Math.max(120, Math.min(cap, Math.floor(anchorTop - gap - topClearance)));
+export type PopoverSide = "above" | "below";
+
+/**
+ * Which side of the anchor the popover opens on, and its maximum height (px) there: the preferred side when the
+ * popover's full height (capped) fits between the anchor and the top bar or the window's bottom edge, else the other
+ * side when it fits there, else the side with more room.
+ */
+export function placePopoverVertically(
+  anchorTop: number,
+  anchorBottom: number,
+  viewportHeight: number,
+  popoverHeight: number,
+  preferredSide: PopoverSide,
+  topClearance = 52,
+  gap = 8,
+  bottomMargin = 16,
+  cap = 440,
+): { side: PopoverSide; maxHeight: number } {
+  const room: Record<PopoverSide, number> = {
+    above: anchorTop - gap - topClearance,
+    below: viewportHeight - anchorBottom - gap - bottomMargin,
+  };
+  const otherSide: PopoverSide = preferredSide === "above" ? "below" : "above";
+  const neededHeight = Math.min(popoverHeight, cap);
+  const side =
+    room[preferredSide] >= neededHeight
+      ? preferredSide
+      : room[otherSide] >= neededHeight || room[otherSide] > room[preferredSide]
+        ? otherSide
+        : preferredSide;
+  return { side, maxHeight: Math.max(120, Math.min(cap, Math.floor(room[side]))) };
 }
 
 /** "Agent program · model · effort level", with the model's own name once the list is read. */

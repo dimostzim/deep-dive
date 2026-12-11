@@ -1,11 +1,10 @@
-import { AlertCircle, ChevronRight, FileUp, LayoutGrid, Trash2, Upload, X } from "lucide-react";
+import { ChevronRight, FileUp, LayoutGrid, Trash2, Upload, X } from "lucide-react";
 import { useEffect, useRef, useState, type DragEvent, type FormEvent } from "react";
 import type { AgentProgramChoice, BoardSummary } from "../shared/api.ts";
-import { AgentProgramSplitPane } from "./AgentProgramSplitPane.tsx";
+import { AgentProgramPicker } from "./AgentProgramPicker.tsx";
 import { ApiError, createBoard, deleteBoard, listBoards, readSettings } from "./api.ts";
 import { readDroppedFiles } from "./dropped-files.ts";
-import { describeChoice, endSentence, findChoiceProblem, resolveInitialHomeChoice } from "./picker-state.ts";
-import { ProviderLogo } from "./ProviderLogos.tsx";
+import { findChoiceProblem, resolveInitialHomeChoice } from "./picker-state.ts";
 import { useAgentProgramSetup } from "./useAgentProgramSetup.ts";
 
 const BOARDS_RETRY_MS = 3_000;
@@ -27,7 +26,6 @@ export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void })
   const [savedChoice, setSavedChoice] = useState<AgentProgramChoice>();
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [selectedChoice, setSelectedChoice] = useState<AgentProgramChoice>();
-  const [focusedProvider, setFocusedProvider] = useState<string>();
   const [confirmingBoardId, setConfirmingBoardId] = useState<string>();
   const [deletingBoardIds, setDeletingBoardIds] = useState<ReadonlySet<string>>(() => new Set());
   // Blocks a second submit that arrives before the disabled button is rendered.
@@ -112,7 +110,6 @@ export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void })
   }, [confirmingBoardId, boards, deletingBoardIds]);
 
   const selectedChoiceProblem = selectedChoice === undefined ? undefined : findChoiceProblem(selectedChoice, setup.reports);
-  const hasReadyProvider = setup.reports !== undefined && setup.reports.some((report) => report.unavailableReason === null);
   const isChoiceReady = selectedChoice !== undefined && setup.reports !== undefined && selectedChoiceProblem === undefined;
   const canCreate = !isCreating && !setup.isSetupActive && name.trim() !== "" && sourcePaths.length > 0 && isChoiceReady;
 
@@ -149,7 +146,6 @@ export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void })
   function handleSelectChoice(nextChoice: AgentProgramChoice) {
     hasUserChosenRef.current = true;
     setSelectedChoice(nextChoice);
-    setFocusedProvider(nextChoice.agentProgram);
   }
 
   function startDeleteConfirm(boardId: string) {
@@ -359,64 +355,19 @@ export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void })
           placeholder="Focus (optional)"
           aria-label="What are you looking for? (optional)"
         />
-        <div className="home-provider-section">
-          <div className="home-provider-header">
-            <span className="home-provider-label">Provider &amp; model</span>
-            <div className="home-provider-summary">
-              {setup.reports === undefined ? (
-                setup.listingError !== undefined ? (
-                  <span className="home-provider-status home-provider-status--error">Could not check providers</span>
-                ) : (
-                  <span className="home-provider-status muted">Checking providers…</span>
-                )
-              ) : selectedChoice !== undefined && selectedChoiceProblem === undefined ? (
-                <span className="home-provider-selected">
-                  <ProviderLogo name={selectedChoice.agentProgram} size={14} />
-                  <span className="home-provider-selected-text">{describeChoice(selectedChoice, setup.reports)}</span>
-                </span>
-              ) : selectedChoice !== undefined && selectedChoiceProblem !== undefined ? (
-                <span className="home-provider-status home-provider-status--error" title={selectedChoiceProblem}>
-                  <AlertCircle size={13} strokeWidth={2} aria-hidden="true" />
-                  <span className="home-provider-selected-text">{endSentence(selectedChoiceProblem)}</span>
-                </span>
-              ) : !hasReadyProvider ? (
-                <span className="home-provider-status muted">Install or sign in to a provider</span>
-              ) : (
-                <span className="home-provider-status muted">Choose a model</span>
-              )}
-            </div>
-          </div>
-          <div className="home-provider-picker">
-            {setup.listingError !== undefined && <p className="picker-banner error">{setup.listingError}</p>}
-            {setup.reports === undefined ? (
-              setup.listingError === undefined && <p className="picker-loading muted">Checking providers…</p>
-            ) : setup.reports.length === 0 ? (
-              <p className="picker-loading muted">No providers configured.</p>
-            ) : (
-              <AgentProgramSplitPane
-                inline
-                reports={setup.reports}
-                choice={selectedChoice}
-                focusedProvider={focusedProvider}
-                onFocusProvider={setFocusedProvider}
-                onSelectChoice={handleSelectChoice}
-                setups={setup.setups}
-                codeInputs={setup.codeInputs}
-                codeErrors={setup.codeErrors}
-                submittingCode={setup.submittingCode}
-                isSetupActive={setup.isSetupActive}
-                onBeginSetup={(agentProgram, action) => void setup.beginSetup(agentProgram, action)}
-                onCancelSetup={(agentProgram) => void setup.cancelSetup(agentProgram)}
-                onCodeInputChange={setup.setCodeInput}
-                onSubmitCode={(agentProgram) => void setup.submitCode(agentProgram)}
-              />
-            )}
-          </div>
-        </div>
         {error !== undefined && <p className="error">{error}</p>}
-        <button className="primary" type="submit" disabled={!canCreate}>
-          {isCreating ? "Creating…" : "Create board"}
-        </button>
+        <div className="new-board-footer">
+          <AgentProgramPicker
+            setup={setup}
+            preferredSide="below"
+            choice={selectedChoice}
+            onChoose={handleSelectChoice}
+            problemLead="The board cannot be created"
+          />
+          <button className="primary" type="submit" disabled={!canCreate}>
+            {isCreating ? "Creating…" : "Create board"}
+          </button>
+        </div>
       </form>
     </div>
   );

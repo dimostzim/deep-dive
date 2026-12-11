@@ -4,12 +4,12 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
   classifyProviderStatus,
-  computePopoverMaxHeight,
   computePopoverShiftX,
   describeChoice,
   findChoiceProblem,
   hasPointerMoved,
   isPointerAimingAtPane,
+  placePopoverVertically,
   resolveFocusedProvider,
   resolveInitialHomeChoice,
   selectEffortForModel,
@@ -60,7 +60,7 @@ describe("two-pane picker state helpers", () => {
     );
   });
 
-  test("resolves focused provider to explicit focus, else active provider, else first ready, else first provider", () => {
+  test("resolves focused provider to explicit focus, else active provider, else first ready, else first that can be set up, else first provider", () => {
     const reports = [makeReport("Claude Code"), makeReport("Codex"), makeReport("Antigravity")];
     assert.equal(resolveFocusedProvider(undefined, undefined, "Codex"), undefined);
     assert.equal(resolveFocusedProvider([], undefined, "Codex"), undefined);
@@ -85,6 +85,15 @@ describe("two-pane picker state helpers", () => {
       makeReport("Codex", { unavailableReason: "not signed in", setupAction: "sign-in", models: [] }),
     ];
     assert.equal(resolveFocusedProvider(noneReady, undefined, undefined), "Claude Code");
+
+    // With no provider ready, "Set up a model" opens on the first provider that can be installed or signed in to.
+    const firstCannotBeSetUp = [
+      makeReport("Claude Code", { unavailableReason: "unsupported platform", setupAction: null, models: [] }),
+      makeReport("Codex", { unavailableReason: "not signed in", setupAction: "sign-in", models: [] }),
+    ];
+    assert.equal(resolveFocusedProvider(firstCannotBeSetUp, undefined, undefined), "Codex");
+    const noneCanBeSetUp = [makeReport("Claude Code", { unavailableReason: "unsupported platform", setupAction: null, models: [] })];
+    assert.equal(resolveFocusedProvider(noneCanBeSetUp, undefined, undefined), "Claude Code");
   });
 
   test("resolves initial Home page choice without ever defaulting to Claude Code when multiple providers exist", () => {
@@ -180,10 +189,20 @@ describe("two-pane picker state helpers", () => {
     assert.equal(shift400, -8);
     assert.equal(24 + shift400, 16);
 
-    // Vertical cap adapts to available space above anchor at 360px height vs 900px height.
-    assert.equal(computePopoverMaxHeight(308), 248);
-    assert.equal(computePopoverMaxHeight(848), 440);
-    assert.equal(computePopoverMaxHeight(140), 120);
+    // The prompt box's button at the bottom of the window prefers above: opens there, capped by the room above
+    // at 360px height vs 900px height, and stays above when the popover fits on neither side.
+    assert.deepEqual(placePopoverVertically(308, 350, 360, 330, "above"), { side: "above", maxHeight: 248 });
+    assert.deepEqual(placePopoverVertically(848, 890, 900, 330, "above"), { side: "above", maxHeight: 440 });
+    assert.deepEqual(placePopoverVertically(140, 182, 200, 330, "above"), { side: "above", maxHeight: 120 });
+    // The home page's button prefers below: opens below whenever the full height fits there.
+    assert.deepEqual(placePopoverVertically(459, 495, 900, 330, "below"), { side: "below", maxHeight: 381 });
+    // Not enough room below but enough above: opens above.
+    assert.deepEqual(placePopoverVertically(459, 495, 800, 330, "below"), { side: "above", maxHeight: 399 });
+    // Fits on neither side: the preferred side unless the other has more room.
+    assert.deepEqual(placePopoverVertically(200, 236, 400, 330, "below"), { side: "below", maxHeight: 140 });
+    assert.deepEqual(placePopoverVertically(300, 336, 420, 330, "below"), { side: "above", maxHeight: 240 });
+    // A popover taller than the cap needs only the cap's height.
+    assert.deepEqual(placePopoverVertically(100, 136, 900, 800, "below"), { side: "below", maxHeight: 440 });
   });
 
   test("detects stationary pointer vs real pointer movement and diagonal aim-cone toward active pane", () => {

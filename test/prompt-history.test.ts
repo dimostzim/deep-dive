@@ -542,7 +542,7 @@ with sync_playwright() as p:
     assert asked_text == f'Asked: "{q2}"', f"Unexpected asked provenance text: {asked_text!r}"
     assert asked_el.get_attribute("title") == q2
     asked_font_size = page.evaluate("""() => getComputedStyle(document.querySelector('.origin-row .asked-prompt')).fontSize""")
-    assert asked_font_size == "13.5px", f"Expected .asked-prompt font-size 13.5px, got {asked_font_size}"
+    assert asked_font_size == "14.5px", f"Expected .asked-prompt font-size 14.5px (--text-ui), got {asked_font_size}"
     assert_enlarged_prompt_compact("dark 1440x900")
 
     page.set_viewport_size({"width": 800, "height": 900})

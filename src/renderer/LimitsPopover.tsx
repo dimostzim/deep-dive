@@ -309,7 +309,7 @@ function ProviderLimitsSection({ provider, nowMs }: { provider: ProviderLimitsRe
     <section className="limits-provider" aria-label={provider.name}>
       <div className="limits-provider-header">
         <span className="limits-provider-identity">
-          <ProviderLogo name={provider.name} size={15} />
+          <ProviderLogo name={provider.name} size={18} />
           <span className="limits-provider-name">{provider.name}</span>
           {provider.plan !== undefined && <span className="limits-plan-badge">{provider.plan}</span>}
         </span>

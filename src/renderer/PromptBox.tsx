@@ -2,7 +2,7 @@ import { CornerDownLeft, CornerDownRight, FileText, History, Pencil } from "luci
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { AnsweredQuestion, BoardReport, PromptHistoryItem } from "../shared/api.ts";
-import { AgentProgramPicker } from "./AgentProgramPicker.tsx";
+import { BoardAgentProgramPicker } from "./AgentProgramPicker.tsx";
 import { answerQuestion } from "./api.ts";
 import { BoardMemory } from "./BoardMemory.tsx";
 import { PromptForm } from "./PromptForm.tsx";
@@ -119,7 +119,7 @@ export function PromptBox({
       <BoardMemory board={board} hidden={!isProfileOpen} onClose={closeProfile} onBoardSaved={onBoardSaved} />
       {error !== undefined && <p className="error">{error}</p>}
       <div className="prompt-row">
-        <AgentProgramPicker board={board} onBoardSaved={onBoardSaved} />
+        <BoardAgentProgramPicker board={board} onBoardSaved={onBoardSaved} />
         <PromptForm
           className="prompt-box"
           draft={promptDraft}

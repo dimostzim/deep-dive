@@ -3,6 +3,11 @@
 :root {
   --font-sans: "Inter Variable", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   --font-mono: ui-monospace, "SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
+  /* The app's three text sizes: notes, captions, badges, status text and timestamps; buttons, menus, lists, form
+     fields, popovers, modals and the top bar; card text, the prompt box and the board memory text. */
+  --text-small: 13px;
+  --text-ui: 14.5px;
+  --text-body: 16px;
   --radius-xs: 4px;
   --radius-sm: 6px;
   --radius-md: 8px;
@@ -117,7 +122,7 @@ body {
   margin: 0;
   background: var(--background);
   color: var(--text);
-  font: 15px/1.5 var(--font-sans);
+  font: var(--text-body)/1.5 var(--font-sans);
   font-optical-sizing: auto;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
@@ -288,7 +293,7 @@ button svg {
 
 .app-name,
 .board-name {
-  font-size: 15px;
+  font-size: var(--text-ui);
   font-weight: 600;
   letter-spacing: -0.014em;
 }
@@ -296,7 +301,7 @@ button svg {
 .topbar-sep {
   flex: none;
   color: var(--border-strong);
-  font-size: 14px;
+  font-size: var(--text-ui);
   margin: 0 1px 0 -4px;
 }
 
@@ -327,7 +332,7 @@ button svg {
   border-radius: 999px;
   background: var(--accent-soft);
   color: var(--accent-text);
-  font-size: 13px;
+  font-size: var(--text-ui);
   font-weight: 550;
   letter-spacing: -0.008em;
   white-space: nowrap;
@@ -353,7 +358,7 @@ button svg {
   padding: 0 10px;
   border-radius: var(--radius-md);
   color: var(--text-secondary);
-  font-size: 13.5px;
+  font-size: var(--text-ui);
   font-weight: 500;
   white-space: nowrap;
 }
@@ -421,14 +426,14 @@ button svg {
 }
 
 .limits-popover-title {
-  font-size: 13.5px;
+  font-size: var(--text-ui);
   font-weight: 600;
   color: var(--text);
   letter-spacing: -0.01em;
 }
 
 .limits-updated {
-  font-size: 12px;
+  font-size: var(--text-small);
   color: var(--muted);
   white-space: nowrap;
 }
@@ -465,7 +470,7 @@ button svg {
 .limits-empty {
   padding: 18px 8px;
   text-align: center;
-  font-size: 13px;
+  font-size: var(--text-small);
   color: var(--muted);
 }
 
@@ -478,7 +483,7 @@ button svg {
   background: var(--error-soft);
   border: 1px solid var(--error-border);
   color: var(--error-text);
-  font-size: 12.5px;
+  font-size: var(--text-small);
 }
 
 .limits-provider {
@@ -507,7 +512,7 @@ button svg {
 }
 
 .limits-provider-name {
-  font-size: 13.5px;
+  font-size: var(--text-ui);
   font-weight: 600;
   color: var(--text);
   letter-spacing: -0.01em;
@@ -521,7 +526,7 @@ button svg {
   border-radius: 999px;
   background: var(--surface-hover);
   color: var(--muted);
-  font-size: 11px;
+  font-size: var(--text-small);
   font-weight: 550;
 }
 
@@ -533,13 +538,13 @@ button svg {
   border-radius: 999px;
   background: var(--error-soft);
   color: var(--error-text);
-  font-size: 11px;
+  font-size: var(--text-small);
   font-weight: 550;
 }
 
 .limits-provider-message {
   margin: 0;
-  font-size: 12.5px;
+  font-size: var(--text-small);
   color: var(--muted);
 }
 
@@ -560,7 +565,7 @@ button svg {
 }
 
 .limits-group-title {
-  font-size: 11.5px;
+  font-size: var(--text-small);
   font-weight: 600;
   color: var(--muted);
   letter-spacing: 0.01em;
@@ -577,7 +582,7 @@ button svg {
   align-items: baseline;
   justify-content: space-between;
   gap: 8px;
-  font-size: 12.5px;
+  font-size: var(--text-ui);
 }
 
 .limits-row-label {
@@ -635,7 +640,7 @@ button svg {
 }
 
 .limits-row-meta {
-  font-size: 11.5px;
+  font-size: var(--text-small);
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
@@ -676,7 +681,7 @@ button svg {
 
 .board-list h2 {
   margin: 0 0 4px;
-  font-size: 16px;
+  font-size: var(--text-body);
   font-weight: 600;
   letter-spacing: -0.015em;
   color: var(--text-secondary);
@@ -684,7 +689,7 @@ button svg {
 
 .empty-boards {
   margin: 0 0 24px;
-  font-size: 14.5px;
+  font-size: var(--text-ui);
 }
 
 .boards {
@@ -723,7 +728,7 @@ button svg {
   border: none;
   border-radius: var(--radius-md);
   text-align: left;
-  font-size: 15.5px;
+  font-size: var(--text-ui);
   font-weight: 500;
 }
 
@@ -798,7 +803,7 @@ button svg {
 }
 
 .board-delete-prompt {
-  font-size: 12.5px;
+  font-size: var(--text-small);
   font-weight: 500;
   color: var(--muted);
   white-space: nowrap;
@@ -812,7 +817,7 @@ button svg {
   justify-content: center;
   height: 26px;
   border-radius: var(--radius-sm);
-  font-size: 12.5px;
+  font-size: var(--text-ui);
   font-weight: 500;
   white-space: nowrap;
 }
@@ -851,7 +856,7 @@ button svg {
 
 .board-list-error {
   margin: 0 0 24px;
-  font-size: 13px;
+  font-size: var(--text-small);
 }
 
 .boards + .board-list-error {
@@ -873,7 +878,7 @@ button svg {
   background: var(--surface-subtle);
   border: 1px solid transparent;
   border-radius: var(--radius-lg);
-  font-size: 15px;
+  font-size: var(--text-ui);
   transition:
     background-color var(--duration-fast) var(--ease-out),
     border-color var(--duration-fast) var(--ease-out),
@@ -895,85 +900,38 @@ button svg {
   box-shadow: 0 0 0 3px var(--ring);
 }
 
-/* Home page inline provider detection & model picker section inside New board */
-.home-provider-section {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin-top: 2px;
-}
-
-.home-provider-header {
+/* The model picker and Create board share the last row of the new-board form. */
+.new-board-footer {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 0 2px;
   min-width: 0;
 }
 
-.home-provider-label {
-  flex: none;
-  font-size: 13.5px;
-  font-weight: 500;
-  color: var(--text-secondary);
+.new-board-footer .picker {
+  flex: 0 1 auto;
+  max-width: none;
 }
 
-.home-provider-summary {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  min-width: 0;
-}
-
-.home-provider-selected,
-.home-provider-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  font-size: 13.5px;
-  line-height: 1.35;
-}
-
-.home-provider-selected {
-  color: var(--text);
-  font-weight: 500;
-}
-
-.home-provider-selected-text {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.home-provider-status--error {
-  color: var(--error-text);
-}
-
-.home-provider-picker {
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
+/* Inside the form, the button sits on the form's surface like its fields instead of floating like the prompt box. */
+.new-board-footer .picker-button {
+  height: 36px;
+  padding: 0 11px 0 12px;
   background: var(--surface-subtle);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-xl);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  border-radius: var(--radius-lg);
+  box-shadow: none;
 }
 
-.picker-split--inline {
+.new-board-footer .picker-button:hover,
+.new-board-footer .picker-button.active {
+  background: var(--surface-hover);
+}
+
+.new-board-footer .primary {
   flex: none;
-  min-height: 192px;
-  max-height: 268px;
-}
-
-.picker-split--inline .picker-rail {
-  width: 192px;
-  background: transparent;
-  border-right: 1px solid var(--border-subtle);
-}
-
-.picker-split--inline .picker-pane {
-  background: var(--surface);
 }
 
 .drop-zone {
@@ -1008,7 +966,7 @@ button svg {
   align-items: center;
   gap: 6px;
   color: var(--muted);
-  font-size: 14px;
+  font-size: var(--text-ui);
 }
 
 .file-chips {
@@ -1031,7 +989,7 @@ button svg {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
-  font-size: 13px;
+  font-size: var(--text-small);
   color: var(--text-secondary);
 }
 
@@ -1052,7 +1010,7 @@ button svg {
   border: none;
   border-radius: 999px;
   color: var(--text-secondary);
-  font-size: 14px;
+  font-size: var(--text-ui);
   font-weight: 500;
 }
 
@@ -1083,6 +1041,7 @@ button svg {
 .error {
   margin: 0;
   color: var(--error-text);
+  font-size: var(--text-small);
 }
 
 .primary {
@@ -1097,7 +1056,7 @@ button svg {
   border-radius: var(--radius-lg);
   background: var(--accent);
   color: #ffffff;
-  font-size: 14.5px;
+  font-size: var(--text-ui);
   font-weight: 500;
 }
 
@@ -1167,7 +1126,7 @@ button svg {
 .board-empty-title {
   margin: 0;
   color: var(--text);
-  font-size: 16.5px;
+  font-size: var(--text-body);
   font-weight: 500;
   letter-spacing: -0.012em;
 }
@@ -1177,7 +1136,7 @@ button svg {
   margin: 0;
   max-width: 460px;
   color: var(--muted);
-  font-size: 14.5px;
+  font-size: var(--text-ui);
   line-height: 1.5;
   white-space: pre-line;
 }
@@ -1185,7 +1144,7 @@ button svg {
 .board-initializing-elapsed {
   margin-top: 2px;
   color: var(--muted);
-  font-size: 13px;
+  font-size: var(--text-small);
   font-variant-numeric: tabular-nums;
 }
 
@@ -1226,7 +1185,7 @@ button svg {
 .start-up-question-text {
   margin: 0;
   color: var(--text);
-  font-size: 15px;
+  font-size: var(--text-body);
   font-weight: 600;
   line-height: 1.4;
   letter-spacing: -0.01em;
@@ -1235,7 +1194,7 @@ button svg {
 .start-up-question-about {
   margin: 0 0 4px;
   color: var(--text-secondary);
-  font-size: 13.5px;
+  font-size: var(--text-small);
   line-height: 1.5;
 }
 
@@ -1245,7 +1204,7 @@ button svg {
   gap: 6px;
   margin: 0;
   color: var(--success-text);
-  font-size: 13px;
+  font-size: var(--text-small);
 }
 
 .start-up-questions-footer {
@@ -1267,7 +1226,7 @@ button svg {
   border-radius: var(--radius-md);
   background: var(--accent);
   color: #ffffff;
-  font-size: 13.5px;
+  font-size: var(--text-ui);
   font-weight: 500;
   transition: background-color var(--duration-fast) var(--ease-out);
 }
@@ -1285,7 +1244,7 @@ button svg {
   flex: 1 1 260px;
   margin: 0;
   color: var(--muted);
-  font-size: 13px;
+  font-size: var(--text-small);
   line-height: 1.45;
 }
 
@@ -1334,7 +1293,7 @@ button svg {
   /* The top padding keeps the notice clear of the card actions at the top right. */
   padding: 40px 14px 12px;
   color: var(--muted);
-  font-size: 13.5px;
+  font-size: var(--text-ui);
   cursor: default;
 }
 
@@ -1345,7 +1304,7 @@ button svg {
 .stopped-card .secondary {
   height: 28px;
   padding: 0 11px;
-  font-size: 13px;
+  font-size: var(--text-ui);
 }
 
 /* Over the whole window; a click on it closes the enlarged card. */
@@ -1421,7 +1380,7 @@ button svg {
   background: var(--error-soft);
   border-bottom: 1px solid var(--error-border);
   color: var(--error-text);
-  font-size: 13.5px;
+  font-size: var(--text-small);
   line-height: 1.45;
   overflow-wrap: anywhere;
 }
@@ -1477,7 +1436,7 @@ button svg {
   flex-direction: column;
   gap: 12px;
   padding: 8px 16px 16px;
-  font-size: 14px;
+  font-size: var(--text-ui);
 }
 
 /* A long caption scrolls in its own box, so that the prompt box below it stays in reach. */
@@ -1536,7 +1495,7 @@ button svg {
   white-space: nowrap;
   text-overflow: ellipsis;
   color: var(--text-secondary);
-  font-size: 13.5px;
+  font-size: var(--text-ui);
   line-height: 1.4;
 }
 
@@ -1560,7 +1519,7 @@ button svg {
 
 .card-record dt {
   color: var(--muted);
-  font-size: 13px;
+  font-size: var(--text-small);
 }
 
 .card-record dd {
@@ -1573,7 +1532,7 @@ button svg {
   margin: 0;
   overflow-x: auto;
   color: var(--text);
-  font-size: 13px;
+  font-size: var(--text-small);
   line-height: 1.52;
   white-space: pre-wrap;
 }
@@ -1593,7 +1552,7 @@ button svg {
   padding: 3px 0;
   border: none;
   color: var(--accent-text);
-  font-size: 13px;
+  font-size: var(--text-ui);
   font-weight: 500;
 }
 
@@ -1609,7 +1568,7 @@ button svg {
   white-space: nowrap;
   padding: 4px 0;
   color: var(--muted);
-  font-size: 13.5px;
+  font-size: var(--text-ui);
 }
 
 .source-page:hover {
@@ -1730,7 +1689,7 @@ button svg {
   background: var(--accent-soft);
   border: 1px solid var(--accent-border);
   color: var(--accent-text);
-  font-size: 11.5px;
+  font-size: var(--text-small);
   font-weight: 600;
   letter-spacing: 0.02em;
   line-height: 18px;
@@ -1745,7 +1704,7 @@ button svg {
   background: var(--surface-hover);
   border: 1px solid var(--border);
   color: var(--text-secondary);
-  font-size: 11.5px;
+  font-size: var(--text-small);
   font-weight: 500;
   line-height: 18px;
 }
@@ -1772,7 +1731,7 @@ button svg {
   padding: 3px 7px;
   border-radius: var(--radius-sm);
   color: var(--error-text);
-  font-size: 13px;
+  font-size: var(--text-small);
   text-align: left;
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -1798,7 +1757,7 @@ button svg {
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-popover);
   color: var(--error-text);
-  font-size: 14px;
+  font-size: var(--text-ui);
   line-height: 1.5;
   -webkit-app-region: no-drag;
   user-select: text;
@@ -1854,7 +1813,7 @@ button svg {
   border: none;
   border-radius: var(--radius-md);
   color: var(--text-secondary);
-  font-size: 14px;
+  font-size: var(--text-ui);
   font-weight: 500;
 }
 
@@ -1863,7 +1822,6 @@ button svg {
   padding: 0 10px;
   background: var(--surface);
   color: var(--text);
-  font-size: 13.5px;
 }
 
 .run-button:hover:not(:disabled),
@@ -1901,7 +1859,7 @@ button svg {
   border-radius: 999px;
   background: var(--accent-soft);
   color: var(--accent-text);
-  font-size: 12px;
+  font-size: var(--text-small);
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   line-height: 1;
@@ -1914,7 +1872,7 @@ button svg {
   padding: 10px 12px;
   background: var(--surface-subtle);
   border-top: 1px solid var(--border-subtle);
-  font-size: 13.5px;
+  font-size: var(--text-ui);
   cursor: default;
 }
 
@@ -1965,7 +1923,7 @@ button svg {
 
 .suggestion-status {
   margin: 0;
-  font-size: 13px;
+  font-size: var(--text-small);
   line-height: 1.45;
   overflow-wrap: anywhere;
 }
@@ -1981,7 +1939,7 @@ button svg {
 .suggestion-action--secondary {
   height: 27px;
   padding: 0 9px;
-  font-size: 12.5px;
+  font-size: var(--text-ui);
   color: var(--text-secondary);
 }
 
@@ -2019,7 +1977,7 @@ button svg {
   border-radius: var(--radius-md);
   background: var(--surface-hover);
   color: var(--text);
-  font-size: 13.5px;
+  font-size: var(--text-ui);
   font-weight: 500;
   line-height: 1.35;
   text-align: left;
@@ -2050,7 +2008,7 @@ button svg {
 }
 
 .question-recommended {
-  font-size: 11.5px;
+  font-size: var(--text-small);
   font-weight: 400;
   opacity: 0.8;
 }
@@ -2078,7 +2036,7 @@ button svg {
   border: none;
   background: none;
   color: var(--text);
-  font-size: 13.5px;
+  font-size: var(--text-ui);
 }
 
 .question-typed input::placeholder {
@@ -2110,7 +2068,7 @@ button svg {
 
 .question-status {
   margin: 0;
-  font-size: 13px;
+  font-size: var(--text-small);
   line-height: 1.45;
   overflow-wrap: anywhere;
 }
@@ -2130,7 +2088,7 @@ button svg {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-  font-size: 12.5px;
+  font-size: var(--text-ui);
   font-weight: 500;
 }
 
@@ -2147,11 +2105,6 @@ button svg {
 .prompt-history-row .question-option {
   min-height: 26px;
   padding: 3px 9px;
-  font-size: 12.5px;
-}
-
-.prompt-history-row .question-typed input {
-  font-size: 12.5px;
 }
 
 .analysis-state {
@@ -2162,7 +2115,7 @@ button svg {
   height: 26px;
   padding: 0 9px;
   border-radius: var(--radius-sm);
-  font-size: 12.5px;
+  font-size: var(--text-small);
   font-weight: 500;
   white-space: nowrap;
 }
@@ -2207,7 +2160,7 @@ button svg {
   border-radius: 999px;
   background: transparent;
   color: var(--text-secondary);
-  font-size: 14px;
+  font-size: var(--text-ui);
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -2282,7 +2235,7 @@ button svg {
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--text);
-  font-size: 13.5px;
+  font-size: var(--text-ui);
   font-weight: 500;
   text-align: left;
   white-space: nowrap;
@@ -2329,7 +2282,7 @@ button svg {
   border-radius: var(--radius-xl);
   box-shadow: var(--shadow-popover);
   color: var(--text);
-  font-size: 13.5px;
+  font-size: var(--text-ui);
   animation: popover-in var(--duration-fast) var(--ease-drawer);
 }
 
@@ -2358,7 +2311,7 @@ button svg {
 }
 
 .jobs-section-title {
-  font-size: 12.5px;
+  font-size: var(--text-small);
   font-weight: 600;
   letter-spacing: 0.01em;
   color: var(--text-secondary);
@@ -2374,7 +2327,7 @@ button svg {
   border-radius: 999px;
   background: var(--accent-soft);
   color: var(--accent-text);
-  font-size: 12px;
+  font-size: var(--text-small);
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   line-height: 1;
@@ -2391,7 +2344,7 @@ button svg {
   border-radius: var(--radius-sm);
   background: var(--error-soft);
   color: var(--error-text);
-  font-size: 12.5px;
+  font-size: var(--text-ui);
   font-weight: 500;
 }
 
@@ -2410,7 +2363,7 @@ button svg {
   border-radius: var(--radius-md);
   background: var(--error-soft);
   color: var(--error-text);
-  font-size: 13px;
+  font-size: var(--text-small);
   line-height: 1.4;
   overflow-wrap: anywhere;
 }
@@ -2419,7 +2372,7 @@ button svg {
   margin: 0;
   padding: 4px 12px 12px;
   color: var(--muted);
-  font-size: 13px;
+  font-size: var(--text-small);
 }
 
 .jobs-list {
@@ -2473,7 +2426,7 @@ button svg {
   background: transparent;
   color: var(--text);
   font: inherit;
-  font-size: 13.5px;
+  font-size: var(--text-ui);
   font-weight: 500;
   line-height: 1.35;
   text-align: left;
@@ -2496,7 +2449,7 @@ button svg {
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--accent-text);
-  font-size: 12.5px;
+  font-size: var(--text-ui);
   font-weight: 500;
 }
 
@@ -2509,7 +2462,7 @@ button svg {
   align-items: center;
   gap: 7px;
   min-width: 0;
-  font-size: 12.5px;
+  font-size: var(--text-small);
   color: var(--muted);
 }
 
@@ -2542,7 +2495,7 @@ button svg {
   border-radius: var(--radius-sm);
   background: var(--warning-soft);
   color: var(--warning-text);
-  font-size: 12.5px;
+  font-size: var(--text-small);
   line-height: 1.35;
 }
 
@@ -2559,7 +2512,7 @@ button svg {
   border-radius: var(--radius-sm);
   background: var(--surface-hover);
   color: var(--text);
-  font-size: 12.5px;
+  font-size: var(--text-ui);
   font-weight: 500;
 }
 
@@ -2607,7 +2560,7 @@ button svg {
   padding: 0 9px;
   margin: 0 2px;
   background: var(--surface-hover);
-  font-size: 12.5px;
+  font-size: var(--text-ui);
   font-weight: 500;
 }
 
@@ -2683,7 +2636,7 @@ button svg {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-  font-size: 13.5px;
+  font-size: var(--text-ui);
   font-weight: 500;
   color: var(--text);
 }
@@ -2695,7 +2648,7 @@ button svg {
   height: 18px;
   padding: 0 6px;
   border-radius: var(--radius-xs);
-  font-size: 11.5px;
+  font-size: var(--text-small);
   font-weight: 600;
   letter-spacing: 0.01em;
   line-height: 1;
@@ -2722,7 +2675,7 @@ button svg {
   gap: 8px;
   min-width: 0;
   padding-left: 12px;
-  font-size: 12.5px;
+  font-size: var(--text-small);
   color: var(--muted);
 }
 
@@ -2752,7 +2705,7 @@ button svg {
   border-radius: var(--radius-sm);
   background: var(--surface-hover);
   color: var(--text-secondary);
-  font-size: 12.5px;
+  font-size: var(--text-ui);
   font-weight: 500;
 }
 
@@ -2789,7 +2742,7 @@ button svg {
   background: var(--error-soft);
   border: 1px solid var(--error-border);
   border-radius: var(--radius-md);
-  font-size: 13.5px;
+  font-size: var(--text-small);
 }
 
 .prompt-row {
@@ -2840,7 +2793,7 @@ button svg {
   overflow-y: hidden;
   overflow-wrap: anywhere;
   max-height: 160px;
-  font-size: 15px;
+  font-size: var(--text-body);
   line-height: 24px;
 }
 
@@ -2951,7 +2904,7 @@ button svg {
   border-radius: var(--radius-xl);
   box-shadow: var(--shadow-popover);
   color: var(--text);
-  font-size: 12.5px;
+  font-size: var(--text-ui);
   animation: popover-in var(--duration-fast) var(--ease-drawer);
 }
 
@@ -2976,7 +2929,7 @@ button svg {
 }
 
 .prompt-history-title {
-  font-size: 12.5px;
+  font-size: var(--text-ui);
   font-weight: 600;
   letter-spacing: -0.01em;
   color: var(--text);
@@ -2992,7 +2945,7 @@ button svg {
   border-radius: 999px;
   background: var(--surface-hover);
   color: var(--muted);
-  font-size: 11px;
+  font-size: var(--text-small);
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   line-height: 1;
@@ -3040,7 +2993,7 @@ button svg {
   overflow: hidden;
   overflow-wrap: anywhere;
   color: var(--text);
-  font-size: 12.5px;
+  font-size: var(--text-ui);
   line-height: 1.45;
   text-align: left;
 }
@@ -3095,7 +3048,7 @@ button svg {
 .prompt-history-time {
   flex: none;
   color: var(--muted);
-  font-size: 11px;
+  font-size: var(--text-small);
   line-height: 1.3;
   font-variant-numeric: tabular-nums;
 }
@@ -3115,7 +3068,7 @@ button svg {
   border-radius: var(--radius-sm);
   background: var(--accent-soft);
   color: var(--accent-text);
-  font-size: 11.5px;
+  font-size: var(--text-small);
   font-weight: 500;
   line-height: 1.35;
   overflow: hidden;
@@ -3128,7 +3081,7 @@ button svg {
   background: var(--accent-soft-hover);
 }
 
-/* Agent program picker trigger & two-pane T3 Code-style glass popover opening upwards. */
+/* Model picker button & two-pane T3 Code-style glass popover, used beside the prompt box and on the home page. */
 .picker,
 .picker-split {
   --picker-warning-dot: #f59e0b;
@@ -3162,7 +3115,7 @@ button svg {
   border: none;
   border-radius: var(--radius-xl);
   color: var(--text);
-  font-size: 14.5px;
+  font-size: var(--text-ui);
   font-weight: 500;
   box-shadow: var(--shadow-composer);
 }
@@ -3217,7 +3170,7 @@ button svg {
   color: var(--error-text);
 }
 
-/* Two-pane split popover opening above the prompt dock; horizontal left offset is clamped inside the viewport. */
+/* Two-pane split popover above the button, or below it (.below) when there is more room there; horizontal left offset is clamped inside the viewport. */
 .picker-list {
   position: absolute;
   left: 0;
@@ -3235,8 +3188,13 @@ button svg {
   border: 1px solid var(--border-strong);
   border-radius: 16px;
   box-shadow: var(--shadow-popover);
-  font-size: 14.5px;
+  font-size: var(--text-ui);
   animation: popover-in var(--duration-fast) var(--ease-drawer);
+}
+
+.picker-list.below {
+  top: calc(100% + 8px);
+  bottom: auto;
 }
 
 .picker-list:focus {
@@ -3249,7 +3207,7 @@ button svg {
   padding: 9px 14px;
   background: var(--error-soft);
   border-bottom: 1px solid var(--error-border);
-  font-size: 13.5px;
+  font-size: var(--text-small);
   line-height: 1.4;
 }
 
@@ -3261,7 +3219,7 @@ button svg {
 .picker-loading {
   margin: 0;
   padding: 20px 16px;
-  font-size: 14.5px;
+  font-size: var(--text-ui);
 }
 
 .picker-split {
@@ -3352,8 +3310,8 @@ button svg {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 18px;
-  height: 18px;
+  width: 20px;
+  height: 20px;
 }
 
 .picker-status-dot {
@@ -3386,7 +3344,7 @@ button svg {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 14.5px;
+  font-size: var(--text-ui);
   font-weight: 500;
   line-height: 1.3;
 }
@@ -3396,9 +3354,9 @@ button svg {
 }
 
 .picker-provider-status {
-  padding-left: 26px;
+  padding-left: 28px;
   color: var(--muted);
-  font-size: 12.5px;
+  font-size: var(--text-small);
   line-height: 1.25;
   white-space: nowrap;
   overflow: hidden;
@@ -3445,7 +3403,7 @@ button svg {
   align-items: center;
   gap: 7px;
   color: var(--text);
-  font-size: 14.5px;
+  font-size: var(--text-ui);
   font-weight: 600;
   letter-spacing: -0.01em;
 }
@@ -3456,7 +3414,7 @@ button svg {
   flex: none;
   padding: 1px 7px;
   border-radius: var(--radius-xs);
-  font-size: 11.5px;
+  font-size: var(--text-small);
   font-weight: 500;
   line-height: 16px;
 }
@@ -3485,7 +3443,7 @@ button svg {
   flex: none;
   margin: 0 12px 6px;
   color: var(--muted);
-  font-size: 12.5px;
+  font-size: var(--text-small);
   line-height: 1.4;
 }
 
@@ -3498,7 +3456,7 @@ button svg {
 
 .picker-empty {
   margin: 6px;
-  font-size: 13px;
+  font-size: var(--text-small);
 }
 
 .picker-model-list {
@@ -3520,7 +3478,7 @@ button svg {
   border-radius: var(--radius-md);
   color: var(--text-secondary);
   text-align: left;
-  font-size: 14.5px;
+  font-size: var(--text-ui);
 }
 
 .picker-option-name {
@@ -3549,7 +3507,7 @@ button svg {
 .picker-unavailable {
   margin: 0 6px;
   color: var(--error-text);
-  font-size: 13px;
+  font-size: var(--text-small);
   line-height: 1.45;
   overflow-wrap: anywhere;
 }
@@ -3571,7 +3529,7 @@ button svg {
   background: var(--surface-subtle);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-  font-size: 13px;
+  font-size: var(--text-small);
 }
 
 .picker-setup-failure {
@@ -3596,7 +3554,7 @@ button svg {
 .picker-setup-error {
   margin: 0;
   color: var(--error-text);
-  font-size: 13px;
+  font-size: var(--text-small);
   line-height: 1.4;
   overflow-wrap: anywhere;
 }
@@ -3605,7 +3563,7 @@ button svg {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  font-size: 12px;
+  font-size: var(--text-small);
 }
 
 .picker-manual-command code {
@@ -3615,7 +3573,7 @@ button svg {
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   color: var(--text);
-  font-size: 12px;
+  font-size: var(--text-small);
   line-height: 1.45;
   overflow-x: auto;
   white-space: pre-wrap;
@@ -3637,7 +3595,7 @@ button svg {
   background: var(--background);
   border: 1px solid var(--input-border);
   border-radius: var(--radius-sm);
-  font-size: 13px;
+  font-size: var(--text-ui);
 }
 
 .picker-code-form input:focus {
@@ -3666,7 +3624,7 @@ button svg {
   border: none;
   border-radius: var(--radius-sm);
   color: var(--text);
-  font-size: 13px;
+  font-size: var(--text-ui);
   font-weight: 500;
 }
 
@@ -3695,12 +3653,12 @@ button svg {
   flex: none;
   padding: 10px 12px 12px;
   border-top: 1px solid var(--border);
-  font-size: 13.5px;
+  font-size: var(--text-small);
 }
 
 .picker-effort-label {
   color: var(--muted);
-  font-size: 12.5px;
+  font-size: var(--text-small);
   font-weight: 500;
   letter-spacing: 0.02em;
 }
@@ -3722,7 +3680,7 @@ button svg {
   padding: 0 9px;
   border-radius: var(--radius-md);
   color: var(--muted);
-  font-size: 13.5px;
+  font-size: var(--text-ui);
   font-weight: 500;
   white-space: nowrap;
 }
@@ -3743,7 +3701,7 @@ button svg {
   padding: 8px 12px;
   border-top: 1px solid var(--border);
   background: var(--surface-subtle);
-  font-size: 12.5px;
+  font-size: var(--text-small);
   line-height: 1.4;
 }
 
@@ -3754,13 +3712,7 @@ button svg {
     min-height: 0;
   }
 
-  .picker-split--inline {
-    flex: none;
-    max-height: 360px;
-  }
-
-  .picker-rail,
-  .picker-split--inline .picker-rail {
+  .picker-rail {
     flex-direction: row;
     flex: none;
     width: 100%;
@@ -3861,7 +3813,7 @@ button svg {
   padding: 0 8px;
   border-radius: var(--radius-sm);
   color: var(--muted);
-  font-size: 12.5px;
+  font-size: var(--text-ui);
   white-space: nowrap;
 }
 
@@ -3900,7 +3852,7 @@ button svg {
   padding: 6px 8px;
   border-radius: var(--radius-sm);
   color: var(--text-secondary);
-  font-size: 13px;
+  font-size: var(--text-ui);
   text-align: left;
 }
 
@@ -3934,7 +3886,7 @@ button svg {
   background: var(--background);
   border: 1px solid var(--input-border);
   border-radius: var(--radius-md);
-  font-size: 14px;
+  font-size: var(--text-body);
   line-height: 1.55;
 }
 
@@ -3978,7 +3930,7 @@ button svg {
   padding: 9px 11px;
   border: 1px solid var(--input-border);
   border-radius: var(--radius-md);
-  font-size: 14.5px;
+  font-size: var(--text-body);
   line-height: 1.55;
   white-space: pre-wrap;
   overflow-wrap: break-word;
@@ -4041,7 +3993,7 @@ button svg {
   padding: 0 10px;
   border-radius: var(--radius-sm);
   color: var(--muted);
-  font-size: 14px;
+  font-size: var(--text-ui);
   font-weight: 500;
 }
 
@@ -4064,12 +4016,12 @@ button svg {
 .board-memory footer .board-memory-hint {
   margin-right: auto;
   color: var(--muted);
-  font-size: 12.5px;
+  font-size: var(--text-small);
 }
 
 .board-memory p {
   margin: 0;
-  font-size: 13px;
+  font-size: var(--text-small);
   line-height: 1.45;
 }
 
@@ -4087,7 +4039,7 @@ button svg {
   border: none;
   border-radius: var(--radius-lg);
   color: var(--text-secondary);
-  font-size: 14.5px;
+  font-size: var(--text-ui);
   font-weight: 500;
 }
 
@@ -4125,7 +4077,7 @@ button svg {
   border-radius: var(--radius-xl);
   box-shadow: var(--shadow-popover);
   color: var(--text);
-  font-size: 13.5px;
+  font-size: var(--text-ui);
   animation: popover-in var(--duration-fast) var(--ease-drawer);
 }
 
@@ -4141,7 +4093,7 @@ button svg {
 }
 
 .thumbs-down-title {
-  font-size: 14px;
+  font-size: var(--text-ui);
   font-weight: 600;
   letter-spacing: -0.01em;
   color: var(--text);
@@ -4198,7 +4150,7 @@ button svg {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  font-size: 13px;
+  font-size: var(--text-ui);
   font-weight: 600;
   line-height: 1.25;
 }
@@ -4218,7 +4170,7 @@ button svg {
 
 .thumbs-down-mode-hint {
   color: var(--muted);
-  font-size: 11.5px;
+  font-size: var(--text-small);
   line-height: 1.3;
 }
 
@@ -4240,7 +4192,7 @@ button svg {
   border: none;
   border-radius: 999px;
   color: var(--text-secondary);
-  font-size: 12.5px;
+  font-size: var(--text-ui);
   line-height: 1.3;
   text-align: left;
 }
@@ -4265,7 +4217,7 @@ button svg {
   border: 1px solid var(--input-border);
   border-radius: var(--radius-md);
   color: var(--text);
-  font-size: 13.5px;
+  font-size: var(--text-ui);
   line-height: 1.45;
   resize: none;
   overflow-x: hidden;
@@ -4302,7 +4254,7 @@ button svg {
   border: 1px solid var(--error-border);
   border-radius: var(--radius-md);
   color: var(--error-text);
-  font-size: 13px;
+  font-size: var(--text-small);
   line-height: 1.4;
   overflow-wrap: anywhere;
 }
@@ -4324,7 +4276,7 @@ button svg {
   border: none;
   border-radius: var(--radius-sm);
   color: var(--text-secondary);
-  font-size: 13px;
+  font-size: var(--text-ui);
   font-weight: 500;
 }
 
@@ -4347,7 +4299,7 @@ button svg {
   border-radius: var(--radius-sm);
   background: var(--accent);
   color: #ffffff;
-  font-size: 13px;
+  font-size: var(--text-ui);
   font-weight: 500;
 }
 
@@ -4395,7 +4347,7 @@ button svg {
   border-radius: var(--radius-2xl);
   box-shadow: var(--shadow-dialog);
   color: var(--accent-text);
-  font-size: 15px;
+  font-size: var(--text-ui);
   font-weight: 600;
   letter-spacing: -0.01em;
 }
@@ -4454,14 +4406,14 @@ button svg {
 
 .add-card-header h2 {
   margin: 0;
-  font-size: 16.5px;
+  font-size: var(--text-body);
   font-weight: 600;
   letter-spacing: -0.015em;
 }
 
 .add-card-header p {
   margin: 3px 0 0;
-  font-size: 13.5px;
+  font-size: var(--text-ui);
   line-height: 1.45;
 }
 
@@ -4495,7 +4447,7 @@ button svg {
 
 .add-card-field label,
 .add-card-label {
-  font-size: 13.5px;
+  font-size: var(--text-ui);
   font-weight: 500;
   color: var(--text-secondary);
 }
@@ -4507,7 +4459,7 @@ button svg {
   background: var(--surface-subtle);
   border: 1px solid transparent;
   border-radius: var(--radius-lg);
-  font-size: 14.5px;
+  font-size: var(--text-ui);
   line-height: 1.5;
   transition:
     background-color var(--duration-fast) var(--ease-out),
@@ -4577,7 +4529,7 @@ button svg {
   align-items: center;
   gap: 8px;
   min-width: 0;
-  font-size: 13px;
+  font-size: var(--text-small);
 }
 
 .add-card-preview-name {
@@ -4605,7 +4557,7 @@ button svg {
   border-radius: var(--radius-sm);
   background: var(--surface-hover);
   color: var(--muted);
-  font-size: 12.5px;
+  font-size: var(--text-ui);
   font-weight: 500;
 }
 
@@ -4629,7 +4581,7 @@ button svg {
   padding: 0 8px;
   border-radius: var(--radius-sm);
   color: var(--muted);
-  font-size: 13px;
+  font-size: var(--text-ui);
   font-weight: 500;
 }
 
@@ -4648,7 +4600,7 @@ button svg {
   background: var(--error-soft);
   border: 1px solid var(--error-border);
   border-radius: var(--radius-md);
-  font-size: 13.5px;
+  font-size: var(--text-small);
   line-height: 1.4;
 }
 
@@ -4692,7 +4644,7 @@ button svg {
   border-radius: var(--radius-xl);
   box-shadow: var(--shadow-popover);
   color: var(--text);
-  font-size: 14px;
+  font-size: var(--text-ui);
   animation: popover-in var(--duration-fast) var(--ease-drawer);
 }
 
@@ -4734,12 +4686,12 @@ button svg {
   white-space: nowrap;
   text-overflow: ellipsis;
   color: var(--muted);
-  font-size: 12.5px;
+  font-size: var(--text-small);
 }
 
 .export-toast-warn {
   color: var(--error-text);
-  font-size: 12.5px;
+  font-size: var(--text-small);
   line-height: 1.35;
   overflow-wrap: anywhere;
 }
@@ -4755,7 +4707,7 @@ button svg {
   border-radius: var(--radius-md);
   background: var(--surface-subtle);
   color: var(--text);
-  font-size: 13.5px;
+  font-size: var(--text-ui);
   font-weight: 500;
 }
 
@@ -4792,7 +4744,7 @@ button svg {
   flex: 1 1 auto;
   min-width: 0;
   font-family: var(--font-mono);
-  font-size: 13px;
+  font-size: var(--text-ui);
 }
 
 .export-choose-folder,
@@ -4801,12 +4753,12 @@ button svg {
   gap: 5px;
   height: 36px;
   padding: 0 12px;
-  font-size: 13.5px;
+  font-size: var(--text-ui);
 }
 
 .export-field-hint {
   color: var(--muted);
-  font-size: 12.5px;
+  font-size: var(--text-small);
   line-height: 1.4;
 }
 
@@ -4845,14 +4797,14 @@ button svg {
 
 .export-checkbox-title {
   color: var(--text);
-  font-size: 13.5px;
+  font-size: var(--text-ui);
   font-weight: 500;
   line-height: 1.35;
 }
 
 .export-checkbox-desc {
   color: var(--muted);
-  font-size: 12.5px;
+  font-size: var(--text-small);
   line-height: 1.4;
 }
 
@@ -4893,7 +4845,7 @@ button svg {
 
 .export-success-counts {
   color: var(--text);
-  font-size: 13.5px;
+  font-size: var(--text-ui);
   font-weight: 500;
 }
 
@@ -4904,7 +4856,7 @@ button svg {
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   color: var(--text-secondary);
-  font-size: 12.5px;
+  font-size: var(--text-small);
   line-height: 1.4;
   word-break: break-all;
 }
@@ -4915,12 +4867,12 @@ button svg {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  font-size: 13.5px;
+  font-size: var(--text-ui);
   color: var(--text-secondary);
 }
 
 .export-status-list code {
-  font-size: 12.5px;
+  font-size: var(--text-small);
   color: var(--text);
 }
 
@@ -4933,7 +4885,7 @@ button svg {
   border: 1px solid var(--error-border);
   border-radius: var(--radius-md);
   color: var(--error-text);
-  font-size: 13px;
+  font-size: var(--text-small);
   line-height: 1.4;
 }
 
@@ -4943,7 +4895,7 @@ button svg {
 }
 
 .export-warning-box code {
-  font-size: 12.5px;
+  font-size: var(--text-small);
 }
 
 /* Spec dialog: a spec of the Jobs queue, rendered or edited */
@@ -4973,12 +4925,12 @@ button svg {
   align-items: center;
   gap: 7px;
   margin: 0;
-  font-size: 13.5px;
+  font-size: var(--text-ui);
 }
 
 .spec-modal-note {
   margin: -6px 0 0;
-  font-size: 12.5px;
+  font-size: var(--text-small);
 }
 
 .spec-modal-edit {
@@ -4988,7 +4940,7 @@ button svg {
 }
 
 .spec-markdown {
-  font-size: 14px;
+  font-size: var(--text-ui);
   line-height: 1.55;
   color: var(--text);
   overflow-wrap: anywhere;
@@ -5004,7 +4956,7 @@ button svg {
 
 .spec-markdown h3 {
   margin: 0 0 10px;
-  font-size: 15.5px;
+  font-size: var(--text-body);
   font-weight: 600;
   letter-spacing: -0.01em;
 }
@@ -5013,7 +4965,7 @@ button svg {
 .spec-markdown h5,
 .spec-markdown h6 {
   margin: 16px 0 4px;
-  font-size: 12.5px;
+  font-size: var(--text-small);
   font-weight: 600;
   letter-spacing: 0.02em;
   text-transform: uppercase;
@@ -5042,7 +4994,7 @@ button svg {
   border-radius: var(--radius-xs);
   background: var(--surface-hover);
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: var(--text-small);
 }
 
 .spec-markdown pre {
@@ -5076,7 +5028,7 @@ button svg {
   background: var(--surface);
   color: var(--text);
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: var(--text-small);
   line-height: 1.5;
 }
 
@@ -5093,7 +5045,7 @@ button svg {
 
 .web-search-hint {
   margin: 2px 0 0;
-  font-size: 13px;
+  font-size: var(--text-small);
   line-height: 1.4;
 }
 
@@ -5125,11 +5077,6 @@ button svg {
     height: 20px;
   }
 
-  .app-name,
-  .board-name {
-    font-size: 14px;
-  }
-
   .run-bar {
     gap: 4px;
   }
@@ -5140,14 +5087,12 @@ button svg {
     height: 29px;
     padding: 0 8px;
     gap: 4px;
-    font-size: 13px;
   }
 
   .export-pinned-count {
     min-width: 16px;
     height: 16px;
     padding: 0 4px;
-    font-size: 11px;
   }
 
   .top-bar-utility {
@@ -5157,14 +5102,12 @@ button svg {
   .update-available-button {
     height: 28px;
     padding: 0 9px;
-    font-size: 12.5px;
   }
 
   .limits-trigger {
     height: 29px;
     padding: 0 8px;
     gap: 4px;
-    font-size: 13px;
   }
 
   .theme-toggle {

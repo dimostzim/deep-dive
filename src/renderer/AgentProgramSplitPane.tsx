@@ -1,4 +1,4 @@
-// Shared two-pane T3 Code-style provider rail + model/effort/inline-setup pane, used both in the board popover and inline on the Home page.
+// Two-pane T3 Code-style provider rail + model/effort/setup pane inside the model picker's popover.
 
 import { Check, Download, Loader2, LogIn } from "lucide-react";
 import {
@@ -47,8 +47,6 @@ export interface AgentProgramSplitPaneProps {
   onCancelSetup: (agentProgram: string) => void;
   onCodeInputChange: (agentProgram: string, value: string) => void;
   onSubmitCode: (agentProgram: string) => void;
-  /** Renders inline inside an outer `<form>` (avoids nested `<form>` and stray hover tab switches). */
-  inline?: boolean;
   /** Shared pointer position ref from a parent popover so synthetic enter events under a stationary pointer are ignored. */
   lastPointerRef?: RefObject<Point | null>;
   /** Optional ref kept synced with the focused right-pane `<section>` for parent focus management. */
@@ -70,7 +68,6 @@ export function AgentProgramSplitPane({
   onCancelSetup,
   onCodeInputChange,
   onSubmitCode,
-  inline = false,
   lastPointerRef,
   activePaneRef,
 }: AgentProgramSplitPaneProps) {
@@ -86,7 +83,6 @@ export function AgentProgramSplitPane({
   const hoverTimerRef = useRef<number | undefined>(undefined);
   const pendingHoverProviderRef = useRef<string | undefined>(undefined);
 
-  const hoverToFocus = !inline;
   const effectiveFocusedName = resolveFocusedProvider(reports, focusedProvider, choice?.agentProgram);
   const railOrientation: RailOrientation = isNarrowLayout ? "horizontal" : "vertical";
   const chosenModel =
@@ -103,7 +99,7 @@ export function AgentProgramSplitPane({
   }
 
   function scheduleHoverSwitch(providerName: string, delayMs: number) {
-    if (!hoverToFocus || isSetupActive) return;
+    if (isSetupActive) return;
     if (providerName === effectiveFocusedName) {
       cancelHoverIntent();
       return;
@@ -223,7 +219,7 @@ export function AgentProgramSplitPane({
   }
 
   function handleProviderPointerEnter(event: ReactPointerEvent<HTMLButtonElement>, providerName: string) {
-    if (!hoverToFocus || event.pointerType === "touch") return;
+    if (event.pointerType === "touch") return;
     const current: Point = { x: event.clientX, y: event.clientY };
     const previous = pointerRef.current;
     if (!hasPointerMoved(previous, current)) return;
@@ -241,7 +237,7 @@ export function AgentProgramSplitPane({
   }
 
   function handleProviderPointerMove(event: ReactPointerEvent<HTMLButtonElement>, providerName: string) {
-    if (!hoverToFocus || event.pointerType === "touch") return;
+    if (event.pointerType === "touch") return;
     const current: Point = { x: event.clientX, y: event.clientY };
     const previous = pointerRef.current;
     if (!hasPointerMoved(previous, current)) return;
@@ -269,7 +265,7 @@ export function AgentProgramSplitPane({
   }
 
   return (
-    <div ref={splitElementRef} className={inline ? "picker-split picker-split--inline" : "picker-split"} onKeyDown={onKeyDown}>
+    <div ref={splitElementRef} className="picker-split" onKeyDown={onKeyDown}>
       <div
         className="picker-rail"
         role="tablist"
@@ -288,9 +284,7 @@ export function AgentProgramSplitPane({
               ? "Installing…"
               : "Signing in…"
             : status.kind === "ready" && isActiveChoice
-              ? inline
-                ? "Selected"
-                : "Active"
+              ? "Active"
               : status.label;
           const classes = ["picker-provider"];
           if (isFocused) classes.push("focused");
@@ -319,9 +313,9 @@ export function AgentProgramSplitPane({
                 <span className="picker-provider-top">
                   <span className="picker-provider-icon" aria-hidden="true">
                     {isRunningHere ? (
-                      <Loader2 size={14} strokeWidth={2.2} className="spin picker-spinner" aria-hidden="true" />
+                      <Loader2 size={18} strokeWidth={2.2} className="spin picker-spinner" aria-hidden="true" />
                     ) : (
-                      <ProviderLogo name={report.name} size={15} />
+                      <ProviderLogo name={report.name} size={20} />
                     )}
                     {!isRunningHere && <span className={`picker-status-dot picker-status-dot--${status.kind}`} aria-hidden="true" />}
                   </span>
@@ -378,7 +372,7 @@ export function AgentProgramSplitPane({
           >
             <header className="picker-pane-header">
               <h3 className="picker-pane-title">
-                <ProviderLogo name={report.name} size={14} />
+                <ProviderLogo name={report.name} size={18} />
                 <span>{report.name}</span>
               </h3>
               <span className={`picker-badge picker-badge--${status.kind}`}>{status.label}</span>
@@ -394,60 +388,37 @@ export function AgentProgramSplitPane({
                         <Loader2 size={13} strokeWidth={2} className="spin picker-spinner" aria-hidden="true" />
                         <span>{setup.message}</span>
                       </div>
-                      {setup.phase === "waiting-for-code" &&
-                        (inline ? (
-                          <div className="picker-code-form">
-                            <input
-                              type="password"
-                              autoComplete="off"
-                              spellCheck={false}
-                              autoFocus
-                              placeholder="Paste code…"
-                              aria-label={`Sign-in code for ${report.name}`}
-                              value={codeInputs[report.name] ?? ""}
-                              onChange={(event) => onCodeInputChange(report.name, event.target.value)}
-                              onKeyDown={(event) => {
-                                if (event.key === "Enter") {
-                                  event.preventDefault();
-                                  event.stopPropagation();
-                                  onSubmitCode(report.name);
-                                }
-                              }}
-                              disabled={submittingCode[report.name]}
-                            />
-                            <button
-                              type="button"
-                              className="picker-action"
-                              disabled={submittingCode[report.name]}
-                              onClick={() => onSubmitCode(report.name)}
-                            >
-                              Submit
-                            </button>
-                          </div>
-                        ) : (
-                          <form
-                            className="picker-code-form"
-                            onSubmit={(event) => {
-                              event.preventDefault();
-                              onSubmitCode(report.name);
+                      {/* No <form>: the picker can sit inside another form, such as the home page's new-board form. */}
+                      {setup.phase === "waiting-for-code" && (
+                        <div className="picker-code-form">
+                          <input
+                            type="password"
+                            autoComplete="off"
+                            spellCheck={false}
+                            autoFocus
+                            placeholder="Paste code…"
+                            aria-label={`Sign-in code for ${report.name}`}
+                            value={codeInputs[report.name] ?? ""}
+                            onChange={(event) => onCodeInputChange(report.name, event.target.value)}
+                            onKeyDown={(event) => {
+                              if (event.key === "Enter") {
+                                event.preventDefault();
+                                event.stopPropagation();
+                                onSubmitCode(report.name);
+                              }
                             }}
+                            disabled={submittingCode[report.name]}
+                          />
+                          <button
+                            type="button"
+                            className="picker-action"
+                            disabled={submittingCode[report.name]}
+                            onClick={() => onSubmitCode(report.name)}
                           >
-                            <input
-                              type="password"
-                              autoComplete="off"
-                              spellCheck={false}
-                              autoFocus
-                              placeholder="Paste code…"
-                              aria-label={`Sign-in code for ${report.name}`}
-                              value={codeInputs[report.name] ?? ""}
-                              onChange={(event) => onCodeInputChange(report.name, event.target.value)}
-                              disabled={submittingCode[report.name]}
-                            />
-                            <button type="submit" className="picker-action" disabled={submittingCode[report.name]}>
-                              Submit
-                            </button>
-                          </form>
-                        ))}
+                            Submit
+                          </button>
+                        </div>
+                      )}
                       {codeErrors[report.name] !== undefined && <p className="picker-setup-error">{codeErrors[report.name]}</p>}
                       <div className="picker-setup-actions">
                         <button
@@ -546,9 +517,7 @@ export function AgentProgramSplitPane({
                   </>
                 ) : (
                   <span className="muted">
-                    {inline && choice === undefined
-                      ? `Select a model to use ${report.name}`
-                      : `Select a model to switch to ${report.name}`}
+                    {choice === undefined ? `Select a model to use ${report.name}` : `Select a model to switch to ${report.name}`}
                   </span>
                 )}
               </footer>
