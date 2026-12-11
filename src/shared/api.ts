@@ -173,7 +173,7 @@ export interface RunReport {
 }
 
 /** Kind of targeted subagent run that works concurrently without waiting behind unrelated runs. */
-export type TargetedRunKind = "analysis-result" | "remake-card" | "web-search" | "prompt" | "source-ingest";
+export type TargetedRunKind = "analysis-result" | "remake-card" | "web-search" | "prompt" | "source-ingest" | "interest-profile";
 
 /** An active or queued targeted subagent run on a board. */
 export interface TargetedRunReport {

@@ -21,6 +21,7 @@ import {
 import {
   BoardNotFound,
   CARDS_FOLDER,
+  countInterestProfileLines,
   createRunLog,
   ensureConfinedFolder,
   INTEREST_PROFILE_FILE,
@@ -55,6 +56,7 @@ import {
   type UvSetup,
 } from "./python-environment.ts";
 import {
+  createInterestProfileUpdateInstruction,
   createRunInstruction,
   createTargetedRunInstruction,
   EXPORT_REPORT_FILE,
@@ -87,6 +89,15 @@ export type TargetedRunSpec =
       sourceName: string;
       label: string;
       batchId: string;
+      targetCardId?: undefined;
+      logLineNumber?: undefined;
+    }
+  | {
+      kind: "interest-profile";
+      label: string;
+      /** The interest profile learns from the lines of the log after the first `learnedLines`, up to line `interactionLogLines`. */
+      learnedLines: number;
+      interactionLogLines: number;
       targetCardId?: undefined;
       logLineNumber?: undefined;
     };
@@ -205,6 +216,12 @@ export class RunController {
   private readonly exportJobs = new Map<string, Map<string, ActiveExportJob>>();
   private readonly lastExports = new Map<string, ExportJobOutcome>();
   private readonly deletingBoards = new Set<string>();
+  /** Per board, the latest log line of a finished user request (see `readUserRequestLine`) that an interest profile update is yet to learn from. */
+  private readonly interestProfileDueLines = new Map<string, number>();
+  /** Per board, the user's save of the interest profile in progress; no interest profile update starts during it. */
+  private readonly interestProfileSaves = new Map<string, Promise<void>>();
+  /** Runs that are ending and may start an interest profile update; they do not hold one back. */
+  private readonly endingRuns = new Set<BoardRun | ActiveTargetedRun>();
   /** Set once the runs are being stopped for good; no run starts after that. */
   private isClosing = false;
   private stoppingAll: Promise<void> | undefined;
@@ -542,6 +559,9 @@ export class RunController {
         .catch((error: unknown) => console.error(`Bringing back the cards that the run on board "${boardId}" asked for failed:`, error));
     let isPrepared = false;
     const prepared = (async () => {
+      // The run learns from every line that the interest profile update would learn from, and is the one writer of the interest profile.
+      await this.stopInterestProfileUpdate(boardId);
+      await this.interestProfileSaves.get(boardId)?.catch(() => {});
       // Read when the run takes the board, so that what comes during the checks before the agent program starts is new to the next run.
       await this.store.syncMirrorsBeforeRun(boardFolder);
       boardRun.boardAtStart = await readBoardAtRunStart(boardFolder, this.store.appDataFolder);
@@ -643,7 +663,11 @@ export class RunController {
       })
       .catch((error: unknown) => console.error(`Recording the end of the run on board "${boardId}" failed:`, error))
       .finally(async () => {
+        // Started before this run leaves the board, so that the board never shows a moment with neither of them.
+        this.endingRuns.add(boardRun);
+        await this.updateInterestProfileWhenDue(boardId, boardFolder);
         this.runs.delete(boardId);
+        this.endingRuns.delete(boardRun);
         // The waiting run takes the board at once and reports it once the cards before it are recorded.
         // One that fails to start is reported where it ends, as every run is.
         if (report.isNextRunWaiting && !this.isClosing && !this.deletingBoards.has(boardId)) {
@@ -879,7 +903,7 @@ export class RunController {
       const sentence =
         spec.kind === "remake-card"
           ? makeSentence(`Remaking "${spec.label}" failed`, failure)
-          : spec.kind === "web-search" || spec.kind === "source-ingest"
+          : spec.kind === "web-search" || spec.kind === "source-ingest" || spec.kind === "interest-profile"
             ? makeSentence(`"${spec.label}" failed`, failure)
             : makeSentence(`Prompt "${spec.label}" failed`, failure);
       this.runs.get(boardId)?.concurrentTargetedFailures.push(sentence);
@@ -910,6 +934,17 @@ export class RunController {
           }
         }
         if (failure === undefined && !entry.isStopRequested) {
+          if (spec.kind === "interest-profile") {
+            const lastFinishedRun = await readLastFinishedRun(boardFolder, this.store.appDataFolder);
+            if (lastFinishedRun !== undefined) {
+              await writeLastFinishedRun(boardFolder, { ...lastFinishedRun, interestProfileLines: spec.interactionLogLines }, this.store.appDataFolder);
+            }
+            return;
+          }
+          const userRequestLine = readUserRequestLine(spec);
+          if (userRequestLine !== undefined) {
+            this.interestProfileDueLines.set(boardId, Math.max(this.interestProfileDueLines.get(boardId) ?? 0, userRequestLine));
+          }
           const unreadReport =
             spec.kind === "source-ingest" ? await readTargetedUnreadSource(boardFolder, unreadSourceRelativePath) : undefined;
           const rawOutputCardIds = await resolveTargetedOutputCardIds(
@@ -1082,14 +1117,21 @@ export class RunController {
             if (entry.stopGeneration === this.readStopGeneration(boardId)) {
               this.pendingSourceSyntheses.get(boardId)?.errorSentences.push(sentence);
             }
+          } else if (spec.kind === "interest-profile") {
+            await recordTargetedFailure(failure);
           }
         }
       })
       .catch((error: unknown) => console.error(`Recording the end of targeted run "${runId}" on board "${boardId}" failed:`, error))
       .finally(async () => {
         await removeConfinedTree(boardFolder, [WORK_FOLDER, "targeted-runs", runId], this.store.appDataFolder).catch(() => {});
+        // Started before this run leaves the list, so that the board never shows a moment with neither of them.
+        this.endingRuns.add(entry);
+        // A stopped interest profile update starts no other one: the user, or a board run that learns its lines, stopped it.
+        if (spec.kind !== "interest-profile" || !entry.isStopRequested) await this.updateInterestProfileWhenDue(boardId, boardFolder);
         const active = this.targetedRuns.get(boardId);
         active?.delete(runId);
+        this.endingRuns.delete(entry);
         if (active !== undefined && active.size === 0) {
           this.targetedRuns.delete(boardId);
           this.claimedTargetedCardIds.delete(boardId);
@@ -1193,6 +1235,84 @@ export class RunController {
     });
   }
 
+  /**
+   * Called as a run ends: starts an interest profile update when a finished user request left lines of the log that
+   * the interest profile has not learned from, no save of the interest profile is in progress, no board run is waiting,
+   * and no board run, user request or interest profile update is going other than runs that are ending. The update
+   * records the lines it learned from in the record of the last finished run, so a board on which no run has finished
+   * leaves them to its next board run.
+   */
+  private async updateInterestProfileWhenDue(boardId: string, boardFolder: string): Promise<void> {
+    const canStart = () => {
+      const boardRun = this.runs.get(boardId);
+      return (
+        this.interestProfileDueLines.has(boardId) &&
+        !this.isClosing &&
+        !this.deletingBoards.has(boardId) &&
+        !this.interestProfileSaves.has(boardId) &&
+        (boardRun === undefined || (this.endingRuns.has(boardRun) && !boardRun.report.isNextRunWaiting)) &&
+        ![...(this.targetedRuns.get(boardId)?.values() ?? [])].some(
+          (entry) => !this.endingRuns.has(entry) && (readUserRequestLine(entry.spec) !== undefined || entry.spec.kind === "interest-profile"),
+        )
+      );
+    };
+    if (!canStart()) return;
+    const stopGeneration = this.readStopGeneration(boardId);
+    let lastFinishedRun: BoardAtRunStart | undefined;
+    let interactionLogLines: number;
+    try {
+      [lastFinishedRun, { interactionLogLines }] = await Promise.all([
+        readLastFinishedRun(boardFolder, this.store.appDataFolder),
+        readBoardAtRunStart(boardFolder, this.store.appDataFolder),
+      ]);
+    } catch (error) {
+      console.error(`Reading what the interest profile of board "${boardId}" has learned from failed:`, error);
+      return;
+    }
+    // Checked again: a run may have started, or the user stopped everything, while the files were read.
+    if (!canStart() || this.readStopGeneration(boardId) !== stopGeneration) return;
+    const dueLine = this.interestProfileDueLines.get(boardId)!;
+    this.interestProfileDueLines.delete(boardId);
+    const learnedLines = countInterestProfileLines(lastFinishedRun, interactionLogLines);
+    if (lastFinishedRun === undefined || dueLine <= learnedLines) return;
+    const launched = this.launchTargetedRun(
+      boardId,
+      boardFolder,
+      { kind: "interest-profile", label: "Updating the interest profile", learnedLines, interactionLogLines },
+      { stopGeneration, emitOnStart: true },
+    );
+    void launched.prepared.catch(() => {});
+  }
+
+  /**
+   * Saves the user's edit of the interest profile, refused while a board run is going. It stops the interest profile
+   * update going on the board and starts none until the edit is written; the lines that update or a finished user
+   * request would have taught the interest profile are learned by the next update or board run, on top of the edit.
+   * A board run that starts meanwhile waits for the save before it reads the board.
+   */
+  async saveInterestProfile(boardId: string, text: string): Promise<void> {
+    if (this.isRunning(boardId)) throw new RunAlreadyGoing("The interest profile can be saved when the run has ended.");
+    const earlierSave = this.interestProfileSaves.get(boardId);
+    const save = (async () => {
+      await earlierSave?.catch(() => {});
+      this.interestProfileDueLines.delete(boardId);
+      await this.stopInterestProfileUpdate(boardId);
+      await this.store.writeInterestProfile(boardId, text);
+    })();
+    this.interestProfileSaves.set(boardId, save);
+    try {
+      await save;
+    } finally {
+      if (this.interestProfileSaves.get(boardId) === save) this.interestProfileSaves.delete(boardId);
+    }
+  }
+
+  /** Stops the interest profile update going on the board, if any, and waits until it has ended. */
+  async stopInterestProfileUpdate(boardId: string): Promise<void> {
+    const updates = [...(this.targetedRuns.get(boardId)?.values() ?? [])].filter((entry) => entry.spec.kind === "interest-profile");
+    await Promise.all(updates.map(stopActiveTargetedRun));
+  }
+
   /** Stops the run going on the board, if any, and waits until it has ended. */
   async stopRun(boardId: string): Promise<void> {
     const run = this.runs.get(boardId);
@@ -1272,6 +1392,7 @@ export class RunController {
   async stopAllBoardRuns(boardId: string): Promise<void> {
     this.boardStopGenerations.set(boardId, (this.boardStopGenerations.get(boardId) ?? 0) + 1);
     this.pendingSourceSyntheses.delete(boardId);
+    this.interestProfileDueLines.delete(boardId);
     const hadQueuedSourceIngests = this.queuedSourceIngests.delete(boardId);
     const pending: Promise<void>[] = [];
     const run = this.runs.get(boardId);
@@ -1312,6 +1433,7 @@ export class RunController {
     this.exportJobs.delete(boardId);
     this.queuedSourceIngests.delete(boardId);
     this.pendingSourceSyntheses.delete(boardId);
+    this.interestProfileDueLines.delete(boardId);
   }
 
   /** Stops every run that is going, closes all warm provider sessions, and waits until each has ended; no run starts from now on. */
@@ -1643,54 +1765,59 @@ export class RunController {
     const outputManifestPath = `${TARGETED_RUNS_WORK_FOLDER}/${entry.report.id}/${TARGETED_RUN_OUTPUT_FILE}`;
     const verifiedUserCardIds = await readUserCardIds(boardFolder, this.store.appDataFolder);
     if (entry.isStopRequested || this.isClosing) return undefined;
-    const instructionOptions: TargetedRunInstructionOptions =
-      entry.spec.kind === "analysis-result"
-        ? {
-            kind: "analysis-result",
-            runId: entry.report.id,
-            targetCardId: entry.spec.targetCardId,
-            resultFile: entry.spec.resultFile,
-            outputManifestPath,
-          }
-        : entry.spec.kind === "remake-card"
+    let instruction: string;
+    if (entry.spec.kind === "interest-profile") {
+      instruction = createInterestProfileUpdateInstruction(entry.spec.learnedLines, entry.spec.interactionLogLines);
+    } else {
+      const instructionOptions: TargetedRunInstructionOptions =
+        entry.spec.kind === "analysis-result"
           ? {
-              kind: "remake-card",
+              kind: "analysis-result",
               runId: entry.report.id,
               targetCardId: entry.spec.targetCardId,
-              feedback: entry.spec.feedback,
+              resultFile: entry.spec.resultFile,
               outputManifestPath,
             }
-          : entry.spec.kind === "prompt"
+          : entry.spec.kind === "remake-card"
             ? {
-                kind: "prompt",
+                kind: "remake-card",
                 runId: entry.report.id,
-                promptText: entry.spec.promptText,
-                ...(entry.spec.targetCardId === undefined ? {} : { targetCardId: entry.spec.targetCardId }),
+                targetCardId: entry.spec.targetCardId,
+                feedback: entry.spec.feedback,
                 outputManifestPath,
               }
-            : entry.spec.kind === "source-ingest"
+            : entry.spec.kind === "prompt"
               ? {
-                  kind: "source-ingest",
+                  kind: "prompt",
                   runId: entry.report.id,
-                  sourceName: entry.spec.sourceName,
-                  cardIdPrefix: sourceIngestCardIdPrefix(entry.report.id),
-                  outputManifestPath,
-                }
-              : {
-                  kind: "web-search",
-                  runId: entry.report.id,
-                  ...(entry.spec.query === undefined ? {} : { query: entry.spec.query }),
+                  promptText: entry.spec.promptText,
                   ...(entry.spec.targetCardId === undefined ? {} : { targetCardId: entry.spec.targetCardId }),
                   outputManifestPath,
-                };
-    const instruction = createTargetedRunInstruction(
-      name,
-      model,
-      new Date(entry.startedAt),
-      runLogRelativePath,
-      instructionOptions,
-      verifiedUserCardIds,
-    );
+                }
+              : entry.spec.kind === "source-ingest"
+                ? {
+                    kind: "source-ingest",
+                    runId: entry.report.id,
+                    sourceName: entry.spec.sourceName,
+                    cardIdPrefix: sourceIngestCardIdPrefix(entry.report.id),
+                    outputManifestPath,
+                  }
+                : {
+                    kind: "web-search",
+                    runId: entry.report.id,
+                    ...(entry.spec.query === undefined ? {} : { query: entry.spec.query }),
+                    ...(entry.spec.targetCardId === undefined ? {} : { targetCardId: entry.spec.targetCardId }),
+                    outputManifestPath,
+                  };
+      instruction = createTargetedRunInstruction(
+        name,
+        model,
+        new Date(entry.startedAt),
+        runLogRelativePath,
+        instructionOptions,
+        verifiedUserCardIds,
+      );
+    }
     return agentProgram.startRun(
       {
         boardFolder,
@@ -1701,6 +1828,7 @@ export class RunController {
         packageCacheFolder: this.packageCacheFolder,
         pythonsFolder: this.pythonsFolder,
         uvPath: uv,
+        ...(entry.spec.kind === "interest-profile" ? { interactionLogLines: entry.spec.interactionLogLines } : {}),
       },
       reportProgress,
     );
@@ -1745,6 +1873,16 @@ function findModelChoiceProblem({ agentProgram, model, effort }: AgentProgramCho
     return `${agentProgram} offers the effort levels [${offered.efforts.join(", ")}] for ${model}, not ${effort ?? "none"}.`;
   }
   return undefined;
+}
+
+/**
+ * The line of the log handled by a targeted run in which the user asked for something in their own words, which an
+ * interest profile update learns from: a prompt, a remake or a web search with a query. Undefined for any other run.
+ */
+function readUserRequestLine(spec: TargetedRunSpec): number | undefined {
+  return spec.kind === "prompt" || spec.kind === "remake-card" || (spec.kind === "web-search" && spec.query !== undefined)
+    ? spec.logLineNumber
+    : undefined;
 }
 
 async function stopBoardRun(boardRun: BoardRun): Promise<void> {

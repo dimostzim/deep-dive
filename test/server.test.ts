@@ -1530,11 +1530,13 @@ describe("server with the fake agent program", () => {
     await app.addSourcesAndRun(board.id, [await app.writeUserFile("notes.txt", "lag phases")]);
     const later = "belong to the next run; leave them\\.";
     const laterSources = `Sources that appear in sources/ while you work ${later}`;
+    const learnsFrom = (lines: string) => `The interest profile learns from ${lines} of the log, including the lines that targeted runs handled\\.`;
+    const learnsFromNoLine = "The interest profile learns from no line of the log\\.";
     const expected = [
-      [`^The log had no lines when this run started, so no line is new\\. Lines that appear while you work ${later}$`, `^No run has finished on this board before, so every source is new: "growth\\.csv"\\. ${laterSources}$`],
-      [`^Every line of the log is new: lines 1 to 2\\. Lines after line 2 that appear while you work ${later}$`, `^No source was added since the last finished run started\\. ${laterSources}$`],
-      ["^Lines 1 to 2 of the log were there when the last finished run started; line 3 is new\\. Lines after line 3 ", "^No source was added"],
-      ["^No line of the log is new: its 3 lines were there when the last finished run started\\. ", `^These sources in sources/ were added since the last finished run started: "notes\\.txt"\\. ${laterSources}$`],
+      [`^The log had no lines when this run started, so no line is new\\. ${learnsFromNoLine} Lines that appear while you work ${later}$`, `^No run has finished on this board before, so every source is new: "growth\\.csv"\\. ${laterSources}$`],
+      [`^Every line of the log is new: lines 1 to 2\\. ${learnsFrom("lines 1 to 2")} Lines after line 2 that appear while you work ${later}$`, `^No source was added since the last finished run started\\. ${laterSources}$`],
+      [`^Lines 1 to 2 of the log were there when the last finished run started; line 3 is new\\. ${learnsFrom("line 3")} Lines after line 3 `, "^No source was added"],
+      [`^No line of the log is new: its 3 lines were there when the last finished run started\\. ${learnsFromNoLine} `, `^These sources in sources/ were added since the last finished run started: "notes\\.txt"\\. ${laterSources}$`],
     ];
     assert.equal(instructions.length, expected.length);
     for (const [index, [lines, sources]] of expected.entries()) {
@@ -3913,20 +3915,24 @@ describe("server with a fake agent program that pauses", () => {
     assert.deepEqual(JSON.parse(await readFile(app.removedCardsPath(created.id), "utf8")), ["plain"]);
   });
 
-  test("a prompt sent during a run is skipped by a later general run once its parallel prompt run finishes", async () => {
+  test("a prompt sent during a run reaches the interest profile in an update after the run, and a later general run does not act on it again", async () => {
     const instructions = keepInstructions(app.agentProgram);
     const created = await createHeldBoard("Prompt during a run");
     assert.equal((await app.sendPrompt(created.id, "compare the strains")).status, 201);
     const lastFinishedRunPath = path.join(app.boardsFolder, created.id, "last-finished-run.json");
     pauses.letGo();
     await app.waitForRunEnd(created.id);
-    await app.waitForTargetedRunsEnd(created.id);
-    assert.deepEqual(JSON.parse(await readFile(lastFinishedRunPath, "utf8")), { interactionLogLines: 0, sources: ["paper.pdf"] });
+    const afterUpdate = await app.waitForTargetedRunsEnd(created.id);
+    assert.equal(afterUpdate.interestProfile, "compare the strains\n");
+    assert.deepEqual(JSON.parse(await readFile(lastFinishedRunPath, "utf8")), { interactionLogLines: 0, sources: ["paper.pdf"], interestProfileLines: 1 });
     await app.updateBoard(created.id);
     assert.deepEqual(JSON.parse(await readFile(lastFinishedRunPath, "utf8")), { interactionLogLines: 1, sources: ["paper.pdf"] });
-    assert.equal(instructions.length, 3);
+    assert.equal(instructions.length, 4);
     assert.match(instructions[0]!, /^The log had no lines when this run started, so no line is new\. /m);
-    assert.match(instructions[2]!, /Skip line 1: handled or being handled by a targeted run/);
+    assert.match(instructions[2]!, /^You are updating the interest profile of one board/);
+    assert.match(instructions[2]!, /^The interest profile learns from line 1 of the log, including the lines that targeted runs handled\. /m);
+    assert.match(instructions[3]!, /Do not act on line 1 again: handled or being handled by a targeted run/);
+    assert.match(instructions[3]!, /The interest profile learns from no line of the log\./);
   });
 
   test("the board's event stream reports the interest profile when a run rewrites it", async () => {
@@ -5648,7 +5654,7 @@ describe("parallel targeted runs, atomic card-order updates, and process stop en
     }
   });
 
-  test("board-update instruction explicitly tells agents to skip log lines already handled by targeted runs", async () => {
+  test("board-update instruction tells agents not to act again on log lines already handled by targeted runs", async () => {
     const instructions = keepInstructions(app.agentProgram);
     app.agentProgram.cards = [CARDS[0]!, CARDS[2]!, CARDS[3]!, analysisCard("an-skip", "Skip Test", 'print("ok")\n')];
     const board = await app.createBoardAndRun("Skip handled lines");
@@ -5671,10 +5677,12 @@ describe("parallel targeted runs, atomic card-order updates, and process stop en
       assert.equal((await app.stopTargetedRun(board.id, remakePlainBoard.targetedRuns[0]!.id)).status, 200);
       pauses.letGo();
 
-      // General board update instruction must explicitly tell real agents to skip lines 1, 2, 3.
+      // General board update instruction must tell real agents not to act on lines 1, 2, 3 again; the interest
+      // profile update after the finished remake learned from lines 1 and 2.
       await app.updateBoard(board.id);
       const updateInstruction = instructions.at(-1)!;
-      assert.match(updateInstruction, /Skip lines 1, 2, 3: handled or being handled by a targeted run \(see targeted-outcomes\.json\)\./);
+      assert.match(updateInstruction, /Do not act on lines 1, 2, 3 again: handled or being handled by a targeted run \(see targeted-outcomes\.json\)\./);
+      assert.match(updateInstruction, /The interest profile learns from line 3 of the log, including the lines that targeted runs handled\./);
     } finally {
       await events.return(undefined);
     }

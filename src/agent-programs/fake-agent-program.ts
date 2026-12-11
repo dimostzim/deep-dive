@@ -8,6 +8,7 @@ import {
   cardRecordPath,
   CARDS_FOLDER,
   CARDS_TO_BRING_BACK_FILE,
+  countInterestProfileLines,
   INTEREST_PROFILE_FILE,
   isValidCardId,
   readFinishedAnalyses,
@@ -32,6 +33,7 @@ import {
   EXPORT_REPORT_FILE,
   EXPORT_REPORT_INSTRUCTION_HEADER,
   formatSourceIngestLabel,
+  INTEREST_PROFILE_UPDATE_INSTRUCTION_HEADER,
   TARGETED_RUN_INSTRUCTION_HEADER,
   TARGETED_RUN_OUTPUT_FILE,
   TARGETED_RUN_UNREAD_SOURCE_FILE,
@@ -99,8 +101,9 @@ export class FakeAgentProgram implements AgentProgram {
   }
 
   /**
-   * Rewrites the interest profile by adding each prompt of the log of interactions that is not yet a line
-   * of it, a prompt about a card as "<prompt> (about card <card id>)", reports the unread sources, writes
+   * Rewrites the interest profile by adding each prompt in the lines of the log of interactions that the interest
+   * profile learns from, when it is not yet a line of it, a prompt about a card as "<prompt> (about card <card id>)";
+   * an interest profile update ends there. A board run then reports the unread sources, writes
    * every card file and card record, pausing after each, asks to bring back the removed cards it is to
    * bring back and pauses, reports the failed analyses in the run's log, then writes the card order. A card
    * record names this agent program and the model of the run, as the run instruction asks. A stop ends the
@@ -145,9 +148,11 @@ export class FakeAgentProgram implements AgentProgram {
         });
         return;
       }
-      const earlierLines = (await readLastFinishedRun(request.boardFolder))?.interactionLogLines ?? 0;
-      const upToLine = request.interactionLogLines;
-      await rewriteInterestProfile(request.boardFolder, earlierLines, upToLine, reportProgress);
+      const lastFinishedRun = await readLastFinishedRun(request.boardFolder);
+      const earlierLines = lastFinishedRun?.interactionLogLines ?? 0;
+      const upToLine = request.interactionLogLines!;
+      await rewriteInterestProfile(request.boardFolder, countInterestProfileLines(lastFinishedRun, upToLine), upToLine, reportProgress);
+      if (request.instruction.startsWith(INTEREST_PROFILE_UPDATE_INSTRUCTION_HEADER)) return;
       if (unreadSources.length > 0) {
         await writeFile(path.join(request.boardFolder, UNREAD_SOURCES_FILE), JSON.stringify(unreadSources, null, 2) + "\n");
       }
@@ -1075,8 +1080,8 @@ async function readExistingCardOrder(boardFolder: string): Promise<string[]> {
 
 async function rewriteInterestProfile(
   boardFolder: string,
-  earlierLines: number,
-  upToLine: number | undefined,
+  learnedLines: number,
+  upToLine: number,
   reportProgress: (message: string) => void,
 ): Promise<void> {
   const profilePath = path.join(boardFolder, INTEREST_PROFILE_FILE);
@@ -1086,8 +1091,8 @@ async function rewriteInterestProfile(
     throw error;
   });
   const lines = new Set(profile.split("\n"));
-  const promptLines = (await readPrompts(boardFolder)).map(({ text, cardId }) => (cardId === undefined ? text : `${text} (about card ${cardId})`));
-  const thumbsDownLines = (await readThumbsDownReasons(boardFolder, earlierLines, upToLine)).map(({ reason }) => `Leave out: ${reason}`);
+  const promptLines = (await readPrompts(boardFolder, learnedLines, upToLine)).map(({ text, cardId }) => (cardId === undefined ? text : `${text} (about card ${cardId})`));
+  const thumbsDownLines = (await readThumbsDownReasons(boardFolder, learnedLines, upToLine)).map(({ reason }) => `Leave out: ${reason}`);
   const newLines = [...new Set([...promptLines, ...thumbsDownLines])].filter((line) => !lines.has(line));
   if (newLines.length === 0) return;
   reportProgress("Rewriting the interest profile");

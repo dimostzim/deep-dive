@@ -857,10 +857,13 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     }
     // A run may read the interest profile at its start and rewrite it at its end, which would lose an edit saved in between.
     if (parts.length === 4 && item === "interest-profile" && method === "PUT") {
-      if (runs.isRunning(boardId)) throw new RunAlreadyGoing("The interest profile can be saved when the run has ended.");
-      await store.writeInterestProfile(boardId, parseInterestProfileRequest(await readJsonBody(request)).text);
-      runs.events.emit(BOARD_CHANGED, boardId);
-      return sendJson(response, await readBoard(boardId));
+      const { text } = parseInterestProfileRequest(await readJsonBody(request));
+      return await trackBoardOperation(boardId, async (deleteSignal) => {
+        await runs.saveInterestProfile(boardId, text);
+        if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+        runs.events.emit(BOARD_CHANGED, boardId);
+        return sendJson(response, await readBoard(boardId));
+      });
     }
     if (method !== "GET") throw new RequestError(404, "Not found.");
     if (parts.length === 3) return sendJson(response, await readBoard(boardId));

@@ -833,7 +833,7 @@ describe("POST /api/boards/:boardId/web-search and parallel web-search runs", ()
     assert.equal(updateResp.status, 201);
     const afterUpdate = await waitUntilAllIdle(board.id);
     const updateInstruction = recordedInstructions.at(-1)!;
-    assert.match(updateInstruction, /Skip lines 1, 2: handled or being handled by a targeted run \(see targeted-outcomes\.json\)\./);
+    assert.match(updateInstruction, /Do not act on lines 1, 2 again: handled or being handled by a targeted run \(see targeted-outcomes\.json\)\./);
     assert.equal(afterUpdate.cards.filter((c) => c.suggestion?.kind === "paper").length, 4);
   });
 
@@ -913,7 +913,7 @@ describe("POST /api/boards/:boardId/web-search and parallel web-search runs", ()
     while (recordedInstructions.length < 3) await new Promise((r) => setTimeout(r, 10));
 
     const generalRunInstruction = recordedInstructions.at(-1)!;
-    assert.match(generalRunInstruction, /Skip line 1: handled or being handled by a targeted run \(see targeted-outcomes\.json\)\./);
+    assert.match(generalRunInstruction, /Do not act on line 1 again: handled or being handled by a targeted run \(see targeted-outcomes\.json\)\./);
 
     isHolding = false;
     for (const release of releaseWaiters.splice(0)) release();
@@ -994,7 +994,7 @@ describe("POST /api/boards/:boardId/web-search and parallel web-search runs", ()
     isHolding = false;
     assert.equal((await apiFetch(`${server!.url}api/boards/${encodeURIComponent(board.id)}/run`, { method: "POST" })).status, 201);
     await waitUntilAllIdle(board.id);
-    assert.match(recordedInstructions.at(-1)!, /Skip line 1: handled or being handled by a targeted run \(see targeted-outcomes\.json\)\./);
+    assert.match(recordedInstructions.at(-1)!, /Do not act on line 1 again: handled or being handled by a targeted run \(see targeted-outcomes\.json\)\./);
   });
 
   test("adding a non-PDF web resource suggestion saves a non-colliding .md snapshot into sources/ and starts a board run", async () => {

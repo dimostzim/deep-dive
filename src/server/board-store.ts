@@ -57,7 +57,8 @@ export const END_OF_RUN_MESSAGE_FILE = "end-of-run-message.txt";
 /**
  * How many lines the log of interactions had, and which sources the board had, when the last run that
  * finished, neither stopped nor failed, took the board, as {"interactionLogLines": 12, "sources": ["paper.pdf"]};
- * the lines and sources after them are new to the next run.
+ * the lines and sources after them are new to the next run. An interest profile update that finished after
+ * that run adds "interestProfileLines".
  */
 export const LAST_FINISHED_RUN_FILE = "last-finished-run.json";
 /**
@@ -132,6 +133,8 @@ export interface BoardAtRunStart {
   sources: string[];
   /** Specific targeted-run log lines that were still active when this run finished (replayed only if never settled). */
   unsettledTargetedLines?: number[];
+  /** How many lines of the log the interest profile has learned from, when an interest profile update after this run learned from more lines than `interactionLogLines`. */
+  interestProfileLines?: number;
 }
 
 /** A source the agent program could not read, with the reason, as the agent program writes it. */
@@ -534,11 +537,26 @@ export async function readLastFinishedRun(boardFolder: string, appDataFolder?: s
   const unsettledTargetedLines = Array.isArray(lastRun.unsettledTargetedLines)
     ? lastRun.unsettledTargetedLines.filter((n): n is number => typeof n === "number" && Number.isInteger(n) && n >= 1)
     : undefined;
+  const interestProfileLines = lastRun.interestProfileLines;
   return {
     interactionLogLines: lastRun.interactionLogLines as number,
     sources: lastRun.sources as string[],
     ...(unsettledTargetedLines !== undefined && unsettledTargetedLines.length > 0 ? { unsettledTargetedLines } : {}),
+    ...(Number.isInteger(interestProfileLines) && (interestProfileLines as number) > (lastRun.interactionLogLines as number)
+      ? { interestProfileLines: interestProfileLines as number }
+      : {}),
   };
+}
+
+/**
+ * How many of the first `lines` lines of the log the interest profile has learned from: those the last finished run
+ * took, or more when an interest profile update finished after it. A log shorter than they took was changed by hand,
+ * so the interest profile learns from every line of it again.
+ */
+export function countInterestProfileLines(lastFinishedRun: BoardAtRunStart | undefined, lines: number): number {
+  if (lastFinishedRun === undefined || lastFinishedRun.interactionLogLines > lines) return 0;
+  const learnedLines = lastFinishedRun.interestProfileLines ?? lastFinishedRun.interactionLogLines;
+  return learnedLines > lines ? 0 : learnedLines;
 }
 
 /** Records what the board held when the run that has just finished took it. */
@@ -590,10 +608,10 @@ export async function readShownCardRecords(boardFolder: string, appDataFolder?: 
   return records;
 }
 
-/** Returns every prompt in the board's log of interactions, oldest first; lines that are not JSON objects are left out. */
-export async function readPrompts(boardFolder: string, appDataFolder?: string): Promise<Prompt[]> {
-  return (await readInteractionLog(boardFolder, appDataFolder))
-    .split("\n")
+/** Returns every prompt in the 0-based slice `[afterLine, upToLine)` of the board's log of interactions, oldest first; lines that are not JSON objects are left out. */
+export async function readPrompts(boardFolder: string, afterLine = 0, upToLine?: number, appDataFolder?: string): Promise<Prompt[]> {
+  return splitLogLines(await readInteractionLog(boardFolder, appDataFolder))
+    .slice(afterLine, upToLine)
     .map(parseJson)
     .flatMap((interaction) =>
       isJsonObject(interaction) && interaction.action === "prompt" && typeof interaction.text === "string"
