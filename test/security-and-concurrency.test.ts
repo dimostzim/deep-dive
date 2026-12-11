@@ -27,7 +27,6 @@ import {
   USER_CARDS_FILE,
   countUserStatements,
   ensureConfinedFolder,
-  probeWorkingPython,
   readBoardAtRunStart,
   readConfinedTextFile,
   readKnownCardIds,
@@ -35,7 +34,6 @@ import {
   readPinnedAndThumbsUpCardIds,
   removeConfinedTree,
   verifyConfinedPath,
-  withTrustedSystemPythonCandidatesForTest,
   writeConfinedFile,
   writeLastFinishedRun,
 } from "../src/server/board-store.ts";
@@ -979,62 +977,6 @@ describe("security, confinement, and targeted-run concurrency hardening", () => 
     const stateRoot = path.join(appDataFolder, "board-state");
     const remainingDirs = (await readdir(stateRoot, { withFileTypes: true })).filter((e) => e.isDirectory());
     assert.deepEqual(remainingDirs, [], `unexpected recreated board-state directories: ${remainingDirs.map((d) => d.name).join(", ")}`);
-  });
-
-  test("probeWorkingPython skips failing/hanging python3 stubs and BoardStore works end-to-end via Node.js fs fallback", async () => {
-    const root = await mkdtemp(path.join(tmpdir(), "deep-dive-no-python-"));
-    cleanups.push(() => rm(root, { recursive: true, force: true }));
-    const boardsFolder = path.join(root, "boards");
-    const appDataFolder = path.join(root, "data");
-    const binDir = path.join(root, "bin");
-    const sourceFile = path.join(root, "sample.txt");
-    await Promise.all([mkdir(boardsFolder), mkdir(appDataFolder), mkdir(binDir)]);
-    await writeFile(sourceFile, "sample data\n");
-
-    const cltStub = path.join(binDir, "python3-clt-stub");
-    await writeFile(cltStub, "#!/bin/sh\necho 'xcrun: error: invalid active developer path' >&2\nexit 1\n", { mode: 0o755 });
-    await chmod(cltStub, 0o755);
-
-    const hangingStub = path.join(binDir, "python3-hang-stub");
-    await writeFile(hangingStub, "#!/bin/sh\nsleep 10\n", { mode: 0o755 });
-    await chmod(hangingStub, 0o755);
-
-    const workingFake = path.join(binDir, "python3-working");
-    await writeFile(workingFake, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
-    await chmod(workingFake, 0o755);
-
-    assert.equal(await probeWorkingPython([cltStub, hangingStub], { timeoutMs: 400, skipDarwinStubCheck: true }), undefined);
-    assert.equal(
-      await probeWorkingPython([cltStub, hangingStub, workingFake], { timeoutMs: 1_000, skipDarwinStubCheck: true }),
-      workingFake,
-    );
-
-    // Run full board lifecycle with ONLY a failing Apple-CLT-like stub (forcing the Node.js fs fallback).
-    await withTrustedSystemPythonCandidatesForTest([cltStub], async () => {
-      const store = new BoardStore(boardsFolder, { agentProgram: "fake", model: "m" }, appDataFolder);
-      const created = await store.createBoard({ name: "Clean Mac Board", sourcePaths: [sourceFile], interestLine: "" });
-      assert.deepEqual(created.sourceNames, ["sample.txt"]);
-
-      const added = await store.addSources(created.id, [sourceFile]);
-      assert.deepEqual(added, ["sample 2.txt"]);
-
-      const downloaded = await store.addDownloadedSource(created.id, "downloaded.txt", Buffer.from("hello\n", "utf8"));
-      assert.equal(downloaded, "downloaded.txt");
-
-      await store.removeSource(created.id, "sample 2.txt");
-      const boardFolder = path.join(boardsFolder, created.id);
-      assert.equal(existsSync(path.join(boardFolder, SOURCES_FOLDER, "sample 2.txt")), false);
-      assert.equal(existsSync(path.join(boardFolder, SOURCES_FOLDER, "sample.txt")), true);
-
-      // Even with a read-only nested directory inside work/, deleteBoard cleans up cleanly via Node.js fallback.
-      const roDir = path.join(boardFolder, "work", "readonly-sub");
-      await mkdir(roDir, { recursive: true });
-      await writeFile(path.join(roDir, "item.txt"), "locked\n");
-      await chmod(roDir, 0o500);
-
-      await store.deleteBoard(created.id);
-      assert.equal(existsSync(boardFolder), false);
-    });
   });
 
   test("migrating a legacy board folder honors withdraw-thumbs-up in scanInteractionLogFile", async () => {

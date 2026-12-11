@@ -44,6 +44,14 @@ import {
 import { AnalysisAlreadyRunning, AnalysisController } from "./analysis-controller.ts";
 import { BoardNotFound, BoardStore, InvalidBoardRequest, isAgentProgramChoice, readAgentProgramChoice } from "./board-store.ts";
 import { addCardBridge, addFigureScript, CARD_CONTENT_SECURITY_POLICY, loadCardFontStyle } from "./card-page.ts";
+import {
+  checkFilesystemWorker,
+  claimFilesystemWorker,
+  FilesystemWorkerUnavailable,
+  readFilesystemWorkerStatus,
+  SYSTEM_PYTHON,
+  whenFilesystemWorkerReady,
+} from "./confined-fs.ts";
 import { ExportAbortedError, exportPinnedCards, InvalidExportRequest, validateExportDestinationFolder } from "./export-pinned.ts";
 import { JobStore, SpecIsRunning } from "./job-store.ts";
 import { writeLineOfOrigin } from "./line-of-origin.ts";
@@ -96,6 +104,8 @@ export interface ServerOptions {
   limitsCacheOptions?: ProviderLimitsCacheOptions;
   /** Where uv is found or put, and the data folder that holds the package cache folder, shared by all boards. */
   uvSetup: UvSetup;
+  /** The system Python that the filesystem worker prefers to the app's own; defaults to SYSTEM_PYTHON. */
+  systemPython?: string;
 }
 
 export const API_TOKEN_HEADER = "X-Deep-Dive-Token";
@@ -171,9 +181,22 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     options.uvSetup.dataFolder,
   );
   const settings = new SettingsStore(options.settingsFile);
-  await store.removeUnfinishedSourceCopies();
-  const cardFontStyle = await loadCardFontStyle(options.rendererFolder);
   const python = new BoardPythonManager(options.uvSetup);
+  const releaseFilesystemWorker = claimFilesystemWorker({
+    systemPython: options.systemPython ?? SYSTEM_PYTHON,
+    installAppPython: (signal) => python.installWorkerPython(signal),
+  });
+  // Every board file goes through the filesystem worker. When the system Python is unusable, the server
+  // starts while the app installs its own, and board requests get the worker's message until it is ready.
+  let areBoardsReady = false;
+  const boardsReady = (async () => {
+    await whenFilesystemWorkerReady();
+    await store.removeUnfinishedSourceCopies();
+    areBoardsReady = true;
+  })();
+  boardsReady.catch(() => {});
+  if ((await checkFilesystemWorker()).status === "ready") await boardsReady;
+  const cardFontStyle = await loadCardFontStyle(options.rendererFolder);
   await python.clearStaleActiveGuards();
   let analyses!: AnalysisController;
   const runs = new RunController(
@@ -446,6 +469,11 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         return sendJson(response, await setup.submitCode(agentProgramName, operationId, code));
       }
       throw new RequestError(404, "Not found.");
+    }
+    if (parts[1] === "boards" && !areBoardsReady) {
+      const worker = readFilesystemWorkerStatus();
+      if (worker.status === "installing") throw new RequestError(503, worker.message);
+      await boardsReady;
     }
     if (url.pathname === "/api/boards" && method === "GET") return sendJson(response, await store.listBoards());
     if (url.pathname === "/api/boards" && method === "POST") {
@@ -1215,6 +1243,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
           server.closeAllConnections();
         });
         await Promise.allSettled(inFlightSseReads);
+        await releaseFilesystemWorker();
       })();
       return closing;
     },
@@ -1506,6 +1535,7 @@ function errorStatus(error: unknown): number {
     return 400;
   }
   if (error instanceof BoardNotFound || error instanceof SetupNotFound) return 404;
+  if (error instanceof FilesystemWorkerUnavailable) return 503;
   if (
     error instanceof RunAlreadyGoing ||
     error instanceof TargetedRunAlreadyGoing ||

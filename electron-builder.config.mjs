@@ -99,7 +99,8 @@ export function createElectronBuilderConfig(env = process.env) {
         `${metainfoPath}=/usr/share/metainfo/app.deepdive.desktop.metainfo.xml`,
       ],
       // Debian 13 / Ubuntu 24.04 use 64-bit time_t package names; keep old names as fallbacks.
-      // poppler-utils provides pdftoppm and pdfinfo required for reading and cropping PDF sources.
+      // poppler-utils provides pdftoppm and pdfinfo required for reading and cropping PDF sources; python3 provides
+      // /usr/bin/python3, which runs the app's filesystem worker.
       depends: [
         "libgtk-3-0t64 | libgtk-3-0",
         "libnotify4",
@@ -113,6 +114,7 @@ export function createElectronBuilderConfig(env = process.env) {
         "libasound2t64 | libasound2",
         "libgbm1",
         "poppler-utils",
+        "python3",
       ],
       recommends: [
         "curl",

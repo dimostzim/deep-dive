@@ -19,6 +19,7 @@ import {
   SOURCES_FOLDER,
   WORK_FOLDER,
 } from "../src/server/board-store.ts";
+import { configureFilesystemWorker, SYSTEM_PYTHON } from "../src/server/confined-fs.ts";
 import { exportPinnedCards, InvalidExportRequest, makeExportSlug } from "../src/server/export-pinned.ts";
 import { buildStyledSvg, CARD_STYLE, WONG_PALETTE } from "../src/server/figure-style.ts";
 import { pinUvDownload } from "../src/server/python-environment.ts";
@@ -796,6 +797,69 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
       InvalidExportRequest,
     );
     assert.deepEqual(await readdir(exportDest), []);
+  });
+
+  test("copies a source through its folder descriptor, so swapping sources/ for a link after the last check exports nothing from outside", async () => {
+    await pinCard(server, boardId, "computed-a");
+    const boardFolder = path.join(boardsFolder, boardId);
+    const boardReport = (await (await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}`)).json()) as BoardReport;
+    const outsideFolder = path.join(rootDir, "outside-sources");
+    await mkdir(outsideFolder);
+    await writeFile(path.join(outsideFolder, "growth.csv"), "outside-secret\n");
+    // The worker's Python is a proxy that, after each reply naming sources/growth.csv as a file, puts a link to a
+    // folder outside the board in the place of sources/, and puts sources/ back before the next request: only a
+    // pathname opened between two worker requests meets the link.
+    const swapLog = path.join(rootDir, "swaps.txt");
+    const proxy = path.join(rootDir, "swapping-worker.py");
+    await writeFile(
+      proxy,
+      `import os, subprocess, sys
+board, outside, swap_log, real_python = sys.argv[1:5]
+args = sys.argv[5:]
+if "HANDLERS" not in " ".join(args):
+    os.execv(real_python, [real_python] + args)
+worker = subprocess.Popen([real_python] + args, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+sources = os.path.join(board, "sources")
+moved = sources + "-moved"
+while True:
+    request = sys.stdin.buffer.readline()
+    if not request:
+        break
+    if os.path.islink(sources):
+        os.unlink(sources)
+        os.rename(moved, sources)
+    worker.stdin.write(request)
+    worker.stdin.flush()
+    reply = worker.stdout.readline()
+    if b'"kind": "file"' in reply and b'/sources/growth.csv"' in reply:
+        os.rename(sources, moved)
+        os.symlink(outside, sources)
+        with open(swap_log, "a") as log:
+            log.write("swap\\n")
+    sys.stdout.buffer.write(reply)
+    sys.stdout.buffer.flush()
+`,
+    );
+    const proxyPython = path.join(rootDir, "swapping-python");
+    await writeFile(
+      proxyPython,
+      `#!/bin/sh\nexec ${SYSTEM_PYTHON} -I -S '${proxy}' '${await realpath(boardFolder)}' '${outsideFolder}' '${swapLog}' ${SYSTEM_PYTHON} "$@"\n`,
+      { mode: 0o755 },
+    );
+    configureFilesystemWorker({ systemPython: proxyPython });
+    try {
+      const exported = await exportPinnedCards({
+        boardId,
+        boardFolder,
+        boardReport,
+        appDataFolder: dataFolder,
+        request: { destinationFolder: exportDest, title: "Swapped Sources Test", initGit: false },
+      });
+      assert.equal(await readFile(path.join(exported.exportFolder, "sources", "growth.csv"), "utf8"), "strain,od600\nA,0.82\nB,0.61\n");
+    } finally {
+      configureFilesystemWorker({ systemPython: SYSTEM_PYTHON });
+    }
+    assert.ok((await readFile(swapLog, "utf8")).includes("swap"), "the proxy never swapped sources/, so the test checked nothing");
   });
 
   test("initializes a clean git repository with local author fallback, disables global hooks, keeps working tree clean after run_all.py, and falls back gracefully when git is missing", async () => {

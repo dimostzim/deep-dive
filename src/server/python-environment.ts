@@ -626,6 +626,24 @@ export async function lacksPython(dataFolder: string): Promise<boolean> {
   return !names.some((name) => name.startsWith(`cpython-${PYTHON_VERSION}.`) || name.startsWith(`cpython-${PYTHON_VERSION}-`));
 }
 
+/**
+ * Returns the program of the newest Python ${PYTHON_VERSION} that uv installed into the Pythons folder: a regular file
+ * inside the folder's real path, found without following a link that names a version.
+ */
+export async function findInstalledPython(pythonsFolder: string): Promise<string> {
+  const realFolder = await realpath(pythonsFolder);
+  const prefix = `cpython-${PYTHON_VERSION}.`;
+  const patchOf = (name: string) => (name.startsWith(prefix) ? Number.parseInt(name.slice(prefix.length), 10) : Number.NaN);
+  const installed = (await readdir(realFolder, { withFileTypes: true }))
+    .filter((entry) => entry.isDirectory() && Number.isInteger(patchOf(entry.name)))
+    .sort((a, b) => patchOf(b.name) - patchOf(a.name));
+  for (const entry of installed) {
+    const program = path.join(realFolder, entry.name, "bin", `python${PYTHON_VERSION}`);
+    if ((await lstat(program).catch(() => undefined))?.isFile()) return program;
+  }
+  throw new Error(`no Python ${PYTHON_VERSION} program was found in "${pythonsFolder}"`);
+}
+
 const cloneSupportByDevice = new Map<number, boolean>();
 
 /**
@@ -1470,6 +1488,14 @@ export class BoardPythonManager {
         install.abort.abort();
       }
     }
+  }
+
+  /** Installs uv and Python ${PYTHON_VERSION} unless they are there, and returns the Python's program, which runs the app's filesystem worker. */
+  async installWorkerPython(signal: AbortSignal): Promise<string> {
+    const uv = await this.ensureUv(signal);
+    if (uv === undefined) throw abortError(signal);
+    await this.ensurePython(uv, signal);
+    return await findInstalledPython(this.pythonsFolder);
   }
 
   /**

@@ -3,8 +3,15 @@
 // strictly via O_DIRECTORY | O_NOFOLLOW relative to the verified parent descriptor, checks that each
 // opened descriptor remains inside the root (F_GETPATH on macOS, /proc/self/fd on Linux), and performs
 // leaf reads, directory creation, atomic writes/renames, appends, copies, and listings on that descriptor.
+// The worker runs on the system Python at a fixed path or on the app's own Python, in isolated mode with an
+// empty environment; with neither, every operation fails instead of falling back to pathname-based I/O.
 
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { existsSync } from "node:fs";
+import path from "node:path";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 const CONFINED_FS_WORKER_SCRIPT = `
 import base64, errno, fcntl, json, os, stat, sys
@@ -448,6 +455,99 @@ def handle_stat_confined(req):
         if parent_fd >= 0:
             os.close(parent_fd)
 
+def clear_dir_fd(dfd, real_root, is_root):
+    assert_inside_root(dfd, real_root, allow_root=is_root)
+    try:
+        names = os.listdir(dfd)
+    except PermissionError:
+        os.fchmod(dfd, 0o700)
+        names = os.listdir(dfd)
+    for name in names:
+        try:
+            st = os.lstat(name, dir_fd=dfd)
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            try:
+                os.unlink(name, dir_fd=dfd)
+            except FileNotFoundError:
+                pass
+            continue
+        sub_fd = -1
+        try:
+            try:
+                sub_fd = os.open(name, DIR_FLAGS, dir_fd=dfd)
+            except PermissionError:
+                os.chmod(name, 0o700, dir_fd=dfd)
+                sub_fd = os.open(name, DIR_FLAGS, dir_fd=dfd)
+            clear_dir_fd(sub_fd, real_root, False)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            if exc.errno not in (errno.ELOOP, errno.ENOTDIR):
+                raise
+            # Swapped for a link or a file since lstat: the name itself is removed, never what it points to.
+            try:
+                os.unlink(name, dir_fd=dfd)
+            except FileNotFoundError:
+                pass
+            continue
+        finally:
+            if sub_fd >= 0:
+                os.close(sub_fd)
+        try:
+            os.rmdir(name, dir_fd=dfd)
+        except FileNotFoundError:
+            pass
+
+def handle_remove_entry(req):
+    real_root = req["root"]
+    segments = req["segments"]
+    clear_only = req["mode"] == "clear-contents"
+    parent_fd = -1
+    target_fd = -1
+    try:
+        if not segments:
+            if not clear_only:
+                return {"status": "not_dir", "message": "The root itself is never removed."}
+            target_fd = open_root(real_root)
+            clear_dir_fd(target_fd, real_root, True)
+            return {"status": "ok"}
+        parent_fd = walk_dir(real_root, segments[:-1], create=False)
+        assert_inside_root(parent_fd, real_root, allow_root=(len(segments) == 1))
+        leaf = segments[-1]
+        try:
+            st = os.lstat(leaf, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return {"status": "ok"}
+        if not stat.S_ISDIR(st.st_mode):
+            if clear_only:
+                return {"status": "not_dir", "message": f"{leaf} is not a folder."}
+            os.unlink(leaf, dir_fd=parent_fd)
+            return {"status": "ok"}
+        try:
+            target_fd = os.open(leaf, DIR_FLAGS, dir_fd=parent_fd)
+        except PermissionError:
+            os.chmod(leaf, 0o700, dir_fd=parent_fd)
+            target_fd = os.open(leaf, DIR_FLAGS, dir_fd=parent_fd)
+        clear_dir_fd(target_fd, real_root, False)
+        if not clear_only:
+            os.rmdir(leaf, dir_fd=parent_fd)
+        return {"status": "ok"}
+    except ConfinementError as exc:
+        return {"status": "confinement", "message": str(exc)}
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return {"status": "ok"}
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            return {"status": "confinement", "errno": exc.errno, "message": exc.strerror or str(exc)}
+        return {"status": "error", "errno": exc.errno, "message": exc.strerror or str(exc)}
+    finally:
+        if target_fd >= 0:
+            os.close(target_fd)
+        if parent_fd >= 0:
+            os.close(parent_fd)
+
 HANDLERS = {
     "read_file": handle_read_file,
     "ensure_dir": handle_ensure_dir,
@@ -458,6 +558,7 @@ HANDLERS = {
     "copy_to_confined": handle_copy_to_confined,
     "copy_from_confined": handle_copy_from_confined,
     "stat_confined": handle_stat_confined,
+    "remove_entry": handle_remove_entry,
 }
 
 for raw in sys.stdin:
@@ -503,91 +604,288 @@ export type ConfinedReadResult =
   | { status: "ok"; data: Buffer }
   | { status: "missing" | "not_regular" | "hardlink" | "too_large" | "confinement" };
 
-interface PendingRequest {
-  id: number;
+/** The Python that the filesystem worker uses when it is a real interpreter; no Python is looked up on the PATH. */
+export const SYSTEM_PYTHON = "/usr/bin/python3";
+/**
+ * The flags of every Python that runs the app's descriptor scripts: isolated mode (no PYTHON* variables, no user
+ * site folder, no current folder on the import path), no `site` module, and UTF-8 file names whatever the locale.
+ */
+export const WORKER_PYTHON_FLAGS: readonly string[] = ["-I", "-S", "-X", "utf8"];
+/** The environment and working folder of every such Python: nothing of the app's environment reaches it. */
+export const WORKER_PYTHON_SPAWN_OPTIONS: { env: NodeJS.ProcessEnv; cwd: string } = { env: {}, cwd: "/" };
+/** What the user reads while the app installs its own Python, and when that failed; the technical reason goes to the log. */
+export const INSTALLING_PYTHON_MESSAGE = "Deep Dive is installing Python, which it needs to open boards. This takes about a minute the first time.";
+export const PYTHON_INSTALL_FAILED_MESSAGE =
+  "Deep Dive could not install Python, which it needs to open boards. Check the internet connection and restart Deep Dive.";
+export const NO_PYTHON_MESSAGE = "Deep Dive found no Python, which it needs to open boards.";
+const PYTHON_CHECK_SCRIPT = "import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)";
+const PYTHON_CHECK_TIMEOUT_MS = 10_000;
+/** The operations that copy whole files or remove whole folders, which may take minutes, so they run in a worker of their own. */
+const LONG_OPERATIONS = new Set(["copy_to_confined", "copy_from_confined", "remove_entry"]);
+
+/** Where the filesystem worker's Python comes from. */
+export interface WorkerPythonSource {
+  /** Used when it is a real interpreter; on macOS only when the Command Line Tools or Xcode provide it. */
+  systemPython: string;
+  /** Installs the app's own Python unless it is there and returns the path of its program; absent when the app has none to offer. */
+  installAppPython?: (signal: AbortSignal) => Promise<string>;
+}
+
+export interface FilesystemWorkerLimits {
+  /** How long one operation may go unanswered before its worker counts as stalled and is stopped. */
+  operationTimeoutMs: number;
+  /** The same for an operation that copies a whole file or removes a whole folder. */
+  longOperationTimeoutMs: number;
+  /** How many operations may wait for one worker; more are refused. */
+  maxQueuedOperations: number;
+}
+
+export const DEFAULT_FILESYSTEM_WORKER_LIMITS: FilesystemWorkerLimits = {
+  operationTimeoutMs: 60_000,
+  longOperationTimeoutMs: 10 * 60_000,
+  maxQueuedOperations: 1024,
+};
+
+/** No Python can run the filesystem worker, so no board file is read or written. */
+export class FilesystemWorkerUnavailable extends Error {}
+/** The worker stopped or stalled during the operation, so whether the operation took effect is unknown. */
+export class FilesystemOperationInterrupted extends Error {}
+/** Too many operations wait for the worker, so this one was refused without being started. */
+export class FilesystemWorkerBusy extends Error {}
+
+export type FilesystemWorkerStatus =
+  | { status: "checking" | "ready" }
+  | { status: "installing" | "failed"; message: string };
+
+interface WorkerPythonResolution {
+  state: FilesystemWorkerStatus;
+  /** Settles once the system Python is checked: the worker is then ready, failed, or waits for the app's own Python. */
+  checked: Promise<void>;
+  program: Promise<string>;
+  abort: AbortController;
+}
+
+let pythonSource: WorkerPythonSource = { systemPython: SYSTEM_PYTHON };
+let limits: FilesystemWorkerLimits = DEFAULT_FILESYSTEM_WORKER_LIMITS;
+let resolution: WorkerPythonResolution | undefined;
+let claimCount = 0;
+
+/** Says whether `program` is the given system Python and a real interpreter, without ever starting the macOS Command Line Tools stub. */
+async function isUsableSystemPython(program: string): Promise<boolean> {
+  if (!existsSync(program)) return false;
+  if (process.platform === "darwin" && program === SYSTEM_PYTHON) {
+    // /usr/bin/python3 on macOS hands over to the developer folder; without the Command Line Tools it asks to install them.
+    const developerFolder = await execFileAsync("/usr/bin/xcode-select", ["-p"], { ...WORKER_PYTHON_SPAWN_OPTIONS, timeout: PYTHON_CHECK_TIMEOUT_MS }).then(
+      ({ stdout }) => stdout.trim(),
+      () => "",
+    );
+    if (developerFolder === "" || !existsSync(path.join(developerFolder, "usr", "bin", "python3"))) return false;
+  }
+  return await canRunWorker(program);
+}
+
+async function canRunWorker(program: string): Promise<boolean> {
+  return await execFileAsync(program, [...WORKER_PYTHON_FLAGS, "-c", PYTHON_CHECK_SCRIPT], {
+    ...WORKER_PYTHON_SPAWN_OPTIONS,
+    timeout: PYTHON_CHECK_TIMEOUT_MS,
+  }).then(
+    () => true,
+    () => false,
+  );
+}
+
+function resolveWorkerPython(source: WorkerPythonSource): WorkerPythonResolution {
+  const abort = new AbortController();
+  let markChecked!: () => void;
+  const checked = new Promise<void>((resolve) => {
+    markChecked = resolve;
+  });
+  const result: WorkerPythonResolution = { state: { status: "checking" }, checked, program: Promise.resolve(""), abort };
+  result.program = (async () => {
+    try {
+      if (await isUsableSystemPython(source.systemPython)) {
+        result.state = { status: "ready" };
+        return source.systemPython;
+      }
+      if (source.installAppPython === undefined) {
+        console.error(`The filesystem worker found no usable Python at ${source.systemPython}, and no Python of the app's own is offered.`);
+        throw new FilesystemWorkerUnavailable(NO_PYTHON_MESSAGE);
+      }
+      console.error(`The filesystem worker found no usable Python at ${source.systemPython}; the app installs its own.`);
+      result.state = { status: "installing", message: INSTALLING_PYTHON_MESSAGE };
+      markChecked();
+      let program: string;
+      try {
+        program = await source.installAppPython(abort.signal);
+        if (!(await canRunWorker(program))) throw new Error(`"${program}" did not run`);
+      } catch (error) {
+        console.error("Installing the app's own Python for the filesystem worker failed:", error);
+        throw new FilesystemWorkerUnavailable(PYTHON_INSTALL_FAILED_MESSAGE);
+      }
+      result.state = { status: "ready" };
+      return program;
+    } catch (error) {
+      result.state = { status: "failed", message: (error as Error).message };
+      throw error;
+    } finally {
+      markChecked();
+    }
+  })();
+  result.program.catch(() => {});
+  return result;
+}
+
+function currentResolution(): WorkerPythonResolution {
+  resolution ??= resolveWorkerPython(pythonSource);
+  return resolution;
+}
+
+/**
+ * Points the filesystem worker at `source` and `workerLimits`, forgetting the Python chosen before; an operation
+ * that is going on finishes on its worker, and the next one starts a worker with the newly chosen Python.
+ */
+export function configureFilesystemWorker(source: WorkerPythonSource, workerLimits: FilesystemWorkerLimits = DEFAULT_FILESYSTEM_WORKER_LIMITS): void {
+  resolution?.abort.abort();
+  pythonSource = source;
+  limits = workerLimits;
+  resolution = undefined;
+}
+
+/**
+ * Configures the worker for one user of it, such as a server, and returns the function that ends that use;
+ * when the last use ends, the workers are stopped.
+ */
+export function claimFilesystemWorker(source: WorkerPythonSource): () => Promise<void> {
+  configureFilesystemWorker(source, limits);
+  claimCount++;
+  let released = false;
+  return async () => {
+    if (released) return;
+    released = true;
+    claimCount--;
+    if (claimCount === 0) await disposeFilesystemWorker();
+  };
+}
+
+/** Checks the system Python, starting the installation of the app's own Python when it is unusable, and returns the status after the check. */
+export async function checkFilesystemWorker(): Promise<FilesystemWorkerStatus> {
+  const current = currentResolution();
+  await current.checked;
+  return current.state;
+}
+
+/** Resolves when the worker has a Python; rejects with FilesystemWorkerUnavailable when it has none. */
+export async function whenFilesystemWorkerReady(): Promise<void> {
+  await currentResolution().program;
+}
+
+export function readFilesystemWorkerStatus(): FilesystemWorkerStatus {
+  return currentResolution().state;
+}
+
+/** Returns the Python that runs the app's descriptor scripts, waiting for its installation; throws FilesystemWorkerUnavailable when there is none. */
+export async function requireWorkerPython(): Promise<string> {
+  return await currentResolution().program;
+}
+
+interface QueuedOperation {
+  payload: Record<string, unknown>;
   resolve: (response: WorkerResponse) => void;
   reject: (error: Error) => void;
 }
 
+/** One Python process running the worker script, answering one operation at a time. */
 class ConfinedFsWorker {
-  readonly pythonBin: string;
+  readonly program: string;
   private readonly child: ChildProcessWithoutNullStreams;
+  private readonly exited: Promise<void>;
   private nextId = 1;
-  private readonly queue: PendingRequest[] = [];
+  private inFlight: { id: number; resolve: (response: WorkerResponse) => void; reject: (error: Error) => void; timer: NodeJS.Timeout } | undefined;
   private buffer = "";
-  private closed = false;
+  private retired = false;
 
-  constructor(pythonBin: string) {
-    this.pythonBin = pythonBin;
-    this.child = spawn(pythonBin, ["-u", "-c", CONFINED_FS_WORKER_SCRIPT], {
+  constructor(program: string) {
+    this.program = program;
+    this.child = spawn(program, [...WORKER_PYTHON_FLAGS, "-u", "-c", CONFINED_FS_WORKER_SCRIPT], {
+      ...WORKER_PYTHON_SPAWN_OPTIONS,
       stdio: ["pipe", "pipe", "pipe"],
+    });
+    this.exited = new Promise<void>((resolve) => {
+      this.child.once("exit", () => resolve());
+      this.child.once("error", () => {
+        if (this.child.pid === undefined) resolve();
+      });
     });
     this.child.stdout.setEncoding("utf8");
     this.child.stdout.on("data", (chunk: string) => this.onData(chunk));
     this.child.stderr.resume();
-    this.child.on("exit", (code, signal) => {
-      this.closed = true;
-      const err = new Error(`Confined filesystem worker exited unexpectedly (code=${String(code)}, signal=${String(signal)}).`);
-      while (this.queue.length > 0) this.queue.shift()!.reject(err);
-    });
-    this.child.on("error", (error) => {
-      this.closed = true;
-      while (this.queue.length > 0) this.queue.shift()!.reject(error);
-    });
+    this.child.on("exit", (code, signal) => this.retire(`exited (code=${String(code)}, signal=${String(signal)})`));
+    this.child.on("error", (error) => this.retire(`could not run: ${error.message}`));
+    this.child.stdin.on("error", (error) => this.retire(`refused a request: ${error.message}`));
+    this.child.stdout.on("error", (error) => this.retire(`failed to answer: ${error.message}`));
     this.setReferenced(false);
   }
 
-  isAlive(): boolean {
-    return !this.closed && this.child.exitCode === null && !this.child.killed;
+  isUsable(): boolean {
+    return !this.retired;
   }
 
-  request(payload: Record<string, unknown>): Promise<WorkerResponse> {
-    if (!this.isAlive()) {
-      return Promise.reject(new Error("Confined filesystem worker is closed."));
-    }
+  run(payload: Record<string, unknown>, timeoutMs: number): Promise<WorkerResponse> {
+    if (this.retired) return Promise.reject(new FilesystemOperationInterrupted("The filesystem worker was stopped before the operation started."));
     const id = this.nextId++;
     return new Promise<WorkerResponse>((resolve, reject) => {
-      this.queue.push({ id, resolve, reject });
-      if (this.queue.length === 1) this.setReferenced(true);
+      const timer = setTimeout(() => this.retire(`did not answer within ${timeoutMs} ms`), timeoutMs);
+      this.inFlight = { id, resolve, reject, timer };
+      this.setReferenced(true);
       this.child.stdin.write(JSON.stringify({ ...payload, id }) + "\n");
     });
   }
 
-  dispose(): void {
-    this.closed = true;
-    try {
-      this.child.stdin.end();
-    } catch {
-      // Ignore already-closed stdin.
-    }
-    try {
-      this.child.kill();
-    } catch {
-      // Ignore already-exited worker.
+  /** Stops the worker for good and waits until its process is gone. */
+  async dispose(): Promise<void> {
+    this.retire("was stopped");
+    await this.exited;
+  }
+
+  /**
+   * Stops the process and fails the operation in flight, whose effect is unknown. A worker that stalled, ended
+   * or answered out of order is never used again, since a later reply could not be matched to its request.
+   */
+  private retire(reason: string): void {
+    if (this.retired) return;
+    this.retired = true;
+    this.child.kill("SIGKILL");
+    this.setReferenced(false);
+    const pending = this.inFlight;
+    this.inFlight = undefined;
+    if (pending !== undefined) {
+      clearTimeout(pending.timer);
+      pending.reject(new FilesystemOperationInterrupted(`The filesystem worker ${reason}, so whether the operation took effect is unknown.`));
     }
   }
 
   private onData(chunk: string): void {
     this.buffer += chunk;
     let newlineIndex = this.buffer.indexOf("\n");
-    while (newlineIndex !== -1) {
+    while (newlineIndex !== -1 && !this.retired) {
       const line = this.buffer.slice(0, newlineIndex);
       this.buffer = this.buffer.slice(newlineIndex + 1);
       newlineIndex = this.buffer.indexOf("\n");
-      if (line.trim() === "") continue;
-      const pending = this.queue.shift();
-      if (this.queue.length === 0) this.setReferenced(false);
-      if (pending === undefined) continue;
+      const pending = this.inFlight;
+      let parsed: WorkerResponse | undefined;
       try {
-        const parsed = JSON.parse(line) as WorkerResponse;
-        if (parsed.id !== pending.id) {
-          pending.reject(new Error(`Confined filesystem worker response id mismatch: expected ${pending.id}, got ${parsed.id}.`));
-        } else {
-          pending.resolve(parsed);
-        }
-      } catch (error) {
-        pending.reject(error instanceof Error ? error : new Error(String(error)));
+        parsed = JSON.parse(line) as WorkerResponse;
+      } catch {
+        parsed = undefined;
       }
+      if (pending === undefined || typeof parsed !== "object" || parsed === null || parsed.id !== pending.id || typeof parsed.status !== "string") {
+        this.retire("sent a reply that matches no request");
+        return;
+      }
+      this.inFlight = undefined;
+      clearTimeout(pending.timer);
+      this.setReferenced(false);
+      pending.resolve(parsed);
     }
   }
 
@@ -610,33 +908,138 @@ class ConfinedFsWorker {
   }
 }
 
-let activeWorker: ConfinedFsWorker | undefined;
-let exitHookRegistered = false;
+/** A bounded queue of operations served by one worker at a time; a stopped worker is replaced for the next operation. */
+class WorkerLane {
+  private readonly queue: QueuedOperation[] = [];
+  private worker: ConfinedFsWorker | undefined;
+  private isServing = false;
+  private readonly timeoutMs: () => number;
 
-function getWorker(pythonBin: string): ConfinedFsWorker {
-  if (activeWorker !== undefined && activeWorker.pythonBin === pythonBin && activeWorker.isAlive()) {
-    return activeWorker;
+  constructor(timeoutMs: () => number) {
+    this.timeoutMs = timeoutMs;
   }
-  activeWorker?.dispose();
-  activeWorker = new ConfinedFsWorker(pythonBin);
-  if (!exitHookRegistered) {
-    exitHookRegistered = true;
-    process.once("exit", () => {
-      activeWorker?.dispose();
-      activeWorker = undefined;
+
+  request(payload: Record<string, unknown>): Promise<WorkerResponse> {
+    if (this.queue.length >= limits.maxQueuedOperations) {
+      return Promise.reject(new FilesystemWorkerBusy(`${this.queue.length} filesystem operations are waiting already, so "${String(payload.op)}" was not started.`));
+    }
+    return new Promise<WorkerResponse>((resolve, reject) => {
+      this.queue.push({ payload, resolve, reject });
+      void this.serve();
     });
   }
-  return activeWorker;
+
+  /** Fails every waiting operation (none of them started) and the one in flight, and stops the worker. */
+  async dispose(): Promise<void> {
+    const waiting = this.queue.splice(0);
+    for (const operation of waiting) operation.reject(new FilesystemWorkerBusy("The filesystem worker was stopped before the operation started."));
+    const worker = this.worker;
+    this.worker = undefined;
+    await worker?.dispose();
+  }
+
+  private async serve(): Promise<void> {
+    if (this.isServing) return;
+    this.isServing = true;
+    try {
+      for (let operation = this.queue.shift(); operation !== undefined; operation = this.queue.shift()) {
+        try {
+          const program = await requireWorkerPython();
+          if (this.worker === undefined || !this.worker.isUsable() || this.worker.program !== program) {
+            const previous = this.worker;
+            this.worker = new ConfinedFsWorker(program);
+            void previous?.dispose();
+          }
+          operation.resolve(await this.worker.run(operation.payload, this.timeoutMs()));
+        } catch (error) {
+          operation.reject(error instanceof Error ? error : new Error(String(error)));
+        }
+      }
+    } finally {
+      this.isServing = false;
+    }
+  }
 }
 
-export function disposeConfinedFsWorker(): void {
-  activeWorker?.dispose();
-  activeWorker = undefined;
+const lanes = {
+  operations: new WorkerLane(() => limits.operationTimeoutMs),
+  longOperations: new WorkerLane(() => limits.longOperationTimeoutMs),
+};
+process.once("exit", () => {
+  void lanes.operations.dispose();
+  void lanes.longOperations.dispose();
+});
+
+/** Stops the workers, failing the operations that wait or are going on; a later operation starts a new worker. */
+export async function disposeFilesystemWorker(): Promise<void> {
+  resolution?.abort.abort();
+  await Promise.all([lanes.operations.dispose(), lanes.longOperations.dispose()]);
 }
 
-export async function runConfinedFsOp(
-  pythonBin: string,
+export async function runConfinedFsOp(payload: Record<string, unknown>): Promise<WorkerResponse> {
+  return (LONG_OPERATIONS.has(String(payload.op)) ? lanes.longOperations : lanes.operations).request(payload);
+}
+
+/**
+ * Runs `command` with the app's empty environment, at `/`, feeding it `input`; a process that has not ended by the
+ * deadline is killed, and the operation fails with FilesystemOperationInterrupted, since its effect is unknown.
+ */
+export async function runIsolatedProcess(
+  command: string,
+  args: readonly string[],
+  options: { input?: string; isLong: boolean },
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  const timeoutMs = options.isLong ? limits.longOperationTimeoutMs : limits.operationTimeoutMs;
+  const child = spawn(command, args, { ...WORKER_PYTHON_SPAWN_OPTIONS, stdio: ["pipe", "pipe", "pipe"] });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk));
+  child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk));
+  child.stdin.on("error", () => {});
+  child.stdin.end(options.input ?? "");
+  let isTimedOut = false;
+  const timer = setTimeout(() => {
+    isTimedOut = true;
+    child.kill("SIGKILL");
+  }, timeoutMs);
+  try {
+    const code = await new Promise<number | null>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", (exitCode) => resolve(exitCode));
+    });
+    if (isTimedOut) {
+      throw new FilesystemOperationInterrupted(`"${path.basename(command)}" did not end within ${timeoutMs} ms and was stopped, so whether the operation took effect is unknown.`);
+    }
+    return { code, stdout, stderr };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Runs one operation in a worker of its own, started by the command that `wrap` makes of the worker's Python and
+ * arguments, such as the same Python inside an OS sandbox.
+ */
+export async function runWrappedConfinedFsOp(
   payload: Record<string, unknown>,
+  wrap: (program: string, args: string[]) => { command: string; args: string[] },
 ): Promise<WorkerResponse> {
-  return getWorker(pythonBin).request(payload);
+  const program = await requireWorkerPython();
+  const command = wrap(program, [...WORKER_PYTHON_FLAGS, "-u", "-c", CONFINED_FS_WORKER_SCRIPT]);
+  const result = await runIsolatedProcess(command.command, command.args, {
+    input: JSON.stringify({ ...payload, id: 1 }) + "\n",
+    isLong: LONG_OPERATIONS.has(String(payload.op)),
+  });
+  let reply: WorkerResponse | undefined;
+  try {
+    reply = JSON.parse(result.stdout.split("\n", 1)[0]!) as WorkerResponse;
+  } catch {
+    reply = undefined;
+  }
+  if (result.code !== 0 || typeof reply !== "object" || reply === null || reply.id !== 1 || typeof reply.status !== "string") {
+    throw new FilesystemOperationInterrupted(
+      `The filesystem operation "${String(payload.op)}" ended without an answer (exit code ${String(result.code)}: ${result.stderr.trim() || "no message"}), so whether it took effect is unknown.`,
+    );
+  }
+  return reply;
 }

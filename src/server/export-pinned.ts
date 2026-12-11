@@ -24,7 +24,9 @@ import { readCardRecordFields, type CardRecordFields } from "../shared/card-reco
 import {
   BOARD_FILE,
   CARDS_FOLDER,
+  copyConfinedFileToPath,
   isValidCardId,
+  listConfinedDirectoryEntries,
   readAcceptedMemorySnapshot,
   readConfinedFileResult,
   SOURCES_FOLDER,
@@ -505,9 +507,9 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
     const figuresDir = path.join(stagingDir, "figures");
     await Promise.all([mkdir(sourcesDir), mkdir(scriptsDir), mkdir(figuresDir)]);
 
-    // Copy only source files referenced by pinned cards, using O_NOFOLLOW | O_NONBLOCK and nlink === 1.
+    // Copy only source files referenced by pinned cards, refusing links, hard links and non-regular files.
     for (const sourceName of exportedSources) {
-      await copyConfinedBoardFile(boardFolder, `${SOURCES_FOLDER}/${sourceName}`, path.join(sourcesDir, sourceName));
+      await copyBoardSource(boardFolder, sourceName, path.join(sourcesDir, sourceName));
     }
 
     // Write extracted figures.
@@ -962,20 +964,15 @@ async function readConfinedTextFile(
 async function indexConfinedSources(
   boardFolder: string,
 ): Promise<{ exact: Map<string, { diskName: string; isSymlink: boolean; isFile: boolean }>; byNfc: Map<string, string> }> {
-  const verifiedDir = await verifyConfinedPath(boardFolder, SOURCES_FOLDER);
-  if (verifiedDir === undefined) {
+  const entries = await listConfinedDirectoryEntries(boardFolder, [SOURCES_FOLDER]);
+  if (entries === undefined) {
     throw new InvalidExportRequest(`Board folder is missing a real "${SOURCES_FOLDER}" directory.`);
   }
   const exact = new Map<string, { diskName: string; isSymlink: boolean; isFile: boolean }>();
   const byNfc = new Map<string, string>();
-  for (const entry of await readdir(verifiedDir, { withFileTypes: true })) {
-    const entryPath = path.join(verifiedDir, entry.name);
-    const stats = await lstat(entryPath).catch(() => undefined);
-    if (stats === undefined) continue;
-    exact.set(entry.name, { diskName: entry.name, isSymlink: stats.isSymbolicLink(), isFile: stats.isFile() });
-    if (!stats.isSymbolicLink() && stats.isFile()) {
-      byNfc.set(entry.name.normalize("NFC"), entry.name);
-    }
+  for (const entry of entries) {
+    exact.set(entry.name, { diskName: entry.name, isSymlink: entry.kind === "symlink", isFile: entry.kind === "file" });
+    if (entry.kind === "file") byNfc.set(entry.name.normalize("NFC"), entry.name);
   }
   return { exact, byNfc };
 }
@@ -1013,41 +1010,14 @@ async function resolveReferencedSource(
   return diskName;
 }
 
-async function copyConfinedBoardFile(boardFolder: string, relativePath: string, destinationPath: string): Promise<void> {
-  const verified = await verifyConfinedPath(boardFolder, relativePath, [SOURCES_FOLDER]);
-  if (verified === undefined) {
-    throw new InvalidExportRequest(`Refused to copy "${relativePath}": file is missing, symlinked, or outside the board folder.`);
-  }
-  let srcHandle: Awaited<ReturnType<typeof open>> | undefined;
-  let dstHandle: Awaited<ReturnType<typeof open>> | undefined;
-  try {
-    srcHandle = await open(verified, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const stats = await srcHandle.stat();
-    if (!stats.isFile()) {
-      throw new InvalidExportRequest(`Refused to copy "${relativePath}": not a regular file.`);
-    }
-    if (stats.nlink !== 1) {
-      throw new InvalidExportRequest(`Refused to copy "${relativePath}": hard-linked files are not allowed.`);
-    }
-    dstHandle = await open(destinationPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o644);
-    const buffer = Buffer.allocUnsafe(64 * 1024);
-    let offset = 0;
-    while (true) {
-      const { bytesRead } = await srcHandle.read(buffer, 0, buffer.length, offset);
-      if (bytesRead === 0) break;
-      await dstHandle.write(buffer, 0, bytesRead);
-      offset += bytesRead;
-    }
-  } catch (error) {
-    if (error instanceof InvalidExportRequest) throw error;
-    if (hasErrorCode(error, "ELOOP", "ENOENT", "ENOTDIR", "EISDIR", "ENXIO", "EAGAIN")) {
-      throw new InvalidExportRequest(`Refused to copy "${relativePath}": file is missing, symlinked, or not a regular file.`);
-    }
-    throw error;
-  } finally {
-    await srcHandle?.close().catch(() => {});
-    await dstHandle?.close().catch(() => {});
-  }
+/** Copies a source into the export through the descriptor of the board's verified sources folder, never by its pathname. */
+async function copyBoardSource(boardFolder: string, sourceName: string, destinationPath: string): Promise<void> {
+  const relativePath = `${SOURCES_FOLDER}/${sourceName}`;
+  const status = await copyConfinedFileToPath(boardFolder, [SOURCES_FOLDER, sourceName], destinationPath, Number.MAX_SAFE_INTEGER, 0o644);
+  if (status === "ok") return;
+  if (status === "hardlink") throw new InvalidExportRequest(`Refused to copy "${relativePath}": hard-linked files are not allowed.`);
+  if (status === "not_regular") throw new InvalidExportRequest(`Refused to copy "${relativePath}": not a regular file.`);
+  throw new InvalidExportRequest(`Refused to copy "${relativePath}": file is missing, symlinked, or outside the board folder.`);
 }
 
 async function writeExclusiveFile(filePath: string, content: string | Buffer, mode = 0o644): Promise<void> {

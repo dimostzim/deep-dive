@@ -1,14 +1,12 @@
 // The board folder format. A board is one folder; everything the app knows about a board is read
 // from that folder, so a board survives a restart and can be copied without the app.
 
-import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { constants, createReadStream, existsSync } from "node:fs";
-import { chmod, copyFile, link, lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { constants, createReadStream } from "node:fs";
+import { copyFile, lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import { promisify } from "node:util";
 import { registerVerifiedRunLog } from "../agent-programs/warm-session.ts";
 import {
   CARD_WIDTHS,
@@ -36,10 +34,17 @@ import {
 import { findSourcePage, isPdfFileName, parseHttpUrl, readCardRecordFields } from "../shared/card-record.ts";
 import { findDroppedFindings, formatMemoryLine, markUserEdit, MEMORY_FILE_KINDS, MEMORY_FILE_NAMES, parseMemoryFile, type MemoryFileKind } from "../shared/board-memory.ts";
 import { describeUninspectedHtml, findCardProblem, inspectCardHtml, type CardContext, type CardHtmlCheck } from "./card-checker.ts";
-import { runConfinedFsOp, type ConfinedDirectoryEntry, type ConfinedReadResult } from "./confined-fs.ts";
+import {
+  requireWorkerPython,
+  runConfinedFsOp,
+  runIsolatedProcess,
+  runWrappedConfinedFsOp,
+  WORKER_PYTHON_FLAGS,
+  type ConfinedDirectoryEntry,
+  type ConfinedReadResult,
+} from "./confined-fs.ts";
 import type { UserStatementCounts } from "./memory-check.ts";
-import { findSystemCommand } from "./platform.ts";
-import { buildSandboxedCommand, validateAnalysisPackages } from "./python-environment.ts";
+import { buildSandboxedCommand, SandboxUnavailableError, validateAnalysisPackages } from "./python-environment.ts";
 import {
   makeStartUpQuestionCards,
   nameStartUpQuestionCard,
@@ -48,7 +53,6 @@ import {
 } from "./start-up-questions.ts";
 import { prepareUserCard } from "./user-card.ts";
 
-const execFileAsync = promisify(execFile);
 
 export const BOARD_FILE = "board.json";
 export const SOURCES_FOLDER = "sources";
@@ -2784,118 +2788,7 @@ async function putIntoSources(copyPath: string, sourcesFolder: string, fileName:
   if (realBoard === undefined || path.join(realBoard, SOURCES_FOLDER) !== sourcesFolder) {
     throw new NotARealFolder(`"${sourcesFolder}" changed while adding sources.`);
   }
-  const pythonBin = await findTrustedSystemPython();
-  if (pythonBin !== undefined) {
-    return await placeFileIntoSourcesDirFd(
-      pythonBin,
-      realBoard,
-      copyPath,
-      fileName,
-      initialStats.dev,
-      initialStats.ino,
-      isPrivateStaging,
-    );
-  }
-  // Fallback when no working system python3 is present on host.
-  for (let copy = 1; ; copy++) {
-    const targetName = makeSourceName(fileName, copy);
-    const beforeStats = await lstat(sourcesFolder).catch(() => undefined);
-    if (
-      beforeStats === undefined ||
-      beforeStats.isSymbolicLink() ||
-      !beforeStats.isDirectory() ||
-      beforeStats.dev !== initialStats.dev ||
-      beforeStats.ino !== initialStats.ino ||
-      (await resolveRealDirectory(sourcesFolder)) !== sourcesFolder
-    ) {
-      throw new NotARealFolder(`"${sourcesFolder}" changed while adding sources.`);
-    }
-    const targetPath = path.join(sourcesFolder, targetName);
-    try {
-      await placeFile(copyPath, targetPath, isPrivateStaging);
-      const afterStats = await lstat(sourcesFolder).catch(() => undefined);
-      if (
-        afterStats === undefined ||
-        afterStats.isSymbolicLink() ||
-        !afterStats.isDirectory() ||
-        afterStats.dev !== initialStats.dev ||
-        afterStats.ino !== initialStats.ino ||
-        (await resolveRealDirectory(sourcesFolder)) !== sourcesFolder
-      ) {
-        throw new NotARealFolder(`"${sourcesFolder}" changed while adding sources.`);
-      }
-      return targetName;
-    } catch (error) {
-      if (!hasErrorCode(error, "EEXIST")) throw error;
-    }
-  }
-}
-
-const PYTHON_PROBE_TIMEOUT_MS = 2_000;
-let cachedTrustedSystemPython: Promise<string | undefined> | undefined;
-let trustedSystemPythonOverride: Promise<string | undefined> | undefined;
-
-/**
- * Probes candidate `python3` binaries in order and returns the first that actually executes `-c ""` with
- * exit code 0 within `timeoutMs`. On macOS, verifies `xcode-select -p` before executing `/usr/bin/python3`
- * so a clean Mac without Xcode Command Line Tools never triggers the CLT stub or install dialog.
- */
-export async function probeWorkingPython(
-  candidates: readonly string[],
-  options: { timeoutMs?: number; skipDarwinStubCheck?: boolean } = {},
-): Promise<string | undefined> {
-  const timeoutMs = options.timeoutMs ?? PYTHON_PROBE_TIMEOUT_MS;
-  let darwinCltReady: boolean | undefined;
-  for (const candidate of new Set(candidates)) {
-    if (!existsSync(candidate)) continue;
-    if (!options.skipDarwinStubCheck && process.platform === "darwin" && candidate === "/usr/bin/python3") {
-      darwinCltReady ??= await execFileAsync("/usr/bin/xcode-select", ["-p"], {
-        timeout: timeoutMs,
-        maxBuffer: 16 * 1024,
-      })
-        .then(() => true)
-        .catch(() => false);
-      if (!darwinCltReady) continue;
-    }
-    const works = await execFileAsync(candidate, ["-c", ""], {
-      timeout: timeoutMs,
-      maxBuffer: 16 * 1024,
-    })
-      .then(() => true)
-      .catch(() => false);
-    if (works) return candidate;
-  }
-  return undefined;
-}
-
-/** Runs `fn` with a custom `python3` candidate list for testing the stub-probe and Node.js fs fallback paths. */
-export async function withTrustedSystemPythonCandidatesForTest<T>(
-  candidates: readonly string[],
-  fn: () => Promise<T>,
-  options: { timeoutMs?: number; skipDarwinStubCheck?: boolean } = {},
-): Promise<T> {
-  const previous = trustedSystemPythonOverride;
-  trustedSystemPythonOverride = probeWorkingPython(candidates, { skipDarwinStubCheck: true, ...options });
-  try {
-    return await fn();
-  } finally {
-    trustedSystemPythonOverride = previous;
-  }
-}
-
-function defaultTrustedPythonCandidates(): string[] {
-  const fixed =
-    process.platform === "darwin"
-      ? ["/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"]
-      : ["/usr/bin/python3", "/usr/local/bin/python3"];
-  const fromPath = findSystemCommand("python3", []);
-  return fromPath === undefined ? fixed : [...fixed, fromPath];
-}
-
-function findTrustedSystemPython(): Promise<string | undefined> {
-  if (trustedSystemPythonOverride !== undefined) return trustedSystemPythonOverride;
-  cachedTrustedSystemPython ??= probeWorkingPython(defaultTrustedPythonCandidates());
-  return cachedTrustedSystemPython;
+  return await placeFileIntoSourcesDirFd(realBoard, copyPath, fileName, initialStats.dev, initialStats.ino, isPrivateStaging);
 }
 
 const DIR_FD_PLACE_SOURCE_SCRIPT = `
@@ -2984,7 +2877,6 @@ finally:
 `;
 
 async function placeFileIntoSourcesDirFd(
-  pythonBin: string,
   realBoard: string,
   copyPath: string,
   fileName: string,
@@ -2992,69 +2884,26 @@ async function placeFileIntoSourcesDirFd(
   expectedIno: number,
   isPrivateStaging: boolean,
 ): Promise<string> {
-  try {
-    const { stdout } = await execFileAsync(
-      pythonBin,
-      [
-        "-c",
-        DIR_FD_PLACE_SOURCE_SCRIPT,
-        realBoard,
-        copyPath,
-        fileName,
-        String(expectedDev),
-        String(expectedIno),
-        isPrivateStaging && process.env.DEEP_DIVE_DISABLE_SOURCE_HARDLINK !== "1" ? "1" : "0",
-      ],
-      { maxBuffer: 64 * 1024 },
-    );
-    return stdout;
-  } catch (error) {
-    const err = error as { code?: unknown; stderr?: unknown };
-    if (err.code === 42 || String(err.stderr ?? "").includes("CONFINEMENT_CHANGED")) {
-      throw new NotARealFolder(`"${path.join(realBoard, SOURCES_FOLDER)}" changed while adding sources.`);
-    }
-    throw error;
+  const result = await runIsolatedProcess(
+    await requireWorkerPython(),
+    [
+      ...WORKER_PYTHON_FLAGS,
+      "-c",
+      DIR_FD_PLACE_SOURCE_SCRIPT,
+      realBoard,
+      copyPath,
+      fileName,
+      String(expectedDev),
+      String(expectedIno),
+      isPrivateStaging && process.env.DEEP_DIVE_DISABLE_SOURCE_HARDLINK !== "1" ? "1" : "0",
+    ],
+    { isLong: true },
+  );
+  if (result.code === 0) return result.stdout;
+  if (result.code === 42 || result.stderr.includes("CONFINEMENT_CHANGED")) {
+    throw new NotARealFolder(`"${path.join(realBoard, SOURCES_FOLDER)}" changed while adding sources.`);
   }
-}
-
-/**
- * Places a staged file at `newPath` without ever overwriting an existing file or following a symlink.
- * Uses `link()` only when `filePath` lives in an app-private staging folder; otherwise (or across volumes
- * / filesystems without hard links) copies bytes through an exclusive `O_CREAT | O_EXCL | O_NOFOLLOW` handle.
- */
-async function placeFile(filePath: string, newPath: string, isPrivateStaging: boolean): Promise<void> {
-  if (isPrivateStaging && process.env.DEEP_DIVE_DISABLE_SOURCE_HARDLINK !== "1") {
-    try {
-      await link(filePath, newPath);
-      return;
-    } catch (error) {
-      if (!hasErrorCode(error, "EXDEV", "ENOTSUP", "EOPNOTSUPP", "EPERM", "EACCES", "EMLINK")) throw error;
-    }
-  }
-  let srcHandle: Awaited<ReturnType<typeof open>> | undefined;
-  let dstHandle: Awaited<ReturnType<typeof open>> | undefined;
-  let created = false;
-  try {
-    srcHandle = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
-    const srcStats = await srcHandle.stat();
-    if (!srcStats.isFile()) throw new NotARealFolder(`"${filePath}" is not a regular file.`);
-    dstHandle = await open(newPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o644);
-    created = true;
-    const buffer = Buffer.allocUnsafe(64 * 1024);
-    for (;;) {
-      const { bytesRead } = await srcHandle.read(buffer, 0, buffer.length, null);
-      if (bytesRead === 0) break;
-      await dstHandle.write(buffer, 0, bytesRead);
-    }
-  } catch (error) {
-    await dstHandle?.close().catch(() => {});
-    dstHandle = undefined;
-    if (created) await unlink(newPath).catch(() => {});
-    throw error;
-  } finally {
-    await srcHandle?.close().catch(() => {});
-    await dstHandle?.close().catch(() => {});
-  }
+  throw new Error(`Adding "${fileName}" to the sources failed: ${result.stderr.trim() || `exit code ${String(result.code)}`}`);
 }
 
 /**
@@ -4364,25 +4213,6 @@ function applyInteractionToDerivedState(
   };
 }
 
-async function needsLeadingNewline(rootFolder: string, fileName: string): Promise<boolean> {
-  const realRoot = await resolveRealDirectory(rootFolder);
-  if (realRoot === undefined) return false;
-  const targetPath = path.join(realRoot, fileName);
-  let handle: Awaited<ReturnType<typeof open>> | undefined;
-  try {
-    handle = await open(targetPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const stats = await handle.stat();
-    if (!stats.isFile() || stats.nlink !== 1 || stats.size === 0) return false;
-    const buf = Buffer.allocUnsafe(1);
-    const { bytesRead } = await handle.read(buf, 0, 1, stats.size - 1);
-    return bytesRead === 1 && buf[0] !== 0x0a;
-  } catch {
-    return false;
-  } finally {
-    await handle?.close().catch(() => {});
-  }
-}
-
 async function appendInteractionAndState(
   boardFolder: string,
   interaction:
@@ -4468,7 +4298,7 @@ export type { ConfinedDirectoryEntry, ConfinedReadResult };
 /**
  * Reads a confined regular file inside `rootFolder` anchored to a root directory descriptor (opening each
  * ancestor directory relative to its verified parent with O_DIRECTORY | O_NOFOLLOW) so a concurrent ancestor
- * swap can never redirect the read outside `rootFolder`. Falls back to Node.js fs only when no system python3 exists.
+ * swap can never redirect the read outside `rootFolder`.
  */
 export async function readConfinedFileResult(
   rootFolder: string,
@@ -4478,61 +4308,19 @@ export async function readConfinedFileResult(
   if (segments.length === 0 || !segments.every(isSafePathSegment)) return { status: "confinement" };
   const realRoot = await resolveRealDirectory(rootFolder);
   if (realRoot === undefined) return { status: "confinement" };
-  const pythonBin = await findTrustedSystemPython();
-  if (pythonBin !== undefined) {
-    const res = await runConfinedFsOp(pythonBin, {
-      op: "read_file",
-      root: realRoot,
-      segments,
-      maxBytes,
-    });
-    if (res.status === "ok" && typeof res.dataBase64 === "string") {
-      return { status: "ok", data: Buffer.from(res.dataBase64, "base64") };
-    }
-    if (res.status === "missing" || res.status === "not_regular" || res.status === "hardlink" || res.status === "too_large" || res.status === "confinement") {
-      return { status: res.status };
-    }
-    throw new Error(res.message ?? `Confined read failed for "${segments.join("/")}".`);
+  const res = await runConfinedFsOp({
+    op: "read_file",
+    root: realRoot,
+    segments,
+    maxBytes,
+  });
+  if (res.status === "ok" && typeof res.dataBase64 === "string") {
+    return { status: "ok", data: Buffer.from(res.dataBase64, "base64") };
   }
-  let current = realRoot;
-  for (let index = 0; index < segments.length - 1; index++) {
-    const next = path.join(current, segments[index]!);
-    const stats = await lstat(next).catch(() => undefined);
-    if (stats === undefined) return { status: "missing" };
-    if (stats.isSymbolicLink() || !stats.isDirectory()) return { status: "not_regular" };
-    const resolved = await realpath(next).catch(() => undefined);
-    if (resolved !== next) return { status: "confinement" };
-    current = resolved;
+  if (res.status === "missing" || res.status === "not_regular" || res.status === "hardlink" || res.status === "too_large" || res.status === "confinement") {
+    return { status: res.status };
   }
-  const targetPath = path.join(current, segments.at(-1)!);
-  let handle: Awaited<ReturnType<typeof open>> | undefined;
-  try {
-    handle = await open(targetPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const stats = await handle.stat();
-    if (!stats.isFile()) return { status: "not_regular" };
-    if (stats.nlink !== 1) return { status: "hardlink" };
-    if (stats.size > maxBytes) return { status: "too_large" };
-    const chunks: Buffer[] = [];
-    let totalBytes = 0;
-    const chunkSize = Math.min(64 * 1024, Math.max(4096, stats.size + 1));
-    for (;;) {
-      const buffer = Buffer.allocUnsafe(chunkSize);
-      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
-      if (bytesRead === 0) break;
-      totalBytes += bytesRead;
-      if (totalBytes > maxBytes) return { status: "too_large" };
-      chunks.push(bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead));
-    }
-    return { status: "ok", data: Buffer.concat(chunks, totalBytes) };
-  } catch (error) {
-    if (isMissingFileError(error)) return { status: "missing" };
-    if (hasErrorCode(error, "ELOOP", "EISDIR", "ENOTDIR", "ENXIO", "EAGAIN", "EACCES", "EPERM")) {
-      return { status: "not_regular" };
-    }
-    throw error;
-  } finally {
-    await handle?.close().catch(() => {});
-  }
+  throw new Error(res.message ?? `Confined read failed for "${segments.join("/")}".`);
 }
 
 /**
@@ -4589,36 +4377,16 @@ export async function ensureConfinedFolder(rootFolder: string, segments: readonl
     throw new NotARealFolder(`"${segments.find((segment) => !isSafePathSegment(segment))}" is not a valid folder name.`);
   }
   const realRoot = await requireRealDirectory(rootFolder);
-  const pythonBin = await findTrustedSystemPython();
-  if (pythonBin !== undefined) {
-    const res = await runConfinedFsOp(pythonBin, {
-      op: "ensure_dir",
-      root: realRoot,
-      segments,
-    });
-    if (res.status === "ok" && typeof res.path === "string") return res.path;
-    if (res.status === "not_dir" || res.status === "confinement") {
-      throw new NotARealFolder(`"${path.join(realRoot, ...segments)}" is not a real folder, so it is not used.`);
-    }
-    throw new Error(res.message ?? `Could not create confined folder "${segments.join("/")}".`);
+  const res = await runConfinedFsOp({
+    op: "ensure_dir",
+    root: realRoot,
+    segments,
+  });
+  if (res.status === "ok" && typeof res.path === "string") return res.path;
+  if (res.status === "not_dir" || res.status === "confinement") {
+    throw new NotARealFolder(`"${path.join(realRoot, ...segments)}" is not a real folder, so it is not used.`);
   }
-  let current = realRoot;
-  for (const segment of segments) {
-    const next = path.join(current, segment);
-    await mkdir(next).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "EEXIST") throw error;
-    });
-    const stats = await lstat(next);
-    if (stats.isSymbolicLink() || !stats.isDirectory()) {
-      throw new NotARealFolder(`"${next}" is not a real folder, so it is not used.`);
-    }
-    const resolved = await realpath(next);
-    if (resolved !== next) {
-      throw new NotARealFolder(`"${next}" resolves outside "${current}", so it is not used.`);
-    }
-    current = resolved;
-  }
-  return current;
+  throw new Error(res.message ?? `Could not create confined folder "${segments.join("/")}".`);
 }
 
 /** Stats a confined path anchored to a root directory descriptor; returns undefined when missing, symlinked, or outside confinement. */
@@ -4629,40 +4397,21 @@ export async function statConfinedPath(
   if (segments.length === 0 || !segments.every(isSafePathSegment)) return undefined;
   const realRoot = await resolveRealDirectory(rootFolder);
   if (realRoot === undefined) return undefined;
-  const pythonBin = await findTrustedSystemPython();
-  if (pythonBin !== undefined) {
-    const res = await runConfinedFsOp(pythonBin, {
-      op: "stat_confined",
-      root: realRoot,
-      segments,
-    });
-    if (
-      res.status === "ok" &&
-      (res.kind === "file" || res.kind === "dir" || res.kind === "other") &&
-      typeof res.size === "number" &&
-      typeof res.nlink === "number" &&
-      typeof res.path === "string" &&
-      typeof res.dev === "string" &&
-      typeof res.ino === "string"
-    ) {
-      return { kind: res.kind, size: res.size, nlink: res.nlink, stamp: res.stamp ?? null, path: res.path, dev: res.dev, ino: res.ino };
-    }
-    return undefined;
-  }
-  let current = realRoot;
-  for (let index = 0; index < segments.length; index++) {
-    const next = path.join(current, segments[index]!);
-    const stats = await lstat(next).catch(() => undefined);
-    if (stats === undefined || stats.isSymbolicLink()) return undefined;
-    if (index < segments.length - 1 && !stats.isDirectory()) return undefined;
-    const resolved = await realpath(next).catch(() => undefined);
-    if (resolved !== next) return undefined;
-    current = resolved;
-    if (index === segments.length - 1) {
-      const kind = stats.isDirectory() ? "dir" : stats.isFile() ? "file" : "other";
-      const stamp = kind === "file" ? `${stats.size} ${stats.mtimeMs} ${stats.ctimeMs} ${stats.ino}` : null;
-      return { kind, size: stats.size, nlink: stats.nlink, stamp, path: current, dev: String(stats.dev), ino: String(stats.ino) };
-    }
+  const res = await runConfinedFsOp({
+    op: "stat_confined",
+    root: realRoot,
+    segments,
+  });
+  if (
+    res.status === "ok" &&
+    (res.kind === "file" || res.kind === "dir" || res.kind === "other") &&
+    typeof res.size === "number" &&
+    typeof res.nlink === "number" &&
+    typeof res.path === "string" &&
+    typeof res.dev === "string" &&
+    typeof res.ino === "string"
+  ) {
+    return { kind: res.kind, size: res.size, nlink: res.nlink, stamp: res.stamp ?? null, path: res.path, dev: res.dev, ino: res.ino };
   }
   return undefined;
 }
@@ -4699,214 +4448,51 @@ export async function writeConfinedFile(
   }
   const realRoot = await requireRealDirectory(rootFolder);
   const tmpName = `${fileName}.${process.pid}.${randomBytes(6).toString("hex")}${APP_TEMPORARY_EXTENSION}`;
-  const pythonBin = await findTrustedSystemPython();
-  if (pythonBin !== undefined) {
-    const res = await runConfinedFsOp(pythonBin, {
-      op: "write_file",
-      root: realRoot,
-      folderSegments,
-      fileName,
-      tmpName,
-      dataBase64: Buffer.from(text, "utf8").toString("base64"),
-      mode,
-    });
-    if (res.status === "ok" && typeof res.path === "string") return res.path;
-    if (res.status === "not_dir" || res.status === "confinement") {
-      throw new NotARealFolder(`"${path.join(realRoot, ...folderSegments, fileName)}" is not a valid confined target: ${res.message ?? res.status}`);
-    }
-    throw new Error(res.message ?? `Could not write confined file "${fileName}".`);
+  const res = await runConfinedFsOp({
+    op: "write_file",
+    root: realRoot,
+    folderSegments,
+    fileName,
+    tmpName,
+    dataBase64: Buffer.from(text, "utf8").toString("base64"),
+    mode,
+  });
+  if (res.status === "ok" && typeof res.path === "string") return res.path;
+  if (res.status === "not_dir" || res.status === "confinement") {
+    throw new NotARealFolder(`"${path.join(realRoot, ...folderSegments, fileName)}" is not a valid confined target: ${res.message ?? res.status}`);
   }
-  const dir = await ensureConfinedFolder(realRoot, folderSegments);
-  const tmpPath = path.join(dir, tmpName);
-  const targetPath = path.join(dir, fileName);
-  let handle: Awaited<ReturnType<typeof open>> | undefined;
-  try {
-    handle = await open(tmpPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, mode);
-    if ((await realpath(dir)) !== dir) throw new NotARealFolder(`"${dir}" changed while writing "${fileName}".`);
-    await handle.writeFile(text, "utf8");
-    await handle.close();
-    handle = undefined;
-    // Re-verify the whole ancestor chain immediately before publishing.
-    const verifiedDir = await ensureConfinedFolder(realRoot, folderSegments);
-    if (verifiedDir !== dir) throw new NotARealFolder(`"${dir}" changed before publishing "${fileName}".`);
-    const existing = await lstat(targetPath).catch(() => undefined);
-    if (existing !== undefined && existing.isDirectory()) {
-      throw new NotARealFolder(`"${targetPath}" is a folder in the place of "${fileName}".`);
-    }
-    await rename(tmpPath, targetPath);
-    return targetPath;
-  } catch (error) {
-    await handle?.close().catch(() => {});
-    await unlink(tmpPath).catch(() => {});
-    throw error;
-  }
-}
-
-const SANDBOXED_DIR_FD_REMOVE_SCRIPT = `
-import errno, fcntl, os, stat, sys
-
-real_root = sys.argv[1]
-mode = sys.argv[2]  # "remove-tree" or "clear-contents"
-segments = sys.argv[3:]
-
-def fd_real_path(fd):
-    if sys.platform == "darwin":
-        return fcntl.fcntl(fd, 50, bytes(1024)).split(b"\\0", 1)[0].decode("utf-8", "surrogateescape")
-    return os.readlink(f"/proc/self/fd/{fd}")
-
-def assert_inside_root(fd, allow_root=False):
-    p = fd_real_path(fd)
-    if p == real_root:
-        if allow_root:
-            return
-        sys.stderr.write("CONFINEMENT_CHANGED\\n")
-        sys.exit(42)
-    if not p.startswith(real_root + os.sep):
-        sys.stderr.write("CONFINEMENT_CHANGED\\n")
-        sys.exit(42)
-
-def clear_dir_fd(dfd):
-    assert_inside_root(dfd, allow_root=False)
-    try:
-        names = os.listdir(dfd)
-    except PermissionError:
-        try:
-            os.fchmod(dfd, 0o700)
-        except OSError:
-            pass
-        names = os.listdir(dfd)
-    for name in names:
-        try:
-            st = os.lstat(name, dir_fd=dfd)
-        except FileNotFoundError:
-            continue
-        if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
-            sub_fd = -1
-            try:
-                try:
-                    sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
-                except PermissionError:
-                    os.chmod(name, 0o700, dir_fd=dfd)
-                    sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
-                clear_dir_fd(sub_fd)
-            except FileNotFoundError:
-                continue
-            except OSError as exc:
-                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                    try:
-                        os.unlink(name, dir_fd=dfd)
-                    except FileNotFoundError:
-                        pass
-                    continue
-                raise
-            finally:
-                if sub_fd >= 0:
-                    os.close(sub_fd)
-            try:
-                os.rmdir(name, dir_fd=dfd)
-            except FileNotFoundError:
-                pass
-        else:
-            try:
-                os.unlink(name, dir_fd=dfd)
-            except FileNotFoundError:
-                pass
-
-if not segments:
-    sys.exit(0)
-
-dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-cur_fd = -1
-try:
-    cur_fd = os.open(real_root, dir_flags)
-    assert_inside_root(cur_fd, allow_root=True)
-    for seg in segments[:-1]:
-        next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
-        os.close(cur_fd)
-        cur_fd = next_fd
-        assert_inside_root(cur_fd, allow_root=False)
-    leaf = segments[-1]
-    try:
-        leaf_st = os.lstat(leaf, dir_fd=cur_fd)
-    except FileNotFoundError:
-        sys.exit(0)
-    if stat.S_ISLNK(leaf_st.st_mode) or not stat.S_ISDIR(leaf_st.st_mode):
-        if mode == "clear-contents":
-            sys.stderr.write("NOT_A_REAL_FOLDER\\n")
-            sys.exit(43)
-        try:
-            os.unlink(leaf, dir_fd=cur_fd)
-        except FileNotFoundError:
-            pass
-        sys.exit(0)
-    target_fd = -1
-    try:
-        try:
-            target_fd = os.open(leaf, dir_flags, dir_fd=cur_fd)
-        except PermissionError:
-            os.chmod(leaf, 0o700, dir_fd=cur_fd)
-            target_fd = os.open(leaf, dir_flags, dir_fd=cur_fd)
-        clear_dir_fd(target_fd)
-    finally:
-        if target_fd >= 0:
-            os.close(target_fd)
-    if mode == "remove-tree":
-        try:
-            os.rmdir(leaf, dir_fd=cur_fd)
-        except FileNotFoundError:
-            pass
-except OSError as exc:
-    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-        sys.stderr.write("CONFINEMENT_CHANGED\\n")
-        sys.exit(42)
-    if exc.errno == errno.ENOENT:
-        sys.exit(0)
-    raise
-finally:
-    if cur_fd >= 0:
-        os.close(cur_fd)
-`;
-
-async function runSandboxedDirFdRemoval(
-  rootFolder: string,
-  folderSegments: readonly string[],
-  mode: "remove-tree" | "clear-contents",
-): Promise<boolean> {
-  const pythonBin = await findTrustedSystemPython();
-  if (pythonBin === undefined) return false;
-  const realRoot = await requireRealDirectory(rootFolder);
-  let cmd;
-  try {
-    cmd = buildSandboxedCommand("write", realRoot, realRoot, pythonBin, [
-      "-c",
-      SANDBOXED_DIR_FD_REMOVE_SCRIPT,
-      realRoot,
-      mode,
-      ...folderSegments,
-    ]);
-  } catch {
-    return false;
-  }
-  try {
-    await execFileAsync(cmd.command, cmd.args, { cwd: realRoot, maxBuffer: 64 * 1024 });
-    return true;
-  } catch (error) {
-    const err = error as { code?: unknown; stderr?: unknown };
-    const stderr = String(err.stderr ?? "");
-    if (err.code === 42 || err.code === 43 || stderr.includes("CONFINEMENT_CHANGED") || stderr.includes("NOT_A_REAL_FOLDER")) {
-      throw new NotARealFolder(
-        `"${path.join(realRoot, ...folderSegments)}" is not a real folder, so it is not used.`,
-      );
-    }
-    throw error;
-  }
+  throw new Error(res.message ?? `Could not write confined file "${fileName}".`);
 }
 
 /**
- * Safely removes a directory tree (or file/symlink) inside `rootFolder` using kernel `dir_fd` operations
- * (`O_DIRECTORY | O_NOFOLLOW` + `unlink`/`rmdir` with `dir_fd`) executed inside the OS write sandbox
- * (macOS Seatbelt / Linux bubblewrap) so a concurrent `renamex_np(RENAME_SWAP)` race can NEVER move or
- * delete any file or directory outside `rootFolder`.
+ * Removes the entry at `segments` (`remove-tree`) or empties that folder (`clear-contents`; no segments: `rootFolder`
+ * itself) by descriptors only, refusing when a folder on the way is a link or lies outside `rootFolder`. The
+ * worker's removal runs inside the OS write sandbox, which lets it write only `rootFolder`; on a machine without
+ * one (Linux without bubblewrap) the same descriptor-confined removal runs in the filesystem worker.
+ */
+async function removeByDescriptor(rootFolder: string, segments: readonly string[], mode: "remove-tree" | "clear-contents"): Promise<void> {
+  const realRoot = await requireRealDirectory(rootFolder);
+  const payload = { op: "remove_entry", root: realRoot, segments, mode };
+  let res;
+  try {
+    res = await runWrappedConfinedFsOp(payload, (python, args) =>
+      // The sandbox reads the interpreter's whole installation, which holds its standard library beside bin/.
+      buildSandboxedCommand("write", realRoot, realRoot, python, args, { pythonsFolder: path.dirname(path.dirname(python)) }),
+    );
+  } catch (error) {
+    if (!(error instanceof SandboxUnavailableError)) throw error;
+    res = await runConfinedFsOp(payload);
+  }
+  if (res.status === "ok") return;
+  if (res.status === "confinement" || res.status === "not_dir") {
+    throw new NotARealFolder(`"${path.join(realRoot, ...segments)}" is not a real folder, so it is not used.`);
+  }
+  throw new Error(res.message ?? `Could not remove "${segments.join("/")}".`);
+}
+
+/**
+ * Removes a directory tree (or a file or link) inside `rootFolder` by descriptors, so a folder on the way swapped
+ * for a link can never make it remove anything outside `rootFolder`. A missing or unconfined entry is left alone.
  */
 export async function removeConfinedTree(
   rootFolder: string,
@@ -4919,43 +4505,22 @@ export async function removeConfinedTree(
   if (rootStats.isSymbolicLink() || !rootStats.isDirectory()) {
     throw new NotARealFolder(`"${rootFolder}" is not a real folder, so it is not used.`);
   }
-  const targetPath = await verifyConfinedPath(rootFolder, folderSegments.join("/"));
-  if (targetPath === undefined) return;
-  const stats = await lstat(targetPath).catch(() => undefined);
-  if (stats === undefined) return;
-  if (await runSandboxedDirFdRemoval(rootFolder, folderSegments, "remove-tree")) {
-    return;
-  }
-  if (stats.isSymbolicLink() || !stats.isDirectory()) {
-    await unlink(targetPath).catch(() => {});
-    return;
-  }
-  await clearDirectoryNoFollow(targetPath);
-  await rmdir(targetPath).catch(() => {});
+  // Only decides whether there is anything to remove; the removal itself checks again by descriptors.
+  if ((await verifyConfinedPath(rootFolder, folderSegments.join("/"))) === undefined) return;
+  await removeByDescriptor(rootFolder, folderSegments, "remove-tree");
 }
 
-/** Safely removes all entries inside a confined folder without ever following symlinks or racing recursive deletes. */
+/** Removes all entries inside a confined folder by descriptors, creating the folder when it is missing. */
 export async function clearConfinedFolder(
   rootFolder: string,
   folderSegments: readonly string[],
   _appDataFolder?: string,
 ): Promise<void> {
-  if (folderSegments.length === 0) {
-    const dir = await ensureConfinedFolder(rootFolder, folderSegments);
-    await clearDirectoryNoFollow(dir);
-    return;
-  }
   if (!folderSegments.every(isSafePathSegment)) {
     throw new NotARealFolder(`"${folderSegments.join("/")}" is not a valid folder name.`);
   }
-  // Ensure parent + target exist as real confined directories first, then clear strictly via sandboxed dir_fd.
   await ensureConfinedFolder(rootFolder, folderSegments);
-  if (await runSandboxedDirFdRemoval(rootFolder, folderSegments, "clear-contents")) {
-    await ensureConfinedFolder(rootFolder, folderSegments);
-    return;
-  }
-  const dir = await ensureConfinedFolder(rootFolder, folderSegments);
-  await clearDirectoryNoFollow(dir);
+  await removeByDescriptor(rootFolder, folderSegments, "clear-contents");
 }
 
 async function resolveInteractionLogPath(boardFolder: string, appDataFolder?: string): Promise<string | undefined> {
@@ -5157,53 +4722,20 @@ async function copyFileAtomicConfined(
   if (!isSafePathSegment(destFileName)) throw new NotARealFolder(`"${destFileName}" is not a valid file name.`);
   const realDestDir = await requireRealDirectory(destDir);
   const tmpName = `${destFileName}.${process.pid}.${randomBytes(6).toString("hex")}.app-tmp`;
-  const pythonBin = await findTrustedSystemPython();
-  if (pythonBin !== undefined) {
-    const res = await runConfinedFsOp(pythonBin, {
-      op: "copy_to_confined",
-      srcPath,
-      destRoot: realDestDir,
-      destSegments: [],
-      fileName: destFileName,
-      tmpName,
-      mode,
-    });
-    if (res.status === "ok") return;
-    if (res.status === "not_regular" || res.status === "not_dir" || res.status === "confinement") {
-      throw new NotARealFolder(res.message ?? `"${srcPath}" could not be copied safely to "${destDir}/${destFileName}".`);
-    }
-    throw new Error(res.message ?? `Could not copy "${srcPath}" to "${destDir}/${destFileName}".`);
+  const res = await runConfinedFsOp({
+    op: "copy_to_confined",
+    srcPath,
+    destRoot: realDestDir,
+    destSegments: [],
+    fileName: destFileName,
+    tmpName,
+    mode,
+  });
+  if (res.status === "ok") return;
+  if (res.status === "not_regular" || res.status === "not_dir" || res.status === "confinement") {
+    throw new NotARealFolder(res.message ?? `"${srcPath}" could not be copied safely to "${destDir}/${destFileName}".`);
   }
-  const tmpPath = path.join(realDestDir, tmpName);
-  let srcHandle: Awaited<ReturnType<typeof open>> | undefined;
-  let dstHandle: Awaited<ReturnType<typeof open>> | undefined;
-  try {
-    srcHandle = await open(srcPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const srcStats = await srcHandle.stat();
-    if (!srcStats.isFile() || srcStats.nlink !== 1) {
-      throw new NotARealFolder(`"${srcPath}" is not a regular single-link file.`);
-    }
-    dstHandle = await open(tmpPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, mode);
-    const chunk = Buffer.allocUnsafe(64 * 1024);
-    for (;;) {
-      const { bytesRead } = await srcHandle.read(chunk, 0, chunk.length, null);
-      if (bytesRead === 0) break;
-      await dstHandle.write(chunk, 0, bytesRead);
-    }
-    await dstHandle.close();
-    dstHandle = undefined;
-    await srcHandle.close();
-    srcHandle = undefined;
-    if ((await resolveRealDirectory(destDir)) !== realDestDir) {
-      throw new NotARealFolder(`"${destDir}" changed while copying "${destFileName}".`);
-    }
-    await rename(tmpPath, path.join(realDestDir, destFileName));
-  } catch (error) {
-    await srcHandle?.close().catch(() => {});
-    await dstHandle?.close().catch(() => {});
-    await unlink(tmpPath).catch(() => {});
-    throw error;
-  }
+  throw new Error(res.message ?? `Could not copy "${srcPath}" to "${destDir}/${destFileName}".`);
 }
 
 /**
@@ -5220,38 +4752,25 @@ export async function copyConfinedFileToPath(
   if (srcSegments.length === 0 || !srcSegments.every(isSafePathSegment)) return "confinement";
   const realRoot = await resolveRealDirectory(srcRoot);
   if (realRoot === undefined) return "confinement";
-  const pythonBin = await findTrustedSystemPython();
-  if (pythonBin !== undefined) {
-    const res = await runConfinedFsOp(pythonBin, {
-      op: "copy_from_confined",
-      srcRoot: realRoot,
-      srcSegments,
-      dstPath,
-      maxBytes,
-      mode,
-    });
-    if (
-      res.status === "ok" ||
-      res.status === "missing" ||
-      res.status === "not_regular" ||
-      res.status === "hardlink" ||
-      res.status === "too_large" ||
-      res.status === "confinement"
-    ) {
-      return res.status;
-    }
-    throw new Error(res.message ?? `Could not copy confined file "${srcSegments.join("/")}".`);
+  const res = await runConfinedFsOp({
+    op: "copy_from_confined",
+    srcRoot: realRoot,
+    srcSegments,
+    dstPath,
+    maxBytes,
+    mode,
+  });
+  if (
+    res.status === "ok" ||
+    res.status === "missing" ||
+    res.status === "not_regular" ||
+    res.status === "hardlink" ||
+    res.status === "too_large" ||
+    res.status === "confinement"
+  ) {
+    return res.status;
   }
-  const read = await readConfinedFileResult(realRoot, srcSegments, maxBytes);
-  if (read.status !== "ok") return read.status;
-  let dstHandle: Awaited<ReturnType<typeof open>> | undefined;
-  try {
-    dstHandle = await open(dstPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, mode);
-    await dstHandle.writeFile(read.data);
-    return "ok";
-  } finally {
-    await dstHandle?.close().catch(() => {});
-  }
+  throw new Error(res.message ?? `Could not copy confined file "${srcSegments.join("/")}".`);
 }
 
 /**
@@ -5265,62 +4784,14 @@ export async function listConfinedDirectoryEntries(
   if (!folderSegments.every(isSafePathSegment)) return undefined;
   const realRoot = await resolveRealDirectory(rootFolder);
   if (realRoot === undefined) return undefined;
-  const pythonBin = await findTrustedSystemPython();
-  if (pythonBin !== undefined) {
-    const res = await runConfinedFsOp(pythonBin, {
-      op: "list_dir_entries",
-      root: realRoot,
-      folderSegments,
-    });
-    if (res.status === "ok" && Array.isArray(res.entries)) return res.entries;
-    if (res.status === "missing" || res.status === "confinement") return undefined;
-    throw new Error(res.message ?? `Could not list confined folder "${folderSegments.join("/")}".`);
-  }
-  const targetDir = folderSegments.length === 0 ? realRoot : await verifyConfinedPath(realRoot, folderSegments.join("/"));
-  if (targetDir === undefined) return undefined;
-  const dirEntries = await readdir(targetDir, { withFileTypes: true }).catch(() => undefined);
-  if (dirEntries === undefined) return undefined;
-  const entries: ConfinedDirectoryEntry[] = [];
-  for (const entry of dirEntries) {
-    const stats = await lstat(path.join(targetDir, entry.name)).catch(() => undefined);
-    if (stats === undefined) continue;
-    const kind = stats.isSymbolicLink() ? "symlink" : stats.isDirectory() ? "dir" : stats.isFile() ? "file" : "other";
-    const stamp = kind === "file" ? `${stats.size} ${stats.mtimeMs} ${stats.ctimeMs} ${stats.ino}` : null;
-    entries.push({ name: entry.name, kind, stamp });
-  }
-  return entries;
-}
-
-async function clearDirectoryNoFollow(dir: string): Promise<void> {
-  if ((await resolveRealDirectory(dir)) !== dir) {
-    throw new NotARealFolder(`"${dir}" changed while clearing.`);
-  }
-  const dirStats = await lstat(dir);
-  if ((dirStats.mode & 0o700) !== 0o700) {
-    await chmod(dir, 0o700);
-    if ((await resolveRealDirectory(dir)) !== dir) {
-      throw new NotARealFolder(`"${dir}" changed while clearing.`);
-    }
-  }
-  const entries = await readdir(dir, { withFileTypes: true });
-  for (const entry of entries) {
-    const entryPath = path.join(dir, entry.name);
-    const stats = await lstat(entryPath).catch(() => undefined);
-    if (stats === undefined) continue;
-    if ((await resolveRealDirectory(dir)) !== dir) {
-      throw new NotARealFolder(`"${dir}" changed while clearing.`);
-    }
-    if (stats.isSymbolicLink() || !stats.isDirectory()) {
-      await unlink(entryPath).catch((error: unknown) => {
-        if (!isMissingFileError(error)) throw error;
-      });
-    } else {
-      await clearDirectoryNoFollow(entryPath);
-      await rmdir(entryPath).catch((error: unknown) => {
-        if (!isMissingFileError(error)) throw error;
-      });
-    }
-  }
+  const res = await runConfinedFsOp({
+    op: "list_dir_entries",
+    root: realRoot,
+    folderSegments,
+  });
+  if (res.status === "ok" && Array.isArray(res.entries)) return res.entries;
+  if (res.status === "missing" || res.status === "confinement") return undefined;
+  throw new Error(res.message ?? `Could not list confined folder "${folderSegments.join("/")}".`);
 }
 
 /** Lists all regular files inside a confined folder (relative to `rootFolder`), anchored to directory descriptors so ancestor swaps never escape confinement. */
@@ -5333,43 +4804,18 @@ export async function listConfinedFiles(
     throw new NotARealFolder(`"${folderSegments.find((segment) => !isSafePathSegment(segment))}" is not a valid folder name.`);
   }
   const realRoot = await requireRealDirectory(rootFolder);
-  const pythonBin = await findTrustedSystemPython();
-  if (pythonBin !== undefined) {
-    const res = await runConfinedFsOp(pythonBin, {
-      op: "list_files",
-      root: realRoot,
-      folderSegments,
-      excludeRootNames: [...excludeRootNames],
-      ensureDir: true,
-    });
-    if (res.status === "ok" && Array.isArray(res.files)) return res.files;
-    if (res.status === "not_dir" || res.status === "confinement") {
-      throw new NotARealFolder(`"${path.join(realRoot, ...folderSegments)}" is not a real confined folder.`);
-    }
-    throw new Error(res.message ?? `Could not list confined files in "${folderSegments.join("/")}".`);
+  const res = await runConfinedFsOp({
+    op: "list_files",
+    root: realRoot,
+    folderSegments,
+    excludeRootNames: [...excludeRootNames],
+    ensureDir: true,
+  });
+  if (res.status === "ok" && Array.isArray(res.files)) return res.files;
+  if (res.status === "not_dir" || res.status === "confinement") {
+    throw new NotARealFolder(`"${path.join(realRoot, ...folderSegments)}" is not a real confined folder.`);
   }
-  const dir = await ensureConfinedFolder(realRoot, folderSegments);
-  const files: string[] = [];
-  async function walk(currentDir: string, isRoot: boolean): Promise<void> {
-    if ((await resolveRealDirectory(currentDir)) !== currentDir) {
-      throw new NotARealFolder(`"${currentDir}" changed while listing outputs.`);
-    }
-    for (const entry of await readdir(currentDir, { withFileTypes: true })) {
-      if (isRoot && excludeRootNames.has(entry.name)) continue;
-      const entryPath = path.join(currentDir, entry.name);
-      const stats = await lstat(entryPath).catch(() => undefined);
-      if (stats === undefined || stats.isSymbolicLink()) continue;
-      const resolved = await realpath(entryPath).catch(() => undefined);
-      if (resolved !== entryPath || !resolved.startsWith(dir + path.sep)) continue;
-      if (stats.isDirectory()) {
-        await walk(resolved, false);
-      } else if (stats.isFile()) {
-        files.push(path.relative(realRoot, resolved));
-      }
-    }
-  }
-  await walk(dir, true);
-  return files.sort();
+  throw new Error(res.message ?? `Could not list confined files in "${folderSegments.join("/")}".`);
 }
 
 function isSafePathSegment(segment: string): boolean {
@@ -5503,41 +4949,20 @@ async function appendConfinedLine(
 ): Promise<number> {
   if (!isSafePathSegment(fileName)) throw new NotARealFolder(`"${fileName}" is not a valid file name.`);
   const realDir = await requireRealDirectory(dirPath);
-  const pythonBin = await findTrustedSystemPython();
-  if (pythonBin !== undefined) {
-    const res = await runConfinedFsOp(pythonBin, {
-      op: "append_file",
-      root: realDir,
-      folderSegments: [],
-      fileName,
-      dataBase64: Buffer.from(chunk, "utf8").toString("base64"),
-      mode,
-      ensureLeadingNewline: options.ensureLeadingNewline === true,
-    });
-    if (res.status === "ok" && typeof res.endOffset === "number") return res.endOffset;
-    if (res.status === "not_regular" || res.status === "confinement") {
-      throw new NotARealFolder(`"${path.join(realDir, fileName)}" is not a single-link regular file inside "${dirPath}".`);
-    }
-    throw new Error(res.message ?? `Could not append to "${fileName}".`);
+  const res = await runConfinedFsOp({
+    op: "append_file",
+    root: realDir,
+    folderSegments: [],
+    fileName,
+    dataBase64: Buffer.from(chunk, "utf8").toString("base64"),
+    mode,
+    ensureLeadingNewline: options.ensureLeadingNewline === true,
+  });
+  if (res.status === "ok" && typeof res.endOffset === "number") return res.endOffset;
+  if (res.status === "not_regular" || res.status === "confinement") {
+    throw new NotARealFolder(`"${path.join(realDir, fileName)}" is not a single-link regular file inside "${dirPath}".`);
   }
-  const targetPath = path.join(realDir, fileName);
-  const prefix = options.ensureLeadingNewline && (await needsLeadingNewline(realDir, fileName)) ? "\n" : "";
-  let handle: Awaited<ReturnType<typeof open>> | undefined;
-  try {
-    handle = await open(
-      targetPath,
-      constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-      mode,
-    );
-    const stats = await handle.stat();
-    if (!stats.isFile() || stats.nlink !== 1 || (await resolveRealDirectory(dirPath)) !== realDir) {
-      throw new NotARealFolder(`"${targetPath}" is not a single-link regular file inside "${dirPath}".`);
-    }
-    await handle.writeFile(prefix + chunk, "utf8");
-    return (await handle.stat()).size;
-  } finally {
-    await handle?.close().catch(() => {});
-  }
+  throw new Error(res.message ?? `Could not append to "${fileName}".`);
 }
 
 /**

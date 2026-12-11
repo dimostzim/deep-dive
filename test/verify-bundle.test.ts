@@ -62,6 +62,10 @@ describe("verify-bundle", () => {
     assert.throws(() => verifyMainBundle(`require("electron"); require("parse5");`), /unbundled external imports: parse5/);
   });
 
+  it("makes the Linux package depend on python3, which runs the filesystem worker", () => {
+    assert.ok(createElectronBuilderConfig({}).deb.depends.includes("python3"));
+  });
+
   it("selects ad-hoc mac signing only when no release signing or notarization credentials are set", () => {
     const localConfig = createElectronBuilderConfig({});
     assert.equal(localConfig.mac.identity, "-");

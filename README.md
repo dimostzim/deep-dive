@@ -23,13 +23,13 @@ brew install poppler
 
 If macOS blocks the first launch, right-click the app and choose **Open**.
 
-On Linux, install the package with `apt`, which also installs poppler:
+On Linux, install the package with `apt`, which also installs poppler and Python 3:
 
 ```
 sudo apt install ./deep-dive_0.1.22_amd64.deb
 ```
 
-A run needs at least one agent program installed and signed in. The model picker in the app shows which are available and can install them and start their sign-in. Deep Dive downloads uv for the board's Python environment if it does not find one.
+A run needs at least one agent program installed and signed in. The model picker in the app shows which are available and can install them and start their sign-in. Deep Dive downloads uv for the board's Python environment if it does not find one. Deep Dive reads and writes board folders through Python 3: `/usr/bin/python3` when it works (on macOS it comes with the Command Line Tools), otherwise its own copy, which it installs with uv on first start; until that copy is installed, boards do not open.
 
 ### Ubuntu 24.04
 

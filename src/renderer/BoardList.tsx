@@ -2,11 +2,13 @@ import { AlertCircle, ChevronRight, FileUp, LayoutGrid, Trash2, Upload, X } from
 import { useEffect, useRef, useState, type DragEvent, type FormEvent } from "react";
 import type { AgentProgramChoice, BoardSummary } from "../shared/api.ts";
 import { AgentProgramSplitPane } from "./AgentProgramSplitPane.tsx";
-import { createBoard, deleteBoard, listBoards, readSettings } from "./api.ts";
+import { ApiError, createBoard, deleteBoard, listBoards, readSettings } from "./api.ts";
 import { readDroppedFiles } from "./dropped-files.ts";
 import { describeChoice, endSentence, findChoiceProblem, resolveInitialHomeChoice } from "./picker-state.ts";
 import { ProviderLogo } from "./ProviderLogos.tsx";
 import { useAgentProgramSetup } from "./useAgentProgramSetup.ts";
+
+const BOARDS_RETRY_MS = 3_000;
 
 type PendingFocus =
   | { kind: "delete-button"; boardId: string }
@@ -44,7 +46,21 @@ export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void })
   const setup = useAgentProgramSetup({ subscribeEvents: true });
 
   useEffect(() => {
-    listBoards().then(setBoards, (loadError: Error) => setBoardError(loadError.message));
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let isClosed = false;
+    // The server answers 503 while the app installs the Python that reads board folders; the list is asked again until it is ready.
+    const load = () =>
+      listBoards().then(
+        (loaded) => {
+          setBoardError(undefined);
+          setBoards(loaded);
+        },
+        (loadError: Error) => {
+          setBoardError(loadError.message);
+          if (!isClosed && loadError instanceof ApiError && loadError.status === 503) retry = setTimeout(load, BOARDS_RETRY_MS);
+        },
+      );
+    load();
     readSettings().then(
       (settings) => {
         setSavedChoice(settings.lastAgentProgramChoice);
@@ -54,6 +70,10 @@ export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void })
         setSettingsLoaded(true);
       },
     );
+    return () => {
+      isClosed = true;
+      clearTimeout(retry);
+    };
   }, []);
 
   useEffect(() => {
