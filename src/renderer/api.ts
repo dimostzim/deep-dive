@@ -228,6 +228,8 @@ export const runSpec = (boardId: string, specId: string) =>
   requestJson<BoardReport>(`${specPath(boardId, specId)}/run`, { method: "POST" });
 export const dismissSpec = (boardId: string, specId: string) =>
   requestJson<BoardReport>(`${specPath(boardId, specId)}/dismiss`, { method: "POST" });
+export const keepSpecRunGoing = (boardId: string, specId: string) =>
+  requestJson<BoardReport>(`${specPath(boardId, specId)}/keep-going`, { method: "POST" });
 export const sendPrompt = (boardId: string, prompt: PromptRequest) =>
   requestJson<BoardReport>(`${boardPath(boardId)}/prompts`, { method: "POST", body: JSON.stringify(prompt) });
 export const writeMemoryFile = (boardId: string, kind: MemoryFileKind, edit: MemoryFileRequest) =>

@@ -7,26 +7,23 @@ import { readSpecText, writeSpecText } from "./api.ts";
 const FOCUSABLE_SELECTOR =
   'button:not(:disabled), textarea:not(:disabled), input:not(:disabled), select:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])';
 
-export type SpecModalMode = "view" | "edit";
-
 /**
- * Dialog that shows a spec of the Jobs queue as rendered Markdown, or edits its text. Saving an edit marks the
- * spec edited and its estimate out of date. Escape, the close button or a click outside closes it.
+ * Dialog that shows a spec of the Jobs queue as rendered Markdown, and edits its text after Edit, which a running spec
+ * does not offer. Saving an edit marks the spec edited and its estimate out of date. Escape, the close button or a
+ * click outside closes it.
  */
 export function SpecModal({
   boardId,
   job,
-  initialMode,
   onClose,
   onBoardUpdated,
 }: {
   boardId: string;
   job: QueuedJobReport;
-  initialMode: SpecModalMode;
   onClose: () => void;
   onBoardUpdated: (board: BoardReport) => void;
 }) {
-  const [mode, setMode] = useState(initialMode);
+  const [mode, setMode] = useState<"view" | "edit">("view");
   const [text, setText] = useState<string>();
   const [draft, setDraft] = useState("");
   const [error, setError] = useState<string>();
@@ -145,7 +142,7 @@ export function SpecModal({
           />
         )}
 
-        {mode === "edit" && text !== undefined && <p className="muted spec-modal-note">Saving marks the estimate out of date.</p>}
+        {mode === "edit" && text !== undefined && <p className="muted spec-modal-note">The next run updates the estimate.</p>}
         {error !== undefined && (
           <p className="error add-card-error" role="alert">
             {error}
@@ -155,7 +152,13 @@ export function SpecModal({
         {text !== undefined && (
           <footer className="add-card-footer">
             {mode === "view" ? (
-              <button type="button" className="secondary spec-modal-edit" onClick={() => setMode("edit")}>
+              <button
+                type="button"
+                className="secondary spec-modal-edit"
+                disabled={job.state === "running"}
+                title={job.state === "running" ? "A running spec cannot be edited" : undefined}
+                onClick={() => setMode("edit")}
+              >
                 <Pencil size={13} strokeWidth={1.9} aria-hidden="true" />
                 <span>Edit</span>
               </button>
@@ -173,7 +176,7 @@ export function SpecModal({
                 >
                   Cancel
                 </button>
-                <button type="button" className="primary" onClick={() => void save()} disabled={isSaving || draft === text}>
+                <button type="button" className="primary" onClick={() => void save()} disabled={isSaving || draft === text || job.state === "running"}>
                   {isSaving ? "Saving…" : "Save"}
                 </button>
               </>

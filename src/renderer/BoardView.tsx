@@ -92,7 +92,7 @@ export function BoardView({
   const [stoppedCardIds, setStoppedCardIds] = useState<ReadonlySet<string>>(new Set());
   const [columns, setColumns] = useState<BoardColumns>(() => countBoardColumns(window.innerWidth));
   const [cardHeights, setCardHeights] = useState<ReadonlyMap<string, { content: number; footer: number }>>(new Map());
-  const [highlightedCardId, setHighlightedCardId] = useState<string>();
+  const [highlightedCardIds, setHighlightedCardIds] = useState<ReadonlySet<string>>(new Set());
   const highlightTimerRef = useRef<number | undefined>(undefined);
 
   const board = useMemo(
@@ -115,7 +115,7 @@ export function BoardView({
     setThumbsDownTarget(undefined);
     setStoppedCardIds(new Set());
     setCardHeights(new Map());
-    setHighlightedCardId(undefined);
+    setHighlightedCardIds(new Set());
     lastSettledOpIdRef.current = 0;
     sseVersionRef.current = 0;
     seenTargetedRunIdsRef.current = new Set();
@@ -521,14 +521,19 @@ export function BoardView({
     [orderedCards, cardHeights, stoppedCardIds, columns],
   );
 
-  const scrollToCard = useCallback((cardId: string) => {
+  const shownCardIds = useMemo(() => new Set(orderedCards.map((card) => card.id)), [orderedCards]);
+
+  /** Scrolls the board to the first of the cards, in the order the board shows them, and highlights all of them briefly. */
+  const scrollToCards = useCallback((cardIds: string[]) => {
     setEnlargedCardId(undefined);
-    const targetElement = boardElement.current?.querySelector<HTMLElement>(`.card[data-card-id="${CSS.escape(cardId)}"]`);
+    const selector = cardIds.map((cardId) => `.card[data-card-id="${CSS.escape(cardId)}"]`).join(", ");
+    const targetElement = selector === "" ? null : boardElement.current?.querySelector<HTMLElement>(selector);
     targetElement?.scrollIntoView({ behavior: "smooth", block: "center" });
-    setHighlightedCardId(cardId);
+    setHighlightedCardIds(new Set(cardIds));
     window.clearTimeout(highlightTimerRef.current);
-    highlightTimerRef.current = window.setTimeout(() => setHighlightedCardId(undefined), 1500);
+    highlightTimerRef.current = window.setTimeout(() => setHighlightedCardIds(new Set()), 1500);
   }, []);
+  const scrollToCard = useCallback((cardId: string) => scrollToCards([cardId]), [scrollToCards]);
 
   const hasActiveProcesses = board !== undefined && (board.run !== null || board.activeProcesses.length > 0);
   const isInitializingBoard = board !== undefined && orderedCards.length === 0 && hasActiveProcesses;
@@ -570,7 +575,7 @@ export function BoardView({
           isEnlarged={card.id === enlargedCard?.id}
           isBackgroundInert={isCardEnlarged && card.id !== enlargedCard?.id}
           isStopped={stoppedCardIds.has(card.id)}
-          isHighlighted={card.id === highlightedCardId}
+          isHighlighted={highlightedCardIds.has(card.id)}
           isThumbsDownOpen={thumbsDownTarget?.cardId === card.id}
           actionError={actionError?.cardId === card.id ? actionError.message : undefined}
           onBoardHeightChange={handleBoardHeightChange}
@@ -623,7 +628,9 @@ export function BoardView({
               processes={board.activeProcesses}
               queuedJobs={board.queuedJobs}
               isInitializingBoard={isInitializingBoard}
+              shownCardIds={shownCardIds}
               onFocusCard={scrollToCard}
+              onShowCards={scrollToCards}
               onBoardUpdated={setServerBoard}
             />
             <RunBar board={board} />

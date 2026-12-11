@@ -35,7 +35,7 @@ function makeAnalysisCard(id: string, title: string, code: string): FakeCard {
   };
 }
 
-function makeInsightCard(id: string, title: string): FakeCard {
+function makeInsightCard(id: string, title: string, restsOn: string[] = [id]): FakeCard {
   return {
     id,
     html: `<!doctype html><html><head><meta name="card-width" content="2"><style>${CARD_STYLE}</style></head><body><div class="figure"><svg width="160" height="80"></svg></div><h1>${title}</h1><p>Summary for ${title}.</p></body></html>`,
@@ -44,7 +44,7 @@ function makeInsightCard(id: string, title: string): FakeCard {
       agentProgram: "fake agent program",
       model: "fake-model",
       date: "2026-12-10",
-      restsOn: [id],
+      restsOn,
       reasoning: "Observed from data.",
       followUpQuestion: "What next?",
     },
@@ -369,12 +369,12 @@ with sync_playwright() as p:
     iframe_loads = page.evaluate("() => window.__iframeLoads")
     assert iframe_loads == [], f"Expected 0 iframe reloads, got {iframe_loads}"
 
-    # Queued jobs come from the board report: serve a report with two of them and check the count and the Queued list.
+    # Queued, Running, and Finished sections are shown in order, and the Jobs button leaves finished specs out.
     board = json.loads(urllib.request.urlopen(urllib.request.Request(f"{url}api/boards/{enc}", headers={"X-Deep-Dive-Token": token})).read().decode())
     board["queuedJobs"] = [
-        {"id": "job-1", "title": "Bootstrap lag-phase intervals", "estimate": "about 10-30 min", "estimateOutOfDate": False, "state": "proposed"},
-        {"id": "job-2", "title": "Strain by medium model", "estimate": None, "estimateOutOfDate": False, "state": "edited"},
-        {"id": "job-3", "title": "Finished earlier", "estimate": "about 5-10 min", "estimateOutOfDate": False, "state": "done"},
+        {"id": "job-1", "title": "Bootstrap lag-phase intervals", "estimate": {"fromMinutes": 10, "toMinutes": 30}, "estimateOutOfDate": False, "state": "proposed", "run": None, "lastRun": None},
+        {"id": "job-2", "title": "Strain by medium model", "estimate": None, "estimateOutOfDate": False, "state": "edited", "run": None, "lastRun": None},
+        {"id": "job-3", "title": "Finished earlier", "estimate": {"fromMinutes": 5, "toMinutes": 10}, "estimateOutOfDate": False, "state": "done", "run": None, "lastRun": {"runId": "tr-111111222222", "outcome": "done", "cardIds": []}},
     ]
     page.route("**/events", lambda route: route.fulfill(status=200, headers={"Content-Type": "text/event-stream"}, body="retry: 600000\\ndata: " + json.dumps(board) + "\\n\\n"))
     page.reload(wait_until="networkidle")
@@ -382,8 +382,12 @@ with sync_playwright() as p:
     page.wait_for_function("() => document.querySelector('.jobs-trigger')?.textContent === '2 queued'")
     page.locator(".jobs-trigger").click()
     page.wait_for_selector(".jobs-popover")
+    assert [el.get_attribute("aria-label") for el in page.locator(".jobs-section").all()] == ["Queued", "Running", "Finished"]
     assert page.locator('.jobs-section[aria-label="Queued"] .jobs-count').inner_text().strip() == "2"
-    assert page.locator(".queued-job-title").all_inner_texts() == ["Bootstrap lag-phase intervals", "Strain by medium model", "Finished earlier"]
+    assert page.locator('.jobs-section[aria-label="Finished"] .jobs-count').inner_text().strip() == "1"
+    assert page.locator('.jobs-section[aria-label="Queued"] .queued-job-title').all_inner_texts() == ["Bootstrap lag-phase intervals", "Strain by medium model"]
+    assert page.locator('.jobs-section[aria-label="Finished"] .queued-job-title').all_inner_texts() == ["Finished earlier"]
+    assert page.locator('.jobs-section[aria-label="Finished"] .queued-job-outcome').inner_text() == "Done · no new cards"
 
     assert console_errors == [], f"Console errors: {console_errors}"
     assert page_errors == [], f"Page errors: {page_errors}"
@@ -393,7 +397,7 @@ with sync_playwright() as p:
     await execFileAsync("python3", ["-c", pythonUiCheck, server.url, server.launchUrl, server.token, created.id], { timeout: 25_000 });
   });
 
-  test("Queued specs show title, state and estimate, and View, Edit, Run and Dismiss work from the Jobs dropdown", async (t) => {
+  test("Jobs rows show only what fits each state across Queued, Running and Finished; title opens the spec, Edit disables while running, overtime asks to keep going, and Show cards highlights created cards", async (t) => {
     const hasDistRenderer = await stat(path.join(DIST_RENDERER_FOLDER, "index.html"))
       .then((info) => info.isFile())
       .catch(() => false);
@@ -410,14 +414,24 @@ with sync_playwright() as p:
     }
     const sourceCsv = path.join(root, "growth.csv");
     await writeFile(sourceCsv, "strain,od\nA,0.5\nB,0.9\n");
-    const fakeAgent = new FakeAgentProgram([makeInsightCard("overview", "Growth Overview")]);
+    // A run of a spec is held at its pauses while this file exists; the browser check makes it.
+    const holdFile = path.join(root, "hold-spec-runs");
+    const fakeAgent = new FakeAgentProgram([makeInsightCard("overview", "Growth Overview")], async () => {
+      while (existsSync(holdFile)) await new Promise((resolve) => setTimeout(resolve, 20));
+    });
     fakeAgent.specs = [
       {
         id: "j-ui0001-lag-phase",
         text: "# Bootstrap the lag phase\n\n## Question\nHow certain is the lag phase?\n\n## Steps\n1. Fit each strain. (independent)\n2. Resample <b>raw</b> points.\n\n## Estimate\nabout 10-30 min\n",
       },
       { id: "j-ui0001-medium-model", text: "# Strain by medium model\n\n## Estimate\nabout 1-2 h\n" },
+      // 0.002 min is 120 ms, so its run asks after 360 ms.
+      { id: "j-ui0001-slow", text: "# Slow permutation test\n\n## Estimate\nabout 0.001-0.002 min\n" },
     ];
+    fakeAgent.specRunWork["j-ui0001-lag-phase"] = {
+      outputs: [{ file: "summary.csv", text: "strain,lag_h\nA,1.5\n", description: "The fitted lag phase." }],
+      cards: [makeInsightCard("lag-ci", "Bootstrap Lag CI", ["overview"])],
+    };
     server = await startServer({
       boardsFolder,
       settingsFile: path.join(dataFolder, "settings.json"),
@@ -438,7 +452,7 @@ with sync_playwright() as p:
     const created = (await createResp.json()) as BoardReport;
     for (let attempt = 0; attempt < 100; attempt++) {
       const current = (await (await fetch(`${server.url}api/boards/${encodeURIComponent(created.id)}`, { headers: server.authHeaders })).json()) as BoardReport;
-      if (current.run === null && current.queuedJobs.length === 2) break;
+      if (current.run === null && current.queuedJobs.length === 3) break;
       await new Promise((resolve) => setTimeout(resolve, 40));
     }
 
@@ -447,27 +461,28 @@ import sys
 from playwright.sync_api import sync_playwright
 
 launch_url = sys.argv[1]
+hold_file = sys.argv[2]
 console_errors = []
 page_errors = []
 with sync_playwright() as p:
     browser = p.chromium.launch(headless=True)
     page = browser.new_page(viewport={"width": 1360, "height": 860})
-    # The stub Run answers 501, which Chromium also logs as a failed resource load.
-    page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" and "status of 501" not in msg.text else None)
+    page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
     page.on("pageerror", lambda err: page_errors.append(str(err)))
     page.goto(launch_url, wait_until="networkidle")
     page.get_by_role("button", name="Specs Board", exact=True).click()
-    page.wait_for_function("() => document.querySelector('.jobs-trigger')?.textContent === '2 queued'")
+    page.wait_for_function("() => document.querySelector('.jobs-trigger')?.textContent === '3 queued'")
     trigger = page.locator(".jobs-trigger")
     trigger.click()
     page.wait_for_selector(".jobs-popover")
-    row = page.locator('.queued-job-row[data-job-id="j-ui0001-lag-phase"]')
+    assert [el.get_attribute("aria-label") for el in page.locator(".jobs-section").all()] == ["Queued", "Running", "Finished"]
+    row = page.locator('.jobs-section[aria-label="Queued"] .queued-job-row[data-job-id="j-ui0001-lag-phase"]')
     assert row.locator(".queued-job-title").inner_text() == "Bootstrap the lag phase"
-    assert row.locator(".job-state").inner_text() == "Proposed"
-    assert row.locator(".queued-job-estimate").inner_text() == "about 10-30 min"
+    assert row.locator(".queued-job-estimate").inner_text() == "est. 10-30 min"
+    assert row.locator(".queued-job-view, .queued-job-edit, .queued-job-outputs-toggle, .job-state").count() == 0
 
-    # View renders the Markdown, with raw HTML as text.
-    row.get_by_role("button", name="View Bootstrap the lag phase").click()
+    # Clicking the spec title button opens the spec to read, with raw HTML shown as text.
+    row.locator(".queued-job-title").click()
     page.wait_for_selector(".jobs-popover", state="detached")
     page.wait_for_selector(".spec-markdown")
     assert page.locator(".spec-markdown h3").inner_text() == "Bootstrap the lag phase"
@@ -476,7 +491,7 @@ with sync_playwright() as p:
     assert page.locator(".spec-markdown b").count() == 0
     assert "<b>raw</b>" in page.locator(".spec-markdown").inner_text()
 
-    # Edit saves the text and marks the estimate out of date.
+    # Edit inside the modal saves the text; the row never shows "out of date".
     page.locator(".spec-modal-edit").click()
     editor = page.locator(".spec-editor")
     editor.fill(editor.input_value().replace("about 10-30 min", "about 2-3 h"))
@@ -487,27 +502,68 @@ with sync_playwright() as p:
     assert page.evaluate("() => document.activeElement?.classList.contains('jobs-trigger')")
     trigger.click()
     page.wait_for_selector(".jobs-popover")
-    assert row.locator(".job-state").inner_text() == "Edited"
-    assert row.locator(".queued-job-estimate").inner_text() == "about 2-3 h · out of date"
+    assert row.locator(".queued-job-estimate").inner_text() == "est. 2-3 h"
+    assert "out of date" not in page.locator(".jobs-popover").inner_text().lower()
 
-    # Run answers that running specs is not available yet.
+    # Run carries out the spec; once done it moves to Finished with "Done · 1 card", Show cards, Run again, and Remove.
     row.get_by_role("button", name="Run Bootstrap the lag phase").click()
-    page.wait_for_selector('.jobs-section[aria-label="Queued"] .jobs-error')
-    assert page.locator('.jobs-section[aria-label="Queued"] .jobs-error').inner_text() == "Running a spec is not available yet."
-    assert row.count() == 1
+    finished_row = page.locator('.jobs-section[aria-label="Finished"] .queued-job-row[data-job-id="j-ui0001-lag-phase"]')
+    finished_row.wait_for()
+    assert finished_row.locator(".queued-job-outcome").inner_text() == "Done · 1 card"
+    assert finished_row.locator(".queued-job-run").inner_text().strip() == "Run again"
+    assert finished_row.locator(".queued-job-outputs-toggle").count() == 0
+    # Show cards closes the dropdown and highlights the card made by the spec run.
+    finished_row.locator(".queued-job-show-cards").click()
+    page.wait_for_selector(".jobs-popover", state="detached")
+    page.wait_for_selector(".card.card-highlight")
+    highlighted_ids = [el.get_attribute("data-card-id") for el in page.locator(".card.card-highlight").all()]
+    assert len(highlighted_ids) == 1 and highlighted_ids[0].endswith("-lag-ci"), highlighted_ids
+    # Wait for the post-spec synthesis board run to end so only the two queued specs remain active.
+    page.wait_for_function("() => document.querySelector('.jobs-trigger')?.textContent === '2 queued'")
 
-    # Dismiss takes the spec out of the queue and keeps focus inside the popover.
-    dismiss = page.locator('.queued-job-row[data-job-id="j-ui0001-medium-model"] .queued-job-dismiss')
+    # A running spec sits under Running with elapsed time, Stop, disabled Edit inside the modal, and overtime ask at 3x.
+    open(hold_file, "w").close()
+    trigger.click()
+    page.wait_for_selector(".jobs-popover")
+    slow_queued = page.locator('.jobs-section[aria-label="Queued"] .queued-job-row[data-job-id="j-ui0001-slow"]')
+    assert slow_queued.locator(".queued-job-estimate").inner_text() == "est. under 1 min"
+    slow_queued.get_by_role("button", name="Run Slow permutation test").click()
+    slow_running = page.locator('.jobs-section[aria-label="Running"] .queued-job-row[data-job-id="j-ui0001-slow"]')
+    slow_running.locator(".queued-job-overtime").wait_for()
+    assert slow_running.locator(".queued-job-elapsed").count() == 1
+    assert "1 over time" in trigger.inner_text()
+    # Clicking the running spec's title opens it to read with Edit disabled.
+    slow_running.locator(".queued-job-title").click()
+    page.wait_for_selector(".spec-markdown")
+    assert page.locator(".spec-modal-edit").is_disabled()
+    page.keyboard.press("Escape")
+    page.wait_for_selector(".spec-modal", state="detached")
+    trigger.click()
+    page.wait_for_selector(".jobs-popover")
+    slow_running.get_by_role("button", name="Keep going").click()
+    slow_running.locator(".queued-job-overtime").wait_for(state="detached")
+    slow_running.locator(".queued-job-overtime").wait_for()
+    slow_running.locator(".queued-job-overtime-stop").click()
+    slow_finished = page.locator('.jobs-section[aria-label="Finished"] .queued-job-row[data-job-id="j-ui0001-slow"]')
+    slow_finished.wait_for()
+    assert slow_finished.locator(".queued-job-outcome").inner_text() == "Stopped"
+    assert slow_finished.locator(".queued-job-show-cards").count() == 0
+    assert slow_finished.locator(".queued-job-overtime").count() == 0
+    assert "over time" not in trigger.inner_text()
+
+    # Dismiss takes the queued spec out of the queue and keeps focus inside the popover; Finished specs do not add to the button count.
+    dismiss = page.locator('.jobs-section[aria-label="Queued"] .queued-job-row[data-job-id="j-ui0001-medium-model"] .queued-job-dismiss')
     dismiss.focus()
     page.keyboard.press("Enter")
-    page.wait_for_function("() => document.querySelectorAll('.queued-job-row').length === 1")
+    page.wait_for_function("() => document.querySelectorAll('.queued-job-row').length === 2")
     assert page.evaluate("() => document.querySelector('.jobs-popover')?.contains(document.activeElement) && document.activeElement?.tagName === 'BUTTON'")
-    assert trigger.inner_text().strip() == "1 queued"
+    assert trigger.inner_text().strip() == "Jobs"
     assert console_errors == [], f"Console errors: {console_errors}"
     assert page_errors == [], f"Page errors: {page_errors}"
     browser.close()
 `;
-    await execFileAsync("python3", ["-c", pythonUiCheck, server.launchUrl], { timeout: 25_000 });
-    assert.match(await readFile(path.join(boardsFolder, created.id, "work/jobs/j-ui0001-lag-phase.md"), "utf8"), /## Estimate\nabout 2-3 h\n/);
+    await execFileAsync("python3", ["-c", pythonUiCheck, server.launchUrl, holdFile], { timeout: 25_000 });
+    // The run of the spec rewrote the estimate that the edit made out of date.
+    assert.match(await readFile(path.join(boardsFolder, created.id, "work/jobs/j-ui0001-lag-phase.md"), "utf8"), /## Estimate\nabout 5-10 min\n/);
   });
 });

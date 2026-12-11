@@ -20,6 +20,7 @@ import {
   buildSandboxedCommand,
   pinUvDownload,
   sanitizePythonCommandEnv,
+  stopBackgroundScripts,
   trimPythonEnvironment,
   writeBoardCommands,
 } from "../src/server/python-environment.ts";
@@ -699,6 +700,71 @@ describe("sanitized command env, atomic no-follow command writes, lease serializ
       await symlink(outsideDir, path.join(boardFolder, "python"));
       await assert.rejects(writeBoardCommands(boardFolder, "/usr/bin/uv", dataFolder), NotARealFolder);
       assert.deepEqual(await readdir(outsideDir), []);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("python/background returns at once and its script outlives the process group of the shell command that started it, writing its output and exit code", async () => {
+    const root = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-background-")));
+    try {
+      const boardFolder = path.join(root, "board");
+      const dataFolder = path.join(root, "data");
+      await Promise.all([mkdir(path.join(boardFolder, "python", "env", "bin"), { recursive: true }), mkdir(path.join(boardFolder, "logs"), { recursive: true }), mkdir(dataFolder)]);
+      await writeBoardCommands(boardFolder, "/usr/bin/uv", dataFolder);
+      await symlink(TEST_PYTHON3, path.join(boardFolder, "python", "env", "bin", "python"));
+      const marker = `background-${randomBytes(4).toString("hex")}`;
+      await writeFile(path.join(boardFolder, `${marker}.py`), 'import sys, time\nprint("started", flush=True)\ntime.sleep(3)\nsys.exit(3)\n');
+      // A shell command in a process group of its own, which is killed once it returns, as an agent program may do.
+      const command = spawn("/bin/sh", ["-c", `python/background logs/${marker}.log ${marker}.py; sleep 0.2`], { cwd: boardFolder, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+      let printed = "";
+      command.stdout.on("data", (chunk: Buffer) => (printed += chunk.toString()));
+      await new Promise((resolve) => command.stdout.on("close", resolve));
+      const exitFile = path.join(boardFolder, "logs", `${marker}.log.exit`);
+      assert.equal(existsSync(exitFile), false, "the command returned only after the script ended");
+      try {
+        process.kill(-command.pid!, "SIGKILL");
+      } catch {
+        // The command's process group has already gone.
+      }
+      assert.match(printed, new RegExp(`Started in the background: its output goes to logs/${marker}\\.log, and its exit code to logs/${marker}\\.log\\.exit once it ends\\.`));
+      for (let attempt = 0; attempt < 200 && !existsSync(exitFile); attempt++) await new Promise((resolve) => setTimeout(resolve, 50));
+      assert.equal(await readFile(exitFile, "utf8"), "3\n");
+      assert.equal(await readFile(path.join(boardFolder, "logs", `${marker}.log`), "utf8"), "started\n");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("stopBackgroundScripts kills the process group that python/background recorded in the folder, and only one recorded during the run", async () => {
+    const root = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-background-stop-")));
+    try {
+      const boardFolder = path.join(root, "board");
+      const dataFolder = path.join(root, "data");
+      await Promise.all([mkdir(path.join(boardFolder, "python", "env", "bin"), { recursive: true }), mkdir(path.join(boardFolder, "run", "logs"), { recursive: true }), mkdir(dataFolder)]);
+      await writeBoardCommands(boardFolder, "/usr/bin/uv", dataFolder);
+      await symlink(TEST_PYTHON3, path.join(boardFolder, "python", "env", "bin", "python"));
+      await writeFile(path.join(boardFolder, "run", "sleep.py"), "import time\ntime.sleep(60)\n");
+      const runStartedAt = new Date();
+      await execFileAsync(path.join(boardFolder, "python", "background"), ["run/logs/sleep.log", "run/sleep.py"], { cwd: boardFolder });
+      const record = JSON.parse(await readFile(path.join(boardFolder, "run", "logs", "sleep.log.pid"), "utf8")) as { pid: number; processGroup: number; startedAt: number };
+      assert.equal(record.processGroup, record.pid);
+      const isAlive = (pid: number) => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      assert.equal(isAlive(record.pid), true);
+      // A run that started after the record does not claim it.
+      await stopBackgroundScripts(boardFolder, "run", new Date(Date.now() + 60_000));
+      assert.equal(isAlive(record.pid), true);
+      await stopBackgroundScripts(boardFolder, "run", runStartedAt);
+      for (let attempt = 0; attempt < 50 && isAlive(record.pid); attempt++) await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(isAlive(record.pid), false);
+      assert.equal(existsSync(path.join(boardFolder, "run", "logs", "sleep.log.exit")), false);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

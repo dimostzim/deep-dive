@@ -31,6 +31,7 @@ import {
   type MemoryFileRequest,
   type MemoryVersionsReport,
   type PromptRequest,
+  type QueuedJobReport,
   type RemakeCardRequest,
   type StartAgentProgramSetupRequest,
   type StartExportPinnedResponse,
@@ -250,9 +251,22 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       runs.readTargetedRunReports(boardId),
       runs.readActiveExportProcesses(boardId),
       runs.readLastExport(boardId),
-      await jobs.readJobs(boardId),
+      await jobs.readJobs(boardId, readSpecRuns(boardId)),
     );
   };
+
+  /** The runs of specs going on the board, by spec id. */
+  function readSpecRuns(boardId: string): Map<string, QueuedJobReport["run"]> {
+    return new Map(
+      runs
+        .readTargetedRunReports(boardId)
+        .filter((report) => report.kind === "spec" && report.specId !== undefined && report.startedAt !== undefined)
+        .map((report) => [
+          report.specId!,
+          { id: report.id, startedAt: report.startedAt!, ...(report.overtimeSince === undefined ? {} : { overtimeSince: report.overtimeSince }) },
+        ]),
+    );
+  }
 
   /**
    * Turns the board's analysis suggestion cards into specs the first time the board is read. A card whose
@@ -924,9 +938,50 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         return sendJson(response, await readBoard(boardId));
       });
     }
+    // Run starts one agent run that carries out the spec; its earlier runs and their outputs stay.
     if (parts.length === 6 && item === "jobs" && cardId !== undefined && cardItem === "run" && method === "POST") {
-      await jobs.readSpecText(boardId, cardId);
-      throw new RequestError(501, "Running a spec is not available yet.");
+      if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
+      return await trackBoardOperation(boardId, async (deleteSignal) => {
+        const boardFolder = await store.boardFolder(boardId);
+        const runId = runs.allocateTargetedRunId(boardId);
+        const started = await jobs.startSpecRun(boardId, cardId, runId);
+        const startedAt = new Date().toISOString();
+        try {
+          await runs.startTargetedRun(
+            boardId,
+            boardFolder,
+            {
+              kind: "spec",
+              specId: cardId,
+              label: started.title,
+              runFolder: started.runFolder,
+              estimateOutOfDate: started.estimateOutOfDate,
+              overtimeAfterMs: started.overtimeAfterMs,
+              recordEnd: (ending) => jobs.finishSpecRun(boardId, cardId, started, ending),
+            },
+            { runId },
+          );
+        } catch (error) {
+          // A run refused before it was launched never records its end; one launched has recorded it, and this does nothing.
+          await jobs.finishSpecRun(boardId, cardId, started, {
+            runId,
+            startedAt,
+            outcome: "failed",
+            agentProgram: null,
+            model: null,
+            cardIds: [],
+          });
+          throw error;
+        }
+        if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+        return sendJson(response, await readBoard(boardId), 201);
+      });
+    }
+    // Keep going: the run of the spec that went on 3 times as long as its estimate goes on as long again.
+    if (parts.length === 6 && item === "jobs" && cardId !== undefined && cardItem === "keep-going" && method === "POST") {
+      await store.boardFolder(boardId);
+      if (!runs.keepSpecRunGoing(boardId, cardId)) throw new RequestError(404, `No run of the spec "${cardId}" is waiting for an answer.`);
+      return sendJson(response, await readBoard(boardId));
     }
     // A run may read the interest profile or the findings note at its start and rewrite it at its end, which would lose an edit saved in between.
     if (parts.length === 4 && (item === "interest-profile" || item === "findings") && method === "PUT") {

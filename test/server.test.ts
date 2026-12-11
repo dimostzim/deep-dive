@@ -3,7 +3,7 @@
 // has its own boards folder and server.
 
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import fsPromises, { appendFile, chmod, copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
@@ -27,6 +27,8 @@ import { buildStyledSvg, CARD_STYLE, FIGURE_STYLE_ID, FIGURE_STYLE_LIB_FOLDER, F
 import { DEFAULT_PAPER_DOWNLOAD, type PaperDownloadOptions } from "../src/server/paper-download.ts";
 import { defaultUserDataParent, findSystemCommand, uvInstallHint } from "../src/server/platform.ts";
 import { buildSandboxedCommand, FIGURE_STYLE_PATH, pinUvDownload, supportsFileCloning, type UvDownload } from "../src/server/python-environment.ts";
+import { readEstimateRange } from "../src/server/job-store.ts";
+import { formatEstimate } from "../src/renderer/format-estimate.ts";
 import { createInterestProfileUpdateInstruction, createRunInstruction, createTargetedRunInstruction } from "../src/server/run-instruction.ts";
 import type { CardRecord } from "../src/shared/card-record.ts";
 import { countProcessesRunning, writeStandInVariant } from "./stand-in-helpers.ts";
@@ -6432,7 +6434,7 @@ describe("analysis specs in the Jobs queue", () => {
     };
   }
 
-  test("specs a run writes are queued with title, estimate and state; View, Edit and Dismiss work, Run answers that it is not available yet, and the state stays app-private", async () => {
+  test("specs a run writes are queued with title, estimate and state; View, Edit and Dismiss work, and the state stays app-private", async () => {
     app.agentProgram.specs = [
       { id: "j-abc123-lag-phase", text: SPEC_TEXT },
       { id: "j-abc123-no-estimate", text: "No heading here.\n" },
@@ -6443,9 +6445,11 @@ describe("analysis specs in the Jobs queue", () => {
     assert.deepEqual(queued.get("j-abc123-lag-phase"), {
       id: "j-abc123-lag-phase",
       title: "Bootstrap the lag phase",
-      estimate: "about 10-30 min",
+      estimate: { fromMinutes: 10, toMinutes: 30 },
       estimateOutOfDate: false,
       state: "proposed",
+      run: null,
+      lastRun: null,
     });
     assert.deepEqual(queued.get("j-abc123-no-estimate"), {
       id: "j-abc123-no-estimate",
@@ -6453,6 +6457,8 @@ describe("analysis specs in the Jobs queue", () => {
       estimate: null,
       estimateOutOfDate: false,
       state: "proposed",
+      run: null,
+      lastRun: null,
     });
 
     assert.deepEqual(await (await specRequest(board.id, "j-abc123-lag-phase")).json(), { text: SPEC_TEXT });
@@ -6461,12 +6467,16 @@ describe("analysis specs in the Jobs queue", () => {
     const putResponse = await specRequest(board.id, "j-abc123-lag-phase", "", { method: "PUT", body: JSON.stringify({ text: editedText }) });
     assert.equal(putResponse.status, 200);
     const afterEdit = ((await putResponse.json()) as BoardReport).queuedJobs.find((job) => job.id === "j-abc123-lag-phase");
-    assert.deepEqual(afterEdit, { id: "j-abc123-lag-phase", title: "Bootstrap the lag phase", estimate: "about 1-2 h", estimateOutOfDate: true, state: "edited" });
+    assert.deepEqual(afterEdit, {
+      id: "j-abc123-lag-phase",
+      title: "Bootstrap the lag phase",
+      estimate: { fromMinutes: 60, toMinutes: 120 },
+      estimateOutOfDate: true,
+      state: "edited",
+      run: null,
+      lastRun: null,
+    });
     assert.equal(await readFile(path.join(boardFolder, "work/jobs/j-abc123-lag-phase.md"), "utf8"), editedText);
-
-    const runResponse = await specRequest(board.id, "j-abc123-lag-phase", "/run", { method: "POST" });
-    assert.equal(runResponse.status, 501);
-    assert.deepEqual(await runResponse.json(), { error: "Running a spec is not available yet." });
 
     const dismissResponse = await specRequest(board.id, "j-abc123-no-estimate", "/dismiss", { method: "POST" });
     assert.equal(dismissResponse.status, 200);
@@ -6491,7 +6501,7 @@ describe("analysis specs in the Jobs queue", () => {
     // A spec file that a run rewrites in place is read again.
     await writeFile(path.join(boardFolder, "work/jobs/j-abc123-lag-phase.md"), "# Rewritten in place\n\n## Estimate\nabout 5 min\n");
     const rewritten = (await app.readBoard(board.id)).queuedJobs.find((job) => job.id === "j-abc123-lag-phase");
-    assert.deepEqual([rewritten?.title, rewritten?.estimate], ["Rewritten in place", "about 5 min"]);
+    assert.deepEqual([rewritten?.title, rewritten?.estimate], ["Rewritten in place", { fromMinutes: 5, toMinutes: 5 }]);
     await writeFile(path.join(boardFolder, "work/jobs/j-abc123-lag-phase.md"), editedText);
 
     await app.restart();
@@ -6559,9 +6569,9 @@ describe("analysis specs in the Jobs queue", () => {
     assert.deepEqual(
       migrated.queuedJobs.map((job) => [job.id, job.title, job.estimate, job.state]).sort(),
       [
-        ["fresh-fit", "Fresh fit", "10 min or longer", "proposed"],
-        ["lag-check", "Bootstrap the lag phase", "about 10-30 min", "proposed"],
-        ["lag-check-2", "Lag check", "10 min or longer", "proposed"],
+        ["fresh-fit", "Fresh fit", { fromMinutes: 10, toMinutes: null }, "proposed"],
+        ["lag-check", "Bootstrap the lag phase", { fromMinutes: 10, toMinutes: 30 }, "proposed"],
+        ["lag-check-2", "Lag check", { fromMinutes: 10, toMinutes: null }, "proposed"],
       ],
     );
     assert.equal(await readFile(path.join(boardFolder, "work/jobs/lag-check.md"), "utf8"), SPEC_TEXT);
@@ -6618,6 +6628,370 @@ describe("analysis specs in the Jobs queue", () => {
     assert.equal(await readFile(path.join(boardFolder, "interaction-log.jsonl"), "utf8").catch(() => ""), logBefore);
     releaseStop();
     assert.equal((await deleting).status, 204);
+  });
+
+  const SPEC_ID = "j-abc123-lag-phase";
+
+  /** Reads the board's analyses index. */
+  async function readAnalysesIndex(boardId: string): Promise<{ runs: Record<string, any>[] }> {
+    return JSON.parse(await readFile(path.join(app.boardsFolder, boardId, "work/analyses/index.json"), "utf8"));
+  }
+
+  /** The id of a process and of its child processes. */
+  function findProcessAndChildren(pid: number): number[] {
+    const children = execFileSync("ps", ["-A", "-o", "pid=,ppid="], { encoding: "utf8" })
+      .split("\n")
+      .map((row) => row.trim().split(/\s+/).map(Number))
+      .filter(([, ppid]) => ppid === pid)
+      .map(([child]) => child!);
+    return [pid, ...children];
+  }
+
+  function isProcessAlive(pid: number): boolean {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Restarts the app with its fake agent program held at each pause, and creates a board whose first run has ended. */
+  async function startHeldAppWithBoard(specText: string): Promise<{ pauses: Pauses; board: BoardReport }> {
+    await app.stop();
+    const pauses = new Pauses();
+    app = await App.start(pauses.pause);
+    app.agentProgram.specs = [{ id: SPEC_ID, text: specText }];
+    pauses.letGo();
+    const board = await app.createBoardAndRun("Held specs board");
+    pauses.holdAgain();
+    return { pauses, board };
+  }
+
+  test("Run starts one agent run that saves its scripts and outputs in a run folder of its own, lists them in the analyses index and under the spec, and a rerun keeps the earlier outputs", async () => {
+    app.agentProgram.specs = [{ id: SPEC_ID, text: SPEC_TEXT }];
+    app.agentProgram.specRunWork[SPEC_ID] = {
+      outputs: [
+        { file: "lag-ci.csv", text: "strain,lag_h\nA,1.5\n", description: "Bootstrap intervals of the lag phase per strain." },
+        { file: "draws.csv", text: "draw,lag_h\n1,1.4\n" },
+      ],
+      cards: [card("lag-ci", '<meta name="card-width" content="1">')],
+      summary: "Strain A has the longer lag phase.",
+    };
+    const board = await app.createBoardAndRun("Spec run board");
+    const boardFolder = path.join(app.boardsFolder, board.id);
+
+    const started = await specRequest(board.id, SPEC_ID, "/run", { method: "POST" });
+    assert.equal(started.status, 201);
+    const startedJob = ((await started.json()) as BoardReport).queuedJobs.find((job) => job.id === SPEC_ID)!;
+    assert.equal(startedJob.state, "running");
+    assert.ok(startedJob.run !== null);
+    const firstRunId = startedJob.run.id;
+    // A spec that is running is neither run again nor edited nor dismissed.
+    for (const [suffix, init] of [["/run", { method: "POST" }], ["", { method: "PUT", body: JSON.stringify({ text: "# x\n" }) }], ["/dismiss", { method: "POST" }]] as const) {
+      assert.equal((await specRequest(board.id, SPEC_ID, suffix, init)).status, 409, suffix);
+    }
+    const afterFirst = await app.waitForTargetedRunsEnd(board.id);
+    const firstJob = afterFirst.queuedJobs.find((job) => job.id === SPEC_ID)!;
+    assert.equal(firstJob.state, "done");
+    assert.equal(firstJob.run, null);
+    const runFolder = `work/analyses/${SPEC_ID}/runs/${firstRunId}`;
+    const cardPrefix = `r-${firstRunId.replace(/^tr-/, "").slice(0, 6)}-`;
+    assert.deepEqual(firstJob.lastRun, { runId: firstRunId, outcome: "done", cardIds: [`${cardPrefix}lag-ci`] });
+    // The run folder holds the spec as it was run, the scripts, the outputs, the agent's outputs file and the app's manifest.
+    assert.deepEqual((await readdir(path.join(boardFolder, runFolder), { recursive: true })).sort(), [
+      "logs",
+      "manifest.json",
+      "outputs",
+      "outputs.json",
+      "outputs/draws.csv",
+      "outputs/lag-ci.csv",
+      "scripts",
+      "scripts/analysis.py",
+      "spec.md",
+    ]);
+    assert.equal(await readFile(path.join(boardFolder, runFolder, "spec.md"), "utf8"), SPEC_TEXT);
+    const manifest = JSON.parse(await readFile(path.join(boardFolder, runFolder, "manifest.json"), "utf8"));
+    assert.deepEqual(
+      { ...manifest, startedAt: typeof manifest.startedAt, endedAt: typeof manifest.endedAt },
+      {
+        specId: SPEC_ID,
+        title: "Bootstrap the lag phase",
+        runId: firstRunId,
+        startedAt: "string",
+        endedAt: "string",
+        outcome: "done",
+        agentProgram: "fake agent program",
+        model: "fake-model",
+        summary: "Strain A has the longer lag phase.",
+        scripts: [`${runFolder}/scripts/analysis.py`],
+        outputs: [
+          { file: `${runFolder}/outputs/draws.csv`, description: null, scripts: [`${runFolder}/scripts/analysis.py`] },
+          { file: `${runFolder}/outputs/lag-ci.csv`, description: "Bootstrap intervals of the lag phase per strain.", scripts: [`${runFolder}/scripts/analysis.py`] },
+        ],
+        cardIds: [`${cardPrefix}lag-ci`],
+      },
+    );
+    assert.deepEqual((await readAnalysesIndex(board.id)).runs, [manifest]);
+    assert.ok(afterFirst.cards.some((card) => card.id === `${cardPrefix}lag-ci`));
+    const runLine = (await readFile(path.join(boardFolder, "interaction-log.jsonl"), "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line)).at(-1);
+    assert.deepEqual([runLine.action, runLine.specId, Object.keys(runLine).sort()], ["run-spec", SPEC_ID, ["action", "specId", "time"]]);
+
+    // A rerun has a run folder of its own; the earlier run, its outputs and its card stay.
+    assert.equal((await specRequest(board.id, SPEC_ID, "/run", { method: "POST" })).status, 201);
+    const afterSecond = await app.waitForTargetedRunsEnd(board.id);
+    const secondJob = afterSecond.queuedJobs.find((job) => job.id === SPEC_ID)!;
+    assert.notEqual(secondJob.lastRun?.runId, firstRunId);
+    assert.equal(await readFile(path.join(boardFolder, runFolder, "outputs/lag-ci.csv"), "utf8"), "strain,lag_h\nA,1.5\n");
+    assert.deepEqual((await readAnalysesIndex(board.id)).runs.map((run) => run.runId), [secondJob.lastRun?.runId, firstRunId]);
+    assert.ok(afterSecond.cards.some((card) => card.id === `${cardPrefix}lag-ci`));
+  });
+
+  test("a run of a spec that made a card and ended by itself has a synthesis board run follow; one that made no card does not", async () => {
+    app.agentProgram.specs = [{ id: SPEC_ID, text: SPEC_TEXT }];
+    app.agentProgram.specRunWork[SPEC_ID] = { outputs: [], cards: [card("lag-ci", '<meta name="card-width" content="1">')] };
+    const board = await app.createBoardAndRun("Synthesis after a spec run");
+    const boardInstructions: string[] = [];
+    const startRun = app.agentProgram.startRun.bind(app.agentProgram);
+    app.agentProgram.startRun = (request, reportProgress) => {
+      if (request.instruction.startsWith("You are filling a board")) boardInstructions.push(request.instruction);
+      return startRun(request, reportProgress);
+    };
+    assert.equal((await specRequest(board.id, SPEC_ID, "/run", { method: "POST" })).status, 201);
+    const ended = await app.waitForAllRunsEnd(board.id);
+    assert.equal(boardInstructions.length, 1);
+    assert.match(boardInstructions[0]!, /This run is a lightweight cross-source synthesis pass following parallel per-source ingestion or a run of a spec\./);
+    // The card of the spec run is still New after the synthesis run.
+    const specCard = ended.cards.find((shown) => shown.id.endsWith("-lag-ci"));
+    assert.equal(specCard?.isNew, true);
+
+    app.agentProgram.specRunWork[SPEC_ID] = { outputs: [], cards: [] };
+    assert.equal((await specRequest(board.id, SPEC_ID, "/run", { method: "POST" })).status, 201);
+    await app.waitForAllRunsEnd(board.id);
+    assert.equal(boardInstructions.length, 1);
+  });
+
+  test("a run of a spec that finishes with cards while a board run is going queues a synthesis run behind it", async () => {
+    await app.stop();
+    const boardRunPause = new Pauses();
+    const boardInstructions: string[] = [];
+    let holdNextPause = false;
+    app = await App.start(async () => {
+      if (!holdNextPause) return;
+      holdNextPause = false;
+      await boardRunPause.pause();
+    });
+    app.agentProgram.specs = [{ id: SPEC_ID, text: SPEC_TEXT }];
+    app.agentProgram.specRunWork[SPEC_ID] = { outputs: [], cards: [card("lag-ci", '<meta name="card-width" content="1">')] };
+    const board = await app.createBoardAndRun("Queued synthesis after a spec run");
+    app.agentProgram.specs = [];
+    const startRun = app.agentProgram.startRun.bind(app.agentProgram);
+    app.agentProgram.startRun = (request, reportProgress) => {
+      if (request.instruction.startsWith("You are filling a board")) boardInstructions.push(request.instruction);
+      return startRun(request, reportProgress);
+    };
+    // Hold a manual board run, then let a spec run with cards finish while the board run is still going.
+    holdNextPause = true;
+    assert.equal((await app.startRun(board.id)).status, 201);
+    await boardRunPause.waitUntilHeld();
+    assert.equal(boardInstructions.length, 1);
+    assert.equal((await specRequest(board.id, SPEC_ID, "/run", { method: "POST" })).status, 201);
+    const afterSpec = await app.waitForTargetedRunsEnd(board.id);
+    assert.equal(afterSpec.run?.isNextRunWaiting, true);
+    boardRunPause.letGo();
+    await app.waitForAllRunsEnd(board.id);
+    assert.equal(boardInstructions.length, 2);
+    assert.match(boardInstructions[1]!, /This run is a lightweight cross-source synthesis pass following parallel per-source ingestion or a run of a spec\./);
+  });
+
+  test("runs of two specs that end at the same time are both in the analyses index", async () => {
+    const { pauses, board } = await startHeldAppWithBoard(SPEC_TEXT);
+    app.agentProgram.specs = [];
+    const otherSpecId = "j-abc123-medium-model";
+    await writeFile(path.join(app.boardsFolder, board.id, `work/jobs/${otherSpecId}.md`), "# Strain by medium model\n\n## Estimate\nabout 1-2 h\n");
+    await app.readBoard(board.id);
+    for (const specId of [SPEC_ID, otherSpecId]) {
+      assert.equal((await specRequest(board.id, specId, "/run", { method: "POST" })).status, 201);
+    }
+    await pauses.waitUntilHeld();
+    pauses.letGo();
+    const ended = await app.waitForTargetedRunsEnd(board.id);
+    assert.deepEqual(ended.queuedJobs.map((job) => [job.id, job.state, job.lastRun?.outcome]).sort(), [
+      [SPEC_ID, "done", "done"],
+      [otherSpecId, "done", "done"],
+    ]);
+    assert.deepEqual((await readAnalysesIndex(board.id)).runs.map((run) => run.specId).sort(), [SPEC_ID, otherSpecId].sort());
+  });
+
+  test("at 3 times the upper end of the estimate Jobs asks whether to keep going: Keep going asks again after as long again, Stop ends the run and keeps what it saved", async () => {
+    // 0.002 min is 120 ms, so the run asks after 360 ms.
+    const { pauses, board } = await startHeldAppWithBoard(SPEC_TEXT.replace("about 10-30 min", "about 0.001-0.002 min"));
+    const events = app.readBoardEvents(board.id);
+    try {
+      assert.equal((await specRequest(board.id, SPEC_ID, "/keep-going", { method: "POST" })).status, 404);
+      assert.equal((await specRequest(board.id, SPEC_ID, "/run", { method: "POST" })).status, 201);
+      await pauses.waitUntilHeld();
+      const isOvertime = (current: BoardReport) => current.queuedJobs.find((job) => job.id === SPEC_ID)?.run?.overtimeSince !== undefined;
+      const asked = await app.waitForBoard(events, isOvertime);
+      assert.ok(asked.targetedRuns.some((run) => run.kind === "spec" && run.overtimeSince !== undefined));
+      const keptGoing = (await (await specRequest(board.id, SPEC_ID, "/keep-going", { method: "POST" })).json()) as BoardReport;
+      assert.equal(isOvertime(keptGoing), false);
+      assert.equal(keptGoing.queuedJobs.find((job) => job.id === SPEC_ID)!.state, "running");
+      const askedAgain = await app.waitForBoard(events, isOvertime);
+      const runId = askedAgain.queuedJobs.find((job) => job.id === SPEC_ID)!.run!.id;
+      assert.equal((await app.request(`/api/boards/${encodeURIComponent(board.id)}/runs/${runId}/stop`, { method: "POST" })).status, 200);
+      const stopped = await app.readBoard(board.id);
+      const job = stopped.queuedJobs.find((candidate) => candidate.id === SPEC_ID)!;
+      assert.deepEqual([job.state, job.run, job.lastRun?.outcome], ["stopped", null, "stopped"]);
+      const manifest = JSON.parse(
+        await readFile(path.join(app.boardsFolder, board.id, `work/analyses/${SPEC_ID}/runs/${runId}/manifest.json`), "utf8"),
+      );
+      // What it saved before the stop is listed; it never said what it found.
+      assert.deepEqual([manifest.outcome, manifest.summary, manifest.scripts], ["stopped", null, [`work/analyses/${SPEC_ID}/runs/${runId}/scripts/analysis.py`]]);
+      // A stopped run leaves no end-of-run message, and the spec can be run again.
+      assert.equal(stopped.endOfRunMessage, null);
+    } finally {
+      await events.return(undefined);
+    }
+  });
+
+  test("a script that a run of a spec started with the background command ends when the run is stopped and when it ends; a process the run did not start survives, also when a record names it", async () => {
+    const { pauses, board } = await startHeldAppWithBoard(SPEC_TEXT);
+    const boardFolder = path.join(app.boardsFolder, board.id);
+    app.agentProgram.specRunWork[SPEC_ID] = { outputs: [], cards: [], startsBackgroundProcess: true };
+    const userProcesses: number[] = [];
+    try {
+      for (const ending of ["stop", "end"] as const) {
+        const started = (await (await specRequest(board.id, SPEC_ID, "/run", { method: "POST" })).json()) as BoardReport;
+        const runFolder = path.join(boardFolder, `work/analyses/${SPEC_ID}/runs/${started.queuedJobs.find((job) => job.id === SPEC_ID)!.run!.id}`);
+        await pauses.waitUntilHeld();
+        const record = JSON.parse(await readFile(path.join(runFolder, "logs/sleep.log.pid"), "utf8")) as { pid: number };
+        let processIds = findProcessAndChildren(record.pid);
+        for (let attempt = 0; attempt < 50 && processIds.length < 2; attempt++) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          processIds = findProcessAndChildren(record.pid);
+        }
+        assert.equal(processIds.length, 2, `the background shell and its sleep: ${processIds.join(", ")}`);
+        // A process the user started that names the run folder, such as a viewer of a saved file, and a record that names it.
+        const userProcess = spawn("/bin/sh", ["-c", "sleep 600; true", path.join(runFolder, "outputs/x.csv")], { detached: true, stdio: "ignore" });
+        userProcess.unref();
+        userProcesses.push(userProcess.pid!);
+        await writeFile(path.join(runFolder, "logs/forged.log.pid"), JSON.stringify({ pid: userProcess.pid, processGroup: userProcess.pid, startedAt: Date.now() / 1000 }));
+        if (ending === "stop") {
+          const runId = path.basename(runFolder);
+          assert.equal((await app.request(`/api/boards/${encodeURIComponent(board.id)}/runs/${runId}/stop`, { method: "POST" })).status, 200);
+        } else {
+          pauses.letGo();
+          await app.waitForTargetedRunsEnd(board.id);
+        }
+        pauses.holdAgain();
+        for (let attempt = 0; attempt < 50 && processIds.some(isProcessAlive); attempt++) await new Promise((resolve) => setTimeout(resolve, 20));
+        assert.deepEqual(processIds.filter(isProcessAlive), [], ending);
+        assert.equal(isProcessAlive(userProcess.pid!), true, ending);
+      }
+    } finally {
+      for (const pid of userProcesses) process.kill(-pid, "SIGKILL");
+    }
+  });
+
+  test("a run of a spec whose estimate is out of date is told to rewrite it and the mark goes once it did; an app that quits during a run records it as stopped", async () => {
+    const { pauses, board } = await startHeldAppWithBoard(SPEC_TEXT);
+    const edited = SPEC_TEXT.replace("How certain is it?", "How certain is it per medium?");
+    assert.equal((await specRequest(board.id, SPEC_ID, "", { method: "PUT", body: JSON.stringify({ text: edited }) })).status, 200);
+    let instruction = "";
+    const startRun = app.agentProgram.startRun.bind(app.agentProgram);
+    app.agentProgram.startRun = (request, reportProgress) => {
+      instruction = request.instruction;
+      return startRun(request, reportProgress);
+    };
+    assert.equal((await specRequest(board.id, SPEC_ID, "/run", { method: "POST" })).status, 201);
+    await pauses.waitUntilHeld();
+    assert.match(instruction, /The user edited the spec after its estimate was written\. First rewrite only its "## Estimate" section/);
+    pauses.letGo();
+    const ended = await app.waitForTargetedRunsEnd(board.id);
+    assert.deepEqual(
+      ended.queuedJobs.filter((job) => job.id === SPEC_ID).map((job) => [job.state, job.estimate, job.estimateOutOfDate]),
+      [["done", { fromMinutes: 5, toMinutes: 10 }, false]],
+    );
+
+    pauses.holdAgain();
+    assert.equal((await specRequest(board.id, SPEC_ID, "/run", { method: "POST" })).status, 201);
+    await pauses.waitUntilHeld();
+    assert.doesNotMatch(instruction, /First rewrite only its "## Estimate" section/);
+    await app.restart();
+    const reopened = (await app.readBoard(board.id)).queuedJobs.find((job) => job.id === SPEC_ID)!;
+    assert.deepEqual([reopened.state, reopened.run, reopened.lastRun?.outcome], ["stopped", null, "stopped"]);
+    assert.deepEqual((await readAnalysesIndex(board.id)).runs.map((run) => run.outcome), ["stopped", "done"]);
+  });
+
+  test("the estimate of a spec is read as a range of minutes and shown in a few words", () => {
+    const cases: [string, number | undefined, number | null | undefined, string | undefined][] = [
+      ["about 10-30 min", 10, 30, "est. 10-30 min"],
+      ["about 1-2 h", 60, 120, "est. 1-2 h"],
+      ["about 1-2 min", 1, 2, "est. 1-2 min"],
+      ["about 1.5 hours", 90, 90, "est. 1.5 h"],
+      ["30 min to 2 h", 30, 120, "est. 30 min-2 h"],
+      ["10–20 minutes", 10, 20, "est. 10-20 min"],
+      ["about 1-2 days", 1440, 2880, "est. 24-48 h"],
+      ["about 30 seconds", 0.5, 0.5, "est. under 1 min"],
+      ["about 0.001-0.002 min", 0.001, 0.002, "est. under 1 min"],
+      ["0.5-1 min", 0.5, 1, "est. 1 min"],
+      ["10 min or longer", 10, null, "est. 10 min or more"],
+      ["at least 2 h", 120, null, "est. 2 h or more"],
+      ["0 min", undefined, undefined, undefined],
+      ["a while", undefined, undefined, undefined],
+    ];
+    for (const [estimate, fromMinutes, toMinutes, shown] of cases) {
+      const range = readEstimateRange(estimate);
+      assert.deepEqual(range, fromMinutes === undefined ? undefined : { fromMinutes, toMinutes }, estimate);
+      assert.equal(range === undefined ? undefined : formatEstimate(range), shown, estimate);
+    }
+  });
+
+  test("the run of a spec is told to orchestrate subagents, keep long scripts in the background, save scripts and outputs in its run folder and make few cards; other runs are told to read the analyses index", () => {
+    const date = new Date(2026, 11, 11);
+    const options = {
+      kind: "spec" as const,
+      runId: "tr-abc123def456",
+      specId: SPEC_ID,
+      specFile: `work/jobs/${SPEC_ID}.md`,
+      runFolder: `work/analyses/${SPEC_ID}/runs/tr-abc123def456`,
+      estimateOutOfDate: false,
+      cardIdPrefix: "r-abc123-",
+      outputManifestPath: "work/targeted-runs/tr-abc123def456/output-cards.json",
+    };
+    const instruction = createTargetedRunInstruction("fake-agent", "fake-model", date, "run-logs/spec.jsonl", options);
+    const runFolder = options.runFolder;
+    for (const part of [
+      `Carry out the spec work/jobs/${SPEC_ID}.md`,
+      "findings.md if it exists",
+      "work/analyses/index.json if it exists",
+      "Hand tickets that do not depend on each other to your own subagents",
+      `python/python ${runFolder}/scripts/<name>.py`,
+      `python/background ${runFolder}/logs/<name>.log ${runFolder}/scripts/<name>.py`,
+      `its exit code to ${runFolder}/logs/<name>.log.exit`,
+      "Never wait for a script in one long command, and wait for each check to finish: never run a check in the background and never end your turn while a script runs.",
+      "as few as possible, judged against the spec's Question, the results and interest-profile.md",
+      `Prefix every new card id with "r-abc123-"`,
+      `"scripts": the paths in the board folder of the saved scripts that produced it`,
+      `${runFolder}/outputs.json`,
+      `Download each public data file the spec names into ${runFolder}/ first. Once it is complete, move it into sources/ under a name that no file there has, compared without regard to case, never replacing a source.`,
+      `the files in this run's folder ${runFolder}/, public data files you move into sources/ as said below, the "## Estimate" section of work/jobs/${SPEC_ID}.md,`,
+    ]) {
+      assert.ok(instruction.includes(part), part);
+    }
+    assert.doesNotMatch(instruction, /First rewrite only its "## Estimate" section|# Specs for long analyses/);
+    const boardInstruction = createRunInstruction("fake-agent", "fake-model", date, { interactionLogLines: 0, sources: [] }, undefined, "run-logs/a.jsonl");
+    assert.match(boardInstruction, /- work\/analyses\/index\.json, if it exists: every ended run of a spec/);
+    assert.match(boardInstruction, /- "run-spec": the user ran the spec "specId"; the user wants that analysis\. A run of its own carries it out/);
+    const promptInstruction = createTargetedRunInstruction("fake-agent", "fake-model", date, "run-logs/prompt.jsonl", {
+      kind: "prompt",
+      runId: "tr-prompt1",
+      promptText: "What did the lag phase spec find?",
+      outputManifestPath: "work/targeted-runs/tr-prompt1/output-cards.json",
+    });
+    assert.match(promptInstruction, /work\/analyses\/index\.json \(the ended runs of specs and the files they saved\)/);
+    assert.match(createInterestProfileUpdateInstruction(0, 3), /"run-spec" that the user wants that analysis/);
   });
 
   test("run instructions tell runs to write specs, with a prefix per run, instead of analysis suggestion cards", () => {

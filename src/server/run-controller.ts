@@ -32,6 +32,7 @@ import {
   ensureConfinedFolder,
   INTEREST_PROFILE_FILE,
   isValidCardId,
+  JOBS_WORK_FOLDER,
   MEMORY_FILES,
   readBoardAtRunStart,
   readKnownCardIds,
@@ -66,11 +67,13 @@ import {
   writeLastFinishedRun,
 } from "./board-store.ts";
 import { MAX_FINDINGS_LINES, MEMORY_FILE_KINDS, MEMORY_FILE_NAMES, parseMemoryFile, type MemoryFileKind } from "../shared/board-memory.ts";
+import { SPEC_FILE_EXTENSION, type SpecRunEnding } from "./job-store.ts";
 import { MemoryRewriteRejected, validateMemoryRewrite } from "./memory-check.ts";
 import { checkPdfToolsInstalled } from "./pdf-tools.ts";
 import {
   BoardPythonManager,
   PYTHON_VERSION,
+  stopBackgroundScripts,
   type UvSetup,
 } from "./python-environment.ts";
 import {
@@ -82,6 +85,7 @@ import {
   EXPORT_REPORT_WORK_PATH,
   formatSourceIngestLabel,
   sourceIngestCardIdPrefix,
+  specRunCardIdPrefix,
   TARGETED_RUN_OUTPUT_FILE,
   TARGETED_RUN_UNREAD_SOURCE_FILE,
   TARGETED_RUNS_WORK_FOLDER,
@@ -121,10 +125,27 @@ export type TargetedRunSpec =
       targetCardId?: undefined;
       logLineNumber?: undefined;
     }
-  | { kind: "findings-rebuild"; label: string; targetCardId?: undefined; logLineNumber?: undefined };
+  | { kind: "findings-rebuild"; label: string; targetCardId?: undefined; logLineNumber?: undefined }
+  | {
+      kind: "spec";
+      specId: string;
+      label: string;
+      /** Board-relative path of the run's own folder. */
+      runFolder: string;
+      estimateOutOfDate: boolean;
+      /** How long the run may go before the user is asked whether to keep going; "Keep going" gives it as long again. */
+      overtimeAfterMs: number;
+      /** Records the end of the run, however it ended, before the run leaves the list. */
+      recordEnd(ending: SpecRunEnding): Promise<void>;
+      targetCardId?: undefined;
+      logLineNumber?: undefined;
+    };
 
 /** The targeted runs that may write a file of the board's memory, and the file each writes. */
 const MEMORY_FILE_OF_TARGETED_RUN: Partial<Record<TargetedRunKind, MemoryFileKind>> = { "interest-profile": "interest-profile", "findings-rebuild": "findings" };
+
+/** Longest delay a timer takes; a longer one would fire at once. */
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
 const MAX_EXPORT_REPORT_BYTES = 2 * 1024 * 1024;
 const MAX_TARGETED_MANIFEST_BYTES = 256 * 1024;
@@ -180,6 +201,10 @@ interface ActiveTargetedRun {
   broughtBackCardIds: Set<string>;
   agentRun: Promise<AgentRun | undefined>;
   ended: Promise<void>;
+  /** For a run of a spec: the timer that asks the user whether to keep going. */
+  overtimeTimer?: NodeJS.Timeout;
+  /** For a run of a spec: gives back its hold on the board's Python environment. */
+  releaseEnvLease?: () => Promise<void>;
 }
 
 interface QueuedSourceIngest {
@@ -848,7 +873,7 @@ export class RunController {
     boardId: string,
     boardFolder: string,
     spec: TargetedRunSpec,
-    options: { expectedStopGeneration?: number } = {},
+    options: { expectedStopGeneration?: number; runId?: string } = {},
   ): Promise<TargetedRunReport> {
     if (this.isClosing) throw new Error(`No targeted run starts on board "${boardId}": the runs are being stopped for good.`);
     if (this.deletingBoards.has(boardId)) throw new BoardBeingDeleted(`Board "${boardId}" is being deleted.`);
@@ -873,11 +898,34 @@ export class RunController {
       }
     }
     const launched = this.launchTargetedRun(boardId, boardFolder, spec, {
+      ...(options.runId === undefined ? {} : { preallocatedRunId: options.runId }),
       stopGeneration: this.readStopGeneration(boardId),
       emitOnStart: true,
     });
     await launched.prepared;
     return launched.report;
+  }
+
+  /** For the run of the spec going on the board that asks whether to keep going: lets it go on as long again. Returns whether there was one. */
+  keepSpecRunGoing(boardId: string, specId: string): boolean {
+    for (const entry of this.targetedRuns.get(boardId)?.values() ?? []) {
+      if (entry.spec.kind !== "spec" || entry.spec.specId !== specId || entry.report.overtimeSince === undefined) continue;
+      delete entry.report.overtimeSince;
+      this.askBeforeOvertime(boardId, entry, entry.spec.overtimeAfterMs);
+      this.events.emit(BOARD_CHANGED, boardId);
+      return true;
+    }
+    return false;
+  }
+
+  /** Marks the run as gone on too long after `afterMs`, which the Jobs dropdown shows as a question; the run itself goes on. */
+  private askBeforeOvertime(boardId: string, entry: ActiveTargetedRun, afterMs: number): void {
+    clearTimeout(entry.overtimeTimer);
+    entry.overtimeTimer = setTimeout(() => {
+      entry.report.overtimeSince = new Date().toISOString();
+      this.events.emit(BOARD_CHANGED, boardId);
+    }, Math.min(afterMs, MAX_TIMER_DELAY_MS));
+    entry.overtimeTimer.unref();
   }
 
   private launchTargetedRun(
@@ -893,6 +941,7 @@ export class RunController {
       kind: spec.kind,
       ...(spec.targetCardId === undefined ? {} : { targetCardId: spec.targetCardId }),
       ...(spec.kind === "source-ingest" ? { sourceName: spec.sourceName } : {}),
+      ...(spec.kind === "spec" ? { specId: spec.specId } : {}),
       label: spec.label,
       startedAt,
       progress: FIRST_PROGRESS,
@@ -927,6 +976,7 @@ export class RunController {
     }
     // Registered synchronously before any await so duplicate requests and concurrency caps never race.
     boardTargeted.set(runId, entry);
+    if (spec.kind === "spec") this.askBeforeOvertime(boardId, entry, spec.overtimeAfterMs);
 
     let runLogRelativePath: string | undefined;
     let beforeSnapshot: TargetedCardsSnapshot = { cardIds: new Set(), targetStamp: undefined };
@@ -963,12 +1013,15 @@ export class RunController {
     });
 
     const manifestRelativePath = `${TARGETED_RUNS_WORK_FOLDER}/${runId}/${TARGETED_RUN_OUTPUT_FILE}`;
+    // Kept for the end of a run of a spec, which is recorded however the run ended.
+    let specRunFailure: string | undefined;
+    let specRunCardIds: string[] = [];
     const unreadSourceRelativePath = `${TARGETED_RUNS_WORK_FOLDER}/${runId}/${TARGETED_RUN_UNREAD_SOURCE_FILE}`;
     const recordTargetedFailure = async (failure: string): Promise<string> => {
       const sentence =
         spec.kind === "remake-card"
           ? makeSentence(`Remaking "${spec.label}" failed`, failure)
-          : spec.kind === "web-search" || spec.kind === "source-ingest" || spec.kind === "interest-profile" || spec.kind === "findings-rebuild"
+          : spec.kind === "web-search" || spec.kind === "source-ingest" || spec.kind === "interest-profile" || spec.kind === "findings-rebuild" || spec.kind === "spec"
             ? makeSentence(`"${spec.label}" failed`, failure)
             : makeSentence(`Prompt "${spec.label}" failed`, failure);
       this.runs.get(boardId)?.concurrentTargetedFailures.push(sentence);
@@ -989,6 +1042,7 @@ export class RunController {
       .then(async (failure) => {
         hasEnded = true;
         stopWatching();
+        specRunFailure = failure;
         if (spec.kind === "prompt") {
           await bringBackCards();
           const otherPromptRunning = [...(this.targetedRuns.get(boardId)?.entries() ?? [])].some(
@@ -1024,7 +1078,7 @@ export class RunController {
             manifestRelativePath,
             spec.kind === "prompt" || spec.kind === "source-ingest" ? undefined : spec.targetCardId,
             beforeSnapshot,
-            spec.kind === "source-ingest" ? sourceIngestCardIdPrefix(runId) : undefined,
+            spec.kind === "source-ingest" ? sourceIngestCardIdPrefix(runId) : spec.kind === "spec" ? specRunCardIdPrefix(runId) : undefined,
           );
           if (spec.kind === "source-ingest" && (entry.isStopRequested || this.deletingBoards.has(boardId))) {
             return;
@@ -1047,6 +1101,7 @@ export class RunController {
           const mergedOutputIds = [
             ...new Set([...outputCardIds, ...(spec.kind === "prompt" ? [...entry.broughtBackCardIds] : [])]),
           ];
+          specRunCardIds = mergedOutputIds;
           const targetRemoved =
             spec.kind !== "prompt" &&
             spec.kind !== "source-ingest" &&
@@ -1189,13 +1244,14 @@ export class RunController {
             if (entry.stopGeneration === this.readStopGeneration(boardId)) {
               this.pendingSourceSyntheses.get(boardId)?.errorSentences.push(sentence);
             }
-          } else if (spec.kind === "interest-profile" || spec.kind === "findings-rebuild") {
+          } else if (spec.kind === "interest-profile" || spec.kind === "findings-rebuild" || spec.kind === "spec") {
             await recordTargetedFailure(failure);
           }
         }
       })
       .catch((error: unknown) => console.error(`Recording the end of targeted run "${runId}" on board "${boardId}" failed:`, error))
       .finally(async () => {
+        if (spec.kind === "spec") await this.endSpecRun(boardId, boardFolder, entry, spec, specRunFailure, specRunCardIds);
         await removeConfinedTree(boardFolder, [WORK_FOLDER, "targeted-runs", runId], this.store.appDataFolder).catch(() => {});
         // Started before this run leaves the list, so that the board never shows a moment with neither of them.
         this.endingRuns.add(entry);
@@ -1227,7 +1283,45 @@ export class RunController {
     return { report: { ...report }, prepared: settledPrepared };
   }
 
-  private allocateTargetedRunId(boardId: string): string {
+  /**
+   * Stops the scripts that the run of a spec started with the board's background command and that still run, gives back
+   * the Python environment, and records how the run ended, unless its board is being deleted. A run that ended by itself
+   * and made cards has a synthesis board run follow, so that what it found reaches the findings note and the interest profile.
+   */
+  private async endSpecRun(
+    boardId: string,
+    boardFolder: string,
+    entry: ActiveTargetedRun,
+    spec: Extract<TargetedRunSpec, { kind: "spec" }>,
+    failure: string | undefined,
+    cardIds: string[],
+  ): Promise<void> {
+    clearTimeout(entry.overtimeTimer);
+    const startedAt = new Date(entry.startedAt);
+    for (const folder of [spec.runFolder, `${TARGETED_RUNS_WORK_FOLDER}/${entry.report.id}`]) {
+      await stopBackgroundScripts(boardFolder, folder, startedAt).catch((error: unknown) =>
+        console.error(`Stopping the scripts left by the run of spec "${spec.specId}" on board "${boardId}" failed:`, error),
+      );
+    }
+    await entry.releaseEnvLease?.();
+    if (this.deletingBoards.has(boardId)) return;
+    const outcome = entry.isStopRequested || this.isClosing ? "stopped" : failure !== undefined ? "failed" : "done";
+    await spec
+      .recordEnd({
+        runId: entry.report.id,
+        startedAt: entry.startedAt,
+        outcome,
+        agentProgram: entry.report.agentProgramChoice?.agentProgram ?? null,
+        model: entry.report.agentProgramChoice?.model ?? null,
+        cardIds,
+      })
+      .catch((error: unknown) => console.error(`Recording the end of the run of spec "${spec.specId}" on board "${boardId}" failed:`, error));
+    // Its cards stay New through the synthesis run.
+    if (outcome === "done" && cardIds.length > 0) this.requestSynthesisRun(boardId, boardFolder, [], true);
+  }
+
+  /** Returns an id for a new targeted run on the board whose first 6 hex digits no other targeted run on it shares. */
+  allocateTargetedRunId(boardId: string): string {
     const usedPrefixes = new Set<string>();
     for (const id of this.targetedRuns.get(boardId)?.keys() ?? []) {
       usedPrefixes.add(id.replace(/^tr-/, "").slice(0, 6));
@@ -1303,7 +1397,7 @@ export class RunController {
       preserveCardsBeforeRun,
       synthesisOnly: true,
     }).catch((error: unknown) => {
-      console.error(`Starting post-batch synthesis run on board "${boardId}" failed:`, error);
+      console.error(`Starting a synthesis run on board "${boardId}" failed:`, error);
     });
   }
 
@@ -1899,6 +1993,11 @@ export class RunController {
         .map((candidate) => candidate.retireBoardSpare?.(boardFolder)),
     );
     if (entry.isStopRequested) return undefined;
+    if (entry.spec.kind === "spec") {
+      // Held for the whole run, so that no other run clears the environment or changes a version its scripts use.
+      entry.releaseEnvLease = await this.python.prepareForAnalysis(boardFolder, [], entry.stopping.signal);
+      if (entry.isStopRequested) return undefined;
+    }
     const outputManifestPath = `${TARGETED_RUNS_WORK_FOLDER}/${entry.report.id}/${TARGETED_RUN_OUTPUT_FILE}`;
     const verifiedUserCardIds = await readUserCardIds(boardFolder, this.store.appDataFolder);
     if (entry.isStopRequested || this.isClosing) return undefined;
@@ -1948,7 +2047,18 @@ export class RunController {
                     cardIdPrefix: sourceIngestCardIdPrefix(entry.report.id),
                     outputManifestPath,
                   }
-                : {
+                : entry.spec.kind === "spec"
+                  ? {
+                      kind: "spec",
+                      runId: entry.report.id,
+                      specId: entry.spec.specId,
+                      specFile: `${JOBS_WORK_FOLDER}/${entry.spec.specId}${SPEC_FILE_EXTENSION}`,
+                      runFolder: entry.spec.runFolder,
+                      estimateOutOfDate: entry.spec.estimateOutOfDate,
+                      cardIdPrefix: specRunCardIdPrefix(entry.report.id),
+                      outputManifestPath,
+                    }
+                  : {
                     kind: "web-search",
                     runId: entry.report.id,
                     ...(entry.spec.query === undefined ? {} : { query: entry.spec.query }),

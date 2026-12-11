@@ -1,6 +1,7 @@
 // An agent program that writes fixed cards, so that the app and its tests run without a real one.
 
-import { appendFile, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { appendFile, readdir, readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   CARD_ORDER_FILE,
@@ -34,8 +35,15 @@ import {
 } from "../server/board-store.ts";
 import { formatMemoryFile, MAX_FINDINGS_LINES, parseMemoryFile, type MemoryLine } from "../shared/board-memory.ts";
 import { buildStyledSvg, CARD_STYLE, WONG_PALETTE } from "../server/figure-style.ts";
-import { SPEC_FILE_EXTENSION } from "../server/job-store.ts";
+import {
+  SPEC_FILE_EXTENSION,
+  SPEC_RUN_LOGS_FOLDER,
+  SPEC_RUN_OUTPUTS_FILE,
+  SPEC_RUN_RESULTS_FOLDER,
+  SPEC_RUN_SCRIPTS_FOLDER,
+} from "../server/job-store.ts";
 import { countPdfPages } from "../server/pdf-tools.ts";
+import { BACKGROUND_RECORD_EXTENSION, PYTHON_COMMAND } from "../server/python-environment.ts";
 import {
   EXPORT_DISCUSSION_PART,
   EXPORT_REPORT_FILE,
@@ -67,6 +75,18 @@ export interface FakeCard {
 export interface FakeSpec {
   id: string;
   text: string;
+}
+
+/** What a run of a spec does: the files it saves, the cards it makes, and whether it leaves a process running in the background. */
+export interface FakeSpecRunWork {
+  outputs: { file: string; text: string; description?: string }[];
+  cards: FakeCard[];
+  summary?: string;
+  /**
+   * Starts a process in a session of its own that sleeps until it is killed, as the board's background command starts
+   * a script: its command line names the board's Python command, and it is recorded next to its log in the run folder.
+   */
+  startsBackgroundProcess?: boolean;
 }
 
 /** Awaited after each card file and each card record the fake agent program writes. */
@@ -102,6 +122,8 @@ export class FakeAgentProgram implements AgentProgram {
   promptCards: FakeCard[] | undefined;
   /** Optional cards written when a targeted `source-ingest` run executes, keyed by source file name (`null` skips making cards). */
   sourceIngestCards: Record<string, FakeCard[] | null> = {};
+  /** What a run of the keyed spec does, its card ids taking the run's prefix; a spec not listed saves one described file and makes no card. */
+  specRunWork: Record<string, FakeSpecRunWork> = {};
   readonly pause: FakePause;
 
   /** `name`: another name lets a test have two agent programs. */
@@ -135,7 +157,7 @@ export class FakeAgentProgram implements AgentProgram {
    * card id. A stop ends the run at once, also during a pause.
    */
   startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
-    const { cards, unreadSources, cardsBroughtBack, failedAnalyses, analysisCards, remakeCards, webSearchCards, promptCards, sourceIngestCards, specs } = this;
+    const { cards, unreadSources, cardsBroughtBack, failedAnalyses, analysisCards, remakeCards, webSearchCards, promptCards, sourceIngestCards, specs, specRunWork } = this;
     const explicitOrder = this.cardOrder;
     let stopped = false;
     let endPause = () => {};
@@ -165,6 +187,7 @@ export class FakeAgentProgram implements AgentProgram {
           webSearchCards,
           promptCards,
           sourceIngestCards,
+          specRunWork,
           unreadSources,
           cardsBroughtBack,
           failedAnalyses,
@@ -474,6 +497,7 @@ async function runFakeTargetedTask(options: {
   webSearchCards: FakeCard[] | undefined;
   promptCards: FakeCard[] | undefined;
   sourceIngestCards: Record<string, FakeCard[] | null>;
+  specRunWork: Record<string, FakeSpecRunWork>;
   unreadSources: UnreadSource[];
   cardsBroughtBack: string[];
   failedAnalyses: FailedAnalysis[];
@@ -488,6 +512,7 @@ async function runFakeTargetedTask(options: {
     webSearchCards,
     promptCards,
     sourceIngestCards,
+    specRunWork,
     unreadSources,
     cardsBroughtBack,
     failedAnalyses,
@@ -678,6 +703,56 @@ async function runFakeTargetedTask(options: {
       writtenIds.push(card.id);
       if (!(await pauseUntilStopped())) return;
     }
+    await writeManifest(writtenIds);
+    return;
+  }
+
+  if (task.kind === "spec") {
+    const work: FakeSpecRunWork = specRunWork[task.specId] ?? {
+      outputs: [{ file: "summary.csv", text: "measure,value\nlag_h,1.5\n", description: "The fitted lag phase." }],
+      cards: [],
+      summary: "The fake agent program saved one table.",
+    };
+    reportProgress(`Carrying out spec ${task.specId}`);
+    const runSegments = task.runFolder.split("/");
+    if (task.estimateOutOfDate) {
+      const specText = await readFile(path.join(request.boardFolder, task.specFile), "utf8");
+      await writeConfinedFile(request.boardFolder, JOBS_WORK_FOLDER.split("/"), task.specId + SPEC_FILE_EXTENSION, specText.replace(/(## Estimate\n)[^\n#]*/, "$1about 5-10 min"));
+    }
+    await writeConfinedFile(request.boardFolder, [...runSegments, SPEC_RUN_SCRIPTS_FOLDER], "analysis.py", 'print("fake analysis")\n');
+    if (work.startsBackgroundProcess) {
+      const startedAt = Date.now() / 1000;
+      const boardPythonCommand = path.join(await realpath(request.boardFolder), PYTHON_COMMAND);
+      const launcher = spawn("/bin/sh", ["-c", "sleep 600; true", boardPythonCommand], { cwd: request.boardFolder, detached: true, stdio: "ignore" });
+      launcher.unref();
+      const record = { pid: launcher.pid, processGroup: launcher.pid, startedAt };
+      await writeConfinedFile(request.boardFolder, [...runSegments, SPEC_RUN_LOGS_FOLDER], `sleep.log${BACKGROUND_RECORD_EXTENSION}`, JSON.stringify(record));
+    }
+    if (!(await pauseUntilStopped())) return;
+    for (const output of work.outputs) {
+      await writeConfinedFile(request.boardFolder, [...runSegments, SPEC_RUN_RESULTS_FOLDER], output.file, output.text);
+    }
+    const writtenIds: string[] = [];
+    for (const card of work.cards) {
+      const cardId = task.cardIdPrefix + card.id;
+      reportProgress(`Writing card ${cardId}`);
+      await writeConfinedFile(request.boardFolder, [CARDS_FOLDER], `${cardId}.html`, card.html);
+      if (card.record !== undefined) {
+        const record = { ...card.record, agentProgram, model: request.model };
+        await writeConfinedFile(request.boardFolder, [CARDS_FOLDER], `${cardId}.json`, JSON.stringify(record, null, 2) + "\n");
+      }
+      writtenIds.push(cardId);
+      if (!(await pauseUntilStopped())) return;
+    }
+    const reported = {
+      summary: work.summary,
+      outputs: work.outputs.map((output) => ({
+        file: `${SPEC_RUN_RESULTS_FOLDER}/${output.file}`,
+        description: output.description,
+        scripts: [`${SPEC_RUN_SCRIPTS_FOLDER}/analysis.py`],
+      })),
+    };
+    await writeConfinedFile(request.boardFolder, runSegments, SPEC_RUN_OUTPUTS_FILE, JSON.stringify(reported, null, 2) + "\n");
     await writeManifest(writtenIds);
     return;
   }

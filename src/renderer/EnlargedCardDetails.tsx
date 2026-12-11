@@ -20,6 +20,7 @@ const FIELD_LABELS: Record<CardRecordField, string> = {
   inputFiles: "Input files",
   packageVersions: "Package versions",
   originalFigure: "Original figure",
+  scripts: "Scripts",
   restsOn: "Rests on",
   question: "Question",
   options: "Options",

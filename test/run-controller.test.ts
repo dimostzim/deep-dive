@@ -315,7 +315,7 @@ test("a board run acts only on the new lines no targeted run handled, and the in
   assert.match(updateInstruction, /Each statement makes at most 3 new \[stated\] lines and changes or drops at most 2\./);
   assert.match(
     updateInstruction,
-    /^- A spec: "dismiss-spec" is an inferred lack of interest in that analysis; "edit-spec" is at most an inferred line, since the spec says what the user wants from that one analysis, not where the board should go\.$/m,
+    /^- A spec: "dismiss-spec" is an inferred lack of interest in that analysis; "edit-spec" is at most an inferred line, since the spec says what the user wants from that one analysis, not where the board should go; "run-spec" is an inferred interest in that analysis\.$/m,
   );
   assert.doesNotMatch(updateInstruction, /The app did not accept/);
   assert.match(boardInstruction, /^- Direction card: the general direction that follows from the findings in the findings note \(findings\.md\)/m);

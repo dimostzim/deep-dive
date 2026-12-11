@@ -2099,15 +2099,21 @@ function pushCardBody(lines: string[], card: PreparedPinnedCard): void {
   }
 }
 
-/** How the card was made, beyond the columns of the methods table: the cards it rests on, its reasoning, the figure it recreates, why it was suggested. */
+/**
+ * How the card was made, beyond the columns of the methods table: the cards it rests on, its reasoning, the figure it
+ * recreates, the saved scripts of the spec run that produced it, why it was suggested.
+ */
 function describeCardMethods(card: PreparedPinnedCard): string[] {
-  const { restsOn, reasoning, originalFigure, reason } = card.fields;
+  const { restsOn, reasoning, originalFigure, reason, scripts } = card.fields;
   return [
     ...(restsOn === undefined || restsOn.length === 0 ? [] : [`**Rests on:** ${restsOn.map((id) => formatInlineCode(id)).join(", ")}`]),
     ...(reasoning === undefined ? [] : [`**Reasoning:** ${escapeMarkdownInline(reasoning)}`]),
     ...(originalFigure === undefined
       ? []
       : [`**Recreates:** ${escapeMarkdownInline(originalFigure.figure)} from ${formatInlineCode(`sources/${originalFigure.source}`)} (page ${originalFigure.page})`]),
+    ...(card.fields.kind === "computed" && scripts !== undefined && scripts.length > 0
+      ? [`**Saved scripts in the board folder:** ${scripts.map((script) => formatInlineCode(script)).join(", ")}`]
+      : []),
     ...(card.fields.kind === "suggestion" && reason !== undefined ? [`**Reason:** ${escapeMarkdownInline(reason)}`] : []),
   ];
 }

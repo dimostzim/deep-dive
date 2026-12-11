@@ -202,7 +202,7 @@ interface CardInteraction {
 }
 
 /** What the user can do to a spec in the Jobs queue that is written to the board's log of interactions. */
-export type SpecAction = "edit-spec" | "dismiss-spec";
+export type SpecAction = "edit-spec" | "dismiss-spec" | "run-spec";
 
 /** A line of the log of interactions recording the user's action on a spec; an edit's text stays in the spec file. */
 interface SpecInteraction {

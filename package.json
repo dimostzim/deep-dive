@@ -22,7 +22,8 @@
     "start": "node scripts/build.ts && electron .",
     "test": "node --test --test-timeout=30000 \"test/**/*.test.ts\"",
     "typecheck": "tsc --noEmit",
-    "real-run-test": "node test/real-run.ts"
+    "real-run-test": "node test/real-run.ts",
+    "real-spec-run-test": "node test/real-spec-run.ts"
   },
   "dependencies": {
     "@fontsource-variable/inter": "5.3.1",

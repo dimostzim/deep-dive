@@ -2129,6 +2129,13 @@ button svg {
   background: var(--accent-soft-hover);
 }
 
+.jobs-trigger.needs-answer,
+.jobs-trigger.needs-answer:hover,
+.jobs-trigger.needs-answer.open {
+  background: var(--warning-soft);
+  color: var(--warning-text);
+}
+
 .jobs-chevron,
 .actions-chevron {
   transition: transform var(--duration-fast) var(--ease-out);
@@ -2326,6 +2333,7 @@ button svg {
 
 .queued-job-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   min-height: 36px;
@@ -2340,14 +2348,18 @@ button svg {
 }
 
 .queued-job-main {
-  flex: 1 1 auto;
+  /* A zero basis keeps the actions beside a long title; only the overtime question takes a line of its own. */
+  flex: 1 1 0;
   min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 3px;
 }
 
+/* The title is a button that opens the spec; it reads as text. */
 .queued-job-title {
+  align-self: flex-start;
+  max-width: 100%;
   display: -webkit-box;
   min-width: 0;
   overflow: hidden;
@@ -2355,9 +2367,41 @@ button svg {
   -webkit-line-clamp: 2;
   line-clamp: 2;
   overflow-wrap: anywhere;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
   font-size: 13.5px;
   font-weight: 500;
   line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+}
+
+.queued-job-title:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.queued-job-outcome--failed {
+  color: var(--error-text);
+}
+
+.queued-job-show-cards {
+  height: 26px;
+  padding: 0 9px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--accent-text);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.queued-job-show-cards:hover {
+  background: var(--accent-soft);
 }
 
 .queued-job-meta {
@@ -2369,36 +2413,6 @@ button svg {
   color: var(--muted);
 }
 
-.job-state {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  height: 18px;
-  padding: 0 6px;
-  border-radius: var(--radius-xs);
-  background: var(--surface-hover);
-  color: var(--text-secondary);
-  font-size: 11.5px;
-  font-weight: 600;
-  letter-spacing: 0.01em;
-  line-height: 1;
-}
-
-.job-state--proposed {
-  background: var(--accent-soft);
-  color: var(--accent-text);
-}
-
-.job-state--failed {
-  background: var(--error-soft);
-  color: var(--error-text);
-}
-
-.job-state--done {
-  background: var(--success-soft);
-  color: var(--success-text);
-}
-
 .queued-job-estimate {
   min-width: 0;
   overflow: hidden;
@@ -2407,8 +2421,61 @@ button svg {
   font-variant-numeric: tabular-nums;
 }
 
-.queued-job-estimate.is-out-of-date {
+.queued-job-elapsed {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+
+.queued-job-overtime {
+  flex: 1 0 100%;
+  min-width: 0;
+}
+
+.queued-job-overtime {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--warning-soft);
   color: var(--warning-text);
+  font-size: 12.5px;
+  line-height: 1.35;
+}
+
+.queued-job-overtime-actions {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.queued-job-keep-going,
+.queued-job-overtime-stop {
+  height: 24px;
+  padding: 0 9px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: var(--surface-hover);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.queued-job-keep-going:hover:not(:disabled) {
+  background: var(--surface-active);
+}
+
+.queued-job-overtime-stop:hover:not(:disabled) {
+  background: var(--error-soft);
+  color: var(--error-text);
+}
+
+.queued-job-keep-going:disabled,
+.queued-job-overtime-stop:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 .queued-job-actions {

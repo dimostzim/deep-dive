@@ -123,6 +123,7 @@ function makeTestCards(): FakeCard[] {
         code: COMPUTED_SCRIPT_A,
         inputFiles: ["growth.csv"],
         packageVersions: { python: "3.12.7", numpy: "2.1.3", scipy: "1.14.1" },
+        scripts: ["work/analyses/j-abc123-growth/runs/tr-abc123def456/scripts/fit.py"],
         followUpQuestion: "Does strain B follow the same kinetics?",
       },
     },
@@ -433,6 +434,7 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
       "| 1 | `computed-a` | computed | Computed from growth.csv | fake agent program \\(fake-model\\) | 2026-12-10 | `sources/growth.csv` | `scripts/computed-a.py` | `figures/computed-a.svg` |",
       "| 4 | `extracted-fig` |",
       "### Card Details",
+      "- `computed-a`: **Saved scripts in the board folder:** `work/analyses/j-abc123-growth/runs/tr-abc123def456/scripts/fit.py`",
       "- `insight-link`: **Rests on:** `extracted-fig`, `computed-a`; **Reasoning:** The computed slope matches the slope seen in Figure 1a.",
     ]);
     // A figure shows its picture, its text and, for an extracted card, its source; how it was made goes to the methods.

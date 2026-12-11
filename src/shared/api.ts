@@ -185,7 +185,7 @@ export interface RunReport {
 }
 
 /** Kind of targeted subagent run that works concurrently without waiting behind unrelated runs. */
-export type TargetedRunKind = "analysis-result" | "remake-card" | "web-search" | "prompt" | "source-ingest" | "interest-profile" | "findings-rebuild";
+export type TargetedRunKind = "analysis-result" | "remake-card" | "web-search" | "prompt" | "source-ingest" | "interest-profile" | "findings-rebuild" | "spec";
 
 /** An active or queued targeted subagent run on a board. */
 export interface TargetedRunReport {
@@ -195,6 +195,10 @@ export interface TargetedRunReport {
   targetCardId?: string;
   /** Source file name being ingested when `kind` is `"source-ingest"`. */
   sourceName?: string;
+  /** The spec this run carries out when `kind` is `"spec"`. */
+  specId?: string;
+  /** When `kind` is `"spec"` and the run has gone on for 3 times the upper end of its estimate: since when, as an ISO date. */
+  overtimeSince?: string;
   /** Human-readable title or label shown in the Running section of the Jobs dropdown. */
   label: string;
   /** When the targeted run started, as an ISO date; omitted while waiting in a FIFO queue. */
@@ -237,24 +241,49 @@ export interface ActiveProcessReport {
 
 /**
  * Where a spec stands: written by a run ("proposed"), changed by the user ("edited"), waiting to start ("queued"),
- * "running", finished ("done" or "failed"), or taken out of the queue by the user ("dismissed").
+ * "running", ended ("done", "failed", or "stopped" by the user), or taken out of the queue by the user ("dismissed").
  */
-export const JOB_STATES = ["proposed", "edited", "queued", "running", "done", "failed", "dismissed"] as const;
+export const JOB_STATES = ["proposed", "edited", "queued", "running", "done", "failed", "stopped", "dismissed"] as const;
 export type JobState = (typeof JOB_STATES)[number];
 
 /** Job states that wait for the user to run the spec, which the count on the Jobs button includes. */
 export const WAITING_JOB_STATES: readonly JobState[] = ["proposed", "edited", "queued"];
 
-/** One spec in the Queued section of the Jobs dropdown; dismissed specs are not reported. */
+/** Job states of a spec whose last run ended, listed under Finished in the Jobs dropdown. */
+export const FINISHED_JOB_STATES: readonly JobState[] = ["done", "failed", "stopped"];
+
+/** One spec of the Jobs dropdown, listed under Queued, Running or Finished by its state; dismissed specs are not reported. */
 export interface QueuedJobReport {
   /** The spec id, which names its file in the board's jobs folder; stable across SSE updates. */
   id: string;
   title: string;
-  /** The time range the spec's Estimate section gives, such as "about 10-30 min"; null when it gives none. */
-  estimate: string | null;
+  /** The time range the spec's Estimate section gives; null when it names no time. */
+  estimate: EstimateRange | null;
   /** True once the user edited the spec, since the estimate was written for the text before the edit. */
   estimateOutOfDate: boolean;
   state: JobState;
+  /** The run of the spec that is going, or null when none is. */
+  run: { id: string; startedAt: string; overtimeSince?: string } | null;
+  /** The last ended run of the spec; null when none has ended. */
+  lastRun: SpecRunReport | null;
+}
+
+/** The time range of a spec's Estimate section, such as 10 to 30 for "about 10-30 min". */
+export interface EstimateRange {
+  fromMinutes: number;
+  /** Null when the estimate has no upper end, such as "10 min or longer". */
+  toMinutes: number | null;
+}
+
+/** How a run of a spec ended. */
+export type SpecRunOutcome = Extract<JobState, "done" | "failed" | "stopped">;
+
+/** An ended run of a spec, as the analyses index lists it. */
+export interface SpecRunReport {
+  runId: string;
+  outcome: SpecRunOutcome;
+  /** The cards the run made, which may have been removed since. */
+  cardIds: string[];
 }
 
 /** The text of a spec, as Markdown. */

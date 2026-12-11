@@ -6,7 +6,7 @@
 // and keep the packages that uv downloads in the package cache folder, shared by all boards. The Python
 // itself comes from a folder of the app that no run can write, into which the app installs it with uv.
 
-import { execFile, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { constants, existsSync, realpathSync, statSync } from "node:fs";
 import { access, chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
@@ -22,7 +22,7 @@ import {
   type ProcessTreeSnapshot,
 } from "../agent-programs/agent-process.ts";
 import { readCardRecordFields } from "../shared/card-record.ts";
-import { ensureConfinedFolder, makeRealFolder, readConfinedTextFile, writeConfinedFile } from "./board-store.ts";
+import { ensureConfinedFolder, listConfinedFiles, makeRealFolder, readConfinedTextFile, verifyConfinedPath, writeConfinedFile } from "./board-store.ts";
 import { createFigureStylePythonModule, FIGURE_STYLE_LIB_FOLDER, FIGURE_STYLE_MODULE } from "./figure-style.ts";
 import { bwrapInstallHint, findSystemCommand, mergeProgramPath, uvInstallHint } from "./platform.ts";
 
@@ -34,6 +34,14 @@ export const PYTHON_ENVIRONMENT = `${PYTHON_FOLDER}/env`;
 export const UV_COMMAND = `${PYTHON_FOLDER}/uv`;
 /** The board's Python command: the Python of the board's Python environment. */
 export const PYTHON_COMMAND = `${PYTHON_FOLDER}/python`;
+/**
+ * The board's background command, `python/background <log file> <script> [arguments]`: runs the board's Python
+ * command on the script in a session of its own, which outlives the shell command that started it, with its output in
+ * the log file and, once it ends, its exit code in `<log file>.exit`. What it started is recorded in `<log file>.pid`.
+ */
+export const BACKGROUND_COMMAND = `${PYTHON_FOLDER}/background`;
+/** Added to the log file's name for the record of what the background command started: {"pid", "processGroup", "startedAt"}, `startedAt` in seconds. */
+export const BACKGROUND_RECORD_EXTENSION = ".pid";
 /** The shared figure style module written before every run outside python/env so uv venv --clear keeps it. */
 export const FIGURE_STYLE_PATH = `${PYTHON_FOLDER}/${FIGURE_STYLE_LIB_FOLDER}/${FIGURE_STYLE_MODULE}.py`;
 /** The Python version of every board's Python environment: not the newest, so that most packages have builds for it. */
@@ -662,6 +670,7 @@ export async function writeBoardCommands(boardFolder: string, uv: string, dataFo
     0o755,
   );
   await writeConfinedFile(boardFolder, [PYTHON_FOLDER], "python", createPythonCommandScript(), 0o755);
+  await writeConfinedFile(boardFolder, [PYTHON_FOLDER], path.basename(BACKGROUND_COMMAND), createBackgroundCommandScript(), 0o755);
   await writeConfinedFile(
     boardFolder,
     [PYTHON_FOLDER, FIGURE_STYLE_LIB_FOLDER],
@@ -827,6 +836,108 @@ if [ ! -x "$folder/env/bin/python" ]; then
 fi
 exec "$folder/env/bin/python" "$@"
 `;
+}
+
+/**
+ * The board's background command. Its launcher, a Python of its own, leaves the session and the output of the shell
+ * command that started it, so that the command returns at once and an agent program that kills that command's
+ * processes when it returns leaves the launcher alone; the launcher waits for the script and writes its exit code.
+ */
+function createBackgroundCommandScript(): string {
+  const launcher = [
+    "import json, os, subprocess, sys, time",
+    "python, log_path, *arguments = sys.argv[1:]",
+    'exit_path = log_path + ".exit"',
+    `record_path = log_path + "${BACKGROUND_RECORD_EXTENSION}"`,
+    'log = open(log_path, "w")',
+    "if os.path.exists(exit_path): os.remove(exit_path)",
+    "ready_r, ready_w = os.pipe()",
+    "started_at = time.time()",
+    "pid = os.fork()",
+    "if pid == 0:",
+    "    os.setsid()",
+    "    os.close(ready_r)",
+    "    os.close(ready_w)",
+    // The shell command's output stays open while any process holds it, so the launcher lets go of it.
+    '    devnull = os.open(os.devnull, os.O_RDONLY)',
+    "    os.dup2(devnull, 0)",
+    "    os.dup2(log.fileno(), 1)",
+    "    os.dup2(log.fileno(), 2)",
+    "    status = subprocess.call([python, *arguments])",
+    '    with open(exit_path + ".tmp", "w") as exit_file: exit_file.write(f"{status}\\n")',
+    '    os.replace(exit_path + ".tmp", exit_path)',
+    "    os._exit(0)",
+    "os.close(ready_w)",
+    "os.read(ready_r, 1)",
+    "os.close(ready_r)",
+    // Written after setsid and before the command returns, so the run can stop what it started at once.
+    'with open(record_path + ".tmp", "w") as record_file: json.dump({"pid": pid, "processGroup": pid, "startedAt": started_at}, record_file)',
+    'os.replace(record_path + ".tmp", record_path)',
+    'print(f"Started in the background: its output goes to {log_path}, and its exit code to {exit_path} once it ends.")',
+  ].join("\n");
+  return `#!/bin/sh
+# The board's background command, written by Deep Dive before every run.
+if [ "$#" -lt 2 ]; then
+  printf '%s\\n' "Usage: ${BACKGROUND_COMMAND} <log file> <script> [arguments]" >&2
+  exit 2
+fi
+folder=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P) || exit 2
+exec "$folder/python" -c '${launcher}' "$folder/python" "$@"
+`;
+}
+
+/**
+ * Kills each process group that the board's background command started with its log in the board-relative `folder`,
+ * as recorded next to the log, when the record was made at or after `notBefore` and its process is still that
+ * launcher: alive, leading its process group, running the board's own Python command, and started no later than the
+ * record says. So a process that the app did not start, such as a viewer the user opened on a saved file, is never killed.
+ */
+export async function stopBackgroundScripts(boardFolder: string, folder: string, notBefore: Date): Promise<void> {
+  if ((await verifyConfinedPath(boardFolder, folder)) === undefined) return;
+  const boardPythonCommand = path.join(await realpath(boardFolder), PYTHON_COMMAND);
+  const folderSegments = folder.split("/");
+  for (const file of await listConfinedFiles(boardFolder, folderSegments)) {
+    if (!file.endsWith(BACKGROUND_RECORD_EXTENSION)) continue;
+    const record = parseBackgroundRecord(await readConfinedTextFile(boardFolder, file.split("/"), 1024));
+    if (record === undefined || record.startedAt * 1000 < notBefore.getTime()) continue;
+    const running = readProcess(record.pid);
+    if (running === undefined || running.processGroup !== record.processGroup || !running.args.includes(boardPythonCommand)) continue;
+    // The process's start is known to the second; reject both a reused pid started later and an older process.
+    const startDeltaMs = running.startedAt - record.startedAt * 1000;
+    if (startDeltaMs > 2000 || startDeltaMs < -5000) continue;
+    const snapshot = snapshotProcessTree([record.pid], [record.pid]);
+    killSnapshot(record.pid, snapshot, true);
+  }
+}
+
+function parseBackgroundRecord(text: string | undefined): { pid: number; processGroup: number; startedAt: number } | undefined {
+  if (text === undefined) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  const { pid, processGroup, startedAt } = (typeof parsed === "object" && parsed !== null ? parsed : {}) as Record<string, unknown>;
+  if (!Number.isInteger(pid) || (pid as number) <= 1 || processGroup !== pid || typeof startedAt !== "number") return undefined;
+  return { pid: pid as number, processGroup: processGroup as number, startedAt };
+}
+
+/** The process group, start time (ms, to the second) and command line of a process of this user; undefined when it does not run. */
+function readProcess(pid: number): { processGroup: number; startedAt: number; args: string } | undefined {
+  let row: string;
+  try {
+    row = execFileSync("ps", ["-ww", "-o", "uid=,pgid=,etime=,args=", "-p", String(pid)], { encoding: "utf8" });
+  } catch (error) {
+    // ps exits with 1 when no process has the id.
+    if ((error as { status?: number }).status === 1) return undefined;
+    throw error;
+  }
+  const match = /^\s*(\d+)\s+(\d+)\s+(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)\s+(.*)$/s.exec(row.trim());
+  if (match === null || Number(match[1]) !== process.getuid?.()) return undefined;
+  const [, , processGroup, days, hours, minutes, seconds, args] = match;
+  const elapsedSeconds = Number(days ?? 0) * 86400 + Number(hours ?? 0) * 3600 + Number(minutes) * 60 + Number(seconds);
+  return { processGroup: Number(processGroup), startedAt: Date.now() - elapsedSeconds * 1000, args: args! };
 }
 
 /** How long an aborted command waits after SIGTERM before its process group is killed with SIGKILL. */

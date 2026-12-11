@@ -37,6 +37,8 @@ interface ComputedFields {
   packageVersions: Record<string, string>;
   /** Only when the card recreates a figure of a paper from a data file: that figure. */
   originalFigure?: OriginalFigure;
+  /** Only for a card made by a run of a spec: the board-relative paths of the saved scripts that produced it. */
+  scripts?: string[];
 }
 
 /** A figure in a PDF source, named as the card record of an extracted card names it. */
@@ -198,7 +200,13 @@ export const KIND_FIELD_CHECKS: {
   user: Record<keyof UserFields, FieldCheck>;
 } = {
   extracted: { source: TEXT, page: PAGE_NUMBER, figure: TEXT, caption: TEXT_IF_PRESENT },
-  computed: { code: TEXT, inputFiles: NON_EMPTY_TEXT_LIST, packageVersions: NON_EMPTY_TEXT_MAP, originalFigure: ORIGINAL_FIGURE_IF_PRESENT },
+  computed: {
+    code: TEXT,
+    inputFiles: NON_EMPTY_TEXT_LIST,
+    packageVersions: NON_EMPTY_TEXT_MAP,
+    originalFigure: ORIGINAL_FIGURE_IF_PRESENT,
+    scripts: TEXT_LIST_IF_PRESENT,
+  },
   insight: { restsOn: NON_EMPTY_TEXT_LIST, reasoning: TEXT },
   direction: { restsOn: NON_EMPTY_TEXT_LIST },
   question: { question: TEXT, options: QUESTION_OPTIONS, recommendedAnswer: TEXT, restsOn: NON_EMPTY_TEXT_LIST },
