@@ -11,6 +11,7 @@ import {
   countInterestProfileLines,
   INTEREST_PROFILE_FILE,
   isValidCardId,
+  JOBS_WORK_FOLDER,
   readFinishedAnalyses,
   readLastFinishedRun,
   readPinnedCardIds,
@@ -29,6 +30,7 @@ import {
   type UnreadSource,
 } from "../server/board-store.ts";
 import { buildStyledSvg, CARD_STYLE, WONG_PALETTE } from "../server/figure-style.ts";
+import { SPEC_FILE_EXTENSION } from "../server/job-store.ts";
 import { countPdfPages } from "../server/pdf-tools.ts";
 import {
   EXPORT_REPORT_FILE,
@@ -49,6 +51,12 @@ export interface FakeCard {
   html: string;
   /** A card written without a card record. */
   record: CardRecord | undefined;
+}
+
+/** A spec, as the fake agent program writes it in the board's jobs folder. */
+export interface FakeSpec {
+  id: string;
+  text: string;
 }
 
 /** Awaited after each card file and each card record the fake agent program writes. */
@@ -72,6 +80,8 @@ export class FakeAgentProgram implements AgentProgram {
   failedAnalyses: FailedAnalysis[] = [];
   /** Computed cards written when a background analysis finishes for the keyed suggestion card id (`null` skips making a card). */
   analysisCards: Record<string, FakeCard | null>;
+  /** The specs the next board run writes in the jobs folder; one whose file exists is left as it is. */
+  specs: FakeSpec[] = [];
   /** Optional custom Markdown (or callback) used when an export requests narrative report synthesis. */
   synthesizeExportReport?: (request: RunRequest) => Promise<string | undefined>;
   /** Replacement cards written when a `remake-card` request targets the keyed card id. */
@@ -112,7 +122,7 @@ export class FakeAgentProgram implements AgentProgram {
    * run at once, also during a pause.
    */
   startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
-    const { cards, unreadSources, cardsBroughtBack, failedAnalyses, analysisCards, remakeCards, webSearchCards, promptCards, sourceIngestCards } = this;
+    const { cards, unreadSources, cardsBroughtBack, failedAnalyses, analysisCards, remakeCards, webSearchCards, promptCards, sourceIngestCards, specs } = this;
     const explicitOrder = this.cardOrder;
     let stopped = false;
     let endPause = () => {};
@@ -376,6 +386,13 @@ export class FakeAgentProgram implements AgentProgram {
         if (verifiedHtml !== undefined) await unlink(verifiedHtml).catch(() => {});
         const verifiedJson = await verifyConfinedPath(request.boardFolder, `${CARDS_FOLDER}/${originalId}.json`, [CARDS_FOLDER]);
         if (verifiedJson !== undefined) await unlink(verifiedJson).catch(() => {});
+      }
+      for (const spec of specs) {
+        const specFileName = spec.id + SPEC_FILE_EXTENSION;
+        if ((await verifyConfinedPath(request.boardFolder, `${JOBS_WORK_FOLDER}/${specFileName}`)) !== undefined) continue;
+        reportProgress(`Writing spec ${spec.id}`);
+        await writeConfinedFile(request.boardFolder, JOBS_WORK_FOLDER.split("/"), specFileName, spec.text);
+        if (!(await pauseUntilStopped())) return;
       }
       if (cardsBroughtBack.length > 0) {
         await bringBackCards(request.boardFolder, cardsBroughtBack);

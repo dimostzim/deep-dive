@@ -32,14 +32,17 @@ import {
   type RemakeCardRequest,
   type StartAgentProgramSetupRequest,
   type StartExportPinnedResponse,
+  type SpecTextReport,
   type SubmitAgentProgramSetupCodeRequest,
   type ThumbsDownRequest,
   type WebSearchRequest,
+  type WriteSpecRequest,
 } from "../shared/api.ts";
 import { AnalysisAlreadyRunning, AnalysisController } from "./analysis-controller.ts";
 import { BoardNotFound, BoardStore, InvalidBoardRequest, isAgentProgramChoice, readAgentProgramChoice } from "./board-store.ts";
 import { addCardBridge, addFigureScript, CARD_CONTENT_SECURITY_POLICY, loadCardFontStyle } from "./card-page.ts";
 import { ExportAbortedError, exportPinnedCards, InvalidExportRequest, validateExportDestinationFolder } from "./export-pinned.ts";
+import { JobStore, SpecIsRunning } from "./job-store.ts";
 import { writeLineOfOrigin } from "./line-of-origin.ts";
 import { ProviderLimitsCache, type ProviderLimitsCacheOptions } from "./limits-cache.ts";
 import { DEFAULT_PAPER_DOWNLOAD, downloadSuggestedPaper, type PaperDownloadOptions } from "./paper-download.ts";
@@ -179,6 +182,10 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     options.maxConcurrentSourceIngests,
   );
   analyses = new AnalysisController(store, runs, python, options.maxConcurrentAnalyses);
+  const jobs = new JobStore(store, options.uvSetup.dataFolder);
+  // Boards whose analysis suggestion cards were all turned into specs since the server started.
+  const migratedBoards = new Set<string>();
+  const migratingBoards = new Map<string, Promise<void>>();
   const setup = new SetupController(options.agentPrograms, options.openSignInLink, options.setupAttachGraceMs);
   const statusCache = new ProviderStatusCache(options.agentPrograms, path.join(options.uvSetup.dataFolder, "provider-status-cache.json"));
   const limitsCache = new ProviderLimitsCache(options.agentPrograms, options.limitsCacheOptions);
@@ -232,15 +239,42 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
   const host = `127.0.0.1:${(server.address() as AddressInfo).port}`;
   const appOrigin = `http://${host}`;
 
-  const readBoard = (boardId: string): Promise<BoardReport> =>
-    store.readBoard(
+  const readBoard = async (boardId: string): Promise<BoardReport> => {
+    await migrateAnalysisSuggestionCardsOnLoad(boardId);
+    return store.readBoard(
       boardId,
       runs.readRunReport(boardId),
       analyses.readBoardStates(boardId),
       runs.readTargetedRunReports(boardId),
       runs.readActiveExportProcesses(boardId),
       runs.readLastExport(boardId),
+      await jobs.readJobs(boardId),
     );
+  };
+
+  /**
+   * Turns the board's analysis suggestion cards into specs the first time the board is read. A card whose
+   * legacy analysis is running, waiting or waiting for its result card finishes under the old path first:
+   * the board is then migrated again on each read until no such card is left.
+   */
+  function migrateAnalysisSuggestionCardsOnLoad(boardId: string): Promise<void> {
+    if (migratedBoards.has(boardId)) return Promise.resolve();
+    let migrating = migratingBoards.get(boardId);
+    if (migrating === undefined) {
+      migrating = (async () => {
+        const activeAnalysisResultCardIds = runs.readActiveAnalysisResultCardIds(boardId);
+        const leftForLater = await jobs.migrateAnalysisSuggestionCards(boardId, async (cardId) => {
+          const liveState = analyses.readBoardStates(boardId).get(cardId);
+          if (liveState?.status === "running" || liveState?.status === "waiting" || runs.hasActiveTargetedRunForCard(boardId, cardId)) return true;
+          const durableState = await store.readCardDurableAnalysisState(boardId, cardId, activeAnalysisResultCardIds);
+          return durableState?.status === "waiting-for-result-card";
+        });
+        if (leftForLater === 0) migratedBoards.add(boardId);
+      })().finally(() => migratingBoards.delete(boardId));
+      migratingBoards.set(boardId, migrating);
+    }
+    return migrating;
+  }
 
   async function route(request: IncomingMessage, response: ServerResponse): Promise<void> {
     let url: URL;
@@ -439,6 +473,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         await store.deleteBoard(boardId);
         analyses.clearDeletedBoardState(boardId);
         runs.clearDeletedBoardState(boardId);
+        migratedBoards.delete(boardId);
       } finally {
         analyses.clearBoardDeleting(boardId);
         runs.clearBoardDeleting(boardId);
@@ -583,6 +618,9 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "run") {
       if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
       return await trackBoardOperation(boardId, async (deleteSignal) => {
+        if ((await jobs.readJobs(boardId)).migratedCardIds.has(cardId)) {
+          throw new BoardNotFound(`The suggested analysis "${cardId}" is now a spec in the Jobs queue.`);
+        }
         const { boardFolder, code, packages, durableState, title } = await store.readAnalysisSuggestion(
           boardId,
           cardId,
@@ -855,6 +893,28 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         return sendJson(response, await readBoard(boardId));
       });
     }
+    // A spec in the Jobs queue: PUT saves the user's edit, POST .../dismiss takes it out of the queue, POST .../run starts it.
+    if (parts.length === 5 && item === "jobs" && cardId !== undefined && method === "PUT") {
+      const { text } = parseWriteSpecRequest(await readJsonBody(request));
+      return await trackBoardOperation(boardId, async (deleteSignal) => {
+        await jobs.writeSpecText(boardId, cardId, text);
+        if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+        runs.events.emit(BOARD_CHANGED, boardId);
+        return sendJson(response, await readBoard(boardId));
+      });
+    }
+    if (parts.length === 6 && item === "jobs" && cardId !== undefined && cardItem === "dismiss" && method === "POST") {
+      return await trackBoardOperation(boardId, async (deleteSignal) => {
+        await jobs.dismissSpec(boardId, cardId);
+        if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+        runs.events.emit(BOARD_CHANGED, boardId);
+        return sendJson(response, await readBoard(boardId));
+      });
+    }
+    if (parts.length === 6 && item === "jobs" && cardId !== undefined && cardItem === "run" && method === "POST") {
+      await jobs.readSpecText(boardId, cardId);
+      throw new RequestError(501, "Running a spec is not available yet.");
+    }
     // A run may read the interest profile at its start and rewrite it at its end, which would lose an edit saved in between.
     if (parts.length === 4 && item === "interest-profile" && method === "PUT") {
       const { text } = parseInterestProfileRequest(await readJsonBody(request));
@@ -868,6 +928,10 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     if (method !== "GET") throw new RequestError(404, "Not found.");
     if (parts.length === 3) return sendJson(response, await readBoard(boardId));
     if (parts.length === 4 && item === "events") return sendBoardEvents(request, response, boardId);
+    if (parts.length === 5 && item === "jobs" && cardId !== undefined) {
+      const report: SpecTextReport = { text: await jobs.readSpecText(boardId, cardId) };
+      return sendJson(response, report);
+    }
     if (parts.length === 5 && item === "cards" && cardId !== undefined) {
       const { html: cardHtml, record } = await store.readCardPage(boardId, cardId);
       const isComputed = record.kind === "computed";
@@ -1311,6 +1375,12 @@ function parseExportPinnedRequest(body: unknown): ExportPinnedRequest {
   };
 }
 
+function parseWriteSpecRequest(body: unknown): WriteSpecRequest {
+  const text = (body as Partial<WriteSpecRequest> | null)?.text;
+  if (typeof text !== "string") throw new RequestError(400, "A spec needs text.");
+  return { text };
+}
+
 function parseInterestProfileRequest(body: unknown): InterestProfileRequest {
   const text = (body as Partial<InterestProfileRequest> | null)?.text;
   if (typeof text !== "string") throw new RequestError(400, "An interest profile needs text.");
@@ -1334,6 +1404,7 @@ function errorStatus(error: unknown): number {
     error instanceof TargetedRunAlreadyGoing ||
     error instanceof BoardBeingDeleted ||
     error instanceof AnalysisAlreadyRunning ||
+    error instanceof SpecIsRunning ||
     error instanceof SetupConflict
   ) {
     return 409;

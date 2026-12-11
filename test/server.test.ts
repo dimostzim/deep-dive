@@ -20,14 +20,14 @@ import { ANTIGRAVITY_DEFAULT_CHOICE, AntigravityConnection } from "../src/agent-
 import { CLAUDE_CODE_DEFAULT_CHOICE, ClaudeCodeConnection } from "../src/agent-programs/claude-code.ts";
 import { CODEX_DEFAULT_CHOICE, CodexConnection } from "../src/agent-programs/codex.ts";
 import { FakeAgentProgram, type FakeCard, type FakePause } from "../src/agent-programs/fake-agent-program.ts";
-import { FIXED_ANALYSIS_CARDS, FIXED_CARDS } from "../src/agent-programs/fake-cards.ts";
+import { FIXED_ANALYSIS_CARDS, FIXED_CARDS, LEGACY_ANALYSIS_SUGGESTION_CARD } from "../src/agent-programs/fake-cards.ts";
 import type { FailedAnalysis, UnreadSource } from "../src/server/board-store.ts";
 import { inspectCardHtml } from "../src/server/card-checker.ts";
 import { buildStyledSvg, CARD_STYLE, FIGURE_STYLE_ID, FIGURE_STYLE_LIB_FOLDER, FIGURE_STYLE_MODULE, LEGACY_CARD_STYLES, WONG_PALETTE } from "../src/server/figure-style.ts";
 import { DEFAULT_PAPER_DOWNLOAD, type PaperDownloadOptions } from "../src/server/paper-download.ts";
 import { defaultUserDataParent, findSystemCommand, uvInstallHint } from "../src/server/platform.ts";
 import { buildSandboxedCommand, FIGURE_STYLE_PATH, pinUvDownload, supportsFileCloning, type UvDownload } from "../src/server/python-environment.ts";
-import { createRunInstruction, createTargetedRunInstruction } from "../src/server/run-instruction.ts";
+import { createInterestProfileUpdateInstruction, createRunInstruction, createTargetedRunInstruction } from "../src/server/run-instruction.ts";
 import type { CardRecord } from "../src/shared/card-record.ts";
 import { countProcessesRunning, writeStandInVariant } from "./stand-in-helpers.ts";
 import { TOKEN_MARKER } from "./stand-in-links.ts";
@@ -2372,7 +2372,7 @@ describe("server with the fake agent program", () => {
 
   /** Creates a board with the fixed cards of the fake agent program in the app, one of each card kind, whose source paper.pdf is a PDF. */
   async function createFixedCardsBoard(name: string): Promise<BoardReport> {
-    app.agentProgram.cards = FIXED_CARDS;
+    app.agentProgram.cards = [...FIXED_CARDS, LEGACY_ANALYSIS_SUGGESTION_CARD];
     app.agentProgram.analysisCards = FIXED_ANALYSIS_CARDS;
     const board = await app.createBoardAndRun(name);
     const tinyPaperPath = path.join(app.folder, "user-files", "paper.pdf");
@@ -2413,7 +2413,7 @@ describe("server with the fake agent program", () => {
     ["growth-direction", "Rests on 3 cards"],
   ];
   for (const [cardId, lineOfOrigin] of linesOfOrigin) {
-    const record = FIXED_CARDS.find((fixedCard) => fixedCard.id === cardId)!.record!;
+    const record = [...FIXED_CARDS, LEGACY_ANALYSIS_SUGGESTION_CARD].find((fixedCard) => fixedCard.id === cardId)!.record!;
     test(`an enlarged ${record.kind} card shows the line of origin "${lineOfOrigin}" and its full card record`, async () => {
       const board = await createFixedCardsBoard("Origin");
       const response = await app.readCardRecord(board.id, cardId);
@@ -3202,12 +3202,13 @@ describe("server with two agent programs to choose from", () => {
     assert.equal(secondRequest.boardFolder, firstRequest.boardFolder);
     assert.match(secondRequest.instruction, /"agentProgram": "fake agent program B"/);
     // Left out: the date, so that the test does not fail when midnight passes between the runs, and the
-    // sentence on which lines of the log are new, which differs from run to run.
+    // sentence on which lines of the log are new and the spec id prefix, which differ from run to run.
     const withoutRunDetails = (instruction: string) =>
       instruction
         .replace(/"date": "\d{4}-\d{2}-\d{2}"/, "")
         .replace(/^(Lines \d|Every line of the log).*$/m, "")
-        .replaceAll(/run-logs\/[^ ]+\.jsonl/g, "");
+        .replaceAll(/run-logs\/[^ ]+\.jsonl/g, "")
+        .replaceAll(/j-[0-9a-f]{6}-/g, "");
     assert.equal(withoutRunDetails(secondRequest.instruction.replaceAll(SECOND, FIRST)), withoutRunDetails(firstRequest.instruction));
   });
 
@@ -4063,7 +4064,7 @@ describe("server with a fake agent program that pauses", () => {
     const remoteUrl = `http://127.0.0.1:${(remote.address() as AddressInfo).port}/queued-paper.pdf`;
     try {
       const paperCard = FIXED_CARDS.find((c) => c.id === "lag-phase-paper")!;
-      const analysisCard = FIXED_CARDS.find((c) => c.id === "bootstrap-growth-fit")!;
+      const analysisCard = LEGACY_ANALYSIS_SUGGESTION_CARD;
       app.agentProgram.cards = [
         { ...paperCard, record: { ...paperCard.record!, link: remoteUrl } as CardRecord },
         analysisCard,
@@ -4494,7 +4495,7 @@ describe("background analyses from suggestion cards", () => {
     await app.stopSuggestedAnalysis(board.id, "s4");
   });
 
-  test("closing the server stops all running and waiting analyses with no orphan processes, and reopening shows Not started", async () => {
+  test("closing the server stops all running and waiting analyses with no orphan processes, and reopening turns their cards into specs", async () => {
     const childSpawningCode = (cardId: string, sleepSeconds: number) =>
       [
         "import pathlib, subprocess",
@@ -4527,10 +4528,48 @@ describe("background analyses from suggestion cards", () => {
     assert.equal(countProcessesRunning("sleep 3724"), 0);
 
     const reopened = await app.readBoard(board.id);
-    for (const id of ["c1", "c2", "c3", "c4"]) {
-      assert.deepEqual(analysisStatusOf(reopened, id), { status: "not-started" });
-    }
+    assert.deepEqual(reopened.cards.filter((card) => card.suggestion?.kind === "analysis"), []);
+    assert.deepEqual(reopened.queuedJobs.map((job) => job.id).sort(), ["c1", "c2", "c3", "c4"]);
     assert.deepEqual(await readAllFailedAnalysisLogs(board.id), []);
+  });
+
+  test("a legacy analysis running when its board is loaded finishes under the old path, and its card becomes a spec only if it made no result card", async () => {
+    const failingCode = 'import pathlib, time\nwhile not pathlib.Path("work/go-fails").exists():\n    time.sleep(0.02)\nraise SystemExit("no data")\n';
+    app.agentProgram.cards = [analysisSuggestionCard("succeeds", gatedPythonCode("succeeds")), analysisSuggestionCard("idle", gatedPythonCode("idle"))];
+    const succeedsBoard = await app.createBoardAndRun("Legacy analysis succeeds");
+    app.agentProgram.cards = [analysisSuggestionCard("fails", failingCode)];
+    const failsBoard = await app.createBoardAndRun("Legacy analysis fails");
+    // In a fresh server, each board is first loaded by the reply to Run, while its analysis is going.
+    await app.restart();
+    for (const [board, cardId] of [[succeedsBoard, "succeeds"], [failsBoard, "fails"]] as const) {
+      const response = await app.runSuggestedAnalysis(board.id, cardId);
+      assert.equal(response.status, 201);
+      const loaded = (await response.json()) as BoardReport;
+      assert.ok(loaded.cards.some((card) => card.id === cardId));
+      // An analysis suggestion card with no legacy analysis going becomes a spec at once.
+      assert.deepEqual(loaded.queuedJobs.map((job) => job.id), cardId === "succeeds" ? ["idle"] : []);
+    }
+    for (const [board, cardId] of [[succeedsBoard, "succeeds"], [failsBoard, "fails"]] as const) {
+      const boardFolder = path.join(app.boardsFolder, board.id);
+      const events = app.readBoardEvents(board.id);
+      try {
+        await writeFile(path.join(boardFolder, `work/go-${cardId}`), "go\n");
+        const ended = await app.waitForBoard(
+          events,
+          (b) => b.run === null && b.targetedRuns.length === 0 && !b.cards.some((card) => card.id === cardId),
+        );
+        if (cardId === "succeeds") {
+          assert.ok(ended.cards.some((card) => card.id === "succeeds-result"));
+          assert.deepEqual(ended.queuedJobs.map((job) => job.id), ["idle"]);
+          assert.equal(await stat(path.join(boardFolder, "work/jobs/succeeds.md")).then(() => true, () => false), false);
+        } else {
+          assert.deepEqual(ended.queuedJobs.map((job) => job.id), ["fails"]);
+          assert.match(await readFile(path.join(boardFolder, "work/jobs/fails.md"), "utf8"), /raise SystemExit\("no data"\)/);
+        }
+      } finally {
+        await events.return(undefined);
+      }
+    }
   });
 
   test("sandbox blocks writes outside the board folder and to the app Pythons folder, while allowing writes in the board folder and package cache", async () => {
@@ -4991,7 +5030,7 @@ describe("background analysis durable pending state and conversion failures", ()
     return suggestion.analysis;
   }
 
-  test("finished analysis stays Waiting for result card across stopped runs and restart, refuses Run with 409, and transitions to Failed if a run makes no card", async () => {
+  test("finished analysis stays Waiting for result card across stopped runs and restart, refuses Run with 409, and becomes a spec once a run makes no card", async () => {
     const cardId = "pending-fit";
     const fastCode = [
       "import pathlib",
@@ -5026,10 +5065,54 @@ describe("background analysis durable pending state and conversion failures", ()
       assert.deepEqual(analysisStatusOf(afterRestart, cardId), { status: "waiting-for-result-card" });
       assert.equal((await app.runSuggestedAnalysis(board.id, cardId)).status, 409);
 
-      // Decision B1 (no failedAnalysis logged): a successful run that makes no card transitions to Failed with Run enabled.
+      // The legacy analysis finished under the old path; a run that makes no card leaves the card to become a spec.
       app.agentProgram.analysisCards = { [cardId]: null };
       pauses.letGo();
       const afterNoCardRun = await app.updateBoard(board.id);
+      assert.ok(!afterNoCardRun.cards.some((c) => c.id === cardId));
+      assert.deepEqual(afterNoCardRun.queuedJobs.map((job) => job.id), [cardId]);
+      assert.match(await readFile(path.join(boardFolder, `work/jobs/${cardId}.md`), "utf8"), /Outputs of an earlier run of its script are in work\/analyses\/pending-fit\//);
+      assert.equal(await readFile(path.join(boardFolder, `work/analyses/${cardId}/out.txt`), "utf8"), "precious-output\n");
+    } finally {
+      await events.return(undefined);
+    }
+  });
+
+  test("finished analysis stays Waiting for result card across stopped runs, refuses Run with 409, and transitions to Failed if a run makes no card", async () => {
+    const cardId = "pending-fit";
+    const fastCode = [
+      "import pathlib",
+      `pathlib.Path("work/analyses/${cardId}/out.txt").write_text("precious-output\\n", encoding="utf-8")`,
+      'print("fit-complete")',
+    ].join("\n") + "\n";
+
+    app.agentProgram.cards = [CARDS[0]!, suggestionCard(cardId, fastCode)];
+    pauses.letGo();
+    const board = await app.createBoardAndRun("Durable pending");
+    const boardFolder = path.join(app.boardsFolder, board.id);
+    const events = app.readBoardEvents(board.id);
+    try {
+      // Hold the targeted conversion run, which makes no card, so we can inspect Waiting for result card.
+      app.agentProgram.analysisCards = { [cardId]: null };
+      pauses.holdAgain();
+      assert.equal((await app.runSuggestedAnalysis(board.id, cardId)).status, 201);
+      const pending = await app.waitForBoard(
+        events,
+        (b) => analysisStatusOf(b, cardId).status === "waiting-for-result-card" && b.targetedRuns.length === 1,
+      );
+      assert.deepEqual(analysisStatusOf(pending, cardId), { status: "waiting-for-result-card" });
+      await pauses.waitUntilHeld();
+
+      // Re-running while Waiting for result card is refused with 409 and does NOT clear outputs.
+      assert.equal((await app.runSuggestedAnalysis(board.id, cardId)).status, 409);
+      assert.equal(await readFile(path.join(boardFolder, `work/analyses/${cardId}/out.txt`), "utf8"), "precious-output\n");
+
+      // Decision B1 (no failedAnalysis logged): a conversion run that makes no card transitions to Failed with Run enabled.
+      pauses.letGo();
+      const afterNoCardRun = await app.waitForBoard(
+        events,
+        (b) => b.targetedRuns.length === 0 && analysisStatusOf(b, cardId).status === "failed",
+      );
       assert.deepEqual(analysisStatusOf(afterNoCardRun, cardId), {
         status: "failed",
         reason: "The run made no card from the result",
@@ -6182,5 +6265,273 @@ describe("built-in scientific standards in run instructions", () => {
     for (const text of [promptInstruction, webSearchInstruction, analysisInstruction, remakeInstruction]) {
       assert.doesNotMatch(text, PERSONAL_OR_PROVIDER_LEAK_PATTERN);
     }
+  });
+});
+
+describe("analysis specs in the Jobs queue", () => {
+  let app: App;
+
+  beforeEach(async () => {
+    app = await App.start();
+  });
+
+  afterEach(async () => {
+    await app.stop();
+  });
+
+  const SPEC_TEXT = "# Bootstrap the lag phase\n\n## Question\nHow certain is it?\n\n## Estimate\nabout 10-30 min\n";
+
+  function specRequest(boardId: string, specId: string, suffix = "", init: RequestInit = {}): Promise<Response> {
+    return app.request(`/api/boards/${encodeURIComponent(boardId)}/jobs/${encodeURIComponent(specId)}${suffix}`, init);
+  }
+
+  function analysisSuggestionCard(id: string, title: string): FakeCard {
+    return {
+      id,
+      html: `<!doctype html><html><head><meta name="card-width" content="1"></head><body><svg viewBox="0 0 100 60"></svg><h1>${title}</h1><p>Suggested analysis.</p></body></html>`,
+      record: {
+        kind: "suggestion",
+        agentProgram: "fake agent program",
+        model: "fake-model",
+        date: "2026-12-08",
+        reason: `Why ${id} is worth running.`,
+        code: "print('````')\nprint('legacy code')\n",
+        packages: ["numpy"],
+        followUpQuestion: `What does ${id} show?`,
+      },
+    };
+  }
+
+  test("specs a run writes are queued with title, estimate and state; View, Edit and Dismiss work, Run answers that it is not available yet, and the state stays app-private", async () => {
+    app.agentProgram.specs = [
+      { id: "j-abc123-lag-phase", text: SPEC_TEXT },
+      { id: "j-abc123-no-estimate", text: "No heading here.\n" },
+    ];
+    const board = await app.createBoardAndRun("Specs board");
+    const boardFolder = path.join(app.boardsFolder, board.id);
+    const queued = new Map((await app.readBoard(board.id)).queuedJobs.map((job) => [job.id, job]));
+    assert.deepEqual(queued.get("j-abc123-lag-phase"), {
+      id: "j-abc123-lag-phase",
+      title: "Bootstrap the lag phase",
+      estimate: "about 10-30 min",
+      estimateOutOfDate: false,
+      state: "proposed",
+    });
+    assert.deepEqual(queued.get("j-abc123-no-estimate"), {
+      id: "j-abc123-no-estimate",
+      title: "j-abc123-no-estimate",
+      estimate: null,
+      estimateOutOfDate: false,
+      state: "proposed",
+    });
+
+    assert.deepEqual(await (await specRequest(board.id, "j-abc123-lag-phase")).json(), { text: SPEC_TEXT });
+
+    const editedText = SPEC_TEXT.replace("about 10-30 min", "about 1-2 h");
+    const putResponse = await specRequest(board.id, "j-abc123-lag-phase", "", { method: "PUT", body: JSON.stringify({ text: editedText }) });
+    assert.equal(putResponse.status, 200);
+    const afterEdit = ((await putResponse.json()) as BoardReport).queuedJobs.find((job) => job.id === "j-abc123-lag-phase");
+    assert.deepEqual(afterEdit, { id: "j-abc123-lag-phase", title: "Bootstrap the lag phase", estimate: "about 1-2 h", estimateOutOfDate: true, state: "edited" });
+    assert.equal(await readFile(path.join(boardFolder, "work/jobs/j-abc123-lag-phase.md"), "utf8"), editedText);
+
+    const runResponse = await specRequest(board.id, "j-abc123-lag-phase", "/run", { method: "POST" });
+    assert.equal(runResponse.status, 501);
+    assert.deepEqual(await runResponse.json(), { error: "Running a spec is not available yet." });
+
+    const dismissResponse = await specRequest(board.id, "j-abc123-no-estimate", "/dismiss", { method: "POST" });
+    assert.equal(dismissResponse.status, 200);
+    // The edit and the dismissal are lines of the log of interactions; the edited text stays in the spec file.
+    const logLines = (await readFile(path.join(boardFolder, "interaction-log.jsonl"), "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+    assert.deepEqual(
+      logLines.slice(-2).map(({ action, specId, ...rest }) => ({ action, specId, keys: Object.keys(rest) })),
+      [
+        { action: "edit-spec", specId: "j-abc123-lag-phase", keys: ["time"] },
+        { action: "dismiss-spec", specId: "j-abc123-no-estimate", keys: ["time"] },
+      ],
+    );
+    assert.deepEqual(((await dismissResponse.json()) as BoardReport).queuedJobs.map((job) => job.id), ["j-abc123-lag-phase"]);
+    assert.equal(await readFile(path.join(boardFolder, "work/jobs/j-abc123-no-estimate.md"), "utf8"), "No heading here.\n");
+    for (const [suffix, init] of [["", {}], ["", { method: "PUT", body: JSON.stringify({ text: "x" }) }], ["/run", { method: "POST" }], ["/dismiss", { method: "POST" }]] as const) {
+      assert.equal((await specRequest(board.id, "j-abc123-no-estimate", suffix, init)).status, 404);
+    }
+    assert.equal((await specRequest(board.id, "j-abc123-lag-phase", "", { method: "PUT", body: JSON.stringify({ text: "x".repeat(256 * 1024 + 1) }) })).status, 400);
+    for (const method of ["POST", "DELETE"]) {
+      assert.equal((await specRequest(board.id, "j-abc123-lag-phase", "", { method })).status, 404, method);
+    }
+    // A spec file that a run rewrites in place is read again.
+    await writeFile(path.join(boardFolder, "work/jobs/j-abc123-lag-phase.md"), "# Rewritten in place\n\n## Estimate\nabout 5 min\n");
+    const rewritten = (await app.readBoard(board.id)).queuedJobs.find((job) => job.id === "j-abc123-lag-phase");
+    assert.deepEqual([rewritten?.title, rewritten?.estimate], ["Rewritten in place", "about 5 min"]);
+    await writeFile(path.join(boardFolder, "work/jobs/j-abc123-lag-phase.md"), editedText);
+
+    await app.restart();
+    const reopened = (await app.readBoard(board.id)).queuedJobs;
+    assert.deepEqual(reopened.map((job) => [job.id, job.state, job.estimateOutOfDate]), [["j-abc123-lag-phase", "edited", true]]);
+    assert.equal(await stat(path.join(boardFolder, "jobs-state.json")).then(() => true, () => false), false);
+    assert.equal(await stat(path.join(boardFolder, "work/jobs/jobs-state.json")).then(() => true, () => false), false);
+  });
+
+  test("only regular spec files with valid ids are specs, and no read or write follows a link out of the board folder", async () => {
+    const board = await app.createBoardAndRun("Confined specs");
+    const boardFolder = path.join(app.boardsFolder, board.id);
+    const jobsFolder = path.join(boardFolder, "work/jobs");
+    const outsideFile = path.join(app.folder, "outside.md");
+    await writeFile(outsideFile, "# Outside\n");
+    await mkdir(jobsFolder, { recursive: true });
+    await writeFile(path.join(jobsFolder, "kept.md"), SPEC_TEXT);
+    await symlink(outsideFile, path.join(jobsFolder, "linked.md"));
+    await fsPromises.link(outsideFile, path.join(jobsFolder, "hard-linked.md"));
+    await mkdir(path.join(jobsFolder, "folder.md"));
+    await writeFile(path.join(jobsFolder, ".hidden.md"), SPEC_TEXT);
+    await writeFile(path.join(jobsFolder, "bad id.md"), SPEC_TEXT);
+    await writeFile(path.join(jobsFolder, "notes.txt"), SPEC_TEXT);
+
+    assert.deepEqual((await app.readBoard(board.id)).queuedJobs.map((job) => job.id), ["kept"]);
+    for (const specId of ["linked", "hard-linked", "folder", "../outside", ".hidden"]) {
+      assert.equal((await specRequest(board.id, specId)).status, 404, specId);
+      assert.equal((await specRequest(board.id, specId, "", { method: "PUT", body: JSON.stringify({ text: "overwritten" }) })).status, 404, specId);
+    }
+
+    // A spec file swapped for a link after it was queued is no longer served or written.
+    await rm(path.join(jobsFolder, "kept.md"));
+    await symlink(outsideFile, path.join(jobsFolder, "kept.md"));
+    assert.equal((await specRequest(board.id, "kept")).status, 404);
+    assert.equal((await specRequest(board.id, "kept", "", { method: "PUT", body: JSON.stringify({ text: "overwritten" }) })).status, 404);
+    assert.deepEqual((await app.readBoard(board.id)).queuedJobs, []);
+
+    // A jobs folder that is a link lists nothing.
+    await rm(jobsFolder, { recursive: true });
+    const outsideFolder = path.join(app.folder, "outside-jobs");
+    await mkdir(outsideFolder);
+    await writeFile(path.join(outsideFolder, "escaped.md"), SPEC_TEXT);
+    await symlink(outsideFolder, jobsFolder);
+    assert.deepEqual((await app.readBoard(board.id)).queuedJobs, []);
+    assert.equal((await specRequest(board.id, "escaped")).status, 404);
+    assert.equal(await readFile(outsideFile, "utf8"), "# Outside\n");
+    assert.equal(await readFile(path.join(outsideFolder, "escaped.md"), "utf8"), SPEC_TEXT);
+  });
+
+  test("loading a board turns each analysis suggestion card into a spec once, keeping its reason, code and earlier outputs, and never overwrites another spec", async () => {
+    app.agentProgram.cards = [CARDS[0]!, analysisSuggestionCard("lag-check", "Lag check"), analysisSuggestionCard("fresh-fit", "Fresh fit")];
+    const board = await app.createBoardAndRun("Migrated board");
+    const boardFolder = path.join(app.boardsFolder, board.id);
+    await mkdir(path.join(boardFolder, "work/analyses/lag-check"), { recursive: true });
+    await writeFile(path.join(boardFolder, "work/analyses/lag-check/result.json"), "{}\n");
+    await mkdir(path.join(boardFolder, "work/jobs"), { recursive: true });
+    await writeFile(path.join(boardFolder, "work/jobs/lag-check.md"), SPEC_TEXT);
+    // A paper suggestion card stays on the board.
+    app.agentProgram.cards = [CARDS[0]!, FIXED_CARDS.find((card) => card.id === "lag-phase-paper")!];
+    await app.updateBoard(board.id);
+
+    await app.restart();
+    const migrated = await app.readBoard(board.id);
+    assert.deepEqual(migrated.cards.map((card) => card.id).sort(), [CARDS[0]!.id, "lag-phase-paper"].sort());
+    assert.deepEqual(
+      migrated.queuedJobs.map((job) => [job.id, job.title, job.estimate, job.state]).sort(),
+      [
+        ["fresh-fit", "Fresh fit", "10 min or longer", "proposed"],
+        ["lag-check", "Bootstrap the lag phase", "about 10-30 min", "proposed"],
+        ["lag-check-2", "Lag check", "10 min or longer", "proposed"],
+      ],
+    );
+    assert.equal(await readFile(path.join(boardFolder, "work/jobs/lag-check.md"), "utf8"), SPEC_TEXT);
+    const lagSpec = await readFile(path.join(boardFolder, "work/jobs/lag-check-2.md"), "utf8");
+    assert.match(lagSpec, /^# Lag check\n/);
+    assert.match(lagSpec, /Moved here from the analysis suggestion card "lag-check"\. Outputs of an earlier run of its script are in work\/analyses\/lag-check\//);
+    assert.match(lagSpec, /## Why\nWhy lag-check is worth running\./);
+    assert.match(lagSpec, /`````python\nprint\('````'\)\nprint\('legacy code'\)\n`````\n/);
+    assert.match(lagSpec, /Python packages the script imports: numpy\./);
+    assert.doesNotMatch(await readFile(path.join(boardFolder, "work/jobs/fresh-fit.md"), "utf8"), /Outputs of an earlier run/);
+    assert.equal(await readFile(path.join(boardFolder, "work/analyses/lag-check/result.json"), "utf8"), "{}\n");
+    // The card files stay in the board folder; the legacy Run refuses a migrated card.
+    assert.ok(await stat(path.join(boardFolder, "cards/lag-check.json")).then(() => true, () => false));
+    assert.equal((await app.runSuggestedAnalysis(board.id, "lag-check")).status, 404);
+
+    // Loading again changes nothing, also after a dismissed spec.
+    assert.equal((await specRequest(board.id, "fresh-fit", "/dismiss", { method: "POST" })).status, 200);
+    await app.restart();
+    const again = await app.readBoard(board.id);
+    assert.deepEqual(again.queuedJobs.map((job) => job.id).sort(), ["lag-check", "lag-check-2"]);
+    assert.ok(!again.cards.some((card) => card.id === "fresh-fit" || card.id === "lag-check"));
+    assert.deepEqual((await readdir(path.join(boardFolder, "work/jobs"))).sort(), ["fresh-fit.md", "lag-check-2.md", "lag-check.md"]);
+  });
+
+  test("a spec edit or dismissal while the board is being deleted is refused and writes nothing", async () => {
+    app.agentProgram.specs = [{ id: "j-abc123-lag-phase", text: SPEC_TEXT }];
+    const board = await app.createBoardAndRun("Deleting specs board");
+    const boardFolder = path.join(app.boardsFolder, board.id);
+    let markStopCalled!: () => void;
+    const stopCalled = new Promise<void>((resolve) => (markStopCalled = resolve));
+    let releaseStop!: () => void;
+    const stopGate = new Promise<void>((resolve) => (releaseStop = resolve));
+    let markRunStarted!: () => void;
+    const runStarted = new Promise<void>((resolve) => (markRunStarted = resolve));
+    app.agentProgram.startRun = () => {
+      markRunStarted();
+      return {
+        done: stopGate,
+        stop: async () => {
+          markStopCalled();
+          await stopGate;
+        },
+      };
+    };
+    assert.equal((await app.startRun(board.id)).status, 201);
+    await runStarted;
+    const logBefore = await readFile(path.join(boardFolder, "interaction-log.jsonl"), "utf8").catch(() => "");
+    const deleting = app.request(`/api/boards/${encodeURIComponent(board.id)}`, { method: "DELETE" });
+    await stopCalled;
+    const editResponse = await specRequest(board.id, "j-abc123-lag-phase", "", { method: "PUT", body: JSON.stringify({ text: "# Changed\n" }) });
+    const dismissResponse = await specRequest(board.id, "j-abc123-lag-phase", "/dismiss", { method: "POST" });
+    assert.deepEqual([editResponse.status, dismissResponse.status], [409, 409]);
+    assert.equal(await readFile(path.join(boardFolder, "work/jobs/j-abc123-lag-phase.md"), "utf8"), SPEC_TEXT);
+    assert.equal(await readFile(path.join(boardFolder, "interaction-log.jsonl"), "utf8").catch(() => ""), logBefore);
+    releaseStop();
+    assert.equal((await deleting).status, 204);
+  });
+
+  test("run instructions tell runs to write specs, with a prefix per run, instead of analysis suggestion cards", () => {
+    const date = new Date(2026, 11, 10);
+    const boardInstructions = ["run-logs/a.jsonl", "run-logs/b.jsonl"].map((runLogFile) =>
+      createRunInstruction("fake-agent", "fake-model", date, { interactionLogLines: 0, sources: ["growth.csv"] }, undefined, runLogFile),
+    );
+    const prefixes = boardInstructions.map((instruction) => instruction.match(/the spec id starts with "(j-[0-9a-f]{6}-)"/)?.[1]);
+    assert.ok(prefixes[0] !== undefined && prefixes[1] !== undefined && prefixes[0] !== prefixes[1], `prefixes ${prefixes.join(", ")}`);
+    const promptInstruction = createTargetedRunInstruction("fake-agent", "fake-model", date, "run-logs/prompt.jsonl", {
+      kind: "prompt",
+      runId: "tr-prompt1",
+      promptText: "Run a long permutation test.",
+      outputManifestPath: "work/targeted-runs/tr-prompt1/output-cards.json",
+    });
+    const ingestInstruction = createTargetedRunInstruction("fake-agent", "fake-model", date, "run-logs/ingest.jsonl", {
+      kind: "source-ingest",
+      runId: "tr-ingest1",
+      sourceName: "growth.csv",
+      cardIdPrefix: "s-ingest-",
+      outputManifestPath: "work/targeted-runs/tr-ingest1/output-cards.json",
+    });
+    const webSearchInstruction = createTargetedRunInstruction("fake-agent", "fake-model", date, "run-logs/web.jsonl", {
+      kind: "web-search",
+      runId: "tr-web1",
+      outputManifestPath: "work/targeted-runs/tr-web1/output-cards.json",
+    });
+    for (const instruction of [...boardInstructions, promptInstruction, ingestInstruction]) {
+      assert.match(instruction, /# Specs for long analyses\n/);
+      assert.match(instruction, /work\/jobs\/<spec-id>\.md/);
+      for (const part of ["# <title>", "## Question", "## Why", "## Data", "## Steps", "## Expected results", "## Estimate"]) {
+        assert.ok(instruction.includes(`"${part}"`), part);
+      }
+      assert.match(instruction, /\(independent\)/);
+      assert.doesNotMatch(instruction, /"code", for a suggested analysis|suggestion card for an analysis|"Run" or "Stop" button below the card/);
+    }
+    assert.match(promptInstruction, /new specs in work\/jobs\/ whose id starts with "j-[0-9a-f]{6}-"/);
+    assert.match(boardInstructions[0]!, /- "edit-spec": the user edited the spec "specId"/);
+    assert.match(boardInstructions[0]!, /- "dismiss-spec": the user dismissed the spec "specId"; the user is not interested in that analysis/);
+    const profileInstruction = createInterestProfileUpdateInstruction(2, 5);
+    assert.match(profileInstruction, /A line with "specId" is about the spec work\/jobs\/<spec-id>\.md/);
+    assert.doesNotMatch(profileInstruction, /# Specs for long analyses/);
+    assert.doesNotMatch(webSearchInstruction, /# Specs for long analyses|work\/jobs/);
+    // A finished legacy analysis is still turned into a computed card by the next board run.
+    assert.match(boardInstructions[0]!, /"analysis-finished": a background analysis/);
   });
 });

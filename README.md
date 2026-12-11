@@ -5,7 +5,9 @@ Deep Dive is a desktop app for macOS and Linux. You create a board and drop sour
 - **Extracted cards** are crops of figures, tables or text from the PDF sources.
 - **Computed cards** show new results calculated from the data files, using a Python environment kept inside the board folder.
 - **Insight cards** state what follows from connecting other cards.
-- **Suggestion cards** propose a paper to add as a source or an analysis to run.
+- **Suggestion cards** propose a paper or online resource to add as a source.
+
+A long analysis is not run during a run: it waits as a spec, a short plain-language plan, in the Jobs list, where you can view, edit or dismiss it.
 
 Thumbs up, thumbs down, pins and prompts shape the next runs. Pinned cards can be exported as a git repository with the analysis code and a report. Terms are defined in [GLOSSARY.md](GLOSSARY.md).
 

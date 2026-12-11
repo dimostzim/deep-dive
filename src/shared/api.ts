@@ -223,11 +223,35 @@ export interface ActiveProcessReport {
   isWaiting?: boolean;
 }
 
-/** One job waiting in the Queued section of the Jobs dropdown until the user runs it. */
+/**
+ * Where a spec stands: written by a run ("proposed"), changed by the user ("edited"), waiting to start ("queued"),
+ * "running", finished ("done" or "failed"), or taken out of the queue by the user ("dismissed").
+ */
+export const JOB_STATES = ["proposed", "edited", "queued", "running", "done", "failed", "dismissed"] as const;
+export type JobState = (typeof JOB_STATES)[number];
+
+/** Job states that wait for the user to run the spec, which the count on the Jobs button includes. */
+export const WAITING_JOB_STATES: readonly JobState[] = ["proposed", "edited", "queued"];
+
+/** One spec in the Queued section of the Jobs dropdown; dismissed specs are not reported. */
 export interface QueuedJobReport {
-  /** Stable key across SSE updates. */
+  /** The spec id, which names its file in the board's jobs folder; stable across SSE updates. */
   id: string;
   title: string;
+  /** The time range the spec's Estimate section gives, such as "about 10-30 min"; null when it gives none. */
+  estimate: string | null;
+  /** True once the user edited the spec, since the estimate was written for the text before the edit. */
+  estimateOutOfDate: boolean;
+  state: JobState;
+}
+
+/** The text of a spec, as Markdown. */
+export interface SpecTextReport {
+  text: string;
+}
+
+export interface WriteSpecRequest {
+  text: string;
 }
 
 /** What the user can do to one card; each is written to the board's log of interactions. */

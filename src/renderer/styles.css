@@ -1780,7 +1780,6 @@ button svg {
   background: var(--surface-active);
 }
 
-.suggestion-action--stop:hover:not(:disabled),
 .suggestion-action--remove:hover:not(:disabled) {
   color: var(--error-text);
   background: var(--error-soft);
@@ -2044,8 +2043,8 @@ button svg {
   z-index: 16;
   display: flex;
   flex-direction: column;
-  width: min(408px, calc(100vw - 24px));
-  max-height: min(460px, calc(100vh - 24px));
+  width: min(520px, calc(100vw - 24px));
+  max-height: min(560px, calc(100vh - 24px));
   overflow-y: auto;
   background: var(--popover-bg);
   -webkit-backdrop-filter: blur(16px) saturate(1.1);
@@ -2159,19 +2158,138 @@ button svg {
 .queued-job-row {
   display: flex;
   align-items: center;
+  gap: 8px;
   min-height: 36px;
   padding: 7px 9px;
   border-radius: var(--radius-md);
   background: var(--surface);
+  transition: background-color var(--duration-fast) var(--ease-out);
+}
+
+.queued-job-row:hover {
+  background: var(--surface-elevated);
+}
+
+.queued-job-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
 }
 
 .queued-job-title {
+  display: -webkit-box;
+  min-width: 0;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow-wrap: anywhere;
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.35;
+}
+
+.queued-job-meta {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.job-state {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--radius-xs);
+  background: var(--surface-hover);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  line-height: 1;
+}
+
+.job-state--proposed {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.job-state--failed {
+  background: var(--error-soft);
+  color: var(--error-text);
+}
+
+.job-state--done {
+  background: var(--success-soft);
+  color: var(--success-text);
+}
+
+.queued-job-estimate {
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-  font-size: 13.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.queued-job-estimate.is-out-of-date {
+  color: var(--warning-text);
+}
+
+.queued-job-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.queued-job-icon-button,
+.queued-job-run {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.queued-job-icon-button {
+  width: 26px;
+  padding: 0;
+}
+
+.queued-job-run {
+  gap: 4px;
+  padding: 0 9px;
+  margin: 0 2px;
+  background: var(--surface-hover);
+  font-size: 12.5px;
   font-weight: 500;
+}
+
+.queued-job-icon-button:hover:not(:disabled),
+.queued-job-run:hover:not(:disabled) {
+  background: var(--surface-active);
+  color: var(--text);
+}
+
+.queued-job-dismiss:hover:not(:disabled) {
+  background: var(--error-soft);
+  color: var(--error-text);
+}
+
+.queued-job-icon-button:disabled,
+.queued-job-run:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 .process-row {
@@ -4292,6 +4410,140 @@ button svg {
 
 .export-warning-box code {
   font-size: 12.5px;
+}
+
+/* Spec dialog: a spec of the Jobs queue, rendered or edited */
+.spec-modal {
+  width: min(640px, 100%);
+}
+
+.spec-modal:focus {
+  outline: none;
+}
+
+.spec-modal-title {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 7px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.spec-modal-title svg {
+  flex: none;
+  margin-top: 3px;
+}
+
+.spec-modal-loading {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0;
+  font-size: 13.5px;
+}
+
+.spec-modal-note {
+  margin: -6px 0 0;
+  font-size: 12.5px;
+}
+
+.spec-modal-edit {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.spec-markdown {
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.spec-markdown > :first-child {
+  margin-top: 0;
+}
+
+.spec-markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.spec-markdown h3 {
+  margin: 0 0 10px;
+  font-size: 15.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.spec-markdown h4,
+.spec-markdown h5,
+.spec-markdown h6 {
+  margin: 16px 0 4px;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+}
+
+.spec-markdown p,
+.spec-markdown ul,
+.spec-markdown ol,
+.spec-markdown pre,
+.spec-markdown blockquote {
+  margin: 0 0 8px;
+}
+
+.spec-markdown ul,
+.spec-markdown ol {
+  padding-left: 22px;
+}
+
+.spec-markdown li + li {
+  margin-top: 3px;
+}
+
+.spec-markdown code {
+  padding: 1px 4px;
+  border-radius: var(--radius-xs);
+  background: var(--surface-hover);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+
+.spec-markdown pre {
+  max-height: 280px;
+  overflow: auto;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.spec-markdown pre code {
+  padding: 0;
+  background: none;
+  white-space: pre;
+}
+
+.spec-markdown blockquote {
+  padding-left: 10px;
+  border-left: 2px solid var(--border-strong);
+  color: var(--text-secondary);
+}
+
+.spec-editor {
+  width: 100%;
+  min-height: min(420px, calc(100vh - 260px));
+  resize: vertical;
+  padding: 10px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.5;
 }
 
 /* Find online (web search) modal */

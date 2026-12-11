@@ -1,7 +1,7 @@
-// The fixed cards the fake agent program writes in the app: one of each card kind.
+// The fixed cards and specs the fake agent program writes in the app: one card of each card kind.
 
 import { buildStyledSvg, CARD_STYLE, WONG_PALETTE } from "../server/figure-style.ts";
-import { FAKE_AGENT_PROGRAM_NAME, FAKE_MODEL, type FakeCard } from "./fake-agent-program.ts";
+import { FAKE_AGENT_PROGRAM_NAME, FAKE_MODEL, type FakeCard, type FakeSpec } from "./fake-agent-program.ts";
 
 const RECORD_BASE = { agentProgram: FAKE_AGENT_PROGRAM_NAME, model: FAKE_MODEL.name, date: "2026-12-08" };
 
@@ -186,18 +186,35 @@ export const FIXED_CARDS: FakeCard[] = [
     },
   },
   {
-    id: "bootstrap-growth-fit",
-    html: cardHtml(
-      1,
-      "Suggested analysis: bootstrap lag-phase intervals",
-      ANALYSIS_SUGGESTION_FIGURE,
-      "Estimate 95% confidence intervals for each strain's lag phase with 10,000 bootstrap fits on growth.csv.",
-    ),
+    id: "growth-direction",
+    html: directionCardHtml(2, "Strain C's slow growth points to its lag phase", [
+      "Strain C is the slowest strain in Figure 2b and in the computed doubling times, so the gap is consistent across the paper and the data.",
+      "The open question is whether a longer lag phase, rather than a slower exponential phase, causes it.",
+      "Next step: the bootstrap lag-phase intervals on growth.csv, queued as a spec in Jobs.",
+    ]),
     record: {
       ...RECORD_BASE,
-      kind: "suggestion",
-      reason: "Estimates 95% confidence intervals for each strain's lag phase with 10,000 bootstrap fits on growth.csv.",
-      code: `import csv, json, pathlib
+      kind: "direction",
+      restsOn: ["growth-curves", "doubling-times", "doubling-matches-figure"],
+      followUpQuestion: "Does strain C have a longer lag phase than strains A and B?",
+    },
+  },
+];
+
+/** An analysis suggestion card, which runs no longer make; kept for the tests of the legacy analysis path. */
+export const LEGACY_ANALYSIS_SUGGESTION_CARD: FakeCard = {
+  id: "bootstrap-growth-fit",
+  html: cardHtml(
+    1,
+    "Suggested analysis: bootstrap lag-phase intervals",
+    ANALYSIS_SUGGESTION_FIGURE,
+    "Estimate 95% confidence intervals for each strain's lag phase with 10,000 bootstrap fits on growth.csv.",
+  ),
+  record: {
+    ...RECORD_BASE,
+    kind: "suggestion",
+    reason: "Estimates 95% confidence intervals for each strain's lag phase with 10,000 bootstrap fits on growth.csv.",
+    code: `import csv, json, pathlib
 
 out_dir = pathlib.Path("work/analyses/bootstrap-growth-fit")
 out_dir.mkdir(parents=True, exist_ok=True)
@@ -210,26 +227,11 @@ summary = {"rows": len(rows), "strains": {"A": [1.3, 1.5, 1.7], "B": [1.8, 2.0, 
 (out_dir / "bootstrap_summary.json").write_text(json.dumps(summary, indent=2) + "\\n", encoding="utf-8")
 print(json.dumps(summary))
 `,
-      followUpQuestion: "How wide is the confidence interval for strain C?",
-    },
+    followUpQuestion: "How wide is the confidence interval for strain C?",
   },
-  {
-    id: "growth-direction",
-    html: directionCardHtml(2, "Strain C's slow growth points to its lag phase", [
-      "Strain C is the slowest strain in Figure 2b and in the computed doubling times, so the gap is consistent across the paper and the data.",
-      "The open question is whether a longer lag phase, rather than a slower exponential phase, causes it.",
-      "Next step: run the bootstrap lag-phase intervals on growth.csv.",
-    ]),
-    record: {
-      ...RECORD_BASE,
-      kind: "direction",
-      restsOn: ["growth-curves", "doubling-times", "doubling-matches-figure"],
-      followUpQuestion: "Does strain C have a longer lag phase than strains A and B?",
-    },
-  },
-];
+};
 
-/** Computed cards the fake agent program writes when the user presses "Run" on the matching analysis suggestion card. */
+/** Computed cards the fake agent program writes when a legacy analysis of the matching analysis suggestion card finishes. */
 export const FIXED_ANALYSIS_CARDS: Record<string, FakeCard> = {
   "bootstrap-growth-fit": {
     id: "bootstrap-growth-fit-result",
@@ -249,3 +251,56 @@ export const FIXED_ANALYSIS_CARDS: Record<string, FakeCard> = {
     },
   },
 };
+
+/** The specs the fake agent program writes in the board's jobs folder. */
+export const FIXED_SPECS: FakeSpec[] = [
+  {
+    id: "j-fake01-bootstrap-lag-phase",
+    text: `# Bootstrap intervals for the lag phase of each strain
+
+## Question
+How certain is the lag phase of each strain in growth.csv?
+
+## Why
+Strain C seems to start growing later than A and B; intervals show whether that difference holds.
+
+## Data
+sources/growth.csv: optical density over time for strains A, B and C.
+
+## Steps
+1. Fit a growth model to each strain's curve and read off its lag phase. (independent)
+2. Resample the time points 10,000 times per strain and refit, to get a 95% interval for each lag phase. (independent)
+3. Compare the intervals of the three strains.
+
+## Expected results
+A 95% interval of the lag phase for each strain; a card if the interval of strain C does not overlap those of A and B.
+
+## Estimate
+about 15-40 min
+`,
+  },
+  {
+    id: "j-fake01-doubling-time-sensitivity",
+    text: `# Sensitivity of the doubling times to the fitting window
+
+## Question
+Do the doubling times change when the exponential phase is chosen differently?
+
+## Why
+The doubling-time card uses one fixed window; a shifted window could reorder the strains.
+
+## Data
+sources/growth.csv.
+
+## Steps
+1. Refit the doubling time of each strain for every window of 4 to 10 time points. (independent)
+2. Report the range of doubling times per strain.
+
+## Expected results
+How much each doubling time moves; a card only if the order of the strains changes.
+
+## Estimate
+about 10-20 min
+`,
+  },
+];

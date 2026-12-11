@@ -28,6 +28,14 @@ _Avoid_: Refresh, update, pass, iteration
 What is kept about where a card came from and how it was made.
 _Avoid_: Provenance, metadata, trace, details
 
+**Job**:
+One item of the Jobs list of a board: a run, an export, or a spec.
+_Avoid_: Task, queue item
+
+**Spec**:
+A short plain-language plan for a long analysis, written by a run for an agent to carry out and readable by the user, that waits in the Jobs queue until the user runs or dismisses it.
+_Avoid_: Analysis suggestion, plan, proposal
+
 **Agent program**:
 A program installed on the user's machine that, given an instruction, reads files, runs code and writes files by itself.
 _Avoid_: Provider, LLM, model, AI, engine
@@ -51,7 +59,7 @@ A text card stating the general direction that follows from several results toge
 _Avoid_: Summary card, conclusion, roadmap
 
 **Suggestion card**:
-A card proposing something not yet on the board, either a paper to add as a source or an analysis to run, with the reason.
+A card proposing a paper or online resource not yet on the board to add as a source, with the reason.
 _Avoid_: Recommendation, idea card
 
 ## Card states

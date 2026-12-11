@@ -371,7 +371,11 @@ with sync_playwright() as p:
 
     # Queued jobs come from the board report: serve a report with two of them and check the count and the Queued list.
     board = json.loads(urllib.request.urlopen(urllib.request.Request(f"{url}api/boards/{enc}", headers={"X-Deep-Dive-Token": token})).read().decode())
-    board["queuedJobs"] = [{"id": "job-1", "title": "Bootstrap lag-phase intervals"}, {"id": "job-2", "title": "Strain by medium model"}]
+    board["queuedJobs"] = [
+        {"id": "job-1", "title": "Bootstrap lag-phase intervals", "estimate": "about 10-30 min", "estimateOutOfDate": False, "state": "proposed"},
+        {"id": "job-2", "title": "Strain by medium model", "estimate": None, "estimateOutOfDate": False, "state": "edited"},
+        {"id": "job-3", "title": "Finished earlier", "estimate": "about 5-10 min", "estimateOutOfDate": False, "state": "done"},
+    ]
     page.route("**/events", lambda route: route.fulfill(status=200, headers={"Content-Type": "text/event-stream"}, body="retry: 600000\\ndata: " + json.dumps(board) + "\\n\\n"))
     page.reload(wait_until="networkidle")
     page.get_by_role("button", name="Parallel Processes Board", exact=True).click()
@@ -379,7 +383,7 @@ with sync_playwright() as p:
     page.locator(".jobs-trigger").click()
     page.wait_for_selector(".jobs-popover")
     assert page.locator('.jobs-section[aria-label="Queued"] .jobs-count').inner_text().strip() == "2"
-    assert page.locator(".queued-job-row").all_inner_texts() == ["Bootstrap lag-phase intervals", "Strain by medium model"]
+    assert page.locator(".queued-job-title").all_inner_texts() == ["Bootstrap lag-phase intervals", "Strain by medium model", "Finished earlier"]
 
     assert console_errors == [], f"Console errors: {console_errors}"
     assert page_errors == [], f"Page errors: {page_errors}"
@@ -387,5 +391,123 @@ with sync_playwright() as p:
 `;
 
     await execFileAsync("python3", ["-c", pythonUiCheck, server.url, server.launchUrl, server.token, created.id], { timeout: 25_000 });
+  });
+
+  test("Queued specs show title, state and estimate, and View, Edit, Run and Dismiss work from the Jobs dropdown", async (t) => {
+    const hasDistRenderer = await stat(path.join(DIST_RENDERER_FOLDER, "index.html"))
+      .then((info) => info.isFile())
+      .catch(() => false);
+    if (!hasDistRenderer) {
+      t.skip("dist/renderer is not built yet; run npm run build first");
+      return;
+    }
+    const hasPlaywright = await execFileAsync("python3", ["-c", "import playwright.sync_api"], { timeout: 10_000 })
+      .then(() => true)
+      .catch(() => false);
+    if (!hasPlaywright) {
+      t.skip("Python Playwright is not installed on this host");
+      return;
+    }
+    const sourceCsv = path.join(root, "growth.csv");
+    await writeFile(sourceCsv, "strain,od\nA,0.5\nB,0.9\n");
+    const fakeAgent = new FakeAgentProgram([makeInsightCard("overview", "Growth Overview")]);
+    fakeAgent.specs = [
+      {
+        id: "j-ui0001-lag-phase",
+        text: "# Bootstrap the lag phase\n\n## Question\nHow certain is the lag phase?\n\n## Steps\n1. Fit each strain. (independent)\n2. Resample <b>raw</b> points.\n\n## Estimate\nabout 10-30 min\n",
+      },
+      { id: "j-ui0001-medium-model", text: "# Strain by medium model\n\n## Estimate\nabout 1-2 h\n" },
+    ];
+    server = await startServer({
+      boardsFolder,
+      settingsFile: path.join(dataFolder, "settings.json"),
+      rendererFolder: DIST_RENDERER_FOLDER,
+      agentPrograms: [fakeAgent],
+      cardCheckIntervalMs: 25,
+      openSourcePage: async () => {},
+      openExternalLink: async () => {},
+      openSignInLink: async () => {},
+      uvSetup: { uvFolders: [STAND_IN_UV_FOLDER], dataFolder, uvDownload: pinUvDownload() },
+    });
+    const createResp = await fetch(`${server.url}api/boards`, {
+      method: "POST",
+      headers: server.authHeaders,
+      body: JSON.stringify({ name: "Specs Board", sourcePaths: [sourceCsv], interestLine: "" }),
+    });
+    assert.equal(createResp.status, 201);
+    const created = (await createResp.json()) as BoardReport;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const current = (await (await fetch(`${server.url}api/boards/${encodeURIComponent(created.id)}`, { headers: server.authHeaders })).json()) as BoardReport;
+      if (current.run === null && current.queuedJobs.length === 2) break;
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    }
+
+    const pythonUiCheck = `
+import sys
+from playwright.sync_api import sync_playwright
+
+launch_url = sys.argv[1]
+console_errors = []
+page_errors = []
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True)
+    page = browser.new_page(viewport={"width": 1360, "height": 860})
+    # The stub Run answers 501, which Chromium also logs as a failed resource load.
+    page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" and "status of 501" not in msg.text else None)
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+    page.goto(launch_url, wait_until="networkidle")
+    page.get_by_role("button", name="Specs Board", exact=True).click()
+    page.wait_for_function("() => document.querySelector('.jobs-trigger')?.textContent === '2 queued'")
+    trigger = page.locator(".jobs-trigger")
+    trigger.click()
+    page.wait_for_selector(".jobs-popover")
+    row = page.locator('.queued-job-row[data-job-id="j-ui0001-lag-phase"]')
+    assert row.locator(".queued-job-title").inner_text() == "Bootstrap the lag phase"
+    assert row.locator(".job-state").inner_text() == "Proposed"
+    assert row.locator(".queued-job-estimate").inner_text() == "about 10-30 min"
+
+    # View renders the Markdown, with raw HTML as text.
+    row.get_by_role("button", name="View Bootstrap the lag phase").click()
+    page.wait_for_selector(".jobs-popover", state="detached")
+    page.wait_for_selector(".spec-markdown")
+    assert page.locator(".spec-markdown h3").inner_text() == "Bootstrap the lag phase"
+    assert page.locator(".spec-markdown h4").all_inner_texts()[0].lower() == "question"
+    assert page.locator(".spec-markdown ol li").count() == 2
+    assert page.locator(".spec-markdown b").count() == 0
+    assert "<b>raw</b>" in page.locator(".spec-markdown").inner_text()
+
+    # Edit saves the text and marks the estimate out of date.
+    page.locator(".spec-modal-edit").click()
+    editor = page.locator(".spec-editor")
+    editor.fill(editor.input_value().replace("about 10-30 min", "about 2-3 h"))
+    page.get_by_role("button", name="Save").click()
+    page.wait_for_selector(".spec-markdown")
+    page.keyboard.press("Escape")
+    page.wait_for_selector(".spec-modal", state="detached")
+    assert page.evaluate("() => document.activeElement?.classList.contains('jobs-trigger')")
+    trigger.click()
+    page.wait_for_selector(".jobs-popover")
+    assert row.locator(".job-state").inner_text() == "Edited"
+    assert row.locator(".queued-job-estimate").inner_text() == "about 2-3 h · out of date"
+
+    # Run answers that running specs is not available yet.
+    row.get_by_role("button", name="Run Bootstrap the lag phase").click()
+    page.wait_for_selector('.jobs-section[aria-label="Queued"] .jobs-error')
+    assert page.locator('.jobs-section[aria-label="Queued"] .jobs-error').inner_text() == "Running a spec is not available yet."
+    assert row.count() == 1
+
+    # Dismiss takes the spec out of the queue and keeps focus inside the popover.
+    dismiss = page.locator('.queued-job-row[data-job-id="j-ui0001-medium-model"] .queued-job-dismiss')
+    dismiss.focus()
+    page.keyboard.press("Enter")
+    page.wait_for_function("() => document.querySelectorAll('.queued-job-row').length === 1")
+    assert page.evaluate("() => document.querySelector('.jobs-popover')?.contains(document.activeElement) && document.activeElement?.tagName === 'BUTTON'")
+    assert trigger.inner_text().strip() == "1 queued"
+    assert console_errors == [], f"Console errors: {console_errors}"
+    assert page_errors == [], f"Page errors: {page_errors}"
+    browser.close()
+`;
+    await execFileAsync("python3", ["-c", pythonUiCheck, server.launchUrl], { timeout: 25_000 });
+    assert.match(await readFile(path.join(boardsFolder, created.id, "work/jobs/j-ui0001-lag-phase.md"), "utf8"), /## Estimate\nabout 2-3 h\n/);
   });
 });

@@ -1,18 +1,31 @@
-import { ChevronDown, ListTodo, Loader2, Square } from "lucide-react";
+import { ChevronDown, Eye, ListTodo, Loader2, Pencil, Play, Square, X } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FocusEvent } from "react";
 import { createPortal } from "react-dom";
-import type { ActiveProcessReport, BoardReport, QueuedJobReport } from "../shared/api.ts";
-import { stopAllProcesses, stopRun, stopSuggestedAnalysis, stopTargetedRun } from "./api.ts";
+import { WAITING_JOB_STATES, type ActiveProcessReport, type BoardReport, type JobState, type QueuedJobReport } from "../shared/api.ts";
+import { dismissSpec, runSpec, stopAllProcesses, stopRun, stopSuggestedAnalysis, stopTargetedRun } from "./api.ts";
 import { placePopover } from "./popover-position.ts";
 import { ElapsedTime } from "./RunBar.tsx";
+import { SpecModal, type SpecModalMode } from "./SpecModal.tsx";
 
 const FOCUSABLE_SELECTOR =
   'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
 
+/** The focused button: its class, and the index of its row among the rows of that class (no row for "Stop all"). */
 interface FocusMemory {
+  rowClass: "queued-job-row" | "process-row" | null;
   index: number;
-  role: "main" | "stop" | "stop-all";
+  buttonClass: string;
 }
+
+const JOB_STATE_LABELS: Record<JobState, string> = {
+  proposed: "Proposed",
+  edited: "Edited",
+  queued: "Queued",
+  running: "Running",
+  done: "Done",
+  failed: "Failed",
+  dismissed: "Dismissed",
+};
 
 export interface JobsDropdownProps {
   boardId: string;
@@ -28,9 +41,10 @@ function getFocusableElements(container: HTMLElement): HTMLElement[] {
 }
 
 /**
- * Top-bar Jobs button and viewport-clamped popover with two sections: Queued (jobs waiting for the user to run them)
- * and Running (general board run, targeted subagent runs, exports, and running/waiting background analyses) with
- * kind badges, live status + tabular elapsed timers, jump-to-card, per-process Stop, and Stop all.
+ * Top-bar Jobs button and viewport-clamped popover with two sections: Queued (specs, with their state and estimate,
+ * which the user views, edits, runs or dismisses; View and Edit open the spec dialog) and Running (general board run,
+ * targeted subagent runs, exports, and running/waiting background analyses) with kind badges, live status + tabular
+ * elapsed timers, jump-to-card, per-process Stop, and Stop all.
  */
 export function JobsDropdown({
   boardId,
@@ -45,6 +59,9 @@ export function JobsDropdown({
   const [stoppingIds, setStoppingIds] = useState<ReadonlySet<string>>(new Set());
   const [isStoppingAll, setIsStoppingAll] = useState(false);
   const [error, setError] = useState<string>();
+  const [queuedError, setQueuedError] = useState<string>();
+  const [busyJobIds, setBusyJobIds] = useState<ReadonlySet<string>>(new Set());
+  const [openSpec, setOpenSpec] = useState<{ job: QueuedJobReport; mode: SpecModalMode }>();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
   const isMountedRef = useRef(true);
@@ -63,6 +80,9 @@ export function JobsDropdown({
     setStoppingIds(new Set());
     setIsStoppingAll(false);
     setError(undefined);
+    setQueuedError(undefined);
+    setBusyJobIds(new Set());
+    setOpenSpec(undefined);
     lastFocusRef.current = null;
   }, [boardId]);
 
@@ -74,32 +94,29 @@ export function JobsDropdown({
     target.focus({ preventScroll: true });
   }, []);
 
-  const focusSurvivingInPopover = useCallback(
-    (processCount: number) => {
-      const popover = popoverRef.current;
-      if (popover === null) return;
-      const memory = lastFocusRef.current;
-      if (memory !== null && memory.role !== "stop-all" && processCount > 0) {
-        const rows = popover.querySelectorAll<HTMLElement>(".process-row");
-        const targetRow = rows[Math.min(memory.index, rows.length - 1)];
-        if (targetRow !== undefined) {
-          const preferredSelector = memory.role === "stop" ? ".process-stop-button:not(:disabled)" : ".process-row-main--link:not(:disabled)";
-          const preferred =
-            targetRow.querySelector<HTMLElement>(preferredSelector) ?? getFocusableElements(targetRow)[0];
-          if (preferred !== undefined) {
-            preferred.focus({ preventScroll: true });
-            return;
-          }
+  const focusSurvivingInPopover = useCallback(() => {
+    const popover = popoverRef.current;
+    if (popover === null) return;
+    const memory = lastFocusRef.current;
+    if (memory !== null && memory.rowClass !== null) {
+      const rows = popover.querySelectorAll<HTMLElement>(`.${memory.rowClass}`);
+      const targetRow = rows[Math.min(memory.index, rows.length - 1)];
+      if (targetRow !== undefined) {
+        const focusables = getFocusableElements(targetRow);
+        const preferred = focusables.find((element) => element.classList.contains(memory.buttonClass)) ?? focusables[0];
+        if (preferred !== undefined) {
+          preferred.focus({ preventScroll: true });
+          return;
         }
       }
-      focusFirstInPopover();
-    },
-    [focusFirstInPopover],
-  );
+    }
+    focusFirstInPopover();
+  }, [focusFirstInPopover]);
 
   const close = useCallback((returnFocus: boolean) => {
     setIsOpen(false);
     setError(undefined);
+    setQueuedError(undefined);
     lastFocusRef.current = null;
     if (returnFocus) {
       queueMicrotask(() => triggerRef.current?.focus({ preventScroll: true }));
@@ -117,7 +134,7 @@ export function JobsDropdown({
   useLayoutEffect(() => {
     if (!isOpen) return;
     updatePosition();
-  }, [isOpen, processes.length, queuedJobs.length, error, updatePosition]);
+  }, [isOpen, processes.length, queuedJobs.length, error, queuedError, updatePosition]);
 
   // Move focus inside the portal popover on open so keyboard users immediately navigate within it.
   useEffect(() => {
@@ -132,9 +149,9 @@ export function JobsDropdown({
     if (popover === null) return;
     const active = document.activeElement;
     if (active === null || !popover.contains(active) || (active instanceof HTMLButtonElement && active.disabled)) {
-      focusSurvivingInPopover(processes.length);
+      focusSurvivingInPopover();
     }
-  }, [isOpen, processes, stoppingIds, isStoppingAll, focusSurvivingInPopover]);
+  }, [isOpen, processes, queuedJobs, stoppingIds, busyJobIds, isStoppingAll, focusSurvivingInPopover]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -190,21 +207,50 @@ export function JobsDropdown({
     const target = event.target;
     if (!(target instanceof HTMLElement)) return;
     if (target.classList.contains("jobs-stop-all")) {
-      lastFocusRef.current = { index: 0, role: "stop-all" };
+      lastFocusRef.current = { rowClass: null, index: 0, buttonClass: "jobs-stop-all" };
       return;
     }
-    const row = target.closest<HTMLElement>(".process-row");
+    const row = target.closest<HTMLElement>(".queued-job-row, .process-row");
     if (row === null || popoverRef.current === null) return;
-    const rows = [...popoverRef.current.querySelectorAll<HTMLElement>(".process-row")];
-    const index = rows.indexOf(row);
+    const rowClass = row.classList.contains("queued-job-row") ? "queued-job-row" : "process-row";
+    const index = [...popoverRef.current.querySelectorAll<HTMLElement>(`.${rowClass}`)].indexOf(row);
     if (index === -1) return;
-    const role: FocusMemory["role"] = target.classList.contains("process-stop-button") ? "stop" : "main";
-    lastFocusRef.current = { index, role };
+    lastFocusRef.current = { rowClass, index, buttonClass: target.classList[0] ?? "" };
+  }
+
+  function openSpecModal(job: QueuedJobReport, mode: SpecModalMode) {
+    close(false);
+    setOpenSpec({ job, mode });
+  }
+
+  function closeSpecModal() {
+    setOpenSpec(undefined);
+    queueMicrotask(() => triggerRef.current?.focus({ preventScroll: true }));
+  }
+
+  async function handleJobAction(job: QueuedJobReport, action: "run" | "dismiss") {
+    if (busyJobIds.has(job.id)) return;
+    setQueuedError(undefined);
+    setBusyJobIds((current) => new Set(current).add(job.id));
+    try {
+      const updated = action === "run" ? await runSpec(boardId, job.id) : await dismissSpec(boardId, job.id);
+      if (isMountedRef.current) onBoardUpdated?.(updated);
+    } catch (err) {
+      if (isMountedRef.current) setQueuedError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (isMountedRef.current) {
+        setBusyJobIds((current) => {
+          const next = new Set(current);
+          next.delete(job.id);
+          return next;
+        });
+      }
+    }
   }
 
   async function handleStopProcess(process: ActiveProcessReport, rowIndex: number) {
     if (stoppingIds.has(process.id) || isStoppingAll) return;
-    lastFocusRef.current = { index: rowIndex, role: "stop" };
+    lastFocusRef.current = { rowClass: "process-row", index: rowIndex, buttonClass: "process-stop-button" };
     setError(undefined);
     setStoppingIds((current) => new Set(current).add(process.id));
     try {
@@ -237,7 +283,7 @@ export function JobsDropdown({
 
   async function handleStopAll() {
     if (isStoppingAll) return;
-    lastFocusRef.current = { index: 0, role: "stop-all" };
+    lastFocusRef.current = { rowClass: null, index: 0, buttonClass: "jobs-stop-all" };
     setError(undefined);
     setIsStoppingAll(true);
     try {
@@ -252,10 +298,11 @@ export function JobsDropdown({
 
   const waitingCount = processes.filter((process) => process.isWaiting).length;
   const runningCount = processes.length - waitingCount;
+  const queuedCount = queuedJobs.filter((job) => WAITING_JOB_STATES.includes(job.state)).length;
   const triggerLabel =
     isInitializingBoard && processes.length === 1 && processes[0]?.source === "board-run"
       ? "Initializing board…"
-      : formatTriggerLabel(runningCount, waitingCount, queuedJobs.length);
+      : formatTriggerLabel(runningCount, waitingCount, queuedCount);
   const triggerClassName = ["jobs-trigger", processes.length > 0 ? "is-active" : "", isOpen ? "open" : ""].filter(Boolean).join(" ");
 
   return (
@@ -295,20 +342,87 @@ export function JobsDropdown({
                 <div className="jobs-section-header">
                   <div className="jobs-heading">
                     <span className="jobs-section-title">Queued</span>
-                    <span className="jobs-count">{queuedJobs.length}</span>
+                    <span className="jobs-count">{queuedCount}</span>
                   </div>
                 </div>
+                {queuedError !== undefined && (
+                  <p className="jobs-error" role="alert">
+                    {queuedError}
+                  </p>
+                )}
                 {queuedJobs.length === 0 ? (
                   <p className="jobs-empty">Nothing queued</p>
                 ) : (
                   <ul className="jobs-list">
-                    {queuedJobs.map((job) => (
-                      <li key={job.id} className="queued-job-row" data-job-id={job.id}>
-                        <span className="queued-job-title" title={job.title}>
-                          {job.title}
-                        </span>
-                      </li>
-                    ))}
+                    {queuedJobs.map((job) => {
+                      const isBusy = busyJobIds.has(job.id);
+                      const isRunning = job.state === "running";
+                      return (
+                        <li key={job.id} className="queued-job-row" data-job-id={job.id}>
+                          <div className="queued-job-main">
+                            <span className="queued-job-title" title={job.title}>
+                              {job.title}
+                            </span>
+                            <span className="queued-job-meta">
+                              <span className={`job-state job-state--${job.state}`}>{JOB_STATE_LABELS[job.state]}</span>
+                              <span
+                                className={job.estimateOutOfDate ? "queued-job-estimate is-out-of-date" : "queued-job-estimate"}
+                                title={job.estimateOutOfDate ? "Estimated before the spec was edited" : undefined}
+                              >
+                                {job.estimate ?? "No estimate"}
+                                {job.estimateOutOfDate && " · out of date"}
+                              </span>
+                            </span>
+                          </div>
+                          <div className="queued-job-actions">
+                            <button
+                              type="button"
+                              className="queued-job-view queued-job-icon-button"
+                              aria-label={`View ${job.title}`}
+                              title="View"
+                              onClick={() => openSpecModal(job, "view")}
+                            >
+                              <Eye size={13} strokeWidth={1.85} aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              className="queued-job-edit queued-job-icon-button"
+                              aria-label={`Edit ${job.title}`}
+                              title="Edit"
+                              disabled={isRunning}
+                              onClick={() => openSpecModal(job, "edit")}
+                            >
+                              <Pencil size={12} strokeWidth={1.9} aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              className="queued-job-run"
+                              aria-label={`Run ${job.title}`}
+                              title="Run"
+                              disabled={isBusy || isRunning}
+                              onClick={() => void handleJobAction(job, "run")}
+                            >
+                              {isBusy ? (
+                                <Loader2 size={11} strokeWidth={2} className="spin" aria-hidden="true" />
+                              ) : (
+                                <Play size={10} strokeWidth={2} fill="currentColor" aria-hidden="true" />
+                              )}
+                              <span>Run</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="queued-job-dismiss queued-job-icon-button"
+                              aria-label={`Dismiss ${job.title}`}
+                              title="Dismiss"
+                              disabled={isBusy || isRunning}
+                              onClick={() => void handleJobAction(job, "dismiss")}
+                            >
+                              <X size={13} strokeWidth={1.9} aria-hidden="true" />
+                            </button>
+                          </div>
+                        </li>
+                      );
+                    })}
                   </ul>
                 )}
               </section>
@@ -403,6 +517,17 @@ export function JobsDropdown({
               </section>
             </div>
           </>,
+          document.body,
+        )}
+      {openSpec !== undefined &&
+        createPortal(
+          <SpecModal
+            boardId={boardId}
+            job={queuedJobs.find((job) => job.id === openSpec.job.id) ?? openSpec.job}
+            initialMode={openSpec.mode}
+            onClose={closeSpecModal}
+            onBoardUpdated={(board) => onBoardUpdated?.(board)}
+          />,
           document.body,
         )}
     </>

@@ -9,10 +9,11 @@ import { watchRunFiles } from "../src/server/board-store.ts";
 
 const CHECK_INTERVAL_MS = 5;
 
-for (const fileName of ["card-order.json", "interest-profile.md", "cards-to-bring-back.json", "cards/card.json"]) {
+for (const fileName of ["card-order.json", "interest-profile.md", "cards-to-bring-back.json", "cards/card.json", "work/jobs/spec.md"]) {
   test(`the check of a run's files notices a change of ${fileName}`, { timeout: 5000 }, async (t) => {
     const boardFolder = await mkdtemp(path.join(tmpdir(), "deep-dive-board-store-"));
     await mkdir(path.join(boardFolder, "cards"));
+    await mkdir(path.join(boardFolder, "work/jobs"), { recursive: true });
     let reportChange = () => {};
     const changes = () => new Promise<void>((resolve) => (reportChange = resolve));
     let changed = changes();

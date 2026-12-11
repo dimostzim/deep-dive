@@ -23,6 +23,7 @@ import {
   type CreateUserCardRequest,
   type ExportJobOutcome,
   type PromptHistoryItem,
+  type QueuedJobReport,
   type RunReport,
   type SuggestionCardInfo,
   type TargetedRunReport,
@@ -78,6 +79,8 @@ export const RUN_LOGS_FOLDER = "run-logs";
 export const WORK_FOLDER = "work";
 /** Working folder for background analyses started from analysis suggestion cards, one subfolder per card id. */
 export const ANALYSES_WORK_FOLDER = `${WORK_FOLDER}/analyses`;
+/** Folder of the specs that wait in the Jobs queue, one `<spec-id>.md` file per spec. */
+export const JOBS_WORK_FOLDER = `${WORK_FOLDER}/jobs`;
 const CARD_FILE_EXTENSION = ".html";
 /** Added to the name of a file the app writes whole, while it is written. */
 const APP_TEMPORARY_EXTENSION = ".app-tmp";
@@ -176,6 +179,16 @@ interface CardInteraction {
   reason?: string;
 }
 
+/** What the user can do to a spec in the Jobs queue that is written to the board's log of interactions. */
+export type SpecAction = "edit-spec" | "dismiss-spec";
+
+/** A line of the log of interactions recording the user's action on a spec; an edit's text stays in the spec file. */
+interface SpecInteraction {
+  time: string;
+  action: SpecAction;
+  specId: string;
+}
+
 /** A line of the log of interactions recording that the user sent a card to the end of the board without deleting it. */
 interface SendToEndInteraction {
   time: string;
@@ -253,6 +266,21 @@ export type LiveAnalysisState =
   | { status: "dismissed"; afterLogLine: number };
 
 /** A prompt in the log of interactions; `cardId` is the card it is about, if any. */
+/** A shown analysis suggestion card, as its card file and card record give it. */
+export interface AnalysisSuggestion {
+  cardId: string;
+  code: string;
+  title?: string;
+  reason?: string;
+  packages?: string[];
+}
+
+/** The specs of a board's Jobs queue, and the analysis suggestion cards that became specs and so are not shown. */
+export interface BoardJobs {
+  queuedJobs: QueuedJobReport[];
+  migratedCardIds: ReadonlySet<string>;
+}
+
 export interface Prompt {
   text: string;
   cardId: string | undefined;
@@ -1155,6 +1183,7 @@ export class BoardStore {
     targetedRuns: TargetedRunReport[] = [],
     exportProcesses: readonly ActiveProcessReport[] = [],
     lastExport: ExportJobOutcome | null = null,
+    jobs: BoardJobs = { queuedJobs: [], migratedCardIds: new Set() },
   ): Promise<BoardReport> {
     const boardFolder = await this.boardFolder(boardId);
     if (this.appDataFolder !== undefined) {
@@ -1182,6 +1211,7 @@ export class BoardStore {
       activeTargetedRemakeCardIds,
       activeTargetedAnalysisCardIds,
       this.appDataFolder,
+      jobs.migratedCardIds,
     );
     if (hasStaleSuggestionSources) {
       await this.pruneMissingSuggestionSources(boardFolder);
@@ -1195,8 +1225,7 @@ export class BoardStore {
       run,
       targetedRuns,
       activeProcesses,
-      // Nothing queues jobs yet.
-      queuedJobs: [],
+      queuedJobs: jobs.queuedJobs,
       ...(lastExport === null ? {} : { lastExport }),
       endOfRunMessage,
       cards,
@@ -1331,19 +1360,30 @@ export class BoardStore {
 
   /** Returns the current runnable `code` for each shown analysis suggestion card on `boardId` (exact card ids). */
   async readShownAnalysisCodes(boardId: string): Promise<Map<string, string>> {
+    return new Map((await this.readShownAnalysisSuggestions(boardId)).map((suggestion) => [suggestion.cardId, suggestion.code]));
+  }
+
+  /** Returns each shown analysis suggestion card on `boardId` (a suggestion card with "code" and no "link"). */
+  async readShownAnalysisSuggestions(boardId: string): Promise<AnalysisSuggestion[]> {
     const boardFolder = await this.boardFolder(boardId);
     const { context, userCardHashes } = await readCardContextWithHashes(boardFolder, this.appDataFolder);
     const removedCardIds = await readRemovedCards(boardFolder, this.appDataFolder);
-    const codes = new Map<string, string>();
+    const suggestions: AnalysisSuggestion[] = [];
     for (const cardId of context.cardIds) {
       const card = await readShownCard(boardFolder, cardId, removedCardIds, context, userCardHashes);
       if (card === undefined) continue;
       const fields = readCardRecordFields(card.record);
       if (fields.kind === "suggestion" && fields.link === undefined && fields.code !== undefined) {
-        codes.set(cardId, fields.code);
+        suggestions.push({
+          cardId,
+          code: fields.code,
+          ...(card.title === undefined ? {} : { title: card.title }),
+          ...(fields.reason === undefined ? {} : { reason: fields.reason }),
+          ...(fields.packages === undefined ? {} : { packages: fields.packages }),
+        });
       }
     }
-    return codes;
+    return suggestions;
   }
 
   /** Returns the current durable analysis state for a shown card, or undefined if none. */
@@ -1384,6 +1424,14 @@ export class BoardStore {
    * cards; the files of a removed card are kept. Pinning or thumbs-upping a demoted card clears its
    * demoted status.
    */
+  /** Writes the user's action on a spec to the board's log of interactions. */
+  async recordSpecAction(boardId: string, specId: string, action: SpecAction): Promise<void> {
+    return this.recordInOrder(async () => {
+      const interaction: SpecInteraction = { time: new Date().toISOString(), action, specId };
+      await appendInteractionAndState(await this.boardFolder(boardId), interaction, this.appDataFolder);
+    });
+  }
+
   async recordCardAction(boardId: string, cardId: string, action: CardAction): Promise<void> {
     if (action === "thumbs-down") return this.recordThumbsDown(boardId, cardId);
     await this.boardFolder(boardId);
@@ -2304,6 +2352,7 @@ async function readShownCards(
   activeTargetedRemakeCardIds: ReadonlySet<string> = new Set(),
   activeTargetedAnalysisCardIds: ReadonlySet<string> = new Set(),
   appDataFolder?: string,
+  migratedCardIds: ReadonlySet<string> = new Set(),
 ): Promise<{ cards: CardView[]; titles: Map<string, string>; hasStaleSuggestionSources: boolean; promptHistory: PromptHistoryItem[] }> {
   if (appDataFolder !== undefined) {
     await ensureAppBoardStateInitialized(boardFolder, appDataFolder);
@@ -2326,6 +2375,7 @@ async function readShownCards(
 
   const shownEntries: { cardId: string; card: ShownCard }[] = [];
   for (const cardId of orderedIds) {
+    if (migratedCardIds.has(cardId)) continue;
     const card = await readShownCard(boardFolder, cardId, removedCardIds, context, userCardHashes);
     if (card !== undefined) shownEntries.push({ cardId, card });
   }
@@ -2595,17 +2645,20 @@ async function readCardFileCheck(boardFolder: string, cardId: string, checkUserC
 }
 
 /**
- * Returns the stamps of the card order, the interest profile, the file of cards to bring back and every
- * file in the cards folder, as one text.
+ * Returns the stamps of the card order, the interest profile, the file of cards to bring back, every
+ * file in the cards folder and every file in the jobs folder, as one text.
  */
 async function readRunFilesState(boardFolder: string): Promise<string> {
   const cardsFolder = await verifyConfinedPath(boardFolder, CARDS_FOLDER);
   const cardFileNames = cardsFolder === undefined ? [] : (await readdir(cardsFolder).catch(() => [])).sort();
+  const jobsFolder = await verifyConfinedPath(boardFolder, JOBS_WORK_FOLDER);
+  const specFileNames = jobsFolder === undefined ? [] : (await readdir(jobsFolder).catch(() => [])).sort();
   const filePaths = [
     path.join(boardFolder, CARD_ORDER_FILE),
     path.join(boardFolder, INTEREST_PROFILE_FILE),
     path.join(boardFolder, CARDS_TO_BRING_BACK_FILE),
     ...(cardsFolder === undefined ? [] : cardFileNames.map((name) => path.join(cardsFolder, name))),
+    ...(jobsFolder === undefined ? [] : specFileNames.map((name) => path.join(jobsFolder, name))),
   ];
   const stamps = await Promise.all(filePaths.map(async (filePath) => `${filePath} ${(await readFileStamp(filePath)) ?? "missing"}`));
   return stamps.join("\n");
@@ -2615,7 +2668,7 @@ async function readRunFilesState(boardFolder: string): Promise<string> {
  * Returns the size, change times and inode of a regular non-symlink file, which change when the file is
  * written or replaced; undefined when missing, symlinked, or not a regular file.
  */
-async function readFileStamp(filePath: string): Promise<string | undefined> {
+export async function readFileStamp(filePath: string): Promise<string | undefined> {
   try {
     const info = await lstat(filePath);
     if (info.isSymbolicLink() || !info.isFile()) return undefined;
@@ -3134,7 +3187,7 @@ async function writePrivateStateFile(stateDir: string, fileName: string, content
   }
 }
 
-async function readAppStateText(
+export async function readAppStateText(
   boardFolder: string,
   fileName: string,
   maxBytes: number,
@@ -3150,7 +3203,7 @@ async function readAppStateText(
   return await readConfinedTextFile(boardFolder, [fileName], maxBytes);
 }
 
-async function writeAppStatePrivateOnly(
+export async function writeAppStatePrivateOnly(
   boardFolder: string,
   fileName: string,
   content: string,
@@ -3353,7 +3406,8 @@ function applyInteractionToDerivedState(
     | RemakeCardInteraction
     | WebSearchInteraction
     | PromptInteraction
-    | AnalysisFinishedInteraction,
+    | AnalysisFinishedInteraction
+    | SpecInteraction,
 ): InteractionDerivedState {
   let pinnedCardIds = [...current.pinnedCardIds];
   const thumbsUpSet = new Set(current.thumbsUpCardIds);
@@ -3401,7 +3455,8 @@ async function appendInteractionAndState(
     | RemakeCardInteraction
     | WebSearchInteraction
     | PromptInteraction
-    | AnalysisFinishedInteraction,
+    | AnalysisFinishedInteraction
+    | SpecInteraction,
   appDataFolder?: string,
 ): Promise<number> {
   const derived = await readInteractionDerivedState(boardFolder, appDataFolder);

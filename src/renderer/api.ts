@@ -22,6 +22,7 @@ import type {
   RemakeCardRequest,
   SendToEndRequest,
   Settings,
+  SpecTextReport,
   StartExportPinnedResponse,
   ThumbsDownRequest,
   WebSearchRequest,
@@ -94,6 +95,10 @@ export function boardPath(boardId: string): string {
 
 export function cardPath(boardId: string, cardId: string): string {
   return `${boardPath(boardId)}/cards/${encodeURIComponent(cardId)}`;
+}
+
+function specPath(boardId: string, specId: string): string {
+  return `${boardPath(boardId)}/jobs/${encodeURIComponent(specId)}`;
 }
 
 export const AGENT_PROGRAMS_EVENTS_PATH = "/api/agent-programs/events";
@@ -208,10 +213,15 @@ export const startWebSearch = (boardId: string, request?: WebSearchRequest) =>
     method: "POST",
     body: JSON.stringify(request ?? {}),
   });
-export const runSuggestedAnalysis = (boardId: string, cardId: string) =>
-  requestJson<BoardReport>(`${cardPath(boardId, cardId)}/run`, { method: "POST" });
 export const stopSuggestedAnalysis = (boardId: string, cardId: string) =>
   requestJson<BoardReport>(`${cardPath(boardId, cardId)}/run`, { method: "DELETE" });
+export const readSpecText = (boardId: string, specId: string) => requestJson<SpecTextReport>(specPath(boardId, specId));
+export const writeSpecText = (boardId: string, specId: string, text: string) =>
+  requestJson<BoardReport>(specPath(boardId, specId), { method: "PUT", body: JSON.stringify({ text }) });
+export const runSpec = (boardId: string, specId: string) =>
+  requestJson<BoardReport>(`${specPath(boardId, specId)}/run`, { method: "POST" });
+export const dismissSpec = (boardId: string, specId: string) =>
+  requestJson<BoardReport>(`${specPath(boardId, specId)}/dismiss`, { method: "POST" });
 export const sendPrompt = (boardId: string, prompt: PromptRequest) =>
   requestJson<BoardReport>(`${boardPath(boardId)}/prompts`, { method: "POST", body: JSON.stringify(prompt) });
 export const writeInterestProfile = (boardId: string, text: string) =>
