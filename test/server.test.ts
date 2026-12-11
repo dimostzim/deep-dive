@@ -3938,12 +3938,14 @@ describe("server with a fake agent program that pauses", () => {
     });
   }
 
-  test("an edit of the interest profile or the findings note is refused during a run, leaves the file as it was, and is saved after the run", async () => {
+  test("an edit of the interest profile or the findings note, or a rebuild of the note, is refused during a run, leaves the file as it was, and is saved after the run", async () => {
     const created = await createHeldBoard("Edit during a run");
     const before = await app.readInterestProfile(created.id);
     const findingsPath = path.join(app.boardsFolder, created.id, "findings.md");
+    const rebuild = () => app.request(`/api/boards/${encodeURIComponent(created.id)}/findings/rebuild`, { method: "POST" });
     assert.equal((await app.writeInterestProfile(created.id, "the user's correction\n")).status, 409);
     assert.equal((await app.writeFindings(created.id, "## Established\n- Strain C is slow.\n")).status, 409);
+    assert.equal((await rebuild()).status, 409);
     assert.equal(await app.readInterestProfile(created.id), before);
     await assert.rejects(readFile(findingsPath, "utf8"), { code: "ENOENT" });
     pauses.letGo();
@@ -3969,6 +3971,10 @@ describe("server with a fake agent program that pauses", () => {
     assert.equal((await goBack(1)).status, 200);
     assert.equal(await readFile(findingsPath, "utf8"), "");
     assert.equal((await goBack(42)).status, 400);
+    const rebuilt = await rebuild();
+    assert.equal(rebuilt.status, 201);
+    assert.deepEqual(((await rebuilt.json()) as BoardReport).targetedRuns.map((run) => run.kind), ["findings-rebuild"]);
+    await app.waitForTargetedRunsEnd(created.id);
   });
 
   test("a prompt sent while the app closes starts no run after the runs are stopped", async () => {

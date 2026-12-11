@@ -21,6 +21,7 @@ import {
   type TargetedRunReport,
 } from "../shared/api.ts";
 import {
+  archiveDroppedFindings,
   BoardNotFound,
   CARDS_FOLDER,
   countInterestProfileLines,
@@ -35,6 +36,7 @@ import {
   readBoardAtRunStart,
   readKnownCardIds,
   readMemoryFile,
+  readPinnedAndThumbsUpCardIds,
   readRejectedReasons,
   readRejectedRewrite,
   recordMemoryVersion,
@@ -63,7 +65,7 @@ import {
   writeEndOfRunMessage,
   writeLastFinishedRun,
 } from "./board-store.ts";
-import { MEMORY_FILE_KINDS, MEMORY_FILE_NAMES, type MemoryFileKind } from "../shared/board-memory.ts";
+import { MAX_FINDINGS_LINES, MEMORY_FILE_KINDS, MEMORY_FILE_NAMES, parseMemoryFile, type MemoryFileKind } from "../shared/board-memory.ts";
 import { MemoryRewriteRejected, validateMemoryRewrite } from "./memory-check.ts";
 import { checkPdfToolsInstalled } from "./pdf-tools.ts";
 import {
@@ -72,6 +74,7 @@ import {
   type UvSetup,
 } from "./python-environment.ts";
 import {
+  createFindingsRebuildInstruction,
   createInterestProfileUpdateInstruction,
   createRunInstruction,
   createTargetedRunInstruction,
@@ -82,6 +85,7 @@ import {
   TARGETED_RUN_OUTPUT_FILE,
   TARGETED_RUN_UNREAD_SOURCE_FILE,
   TARGETED_RUNS_WORK_FOLDER,
+  type FindingsRebuild,
   type TargetedRunInstructionOptions,
 } from "./run-instruction.ts";
 
@@ -116,7 +120,11 @@ export type TargetedRunSpec =
       interactionLogLines: number;
       targetCardId?: undefined;
       logLineNumber?: undefined;
-    };
+    }
+  | { kind: "findings-rebuild"; label: string; targetCardId?: undefined; logLineNumber?: undefined };
+
+/** The targeted runs that may write a file of the board's memory, and the file each writes. */
+const MEMORY_FILE_OF_TARGETED_RUN: Partial<Record<TargetedRunKind, MemoryFileKind>> = { "interest-profile": "interest-profile", "findings-rebuild": "findings" };
 
 const MAX_EXPORT_REPORT_BYTES = 2 * 1024 * 1024;
 const MAX_TARGETED_MANIFEST_BYTES = 256 * 1024;
@@ -158,6 +166,8 @@ interface BoardRun {
   nextRunSynthesisOnly: boolean;
   /** Unread/failure sentences accumulated for a waiting next run. */
   nextRunUnreadSentences: string[];
+  /** Set when this run stopped the rebuild of the findings note that the user asked for, which it then carries out. */
+  isFindingsRebuildAsked: boolean;
 }
 
 interface ActiveTargetedRun {
@@ -574,6 +584,7 @@ export class RunController {
       synthesisOnly: options.synthesisOnly ?? false,
       nextRunSynthesisOnly: false,
       nextRunUnreadSentences: [],
+      isFindingsRebuildAsked: false,
     };
     const bringBackCards = () =>
       this.store
@@ -583,6 +594,8 @@ export class RunController {
     const prepared = (async () => {
       // The run learns from every line that the interest profile update would learn from, and is the one writer of the interest profile.
       await this.stopInterestProfileUpdate(boardId);
+      // The run is the one writer of the findings note, so it carries out a rebuild that it stops.
+      if (await this.stopFindingsRebuild(boardId)) boardRun.isFindingsRebuildAsked = true;
       await Promise.all(Object.values(this.memorySaves).map((saves) => saves.get(boardId)?.catch(() => {})));
       // Read when the run takes the board, so that what comes during the checks before the agent program starts is new to the next run.
       await this.store.syncMirrorsBeforeRun(boardFolder);
@@ -917,13 +930,20 @@ export class RunController {
 
     let runLogRelativePath: string | undefined;
     let beforeSnapshot: TargetedCardsSnapshot = { cardIds: new Set(), targetStamp: undefined };
-    let profileAtStart: MemorySnapshot | undefined;
+    // The file of the board's memory that this run may write, as the run found it.
+    let memoryAtStart: MemorySnapshot | undefined;
     const prepared = (async () => {
       await this.store.syncMirrorsBeforeRun(boardFolder, { skipCardOrderMirror: this.isRunning(boardId) });
       beforeSnapshot = await snapshotCardsBeforeTargetedRun(boardFolder, spec.targetCardId);
       await this.restoreUnacceptedMemoryChanges(boardId, boardFolder, entry);
       if (spec.kind === "interest-profile") {
-        profileAtStart = await snapshotMemoryFile(boardFolder, "interest-profile", spec.learnedLines, spec.interactionLogLines);
+        memoryAtStart = await snapshotMemoryFile(boardFolder, "interest-profile", spec.learnedLines, spec.interactionLogLines);
+      }
+      if (spec.kind === "findings-rebuild") {
+        // A rebuild learns from no line of the log; it waits for the user's save in progress, which it would overwrite.
+        await this.memorySaves.findings.get(boardId)?.catch(() => {});
+        const { interactionLogLines } = await readBoardAtRunStart(boardFolder, this.store.appDataFolder);
+        memoryAtStart = await snapshotMemoryFile(boardFolder, "findings", interactionLogLines, interactionLogLines);
       }
       return readAgentProgramChoice(boardFolder, this.store.defaultAgentProgramChoice, this.store.appDataFolder);
     })();
@@ -948,7 +968,7 @@ export class RunController {
       const sentence =
         spec.kind === "remake-card"
           ? makeSentence(`Remaking "${spec.label}" failed`, failure)
-          : spec.kind === "web-search" || spec.kind === "source-ingest" || spec.kind === "interest-profile"
+          : spec.kind === "web-search" || spec.kind === "source-ingest" || spec.kind === "interest-profile" || spec.kind === "findings-rebuild"
             ? makeSentence(`"${spec.label}" failed`, failure)
             : makeSentence(`Prompt "${spec.label}" failed`, failure);
       this.runs.get(boardId)?.concurrentTargetedFailures.push(sentence);
@@ -979,15 +999,16 @@ export class RunController {
           }
         }
         const choice = report.agentProgramChoice;
-        const rejectedProfile =
-          profileAtStart === undefined || choice === null
+        const rejectedRewrite =
+          memoryAtStart === undefined || choice === null || (spec.kind !== "interest-profile" && spec.kind !== "findings-rebuild")
             ? undefined
-            : await acceptMemoryRewrite(boardFolder, profileAtStart, { runKind: "interest-profile", choice }, this.store.appDataFolder);
+            : await acceptMemoryRewrite(boardFolder, memoryAtStart, { runKind: spec.kind, choice }, this.store.appDataFolder);
         await this.restoreUnacceptedMemoryChanges(boardId, boardFolder, entry);
         if (failure === undefined && !entry.isStopRequested) {
+          if (spec.kind === "findings-rebuild") return;
           if (spec.kind === "interest-profile") {
             const lastFinishedRun = await readLastFinishedRun(boardFolder, this.store.appDataFolder);
-            if (lastFinishedRun !== undefined && !shouldLearnAgain(rejectedProfile)) {
+            if (lastFinishedRun !== undefined && !shouldLearnAgain(rejectedRewrite)) {
               await writeLastFinishedRun(boardFolder, { ...lastFinishedRun, interestProfileLines: spec.interactionLogLines }, this.store.appDataFolder);
             }
             return;
@@ -1168,7 +1189,7 @@ export class RunController {
             if (entry.stopGeneration === this.readStopGeneration(boardId)) {
               this.pendingSourceSyntheses.get(boardId)?.errorSentences.push(sentence);
             }
-          } else if (spec.kind === "interest-profile") {
+          } else if (spec.kind === "interest-profile" || spec.kind === "findings-rebuild") {
             await recordTargetedFailure(failure);
           }
         }
@@ -1346,14 +1367,37 @@ export class RunController {
   }
 
   /**
+   * Starts a run that only rebuilds the findings note from the cards. Refused while a board run is going, which
+   * rewrites the findings note itself, and while a rebuild is going.
+   */
+  async startFindingsRebuild(boardId: string, boardFolder: string): Promise<TargetedRunReport> {
+    if (this.isRunning(boardId)) throw new RunAlreadyGoing(`The ${MEMORY_FILE_NAMES.findings} can be rebuilt when the run has ended.`);
+    if (this.hasAnyActiveTargetedRunOfKind(boardId, "findings-rebuild")) {
+      throw new TargetedRunAlreadyGoing(`The ${MEMORY_FILE_NAMES.findings} is already being rebuilt on board "${boardId}".`);
+    }
+    return this.startTargetedRun(boardId, boardFolder, { kind: "findings-rebuild", label: "Rebuilding the findings note from the cards" });
+  }
+
+  /** Stops the rebuild of the findings note going on the board, if any, and waits until it has ended; returns whether one was going. */
+  private async stopFindingsRebuild(boardId: string): Promise<boolean> {
+    const rebuilds = [...(this.targetedRuns.get(boardId)?.values() ?? [])].filter((entry) => entry.spec.kind === "findings-rebuild");
+    await Promise.all(rebuilds.map(stopActiveTargetedRun));
+    return rebuilds.length > 0;
+  }
+
+  /**
    * Saves the user's edit of the interest profile or the findings note, refused while a board run is going, since
-   * only board runs rewrite the findings note and a board run rewrites both. A save of the interest profile stops the
+   * only board runs rewrite the findings note and a board run rewrites both, and for the findings note while it is
+   * being rebuilt from the cards. A save of the interest profile stops the
    * interest profile update going on the board and starts none until the edit is written; the lines that update or a
    * finished user request would have taught the interest profile are learned by the next update or board run, on
    * top of the edit. A board run that starts meanwhile waits for the save before it reads the board.
    */
   async saveMemoryFile(boardId: string, kind: MemoryFileKind, edit: MemoryFileRequest): Promise<void> {
     if (this.isRunning(boardId)) throw new RunAlreadyGoing(`The ${MEMORY_FILE_NAMES[kind]} can be saved when the run has ended.`);
+    if (kind === "findings" && this.hasAnyActiveTargetedRunOfKind(boardId, "findings-rebuild")) {
+      throw new RunAlreadyGoing(`The ${MEMORY_FILE_NAMES.findings} can be saved when its rebuild has ended.`);
+    }
     const saves = this.memorySaves[kind];
     const earlierSave = saves.get(boardId);
     const save = (async () => {
@@ -1375,8 +1419,8 @@ export class RunController {
   /**
    * Writes back the version that the app accepted last of the interest profile and of the findings note, where the
    * file was changed without the app accepting the change; called as every run starts and ends. The drawer says so
-   * until a version of the file is accepted, and the end-of-run message does not. A file is left to a run other than `run` that may write it and is going: a board run (both files)
-   * or an interest profile update (the interest profile). That run's end accepts or discards the change.
+   * until a version of the file is accepted, and the end-of-run message does not. A file is left to a run other than `run` that may write it and is going: a board run (both files),
+   * an interest profile update (the interest profile) or a rebuild of the findings note. That run's end accepts or discards the change.
    */
   private async restoreUnacceptedMemoryChanges(boardId: string, boardFolder: string, run: BoardRun | ActiveTargetedRun): Promise<void> {
     if (this.deletingBoards.has(boardId)) return;
@@ -1384,7 +1428,7 @@ export class RunController {
       const boardRun = this.runs.get(boardId);
       if (boardRun !== undefined && boardRun !== run) return true;
       const targetedRuns = [...(this.targetedRuns.get(boardId)?.values() ?? [])];
-      return kind === "interest-profile" && targetedRuns.some((entry) => entry !== run && entry.spec.kind === "interest-profile");
+      return targetedRuns.some((entry) => entry !== run && MEMORY_FILE_OF_TARGETED_RUN[entry.spec.kind] === kind);
     };
     const restored = await this.store.restoreAcceptedMemoryFiles(boardFolder, () => MEMORY_FILE_KINDS.filter((kind) => !isWriterGoing(kind)));
     for (const kind of restored) {
@@ -1774,6 +1818,12 @@ export class RunController {
       ...Object.values(targetedOutcomes.prompts).map((outcome) => outcome.lineNumber),
       ...activeTargetedLogLines,
     ];
+    const findingsAtStart = boardRun.memoryAtStart!.find((snapshot) => snapshot.kind === "findings")!.text ?? "";
+    const isFindingsNoteFull = parseMemoryFile("findings", findingsAtStart).lines.length >= MAX_FINDINGS_LINES;
+    const findingsRebuild: FindingsRebuild | undefined =
+      boardRun.isFindingsRebuildAsked || isFindingsNoteFull
+        ? { isAskedByUser: boardRun.isFindingsRebuildAsked, cards: await readPinnedAndThumbsUpCardIds(boardFolder, this.store.appDataFolder) }
+        : undefined;
     if (boardRun.isStopRequested || this.isClosing) return undefined;
     const instruction = createRunInstruction(
       name,
@@ -1789,6 +1839,7 @@ export class RunController {
       activeIngestingSources,
       boardRun.synthesisOnly,
       await readRejectedReasons(boardFolder, this.store.appDataFolder),
+      findingsRebuild,
     );
     const { packageCacheFolder, pythonsFolder } = this;
     return agentProgram.startRun(
@@ -1857,6 +1908,11 @@ export class RunController {
         entry.spec.learnedLines,
         entry.spec.interactionLogLines,
         (await readRejectedRewrite(boardFolder, "interest-profile", this.store.appDataFolder))?.reason,
+      );
+    } else if (entry.spec.kind === "findings-rebuild") {
+      instruction = createFindingsRebuildInstruction(
+        await readPinnedAndThumbsUpCardIds(boardFolder, this.store.appDataFolder),
+        (await readRejectedRewrite(boardFolder, "findings", this.store.appDataFolder))?.reason,
       );
     } else {
       const instructionOptions: TargetedRunInstructionOptions =
@@ -1984,13 +2040,14 @@ const REJECTED_REWRITES_BEFORE_MOVING_ON = 2;
 
 /** The run whose rewrite of a file of the board's memory is checked: its kind, and the agent program, model and effort level it ran with. */
 interface MemoryWriter {
-  runKind: "board" | "interest-profile";
+  runKind: Extract<MemoryVersionCause, { by: "run" }>["runKind"];
   choice: AgentProgramChoice;
 }
 
 /**
  * Checks the run's rewrite of the file against the file as the run found it, and is the one place where a run's
- * rewrite is accepted; an accepted rewrite is kept as a version. A rewrite that breaks a rule is not accepted: the
+ * rewrite is accepted; an accepted rewrite is kept as a version, and the findings it drops go to the findings
+ * archive. A rewrite that breaks a rule is not accepted: the
  * file as the run found it is written back, and the reason is recorded for the next run and the user. Returns that
  * record, or undefined when the run left the file as it was or its rewrite is accepted.
  */
@@ -2009,11 +2066,13 @@ async function acceptMemoryRewrite(
       newText,
       userStatements: await countUserStatements(boardFolder, snapshot.kind, snapshot.afterLine, snapshot.upToLine, appDataFolder),
       knownCardIds: await readKnownCardIds(boardFolder, appDataFolder),
+      pinnedCardIds: new Set((await readPinnedAndThumbsUpCardIds(boardFolder, appDataFolder)).pinnedCardIds),
     });
     const { runKind, choice } = writer;
     const { afterLine, upToLine } = snapshot;
     const cause: MemoryVersionCause = { by: "run", runKind, agentProgram: choice.agentProgram, model: choice.model, afterLine, upToLine };
     await recordMemoryVersion(boardFolder, snapshot.kind, snapshot.text ?? "", newText!, cause, appDataFolder);
+    if (snapshot.kind === "findings") await archiveDroppedFindings(boardFolder, snapshot.text ?? "", newText!, appDataFolder);
     await clearRejectedRewrite(boardFolder, snapshot.kind, appDataFolder);
     return undefined;
   } catch (error) {

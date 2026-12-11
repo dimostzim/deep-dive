@@ -185,7 +185,7 @@ export interface RunReport {
 }
 
 /** Kind of targeted subagent run that works concurrently without waiting behind unrelated runs. */
-export type TargetedRunKind = "analysis-result" | "remake-card" | "web-search" | "prompt" | "source-ingest" | "interest-profile";
+export type TargetedRunKind = "analysis-result" | "remake-card" | "web-search" | "prompt" | "source-ingest" | "interest-profile" | "findings-rebuild";
 
 /** An active or queued targeted subagent run on a board. */
 export interface TargetedRunReport {
@@ -335,10 +335,11 @@ export type MemoryVersionCause =
   /** The user's edit; `goBackTo` is the number of the version the user went back to. */
   | { by: "user"; goBackTo?: number }
   /**
-   * A rewrite that the app accepted from one of the runs that may write the file: a board run, or an interest profile
-   * update. The run learned from the lines of the log after the first `afterLine`, up to line `upToLine`.
+   * A rewrite that the app accepted from one of the runs that may write the file: a board run, an interest profile
+   * update, or a rebuild of the findings note from the cards. The run learned from the lines of the log after the
+   * first `afterLine`, up to line `upToLine`.
    */
-  | { by: "run"; runKind: "board" | "interest-profile"; agentProgram: string; model: string; afterLine: number; upToLine: number };
+  | { by: "run"; runKind: "board" | "interest-profile" | "findings-rebuild"; agentProgram: string; model: string; afterLine: number; upToLine: number };
 
 /** A version of the interest profile or the findings note that the app accepted. */
 export interface MemoryVersion {

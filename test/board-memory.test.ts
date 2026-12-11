@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { formatMemoryFile, markUserEdit, parseMemoryFile, type MemoryFileKind } from "../src/shared/board-memory.ts";
+import { findDroppedFindings, formatMemoryFile, markUserEdit, parseMemoryFile, type MemoryFileKind } from "../src/shared/board-memory.ts";
 import { compareVersions, summarizeComparison } from "../src/renderer/memory-diff.ts";
 import { MemoryRewriteRejected, validateMemoryRewrite, type MemoryRewrite } from "../src/server/memory-check.ts";
 
@@ -35,7 +35,7 @@ const KNOWN_CARDS = new Set(["growth-rates", "fig-2a", "lag-times", "final-od", 
 const NO_STATEMENTS = { statements: 0, statementsAfterLastEdit: 0 };
 
 function check(kind: MemoryFileKind, previousText: string, newText: string | undefined, overrides: Partial<MemoryRewrite> = {}): void {
-  validateMemoryRewrite({ kind, previousText, newText, userStatements: NO_STATEMENTS, knownCardIds: KNOWN_CARDS, ...overrides });
+  validateMemoryRewrite({ kind, previousText, newText, userStatements: NO_STATEMENTS, knownCardIds: KNOWN_CARDS, pinnedCardIds: new Set(), ...overrides });
 }
 
 function assertRejected(run: () => void, reason: RegExp): void {
@@ -194,6 +194,56 @@ test("the findings note holds at most 30 lines, each at most 200 characters befo
 test("a stated finding stays word for word, and the run may mark it disputed", () => {
   assertRejected(() => check("findings", FINDINGS, FINDINGS.replace("- [stated] Clustering the time courses separates nothing.\n", "")), /changed or dropped/);
   check("findings", FINDINGS, FINDINGS.replace("- [stated] Clustering", "- [stated] [disputed] Clustering"));
+});
+
+test("a reworded finding is the same finding, and a finding that leaves the note is dropped", () => {
+  const dropped = (newText: string) => findDroppedFindings(parseMemoryFile("findings", FINDINGS).lines, parseMemoryFile("findings", newText).lines).map((line) => line.text);
+  const cases: { change: string; newText: string; expected: string[] }[] = [
+    { change: "nothing", newText: FINDINGS, expected: [] },
+    { change: "reworded, same cards", newText: FINDINGS.replace("Strain C doubles 1.4 times slower than strain A.", "Strain A outgrows strain C 1.4-fold."), expected: [] },
+    { change: "gains a card", newText: FINDINGS.replace("(cards: final-od)", "(cards: final-od, fig-2a)"), expected: [] },
+    {
+      change: "two merged into one",
+      newText: FINDINGS.replace("- [disputed] The lag phase explains it. (cards: lag-times)\n", "").replace("(cards: growth-rates, fig-2a)", "(cards: growth-rates, fig-2a, lag-times)"),
+      expected: [],
+    },
+    {
+      change: "moved to another section",
+      newText: FINDINGS.replace("- No difference in final density. (cards: final-od)\n", "").replace("## Dead ends\n", "## Dead ends\n- No difference in final density. (cards: final-od)\n"),
+      expected: [],
+    },
+    {
+      change: "loses one of its cards",
+      newText: FINDINGS.replace("(cards: growth-rates, fig-2a)", "(cards: growth-rates)"),
+      expected: ["Strain C doubles 1.4 times slower than strain A. (cards: growth-rates, fig-2a)"],
+    },
+    { change: "removed", newText: FINDINGS.replace("- No difference in final density. (cards: final-od)\n", ""), expected: ["No difference in final density. (cards: final-od)"] },
+    { change: "cardless line lightly reworded", newText: FINDINGS.replace("separates nothing.", "separates no groups."), expected: [] },
+    { change: "cardless line replaced", newText: FINDINGS.replace("Clustering the time courses separates nothing.", "PCA of the endpoints was uninformative."), expected: ["Clustering the time courses separates nothing."] },
+  ];
+  for (const { change, newText, expected } of cases) assert.deepEqual(dropped(newText), expected, change);
+});
+
+test("a finding that holds a disputed finding keeps its mark", () => {
+  assertRejected(
+    () => check("findings", FINDINGS, FINDINGS.replace("- [disputed] The lag phase explains it.", "- The lag phase explains most of it.")),
+    /"The lag phase explains most of it\. \(cards: lag-times\)" holds the disputed finding "The lag phase explains it\. \(cards: lag-times\)" without \[disputed\]/,
+  );
+  check("findings", FINDINGS, FINDINGS.replace("- [disputed] The lag phase explains it.", "- [disputed] The lag phase explains most of it."));
+  // Dropped, it goes to the findings archive with its mark.
+  check("findings", FINDINGS, FINDINGS.replace("- [disputed] The lag phase explains it. (cards: lag-times)\n", ""));
+});
+
+test("a rewrite that drops a finding naming a pinned card is discarded; rewording it is accepted", () => {
+  const withoutFinalDensity = FINDINGS.replace("- No difference in final density. (cards: final-od)\n", "");
+  const pinnedCardIds = new Set(["final-od"]);
+  assertRejected(
+    () => check("findings", FINDINGS, withoutFinalDensity, { pinnedCardIds }),
+    /"No difference in final density\. \(cards: final-od\)" was dropped, but it names the pinned card "final-od"/,
+  );
+  check("findings", FINDINGS, FINDINGS.replace("No difference in final density.", "Final density is the same in both strains."), { pinnedCardIds });
+  // Without the pin, the finding may go.
+  check("findings", FINDINGS, withoutFinalDensity);
 });
 
 test("the history marks each line of a version against the version before it and sums up the change", () => {

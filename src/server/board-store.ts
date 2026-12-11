@@ -33,7 +33,7 @@ import {
   type TargetedRunReport,
 } from "../shared/api.ts";
 import { findSourcePage, isPdfFileName, parseHttpUrl, readCardRecordFields } from "../shared/card-record.ts";
-import { markUserEdit, MEMORY_FILE_KINDS, MEMORY_FILE_NAMES, type MemoryFileKind } from "../shared/board-memory.ts";
+import { findDroppedFindings, formatMemoryLine, markUserEdit, MEMORY_FILE_KINDS, MEMORY_FILE_NAMES, parseMemoryFile, type MemoryFileKind } from "../shared/board-memory.ts";
 import { describeUninspectedHtml, findCardProblem, inspectCardHtml, type CardContext, type CardHtmlCheck } from "./card-checker.ts";
 import type { UserStatementCounts } from "./memory-check.ts";
 import { findSystemCommand } from "./platform.ts";
@@ -47,8 +47,13 @@ export const SOURCES_FOLDER = "sources";
 export const CARDS_FOLDER = "cards";
 export const CARD_ORDER_FILE = "card-order.json";
 export const INTEREST_PROFILE_FILE = "interest-profile.md";
-/** The findings note: what the board has established. Only board runs and the user write it. */
+/** The findings note: what the board has established. Only board runs, rebuilds of the note from the cards and the user write it. */
 export const FINDINGS_FILE = "findings.md";
+/**
+ * The findings that runs dropped from the findings note, oldest first, one per line, as "- 2026-12-11 Established:
+ * <the line with its marks>". Only the app writes it, in app-private state; the copy in the board folder is for runs to read.
+ */
+export const FINDINGS_ARCHIVE_FILE = "findings-archive.md";
 /** The file of each kind of the board's memory. */
 export const MEMORY_FILES: Record<MemoryFileKind, string> = { "interest-profile": INTEREST_PROFILE_FILE, findings: FINDINGS_FILE };
 /** The action of the line of the log that records the user's edit of each file of the board's memory. */
@@ -822,6 +827,37 @@ async function writeMemoryVersions(boardFolder: string, kind: MemoryFileKind, ve
   else await writeAppStatePrivateOnly(boardFolder, memoryVersionsFileName(kind), text, appDataFolder);
 }
 
+/** Bytes of the findings archive; it is only added to, so a board that reaches this stops with an error rather than lose it. */
+const MAX_FINDINGS_ARCHIVE_BYTES = 16 * 1024 * 1024;
+const FINDINGS_ARCHIVE_HEADING = "# Findings archive\n\nFindings that runs dropped from the findings note, oldest first, with the date they were dropped.\n\n";
+
+/**
+ * Adds to the findings archive each finding of the previous version of the findings note that the new version no
+ * longer holds (see `findDroppedFindings`), unless the archive already holds that line in that section.
+ */
+export async function archiveDroppedFindings(boardFolder: string, previousText: string, newText: string, appDataFolder?: string): Promise<void> {
+  const dropped = findDroppedFindings(parseMemoryFile("findings", previousText).lines, parseMemoryFile("findings", newText).lines);
+  if (dropped.length === 0) return;
+  const archive = await readFindingsArchive(boardFolder, appDataFolder);
+  const archivedLines = new Set(archive.split("\n").map((line) => line.replace(/^- \d{4}-\d{2}-\d{2} /, "")));
+  const date = new Date().toLocaleDateString("en-CA");
+  const entries = [...new Set(dropped.map((line) => `${line.section ?? "Outside the sections"}: ${formatMemoryLine(line)}`))].filter((entry) => !archivedLines.has(entry));
+  if (entries.length === 0) return;
+  const archiveText = `${archive === "" ? FINDINGS_ARCHIVE_HEADING : archive}${entries.map((entry) => `- ${date} ${entry}\n`).join("")}`;
+  await writeAppStateText(boardFolder, FINDINGS_ARCHIVE_FILE, archiveText, appDataFolder);
+}
+
+/** The findings archive; empty when no finding was dropped yet. */
+async function readFindingsArchive(boardFolder: string, appDataFolder: string | undefined): Promise<string> {
+  const text = await readAppStateText(boardFolder, FINDINGS_ARCHIVE_FILE, MAX_FINDINGS_ARCHIVE_BYTES, appDataFolder);
+  if (text !== undefined) return text;
+  const folder = appDataFolder === undefined ? boardFolder : await ensureAppBoardStateInitialized(boardFolder, appDataFolder);
+  if ((await lstat(path.join(folder, FINDINGS_ARCHIVE_FILE)).catch(() => undefined)) !== undefined) {
+    throw new Error(`The findings archive of "${boardFolder}" cannot be read, or is larger than ${MAX_FINDINGS_ARCHIVE_BYTES} bytes.`);
+  }
+  return "";
+}
+
 /** Reads the interest profile or the findings note; undefined when it is missing or is not a regular file. */
 export async function readMemoryFile(boardFolder: string, kind: MemoryFileKind): Promise<string | undefined> {
   return readConfinedTextFile(boardFolder, [MEMORY_FILES[kind]], MAX_CARD_RECORD_BYTES);
@@ -1088,6 +1124,17 @@ export async function readRemovedCardIds(boardFolder: string, appDataFolder?: st
 /** Returns the ids of the pinned cards, most recently pinned first, replayed from the board's log of interactions. */
 export async function readPinnedCardIds(boardFolder: string, appDataFolder?: string): Promise<string[]> {
   return findPinnedAndThumbsUpCards(await readInteractionLog(boardFolder, appDataFolder), boardFolder).pinnedCardIds;
+}
+
+/** The ids of the pinned cards, most recently pinned first, and of the cards with a thumbs up. */
+export interface PinnedAndThumbsUpCardIds {
+  pinnedCardIds: string[];
+  thumbsUpCardIds: string[];
+}
+
+export async function readPinnedAndThumbsUpCardIds(boardFolder: string, appDataFolder?: string): Promise<PinnedAndThumbsUpCardIds> {
+  const { pinnedCardIds, thumbsUpCardIds } = await readInteractionDerivedState(boardFolder, appDataFolder);
+  return { pinnedCardIds, thumbsUpCardIds };
 }
 
 /** Reads the card ids registered by the server in `user-cards.json` (never following symlinks). */
@@ -2066,6 +2113,12 @@ export class BoardStore {
           await clearPlantedNonFile(boardFolder, CARD_ORDER_FILE, appDataFolder);
           await writeConfinedFile(boardFolder, [], CARD_ORDER_FILE, JSON.stringify(cardOrder, null, 2) + "\n").catch(() => {});
         }
+      }
+
+      const archive = await readFindingsArchive(boardFolder, appDataFolder);
+      if (archive !== "") {
+        await clearPlantedNonFile(boardFolder, FINDINGS_ARCHIVE_FILE, appDataFolder);
+        await writeConfinedFile(boardFolder, [], FINDINGS_ARCHIVE_FILE, archive).catch(() => {});
       }
 
       // Stream-copy private interaction-log.jsonl so boards whose log exceeds 16 MiB are NEVER wiped to 0 bytes.

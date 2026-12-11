@@ -1,8 +1,8 @@
-import { FileClock, X } from "lucide-react";
+import { FileClock, RefreshCw, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { BoardReport } from "../shared/api.ts";
 import { DISPUTED_MARK, MEMORY_FILE_NAMES, STATED_MARK, type MemoryFileKind } from "../shared/board-memory.ts";
-import { writeMemoryFile } from "./api.ts";
+import { rebuildFindings, writeMemoryFile } from "./api.ts";
 import { MemoryHistory } from "./MemoryHistory.tsx";
 
 /** The user's unsaved edit, and the text it started from. */
@@ -31,7 +31,8 @@ const MARK_PATTERN = new RegExp(`(${[STATED_MARK, DISPUTED_MARK].map((mark) => m
  * The interest profile and the findings note as plain text, for reading and editing, one at a time. Each shows the
  * text the server reports, so a rewrite by a run appears at once; an unsaved edit of each is kept, and the user is
  * told when a run rewrote the text under it. An edit is saved only while no board run is going, because a board run
- * rewrites both. The versions of each sit behind one button.
+ * rewrites both, and an edit of the findings note only while it is not being rebuilt from the cards. The versions of
+ * each sit behind one button, and the findings tab has one more that starts a rebuild of the note from the cards.
  */
 export function BoardMemory({
   board,
@@ -58,6 +59,8 @@ export function BoardMemory({
   const text = edit?.draft ?? shownText;
   const tab = TABS.find((candidate) => candidate.kind === kind)!;
   const rejectedReason = board.rejectedRewrites?.[kind];
+  const isRebuilding = board.targetedRuns.some((run) => run.kind === "findings-rebuild");
+  const isSaveBlocked = board.run !== null || (kind === "findings" && isRebuilding);
   const isChangeReverted = board.revertedChanges?.includes(kind) ?? false;
 
   useEffect(() => {
@@ -97,6 +100,15 @@ export function BoardMemory({
     }
   }
 
+  async function rebuild() {
+    setError(undefined);
+    try {
+      onBoardSaved(await rebuildFindings(board.id));
+    } catch (error) {
+      setError((error as Error).message);
+    }
+  }
+
   return (
     <section ref={sectionRef} className="board-memory" hidden={hidden} aria-label="Interest profile and findings">
       <header>
@@ -119,6 +131,22 @@ export function BoardMemory({
           ))}
         </div>
         <div className="board-memory-actions">
+          {kind === "findings" && (
+            <button
+              type="button"
+              className="board-memory-rebuild-button"
+              onClick={rebuild}
+              disabled={board.run !== null || isRebuilding}
+              title={
+                board.run !== null
+                  ? "The findings note can be rebuilt when the run has ended."
+                  : "Write the findings note anew from the cards, pinned cards first. Findings that leave it are kept in the findings archive."
+              }
+            >
+              <RefreshCw size={13} strokeWidth={1.85} aria-hidden="true" className={isRebuilding ? "spin" : undefined} />
+              {isRebuilding ? "Rebuilding…" : "Rebuild from cards"}
+            </button>
+          )}
           <button
             type="button"
             className={isHistoryOpen ? "board-memory-history-button active" : "board-memory-history-button"}
@@ -175,7 +203,9 @@ export function BoardMemory({
               The {MEMORY_FILE_NAMES[kind]} changed while you were editing. Save replaces it with your text; Discard shows the new text.
             </p>
           )}
-          {edit !== undefined && board.run !== null && <p className="muted">Your edit can be saved when the run has ended.</p>}
+          {edit !== undefined && isSaveBlocked && (
+            <p className="muted">Your edit can be saved when the {board.run !== null ? "run" : "rebuild"} has ended.</p>
+          )}
           {error !== undefined && <p className="error">{error}</p>}
           <footer>
             <p className="board-memory-hint">Lines you write become {STATED_MARK}; runs keep them.</p>
@@ -184,7 +214,7 @@ export function BoardMemory({
                 Discard
               </button>
             )}
-            <button className="primary" onClick={save} disabled={edit === undefined || board.run !== null}>
+            <button className="primary" onClick={save} disabled={edit === undefined || isSaveBlocked}>
               Save
             </button>
           </footer>

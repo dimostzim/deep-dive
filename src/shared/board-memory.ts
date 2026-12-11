@@ -94,10 +94,43 @@ export function formatMemoryFile(kind: MemoryFileKind, lines: readonly MemoryLin
     .map((section) => {
       const items = lines
         .filter((line) => line.section === section)
-        .map((line) => `- ${line.isStated ? `${STATED_MARK} ` : ""}${line.isDisputed ? `${DISPUTED_MARK} ` : ""}${line.text}\n`);
+        .map((line) => `- ${formatMemoryLine(line)}\n`);
       return `## ${section}\n${items.join("")}`;
     })
     .join("\n");
+}
+
+/** Share of the words of a finding without cards that a line of a new version must hold to count as the same finding. */
+const SAME_FINDING_WORD_SHARE = 0.6;
+
+/** The lines of the previous version of the findings note that no line of the new version holds (see `isSameFinding`). */
+export function findDroppedFindings(previousLines: readonly MemoryLine[], lines: readonly MemoryLine[]): MemoryLine[] {
+  return previousLines.filter((previousLine) => !lines.some((line) => isSameFinding(previousLine, line)));
+}
+
+/**
+ * Whether a line of a new version of the findings note holds a line of the previous version, however a run reworded
+ * it: it has the same text, or names every card the previous line names, or, for a previous line that names no card,
+ * is in the same section and holds at least SAME_FINDING_WORD_SHARE of its words. So a finding that gains a card, or
+ * is merged into another, is held; a finding that loses one of its cards, or a cardless line reworded further, is not.
+ */
+export function isSameFinding(previousLine: MemoryLine, line: MemoryLine): boolean {
+  if (line.text === previousLine.text) return true;
+  if (previousLine.cardIds.length > 0) return previousLine.cardIds.every((cardId) => line.cardIds.includes(cardId));
+  if (line.section !== previousLine.section) return false;
+  const words = readWords(previousLine.textWithoutCards);
+  const lineWords = readWords(line.textWithoutCards);
+  return words.size > 0 && [...words].filter((word) => lineWords.has(word)).length >= SAME_FINDING_WORD_SHARE * words.size;
+}
+
+/** The distinct words of the text, in lower case. */
+function readWords(text: string): Set<string> {
+  return new Set(text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []);
+}
+
+/** The line with its marks, without its bullet, such as "[stated] Does p16 rise before p21?". */
+export function formatMemoryLine(line: MemoryLine): string {
+  return `${line.isStated ? `${STATED_MARK} ` : ""}${line.isDisputed ? `${DISPUTED_MARK} ` : ""}${line.text}`;
 }
 
 /** The sections of the file, in their order. */

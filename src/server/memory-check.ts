@@ -1,7 +1,10 @@
 // The app's check of a run's rewrite of the interest profile or the findings note, before the rewrite is accepted.
 
 import {
+  DISPUTED_MARK,
+  findDroppedFindings,
   FINDINGS_SECTIONS_WITH_CARDS,
+  isSameFinding,
   MAX_FINDINGS_LINES,
   MAX_GOAL_LINES,
   MAX_HOW_TO_SHOW_RESULTS_LINES,
@@ -34,10 +37,12 @@ export interface MemoryRewrite {
   userStatements: UserStatementCounts;
   /** The ids of the cards on the board and of the removed cards. */
   knownCardIds: ReadonlySet<string>;
+  /** The ids of the pinned cards: a finding that names one is never dropped. */
+  pinnedCardIds: ReadonlySet<string>;
 }
 
 /** Throws MemoryRewriteRejected when the rewrite breaks a rule of its file. */
-export function validateMemoryRewrite({ kind, previousText, newText, userStatements, knownCardIds }: MemoryRewrite): void {
+export function validateMemoryRewrite({ kind, previousText, newText, userStatements, knownCardIds, pinnedCardIds }: MemoryRewrite): void {
   if (newText === undefined) throw new MemoryRewriteRejected("the run removed the file.");
   const previous = parseMemoryFile(kind, previousText);
   const rewrite = parseMemoryFile(kind, newText);
@@ -52,6 +57,14 @@ export function validateMemoryRewrite({ kind, previousText, newText, userStateme
     validateNewLine(kind, line, knownCardIds);
   }
   validateStatedLines(previous.lines, rewrite.lines, userStatements);
+  for (const disputedLine of previous.lines.filter((line) => line.isDisputed)) {
+    const undisputedLine = rewrite.lines.find((line) => !line.isDisputed && isSameFinding(disputedLine, line));
+    if (undisputedLine !== undefined) throw new MemoryRewriteRejected(`${quote(undisputedLine.text)} holds the disputed finding ${quote(disputedLine.text)} without ${DISPUTED_MARK}.`);
+  }
+  for (const droppedLine of findDroppedFindings(previous.lines, rewrite.lines)) {
+    const pinnedCardId = droppedLine.cardIds.find((cardId) => pinnedCardIds.has(cardId));
+    if (pinnedCardId !== undefined) throw new MemoryRewriteRejected(`${quote(droppedLine.text)} was dropped, but it names the pinned card "${pinnedCardId}".`);
+  }
 }
 
 /**

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { BoardReport, MemoryVersion } from "../shared/api.ts";
+import type { BoardReport, MemoryVersion, MemoryVersionCause } from "../shared/api.ts";
 import { MEMORY_FILE_NAMES, type MemoryFileKind } from "../shared/board-memory.ts";
 import { readMemoryVersions, writeMemoryFile } from "./api.ts";
 import { compareVersions, summarizeComparison, type ComparedLine } from "./memory-diff.ts";
@@ -16,17 +16,24 @@ function formatShortTime(isoTime: string): string {
     : date.toLocaleDateString(undefined, { dateStyle: "medium" });
 }
 
+const RUN_KIND_NAMES: Record<Extract<MemoryVersionCause, { by: "run" }>["runKind"], string> = {
+  board: "Board run",
+  "interest-profile": "Interest profile update",
+  "findings-rebuild": "Rebuild from cards",
+};
+
 /** Who made the version, as "Board run · Codex" or "You went back to #2". */
 function describeCause({ cause }: MemoryVersion): string {
   if (cause.by === "history-start") return "When the history began";
-  if (cause.by === "run") return `${cause.runKind === "board" ? "Board run" : "Interest profile update"} · ${cause.agentProgram}`;
+  if (cause.by === "run") return `${RUN_KIND_NAMES[cause.runKind]} · ${cause.agentProgram}`;
   return cause.goBackTo === undefined ? "Your edit" : `You went back to #${cause.goBackTo}`;
 }
 
 /** The full time of the version and, for a run, its model and the lines of the log it learned from. */
 function describeVersionDetails({ time, cause }: MemoryVersion): string {
-  const runDetails = cause.by === "run" ? `; model ${cause.model}; learned from log lines ${cause.afterLine + 1} to ${cause.upToLine}` : "";
-  return `${formatFullTime(time)}${runDetails}`;
+  if (cause.by !== "run") return formatFullTime(time);
+  const learnedLines = cause.afterLine === cause.upToLine ? "no log line" : `log lines ${cause.afterLine + 1} to ${cause.upToLine}`;
+  return `${formatFullTime(time)}; model ${cause.model}; learned from ${learnedLines}`;
 }
 
 /**
@@ -50,6 +57,7 @@ export function MemoryHistory({
   const [isGoingBack, setIsGoingBack] = useState(false);
   const [error, setError] = useState<string>();
   const shownText = kind === "interest-profile" ? board.interestProfile : board.findings;
+  const isRebuilding = kind === "findings" && board.targetedRuns.some((run) => run.kind === "findings-rebuild");
 
   // Read again when the file changes, so that a new version shows at once.
   useEffect(() => {
@@ -131,13 +139,15 @@ export function MemoryHistory({
           </div>
         )}
       </div>
-      {selected !== undefined && !isCurrent && board.run !== null && <p className="muted">You can go back when the run has ended.</p>}
+      {selected !== undefined && !isCurrent && (board.run !== null || isRebuilding) && (
+        <p className="muted">You can go back when the {board.run !== null ? "run" : "rebuild"} has ended.</p>
+      )}
       {error !== undefined && <p className="error">{error}</p>}
       <footer>
         <button className="secondary" onClick={onDone}>
           Back to the text
         </button>
-        <button className="primary" onClick={goBack} disabled={selected === undefined || isCurrent || board.run !== null || isGoingBack}>
+        <button className="primary" onClick={goBack} disabled={selected === undefined || isCurrent || board.run !== null || isRebuilding || isGoingBack}>
           Go back to this version
         </button>
       </footer>

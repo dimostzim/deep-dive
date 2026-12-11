@@ -24,6 +24,10 @@ _Avoid_: Memory, preferences, user model
 A short statement of what one board has established, each finding naming the cards behind it, kept by the tool and editable by the user.
 _Avoid_: Summary, results, memory
 
+**Findings archive**:
+The findings that runs dropped from the findings note of one board, each with the date it was dropped, kept by the tool and only added to.
+_Avoid_: History, old findings, trash
+
 **Finding**:
 One line of the findings note: a result, a negative result or a dead end.
 _Avoid_: Insight, conclusion

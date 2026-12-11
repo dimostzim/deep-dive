@@ -232,6 +232,7 @@ export const sendPrompt = (boardId: string, prompt: PromptRequest) =>
   requestJson<BoardReport>(`${boardPath(boardId)}/prompts`, { method: "POST", body: JSON.stringify(prompt) });
 export const writeMemoryFile = (boardId: string, kind: MemoryFileKind, edit: MemoryFileRequest) =>
   requestJson<BoardReport>(`${boardPath(boardId)}/${kind}`, { method: "PUT", body: JSON.stringify(edit) });
+export const rebuildFindings = (boardId: string) => requestJson<BoardReport>(`${boardPath(boardId)}/findings/rebuild`, { method: "POST" });
 export const readMemoryVersions = (boardId: string, kind: MemoryFileKind) =>
   requestJson<MemoryVersionsReport>(`${boardPath(boardId)}/${kind}/versions`);
 export const writeAgentProgramChoice = (boardId: string, choice: AgentProgramChoice) =>

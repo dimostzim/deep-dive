@@ -938,6 +938,15 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         return sendJson(response, await readBoard(boardId));
       });
     }
+    // "Rebuild from cards" in the findings tab: a run that only rebuilds the findings note from the cards.
+    if (parts.length === 5 && item === "findings" && cardId === "rebuild" && method === "POST") {
+      if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
+      return await trackBoardOperation(boardId, async (deleteSignal) => {
+        await runs.startFindingsRebuild(boardId, await store.boardFolder(boardId));
+        if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+        return sendJson(response, await readBoard(boardId), 201);
+      });
+    }
     if (method !== "GET") throw new RequestError(404, "Not found.");
     if (parts.length === 3) return sendJson(response, await readBoard(boardId));
     if (parts.length === 4 && item === "events") return sendBoardEvents(request, response, boardId);

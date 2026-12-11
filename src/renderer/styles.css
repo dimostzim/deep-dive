@@ -3682,7 +3682,30 @@ button svg {
 
 .board-memory-actions {
   display: flex;
+  align-items: center;
   gap: 2px;
+}
+
+.board-memory-rebuild-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  color: var(--muted);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.board-memory-rebuild-button:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--surface-hover);
+}
+
+.board-memory-rebuild-button:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 
 /* The versions of a file of the board's memory, newest first, above the selected version with its changed lines marked. */

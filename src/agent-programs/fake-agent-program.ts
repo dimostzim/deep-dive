@@ -15,6 +15,7 @@ import {
   JOBS_WORK_FOLDER,
   readFinishedAnalyses,
   readLastFinishedRun,
+  readPinnedAndThumbsUpCardIds,
   readPinnedCardIds,
   readPrompts,
   readQuestionAnswers,
@@ -40,6 +41,8 @@ import {
   EXPORT_REPORT_FILE,
   EXPORT_REPORT_INSTRUCTION_HEADER,
   EXPORT_SUMMARY_PART,
+  FINDINGS_REBUILD_INSTRUCTION_HEADER,
+  FINDINGS_REBUILD_START,
   formatSourceIngestLabel,
   INTEREST_PROFILE_UPDATE_INSTRUCTION_HEADER,
   TARGETED_RUN_INSTRUCTION_HEADER,
@@ -126,7 +129,8 @@ export class FakeAgentProgram implements AgentProgram {
    * interest profile update ends there. A board run then reports the unread sources, writes every card file and card record,
    * pausing after each, asks to bring back the removed cards it is to bring back and pauses, reports the failed
    * analyses in the run's log, writes the card order, and adds a finding to the findings note for each computed or
-   * insight card it wrote. A card record names this agent program and the model of the run, as the run instruction
+   * insight card it wrote, or rebuilds the note from the cards when the instruction asks for a rebuild, as a run that
+   * only rebuilds the note does. A card record names this agent program and the model of the run, as the run instruction
    * asks. A pinned direction card is left as it is, and the run writes its direction card beside it under a new
    * card id. A stop ends the run at once, also during a pause.
    */
@@ -167,6 +171,10 @@ export class FakeAgentProgram implements AgentProgram {
           reportProgress,
           pauseUntilStopped,
         });
+        return;
+      }
+      if (request.instruction.startsWith(FINDINGS_REBUILD_INSTRUCTION_HEADER)) {
+        await rebuildFindings(request.boardFolder, reportProgress);
         return;
       }
       const lastFinishedRun = await readLastFinishedRun(request.boardFolder);
@@ -442,7 +450,8 @@ export class FakeAgentProgram implements AgentProgram {
       reportProgress("Writing the card order");
       await writeFile(path.join(request.boardFolder, CARD_ORDER_FILE), JSON.stringify(finalOrder, null, 2) + "\n");
       const resultCards = cardsToWrite.filter((card) => card.record?.kind === "computed" || card.record?.kind === "insight");
-      await addFindings(request.boardFolder, resultCards, reportProgress);
+      if (request.instruction.includes(FINDINGS_REBUILD_START)) await rebuildFindings(request.boardFolder, reportProgress);
+      else await addFindings(request.boardFolder, resultCards, reportProgress);
     })();
     return {
       done,
@@ -1183,25 +1192,58 @@ async function rewriteInterestProfile(
 
 /** Adds a finding to the findings note for each card that no finding names yet, while the note has room. */
 async function addFindings(boardFolder: string, cards: readonly FakeCard[], reportProgress: (message: string) => void): Promise<void> {
-  const findingsPath = path.join(boardFolder, FINDINGS_FILE);
-  const findings = await readFile(findingsPath, "utf8").catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "ENOENT") return "";
-    throw error;
-  });
-  // The lines of a free-text findings note stay, as stated findings.
-  const lines = parseMemoryFile("findings", findings).lines.map((line) => (line.section === undefined ? { ...line, section: "Established" } : line));
+  const lines = await readFindingsLines(boardFolder);
   const namedCardIds = new Set(lines.flatMap((line) => line.cardIds));
   const newLines = cards
     .filter((card) => !namedCardIds.has(card.id))
-    .map((card) => {
-      const title = /<h1[^>]*>([^<]*)<\/h1>/i.exec(card.html)?.[1]?.trim() || card.id;
-      const textWithoutCards = `${title} holds.`;
-      return { section: "Established", text: `${textWithoutCards} (cards: ${card.id})`, textWithoutCards, cardIds: [card.id], isStated: false, isDisputed: false };
-    })
+    .map((card) => makeFinding(card))
     .slice(0, Math.max(0, MAX_FINDINGS_LINES - lines.length));
   if (newLines.length === 0) return;
   reportProgress("Rewriting the findings note");
-  await writeFile(findingsPath, formatMemoryFile("findings", [...lines, ...newLines]));
+  await writeFile(path.join(boardFolder, FINDINGS_FILE), formatMemoryFile("findings", [...lines, ...newLines]));
+}
+
+/**
+ * Rebuilds the findings note from the cards: keeps its stated lines, then writes a finding for each computed or insight
+ * card on the board that no stated line names, pinned cards first, then cards with a thumbs up, then the rest in the
+ * card order, until the note is full. A finding on a card that a disputed finding named is disputed.
+ */
+async function rebuildFindings(boardFolder: string, reportProgress: (message: string) => void): Promise<void> {
+  const previousLines = await readFindingsLines(boardFolder);
+  const statedLines = previousLines.filter((line) => line.isStated);
+  const statedCardIds = new Set(statedLines.flatMap((line) => line.cardIds));
+  const disputedCardIds = new Set(previousLines.filter((line) => line.isDisputed).flatMap((line) => line.cardIds));
+  const { pinnedCardIds, thumbsUpCardIds } = await readPinnedAndThumbsUpCardIds(boardFolder);
+  const removedCardIds = new Set(await readRemovedCardIds(boardFolder));
+  const cardIds = [...new Set([...pinnedCardIds, ...thumbsUpCardIds, ...(await readExistingCardOrder(boardFolder))])].filter(
+    (cardId) => !removedCardIds.has(cardId) && !statedCardIds.has(cardId),
+  );
+  const newLines: MemoryLine[] = [];
+  for (const cardId of cardIds) {
+    if (statedLines.length + newLines.length >= MAX_FINDINGS_LINES) break;
+    const record = JSON.parse(await readFile(cardRecordPath(boardFolder, cardId), "utf8").catch(() => "null")) as CardRecord | null;
+    if (record?.kind !== "computed" && record?.kind !== "insight") continue;
+    const html = await readFile(cardFilePath(boardFolder, cardId), "utf8");
+    newLines.push({ ...makeFinding({ id: cardId, html }), isDisputed: disputedCardIds.has(cardId) });
+  }
+  reportProgress("Rebuilding the findings note from the cards");
+  await writeFile(path.join(boardFolder, FINDINGS_FILE), formatMemoryFile("findings", [...statedLines, ...newLines]));
+}
+
+/** The lines of the findings note; the lines of a free-text note become stated findings. */
+async function readFindingsLines(boardFolder: string): Promise<MemoryLine[]> {
+  const findings = await readFile(path.join(boardFolder, FINDINGS_FILE), "utf8").catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return "";
+    throw error;
+  });
+  return parseMemoryFile("findings", findings).lines.map((line) => (line.section === undefined ? { ...line, section: "Established" } : line));
+}
+
+/** An established finding that names the card, worded from the card's title. */
+function makeFinding(card: Pick<FakeCard, "id" | "html">): MemoryLine {
+  const title = /<h1[^>]*>([^<]*)<\/h1>/i.exec(card.html)?.[1]?.trim() || card.id;
+  const textWithoutCards = `${title} holds.`;
+  return { section: "Established", text: `${textWithoutCards} (cards: ${card.id})`, textWithoutCards, cardIds: [card.id], isStated: false, isDisputed: false };
 }
 
 function makeStatedLine(section: string, text: string): MemoryLine {

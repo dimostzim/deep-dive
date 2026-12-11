@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import type { AgentModel, AgentRun, RunRequest } from "../src/agent-programs/agent-program.ts";
 import { FAKE_AGENT_PROGRAM_NAME, FakeAgentProgram, type FakeCard } from "../src/agent-programs/fake-agent-program.ts";
 import { AnalysisController } from "../src/server/analysis-controller.ts";
-import { BoardStore, END_OF_RUN_MESSAGE_FILE, InvalidBoardRequest, readLastFinishedRun } from "../src/server/board-store.ts";
+import { BoardStore, END_OF_RUN_MESSAGE_FILE, FINDINGS_ARCHIVE_FILE, InvalidBoardRequest, readLastFinishedRun } from "../src/server/board-store.ts";
 import { BoardPythonManager, pinUvDownload } from "../src/server/python-environment.ts";
 import { BOARD_CHANGED, BoardBeingDeleted, RunAlreadyGoing, RunController, TargetedRunAlreadyGoing } from "../src/server/run-controller.ts";
 import {
@@ -17,6 +17,8 @@ import {
   createInterestProfileUpdateInstruction,
   createRunInstruction,
   createTargetedRunInstruction,
+  FINDINGS_REBUILD_INSTRUCTION_HEADER,
+  FINDINGS_REBUILD_START,
   INTEREST_PROFILE_UPDATE_INSTRUCTION_HEADER,
   TARGETED_RUN_INSTRUCTION_HEADER,
 } from "../src/server/run-instruction.ts";
@@ -729,8 +731,9 @@ test("RunController.stopRuns awaits active runs before closing all provider warm
 });
 
 /**
- * A fake agent program whose board runs and interest profile updates end by writing the interest profile or the
- * findings note as the test says, and whose targeted runs end by writing them as the test says, although they may not.
+ * A fake agent program whose board runs, interest profile updates and rebuilds of the findings note end by writing the
+ * interest profile or the findings note as the test says, and whose targeted runs end by writing them as the test
+ * says, although they may not.
  */
 class MemoryWritingAgentProgram extends FakeAgentProgram {
   profile: string | undefined;
@@ -738,7 +741,9 @@ class MemoryWritingAgentProgram extends FakeAgentProgram {
   targetedRunWrites: { profile?: string; findings?: string } = {};
   /** Holds its interest profile updates once they have written the interest profile, until `letGoUpdates`. */
   holdsInterestProfileUpdates = false;
-  /** The instructions of its board runs and interest profile updates, oldest first. */
+  /** Holds its rebuilds of the findings note once they have written it, until `letGoUpdates`. */
+  holdsFindingsRebuilds = false;
+  /** The instructions of its board runs, interest profile updates and rebuilds of the findings note, oldest first. */
   readonly instructions: string[] = [];
   private readonly letGoHeldUpdates: (() => void)[] = [];
 
@@ -753,7 +758,9 @@ class MemoryWritingAgentProgram extends FakeAgentProgram {
       return { done: run.done.then(() => writeFiles(writes)), stop: run.stop };
     }
     this.instructions.push(request.instruction);
-    const isHeld = this.holdsInterestProfileUpdates && request.instruction.startsWith(INTEREST_PROFILE_UPDATE_INSTRUCTION_HEADER);
+    const isHeld =
+      (this.holdsInterestProfileUpdates && request.instruction.startsWith(INTEREST_PROFILE_UPDATE_INSTRUCTION_HEADER)) ||
+      (this.holdsFindingsRebuilds && request.instruction.startsWith(FINDINGS_REBUILD_INSTRUCTION_HEADER));
     let letGo = () => {};
     const held = new Promise<void>((resolve) => (letGo = resolve));
     const done = run.done.then(async () => {
@@ -769,13 +776,14 @@ class MemoryWritingAgentProgram extends FakeAgentProgram {
     return { done, stop };
   }
 
-  /** Whether an interest profile update has written the interest profile and is held. */
+  /** Whether an interest profile update or a rebuild of the findings note has written its file and is held. */
   isUpdateHeld(): boolean {
     return this.letGoHeldUpdates.length > 0;
   }
 
   letGoUpdates(): void {
     this.holdsInterestProfileUpdates = false;
+    this.holdsFindingsRebuilds = false;
     for (const letGo of this.letGoHeldUpdates.splice(0)) letGo();
   }
 }
@@ -1036,6 +1044,143 @@ test("a change of either file that the app did not accept is written back at the
     assert.match((await readBoardFile("interest-profile.md"))!, /is strain B slow too/);
     await runs.saveMemoryFile(boardId, "findings", { text: `${findings}- Strain B lags.\n` });
     assert.equal((await store.readBoard(boardId, null)).revertedChanges, undefined);
+  } finally {
+    await cleanUp();
+  }
+});
+
+const FAST_CARD: FakeCard = {
+  ...INSIGHT_CARD,
+  id: "fast-strain",
+  html: INSIGHT_CARD.html.replace("Strain C grows slowest", "Strain A grows fastest"),
+};
+
+/** The lines of the findings archive after its heading, without the date each finding was dropped. */
+async function readArchivedFindings(readBoardFile: (name: string) => Promise<string | undefined>): Promise<string[]> {
+  const today = new Date().toLocaleDateString("en-CA");
+  const lines = ((await readBoardFile(FINDINGS_ARCHIVE_FILE)) ?? "").split("\n").filter((line) => line.startsWith("- "));
+  assert.ok(lines.every((line) => line.startsWith(`- ${today} `)));
+  return lines.map((line) => line.slice(`- ${today} `.length));
+}
+
+test("a finding that a run drops goes to the findings archive once, a reworded one does not, and one that names a pinned card cannot be dropped", async () => {
+  const { store, boardId, agentProgram, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([INSIGHT_CARD, FAST_CARD]);
+  try {
+    await runToEnd();
+    const findings = (await readBoardFile("findings.md"))!;
+    const fastFinding = "- Strain A grows fastest holds. (cards: fast-strain)\n";
+    assert.ok(findings.includes(fastFinding));
+    assert.equal(await readBoardFile(FINDINGS_ARCHIVE_FILE), undefined);
+    assert.match(agentProgram.instructions.at(-1)!, /findings-archive\.md, if it exists: the findings that runs dropped from the findings note/);
+
+    const withoutFast = findings.replace(fastFinding, "");
+    agentProgram.findings = withoutFast.replace("Strain C grows slowest holds.", "Strain C is the slowest grower.");
+    await runToEnd();
+    assert.deepEqual(await readArchivedFindings(readBoardFile), ["Established: Strain A grows fastest holds. (cards: fast-strain)"]);
+    // Brought back and dropped again, it stays one entry.
+    agentProgram.findings = findings;
+    await runToEnd();
+    agentProgram.findings = withoutFast;
+    await runToEnd();
+    assert.deepEqual(await readArchivedFindings(readBoardFile), ["Established: Strain A grows fastest holds. (cards: fast-strain)"]);
+
+    // The copy in the board folder is the app's: a run's change of it is written back before the next run.
+    await writeFile(path.join(await store.boardFolder(boardId), FINDINGS_ARCHIVE_FILE), "rewritten by a run\n");
+    await runToEnd();
+    assert.deepEqual(await readArchivedFindings(readBoardFile), ["Established: Strain A grows fastest holds. (cards: fast-strain)"]);
+
+    await store.recordCardAction(boardId, "slow-strain", "pin");
+    agentProgram.findings = "## Established\n\n## Negative results\n\n## Dead ends\n";
+    await runToEnd();
+    assert.equal(await readBoardFile("findings.md"), withoutFast);
+    assert.equal(
+      (await store.readBoard(boardId, null)).rejectedRewrites?.findings,
+      `"Strain C grows slowest holds. (cards: slow-strain)" was dropped, but it names the pinned card "slow-strain".`,
+    );
+  } finally {
+    await cleanUp();
+  }
+});
+
+test("a board run that finds the findings note full is told to rebuild it from the cards, keeping the stated lines and disputed marks", async () => {
+  const { store, runs, boardId, agentProgram, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([INSIGHT_CARD, FAST_CARD]);
+  try {
+    await runToEnd();
+    const deadEnd = "- [stated] Clustering the time courses separates nothing.\n";
+    await runs.saveMemoryFile(boardId, "findings", { text: `${(await readBoardFile("findings.md"))!}- Clustering the time courses separates nothing.\n` });
+    assert.ok((await readBoardFile("findings.md"))!.endsWith(`## Dead ends\n${deadEnd}`));
+    await store.recordCardAction(boardId, "fast-strain", "pin");
+    await store.recordCardAction(boardId, "slow-strain", "thumbs-up");
+    const fillers = Array.from({ length: 27 }, (_, index) => `- Approach ${index + 1} was tried.\n`);
+    agentProgram.findings = `## Established\n- [disputed] Strain C grows slowest holds. (cards: slow-strain)\n- Strain A grows fastest holds. (cards: fast-strain)\n\n## Negative results\n\n## Dead ends\n${deadEnd}${fillers.join("")}`;
+    await runToEnd();
+    assert.equal(await readBoardFile("findings.md"), agentProgram.findings);
+    assert.ok(!agentProgram.instructions.at(-1)!.includes(FINDINGS_REBUILD_START));
+
+    agentProgram.findings = undefined;
+    await runToEnd();
+    assert.ok(
+      agentProgram.instructions.at(-1)!.includes(
+        `The note is full: when this run adds a finding, do not drop one from its current text. ${FINDINGS_REBUILD_START} go through the cards on the board in this order, writing the findings they establish, until the note is full: the pinned cards ("fast-strain"), then the cards with a thumbs up ("slow-strain"), then`,
+      ),
+    );
+    assert.equal(
+      await readBoardFile("findings.md"),
+      `## Established\n- Strain A grows fastest holds. (cards: fast-strain)\n- [disputed] Strain C grows slowest holds. (cards: slow-strain)\n\n## Negative results\n\n## Dead ends\n${deadEnd}`,
+    );
+    assert.deepEqual(await readArchivedFindings(readBoardFile), fillers.map((line) => `Dead ends: ${line.slice(2, -1)}`));
+  } finally {
+    await cleanUp();
+  }
+});
+
+test("rebuild from cards starts a run that only rebuilds the findings note, refused during a board run or another rebuild; a board run started during it takes the rebuild over", async () => {
+  let isHeld = false;
+  let letGo = () => {};
+  const held = new Promise<void>((resolve) => (letGo = resolve));
+  const { store, runs, boardId, boardFolder, agentProgram, runToEnd, readBoardFile, startPrompt, cleanUp } = await startMemoryBoard(
+    [INSIGHT_CARD, FAST_CARD],
+    () => (isHeld ? held : Promise.resolve()),
+  );
+  try {
+    await runToEnd();
+    isHeld = true;
+    await runs.startRun(boardId, boardFolder);
+    await assert.rejects(runs.startFindingsRebuild(boardId, boardFolder), RunAlreadyGoing);
+    letGo();
+    await waitUntil(() => !runs.hasAnyActiveRun(boardId));
+    isHeld = false;
+
+    await store.recordCardAction(boardId, "fast-strain", "pin");
+    const findings = "## Established\n- Strain C grows slowest holds. (cards: slow-strain)\n- Strain A grows fastest holds. (cards: fast-strain)\n\n## Negative results\n\n## Dead ends\n";
+    const rebuilt = "## Established\n- Strain A grows fastest holds. (cards: fast-strain)\n- Strain C grows slowest holds. (cards: slow-strain)\n\n## Negative results\n\n## Dead ends\n";
+    assert.equal(await readBoardFile("findings.md"), findings);
+    agentProgram.holdsFindingsRebuilds = true;
+    const report = await runs.startFindingsRebuild(boardId, boardFolder);
+    assert.equal(report.kind, "findings-rebuild");
+    await assert.rejects(runs.startFindingsRebuild(boardId, boardFolder), TargetedRunAlreadyGoing);
+    await waitUntil(() => agentProgram.isUpdateHeld());
+    await assert.rejects(runs.saveMemoryFile(boardId, "findings", { text: "## Dead ends\n- Nothing.\n" }), RunAlreadyGoing);
+    const instruction = agentProgram.instructions.at(-1)!;
+    assert.ok(instruction.startsWith(FINDINGS_REBUILD_INSTRUCTION_HEADER));
+    assert.ok(instruction.includes(`the pinned cards ("fast-strain"), then the cards with a thumbs up (none)`));
+    // A prompt run that ends during the rebuild leaves the rebuild's change of the findings note alone.
+    await startPrompt("why is strain C slow");
+    await waitUntil(() => runs.readTargetedRunReports(boardId).every((run) => run.kind === "findings-rebuild"));
+    assert.equal(await readBoardFile("findings.md"), rebuilt);
+    agentProgram.letGoUpdates();
+    await waitUntil(() => runs.readTargetedRunReports(boardId).length === 0);
+    const version = (await store.listMemoryVersions(boardId, "findings")).at(-1)!;
+    assert.equal(version.text, rebuilt);
+    assert.deepEqual(version.cause, { by: "run", runKind: "findings-rebuild", agentProgram: FAKE_AGENT_PROGRAM_NAME, model: "fake-model", afterLine: 1, upToLine: 1 });
+    await waitUntil(() => !runs.hasAnyActiveRun(boardId));
+
+    agentProgram.holdsFindingsRebuilds = true;
+    await runs.startFindingsRebuild(boardId, boardFolder);
+    await waitUntil(() => agentProgram.isUpdateHeld());
+    await runToEnd();
+    assert.ok(agentProgram.instructions.at(-1)!.includes(`The user asked to rebuild the note. ${FINDINGS_REBUILD_START}`));
+    assert.equal(runs.readTargetedRunReports(boardId).length, 0);
   } finally {
     await cleanUp();
   }
