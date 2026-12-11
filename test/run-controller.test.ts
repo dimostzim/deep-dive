@@ -749,13 +749,21 @@ class MemoryWritingAgentProgram extends FakeAgentProgram {
 
   override startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
     const run = super.startRun(request, reportProgress);
-    const writeFiles = async ({ profile, findings }: { profile?: string; findings?: string }) => {
+    const writeBoardFiles = async ({ profile, findings }: { profile?: string; findings?: string }) => {
       if (profile !== undefined) await writeFile(path.join(request.boardFolder, "interest-profile.md"), profile);
       if (findings !== undefined) await writeFile(path.join(request.boardFolder, "findings.md"), findings);
     };
+    const writeCandidateFiles = async ({ profile, findings }: { profile?: string; findings?: string }) => {
+      if (profile !== undefined) {
+        await writeFile(request.memoryCandidatePaths?.["interest-profile"] ?? path.join(request.boardFolder, "interest-profile.md"), profile);
+      }
+      if (findings !== undefined) {
+        await writeFile(request.memoryCandidatePaths?.findings ?? path.join(request.boardFolder, "findings.md"), findings);
+      }
+    };
     if (request.instruction.startsWith(TARGETED_RUN_INSTRUCTION_HEADER)) {
       const writes = this.targetedRunWrites;
-      return { done: run.done.then(() => writeFiles(writes)), stop: run.stop };
+      return { done: run.done.then(() => writeBoardFiles(writes)), stop: run.stop };
     }
     this.instructions.push(request.instruction);
     const isHeld =
@@ -764,7 +772,7 @@ class MemoryWritingAgentProgram extends FakeAgentProgram {
     let letGo = () => {};
     const held = new Promise<void>((resolve) => (letGo = resolve));
     const done = run.done.then(async () => {
-      await writeFiles(this);
+      await writeCandidateFiles(this);
       if (!isHeld) return;
       this.letGoHeldUpdates.push(letGo);
       await held;
@@ -1025,19 +1033,19 @@ test("a change of either file that the app did not accept is written back at the
     assert.equal(await readBoardFile(END_OF_RUN_MESSAGE_FILE), undefined);
     assert.deepEqual((await store.readBoard(boardId, null)).revertedChanges, ["findings"]);
 
-    // A prompt run that ends while an interest profile update is going leaves the update's change of the interest profile alone.
+    // While an interest profile update is going, its unaccepted draft stays in its isolated candidate file
+    // rather than leaking into the board folder, and a concurrent prompt run cannot disrupt it.
     agentProgram.targetedRunWrites = { findings: madeUpFindings };
     agentProgram.holdsInterestProfileUpdates = true;
     await startPrompt("is strain B slow too");
     await waitUntil(() => agentProgram.isUpdateHeld());
     assert.equal(await readBoardFile("findings.md"), findings);
-    const updatedProfile = (await readBoardFile("interest-profile.md"))!;
-    assert.match(updatedProfile, /is strain B slow too/);
-    assert.notEqual(updatedProfile, await lastVersionText("interest-profile"));
+    const acceptedProfileBeforeLetGo = await lastVersionText("interest-profile");
+    assert.equal(await readBoardFile("interest-profile.md"), acceptedProfileBeforeLetGo);
     agentProgram.targetedRunWrites = {};
     await startPrompt("and strain A");
     await waitUntil(() => runs.readTargetedRunReports(boardId).every((report) => report.kind === "interest-profile"));
-    assert.equal(await readBoardFile("interest-profile.md"), updatedProfile);
+    assert.equal(await readBoardFile("interest-profile.md"), acceptedProfileBeforeLetGo);
     agentProgram.letGoUpdates();
     await waitUntil(() => !runs.hasAnyActiveRun(boardId));
     assert.equal((await store.listMemoryVersions(boardId, "interest-profile")).at(-1)!.text, await readBoardFile("interest-profile.md"));
@@ -1164,10 +1172,10 @@ test("rebuild from cards starts a run that only rebuilds the findings note, refu
     const instruction = agentProgram.instructions.at(-1)!;
     assert.ok(instruction.startsWith(FINDINGS_REBUILD_INSTRUCTION_HEADER));
     assert.ok(instruction.includes(`the pinned cards ("fast-strain"), then the cards with a thumbs up (none)`));
-    // A prompt run that ends during the rebuild leaves the rebuild's change of the findings note alone.
+    // While the rebuild is in progress, its draft stays isolated outside the board folder even when a prompt ends.
     await startPrompt("why is strain C slow");
     await waitUntil(() => runs.readTargetedRunReports(boardId).every((run) => run.kind === "findings-rebuild"));
-    assert.equal(await readBoardFile("findings.md"), rebuilt);
+    assert.equal(await readBoardFile("findings.md"), findings);
     agentProgram.letGoUpdates();
     await waitUntil(() => runs.readTargetedRunReports(boardId).length === 0);
     const version = (await store.listMemoryVersions(boardId, "findings")).at(-1)!;
@@ -1182,6 +1190,206 @@ test("rebuild from cards starts a run that only rebuilds the findings note, refu
     assert.ok(agentProgram.instructions.at(-1)!.includes(`The user asked to rebuild the note. ${FINDINGS_REBUILD_START}`));
     assert.equal(runs.readTargetedRunReports(boardId).length, 0);
   } finally {
+    await cleanUp();
+  }
+});
+
+test("incomplete findings commit replays missing archive entries on reopen, and archives past 16 MiB never block subsequent runs", async () => {
+  const { dataFolder, store, agentProgram, boardId, boardFolder, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([INSIGHT_CARD, FAST_CARD]);
+  try {
+    await runToEnd();
+    const boardJson = JSON.parse(await readFile(path.join(boardFolder, "board.json"), "utf8")) as { stateId: string };
+    const stateDir = path.join(dataFolder, "board-state", boardJson.stateId);
+    const prevFindings = (await readBoardFile("findings.md"))!;
+    const newFindings = "## Established\n- Strain C grows slowest holds. (cards: slow-strain)\n\n## Negative results\n\n## Dead ends\n";
+
+    // Simulate a crash after writing the pending commit journal before either archive or version completed.
+    const versionsBefore = await store.listMemoryVersions(boardId, "findings");
+    const nextVersionNumber = versionsBefore.at(-1)!.number + 1;
+    await writeFile(
+      path.join(stateDir, "pending-findings-commit.json"),
+      JSON.stringify({
+        previousText: prevFindings,
+        newText: newFindings,
+        cause: { by: "run", runKind: "board", agentProgram: FAKE_AGENT_PROGRAM_NAME, model: "fake-model", afterLine: 0, upToLine: 0 },
+        versionNumber: nextVersionNumber,
+        date: new Date().toLocaleDateString("en-CA"),
+        droppedEntries: ["Established: Strain A grows fastest holds. (cards: fast-strain)"],
+      }),
+    );
+
+    // Reopening/reading the board replays the pending commit idempotently (both archive and version).
+    const versionsAfter = await store.listMemoryVersions(boardId, "findings");
+    assert.equal(versionsAfter.at(-1)!.number, nextVersionNumber);
+    assert.equal(versionsAfter.at(-1)!.text, newFindings);
+    assert.deepEqual(await readArchivedFindings(readBoardFile), ["Established: Strain A grows fastest holds. (cards: fast-strain)"]);
+    // Re-reading must not duplicate the version or the archive entry.
+    assert.equal((await store.listMemoryVersions(boardId, "findings")).length, versionsAfter.length);
+    assert.deepEqual(await readArchivedFindings(readBoardFile), ["Established: Strain A grows fastest holds. (cards: fast-strain)"]);
+
+    // Grow private findings-archive.md just under 16 MiB, then drop another finding so the archive crosses 16 MiB.
+    const privateArchivePath = path.join(stateDir, FINDINGS_ARCHIVE_FILE);
+    const fillerLine = `- 2026-12-01 Established: Filler finding ${"x".repeat(4000)} (cards: slow-strain)\n`;
+    await writeFile(privateArchivePath, `# Findings archive\n\n${fillerLine.repeat(4200)}`); // >16.5 MiB
+    agentProgram.findings = "## Established\n\n## Negative results\n\n## Dead ends\n";
+    await runToEnd();
+    const archiveAfterCrossing = await readFile(privateArchivePath, "utf8");
+    assert.ok(Buffer.byteLength(archiveAfterCrossing) > 16 * 1024 * 1024);
+    assert.ok(archiveAfterCrossing.includes("Established: Strain C grows slowest holds. (cards: slow-strain)"));
+
+    // A subsequent run (running syncMirrorsBeforeRun) must still succeed with the >16 MiB archive.
+    agentProgram.findings = "## Established\n- Strain A grows fastest holds. (cards: fast-strain)\n\n## Negative results\n\n## Dead ends\n";
+    await runToEnd();
+    assert.equal((await store.readBoard(boardId, null)).findings, agentProgram.findings);
+  } finally {
+    await cleanUp();
+  }
+});
+
+test("an interrupted or failed board run or findings rebuild that truncates findings.md restores the accepted findings without advancing history", async () => {
+  const { store, runs, agentProgram, boardId, boardFolder, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([INSIGHT_CARD, FAST_CARD]);
+  try {
+    await runToEnd();
+    const acceptedFindings = (await readBoardFile("findings.md"))!;
+    assert.ok(acceptedFindings.includes("Strain C grows slowest holds."));
+    const versionsBefore = await store.listMemoryVersions(boardId, "findings");
+
+    const origStartRun = agentProgram.startRun.bind(agentProgram);
+
+    // 1. A board run truncates its candidate and board findings.md and then fails: accepted findings must be restored and history must not advance.
+    agentProgram.startRun = (req, progress) => {
+      if (req.instruction.includes("Carry out") || !req.instruction.startsWith(FINDINGS_REBUILD_INSTRUCTION_HEADER)) {
+        return {
+          done: (async () => {
+            await writeFile(path.join(req.boardFolder, "findings.md"), "");
+            if (req.memoryCandidatePaths?.findings) await writeFile(req.memoryCandidatePaths.findings, "");
+            throw new Error("Simulated mid-write crash");
+          })(),
+          stop: async () => {},
+        };
+      }
+      return origStartRun(req, progress);
+    };
+    await runToEnd();
+    assert.equal(await readBoardFile("findings.md"), acceptedFindings);
+    assert.equal((await store.readBoard(boardId, null)).findings, acceptedFindings);
+    assert.equal((await store.listMemoryVersions(boardId, "findings")).length, versionsBefore.length);
+    assert.equal(await readBoardFile(FINDINGS_ARCHIVE_FILE), undefined);
+
+    // 2. A findings-rebuild run truncates its candidate and board findings.md and is stopped: accepted findings must be restored without advancing history.
+    let truncated!: () => void;
+    let releaseStop!: () => void;
+    const waitTruncated = new Promise<void>((resolve) => (truncated = resolve));
+    const waitStopped = new Promise<void>((resolve) => (releaseStop = resolve));
+    agentProgram.startRun = (req, progress) => {
+      if (req.instruction.startsWith(FINDINGS_REBUILD_INSTRUCTION_HEADER)) {
+        return {
+          done: (async () => {
+            await writeFile(path.join(req.boardFolder, "findings.md"), "");
+            if (req.memoryCandidatePaths?.findings) await writeFile(req.memoryCandidatePaths.findings, "");
+            truncated();
+            await waitStopped;
+          })(),
+          stop: async () => {
+            releaseStop();
+          },
+        };
+      }
+      return origStartRun(req, progress);
+    };
+    await runs.startFindingsRebuild(boardId, boardFolder);
+    await waitTruncated;
+    await runs.stopAllBoardRuns(boardId);
+    assert.equal(await readBoardFile("findings.md"), acceptedFindings);
+    assert.equal((await store.readBoard(boardId, null)).findings, acceptedFindings);
+    assert.equal((await store.listMemoryVersions(boardId, "findings")).length, versionsBefore.length);
+    assert.equal(await readBoardFile(FINDINGS_ARCHIVE_FILE), undefined);
+  } finally {
+    await cleanUp();
+  }
+});
+
+test("a concurrent prompt modifying board-folder memory files during an active board run cannot supply accepted rewrites or receive memory staging access", async () => {
+  let holdBoardRun = false;
+  let releaseBoardRun = () => {};
+  let boardRunEntered = false;
+  let boardRunEnteredResolve = () => {};
+  const waitBoardRunEntered = new Promise<void>((resolve) => (boardRunEnteredResolve = resolve));
+  const boardRunHold = new Promise<void>((resolve) => (releaseBoardRun = resolve));
+  const { store, runs, agentProgram, boardId, boardFolder, runToEnd, readBoardFile, startPrompt, cleanUp } = await startMemoryBoard([
+    INSIGHT_CARD,
+    FAST_CARD,
+  ]);
+  try {
+    await runToEnd();
+    const acceptedFindings = (await readBoardFile("findings.md"))!;
+    const acceptedProfile = (await readBoardFile("interest-profile.md"))!;
+    const findingsVersionsBefore = await store.listMemoryVersions(boardId, "findings");
+
+    const seenRequests: RunRequest[] = [];
+    const origStartRun = agentProgram.startRun.bind(agentProgram);
+    agentProgram.startRun = (req, progress) => {
+      seenRequests.push(req);
+      const isBoardRun =
+        !req.instruction.startsWith(TARGETED_RUN_INSTRUCTION_HEADER) &&
+        !req.instruction.startsWith(INTEREST_PROFILE_UPDATE_INSTRUCTION_HEADER) &&
+        !req.instruction.startsWith(FINDINGS_REBUILD_INSTRUCTION_HEADER);
+      if (holdBoardRun && isBoardRun) {
+        return {
+          done: (async () => {
+            boardRunEntered = true;
+            boardRunEnteredResolve();
+            await boardRunHold;
+          })(),
+          stop: async () => {
+            releaseBoardRun();
+          },
+        };
+      }
+      return origStartRun(req, progress);
+    };
+
+    // Start a board run that makes NO findings rewrite, and hold it open while a concurrent prompt
+    // overwrites board-folder findings.md and interest-profile.md directly.
+    holdBoardRun = true;
+    await runs.startRun(boardId, boardFolder);
+    await waitBoardRunEntered;
+    assert.equal(boardRunEntered, true);
+
+    agentProgram.targetedRunWrites = {
+      findings: "## Established\n- Tampered by concurrent prompt (cards: slow-strain)\n\n## Negative results\n\n## Dead ends\n",
+      profile: "## Goal\n- Tampered profile by concurrent prompt.\n",
+    };
+    await startPrompt("concurrent tamper attempt");
+    await waitUntil(() => runs.readTargetedRunReports(boardId).length === 0);
+
+    // The prompt run must NOT have received extraWritableFolders or memoryCandidatePaths,
+    // and its tampering in the board folder must already be reverted immediately.
+    const boardReq = seenRequests.find((req) => !req.instruction.startsWith(TARGETED_RUN_INSTRUCTION_HEADER));
+    const promptReq = seenRequests.find((req) => req.instruction.startsWith(TARGETED_RUN_INSTRUCTION_HEADER));
+    assert.ok(boardReq?.extraWritableFolders && boardReq.extraWritableFolders.length === 1);
+    assert.ok(boardReq?.memoryCandidatePaths?.findings);
+    assert.ok(boardReq?.memoryCandidatePaths?.["interest-profile"]);
+    assert.equal(promptReq?.extraWritableFolders, undefined);
+    assert.equal(promptReq?.memoryCandidatePaths, undefined);
+    assert.equal(await readBoardFile("findings.md"), acceptedFindings);
+
+    // Even if tampered again right before the board run ends, the board run only reads its isolated candidate file.
+    await writeFile(path.join(boardFolder, "findings.md"), "## Established\n- Tampered right before board end (cards: slow-strain)\n");
+    releaseBoardRun();
+    await waitUntil(() => !runs.hasAnyActiveRun(boardId));
+
+    // Findings must remain the accepted snapshot: no tampered text accepted, no spurious archive entry, no new findings version.
+    assert.equal(await readBoardFile("findings.md"), acceptedFindings);
+    assert.equal((await store.readBoard(boardId, null)).findings, acceptedFindings);
+    assert.equal((await store.listMemoryVersions(boardId, "findings")).length, findingsVersionsBefore.length);
+    assert.equal(await readBoardFile(FINDINGS_ARCHIVE_FILE), undefined);
+    // Interest profile only reflects legitimate updates, never the prompt's direct tampering.
+    const finalProfile = (await readBoardFile("interest-profile.md"))!;
+    assert.ok(!finalProfile.includes("Tampered profile by concurrent prompt"));
+    assert.ok(finalProfile === acceptedProfile || finalProfile.includes("concurrent tamper attempt"));
+  } finally {
+    releaseBoardRun();
     await cleanUp();
   }
 });

@@ -1,7 +1,7 @@
 import { Check, Loader2 } from "lucide-react";
 import { useState } from "react";
 import type { BoardReport, StartUpQuestionReport } from "../shared/api.ts";
-import { answerQuestion } from "./api.ts";
+import { acceptRecommendedStartUpAnswers, answerQuestion } from "./api.ts";
 import { QuestionAnswers } from "./QuestionAnswers.tsx";
 import { ElapsedTime } from "./RunBar.tsx";
 
@@ -21,18 +21,25 @@ export function StartUpQuestions({
   onBoardUpdated: (board: BoardReport) => void;
 }) {
   const [isAccepting, setIsAccepting] = useState(false);
+  const [pendingAnswers, setPendingAnswers] = useState(0);
   const [error, setError] = useState<string>();
   const unanswered = questions.filter((question) => question.answer === undefined);
 
   async function answer(cardId: string, text: string) {
-    onBoardUpdated(await answerQuestion(boardId, cardId, { answer: text }));
+    setPendingAnswers((count) => count + 1);
+    try {
+      onBoardUpdated(await answerQuestion(boardId, cardId, { answer: text }));
+    } finally {
+      setPendingAnswers((count) => count - 1);
+    }
   }
 
   async function acceptRecommendedAnswers() {
+    if (isAccepting || pendingAnswers > 0) return;
     setIsAccepting(true);
     setError(undefined);
     try {
-      for (const { cardId, question } of unanswered) await answer(cardId, question.recommendedAnswer);
+      onBoardUpdated(await acceptRecommendedStartUpAnswers(boardId));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -57,7 +64,12 @@ export function StartUpQuestions({
           <li key={cardId} className="start-up-question">
             <h3 className="start-up-question-text">{question.text}</h3>
             <p className="start-up-question-about">{about}</p>
-            <QuestionAnswers question={question} currentAnswer={givenAnswer ?? question.recommendedAnswer} onAnswer={(text) => answer(cardId, text)} />
+            <QuestionAnswers
+              question={question}
+              currentAnswer={givenAnswer ?? question.recommendedAnswer}
+              disabled={isAccepting}
+              onAnswer={(text) => answer(cardId, text)}
+            />
             {givenAnswer !== undefined && (
               <p className="start-up-question-answered">
                 <Check size={13} strokeWidth={2.2} aria-hidden="true" />
@@ -71,7 +83,12 @@ export function StartUpQuestions({
       </ol>
       <div className="start-up-questions-footer">
         {unanswered.length > 0 && (
-          <button type="button" className="start-up-questions-accept" disabled={isAccepting} onClick={() => void acceptRecommendedAnswers()}>
+          <button
+            type="button"
+            className="start-up-questions-accept"
+            disabled={isAccepting || pendingAnswers > 0}
+            onClick={() => void acceptRecommendedAnswers()}
+          >
             {isAccepting && <Loader2 size={13} strokeWidth={2} className="spin" aria-hidden="true" />}
             {unanswered.length === 1 ? "Accept the recommended answer" : `Accept the ${unanswered.length} recommended answers`}
           </button>

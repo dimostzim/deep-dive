@@ -2,9 +2,8 @@
 
 import {
   DISPUTED_MARK,
-  findDroppedFindings,
   FINDINGS_SECTIONS_WITH_CARDS,
-  isSameFinding,
+  matchFindings,
   MAX_FINDINGS_LINES,
   MAX_GOAL_LINES,
   MAX_HOW_TO_SHOW_RESULTS_LINES,
@@ -51,19 +50,40 @@ export function validateMemoryRewrite({ kind, previousText, newText, userStateme
   const looseLine = rewrite.lines.find((line) => line.section === undefined);
   if (looseLine !== undefined) throw new MemoryRewriteRejected(`${quote(looseLine.text)} is outside the sections.`);
   validateCaps(kind, previous.lines, rewrite.lines);
-  // A line kept word for word was accepted before or written by the user, so only new and changed lines are checked.
+  // A line kept word for word was accepted before or written by the user, so only new and changed lines are checked,
+  // except moving a cardless finding into a section that requires cards must still satisfy the citation rule.
   const previousTexts = new Set(previous.lines.map((line) => line.text));
-  for (const line of rewrite.lines.filter((line) => !previousTexts.has(line.text))) {
-    validateNewLine(kind, line, knownCardIds);
+  const previousTextsInCardSections = new Set(
+    previous.lines
+      .filter((line) => line.section !== undefined && FINDINGS_SECTIONS_WITH_CARDS.includes(line.section))
+      .map((line) => line.text),
+  );
+  for (const line of rewrite.lines) {
+    if (!previousTexts.has(line.text)) {
+      validateNewLine(kind, line, knownCardIds);
+    } else if (
+      kind === "findings" &&
+      line.cardIds.length === 0 &&
+      FINDINGS_SECTIONS_WITH_CARDS.includes(line.section!) &&
+      !previousTextsInCardSections.has(line.text)
+    ) {
+      throw new MemoryRewriteRejected(`${quote(line.text)} names no card.`);
+    }
   }
   validateStatedLines(previous.lines, rewrite.lines, userStatements);
-  for (const disputedLine of previous.lines.filter((line) => line.isDisputed)) {
-    const undisputedLine = rewrite.lines.find((line) => !line.isDisputed && isSameFinding(disputedLine, line));
-    if (undisputedLine !== undefined) throw new MemoryRewriteRejected(`${quote(undisputedLine.text)} holds the disputed finding ${quote(disputedLine.text)} without ${DISPUTED_MARK}.`);
-  }
-  for (const droppedLine of findDroppedFindings(previous.lines, rewrite.lines)) {
-    const pinnedCardId = droppedLine.cardIds.find((cardId) => pinnedCardIds.has(cardId));
-    if (pinnedCardId !== undefined) throw new MemoryRewriteRejected(`${quote(droppedLine.text)} was dropped, but it names the pinned card "${pinnedCardId}".`);
+  if (kind === "findings") {
+    const matches = matchFindings(previous.lines, rewrite.lines);
+    for (const { previousLine, matchedLine } of matches) {
+      if (previousLine.isDisputed && matchedLine !== undefined && !matchedLine.isDisputed) {
+        throw new MemoryRewriteRejected(`${quote(matchedLine.text)} holds the disputed finding ${quote(previousLine.text)} without ${DISPUTED_MARK}.`);
+      }
+      if (matchedLine === undefined) {
+        const pinnedCardId = previousLine.cardIds.find((cardId) => pinnedCardIds.has(cardId));
+        if (pinnedCardId !== undefined) {
+          throw new MemoryRewriteRejected(`${quote(previousLine.text)} was dropped, but it names the pinned card "${pinnedCardId}".`);
+        }
+      }
+    }
   }
 }
 

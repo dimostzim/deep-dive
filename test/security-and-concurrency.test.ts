@@ -2,9 +2,9 @@
 // app-private authoritative board state, non-blocking bounded reads, and targeted-run concurrency.
 
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { chmod, link, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, test } from "node:test";
@@ -25,11 +25,14 @@ import {
   REMOVED_CARDS_FILE,
   SOURCES_FOLDER,
   USER_CARDS_FILE,
+  countUserStatements,
   ensureConfinedFolder,
   probeWorkingPython,
   readBoardAtRunStart,
   readConfinedTextFile,
+  readKnownCardIds,
   readLastFinishedRun,
+  readPinnedAndThumbsUpCardIds,
   removeConfinedTree,
   verifyConfinedPath,
   withTrustedSystemPythonCandidatesForTest,
@@ -1108,5 +1111,174 @@ describe("security, confinement, and targeted-run concurrency hardening", () => 
       instruction.includes(`These sources in sources/ were added since the last finished run started: ${JSON.stringify(readdedName)}.`),
       `expected re-added source to be flagged as new:\n${instruction}`,
     );
+  });
+
+  test("descriptor-anchored confined reads and writes cannot escape during concurrent ancestor symlink swaps", async () => {
+    const root = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-dirfd-toctou-")));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const boardFolder = path.join(root, "board");
+    const outsideFolder = path.join(root, "outside");
+    await mkdir(path.join(boardFolder, "work", "sub"), { recursive: true });
+    await mkdir(outsideFolder, { recursive: true });
+    await writeFile(path.join(boardFolder, "work", "sub", "target.txt"), "INSIDE_OK");
+    await writeFile(path.join(outsideFolder, "target.txt"), "OUTSIDE_SECRET");
+    await symlink(outsideFolder, path.join(boardFolder, "work", "swap-link"));
+
+    const swapScript =
+      process.platform === "darwin"
+        ? `
+import ctypes, sys
+libc = ctypes.CDLL("libc.dylib")
+libc.renamex_np.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+libc.renamex_np.restype = ctypes.c_int
+a, b = sys.argv[1].encode(), sys.argv[2].encode()
+while True:
+    libc.renamex_np(a, b, 2)
+`
+        : `
+import ctypes, sys
+libc = ctypes.CDLL("libc.so.6")
+libc.renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+libc.renameat2.restype = ctypes.c_int
+a, b = sys.argv[1].encode(), sys.argv[2].encode()
+while True:
+    libc.renameat2(-100, a, -100, b, 2)
+`;
+    const swapper = spawn("python3", ["-c", swapScript, path.join(boardFolder, "work", "sub"), path.join(boardFolder, "work", "swap-link")], {
+      stdio: "ignore",
+    });
+    try {
+      for (let i = 0; i < 200; i++) {
+        const text = await readConfinedTextFile(boardFolder, ["work", "sub", "target.txt"], 1024);
+        assert.notEqual(text, "OUTSIDE_SECRET", "readConfinedTextFile followed swapped ancestor symlink");
+      }
+      for (let i = 0; i < 200; i++) {
+        await writeConfinedFile(boardFolder, ["work", "sub"], "probe.txt", "ESCAPED").catch(() => {});
+        const outsideWritten = await readFile(path.join(outsideFolder, "probe.txt"), "utf8").catch(() => undefined);
+        assert.equal(outsideWritten, undefined, "writeConfinedFile wrote outside board through swapped ancestor symlink");
+      }
+    } finally {
+      swapper.kill("SIGKILL");
+    }
+  });
+
+  test("replays unreplayed private interaction-log tail after a crash between log append and checkpoint write, and upgrades legacy checkpoints without logByteOffset", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "deep-dive-log-checkpoint-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const boardsFolder = path.join(root, "boards");
+    const appDataFolder = path.join(root, "data");
+    const srcFile = path.join(root, "notes.txt");
+    await Promise.all([mkdir(boardsFolder), mkdir(appDataFolder), writeFile(srcFile, "hello\n")]);
+
+    const store = new BoardStore(boardsFolder, { agentProgram: "fake", model: "m" }, appDataFolder);
+    const created = await store.createBoard({ name: "Crash Recovery", sourcePaths: [srcFile], interestLine: "" });
+    const boardFolder = path.join(boardsFolder, created.id);
+    const { lineNumber: line1 } = await store.recordPrompt(created.id, "First prompt", undefined);
+    assert.equal(line1, 1);
+
+    const boardJson = JSON.parse(await readFile(path.join(boardFolder, BOARD_FILE), "utf8")) as { stateId: string };
+    const stateDir = path.join(appDataFolder, "board-state", boardJson.stateId);
+    const privateLog = path.join(stateDir, INTERACTION_LOG_FILE);
+    const checkpointFile = path.join(stateDir, "interaction-state.json");
+
+    // Simulate a crash after appending line 2 (pin card-a) to private interaction-log.jsonl before writing interaction-state.json.
+    const crashLine = JSON.stringify({ action: "pin", cardId: "card-a", time: new Date().toISOString() }) + "\n";
+    await writeFile(privateLog, crashLine, { flag: "a" });
+
+    // Reopening with a fresh BoardStore must detect the unreplayed tail, recover lineCount=2 and pinnedCardIds=["card-a"].
+    const reopened = new BoardStore(boardsFolder, { agentProgram: "fake", model: "m" }, appDataFolder);
+    const atStart = await readBoardAtRunStart(boardFolder, appDataFolder);
+    assert.equal(atStart.interactionLogLines, 2);
+    const pins = await readPinnedAndThumbsUpCardIds(boardFolder, appDataFolder);
+    assert.deepEqual(pins.pinnedCardIds, ["card-a"]);
+
+    // The next prompt must receive line 3 (not duplicate line 2).
+    const { lineNumber: line3 } = await reopened.recordPrompt(created.id, "Third interaction", undefined);
+    assert.equal(line3, 3);
+
+    // Legacy checkpoint without logByteOffset (and stale count) must stream-rebuild once and persist logByteOffset.
+    await writeFile(checkpointFile, JSON.stringify({ pinnedCardIds: [], thumbsUpCardIds: [], lineCount: 1 }, null, 2) + "\n");
+    const afterLegacy = await readBoardAtRunStart(boardFolder, appDataFolder);
+    assert.equal(afterLegacy.interactionLogLines, 3);
+    const upgradedCheckpoint = JSON.parse(await readFile(checkpointFile, "utf8")) as { lineCount: number; logByteOffset?: number; pinnedCardIds: string[] };
+    assert.equal(upgradedCheckpoint.lineCount, 3);
+    assert.deepEqual(upgradedCheckpoint.pinnedCardIds, ["card-a"]);
+    assert.equal(upgradedCheckpoint.logByteOffset, (await stat(privateLog)).size);
+  });
+
+  test("countUserStatements streams interaction logs past 16 MiB and throws on I/O or confinement errors instead of returning zero", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "deep-dive-long-log-statements-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const boardsFolder = path.join(root, "boards");
+    const appDataFolder = path.join(root, "data");
+    const srcFile = path.join(root, "notes.txt");
+    await Promise.all([mkdir(boardsFolder), mkdir(appDataFolder), writeFile(srcFile, "hello\n")]);
+
+    const store = new BoardStore(boardsFolder, { agentProgram: "fake", model: "m" }, appDataFolder);
+    const created = await store.createBoard({ name: "Long Log Statements", sourcePaths: [srcFile], interestLine: "" });
+    const boardFolder = path.join(boardsFolder, created.id);
+    const boardJson = JSON.parse(await readFile(path.join(boardFolder, BOARD_FILE), "utf8")) as { stateId: string };
+    const stateDir = path.join(appDataFolder, "board-state", boardJson.stateId);
+    const privateLog = path.join(stateDir, INTERACTION_LOG_FILE);
+
+    // Grow private interaction-log.jsonl past 16 MiB with earlier filler lines.
+    const fillerLine = JSON.stringify({ action: "pin", cardId: "card-1", pad: "x".repeat(4000), time: "2026-12-11T00:00:00Z" }) + "\n";
+    const fillerCount = 4300; // >17 MiB
+    await writeFile(privateLog, fillerLine.repeat(fillerCount));
+    const afterFillerSize = (await stat(privateLog)).size;
+    assert.ok(afterFillerSize > 16 * 1024 * 1024, `expected >16 MiB log, got ${afterFillerSize}`);
+
+    // Append an answer, a user profile edit, and a follow-up prompt after the 16 MiB mark.
+    const tailLines = [
+      JSON.stringify({ action: "answer-question", cardId: "q1", question: "Focus?", answer: "Focus on lag phase.", time: "2026-12-11T00:01:00Z" }),
+      JSON.stringify({ action: "edit-interest-profile", time: "2026-12-11T00:02:00Z" }),
+      JSON.stringify({ action: "prompt", text: "Compare strains A and B.", time: "2026-12-11T00:03:00Z" }),
+    ];
+    await writeFile(privateLog, tailLines.join("\n") + "\n", { flag: "a" });
+
+    const allThree = await countUserStatements(boardFolder, "interest-profile", fillerCount, fillerCount + 3, appDataFolder);
+    assert.deepEqual(allThree, { statements: 2, statementsAfterLastEdit: 1 });
+
+    const onlyAnswer = await countUserStatements(boardFolder, "interest-profile", fillerCount, fillerCount + 1, appDataFolder);
+    assert.deepEqual(onlyAnswer, { statements: 1, statementsAfterLastEdit: 1 });
+
+    // An I/O / confinement failure (extra hardlink) must throw, never silently count zero statements.
+    const extraHardlink = `${privateLog}.hardlink`;
+    await link(privateLog, extraHardlink);
+    await assert.rejects(
+      countUserStatements(boardFolder, "interest-profile", fillerCount, fillerCount + 3, appDataFolder),
+      NotARealFolder,
+    );
+    await rm(extraHardlink);
+  });
+
+  test("readKnownCardIds excludes abandoned .json records without valid board cards while keeping shown and removed cards", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "deep-dive-known-cards-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const boardsFolder = path.join(root, "boards");
+    const appDataFolder = path.join(root, "data");
+    const srcFile = path.join(root, "notes.txt");
+    await Promise.all([mkdir(boardsFolder), mkdir(appDataFolder), writeFile(srcFile, "hello\n")]);
+
+    const store = new BoardStore(boardsFolder, { agentProgram: "fake", model: "m" }, appDataFolder);
+    const created = await store.createBoard({ name: "Known Cards", sourcePaths: [srcFile], interestLine: "" });
+    const boardFolder = path.join(boardsFolder, created.id);
+    const cardsDir = path.join(boardFolder, CARDS_FOLDER);
+    await mkdir(cardsDir, { recursive: true });
+
+    // Abandoned .json with no .html must NOT be accepted as a known card.
+    await writeFile(
+      path.join(cardsDir, "abandoned-only-json.json"),
+      JSON.stringify({ kind: "insight", agentProgram: "fake", model: "m", date: "2026-12-11", restsOn: [] }),
+    );
+    // Valid shown card and valid removed card MUST both be accepted.
+    const removedCardId = await store.createUserCard(created.id, { title: "Removed Note", note: "Will be removed." });
+    await store.recordCardAction(created.id, removedCardId, "thumbs-down");
+    const shownCardId = await store.createUserCard(created.id, { title: "Shown Note", note: "Stays on board." });
+
+    const known = await readKnownCardIds(boardFolder, appDataFolder);
+    assert.equal(known.has("abandoned-only-json"), false, "abandoned .json without .html must not be known");
+    assert.equal(known.has(shownCardId), true, "shown valid card must be known");
+    assert.equal(known.has(removedCardId), true, "removed card must remain known");
   });
 });

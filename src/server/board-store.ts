@@ -5,6 +5,7 @@ import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { constants, createReadStream, existsSync } from "node:fs";
 import { chmod, copyFile, link, lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
@@ -35,10 +36,16 @@ import {
 import { findSourcePage, isPdfFileName, parseHttpUrl, readCardRecordFields } from "../shared/card-record.ts";
 import { findDroppedFindings, formatMemoryLine, markUserEdit, MEMORY_FILE_KINDS, MEMORY_FILE_NAMES, parseMemoryFile, type MemoryFileKind } from "../shared/board-memory.ts";
 import { describeUninspectedHtml, findCardProblem, inspectCardHtml, type CardContext, type CardHtmlCheck } from "./card-checker.ts";
+import { runConfinedFsOp, type ConfinedDirectoryEntry, type ConfinedReadResult } from "./confined-fs.ts";
 import type { UserStatementCounts } from "./memory-check.ts";
 import { findSystemCommand } from "./platform.ts";
 import { buildSandboxedCommand, validateAnalysisPackages } from "./python-environment.ts";
-import { makeStartUpQuestionCards, START_UP_QUESTION_CARD_ID_PREFIX, type StartUpQuestion } from "./start-up-questions.ts";
+import {
+  makeStartUpQuestionCards,
+  nameStartUpQuestionCard,
+  START_UP_QUESTION_CARD_ID_PREFIX,
+  type StartUpQuestion,
+} from "./start-up-questions.ts";
 import { prepareUserCard } from "./user-card.ts";
 
 const execFileAsync = promisify(execFile);
@@ -140,6 +147,8 @@ interface InteractionDerivedState {
   pinnedCardIds: string[];
   thumbsUpCardIds: string[];
   lineCount: number;
+  /** Byte offset in private interaction-log.jsonl covered by this checkpoint; absent in legacy states. */
+  logByteOffset?: number;
 }
 
 interface BoardFile {
@@ -647,12 +656,23 @@ export async function countUserStatements(
   upToLine: number,
   appDataFolder?: string,
 ): Promise<UserStatementCounts> {
-  const interactions = splitLogLines(await readInteractionLog(boardFolder, appDataFolder)).slice(afterLine, upToLine).map(parseJson);
-  const lastEdit = interactions.findLastIndex((interaction) => isJsonObject(interaction) && interaction.action === MEMORY_EDIT_ACTIONS[kind]);
-  return {
-    statements: interactions.filter(isUserStatement).length,
-    statementsAfterLastEdit: interactions.slice(lastEdit + 1).filter(isUserStatement).length,
-  };
+  const start = Math.max(0, afterLine);
+  if (upToLine <= start) return { statements: 0, statementsAfterLastEdit: 0 };
+  const editAction = MEMORY_EDIT_ACTIONS[kind];
+  let statements = 0;
+  let statementsAfterLastEdit = 0;
+  await streamInteractionLogSlice(boardFolder, start, upToLine, appDataFolder, (rawLine) => {
+    const interaction = parseJson(rawLine);
+    if (isJsonObject(interaction) && interaction.action === editAction) {
+      statementsAfterLastEdit = 0;
+      return;
+    }
+    if (isUserStatement(interaction)) {
+      statements++;
+      statementsAfterLastEdit++;
+    }
+  });
+  return { statements, statementsAfterLastEdit };
 }
 
 function isUserStatement(interaction: unknown): boolean {
@@ -769,11 +789,53 @@ async function writeRevertedChangeText(boardFolder: string, kind: MemoryFileKind
   else await writeAppStatePrivateOnly(boardFolder, revertedChangeFileName(kind), text, appDataFolder);
 }
 
-/** The versions of the file that the app accepted, oldest first; the last one is what the file must hold. Empty until the first is kept. */
-export async function readMemoryVersions(boardFolder: string, kind: MemoryFileKind, appDataFolder?: string): Promise<MemoryVersion[]> {
+const PENDING_FINDINGS_COMMIT_FILE = "pending-findings-commit.json";
+
+interface PendingFindingsCommit {
+  previousText: string;
+  newText: string;
+  cause: MemoryVersionCause;
+  versionNumber: number;
+  date: string;
+  droppedEntries: string[];
+}
+
+async function readMemoryVersionsRaw(boardFolder: string, kind: MemoryFileKind, appDataFolder?: string): Promise<MemoryVersion[]> {
   const text = await readAppStateText(boardFolder, memoryVersionsFileName(kind), MAX_MEMORY_VERSIONS_BYTES, appDataFolder);
   const versions = text === undefined ? undefined : parseJson(text);
   return Array.isArray(versions) ? (versions as MemoryVersion[]) : [];
+}
+
+/** The versions of the file that the app accepted, oldest first; the last one is what the file must hold. Empty until the first is kept. */
+export async function readMemoryVersions(boardFolder: string, kind: MemoryFileKind, appDataFolder?: string): Promise<MemoryVersion[]> {
+  if (kind === "findings") await replayPendingFindingsCommit(boardFolder, appDataFolder);
+  return readMemoryVersionsRaw(boardFolder, kind, appDataFolder);
+}
+
+/**
+ * Returns the authoritative accepted text of the interest profile or the findings note from app-private version
+ * history. On pre-upgrade boards without version history yet, seeds version 1 once from the board-folder file.
+ */
+export async function readAcceptedMemoryFile(boardFolder: string, kind: MemoryFileKind, appDataFolder?: string): Promise<string> {
+  const versions = await readMemoryVersions(boardFolder, kind, appDataFolder);
+  if (versions.length > 0) return versions.at(-1)!.text;
+  const text = (await readMemoryFile(boardFolder, kind)) ?? "";
+  if (appDataFolder !== undefined && (await isExistingBoardFolder(boardFolder))) {
+    await writeMemoryVersions(boardFolder, kind, [makeMemoryVersion(1, text, { by: "history-start" })], appDataFolder);
+  }
+  return text;
+}
+
+/** Returns the authoritative accepted interest profile and findings note snapshot for a board. */
+export async function readAcceptedMemorySnapshot(
+  boardFolder: string,
+  appDataFolder?: string,
+): Promise<{ interestProfile: string; findings: string }> {
+  const [interestProfile, findings] = await Promise.all([
+    readAcceptedMemoryFile(boardFolder, "interest-profile", appDataFolder),
+    readAcceptedMemoryFile(boardFolder, "findings", appDataFolder),
+  ]);
+  return { interestProfile, findings };
 }
 
 /**
@@ -788,7 +850,7 @@ export async function recordMemoryVersion(
   cause: MemoryVersionCause,
   appDataFolder?: string,
 ): Promise<void> {
-  const versions = await readMemoryVersions(boardFolder, kind, appDataFolder);
+  const versions = await readMemoryVersionsRaw(boardFolder, kind, appDataFolder);
   if (versions.length === 0) versions.push(makeMemoryVersion(1, previousText, { by: "history-start" }));
   versions.push(makeMemoryVersion(versions.at(-1)!.number + 1, text, cause));
   await writeMemoryVersions(boardFolder, kind, versions, appDataFolder);
@@ -796,11 +858,103 @@ export async function recordMemoryVersion(
 }
 
 /**
+ * Records an accepted memory rewrite atomically with its dropped-findings archive delta (for `findings`) via a
+ * recoverable app-private journal, so an interruption between the archive write and the version write is always
+ * replayed idempotently on reopen or next read.
+ */
+export async function commitAcceptedMemoryVersion(
+  boardFolder: string,
+  kind: MemoryFileKind,
+  previousText: string,
+  newText: string,
+  cause: MemoryVersionCause,
+  appDataFolder?: string,
+): Promise<void> {
+  if (kind !== "findings") {
+    await recordMemoryVersion(boardFolder, kind, previousText, newText, cause, appDataFolder);
+    return;
+  }
+  await replayPendingFindingsCommit(boardFolder, appDataFolder);
+  const versions = await readMemoryVersionsRaw(boardFolder, "findings", appDataFolder);
+  const nextNumber = versions.length === 0 ? 2 : versions.at(-1)!.number + 1;
+  const dropped = findDroppedFindings(parseMemoryFile("findings", previousText).lines, parseMemoryFile("findings", newText).lines);
+  const droppedEntries = [...new Set(dropped.map((line) => `${line.section ?? "Outside the sections"}: ${formatMemoryLine(line)}`))];
+  const pending: PendingFindingsCommit = {
+    previousText,
+    newText,
+    cause,
+    versionNumber: nextNumber,
+    date: new Date().toLocaleDateString("en-CA"),
+    droppedEntries,
+  };
+  await writePendingFindingsCommit(boardFolder, JSON.stringify(pending, null, 2) + "\n", appDataFolder);
+  await applyPendingFindingsCommit(boardFolder, pending, appDataFolder);
+}
+
+async function readPendingFindingsCommit(boardFolder: string, appDataFolder?: string): Promise<PendingFindingsCommit | undefined> {
+  const text = await readAppStateText(boardFolder, PENDING_FINDINGS_COMMIT_FILE, MAX_MEMORY_VERSIONS_BYTES, appDataFolder);
+  if (text === undefined) return undefined;
+  const parsed = parseJson(text);
+  if (
+    !isJsonObject(parsed) ||
+    typeof parsed.previousText !== "string" ||
+    typeof parsed.newText !== "string" ||
+    !isJsonObject(parsed.cause) ||
+    typeof parsed.versionNumber !== "number" ||
+    !Number.isInteger(parsed.versionNumber) ||
+    typeof parsed.date !== "string" ||
+    !Array.isArray(parsed.droppedEntries) ||
+    !parsed.droppedEntries.every((entry) => typeof entry === "string")
+  ) {
+    return undefined;
+  }
+  return parsed as unknown as PendingFindingsCommit;
+}
+
+async function writePendingFindingsCommit(boardFolder: string, text: string, appDataFolder: string | undefined): Promise<void> {
+  if (appDataFolder === undefined) await writeConfinedFile(boardFolder, [], PENDING_FINDINGS_COMMIT_FILE, text);
+  else await writeAppStatePrivateOnly(boardFolder, PENDING_FINDINGS_COMMIT_FILE, text, appDataFolder);
+}
+
+/** Replays any incomplete findings commit (archive delta + version update) idempotently and clears the journal. */
+export async function replayPendingFindingsCommit(boardFolder: string, appDataFolder?: string): Promise<void> {
+  const pending = await readPendingFindingsCommit(boardFolder, appDataFolder);
+  if (pending === undefined) return;
+  await applyPendingFindingsCommit(boardFolder, pending, appDataFolder);
+}
+
+async function applyPendingFindingsCommit(
+  boardFolder: string,
+  pending: PendingFindingsCommit,
+  appDataFolder: string | undefined,
+): Promise<void> {
+  if (pending.droppedEntries.length > 0) {
+    await appendFindingsArchiveEntries(boardFolder, pending.droppedEntries, pending.date, appDataFolder);
+  }
+  const versions = await readMemoryVersionsRaw(boardFolder, "findings", appDataFolder);
+  const alreadyRecorded = versions.some((version) => version.number === pending.versionNumber);
+  if (!alreadyRecorded) {
+    if (versions.length === 0) versions.push(makeMemoryVersion(1, pending.previousText, { by: "history-start" }));
+    versions.push(makeMemoryVersion(pending.versionNumber, pending.newText, pending.cause));
+    await writeMemoryVersions(boardFolder, "findings", versions, appDataFolder);
+  }
+  if (await isChangeReverted(boardFolder, "findings", appDataFolder)) {
+    await writeRevertedChangeText(boardFolder, "findings", "null\n", appDataFolder);
+  }
+  await writePendingFindingsCommit(boardFolder, "null\n", appDataFolder);
+}
+
+/**
  * Writes back the version of the file that the app accepted last when the file differs from it, a missing file
  * counting as empty, records that for the drawer, and returns whether it did. When no version is kept yet, the file
  * as it is becomes the first.
  */
-export async function restoreAcceptedMemoryFile(boardFolder: string, kind: MemoryFileKind, appDataFolder?: string): Promise<boolean> {
+export async function restoreAcceptedMemoryFile(
+  boardFolder: string,
+  kind: MemoryFileKind,
+  appDataFolder?: string,
+  options: { recordNotice?: boolean } = {},
+): Promise<boolean> {
   const text = (await readMemoryFile(boardFolder, kind)) ?? "";
   const accepted = (await readMemoryVersions(boardFolder, kind, appDataFolder)).at(-1);
   if (accepted === undefined) {
@@ -809,7 +963,9 @@ export async function restoreAcceptedMemoryFile(boardFolder: string, kind: Memor
   }
   if (text === accepted.text) return false;
   await writeConfinedFile(boardFolder, [], MEMORY_FILES[kind], accepted.text);
-  await writeRevertedChangeText(boardFolder, kind, JSON.stringify({ time: new Date().toISOString() }) + "\n", appDataFolder);
+  if (options.recordNotice !== false) {
+    await writeRevertedChangeText(boardFolder, kind, JSON.stringify({ time: new Date().toISOString() }) + "\n", appDataFolder);
+  }
   return true;
 }
 
@@ -828,35 +984,73 @@ async function writeMemoryVersions(boardFolder: string, kind: MemoryFileKind, ve
   else await writeAppStatePrivateOnly(boardFolder, memoryVersionsFileName(kind), text, appDataFolder);
 }
 
-/** Bytes of the findings archive; it is only added to, so a board that reaches this stops with an error rather than lose it. */
-const MAX_FINDINGS_ARCHIVE_BYTES = 16 * 1024 * 1024;
 const FINDINGS_ARCHIVE_HEADING = "# Findings archive\n\nFindings that runs dropped from the findings note, oldest first, with the date they were dropped.\n\n";
 
 /**
  * Adds to the findings archive each finding of the previous version of the findings note that the new version no
  * longer holds (see `findDroppedFindings`), unless the archive already holds that line in that section.
+ * Streams the existing archive in O(1) memory so crossing 16 MiB never blocks appends or later runs.
  */
 export async function archiveDroppedFindings(boardFolder: string, previousText: string, newText: string, appDataFolder?: string): Promise<void> {
   const dropped = findDroppedFindings(parseMemoryFile("findings", previousText).lines, parseMemoryFile("findings", newText).lines);
   if (dropped.length === 0) return;
-  const archive = await readFindingsArchive(boardFolder, appDataFolder);
-  const archivedLines = new Set(archive.split("\n").map((line) => line.replace(/^- \d{4}-\d{2}-\d{2} /, "")));
-  const date = new Date().toLocaleDateString("en-CA");
-  const entries = [...new Set(dropped.map((line) => `${line.section ?? "Outside the sections"}: ${formatMemoryLine(line)}`))].filter((entry) => !archivedLines.has(entry));
-  if (entries.length === 0) return;
-  const archiveText = `${archive === "" ? FINDINGS_ARCHIVE_HEADING : archive}${entries.map((entry) => `- ${date} ${entry}\n`).join("")}`;
-  await writeAppStateText(boardFolder, FINDINGS_ARCHIVE_FILE, archiveText, appDataFolder);
+  const entries = [...new Set(dropped.map((line) => `${line.section ?? "Outside the sections"}: ${formatMemoryLine(line)}`))];
+  await appendFindingsArchiveEntries(boardFolder, entries, new Date().toLocaleDateString("en-CA"), appDataFolder);
 }
 
-/** The findings archive; empty when no finding was dropped yet. */
-async function readFindingsArchive(boardFolder: string, appDataFolder: string | undefined): Promise<string> {
-  const text = await readAppStateText(boardFolder, FINDINGS_ARCHIVE_FILE, MAX_FINDINGS_ARCHIVE_BYTES, appDataFolder);
-  if (text !== undefined) return text;
-  const folder = appDataFolder === undefined ? boardFolder : await ensureAppBoardStateInitialized(boardFolder, appDataFolder);
-  if ((await lstat(path.join(folder, FINDINGS_ARCHIVE_FILE)).catch(() => undefined)) !== undefined) {
-    throw new Error(`The findings archive of "${boardFolder}" cannot be read, or is larger than ${MAX_FINDINGS_ARCHIVE_BYTES} bytes.`);
+async function appendFindingsArchiveEntries(
+  boardFolder: string,
+  candidateEntries: readonly string[],
+  date: string,
+  appDataFolder: string | undefined,
+): Promise<void> {
+  const remaining = new Set(candidateEntries);
+  if (remaining.size === 0) return;
+  const archiveDir =
+    appDataFolder === undefined
+      ? await requireRealDirectory(boardFolder)
+      : await ensureAppBoardStateInitialized(boardFolder, appDataFolder);
+  const archivePath = path.join(archiveDir, FINDINGS_ARCHIVE_FILE);
+  let isArchiveEmpty = true;
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(archivePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const stats = await handle.stat();
+    if (!stats.isFile() || stats.nlink !== 1) {
+      throw new NotARealFolder(`The findings archive of "${boardFolder}" is not a single-link regular file.`);
+    }
+    if (stats.size > 0) {
+      isArchiveEmpty = false;
+      const stream = handle.createReadStream({ encoding: "utf8", autoClose: false });
+      const rl = createInterface({ input: stream, crlfDelay: Infinity });
+      try {
+        for await (const line of rl) {
+          remaining.delete(line.replace(/^- \d{4}-\d{2}-\d{2} /, ""));
+          if (remaining.size === 0) break;
+        }
+      } finally {
+        rl.close();
+        if (!stream.destroyed) {
+          stream.destroy();
+          await new Promise<void>((resolve) => stream.once("close", resolve));
+        }
+      }
+    }
+  } catch (error) {
+    if (!isMissingFileError(error)) throw error;
+  } finally {
+    await handle?.close().catch(() => {});
   }
-  return "";
+  if (remaining.size === 0) return;
+  const orderedToAppend = candidateEntries.filter((entry) => remaining.has(entry));
+  const chunk = `${isArchiveEmpty ? FINDINGS_ARCHIVE_HEADING : ""}${orderedToAppend.map((entry) => `- ${date} ${entry}\n`).join("")}`;
+  await appendConfinedLine(archiveDir, FINDINGS_ARCHIVE_FILE, chunk, appDataFolder === undefined ? 0o644 : 0o600, {
+    ensureLeadingNewline: !isArchiveEmpty,
+  });
+  if (appDataFolder !== undefined) {
+    await clearPlantedNonFile(boardFolder, FINDINGS_ARCHIVE_FILE, appDataFolder);
+    await copyFileAtomicConfined(archivePath, boardFolder, FINDINGS_ARCHIVE_FILE).catch(() => {});
+  }
 }
 
 /** Reads the interest profile or the findings note; undefined when it is missing or is not a regular file. */
@@ -864,14 +1058,16 @@ export async function readMemoryFile(boardFolder: string, kind: MemoryFileKind):
   return readConfinedTextFile(boardFolder, [MEMORY_FILES[kind]], MAX_CARD_RECORD_BYTES);
 }
 
-/** The ids of the cards whose card records are in the cards folder, on the board or removed, and of the removed cards. */
+/** The ids of the valid cards currently shown on the board, plus the app-private removed cards. */
 export async function readKnownCardIds(boardFolder: string, appDataFolder?: string): Promise<Set<string>> {
-  const cardsFolder = await verifyConfinedPath(boardFolder, CARDS_FOLDER);
-  const recordNames = cardsFolder === undefined ? [] : await readdir(cardsFolder).catch(() => []);
-  return new Set([
-    ...recordNames.filter((name) => name.endsWith(CARD_RECORD_EXTENSION)).map((name) => name.slice(0, -CARD_RECORD_EXTENSION.length)),
-    ...(await readRemovedCards(boardFolder, appDataFolder)),
-  ]);
+  const { context, userCardHashes } = await readCardContextWithHashes(boardFolder, appDataFolder);
+  const removedCardIds = await readRemovedCards(boardFolder, appDataFolder);
+  const known = new Set<string>(removedCardIds);
+  for (const cardId of context.cardIds) {
+    const card = await readShownCard(boardFolder, cardId, removedCardIds, context, userCardHashes);
+    if (card !== undefined) known.add(cardId);
+  }
+  return known;
 }
 
 /** Records what the board held when the run that has just finished took it. */
@@ -925,14 +1121,14 @@ export async function readShownCardRecords(boardFolder: string, appDataFolder?: 
 
 /** Returns every prompt in the 0-based slice `[afterLine, upToLine)` of the board's log of interactions, oldest first; lines that are not JSON objects are left out. */
 export async function readPrompts(boardFolder: string, afterLine = 0, upToLine?: number, appDataFolder?: string): Promise<Prompt[]> {
-  return splitLogLines(await readInteractionLog(boardFolder, appDataFolder))
-    .slice(afterLine, upToLine)
-    .map(parseJson)
-    .flatMap((interaction) =>
-      isJsonObject(interaction) && interaction.action === "prompt" && typeof interaction.text === "string"
-        ? [{ text: interaction.text, cardId: typeof interaction.cardId === "string" ? interaction.cardId : undefined }]
-        : [],
-    );
+  const prompts: Prompt[] = [];
+  await streamInteractionLogSlice(boardFolder, Math.max(0, afterLine), upToLine, appDataFolder, (rawLine) => {
+    const interaction = parseJson(rawLine);
+    if (isJsonObject(interaction) && interaction.action === "prompt" && typeof interaction.text === "string") {
+      prompts.push({ text: interaction.text, cardId: typeof interaction.cardId === "string" ? interaction.cardId : undefined });
+    }
+  });
+  return prompts;
 }
 
 /** Returns every answer to a question card in the 0-based slice `[afterLine, upToLine)` of the board's log of interactions, oldest first. */
@@ -942,18 +1138,20 @@ export async function readQuestionAnswers(
   upToLine?: number,
   appDataFolder?: string,
 ): Promise<{ cardId: string; question: string; answer: string }[]> {
-  return splitLogLines(await readInteractionLog(boardFolder, appDataFolder))
-    .slice(afterLine, upToLine)
-    .map(parseJson)
-    .flatMap((interaction) =>
+  const answers: { cardId: string; question: string; answer: string }[] = [];
+  await streamInteractionLogSlice(boardFolder, Math.max(0, afterLine), upToLine, appDataFolder, (rawLine) => {
+    const interaction = parseJson(rawLine);
+    if (
       isJsonObject(interaction) &&
       interaction.action === "answer-question" &&
       typeof interaction.cardId === "string" &&
       typeof interaction.question === "string" &&
       typeof interaction.answer === "string"
-        ? [{ cardId: interaction.cardId, question: interaction.question, answer: interaction.answer }]
-        : [],
-    );
+    ) {
+      answers.push({ cardId: interaction.cardId, question: interaction.question, answer: interaction.answer });
+    }
+  });
+  return answers;
 }
 
 /**
@@ -1124,7 +1322,7 @@ export async function readRemovedCardIds(boardFolder: string, appDataFolder?: st
 
 /** Returns the ids of the pinned cards, most recently pinned first, replayed from the board's log of interactions. */
 export async function readPinnedCardIds(boardFolder: string, appDataFolder?: string): Promise<string[]> {
-  return findPinnedAndThumbsUpCards(await readInteractionLog(boardFolder, appDataFolder), boardFolder).pinnedCardIds;
+  return (await readInteractionDerivedState(boardFolder, appDataFolder)).pinnedCardIds;
 }
 
 /** The ids of the pinned cards, most recently pinned first, and of the cards with a thumbs up. */
@@ -1290,12 +1488,13 @@ export class BoardStore {
       await mkdir(path.join(boardFolder, CARDS_FOLDER));
       sourceNames = await copySources(boardFolder, request.sourcePaths, this.appDataFolder);
       const interestLine = request.interestLine.trim();
-      await writeFile(path.join(boardFolder, INTEREST_PROFILE_FILE), interestLine === "" ? "" : interestLine + "\n");
+      const initialInterestProfile = interestLine === "" ? "" : interestLine + "\n";
+      await writeFile(path.join(boardFolder, INTEREST_PROFILE_FILE), initialInterestProfile);
       const stateId = randomBytes(16).toString("hex");
       const board: BoardFile = { name, createdAt: new Date().toISOString(), stateId };
       await writeFile(path.join(boardFolder, BOARD_FILE), JSON.stringify(board, null, 2) + "\n");
       // Initialize authoritative app-private state so a freshly created board never trusts tampered board files.
-      await this.initializeAuthoritativeState(boardFolder, stateId);
+      await this.initializeAuthoritativeState(boardFolder, stateId, initialInterestProfile);
     } catch (error) {
       await rm(boardFolder, { recursive: true, force: true });
       throw error;
@@ -1525,9 +1724,7 @@ export class BoardStore {
     }
     const board = await readBoardFile(boardFolder);
     if (board === undefined) throw new BoardNotFound(`The ${BOARD_FILE} of board "${boardId}" cannot be read.`);
-    // An agent program may delete the interest profile before it writes it again; until then it is empty.
-    const interestProfile = (await readMemoryFile(boardFolder, "interest-profile")) ?? "";
-    const findings = (await readMemoryFile(boardFolder, "findings")) ?? "";
+    const { interestProfile, findings } = await readAcceptedMemorySnapshot(boardFolder, this.appDataFolder);
     const rejectedRewrites = await readRejectedReasons(boardFolder, this.appDataFolder);
     const revertedChanges = await readRevertedChanges(boardFolder, this.appDataFolder);
     const endOfRunMessage = (await readConfinedTextFile(boardFolder, [END_OF_RUN_MESSAGE_FILE], MAX_METADATA_BYTES))?.trimEnd() || null;
@@ -1973,6 +2170,65 @@ export class BoardStore {
   }
 
   /**
+   * Accepts the recommended answer for every start-up question that is still unanswered, under the same serialized
+   * queue as `recordAnswer` so an explicit answer submitted before or concurrently can never be overwritten.
+   * Returns the last appended 1-based interaction-log line number, or undefined when every question was already answered.
+   */
+  async recordRecommendedStartUpAnswers(boardId: string, questions: readonly StartUpQuestion[]): Promise<number | undefined> {
+    await this.boardFolder(boardId);
+    let lastLineNumber: number | undefined;
+    await this.recordInOrder(async () => {
+      const boardFolder = await this.boardFolder(boardId);
+      const removedCardIds = await readRemovedCards(boardFolder, this.appDataFolder);
+      const { context, userCardHashes } = await readCardContextWithHashes(boardFolder, this.appDataFolder);
+      const { latestAnswers } = await scanInteractionLogFile(await resolveInteractionLogPath(boardFolder, this.appDataFolder), boardFolder);
+      const candidates: { cardId: string; question: string; recommendedAnswer: string; isOpenCard: boolean }[] = [];
+      if (questions.length > 0) {
+        for (let index = 0; index < questions.length; index++) {
+          const item = questions[index]!;
+          const cardId = nameStartUpQuestionCard(index);
+          const openCard = await readShownCard(boardFolder, cardId, removedCardIds, context, userCardHashes);
+          candidates.push({
+            cardId,
+            question: item.question,
+            recommendedAnswer: item.recommendedAnswer,
+            isOpenCard: openCard?.record.kind === "question",
+          });
+        }
+      } else {
+        for (const cardId of context.cardIds) {
+          if (!cardId.startsWith(START_UP_QUESTION_CARD_ID_PREFIX)) continue;
+          const openCard = await readShownCard(boardFolder, cardId, removedCardIds, context, userCardHashes);
+          if (openCard?.record.kind !== "question") continue;
+          const question = openCard.record.question;
+          const recommendedAnswer = openCard.record.recommendedAnswer;
+          if (typeof question !== "string" || typeof recommendedAnswer !== "string") continue;
+          candidates.push({ cardId, question, recommendedAnswer, isOpenCard: true });
+        }
+      }
+      const newlyRemoved: string[] = [];
+      for (const candidate of candidates) {
+        if (latestAnswers.has(candidate.cardId)) continue;
+        const trimmedAnswer = candidate.recommendedAnswer.trim();
+        if (trimmedAnswer === "") continue;
+        const interaction: AnswerQuestionInteraction = {
+          time: new Date().toISOString(),
+          action: "answer-question",
+          cardId: candidate.cardId,
+          question: candidate.question,
+          answer: trimmedAnswer,
+        };
+        lastLineNumber = await appendInteractionAndState(boardFolder, interaction, this.appDataFolder);
+        if (candidate.isOpenCard) newlyRemoved.push(candidate.cardId);
+      }
+      if (newlyRemoved.length > 0) {
+        await writeRemovedCards(boardFolder, [...new Set([...removedCardIds, ...newlyRemoved])], this.appDataFolder);
+      }
+    });
+    return lastLineNumber;
+  }
+
+  /**
    * Writes the start-up questions as question cards (see `makeStartUpQuestionCards`), after the actions sent before it;
    * an answered one goes into the list of removed cards before its card is written. Returns the ids of the unanswered ones.
    */
@@ -2009,7 +2265,7 @@ export class BoardStore {
     await this.boardFolder(boardId);
     return this.recordInOrder(async () => {
       const boardFolder = await this.boardFolder(boardId);
-      const previousText = (await readMemoryFile(boardFolder, kind)) ?? "";
+      const previousText = await readAcceptedMemoryFile(boardFolder, kind, this.appDataFolder);
       let text: string;
       if ("goBackTo" in edit) {
         const version = (await readMemoryVersions(boardFolder, kind, this.appDataFolder)).find((candidate) => candidate.number === edit.goBackTo);
@@ -2018,7 +2274,12 @@ export class BoardStore {
       } else {
         text = markUserEdit(kind, previousText, edit.text);
       }
-      if (text === previousText) return;
+      if (text === previousText) {
+        if (((await readMemoryFile(boardFolder, kind)) ?? "") !== text) {
+          await writeConfinedFile(boardFolder, [], MEMORY_FILES[kind], text);
+        }
+        return;
+      }
       await writeConfinedFile(boardFolder, [], MEMORY_FILES[kind], text);
       await appendInteractionAndState(boardFolder, { time: new Date().toISOString(), action: MEMORY_EDIT_ACTIONS[kind] }, this.appDataFolder);
       const cause: MemoryVersionCause = "goBackTo" in edit ? { by: "user", goBackTo: edit.goBackTo } : { by: "user" };
@@ -2037,12 +2298,16 @@ export class BoardStore {
    * memory that `selectKinds` names, when the file was changed without the app accepting the change; returns the files
    * written back. `selectKinds` is asked at that moment, so that it sees the runs going then.
    */
-  async restoreAcceptedMemoryFiles(boardFolder: string, selectKinds: () => MemoryFileKind[]): Promise<MemoryFileKind[]> {
+  async restoreAcceptedMemoryFiles(
+    boardFolder: string,
+    selectKinds: () => MemoryFileKind[],
+    options: { recordNotice?: boolean } = {},
+  ): Promise<MemoryFileKind[]> {
     const restored: MemoryFileKind[] = [];
     await this.recordInOrder(async () => {
       if (!(await isExistingBoardFolder(boardFolder))) return;
       for (const kind of selectKinds()) {
-        if (await restoreAcceptedMemoryFile(boardFolder, kind, this.appDataFolder)) restored.push(kind);
+        if (await restoreAcceptedMemoryFile(boardFolder, kind, this.appDataFolder, options)) restored.push(kind);
       }
     });
     return restored;
@@ -2150,10 +2415,13 @@ export class BoardStore {
         }
       }
 
-      const archive = await readFindingsArchive(boardFolder, appDataFolder);
-      if (archive !== "") {
+      await replayPendingFindingsCommit(boardFolder, appDataFolder);
+      // Stream-copy private findings-archive.md so archives past 16 MiB never fail mirror synchronization.
+      const privateArchivePath = path.join(stateDir, FINDINGS_ARCHIVE_FILE);
+      const privateArchiveStats = await lstat(privateArchivePath).catch(() => undefined);
+      if (privateArchiveStats !== undefined && !privateArchiveStats.isSymbolicLink() && privateArchiveStats.isFile() && privateArchiveStats.size > 0) {
         await clearPlantedNonFile(boardFolder, FINDINGS_ARCHIVE_FILE, appDataFolder);
-        await writeConfinedFile(boardFolder, [], FINDINGS_ARCHIVE_FILE, archive).catch(() => {});
+        await copyFileAtomicConfined(privateArchivePath, boardFolder, FINDINGS_ARCHIVE_FILE).catch(() => {});
       }
 
       // Stream-copy private interaction-log.jsonl so boards whose log exceeds 16 MiB are NEVER wiped to 0 bytes.
@@ -2202,7 +2470,7 @@ export class BoardStore {
     });
   }
 
-  private async initializeAuthoritativeState(boardFolder: string, stateId: string): Promise<void> {
+  private async initializeAuthoritativeState(boardFolder: string, stateId: string, initialInterestProfile: string): Promise<void> {
     if (this.appDataFolder === undefined) return;
     const stateDir = await registerBoardStateId(boardFolder, stateId, this.appDataFolder);
     await mkdir(stateDir, { recursive: true, mode: 0o700 });
@@ -2215,8 +2483,20 @@ export class BoardStore {
     await writePrivateStateFile(stateDir, LAST_FINISHED_RUN_FILE, "null\n", true);
     await writePrivateStateFile(
       stateDir,
+      memoryVersionsFileName("interest-profile"),
+      JSON.stringify([makeMemoryVersion(1, initialInterestProfile, { by: "history-start" })], null, 2) + "\n",
+      false,
+    );
+    await writePrivateStateFile(
+      stateDir,
+      memoryVersionsFileName("findings"),
+      JSON.stringify([makeMemoryVersion(1, "", { by: "history-start" })], null, 2) + "\n",
+      false,
+    );
+    await writePrivateStateFile(
+      stateDir,
       INTERACTION_STATE_FILE,
-      JSON.stringify({ pinnedCardIds: [], thumbsUpCardIds: [], lineCount: 0 } satisfies InteractionDerivedState, null, 2) + "\n",
+      JSON.stringify({ pinnedCardIds: [], thumbsUpCardIds: [], lineCount: 0, logByteOffset: 0 } satisfies InteractionDerivedState, null, 2) + "\n",
       true,
     );
     await writePrivateStateFile(stateDir, INTERACTION_LOG_FILE, "", false);
@@ -3431,6 +3711,35 @@ async function registerBoardStateId(boardFolder: string, stateId: string, appDat
   return path.join(appDataFolder, APP_STATE_FOLDER, stateId);
 }
 
+const MEMORY_STAGING_FOLDER = "memory-staging";
+
+/**
+ * Ensures an app-private per-board staging directory outside `boardFolder` where ONLY authorized memory-writer
+ * runs receive OS sandbox write access for their run-specific candidate files.
+ */
+export async function ensureMemoryStagingFolder(
+  boardFolder: string,
+  appDataFolder?: string,
+  fallbackDataFolder?: string,
+): Promise<string> {
+  if (appDataFolder !== undefined) {
+    const stateDir = await ensureAppBoardStateInitialized(boardFolder, appDataFolder);
+    const stateId = path.basename(stateDir);
+    const stagingRoot = path.join(appDataFolder, MEMORY_STAGING_FOLDER);
+    await mkdir(stagingRoot, { recursive: true, mode: 0o700 });
+    const stagingDir = path.join(stagingRoot, stateId);
+    await mkdir(stagingDir, { recursive: true, mode: 0o700 });
+    return realpath(stagingDir);
+  }
+  const realBoard = await requireRealDirectory(boardFolder);
+  const stagingRoot = path.join(fallbackDataFolder ?? tmpdir(), MEMORY_STAGING_FOLDER);
+  await mkdir(stagingRoot, { recursive: true, mode: 0o700 });
+  const boardKey = createHash("sha256").update(realBoard).digest("hex").slice(0, 32);
+  const stagingDir = path.join(stagingRoot, boardKey);
+  await mkdir(stagingDir, { recursive: true, mode: 0o700 });
+  return realpath(stagingDir);
+}
+
 /** Removes a deleted board's entries from `folder-index.json` and deletes its confined `<appDataFolder>/board-state/<stateId>` folder. */
 async function removeAppBoardState(
   appDataFolder: string,
@@ -3483,13 +3792,21 @@ async function removeAppBoardState(
   }
 
   const realStateRoot = await realpath(stateRoot).catch(() => undefined);
-  if (realStateRoot === undefined) return;
+  const realStagingRoot = await realpath(path.join(appDataFolder, MEMORY_STAGING_FOLDER)).catch(() => undefined);
   for (const stateId of stateIdsToRemove) {
     if (sharedStateIds.has(stateId) || !STATE_ID_PATTERN.test(stateId)) continue;
-    const verified = await verifyConfinedPath(realStateRoot, stateId);
-    if (verified === undefined) continue;
-    if (path.dirname(verified) !== realStateRoot || path.basename(verified) !== stateId) continue;
-    await removeConfinedTree(realStateRoot, [stateId], appDataFolder);
+    if (realStateRoot !== undefined) {
+      const verified = await verifyConfinedPath(realStateRoot, stateId);
+      if (verified !== undefined && path.dirname(verified) === realStateRoot && path.basename(verified) === stateId) {
+        await removeConfinedTree(realStateRoot, [stateId], appDataFolder);
+      }
+    }
+    if (realStagingRoot !== undefined) {
+      const verifiedStaging = await verifyConfinedPath(realStagingRoot, stateId);
+      if (verifiedStaging !== undefined && path.dirname(verifiedStaging) === realStagingRoot && path.basename(verifiedStaging) === stateId) {
+        await removeConfinedTree(realStagingRoot, [stateId], appDataFolder);
+      }
+    }
   }
 }
 
@@ -3648,8 +3965,24 @@ async function ensureAppBoardStateInitialized(boardFolder: string, appDataFolder
         pinnedCardIds: scanned.pinnedCardIds,
         thumbsUpCardIds: [...scanned.thumbsUpCardIds],
         lineCount: scanned.lineCount,
+        logByteOffset: scanned.logByteOffset,
       };
       await writePrivateStateFile(stateDir, INTERACTION_STATE_FILE, JSON.stringify(derived, null, 2) + "\n", true);
+    }
+
+    // Seed authoritative accepted-memory snapshots from existing board files once on board initialization.
+    for (const kind of MEMORY_FILE_KINDS) {
+      const versionFile = memoryVersionsFileName(kind);
+      const existingVersions = await readConfinedTextFile(stateDir, [versionFile], MAX_MEMORY_VERSIONS_BYTES);
+      if (existingVersions === undefined) {
+        const initialText = (await readMemoryFile(boardFolder, kind)) ?? "";
+        await writePrivateStateFile(
+          stateDir,
+          versionFile,
+          JSON.stringify([makeMemoryVersion(1, initialText, { by: "history-start" })], null, 2) + "\n",
+          false,
+        );
+      }
     }
 
     // Register folder path + (dev, ino) AND stamp stateId into board.json so renaming the board later never re-migrates.
@@ -3871,29 +4204,131 @@ function parseInteractionDerivedState(text: string): InteractionDerivedState | u
   if (!Array.isArray(parsed.pinnedCardIds) || !parsed.pinnedCardIds.every((id) => typeof id === "string")) return undefined;
   if (!Array.isArray(parsed.thumbsUpCardIds) || !parsed.thumbsUpCardIds.every((id) => typeof id === "string")) return undefined;
   if (typeof parsed.lineCount !== "number" || !Number.isInteger(parsed.lineCount) || parsed.lineCount < 0) return undefined;
+  if (
+    parsed.logByteOffset !== undefined &&
+    (typeof parsed.logByteOffset !== "number" || !Number.isInteger(parsed.logByteOffset) || parsed.logByteOffset < 0)
+  ) {
+    return undefined;
+  }
   return {
     pinnedCardIds: parsed.pinnedCardIds,
     thumbsUpCardIds: parsed.thumbsUpCardIds,
     lineCount: parsed.lineCount,
+    ...(parsed.logByteOffset === undefined ? {} : { logByteOffset: parsed.logByteOffset }),
+  };
+}
+
+/**
+ * Replays any lines appended to `privateLogPath` past `checkpoint.logByteOffset` (e.g. after a crash between
+ * appending the interaction and writing the derived checkpoint), or performs a full streaming rebuild when the
+ * checkpoint has no offset or the log shrank.
+ */
+async function reconcileInteractionDerivedState(
+  privateLogPath: string,
+  boardFolder: string,
+  checkpoint: InteractionDerivedState | undefined,
+): Promise<{ state: InteractionDerivedState; changed: boolean }> {
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(privateLogPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const stats = await handle.stat();
+    if (!stats.isFile() || stats.nlink !== 1) {
+      throw new NotARealFolder(`"${privateLogPath}" is not a single-link regular file.`);
+    }
+    if (checkpoint !== undefined && checkpoint.logByteOffset !== undefined) {
+      if (stats.size === checkpoint.logByteOffset) {
+        return { state: checkpoint, changed: false };
+      }
+      if (stats.size > checkpoint.logByteOffset) {
+        let current: InteractionDerivedState = {
+          pinnedCardIds: [...checkpoint.pinnedCardIds],
+          thumbsUpCardIds: [...checkpoint.thumbsUpCardIds],
+          lineCount: checkpoint.lineCount,
+          logByteOffset: checkpoint.logByteOffset,
+        };
+        const stream = createReadStream("", { fd: handle.fd, start: checkpoint.logByteOffset, autoClose: false, encoding: "utf8" });
+        const rl = createInterface({ input: stream, crlfDelay: Infinity });
+        for await (const rawLine of rl) {
+          if (rawLine === "") continue;
+          const interaction = parseJson(rawLine);
+          if (isJsonObject(interaction) && typeof interaction.action === "string") {
+            current = applyRawInteractionToDerivedState(current, interaction);
+          } else {
+            current = { ...current, lineCount: current.lineCount + 1 };
+          }
+        }
+        return { state: { ...current, logByteOffset: stats.size }, changed: true };
+      }
+    }
+  } catch (error) {
+    if (isMissingFileError(error)) {
+      if (checkpoint !== undefined && checkpoint.logByteOffset === 0 && checkpoint.lineCount === 0) {
+        return { state: checkpoint, changed: false };
+      }
+      const empty: InteractionDerivedState = { pinnedCardIds: [], thumbsUpCardIds: [], lineCount: 0, logByteOffset: 0 };
+      return { state: empty, changed: true };
+    }
+    throw error;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+  const scanned = await scanInteractionLogFile(privateLogPath, boardFolder);
+  return {
+    state: {
+      pinnedCardIds: scanned.pinnedCardIds,
+      thumbsUpCardIds: [...scanned.thumbsUpCardIds],
+      lineCount: scanned.lineCount,
+      logByteOffset: scanned.logByteOffset,
+    },
+    changed: true,
+  };
+}
+
+function applyRawInteractionToDerivedState(
+  current: InteractionDerivedState,
+  interaction: Record<string, unknown>,
+): InteractionDerivedState {
+  let pinnedCardIds = [...current.pinnedCardIds];
+  const thumbsUpSet = new Set(current.thumbsUpCardIds);
+  const action = interaction.action;
+  const cardId = interaction.cardId;
+  if (typeof cardId === "string" && isValidCardId(cardId)) {
+    if (action === "pin") pinnedCardIds = [cardId, ...pinnedCardIds.filter((id) => id !== cardId)];
+    if (action === "unpin" || action === "thumbs-down" || action === "send-to-end") {
+      pinnedCardIds = pinnedCardIds.filter((id) => id !== cardId);
+    }
+    if (action === "thumbs-up") thumbsUpSet.add(cardId);
+    if (action === "withdraw-thumbs-up" || action === "thumbs-down") thumbsUpSet.delete(cardId);
+  }
+  return {
+    pinnedCardIds,
+    thumbsUpCardIds: [...thumbsUpSet],
+    lineCount: current.lineCount + 1,
   };
 }
 
 async function readInteractionDerivedState(boardFolder: string, appDataFolder?: string): Promise<InteractionDerivedState> {
   if (appDataFolder !== undefined) {
     const stateDir = await ensureAppBoardStateInitialized(boardFolder, appDataFolder);
+    const privateLogPath = path.join(stateDir, INTERACTION_LOG_FILE);
     const text = await readConfinedTextFile(stateDir, [INTERACTION_STATE_FILE], MAX_METADATA_BYTES);
-    const parsed = text === undefined ? undefined : parseInteractionDerivedState(text);
-    if (parsed !== undefined) return parsed;
-    const backupText = await readConfinedTextFile(stateDir, [`${INTERACTION_STATE_FILE}.bak`], MAX_METADATA_BYTES);
-    const recovered = backupText === undefined ? undefined : parseInteractionDerivedState(backupText);
-    if (recovered !== undefined) return recovered;
+    let checkpoint = text === undefined ? undefined : parseInteractionDerivedState(text);
+    if (checkpoint === undefined) {
+      const backupText = await readConfinedTextFile(stateDir, [`${INTERACTION_STATE_FILE}.bak`], MAX_METADATA_BYTES);
+      checkpoint = backupText === undefined ? undefined : parseInteractionDerivedState(backupText);
+    }
+    const { state, changed } = await reconcileInteractionDerivedState(privateLogPath, boardFolder, checkpoint);
+    if (changed) {
+      await writePrivateStateFile(stateDir, INTERACTION_STATE_FILE, JSON.stringify(state, null, 2) + "\n", true);
+    }
+    return state;
   }
-  const logText = await readInteractionLog(boardFolder, appDataFolder);
-  const { pinnedCardIds, thumbsUpCardIds } = findPinnedAndThumbsUpCards(logText, boardFolder);
+  const scanned = await scanInteractionLogFile(await verifyConfinedPath(boardFolder, INTERACTION_LOG_FILE), boardFolder);
   return {
-    pinnedCardIds,
-    thumbsUpCardIds: [...thumbsUpCardIds],
-    lineCount: splitLogLines(logText).length,
+    pinnedCardIds: scanned.pinnedCardIds,
+    thumbsUpCardIds: [...scanned.thumbsUpCardIds],
+    lineCount: scanned.lineCount,
+    logByteOffset: scanned.logByteOffset,
   };
 }
 
@@ -3963,22 +4398,21 @@ async function appendInteractionAndState(
   appDataFolder?: string,
 ): Promise<number> {
   const derived = await readInteractionDerivedState(boardFolder, appDataFolder);
-  const nextDerived = applyInteractionToDerivedState(derived, interaction);
   const line = JSON.stringify(interaction) + "\n";
   if (appDataFolder !== undefined) {
     const stateDir = await ensureAppBoardStateInitialized(boardFolder, appDataFolder);
-    const privatePrefix = (await needsLeadingNewline(stateDir, INTERACTION_LOG_FILE)) ? "\n" : "";
-    await appendConfinedLine(stateDir, INTERACTION_LOG_FILE, privatePrefix + line, 0o600);
+    const endOffset = await appendConfinedLine(stateDir, INTERACTION_LOG_FILE, line, 0o600, { ensureLeadingNewline: true });
+    const nextDerived: InteractionDerivedState = {
+      ...applyInteractionToDerivedState(derived, interaction),
+      logByteOffset: endOffset,
+    };
     await writePrivateStateFile(stateDir, INTERACTION_STATE_FILE, JSON.stringify(nextDerived, null, 2) + "\n", true);
     // Mirror safely into the board folder for agents without ever following symlinks or hardlinks.
-    const mirrorPrefix = (await needsLeadingNewline(boardFolder, INTERACTION_LOG_FILE)) ? "\n" : "";
-    await appendConfinedLine(boardFolder, INTERACTION_LOG_FILE, mirrorPrefix + line, 0o644).catch(() => {});
+    await appendConfinedLine(boardFolder, INTERACTION_LOG_FILE, line, 0o644, { ensureLeadingNewline: true }).catch(() => {});
     return nextDerived.lineCount;
   }
-  const existing = await readInteractionLog(boardFolder);
-  const prefix = existing === "" || existing.endsWith("\n") ? "" : "\n";
-  await appendConfinedLine(boardFolder, INTERACTION_LOG_FILE, prefix + line, 0o644);
-  return splitLogLines(existing).length + 1;
+  await appendConfinedLine(boardFolder, INTERACTION_LOG_FILE, line, 0o644, { ensureLeadingNewline: true });
+  return derived.lineCount + 1;
 }
 
 function sha256Text(text: string): string {
@@ -4029,6 +4463,78 @@ async function isExistingBoardFolder(boardFolder: string): Promise<boolean> {
   return (await readConfinedTextFile(realBoard, [BOARD_FILE], MAX_SMALL_METADATA_BYTES)) !== undefined;
 }
 
+export type { ConfinedDirectoryEntry, ConfinedReadResult };
+
+/**
+ * Reads a confined regular file inside `rootFolder` anchored to a root directory descriptor (opening each
+ * ancestor directory relative to its verified parent with O_DIRECTORY | O_NOFOLLOW) so a concurrent ancestor
+ * swap can never redirect the read outside `rootFolder`. Falls back to Node.js fs only when no system python3 exists.
+ */
+export async function readConfinedFileResult(
+  rootFolder: string,
+  segments: readonly string[],
+  maxBytes: number,
+): Promise<ConfinedReadResult> {
+  if (segments.length === 0 || !segments.every(isSafePathSegment)) return { status: "confinement" };
+  const realRoot = await resolveRealDirectory(rootFolder);
+  if (realRoot === undefined) return { status: "confinement" };
+  const pythonBin = await findTrustedSystemPython();
+  if (pythonBin !== undefined) {
+    const res = await runConfinedFsOp(pythonBin, {
+      op: "read_file",
+      root: realRoot,
+      segments,
+      maxBytes,
+    });
+    if (res.status === "ok" && typeof res.dataBase64 === "string") {
+      return { status: "ok", data: Buffer.from(res.dataBase64, "base64") };
+    }
+    if (res.status === "missing" || res.status === "not_regular" || res.status === "hardlink" || res.status === "too_large" || res.status === "confinement") {
+      return { status: res.status };
+    }
+    throw new Error(res.message ?? `Confined read failed for "${segments.join("/")}".`);
+  }
+  let current = realRoot;
+  for (let index = 0; index < segments.length - 1; index++) {
+    const next = path.join(current, segments[index]!);
+    const stats = await lstat(next).catch(() => undefined);
+    if (stats === undefined) return { status: "missing" };
+    if (stats.isSymbolicLink() || !stats.isDirectory()) return { status: "not_regular" };
+    const resolved = await realpath(next).catch(() => undefined);
+    if (resolved !== next) return { status: "confinement" };
+    current = resolved;
+  }
+  const targetPath = path.join(current, segments.at(-1)!);
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(targetPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const stats = await handle.stat();
+    if (!stats.isFile()) return { status: "not_regular" };
+    if (stats.nlink !== 1) return { status: "hardlink" };
+    if (stats.size > maxBytes) return { status: "too_large" };
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    const chunkSize = Math.min(64 * 1024, Math.max(4096, stats.size + 1));
+    for (;;) {
+      const buffer = Buffer.allocUnsafe(chunkSize);
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      totalBytes += bytesRead;
+      if (totalBytes > maxBytes) return { status: "too_large" };
+      chunks.push(bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead));
+    }
+    return { status: "ok", data: Buffer.concat(chunks, totalBytes) };
+  } catch (error) {
+    if (isMissingFileError(error)) return { status: "missing" };
+    if (hasErrorCode(error, "ELOOP", "EISDIR", "ENOTDIR", "ENXIO", "EAGAIN", "EACCES", "EPERM")) {
+      return { status: "not_regular" };
+    }
+    throw error;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
 /**
  * Safely reads a confined regular file inside `rootFolder` without following symlinks, blocking on FIFOs,
  * crashing on directories, or loading unbounded files into memory. Returns undefined on missing, symlinked,
@@ -4039,44 +4545,8 @@ export async function readConfinedTextFile(
   segments: readonly string[],
   maxBytes: number,
 ): Promise<string | undefined> {
-  if (segments.length === 0 || !segments.every(isSafePathSegment)) return undefined;
-  const realRoot = await resolveRealDirectory(rootFolder);
-  if (realRoot === undefined) return undefined;
-  let current = realRoot;
-  for (let index = 0; index < segments.length - 1; index++) {
-    const next = path.join(current, segments[index]!);
-    const stats = await lstat(next).catch(() => undefined);
-    if (stats === undefined || stats.isSymbolicLink() || !stats.isDirectory()) return undefined;
-    const resolved = await realpath(next).catch(() => undefined);
-    if (resolved !== next) return undefined;
-    current = resolved;
-  }
-  const targetPath = path.join(current, segments.at(-1)!);
-  let handle: Awaited<ReturnType<typeof open>> | undefined;
-  try {
-    handle = await open(targetPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const stats = await handle.stat();
-    if (!stats.isFile() || stats.nlink !== 1 || stats.size > maxBytes) return undefined;
-    const chunks: Buffer[] = [];
-    let totalBytes = 0;
-    const chunkSize = Math.min(64 * 1024, Math.max(4096, stats.size + 1));
-    for (;;) {
-      const buffer = Buffer.allocUnsafe(chunkSize);
-      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
-      if (bytesRead === 0) break;
-      totalBytes += bytesRead;
-      if (totalBytes > maxBytes) return undefined;
-      chunks.push(bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead));
-    }
-    return Buffer.concat(chunks, totalBytes).toString("utf8");
-  } catch (error) {
-    if (isMissingFileError(error) || hasErrorCode(error, "ELOOP", "EISDIR", "ENOTDIR", "ENXIO", "EAGAIN", "EACCES", "EPERM")) {
-      return undefined;
-    }
-    throw error;
-  } finally {
-    await handle?.close().catch(() => {});
-  }
+  const result = await readConfinedFileResult(rootFolder, segments, maxBytes);
+  return result.status === "ok" ? result.data.toString("utf8") : undefined;
 }
 
 /**
@@ -4112,12 +4582,28 @@ export async function makeRealFolder(parentFolder: string, name: string): Promis
 
 /**
  * Ensures each directory segment in `segments` exists as a real directory (never a symlink) strictly inside
- * `realpath(rootFolder)`, verifying every ancestor after creation and returning the resolved directory path.
+ * `realpath(rootFolder)`, anchored to a root directory descriptor so ancestor swaps cannot redirect creation.
  */
 export async function ensureConfinedFolder(rootFolder: string, segments: readonly string[]): Promise<string> {
-  let current = await requireRealDirectory(rootFolder);
+  if (!segments.every(isSafePathSegment)) {
+    throw new NotARealFolder(`"${segments.find((segment) => !isSafePathSegment(segment))}" is not a valid folder name.`);
+  }
+  const realRoot = await requireRealDirectory(rootFolder);
+  const pythonBin = await findTrustedSystemPython();
+  if (pythonBin !== undefined) {
+    const res = await runConfinedFsOp(pythonBin, {
+      op: "ensure_dir",
+      root: realRoot,
+      segments,
+    });
+    if (res.status === "ok" && typeof res.path === "string") return res.path;
+    if (res.status === "not_dir" || res.status === "confinement") {
+      throw new NotARealFolder(`"${path.join(realRoot, ...segments)}" is not a real folder, so it is not used.`);
+    }
+    throw new Error(res.message ?? `Could not create confined folder "${segments.join("/")}".`);
+  }
+  let current = realRoot;
   for (const segment of segments) {
-    if (!isSafePathSegment(segment)) throw new NotARealFolder(`"${segment}" is not a valid folder name.`);
     const next = path.join(current, segment);
     await mkdir(next).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "EEXIST") throw error;
@@ -4135,6 +4621,50 @@ export async function ensureConfinedFolder(rootFolder: string, segments: readonl
   return current;
 }
 
+/** Stats a confined path anchored to a root directory descriptor; returns undefined when missing, symlinked, or outside confinement. */
+export async function statConfinedPath(
+  rootFolder: string,
+  segments: readonly string[],
+): Promise<{ kind: "file" | "dir" | "other"; size: number; nlink: number; stamp: string | null; path: string } | undefined> {
+  if (segments.length === 0 || !segments.every(isSafePathSegment)) return undefined;
+  const realRoot = await resolveRealDirectory(rootFolder);
+  if (realRoot === undefined) return undefined;
+  const pythonBin = await findTrustedSystemPython();
+  if (pythonBin !== undefined) {
+    const res = await runConfinedFsOp(pythonBin, {
+      op: "stat_confined",
+      root: realRoot,
+      segments,
+    });
+    if (
+      res.status === "ok" &&
+      (res.kind === "file" || res.kind === "dir" || res.kind === "other") &&
+      typeof res.size === "number" &&
+      typeof res.nlink === "number" &&
+      typeof res.path === "string"
+    ) {
+      return { kind: res.kind, size: res.size, nlink: res.nlink, stamp: res.stamp ?? null, path: res.path };
+    }
+    return undefined;
+  }
+  let current = realRoot;
+  for (let index = 0; index < segments.length; index++) {
+    const next = path.join(current, segments[index]!);
+    const stats = await lstat(next).catch(() => undefined);
+    if (stats === undefined || stats.isSymbolicLink()) return undefined;
+    if (index < segments.length - 1 && !stats.isDirectory()) return undefined;
+    const resolved = await realpath(next).catch(() => undefined);
+    if (resolved !== next) return undefined;
+    current = resolved;
+    if (index === segments.length - 1) {
+      const kind = stats.isDirectory() ? "dir" : stats.isFile() ? "file" : "other";
+      const stamp = kind === "file" ? `${stats.size} ${stats.mtimeMs} ${stats.ctimeMs} ${stats.ino}` : null;
+      return { kind, size: stats.size, nlink: stats.nlink, stamp, path: current };
+    }
+  }
+  return undefined;
+}
+
 /**
  * Verifies that `relativePath` exists under `rootFolder` with zero symlinks in any path component and
  * resolves strictly inside `realpath(rootFolder)` (and under `expectedPrefixSegments` when given).
@@ -4146,25 +4676,13 @@ export async function verifyConfinedPath(
   expectedPrefixSegments: readonly string[] = [],
 ): Promise<string | undefined> {
   if (!isCleanRelativePathInside(relativePath, expectedPrefixSegments)) return undefined;
-  const realRoot = await resolveRealDirectory(rootFolder);
-  if (realRoot === undefined) return undefined;
-  const segments = relativePath.split("/");
-  let current = realRoot;
-  for (let index = 0; index < segments.length; index++) {
-    const next = path.join(current, segments[index]!);
-    const stats = await lstat(next).catch(() => undefined);
-    if (stats === undefined || stats.isSymbolicLink()) return undefined;
-    if (index < segments.length - 1 && !stats.isDirectory()) return undefined;
-    const resolved = await realpath(next).catch(() => undefined);
-    if (resolved !== next) return undefined;
-    current = resolved;
-  }
-  return current;
+  return (await statConfinedPath(rootFolder, relativePath.split("/")))?.path;
 }
 
 /**
- * Atomically writes `fileName` inside `folderSegments` under `rootFolder`, re-verifying every ancestor
- * folder at write and publish time and opening the temporary file with O_CREAT | O_EXCL | O_NOFOLLOW.
+ * Atomically writes `fileName` inside `folderSegments` under `rootFolder`, anchored to a root directory descriptor
+ * so directory creation, temp-file creation (O_CREAT | O_EXCL | O_NOFOLLOW), publish rename, and error cleanup
+ * all operate relative to verified directory descriptors.
  */
 export async function writeConfinedFile(
   rootFolder: string,
@@ -4174,8 +4692,29 @@ export async function writeConfinedFile(
   mode = 0o644,
 ): Promise<string> {
   if (!isSafePathSegment(fileName)) throw new NotARealFolder(`"${fileName}" is not a valid file name.`);
-  const dir = await ensureConfinedFolder(rootFolder, folderSegments);
+  if (!folderSegments.every(isSafePathSegment)) {
+    throw new NotARealFolder(`"${folderSegments.find((segment) => !isSafePathSegment(segment))}" is not a valid folder name.`);
+  }
+  const realRoot = await requireRealDirectory(rootFolder);
   const tmpName = `${fileName}.${process.pid}.${randomBytes(6).toString("hex")}${APP_TEMPORARY_EXTENSION}`;
+  const pythonBin = await findTrustedSystemPython();
+  if (pythonBin !== undefined) {
+    const res = await runConfinedFsOp(pythonBin, {
+      op: "write_file",
+      root: realRoot,
+      folderSegments,
+      fileName,
+      tmpName,
+      dataBase64: Buffer.from(text, "utf8").toString("base64"),
+      mode,
+    });
+    if (res.status === "ok" && typeof res.path === "string") return res.path;
+    if (res.status === "not_dir" || res.status === "confinement") {
+      throw new NotARealFolder(`"${path.join(realRoot, ...folderSegments, fileName)}" is not a valid confined target: ${res.message ?? res.status}`);
+    }
+    throw new Error(res.message ?? `Could not write confined file "${fileName}".`);
+  }
+  const dir = await ensureConfinedFolder(realRoot, folderSegments);
   const tmpPath = path.join(dir, tmpName);
   const targetPath = path.join(dir, fileName);
   let handle: Awaited<ReturnType<typeof open>> | undefined;
@@ -4186,7 +4725,7 @@ export async function writeConfinedFile(
     await handle.close();
     handle = undefined;
     // Re-verify the whole ancestor chain immediately before publishing.
-    const verifiedDir = await ensureConfinedFolder(rootFolder, folderSegments);
+    const verifiedDir = await ensureConfinedFolder(realRoot, folderSegments);
     if (verifiedDir !== dir) throw new NotARealFolder(`"${dir}" changed before publishing "${fileName}".`);
     const existing = await lstat(targetPath).catch(() => undefined);
     if (existing !== undefined && existing.isDirectory()) {
@@ -4354,7 +4893,7 @@ async function runSandboxedDirFdRemoval(
     const stderr = String(err.stderr ?? "");
     if (err.code === 42 || err.code === 43 || stderr.includes("CONFINEMENT_CHANGED") || stderr.includes("NOT_A_REAL_FOLDER")) {
       throw new NotARealFolder(
-        `"${path.join(realRoot, ...folderSegments)}" is not a real confined folder, so it is not used.`,
+        `"${path.join(realRoot, ...folderSegments)}" is not a real folder, so it is not used.`,
       );
     }
     throw error;
@@ -4445,6 +4984,7 @@ interface ScannedInteractionLog {
   pinnedCardIds: string[];
   thumbsUpCardIds: Set<string>;
   lineCount: number;
+  logByteOffset: number;
   latestFinishedByCard: Map<string, FinishedAnalysisRecord>;
   recentPrompts: ScannedPromptRecord[];
   /** The last answer to each answered question card, by card id. */
@@ -4467,16 +5007,18 @@ async function scanInteractionLogFile(
   const recentPrompts: ScannedPromptRecord[] = [];
   const latestAnswers = new Map<string, ScannedAnswerRecord>();
   let lineCount = 0;
+  let logByteOffset = 0;
   if (filePath === undefined) {
-    return { pinnedCardIds, thumbsUpCardIds, lineCount, latestFinishedByCard, recentPrompts, latestAnswers };
+    return { pinnedCardIds, thumbsUpCardIds, lineCount, logByteOffset, latestFinishedByCard, recentPrompts, latestAnswers };
   }
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
     handle = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const stats = await handle.stat();
     if (!stats.isFile() || stats.nlink !== 1) {
-      return { pinnedCardIds, thumbsUpCardIds, lineCount, latestFinishedByCard, recentPrompts, latestAnswers };
+      return { pinnedCardIds, thumbsUpCardIds, lineCount, logByteOffset, latestFinishedByCard, recentPrompts, latestAnswers };
     }
+    logByteOffset = stats.size;
     const stream = createReadStream("", { fd: handle.fd, autoClose: false, encoding: "utf8" });
     const rl = createInterface({ input: stream, crlfDelay: Infinity });
     for await (const rawLine of rl) {
@@ -4554,7 +5096,7 @@ async function scanInteractionLogFile(
   } finally {
     await handle?.close().catch(() => {});
   }
-  return { pinnedCardIds, thumbsUpCardIds, lineCount, latestFinishedByCard, recentPrompts, latestAnswers };
+  return { pinnedCardIds, thumbsUpCardIds, lineCount, logByteOffset, latestFinishedByCard, recentPrompts, latestAnswers };
 }
 
 /**
@@ -4602,7 +5144,7 @@ async function readPromptTextAtLogLine(filePath: string | undefined, targetLineN
 
 /**
  * Atomically stream-copies a verified single-link regular file into `destDir/destFileName` without loading
- * the file into memory (works for >16 MiB interaction logs).
+ * the file into memory (works for >16 MiB interaction logs), anchored to `destDir`'s descriptor.
  */
 async function copyFileAtomicConfined(
   srcPath: string,
@@ -4610,8 +5152,27 @@ async function copyFileAtomicConfined(
   destFileName: string,
   mode = 0o644,
 ): Promise<void> {
+  if (!isSafePathSegment(destFileName)) throw new NotARealFolder(`"${destFileName}" is not a valid file name.`);
   const realDestDir = await requireRealDirectory(destDir);
-  const tmpPath = path.join(realDestDir, `${destFileName}.${process.pid}.${randomBytes(6).toString("hex")}.app-tmp`);
+  const tmpName = `${destFileName}.${process.pid}.${randomBytes(6).toString("hex")}.app-tmp`;
+  const pythonBin = await findTrustedSystemPython();
+  if (pythonBin !== undefined) {
+    const res = await runConfinedFsOp(pythonBin, {
+      op: "copy_to_confined",
+      srcPath,
+      destRoot: realDestDir,
+      destSegments: [],
+      fileName: destFileName,
+      tmpName,
+      mode,
+    });
+    if (res.status === "ok") return;
+    if (res.status === "not_regular" || res.status === "not_dir" || res.status === "confinement") {
+      throw new NotARealFolder(res.message ?? `"${srcPath}" could not be copied safely to "${destDir}/${destFileName}".`);
+    }
+    throw new Error(res.message ?? `Could not copy "${srcPath}" to "${destDir}/${destFileName}".`);
+  }
+  const tmpPath = path.join(realDestDir, tmpName);
   let srcHandle: Awaited<ReturnType<typeof open>> | undefined;
   let dstHandle: Awaited<ReturnType<typeof open>> | undefined;
   try {
@@ -4641,6 +5202,91 @@ async function copyFileAtomicConfined(
     await unlink(tmpPath).catch(() => {});
     throw error;
   }
+}
+
+/**
+ * Copies a confined regular file inside `srcRoot` (anchored via `dir_fd` chain) to an exclusive new file at `dstPath`.
+ * Returns `"ok"` or a specific confinement/size failure status.
+ */
+export async function copyConfinedFileToPath(
+  srcRoot: string,
+  srcSegments: readonly string[],
+  dstPath: string,
+  maxBytes: number,
+  mode = 0o600,
+): Promise<"ok" | "missing" | "not_regular" | "hardlink" | "too_large" | "confinement"> {
+  if (srcSegments.length === 0 || !srcSegments.every(isSafePathSegment)) return "confinement";
+  const realRoot = await resolveRealDirectory(srcRoot);
+  if (realRoot === undefined) return "confinement";
+  const pythonBin = await findTrustedSystemPython();
+  if (pythonBin !== undefined) {
+    const res = await runConfinedFsOp(pythonBin, {
+      op: "copy_from_confined",
+      srcRoot: realRoot,
+      srcSegments,
+      dstPath,
+      maxBytes,
+      mode,
+    });
+    if (
+      res.status === "ok" ||
+      res.status === "missing" ||
+      res.status === "not_regular" ||
+      res.status === "hardlink" ||
+      res.status === "too_large" ||
+      res.status === "confinement"
+    ) {
+      return res.status;
+    }
+    throw new Error(res.message ?? `Could not copy confined file "${srcSegments.join("/")}".`);
+  }
+  const read = await readConfinedFileResult(realRoot, srcSegments, maxBytes);
+  if (read.status !== "ok") return read.status;
+  let dstHandle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    dstHandle = await open(dstPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, mode);
+    await dstHandle.writeFile(read.data);
+    return "ok";
+  } finally {
+    await dstHandle?.close().catch(() => {});
+  }
+}
+
+/**
+ * Lists direct entries of a confined directory inside `rootFolder` anchored to a verified root directory descriptor.
+ * Returns undefined when the directory is missing, symlinked, or outside confinement.
+ */
+export async function listConfinedDirectoryEntries(
+  rootFolder: string,
+  folderSegments: readonly string[],
+): Promise<ConfinedDirectoryEntry[] | undefined> {
+  if (!folderSegments.every(isSafePathSegment)) return undefined;
+  const realRoot = await resolveRealDirectory(rootFolder);
+  if (realRoot === undefined) return undefined;
+  const pythonBin = await findTrustedSystemPython();
+  if (pythonBin !== undefined) {
+    const res = await runConfinedFsOp(pythonBin, {
+      op: "list_dir_entries",
+      root: realRoot,
+      folderSegments,
+    });
+    if (res.status === "ok" && Array.isArray(res.entries)) return res.entries;
+    if (res.status === "missing" || res.status === "confinement") return undefined;
+    throw new Error(res.message ?? `Could not list confined folder "${folderSegments.join("/")}".`);
+  }
+  const targetDir = folderSegments.length === 0 ? realRoot : await verifyConfinedPath(realRoot, folderSegments.join("/"));
+  if (targetDir === undefined) return undefined;
+  const dirEntries = await readdir(targetDir, { withFileTypes: true }).catch(() => undefined);
+  if (dirEntries === undefined) return undefined;
+  const entries: ConfinedDirectoryEntry[] = [];
+  for (const entry of dirEntries) {
+    const stats = await lstat(path.join(targetDir, entry.name)).catch(() => undefined);
+    if (stats === undefined) continue;
+    const kind = stats.isSymbolicLink() ? "symlink" : stats.isDirectory() ? "dir" : stats.isFile() ? "file" : "other";
+    const stamp = kind === "file" ? `${stats.size} ${stats.mtimeMs} ${stats.ctimeMs} ${stats.ino}` : null;
+    entries.push({ name: entry.name, kind, stamp });
+  }
+  return entries;
 }
 
 async function clearDirectoryNoFollow(dir: string): Promise<void> {
@@ -4675,14 +5321,32 @@ async function clearDirectoryNoFollow(dir: string): Promise<void> {
   }
 }
 
-/** Lists all regular files inside a confined folder (relative to `rootFolder`), skipping any symlinks and verifying confinement at every step. */
+/** Lists all regular files inside a confined folder (relative to `rootFolder`), anchored to directory descriptors so ancestor swaps never escape confinement. */
 export async function listConfinedFiles(
   rootFolder: string,
   folderSegments: readonly string[],
   excludeRootNames: ReadonlySet<string> = new Set(),
 ): Promise<string[]> {
+  if (!folderSegments.every(isSafePathSegment)) {
+    throw new NotARealFolder(`"${folderSegments.find((segment) => !isSafePathSegment(segment))}" is not a valid folder name.`);
+  }
   const realRoot = await requireRealDirectory(rootFolder);
-  const dir = await ensureConfinedFolder(rootFolder, folderSegments);
+  const pythonBin = await findTrustedSystemPython();
+  if (pythonBin !== undefined) {
+    const res = await runConfinedFsOp(pythonBin, {
+      op: "list_files",
+      root: realRoot,
+      folderSegments,
+      excludeRootNames: [...excludeRootNames],
+      ensureDir: true,
+    });
+    if (res.status === "ok" && Array.isArray(res.files)) return res.files;
+    if (res.status === "not_dir" || res.status === "confinement") {
+      throw new NotARealFolder(`"${path.join(realRoot, ...folderSegments)}" is not a real confined folder.`);
+    }
+    throw new Error(res.message ?? `Could not list confined files in "${folderSegments.join("/")}".`);
+  }
+  const dir = await ensureConfinedFolder(realRoot, folderSegments);
   const files: string[] = [];
   async function walk(currentDir: string, isRoot: boolean): Promise<void> {
     if ((await resolveRealDirectory(currentDir)) !== currentDir) {
@@ -4770,14 +5434,92 @@ async function readRunConversionFailureReasons(
   return reasons;
 }
 
+/**
+ * Streams non-empty lines in the 0-based interval `[afterLine, upToLine)` of the board's interaction log
+ * without any whole-file size cap. Missing files yield an empty interval; non-regular files, symlinks,
+ * hardlinks, and read errors throw so callers distinguish I/O failures from an empty interval.
+ */
+async function streamInteractionLogSlice(
+  boardFolder: string,
+  afterLine: number,
+  upToLine: number | undefined,
+  appDataFolder: string | undefined,
+  onLine: (rawLine: string, lineIndex: number) => void,
+): Promise<void> {
+  if (upToLine !== undefined && upToLine <= afterLine) return;
+  let filePath: string;
+  if (appDataFolder !== undefined) {
+    const stateDir = await ensureAppBoardStateInitialized(boardFolder, appDataFolder);
+    filePath = path.join(stateDir, INTERACTION_LOG_FILE);
+  } else {
+    const realBoard = await requireRealDirectory(boardFolder);
+    filePath = path.join(realBoard, INTERACTION_LOG_FILE);
+  }
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const stats = await handle.stat();
+    if (!stats.isFile() || stats.nlink !== 1) {
+      throw new NotARealFolder(`"${filePath}" is not a single-link regular file.`);
+    }
+    const stream = handle.createReadStream({ encoding: "utf8", autoClose: false });
+    const rl = createInterface({ input: stream, crlfDelay: Infinity });
+    let lineIndex = 0;
+    try {
+      for await (const rawLine of rl) {
+        if (rawLine === "") continue;
+        if (upToLine !== undefined && lineIndex >= upToLine) break;
+        if (lineIndex >= afterLine) onLine(rawLine, lineIndex);
+        lineIndex++;
+      }
+    } finally {
+      rl.close();
+      if (!stream.destroyed) {
+        stream.destroy();
+        await new Promise<void>((resolve) => stream.once("close", resolve));
+      }
+    }
+  } catch (error) {
+    if (isMissingFileError(error)) return;
+    throw error;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
 async function readInteractionLog(boardFolder: string, appDataFolder?: string): Promise<string> {
   return (await readAppStateText(boardFolder, INTERACTION_LOG_FILE, MAX_INTERACTION_LOG_BYTES, appDataFolder)) ?? "";
 }
 
-/** Appends one line safely using O_NOFOLLOW + regular-file verification (never following planted symlinks). */
-async function appendConfinedLine(dirPath: string, fileName: string, chunk: string, mode = 0o644): Promise<void> {
+/** Appends one line safely anchored to `dirPath`'s directory descriptor (never following planted symlinks or hardlinks). Returns the resulting file size in bytes. */
+async function appendConfinedLine(
+  dirPath: string,
+  fileName: string,
+  chunk: string,
+  mode = 0o644,
+  options: { ensureLeadingNewline?: boolean } = {},
+): Promise<number> {
+  if (!isSafePathSegment(fileName)) throw new NotARealFolder(`"${fileName}" is not a valid file name.`);
   const realDir = await requireRealDirectory(dirPath);
+  const pythonBin = await findTrustedSystemPython();
+  if (pythonBin !== undefined) {
+    const res = await runConfinedFsOp(pythonBin, {
+      op: "append_file",
+      root: realDir,
+      folderSegments: [],
+      fileName,
+      dataBase64: Buffer.from(chunk, "utf8").toString("base64"),
+      mode,
+      ensureLeadingNewline: options.ensureLeadingNewline === true,
+    });
+    if (res.status === "ok" && typeof res.endOffset === "number") return res.endOffset;
+    if (res.status === "not_regular" || res.status === "confinement") {
+      throw new NotARealFolder(`"${path.join(realDir, fileName)}" is not a single-link regular file inside "${dirPath}".`);
+    }
+    throw new Error(res.message ?? `Could not append to "${fileName}".`);
+  }
   const targetPath = path.join(realDir, fileName);
+  const prefix = options.ensureLeadingNewline && (await needsLeadingNewline(realDir, fileName)) ? "\n" : "";
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
     handle = await open(
@@ -4789,7 +5531,8 @@ async function appendConfinedLine(dirPath: string, fileName: string, chunk: stri
     if (!stats.isFile() || stats.nlink !== 1 || (await resolveRealDirectory(dirPath)) !== realDir) {
       throw new NotARealFolder(`"${targetPath}" is not a single-link regular file inside "${dirPath}".`);
     }
-    await handle.writeFile(chunk, "utf8");
+    await handle.writeFile(prefix + chunk, "utf8");
+    return (await handle.stat()).size;
   } finally {
     await handle?.close().catch(() => {});
   }

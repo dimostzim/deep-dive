@@ -21,30 +21,32 @@ import {
   type TargetedRunReport,
 } from "../shared/api.ts";
 import {
-  archiveDroppedFindings,
   BoardNotFound,
   CARDS_FOLDER,
+  commitAcceptedMemoryVersion,
   countInterestProfileLines,
   countLinesTakenByLastRun,
   clearRejectedRewrite,
+  copyConfinedFileToPath,
   countUserStatements,
   createRunLog,
   ensureConfinedFolder,
+  ensureMemoryStagingFolder,
   INTEREST_PROFILE_FILE,
   isValidCardId,
   JOBS_WORK_FOLDER,
   MEMORY_FILES,
+  readAcceptedMemoryFile,
   readBoardAtRunStart,
   readKnownCardIds,
-  readMemoryFile,
   readPinnedAndThumbsUpCardIds,
   readRejectedReasons,
   readRejectedRewrite,
-  recordMemoryVersion,
   recordRejectedRewrite,
   readFailedAnalysisReasonFromLog,
   readLastFinishedRun,
   readAgentProgramChoice,
+  readConfinedFileResult,
   readConfinedTextFile,
   readShownCardRecords,
   readTargetedOutcomes,
@@ -55,11 +57,11 @@ import {
   removeEndOfRunMessage,
   removeUnreadSources,
   RUN_LOGS_FOLDER,
+  statConfinedPath,
   type BoardAtRunStart,
   type BoardStore,
   type RejectedRewrite,
   type TargetedCardOrderUpdate,
-  verifyConfinedPath,
   watchRunFiles,
   WORK_FOLDER,
   writeCardsBeforeRun,
@@ -74,7 +76,6 @@ import { checkPdfToolsInstalled } from "./pdf-tools.ts";
 import {
   BoardPythonManager,
   PYTHON_VERSION,
-  stopBackgroundScripts,
   type UvSetup,
 } from "./python-environment.ts";
 import {
@@ -145,9 +146,6 @@ export type TargetedRunSpec =
       logLineNumber?: undefined;
     };
 
-/** The targeted runs that may write a file of the board's memory, and the file each writes. */
-const MEMORY_FILE_OF_TARGETED_RUN: Partial<Record<TargetedRunKind, MemoryFileKind>> = { "interest-profile": "interest-profile", "findings-rebuild": "findings" };
-
 /** Longest delay a timer takes; a longer one would fire at once. */
 const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
@@ -209,6 +207,8 @@ interface ActiveTargetedRun {
   overtimeTimer?: NodeJS.Timeout;
   /** For a run of a spec: gives back its hold on the board's Python environment. */
   releaseEnvLease?: () => Promise<void>;
+  /** For interest-profile and findings-rebuild runs: the accepted snapshot and private candidate target. */
+  memoryAtStart?: MemorySnapshot;
 }
 
 interface QueuedSourceIngest {
@@ -649,10 +649,28 @@ export class RunController {
       boardRun.boardAtStart = await readBoardAtRunStart(boardFolder, this.store.appDataFolder);
       boardRun.lastFinishedRun = await readLastFinishedRun(boardFolder, this.store.appDataFolder);
       const lines = boardRun.boardAtStart.interactionLogLines;
-      await this.restoreUnacceptedMemoryChanges(boardId, boardFolder, boardRun);
+      await this.restoreUnacceptedMemoryChanges(boardId, boardFolder);
+      const memoryStagingFolder = await ensureMemoryStagingFolder(boardFolder, this.store.appDataFolder, this.uvSetup.dataFolder);
+      const memoryRunToken = `board-${randomBytes(8).toString("hex")}`;
       boardRun.memoryAtStart = await Promise.all([
-        snapshotMemoryFile(boardFolder, "interest-profile", countInterestProfileLines(boardRun.lastFinishedRun, lines), lines),
-        snapshotMemoryFile(boardFolder, "findings", countLinesTakenByLastRun(boardRun.lastFinishedRun, lines), lines),
+        snapshotMemoryFile(
+          boardFolder,
+          "interest-profile",
+          countInterestProfileLines(boardRun.lastFinishedRun, lines),
+          lines,
+          this.store.appDataFolder,
+          memoryStagingFolder,
+          memoryRunToken,
+        ),
+        snapshotMemoryFile(
+          boardFolder,
+          "findings",
+          countLinesTakenByLastRun(boardRun.lastFinishedRun, lines),
+          lines,
+          this.store.appDataFolder,
+          memoryStagingFolder,
+          memoryRunToken,
+        ),
       ]);
       if (earlierUnreadSentences === undefined) await removeEndOfRunMessage(boardFolder, this.store.appDataFolder);
       await removeUnreadSources(boardFolder, this.store.appDataFolder);
@@ -707,13 +725,22 @@ export class RunController {
         let rejectedProfile: RejectedRewrite | undefined;
         // The choice is read just before the agent program starts; without it, a change of the files is not this run's.
         const choice = report.agentProgramChoice;
-        if (choice !== null) {
+        const isSuccessfulCompletion = failure === undefined && !boardRun.isStopRequested && !this.isClosing;
+        if (choice !== null && isSuccessfulCompletion) {
           for (const snapshot of boardRun.memoryAtStart ?? []) {
             const rejected = await acceptMemoryRewrite(boardFolder, snapshot, { runKind: "board", choice }, this.store.appDataFolder);
             if (snapshot.kind === "interest-profile") rejectedProfile = rejected;
           }
+        } else {
+          await Promise.all((boardRun.memoryAtStart ?? []).map((snapshot) => cleanupMemoryCandidate(snapshot)));
+          if (!this.deletingBoards.has(boardId)) {
+            const ownKinds = (boardRun.memoryAtStart ?? []).map((snapshot) => snapshot.kind);
+            if (ownKinds.length > 0) {
+              await this.store.restoreAcceptedMemoryFiles(boardFolder, () => ownKinds, { recordNotice: false });
+            }
+          }
         }
-        await this.restoreUnacceptedMemoryChanges(boardId, boardFolder, boardRun);
+        await this.restoreUnacceptedMemoryChanges(boardId, boardFolder);
         const unreadSources = await readUnreadSources(boardFolder);
         const ownUnreadSentences = unreadSources.map(({ source, reason }) => makeSentence(`"${source}" could not be read`, reason));
         unreadSentences = [...new Set([...unreadSentences, ...ownUnreadSentences])];
@@ -1029,20 +1056,36 @@ export class RunController {
 
     let runLogRelativePath: string | undefined;
     let beforeSnapshot: TargetedCardsSnapshot = { cardIds: new Set(), targetStamp: undefined };
-    // The file of the board's memory that this run may write, as the run found it.
-    let memoryAtStart: MemorySnapshot | undefined;
     const prepared = (async () => {
       await this.store.syncMirrorsBeforeRun(boardFolder, { skipCardOrderMirror: this.isRunning(boardId) });
       beforeSnapshot = await snapshotCardsBeforeTargetedRun(boardFolder, spec.targetCardId);
-      await this.restoreUnacceptedMemoryChanges(boardId, boardFolder, entry);
+      await this.restoreUnacceptedMemoryChanges(boardId, boardFolder);
       if (spec.kind === "interest-profile") {
-        memoryAtStart = await snapshotMemoryFile(boardFolder, "interest-profile", spec.learnedLines, spec.interactionLogLines);
+        const memoryStagingFolder = await ensureMemoryStagingFolder(boardFolder, this.store.appDataFolder, this.uvSetup.dataFolder);
+        entry.memoryAtStart = await snapshotMemoryFile(
+          boardFolder,
+          "interest-profile",
+          spec.learnedLines,
+          spec.interactionLogLines,
+          this.store.appDataFolder,
+          memoryStagingFolder,
+          `targeted-${runId}`,
+        );
       }
       if (spec.kind === "findings-rebuild") {
         // A rebuild learns from no line of the log; it waits for the user's save in progress, which it would overwrite.
         await this.memorySaves.findings.get(boardId)?.catch(() => {});
         const { interactionLogLines } = await readBoardAtRunStart(boardFolder, this.store.appDataFolder);
-        memoryAtStart = await snapshotMemoryFile(boardFolder, "findings", interactionLogLines, interactionLogLines);
+        const memoryStagingFolder = await ensureMemoryStagingFolder(boardFolder, this.store.appDataFolder, this.uvSetup.dataFolder);
+        entry.memoryAtStart = await snapshotMemoryFile(
+          boardFolder,
+          "findings",
+          interactionLogLines,
+          interactionLogLines,
+          this.store.appDataFolder,
+          memoryStagingFolder,
+          `targeted-${runId}`,
+        );
       }
       return readAgentProgramChoice(boardFolder, this.store.defaultAgentProgramChoice, this.store.appDataFolder);
     })();
@@ -1102,11 +1145,20 @@ export class RunController {
           }
         }
         const choice = report.agentProgramChoice;
+        const isSuccessfulCompletion = failure === undefined && !entry.isStopRequested && !this.isClosing;
+        const memoryAtStart = entry.memoryAtStart;
         const rejectedRewrite =
-          memoryAtStart === undefined || choice === null || (spec.kind !== "interest-profile" && spec.kind !== "findings-rebuild")
+          !isSuccessfulCompletion || memoryAtStart === undefined || choice === null || (spec.kind !== "interest-profile" && spec.kind !== "findings-rebuild")
             ? undefined
             : await acceptMemoryRewrite(boardFolder, memoryAtStart, { runKind: spec.kind, choice }, this.store.appDataFolder);
-        await this.restoreUnacceptedMemoryChanges(boardId, boardFolder, entry);
+        if (!isSuccessfulCompletion && memoryAtStart !== undefined) {
+          await cleanupMemoryCandidate(memoryAtStart);
+          if (!this.deletingBoards.has(boardId)) {
+            const kind = memoryAtStart.kind;
+            await this.store.restoreAcceptedMemoryFiles(boardFolder, () => [kind], { recordNotice: false });
+          }
+        }
+        await this.restoreUnacceptedMemoryChanges(boardId, boardFolder);
         if (spec.kind === "start-up-questions") {
           if (failure !== undefined && !entry.isStopRequested && !this.isClosing && !this.deletingBoards.has(boardId)) {
             console.warn(`Start-up questions run on board "${boardId}" failed: ${failure}`);
@@ -1346,12 +1398,9 @@ export class RunController {
     cardIds: string[],
   ): Promise<void> {
     clearTimeout(entry.overtimeTimer);
-    const startedAt = new Date(entry.startedAt);
-    for (const folder of [spec.runFolder, `${TARGETED_RUNS_WORK_FOLDER}/${entry.report.id}`]) {
-      await stopBackgroundScripts(boardFolder, folder, startedAt).catch((error: unknown) =>
-        console.error(`Stopping the scripts left by the run of spec "${spec.specId}" on board "${boardId}" failed:`, error),
-      );
-    }
+    await this.python.stopBackgroundRun(boardFolder, entry.report.id).catch((error: unknown) =>
+      console.error(`Stopping the scripts left by the run of spec "${spec.specId}" on board "${boardId}" failed:`, error),
+    );
     await entry.releaseEnvLease?.();
     if (this.deletingBoards.has(boardId)) return;
     const outcome = entry.isStopRequested || this.isClosing ? "stopped" : failure !== undefined ? "failed" : "done";
@@ -1620,19 +1669,13 @@ export class RunController {
 
   /**
    * Writes back the version that the app accepted last of the interest profile and of the findings note, where the
-   * file was changed without the app accepting the change; called as every run starts and ends. The drawer says so
-   * until a version of the file is accepted, and the end-of-run message does not. A file is left to a run other than `run` that may write it and is going: a board run (both files),
-   * an interest profile update (the interest profile) or a rebuild of the findings note. That run's end accepts or discards the change.
+   * file in the board folder was changed without the app accepting the change; called as every run starts and ends.
+   * Authorized memory writers write to run-specific private candidate files instead of the board folder, so any
+   * direct edit to the board-folder copies is always unaccepted and reverted immediately.
    */
-  private async restoreUnacceptedMemoryChanges(boardId: string, boardFolder: string, run: BoardRun | ActiveTargetedRun): Promise<void> {
+  private async restoreUnacceptedMemoryChanges(boardId: string, boardFolder: string): Promise<void> {
     if (this.deletingBoards.has(boardId)) return;
-    const isWriterGoing = (kind: MemoryFileKind) => {
-      const boardRun = this.runs.get(boardId);
-      if (boardRun !== undefined && boardRun !== run) return true;
-      const targetedRuns = [...(this.targetedRuns.get(boardId)?.values() ?? [])];
-      return targetedRuns.some((entry) => entry !== run && MEMORY_FILE_OF_TARGETED_RUN[entry.spec.kind] === kind);
-    };
-    const restored = await this.store.restoreAcceptedMemoryFiles(boardFolder, () => MEMORY_FILE_KINDS.filter((kind) => !isWriterGoing(kind)));
+    const restored = await this.store.restoreAcceptedMemoryFiles(boardFolder, () => [...MEMORY_FILE_KINDS]);
     for (const kind of restored) {
       console.warn(`Board folder "${boardFolder}": the ${MEMORY_FILE_NAMES[kind]} was changed without the app accepting it; the last accepted version was written back.`);
     }
@@ -1811,6 +1854,7 @@ export class RunController {
         ...[...this.exportSyntheses.values()].map((synthesis) => synthesis.stop()),
       ]);
       // Close every provider pool after all runs/targeted/exports/syntheses have settled so no warm spare can survive or respawn.
+      await this.python.stopAllBackgroundRuns().catch(() => {});
       await Promise.allSettled(this.agentPrograms.map((agentProgram) => agentProgram.close?.()));
     })();
     return this.stoppingAll;
@@ -1886,7 +1930,7 @@ export class RunController {
       const synthesisParent = path.join(this.uvSetup.dataFolder, "export-synthesis");
       await mkdir(synthesisParent, { recursive: true, mode: 0o700 });
       const realSynthesisParent = await realpath(synthesisParent);
-      ephemeralFolder = await createEphemeralSynthesisWorkspace(boardFolder, realSynthesisParent, pinnedCardIds);
+      ephemeralFolder = await createEphemeralSynthesisWorkspace(boardFolder, realSynthesisParent, pinnedCardIds, this.store.appDataFolder);
       const runLogFile = await createExportSynthesisLog(ephemeralFolder);
       if (isStopped || this.isClosing) return { ok: false, reason: "Export narrative synthesis was cancelled." };
 
@@ -2037,6 +2081,13 @@ export class RunController {
         ? { isAskedByUser: boardRun.isFindingsRebuildAsked, cards: await readPinnedAndThumbsUpCardIds(boardFolder, this.store.appDataFolder) }
         : undefined;
     if (boardRun.isStopRequested || this.isClosing) return undefined;
+    const memoryCandidatePaths: Partial<Record<MemoryFileKind, string>> = {};
+    const extraWritableFolderSet = new Set<string>();
+    for (const snapshot of boardRun.memoryAtStart ?? []) {
+      memoryCandidatePaths[snapshot.kind] = snapshot.candidatePath;
+      extraWritableFolderSet.add(snapshot.candidateFolder);
+    }
+    const extraWritableFolders = [...extraWritableFolderSet];
     const instruction = createRunInstruction(
       name,
       model,
@@ -2052,6 +2103,7 @@ export class RunController {
       boardRun.synthesisOnly,
       await readRejectedReasons(boardFolder, this.store.appDataFolder),
       findingsRebuild,
+      memoryCandidatePaths,
     );
     const { packageCacheFolder, pythonsFolder } = this;
     return agentProgram.startRun(
@@ -2066,6 +2118,8 @@ export class RunController {
         uvPath: uv,
         interactionLogLines: boardRun.boardAtStart!.interactionLogLines,
         activeTargetedCardIds,
+        ...(extraWritableFolders.length > 0 ? { extraWritableFolders } : {}),
+        ...(Object.keys(memoryCandidatePaths).length > 0 ? { memoryCandidatePaths } : {}),
       },
       reportProgress,
     );
@@ -2115,6 +2169,8 @@ export class RunController {
       // Held for the whole run, so that no other run clears the environment or changes a version its scripts use.
       entry.releaseEnvLease = await this.python.prepareForAnalysis(boardFolder, [], entry.stopping.signal);
       if (entry.isStopRequested) return undefined;
+      await this.python.registerBackgroundRun(boardFolder, entry.report.id);
+      if (entry.isStopRequested) return undefined;
     }
     const outputManifestPath = `${TARGETED_RUNS_WORK_FOLDER}/${entry.report.id}/${TARGETED_RUN_OUTPUT_FILE}`;
     const verifiedUserCardIds = await readUserCardIds(boardFolder, this.store.appDataFolder);
@@ -2127,11 +2183,13 @@ export class RunController {
         entry.spec.learnedLines,
         entry.spec.interactionLogLines,
         (await readRejectedRewrite(boardFolder, "interest-profile", this.store.appDataFolder))?.reason,
+        entry.memoryAtStart?.candidatePath,
       );
     } else if (entry.spec.kind === "findings-rebuild") {
       instruction = createFindingsRebuildInstruction(
         await readPinnedAndThumbsUpCardIds(boardFolder, this.store.appDataFolder),
         (await readRejectedRewrite(boardFolder, "findings", this.store.appDataFolder))?.reason,
+        entry.memoryAtStart?.candidatePath,
       );
     } else {
       const instructionOptions: TargetedRunInstructionOptions =
@@ -2194,6 +2252,10 @@ export class RunController {
         verifiedUserCardIds,
       );
     }
+    const memoryCandidatePaths =
+      entry.memoryAtStart === undefined ? undefined : { [entry.memoryAtStart.kind]: entry.memoryAtStart.candidatePath };
+    const extraWritableFolders =
+      entry.memoryAtStart === undefined ? undefined : [entry.memoryAtStart.candidateFolder];
     return agentProgram.startRun(
       {
         boardFolder,
@@ -2205,6 +2267,8 @@ export class RunController {
         pythonsFolder: this.pythonsFolder,
         uvPath: uv,
         ...(entry.spec.kind === "interest-profile" ? { interactionLogLines: entry.spec.interactionLogLines } : {}),
+        ...(extraWritableFolders === undefined ? {} : { extraWritableFolders }),
+        ...(memoryCandidatePaths === undefined ? {} : { memoryCandidatePaths }),
       },
       reportProgress,
     );
@@ -2251,18 +2315,50 @@ function findModelChoiceProblem({ agentProgram, model, effort }: AgentProgramCho
   return undefined;
 }
 
-/** The interest profile or the findings note as a run found it, with the lines of the log the run learns from for it. */
+/** Maximum size accepted for a run-specific staged memory candidate file (matches MAX_CARD_RECORD_BYTES). */
+const MAX_MEMORY_CANDIDATE_BYTES = 4 * 1024 * 1024;
+
+/** The interest profile or the findings note as a run found it, with its isolated candidate file and log range. */
 interface MemorySnapshot {
   kind: MemoryFileKind;
-  /** Undefined when the file was missing. */
+  /** Undefined when no accepted version existed yet. */
   text: string | undefined;
+  /** App-private staging directory outside the board folder for this run's candidate file. */
+  candidateFolder: string;
+  /** Run-specific filename inside `candidateFolder`. */
+  candidateFileName: string;
+  /** Absolute path to the candidate file inside `candidateFolder`. */
+  candidatePath: string;
   /** The run learns from the lines of the log after the first `afterLine`, up to line `upToLine`. */
   afterLine: number;
   upToLine: number;
 }
 
-async function snapshotMemoryFile(boardFolder: string, kind: MemoryFileKind, afterLine: number, upToLine: number): Promise<MemorySnapshot> {
-  return { kind, text: await readMemoryFile(boardFolder, kind), afterLine, upToLine };
+async function snapshotMemoryFile(
+  boardFolder: string,
+  kind: MemoryFileKind,
+  afterLine: number,
+  upToLine: number,
+  appDataFolder: string | undefined,
+  candidateFolder: string,
+  runToken: string,
+): Promise<MemorySnapshot> {
+  const text = await readAcceptedMemoryFile(boardFolder, kind, appDataFolder);
+  const candidateFileName = `${runToken}-${kind}.md`;
+  await removeConfinedTree(candidateFolder, [candidateFileName]).catch(() => {});
+  return {
+    kind,
+    text,
+    candidateFolder,
+    candidateFileName,
+    candidatePath: path.join(candidateFolder, candidateFileName),
+    afterLine,
+    upToLine,
+  };
+}
+
+async function cleanupMemoryCandidate(snapshot: MemorySnapshot): Promise<void> {
+  await removeConfinedTree(snapshot.candidateFolder, [snapshot.candidateFileName]).catch(() => {});
 }
 
 /** Rewrites not accepted in a row over the same lines of the log after which the learned position moves on, so that a rewrite the agent program keeps getting wrong does not hold the memory back or cost a run on every prompt. */
@@ -2275,11 +2371,11 @@ interface MemoryWriter {
 }
 
 /**
- * Checks the run's rewrite of the file against the file as the run found it, and is the one place where a run's
- * rewrite is accepted; an accepted rewrite is kept as a version, and the findings it drops go to the findings
- * archive. A rewrite that breaks a rule is not accepted: the
- * file as the run found it is written back, and the reason is recorded for the next run and the user. Returns that
- * record, or undefined when the run left the file as it was or its rewrite is accepted.
+ * Checks the run's isolated candidate rewrite against the accepted snapshot as the run found it, and is the one place
+ * where a run's rewrite is accepted; an accepted rewrite is kept as a version, archived (for findings), and published
+ * to the board folder. A rewrite that breaks a rule is not accepted: the accepted text is preserved, and the reason is
+ * recorded for the next run and the user. Returns that record, or undefined when the run wrote no candidate, left the
+ * text unchanged, or its rewrite is accepted.
  */
 async function acceptMemoryRewrite(
   boardFolder: string,
@@ -2287,29 +2383,33 @@ async function acceptMemoryRewrite(
   writer: MemoryWriter,
   appDataFolder: string | undefined,
 ): Promise<RejectedRewrite | undefined> {
-  const newText = await readMemoryFile(boardFolder, snapshot.kind);
-  if (newText === snapshot.text) return undefined;
   try {
-    validateMemoryRewrite({
-      kind: snapshot.kind,
-      previousText: snapshot.text ?? "",
-      newText,
-      userStatements: await countUserStatements(boardFolder, snapshot.kind, snapshot.afterLine, snapshot.upToLine, appDataFolder),
-      knownCardIds: await readKnownCardIds(boardFolder, appDataFolder),
-      pinnedCardIds: new Set((await readPinnedAndThumbsUpCardIds(boardFolder, appDataFolder)).pinnedCardIds),
-    });
-    const { runKind, choice } = writer;
-    const { afterLine, upToLine } = snapshot;
-    const cause: MemoryVersionCause = { by: "run", runKind, agentProgram: choice.agentProgram, model: choice.model, afterLine, upToLine };
-    await recordMemoryVersion(boardFolder, snapshot.kind, snapshot.text ?? "", newText!, cause, appDataFolder);
-    if (snapshot.kind === "findings") await archiveDroppedFindings(boardFolder, snapshot.text ?? "", newText!, appDataFolder);
-    await clearRejectedRewrite(boardFolder, snapshot.kind, appDataFolder);
-    return undefined;
-  } catch (error) {
-    if (!(error instanceof MemoryRewriteRejected)) throw error;
-    await writeConfinedFile(boardFolder, [], MEMORY_FILES[snapshot.kind], snapshot.text ?? "");
-    console.warn(`Board folder "${boardFolder}": the run's rewrite of the ${MEMORY_FILE_NAMES[snapshot.kind]} was not accepted: ${error.message}`);
-    return recordRejectedRewrite(boardFolder, snapshot.kind, error.message, snapshot.afterLine, appDataFolder);
+    const newText = await readConfinedTextFile(snapshot.candidateFolder, [snapshot.candidateFileName], MAX_MEMORY_CANDIDATE_BYTES);
+    if (newText === undefined || newText === (snapshot.text ?? "")) return undefined;
+    try {
+      validateMemoryRewrite({
+        kind: snapshot.kind,
+        previousText: snapshot.text ?? "",
+        newText,
+        userStatements: await countUserStatements(boardFolder, snapshot.kind, snapshot.afterLine, snapshot.upToLine, appDataFolder),
+        knownCardIds: await readKnownCardIds(boardFolder, appDataFolder),
+        pinnedCardIds: new Set((await readPinnedAndThumbsUpCardIds(boardFolder, appDataFolder)).pinnedCardIds),
+      });
+      const { runKind, choice } = writer;
+      const { afterLine, upToLine } = snapshot;
+      const cause: MemoryVersionCause = { by: "run", runKind, agentProgram: choice.agentProgram, model: choice.model, afterLine, upToLine };
+      await commitAcceptedMemoryVersion(boardFolder, snapshot.kind, snapshot.text ?? "", newText, cause, appDataFolder);
+      await writeConfinedFile(boardFolder, [], MEMORY_FILES[snapshot.kind], newText);
+      await clearRejectedRewrite(boardFolder, snapshot.kind, appDataFolder);
+      return undefined;
+    } catch (error) {
+      if (!(error instanceof MemoryRewriteRejected)) throw error;
+      await writeConfinedFile(boardFolder, [], MEMORY_FILES[snapshot.kind], snapshot.text ?? "");
+      console.warn(`Board folder "${boardFolder}": the run's rewrite of the ${MEMORY_FILE_NAMES[snapshot.kind]} was not accepted: ${error.message}`);
+      return recordRejectedRewrite(boardFolder, snapshot.kind, error.message, snapshot.afterLine, appDataFolder);
+    }
+  } finally {
+    await cleanupMemoryCandidate(snapshot);
   }
 }
 
@@ -2363,14 +2463,11 @@ async function readCardStamp(boardFolder: string, cardId: string): Promise<strin
 
 async function isCardPresentOnDisk(boardFolder: string, cardId: string): Promise<boolean> {
   if (!isValidCardId(cardId)) return false;
-  const htmlPath = await verifyConfinedPath(boardFolder, `${CARDS_FOLDER}/${cardId}.html`, [CARDS_FOLDER]);
-  const jsonPath = await verifyConfinedPath(boardFolder, `${CARDS_FOLDER}/${cardId}.json`, [CARDS_FOLDER]);
-  if (htmlPath === undefined || jsonPath === undefined) return false;
   const [htmlStat, jsonStat] = await Promise.all([
-    stat(htmlPath).catch(() => undefined),
-    stat(jsonPath).catch(() => undefined),
+    statConfinedPath(boardFolder, [CARDS_FOLDER, `${cardId}.html`]),
+    statConfinedPath(boardFolder, [CARDS_FOLDER, `${cardId}.json`]),
   ]);
-  return Boolean(htmlStat?.isFile() && jsonStat?.isFile());
+  return htmlStat?.kind === "file" && jsonStat?.kind === "file";
 }
 
 async function snapshotCardsBeforeTargetedRun(
@@ -2385,15 +2482,21 @@ async function snapshotCardsBeforeTargetedRun(
   return { cardIds, targetStamp };
 }
 
+function splitConfinedRelativePath(relativePath: string, expectedPrefixSegments: readonly string[]): string[] | undefined {
+  if (relativePath === "" || relativePath.startsWith("/") || relativePath.includes("\\")) return undefined;
+  const segments = relativePath.split("/");
+  if (segments.length <= expectedPrefixSegments.length) return undefined;
+  if (!expectedPrefixSegments.every((prefix, index) => segments[index] === prefix)) return undefined;
+  return segments;
+}
+
 async function readTargetedOutputManifest(boardFolder: string, manifestRelativePath: string): Promise<string[] | undefined> {
-  const verified = await verifyConfinedPath(boardFolder, manifestRelativePath, [WORK_FOLDER, "targeted-runs"]);
-  if (verified === undefined) return undefined;
-  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  const segments = splitConfinedRelativePath(manifestRelativePath, [WORK_FOLDER, "targeted-runs"]);
+  if (segments === undefined) return undefined;
+  const text = await readConfinedTextFile(boardFolder, segments, MAX_TARGETED_MANIFEST_BYTES);
+  if (text === undefined) return undefined;
   try {
-    handle = await open(verified, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const info = await handle.stat();
-    if (!info.isFile() || info.nlink !== 1 || info.size > MAX_TARGETED_MANIFEST_BYTES) return undefined;
-    const parsed = JSON.parse(await handle.readFile("utf8")) as unknown;
+    const parsed = JSON.parse(text) as unknown;
     if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === "string")) return undefined;
     const unique: string[] = [];
     for (const cardId of parsed) {
@@ -2403,8 +2506,6 @@ async function readTargetedOutputManifest(boardFolder: string, manifestRelativeP
     return unique;
   } catch {
     return undefined;
-  } finally {
-    await handle?.close().catch(() => {});
   }
 }
 
@@ -2422,14 +2523,12 @@ async function readTargetedUnreadSource(
   boardFolder: string,
   unreadRelativePath: string,
 ): Promise<{ source: string; reason: string } | undefined> {
-  const verified = await verifyConfinedPath(boardFolder, unreadRelativePath, [WORK_FOLDER, "targeted-runs"]);
-  if (verified === undefined) return undefined;
-  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  const segments = splitConfinedRelativePath(unreadRelativePath, [WORK_FOLDER, "targeted-runs"]);
+  if (segments === undefined) return undefined;
+  const text = await readConfinedTextFile(boardFolder, segments, MAX_TARGETED_MANIFEST_BYTES);
+  if (text === undefined) return undefined;
   try {
-    handle = await open(verified, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const info = await handle.stat();
-    if (!info.isFile() || info.nlink !== 1 || info.size > MAX_TARGETED_MANIFEST_BYTES) return undefined;
-    const parsed = JSON.parse(await handle.readFile("utf8")) as unknown;
+    const parsed = JSON.parse(text) as unknown;
     if (
       typeof parsed !== "object" ||
       parsed === null ||
@@ -2444,8 +2543,6 @@ async function readTargetedUnreadSource(
     return source === "" ? undefined : { source, reason };
   } catch {
     return undefined;
-  } finally {
-    await handle?.close().catch(() => {});
   }
 }
 
@@ -2492,6 +2589,7 @@ async function createEphemeralSynthesisWorkspace(
   boardFolder: string,
   workFolder: string,
   pinnedCardIds: readonly string[],
+  appDataFolder?: string,
 ): Promise<string> {
   let ephemeralFolder: string | undefined;
   for (let attempt = 0; ; attempt++) {
@@ -2534,16 +2632,10 @@ async function createEphemeralSynthesisWorkspace(
       );
     }
     // The findings note stays out: the instruction carries only the findings whose cards the user pinned.
-    const realBoard = await realpath(boardFolder);
-    const profileStats = await lstat(path.join(realBoard, INTEREST_PROFILE_FILE)).catch((error: unknown) => {
-      if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
-      throw error;
-    });
-    if (profileStats !== undefined) {
-      if (profileStats.isSymbolicLink() || !profileStats.isFile()) {
-        throw new ExportSynthesisSecurityError(`Refused to copy ${INTEREST_PROFILE_FILE}: expected a regular file.`);
-      }
-      await copyConfinedFileForSynthesis(boardFolder, INTEREST_PROFILE_FILE, [], path.join(ephemeralFolder, INTEREST_PROFILE_FILE));
+    // Copy the authoritative accepted interest profile (never the editable board draft) into the synthesis workspace.
+    const acceptedProfile = await readAcceptedMemoryFile(boardFolder, "interest-profile", appDataFolder);
+    if (acceptedProfile !== "") {
+      await writeConfinedFile(ephemeralFolder, [], INTEREST_PROFILE_FILE, acceptedProfile, 0o600);
     }
     return ephemeralFolder;
   } catch (error) {
@@ -2558,25 +2650,16 @@ async function copyConfinedFileForSynthesis(
   expectedPrefixSegments: readonly string[],
   destinationPath: string,
 ): Promise<void> {
-  const verified = await verifyConfinedPath(boardFolder, relativePath, expectedPrefixSegments);
-  if (verified === undefined) {
+  const segments = splitConfinedRelativePath(relativePath, expectedPrefixSegments);
+  if (segments === undefined) {
     throw new ExportSynthesisSecurityError(`Refused to copy "${relativePath}" into synthesis workspace: missing or symlinked.`);
   }
-  let srcHandle: Awaited<ReturnType<typeof open>> | undefined;
-  let dstHandle: Awaited<ReturnType<typeof open>> | undefined;
-  try {
-    srcHandle = await open(verified, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const stats = await srcHandle.stat();
-    if (!stats.isFile() || stats.nlink !== 1 || stats.size > 32 * 1024 * 1024) {
-      throw new ExportSynthesisSecurityError(`Refused to copy "${relativePath}" into synthesis workspace: not a bounded regular file.`);
-    }
-    dstHandle = await open(destinationPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-    const data = await srcHandle.readFile();
-    await dstHandle.writeFile(data);
-  } finally {
-    await srcHandle?.close().catch(() => {});
-    await dstHandle?.close().catch(() => {});
+  const status = await copyConfinedFileToPath(boardFolder, segments, destinationPath, 32 * 1024 * 1024, 0o600);
+  if (status === "ok") return;
+  if (status === "missing" || status === "confinement") {
+    throw new ExportSynthesisSecurityError(`Refused to copy "${relativePath}" into synthesis workspace: missing or symlinked.`);
   }
+  throw new ExportSynthesisSecurityError(`Refused to copy "${relativePath}" into synthesis workspace: not a bounded regular file.`);
 }
 
 async function removeEphemeralSynthesisWorkspace(ephemeralFolder: string): Promise<void> {
@@ -2616,38 +2699,19 @@ async function createExportSynthesisLog(boardFolder: string): Promise<string> {
 }
 
 async function readConfinedExportReport(boardFolder: string): Promise<ExportSynthesisResult> {
-  const realBoardFolder = await realpath(boardFolder);
-  const rawPath = path.join(realBoardFolder, WORK_FOLDER, EXPORT_REPORT_FILE);
-  const rawStats = await lstat(rawPath).catch((error: unknown) => {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
-    throw error;
-  });
-  if (rawStats === undefined) {
+  const result = await readConfinedFileResult(boardFolder, [WORK_FOLDER, EXPORT_REPORT_FILE], MAX_EXPORT_REPORT_BYTES);
+  if (result.status === "missing") {
     return { ok: false, reason: `The active agent program finished without writing ${EXPORT_REPORT_WORK_PATH}.` };
   }
-  if (rawStats.isSymbolicLink() || !rawStats.isFile()) {
+  if (result.status === "too_large") {
+    return { ok: false, reason: `${EXPORT_REPORT_WORK_PATH} exceeded the 2 MiB size limit.` };
+  }
+  if (result.status !== "ok") {
     throw new ExportSynthesisSecurityError(`Refused to read ${EXPORT_REPORT_WORK_PATH}: it must be a regular file inside the board folder.`);
   }
-  const verifiedPath = await verifyConfinedPath(boardFolder, EXPORT_REPORT_WORK_PATH, [WORK_FOLDER]);
-  if (verifiedPath === undefined) {
-    throw new ExportSynthesisSecurityError(`Refused to read ${EXPORT_REPORT_WORK_PATH}: path escapes the board folder.`);
+  const text = result.data.toString("utf8").replace(/\r\n?/g, "\n").trim();
+  if (text === "") {
+    return { ok: false, reason: `The active agent program wrote an empty ${EXPORT_REPORT_WORK_PATH}.` };
   }
-  let handle: Awaited<ReturnType<typeof open>> | undefined;
-  try {
-    handle = await open(verifiedPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const stats = await handle.stat();
-    if (!stats.isFile() || stats.nlink !== 1) {
-      throw new ExportSynthesisSecurityError(`Refused to read ${EXPORT_REPORT_WORK_PATH}: not a regular file.`);
-    }
-    if (stats.size > MAX_EXPORT_REPORT_BYTES) {
-      return { ok: false, reason: `${EXPORT_REPORT_WORK_PATH} exceeded the 2 MiB size limit.` };
-    }
-    const text = (await handle.readFile("utf8")).replace(/\r\n?/g, "\n").trim();
-    if (text === "") {
-      return { ok: false, reason: `The active agent program wrote an empty ${EXPORT_REPORT_WORK_PATH}.` };
-    }
-    return { ok: true, markdown: text };
-  } finally {
-    await handle?.close().catch(() => {});
-  }
+  return { ok: true, markdown: text };
 }

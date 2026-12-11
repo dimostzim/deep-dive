@@ -1,6 +1,7 @@
 // The one interface behind which every agent program is driven.
 
 import type { ProviderLimitsReport } from "../shared/api.ts";
+import type { MemoryFileKind } from "../shared/board-memory.ts";
 
 export interface AgentModel {
   name: string;
@@ -35,6 +36,10 @@ export interface RunRequest {
   interactionLogLines?: number;
   /** Card ids currently being handled by parallel targeted runs when this general run started; the general run must leave them untouched. */
   activeTargetedCardIds?: string[];
+  /** Extra app-private folders (outside the board folder) that ONLY this run's OS sandbox may write to (e.g. memory staging). */
+  extraWritableFolders?: string[];
+  /** Run-specific candidate file paths (inside `extraWritableFolders`) where an authorized memory writer submits rewrites. */
+  memoryCandidatePaths?: Partial<Record<MemoryFileKind, string>>;
 }
 
 export interface AgentRun {

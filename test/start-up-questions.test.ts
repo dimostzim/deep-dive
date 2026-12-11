@@ -337,8 +337,25 @@ with sync_playwright() as p:
     questions.nth(1).locator(".start-up-question-answered").wait_for()
     accept = panel.locator(".start-up-questions-accept")
     assert accept.inner_text().strip() == "Accept the 2 recommended answers"
+    batch_requests = []
+    controls_disabled_during_batch = []
+
+    def observe_batch(route):
+        batch_requests.append(route.request.url)
+        # While the batch request is in flight, individual answer buttons and inputs must be disabled.
+        disabled_states = [
+            questions.nth(0).locator(".question-option").first.is_disabled(),
+            questions.nth(2).locator(".question-typed input").is_disabled(),
+            accept.is_disabled(),
+        ]
+        controls_disabled_during_batch.extend(disabled_states)
+        route.continue_()
+
+    page.route("**/start-up-questions/accept-recommended", observe_batch)
     accept.click()
     accept.wait_for(state="detached")
+    assert len(batch_requests) == 1, batch_requests
+    assert controls_disabled_during_batch == [True, True, True], controls_disabled_during_batch
     answered = [questions.nth(i).locator(".start-up-question-answered strong").inner_text() for i in range(3)]
     assert answered == ["Lag phase", "Log scale, with a linear inset", "Recreate the figures"], answered
     assert errors == [], errors
@@ -351,6 +368,45 @@ with sync_playwright() as p:
       ["start-up-question-1", "Lag phase"],
       ["start-up-question-3", "Recreate the figures"],
     ]);
+  });
+
+  test("accepting recommended answers runs atomically under the answer queue and never overwrites an explicit answer", async () => {
+    const created = await createBoard("Concurrent accept", ["paper.pdf", "growth.csv"]);
+    await waitForQuestions(created.id);
+
+    // 1. Explicit answer submitted before accept-recommended must be skipped by the batch.
+    await answer(created.id, "start-up-question-2", "Linear scale");
+    const afterBatch = await request<BoardReport>(
+      `api/boards/${encodeURIComponent(created.id)}/start-up-questions/accept-recommended`,
+      {},
+    );
+    assert.deepEqual(
+      afterBatch.startUpQuestions?.map((q) => q.answer),
+      ["Lag phase", "Linear scale", "Recreate the figures"],
+    );
+    const logAfterFirst = (await readJsonLines(created.id)).map((line) => [line.cardId, line.answer]);
+    assert.deepEqual(logAfterFirst, [
+      ["start-up-question-2", "Linear scale"],
+      ["start-up-question-1", "Lag phase"],
+      ["start-up-question-3", "Recreate the figures"],
+    ]);
+
+    // 2. Racing an explicit answer concurrently with accept-recommended on a fresh board must always keep the explicit answer.
+    const second = await createBoard("Concurrent race", ["paper.pdf", "growth.csv"]);
+    await waitForQuestions(second.id);
+    await Promise.all([
+      request<BoardReport>(`api/boards/${encodeURIComponent(second.id)}/start-up-questions/accept-recommended`, {}),
+      answer(second.id, "start-up-question-3", "New comparisons"),
+    ]);
+    const finalBoard = await request<BoardReport>(`api/boards/${encodeURIComponent(second.id)}`);
+    assert.deepEqual(
+      finalBoard.startUpQuestions?.map((q) => q.answer),
+      ["Lag phase", "Log scale", "New comparisons"],
+    );
+    // Calling accept-recommended again when all questions are answered appends nothing.
+    const linesBeforeRepeat = (await readJsonLines(second.id)).length;
+    await request<BoardReport>(`api/boards/${encodeURIComponent(second.id)}/start-up-questions/accept-recommended`, {});
+    assert.equal((await readJsonLines(second.id)).length, linesBeforeRepeat);
   });
 });
 

@@ -6,10 +6,10 @@
 // and keep the packages that uv downloads in the package cache folder, shared by all boards. The Python
 // itself comes from a folder of the app that no run can write, into which the app installs it with uv.
 
-import { execFile, execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { constants, existsSync, realpathSync, statSync } from "node:fs";
-import { access, chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { access, chmod, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -22,7 +22,17 @@ import {
   type ProcessTreeSnapshot,
 } from "../agent-programs/agent-process.ts";
 import { readCardRecordFields } from "../shared/card-record.ts";
-import { ensureConfinedFolder, listConfinedFiles, makeRealFolder, readConfinedTextFile, verifyConfinedPath, writeConfinedFile } from "./board-store.ts";
+import {
+  ensureConfinedFolder,
+  listConfinedDirectoryEntries,
+  listConfinedFiles,
+  makeRealFolder,
+  readConfinedFileResult,
+  readConfinedTextFile,
+  removeConfinedTree,
+  verifyConfinedPath,
+  writeConfinedFile,
+} from "./board-store.ts";
 import { createFigureStylePythonModule, FIGURE_STYLE_LIB_FOLDER, FIGURE_STYLE_MODULE } from "./figure-style.ts";
 import { bwrapInstallHint, findSystemCommand, mergeProgramPath, uvInstallHint } from "./platform.ts";
 
@@ -40,8 +50,10 @@ export const PYTHON_COMMAND = `${PYTHON_FOLDER}/python`;
  * the log file and, once it ends, its exit code in `<log file>.exit`. What it started is recorded in `<log file>.pid`.
  */
 export const BACKGROUND_COMMAND = `${PYTHON_FOLDER}/background`;
-/** Added to the log file's name for the record of what the background command started: {"pid", "processGroup", "startedAt"}, `startedAt` in seconds. */
+/** Added to the log file's name for the informational record of what the background command started: {"pid", "processGroup", "startedAt", "runId?"}. */
 export const BACKGROUND_RECORD_EXTENSION = ".pid";
+/** Subfolder under `work/targeted-runs/<runId>` through which `python/background` asks the app supervisor to launch scripts owned by that run. */
+export const BACKGROUND_SUPERVISOR_DIR = ".background-requests";
 /** The shared figure style module written before every run outside python/env so uv venv --clear keeps it. */
 export const FIGURE_STYLE_PATH = `${PYTHON_FOLDER}/${FIGURE_STYLE_LIB_FOLDER}/${FIGURE_STYLE_MODULE}.py`;
 /** The Python version of every board's Python environment: not the newest, so that most packages have builds for it. */
@@ -882,6 +894,87 @@ if [ "$#" -lt 2 ]; then
   exit 2
 fi
 folder=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P) || exit 2
+board_folder=$(dirname -- "$folder")
+log_arg=$1
+rel_log=$log_arg
+case "$rel_log" in
+  /*)
+    log_dir=$(dirname -- "$rel_log")
+    log_base=$(basename -- "$rel_log")
+    if [ -d "$log_dir" ]; then
+      real_log_dir=$(CDPATH= cd -- "$log_dir" && pwd -P) && rel_log="$real_log_dir/$log_base"
+    fi
+    case "$rel_log" in
+      "$board_folder"/*) rel_log=\${rel_log#"$board_folder"/} ;;
+    esac
+    ;;
+  ./*) rel_log=\${rel_log#./} ;;
+esac
+req_dir=""
+case "$rel_log" in
+  work/analyses/*/runs/*/*)
+    rest=\${rel_log#work/analyses/*/runs/}
+    run_id=\${rest%%/*}
+    if [ -d "$board_folder/work/targeted-runs/$run_id/${BACKGROUND_SUPERVISOR_DIR}" ]; then
+      req_dir="$board_folder/work/targeted-runs/$run_id/${BACKGROUND_SUPERVISOR_DIR}"
+    fi
+    ;;
+  work/targeted-runs/*/*)
+    rest=\${rel_log#work/targeted-runs/}
+    run_id=\${rest%%/*}
+    if [ -d "$board_folder/work/targeted-runs/$run_id/${BACKGROUND_SUPERVISOR_DIR}" ]; then
+      req_dir="$board_folder/work/targeted-runs/$run_id/${BACKGROUND_SUPERVISOR_DIR}"
+    fi
+    ;;
+esac
+active_count=0
+only_req_dir=""
+for candidate in "$board_folder"/work/targeted-runs/*/${BACKGROUND_SUPERVISOR_DIR}; do
+  if [ -d "$candidate" ]; then
+    only_req_dir=$candidate
+    active_count=$((active_count + 1))
+  fi
+done
+if [ -z "$req_dir" ]; then
+  if [ "$active_count" -eq 1 ]; then
+    req_dir=$only_req_dir
+  elif [ "$active_count" -gt 1 ]; then
+    printf '%s\\n' "${BACKGROUND_COMMAND} needs a log path inside your run folder while multiple specs are running." >&2
+    exit 2
+  fi
+fi
+if [ -n "$req_dir" ]; then
+  tmp_req=$(mktemp "$req_dir/req.XXXXXX") || exit 1
+  if ! printf '%s\\0' "$@" > "$tmp_req"; then
+    rm -f "$tmp_req"
+    exit 1
+  fi
+  req_file="$tmp_req.req"
+  res_file="$tmp_req.res"
+  if ! mv "$tmp_req" "$req_file"; then
+    rm -f "$tmp_req"
+    exit 1
+  fi
+  i=0
+  while [ "$i" -lt 400 ] && [ ! -f "$res_file" ]; do
+    sleep 0.05
+    i=$((i + 1))
+  done
+  if [ ! -f "$res_file" ]; then
+    rm -f "$req_file"
+    printf '%s\\n' "The board's background command timed out waiting for the app supervisor." >&2
+    exit 1
+  fi
+  status=$(sed -n '1p' "$res_file")
+  body=$(sed '1d' "$res_file")
+  rm -f "$res_file" "$req_file"
+  if [ "$status" = "0" ]; then
+    printf '%s\\n' "$body"
+    exit 0
+  fi
+  printf '%s\\n' "$body" >&2
+  exit "\${status:-1}"
+fi
 exec "$folder/python" -c '${launcher}' "$folder/python" "$@"
 `;
 }
@@ -993,6 +1086,258 @@ export function extractOneLineError(stderr: string, fallback: string): string {
   return chosen.length > MAX_ERROR_LINE_CHARS ? chosen.slice(0, MAX_ERROR_LINE_CHARS) + "…" : chosen;
 }
 
+interface ManagedBackgroundProcess {
+  pid: number;
+  processGroup: number;
+  startedAt: number;
+  child: ChildProcess;
+  killedBySupervisor: boolean;
+}
+
+interface SupervisedBackgroundRun {
+  key: string;
+  boardFolder: string;
+  runId: string;
+  requestSegments: string[];
+  seenRequests: Set<string>;
+  inFlightLaunches: Set<Promise<void>>;
+  processes: Set<ManagedBackgroundProcess>;
+  closed: boolean;
+}
+
+/**
+ * Trusted app-owned supervisor for background Python scripts started by spec runs via `python/background`.
+ * Every spawned process handle is registered strictly under its owning `runId`; cleanup terminates only
+ * processes registered to that run and treats board-folder `.pid` records as purely informational.
+ */
+export class BackgroundScriptSupervisor {
+  private readonly runs = new Map<string, SupervisedBackgroundRun>();
+  private readonly getSandboxConfig: () => Promise<{ packageCacheFolder: string; pythonsFolder: string; uvPath?: string }>;
+  private pollTimer: ReturnType<typeof setInterval> | undefined;
+  private isPolling = false;
+
+  constructor(getSandboxConfig: () => Promise<{ packageCacheFolder: string; pythonsFolder: string; uvPath?: string }>) {
+    this.getSandboxConfig = getSandboxConfig;
+  }
+
+  /** Registers an active spec run so `python/background` launches are owned by `runId`. */
+  async registerRun(boardFolder: string, runId: string): Promise<void> {
+    const realBoardFolder = await realpath(boardFolder);
+    const requestSegments = ["work", "targeted-runs", runId, BACKGROUND_SUPERVISOR_DIR];
+    await ensureConfinedFolder(realBoardFolder, requestSegments);
+    const key = `${realBoardFolder}\0${runId}`;
+    if (this.runs.has(key)) return;
+    this.runs.set(key, {
+      key,
+      boardFolder: realBoardFolder,
+      runId,
+      requestSegments,
+      seenRequests: new Set(),
+      inFlightLaunches: new Set(),
+      processes: new Set(),
+      closed: false,
+    });
+    this.ensurePolling();
+  }
+
+  /** Terminates every background process owned by `runId` and removes the run from the supervisor registry. */
+  async stopRun(boardFolder: string, runId: string): Promise<void> {
+    const resolved = await realpath(boardFolder).catch(() => path.resolve(boardFolder));
+    const key = `${resolved}\0${runId}`;
+    const run =
+      this.runs.get(key) ??
+      [...this.runs.values()].find((candidate) => candidate.runId === runId && (candidate.boardFolder === resolved || candidate.boardFolder === boardFolder));
+    if (run === undefined) return;
+    run.closed = true;
+    this.runs.delete(run.key);
+    this.maybeStopPolling();
+    await Promise.allSettled([...run.inFlightLaunches]);
+    const pids: number[] = [];
+    for (const proc of run.processes) {
+      proc.killedBySupervisor = true;
+      pids.push(proc.pid);
+      const snapshot = snapshotProcessTree([proc.pid], [proc.pid]);
+      killSnapshot(proc.pid, snapshot, true);
+    }
+    const deadline = Date.now() + GROUP_REAP_TIMEOUT_MS;
+    while (pids.length > 0 && Date.now() < deadline) {
+      const stillAlive = pids.some((pid) => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      });
+      if (!stillAlive) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    run.processes.clear();
+  }
+
+  /** Stops all active supervised background runs (used on server shutdown). */
+  async stopAll(): Promise<void> {
+    const entries = [...this.runs.values()];
+    await Promise.allSettled(entries.map((run) => this.stopRun(run.boardFolder, run.runId)));
+  }
+
+  private ensurePolling(): void {
+    if (this.pollTimer !== undefined) return;
+    this.pollTimer = setInterval(() => {
+      void this.pollOnce();
+    }, 30);
+    this.pollTimer.unref();
+  }
+
+  private maybeStopPolling(): void {
+    if (this.runs.size > 0 || this.pollTimer === undefined) return;
+    clearInterval(this.pollTimer);
+    this.pollTimer = undefined;
+  }
+
+  private async pollOnce(): Promise<void> {
+    if (this.isPolling || this.runs.size === 0) return;
+    this.isPolling = true;
+    try {
+      for (const run of [...this.runs.values()]) {
+        if (run.closed) continue;
+        const entries = await listConfinedDirectoryEntries(run.boardFolder, run.requestSegments).catch(() => undefined);
+        if (entries === undefined) continue;
+        for (const entry of entries) {
+          if (run.closed) break;
+          if (entry.kind !== "file" || !entry.name.endsWith(".req") || run.seenRequests.has(entry.name)) continue;
+          run.seenRequests.add(entry.name);
+          const launchPromise = this.handleRequest(run, entry.name).finally(() => {
+            run.inFlightLaunches.delete(launchPromise);
+          });
+          run.inFlightLaunches.add(launchPromise);
+        }
+      }
+    } finally {
+      this.isPolling = false;
+    }
+  }
+
+  private async handleRequest(run: SupervisedBackgroundRun, reqFileName: string): Promise<void> {
+    const resFileName = reqFileName.slice(0, -".req".length) + ".res";
+    const respond = async (status: number, body: string) => {
+      await writeConfinedFile(run.boardFolder, run.requestSegments, resFileName, `${status}\n${body}\n`, 0o600).catch(() => {});
+    };
+    const raw = await readConfinedFileResult(run.boardFolder, [...run.requestSegments, reqFileName], 64 * 1024).catch(() => undefined);
+    if (raw === undefined || raw.status !== "ok") {
+      await respond(1, "The background launch request could not be read.");
+      return;
+    }
+    const parts = raw.data.toString("utf8").split("\0");
+    if (parts.at(-1) === "") parts.pop();
+    if (parts.length < 2) {
+      await respond(2, `Usage: ${BACKGROUND_COMMAND} <log file> <script> [arguments]`);
+      return;
+    }
+    const [logArg, ...scriptArgs] = parts as [string, ...string[]];
+    const logSegments = await this.resolveConfinedLogSegments(run.boardFolder, logArg);
+    if (logSegments === undefined || logSegments.length === 0) {
+      await respond(2, `${BACKGROUND_COMMAND} refuses a log path outside the board folder: ${logArg}`);
+      return;
+    }
+    const logParentSegments = logSegments.slice(0, -1);
+    const logFileName = logSegments.at(-1)!;
+    const exitFileName = `${logFileName}.exit`;
+    let logHandle: Awaited<ReturnType<typeof open>> | undefined;
+    try {
+      await ensureConfinedFolder(run.boardFolder, logParentSegments);
+      await removeConfinedTree(run.boardFolder, [...logParentSegments, exitFileName]).catch(() => {});
+      const logPath = await writeConfinedFile(run.boardFolder, logParentSegments, logFileName, "", 0o644);
+      logHandle = await open(logPath, constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      const logStat = await logHandle.stat();
+      if (!logStat.isFile() || logStat.nlink !== 1) {
+        await respond(2, `${BACKGROUND_COMMAND} refuses a non-regular log path: ${logArg}`);
+        return;
+      }
+      const pythonCmdPath = await verifyConfinedPath(run.boardFolder, PYTHON_COMMAND, [PYTHON_FOLDER]);
+      if (pythonCmdPath === undefined) {
+        await respond(2, `The board's Python command (${PYTHON_COMMAND}) is missing.`);
+        return;
+      }
+      const config = await this.getSandboxConfig();
+      const tmpDir = await ensureConfinedFolder(run.boardFolder, [PYTHON_FOLDER, "tmp"]);
+      const sandboxOpts: BuildSandboxedCommandOptions = {
+        pythonsFolder: config.pythonsFolder,
+        ...(config.uvPath === undefined ? {} : { uvPath: config.uvPath }),
+        tmpDir,
+      };
+      const cmd = buildSandboxedCommand("write", run.boardFolder, config.packageCacheFolder, pythonCmdPath, scriptArgs, sandboxOpts);
+      if (run.closed) {
+        await respond(1, "The run has already ended.");
+        return;
+      }
+      const startedAt = Date.now() / 1000;
+      const child = spawn(cmd.command, cmd.args, {
+        cwd: run.boardFolder,
+        detached: true,
+        stdio: ["ignore", logHandle.fd, logHandle.fd],
+      });
+      await logHandle.close();
+      logHandle = undefined;
+      if (child.pid === undefined) {
+        await respond(1, "Could not start the background script.");
+        return;
+      }
+      const managed: ManagedBackgroundProcess = {
+        pid: child.pid,
+        processGroup: child.pid,
+        startedAt,
+        child,
+        killedBySupervisor: false,
+      };
+      if (run.closed) {
+        managed.killedBySupervisor = true;
+        const snapshot = snapshotProcessTree([managed.pid], [managed.pid]);
+        killSnapshot(managed.pid, snapshot, true);
+        await respond(1, "The run ended before the background script could be registered.");
+        return;
+      }
+      run.processes.add(managed);
+      child.unref();
+      child.once("exit", (code, signal) => {
+        run.processes.delete(managed);
+        if (managed.killedBySupervisor || run.closed) return;
+        const status = code ?? (signal !== null ? 128 : 1);
+        void writeConfinedFile(run.boardFolder, logParentSegments, exitFileName, `${status}\n`).catch(() => {});
+      });
+      child.once("error", () => {
+        run.processes.delete(managed);
+      });
+      // Informational record only: cleanup never reads `.pid` files from the board folder.
+      const record = { pid: managed.pid, processGroup: managed.processGroup, startedAt: managed.startedAt, runId: run.runId };
+      await writeConfinedFile(run.boardFolder, logParentSegments, `${logFileName}${BACKGROUND_RECORD_EXTENSION}`, JSON.stringify(record)).catch(() => {});
+      await respond(0, `Started in the background: its output goes to ${logArg}, and its exit code to ${logArg}.exit once it ends.`);
+    } catch (error) {
+      await respond(1, error instanceof Error ? error.message : String(error));
+    } finally {
+      await logHandle?.close().catch(() => {});
+    }
+  }
+
+  private async resolveConfinedLogSegments(realBoardFolder: string, logArg: string): Promise<string[] | undefined> {
+    if (logArg === "" || logArg.includes("\0") || logArg.includes("\\")) return undefined;
+    let rel = logArg;
+    if (path.isAbsolute(logArg)) {
+      const parentReal = await realpath(path.dirname(logArg)).catch(() => path.dirname(logArg));
+      const candidate = path.join(parentReal, path.basename(logArg));
+      if (!candidate.startsWith(realBoardFolder + path.sep)) return undefined;
+      rel = candidate.slice(realBoardFolder.length + 1);
+    }
+    rel = rel.replace(/^\.\//, "");
+    const segments = rel.split("/").filter((seg) => seg !== "");
+    if (segments.length === 0) return undefined;
+    if (segments.some((seg) => seg === "." || seg === ".." || seg.includes("/") || seg.includes("\\") || seg.includes("\0"))) {
+      return undefined;
+    }
+    return segments;
+  }
+}
+
 /**
  * Coordinates uv discovery/download, shared Python installation, per-board Python environment mutations,
  * and sandboxed background analysis execution so board runs and concurrent background analyses never
@@ -1002,6 +1347,7 @@ export class BoardPythonManager {
   readonly uvSetup: UvSetup;
   readonly packageCacheFolder: string;
   readonly pythonsFolder: string;
+  readonly backgroundSupervisor: BackgroundScriptSupervisor;
   private uvInstall: { installing: Promise<string>; download: AbortController; waitingCount: number } | undefined;
   private pythonInstall: { installing: Promise<void>; abort: AbortController; waitingCount: number } | undefined;
   /** Short per-board lock strictly for writing `python/uv`, `python/python`, and `figure_style.py` so runs never wait on slow package installs. */
@@ -1017,6 +1363,26 @@ export class BoardPythonManager {
     this.uvSetup = uvSetup;
     this.packageCacheFolder = path.join(uvSetup.dataFolder, PACKAGE_CACHE_FOLDER_NAME);
     this.pythonsFolder = path.join(uvSetup.dataFolder, PYTHONS_FOLDER_NAME);
+    this.backgroundSupervisor = new BackgroundScriptSupervisor(async () => ({
+      packageCacheFolder: await realpath(this.packageCacheFolder).catch(() => this.packageCacheFolder),
+      pythonsFolder: await realpath(this.pythonsFolder).catch(() => this.pythonsFolder),
+      ...(this.lastUvPath === undefined ? {} : { uvPath: this.lastUvPath }),
+    }));
+  }
+
+  /** Registers an active spec run with the app's background script supervisor. */
+  async registerBackgroundRun(boardFolder: string, runId: string): Promise<void> {
+    await this.backgroundSupervisor.registerRun(boardFolder, runId);
+  }
+
+  /** Terminates all background scripts owned by `runId` from the app's private supervisor registry. */
+  async stopBackgroundRun(boardFolder: string, runId: string): Promise<void> {
+    await this.backgroundSupervisor.stopRun(boardFolder, runId);
+  }
+
+  /** Stops all active supervised background scripts across all runs. */
+  async stopAllBackgroundRuns(): Promise<void> {
+    await this.backgroundSupervisor.stopAll();
   }
 
   /**

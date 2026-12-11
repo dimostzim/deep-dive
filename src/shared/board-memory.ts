@@ -103,24 +103,132 @@ export function formatMemoryFile(kind: MemoryFileKind, lines: readonly MemoryLin
 /** Share of the words of a finding without cards that a line of a new version must hold to count as the same finding. */
 const SAME_FINDING_WORD_SHARE = 0.6;
 
-/** The lines of the previous version of the findings note that no line of the new version holds (see `isSameFinding`). */
-export function findDroppedFindings(previousLines: readonly MemoryLine[], lines: readonly MemoryLine[]): MemoryLine[] {
-  return previousLines.filter((previousLine) => !lines.some((line) => isSameFinding(previousLine, line)));
+/** One line of the previous findings note paired with the new line that holds it, or undefined when dropped/unmatched. */
+export interface FindingMatch {
+  previousLine: MemoryLine;
+  matchedLine: MemoryLine | undefined;
 }
 
 /**
- * Whether a line of a new version of the findings note holds a line of the previous version, however a run reworded
+ * Matches each line of the previous version of the findings note to the line of the new version that holds it.
+ * Exact text matches are paired one-to-one first so unchanged lines consume themselves and cannot mask a dropped
+ * sibling citing the same card. Remaining lines match unconsumed new lines one-to-one; a single new line holds
+ * multiple previous lines only when every pair of those previous lines cites disjoint non-empty card sets
+ * (neither a subset of the other) that the new line unites. When multiple previous lines with overlapping card
+ * sets compete for one unconsumed new line, at most one matches if it uniquely meets the word-overlap threshold;
+ * otherwise they remain unmatched so protected originals are retained and unmatched wording is archived.
+ */
+export function matchFindings(previousLines: readonly MemoryLine[], lines: readonly MemoryLine[]): FindingMatch[] {
+  const matchedNewIdx = new Array<number | undefined>(previousLines.length).fill(undefined);
+  const consumedNew = new Set<number>();
+
+  // Pass 1: exact text matches, preferring exact (section, isDisputed), then exact section, then exact text.
+  const exactPasses: ((prev: MemoryLine, next: MemoryLine) => boolean)[] = [
+    (prev, next) => next.text === prev.text && next.section === prev.section && next.isDisputed === prev.isDisputed,
+    (prev, next) => next.text === prev.text && next.section === prev.section,
+    (prev, next) => next.text === prev.text,
+  ];
+  for (const matches of exactPasses) {
+    for (let prevIdx = 0; prevIdx < previousLines.length; prevIdx++) {
+      if (matchedNewIdx[prevIdx] !== undefined) continue;
+      const prev = previousLines[prevIdx]!;
+      const newIdx = lines.findIndex((line, idx) => !consumedNew.has(idx) && matches(prev, line));
+      if (newIdx !== -1) {
+        matchedNewIdx[prevIdx] = newIdx;
+        consumedNew.add(newIdx);
+      }
+    }
+  }
+
+  // Pass 2: fuzzy matches on remaining previous lines against unconsumed new lines.
+  const assignedPrev = new Set<number>();
+  let madeProgress = true;
+  while (madeProgress) {
+    madeProgress = false;
+    for (let newIdx = 0; newIdx < lines.length; newIdx++) {
+      if (consumedNew.has(newIdx)) continue;
+      const newLine = lines[newIdx]!;
+      const availablePrevs: number[] = [];
+      for (let prevIdx = 0; prevIdx < previousLines.length; prevIdx++) {
+        if (matchedNewIdx[prevIdx] !== undefined || assignedPrev.has(prevIdx)) continue;
+        if (isSameFinding(previousLines[prevIdx]!, newLine)) availablePrevs.push(prevIdx);
+      }
+      if (availablePrevs.length === 0) continue;
+      if (availablePrevs.length === 1) {
+        const prevIdx = availablePrevs[0]!;
+        matchedNewIdx[prevIdx] = newIdx;
+        assignedPrev.add(prevIdx);
+        consumedNew.add(newIdx);
+        madeProgress = true;
+        continue;
+      }
+      if (areDistinctNonSubsetCardSets(availablePrevs.map((idx) => previousLines[idx]!))) {
+        for (const prevIdx of availablePrevs) {
+          matchedNewIdx[prevIdx] = newIdx;
+          assignedPrev.add(prevIdx);
+        }
+        consumedNew.add(newIdx);
+        madeProgress = true;
+        continue;
+      }
+      const scored = availablePrevs
+        .map((prevIdx) => ({ prevIdx, overlap: wordOverlapShare(previousLines[prevIdx]!, newLine) }))
+        .sort((a, b) => b.overlap - a.overlap);
+      const best = scored[0]!;
+      const runnerUp = scored[1]!;
+      if (best.overlap >= SAME_FINDING_WORD_SHARE && best.overlap > runnerUp.overlap) {
+        matchedNewIdx[best.prevIdx] = newIdx;
+        assignedPrev.add(best.prevIdx);
+        consumedNew.add(newIdx);
+        madeProgress = true;
+      }
+    }
+  }
+
+  return previousLines.map((previousLine, idx) => ({
+    previousLine,
+    matchedLine: matchedNewIdx[idx] === undefined ? undefined : lines[matchedNewIdx[idx]!],
+  }));
+}
+
+/** The lines of the previous version of the findings note that no line of the new version holds (see `matchFindings`). */
+export function findDroppedFindings(previousLines: readonly MemoryLine[], lines: readonly MemoryLine[]): MemoryLine[] {
+  return matchFindings(previousLines, lines)
+    .filter((match) => match.matchedLine === undefined)
+    .map((match) => match.previousLine);
+}
+
+/**
+ * Whether a line of a new version of the findings note can hold a line of the previous version, however a run reworded
  * it: it has the same text, or names every card the previous line names, or, for a previous line that names no card,
- * is in the same section and holds at least SAME_FINDING_WORD_SHARE of its words. So a finding that gains a card, or
- * is merged into another, is held; a finding that loses one of its cards, or a cardless line reworded further, is not.
+ * is in the same section and holds at least SAME_FINDING_WORD_SHARE of its words.
  */
 export function isSameFinding(previousLine: MemoryLine, line: MemoryLine): boolean {
   if (line.text === previousLine.text) return true;
   if (previousLine.cardIds.length > 0) return previousLine.cardIds.every((cardId) => line.cardIds.includes(cardId));
   if (line.section !== previousLine.section) return false;
+  return wordOverlapShare(previousLine, line) >= SAME_FINDING_WORD_SHARE;
+}
+
+function areDistinctNonSubsetCardSets(lines: readonly MemoryLine[]): boolean {
+  if (lines.some((line) => line.cardIds.length === 0)) return false;
+  for (let i = 0; i < lines.length; i++) {
+    const a = lines[i]!.cardIds;
+    for (let j = i + 1; j < lines.length; j++) {
+      const b = lines[j]!.cardIds;
+      const aSubsetOfB = a.every((cardId) => b.includes(cardId));
+      const bSubsetOfA = b.every((cardId) => a.includes(cardId));
+      if (aSubsetOfB || bSubsetOfA) return false;
+    }
+  }
+  return true;
+}
+
+function wordOverlapShare(previousLine: MemoryLine, line: MemoryLine): number {
   const words = readWords(previousLine.textWithoutCards);
+  if (words.size === 0) return 0;
   const lineWords = readWords(line.textWithoutCards);
-  return words.size > 0 && [...words].filter((word) => lineWords.has(word)).length >= SAME_FINDING_WORD_SHARE * words.size;
+  return [...words].filter((word) => lineWords.has(word)).length / words.size;
 }
 
 /** The distinct words of the text, in lower case. */

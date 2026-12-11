@@ -10,17 +10,21 @@ import type { QuestionCardInfo } from "../shared/api.ts";
 export function QuestionAnswers({
   question,
   currentAnswer,
+  disabled = false,
   onAnswer,
 }: {
   question: QuestionCardInfo | undefined;
   currentAnswer?: string;
+  disabled?: boolean;
   onAnswer: (answer: string) => Promise<void>;
 }) {
   const [typedAnswer, setTypedAnswer] = useState("");
   const [isSending, setIsSending] = useState(false);
   const [error, setError] = useState<string>();
+  const isDisabled = isSending || disabled;
 
   async function send(answer: string) {
+    if (isDisabled) return;
     setIsSending(true);
     setError(undefined);
     try {
@@ -35,7 +39,7 @@ export function QuestionAnswers({
 
   function sendTypedAnswer(event: FormEvent) {
     event.preventDefault();
-    if (typedAnswer.trim() !== "") void send(typedAnswer.trim());
+    if (!isDisabled && typedAnswer.trim() !== "") void send(typedAnswer.trim());
   }
 
   return (
@@ -53,7 +57,7 @@ export function QuestionAnswers({
                 className={classNames}
                 title={option.effect}
                 aria-pressed={currentAnswer === undefined ? undefined : isCurrent}
-                disabled={isSending}
+                disabled={isDisabled}
                 onClick={() => void send(option.answer)}
               >
                 <span>{option.answer}</span>
@@ -69,9 +73,9 @@ export function QuestionAnswers({
           onChange={(event) => setTypedAnswer(event.target.value)}
           placeholder={question === undefined ? "Type an answer" : "Or type an answer"}
           aria-label="Type an answer"
-          disabled={isSending}
+          disabled={isDisabled}
         />
-        <button type="submit" aria-label="Send the answer" title="Send the answer" disabled={isSending || typedAnswer.trim() === ""}>
+        <button type="submit" aria-label="Send the answer" title="Send the answer" disabled={isDisabled || typedAnswer.trim() === ""}>
           {isSending ? (
             <Loader2 size={13} strokeWidth={2} className="spin" aria-hidden="true" />
           ) : (

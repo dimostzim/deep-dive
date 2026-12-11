@@ -24,9 +24,9 @@ import { readCardRecordFields, type CardRecordFields } from "../shared/card-reco
 import {
   BOARD_FILE,
   CARDS_FOLDER,
-  FINDINGS_FILE,
-  INTEREST_PROFILE_FILE,
   isValidCardId,
+  readAcceptedMemorySnapshot,
+  readConfinedFileResult,
   SOURCES_FOLDER,
   verifyConfinedPath,
 } from "./board-store.ts";
@@ -411,8 +411,7 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
   const verifiedDest = await validateExportDestinationFolder(request.destinationFolder, forbiddenFolders);
   const realDest = verifiedDest.realDest;
   const boardMetadata = await readConfinedBoardMetadata(boardFolder, boardReport.name);
-  const interestProfile = await readConfinedOptionalText(boardFolder, INTEREST_PROFILE_FILE);
-  const findings = await readConfinedOptionalText(boardFolder, FINDINGS_FILE);
+  const { interestProfile, findings } = await readAcceptedMemorySnapshot(boardFolder, appDataFolder);
   const sourceIndex = await indexConfinedSources(boardFolder);
 
   const preparedCards: PreparedPinnedCard[] = [];
@@ -939,46 +938,25 @@ async function readConfinedTextFile(
   relativePath: string,
   expectedPrefixSegments: readonly string[] = [],
 ): Promise<string> {
-  const verified = await verifyConfinedPath(boardFolder, relativePath, expectedPrefixSegments);
-  if (verified === undefined) {
+  if (relativePath === "" || relativePath.startsWith("/") || relativePath.includes("\\")) {
     throw new InvalidExportRequest(`Refused to read "${relativePath}": file is missing, symlinked, or outside the board folder.`);
   }
-  let handle: Awaited<ReturnType<typeof open>> | undefined;
-  try {
-    handle = await open(verified, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const stats = await handle.stat();
-    if (!stats.isFile()) {
-      throw new InvalidExportRequest(`Refused to read "${relativePath}": not a regular file.`);
-    }
-    if (stats.nlink !== 1) {
-      throw new InvalidExportRequest(`Refused to read "${relativePath}": hard-linked files are not allowed.`);
-    }
-    if (stats.size > MAX_CARD_FILE_BYTES) {
-      throw new InvalidExportRequest(`"${relativePath}" exceeds the maximum readable file size.`);
-    }
-    const chunks: Buffer[] = [];
-    let totalBytes = 0;
-    const chunkSize = Math.min(64 * 1024, Math.max(4096, stats.size + 1));
-    for (;;) {
-      const buffer = Buffer.allocUnsafe(chunkSize);
-      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
-      if (bytesRead === 0) break;
-      totalBytes += bytesRead;
-      if (totalBytes > MAX_CARD_FILE_BYTES) {
-        throw new InvalidExportRequest(`"${relativePath}" exceeds the maximum readable file size.`);
-      }
-      chunks.push(bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead));
-    }
-    return Buffer.concat(chunks, totalBytes).toString("utf8");
-  } catch (error) {
-    if (error instanceof InvalidExportRequest) throw error;
-    if (hasErrorCode(error, "ELOOP", "ENOENT", "ENOTDIR", "EISDIR", "ENXIO", "EAGAIN")) {
-      throw new InvalidExportRequest(`Refused to read "${relativePath}": file is missing, symlinked, or not a regular file.`);
-    }
-    throw error;
-  } finally {
-    await handle?.close().catch(() => {});
+  const segments = relativePath.split("/");
+  if (segments.length <= expectedPrefixSegments.length || !expectedPrefixSegments.every((prefix, index) => segments[index] === prefix)) {
+    throw new InvalidExportRequest(`Refused to read "${relativePath}": file is missing, symlinked, or outside the board folder.`);
   }
+  const result = await readConfinedFileResult(boardFolder, segments, MAX_CARD_FILE_BYTES);
+  if (result.status === "ok") return result.data.toString("utf8");
+  if (result.status === "hardlink") {
+    throw new InvalidExportRequest(`Refused to read "${relativePath}": hard-linked files are not allowed.`);
+  }
+  if (result.status === "too_large") {
+    throw new InvalidExportRequest(`"${relativePath}" exceeds the maximum readable file size.`);
+  }
+  if (result.status === "not_regular") {
+    throw new InvalidExportRequest(`Refused to read "${relativePath}": not a regular file.`);
+  }
+  throw new InvalidExportRequest(`Refused to read "${relativePath}": file is missing, symlinked, or outside the board folder.`);
 }
 
 async function indexConfinedSources(

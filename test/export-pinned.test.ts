@@ -15,6 +15,7 @@ import {
   CARDS_FOLDER,
   FINDINGS_FILE,
   INTEREST_PROFILE_FILE,
+  recordMemoryVersion,
   SOURCES_FOLDER,
   WORK_FOLDER,
 } from "../src/server/board-store.ts";
@@ -228,6 +229,13 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
       if (!headers.has(k)) headers.set(k, v);
     }
     return fetch(input, { ...init, headers });
+  }
+
+  async function setAcceptedMemory(boardFolder: string, kind: "interest-profile" | "findings", text: string | undefined): Promise<void> {
+    const file = kind === "findings" ? FINDINGS_FILE : INTEREST_PROFILE_FILE;
+    if (text === undefined) await rm(path.join(boardFolder, file), { force: true });
+    else await writeFile(path.join(boardFolder, file), text);
+    await recordMemoryVersion(boardFolder, kind, "", text ?? "", { by: "user" }, dataFolder);
   }
 
 
@@ -507,8 +515,9 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
 
   test("builds REPORT.md from the findings note: findings that name a pinned card with their cards as figures, the other findings by title", async () => {
     const boardFolder = path.join(boardsFolder, boardId);
-    await writeFile(
-      path.join(boardFolder, FINDINGS_FILE),
+    await setAcceptedMemory(
+      boardFolder,
+      "findings",
       [
         "## Established",
         "- Strain A grows fastest. (cards: computed-a, unpinned-computed)",
@@ -522,8 +531,9 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
         "",
       ].join("\n"),
     );
-    await writeFile(
-      path.join(boardFolder, INTEREST_PROFILE_FILE),
+    await setAcceptedMemory(
+      boardFolder,
+      "interest-profile",
       "## Goal\n- [stated] Which strain doubles fastest?\n## Open questions\n- Does strain C follow?\n## Out of scope\n- Plate reader artefacts.\n",
     );
     for (const cardId of ["growth-direction", "insight-link", "extracted-fig", "computed-a"]) await pinCard(server, boardId, cardId);
@@ -590,8 +600,7 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
   ] as const) {
     test(`exports every pinned card in board order, as before the findings note, with ${label}`, async () => {
       const boardFolder = path.join(boardsFolder, boardId);
-      if (emptyFindingsNote === undefined) await rm(path.join(boardFolder, FINDINGS_FILE), { force: true });
-      else await writeFile(path.join(boardFolder, FINDINGS_FILE), emptyFindingsNote);
+      await setAcceptedMemory(boardFolder, "findings", emptyFindingsNote);
       await pinCard(server, boardId, "computed-a");
       await pinCard(server, boardId, "extracted-fig");
       const res = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
@@ -614,12 +623,14 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
 
   test("escapes the findings, the question and the open questions, and sanitizes and places each synthesized part", async () => {
     const boardFolder = path.join(boardsFolder, boardId);
-    await writeFile(
-      path.join(boardFolder, FINDINGS_FILE),
+    await setAcceptedMemory(
+      boardFolder,
+      "findings",
       "## Established\n- <img src=x onerror=alert(1)> [x](javascript:alert(1)) holds. (cards: computed-a)\n## Dead ends\n- <script>alert(2)</script> failed.\n",
     );
-    await writeFile(
-      path.join(boardFolder, INTEREST_PROFILE_FILE),
+    await setAcceptedMemory(
+      boardFolder,
+      "interest-profile",
       "## Goal\n- # <script>alert(3)</script> goal?\n## Open questions\n- <iframe src=\"https://evil.example\"></iframe>?\n",
     );
     await pinCard(server, boardId, "computed-a");
@@ -1641,7 +1652,7 @@ assert not page_errors, f"Page errors: {page_errors}"
   test("hardens Markdown/table escaping, packageVersions.python, synthesized narrative sanitization, 250-char card IDs, and Python stdlib card IDs", async () => {
     const boardFolder = path.join(boardsFolder, boardId);
     // An empty findings note gives the report in board order, with the whole synthesized narrative in one section.
-    await writeFile(path.join(boardFolder, FINDINGS_FILE), "");
+    await setAcceptedMemory(boardFolder, "findings", "");
     const cardsDir = path.join(boardFolder, CARDS_FOLDER);
     const baseRecord = {
       agentProgram: FAKE_AGENT_PROGRAM_NAME,
@@ -1834,7 +1845,7 @@ assert not page_errors, f"Page errors: {page_errors}"
   test("blocks CommonMark narrative bypasses (multi-line code spans, angle-bracket smuggling, blockquote/list/multi-line/escaped ref defs) and refuses hidden .git sources", async () => {
     const boardFolder = path.join(boardsFolder, boardId);
     // An empty findings note gives the report in board order, with the whole synthesized narrative in one section.
-    await writeFile(path.join(boardFolder, FINDINGS_FILE), "");
+    await setAcceptedMemory(boardFolder, "findings", "");
     const initialBoard = (await (await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}`)).json()) as BoardReport;
     await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/cards/${encodeURIComponent(initialBoard.cards[0]!.id)}/actions`, {
       method: "POST",
@@ -1933,7 +1944,7 @@ assert not page_errors, f"Page errors: {page_errors}"
     });
 
     const boardFolder = path.join(boardsFolder, boardId);
-    await writeFile(path.join(boardFolder, FINDINGS_FILE), "## Established\n- Strain A grows fastest. (cards: computed-a)\n");
+    await setAcceptedMemory(boardFolder, "findings", "## Established\n- Strain A grows fastest. (cards: computed-a)\n");
     await pinCard(server, boardId, "computed-a");
     const boardBefore = (await (await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}`)).json()) as BoardReport;
 
@@ -1967,5 +1978,72 @@ assert not page_errors, f"Page errors: {page_errors}"
     assert.match(capturedInstruction, /The findings are decided: write them up, do not decide what was found\./);
     assert.match(capturedInstruction, /"heading": "Result 1",\s*"finding": "Strain A grows fastest\.",\s*"cards": \[\s*"computed-a"\s*\]/);
     assert.match(capturedInstruction, /"figureNumber": 1/);
+  });
+
+  test("board reads, exports without synthesis, and synthesis workspaces use the authoritative accepted memory snapshot and ignore unaccepted drafts on disk", async () => {
+    const boardFolder = path.join(boardsFolder, boardId);
+    const acceptedFindings = "## Established\n- Accepted finding from computed-a. (cards: computed-a)\n";
+    const acceptedProfile = "## Goal\n- [stated] Accepted goal.\n";
+    await setAcceptedMemory(boardFolder, "findings", acceptedFindings);
+    await setAcceptedMemory(boardFolder, "interest-profile", acceptedProfile);
+    await pinCard(server, boardId, "computed-a");
+
+    // Simulate an unaccepted draft written to the editable board files (e.g. mid-rebuild or after an interrupted run).
+    await writeFile(
+      path.join(boardFolder, FINDINGS_FILE),
+      "## Established\n- Unaccepted draft claim. (cards: computed-a)\n",
+    );
+    await writeFile(
+      path.join(boardFolder, INTEREST_PROFILE_FILE),
+      "## Goal\n- Unaccepted draft goal.\n",
+    );
+
+    // 1. Board report must expose only the authoritative accepted memory snapshot.
+    const boardRes = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}`);
+    assert.equal(boardRes.status, 200);
+    const report = (await boardRes.json()) as BoardReport;
+    assert.equal(report.findings, acceptedFindings);
+    assert.equal(report.interestProfile, acceptedProfile);
+
+    // 2. Export without synthesis must publish only the accepted findings and interest profile.
+    const plainRes = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ destinationFolder: exportDest, title: "Accepted Only Plain", initGit: false, synthesizeReport: false }),
+    });
+    assert.equal(plainRes.status, 201);
+    const plainReport = await readFile(((await plainRes.json()) as ExportPinnedResponse).reportPath, "utf8");
+    assert.match(plainReport, /Accepted finding from computed-a\./);
+    assert.match(plainReport, /Accepted goal\./);
+    assert.doesNotMatch(plainReport, /Unaccepted draft/);
+
+    // 3. Export with synthesis must copy only the accepted interest profile into the synthesis workspace and plan from accepted findings.
+    let synthesisWorkspaceProfile: string | undefined;
+    const origStartRun = fakeAgent.startRun.bind(fakeAgent);
+    fakeAgent.startRun = (req, progress) => {
+      if (req.instruction.includes("synthesizing a concise scientific narrative report")) {
+        return {
+          done: (async () => {
+            synthesisWorkspaceProfile = await readFile(path.join(req.boardFolder, INTEREST_PROFILE_FILE), "utf8");
+            await writeFile(
+              path.join(req.boardFolder, WORK_FOLDER, EXPORT_REPORT_FILE),
+              "## Summary\n\nAccepted summary.\n\n## Result 1\n\nAccepted result.\n\n## Discussion\n\nAccepted discussion.\n",
+            );
+          })(),
+          stop: async () => {},
+        };
+      }
+      return origStartRun(req, progress);
+    };
+    const synthRes = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ destinationFolder: exportDest, title: "Accepted Only Synth", initGit: false, synthesizeReport: true }),
+    });
+    assert.equal(synthRes.status, 201);
+    const synthReport = await readFile(((await synthRes.json()) as ExportPinnedResponse).reportPath, "utf8");
+    assert.equal(synthesisWorkspaceProfile, acceptedProfile);
+    assert.match(synthReport, /Accepted finding from computed-a\./);
+    assert.doesNotMatch(synthReport, /Unaccepted draft/);
   });
 });

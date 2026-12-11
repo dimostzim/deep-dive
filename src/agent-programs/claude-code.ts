@@ -46,7 +46,7 @@ const WITHOUT_USER_SETUP = ["--safe-mode", "--setting-sources", ""];
  * the shell keeps its working-folder file there, and every command ends with exit code 1 when it is closed.
  * Edit deny rules close a folder to the shell as well, so the temp folder gets none either.
  */
-function createSettings(packageCacheFolder: string) {
+function createSettings(packageCacheFolder: string, extraWritableFolders: readonly string[] = []) {
   const closed = [path.join(homedir(), ".claude"), path.join(homedir(), ".npm", "_logs")];
   return {
     sandbox: {
@@ -56,7 +56,7 @@ function createSettings(packageCacheFolder: string) {
       allowUnsandboxedCommands: false,
       // A bare "*" is accepted by Claude Code 2.1.331 although its settings text names only "*.<domain>" patterns.
       network: { allowedDomains: ["*"] },
-      filesystem: { allowWrite: [packageCacheFolder], denyWrite: closed },
+      filesystem: { allowWrite: [packageCacheFolder, ...extraWritableFolders], denyWrite: closed },
     },
     permissions: { deny: closed.map((folder) => `Edit(/${folder}/**)`) },
     // The built-in plugin that loads AGENTS.md loads no project instruction file. With --safe-mode no
@@ -180,11 +180,13 @@ export class ClaudeCodeConnection implements AgentProgram {
       if (!existsSync(request.packageCacheFolder)) throw new Error(`${this.name} was not started: the package cache folder does not exist.`);
       const boardFolder = realpathSync(request.boardFolder);
       const packageCacheFolder = realpathSync(request.packageCacheFolder);
+      const extraWritableFolders = (request.extraWritableFolders ?? []).map((folder) => (existsSync(folder) ? realpathSync(folder) : folder));
       const sessionKey = JSON.stringify({
         boardFolder,
         model: request.model,
         effort: request.effort ?? null,
         packageCacheFolder,
+        extraWritableFolders,
       });
       const args = [
         "--print",
@@ -203,7 +205,7 @@ export class ClaudeCodeConnection implements AgentProgram {
         "--permission-mode", "acceptEdits",
         "--permission-prompts", "none",
         "--allowedTools", "Bash,WebFetch,WebSearch",
-        "--settings", JSON.stringify(createSettings(packageCacheFolder)),
+        "--settings", JSON.stringify(createSettings(packageCacheFolder, extraWritableFolders)),
       ];
       // Without this the scratchpad is under /private/tmp/claude-<uid>, outside the board folder.
       const env = { ...process.env, CLAUDE_CODE_TMPDIR: path.join(boardFolder, TEMP_FOLDER_NAME) };

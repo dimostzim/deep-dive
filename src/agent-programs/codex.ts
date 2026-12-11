@@ -224,11 +224,13 @@ export class CodexConnection implements AgentProgram {
       }
       if (!existsSync(request.packageCacheFolder)) throw new Error(`${this.name} was not started: the package cache folder does not exist.`);
       const packageCacheFolder = realpathSync(request.packageCacheFolder);
+      const extraWritableFolders = (request.extraWritableFolders ?? []).map((folder) => (existsSync(folder) ? realpathSync(folder) : folder));
       const sessionKey = JSON.stringify({
         boardFolder,
         model: request.model,
         effort: request.effort ?? null,
         packageCacheFolder,
+        extraWritableFolders,
       });
       const args = [
         "exec",
@@ -249,7 +251,7 @@ export class CodexConnection implements AgentProgram {
         // Writes only to the working folder and the package cache folder (not /tmp or $TMPDIR), network on, no
         // approval asked. A JSON list of texts is also a TOML list of texts.
         "--sandbox", "workspace-write",
-        "--config", `sandbox_workspace_write.writable_roots=${JSON.stringify([packageCacheFolder])}`,
+        "--config", `sandbox_workspace_write.writable_roots=${JSON.stringify([packageCacheFolder, ...extraWritableFolders])}`,
         "--config", 'approval_policy="never"',
         "--config", "sandbox_workspace_write.network_access=true",
         "--config", "sandbox_workspace_write.exclude_slash_tmp=true",

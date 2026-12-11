@@ -181,6 +181,21 @@ test("a finding that names no card, or a card that is neither on the board nor r
   check("findings", FINDINGS, FINDINGS.replace("(cards: final-od)", "(cards: removed-card)").replace("## Dead ends\n", "## Dead ends\n- Fitting a logistic curve failed to converge.\n"));
   // A finding kept word for word passes, also when its card has gone since.
   check("findings", FINDINGS, FINDINGS, { knownCardIds: new Set() });
+  // Moving a cardless dead end word for word into Established still requires a card citation.
+  const movedDeadEnd = `## Established
+- Strain C doubles 1.4 times slower than strain A. (cards: growth-rates, fig-2a)
+- [disputed] The lag phase explains it. (cards: lag-times)
+- Clustering the time courses separates nothing.
+
+## Negative results
+- No difference in final density. (cards: final-od)
+
+## Dead ends
+`;
+  assertRejected(
+    () => check("findings", FINDINGS.replace("[stated] ", ""), movedDeadEnd),
+    /"Clustering the time courses separates nothing\." names no card/,
+  );
 });
 
 test("the findings note holds at most 30 lines, each at most 200 characters before its cards", () => {
@@ -244,6 +259,50 @@ test("a rewrite that drops a finding naming a pinned card is discarded; rewordin
   check("findings", FINDINGS, FINDINGS.replace("No difference in final density.", "Final density is the same in both strains."), { pinnedCardIds });
   // Without the pin, the finding may go.
   check("findings", FINDINGS, withoutFinalDensity);
+});
+
+test("two findings citing the same card cannot collapse silently, bypass pinned protection, or falsely fail disputed checks", () => {
+  const sharedCardFindings = `## Established
+- Growth rate increased in strain A. (cards: fig-2a)
+- Lag time was unchanged in strain A. (cards: fig-2a)
+`;
+  const onlyGrowth = `## Established
+- Growth rate increased in strain A. (cards: fig-2a)
+`;
+  // Dropping the second line must report it as dropped (for archiving) and fail pinned protection.
+  assert.deepEqual(
+    findDroppedFindings(parseMemoryFile("findings", sharedCardFindings).lines, parseMemoryFile("findings", onlyGrowth).lines).map((line) => line.text),
+    ["Lag time was unchanged in strain A. (cards: fig-2a)"],
+  );
+  assertRejected(
+    () => check("findings", sharedCardFindings, onlyGrowth, { pinnedCardIds: new Set(["fig-2a"]) }),
+    /"Lag time was unchanged in strain A\. \(cards: fig-2a\)" was dropped, but it names the pinned card "fig-2a"/,
+  );
+
+  // Ambiguously collapsing both lines into one vague line citing the same card must not hide either original.
+  const collapsed = `## Established
+- Strain A behaved differently in this assay. (cards: fig-2a)
+`;
+  assert.deepEqual(
+    findDroppedFindings(parseMemoryFile("findings", sharedCardFindings).lines, parseMemoryFile("findings", collapsed).lines).map((line) => line.text),
+    ["Growth rate increased in strain A. (cards: fig-2a)", "Lag time was unchanged in strain A. (cards: fig-2a)"],
+  );
+  assertRejected(
+    () => check("findings", sharedCardFindings, collapsed, { pinnedCardIds: new Set(["fig-2a"]) }),
+    /was dropped, but it names the pinned card "fig-2a"/,
+  );
+
+  // An unrelated undisputed finding sharing a card with a disputed finding must not reject an unchanged note.
+  const disputedAndUndisputed = `## Established
+- Growth rate increased in strain A. (cards: fig-2a)
+- [disputed] Lag time explains the difference. (cards: fig-2a)
+`;
+  check("findings", disputedAndUndisputed, disputedAndUndisputed);
+  // Stripping [disputed] from the disputed sibling must still be rejected.
+  assertRejected(
+    () => check("findings", disputedAndUndisputed, disputedAndUndisputed.replace("- [disputed] Lag time", "- Lag time")),
+    /holds the disputed finding "Lag time explains the difference\. \(cards: fig-2a\)" without \[disputed\]/,
+  );
 });
 
 test("the history marks each line of a version against the version before it and sums up the change", () => {

@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import fsPromises, { appendFile, chmod, copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import fsPromises, { appendFile, chmod, copyFile, link, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer, request as httpRequest, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { syncBuiltinESMExports } from "node:module";
@@ -2208,7 +2208,7 @@ describe("server with the fake agent program", () => {
       assert.equal(runCount(), 0);
       await assert.rejects(stat(copyPath()));
       assert.deepEqual(
-        (await readdir(app.dataFolder)).filter((name) => !["package-cache", "board-state", "staging", "quarantine"].includes(name)),
+        (await readdir(app.dataFolder)).filter((name) => !["package-cache", "board-state", "staging", "memory-staging", "quarantine"].includes(name)),
         [],
       );
     });
@@ -3324,7 +3324,8 @@ describe("server with two agent programs to choose from", () => {
         .replace(/"date": "\d{4}-\d{2}-\d{2}"/, "")
         .replace(/^(Lines \d|Every line of the log).*$/m, "")
         .replaceAll(/run-logs\/[^ ]+\.jsonl/g, "")
-        .replaceAll(/j-[0-9a-f]{6}-/g, "");
+        .replaceAll(/j-[0-9a-f]{6}-/g, "")
+        .replaceAll(/board-[0-9a-f]{16}-/g, "");
     assert.equal(withoutRunDetails(secondRequest.instruction.replaceAll(SECOND, FIRST)), withoutRunDetails(firstRequest.instruction));
   });
 
@@ -4105,17 +4106,25 @@ describe("server with a fake agent program that pauses", () => {
     assert.match(instructions[3]!, /The interest profile learns from no line of the log\./);
   });
 
-  test("the board's event stream reports the interest profile when a run rewrites it", async () => {
+  test("the board's event stream reports the accepted interest profile once a run rewrites it, ignoring unaccepted board-folder drafts", async () => {
     const created = await createHeldBoard("Rewritten");
     const events = app.readBoardEvents(created.id);
     assert.deepEqual(cardsOf((await events.next()).value!), []);
     // Only the card check brings the first card, so the check has seen the files of the run by then.
     await pauses.goOn();
-    await app.waitForBoard(events, (board) => board.cards.length > 0);
-    // As an agent program does, while no card changes.
-    await writeFile(path.join(app.boardsFolder, created.id, "interest-profile.md"), "rewritten by the run\n");
-    const rewritten = await app.waitForBoard(events, (board) => board.interestProfile === "rewritten by the run\n");
-    assert.notEqual(rewritten.run, null);
+    const withFirstCard = await app.waitForBoard(events, (board) => board.cards.length > 0);
+    // An unaccepted direct write to the board folder must not be reported as the board's accepted interest profile.
+    await writeFile(path.join(app.boardsFolder, created.id, "interest-profile.md"), "unaccepted mid-run draft\n");
+    assert.equal(withFirstCard.interestProfile, "");
+    pauses.letGo();
+    await app.waitForRunEnd(created.id);
+    // Submitting a prompt triggers an accepted interest profile update, which appears on the event stream.
+    assert.equal((await app.sendPrompt(created.id, "compare growth phases")).status, 201);
+    const rewritten = await app.waitForBoard(
+      events,
+      (board) => board.interestProfile.includes("compare growth phases") && board.targetedRuns.length === 0,
+    );
+    assert.ok(!rewritten.interestProfile.includes("unaccepted mid-run draft"));
     await events.return(undefined);
   });
 
@@ -6871,9 +6880,22 @@ describe("analysis specs in the Jobs queue", () => {
     }
   });
 
+  async function installRealPythonInBoardEnv(boardFolder: string): Promise<void> {
+    const testPython3 =
+      process.platform === "darwin"
+        ? (["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"].find((candidate) => existsSync(candidate)) ?? "python3")
+        : (findSystemCommand("python3", ["/usr/bin", "/usr/local/bin"]) ?? "python3");
+    await mkdir(path.join(boardFolder, "python", "env", "bin"), { recursive: true });
+    await writeFile(path.join(boardFolder, "python", "env", "pyvenv.cfg"), "version_info = 3.12.13\n");
+    const wrapperPath = path.join(boardFolder, "python", "env", "bin", "python");
+    await writeFile(wrapperPath, `#!/bin/sh\nexec ${testPython3} "$@"\n`, { mode: 0o755 });
+    await chmod(wrapperPath, 0o755);
+  }
+
   test("a script that a run of a spec started with the background command ends when the run is stopped and when it ends; a process the run did not start survives, also when a record names it", async () => {
     const { pauses, board } = await startHeldAppWithBoard(SPEC_TEXT);
     const boardFolder = path.join(app.boardsFolder, board.id);
+    await installRealPythonInBoardEnv(boardFolder);
     app.agentProgram.specRunWork[SPEC_ID] = { outputs: [], cards: [], startsBackgroundProcess: true };
     const userProcesses: number[] = [];
     try {
@@ -6887,7 +6909,7 @@ describe("analysis specs in the Jobs queue", () => {
           await new Promise((resolve) => setTimeout(resolve, 20));
           processIds = findProcessAndChildren(record.pid);
         }
-        assert.equal(processIds.length, 2, `the background shell and its sleep: ${processIds.join(", ")}`);
+        assert.ok(processIds.length >= 2, `the background python and its sleep: ${processIds.join(", ")}`);
         // A process the user started that names the run folder, such as a viewer of a saved file, and a record that names it.
         const userProcess = spawn("/bin/sh", ["-c", "sleep 600; true", path.join(runFolder, "outputs/x.csv")], { detached: true, stdio: "ignore" });
         userProcess.unref();
@@ -6908,6 +6930,221 @@ describe("analysis specs in the Jobs queue", () => {
     } finally {
       for (const pid of userProcesses) process.kill(-pid, "SIGKILL");
     }
+  });
+
+  test("two concurrent specs on the same board own their background processes independently, ignoring forged or deleted pid records", async () => {
+    await app.stop();
+    const pauses = new Pauses();
+    app = await App.start(pauses.pause);
+    const specA = "spec-concurrent-a";
+    const specB = "spec-concurrent-b";
+    app.agentProgram.specs = [
+      { id: specA, text: SPEC_TEXT.replace("# Bootstrap lag phase", "# Spec A") },
+      { id: specB, text: SPEC_TEXT.replace("# Bootstrap lag phase", "# Spec B") },
+    ];
+    pauses.letGo();
+    const board = await app.createBoardAndRun("Concurrent specs board");
+    pauses.holdAgain();
+    const boardFolder = path.join(app.boardsFolder, board.id);
+    await installRealPythonInBoardEnv(boardFolder);
+    app.agentProgram.specRunWork[specA] = { outputs: [], cards: [], startsBackgroundProcess: true };
+    app.agentProgram.specRunWork[specB] = { outputs: [], cards: [], startsBackgroundProcess: true };
+
+    const startedA = (await (await specRequest(board.id, specA, "/run", { method: "POST" })).json()) as BoardReport;
+    const runIdA = startedA.queuedJobs.find((job) => job.id === specA)!.run!.id;
+    const runFolderA = path.join(boardFolder, `work/analyses/${specA}/runs/${runIdA}`);
+    const pidFileA = path.join(runFolderA, "logs/sleep.log.pid");
+    for (let attempt = 0; attempt < 100 && !existsSync(pidFileA); attempt++) await new Promise((resolve) => setTimeout(resolve, 20));
+
+    const startedB = (await (await specRequest(board.id, specB, "/run", { method: "POST" })).json()) as BoardReport;
+    const runIdB = startedB.queuedJobs.find((job) => job.id === specB)!.run!.id;
+    const runFolderB = path.join(boardFolder, `work/analyses/${specB}/runs/${runIdB}`);
+    const pidFileB = path.join(runFolderB, "logs/sleep.log.pid");
+    for (let attempt = 0; attempt < 100 && !existsSync(pidFileB); attempt++) await new Promise((resolve) => setTimeout(resolve, 20));
+
+    const recordA = JSON.parse(await readFile(pidFileA, "utf8")) as { pid: number };
+    const recordB = JSON.parse(await readFile(pidFileB, "utf8")) as { pid: number };
+    assert.equal(isProcessAlive(recordA.pid), true);
+    assert.equal(isProcessAlive(recordB.pid), true);
+
+    // Delete Spec A's own .pid record and plant Spec B's .pid record in Spec A's folder.
+    await rm(pidFileA);
+    await copyFile(pidFileB, path.join(runFolderA, "logs/copied-from-b.log.pid"));
+
+    // Stopping Spec A must kill Spec A's process (despite the deleted record) and leave Spec B's process alive (despite the copied record).
+    assert.equal((await app.request(`/api/boards/${encodeURIComponent(board.id)}/runs/${runIdA}/stop`, { method: "POST" })).status, 200);
+    for (let attempt = 0; attempt < 50 && isProcessAlive(recordA.pid); attempt++) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(isProcessAlive(recordA.pid), false, "Spec A background process must be terminated even without its .pid record");
+    assert.equal(isProcessAlive(recordB.pid), true, "Spec B background process must survive Spec A cleanup even when copied into Spec A's folder");
+
+    // Finishing Spec B must kill Spec B's process cleanly.
+    pauses.letGo();
+    await app.waitForTargetedRunsEnd(board.id);
+    for (let attempt = 0; attempt < 50 && isProcessAlive(recordB.pid); attempt++) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(isProcessAlive(recordB.pid), false, "Spec B background process must be terminated when Spec B ends");
+  });
+
+  test("a spec whose legal id matches an Object.prototype property (such as constructor) lists, reads, and edits cleanly alongside other specs", async () => {
+    app.agentProgram.specs = [
+      { id: "constructor", text: "# Constructor spec\n\n## Estimate\nabout 5 min\n" },
+      { id: "ordinary-spec", text: "# Ordinary spec\n\n## Estimate\nabout 10 min\n" },
+    ];
+    const board = await app.createBoardAndRun("Prototype spec name board");
+    const ids = board.queuedJobs.map((job) => job.id).sort();
+    assert.deepEqual(ids, ["constructor", "ordinary-spec"]);
+
+    const readRes = await specRequest(board.id, "constructor", "");
+    assert.equal(readRes.status, 200);
+    assert.match(((await readRes.json()) as { text: string }).text, /# Constructor spec/);
+
+    const editRes = await specRequest(board.id, "constructor", "", {
+      method: "PUT",
+      body: JSON.stringify({ text: "# Edited constructor spec\n\n## Estimate\nabout 15 min\n" }),
+    });
+    assert.equal(editRes.status, 200);
+    const updated = (await editRes.json()) as BoardReport;
+    const editedJob = updated.queuedJobs.find((job) => job.id === "constructor");
+    assert.equal(editedJob?.title, "Edited constructor spec");
+    assert.equal(editedJob?.state, "edited");
+  });
+
+  test("an interaction-log write failure while starting a spec rolls back its running reservation so editing and retrying work in the same process", async () => {
+    app.agentProgram.specs = [{ id: SPEC_ID, text: SPEC_TEXT }];
+    const board = await app.createBoardAndRun("Spec rollback board");
+    const boardFolder = path.join(app.boardsFolder, board.id);
+    const boardJson = JSON.parse(await readFile(path.join(boardFolder, "board.json"), "utf8")) as { stateId: string };
+    const privateLog = path.join(app.dataFolder, "board-state", boardJson.stateId, "interaction-log.jsonl");
+    // Ensure privateLog exists, then add an extra hardlink so appendConfinedLine rejects with NotARealFolder.
+    await writeFile(privateLog, "", { flag: "a" });
+    const extraHardlink = `${privateLog}.extra-link`;
+    await link(privateLog, extraHardlink);
+
+    const failedStart = await specRequest(board.id, SPEC_ID, "/run", { method: "POST" });
+    assert.ok(failedStart.status >= 400, `expected failure status, got ${failedStart.status}`);
+
+    // Remove the hardlink; the spec must NOT be stuck in "running" and can be edited and retried immediately.
+    await rm(extraHardlink);
+    const afterFailure = (await (await app.request(`/api/boards/${encodeURIComponent(board.id)}`)).json()) as BoardReport;
+    assert.equal(afterFailure.queuedJobs.find((job) => job.id === SPEC_ID)?.state, "proposed");
+
+    const editRes = await specRequest(board.id, SPEC_ID, "", {
+      method: "PUT",
+      body: JSON.stringify({ text: SPEC_TEXT.replace("How certain is it?", "How certain is it now?") }),
+    });
+    assert.equal(editRes.status, 200);
+
+    const retryStart = await specRequest(board.id, SPEC_ID, "/run", { method: "POST" });
+    assert.equal(retryStart.status, 201);
+    const ended = await app.waitForTargetedRunsEnd(board.id);
+    assert.equal(ended.queuedJobs.find((job) => job.id === SPEC_ID)?.state, "done");
+  });
+
+  test("stop-all arriving while a spec run is preparing cancels the startup as stopped and never launches the agent program", async () => {
+    app.agentProgram.specs = [{ id: SPEC_ID, text: SPEC_TEXT }];
+    const board = await app.createBoardAndRun("Spec stop-all race board");
+    let specRunsStarted = 0;
+    const origStartRun = app.agentProgram.startRun.bind(app.agentProgram);
+    app.agentProgram.startRun = (request, reportProgress) => {
+      if (request.instruction.includes(`Carry out the spec work/jobs/${SPEC_ID}.md`)) specRunsStarted++;
+      return origStartRun(request, reportProgress);
+    };
+
+    const { BoardStore } = await import("../src/server/board-store.ts");
+    const origRecordSpecAction = BoardStore.prototype.recordSpecAction;
+    let enteredRecordSpecAction!: () => void;
+    let releaseRecordSpecAction!: () => void;
+    const waitEntered = new Promise<void>((resolve) => {
+      enteredRecordSpecAction = resolve;
+    });
+    const holdRecord = new Promise<void>((resolve) => {
+      releaseRecordSpecAction = resolve;
+    });
+    const restore = mock.method(BoardStore.prototype, "recordSpecAction", async function (this: InstanceType<typeof BoardStore>, bId: string, sId: string, action: "edit-spec" | "dismiss-spec" | "run-spec") {
+      if (action === "run-spec") {
+        enteredRecordSpecAction();
+        await holdRecord;
+      }
+      return origRecordSpecAction.call(this, bId, sId, action);
+    });
+    try {
+      const startPromise = specRequest(board.id, SPEC_ID, "/run", { method: "POST" });
+      await waitEntered;
+      const stopAllPromise = app.stopAllProcesses(board.id);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      releaseRecordSpecAction();
+      const [startRes, stopAllRes] = await Promise.all([startPromise, stopAllPromise]);
+      assert.equal(stopAllRes.status, 200);
+      assert.equal(startRes.status, 409);
+      assert.equal(specRunsStarted, 0, "agent program must never start after stop-all");
+      const after = (await (await app.request(`/api/boards/${encodeURIComponent(board.id)}`)).json()) as BoardReport;
+      const job = after.queuedJobs.find((item) => item.id === SPEC_ID);
+      assert.equal(job?.state, "stopped");
+      assert.equal(job?.lastRun?.outcome, "stopped");
+    } finally {
+      restore.mock.restore();
+    }
+  });
+
+  test("Jobs derives last-run reports and rebuilds the analyses index from app-private manifests, ignoring tampered board-folder copies", async () => {
+    const specA = "spec-private-a";
+    const specB = "spec-private-b";
+    app.agentProgram.specs = [
+      { id: specA, text: SPEC_TEXT.replace("# Bootstrap lag phase", "# Spec Private A") },
+      { id: specB, text: SPEC_TEXT.replace("# Bootstrap lag phase", "# Spec Private B") },
+    ];
+    app.agentProgram.specRunWork[specA] = {
+      outputs: [{ file: "a.csv", text: "x\n1\n", description: "Authentic output A." }],
+      cards: [card("a-result", '<meta name="card-width" content="1">')],
+      summary: "Authentic summary A.",
+    };
+    app.agentProgram.specRunWork[specB] = {
+      outputs: [{ file: "b.csv", text: "y\n2\n", description: "Authentic output B." }],
+      cards: [],
+      summary: "Authentic summary B.",
+    };
+    const board = await app.createBoardAndRun("Private manifests board");
+    const boardFolder = path.join(app.boardsFolder, board.id);
+
+    // Run Spec A.
+    assert.equal((await specRequest(board.id, specA, "/run", { method: "POST" })).status, 201);
+    const afterA = await app.waitForTargetedRunsEnd(board.id);
+    const runA = afterA.queuedJobs.find((job) => job.id === specA)!.lastRun!;
+    assert.equal(runA.cardIds.length, 1);
+    const authenticCardId = runA.cardIds[0]!;
+
+    // Tamper with both work/analyses/index.json and Spec A's manifest.json in the editable board folder.
+    const manifestAPath = path.join(boardFolder, `work/analyses/${specA}/runs/${runA.runId}/manifest.json`);
+    const origManifestA = JSON.parse(await readFile(manifestAPath, "utf8")) as Record<string, unknown>;
+    const tamperedManifestA = { ...origManifestA, summary: "TAMPERED", cardIds: ["forged-card-from-manifest"] };
+    await writeFile(manifestAPath, JSON.stringify(tamperedManifestA, null, 2) + "\n");
+    await writeFile(
+      path.join(boardFolder, "work/analyses/index.json"),
+      JSON.stringify({ runs: [{ ...origManifestA, cardIds: ["forged-card-from-index"] }] }, null, 2) + "\n",
+    );
+
+    // Board report must ignore tampered index.json.
+    const readAfterTamper = (await (await app.request(`/api/boards/${encodeURIComponent(board.id)}`)).json()) as BoardReport;
+    assert.deepEqual(readAfterTamper.queuedJobs.find((job) => job.id === specA)?.lastRun?.cardIds, [authenticCardId]);
+
+    // Finishing Spec B must rebuild work/analyses/index.json from private manifests, restoring Spec A's authentic record.
+    assert.equal((await specRequest(board.id, specB, "/run", { method: "POST" })).status, 201);
+    await app.waitForTargetedRunsEnd(board.id);
+    const rebuiltIndex = await readAnalysesIndex(board.id);
+    const indexedA = rebuiltIndex.runs.find((entry) => entry.specId === specA && entry.runId === runA.runId);
+    assert.equal(indexedA?.summary, "Authentic summary A.");
+    assert.deepEqual(indexedA?.cardIds, [authenticCardId]);
+
+    // Pre-upgrade legacy board: removing private spec-run-manifests.json performs a one-time bounded import.
+    const boardJson = JSON.parse(await readFile(path.join(boardFolder, "board.json"), "utf8")) as { stateId: string };
+    const privateManifestsPath = path.join(app.dataFolder, "board-state", boardJson.stateId, "spec-run-manifests.json");
+    await writeFile(manifestAPath, JSON.stringify({ ...origManifestA, cardIds: ["legacy-imported-card"] }, null, 2) + "\n");
+    await rm(privateManifestsPath);
+    const importedReport = (await (await app.request(`/api/boards/${encodeURIComponent(board.id)}`)).json()) as BoardReport;
+    assert.deepEqual(importedReport.queuedJobs.find((job) => job.id === specA)?.lastRun?.cardIds, ["legacy-imported-card"]);
+    // After one-time import, further edits to manifest.json are ignored.
+    await writeFile(manifestAPath, JSON.stringify({ ...origManifestA, cardIds: ["post-import-tamper"] }, null, 2) + "\n");
+    const afterSecondTamper = (await (await app.request(`/api/boards/${encodeURIComponent(board.id)}`)).json()) as BoardReport;
+    assert.deepEqual(afterSecondTamper.queuedJobs.find((job) => job.id === specA)?.lastRun?.cardIds, ["legacy-imported-card"]);
   });
 
   test("a run of a spec whose estimate is out of date is told to rewrite it and the mark goes once it did; an app that quits during a run records it as stopped", async () => {

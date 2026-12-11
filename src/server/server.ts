@@ -542,6 +542,17 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         return sendJson(response, await readBoard(boardId));
       });
     }
+    if (method === "POST" && parts.length === 5 && item === "start-up-questions" && cardId === "accept-recommended") {
+      return await trackBoardOperation(boardId, async (deleteSignal) => {
+        const lineNumber = await store.recordRecommendedStartUpAnswers(boardId, runs.readStartUpQuestions(boardId));
+        if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+        if (lineNumber !== undefined) {
+          await runs.learnStatement(boardId, await store.boardFolder(boardId), lineNumber);
+          runs.events.emit(BOARD_CHANGED, boardId);
+        }
+        return sendJson(response, await readBoard(boardId));
+      });
+    }
     if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "send-to-end") {
       const { reason } = parseOptionalReasonRequest(await readOptionalJsonBody(request));
       await store.recordSendToEnd(boardId, cardId, reason);
@@ -945,6 +956,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     // Run starts one agent run that carries out the spec; its earlier runs and their outputs stay.
     if (parts.length === 6 && item === "jobs" && cardId !== undefined && cardItem === "run" && method === "POST") {
       if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
+      const stopGen = runs.readStopGeneration(boardId);
       return await trackBoardOperation(boardId, async (deleteSignal) => {
         const boardFolder = await store.boardFolder(boardId);
         const runId = runs.allocateTargetedRunId(boardId);
@@ -963,18 +975,21 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
               overtimeAfterMs: started.overtimeAfterMs,
               recordEnd: (ending) => jobs.finishSpecRun(boardId, cardId, started, ending),
             },
-            { runId },
+            { runId, expectedStopGeneration: stopGen },
           );
         } catch (error) {
+          const stoppedByGeneration =
+            error instanceof TargetedRunAlreadyGoing && stopGen !== runs.readStopGeneration(boardId);
           // A run refused before it was launched never records its end; one launched has recorded it, and this does nothing.
           await jobs.finishSpecRun(boardId, cardId, started, {
             runId,
             startedAt,
-            outcome: "failed",
+            outcome: stoppedByGeneration ? "stopped" : "failed",
             agentProgram: null,
             model: null,
             cardIds: [],
           });
+          runs.events.emit(BOARD_CHANGED, boardId);
           throw error;
         }
         if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);

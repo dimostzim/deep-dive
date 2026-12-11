@@ -1,8 +1,9 @@
 // An agent program that writes fixed cards, so that the app and its tests run without a real one.
 
-import { spawn } from "node:child_process";
-import { appendFile, readdir, readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { appendFile, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { promisify } from "node:util";
 import {
   CARD_ORDER_FILE,
   cardFilePath,
@@ -43,7 +44,7 @@ import {
   SPEC_RUN_SCRIPTS_FOLDER,
 } from "../server/job-store.ts";
 import { countPdfPages } from "../server/pdf-tools.ts";
-import { BACKGROUND_RECORD_EXTENSION, PYTHON_COMMAND } from "../server/python-environment.ts";
+import { BACKGROUND_COMMAND } from "../server/python-environment.ts";
 import {
   EXPORT_DISCUSSION_PART,
   EXPORT_REPORT_FILE,
@@ -209,13 +210,19 @@ export class FakeAgentProgram implements AgentProgram {
         return;
       }
       if (request.instruction.startsWith(FINDINGS_REBUILD_INSTRUCTION_HEADER)) {
-        await rebuildFindings(request.boardFolder, reportProgress);
+        await rebuildFindings(request.boardFolder, reportProgress, request.memoryCandidatePaths?.findings);
         return;
       }
       const lastFinishedRun = await readLastFinishedRun(request.boardFolder);
       const earlierLines = lastFinishedRun?.interactionLogLines ?? 0;
       const upToLine = request.interactionLogLines!;
-      await rewriteInterestProfile(request.boardFolder, countInterestProfileLines(lastFinishedRun, upToLine), upToLine, reportProgress);
+      await rewriteInterestProfile(
+        request.boardFolder,
+        countInterestProfileLines(lastFinishedRun, upToLine),
+        upToLine,
+        reportProgress,
+        request.memoryCandidatePaths?.["interest-profile"],
+      );
       if (request.instruction.startsWith(INTEREST_PROFILE_UPDATE_INSTRUCTION_HEADER)) return;
       if (unreadSources.length > 0) {
         await writeFile(path.join(request.boardFolder, UNREAD_SOURCES_FILE), JSON.stringify(unreadSources, null, 2) + "\n");
@@ -485,8 +492,8 @@ export class FakeAgentProgram implements AgentProgram {
       reportProgress("Writing the card order");
       await writeFile(path.join(request.boardFolder, CARD_ORDER_FILE), JSON.stringify(finalOrder, null, 2) + "\n");
       const resultCards = cardsToWrite.filter((card) => card.record?.kind === "computed" || card.record?.kind === "insight");
-      if (request.instruction.includes(FINDINGS_REBUILD_START)) await rebuildFindings(request.boardFolder, reportProgress);
-      else await addFindings(request.boardFolder, resultCards, reportProgress);
+      if (request.instruction.includes(FINDINGS_REBUILD_START)) await rebuildFindings(request.boardFolder, reportProgress, request.memoryCandidatePaths?.findings);
+      else await addFindings(request.boardFolder, resultCards, reportProgress, request.memoryCandidatePaths?.findings);
     })();
     return {
       done,
@@ -733,12 +740,17 @@ async function runFakeTargetedTask(options: {
     }
     await writeConfinedFile(request.boardFolder, [...runSegments, SPEC_RUN_SCRIPTS_FOLDER], "analysis.py", 'print("fake analysis")\n');
     if (work.startsBackgroundProcess) {
-      const startedAt = Date.now() / 1000;
-      const boardPythonCommand = path.join(await realpath(request.boardFolder), PYTHON_COMMAND);
-      const launcher = spawn("/bin/sh", ["-c", "sleep 600; true", boardPythonCommand], { cwd: request.boardFolder, detached: true, stdio: "ignore" });
-      launcher.unref();
-      const record = { pid: launcher.pid, processGroup: launcher.pid, startedAt };
-      await writeConfinedFile(request.boardFolder, [...runSegments, SPEC_RUN_LOGS_FOLDER], `sleep.log${BACKGROUND_RECORD_EXTENSION}`, JSON.stringify(record));
+      await writeConfinedFile(
+        request.boardFolder,
+        [...runSegments, SPEC_RUN_SCRIPTS_FOLDER],
+        "sleep.py",
+        'import subprocess, sys\nsys.exit(subprocess.call(["sleep", "600"]))\n',
+      );
+      await promisify(execFile)(
+        path.join(request.boardFolder, BACKGROUND_COMMAND),
+        [`${task.runFolder}/${SPEC_RUN_LOGS_FOLDER}/sleep.log`, `${task.runFolder}/${SPEC_RUN_SCRIPTS_FOLDER}/sleep.py`],
+        { cwd: request.boardFolder },
+      );
     }
     if (!(await pauseUntilStopped())) return;
     for (const output of work.outputs) {
@@ -1243,6 +1255,7 @@ async function rewriteInterestProfile(
   learnedLines: number,
   upToLine: number,
   reportProgress: (message: string) => void,
+  targetPath?: string,
 ): Promise<void> {
   const profilePath = path.join(boardFolder, INTEREST_PROFILE_FILE);
   // A missing interest profile is empty, as the board store reads it.
@@ -1274,11 +1287,16 @@ async function rewriteInterestProfile(
   const goal: MemoryLine[] = lines.some((line) => line.section === "Goal")
     ? []
     : [{ ...makeStatedLine("Goal", "Find what the sources show about the questions below."), isStated: false }];
-  await writeFile(profilePath, formatMemoryFile("interest-profile", [...goal, ...lines, ...newLines]));
+  await writeFile(targetPath ?? profilePath, formatMemoryFile("interest-profile", [...goal, ...lines, ...newLines]));
 }
 
 /** Adds a finding to the findings note for each card that no finding names yet, while the note has room. */
-async function addFindings(boardFolder: string, cards: readonly FakeCard[], reportProgress: (message: string) => void): Promise<void> {
+async function addFindings(
+  boardFolder: string,
+  cards: readonly FakeCard[],
+  reportProgress: (message: string) => void,
+  targetPath?: string,
+): Promise<void> {
   const lines = await readFindingsLines(boardFolder);
   const namedCardIds = new Set(lines.flatMap((line) => line.cardIds));
   const newLines = cards
@@ -1287,7 +1305,7 @@ async function addFindings(boardFolder: string, cards: readonly FakeCard[], repo
     .slice(0, Math.max(0, MAX_FINDINGS_LINES - lines.length));
   if (newLines.length === 0) return;
   reportProgress("Rewriting the findings note");
-  await writeFile(path.join(boardFolder, FINDINGS_FILE), formatMemoryFile("findings", [...lines, ...newLines]));
+  await writeFile(targetPath ?? path.join(boardFolder, FINDINGS_FILE), formatMemoryFile("findings", [...lines, ...newLines]));
 }
 
 /**
@@ -1295,7 +1313,11 @@ async function addFindings(boardFolder: string, cards: readonly FakeCard[], repo
  * card on the board that no stated line names, pinned cards first, then cards with a thumbs up, then the rest in the
  * card order, until the note is full. A finding on a card that a disputed finding named is disputed.
  */
-async function rebuildFindings(boardFolder: string, reportProgress: (message: string) => void): Promise<void> {
+async function rebuildFindings(
+  boardFolder: string,
+  reportProgress: (message: string) => void,
+  targetPath?: string,
+): Promise<void> {
   const previousLines = await readFindingsLines(boardFolder);
   const statedLines = previousLines.filter((line) => line.isStated);
   const statedCardIds = new Set(statedLines.flatMap((line) => line.cardIds));
@@ -1314,7 +1336,7 @@ async function rebuildFindings(boardFolder: string, reportProgress: (message: st
     newLines.push({ ...makeFinding({ id: cardId, html }), isDisputed: disputedCardIds.has(cardId) });
   }
   reportProgress("Rebuilding the findings note from the cards");
-  await writeFile(path.join(boardFolder, FINDINGS_FILE), formatMemoryFile("findings", [...statedLines, ...newLines]));
+  await writeFile(targetPath ?? path.join(boardFolder, FINDINGS_FILE), formatMemoryFile("findings", [...statedLines, ...newLines]));
 }
 
 /** The lines of the findings note; the lines of a free-text note become stated findings. */

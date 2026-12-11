@@ -405,7 +405,7 @@ export class AntigravityConnection implements AgentProgram {
  * folder read-only (Antigravity 1.5.15); the line parser refuses a run that does not start in the expected mode.
  */
 export function createAntigravitySettings(
-  request: Pick<RunRequest, "packageCacheFolder" | "pythonsFolder" | "uvPath">,
+  request: Pick<RunRequest, "packageCacheFolder" | "pythonsFolder" | "uvPath" | "extraWritableFolders">,
   options: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; home?: string } = {},
 ) {
   const platform = options.platform ?? process.platform;
@@ -413,6 +413,8 @@ export function createAntigravitySettings(
   const home = options.home ?? homedir();
   const defaultAppDataFolder = path.join(home, ".gemini", "antigravity-cli");
   const packageCachePlaces = resolvePlaces([request.packageCacheFolder]);
+  const extraWritablePlaces = resolvePlaces(request.extraWritableFolders ?? []);
+  const allWritablePlaces = [...new Set([...packageCachePlaces, ...extraWritablePlaces])];
   const readOnlyPlaces = resolvePlaces([
     request.pythonsFolder,
     ...(request.uvPath.trim() !== "" ? [request.uvPath] : []),
@@ -436,7 +438,7 @@ export function createAntigravitySettings(
     ...appDataFolders.flatMap((folder) => WRITABLE_BY_DEFAULT_IN_APP_DATA.map((name) => path.join(folder, name))),
   ];
   const denied = [...new Set([...resolvePlaces(writableByDefault), ...readOnlyPlaces])];
-  const overlap = denied.find((place) => packageCachePlaces.some((cache) => isSameOrInside(cache, place) || isSameOrInside(place, cache)));
+  const overlap = denied.find((place) => allWritablePlaces.some((cache) => isSameOrInside(cache, place) || isSameOrInside(place, cache)));
   if (overlap !== undefined) {
     throw new Error(
       `${ANTIGRAVITY_NAME} was not started: the package cache folder "${request.packageCacheFolder}" overlaps "${overlap}", which ${ANTIGRAVITY_NAME} keeps closed to writes. Keep the app's data folder outside temporary folders and system caches.`,
@@ -446,7 +448,8 @@ export function createAntigravitySettings(
     permissions: {
       allow: [
         "read_url(*)",
-        ...packageCachePlaces.map((place) => `write_file(${place})`),
+        ...allWritablePlaces.map((place) => `write_file(${place})`),
+        ...extraWritablePlaces.map((place) => `read_file(${place})`),
         ...readOnlyPlaces.map((place) => `read_file(${place})`),
       ],
       deny: denied.map((place) => `write_file(${place})`),
