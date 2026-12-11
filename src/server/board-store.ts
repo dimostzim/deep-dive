@@ -22,6 +22,9 @@ import {
   type CreateBoardRequest,
   type CreateUserCardRequest,
   type ExportJobOutcome,
+  type MemoryFileRequest,
+  type MemoryVersion,
+  type MemoryVersionCause,
   type PromptHistoryItem,
   type QueuedJobReport,
   type RunReport,
@@ -29,7 +32,7 @@ import {
   type TargetedRunReport,
 } from "../shared/api.ts";
 import { findSourcePage, isPdfFileName, parseHttpUrl, readCardRecordFields } from "../shared/card-record.ts";
-import { markUserEdit, MEMORY_FILE_KINDS, type MemoryFileKind } from "../shared/board-memory.ts";
+import { markUserEdit, MEMORY_FILE_KINDS, MEMORY_FILE_NAMES, type MemoryFileKind } from "../shared/board-memory.ts";
 import { describeUninspectedHtml, findCardProblem, inspectCardHtml, type CardContext, type CardHtmlCheck } from "./card-checker.ts";
 import type { UserStatementCounts } from "./memory-check.ts";
 import { findSystemCommand } from "./platform.ts";
@@ -713,6 +716,97 @@ async function writeRejectedRewriteText(boardFolder: string, kind: MemoryFileKin
   else await writeAppStatePrivateOnly(boardFolder, rejectedRewriteFileName(kind), text, appDataFolder);
 }
 
+/** Versions kept of each file of the board's memory; the oldest are dropped first. */
+const MAX_MEMORY_VERSIONS = 100;
+/** Bytes of the versions kept of each file of the board's memory; the oldest are dropped first, so that they can always be read back. */
+const MAX_MEMORY_VERSIONS_BYTES = 16 * 1024 * 1024;
+
+/** App-private per file of the board's memory: the versions the app accepted, oldest first, as a JSON list of MemoryVersion. */
+function memoryVersionsFileName(kind: MemoryFileKind): string {
+  return `memory-versions-${kind}.json`;
+}
+
+/** App-private per file of the board's memory: when the file was last written back to its last accepted version, as {"time": "<ISO date>"}, or null once a version is accepted after that. */
+function revertedChangeFileName(kind: MemoryFileKind): string {
+  return `reverted-change-${kind}.json`;
+}
+
+/** The files of the board's memory that were written back to their last accepted version since a version of them was last accepted. */
+export async function readRevertedChanges(boardFolder: string, appDataFolder?: string): Promise<MemoryFileKind[]> {
+  const kinds: MemoryFileKind[] = [];
+  for (const kind of MEMORY_FILE_KINDS) if (await isChangeReverted(boardFolder, kind, appDataFolder)) kinds.push(kind);
+  return kinds;
+}
+
+async function isChangeReverted(boardFolder: string, kind: MemoryFileKind, appDataFolder: string | undefined): Promise<boolean> {
+  const text = await readAppStateText(boardFolder, revertedChangeFileName(kind), MAX_SMALL_METADATA_BYTES, appDataFolder);
+  return isJsonObject(text === undefined ? undefined : parseJson(text));
+}
+
+async function writeRevertedChangeText(boardFolder: string, kind: MemoryFileKind, text: string, appDataFolder: string | undefined): Promise<void> {
+  if (appDataFolder === undefined) await writeConfinedFile(boardFolder, [], revertedChangeFileName(kind), text);
+  else await writeAppStatePrivateOnly(boardFolder, revertedChangeFileName(kind), text, appDataFolder);
+}
+
+/** The versions of the file that the app accepted, oldest first; the last one is what the file must hold. Empty until the first is kept. */
+export async function readMemoryVersions(boardFolder: string, kind: MemoryFileKind, appDataFolder?: string): Promise<MemoryVersion[]> {
+  const text = await readAppStateText(boardFolder, memoryVersionsFileName(kind), MAX_MEMORY_VERSIONS_BYTES, appDataFolder);
+  const versions = text === undefined ? undefined : parseJson(text);
+  return Array.isArray(versions) ? (versions as MemoryVersion[]) : [];
+}
+
+/**
+ * Keeps a version of the file that the app accepted, which ends the notice of a change written back. When no version
+ * is kept yet, the text it replaces is kept first, so that the user can go back to it.
+ */
+export async function recordMemoryVersion(
+  boardFolder: string,
+  kind: MemoryFileKind,
+  previousText: string,
+  text: string,
+  cause: MemoryVersionCause,
+  appDataFolder?: string,
+): Promise<void> {
+  const versions = await readMemoryVersions(boardFolder, kind, appDataFolder);
+  if (versions.length === 0) versions.push(makeMemoryVersion(1, previousText, { by: "history-start" }));
+  versions.push(makeMemoryVersion(versions.at(-1)!.number + 1, text, cause));
+  await writeMemoryVersions(boardFolder, kind, versions, appDataFolder);
+  if (await isChangeReverted(boardFolder, kind, appDataFolder)) await writeRevertedChangeText(boardFolder, kind, "null\n", appDataFolder);
+}
+
+/**
+ * Writes back the version of the file that the app accepted last when the file differs from it, a missing file
+ * counting as empty, records that for the drawer, and returns whether it did. When no version is kept yet, the file
+ * as it is becomes the first.
+ */
+export async function restoreAcceptedMemoryFile(boardFolder: string, kind: MemoryFileKind, appDataFolder?: string): Promise<boolean> {
+  const text = (await readMemoryFile(boardFolder, kind)) ?? "";
+  const accepted = (await readMemoryVersions(boardFolder, kind, appDataFolder)).at(-1);
+  if (accepted === undefined) {
+    await writeMemoryVersions(boardFolder, kind, [makeMemoryVersion(1, text, { by: "history-start" })], appDataFolder);
+    return false;
+  }
+  if (text === accepted.text) return false;
+  await writeConfinedFile(boardFolder, [], MEMORY_FILES[kind], accepted.text);
+  await writeRevertedChangeText(boardFolder, kind, JSON.stringify({ time: new Date().toISOString() }) + "\n", appDataFolder);
+  return true;
+}
+
+function makeMemoryVersion(number: number, text: string, cause: MemoryVersionCause): MemoryVersion {
+  return { number, time: new Date().toISOString(), cause, text };
+}
+
+async function writeMemoryVersions(boardFolder: string, kind: MemoryFileKind, versions: MemoryVersion[], appDataFolder: string | undefined): Promise<void> {
+  let kept = versions.slice(-MAX_MEMORY_VERSIONS);
+  let text = JSON.stringify(kept, null, 2) + "\n";
+  while (kept.length > 1 && Buffer.byteLength(text) > MAX_MEMORY_VERSIONS_BYTES) {
+    kept = kept.slice(1);
+    text = JSON.stringify(kept, null, 2) + "\n";
+  }
+  if (appDataFolder === undefined) await writeConfinedFile(boardFolder, [], memoryVersionsFileName(kind), text);
+  else await writeAppStatePrivateOnly(boardFolder, memoryVersionsFileName(kind), text, appDataFolder);
+}
+
 /** Reads the interest profile or the findings note; undefined when it is missing or is not a regular file. */
 export async function readMemoryFile(boardFolder: string, kind: MemoryFileKind): Promise<string | undefined> {
   return readConfinedTextFile(boardFolder, [MEMORY_FILES[kind]], MAX_CARD_RECORD_BYTES);
@@ -1336,6 +1430,7 @@ export class BoardStore {
     const interestProfile = (await readMemoryFile(boardFolder, "interest-profile")) ?? "";
     const findings = (await readMemoryFile(boardFolder, "findings")) ?? "";
     const rejectedRewrites = await readRejectedReasons(boardFolder, this.appDataFolder);
+    const revertedChanges = await readRevertedChanges(boardFolder, this.appDataFolder);
     const endOfRunMessage = (await readConfinedTextFile(boardFolder, [END_OF_RUN_MESSAGE_FILE], MAX_METADATA_BYTES))?.trimEnd() || null;
     const agentProgramChoice = await readAgentProgramChoice(boardFolder, this.defaultAgentProgramChoice, this.appDataFolder);
     const activeTargetedRemakeCardIds = new Set(
@@ -1366,6 +1461,7 @@ export class BoardStore {
       interestProfile,
       findings,
       ...(Object.keys(rejectedRewrites).length === 0 ? {} : { rejectedRewrites }),
+      ...(revertedChanges.length === 0 ? {} : { revertedChanges }),
       agentProgramChoice,
       run,
       targetedRuns,
@@ -1737,19 +1833,51 @@ export class BoardStore {
   }
 
   /**
-   * Replaces the interest profile or the findings note with the user's edit, after the actions sent before it. The
-   * lines the user added or changed are marked stated, and the edit is recorded in the log of interactions.
+   * Replaces the interest profile or the findings note with the user's edit, after the actions sent before it, and
+   * keeps it as a version. In new text the lines the user added or changed are marked stated; a version the user goes
+   * back to is written as it was kept, with its own marks. The edit is recorded in the log of interactions.
    */
-  async writeMemoryFile(boardId: string, kind: MemoryFileKind, text: string): Promise<void> {
+  async writeMemoryFile(boardId: string, kind: MemoryFileKind, edit: MemoryFileRequest): Promise<void> {
     await this.boardFolder(boardId);
     return this.recordInOrder(async () => {
       const boardFolder = await this.boardFolder(boardId);
       const previousText = (await readMemoryFile(boardFolder, kind)) ?? "";
+      let text: string;
+      if ("goBackTo" in edit) {
+        const version = (await readMemoryVersions(boardFolder, kind, this.appDataFolder)).find((candidate) => candidate.number === edit.goBackTo);
+        if (version === undefined) throw new InvalidBoardRequest(`The ${MEMORY_FILE_NAMES[kind]} has no version ${edit.goBackTo}.`);
+        text = version.text;
+      } else {
+        text = markUserEdit(kind, previousText, edit.text);
+      }
       if (text === previousText) return;
-      await writeConfinedFile(boardFolder, [], MEMORY_FILES[kind], markUserEdit(kind, previousText, text));
+      await writeConfinedFile(boardFolder, [], MEMORY_FILES[kind], text);
       await appendInteractionAndState(boardFolder, { time: new Date().toISOString(), action: MEMORY_EDIT_ACTIONS[kind] }, this.appDataFolder);
+      const cause: MemoryVersionCause = "goBackTo" in edit ? { by: "user", goBackTo: edit.goBackTo } : { by: "user" };
+      await recordMemoryVersion(boardFolder, kind, previousText, text, cause, this.appDataFolder);
       await clearRejectedRewrite(boardFolder, kind, this.appDataFolder);
     });
+  }
+
+  /** The versions of the interest profile or the findings note that the app accepted, oldest first. */
+  async listMemoryVersions(boardId: string, kind: MemoryFileKind): Promise<MemoryVersion[]> {
+    return readMemoryVersions(await this.boardFolder(boardId), kind, this.appDataFolder);
+  }
+
+  /**
+   * After the actions sent before it, writes back the version that the app accepted last of each file of the board's
+   * memory that `selectKinds` names, when the file was changed without the app accepting the change; returns the files
+   * written back. `selectKinds` is asked at that moment, so that it sees the runs going then.
+   */
+  async restoreAcceptedMemoryFiles(boardFolder: string, selectKinds: () => MemoryFileKind[]): Promise<MemoryFileKind[]> {
+    const restored: MemoryFileKind[] = [];
+    await this.recordInOrder(async () => {
+      if (!(await isExistingBoardFolder(boardFolder))) return;
+      for (const kind of selectKinds()) {
+        if (await restoreAcceptedMemoryFile(boardFolder, kind, this.appDataFolder)) restored.push(kind);
+      }
+    });
+    return restored;
   }
 
   /** Keeps the agent program, model and effort level the user chose in the picker for the board's next runs. */

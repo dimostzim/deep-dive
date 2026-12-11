@@ -1,8 +1,9 @@
-// Tests of the format of the interest profile and the findings note, and of the app's check of a run's rewrite of them.
+// Tests of the format of the interest profile and the findings note, of the app's check of a run's rewrite of them, and of how the history compares two versions.
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { formatMemoryFile, markUserEdit, parseMemoryFile, type MemoryFileKind } from "../src/shared/board-memory.ts";
+import { compareVersions, summarizeComparison } from "../src/renderer/memory-diff.ts";
 import { MemoryRewriteRejected, validateMemoryRewrite, type MemoryRewrite } from "../src/server/memory-check.ts";
 
 const PROFILE = `## Goal
@@ -193,4 +194,26 @@ test("the findings note holds at most 30 lines, each at most 200 characters befo
 test("a stated finding stays word for word, and the run may mark it disputed", () => {
   assertRejected(() => check("findings", FINDINGS, FINDINGS.replace("- [stated] Clustering the time courses separates nothing.\n", "")), /changed or dropped/);
   check("findings", FINDINGS, FINDINGS.replace("- [stated] Clustering", "- [stated] [disputed] Clustering"));
+});
+
+test("the history marks each line of a version against the version before it and sums up the change", () => {
+  const before = "## Open questions\n- Is the lag longer?\n- Does C grow slower?\n- Is it the medium?\n";
+  const after = "## Open questions\n- Is the lag much longer?\n- Does C grow slower?\n\n- Is it the strain?\n- Is it the plate?\n- Is it the reader?\n";
+  const lines = compareVersions(before, after);
+  assert.deepEqual(
+    lines.map(({ change, text }) => `${change}: ${text}`),
+    [
+      "kept: ## Open questions",
+      "replaced: - Is the lag longer?",
+      "changed: - Is the lag much longer?",
+      "kept: - Does C grow slower?",
+      "replaced: - Is it the medium?",
+      "changed: - Is it the strain?",
+      "added: - Is it the plate?",
+      "added: - Is it the reader?",
+    ],
+  );
+  assert.equal(summarizeComparison(lines), "+2 lines, 2 changed");
+  assert.equal(summarizeComparison(compareVersions(before, "## Open questions\n- Does C grow slower?\n")), "−2 lines");
+  assert.equal(summarizeComparison(compareVersions(before, before)), "No line changed");
 });

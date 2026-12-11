@@ -296,9 +296,34 @@ export interface PromptHistoryItem {
   outputCardIds: string[];
 }
 
-/** The user's edit of the interest profile or the findings note. */
-export interface MemoryFileRequest {
+/** The user's edit of the interest profile or the findings note: new text, or going back to the version with this number. */
+export type MemoryFileRequest = { text: string } | { goBackTo: number };
+
+/** What made a version of the interest profile or the findings note. */
+export type MemoryVersionCause =
+  /** The file as it was when the app began keeping its versions. */
+  | { by: "history-start" }
+  /** The user's edit; `goBackTo` is the number of the version the user went back to. */
+  | { by: "user"; goBackTo?: number }
+  /**
+   * A rewrite that the app accepted from one of the runs that may write the file: a board run, or an interest profile
+   * update. The run learned from the lines of the log after the first `afterLine`, up to line `upToLine`.
+   */
+  | { by: "run"; runKind: "board" | "interest-profile"; agentProgram: string; model: string; afterLine: number; upToLine: number };
+
+/** A version of the interest profile or the findings note that the app accepted. */
+export interface MemoryVersion {
+  /** Counts up from 1 for each file; the numbers of dropped versions are not reused. */
+  number: number;
+  /** When the version was accepted, as an ISO date. */
+  time: string;
+  cause: MemoryVersionCause;
   text: string;
+}
+
+/** The versions kept of a file of the board's memory, oldest first; the last one is the file's text. */
+export interface MemoryVersionsReport {
+  versions: MemoryVersion[];
 }
 
 /** The agent program, model and effort level that the runs of a board use. */
@@ -361,6 +386,8 @@ export interface BoardReport {
   findings: string;
   /** Per file of the board's memory, why the app did not accept the last rewrite by a run, until a rewrite is accepted or the user saves the file. */
   rejectedRewrites?: Partial<Record<MemoryFileKind, string>>;
+  /** The files of the board's memory that a run which may not change them changed, and that were written back to their last accepted version, until the next version is accepted. */
+  revertedChanges?: MemoryFileKind[];
   /** What the next run uses; a change during a run counts from the next run. */
   agentProgramChoice: AgentProgramChoice;
   /** The run that is going on the board, or null when none is. */

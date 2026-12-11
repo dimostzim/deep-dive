@@ -3490,7 +3490,8 @@ button svg {
   gap: 8px;
 }
 
-.board-memory .close {
+.board-memory .close,
+.board-memory-history-button {
   display: grid;
   place-items: center;
   width: 26px;
@@ -3499,9 +3500,106 @@ button svg {
   color: var(--muted);
 }
 
-.board-memory .close:hover {
+.board-memory .close:hover,
+.board-memory-history-button:hover {
   color: var(--text);
   background: var(--surface-hover);
+}
+
+.board-memory-history-button.active {
+  color: var(--text);
+  background: var(--surface-subtle);
+}
+
+.board-memory-actions {
+  display: flex;
+  gap: 2px;
+}
+
+/* The versions of a file of the board's memory, newest first, above the selected version with its changed lines marked. */
+.memory-history {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+}
+
+.memory-history-list {
+  max-height: min(196px, 30vh);
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.memory-history-item {
+  display: grid;
+  grid-template-columns: 2.6em auto 1fr auto;
+  align-items: baseline;
+  gap: 10px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  font-size: 13px;
+  text-align: left;
+}
+
+.memory-history-item:hover {
+  background: var(--surface-hover);
+}
+
+.memory-history-item.selected {
+  color: var(--text);
+  background: var(--surface-subtle);
+}
+
+.memory-history-cause {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.memory-history-number,
+.memory-history-summary {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.memory-history-view {
+  min-height: 56px;
+  max-height: calc(100vh - 470px);
+  padding: 9px 11px;
+  overflow-y: auto;
+  background: var(--background);
+  border: 1px solid var(--input-border);
+  border-radius: var(--radius-md);
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.memory-history-line {
+  padding-left: 8px;
+  border-left: 2px solid transparent;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+
+.memory-history-line.heading:not(:first-child) {
+  margin-top: 8px;
+}
+
+.memory-history-line.added,
+.memory-history-line.changed {
+  border-left-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.memory-history-line.replaced,
+.memory-history-line.removed {
+  color: var(--muted);
+  text-decoration: line-through;
 }
 
 /* The textarea's own text is transparent; the highlights behind it draw the same text with fainter marks. */

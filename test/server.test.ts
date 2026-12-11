@@ -33,7 +33,7 @@ import { countProcessesRunning, writeStandInVariant } from "./stand-in-helpers.t
 import { TOKEN_MARKER } from "./stand-in-links.ts";
 import { TINY_PAPER_PAGE_COUNT, writeTinyPaper } from "./tiny-paper.ts";
 import { startServer, type RunningServer } from "../src/server/server.ts";
-import type { AddSuggestedPaperResponse, AgentProgramReport, BoardReport, BoardSummary, CardAction, CardRecordReport, CardView, CreateBoardRequest, Settings } from "../src/shared/api.ts";
+import type { AddSuggestedPaperResponse, AgentProgramReport, BoardReport, BoardSummary, CardAction, CardRecordReport, CardView, CreateBoardRequest, MemoryVersionsReport, Settings } from "../src/shared/api.ts";
 
 const RENDERER_FOLDER = fileURLToPath(new URL("../src/renderer", import.meta.url));
 // Holds a program named uv that only prints and records what it was given, so that no test needs uv.
@@ -3865,6 +3865,19 @@ describe("server with a fake agent program that pauses", () => {
     assert.equal(((await saved.json()) as BoardReport).findings, "## Established\n- [stated] Strain C is slow.\n");
     assert.equal(await readFile(findingsPath, "utf8"), "## Established\n- [stated] Strain C is slow.\n");
     assert.equal((await app.writeFindings(created.id, 7)).status, 400);
+    // The history lists the versions, and going back to one is saved like an edit.
+    const findingsUrl = `/api/boards/${encodeURIComponent(created.id)}/findings`;
+    const { versions } = (await (await app.request(`${findingsUrl}/versions`)).json()) as MemoryVersionsReport;
+    assert.deepEqual(
+      versions.map(({ cause }) => cause.by),
+      ["history-start", "run", "user"],
+    );
+    assert.equal(versions[0]!.text, "");
+    assert.equal(versions.at(-1)!.text, "## Established\n- [stated] Strain C is slow.\n");
+    const goBack = (goBackTo: number) => app.request(findingsUrl, { method: "PUT", body: JSON.stringify({ goBackTo }) });
+    assert.equal((await goBack(1)).status, 200);
+    assert.equal(await readFile(findingsPath, "utf8"), "");
+    assert.equal((await goBack(42)).status, 400);
   });
 
   test("a prompt sent while the app closes starts no run after the runs are stopped", async () => {

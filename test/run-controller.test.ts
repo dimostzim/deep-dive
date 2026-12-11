@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import type { AgentModel, AgentRun, RunRequest } from "../src/agent-programs/agent-program.ts";
 import { FAKE_AGENT_PROGRAM_NAME, FakeAgentProgram, type FakeCard } from "../src/agent-programs/fake-agent-program.ts";
 import { AnalysisController } from "../src/server/analysis-controller.ts";
-import { BoardStore, END_OF_RUN_MESSAGE_FILE, readLastFinishedRun } from "../src/server/board-store.ts";
+import { BoardStore, END_OF_RUN_MESSAGE_FILE, InvalidBoardRequest, readLastFinishedRun } from "../src/server/board-store.ts";
 import { BoardPythonManager, pinUvDownload } from "../src/server/python-environment.ts";
 import { BOARD_CHANGED, BoardBeingDeleted, RunAlreadyGoing, RunController, TargetedRunAlreadyGoing } from "../src/server/run-controller.ts";
 import {
@@ -477,7 +477,7 @@ for (const promptDuringUpdate of [false, true]) {
         await sendPrompt("why is strain C slow");
         await waitUntil(() => runs.readTargetedRunReports(boardId).every((report) => report.kind === "interest-profile"));
       }
-      await runs.saveMemoryFile(boardId, "interest-profile", "growth on glucose\n");
+      await runs.saveMemoryFile(boardId, "interest-profile", { text: "growth on glucose\n" });
       assert.equal(readUpdateCount(), 1);
       assert.deepEqual(runs.readTargetedRunReports(boardId), []);
       assert.equal(await readFile(path.join(boardFolder, "interest-profile.md"), "utf8"), "growth on glucose\n");
@@ -705,22 +705,55 @@ test("RunController.stopRuns awaits active runs before closing all provider warm
   }
 });
 
-/** A fake agent program whose board runs and interest profile updates end by writing the interest profile or the findings note as the test says. */
+/**
+ * A fake agent program whose board runs and interest profile updates end by writing the interest profile or the
+ * findings note as the test says, and whose targeted runs end by writing them as the test says, although they may not.
+ */
 class MemoryWritingAgentProgram extends FakeAgentProgram {
   profile: string | undefined;
   findings: string | undefined;
+  targetedRunWrites: { profile?: string; findings?: string } = {};
+  /** Holds its interest profile updates once they have written the interest profile, until `letGoUpdates`. */
+  holdsInterestProfileUpdates = false;
   /** The instructions of its board runs and interest profile updates, oldest first. */
   readonly instructions: string[] = [];
+  private readonly letGoHeldUpdates: (() => void)[] = [];
 
   override startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
     const run = super.startRun(request, reportProgress);
-    if (request.instruction.startsWith(TARGETED_RUN_INSTRUCTION_HEADER)) return run;
+    const writeFiles = async ({ profile, findings }: { profile?: string; findings?: string }) => {
+      if (profile !== undefined) await writeFile(path.join(request.boardFolder, "interest-profile.md"), profile);
+      if (findings !== undefined) await writeFile(path.join(request.boardFolder, "findings.md"), findings);
+    };
+    if (request.instruction.startsWith(TARGETED_RUN_INSTRUCTION_HEADER)) {
+      const writes = this.targetedRunWrites;
+      return { done: run.done.then(() => writeFiles(writes)), stop: run.stop };
+    }
     this.instructions.push(request.instruction);
+    const isHeld = this.holdsInterestProfileUpdates && request.instruction.startsWith(INTEREST_PROFILE_UPDATE_INSTRUCTION_HEADER);
+    let letGo = () => {};
+    const held = new Promise<void>((resolve) => (letGo = resolve));
     const done = run.done.then(async () => {
-      if (this.profile !== undefined) await writeFile(path.join(request.boardFolder, "interest-profile.md"), this.profile);
-      if (this.findings !== undefined) await writeFile(path.join(request.boardFolder, "findings.md"), this.findings);
+      await writeFiles(this);
+      if (!isHeld) return;
+      this.letGoHeldUpdates.push(letGo);
+      await held;
     });
-    return { done, stop: run.stop };
+    const stop = async () => {
+      letGo();
+      await run.stop();
+    };
+    return { done, stop };
+  }
+
+  /** Whether an interest profile update has written the interest profile and is held. */
+  isUpdateHeld(): boolean {
+    return this.letGoHeldUpdates.length > 0;
+  }
+
+  letGoUpdates(): void {
+    this.holdsInterestProfileUpdates = false;
+    for (const letGo of this.letGoHeldUpdates.splice(0)) letGo();
   }
 }
 
@@ -741,11 +774,15 @@ async function startMemoryBoard(cards: FakeCard[] = [], pause?: () => Promise<vo
     await waitUntil(() => !runs.hasAnyActiveRun(boardId));
   };
   const readBoardFile = (name: string) => readFile(path.join(boardFolder, name), "utf8").catch(() => undefined);
+  const startPrompt = async (text: string) => {
+    const { lineNumber } = await store.recordPrompt(boardId, text, undefined);
+    await runs.startTargetedRun(boardId, boardFolder, { kind: "prompt", label: text, promptText: text, logLineNumber: lineNumber });
+  };
   const cleanUp = async () => {
     await runs.stopRuns();
     await rm(root, { recursive: true, force: true });
   };
-  return { dataFolder, store, runs, agentProgram, boardId, boardFolder, runToEnd, readBoardFile, cleanUp };
+  return { dataFolder, store, runs, agentProgram, boardId, boardFolder, runToEnd, readBoardFile, startPrompt, cleanUp };
 }
 
 const INSIGHT_CARD: FakeCard = {
@@ -801,7 +838,7 @@ test("a board run's rewrites that break the rules are not accepted: the files ar
     assert.equal((await store.readBoard(boardId, null)).rejectedRewrites?.["interest-profile"], profileReason);
 
     // A user save of the file, or an accepted rewrite, ends the notice.
-    await runs.saveMemoryFile(boardId, "interest-profile", `${profile}growth on galactose\n`);
+    await runs.saveMemoryFile(boardId, "interest-profile", { text: `${profile}growth on galactose\n` });
     assert.deepEqual(Object.keys((await store.readBoard(boardId, null)).rejectedRewrites ?? {}), ["findings"]);
     agentProgram.profile = undefined;
     agentProgram.findings = undefined;
@@ -844,13 +881,138 @@ test("the findings note can be saved only while no board run is going; the user'
   const { runs, boardId, boardFolder, readBoardFile, cleanUp } = await startMemoryBoard([INSIGHT_CARD], () => held);
   try {
     await runs.startRun(boardId, boardFolder);
-    await assert.rejects(runs.saveMemoryFile(boardId, "findings", "## Established\n- Strain C is slow.\n"), RunAlreadyGoing);
+    await assert.rejects(runs.saveMemoryFile(boardId, "findings", { text: "## Established\n- Strain C is slow.\n" }), RunAlreadyGoing);
     letGo();
     await waitUntil(() => !runs.hasAnyActiveRun(boardId));
-    await runs.saveMemoryFile(boardId, "findings", "## Established\n- Strain C is slow.\n");
+    await runs.saveMemoryFile(boardId, "findings", { text: "## Established\n- Strain C is slow.\n" });
     assert.equal(await readBoardFile("findings.md"), "## Established\n- [stated] Strain C is slow.\n");
     const lastLine = (await readBoardFile("interaction-log.jsonl"))!.trimEnd().split("\n").at(-1)!;
     assert.equal(JSON.parse(lastLine).action, "edit-findings");
+  } finally {
+    await cleanUp();
+  }
+});
+
+test("every accepted change of either file is kept as a version with its cause, and a rewrite that is not accepted is not", async () => {
+  const { store, runs, agentProgram, boardId, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([INSIGHT_CARD]);
+  try {
+    await store.recordPrompt(boardId, "compare the strains", undefined);
+    await runToEnd();
+    const profile = (await readBoardFile("interest-profile.md"))!;
+    const findings = (await readBoardFile("findings.md"))!;
+    const boardRunCause = { by: "run", runKind: "board", agentProgram: FAKE_AGENT_PROGRAM_NAME, model: "fake-model", afterLine: 0, upToLine: 1 };
+    const profileVersions = await store.listMemoryVersions(boardId, "interest-profile");
+    assert.deepEqual(
+      profileVersions.map(({ number, cause, text }) => ({ number, cause, text })),
+      [
+        { number: 1, cause: { by: "history-start" }, text: "growth on glucose\n" },
+        { number: 2, cause: boardRunCause, text: profile },
+      ],
+    );
+    assert.deepEqual(
+      (await store.listMemoryVersions(boardId, "findings")).map(({ cause, text }) => ({ cause, text })),
+      [
+        { cause: { by: "history-start" }, text: "" },
+        { cause: boardRunCause, text: findings },
+      ],
+    );
+
+    agentProgram.findings = findings.replace("## Negative results", "- Strain B lags. (cards: no-such-card)\n\n## Negative results");
+    await runToEnd();
+    assert.equal((await store.listMemoryVersions(boardId, "findings")).length, 2);
+
+    await runs.saveMemoryFile(boardId, "findings", { text: `${findings}- Strain C is slow.\n` });
+    const userVersion = (await store.listMemoryVersions(boardId, "findings")).at(-1)!;
+    assert.deepEqual([userVersion.number, userVersion.cause, userVersion.text], [3, { by: "user" }, `${findings}- [stated] Strain C is slow.\n`]);
+  } finally {
+    await cleanUp();
+  }
+});
+
+test("going back to a version writes it as it was kept, is logged as the user's edit, keeps a new version, and is refused during a board run", async () => {
+  let letGo = () => {};
+  let isHeld = false;
+  const held = new Promise<void>((resolve) => (letGo = resolve));
+  const { store, runs, boardId, boardFolder, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([INSIGHT_CARD], () => (isHeld ? held : Promise.resolve()));
+  try {
+    await store.recordPrompt(boardId, "compare the strains", undefined);
+    await runToEnd();
+    const runProfile = (await readBoardFile("interest-profile.md"))!;
+    const runGoal = "- Find what the sources show about the questions below.\n";
+    assert.ok(runProfile.includes(`## Goal\n${runGoal}`));
+    await runs.saveMemoryFile(boardId, "interest-profile", { text: runProfile.replace(runGoal, "- Find why strain C is slow.\n") });
+
+    // The run's goal comes back without the stated mark that the user's own new line would get.
+    await runs.saveMemoryFile(boardId, "interest-profile", { goBackTo: 2 });
+    assert.equal(await readBoardFile("interest-profile.md"), runProfile);
+    const versions = await store.listMemoryVersions(boardId, "interest-profile");
+    assert.deepEqual(versions.at(-1)!.cause, { by: "user", goBackTo: 2 });
+    assert.equal(versions.at(-1)!.text, runProfile);
+    const lastLine = (await readBoardFile("interaction-log.jsonl"))!.trimEnd().split("\n").at(-1)!;
+    assert.equal(JSON.parse(lastLine).action, "edit-interest-profile");
+    await assert.rejects(runs.saveMemoryFile(boardId, "interest-profile", { goBackTo: 99 }), InvalidBoardRequest);
+
+    isHeld = true;
+    await runs.startRun(boardId, boardFolder);
+    await assert.rejects(runs.saveMemoryFile(boardId, "interest-profile", { goBackTo: 1 }), RunAlreadyGoing);
+    letGo();
+    await waitUntil(() => !runs.hasAnyActiveRun(boardId));
+  } finally {
+    await cleanUp();
+  }
+});
+
+test("the last 100 versions of a file are kept", async () => {
+  const { store, boardId, cleanUp } = await startMemoryBoard();
+  try {
+    for (let edit = 1; edit <= 105; edit++) await store.writeMemoryFile(boardId, "findings", { text: `## Dead ends\n- Try ${edit}.\n` });
+    const versions = await store.listMemoryVersions(boardId, "findings");
+    assert.equal(versions.length, 100);
+    // The text before the first edit is version 1, so the 105th edit is version 106.
+    assert.deepEqual([versions[0]!.number, versions.at(-1)!.number], [7, 106]);
+    assert.equal(versions.at(-1)!.text, "## Dead ends\n- [stated] Try 105.\n");
+  } finally {
+    await cleanUp();
+  }
+});
+
+test("a change of either file that the app did not accept is written back at the end of a run, but not while a run that may write the file is going", async () => {
+  const { store, runs, agentProgram, boardId, runToEnd, readBoardFile, startPrompt, cleanUp } = await startMemoryBoard([INSIGHT_CARD]);
+  const lastVersionText = async (kind: "interest-profile" | "findings") => (await store.listMemoryVersions(boardId, kind)).at(-1)!.text;
+  try {
+    await runToEnd();
+    const findings = (await readBoardFile("findings.md"))!;
+    const madeUpFindings = `${findings}- A prompt run wrote this.\n`;
+    agentProgram.targetedRunWrites = { profile: "## Goal\n- A prompt run wrote this.\n", findings: madeUpFindings };
+    await startPrompt("why is strain C slow");
+    await waitUntil(() => !runs.hasAnyActiveRun(boardId));
+    assert.equal(await readBoardFile("findings.md"), findings);
+    // The interest profile update that the prompt made due rewrote the interest profile after the prompt run's change was written back.
+    assert.equal(await readBoardFile("interest-profile.md"), await lastVersionText("interest-profile"));
+    assert.ok((await store.listMemoryVersions(boardId, "interest-profile")).every((version) => !version.text.includes("A prompt run wrote this.")));
+    // The drawer says so, not the end-of-run message, until a version of the file is accepted: here the interest profile update's.
+    assert.equal(await readBoardFile(END_OF_RUN_MESSAGE_FILE), undefined);
+    assert.deepEqual((await store.readBoard(boardId, null)).revertedChanges, ["findings"]);
+
+    // A prompt run that ends while an interest profile update is going leaves the update's change of the interest profile alone.
+    agentProgram.targetedRunWrites = { findings: madeUpFindings };
+    agentProgram.holdsInterestProfileUpdates = true;
+    await startPrompt("is strain B slow too");
+    await waitUntil(() => agentProgram.isUpdateHeld());
+    assert.equal(await readBoardFile("findings.md"), findings);
+    const updatedProfile = (await readBoardFile("interest-profile.md"))!;
+    assert.match(updatedProfile, /is strain B slow too/);
+    assert.notEqual(updatedProfile, await lastVersionText("interest-profile"));
+    agentProgram.targetedRunWrites = {};
+    await startPrompt("and strain A");
+    await waitUntil(() => runs.readTargetedRunReports(boardId).every((report) => report.kind === "interest-profile"));
+    assert.equal(await readBoardFile("interest-profile.md"), updatedProfile);
+    agentProgram.letGoUpdates();
+    await waitUntil(() => !runs.hasAnyActiveRun(boardId));
+    assert.equal((await store.listMemoryVersions(boardId, "interest-profile")).at(-1)!.text, await readBoardFile("interest-profile.md"));
+    assert.match((await readBoardFile("interest-profile.md"))!, /is strain B slow too/);
+    await runs.saveMemoryFile(boardId, "findings", { text: `${findings}- Strain B lags.\n` });
+    assert.equal((await store.readBoard(boardId, null)).revertedChanges, undefined);
   } finally {
     await cleanUp();
   }

@@ -28,6 +28,7 @@ import {
   type CreateUserCardRequest,
   type ExportPinnedRequest,
   type MemoryFileRequest,
+  type MemoryVersionsReport,
   type PromptRequest,
   type RemakeCardRequest,
   type StartAgentProgramSetupRequest,
@@ -917,9 +918,9 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     }
     // A run may read the interest profile or the findings note at its start and rewrite it at its end, which would lose an edit saved in between.
     if (parts.length === 4 && (item === "interest-profile" || item === "findings") && method === "PUT") {
-      const { text } = parseMemoryFileRequest(await readJsonBody(request));
+      const edit = parseMemoryFileRequest(await readJsonBody(request));
       return await trackBoardOperation(boardId, async (deleteSignal) => {
-        await runs.saveMemoryFile(boardId, item, text);
+        await runs.saveMemoryFile(boardId, item, edit);
         if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
         runs.events.emit(BOARD_CHANGED, boardId);
         return sendJson(response, await readBoard(boardId));
@@ -928,6 +929,10 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     if (method !== "GET") throw new RequestError(404, "Not found.");
     if (parts.length === 3) return sendJson(response, await readBoard(boardId));
     if (parts.length === 4 && item === "events") return sendBoardEvents(request, response, boardId);
+    if (parts.length === 5 && (item === "interest-profile" || item === "findings") && cardId === "versions") {
+      const report: MemoryVersionsReport = { versions: await store.listMemoryVersions(boardId, item) };
+      return sendJson(response, report);
+    }
     if (parts.length === 5 && item === "jobs" && cardId !== undefined) {
       const report: SpecTextReport = { text: await jobs.readSpecText(boardId, cardId) };
       return sendJson(response, report);
@@ -1382,9 +1387,10 @@ function parseWriteSpecRequest(body: unknown): WriteSpecRequest {
 }
 
 function parseMemoryFileRequest(body: unknown): MemoryFileRequest {
-  const text = (body as Partial<MemoryFileRequest> | null)?.text;
-  if (typeof text !== "string") throw new RequestError(400, "The edit needs text.");
-  return { text };
+  const { text, goBackTo } = (body ?? {}) as { text?: unknown; goBackTo?: unknown };
+  if (typeof text === "string") return { text };
+  if (Number.isInteger(goBackTo)) return { goBackTo: goBackTo as number };
+  throw new RequestError(400, "The edit needs text or the number of a version to go back to.");
 }
 
 function errorStatus(error: unknown): number {

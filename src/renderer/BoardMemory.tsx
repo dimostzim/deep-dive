@@ -1,8 +1,9 @@
-import { X } from "lucide-react";
+import { FileClock, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { BoardReport } from "../shared/api.ts";
 import { DISPUTED_MARK, MEMORY_FILE_NAMES, STATED_MARK, type MemoryFileKind } from "../shared/board-memory.ts";
 import { writeMemoryFile } from "./api.ts";
+import { MemoryHistory } from "./MemoryHistory.tsx";
 
 /** The user's unsaved edit, and the text it started from. */
 interface MemoryEdit {
@@ -30,7 +31,7 @@ const MARK_PATTERN = new RegExp(`(${[STATED_MARK, DISPUTED_MARK].map((mark) => m
  * The interest profile and the findings note as plain text, for reading and editing, one at a time. Each shows the
  * text the server reports, so a rewrite by a run appears at once; an unsaved edit of each is kept, and the user is
  * told when a run rewrote the text under it. An edit is saved only while no board run is going, because a board run
- * rewrites both.
+ * rewrites both. The versions of each sit behind one button.
  */
 export function BoardMemory({
   board,
@@ -45,6 +46,7 @@ export function BoardMemory({
 }) {
   const [kind, setKind] = useState<MemoryFileKind>("interest-profile");
   const [edits, setEdits] = useState<Partial<Record<MemoryFileKind, MemoryEdit>>>({});
+  const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   // Blocks a second save that arrives before the first one is answered.
   const isSavingRef = useRef(false);
   const sectionRef = useRef<HTMLElement>(null);
@@ -56,6 +58,7 @@ export function BoardMemory({
   const text = edit?.draft ?? shownText;
   const tab = TABS.find((candidate) => candidate.kind === kind)!;
   const rejectedReason = board.rejectedRewrites?.[kind];
+  const isChangeReverted = board.revertedChanges?.includes(kind) ?? false;
 
   useEffect(() => {
     if (hidden) return;
@@ -79,7 +82,7 @@ export function BoardMemory({
     const savedKind = kind;
     const savedDraft = edit.draft;
     try {
-      const saved = await writeMemoryFile(board.id, savedKind, savedDraft);
+      const saved = await writeMemoryFile(board.id, savedKind, { text: savedDraft });
       onBoardSaved(saved);
       const savedText = savedKind === "interest-profile" ? saved.interestProfile : saved.findings;
       // Text typed while the edit was being saved stays as an edit of the saved text, which has the marks the server added.
@@ -115,59 +118,78 @@ export function BoardMemory({
             </button>
           ))}
         </div>
-        <button type="button" className="close" onClick={() => onClose(true)} aria-label="Close the interest profile and findings" title="Close">
-          <X size={14} strokeWidth={1.85} aria-hidden="true" />
-        </button>
-      </header>
-      <div className="board-memory-editor">
-        {/* Draws the text behind the textarea, whose own text is transparent, so that the marks can be fainter. */}
-        <div ref={highlightsRef} className="board-memory-highlights" aria-hidden="true">
-          {text.split(MARK_PATTERN).map((part, index) =>
-            index % 2 === 1 ? (
-              <span key={index} className={part.toLowerCase() === STATED_MARK ? "board-memory-mark" : "board-memory-mark disputed"}>
-                {part}
-              </span>
-            ) : (
-              part
-            ),
-          )}
-          {/* A last empty line needs a character to take up its height, as it does in the textarea. */}
-          {"​"}
-        </div>
-        <textarea
-          value={text}
-          onChange={(event) => {
-            const draft = event.target.value;
-            // An edit taken back is no edit, so a rewrite by a run shows again.
-            setEdit(draft === shownText ? undefined : { base: edit?.base ?? shownText, draft });
-          }}
-          onScroll={(event) => {
-            if (highlightsRef.current !== null) highlightsRef.current.scrollTop = event.currentTarget.scrollTop;
-          }}
-          placeholder={tab.placeholder}
-          aria-label={`${tab.label} text`}
-          spellCheck={false}
-        />
-      </div>
-      {rejectedReason !== undefined && <p className="muted">The last rewrite by a run was not accepted: {rejectedReason}</p>}
-      {isRewritten && (
-        <p className="muted">
-          A run rewrote the {MEMORY_FILE_NAMES[kind]} while you were editing. Save replaces it with your text; Discard shows the new text.
-        </p>
-      )}
-      {edit !== undefined && board.run !== null && <p className="muted">Your edit can be saved when the run has ended.</p>}
-      {error !== undefined && <p className="error">{error}</p>}
-      <footer>
-        <p className="board-memory-hint">Lines you write become {STATED_MARK}; runs keep them.</p>
-        {edit !== undefined && (
-          <button className="secondary" onClick={() => setEdit(undefined)}>
-            Discard
+        <div className="board-memory-actions">
+          <button
+            type="button"
+            className={isHistoryOpen ? "board-memory-history-button active" : "board-memory-history-button"}
+            onClick={() => setIsHistoryOpen((isOpen) => !isOpen)}
+            aria-pressed={isHistoryOpen}
+            aria-label={`History of the ${MEMORY_FILE_NAMES[kind]}`}
+            title="History"
+          >
+            <FileClock size={14} strokeWidth={1.85} aria-hidden="true" />
           </button>
-        )}
-        <button className="primary" onClick={save} disabled={edit === undefined || board.run !== null}>
-          Save
-        </button>
-      </footer>
+          <button type="button" className="close" onClick={() => onClose(true)} aria-label="Close the interest profile and findings" title="Close">
+            <X size={14} strokeWidth={1.85} aria-hidden="true" />
+          </button>
+        </div>
+      </header>
+      {isHistoryOpen ? (
+        <MemoryHistory key={kind} board={board} kind={kind} onBoardSaved={onBoardSaved} onDone={() => setIsHistoryOpen(false)} />
+      ) : (
+        <>
+          <div className="board-memory-editor">
+            {/* Draws the text behind the textarea, whose own text is transparent, so that the marks can be fainter. */}
+            <div ref={highlightsRef} className="board-memory-highlights" aria-hidden="true">
+              {text.split(MARK_PATTERN).map((part, index) =>
+                index % 2 === 1 ? (
+                  <span key={index} className={part.toLowerCase() === STATED_MARK ? "board-memory-mark" : "board-memory-mark disputed"}>
+                    {part}
+                  </span>
+                ) : (
+                  part
+                ),
+              )}
+              {/* A last empty line needs a character to take up its height, as it does in the textarea. */}
+              {"​"}
+            </div>
+            <textarea
+              value={text}
+              onChange={(event) => {
+                const draft = event.target.value;
+                // An edit taken back is no edit, so a rewrite by a run shows again.
+                setEdit(draft === shownText ? undefined : { base: edit?.base ?? shownText, draft });
+              }}
+              onScroll={(event) => {
+                if (highlightsRef.current !== null) highlightsRef.current.scrollTop = event.currentTarget.scrollTop;
+              }}
+              placeholder={tab.placeholder}
+              aria-label={`${tab.label} text`}
+              spellCheck={false}
+            />
+          </div>
+          {rejectedReason !== undefined && <p className="muted">The last rewrite by a run was not accepted: {rejectedReason}</p>}
+          {isChangeReverted && <p className="muted">A run that may not change this file changed it; the last accepted version was written back.</p>}
+          {isRewritten && (
+            <p className="muted">
+              The {MEMORY_FILE_NAMES[kind]} changed while you were editing. Save replaces it with your text; Discard shows the new text.
+            </p>
+          )}
+          {edit !== undefined && board.run !== null && <p className="muted">Your edit can be saved when the run has ended.</p>}
+          {error !== undefined && <p className="error">{error}</p>}
+          <footer>
+            <p className="board-memory-hint">Lines you write become {STATED_MARK}; runs keep them.</p>
+            {edit !== undefined && (
+              <button className="secondary" onClick={() => setEdit(undefined)}>
+                Discard
+              </button>
+            )}
+            <button className="primary" onClick={save} disabled={edit === undefined || board.run !== null}>
+              Save
+            </button>
+          </footer>
+        </>
+      )}
     </section>
   );
 }

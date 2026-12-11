@@ -14,6 +14,8 @@ import {
   type AgentProgramChoice,
   type ExportJobOutcome,
   type ExportPinnedResponse,
+  type MemoryFileRequest,
+  type MemoryVersionCause,
   type RunReport,
   type TargetedRunKind,
   type TargetedRunReport,
@@ -35,6 +37,7 @@ import {
   readMemoryFile,
   readRejectedReasons,
   readRejectedRewrite,
+  recordMemoryVersion,
   recordRejectedRewrite,
   readFailedAnalysisReasonFromLog,
   readLastFinishedRun,
@@ -60,7 +63,7 @@ import {
   writeEndOfRunMessage,
   writeLastFinishedRun,
 } from "./board-store.ts";
-import { MEMORY_FILE_NAMES, type MemoryFileKind } from "../shared/board-memory.ts";
+import { MEMORY_FILE_KINDS, MEMORY_FILE_NAMES, type MemoryFileKind } from "../shared/board-memory.ts";
 import { MemoryRewriteRejected, validateMemoryRewrite } from "./memory-check.ts";
 import { checkPdfToolsInstalled } from "./pdf-tools.ts";
 import {
@@ -586,6 +589,7 @@ export class RunController {
       boardRun.boardAtStart = await readBoardAtRunStart(boardFolder, this.store.appDataFolder);
       boardRun.lastFinishedRun = await readLastFinishedRun(boardFolder, this.store.appDataFolder);
       const lines = boardRun.boardAtStart.interactionLogLines;
+      await this.restoreUnacceptedMemoryChanges(boardId, boardFolder, boardRun);
       boardRun.memoryAtStart = await Promise.all([
         snapshotMemoryFile(boardFolder, "interest-profile", countInterestProfileLines(boardRun.lastFinishedRun, lines), lines),
         snapshotMemoryFile(boardFolder, "findings", countLinesTakenByLastRun(boardRun.lastFinishedRun, lines), lines),
@@ -641,10 +645,15 @@ export class RunController {
           }
         }
         let rejectedProfile: RejectedRewrite | undefined;
-        for (const snapshot of boardRun.memoryAtStart ?? []) {
-          const rejected = await acceptMemoryRewrite(boardFolder, snapshot, this.store.appDataFolder);
-          if (snapshot.kind === "interest-profile") rejectedProfile = rejected;
+        // The choice is read just before the agent program starts; without it, a change of the files is not this run's.
+        const choice = report.agentProgramChoice;
+        if (choice !== null) {
+          for (const snapshot of boardRun.memoryAtStart ?? []) {
+            const rejected = await acceptMemoryRewrite(boardFolder, snapshot, { runKind: "board", choice }, this.store.appDataFolder);
+            if (snapshot.kind === "interest-profile") rejectedProfile = rejected;
+          }
         }
+        await this.restoreUnacceptedMemoryChanges(boardId, boardFolder, boardRun);
         const unreadSources = await readUnreadSources(boardFolder);
         const ownUnreadSentences = unreadSources.map(({ source, reason }) => makeSentence(`"${source}" could not be read`, reason));
         unreadSentences = [...new Set([...unreadSentences, ...ownUnreadSentences])];
@@ -912,6 +921,7 @@ export class RunController {
     const prepared = (async () => {
       await this.store.syncMirrorsBeforeRun(boardFolder, { skipCardOrderMirror: this.isRunning(boardId) });
       beforeSnapshot = await snapshotCardsBeforeTargetedRun(boardFolder, spec.targetCardId);
+      await this.restoreUnacceptedMemoryChanges(boardId, boardFolder, entry);
       if (spec.kind === "interest-profile") {
         profileAtStart = await snapshotMemoryFile(boardFolder, "interest-profile", spec.learnedLines, spec.interactionLogLines);
       }
@@ -968,8 +978,12 @@ export class RunController {
             await removeCardsToBringBack(boardFolder, this.store.appDataFolder);
           }
         }
+        const choice = report.agentProgramChoice;
         const rejectedProfile =
-          profileAtStart === undefined ? undefined : await acceptMemoryRewrite(boardFolder, profileAtStart, this.store.appDataFolder);
+          profileAtStart === undefined || choice === null
+            ? undefined
+            : await acceptMemoryRewrite(boardFolder, profileAtStart, { runKind: "interest-profile", choice }, this.store.appDataFolder);
+        await this.restoreUnacceptedMemoryChanges(boardId, boardFolder, entry);
         if (failure === undefined && !entry.isStopRequested) {
           if (spec.kind === "interest-profile") {
             const lastFinishedRun = await readLastFinishedRun(boardFolder, this.store.appDataFolder);
@@ -1328,7 +1342,7 @@ export class RunController {
    * finished user request would have taught the interest profile are learned by the next update or board run, on
    * top of the edit. A board run that starts meanwhile waits for the save before it reads the board.
    */
-  async saveMemoryFile(boardId: string, kind: MemoryFileKind, text: string): Promise<void> {
+  async saveMemoryFile(boardId: string, kind: MemoryFileKind, edit: MemoryFileRequest): Promise<void> {
     if (this.isRunning(boardId)) throw new RunAlreadyGoing(`The ${MEMORY_FILE_NAMES[kind]} can be saved when the run has ended.`);
     const saves = this.memorySaves[kind];
     const earlierSave = saves.get(boardId);
@@ -1338,13 +1352,33 @@ export class RunController {
         this.interestProfileDueLines.delete(boardId);
         await this.stopInterestProfileUpdate(boardId);
       }
-      await this.store.writeMemoryFile(boardId, kind, text);
+      await this.store.writeMemoryFile(boardId, kind, edit);
     })();
     saves.set(boardId, save);
     try {
       await save;
     } finally {
       if (saves.get(boardId) === save) saves.delete(boardId);
+    }
+  }
+
+  /**
+   * Writes back the version that the app accepted last of the interest profile and of the findings note, where the
+   * file was changed without the app accepting the change; called as every run starts and ends. The drawer says so
+   * until a version of the file is accepted, and the end-of-run message does not. A file is left to a run other than `run` that may write it and is going: a board run (both files)
+   * or an interest profile update (the interest profile). That run's end accepts or discards the change.
+   */
+  private async restoreUnacceptedMemoryChanges(boardId: string, boardFolder: string, run: BoardRun | ActiveTargetedRun): Promise<void> {
+    if (this.deletingBoards.has(boardId)) return;
+    const isWriterGoing = (kind: MemoryFileKind) => {
+      const boardRun = this.runs.get(boardId);
+      if (boardRun !== undefined && boardRun !== run) return true;
+      const targetedRuns = [...(this.targetedRuns.get(boardId)?.values() ?? [])];
+      return kind === "interest-profile" && targetedRuns.some((entry) => entry !== run && entry.spec.kind === "interest-profile");
+    };
+    const restored = await this.store.restoreAcceptedMemoryFiles(boardFolder, () => MEMORY_FILE_KINDS.filter((kind) => !isWriterGoing(kind)));
+    for (const kind of restored) {
+      console.warn(`Board folder "${boardFolder}": the ${MEMORY_FILE_NAMES[kind]} was changed without the app accepting it; the last accepted version was written back.`);
     }
   }
 
@@ -1938,13 +1972,24 @@ async function snapshotMemoryFile(boardFolder: string, kind: MemoryFileKind, aft
 /** Rewrites not accepted in a row over the same lines of the log after which the learned position moves on, so that a rewrite the agent program keeps getting wrong does not hold the memory back or cost a run on every prompt. */
 const REJECTED_REWRITES_BEFORE_MOVING_ON = 2;
 
+/** The run whose rewrite of a file of the board's memory is checked: its kind, and the agent program, model and effort level it ran with. */
+interface MemoryWriter {
+  runKind: "board" | "interest-profile";
+  choice: AgentProgramChoice;
+}
+
 /**
  * Checks the run's rewrite of the file against the file as the run found it, and is the one place where a run's
- * rewrite is accepted. A rewrite that breaks a rule is not accepted: the file as the run found it is written back,
- * and the reason is recorded for the next run and the user. Returns that record, or undefined when the run left the
- * file as it was or its rewrite is accepted.
+ * rewrite is accepted; an accepted rewrite is kept as a version. A rewrite that breaks a rule is not accepted: the
+ * file as the run found it is written back, and the reason is recorded for the next run and the user. Returns that
+ * record, or undefined when the run left the file as it was or its rewrite is accepted.
  */
-async function acceptMemoryRewrite(boardFolder: string, snapshot: MemorySnapshot, appDataFolder: string | undefined): Promise<RejectedRewrite | undefined> {
+async function acceptMemoryRewrite(
+  boardFolder: string,
+  snapshot: MemorySnapshot,
+  writer: MemoryWriter,
+  appDataFolder: string | undefined,
+): Promise<RejectedRewrite | undefined> {
   const newText = await readMemoryFile(boardFolder, snapshot.kind);
   if (newText === snapshot.text) return undefined;
   try {
@@ -1955,6 +2000,10 @@ async function acceptMemoryRewrite(boardFolder: string, snapshot: MemorySnapshot
       userStatements: await countUserStatements(boardFolder, snapshot.kind, snapshot.afterLine, snapshot.upToLine, appDataFolder),
       knownCardIds: await readKnownCardIds(boardFolder, appDataFolder),
     });
+    const { runKind, choice } = writer;
+    const { afterLine, upToLine } = snapshot;
+    const cause: MemoryVersionCause = { by: "run", runKind, agentProgram: choice.agentProgram, model: choice.model, afterLine, upToLine };
+    await recordMemoryVersion(boardFolder, snapshot.kind, snapshot.text ?? "", newText!, cause, appDataFolder);
     await clearRejectedRewrite(boardFolder, snapshot.kind, appDataFolder);
     return undefined;
   } catch (error) {

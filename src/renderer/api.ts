@@ -18,6 +18,8 @@ import type {
   ExportPinnedRequest,
   ExportPinnedResponse,
   LimitsSnapshotReport,
+  MemoryFileRequest,
+  MemoryVersionsReport,
   PromptRequest,
   RemakeCardRequest,
   SendToEndRequest,
@@ -225,8 +227,10 @@ export const dismissSpec = (boardId: string, specId: string) =>
   requestJson<BoardReport>(`${specPath(boardId, specId)}/dismiss`, { method: "POST" });
 export const sendPrompt = (boardId: string, prompt: PromptRequest) =>
   requestJson<BoardReport>(`${boardPath(boardId)}/prompts`, { method: "POST", body: JSON.stringify(prompt) });
-export const writeMemoryFile = (boardId: string, kind: MemoryFileKind, text: string) =>
-  requestJson<BoardReport>(`${boardPath(boardId)}/${kind}`, { method: "PUT", body: JSON.stringify({ text }) });
+export const writeMemoryFile = (boardId: string, kind: MemoryFileKind, edit: MemoryFileRequest) =>
+  requestJson<BoardReport>(`${boardPath(boardId)}/${kind}`, { method: "PUT", body: JSON.stringify(edit) });
+export const readMemoryVersions = (boardId: string, kind: MemoryFileKind) =>
+  requestJson<MemoryVersionsReport>(`${boardPath(boardId)}/${kind}/versions`);
 export const writeAgentProgramChoice = (boardId: string, choice: AgentProgramChoice) =>
   requestJson<BoardReport>(`${boardPath(boardId)}/agent-program-choice`, { method: "PUT", body: JSON.stringify(choice) });
 export const readAppUpdate = () => requestJson<AppUpdateReport>("/api/app-update");
