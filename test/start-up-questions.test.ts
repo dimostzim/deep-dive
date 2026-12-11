@@ -1,0 +1,373 @@
+// Tests for the start-up questions: one round of questions on the "Initializing board…" screen while a new board's
+// sources are read, answers through the answer path of question cards, and question cards for the unanswered ones.
+
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { FakeAgentProgram } from "../src/agent-programs/fake-agent-program.ts";
+import { FIXED_CARDS, FIXED_START_UP_QUESTIONS } from "../src/agent-programs/fake-cards.ts";
+import { BoardStore, INTERACTION_LOG_FILE, REMOVED_CARDS_FILE } from "../src/server/board-store.ts";
+import { pinUvDownload } from "../src/server/python-environment.ts";
+import { RunController } from "../src/server/run-controller.ts";
+import { startServer, type RunningServer } from "../src/server/server.ts";
+import { parseStartUpQuestions, type StartUpQuestion } from "../src/server/start-up-questions.ts";
+import type { BoardReport, StartUpQuestionReport } from "../src/shared/api.ts";
+import { writeTinyPaper } from "./tiny-paper.ts";
+
+const execFileAsync = promisify(execFile);
+const DIST_RENDERER_FOLDER = fileURLToPath(new URL("../dist/renderer", import.meta.url));
+const STAND_IN_UV_FOLDER = fileURLToPath(new URL("stand-in-uv", import.meta.url));
+const DOUBLING_TIMES = FIXED_CARDS.find((card) => card.id === "doubling-times")!;
+
+/** What the board reports of a start-up question that the user has not answered. */
+function reportQuestion(question: StartUpQuestion, cardId: string): StartUpQuestionReport {
+  return { cardId, question: { text: question.question, options: question.options, recommendedAnswer: question.recommendedAnswer }, about: question.about };
+}
+
+/** Holds every run of the fake agent program at its first pause until `release`; the start-up questions run has no pause. */
+class Gate {
+  private open = () => {};
+  private readonly opened = new Promise<void>((resolve) => (this.open = resolve));
+  readonly pause = () => this.opened;
+  release(): void {
+    this.open();
+  }
+}
+
+describe("start-up questions", () => {
+  let root: string;
+  let server: RunningServer | undefined;
+  let gate: Gate;
+  let agentProgram: FakeAgentProgram;
+
+  beforeEach(async () => {
+    root = await mkdtemp(path.join(tmpdir(), "deep-dive-start-up-"));
+    gate = new Gate();
+    agentProgram = new FakeAgentProgram([DOUBLING_TIMES], gate.pause);
+    agentProgram.startUpQuestions = FIXED_START_UP_QUESTIONS;
+    await Promise.all([mkdir(path.join(root, "boards")), mkdir(path.join(root, "data")), mkdir(path.join(root, "dropped"))]);
+    await writeTinyPaper(path.join(root, "dropped", "paper.pdf"));
+    await writeFile(path.join(root, "dropped", "growth.csv"), "strain,od\nA,0.4\nB,0.9\n");
+    server = await startServer({
+      boardsFolder: path.join(root, "boards"),
+      settingsFile: path.join(root, "data", "settings.json"),
+      rendererFolder: DIST_RENDERER_FOLDER,
+      agentPrograms: [agentProgram],
+      cardCheckIntervalMs: 20,
+      openSourcePage: async () => {},
+      openExternalLink: async () => {},
+      openSignInLink: async () => {},
+      uvSetup: { uvFolders: [STAND_IN_UV_FOLDER], dataFolder: path.join(root, "data"), uvDownload: pinUvDownload() },
+    });
+  });
+
+  afterEach(async () => {
+    gate.release();
+    await server?.close();
+    server = undefined;
+    await rm(root, { recursive: true, force: true });
+  });
+
+  async function request<T>(urlPath: string, body?: unknown, expectedStatus = 200): Promise<T> {
+    const response = await fetch(`${server!.url}${urlPath}`, {
+      method: body === undefined ? "GET" : "POST",
+      headers: server!.authHeaders,
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    assert.equal(response.status, expectedStatus, await response.clone().text());
+    return (await response.json()) as T;
+  }
+
+  function createBoard(name: string, sourceNames: string[]): Promise<BoardReport> {
+    const sourcePaths = sourceNames.map((sourceName) => path.join(root, "dropped", sourceName));
+    return request<BoardReport>("api/boards", { name, sourcePaths, interestLine: "" }, 201);
+  }
+
+  function answer(boardId: string, cardId: string, text: string): Promise<BoardReport> {
+    return request<BoardReport>(`api/boards/${encodeURIComponent(boardId)}/cards/${encodeURIComponent(cardId)}/answer`, { answer: text });
+  }
+
+  async function waitForBoard(boardId: string, isAwaited: (board: BoardReport) => boolean): Promise<BoardReport> {
+    const deadline = Date.now() + 15_000;
+    let latest: BoardReport | undefined;
+    while (Date.now() < deadline) {
+      latest = await request<BoardReport>(`api/boards/${encodeURIComponent(boardId)}`);
+      if (isAwaited(latest)) return latest;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    throw new Error(`The board never reached the awaited state; last: ${JSON.stringify(latest)}`);
+  }
+
+  /** Waits until the start-up questions run has ended and its questions are shown. */
+  function waitForQuestions(boardId: string): Promise<BoardReport> {
+    return waitForBoard(boardId, (board) => board.startUpQuestions !== undefined && !board.targetedRuns.some((run) => run.kind === "start-up-questions"));
+  }
+
+  /** Waits until no run is going and the start-up questions are no longer shown. */
+  function waitForStartUpEnd(boardId: string): Promise<BoardReport> {
+    return waitForBoard(boardId, (board) => board.run === null && board.targetedRuns.length === 0 && board.startUpQuestions === undefined);
+  }
+
+  async function readJsonLines(boardId: string): Promise<Record<string, unknown>[]> {
+    const text = await readFile(path.join(root, "boards", boardId, INTERACTION_LOG_FILE), "utf8");
+    return text.trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+  }
+
+  async function readRemovedCards(boardId: string): Promise<string[]> {
+    return JSON.parse(await readFile(path.join(root, "boards", boardId, REMOVED_CARDS_FILE), "utf8")) as string[];
+  }
+
+  test("a board with several sources shows the questions while the sources are read; answers, picked or typed, become stated lines of the synthesis pass, and the unanswered question a question card", async () => {
+    const created = await createBoard("Several sources", ["paper.pdf", "growth.csv"]);
+    assert.equal(created.run, null);
+    const asking = await waitForQuestions(created.id);
+    assert.deepEqual(
+      asking.startUpQuestions,
+      FIXED_START_UP_QUESTIONS.map((question, index) => reportQuestion(question, `start-up-question-${index + 1}`)),
+    );
+    assert.deepEqual(
+      asking.targetedRuns.map((run) => run.kind),
+      ["source-ingest", "source-ingest"],
+    );
+
+    const picked = await answer(created.id, "start-up-question-1", "Exponential phase");
+    assert.equal(picked.startUpQuestions?.[0]?.answer, "Exponential phase");
+    const typed = await answer(created.id, "start-up-question-2", " Log scale, with the plateau inset in linear scale ");
+    assert.deepEqual(
+      typed.startUpQuestions?.map((question) => question.answer),
+      ["Exponential phase", "Log scale, with the plateau inset in linear scale", undefined],
+    );
+    const answerLines = (await readJsonLines(created.id)).map(({ time, ...line }) => line);
+    assert.deepEqual(answerLines, [
+      { action: "answer-question", cardId: "start-up-question-1", question: FIXED_START_UP_QUESTIONS[0]!.question, answer: "Exponential phase" },
+      { action: "answer-question", cardId: "start-up-question-2", question: FIXED_START_UP_QUESTIONS[1]!.question, answer: "Log scale, with the plateau inset in linear scale" },
+    ]);
+
+    gate.release();
+    const done = await waitForStartUpEnd(created.id);
+    assert.ok(done.cards.some((card) => card.id === "doubling-times"), "the synthesis pass ran");
+    assert.ok(done.interestProfile.includes(`- [stated] Answer to "${FIXED_START_UP_QUESTIONS[0]!.question}": Exponential phase`), done.interestProfile);
+    assert.ok(done.interestProfile.includes(`- [stated] Answer to "${FIXED_START_UP_QUESTIONS[1]!.question}": Log scale, with the plateau inset in linear scale`), done.interestProfile);
+    assert.deepEqual(await readRemovedCards(created.id), ["start-up-question-1", "start-up-question-2"]);
+    const questionCards = done.cards.filter((card) => card.question !== undefined);
+    assert.deepEqual(questionCards.map((card) => [card.id, card.question?.text]), [["start-up-question-3", FIXED_START_UP_QUESTIONS[2]!.question]]);
+    // The question card rests on the cards made from growth.csv, the source its question is about.
+    const record = JSON.parse(await readFile(path.join(root, "boards", created.id, "cards", "start-up-question-3.json"), "utf8")) as { restsOn: string[] };
+    const growthCardIds = done.cards.filter((card) => card.id.startsWith("s-") && card.id.includes("growth")).map((card) => card.id);
+    assert.ok(growthCardIds.length > 0);
+    assert.deepEqual(record.restsOn, growthCardIds);
+    // The prompt history keeps the answers with their options, from the question cards' records.
+    assert.deepEqual(
+      done.promptHistory?.map((item) => [item.answeredQuestion?.cardId, item.answeredQuestion?.answer, item.answeredQuestion?.question?.options.length]),
+      [
+        ["start-up-question-2", "Log scale, with the plateau inset in linear scale", 2],
+        ["start-up-question-1", "Exponential phase", 3],
+      ],
+    );
+  });
+
+  test("when the user answers nothing, nothing waits: the questions become question cards, two shown and the third once one is answered", async () => {
+    gate.release();
+    const created = await createBoard("Ignored questions", ["paper.pdf", "growth.csv"]);
+    const done = await waitForStartUpEnd(created.id);
+    assert.ok(done.cards.some((card) => card.id === "doubling-times"), "the synthesis pass ran");
+    const questionCardIds = (board: BoardReport) => board.cards.filter((card) => card.question !== undefined).map((card) => card.id);
+    assert.deepEqual(questionCardIds(done), ["start-up-question-1", "start-up-question-2"]);
+    assert.ok(!(await readJsonLines(created.id).catch(() => [])).some((line) => line.action === "answer-question"));
+    assert.ok(!done.interestProfile.includes("[stated]"), done.interestProfile);
+
+    const afterAnswer = await answer(created.id, "start-up-question-1", "Lag phase");
+    assert.deepEqual(questionCardIds(afterAnswer), ["start-up-question-2", "start-up-question-3"]);
+  });
+
+  test("answering a waiting start-up question after initialization keeps it off the board, and a start-up questions run cannot rewrite the interest profile", async () => {
+    // Have the start-up questions run try to write interest-profile.md; the app must revert the unaccepted write.
+    const origStartRun = agentProgram.startRun.bind(agentProgram);
+    agentProgram.startRun = (request, reportProgress) => {
+      const run = origStartRun(request, reportProgress);
+      if (request.instruction.includes("start-up-questions.json")) {
+        return {
+          ...run,
+          done: run.done.then(() =>
+            writeFile(path.join(request.boardFolder, "interest-profile.md"), "## Goal\n- Unauthorized line from start-up questions.\n"),
+          ),
+        };
+      }
+      return run;
+    };
+
+    const created = await createBoard("Waiting and memory guard", ["paper.pdf", "growth.csv"]);
+    await waitForQuestions(created.id);
+    // The unauthorized write to interest-profile.md was reverted as soon as the start-up questions run ended.
+    assert.equal(await readFile(path.join(root, "boards", created.id, "interest-profile.md"), "utf8"), "");
+
+    gate.release();
+    const done = await waitForStartUpEnd(created.id);
+    const questionCardIds = (board: BoardReport) => board.cards.filter((card) => card.question !== undefined).map((card) => card.id);
+    assert.deepEqual(questionCardIds(done), ["start-up-question-1", "start-up-question-2"]);
+
+    // Answering the 3rd (waiting) start-up question records the answer and adds it to removed-cards.json.
+    await answer(created.id, "start-up-question-3", "New comparisons");
+    assert.ok((await readRemovedCards(created.id)).includes("start-up-question-3"));
+    const afterFirstAnswer = await answer(created.id, "start-up-question-1", "Lag phase");
+    assert.deepEqual(questionCardIds(afterFirstAnswer), ["start-up-question-2"]);
+  });
+
+  test("a board with one source starts its board run at once; an answer during it is learned by the interest profile update after it, and the unanswered question becomes a question card", async () => {
+    const created = await createBoard("One source", ["growth.csv"]);
+    assert.notEqual(created.run, null);
+    const asking = await waitForQuestions(created.id);
+    // The first fixed question is also about paper.pdf, which this board lacks, so it is left out.
+    assert.deepEqual(
+      asking.startUpQuestions,
+      FIXED_START_UP_QUESTIONS.slice(1).map((question, index) => reportQuestion(question, `start-up-question-${index + 1}`)),
+    );
+    assert.notEqual(asking.run, null);
+    await answer(created.id, "start-up-question-1", "Linear scale");
+
+    gate.release();
+    const done = await waitForStartUpEnd(created.id);
+    assert.ok(done.interestProfile.includes(`- [stated] Answer to "${FIXED_START_UP_QUESTIONS[1]!.question}": Linear scale`), done.interestProfile);
+    assert.deepEqual(await readRemovedCards(created.id), ["start-up-question-1"]);
+    assert.deepEqual(
+      done.cards.filter((card) => card.question !== undefined).map((card) => card.id),
+      ["start-up-question-2"],
+    );
+    const record = JSON.parse(await readFile(path.join(root, "boards", created.id, "cards", "start-up-question-2.json"), "utf8")) as { restsOn: string[] };
+    assert.deepEqual(record.restsOn, ["doubling-times"]);
+  });
+
+  test("when the run asks nothing, no questions are shown and no question cards made", async () => {
+    agentProgram.startUpQuestions = [];
+    const created = await createBoard("No questions", ["paper.pdf", "growth.csv"]);
+    const asked = await waitForBoard(created.id, (board) => !board.targetedRuns.some((run) => run.kind === "start-up-questions"));
+    assert.equal(asked.startUpQuestions, undefined);
+    gate.release();
+    const done = await waitForStartUpEnd(created.id);
+    assert.ok(!done.cards.some((card) => card.question !== undefined));
+  });
+
+  test("no start-up questions run starts on a board without sources", async () => {
+    const emptyBoardFolder = path.join(root, "boards", "empty-board");
+    await mkdir(path.join(emptyBoardFolder, "sources"), { recursive: true });
+    await mkdir(path.join(emptyBoardFolder, "cards"), { recursive: true });
+    await writeFile(path.join(emptyBoardFolder, "board.json"), JSON.stringify({ name: "Empty", createdAt: new Date().toISOString() }) + "\n");
+    const probeAgent = new FakeAgentProgram([]);
+    const store = new BoardStore(path.join(root, "boards"), { agentProgram: probeAgent.name, ...probeAgent.defaultChoice }, path.join(root, "data"));
+    let startedRuns = 0;
+    const origStartRun = probeAgent.startRun.bind(probeAgent);
+    probeAgent.startRun = (request, reportProgress) => {
+      startedRuns++;
+      return origStartRun(request, reportProgress);
+    };
+    const controller = new RunController(store, [probeAgent], 20, {
+      uvFolders: [STAND_IN_UV_FOLDER],
+      dataFolder: path.join(root, "data"),
+      uvDownload: pinUvDownload(),
+    });
+    try {
+      await controller.startStartUpQuestions("empty-board", emptyBoardFolder);
+      assert.equal(startedRuns, 0);
+      assert.deepEqual(controller.readStartUpQuestions("empty-board"), []);
+      assert.deepEqual(controller.readTargetedRunReports("empty-board"), []);
+    } finally {
+      await controller.stopRuns();
+    }
+  });
+
+  test("the initializing screen shows the questions with the recommended answers preselected; a typed answer and accepting the recommended answers answer them all, in dark and light mode at 1440px and 800px", async (t) => {
+    const hasDistRenderer = await stat(path.join(DIST_RENDERER_FOLDER, "index.html"))
+      .then((info) => info.isFile())
+      .catch(() => false);
+    if (!hasDistRenderer) {
+      t.skip("dist/renderer is not built yet; run npm run build first");
+      return;
+    }
+    const hasPlaywright = await execFileAsync("python3", ["-c", "import playwright.sync_api"], { timeout: 10_000 })
+      .then(() => true)
+      .catch(() => false);
+    if (!hasPlaywright) {
+      t.skip("Python Playwright is not installed on this host");
+      return;
+    }
+    const created = await createBoard("Start-up UI", ["paper.pdf", "growth.csv"]);
+    await waitForQuestions(created.id);
+
+    const pythonUiCheck = `
+import sys
+from playwright.sync_api import sync_playwright
+
+errors = []
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True)
+    page = browser.new_page(viewport={"width": 1440, "height": 900})
+    page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    page.goto(sys.argv[1], wait_until="networkidle")
+    page.get_by_role("button", name="Start-up UI", exact=True).click()
+    panel = page.locator(".start-up-questions")
+    panel.wait_for()
+    questions = panel.locator(".start-up-question")
+
+    def set_theme(theme):
+        if page.evaluate("() => document.documentElement.dataset.theme") != theme:
+            page.locator(".theme-toggle").click()
+            page.wait_for_function(f"() => document.documentElement.dataset.theme === '{theme}'")
+
+    for theme in ["dark", "light"]:
+        set_theme(theme)
+        for width in [1440, 800]:
+            page.set_viewport_size({"width": width, "height": 900})
+            page.wait_for_timeout(50)
+            assert panel.locator("h2").inner_text().strip() == "Initializing board…"
+            assert questions.count() == 3
+            pressed = [questions.nth(i).locator('.question-option[aria-pressed="true"]').inner_text().replace("\\n", " ").strip() for i in range(3)]
+            assert pressed == ["Lag phase recommended", "Log scale recommended", "Recreate the figures recommended"], pressed
+            assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth"), width
+
+    set_theme("dark")
+    page.set_viewport_size({"width": 1440, "height": 900})
+    questions.nth(1).locator(".question-typed input").fill("Log scale, with a linear inset")
+    questions.nth(1).locator(".question-typed input").press("Enter")
+    questions.nth(1).locator(".start-up-question-answered").wait_for()
+    accept = panel.locator(".start-up-questions-accept")
+    assert accept.inner_text().strip() == "Accept the 2 recommended answers"
+    accept.click()
+    accept.wait_for(state="detached")
+    answered = [questions.nth(i).locator(".start-up-question-answered strong").inner_text() for i in range(3)]
+    assert answered == ["Lag phase", "Log scale, with a linear inset", "Recreate the figures"], answered
+    assert errors == [], errors
+    browser.close()
+`;
+    await execFileAsync("python3", ["-c", pythonUiCheck, server!.launchUrl], { timeout: 25_000 });
+    const answers = (await readJsonLines(created.id)).map((line) => [line.cardId, line.answer]);
+    assert.deepEqual(answers, [
+      ["start-up-question-2", "Log scale, with a linear inset"],
+      ["start-up-question-1", "Lag phase"],
+      ["start-up-question-3", "Recreate the figures"],
+    ]);
+  });
+});
+
+describe("reading the start-up questions file", () => {
+  const valid = FIXED_START_UP_QUESTIONS[1]!;
+  const cases: [string, unknown, number][] = [
+    ["a valid question", [valid], 1],
+    ["a question about a source the board lacks", [{ ...valid, sources: ["other.csv"] }], 0],
+    ["a question that recommends no option", [{ ...valid, recommendedAnswer: "Neither" }], 0],
+    ["a question with one option", [{ ...valid, options: [valid.options[0]] }], 0],
+    ["a question without what it is about", [{ ...valid, about: " " }], 0],
+    ["more questions than the most a run asks", [valid, valid, valid, valid, valid], 4],
+    ["a file that is not a list", { questions: [valid] }, 0],
+  ];
+  for (const [name, content, count] of cases) {
+    test(`keeps ${count} of ${name}`, () => {
+      assert.equal(parseStartUpQuestions(JSON.stringify(content), ["growth.csv", "paper.pdf"]).length, count);
+    });
+  }
+});

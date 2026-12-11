@@ -134,6 +134,17 @@ export interface QuestionCardInfo {
   recommendedAnswer: string;
 }
 
+/** A question asked while a new board's sources are read; it is shown until the board's first cards are made. */
+export interface StartUpQuestionReport {
+  /** The card id to which its answer is sent, and which its question card keeps. */
+  cardId: string;
+  question: QuestionCardInfo;
+  /** What in the sources the question is about and what changes depending on the answer. */
+  about: string;
+  /** The user's latest answer, once the user answered. */
+  answer?: string;
+}
+
 export interface CardView {
   id: string;
   width: CardWidth;
@@ -185,7 +196,7 @@ export interface RunReport {
 }
 
 /** Kind of targeted subagent run that works concurrently without waiting behind unrelated runs. */
-export type TargetedRunKind = "analysis-result" | "remake-card" | "web-search" | "prompt" | "source-ingest" | "interest-profile" | "findings-rebuild" | "spec";
+export type TargetedRunKind = "analysis-result" | "remake-card" | "web-search" | "prompt" | "source-ingest" | "interest-profile" | "findings-rebuild" | "spec" | "start-up-questions";
 
 /** An active or queued targeted subagent run on a board. */
 export interface TargetedRunReport {
@@ -465,6 +476,8 @@ export interface BoardReport {
   cards: CardView[];
   /** Asked questions on this board, newest first (capped at 100), omitted when empty. */
   promptHistory?: PromptHistoryItem[];
+  /** The start-up questions, most important first, while they are shown; omitted when none are. */
+  startUpQuestions?: StartUpQuestionReport[];
 }
 
 /** What the enlarged card shows of its card record. */

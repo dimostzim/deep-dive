@@ -53,6 +53,7 @@ import {
   FINDINGS_REBUILD_START,
   formatSourceIngestLabel,
   INTEREST_PROFILE_UPDATE_INSTRUCTION_HEADER,
+  START_UP_QUESTIONS_INSTRUCTION_HEADER,
   TARGETED_RUN_INSTRUCTION_HEADER,
   TARGETED_RUN_OUTPUT_FILE,
   TARGETED_RUN_UNREAD_SOURCE_FILE,
@@ -62,6 +63,7 @@ import {
   type TargetedRunInstructionOptions,
 } from "../server/run-instruction.ts";
 import { isPdfFileName, type CardRecord } from "../shared/card-record.ts";
+import { START_UP_QUESTIONS_FILE, type StartUpQuestion } from "../server/start-up-questions.ts";
 import type { AgentModel, AgentProgram, AgentRun, ModelChoice, RunRequest } from "./agent-program.ts";
 
 export interface FakeCard {
@@ -124,6 +126,8 @@ export class FakeAgentProgram implements AgentProgram {
   sourceIngestCards: Record<string, FakeCard[] | null> = {};
   /** What a run of the keyed spec does, its card ids taking the run's prefix; a spec not listed saves one described file and makes no card. */
   specRunWork: Record<string, FakeSpecRunWork> = {};
+  /** The questions the next start-up questions run writes. */
+  startUpQuestions: StartUpQuestion[] = [];
   readonly pause: FakePause;
 
   /** `name`: another name lets a test have two agent programs. */
@@ -176,6 +180,14 @@ export class FakeAgentProgram implements AgentProgram {
             : buildFakeExportReport(request.instruction);
         if (stopped || markdown === undefined) return;
         await writeConfinedFile(request.boardFolder, [WORK_FOLDER], EXPORT_REPORT_FILE, markdown);
+        return;
+      }
+      if (request.instruction.startsWith(START_UP_QUESTIONS_INSTRUCTION_HEADER)) {
+        // Written without a pause, so that a test that holds the source ingests at a pause sees the questions.
+        reportProgress("Reading the first page of each source");
+        const outputPath = new RegExp(`(\\S+/${START_UP_QUESTIONS_FILE.replaceAll(".", "\\.")}),`).exec(request.instruction)?.[1];
+        if (outputPath === undefined || stopped) return;
+        await writeConfinedFile(request.boardFolder, path.dirname(outputPath).split("/"), path.basename(outputPath), JSON.stringify(this.startUpQuestions, null, 2) + "\n");
         return;
       }
       if (request.instruction.startsWith(TARGETED_RUN_INSTRUCTION_HEADER)) {

@@ -362,7 +362,7 @@ test("server uses hot spares across runs, tears them down on agent program switc
   const waitForIdle = async (boardId: string): Promise<BoardReport> => {
     for (let attempt = 0; attempt < 200; attempt++) {
       const board = await api<BoardReport>(`/api/boards/${encodeURIComponent(boardId)}`);
-      if (board.run === null) return board;
+      if (board.run === null && board.targetedRuns.length === 0) return board;
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
     throw new Error(`Board ${boardId} did not become idle`);
@@ -386,13 +386,14 @@ test("server uses hot spares across runs, tears them down on agent program switc
     });
     await waitForIdle(board1.id);
     const board1Folder = path.join(boardsFolder, board1.id);
+    const initialSpares = (await readFile(path.join(board1Folder, "stand-in-spares.jsonl"), "utf8")).trim().split("\n").filter(Boolean).length;
     await writeFile(path.join(board1Folder, "stand-in-scenario.txt"), "finish");
 
     await api<BoardReport>(`/api/boards/${encodeURIComponent(board1.id)}/run`, { method: "POST" });
     await waitForIdle(board1.id);
-    // Initial board run failed (1 spare), first finish run + its pre-warmed spare -> 3 entries total.
-    const sparesAfterFinish1 = await waitForSpares(3, board1Folder);
-    const claudeSpareForRun2 = sparesAfterFinish1[2]!.pid;
+    // Initial failed runs + first finish run + its pre-warmed spare.
+    const sparesAfterFinish1 = await waitForSpares(initialSpares + 2, board1Folder);
+    const claudeSpareForRun2 = sparesAfterFinish1[initialSpares + 1]!.pid;
     assert.equal(isPidAlive(claudeSpareForRun2), true);
 
     await api<BoardReport>(`/api/boards/${encodeURIComponent(board1.id)}/run`, { method: "POST" });
@@ -405,7 +406,7 @@ test("server uses hot spares across runs, tears them down on agent program switc
     assert.equal(claudeTurns.at(-1)!.turnCount, 1);
     assert.equal(isPidAlive(claudeSpareForRun2), false);
 
-    const claudeNextSparePid = (await waitForSpares(4, board1Folder))[3]!.pid;
+    const claudeNextSparePid = (await waitForSpares(initialSpares + 3, board1Folder))[initialSpares + 2]!.pid;
     assert.equal(isPidAlive(claudeNextSparePid), true);
 
     // 3. Switch board1 from Claude Code to Codex in the picker -> Claude's idle hot spare exits immediately!
@@ -418,7 +419,7 @@ test("server uses hot spares across runs, tears them down on agent program switc
     // Run Codex on board1 and Antigravity on board2, then verify server.close() tears down ALL idle hot spares.
     await api<BoardReport>(`/api/boards/${encodeURIComponent(board1.id)}/run`, { method: "POST" });
     await waitForIdle(board1.id);
-    const codexSparePid = (await waitForSpares(6, board1Folder))[5]!.pid;
+    const codexSparePid = (await waitForSpares(initialSpares + 5, board1Folder))[initialSpares + 4]!.pid;
     assert.equal(isPidAlive(codexSparePid), true);
 
     const board2 = await api<BoardReport>("/api/boards", {
@@ -427,6 +428,7 @@ test("server uses hot spares across runs, tears them down on agent program switc
     });
     await waitForIdle(board2.id);
     const board2Folder = path.join(boardsFolder, board2.id);
+    const board2InitialSpares = (await readFile(path.join(board2Folder, "stand-in-spares.jsonl"), "utf8")).trim().split("\n").filter(Boolean).length;
     await writeFile(path.join(board2Folder, "stand-in-scenario.txt"), "finish");
     await api<BoardReport>(`/api/boards/${encodeURIComponent(board2.id)}/agent-program-choice`, {
       method: "PUT",
@@ -434,8 +436,8 @@ test("server uses hot spares across runs, tears them down on agent program switc
     });
     await api<BoardReport>(`/api/boards/${encodeURIComponent(board2.id)}/run`, { method: "POST" });
     await waitForIdle(board2.id);
-    // Board 2 initial run failed on Claude (1 spare), then Antigravity finish + its pre-warmed spare -> 3 entries total.
-    const agySparePid = (await waitForSpares(3, board2Folder))[2]!.pid;
+    // Board 2 initial failed runs + Antigravity finish + its pre-warmed spare.
+    const agySparePid = (await waitForSpares(board2InitialSpares + 2, board2Folder))[board2InitialSpares + 1]!.pid;
     assert.equal(isPidAlive(agySparePid), true);
 
     const closeStart = Date.now();
@@ -592,7 +594,7 @@ test("mid-run choice change finishes active run without pre-warming obsolete spa
   const waitForIdle = async (boardId: string): Promise<BoardReport> => {
     for (let attempt = 0; attempt < 200; attempt++) {
       const board = await api<BoardReport>(`/api/boards/${encodeURIComponent(boardId)}`);
-      if (board.run === null) return board;
+      if (board.run === null && board.targetedRuns.length === 0) return board;
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
     throw new Error(`Board ${boardId} did not become idle`);
@@ -608,6 +610,7 @@ test("mid-run choice change finishes active run without pre-warming obsolete spa
     });
     await waitForIdle(board.id);
     const boardFolder = path.join(boardsFolder, board.id);
+    const initialSpares = (await readFile(path.join(boardFolder, "stand-in-spares.jsonl"), "utf8")).trim().split("\n").filter(Boolean).length;
 
     // 1. Mid-run choice change: run `delayed-finish` on Claude, switch to Codex while it runs -> active Claude run finishes cleanly with NO obsolete Claude spare pre-warmed!
     await writeFile(path.join(boardFolder, "stand-in-scenario.txt"), "delayed-finish");
@@ -626,8 +629,8 @@ test("mid-run choice change finishes active run without pre-warming obsolete spa
     assert.equal(afterMidRunSwitch.endOfRunMessage, null);
     await new Promise((resolve) => setTimeout(resolve, 150));
     const sparesAfterMidRun = (await readFile(path.join(boardFolder, "stand-in-spares.jsonl"), "utf8")).trim().split("\n").filter(Boolean);
-    // Only the initial failed board run + the delayed-finish run (NO pre-warmed obsolete Claude spare!).
-    assert.equal(sparesAfterMidRun.length, 2);
+    // Only the initial failed runs + the delayed-finish run (NO pre-warmed obsolete Claude spare!).
+    assert.equal(sparesAfterMidRun.length, initialSpares + 1);
 
     // 2. Leaving a board (closing /api/boards/:id/events SSE stream): open board SSE, run Codex to pre-warm a Codex spare, then close SSE -> Codex spare exits!
     const boardSse = await fetch(new URL(`/api/boards/${encodeURIComponent(board.id)}/events`, server.url), {
@@ -641,8 +644,8 @@ test("mid-run choice change finishes active run without pre-warming obsolete spa
     await writeFile(path.join(boardFolder, "stand-in-scenario.txt"), "finish");
     await api<BoardReport>(`/api/boards/${encodeURIComponent(board.id)}/run`, { method: "POST" });
     await waitForIdle(board.id);
-    const sparesWithCodex = await waitForSpares(4, boardFolder);
-    const codexIdleSparePid = sparesWithCodex[3]!.pid;
+    const sparesWithCodex = await waitForSpares(initialSpares + 3, boardFolder);
+    const codexIdleSparePid = sparesWithCodex[initialSpares + 2]!.pid;
     assert.equal(isPidAlive(codexIdleSparePid), true);
 
     // Disconnect board SSE (simulating Back to the boards / switching boards / closing window).

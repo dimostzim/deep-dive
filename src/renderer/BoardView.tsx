@@ -37,6 +37,7 @@ import {
 } from "./optimistic-board.ts";
 import { PromptBox } from "./PromptBox.tsx";
 import { ElapsedTime, RunBar } from "./RunBar.tsx";
+import { StartUpQuestions } from "./StartUpQuestions.tsx";
 import { ThumbsDownPopover } from "./ThumbsDownPopover.tsx";
 import { WebSearchModal } from "./WebSearchModal.tsx";
 
@@ -539,14 +540,26 @@ export function BoardView({
   const isInitializingBoard = board !== undefined && orderedCards.length === 0 && hasActiveProcesses;
   const activeStartedAt =
     board?.run?.startedAt ?? board?.activeProcesses.find((process) => process.startedAt !== undefined)?.startedAt;
+  const startUpQuestions = board?.startUpQuestions ?? [];
 
   return (
+    <>
+    {startUpQuestions.length > 0 && (
+      <StartUpQuestions
+        boardId={boardId}
+        questions={startUpQuestions}
+        startedAt={activeStartedAt}
+        onBoardUpdated={(updated) => {
+          if (activeBoardIdRef.current === boardId) setServerBoard(updated);
+        }}
+      />
+    )}
     <div
       ref={boardElement}
       className={areFramesLettingDragsThrough ? "board frames-let-drags-through" : "board"}
       style={orderedCards.length > 0 ? { gridAutoRows: GRID_ROW_HEIGHT, columnGap: GRID_GAP } : { columnGap: GRID_GAP }}
     >
-      {board !== undefined && orderedCards.length === 0 && (
+      {board !== undefined && orderedCards.length === 0 && startUpQuestions.length === 0 && (
         hasActiveProcesses ? (
           <div className="board-initializing" role="status" aria-live="polite">
             <div className="board-initializing-header">
@@ -759,5 +772,6 @@ export function BoardView({
         </div>
       )}
     </div>
+    </>
   );
 }

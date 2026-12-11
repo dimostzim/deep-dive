@@ -29,7 +29,12 @@ import { defaultUserDataParent, findSystemCommand, uvInstallHint } from "../src/
 import { buildSandboxedCommand, FIGURE_STYLE_PATH, pinUvDownload, supportsFileCloning, type UvDownload } from "../src/server/python-environment.ts";
 import { readEstimateRange } from "../src/server/job-store.ts";
 import { formatEstimate } from "../src/renderer/format-estimate.ts";
-import { createInterestProfileUpdateInstruction, createRunInstruction, createTargetedRunInstruction } from "../src/server/run-instruction.ts";
+import {
+  createInterestProfileUpdateInstruction,
+  createRunInstruction,
+  createTargetedRunInstruction,
+  START_UP_QUESTIONS_INSTRUCTION_HEADER,
+} from "../src/server/run-instruction.ts";
 import type { CardRecord } from "../src/shared/card-record.ts";
 import { countProcessesRunning, writeStandInVariant } from "./stand-in-helpers.ts";
 import { TOKEN_MARKER } from "./stand-in-links.ts";
@@ -138,34 +143,34 @@ class SwitchableFakeAgentProgram extends FakeAgentProgram {
   }
 }
 
-/** Keeps what the agent program is asked to do in each run it starts from now on, oldest first. */
+/** Keeps what the agent program is asked to do in each non-start-up-questions run it starts from now on, oldest first. */
 function recordRunRequests(agentProgram: FakeAgentProgram): RunRequest[] {
   const requests: RunRequest[] = [];
   const startRun = agentProgram.startRun.bind(agentProgram);
   agentProgram.startRun = (request, reportProgress) => {
-    requests.push(request);
+    if (!request.instruction.startsWith(START_UP_QUESTIONS_INSTRUCTION_HEADER)) requests.push(request);
     return startRun(request, reportProgress);
   };
   return requests;
 }
 
-/** Counts the runs the fake agent program starts from now on. */
+/** Counts the non-start-up-questions runs the fake agent program starts from now on. */
 function countRuns(agentProgram: FakeAgentProgram): () => number {
   let runCount = 0;
   const startRun = agentProgram.startRun.bind(agentProgram);
-  agentProgram.startRun = (...args) => {
-    runCount++;
-    return startRun(...args);
+  agentProgram.startRun = (request, reportProgress) => {
+    if (!request.instruction.startsWith(START_UP_QUESTIONS_INSTRUCTION_HEADER)) runCount++;
+    return startRun(request, reportProgress);
   };
   return () => runCount;
 }
 
-/** Keeps the instruction of each run the fake agent program starts from now on. */
+/** Keeps the instruction of each non-start-up-questions run the fake agent program starts from now on. */
 function keepInstructions(agentProgram: FakeAgentProgram): string[] {
   const instructions: string[] = [];
   const startRun = agentProgram.startRun.bind(agentProgram);
   agentProgram.startRun = (request, reportProgress) => {
-    instructions.push(request.instruction);
+    if (!request.instruction.startsWith(START_UP_QUESTIONS_INSTRUCTION_HEADER)) instructions.push(request.instruction);
     return startRun(request, reportProgress);
   };
   return instructions;
@@ -315,11 +320,14 @@ class App {
     }
   }
 
-  /** Reads the board's event stream until it reports that no run is going. */
+  /** Reads the board's event stream until it reports that no run (nor start-up questions) is going. */
   async waitForRunEnd(boardId: string): Promise<BoardReport> {
     const events = this.readBoardEvents(boardId);
     try {
-      return await this.waitForBoard(events, (board) => board.run === null);
+      return await this.waitForBoard(
+        events,
+        (board) => board.run === null && !board.targetedRuns.some((run) => run.kind === "start-up-questions"),
+      );
     } finally {
       await events.return(undefined);
     }
@@ -2367,16 +2375,11 @@ describe("server with the fake agent program", () => {
   test("an analysis that fails makes no card and is written to the run's log, which the run instruction names", async () => {
     const failedAnalysis: FailedAnalysis = { failedAnalysis: "Doubling time per strain from growth.csv", error: "ValueError: could not convert string to float: 'n/a'" };
     app.agentProgram.failedAnalyses = [failedAnalysis];
-    const requests: RunRequest[] = [];
-    const startRun = app.agentProgram.startRun.bind(app.agentProgram);
-    app.agentProgram.startRun = (request, reportProgress) => {
-      requests.push(request);
-      return startRun(request, reportProgress);
-    };
+    const requests = recordRunRequests(app.agentProgram);
     const board = await app.createBoardAndRun("Failed analysis");
     assert.deepEqual(cardsOf(board), SHOWN_CARDS);
     const boardFolder = path.join(app.boardsFolder, board.id);
-    const runLogs = await readdir(path.join(boardFolder, "run-logs"));
+    const runLogs = (await readdir(path.join(boardFolder, "run-logs"))).filter((name) => !name.includes("-targeted-"));
     assert.equal(runLogs.length, 1);
     const runLogFile = path.join(boardFolder, "run-logs", runLogs[0]!);
     assert.deepEqual((await readFile(runLogFile, "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line)), [failedAnalysis]);
@@ -2519,6 +2522,18 @@ describe("server with the fake agent program", () => {
     const afterRun = await app.updateBoard(board.id);
     assert.ok(!afterRun.cards.some((card) => card.id === "growth-question"));
     assert.equal(afterRun.promptHistory, undefined);
+  });
+
+  test("a pin or a thumbs up on a question card is refused and not logged, as the board offers neither", async () => {
+    const board = await createFixedCardsBoard("Question pin");
+    for (const action of ["pin", "thumbs-up"] as const) {
+      assert.equal((await app.sendCardAction(board.id, "growth-question", action)).status, 400, action);
+    }
+    await app.actOnCard(board.id, "growth-curves", "pin");
+    assert.deepEqual(
+      (await app.readInteractionLog(board.id)).map(({ action, cardId }) => [action, cardId]),
+      [["pin", "growth-curves"]],
+    );
   });
 
   test("at most two question cards are open: the app shows no more, keeps the ones shown before a run, and shows a waiting one once an open one is answered", async () => {
@@ -3718,7 +3733,7 @@ test("one board moves from Claude Code to Codex to Antigravity and back to Claud
       const moved = await app.updateBoard(board.id);
       assert.equal(moved.endOfRunMessage, null, choice.agentProgram);
       assert.deepEqual(moved.agentProgramChoice, choice);
-      const runLogs = (await readdir(path.join(boardFolder, "run-logs"))).sort();
+      const runLogs = (await readdir(path.join(boardFolder, "run-logs"))).filter((name) => !name.includes("-targeted-")).sort();
       // The first run of the board, before the scenario file, failed; one run log per run follows.
       assert.equal(runLogs.length, index + 2);
       const runLog = (await readFile(path.join(boardFolder, "run-logs", runLogs.at(-1)!), "utf8")).trim().split("\n");
@@ -3864,7 +3879,7 @@ describe("server with a fake agent program that pauses", () => {
     assert.deepEqual((await app.readInteractionLog(created.id)).map((entry) => entry.text), ["first prompt", "second prompt"]);
     assert.equal((await app.startRun(created.id)).status, 409);
     const activeBoard = await app.readBoard(created.id);
-    assert.equal(activeBoard.targetedRuns.length, 2);
+    assert.equal(activeBoard.targetedRuns.filter((run) => run.kind === "prompt").length, 2);
     for (let i = 0; i < 100 && runCount() < 3; i++) await new Promise((resolve) => setTimeout(resolve, 10));
     assert.equal(runCount(), 3);
 
@@ -3907,8 +3922,9 @@ describe("server with a fake agent program that pauses", () => {
     assert.equal(response.status, 201);
     const started = (await response.json()) as BoardReport;
     assert.equal(started.run?.isNextRunWaiting, false);
-    assert.equal(started.targetedRuns.length, 1);
-    assert.equal(started.targetedRuns[0]?.targetCardId, "wide-table");
+    const promptRuns = started.targetedRuns.filter((run) => run.kind === "prompt");
+    assert.equal(promptRuns.length, 1);
+    assert.equal(promptRuns[0]?.targetCardId, "wide-table");
     pauses.letGo();
     await app.waitForRunEnd(created.id);
     const settled = await app.waitForTargetedRunsEnd(created.id);
@@ -3985,9 +4001,9 @@ describe("server with a fake agent program that pauses", () => {
     const stopHeld = new Promise<void>((resolve) => (releaseStop = resolve));
     const startRun = app.agentProgram.startRun.bind(app.agentProgram);
     // Each run takes until the test lets it stop, as a real agent program takes a while to end.
-    app.agentProgram.startRun = (...args) => {
-      runCount++;
-      const run = startRun(...args);
+    app.agentProgram.startRun = (request, reportProgress) => {
+      if (!request.instruction.startsWith(START_UP_QUESTIONS_INSTRUCTION_HEADER)) runCount++;
+      const run = startRun(request, reportProgress);
       return { done: run.done, stop: () => stopHeld.then(() => run.stop()) };
     };
     const created = await createHeldBoard("Closing");
@@ -4505,7 +4521,7 @@ describe("background analyses from suggestion cards", () => {
     const board = await app.createBoardAndRun("Failed background analysis");
     const boardFolder = path.join(app.boardsFolder, board.id);
     const logsFolder = path.join(boardFolder, "run-logs");
-    const initialLogFiles = (await readdir(logsFolder)).filter((f) => f.endsWith(".jsonl")).sort();
+    const initialLogFiles = (await readdir(logsFolder)).filter((f) => f.endsWith(".jsonl") && !f.includes("-targeted-")).sort();
     assert.equal(initialLogFiles.length, 1);
     const initialRunLogContent = await readFile(path.join(logsFolder, initialLogFiles[0]!), "utf8");
     const runCount = countRuns(app.agentProgram);

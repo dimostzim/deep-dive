@@ -45,6 +45,7 @@ import {
   readFailedAnalysisReasonFromLog,
   readLastFinishedRun,
   readAgentProgramChoice,
+  readConfinedTextFile,
   readShownCardRecords,
   readTargetedOutcomes,
   readUnreadSources,
@@ -80,6 +81,7 @@ import {
   createFindingsRebuildInstruction,
   createInterestProfileUpdateInstruction,
   createRunInstruction,
+  createStartUpQuestionsInstruction,
   createTargetedRunInstruction,
   EXPORT_REPORT_FILE,
   EXPORT_REPORT_WORK_PATH,
@@ -92,6 +94,7 @@ import {
   type FindingsRebuild,
   type TargetedRunInstructionOptions,
 } from "./run-instruction.ts";
+import { parseStartUpQuestions, START_UP_QUESTIONS_FILE, type StartUpQuestion } from "./start-up-questions.ts";
 
 export const BOARD_CHANGED = "board-changed";
 
@@ -126,6 +129,7 @@ export type TargetedRunSpec =
       logLineNumber?: undefined;
     }
   | { kind: "findings-rebuild"; label: string; targetCardId?: undefined; logLineNumber?: undefined }
+  | { kind: "start-up-questions"; label: string; targetCardId?: undefined; logLineNumber?: undefined }
   | {
       kind: "spec";
       specId: string;
@@ -224,6 +228,23 @@ interface PendingSourceSynthesis {
 
 const MAX_CONCURRENT_PROMPTS = 16;
 
+/**
+ * The start-up questions of a new board, from the start of the start-up questions run until they are made into
+ * question cards. That happens once the board's first cards are made, when the source ingests have finished or the first
+ * board run has ended, or once the questions are written, if that is later.
+ */
+interface StartUpQuestions {
+  boardFolder: string;
+  /** Undefined while the start-up questions run is going. */
+  questions: StartUpQuestion[] | undefined;
+  /** The agent program, model and effort level of the start-up questions run, which the question cards name. */
+  choice: AgentProgramChoice | undefined;
+  /** Set once the source ingests have finished or the first board run has ended. */
+  isStartUpOver: boolean;
+  /** Set once they are being made into question cards. */
+  isBeingMadeIntoCards: boolean;
+}
+
 interface ActiveExportJob {
   id: string;
   label: string;
@@ -261,6 +282,7 @@ export class RunController {
   private readonly targetedRuns = new Map<string, Map<string, ActiveTargetedRun>>();
   private readonly queuedSourceIngests = new Map<string, QueuedSourceIngest[]>();
   private readonly pendingSourceSyntheses = new Map<string, PendingSourceSynthesis>();
+  private readonly startUpQuestions = new Map<string, StartUpQuestions>();
   private readonly maxConcurrentSourceIngests: number;
   private readonly claimedTargetedCardIds = new Map<string, Map<string, string>>();
   private readonly boardStopGenerations = new Map<string, number>();
@@ -738,6 +760,8 @@ export class RunController {
             this.store.appDataFolder,
           );
         }
+        if (failure !== undefined || boardRun.isStopRequested) await this.stopStartUpQuestions(boardId);
+        await this.endStartUp(boardId);
       })
       .catch((error: unknown) => console.error(`Recording the end of the run on board "${boardId}" failed:`, error))
       .finally(async () => {
@@ -862,6 +886,31 @@ export class RunController {
     this.events.emit(BOARD_CHANGED, boardId);
     await Promise.all(initialPrepared);
     return reports;
+  }
+
+  /**
+   * Starts the start-up questions run of a new board, beside its source ingests or its first board run. Does nothing
+   * when the board has no sources. The questions are shown until the board's first cards are made, and then become
+   * question cards (see `StartUpQuestions`); nothing waits for them.
+   */
+  async startStartUpQuestions(boardId: string, boardFolder: string): Promise<void> {
+    if (this.isClosing) throw new Error(`No start-up questions run starts on board "${boardId}": the runs are being stopped for good.`);
+    if (this.deletingBoards.has(boardId)) throw new BoardBeingDeleted(`Board "${boardId}" is being deleted.`);
+    if ((await readBoardAtRunStart(boardFolder, this.store.appDataFolder)).sources.length === 0) return;
+    if (this.isClosing || this.deletingBoards.has(boardId)) return;
+    this.startUpQuestions.set(boardId, { boardFolder, questions: undefined, choice: undefined, isStartUpOver: false, isBeingMadeIntoCards: false });
+    const launched = this.launchTargetedRun(
+      boardId,
+      boardFolder,
+      { kind: "start-up-questions", label: "Preparing questions about your sources" },
+      { stopGeneration: this.readStopGeneration(boardId), emitOnStart: true },
+    );
+    void launched.prepared.catch(() => {});
+  }
+
+  /** The start-up questions of the board while they are shown, most important first; empty when none are. */
+  readStartUpQuestions(boardId: string): StartUpQuestion[] {
+    return this.startUpQuestions.get(boardId)?.questions ?? [];
   }
 
   /**
@@ -1021,7 +1070,7 @@ export class RunController {
       const sentence =
         spec.kind === "remake-card"
           ? makeSentence(`Remaking "${spec.label}" failed`, failure)
-          : spec.kind === "web-search" || spec.kind === "source-ingest" || spec.kind === "interest-profile" || spec.kind === "findings-rebuild" || spec.kind === "spec"
+          : spec.kind === "web-search" || spec.kind === "source-ingest" || spec.kind === "interest-profile" || spec.kind === "findings-rebuild" || spec.kind === "spec" || spec.kind === "start-up-questions"
             ? makeSentence(`"${spec.label}" failed`, failure)
             : makeSentence(`Prompt "${spec.label}" failed`, failure);
       this.runs.get(boardId)?.concurrentTargetedFailures.push(sentence);
@@ -1058,6 +1107,14 @@ export class RunController {
             ? undefined
             : await acceptMemoryRewrite(boardFolder, memoryAtStart, { runKind: spec.kind, choice }, this.store.appDataFolder);
         await this.restoreUnacceptedMemoryChanges(boardId, boardFolder, entry);
+        if (spec.kind === "start-up-questions") {
+          if (failure !== undefined && !entry.isStopRequested && !this.isClosing && !this.deletingBoards.has(boardId)) {
+            console.warn(`Start-up questions run on board "${boardId}" failed: ${failure}`);
+          }
+          const questions = failure === undefined && !entry.isStopRequested ? await readStartUpQuestionsFile(boardFolder, runId, this.store.appDataFolder) : [];
+          await this.receiveStartUpQuestions(boardId, questions, choice);
+          return;
+        }
         if (failure === undefined && !entry.isStopRequested) {
           if (spec.kind === "findings-rebuild") return;
           if (spec.kind === "interest-profile") {
@@ -1111,20 +1168,12 @@ export class RunController {
             return;
           }
           if (mergedOutputIds.length > 0 || targetRemoved) {
-            const orderUpdate: TargetedCardOrderUpdate = {
+            await this.updateCardOrderBesideBoardRun(boardId, boardFolder, {
               ...(spec.kind === "prompt" || spec.kind === "source-ingest" || spec.targetCardId === undefined
                 ? {}
                 : { targetCardId: spec.targetCardId }),
               outputCardIds: mergedOutputIds,
               targetRemoved,
-            };
-            const activeGeneralRun = this.runs.get(boardId);
-            const deferBoardMirror = activeGeneralRun !== undefined && !activeGeneralRun.hasFinalizedCardOrder;
-            if (deferBoardMirror) {
-              activeGeneralRun.concurrentTargetedUpdates.push(orderUpdate);
-            }
-            await this.store.updateCardOrderForTargetedRun(boardFolder, orderUpdate, {
-              skipBoardMirror: deferBoardMirror,
             });
           }
           if (spec.kind === "source-ingest" && (entry.isStopRequested || this.deletingBoards.has(boardId))) {
@@ -1320,6 +1369,58 @@ export class RunController {
     if (outcome === "done" && cardIds.length > 0) this.requestSynthesisRun(boardId, boardFolder, [], true);
   }
 
+  /** Updates the card order for cards made outside a board run; a board run going on the board replays the update when it ends. */
+  private async updateCardOrderBesideBoardRun(boardId: string, boardFolder: string, orderUpdate: TargetedCardOrderUpdate): Promise<void> {
+    const activeGeneralRun = this.runs.get(boardId);
+    const deferBoardMirror = activeGeneralRun !== undefined && !activeGeneralRun.hasFinalizedCardOrder;
+    if (deferBoardMirror) {
+      activeGeneralRun.concurrentTargetedUpdates.push(orderUpdate);
+    }
+    await this.store.updateCardOrderForTargetedRun(boardFolder, orderUpdate, {
+      skipBoardMirror: deferBoardMirror,
+    });
+  }
+
+  /** Keeps the questions the start-up questions run wrote, and makes them into question cards at once when the start-up is over. */
+  private async receiveStartUpQuestions(boardId: string, questions: StartUpQuestion[], choice: AgentProgramChoice | null): Promise<void> {
+    const state = this.startUpQuestions.get(boardId);
+    if (state === undefined) return;
+    if (questions.length === 0 || choice === null) {
+      this.startUpQuestions.delete(boardId);
+      return;
+    }
+    state.questions = questions;
+    state.choice = choice;
+    if (state.isStartUpOver) await this.makeStartUpQuestionsIntoCards(boardId, state);
+  }
+
+  /** Called when the source ingests have finished or a board run has ended: the start-up questions become question cards once they are written. */
+  private async endStartUp(boardId: string): Promise<void> {
+    const state = this.startUpQuestions.get(boardId);
+    if (state === undefined) return;
+    state.isStartUpOver = true;
+    if (state.questions !== undefined) await this.makeStartUpQuestionsIntoCards(boardId, state);
+  }
+
+  /**
+   * Writes the start-up questions as question cards, the answered ones straight into the list of removed cards, and
+   * puts the unanswered ones first in the card order. The questions are shown until their cards are written.
+   */
+  private async makeStartUpQuestionsIntoCards(boardId: string, state: StartUpQuestions): Promise<void> {
+    if (state.isBeingMadeIntoCards) return;
+    state.isBeingMadeIntoCards = true;
+    try {
+      if (this.isClosing || this.deletingBoards.has(boardId)) return;
+      const shownCardIds = await this.store.writeStartUpQuestionCards(state.boardFolder, state.questions!, state.choice!);
+      if (shownCardIds.length > 0) {
+        await this.updateCardOrderBesideBoardRun(boardId, state.boardFolder, { outputCardIds: shownCardIds, targetRemoved: false });
+      }
+    } finally {
+      this.startUpQuestions.delete(boardId);
+      this.events.emit(BOARD_CHANGED, boardId);
+    }
+  }
+
   /** Returns an id for a new targeted run on the board whose first 6 hex digits no other targeted run on it shares. */
   allocateTargetedRunId(boardId: string): string {
     const usedPrefixes = new Set<string>();
@@ -1373,8 +1474,15 @@ export class RunController {
     const pending = this.pendingSourceSyntheses.get(boardId);
     if (pending === undefined) return;
     this.pendingSourceSyntheses.delete(boardId);
-    if (this.isClosing || this.deletingBoards.has(boardId) || pending.succeededCount <= 0) return;
-    this.requestSynthesisRun(boardId, pending.boardFolder, pending.errorSentences, pending.preserveCardsBeforeRun);
+    if (this.isClosing || this.deletingBoards.has(boardId)) return;
+    const stopGeneration = this.readStopGeneration(boardId);
+    // The synthesis pass starts once the start-up questions are question cards, so that it finds them on the board.
+    void this.endStartUp(boardId)
+      .catch((error: unknown) => console.error(`Making the start-up questions of board "${boardId}" into question cards failed:`, error))
+      .then(() => {
+        if (this.isClosing || this.deletingBoards.has(boardId) || this.readStopGeneration(boardId) !== stopGeneration || pending.succeededCount <= 0) return;
+        this.requestSynthesisRun(boardId, pending.boardFolder, pending.errorSentences, pending.preserveCardsBeforeRun);
+      });
   }
 
   private requestSynthesisRun(
@@ -1536,10 +1644,16 @@ export class RunController {
     await Promise.all(updates.map(stopActiveTargetedRun));
   }
 
+  /** Stops the start-up questions run going on the board, if any, and waits until it has ended. */
+  private async stopStartUpQuestions(boardId: string): Promise<void> {
+    const runs = [...(this.targetedRuns.get(boardId)?.values() ?? [])].filter((entry) => entry.spec.kind === "start-up-questions");
+    await Promise.all(runs.map(stopActiveTargetedRun));
+  }
+
   /** Stops the run going on the board, if any, and waits until it has ended. */
   async stopRun(boardId: string): Promise<void> {
     const run = this.runs.get(boardId);
-    if (run !== undefined) await stopBoardRun(run);
+    await Promise.all([run === undefined ? undefined : stopBoardRun(run), this.stopStartUpQuestions(boardId)]);
   }
 
   /** Stops one active or queued targeted run on `boardId` by `runId` and waits until it has ended. Returns whether it was active or queued. */
@@ -1614,6 +1728,9 @@ export class RunController {
   /** Stops the general board run (cancelling any queued next run), every active or queued targeted run, active export jobs, and any active export synthesis on `boardId`. */
   async stopAllBoardRuns(boardId: string): Promise<void> {
     this.boardStopGenerations.set(boardId, (this.boardStopGenerations.get(boardId) ?? 0) + 1);
+    const startUpOver = this.endStartUp(boardId).catch((error: unknown) =>
+      console.error(`Making the start-up questions of board "${boardId}" into question cards failed:`, error),
+    );
     this.pendingSourceSyntheses.delete(boardId);
     this.interestProfileDueLines.delete(boardId);
     const hadQueuedSourceIngests = this.queuedSourceIngests.delete(boardId);
@@ -1641,7 +1758,7 @@ export class RunController {
     if (synthesis !== undefined) {
       pending.push(synthesis.stop());
     }
-    await Promise.all(pending);
+    await Promise.all([...pending, startUpOver]);
     if (hadQueuedSourceIngests && pending.length === 0) {
       this.events.emit(BOARD_CHANGED, boardId);
     }
@@ -1657,6 +1774,7 @@ export class RunController {
     this.queuedSourceIngests.delete(boardId);
     this.pendingSourceSyntheses.delete(boardId);
     this.interestProfileDueLines.delete(boardId);
+    this.startUpQuestions.delete(boardId);
   }
 
   /** Stops every run that is going, closes all warm provider sessions, and waits until each has ended; no run starts from now on. */
@@ -2002,7 +2120,9 @@ export class RunController {
     const verifiedUserCardIds = await readUserCardIds(boardFolder, this.store.appDataFolder);
     if (entry.isStopRequested || this.isClosing) return undefined;
     let instruction: string;
-    if (entry.spec.kind === "interest-profile") {
+    if (entry.spec.kind === "start-up-questions") {
+      instruction = createStartUpQuestionsInstruction(`${TARGETED_RUNS_WORK_FOLDER}/${entry.report.id}/${START_UP_QUESTIONS_FILE}`);
+    } else if (entry.spec.kind === "interest-profile") {
       instruction = createInterestProfileUpdateInstruction(
         entry.spec.learnedLines,
         entry.spec.interactionLogLines,
@@ -2286,6 +2406,16 @@ async function readTargetedOutputManifest(boardFolder: string, manifestRelativeP
   } finally {
     await handle?.close().catch(() => {});
   }
+}
+
+/** Reads the questions the start-up questions run `runId` wrote; none when it wrote no file. */
+async function readStartUpQuestionsFile(boardFolder: string, runId: string, appDataFolder: string | undefined): Promise<StartUpQuestion[]> {
+  const text = await readConfinedTextFile(boardFolder, [WORK_FOLDER, "targeted-runs", runId, START_UP_QUESTIONS_FILE], MAX_TARGETED_MANIFEST_BYTES);
+  if (text === undefined) {
+    console.warn(`Board folder "${boardFolder}": the start-up questions run wrote no ${START_UP_QUESTIONS_FILE}.`);
+    return [];
+  }
+  return parseStartUpQuestions(text, (await readBoardAtRunStart(boardFolder, appDataFolder)).sources);
 }
 
 async function readTargetedUnreadSource(

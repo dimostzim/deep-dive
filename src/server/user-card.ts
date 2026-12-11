@@ -798,7 +798,7 @@ ${noteHtml}</body>
 `;
 }
 
-function escapeHtml(text: string): string {
+export function escapeHtml(text: string): string {
   return text
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
@@ -819,6 +819,6 @@ function makeUserCardSlug(title: string): string {
   return slug || "panel";
 }
 
-function formatLocalDate(date: Date): string {
+export function formatLocalDate(date: Date): string {
   return [date.getFullYear(), date.getMonth() + 1, date.getDate()].map((part) => String(part).padStart(2, "0")).join("-");
 }

@@ -38,6 +38,7 @@ import { describeUninspectedHtml, findCardProblem, inspectCardHtml, type CardCon
 import type { UserStatementCounts } from "./memory-check.ts";
 import { findSystemCommand } from "./platform.ts";
 import { buildSandboxedCommand, validateAnalysisPackages } from "./python-environment.ts";
+import { makeStartUpQuestionCards, START_UP_QUESTION_CARD_ID_PREFIX, type StartUpQuestion } from "./start-up-questions.ts";
 import { prepareUserCard } from "./user-card.ts";
 
 const execFileAsync = promisify(execFile);
@@ -1778,8 +1779,11 @@ export class BoardStore {
       const boardFolder = await this.boardFolder(boardId);
       const removedCardIds = await readRemovedCards(boardFolder, this.appDataFolder);
       const { context, userCardHashes } = await readCardContextWithHashes(boardFolder, this.appDataFolder);
-      if ((await readShownCard(boardFolder, cardId, removedCardIds, context, userCardHashes)) === undefined) {
-        throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
+      const card = await readShownCard(boardFolder, cardId, removedCardIds, context, userCardHashes);
+      if (card === undefined) throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
+      // A question card is answered or declined, never kept: it has no pin and no thumbs up.
+      if (card.record.kind === "question" && (action === "pin" || action === "thumbs-up")) {
+        throw new InvalidBoardRequest(`The question card "${cardId}" cannot be given a ${action === "pin" ? "pin" : "thumbs up"}; answer it or give it a thumbs down.`);
       }
       const derived = await readInteractionDerivedState(boardFolder, this.appDataFolder);
       const pinnedCardIds = derived.pinnedCardIds;
@@ -1932,21 +1936,24 @@ export class BoardStore {
 
   /**
    * Writes the user's answer to a question card to the board's log of interactions, with the card's question, and takes
-   * the card off the board by adding it to the list of removed cards. The card is an open question card, or one the user
-   * answered before, whose answer this one replaces. Returns the 1-based line number of the answer.
+   * the card off the board by adding it to the list of removed cards. The card is an open question card, a start-up
+   * question not yet made into a card, whose question is `startUpQuestion`, or one the user answered before, whose answer
+   * this one replaces. Returns the 1-based line number of the answer.
    */
-  async recordAnswer(boardId: string, cardId: string, answer: string): Promise<number> {
+  async recordAnswer(boardId: string, cardId: string, answer: string, startUpQuestion?: string): Promise<number> {
     const trimmedAnswer = answer.trim();
     if (trimmedAnswer === "") throw new InvalidBoardRequest("An answer needs text.");
     await this.boardFolder(boardId);
     let lineNumber = 0;
     await this.recordInOrder(async () => {
       const boardFolder = await this.boardFolder(boardId);
-      const openQuestion = (await readShownCards(boardFolder, new Map(), new Set(), new Set(), this.appDataFolder)).cards.find(
-        (card) => card.id === cardId,
-      )?.question;
+      const removedCardIds = await readRemovedCards(boardFolder, this.appDataFolder);
+      const { context, userCardHashes } = await readCardContextWithHashes(boardFolder, this.appDataFolder);
+      const openCard = await readShownCard(boardFolder, cardId, removedCardIds, context, userCardHashes);
+      const openQuestionText = openCard?.record.kind === "question" ? (openCard.record.question as string) : undefined;
       const questionText =
-        openQuestion?.text ??
+        openQuestionText ??
+        startUpQuestion ??
         (await scanInteractionLogFile(await resolveInteractionLogPath(boardFolder, this.appDataFolder), boardFolder)).latestAnswers.get(cardId)
           ?.questionText;
       if (questionText === undefined) throw new BoardNotFound(`No question card "${cardId}" is open or answered on board "${boardId}".`);
@@ -1958,11 +1965,39 @@ export class BoardStore {
         answer: trimmedAnswer,
       };
       lineNumber = await appendInteractionAndState(boardFolder, interaction, this.appDataFolder);
-      if (openQuestion !== undefined) {
-        await writeRemovedCards(boardFolder, [...(await readRemovedCards(boardFolder, this.appDataFolder)), cardId], this.appDataFolder);
+      if (openQuestionText !== undefined) {
+        await writeRemovedCards(boardFolder, [...removedCardIds, cardId], this.appDataFolder);
       }
     });
     return lineNumber;
+  }
+
+  /**
+   * Writes the start-up questions as question cards (see `makeStartUpQuestionCards`), after the actions sent before it;
+   * an answered one goes into the list of removed cards before its card is written. Returns the ids of the unanswered ones.
+   */
+  async writeStartUpQuestionCards(boardFolder: string, questions: readonly StartUpQuestion[], choice: AgentProgramChoice): Promise<string[]> {
+    let unansweredCardIds: string[] = [];
+    await this.recordInOrder(async () => {
+      if (!(await isExistingBoardFolder(boardFolder))) return;
+      const removedCardIds = await readRemovedCards(boardFolder, this.appDataFolder);
+      const { context, userCardHashes } = await readCardContextWithHashes(boardFolder, this.appDataFolder);
+      const shownCards: { id: string; record: Record<string, unknown> }[] = [];
+      for (const cardId of context.cardIds) {
+        const card = await readShownCard(boardFolder, cardId, removedCardIds, context, userCardHashes);
+        if (card !== undefined) shownCards.push({ id: cardId, record: card.record });
+      }
+      const { latestAnswers } = await scanInteractionLogFile(await resolveInteractionLogPath(boardFolder, this.appDataFolder), boardFolder);
+      const cards = makeStartUpQuestionCards(questions, shownCards, new Set(latestAnswers.keys()), choice, new Date());
+      const answeredCardIds = cards.filter((card) => card.isAnswered).map((card) => card.id);
+      if (answeredCardIds.length > 0) await writeRemovedCards(boardFolder, [...new Set([...removedCardIds, ...answeredCardIds])], this.appDataFolder);
+      for (const card of cards) {
+        await writeConfinedFile(boardFolder, [CARDS_FOLDER], card.id + CARD_FILE_EXTENSION, card.html);
+        await writeConfinedFile(boardFolder, [CARDS_FOLDER], card.id + CARD_RECORD_EXTENSION, JSON.stringify(card.record, null, 2) + "\n");
+      }
+      unansweredCardIds = cards.filter((card) => !card.isAnswered).map((card) => card.id);
+    });
+    return unansweredCardIds;
   }
 
   /**
@@ -2859,14 +2894,17 @@ async function readShownCards(
 
 /**
  * The question cards beyond the first MAX_OPEN_QUESTION_CARDS, which wait, not shown, until the user answers or declines
- * an open one. The question cards shown when the last run started come first, so a new one never hides one the user saw.
+ * an open one. The question cards shown when the last run started come first, then the start-up questions, which the
+ * user saw as the board was made, in their order, so a new one never hides one the user saw.
  */
 function findWaitingQuestionCardIds(
   entries: readonly { cardId: string; card: ShownCard }[],
   cardsBeforeLastRun: readonly string[] | undefined,
 ): Set<string> {
   const questionCardIds = entries.filter(({ card }) => card.record.kind === "question").map(({ cardId }) => cardId);
-  const seenCardIds = questionCardIds.filter((cardId) => cardsBeforeLastRun?.includes(cardId));
+  const shownCardIds = questionCardIds.filter((cardId) => cardsBeforeLastRun?.includes(cardId));
+  const startUpCardIds = questionCardIds.filter((cardId) => !shownCardIds.includes(cardId) && cardId.startsWith(START_UP_QUESTION_CARD_ID_PREFIX)).sort();
+  const seenCardIds = [...shownCardIds, ...startUpCardIds];
   const rankedCardIds = [...seenCardIds, ...questionCardIds.filter((cardId) => !seenCardIds.includes(cardId))];
   return new Set(rankedCardIds.slice(MAX_OPEN_QUESTION_CARDS));
 }

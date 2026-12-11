@@ -14,7 +14,11 @@ import { FakeAgentProgram, type FakeCard } from "../src/agent-programs/fake-agen
 import { readTargetedOutcomes } from "../src/server/board-store.ts";
 import { CARD_STYLE } from "../src/server/figure-style.ts";
 import { pinUvDownload } from "../src/server/python-environment.ts";
-import { TARGETED_RUN_INSTRUCTION_HEADER, type TargetedRunInstructionOptions } from "../src/server/run-instruction.ts";
+import {
+  START_UP_QUESTIONS_INSTRUCTION_HEADER,
+  TARGETED_RUN_INSTRUCTION_HEADER,
+  type TargetedRunInstructionOptions,
+} from "../src/server/run-instruction.ts";
 import { startServer, type RunningServer } from "../src/server/server.ts";
 import type { BoardReport } from "../src/shared/api.ts";
 import { writeTinyPaper } from "./tiny-paper.ts";
@@ -98,6 +102,9 @@ class GatedSourceIngestAgent extends FakeAgentProgram {
   }
 
   override startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
+    if (request.instruction.startsWith(START_UP_QUESTIONS_INSTRUCTION_HEADER)) {
+      return super.startRun(request, reportProgress);
+    }
     const task = parseTargetedTask(request.instruction);
     if (task?.kind === "source-ingest") {
       this.startedSourceOrder.push(task.sourceName);
@@ -283,9 +290,10 @@ describe("parallel per-source ingestion workers and synthesis pass", () => {
     await Promise.all([holdPaper.started, holdMetrics.started, holdCohort.started]);
 
     assert.equal(created.run, null, "multi-source creation starts source-ingest workers before synthesis");
-    assert.equal(created.targetedRuns.length, 3);
+    const ingestRuns = created.targetedRuns.filter((run) => run.kind === "source-ingest");
+    assert.equal(ingestRuns.length, 3);
     assert.deepEqual(
-      created.targetedRuns.map((run) => [run.kind, run.sourceName, run.label, Boolean(run.isWaiting)]),
+      ingestRuns.map((run) => [run.kind, run.sourceName, run.label, Boolean(run.isWaiting)]),
       [
         ["source-ingest", "paper-a.pdf", "Reading paper-a.pdf", false],
         ["source-ingest", "metrics.csv", "Analyzing metrics.csv", false],
@@ -389,7 +397,7 @@ describe("parallel per-source ingestion workers and synthesis pass", () => {
     assert.equal(createRes.status, 201);
     const created = (await createRes.json()) as BoardReport;
     assert.notEqual(created.run, null);
-    assert.equal(created.targetedRuns.length, 0);
+    assert.equal(created.targetedRuns.filter((run) => run.kind === "source-ingest").length, 0);
     await waitForAllIdle(srv, created.id);
     assert.equal(gated.generalInstructions.length, 1);
 
@@ -454,9 +462,10 @@ describe("parallel per-source ingestion workers and synthesis pass", () => {
       ["a.csv", "b.csv"],
       "only 2 workers may run concurrently under cap 2",
     );
-    assert.equal(created.targetedRuns.length, 4);
+    const ingestRuns = created.targetedRuns.filter((r) => r.kind === "source-ingest");
+    assert.equal(ingestRuns.length, 4);
     assert.deepEqual(
-      created.targetedRuns.map((r) => [
+      ingestRuns.map((r) => [
         r.sourceName,
         Boolean(r.isWaiting),
         r.isWaiting ? r.progress : r.progress !== "Waiting" && r.progress.length > 0,
@@ -487,7 +496,7 @@ describe("parallel per-source ingestion workers and synthesis pass", () => {
     });
     assert.equal(stopCRes.status, 200);
     const afterStopC = (await stopCRes.json()) as BoardReport;
-    assert.equal(afterStopC.targetedRuns.length, 3);
+    assert.equal(afterStopC.targetedRuns.filter((r) => r.kind === "source-ingest").length, 3);
     assert.ok(!afterStopC.targetedRuns.some((r) => r.sourceName === "c.csv"));
 
     // Release a.csv -> FIFO queue drains d.csv (since c.csv was removed) immediately!
@@ -757,7 +766,7 @@ describe("parallel per-source ingestion workers and synthesis pass", () => {
     assert.equal(createRes.status, 201);
     const created = (await createRes.json()) as BoardReport;
     assert.notEqual(created.run, null, "1-source creation must start the single board-run path");
-    assert.deepEqual(created.targetedRuns, []);
+    assert.deepEqual(created.targetedRuns.filter((r) => r.kind === "source-ingest"), []);
     await waitForAllIdle(srv, created.id);
     assert.deepEqual(gated.startedSourceOrder, []);
     assert.equal(gated.generalInstructions.length, 1);

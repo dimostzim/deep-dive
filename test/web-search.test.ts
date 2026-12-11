@@ -906,11 +906,12 @@ describe("POST /api/boards/:boardId/web-search and parallel web-search runs", ()
     while (releaseWaiters.length === 0) await new Promise((r) => setTimeout(r, 10));
 
     // Start a concurrent general board run while the web search is still running.
+    const countBeforeGeneral = recordedInstructions.length;
     const generalResp = await apiFetch(`${server!.url}api/boards/${encodeURIComponent(board.id)}/run`, {
       method: "POST",
     });
     assert.equal(generalResp.status, 201);
-    while (recordedInstructions.length < 3) await new Promise((r) => setTimeout(r, 10));
+    while (recordedInstructions.length <= countBeforeGeneral) await new Promise((r) => setTimeout(r, 10));
 
     const generalRunInstruction = recordedInstructions.at(-1)!;
     assert.match(generalRunInstruction, /Do not act on line 1 again: handled or being handled by a targeted run \(see targeted-outcomes\.json\)\./);

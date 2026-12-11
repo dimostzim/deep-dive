@@ -1,6 +1,7 @@
 // The fixed cards and specs the fake agent program writes in the app: one card of each card kind.
 
 import { buildStyledSvg, CARD_STYLE, WONG_PALETTE } from "../server/figure-style.ts";
+import type { StartUpQuestion } from "../server/start-up-questions.ts";
 import { FAKE_AGENT_PROGRAM_NAME, FAKE_MODEL, type FakeCard, type FakeSpec } from "./fake-agent-program.ts";
 
 const RECORD_BASE = { agentProgram: FAKE_AGENT_PROGRAM_NAME, model: FAKE_MODEL.name, date: "2026-12-08" };
@@ -290,6 +291,41 @@ export const FIXED_ANALYSIS_CARDS: Record<string, FakeCard> = {
     },
   },
 };
+
+/** The start-up questions the fake agent program asks about the sources of the fixed cards, paper.pdf and growth.csv. */
+export const FIXED_START_UP_QUESTIONS: StartUpQuestion[] = [
+  {
+    question: "Should the first cards follow strain C's lag phase or its exponential phase?",
+    about: "Figure 2 of paper.pdf and growth.csv cover both phases for strains A to C. Lag phase puts the lag-time results first; exponential phase puts the growth rates first.",
+    sources: ["paper.pdf", "growth.csv"],
+    options: [
+      { answer: "Lag phase", effect: "Show the lag-time results first and queue a spec that fits lag times per strain." },
+      { answer: "Exponential phase", effect: "Show the growth rates first and fit growth rates per replicate." },
+      { answer: "Both equally", effect: "Give both phases the same weight on the board." },
+    ],
+    recommendedAnswer: "Lag phase",
+  },
+  {
+    question: "Should growth from growth.csv be drawn on a log or a linear scale?",
+    about: "growth.csv spans three orders of magnitude of optical density. A log scale shows the exponential phase as a straight line; a linear scale shows the plateau.",
+    sources: ["growth.csv"],
+    options: [
+      { answer: "Log scale", effect: "Draw every growth figure with a log y axis." },
+      { answer: "Linear scale", effect: "Draw every growth figure with a linear y axis." },
+    ],
+    recommendedAnswer: "Log scale",
+  },
+  {
+    question: "Should growth.csv recreate the figures of paper.pdf or test comparisons the paper did not make?",
+    about: "growth.csv holds the measurements behind Figure 2 of paper.pdf. Recreating checks the paper; new comparisons look for what it did not report.",
+    sources: ["growth.csv"],
+    options: [
+      { answer: "Recreate the figures", effect: "Recreate the paper's figures from growth.csv first." },
+      { answer: "New comparisons", effect: "Compare the strains in ways the paper did not." },
+    ],
+    recommendedAnswer: "Recreate the figures",
+  },
+];
 
 /** The specs the fake agent program writes in the board's jobs folder. */
 export const FIXED_SPECS: FakeSpec[] = [

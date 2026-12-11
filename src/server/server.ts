@@ -59,6 +59,7 @@ import {
 import { BOARD_CHANGED, BoardBeingDeleted, RunAlreadyGoing, RunController, TargetedRunAlreadyGoing } from "./run-controller.ts";
 import { BoardPythonManager, type UvSetup } from "./python-environment.ts";
 import { InvalidSettings, SettingsStore } from "./settings-store.ts";
+import { findStartUpQuestion, reportStartUpQuestions } from "./start-up-questions.ts";
 import { isTerminalSetupPhase, SETUP_CHANGED, SetupBadRequest, SetupConflict, SetupController, SetupNotFound } from "./setup-controller.ts";
 import { InvalidUserCardRequest, MAX_USER_CARD_BODY_BYTES } from "./user-card.ts";
 
@@ -244,7 +245,8 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
 
   const readBoard = async (boardId: string): Promise<BoardReport> => {
     await migrateAnalysisSuggestionCardsOnLoad(boardId);
-    return store.readBoard(
+    const startUpQuestions = runs.readStartUpQuestions(boardId);
+    const board = await store.readBoard(
       boardId,
       runs.readRunReport(boardId),
       analyses.readBoardStates(boardId),
@@ -253,6 +255,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       runs.readLastExport(boardId),
       await jobs.readJobs(boardId, readSpecRuns(boardId)),
     );
+    return startUpQuestions.length === 0 ? board : { ...board, startUpQuestions: reportStartUpQuestions(startUpQuestions, board.promptHistory ?? []) };
   };
 
   /** The runs of specs going on the board, by spec id. */
@@ -462,6 +465,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       } else {
         await runs.startRun(boardId, boardFolder);
       }
+      if (sourceNames.length > 0) await runs.startStartUpQuestions(boardId, boardFolder);
       return sendJson(response, await readBoard(boardId), 201);
     }
 
@@ -531,7 +535,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "answer") {
       const { answer } = parseAnswerQuestionRequest(await readJsonBody(request));
       return await trackBoardOperation(boardId, async (deleteSignal) => {
-        const lineNumber = await store.recordAnswer(boardId, cardId, answer);
+        const lineNumber = await store.recordAnswer(boardId, cardId, answer, findStartUpQuestion(runs.readStartUpQuestions(boardId), cardId)?.question);
         if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
         await runs.learnStatement(boardId, await store.boardFolder(boardId), lineNumber);
         runs.events.emit(BOARD_CHANGED, boardId);
