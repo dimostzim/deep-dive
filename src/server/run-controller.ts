@@ -43,7 +43,6 @@ import {
   readRejectedReasons,
   readRejectedRewrite,
   recordRejectedRewrite,
-  readFailedAnalysisReasonFromLog,
   readLastFinishedRun,
   readMemoryFile,
   readAgentProgramChoice,
@@ -111,7 +110,6 @@ export class BoardBeingDeleted extends Error {}
 export class ExportSynthesisSecurityError extends Error {}
 
 export type TargetedRunSpec =
-  | { kind: "analysis-result"; targetCardId: string; label: string; resultFile: string; logLineNumber: number }
   | { kind: "remake-card"; targetCardId: string; label: string; feedback: string; logLineNumber: number }
   | { kind: "web-search"; targetCardId?: string; label: string; query?: string; logLineNumber: number }
   | { kind: "prompt"; targetCardId?: string; label: string; promptText: string; logLineNumber: number }
@@ -277,16 +275,14 @@ export class RunController {
   readonly uvSetup: UvSetup;
   /** Shared coordinator for uv, Python 3.12, and per-board Python environment mutations. */
   readonly python: BoardPythonManager;
-  /** Reports whether any background analysis is currently active on the board, so trimming does not destroy `python/env` under it. */
-  private readonly hasActiveAnalyses: (boardId: string) => boolean;
   /** The package cache folder of the app, shared by all boards. */
   readonly packageCacheFolder: string;
   /** The Pythons folder of the app, read-only to runs. */
   readonly pythonsFolder: string;
   /**
    * Emits BOARD_CHANGED with the board id when a run starts, reports progress, changes the cards or the
-   * interest profile, gets a run waiting after it, or ends; the server and analysis controller also emit
-   * it when the user acts on a card, saves the interest profile, or an analysis changes state.
+   * interest profile, gets a run waiting after it, or ends; the server also emits it when the user acts on
+   * a card or saves the interest profile.
    */
   readonly events = new EventEmitter();
   private readonly runs = new Map<string, BoardRun>();
@@ -321,7 +317,6 @@ export class RunController {
     cardCheckIntervalMs: number,
     uvSetup: UvSetup,
     python = new BoardPythonManager(uvSetup),
-    hasActiveAnalyses: (boardId: string) => boolean = () => false,
     maxConcurrentSourceIngests = MAX_CONCURRENT_SOURCE_INGESTS,
   ) {
     this.store = store;
@@ -329,7 +324,6 @@ export class RunController {
     this.cardCheckIntervalMs = cardCheckIntervalMs;
     this.uvSetup = uvSetup;
     this.python = python;
-    this.hasActiveAnalyses = hasActiveAnalyses;
     this.maxConcurrentSourceIngests = Math.max(1, Math.floor(maxConcurrentSourceIngests));
     this.packageCacheFolder = python.packageCacheFolder;
     this.pythonsFolder = python.pythonsFolder;
@@ -348,15 +342,6 @@ export class RunController {
     if (active === undefined) return false;
     for (const entry of active.values()) {
       if (entry.spec.targetCardId === cardId && entry.spec.kind !== "prompt") return true;
-    }
-    return false;
-  }
-
-  hasActiveTargetedRunOfKind(boardId: string, cardId: string, kind: TargetedRunKind): boolean {
-    const active = this.targetedRuns.get(boardId);
-    if (active === undefined) return false;
-    for (const entry of active.values()) {
-      if (entry.spec.targetCardId === cardId && entry.spec.kind === kind) return true;
     }
     return false;
   }
@@ -513,17 +498,6 @@ export class RunController {
     job.stopping.abort();
     await job.ended;
     return true;
-  }
-
-  /** Returns the card ids that currently have an active targeted `analysis-result` conversion run on `boardId`. */
-  readActiveAnalysisResultCardIds(boardId: string): ReadonlySet<string> {
-    const active = this.targetedRuns.get(boardId);
-    const ids = new Set<string>();
-    if (active === undefined) return ids;
-    for (const entry of active.values()) {
-      if (entry.spec.kind === "analysis-result") ids.add(entry.spec.targetCardId);
-    }
-    return ids;
   }
 
   /** True while a general run is still active and has not yet finalized `card-order.json`. */
@@ -774,7 +748,6 @@ export class RunController {
           const outcomes = await readTargetedOutcomes(boardFolder, this.store.appDataFolder);
           const settledTargetedLines = new Set<number>([
             ...outcomes.handledLines,
-            ...Object.values(outcomes.analyses).map((outcome) => outcome.lineNumber),
             ...Object.values(outcomes.remakes).map((outcome) => outcome.lineNumber),
             ...Object.values(outcomes.webSearches).map((outcome) => outcome.lineNumber),
             ...Object.values(outcomes.prompts).map((outcome) => outcome.lineNumber),
@@ -966,7 +939,7 @@ export class RunController {
   }
 
   /**
-   * Starts an independent targeted subagent run (analysis-result conversion, card remake, web search, prompt,
+   * Starts an independent targeted subagent run (card remake, web search, prompt,
    * or source ingestion) concurrently alongside any general board run and other targeted runs.
    * Rejects with TargetedRunAlreadyGoing (409) when a targeted run is already active for the same `targetCardId`.
    */
@@ -1079,7 +1052,6 @@ export class RunController {
     boardTargeted.set(runId, entry);
     if (spec.kind === "spec") this.askBeforeOvertime(boardId, entry, spec.overtimeAfterMs);
 
-    let runLogRelativePath: string | undefined;
     let beforeSnapshot: TargetedCardsSnapshot = { cardIds: new Set(), targetStamp: undefined };
     const prepared = (async () => {
       await this.store.syncMirrorsBeforeRun(boardFolder, { skipCardOrderMirror: this.isRunning(boardId) });
@@ -1122,9 +1094,7 @@ export class RunController {
           emitBoardChanged();
         }
       });
-      return this.startTargetedAgentRun(boardFolder, entry, choice, reportProgress, (relPath) => {
-        runLogRelativePath = relPath;
-      });
+      return this.startTargetedAgentRun(boardFolder, entry, choice, reportProgress);
     });
 
     const manifestRelativePath = `${TARGETED_RUNS_WORK_FOLDER}/${runId}/${TARGETED_RUN_OUTPUT_FILE}`;
@@ -1257,24 +1227,7 @@ export class RunController {
           if (spec.kind === "source-ingest" && (entry.isStopRequested || this.deletingBoards.has(boardId))) {
             return;
           }
-          if (spec.kind === "analysis-result") {
-            if (targetRemoved) {
-              await this.store.recordTargetedAnalysisOutcome(boardFolder, spec.targetCardId, {
-                lineNumber: spec.logLineNumber,
-                succeeded: true,
-              });
-            } else {
-              const loggedReason =
-                runLogRelativePath === undefined
-                  ? undefined
-                  : await readFailedAnalysisReasonFromLog(boardFolder, runLogRelativePath, spec.targetCardId);
-              await this.store.recordTargetedAnalysisOutcome(boardFolder, spec.targetCardId, {
-                lineNumber: spec.logLineNumber,
-                succeeded: false,
-                ...(loggedReason === undefined ? {} : { reason: loggedReason }),
-              });
-            }
-          } else if (spec.kind === "remake-card") {
+          if (spec.kind === "remake-card") {
             await this.store.recordTargetedRemakeOutcome(boardFolder, spec.targetCardId, {
               lineNumber: spec.logLineNumber,
               outputCardIds: mergedOutputIds.length > 0 ? mergedOutputIds : [spec.targetCardId],
@@ -1333,22 +1286,9 @@ export class RunController {
               lineNumber: spec.logLineNumber,
               outputCardIds: [],
             });
-          } else if (spec.kind === "analysis-result") {
-            // Stopping an analysis conversion run leaves the card retryable ("Failed") instead of stuck at "Waiting for result card".
-            await this.store.recordTargetedAnalysisOutcome(boardFolder, spec.targetCardId, {
-              lineNumber: spec.logLineNumber,
-              succeeded: false,
-              reason: "Stopped before creating result card",
-            });
           }
         } else if (failure !== undefined && !this.isClosing && !entry.isStopRequested && !this.deletingBoards.has(boardId)) {
-          if (spec.kind === "analysis-result") {
-            await this.store.recordTargetedAnalysisOutcome(boardFolder, spec.targetCardId, {
-              lineNumber: spec.logLineNumber,
-              succeeded: false,
-              reason: failure,
-            });
-          } else if (spec.kind === "remake-card") {
+          if (spec.kind === "remake-card") {
             await this.store.recordTargetedRemakeOutcome(boardFolder, spec.targetCardId, {
               lineNumber: spec.logLineNumber,
               outputCardIds: [],
@@ -2101,7 +2041,6 @@ export class RunController {
     ];
     const handledInteractionLines = [
       ...targetedOutcomes.handledLines,
-      ...Object.values(targetedOutcomes.analyses).map((outcome) => outcome.lineNumber),
       ...Object.values(targetedOutcomes.remakes).map((outcome) => outcome.lineNumber),
       ...Object.values(targetedOutcomes.webSearches).map((outcome) => outcome.lineNumber),
       ...Object.values(targetedOutcomes.prompts).map((outcome) => outcome.lineNumber),
@@ -2168,7 +2107,6 @@ export class RunController {
     entry: ActiveTargetedRun,
     choice: AgentProgramChoice,
     reportProgress: (message: string) => void,
-    onRunLogCreated: (relativePath: string) => void,
   ): Promise<AgentRun | undefined> {
     await checkPdfToolsInstalled();
     const uv = await this.python.ensureUv(entry.stopping.signal, () =>
@@ -2195,7 +2133,6 @@ export class RunController {
       ensureConfinedFolder(boardFolder, [WORK_FOLDER, "targeted-runs", entry.report.id]),
     ]);
     const runLogRelativePath = path.relative(boardFolder, runLogFile);
-    onRunLogCreated(runLogRelativePath);
     if (entry.isStopRequested) return undefined;
     await Promise.allSettled(
       this.agentPrograms
@@ -2206,7 +2143,7 @@ export class RunController {
     let backgroundChannelFolder: string | undefined;
     if (entry.spec.kind === "spec") {
       // Held for the whole run, so that no other run clears the environment or changes a version its scripts use.
-      entry.releaseEnvLease = await this.python.prepareForAnalysis(boardFolder, [], entry.stopping.signal);
+      entry.releaseEnvLease = await this.python.prepareForAnalysis(boardFolder, entry.stopping.signal);
       if (entry.isStopRequested) return undefined;
       backgroundChannelFolder = await this.python.registerBackgroundRun(boardFolder, entry.report.id, `${entry.spec.runFolder}/${SPEC_RUN_LOGS_FOLDER}`);
       if (entry.isStopRequested) return undefined;
@@ -2232,50 +2169,42 @@ export class RunController {
       );
     } else {
       const instructionOptions: TargetedRunInstructionOptions =
-        entry.spec.kind === "analysis-result"
+        entry.spec.kind === "remake-card"
           ? {
-              kind: "analysis-result",
+              kind: "remake-card",
               runId: entry.report.id,
               targetCardId: entry.spec.targetCardId,
-              resultFile: entry.spec.resultFile,
+              feedback: entry.spec.feedback,
               outputManifestPath,
             }
-          : entry.spec.kind === "remake-card"
+          : entry.spec.kind === "prompt"
             ? {
-                kind: "remake-card",
+                kind: "prompt",
                 runId: entry.report.id,
-                targetCardId: entry.spec.targetCardId,
-                feedback: entry.spec.feedback,
+                promptText: entry.spec.promptText,
+                ...(entry.spec.targetCardId === undefined ? {} : { targetCardId: entry.spec.targetCardId }),
                 outputManifestPath,
               }
-            : entry.spec.kind === "prompt"
+            : entry.spec.kind === "source-ingest"
               ? {
-                  kind: "prompt",
+                  kind: "source-ingest",
                   runId: entry.report.id,
-                  promptText: entry.spec.promptText,
-                  ...(entry.spec.targetCardId === undefined ? {} : { targetCardId: entry.spec.targetCardId }),
+                  sourceName: entry.spec.sourceName,
+                  cardIdPrefix: sourceIngestCardIdPrefix(entry.report.id),
                   outputManifestPath,
                 }
-              : entry.spec.kind === "source-ingest"
+              : entry.spec.kind === "spec"
                 ? {
-                    kind: "source-ingest",
+                    kind: "spec",
                     runId: entry.report.id,
-                    sourceName: entry.spec.sourceName,
-                    cardIdPrefix: sourceIngestCardIdPrefix(entry.report.id),
+                    specId: entry.spec.specId,
+                    specFile: `${JOBS_WORK_FOLDER}/${entry.spec.specId}${SPEC_FILE_EXTENSION}`,
+                    runFolder: entry.spec.runFolder,
+                    estimateOutOfDate: entry.spec.estimateOutOfDate,
+                    cardIdPrefix: specRunCardIdPrefix(entry.report.id),
                     outputManifestPath,
                   }
-                : entry.spec.kind === "spec"
-                  ? {
-                      kind: "spec",
-                      runId: entry.report.id,
-                      specId: entry.spec.specId,
-                      specFile: `${JOBS_WORK_FOLDER}/${entry.spec.specId}${SPEC_FILE_EXTENSION}`,
-                      runFolder: entry.spec.runFolder,
-                      estimateOutOfDate: entry.spec.estimateOutOfDate,
-                      cardIdPrefix: specRunCardIdPrefix(entry.report.id),
-                      outputManifestPath,
-                    }
-                  : {
+                : {
                     kind: "web-search",
                     runId: entry.report.id,
                     ...(entry.spec.query === undefined ? {} : { query: entry.spec.query }),
@@ -2317,7 +2246,7 @@ export class RunController {
 
   /**
    * Writes the board's commands and brings the board's Python environment to the packages of its
-   * computed cards (skipped while any background analysis or targeted run is active on the board so
+   * computed cards (skipped while any targeted run, such as a spec run, is active on the board so
    * `python/env` is never destroyed under a working process). A failure of the trim does not stop the
    * run: it becomes a sentence of the run's end-of-run message, and the agent program installs what it
    * needs. A stop cancels the restoration without recording a failure.
@@ -2334,7 +2263,7 @@ export class RunController {
         boardFolder,
         await readShownCardRecords(boardFolder, this.store.appDataFolder),
         boardRun.stopping.signal,
-        () => this.hasActiveAnalyses(boardId) || this.hasActiveTargetedRuns(boardId),
+        () => this.hasActiveTargetedRuns(boardId),
         () => reportProgress("Restoring the board's Python environment"),
       );
     } catch (error) {

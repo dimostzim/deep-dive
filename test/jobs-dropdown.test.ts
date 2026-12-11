@@ -19,22 +19,6 @@ const execFileAsync = promisify(execFile);
 const DIST_RENDERER_FOLDER = fileURLToPath(new URL("../dist/renderer", import.meta.url));
 const STAND_IN_UV_FOLDER = fileURLToPath(new URL("stand-in-uv", import.meta.url));
 
-function makeAnalysisCard(id: string, title: string, code: string): FakeCard {
-  return {
-    id,
-    html: `<!doctype html><html><head><meta name="card-width" content="1"><style>${CARD_STYLE}</style></head><body><div class="figure"><svg width="100" height="50"></svg></div><h1>${title}</h1><p>Suggested analysis ${title}.</p></body></html>`,
-    record: {
-      kind: "suggestion",
-      agentProgram: "fake agent program",
-      model: "fake-model",
-      date: "2026-12-10",
-      reason: `Run ${title}.`,
-      code,
-      followUpQuestion: `What does ${title} reveal?`,
-    },
-  };
-}
-
 function makeInsightCard(id: string, title: string, restsOn: string[] = [id]): FakeCard {
   return {
     id,
@@ -49,18 +33,6 @@ function makeInsightCard(id: string, title: string, restsOn: string[] = [id]): F
       followUpQuestion: "What next?",
     },
   };
-}
-
-function sleeperAnalysisCode(cardId: string): string {
-  return [
-    "import pathlib, time",
-    `ready = pathlib.Path("work/ready-${cardId}")`,
-    "ready.parent.mkdir(parents=True, exist_ok=True)",
-    'ready.write_text("ready\\n", encoding="utf-8")',
-    'while not pathlib.Path("work/release-all").exists():',
-    "    time.sleep(0.05)",
-    `print("done:${cardId}")`,
-  ].join("\n") + "\n";
 }
 
 describe("Jobs dropdown UI", () => {
@@ -88,7 +60,7 @@ describe("Jobs dropdown UI", () => {
     await rm(root, { recursive: true, force: true });
   });
 
-  test("Jobs dropdown shows counts, lists parallel analyses and runs under Running and queued jobs under Queued, updates live via SSE, jumps to cards without iframe reloads, stops one or all, and renders cleanly in dark and light modes", async (t) => {
+  test("Jobs dropdown shows counts, lists parallel runs under Running and queued jobs under Queued, updates live via SSE, jumps to cards without iframe reloads, stops one or all, and renders cleanly in dark and light modes", async (t) => {
     const hasDistRenderer = await stat(path.join(DIST_RENDERER_FOLDER, "index.html"))
       .then((info) => info.isFile())
       .catch(() => false);
@@ -104,29 +76,16 @@ describe("Jobs dropdown UI", () => {
       return;
     }
 
-    const uvFolder = await mkdtemp(path.join(root, "uv-"));
-    const uvSource = await readFile(path.join(STAND_IN_UV_FOLDER, "uv"), "utf8");
-    const realPythonCommand =
-      process.platform === "darwin"
-        ? (["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"].find((candidate) => existsSync(candidate)) ?? "/usr/bin/env python3")
-        : "/usr/bin/env python3";
-    await writeFile(path.join(uvFolder, "real-python"), `#!/bin/sh\nexec ${realPythonCommand} "$@"\n`, { mode: 0o755 });
-    await writeFile(
-      path.join(uvFolder, "uv"),
-      uvSource.replace(`"$(dirname "$0")/stand-in-python"`, `"$(dirname "$0")/real-python"`),
-      { mode: 0o755 },
-    );
-
     const sourceCsv = path.join(root, "growth.csv");
     await writeFile(sourceCsv, "strain,od\nA,0.5\nB,0.9\n");
 
     const fakeAgent = new FakeAgentProgram(
       [
         makeInsightCard("overview", "Growth Overview"),
-        makeAnalysisCard("an-1", "Nonlinear Growth Fit", sleeperAnalysisCode("an-1")),
-        makeAnalysisCard("an-2", "Lag Phase Bootstrap", sleeperAnalysisCode("an-2")),
-        makeAnalysisCard("an-3", "Strain Interaction ANOVA", sleeperAnalysisCode("an-3")),
-        makeAnalysisCard("an-4", "Residual Diagnostics", sleeperAnalysisCode("an-4")),
+        makeInsightCard("c-1", "Nonlinear Growth Fit"),
+        makeInsightCard("c-2", "Lag Phase Bootstrap"),
+        makeInsightCard("c-3", "Strain Interaction ANOVA"),
+        makeInsightCard("c-4", "Residual Diagnostics"),
       ],
       () => {
         if (!isHolding) return Promise.resolve();
@@ -145,7 +104,7 @@ describe("Jobs dropdown UI", () => {
       openSourcePage: async () => {},
       openExternalLink: async () => {},
       openSignInLink: async () => {},
-      uvSetup: { uvFolders: [uvFolder], dataFolder, uvDownload: pinUvDownload() },
+      uvSetup: { uvFolders: [STAND_IN_UV_FOLDER], dataFolder, uvDownload: pinUvDownload() },
     });
 
     // Create the board and wait for the initial run to populate all 5 cards.
@@ -199,7 +158,7 @@ with sync_playwright() as p:
 
     page.goto(launch_url, wait_until="networkidle")
     page.get_by_role("button", name="Parallel Processes Board", exact=True).click()
-    page.wait_for_selector('.card[data-card-id="an-4"]')
+    page.wait_for_selector('.card[data-card-id="c-4"]')
     # Wait until every card iframe has finished its initial load before counting reloads.
     page.wait_for_function("""() => {
       const frames = [...document.querySelectorAll('.card iframe')];
@@ -225,13 +184,11 @@ with sync_playwright() as p:
       }
     }""")
 
-    # Start 4 background analyses in parallel + 1 targeted remake run -> 5 concurrent processes!
+    # Start 5 targeted remake runs in parallel -> 5 concurrent processes!
     enc = urllib.parse.quote(board_id)
-    for cid in ("an-1", "an-2", "an-3", "an-4"):
-        status, _ = api_post(f"api/boards/{enc}/cards/{cid}/run")
+    for cid in ("c-1", "c-2", "c-3", "c-4", "overview"):
+        status, _ = api_post(f"api/boards/{enc}/cards/{cid}/remake", {"feedback": "Make labels clearer"})
         assert status == 201
-    status, _ = api_post(f"api/boards/{enc}/cards/overview/remake", {"feedback": "Make labels clearer"})
-    assert status == 201
 
     page.wait_for_function("() => document.querySelector('.jobs-trigger')?.textContent?.includes('5 running')")
     trigger = page.locator(".jobs-trigger")
@@ -304,8 +261,7 @@ with sync_playwright() as p:
     popover_text = page.locator(".jobs-popover").inner_text()
     for expected_title in ("Nonlinear Growth Fit", "Lag Phase Bootstrap", "Strain Interaction ANOVA", "Residual Diagnostics", "Growth Overview"):
         assert expected_title in popover_text, f"Missing {expected_title} in dropdown"
-    assert page.locator(".process-badge--analysis").count() == 4
-    assert page.locator(".process-badge--run").count() == 1
+    assert page.locator(".process-badge--run").count() == 5
     elapsed_texts = [page.locator(".process-elapsed").nth(i).inner_text().strip() for i in range(5)]
     for t in elapsed_texts:
         assert re.match(r"^\\d+:\\d{2}(:\\d{2})?$", t), f"Unexpected timer format: {t}"
@@ -325,9 +281,9 @@ with sync_playwright() as p:
     # Re-open and click a card-linked row -> scrolls & highlights that card and closes dropdown.
     trigger.click()
     page.wait_for_selector(".jobs-popover")
-    page.locator('.process-row[data-process-id="analysis:an-4"] .process-row-main--link').click()
+    page.locator('.process-row:has-text("Residual Diagnostics") .process-row-main--link').click()
     page.wait_for_selector(".jobs-popover", state="detached")
-    page.wait_for_selector('.card[data-card-id="an-4"].card-highlight')
+    page.wait_for_selector('.card[data-card-id="c-4"].card-highlight')
 
     # Re-open and close on outside click (backdrop).
     trigger.click()
@@ -335,15 +291,15 @@ with sync_playwright() as p:
     page.locator(".jobs-backdrop").click(position={"x": 20, "y": 500})
     page.wait_for_selector(".jobs-popover", state="detached")
 
-    # Re-open and press Enter on inline Stop of one analysis -> stops only that process, dropdown stays open with 5 remaining, and focus moves cleanly inside popover (never BODY).
+    # Re-open and press Enter on inline Stop of one remake run -> stops only that process, dropdown stays open with the other 4 remake runs, and focus moves cleanly inside popover (never BODY).
     trigger.click()
     page.wait_for_selector(".jobs-popover")
-    stop_an1 = page.locator('.process-row[data-process-id="analysis:an-1"] .process-stop-button')
-    stop_an1.focus()
+    stop_first = page.locator('.process-row:has-text("Nonlinear Growth Fit") .process-stop-button')
+    stop_first.focus()
     page.keyboard.press("Enter")
-    page.wait_for_function("() => document.querySelectorAll('.process-row').length === 5")
+    page.wait_for_function("() => ![...document.querySelectorAll('.process-row')].some((row) => row.textContent.includes('Nonlinear Growth Fit'))")
     assert page.locator(".jobs-popover").is_visible()
-    assert page.locator('.process-row[data-process-id="analysis:an-1"]').count() == 0
+    assert page.locator('.process-row:has-text("Remaking card")').count() == 4
     assert page.evaluate("() => document.querySelector('.jobs-popover')?.contains(document.activeElement) && document.activeElement?.tagName === 'BUTTON'"), "Stopping focused row must move focus to a surviving button inside popover"
 
     # Close, switch to light mode, re-open, verify viewport clamping & keyboard Stop all clears all remaining processes without dropping focus to BODY.

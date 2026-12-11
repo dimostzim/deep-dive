@@ -221,8 +221,6 @@ export const startWebSearch = (boardId: string, request?: WebSearchRequest) =>
     method: "POST",
     body: JSON.stringify(request ?? {}),
   });
-export const stopSuggestedAnalysis = (boardId: string, cardId: string) =>
-  requestJson<BoardReport>(`${cardPath(boardId, cardId)}/run`, { method: "DELETE" });
 export const readSpecText = (boardId: string, specId: string) => requestJson<SpecTextReport>(specPath(boardId, specId));
 export const writeSpecText = (boardId: string, specId: string, text: string) =>
   requestJson<BoardReport>(specPath(boardId, specId), { method: "PUT", body: JSON.stringify({ text }) });

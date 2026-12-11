@@ -316,8 +316,8 @@ export async function findCardProblem(
     const restsOnProblem = findRestsOnProblem(context, record.restsOn as string[]);
     if (restsOnProblem !== undefined) return restsOnProblem;
   }
-  if (record.kind === "suggestion" && record.link !== undefined && (record.code !== undefined || record.packages !== undefined)) {
-    return "its card record mixes a paper suggestion link with analysis code or packages";
+  if (record.kind === "suggestion" && (record.code !== undefined || record.packages !== undefined)) {
+    return "its card record carries analysis code or packages, but a suggestion card is for a paper or online resource and an analysis is written as a spec";
   }
   return undefined;
 }

@@ -1,18 +1,14 @@
-import { AlertCircle, ExternalLink, FileText, FolderOpen, Loader2, Plus, Trash2 } from "lucide-react";
+import { ExternalLink, FileText, FolderOpen, Loader2, Plus, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import type { AnalysisState, SuggestionCardInfo } from "../shared/api.ts";
+import type { SuggestionCardInfo } from "../shared/api.ts";
 import { ApiError, addSourcesWithNames, addSuggestedPaper, openSuggestionLink, removeSource } from "./api.ts";
-import { ElapsedTime } from "./RunBar.tsx";
 
 /**
  * The app-owned action bar at the bottom of a suggestion card, shown both on the board and when enlarged.
  * A suggested paper or online resource shows its validated link and "Add as source" (which downloads an
  * open-access PDF, saves a clean Markdown snapshot for readable non-PDF web resources, or explains that
  * the PDF could not be accessed and switches to "Manually add" / "Save web page"); once added, the add
- * button is replaced with "Remove source". An analysis suggestion card, which becomes a spec in the Jobs queue
- * when its board is loaded, shows only the state of a legacy background analysis that is still finishing
- * ("Not started", "Waiting", "Running" with elapsed time, "Waiting for result card", or "Failed" with the reason);
- * a running or waiting one is stopped from the Jobs dropdown.
+ * button is replaced with "Remove source".
  */
 export function SuggestionBar({ boardId, cardId, suggestion }: { boardId: string; cardId: string; suggestion: SuggestionCardInfo }) {
   const [isBusy, setIsBusy] = useState(false);
@@ -22,7 +18,7 @@ export function SuggestionBar({ boardId, cardId, suggestion }: { boardId: string
   const [canSaveWebSnapshot, setCanSaveWebSnapshot] = useState(false);
   const [localAddedSources, setLocalAddedSources] = useState<string[]>();
 
-  const persistedAddedSources = suggestion.kind === "paper" ? (suggestion.addedSources ?? []) : [];
+  const persistedAddedSources = suggestion.addedSources ?? [];
   const persistedAddedKey = persistedAddedSources.join("\0");
   const effectiveAddedSources = localAddedSources ?? persistedAddedSources;
   const hasAddedSources = effectiveAddedSources.length > 0;
@@ -152,7 +148,7 @@ export function SuggestionBar({ boardId, cardId, suggestion }: { boardId: string
 
   const displayStatus =
     status ??
-    (suggestion.kind === "paper" && hasAddedSources
+    (hasAddedSources
       ? effectiveAddedSources.length === 1
         ? `Added as ${effectiveAddedSources[0]}`
         : `Added ${effectiveAddedSources.length} sources`
@@ -161,44 +157,38 @@ export function SuggestionBar({ boardId, cardId, suggestion }: { boardId: string
   return (
     <div className="suggestion-bar">
       <div className="suggestion-bar-row">
-        {suggestion.kind === "paper" ? (
-          <>
-            <button
-              className="suggestion-link"
-              onClick={openLink}
-              title={suggestion.link}
-              aria-label={`Open ${suggestion.link}`}
-            >
-              <ExternalLink size={12} strokeWidth={1.85} aria-hidden="true" />
-              <span>{formatLinkLabel(suggestion.link)}</span>
-            </button>
-            {hasAddedSources ? (
-              <button
-                type="button"
-                className="suggestion-action suggestion-action--remove"
-                onClick={() => void removeAddedSources()}
-                disabled={isBusy}
-              >
-                {isBusy ? <Loader2 size={12} strokeWidth={2} className="spin" aria-hidden="true" /> : <Trash2 size={12} strokeWidth={1.9} aria-hidden="true" />}
-                <span>{isBusy ? "Removing…" : "Remove source"}</span>
-              </button>
-            ) : needsManualAdd ? (
-              <button type="button" className="suggestion-action" onClick={() => void chooseFileAction()} disabled={isBusy}>
-                {isBusy ? <Loader2 size={12} strokeWidth={2} className="spin" aria-hidden="true" /> : <FolderOpen size={12} strokeWidth={1.85} aria-hidden="true" />}
-                <span>{isBusy ? "Adding…" : "Manually add"}</span>
-              </button>
-            ) : (
-              <button type="button" className="suggestion-action" onClick={() => void addPaper(false)} disabled={isBusy}>
-                {isBusy ? <Loader2 size={12} strokeWidth={2} className="spin" aria-hidden="true" /> : <Plus size={12} strokeWidth={2} aria-hidden="true" />}
-                <span>{isBusy ? "Adding…" : "Add as source"}</span>
-              </button>
-            )}
-          </>
+        <button
+          className="suggestion-link"
+          onClick={openLink}
+          title={suggestion.link}
+          aria-label={`Open ${suggestion.link}`}
+        >
+          <ExternalLink size={12} strokeWidth={1.85} aria-hidden="true" />
+          <span>{formatLinkLabel(suggestion.link)}</span>
+        </button>
+        {hasAddedSources ? (
+          <button
+            type="button"
+            className="suggestion-action suggestion-action--remove"
+            onClick={() => void removeAddedSources()}
+            disabled={isBusy}
+          >
+            {isBusy ? <Loader2 size={12} strokeWidth={2} className="spin" aria-hidden="true" /> : <Trash2 size={12} strokeWidth={1.9} aria-hidden="true" />}
+            <span>{isBusy ? "Removing…" : "Remove source"}</span>
+          </button>
+        ) : needsManualAdd ? (
+          <button type="button" className="suggestion-action" onClick={() => void chooseFileAction()} disabled={isBusy}>
+            {isBusy ? <Loader2 size={12} strokeWidth={2} className="spin" aria-hidden="true" /> : <FolderOpen size={12} strokeWidth={1.85} aria-hidden="true" />}
+            <span>{isBusy ? "Adding…" : "Manually add"}</span>
+          </button>
         ) : (
-          <AnalysisStateLabel analysis={suggestion.analysis} />
+          <button type="button" className="suggestion-action" onClick={() => void addPaper(false)} disabled={isBusy}>
+            {isBusy ? <Loader2 size={12} strokeWidth={2} className="spin" aria-hidden="true" /> : <Plus size={12} strokeWidth={2} aria-hidden="true" />}
+            <span>{isBusy ? "Adding…" : "Add as source"}</span>
+          </button>
         )}
       </div>
-      {suggestion.kind === "paper" && !hasAddedSources && canSaveWebSnapshot && (
+      {!hasAddedSources && canSaveWebSnapshot && (
         <div className="suggestion-fallback-actions">
           <button
             type="button"
@@ -211,44 +201,10 @@ export function SuggestionBar({ boardId, cardId, suggestion }: { boardId: string
           </button>
         </div>
       )}
-      {suggestion.kind === "analysis" && suggestion.analysis.status === "failed" && (
-        <p className="suggestion-status error">{suggestion.analysis.reason}</p>
-      )}
       {displayStatus !== undefined && <p className="suggestion-status muted">{displayStatus}</p>}
       {error !== undefined && <p className="suggestion-status error">{error}</p>}
     </div>
   );
-}
-
-function AnalysisStateLabel({ analysis }: { analysis: AnalysisState }) {
-  switch (analysis.status) {
-    case "not-started":
-      return <span className="analysis-state analysis-state--not-started">Not started</span>;
-    case "waiting":
-      return <span className="analysis-state analysis-state--waiting">Waiting</span>;
-    case "running":
-      return (
-        <span className="analysis-state analysis-state--running">
-          <span className="run-dot" aria-hidden="true" />
-          <span>Running</span>
-          <ElapsedTime since={analysis.startedAt} className="analysis-elapsed" />
-        </span>
-      );
-    case "waiting-for-result-card":
-      return (
-        <span className="analysis-state analysis-state--waiting-for-result-card">
-          <Loader2 size={11} strokeWidth={2} className="spin" aria-hidden="true" />
-          <span>Waiting for result card</span>
-        </span>
-      );
-    case "failed":
-      return (
-        <span className="analysis-state analysis-state--failed">
-          <AlertCircle size={12} strokeWidth={2} aria-hidden="true" />
-          <span>Failed</span>
-        </span>
-      );
-  }
 }
 
 function formatLinkLabel(link: string): string {

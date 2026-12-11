@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, mock, test } from "node:test";
 import { promisify } from "node:util";
-import type { AgentModel, AgentProgram, AgentRun, RunRequest } from "../src/agent-programs/agent-program.ts";
+import type { AgentProgram } from "../src/agent-programs/agent-program.ts";
 import { FakeAgentProgram } from "../src/agent-programs/fake-agent-program.ts";
 import { flushRunLog, openRunLog } from "../src/agent-programs/warm-session.ts";
 import {
@@ -66,24 +66,7 @@ function makeInsightCard(id: string, title: string) {
   };
 }
 
-function makeAnalysisSuggestionCard(id: string, title: string, code: string) {
-  return {
-    id,
-    html: `<!doctype html><html><head><meta name="card-width" content="1"></head><body><div class="figure"><svg width="100" height="50"></svg></div><h1>${title}</h1><p>Analysis suggestion.</p></body></html>`,
-    record: {
-      kind: "suggestion" as const,
-      reason: "Check effect size.",
-      code,
-      packages: [],
-      agentProgram: "fake agent program",
-      model: "fake-model",
-      date: "2026-12-10",
-      followUpQuestion: "Does it replicate?",
-    },
-  };
-}
-
-async function createTestServer(agentPrograms: AgentProgram[], options?: { embedTokenInHtml?: boolean; uvFolder?: string }) {
+async function createTestServer(agentPrograms: AgentProgram[], options?: { embedTokenInHtml?: boolean }) {
   const root = await mkdtemp(path.join(tmpdir(), "deep-dive-sec-"));
   const boardsFolder = path.join(root, "boards");
   const dataFolder = path.join(root, "data");
@@ -103,7 +86,7 @@ async function createTestServer(agentPrograms: AgentProgram[], options?: { embed
     openExternalLink: async () => {},
     openSignInLink: async () => {},
     ...(options?.embedTokenInHtml === undefined ? {} : { embedTokenInHtml: options.embedTokenInHtml }),
-    uvSetup: { uvFolders: [options?.uvFolder ?? STAND_IN_UV_FOLDER], dataFolder, uvDownload: pinUvDownload() },
+    uvSetup: { uvFolders: [STAND_IN_UV_FOLDER], dataFolder, uvDownload: pinUvDownload() },
   });
 
   return {
@@ -351,135 +334,6 @@ describe("security, confinement, and targeted-run concurrency hardening", () => 
     assert.equal(afterTamperRes.status, 200);
     const afterTamper = (await afterTamperRes.json()) as BoardReport;
     assert.ok(!afterTamper.cards.some((c) => c.id === realUserCard!.id), "tampered user card must no longer be accepted as user panel");
-  });
-
-  test("failed targeted analysis-result run records failed state (allowing Retry), and general run finishing during active targeted run keeps waiting-for-result-card and blocks concurrent retry", async () => {
-    const uvDir = await mkdtemp(path.join(tmpdir(), "deep-dive-realpy-uv-"));
-    cleanups.push(() => rm(uvDir, { recursive: true, force: true }));
-    const uvSource = await readFile(path.join(STAND_IN_UV_FOLDER, "uv"), "utf8");
-    const realPythonCommand =
-      process.platform === "darwin"
-        ? (["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"].find((candidate) => existsSync(candidate)) ?? "/usr/bin/env python3")
-        : "/usr/bin/env python3";
-    await writeFile(path.join(uvDir, "real-python"), `#!/bin/sh\nexec ${realPythonCommand} "$@"\n`, { mode: 0o755 });
-    await writeFile(
-      path.join(uvDir, "uv"),
-      uvSource.replace(`"$(dirname "$0")/stand-in-python"`, `"$(dirname "$0")/real-python"`),
-      { mode: 0o755 },
-    );
-
-    let mode: "initial" | "fail-targeted" | "hold-targeted" = "initial";
-    let releaseTargeted!: () => void;
-    let targetedStarted!: () => void;
-    let targetedStartedPromise = new Promise<void>((r) => {
-      targetedStarted = r;
-    });
-
-    const baseFake = new FakeAgentProgram([
-      makeInsightCard("overview", "Overview"),
-      makeAnalysisSuggestionCard("an-1", "Test Analysis", 'print("hello analysis")\n'),
-    ]);
-
-    const controlledProgram: AgentProgram = {
-      name: baseFake.name,
-      defaultChoice: baseFake.defaultChoice,
-      listModels: (): Promise<AgentModel[]> => baseFake.listModels(),
-      startRun(request: RunRequest, onProgress: (message: string) => void): AgentRun {
-        const isTargeted = request.instruction.includes("output-cards.json");
-        if (isTargeted && mode === "fail-targeted") {
-          return {
-            done: Promise.reject(new Error("Simulated provider usage limit")),
-            stop: async () => {},
-          };
-        }
-        if (isTargeted && mode === "hold-targeted") {
-          targetedStarted();
-          let stopped = false;
-          const gate = new Promise<void>((resolve) => {
-            releaseTargeted = resolve;
-          });
-          return {
-            done: gate.then(() => {
-              if (stopped) return;
-            }),
-            stop: async () => {
-              stopped = true;
-              releaseTargeted();
-            },
-          };
-        }
-        return baseFake.startRun(request, onProgress);
-      },
-    };
-
-    const ctx = await createTestServer([controlledProgram], { uvFolder: uvDir });
-    cleanups.push(() => ctx.cleanup());
-
-    const createRes = await fetch(new URL("/api/boards", ctx.server.url), {
-      method: "POST",
-      headers: ctx.server.authHeaders,
-      body: JSON.stringify({ name: "Targeted Race", sourcePaths: [ctx.sourceFile], interestLine: "" }),
-    });
-    const created = (await createRes.json()) as BoardReport;
-    await ctx.waitForIdle(created.id);
-
-    // 1. Failing targeted analysis-result run must transition card to retryable "failed", NOT stuck "waiting-for-result-card".
-    mode = "fail-targeted";
-    const run1Res = await fetch(new URL(`/api/boards/${encodeURIComponent(created.id)}/cards/an-1/run`, ctx.server.url), {
-      method: "POST",
-      headers: ctx.server.authHeaders,
-    });
-    assert.equal(run1Res.status, 201);
-
-    let afterFail: BoardReport | undefined;
-    for (let i = 0; i < 150; i++) {
-      const b = (await (
-        await fetch(new URL(`/api/boards/${encodeURIComponent(created.id)}`, ctx.server.url), { headers: ctx.server.authHeaders })
-      ).json()) as BoardReport;
-      const sugg = b.cards.find((c) => c.id === "an-1")?.suggestion;
-      if (b.targetedRuns.length === 0 && sugg?.kind === "analysis" && sugg.analysis.status === "failed") {
-        afterFail = b;
-        break;
-      }
-      await new Promise((r) => setTimeout(r, 30));
-    }
-    assert.ok(afterFail !== undefined, "failed targeted run must mark analysis card as failed");
-    const failedSugg = afterFail!.cards.find((c) => c.id === "an-1")!.suggestion!;
-    assert.equal(failedSugg.kind, "analysis");
-    if (failedSugg.kind === "analysis" && failedSugg.analysis.status === "failed") {
-      assert.match(failedSugg.analysis.reason, /usage limit/i);
-    }
-
-    // 2. Retry succeeds (201) -> hold targeted run -> finish a general board run while targeted is still active.
-    mode = "hold-targeted";
-    const retryRes = await fetch(new URL(`/api/boards/${encodeURIComponent(created.id)}/cards/an-1/run`, ctx.server.url), {
-      method: "POST",
-      headers: ctx.server.authHeaders,
-    });
-    assert.equal(retryRes.status, 201);
-    await targetedStartedPromise;
-
-    // Start and finish a general board run while the targeted analysis-result run is active!
-    const generalRes = await fetch(new URL(`/api/boards/${encodeURIComponent(created.id)}/run`, ctx.server.url), {
-      method: "POST",
-      headers: ctx.server.authHeaders,
-    });
-    assert.equal(generalRes.status, 201);
-    const afterGeneral = await ctx.waitForIdle(created.id);
-
-    // Card must STILL be waiting-for-result-card (never flipped to failed!) and retry must be refused with 409!
-    const heldSugg = afterGeneral.cards.find((c) => c.id === "an-1")?.suggestion;
-    assert.equal(heldSugg?.kind, "analysis");
-    if (heldSugg?.kind === "analysis") {
-      assert.equal(heldSugg.analysis.status, "waiting-for-result-card");
-    }
-    const concurrentRetryRes = await fetch(new URL(`/api/boards/${encodeURIComponent(created.id)}/cards/an-1/run`, ctx.server.url), {
-      method: "POST",
-      headers: ctx.server.authHeaders,
-    });
-    assert.equal(concurrentRetryRes.status, 409);
-
-    releaseTargeted();
   });
 
   test("user panel added during an active general board run stays prepended when the run finishes", async () => {

@@ -111,33 +111,6 @@ const SUGGESTION_FIGURE = `<svg viewBox="0 0 240 110" role="img" aria-label="Fir
 <rect x="88" y="44" width="52" height="2"/></g>
 <path d="M90 92 C105 90 112 62 125 55 S145 50 150 50" stroke="#56b4e9" stroke-width="1.6" fill="none"/></svg>`;
 
-const ANALYSIS_SUGGESTION_FIGURE = `<svg viewBox="0 0 240 110" role="img" aria-label="Bootstrap resampling of growth curves">
-<g stroke="#000" stroke-width="1" fill="none"><path d="M30 12 V88 H222"/></g>
-<g fill="none" stroke-width="1.4">
-<path stroke="#0072b2" d="M62 72 H102"/><circle cx="82" cy="72" r="3" fill="#0072b2"/>
-<path stroke="#e69f00" d="M95 52 H145"/><circle cx="120" cy="52" r="3" fill="#e69f00"/>
-<path stroke="#009e73" d="M142 32 H208"/><circle cx="175" cy="32" r="3" fill="#009e73"/></g>
-<g font-size="7" fill="#000"><text x="126" y="104" text-anchor="middle">Lag phase 95% interval (h)</text>
-<text x="24" y="74" text-anchor="end">A</text><text x="24" y="54" text-anchor="end">B</text><text x="24" y="34" text-anchor="end">C</text></g></svg>`;
-
-const BOOTSTRAP_RESULT_FIGURE = buildStyledSvg(
-  1,
-  210,
-  "Bootstrap 95% confidence intervals for lag phase",
-  `<path class="axis" d="M 64 18 V 162 H 282"/>
-<line class="tick" x1="64" y1="162" x2="64" y2="166"/><text class="tick-label" x="64" y="177" text-anchor="middle">0</text>
-<line class="tick" x1="168" y1="162" x2="168" y2="166"/><text class="tick-label" x="168" y="177" text-anchor="middle">2</text>
-<line class="tick" x1="272" y1="162" x2="272" y2="166"/><text class="tick-label" x="272" y="177" text-anchor="middle">4</text>
-<line class="tick" x1="60" y1="132" x2="64" y2="132"/><text class="tick-label" x="56" y="135.5" text-anchor="end">Strain A</text>
-<line class="tick" x1="60" y1="90" x2="64" y2="90"/><text class="tick-label" x="56" y="93.5" text-anchor="end">Strain B</text>
-<line class="tick" x1="60" y1="48" x2="64" y2="48"/><text class="tick-label" x="56" y="51.5" text-anchor="end">Strain C</text>
-<text class="axis-label" x="173" y="198" text-anchor="middle">Lag phase (h)</text>
-<g stroke-width="2">
-<g data-tip="Strain A: 1.5 h (95% CI 1.3–1.7 h)"><line x1="131.6" y1="132" x2="152.4" y2="132" stroke="${WONG_PALETTE.blue}"/><circle cx="142" cy="132" r="3.8" fill="${WONG_PALETTE.blue}"/></g>
-<g data-tip="Strain B: 2.0 h (95% CI 1.8–2.3 h)"><line x1="157.6" y1="90" x2="183.6" y2="90" stroke="${WONG_PALETTE.orange}"/><circle cx="168" cy="90" r="3.8" fill="${WONG_PALETTE.orange}"/></g>
-<g data-tip="Strain C: 3.5 h (95% CI 3.1–3.9 h)"><line x1="225.2" y1="48" x2="266.8" y2="48" stroke="${WONG_PALETTE.bluish_green}"/><circle cx="246" cy="48" r="3.8" fill="${WONG_PALETTE.bluish_green}"/></g></g>`,
-);
-
 export const FIXED_CARDS: FakeCard[] = [
   {
     id: "growth-curves",
@@ -240,57 +213,6 @@ export const FIXED_CARDS: FakeCard[] = [
     },
   },
 ];
-
-/** An analysis suggestion card, which runs no longer make; kept for the tests of the legacy analysis path. */
-export const LEGACY_ANALYSIS_SUGGESTION_CARD: FakeCard = {
-  id: "bootstrap-growth-fit",
-  html: cardHtml(
-    1,
-    "Suggested analysis: bootstrap lag-phase intervals",
-    ANALYSIS_SUGGESTION_FIGURE,
-    "Estimate 95% confidence intervals for each strain's lag phase with 10,000 bootstrap fits on growth.csv.",
-  ),
-  record: {
-    ...RECORD_BASE,
-    kind: "suggestion",
-    reason: "Estimates 95% confidence intervals for each strain's lag phase with 10,000 bootstrap fits on growth.csv.",
-    code: `import csv, json, pathlib
-
-out_dir = pathlib.Path("work/analyses/bootstrap-growth-fit")
-out_dir.mkdir(parents=True, exist_ok=True)
-rows = []
-csv_path = pathlib.Path("sources/growth.csv")
-if csv_path.exists():
-    with csv_path.open(newline="", encoding="utf-8") as handle:
-        rows = list(csv.DictReader(handle))
-summary = {"rows": len(rows), "strains": {"A": [1.3, 1.5, 1.7], "B": [1.8, 2.0, 2.3], "C": [3.1, 3.5, 3.9]}}
-(out_dir / "bootstrap_summary.json").write_text(json.dumps(summary, indent=2) + "\\n", encoding="utf-8")
-print(json.dumps(summary))
-`,
-    followUpQuestion: "How wide is the confidence interval for strain C?",
-  },
-};
-
-/** Computed cards the fake agent program writes when a legacy analysis of the matching analysis suggestion card finishes. */
-export const FIXED_ANALYSIS_CARDS: Record<string, FakeCard> = {
-  "bootstrap-growth-fit": {
-    id: "bootstrap-growth-fit-result",
-    html: cardHtml(
-      1,
-      "Bootstrap 95% intervals for lag phase",
-      BOOTSTRAP_RESULT_FIGURE,
-      "Estimated from 10,000 bootstrap fits of growth.csv.",
-    ),
-    record: {
-      ...RECORD_BASE,
-      kind: "computed",
-      code: "intervals = bootstrap_lag_phase(growth_df, n=10000)",
-      inputFiles: ["growth.csv"],
-      packageVersions: { python: "3.12.0" },
-      followUpQuestion: "Does the confidence interval of strain C overlap strain B?",
-    },
-  },
-};
 
 /** The start-up questions the fake agent program asks about the sources of the fixed cards, paper.pdf and growth.csv. */
 export const FIXED_START_UP_QUESTIONS: StartUpQuestion[] = [

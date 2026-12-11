@@ -84,11 +84,11 @@ export const MAX_QUESTION_OPTIONS = 4;
 
 interface SuggestionFields {
   reason: string;
-  /** The paper's web address (http or https) for a suggested paper; absent for a suggested analysis. */
+  /** The web address (http or https) of the suggested paper or online resource. */
   link?: string;
-  /** For a suggested analysis: runnable Python code executed in the board's Python environment when the user presses "Run". */
+  /** Only in an analysis suggestion card of an earlier version, which the card checker rejects and the app turns into a spec: its Python script. */
   code?: string;
-  /** For a suggested analysis: optional list of Python packages to install into the board's Python environment before running `code`. */
+  /** Only in an analysis suggestion card of an earlier version: the Python packages its script imports. */
   packages?: string[];
 }
 
@@ -147,7 +147,7 @@ export function parseHttpUrl(value: unknown): URL | undefined {
     return undefined;
   }
 }
-// A suggested paper has an http or https link; a suggested analysis leaves link out.
+// A suggested paper or online resource has an http or https link.
 const HTTP_LINK_IF_PRESENT: FieldCheck = {
   type: "http or https address, when it is there",
   hasType: (value) => value === undefined || parseHttpUrl(value) !== undefined,

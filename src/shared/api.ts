@@ -113,18 +113,8 @@ export interface ExportPinnedResponse {
 export const CARD_WIDTHS = [1, 2, 3, 4] as const;
 export type CardWidth = (typeof CARD_WIDTHS)[number];
 
-/** The state of a background analysis started from an analysis suggestion card. */
-export type AnalysisState =
-  | { status: "not-started" }
-  | { status: "waiting" }
-  | { status: "running"; startedAt: string }
-  | { status: "waiting-for-result-card" }
-  | { status: "failed"; reason: string };
-
-/** What the window needs to show a suggestion card's action bar: a paper link with "Add as source" / "Remove source", or an analysis with its state and "Run"/"Stop". */
-export type SuggestionCardInfo =
-  | { kind: "paper"; link: string; addedSources?: string[] }
-  | { kind: "analysis"; analysis: AnalysisState };
+/** What the window needs to show a suggestion card's action bar: a paper or online resource link with "Add as source" / "Remove source". */
+export type SuggestionCardInfo = { kind: "paper"; link: string; addedSources?: string[] };
 
 /** What the window needs to ask a question card's question: the question and its options, the recommended one marked. */
 export interface QuestionCardInfo {
@@ -196,7 +186,7 @@ export interface RunReport {
 }
 
 /** Kind of targeted subagent run that works concurrently without waiting behind unrelated runs. */
-export type TargetedRunKind = "analysis-result" | "remake-card" | "web-search" | "prompt" | "source-ingest" | "interest-profile" | "findings-rebuild" | "spec" | "start-up-questions";
+export type TargetedRunKind = "remake-card" | "web-search" | "prompt" | "source-ingest" | "interest-profile" | "findings-rebuild" | "spec" | "start-up-questions";
 
 /** An active or queued targeted subagent run on a board. */
 export interface TargetedRunReport {
@@ -223,12 +213,12 @@ export interface TargetedRunReport {
 }
 
 /** Badge kind shown for an active process in the Running section of the Jobs dropdown. */
-export type ActiveProcessKind = "analysis" | "run" | "export";
+export type ActiveProcessKind = "run" | "export";
 
 /** Underlying source of an active process on a board. */
-export type ActiveProcessSource = "board-run" | "targeted-run" | "analysis" | "export";
+export type ActiveProcessSource = "board-run" | "targeted-run" | "export";
 
-/** One active process on a board (general board run, targeted subagent run, or running/waiting background analysis). */
+/** One active process on a board (general board run, targeted subagent run, or export). */
 export interface ActiveProcessReport {
   /** Stable key across SSE updates. */
   id: string;

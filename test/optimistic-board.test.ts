@@ -204,9 +204,9 @@ describe("optimistic board updates", () => {
   });
 
   test("value comparators detect equal cloned cards/placements and flag real changes", () => {
-    const cardA = makeCard("c1", { suggestion: { kind: "analysis", analysis: { status: "running", startedAt: "2026-12-09T21:00:00.000Z" } } });
-    const cardAClone = makeCard("c1", { suggestion: { kind: "analysis", analysis: { status: "running", startedAt: "2026-12-09T21:00:00.000Z" } } });
-    const cardChanged = makeCard("c1", { suggestion: { kind: "analysis", analysis: { status: "waiting-for-result-card" } } });
+    const cardA = makeCard("c1", { suggestion: { kind: "paper", link: "https://a.test", addedSources: ["a.pdf"] } });
+    const cardAClone = makeCard("c1", { suggestion: { kind: "paper", link: "https://a.test", addedSources: ["a.pdf"] } });
+    const cardChanged = makeCard("c1", { suggestion: { kind: "paper", link: "https://a.test" } });
 
     assert.equal(areCardViewsEqual(cardA, cardAClone), true);
     assert.equal(areCardViewsEqual(cardA, cardChanged), false);

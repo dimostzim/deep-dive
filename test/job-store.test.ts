@@ -39,7 +39,7 @@ function ending(runId: string, startedAt: string, outcome: SpecRunOutcome = "don
 }
 
 async function readJob(jobs: JobStore, boardId: string, specId: string) {
-  const job = (await jobs.readJobs(boardId)).queuedJobs.find((item) => item.id === specId);
+  const job = (await jobs.readJobs(boardId)).find((item) => item.id === specId);
   return { state: job?.state, lastRunId: job?.lastRun?.runId ?? null, lastOutcome: job?.lastRun?.outcome ?? null };
 }
 

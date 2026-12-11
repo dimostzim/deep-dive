@@ -41,7 +41,6 @@ import {
   type WebSearchRequest,
   type WriteSpecRequest,
 } from "../shared/api.ts";
-import { AnalysisAlreadyRunning, AnalysisController } from "./analysis-controller.ts";
 import { BoardNotFound, BoardStore, InvalidBoardRequest, isAgentProgramChoice, readAgentProgramChoice } from "./board-store.ts";
 import { addCardBridge, addFigureScript, CARD_CONTENT_SECURITY_POLICY, loadCardFontStyle } from "./card-page.ts";
 import {
@@ -92,8 +91,6 @@ export interface ServerOptions {
   setupAttachGraceMs?: number;
   /** Called with the canonical path of each export folder created by POST /api/boards/:boardId/export-pinned. */
   onExportCreated?(exportFolder: string): void;
-  /** Optional override for the per-board background analysis concurrency ceiling (defaults to MAX_CONCURRENT_ANALYSES). */
-  maxConcurrentAnalyses?: number;
   /** Optional override for the per-board parallel per-source ingestion concurrency ceiling (defaults to MAX_CONCURRENT_SOURCE_INGESTS). */
   maxConcurrentSourceIngests?: number;
   /** Whether authenticated `GET /` responses embed the API token in `<meta>` for standalone browsers (false in Electron, where preload supplies it). Defaults to true. */
@@ -198,21 +195,15 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
   if ((await checkFilesystemWorker()).status === "ready") await boardsReady;
   const cardFontStyle = await loadCardFontStyle(options.rendererFolder);
   await python.clearStaleActiveGuards();
-  let analyses!: AnalysisController;
   const runs = new RunController(
     store,
     options.agentPrograms,
     options.cardCheckIntervalMs,
     options.uvSetup,
     python,
-    (boardId) => analyses.hasActiveAnalysis(boardId),
     options.maxConcurrentSourceIngests,
   );
-  analyses = new AnalysisController(store, runs, python, options.maxConcurrentAnalyses);
   const jobs = new JobStore(store, options.uvSetup.dataFolder);
-  // Boards whose analysis suggestion cards were all turned into specs since the server started.
-  const migratedBoards = new Set<string>();
-  const migratingBoards = new Map<string, Promise<void>>();
   const setup = new SetupController(options.agentPrograms, options.openSignInLink, options.setupAttachGraceMs);
   const statusCache = new ProviderStatusCache(options.agentPrograms, path.join(options.uvSetup.dataFolder, "provider-status-cache.json"));
   const limitsCache = new ProviderLimitsCache(options.agentPrograms, options.limitsCacheOptions);
@@ -291,12 +282,11 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
 
   const readBoard = (boardId: string): Promise<BoardReport> => trackBoardRead(boardId, () => readBoardUntracked(boardId));
   const readBoardUntracked = async (boardId: string): Promise<BoardReport> => {
-    await migrateAnalysisSuggestionCardsOnLoad(boardId);
+    await jobs.migrateAnalysisSuggestionCards(boardId);
     const startUpQuestions = runs.readStartUpQuestions(boardId);
     const board = await store.readBoard(
       boardId,
       runs.readRunReport(boardId),
-      analyses.readBoardStates(boardId),
       runs.readTargetedRunReports(boardId),
       runs.readActiveExportProcesses(boardId),
       runs.readLastExport(boardId),
@@ -316,30 +306,6 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
           { id: report.id, startedAt: report.startedAt!, ...(report.overtimeSince === undefined ? {} : { overtimeSince: report.overtimeSince }) },
         ]),
     );
-  }
-
-  /**
-   * Turns the board's analysis suggestion cards into specs the first time the board is read. A card whose
-   * legacy analysis is running, waiting or waiting for its result card finishes under the old path first:
-   * the board is then migrated again on each read until no such card is left.
-   */
-  function migrateAnalysisSuggestionCardsOnLoad(boardId: string): Promise<void> {
-    if (migratedBoards.has(boardId)) return Promise.resolve();
-    let migrating = migratingBoards.get(boardId);
-    if (migrating === undefined) {
-      migrating = (async () => {
-        const activeAnalysisResultCardIds = runs.readActiveAnalysisResultCardIds(boardId);
-        const leftForLater = await jobs.migrateAnalysisSuggestionCards(boardId, async (cardId) => {
-          const liveState = analyses.readBoardStates(boardId).get(cardId);
-          if (liveState?.status === "running" || liveState?.status === "waiting" || runs.hasActiveTargetedRunForCard(boardId, cardId)) return true;
-          const durableState = await store.readCardDurableAnalysisState(boardId, cardId, activeAnalysisResultCardIds);
-          return durableState?.status === "waiting-for-result-card";
-        });
-        if (leftForLater === 0) migratedBoards.add(boardId);
-      })().finally(() => migratingBoards.delete(boardId));
-      migratingBoards.set(boardId, migrating);
-    }
-    return migrating;
   }
 
   async function route(request: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -535,21 +501,16 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       }
       deletingBoards.add(boardId);
       runs.markBoardDeleting(boardId);
-      analyses.markBoardDeleting(boardId);
       try {
         await Promise.all([
           abortBoardOperations(boardId),
           Promise.allSettled(boardReads.get(boardId) ?? []),
-          analyses.stopBoardAnalyses(boardId),
           runs.stopAllBoardRuns(boardId),
         ]);
         await runs.closeBoardSessions(boardFolder);
         await store.deleteBoard(boardId);
-        analyses.clearDeletedBoardState(boardId);
         runs.clearDeletedBoardState(boardId);
-        migratedBoards.delete(boardId);
       } finally {
-        analyses.clearBoardDeleting(boardId);
         runs.clearBoardDeleting(boardId);
         deletingBoards.delete(boardId);
       }
@@ -572,16 +533,14 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "actions") {
       const action = parseCardActionRequest(await readJsonBody(request)).action;
       await store.recordCardAction(boardId, cardId, action);
-      if (action === "thumbs-down") {
-        await Promise.all([analyses.stopAnalysis(boardId, cardId), runs.stopTargetedRunsForCard(boardId, cardId)]);
-      }
+      if (action === "thumbs-down") await runs.stopTargetedRunsForCard(boardId, cardId);
       runs.events.emit(BOARD_CHANGED, boardId);
       return sendJson(response, await readBoard(boardId));
     }
     if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "thumbs-down") {
       const { reason } = parseOptionalReasonRequest(await readOptionalJsonBody(request));
       await store.recordThumbsDown(boardId, cardId, reason);
-      await Promise.all([analyses.stopAnalysis(boardId, cardId), runs.stopTargetedRunsForCard(boardId, cardId)]);
+      await runs.stopTargetedRunsForCard(boardId, cardId);
       runs.events.emit(BOARD_CHANGED, boardId);
       return sendJson(response, await readBoard(boardId));
     }
@@ -710,33 +669,6 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         };
         return sendJson(response, result, 201);
       });
-    }
-    // "Run" / "Stop" on an analysis suggestion card: runs the analysis in the background in the board's Python
-    // environment outside any board run, or stops a working/waiting analysis.
-    if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "run") {
-      if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
-      return await trackBoardOperation(boardId, async (deleteSignal) => {
-        if ((await jobs.readJobs(boardId)).migratedCardIds.has(cardId)) {
-          throw new BoardNotFound(`The suggested analysis "${cardId}" is now a spec in the Jobs queue.`);
-        }
-        const { boardFolder, code, packages, durableState, title } = await store.readAnalysisSuggestion(
-          boardId,
-          cardId,
-          runs.readActiveAnalysisResultCardIds(boardId),
-        );
-        if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
-        if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
-        analyses.startAnalysis(boardId, boardFolder, cardId, code, packages, durableState, title);
-        return sendJson(response, await readBoard(boardId), 201);
-      });
-    }
-    if (
-      (method === "DELETE" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "run") ||
-      (method === "POST" && parts.length === 7 && item === "cards" && cardId !== undefined && cardItem === "analysis" && parts[6] === "stop")
-    ) {
-      await store.boardFolder(boardId);
-      await analyses.stopAnalysis(boardId, cardId);
-      return sendJson(response, await readBoard(boardId));
     }
     // Dismiss the last finished/failed background export notice on this board.
     if (parts.length === 5 && item === "export-pinned" && cardId === "last" && method === "DELETE") {
@@ -911,10 +843,10 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       if (!stopped) throw new RequestError(404, `No active targeted run "${cardId}" on board "${boardId}".`);
       return sendJson(response, await readBoard(boardId));
     }
-    // Stop all active processes on the board (general run, targeted runs, exports, and running/waiting analyses).
+    // Stop all active processes on the board (general run, targeted runs, spec runs and exports).
     if (parts.length === 5 && item === "processes" && cardId === "stop-all" && method === "POST") {
       await store.boardFolder(boardId);
-      await Promise.all([analyses.stopBoardAnalyses(boardId), runs.stopAllBoardRuns(boardId)]);
+      await runs.stopAllBoardRuns(boardId);
       return sendJson(response, await readBoard(boardId));
     }
     // A prompt, for the whole board or from an enlarged card, runs immediately in parallel as its own process.
@@ -1265,7 +1197,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         statusCache.close();
         limitsCache.close();
         releaseChecker.close();
-        await Promise.all([analyses.stopAll(), runs.stopRuns(), setup.cancelAll()]);
+        await Promise.all([runs.stopRuns(), setup.cancelAll()]);
         await new Promise<void>((resolve, reject) => {
           server.close((error) => (error ? reject(error) : resolve()));
           server.closeAllConnections();
@@ -1568,7 +1500,6 @@ function errorStatus(error: unknown): number {
     error instanceof RunAlreadyGoing ||
     error instanceof TargetedRunAlreadyGoing ||
     error instanceof BoardBeingDeleted ||
-    error instanceof AnalysisAlreadyRunning ||
     error instanceof SpecIsRunning ||
     error instanceof SetupConflict
   ) {

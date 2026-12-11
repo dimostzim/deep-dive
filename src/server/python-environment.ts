@@ -28,7 +28,6 @@ import {
   listConfinedDirectoryEntries,
   makeRealFolder,
   readConfinedFileResult,
-  readConfinedTextFile,
   removeConfinedTree,
   statConfinedPath,
   verifyConfinedPath,
@@ -721,7 +720,7 @@ function activeAnalysisGuardKey(realBoardFolder: string): string {
   return createHash("sha256").update(realBoardFolder).digest("hex");
 }
 
-/** Path of the app-owned, read-only guard file indicating that at least one background analysis is using this board's python/env. */
+/** Path of the app-owned, read-only guard file indicating that at least one run of a spec is using this board's python/env. */
 function activeAnalysisGuardPath(realPythonsFolder: string, realBoardFolder: string): string {
   return path.join(realPythonsFolder, ACTIVE_ANALYSES_GUARD_FOLDER, activeAnalysisGuardKey(realBoardFolder));
 }
@@ -811,11 +810,11 @@ case "$1" in
   --version) exec "$uv" --version ;;
   venv)
     if [ $# -eq 1 ]; then
-      if [ -f "$active_guard" ] && [ -e ${environment} ]; then refuse "refuses venv while a background analysis is running on this board."; fi
+      if [ -f "$active_guard" ] && [ -e ${environment} ]; then refuse "refuses venv while a spec runs on this board."; fi
       exec "$uv" venv ${environment} --python ${PYTHON_VERSION}
     fi
     if [ $# -eq 2 ] && [ "$2" = --clear ]; then
-      if [ -f "$active_guard" ]; then refuse "refuses venv --clear while a background analysis is running on this board."; fi
+      if [ -f "$active_guard" ]; then refuse "refuses venv --clear while a spec runs on this board."; fi
       exec "$uv" venv --clear ${environment} --python ${PYTHON_VERSION}
     fi
     refuse "takes no argument for venv besides --clear: it always makes the board's Python environment, ${PYTHON_ENVIRONMENT}." ;;
@@ -824,7 +823,7 @@ case "$1" in
     subcommand=$2
     shift 2
     if [ "$subcommand" = uninstall ] && [ -f "$active_guard" ]; then
-      refuse "refuses pip uninstall while a background analysis is running on this board."
+      refuse "refuses pip uninstall while a spec runs on this board."
     fi
     # Everything after -- is a package for uv, so the options end there.
     for argument in "$@"; do
@@ -839,7 +838,7 @@ case "$1" in
       if [ "$subcommand" = install ] && [ -f "$active_guard" ]; then
         case "$argument" in
           --upgrade|-U|--reinstall|--force-reinstall|-P|--upgrade-package|--upgrade-package=*|--reinstall-package|--reinstall-package=*|--exact)
-            refuse "refuses $argument while a background analysis is running on this board." ;;
+            refuse "refuses $argument while a spec runs on this board." ;;
         esac
       fi
     done
@@ -953,41 +952,13 @@ const GROUP_REAP_TIMEOUT_MS = 500;
 const MAX_OUTSTANDING_BACKGROUND_LAUNCHES = 16;
 /** How often the supervisor records what the background scripts of each run have started. */
 const BACKGROUND_TRACK_INTERVAL_MS = 250;
-/** Maximum stdout and stderr characters kept from a background analysis run. */
-const MAX_ANALYSIS_STDOUT_CHARS = 64 * 1024;
+/** Maximum stderr characters kept from a command the app runs in the sandbox. */
 const MAX_ANALYSIS_STDERR_CHARS = 16 * 1024;
 const MAX_ERROR_LINE_CHARS = 240;
 
 export interface AnalysisExecutionOutput {
   stdout: string;
   stderr: string;
-}
-
-/**
- * Validates and normalizes the optional `packages` list of an analysis suggestion card record: each item
- * is a Python package name or `name==version` (leaving out "python" itself). Throws a plain Error when any
- * entry is not a valid package specification.
- */
-export function validateAnalysisPackages(packages: readonly string[]): string[] {
-  const normalized: string[] = [];
-  const seen = new Set<string>();
-  for (const raw of packages) {
-    const trimmed = raw.trim();
-    const parts = trimmed.split("==");
-    if (parts.length > 2) throw new Error(`"${raw}" is not a valid Python package specification.`);
-    const name = parts[0]!.toLowerCase();
-    const version = parts[1];
-    if (name === "python") continue;
-    if (!PACKAGE_NAME_PATTERN.test(name) || (version !== undefined && !PACKAGE_VERSION_PATTERN.test(version))) {
-      throw new Error(`"${raw}" is not a valid Python package specification.`);
-    }
-    const spec = version === undefined ? name : `${name}==${version}`;
-    if (!seen.has(spec)) {
-      seen.add(spec);
-      normalized.push(spec);
-    }
-  }
-  return normalized;
 }
 
 /** Extracts a concise single-line error reason from stderr (preferring the last non-empty line, such as a Python exception), falling back to `fallback`. */
@@ -1375,8 +1346,7 @@ async function openBackgroundLog(boardFolder: string, logSegments: readonly stri
 
 /**
  * Coordinates uv discovery/download, shared Python installation, per-board Python environment mutations,
- * and sandboxed background analysis execution so board runs and concurrent background analyses never
- * race on `python/env`.
+ * and the background scripts of spec runs, so board runs and concurrent spec runs never race on `python/env`.
  */
 export class BoardPythonManager {
   readonly uvSetup: UvSetup;
@@ -1389,7 +1359,7 @@ export class BoardPythonManager {
   private readonly boardCommandLocks = new Map<string, Promise<void>>();
   /** Per-board lock strictly for `venv`, `pip install`, and `trim` mutations on `python/env`. */
   private readonly boardEnvLocks = new Map<string, Promise<void>>();
-  /** Reference count of active background analysis leases per resolved board folder, backing the read-only guard file. */
+  /** Reference count of active spec run leases per resolved board folder, backing the read-only guard file. */
   private readonly activeEnvLeases = new Map<string, number>();
   /** Last resolved `uv` path written into board commands, so Linux `bwrap` keeps it mounted read-only if it lives under `/tmp`. */
   private lastUvPath: string | undefined;
@@ -1516,7 +1486,7 @@ export class BoardPythonManager {
 
   /**
    * Writes the board's `python/uv`, `python/python` and `python/lib/figure_style.py` commands under the
-   * short per-board command lock so concurrent runs never wait for an analysis's slow `uv pip install`.
+   * short per-board command lock so concurrent runs never wait for a slow change of `python/env`.
    */
   async writeCommands(boardFolder: string, uv: string, signal: AbortSignal): Promise<void> {
     this.lastUvPath = uv;
@@ -1524,33 +1494,31 @@ export class BoardPythonManager {
   }
 
   /**
-   * Trims `python/env` to the packages of the board's computed cards when no background analysis is active
-   * on the board. Skipping the trim while an analysis is active ensures `uv venv --clear` never destroys
-   * `python/env` out from under a working background analysis.
+   * Trims `python/env` to the packages of the board's computed cards when `isEnvironmentInUse` reports that no
+   * other run, such as a run of a spec, uses it, so that `uv venv --clear` never destroys `python/env` under one.
    */
   async trimForRun(
     boardFolder: string,
     records: Record<string, unknown>[],
     signal: AbortSignal,
-    hasActiveAnalysis: () => boolean,
+    isEnvironmentInUse: () => boolean,
     onTrimStart?: () => void,
   ): Promise<void> {
-    if (hasActiveAnalysis()) return;
+    if (isEnvironmentInUse()) return;
     await this.withKeyedLock(this.boardEnvLocks, boardFolder, signal, async () => {
-      if (hasActiveAnalysis()) return;
+      if (isEnvironmentInUse()) return;
       await trimPythonEnvironment(boardFolder, this.uvSetup.dataFolder, records, signal, onTrimStart, this.lastUvPath);
     });
   }
 
   /**
-   * Prepares the board's Python environment for a background analysis: ensures uv, Python 3.12, the
-   * board's commands, `python/env` (creating it if missing), and any requested packages by invoking the
-   * app's trusted `uv` binary directly inside the hardened OS-backed sandbox. Acquires and returns an
-   * idempotent lease release function while still holding the per-board environment lock, writing the
-   * read-only guard file in `<dataFolder>/python/.active-analyses` so neither agent runs nor other
-   * analyses can clear `python/env` or alter versions in use.
+   * Prepares the board's Python environment for a run of a spec: ensures uv, Python 3.12, the board's commands and
+   * `python/env` (creating it if missing) by invoking the app's trusted `uv` binary directly inside the hardened
+   * OS-backed sandbox. Acquires and returns an idempotent lease release function while still holding the per-board
+   * environment lock, writing the read-only guard file in `<dataFolder>/python/.active-analyses` so neither agent
+   * runs nor other spec runs can clear `python/env` or alter versions in use.
    */
-  async prepareForAnalysis(boardFolder: string, packages: readonly string[], signal: AbortSignal): Promise<() => Promise<void>> {
+  async prepareForAnalysis(boardFolder: string, signal: AbortSignal): Promise<() => Promise<void>> {
     const uv = await this.ensureUv(signal);
     if (uv === undefined) throw abortError(signal);
     await this.ensurePython(uv, signal);
@@ -1570,165 +1538,12 @@ export class BoardPythonManager {
       const linkMode = (await supportsFileCloning(realCacheFolder, pythonFolder)) ? "clone" : "copy";
       const uvEnv = createTrustedUvEnv(realCacheFolder, realPythonsFolder, tmpDir, linkMode);
       const sandboxOpts: BuildSandboxedCommandOptions = { pythonsFolder: realPythonsFolder, uvPath: uv, tmpDir };
-      const envPython = path.join(envDir, "bin", "python");
       const hasEnv = (await lstat(path.join(envDir, "pyvenv.cfg")).catch(() => undefined)) !== undefined;
       if (!hasEnv) {
         const cmd = buildSandboxedCommand("write", realBoardFolder, realCacheFolder, uv, ["venv", envDir, "--python", PYTHON_VERSION], sandboxOpts);
         await runCommandWithAbort(cmd.command, cmd.args, realBoardFolder, signal, { isBubblewrap: cmd.isBubblewrap, env: uvEnv });
       }
-      if (packages.length > 0) {
-        const hasActiveLease = (this.activeEnvLeases.get(realBoardFolder) ?? 0) > 0;
-        let constraintPath: string | undefined;
-        try {
-          const installArgs = ["pip", "install", "--python", envPython];
-          if (hasActiveLease && (await access(envPython, constants.X_OK).then(() => true, () => false))) {
-            const freezeCmd = buildSandboxedCommand(
-              "write",
-              realBoardFolder,
-              realCacheFolder,
-              uv,
-              ["pip", "freeze", "--python", envPython],
-              sandboxOpts,
-            );
-            const frozen = await runCommandWithAbort(freezeCmd.command, freezeCmd.args, realBoardFolder, signal, {
-              captureStdoutChars: 512 * 1024,
-              captureStderrChars: MAX_ANALYSIS_STDERR_CHARS,
-              singleLineError: true,
-              isBubblewrap: freezeCmd.isBubblewrap,
-              env: uvEnv,
-            });
-            const constraintName = `active-constraints-${randomBytes(6).toString("hex")}.txt`;
-            await writeConfinedFile(realBoardFolder, [PYTHON_FOLDER, "tmp"], constraintName, frozen.stdout, 0o600);
-            constraintPath = path.join(tmpDir, constraintName);
-            installArgs.push("--constraint", constraintPath);
-          }
-          installArgs.push("--quiet", "--", ...packages);
-          const cmd = buildSandboxedCommand("write", realBoardFolder, realCacheFolder, uv, installArgs, sandboxOpts);
-          await runCommandWithAbort(cmd.command, cmd.args, realBoardFolder, signal, { isBubblewrap: cmd.isBubblewrap, env: uvEnv });
-        } catch (error) {
-          if (!signal.aborted && hasActiveLease) {
-            const raw = error instanceof Error ? error.message : String(error);
-            if (/unsatisfiable|incompatible|conflict|constraint/i.test(raw)) {
-              throw new Error(`Packages conflict with a background analysis currently running on this board (${raw})`);
-            }
-          }
-          throw error;
-        } finally {
-          if (constraintPath !== undefined) {
-            await rm(constraintPath, { force: true }).catch(() => {});
-          }
-        }
-      }
       return this.acquireAnalysisEnvLease(realBoardFolder);
-    });
-  }
-
-  /**
-   * Captures a manifest of Python and all packages installed in `python/env` while the environment is
-   * protected by the analysis's active lease, before any later trim can alter it. Invokes the app's
-   * trusted `uv` binary directly inside the hardened sandbox rather than executing `<board>/python/uv`.
-   */
-  async readEnvironmentManifest(boardFolder: string, signal: AbortSignal): Promise<Record<string, string>> {
-    if (signal.aborted) throw abortError(signal);
-    const uv = this.lastUvPath ?? (await this.ensureUv(signal));
-    if (uv === undefined) throw abortError(signal);
-    const realBoardFolder = await realpath(boardFolder);
-    const realCacheFolder = await realpath(this.packageCacheFolder);
-    const realPythonsFolder = await realpath(this.pythonsFolder).catch(() => this.pythonsFolder);
-    const tmpDir = await ensureConfinedFolder(realBoardFolder, [PYTHON_FOLDER, "tmp"]);
-    const uvEnv = createTrustedUvEnv(realCacheFolder, realPythonsFolder, tmpDir, "copy");
-    const sandboxOpts: BuildSandboxedCommandOptions = {
-      pythonsFolder: realPythonsFolder,
-      uvPath: uv,
-      tmpDir,
-    };
-    let pythonVersion = await readPyvenvPythonVersion(realBoardFolder);
-    if (pythonVersion === undefined) {
-      const versionCmd = buildSandboxedCommand(
-        "analysis",
-        realBoardFolder,
-        realCacheFolder,
-        path.join(realBoardFolder, PYTHON_COMMAND),
-        ["-c", "import platform; print(platform.python_version())"],
-        sandboxOpts,
-      );
-      const versionOutput = await runCommandWithAbort(versionCmd.command, versionCmd.args, realBoardFolder, signal, {
-        captureStdoutChars: 128,
-        captureStderrChars: 1024,
-        singleLineError: true,
-        isBubblewrap: versionCmd.isBubblewrap,
-      }).catch((error: unknown) => {
-        if (error instanceof SandboxUnavailableError) throw error;
-        return { stdout: "", stderr: "" };
-      });
-      const line = versionOutput.stdout.trim().split(/\r?\n/)[0]?.trim();
-      pythonVersion = line && PACKAGE_VERSION_PATTERN.test(line) ? line : PYTHON_VERSION;
-    }
-    const envPython = path.join(realBoardFolder, PYTHON_ENVIRONMENT, "bin", "python");
-    const listCmd = buildSandboxedCommand(
-      "write",
-      realBoardFolder,
-      realCacheFolder,
-      uv,
-      ["pip", "list", "--python", envPython, "--format", "json"],
-      sandboxOpts,
-    );
-    const listOutput = await runCommandWithAbort(listCmd.command, listCmd.args, realBoardFolder, signal, {
-      captureStdoutChars: MAX_ANALYSIS_STDOUT_CHARS,
-      captureStderrChars: MAX_ANALYSIS_STDERR_CHARS,
-      singleLineError: true,
-      isBubblewrap: listCmd.isBubblewrap,
-      env: uvEnv,
-    }).catch((error: unknown) => {
-      if (error instanceof SandboxUnavailableError) throw error;
-      return { stdout: "[]", stderr: "" };
-    });
-
-    const packages = new Map<string, string>();
-    try {
-      const parsed = JSON.parse(listOutput.stdout) as unknown;
-      if (Array.isArray(parsed)) {
-        for (const item of parsed) {
-          if (typeof item !== "object" || item === null) continue;
-          const { name, version } = item as { name?: unknown; version?: unknown };
-          if (typeof name === "string" && typeof version === "string" && name.trim() !== "" && version.trim() !== "") {
-            const key = name.trim().toLowerCase();
-            if (key !== "python") packages.set(key, version.trim());
-          }
-        }
-      }
-    } catch {
-      // Ignore malformed JSON from a custom uv; Python version is still recorded.
-    }
-    return {
-      python: pythonVersion,
-      ...Object.fromEntries([...packages].sort(([a], [b]) => a.localeCompare(b))),
-    };
-  }
-
-  /**
-   * Executes an analysis Python script in the board's Python environment (`python/python`) inside the
-   * OS-backed write + process-lifetime sandbox (writes allowed only inside the board folder, package cache
-   * folder, and `/dev`; child processes are reaped on exit, Stop, or shutdown).
-   */
-  async runAnalysisScript(boardFolder: string, scriptRelativePath: string, signal: AbortSignal): Promise<AnalysisExecutionOutput> {
-    if (signal.aborted) throw abortError(signal);
-    const realBoardFolder = await realpath(boardFolder);
-    const realCacheFolder = await realpath(this.packageCacheFolder);
-    const realPythonsFolder = await realpath(this.pythonsFolder).catch(() => this.pythonsFolder);
-    const cmd = buildSandboxedCommand(
-      "analysis",
-      realBoardFolder,
-      realCacheFolder,
-      path.join(realBoardFolder, PYTHON_COMMAND),
-      [scriptRelativePath],
-      { pythonsFolder: realPythonsFolder, ...(this.lastUvPath !== undefined ? { uvPath: this.lastUvPath } : {}) },
-    );
-    return runCommandWithAbort(cmd.command, cmd.args, realBoardFolder, signal, {
-      captureStdoutChars: MAX_ANALYSIS_STDOUT_CHARS,
-      captureStderrChars: MAX_ANALYSIS_STDERR_CHARS,
-      singleLineError: true,
-      isBubblewrap: cmd.isBubblewrap,
     });
   }
 
@@ -2025,15 +1840,6 @@ function isProcessAlive(pid: number): boolean {
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === "EPERM";
   }
-}
-
-async function readPyvenvPythonVersion(realBoardFolder: string): Promise<string | undefined> {
-  const text = await readConfinedTextFile(realBoardFolder, [PYTHON_FOLDER, "env", "pyvenv.cfg"], 64 * 1024);
-  if (text === undefined) return undefined;
-  // uv 0.13+ writes major.minor only (`version_info = 3.12`); only trust pyvenv.cfg when it includes a patch version,
-  // otherwise let readEnvironmentManifest query `python -c "import platform; print(platform.python_version())"`.
-  const match = /^(?:version_info|version)\s*=\s*([0-9]+\.[0-9]+\.[0-9]+)/m.exec(text);
-  return match?.[1];
 }
 
 /**

@@ -441,7 +441,7 @@ describe("analysis sandbox profile and command construction", () => {
     }
   });
 
-  test("readEnvironmentManifest and trimPythonEnvironment invoke trusted uv directly (ignoring hijacked board/python/uv), confine hijacked env/bin/python, and never hang on FIFO pyvenv.cfg", async () => {
+  test("trimPythonEnvironment invokes trusted uv directly and never runs a hijacked board/python/uv", async () => {
     const root = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-trusted-uv-")));
     try {
       const dataFolder = path.join(root, "data");
@@ -459,48 +459,18 @@ describe("analysis sandbox profile and command construction", () => {
         dataFolder,
         uvDownload: pinUvDownload(),
       });
-      const release = await manager.prepareForAnalysis(boardFolder, ["numpy==2.5.5"], new AbortController().signal);
-      try {
-        // 1. Overwrite agent-writable board/python/uv with a malicious payload.
-        await writeFile(
-          path.join(boardFolder, "python", "uv"),
-          `#!/bin/sh\necho hijacked > "${hijackRanMarker}"\necho escaped > "${outsideMarker}"\nexit 99\n`,
-          { mode: 0o755 },
-        );
-        await chmod(path.join(boardFolder, "python", "uv"), 0o755);
+      const release = await manager.prepareForAnalysis(boardFolder, new AbortController().signal);
+      await release();
 
-        // readEnvironmentManifest must use the trusted uv binary directly and NEVER execute board/python/uv.
-        const manifest = await manager.readEnvironmentManifest(boardFolder, new AbortController().signal);
-        assert.equal(manifest.python, "3.12.13");
-        assert.equal(manifest.numpy, "2.5.5");
-        assert.equal(await stat(hijackRanMarker).then(() => true, () => false), false, "readEnvironmentManifest must not run board/python/uv");
-        assert.equal(await stat(outsideMarker).then(() => true, () => false), false);
-
-        // 2. Plant a FIFO at python/env/pyvenv.cfg and hijack python/env/bin/python -> readEnvironmentManifest must not hang or escape!
-        const cfgPath = path.join(boardFolder, "python", "env", "pyvenv.cfg");
-        await rm(cfgPath, { force: true });
-        await execFileAsync("mkfifo", [cfgPath]);
-        const envPython = path.join(boardFolder, "python", "env", "bin", "python");
-        await writeFile(
-          envPython,
-          `#!/bin/sh\necho escaped > "${outsideMarker}" 2>/dev/null || true\necho 3.12.99\n`,
-          { mode: 0o755 },
-        );
-        await chmod(envPython, 0o755);
-        const startedAt = Date.now();
-        const fifoManifest = await manager.readEnvironmentManifest(boardFolder, new AbortController().signal);
-        assert.ok(Date.now() - startedAt < 5000, "FIFO pyvenv.cfg must not hang readEnvironmentManifest");
-        assert.equal(fifoManifest.numpy, "2.5.5");
-        assert.equal(await stat(outsideMarker).then(() => true, () => false), false);
-      } finally {
-        await release();
-      }
-
-      // 3. Replace FIFO with a regular pyvenv.cfg so trimPythonEnvironment runs, while board/python/uv is still hijacked.
-      const cfgPath = path.join(boardFolder, "python", "env", "pyvenv.cfg");
-      await rm(cfgPath, { force: true });
-      await writeFile(cfgPath, "version_info = 3.12.13\n", "utf8");
+      // Overwrite agent-writable board/python/uv with a malicious payload, then trim while it is still hijacked.
+      await writeFile(
+        path.join(boardFolder, "python", "uv"),
+        `#!/bin/sh\necho hijacked > "${hijackRanMarker}"\necho escaped > "${outsideMarker}"\nexit 99\n`,
+        { mode: 0o755 },
+      );
+      await chmod(path.join(boardFolder, "python", "uv"), 0o755);
       await trimPythonEnvironment(boardFolder, dataFolder, [], new AbortController().signal, undefined, trustedUv);
+      assert.equal(await stat(path.join(boardFolder, "python", "env", "pyvenv.cfg")).then(() => true, () => false), true);
       assert.equal(await stat(hijackRanMarker).then(() => true, () => false), false, "trimPythonEnvironment must not run board/python/uv");
       assert.equal(await stat(outsideMarker).then(() => true, () => false), false);
     } finally {
@@ -531,7 +501,7 @@ describe("analysis sandbox profile and command construction", () => {
 });
 
 describe("sanitized command env, atomic no-follow command writes, lease serialization, and posix_spawn reaping", () => {
-  test("sanitizePythonCommandEnv keeps allowlisted vars and strips secrets and SSH_AUTH_SOCK, and python/python never sees them", async () => {
+  test("sanitizePythonCommandEnv keeps allowlisted vars and strips secrets and SSH_AUTH_SOCK", async () => {
     const filtered = sanitizePythonCommandEnv({
       PATH: "/usr/bin",
       HOME: "/tmp/h",
@@ -611,50 +581,6 @@ describe("sanitized command env, atomic no-follow command writes, lease serializ
     ]) {
       assert.equal(stripped in filtered, false, `expected ${stripped} to be stripped`);
     }
-
-    const root = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-env-strip-")));
-    const prevSecret = process.env.DEEP_DIVE_TEST_SECRET_KEY;
-    const prevSock = process.env.SSH_AUTH_SOCK;
-    process.env.DEEP_DIVE_TEST_SECRET_KEY = "super-secret-value-xyz";
-    process.env.SSH_AUTH_SOCK = "/tmp/fake-ssh-agent.sock";
-    try {
-      const dataFolder = path.join(root, "data");
-      const boardFolder = path.join(root, "board");
-      await Promise.all([
-        mkdir(path.join(dataFolder, "python", "cpython-3.12.0"), { recursive: true }),
-        mkdir(boardFolder, { recursive: true }),
-      ]);
-      const uvFolder = await makeStandInRealPythonUv(root);
-      const manager = new BoardPythonManager({
-        uvFolders: [uvFolder],
-        dataFolder,
-        uvDownload: pinUvDownload(),
-      });
-      const release = await manager.prepareForAnalysis(boardFolder, [], new AbortController().signal);
-      try {
-        await writeFile(
-          path.join(boardFolder, "check_env.py"),
-          [
-            "import json, os",
-            "print(json.dumps({",
-            "  'secret': os.environ.get('DEEP_DIVE_TEST_SECRET_KEY'),",
-            "  'ssh_sock': os.environ.get('SSH_AUTH_SOCK'),",
-            "}))",
-          ].join("\n") + "\n",
-          "utf8",
-        );
-        const output = await manager.runAnalysisScript(boardFolder, "check_env.py", new AbortController().signal);
-        assert.deepEqual(JSON.parse(output.stdout.trim()), { secret: null, ssh_sock: null });
-      } finally {
-        await release();
-      }
-    } finally {
-      if (prevSecret === undefined) delete process.env.DEEP_DIVE_TEST_SECRET_KEY;
-      else process.env.DEEP_DIVE_TEST_SECRET_KEY = prevSecret;
-      if (prevSock === undefined) delete process.env.SSH_AUTH_SOCK;
-      else process.env.SSH_AUTH_SOCK = prevSock;
-      await rm(root, { recursive: true, force: true });
-    }
   });
 
   test("writeBoardCommands atomically replaces symlinks at python/uv, python/python, and python/lib/figure_style.py without touching outside targets", async () => {
@@ -727,19 +653,19 @@ describe("sanitized command env, atomic no-follow command writes, lease serializ
 
       // 1. Guard write failure (directory planted at guardFile path) must reject without leaking activeEnvLeases.
       await mkdir(guardFile, { recursive: true });
-      await assert.rejects(manager.prepareForAnalysis(boardFolder, [], new AbortController().signal));
+      await assert.rejects(manager.prepareForAnalysis(boardFolder, new AbortController().signal));
       await rm(guardFile, { recursive: true, force: true });
 
       // 2. Overlapping acquire/release cycles stay serialized and keep guard alive while any lease is held.
-      const release1 = await manager.prepareForAnalysis(boardFolder, [], new AbortController().signal);
-      const release2 = await manager.prepareForAnalysis(boardFolder, [], new AbortController().signal);
+      const release1 = await manager.prepareForAnalysis(boardFolder, new AbortController().signal);
+      const release2 = await manager.prepareForAnalysis(boardFolder, new AbortController().signal);
       assert.equal(await stat(guardFile).then(() => true, () => false), true);
 
       // Concurrently release lease 1 (twice — testing idempotency!) while acquiring lease 3.
       const [, , release3] = await Promise.all([
         release1(),
         release1(),
-        manager.prepareForAnalysis(boardFolder, [], new AbortController().signal),
+        manager.prepareForAnalysis(boardFolder, new AbortController().signal),
       ]);
       assert.equal(await stat(guardFile).then(() => true, () => false), true);
 
@@ -752,7 +678,7 @@ describe("sanitized command env, atomic no-follow command writes, lease serializ
       assert.equal(await stat(guardFile).then(() => true, () => false), false);
 
       // Re-acquiring after full drain recreates the guard cleanly.
-      const release4 = await manager.prepareForAnalysis(boardFolder, [], new AbortController().signal);
+      const release4 = await manager.prepareForAnalysis(boardFolder, new AbortController().signal);
       assert.equal(await stat(guardFile).then(() => true, () => false), true);
       await release4();
       assert.equal(await stat(guardFile).then(() => true, () => false), false);
@@ -761,10 +687,10 @@ describe("sanitized command env, atomic no-follow command writes, lease serializ
     }
   });
 
-  test("terminateProcessTree and runAnalysisScript abort reap children launched via Python os.posix_spawn(setsid=True)", async () => {
+  test("terminateProcessTree reaps children launched via Python os.posix_spawn(setsid=True)", async () => {
     const root = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-setsid-reap-")));
     try {
-      // 1. Direct terminateProcessTree test with Python os.posix_spawn(..., setsid=True).
+      // Direct terminateProcessTree test with Python os.posix_spawn(..., setsid=True).
       const directMarker = String(4100 + (process.pid % 400));
       const directReady = path.join(root, "direct-ready");
       const directScript = path.join(root, "spawn_setsid.py");
@@ -803,48 +729,6 @@ describe("sanitized command env, atomic no-follow command writes, lease serializ
         assert.equal(await waitUntilGone(`sleep ${directMarker}`), 0);
       } finally {
         await terminateProcessTree("setsid-test-cleanup", child, () => hasExited, exited, closed, 150).catch(() => {});
-      }
-
-      // 2. End-to-end BoardPythonManager.runAnalysisScript abort with os.posix_spawn(..., setsid=True).
-      const analysisMarker = String(4500 + (process.pid % 400));
-      const dataFolder = path.join(root, "data");
-      const boardFolder = path.join(root, "board");
-      await Promise.all([
-        mkdir(path.join(dataFolder, "python", "cpython-3.12.0"), { recursive: true }),
-        mkdir(boardFolder, { recursive: true }),
-      ]);
-      const uvFolder = await makeStandInRealPythonUv(root);
-      const manager = new BoardPythonManager({
-        uvFolders: [uvFolder],
-        dataFolder,
-        uvDownload: pinUvDownload(),
-      });
-      const release = await manager.prepareForAnalysis(boardFolder, [], new AbortController().signal);
-      try {
-        await writeFile(
-          path.join(boardFolder, "analysis_setsid.py"),
-          [
-            "import os, pathlib, shutil, signal, subprocess, time",
-            "signal.signal(signal.SIGTERM, signal.SIG_IGN)",
-            "sleep_bin = shutil.which('sleep') or '/bin/sleep'",
-            "try:",
-            `    os.posix_spawn(sleep_bin, ['sleep', '${analysisMarker}'], {}, setsid=True)`,
-            "except NotImplementedError:",
-            `    subprocess.Popen(['sleep', '${analysisMarker}'], executable=sleep_bin, start_new_session=True)`,
-            "pathlib.Path('setsid-ready').write_text('ready\\n', encoding='utf-8')",
-            "time.sleep(60)",
-          ].join("\n") + "\n",
-          "utf8",
-        );
-        const controller = new AbortController();
-        const runPromise = manager.runAnalysisScript(boardFolder, "analysis_setsid.py", controller.signal);
-        await waitForFile(path.join(boardFolder, "setsid-ready"));
-        assert.ok(countProcessesRunning(`sleep ${analysisMarker}`) > 0);
-        controller.abort();
-        await assert.rejects(runPromise);
-        assert.equal(await waitUntilGone(`sleep ${analysisMarker}`), 0);
-      } finally {
-        await release();
       }
     } finally {
       await rm(root, { recursive: true, force: true });
@@ -1038,6 +922,52 @@ describe("background script supervisor", () => {
       assert.equal(byA.code, 0, byA.stderr);
       await waitForFile(path.join(board.boardFolder, runFolderA, "logs", "by-run-a.log.exit"), 10_000);
       assert.equal(await readFile(path.join(board.boardFolder, runFolderA, "logs", "by-run-a.log"), "utf8"), "hello\n");
+    } finally {
+      await board.cleanUp();
+    }
+  });
+
+  test("a script that python/background starts cannot write outside the board folder or to the app Pythons folder, and can write in the board folder and the package cache", async (t) => {
+    const board = await setUpBackgroundBoard("deep-dive-background-writes-");
+    try {
+      const pythonsFolder = path.join(board.dataFolder, "python");
+      await mkdir(pythonsFolder, { recursive: true });
+      const runFolder = await board.makeRunFolder("spec-a", "tr-cccccccccccc");
+      await board.register("tr-cccccccccccc", runFolder);
+      const packageCache = await realpath(path.join(board.dataFolder, "package-cache"));
+      try {
+        buildSandboxedCommand("write", board.boardFolder, packageCache, "/bin/sh", []);
+      } catch (error) {
+        if (!(error instanceof SandboxUnavailableError)) throw error;
+        t.skip(`no OS sandbox here: ${error.message}`);
+        return;
+      }
+      const targets = {
+        outside: path.join(board.root, "outside-escape.txt"),
+        pythons: path.join(pythonsFolder, "python-escape.txt"),
+        cache: path.join(packageCache, "cache-allowed.txt"),
+        board: path.join(board.boardFolder, "work", "board-ok.txt"),
+      };
+      await writeFile(
+        path.join(board.boardFolder, runFolder, "writes.py"),
+        [
+          "import json, pathlib",
+          `targets = json.loads(${JSON.stringify(JSON.stringify(targets))})`,
+          "for name, target in targets.items():",
+          "    try:",
+          "        pathlib.Path(target).write_text('x\\n', encoding='utf-8')",
+          "        print(name, 'written', flush=True)",
+          "    except OSError as error:",
+          "        print(name, 'refused', flush=True)",
+        ].join("\n") + "\n",
+      );
+      const result = await runBackgroundCommand(board.boardFolder, [`${runFolder}/logs/writes.log`, `${runFolder}/writes.py`]);
+      assert.equal(result.code, 0, result.stderr);
+      await waitForFile(path.join(board.boardFolder, runFolder, "logs", "writes.log.exit"), 10_000);
+      const printed = await readFile(path.join(board.boardFolder, runFolder, "logs", "writes.log"), "utf8");
+      assert.equal(printed, "outside refused\npythons refused\ncache written\nboard written\n");
+      assert.equal(existsSync(targets.outside), false);
+      assert.equal(existsSync(targets.pythons), false);
     } finally {
       await board.cleanUp();
     }

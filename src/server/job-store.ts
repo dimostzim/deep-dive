@@ -25,7 +25,6 @@ import {
   writeAppStatePrivateOnly,
   writeConfinedFile,
   type AnalysisSuggestion,
-  type BoardJobs,
   type BoardStore,
 } from "./board-store.ts";
 import {
@@ -50,6 +49,11 @@ const SPEC_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 const MAX_SPEC_ID_BYTES = 200;
 /** Estimate written into a spec migrated from an analysis suggestion card, which was made only for analyses of 10 minutes or longer. */
 const MIGRATED_SPEC_ESTIMATE = "10 min or longer";
+/** The summary that an earlier version wrote into `work/analyses/<card-id>/` once the script of an analysis suggestion card ran to the end. */
+const LEGACY_ANALYSIS_RESULT_FILE = "result.json";
+
+/** What an earlier version left in `work/analyses/<card-id>/` of an analysis suggestion card: nothing, the outputs of a run that did not end, or those of a run that ran to the end. */
+type LegacyAnalysisOutputs = "none" | "unfinished" | "finished";
 
 /** Board-relative path of the analyses index: every ended run of a spec, newest first, rebuilt by the app from the run manifests. */
 export const ANALYSES_INDEX_FILE = `${ANALYSES_WORK_FOLDER}/index.json`;
@@ -194,8 +198,8 @@ export function specRunFolder(specId: string, runId: string): string {
   return `${ANALYSES_WORK_FOLDER}/${specId}/${SPEC_RUNS_FOLDER_NAME}/${runId}`;
 }
 
-/** Writes the spec that an analysis suggestion card becomes, keeping its reason and its script. */
-export function writeMigratedSpecText(suggestion: AnalysisSuggestion, hasEarlierOutputs: boolean): string {
+/** Writes the spec that an analysis suggestion card becomes, keeping its reason and its script, and pointing to the outputs of its earlier run. */
+export function writeMigratedSpecText(suggestion: AnalysisSuggestion, earlierOutputs: LegacyAnalysisOutputs): string {
   const title = suggestion.title ?? suggestion.cardId;
   const longestBacktickRun = Math.max(0, ...(suggestion.code.match(/`+/g) ?? []).map((run) => run.length));
   const fence = "`".repeat(Math.max(3, longestBacktickRun + 1));
@@ -203,7 +207,13 @@ export function writeMigratedSpecText(suggestion: AnalysisSuggestion, hasEarlier
     suggestion.packages === undefined || suggestion.packages.length === 0
       ? ""
       : `\nPython packages the script imports: ${suggestion.packages.join(", ")}.\n`;
-  const earlierOutputsLine = hasEarlierOutputs ? ` Outputs of an earlier run of its script are in ${ANALYSES_WORK_FOLDER}/${suggestion.cardId}/.` : "";
+  const outputFolder = `${ANALYSES_WORK_FOLDER}/${suggestion.cardId}`;
+  const earlierOutputsLine =
+    earlierOutputs === "finished"
+      ? ` Its script already ran to the end: the summary of the result is in ${outputFolder}/${LEGACY_ANALYSIS_RESULT_FILE} and the files it saved are in ${outputFolder}/. Reuse them instead of running the script again.`
+      : earlierOutputs === "unfinished"
+        ? ` Outputs of an earlier run of its script are in ${outputFolder}/.`
+        : "";
   return `# ${title}
 
 Moved here from the analysis suggestion card "${suggestion.cardId}".${earlierOutputsLine}
@@ -251,9 +261,9 @@ export class JobStore {
 
   /**
    * Returns the board's specs that are not dismissed, newest first, each with its run going (from `activeRuns`, by
-   * spec id) and its ended runs, and the cards migrated into specs; records specs seen for the first time.
+   * spec id) and its ended runs; records specs seen for the first time.
    */
-  async readJobs(boardId: string, activeRuns: ReadonlyMap<string, QueuedJobReport["run"]> = new Map()): Promise<BoardJobs> {
+  async readJobs(boardId: string, activeRuns: ReadonlyMap<string, QueuedJobReport["run"]> = new Map()): Promise<QueuedJobReport[]> {
     return this.recordInOrder(async () => {
       const boardFolder = await this.boards.boardFolder(boardId);
       const specs = await this.readSpecSummaries(boardFolder);
@@ -268,7 +278,7 @@ export class JobStore {
       if (unseen.length > 0 || isStateChanged) await this.writeState(boardFolder, state);
       if (recovered.length > 0) await this.writeMirrors(boardFolder, recovered);
       const lastRuns = lastRunsBySpecFromManifests(records);
-      const queuedJobs = specs
+      return specs
         .filter((spec) => state.get(spec.id)!.state !== "dismissed")
         .sort((a, b) => state.get(b.id)!.addedAt.localeCompare(state.get(a.id)!.addedAt) || a.id.localeCompare(b.id))
         .map((spec): QueuedJobReport => {
@@ -283,12 +293,6 @@ export class JobStore {
             lastRun: lastRuns.get(spec.id) ?? null,
           };
         });
-      const migratedCardIds = new Set(
-        [...state.values()]
-          .map((entry) => entry.migratedFromCardId)
-          .filter((cardId) => cardId !== undefined),
-      );
-      return { queuedJobs, migratedCardIds };
     });
   }
 
@@ -399,29 +403,29 @@ export class JobStore {
   }
 
   /**
-   * Turns each shown analysis suggestion card into a spec in the queue, unless `isLegacyAnalysisGoing` reports that
-   * its analysis is still running, waiting or waiting for its result card. Returns how many cards were left for later.
-   * A card already migrated is skipped, so this can run any number of times.
+   * Turns each analysis suggestion card of an earlier version on the board into a spec in the queue. A card already
+   * migrated is skipped, so this runs on every read of the board, and reads that overlap migrate a card once.
    */
-  async migrateAnalysisSuggestionCards(boardId: string, isLegacyAnalysisGoing: (cardId: string) => Promise<boolean>): Promise<number> {
-    const suggestions = await this.boards.readShownAnalysisSuggestions(boardId);
-    let leftForLater = 0;
-    for (const suggestion of suggestions) {
-      if (await isLegacyAnalysisGoing(suggestion.cardId)) {
-        leftForLater++;
-        continue;
-      }
-      await this.recordInOrder(() => this.migrateAnalysisSuggestionCard(boardId, suggestion));
-    }
-    return leftForLater;
+  async migrateAnalysisSuggestionCards(boardId: string): Promise<void> {
+    const suggestions = await this.boards.readAnalysisSuggestions(boardId);
+    if (suggestions.length === 0) return;
+    await this.recordInOrder(async () => {
+      const boardFolder = await this.boards.boardFolder(boardId);
+      for (const suggestion of suggestions) await this.migrateAnalysisSuggestionCard(boardFolder, suggestion);
+    });
   }
 
-  private async migrateAnalysisSuggestionCard(boardId: string, suggestion: AnalysisSuggestion): Promise<void> {
-    const boardFolder = await this.boards.boardFolder(boardId);
+  private async migrateAnalysisSuggestionCard(boardFolder: string, suggestion: AnalysisSuggestion): Promise<void> {
     const state = await this.readState(boardFolder);
     if ([...state.values()].some((entry) => entry.migratedFromCardId === suggestion.cardId)) return;
-    const hasEarlierOutputs = (await verifyConfinedPath(boardFolder, `${ANALYSES_WORK_FOLDER}/${suggestion.cardId}`)) !== undefined;
-    const text = writeMigratedSpecText(suggestion, hasEarlierOutputs);
+    const outputFolder = `${ANALYSES_WORK_FOLDER}/${suggestion.cardId}`;
+    const earlierOutputs: LegacyAnalysisOutputs =
+      (await verifyConfinedPath(boardFolder, `${outputFolder}/${LEGACY_ANALYSIS_RESULT_FILE}`)) !== undefined
+        ? "finished"
+        : (await verifyConfinedPath(boardFolder, outputFolder)) !== undefined
+          ? "unfinished"
+          : "none";
+    const text = writeMigratedSpecText(suggestion, earlierOutputs);
     // A file with the same text is this migration's own, left by an interruption before the state was written.
     let specId = suggestion.cardId;
     for (let copy = 2; state.has(specId) || !(await isSpecNameFreeFor(boardFolder, specId, text)); copy++) {

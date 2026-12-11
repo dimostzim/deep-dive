@@ -12,7 +12,6 @@ import {
   CARD_WIDTHS,
   type ActiveProcessReport,
   type AgentProgramChoice,
-  type AnalysisState,
   type BoardReport,
   type BoardSummary,
   type CardAction,
@@ -44,7 +43,7 @@ import {
   type ConfinedReadResult,
 } from "./confined-fs.ts";
 import type { UserStatementCounts } from "./memory-check.ts";
-import { buildSandboxedCommand, SandboxUnavailableError, validateAnalysisPackages } from "./python-environment.ts";
+import { buildSandboxedCommand, SandboxUnavailableError } from "./python-environment.ts";
 import {
   makeStartUpQuestionCards,
   nameStartUpQuestionCard,
@@ -107,7 +106,7 @@ export const AGENT_PROGRAM_CHOICE_FILE = "agent-program-choice.json";
 export const RUN_LOGS_FOLDER = "run-logs";
 /** The agent program's working files, such as rendered pages. */
 export const WORK_FOLDER = "work";
-/** Working folder for background analyses started from analysis suggestion cards, one subfolder per card id. */
+/** Working folder of the analyses: one subfolder per spec with its runs, and the analyses index; earlier versions kept the outputs of an analysis suggestion card in a subfolder named after its card id. */
 export const ANALYSES_WORK_FOLDER = `${WORK_FOLDER}/analyses`;
 /** Folder of the specs that wait in the Jobs queue, one `<spec-id>.md` file per spec. */
 export const JOBS_WORK_FOLDER = `${WORK_FOLDER}/jobs`;
@@ -142,7 +141,6 @@ const MAX_PROMPT_HISTORY_ITEMS = 100;
 export const MAX_OPEN_QUESTION_CARDS = 2;
 /** User cards may embed a 20 MiB image as base64 (~27 MiB HTML); 32 MiB accommodates it while bounding OOM risk. */
 const MAX_CARD_HTML_BYTES = 32 * 1024 * 1024;
-const MAX_RUN_LOG_BYTES = 32 * 1024 * 1024;
 
 interface UserCardHashEntry {
   htmlSha256: string;
@@ -294,35 +292,7 @@ interface AnswerQuestionInteraction {
   answer: string;
 }
 
-/** A line of the log of interactions recording that a background analysis finished and its result is ready for a computed card. */
-interface AnalysisFinishedInteraction {
-  time: string;
-  action: "analysis-finished";
-  cardId: string;
-  resultFile: string;
-}
-
-/** A finished background analysis entry read from the board's interaction log. */
-export interface FinishedAnalysisRecord {
-  cardId: string;
-  resultFile: string;
-  /** 1-based line number in interaction-log.jsonl. */
-  lineNumber: number;
-  time: string;
-}
-
-/** Durable state derived from disk for a shown analysis suggestion card that has a logged analysis-finished line. */
-export type DurableAnalysisState =
-  | { status: "waiting-for-result-card"; lineNumber: number; resultFile: string }
-  | { status: "conversion-failed"; lineNumber: number; reason: string };
-
-/** In-memory analysis state provided by AnalysisController when reading a board. */
-export type LiveAnalysisState =
-  | Exclude<AnalysisState, { status: "waiting-for-result-card" }>
-  | { status: "dismissed"; afterLogLine: number };
-
-/** A prompt in the log of interactions; `cardId` is the card it is about, if any. */
-/** A shown analysis suggestion card, as its card file and card record give it. */
+/** An analysis suggestion card written by an earlier version, as its card file and card record give it; the app turns it into a spec. */
 export interface AnalysisSuggestion {
   cardId: string;
   code: string;
@@ -331,22 +301,10 @@ export interface AnalysisSuggestion {
   packages?: string[];
 }
 
-/** The specs of a board's Jobs queue, and the analysis suggestion cards that became specs and so are not shown. */
-export interface BoardJobs {
-  queuedJobs: QueuedJobReport[];
-  migratedCardIds: ReadonlySet<string>;
-}
-
+/** A prompt in the log of interactions; `cardId` is the card it is about, if any. */
 export interface Prompt {
   text: string;
   cardId: string | undefined;
-}
-
-/** Outcome recorded when a targeted analysis-result run finishes cleanly for an interaction log line. */
-export interface TargetedAnalysisOutcome {
-  lineNumber: number;
-  succeeded: boolean;
-  reason?: string;
 }
 
 /** Outcome recorded when a targeted remake-card run finishes cleanly for an interaction log line. */
@@ -375,7 +333,6 @@ export interface TargetedSourceIngestOutcome {
 
 /** App-owned durable outcomes of completed targeted runs on a board. */
 export interface TargetedOutcomes {
-  analyses: Record<string, TargetedAnalysisOutcome>;
   remakes: Record<string, TargetedRemakeOutcome>;
   webSearches: Record<string, TargetedWebSearchOutcome>;
   prompts: Record<string, TargetedPromptOutcome>;
@@ -418,7 +375,7 @@ export function cardRecordPath(boardFolder: string, cardId: string): string {
 
 /** Records the cards shown now as the cards before the run that is starting, so that the cards this run makes are New. */
 export async function writeCardsBeforeRun(boardFolder: string, appDataFolder?: string): Promise<void> {
-  const cardIds = (await readShownCards(boardFolder, new Map(), new Set(), new Set(), appDataFolder)).cards.map((card) => card.id);
+  const cardIds = (await readShownCards(boardFolder, new Set(), appDataFolder)).cards.map((card) => card.id);
   await clearPlantedNonFile(boardFolder, CARDS_BEFORE_LAST_RUN_FILE, appDataFolder);
   await writeConfinedFile(boardFolder, [], CARDS_BEFORE_LAST_RUN_FILE, JSON.stringify(cardIds, null, 2) + "\n");
 }
@@ -546,39 +503,6 @@ export async function createRunLog(boardFolder: string, startedAt: string, suffi
         ino: stats.ino,
       });
       return returnedPath;
-    } catch (error) {
-      await handle?.close().catch(() => {});
-      if (hasErrorCode(error, "EEXIST")) continue;
-      throw error;
-    }
-  }
-}
-
-/**
- * Writes a FailedAnalysis JSON line for a failed background analysis into its own file under `run-logs/`
- * (`run-logs/<timestamp>-analysis-<cardId>.jsonl`), created exclusively with O_NOFOLLOW inside the
- * verified board folder so it never writes into an unrelated run's log or follows a planted symlink.
- */
-export async function writeFailedAnalysisLog(boardFolder: string, cardId: string, entry: FailedAnalysis): Promise<string> {
-  const runLogsFolder = await ensureConfinedFolder(boardFolder, [RUN_LOGS_FOLDER]);
-  const safeCardId = isValidCardId(cardId) ? cardId : "analysis";
-  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-  const payload = JSON.stringify(entry) + "\n";
-  for (let suffix = 0; ; suffix++) {
-    const fileName = suffix === 0 ? `${stamp}-analysis-${safeCardId}.jsonl` : `${stamp}-analysis-${safeCardId}-${suffix}.jsonl`;
-    const candidate = path.join(runLogsFolder, fileName);
-    let handle: Awaited<ReturnType<typeof open>> | undefined;
-    try {
-      handle = await open(candidate, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o644);
-      // Re-verify parent confinement after opening so a concurrently swapped ancestor cannot redirect writes.
-      if ((await realpath(runLogsFolder)) !== runLogsFolder || !(await handle.stat()).isFile()) {
-        await handle.close();
-        await unlink(candidate).catch(() => {});
-        throw new NotARealFolder(`"${runLogsFolder}" could not be verified inside "${boardFolder}".`);
-      }
-      await handle.writeFile(payload, "utf8");
-      await handle.close();
-      return candidate;
     } catch (error) {
       await handle?.close().catch(() => {});
       if (hasErrorCode(error, "EEXIST")) continue;
@@ -1195,119 +1119,6 @@ export async function readQuestionAnswers(
   return answers;
 }
 
-/**
- * Returns every valid "analysis-finished" record in the board's log of interactions in the 0-based slice
- * `[afterLine, upToLine)` (matching the run instruction's range). Entries with invalid card ids or
- * result paths outside `work/analyses/<cardId>/` are ignored.
- */
-export async function readFinishedAnalyses(
-  boardFolder: string,
-  afterLine = 0,
-  upToLine?: number,
-  appDataFolder?: string,
-): Promise<FinishedAnalysisRecord[]> {
-  const lines = splitLogLines(await readInteractionLog(boardFolder, appDataFolder));
-  const end = upToLine === undefined ? lines.length : Math.min(Math.max(0, upToLine), lines.length);
-  const start = afterLine > 0 && afterLine <= end ? afterLine : 0;
-  const entries: FinishedAnalysisRecord[] = [];
-  for (let index = start; index < end; index++) {
-    const interaction = parseJson(lines[index]!);
-    if (
-      !isJsonObject(interaction) ||
-      interaction.action !== "analysis-finished" ||
-      typeof interaction.cardId !== "string" ||
-      typeof interaction.resultFile !== "string" ||
-      !isValidCardId(interaction.cardId) ||
-      !isCleanRelativePathInside(interaction.resultFile, [WORK_FOLDER, "analyses", interaction.cardId])
-    ) {
-      continue;
-    }
-    entries.push({
-      cardId: interaction.cardId,
-      resultFile: interaction.resultFile,
-      lineNumber: index + 1,
-      time: typeof interaction.time === "string" ? interaction.time : "",
-    });
-  }
-  return entries;
-}
-
-/** Reads the durable analysis states (pending result card, or failed conversion after a successful run) for currently shown cards. */
-export async function readDurableAnalysisStates(
-  boardFolder: string,
-  shownCardIds: ReadonlySet<string>,
-  activeTargetedAnalysisCardIds: ReadonlySet<string> = new Set(),
-  appDataFolder?: string,
-): Promise<Map<string, DurableAnalysisState>> {
-  const logPath = await resolveInteractionLogPath(boardFolder, appDataFolder);
-  const scanned = await scanInteractionLogFile(logPath, boardFolder, shownCardIds);
-  const targetedOutcomes =
-    scanned.latestFinishedByCard.size > 0 ? await readTargetedOutcomes(boardFolder, appDataFolder) : undefined;
-  return readDurableAnalysisStatesFromScan(
-    boardFolder,
-    scanned,
-    activeTargetedAnalysisCardIds,
-    targetedOutcomes,
-    appDataFolder,
-  );
-}
-
-async function readDurableAnalysisStatesFromScan(
-  boardFolder: string,
-  scanned: ScannedInteractionLog,
-  activeTargetedAnalysisCardIds: ReadonlySet<string>,
-  targetedOutcomes: TargetedOutcomes | undefined,
-  appDataFolder?: string,
-): Promise<Map<string, DurableAnalysisState>> {
-  const latestByCard = scanned.latestFinishedByCard;
-  const states = new Map<string, DurableAnalysisState>();
-  if (latestByCard.size === 0) return states;
-
-  const lastFinishedRun = await readLastFinishedRun(boardFolder, appDataFolder);
-  const lastFinishedLines =
-    lastFinishedRun === undefined || lastFinishedRun.interactionLogLines > scanned.lineCount ? 0 : lastFinishedRun.interactionLogLines;
-  const outcomes = targetedOutcomes ?? (await readTargetedOutcomes(boardFolder, appDataFolder));
-  const conversionFailedCandidates = new Map<string, FinishedAnalysisRecord>();
-  for (const [cardId, record] of latestByCard) {
-    // An actively running targeted analysis-result conversion always remains waiting-for-result-card even if a general run finished first.
-    if (activeTargetedAnalysisCardIds.has(cardId)) {
-      states.set(cardId, { status: "waiting-for-result-card", lineNumber: record.lineNumber, resultFile: record.resultFile });
-      continue;
-    }
-    const targetedOutcome = outcomes.analyses[cardId];
-    if (targetedOutcome !== undefined && targetedOutcome.lineNumber >= record.lineNumber) {
-      if (!targetedOutcome.succeeded) {
-        if (targetedOutcome.reason !== undefined && targetedOutcome.reason.trim() !== "") {
-          states.set(cardId, {
-            status: "conversion-failed",
-            lineNumber: record.lineNumber,
-            reason: targetedOutcome.reason,
-          });
-        } else {
-          conversionFailedCandidates.set(cardId, record);
-        }
-      }
-      continue;
-    }
-    if (record.lineNumber > lastFinishedLines) {
-      states.set(cardId, { status: "waiting-for-result-card", lineNumber: record.lineNumber, resultFile: record.resultFile });
-    } else {
-      conversionFailedCandidates.set(cardId, record);
-    }
-  }
-  if (conversionFailedCandidates.size > 0) {
-    const loggedReasons = await readRunConversionFailureReasons(boardFolder, conversionFailedCandidates);
-    for (const [cardId, record] of conversionFailedCandidates) {
-      states.set(cardId, {
-        status: "conversion-failed",
-        lineNumber: record.lineNumber,
-        reason: loggedReasons.get(cardId) ?? "The run made no card from the result",
-      });
-    }
-  }
-  return states;
-}
-
 /** The prompts and the answered question cards, newest first, at most MAX_PROMPT_HISTORY_ITEMS of them. */
 function buildPromptHistory(
   recentPrompts: readonly ScannedPromptRecord[],
@@ -1760,11 +1571,10 @@ export class BoardStore {
   async readBoard(
     boardId: string,
     run: RunReport | null,
-    analysisStates: ReadonlyMap<string, LiveAnalysisState> = new Map(),
     targetedRuns: TargetedRunReport[] = [],
     exportProcesses: readonly ActiveProcessReport[] = [],
     lastExport: ExportJobOutcome | null = null,
-    jobs: BoardJobs = { queuedJobs: [], migratedCardIds: new Set() },
+    queuedJobs: QueuedJobReport[] = [],
   ): Promise<BoardReport> {
     const boardFolder = await this.boardFolder(boardId);
     if (this.appDataFolder !== undefined) {
@@ -1782,18 +1592,10 @@ export class BoardStore {
         .filter((targeted) => targeted.kind === "remake-card" && targeted.targetCardId !== undefined)
         .map((targeted) => targeted.targetCardId!),
     );
-    const activeTargetedAnalysisCardIds = new Set(
-      targetedRuns
-        .filter((targeted) => targeted.kind === "analysis-result" && targeted.targetCardId !== undefined)
-        .map((targeted) => targeted.targetCardId!),
-    );
     const { cards, titles, hasStaleSuggestionSources, promptHistory } = await readShownCards(
       boardFolder,
-      analysisStates,
       activeTargetedRemakeCardIds,
-      activeTargetedAnalysisCardIds,
       this.appDataFolder,
-      jobs.migratedCardIds,
     );
     if (hasStaleSuggestionSources) {
       await this.pruneMissingSuggestionSources(boardFolder);
@@ -1810,7 +1612,7 @@ export class BoardStore {
       run,
       targetedRuns,
       activeProcesses,
-      queuedJobs: jobs.queuedJobs,
+      queuedJobs,
       ...(lastExport === null ? {} : { lastExport }),
       endOfRunMessage,
       cards,
@@ -1908,99 +1710,32 @@ export class BoardStore {
   }
 
   /**
-   * Validates that `cardId` is an exact, currently shown analysis suggestion card with runnable Python code
-   * and valid optional packages, returning its board folder, code, packages, and durable state if any.
+   * Returns each analysis suggestion card of an earlier version on `boardId` that the user did not remove: a card with a
+   * complete card file whose card record is a suggestion's with "code" and no "link". The card checker never shows one.
    */
-  async readAnalysisSuggestion(
-    boardId: string,
-    cardId: string,
-    activeTargetedAnalysisCardIds: ReadonlySet<string> = new Set(),
-  ): Promise<{ boardFolder: string; code: string; packages: string[]; durableState: DurableAnalysisState | undefined; title?: string }> {
+  async readAnalysisSuggestions(boardId: string): Promise<AnalysisSuggestion[]> {
     const boardFolder = await this.boardFolder(boardId);
-    const { context, userCardHashes } = await readCardContextWithHashes(boardFolder, this.appDataFolder);
-    const card = await readShownCard(boardFolder, cardId, await readRemovedCards(boardFolder, this.appDataFolder), context, userCardHashes);
-    if (card === undefined) throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
-    const fields = readCardRecordFields(card.record);
-    if (fields.kind !== "suggestion" || fields.link !== undefined) {
-      throw new InvalidBoardRequest(`The card "${cardId}" is not a suggested analysis.`);
-    }
-    if (fields.code === undefined) {
-      throw new InvalidBoardRequest(`The suggested analysis "${cardId}" has no Python code in its card record.`);
-    }
-    let packages: string[];
-    try {
-      packages = fields.packages === undefined ? [] : validateAnalysisPackages(fields.packages);
-    } catch (error) {
-      throw new InvalidBoardRequest(error instanceof Error ? error.message : String(error));
-    }
-    const durableStates = await readDurableAnalysisStates(boardFolder, new Set([cardId]), activeTargetedAnalysisCardIds, this.appDataFolder);
-    return {
-      boardFolder,
-      code: fields.code,
-      packages,
-      durableState: durableStates.get(cardId),
-      ...(card.title === undefined ? {} : { title: card.title }),
-    };
-  }
-
-  /** Returns the current runnable `code` for each shown analysis suggestion card on `boardId` (exact card ids). */
-  async readShownAnalysisCodes(boardId: string): Promise<Map<string, string>> {
-    return new Map((await this.readShownAnalysisSuggestions(boardId)).map((suggestion) => [suggestion.cardId, suggestion.code]));
-  }
-
-  /** Returns each shown analysis suggestion card on `boardId` (a suggestion card with "code" and no "link"). */
-  async readShownAnalysisSuggestions(boardId: string): Promise<AnalysisSuggestion[]> {
-    const boardFolder = await this.boardFolder(boardId);
-    const { context, userCardHashes } = await readCardContextWithHashes(boardFolder, this.appDataFolder);
+    const { context } = await readCardContextWithHashes(boardFolder, this.appDataFolder);
     const removedCardIds = await readRemovedCards(boardFolder, this.appDataFolder);
     const suggestions: AnalysisSuggestion[] = [];
     for (const cardId of context.cardIds) {
-      const card = await readShownCard(boardFolder, cardId, removedCardIds, context, userCardHashes);
-      if (card === undefined) continue;
-      const fields = readCardRecordFields(card.record);
-      if (fields.kind === "suggestion" && fields.link === undefined && fields.code !== undefined) {
-        suggestions.push({
-          cardId,
-          code: fields.code,
-          ...(card.title === undefined ? {} : { title: card.title }),
-          ...(fields.reason === undefined ? {} : { reason: fields.reason }),
-          ...(fields.packages === undefined ? {} : { packages: fields.packages }),
-        });
-      }
+      if (!CARD_ID_PATTERN.test(cardId) || removedCardIds.includes(cardId) || context.userCardIds.has(cardId)) continue;
+      const recordText = await readConfinedTextFile(boardFolder, [CARDS_FOLDER, cardId + CARD_RECORD_EXTENSION], MAX_CARD_RECORD_BYTES);
+      const record = recordText === undefined ? undefined : parseJson(recordText);
+      if (!isJsonObject(record)) continue;
+      const fields = readCardRecordFields(record);
+      if (fields.kind !== "suggestion" || fields.link !== undefined || fields.code === undefined) continue;
+      const check = await readCardFileCheck(boardFolder, cardId, false);
+      if (check === undefined || !check.isComplete) continue;
+      suggestions.push({
+        cardId,
+        code: fields.code,
+        ...(check.htmlCheck.title === undefined ? {} : { title: check.htmlCheck.title }),
+        ...(fields.reason === undefined ? {} : { reason: fields.reason }),
+        ...(fields.packages === undefined ? {} : { packages: fields.packages }),
+      });
     }
     return suggestions;
-  }
-
-  /** Returns the current durable analysis state for a shown card, or undefined if none. */
-  async readCardDurableAnalysisState(
-    boardId: string,
-    cardId: string,
-    activeTargetedAnalysisCardIds: ReadonlySet<string> = new Set(),
-  ): Promise<DurableAnalysisState | undefined> {
-    const boardFolder = await this.boardFolder(boardId);
-    const durable = await readDurableAnalysisStates(boardFolder, new Set([cardId]), activeTargetedAnalysisCardIds, this.appDataFolder);
-    return durable.get(cardId);
-  }
-
-  /**
-   * Records in the board's log of interactions that a background analysis finished with its result at `resultFile`,
-   * ONLY if `cardId` is still shown on the board as an analysis suggestion with the exact same `expectedCode`.
-   * Returns the 1-based log line number when recorded, or undefined when skipped.
-   */
-  async recordAnalysisFinishedIfUnchanged(boardId: string, cardId: string, expectedCode: string, resultFile: string): Promise<number | undefined> {
-    const boardFolder = await this.boardFolder(boardId);
-    let lineNumber: number | undefined;
-    await this.recordInOrder(async () => {
-      if (!(await isExistingBoardFolder(boardFolder))) return;
-      const { context, userCardHashes } = await readCardContextWithHashes(boardFolder, this.appDataFolder);
-      const card = await readShownCard(boardFolder, cardId, await readRemovedCards(boardFolder, this.appDataFolder), context, userCardHashes);
-      if (card === undefined) return;
-      const fields = readCardRecordFields(card.record);
-      if (fields.kind !== "suggestion" || fields.link !== undefined || fields.code !== expectedCode) return;
-      const interaction: AnalysisFinishedInteraction = { time: new Date().toISOString(), action: "analysis-finished", cardId, resultFile };
-      lineNumber = await appendInteractionAndState(boardFolder, interaction, this.appDataFolder);
-    });
-    return lineNumber;
   }
 
   /**
@@ -2619,20 +2354,6 @@ export class BoardStore {
     });
   }
 
-  /** Atomically records the completion outcome of a targeted analysis-result run. */
-  recordTargetedAnalysisOutcome(boardFolder: string, cardId: string, outcome: TargetedAnalysisOutcome): Promise<void> {
-    return this.recordInOrder(async () => {
-      if (!(await isExistingBoardFolder(boardFolder))) return;
-      const outcomes = await readTargetedOutcomes(boardFolder, this.appDataFolder);
-      const existing = outcomes.analyses[cardId];
-      if (existing === undefined || existing.lineNumber <= outcome.lineNumber) {
-        outcomes.analyses[cardId] = outcome;
-      }
-      addHandledTargetedLine(outcomes, outcome.lineNumber);
-      await writeTargetedOutcomes(boardFolder, outcomes, this.appDataFolder);
-    });
-  }
-
   /** Atomically records the completion outcome of a targeted remake-card run. */
   recordTargetedRemakeOutcome(boardFolder: string, cardId: string, outcome: TargetedRemakeOutcome): Promise<void> {
     return this.recordInOrder(async () => {
@@ -2994,11 +2715,8 @@ function makeSourceName(fileName: string, copy: number): string {
  */
 async function readShownCards(
   boardFolder: string,
-  analysisStates: ReadonlyMap<string, LiveAnalysisState> = new Map(),
   activeTargetedRemakeCardIds: ReadonlySet<string> = new Set(),
-  activeTargetedAnalysisCardIds: ReadonlySet<string> = new Set(),
   appDataFolder?: string,
-  migratedCardIds: ReadonlySet<string> = new Set(),
 ): Promise<{ cards: CardView[]; titles: Map<string, string>; hasStaleSuggestionSources: boolean; promptHistory: PromptHistoryItem[] }> {
   if (appDataFolder !== undefined) {
     await ensureAppBoardStateInitialized(boardFolder, appDataFolder);
@@ -3021,7 +2739,6 @@ async function readShownCards(
 
   const checkedEntries: { cardId: string; card: ShownCard }[] = [];
   for (const cardId of orderedIds) {
-    if (migratedCardIds.has(cardId)) continue;
     const card = await readShownCard(boardFolder, cardId, removedCardIds, context, userCardHashes);
     if (card !== undefined) checkedEntries.push({ cardId, card });
   }
@@ -3029,19 +2746,9 @@ async function readShownCards(
   const shownEntries = checkedEntries.filter(({ cardId }) => !waitingQuestionCardIds.has(cardId));
   const shownCardIds = new Set(shownEntries.map((entry) => entry.cardId));
   const logPath = await resolveInteractionLogPath(boardFolder, appDataFolder);
-  const scanned = await scanInteractionLogFile(logPath, boardFolder, shownCardIds);
-  const targetedOutcomes =
-    scanned.latestFinishedByCard.size > 0 || scanned.recentPrompts.length > 0
-      ? await readTargetedOutcomes(boardFolder, appDataFolder)
-      : undefined;
+  const scanned = await scanInteractionLogFile(logPath, boardFolder, false);
+  const targetedOutcomes = scanned.recentPrompts.length > 0 ? await readTargetedOutcomes(boardFolder, appDataFolder) : undefined;
   const answeredQuestions = await readAnsweredQuestions(boardFolder, scanned.latestAnswers);
-  const durableStates = await readDurableAnalysisStatesFromScan(
-    boardFolder,
-    scanned,
-    activeTargetedAnalysisCardIds,
-    targetedOutcomes,
-    appDataFolder,
-  );
   const suggestionSources = await readSuggestionSources(boardFolder, appDataFolder);
   const hasStaleSuggestionSources =
     hasVerifiedSourcesDir &&
@@ -3063,8 +2770,6 @@ async function readShownCards(
             .filter((name): name is string => name !== undefined);
     const suggestion = readSuggestionInfo(
       card.record,
-      analysisStates.get(cardId),
-      durableStates.get(cardId),
       existingAddedSources !== undefined && existingAddedSources.length > 0 ? existingAddedSources : undefined,
     );
     const isDemoted = demotedSet.has(cardId);
@@ -3161,49 +2866,17 @@ export function buildActiveProcesses(
           : {}),
     });
   }
-  for (const card of cards) {
-    if (card.suggestion?.kind !== "analysis") continue;
-    const analysis = card.suggestion.analysis;
-    if (analysis.status !== "running" && analysis.status !== "waiting") continue;
-    processes.push({
-      id: `analysis:${card.id}`,
-      kind: "analysis",
-      source: "analysis",
-      cardId: card.id,
-      title: titles.get(card.id) ?? card.id,
-      status: analysis.status === "running" ? "Running" : "Waiting",
-      ...(analysis.status === "running" ? { startedAt: analysis.startedAt } : { isWaiting: true }),
-    });
-  }
   return processes;
 }
 
-function readSuggestionInfo(
-  record: Record<string, unknown>,
-  liveState?: LiveAnalysisState,
-  durableState?: DurableAnalysisState,
-  addedSources?: string[],
-): SuggestionCardInfo | undefined {
+function readSuggestionInfo(record: Record<string, unknown>, addedSources?: string[]): SuggestionCardInfo | undefined {
   const fields = readCardRecordFields(record);
-  if (fields.kind !== "suggestion") return undefined;
-  if (fields.link !== undefined) {
-    return {
-      kind: "paper",
-      link: fields.link,
-      ...(addedSources !== undefined && addedSources.length > 0 ? { addedSources } : {}),
-    };
-  }
-  return { kind: "analysis", analysis: resolveAnalysisState(liveState, durableState) };
-}
-
-function resolveAnalysisState(liveState?: LiveAnalysisState, durableState?: DurableAnalysisState): AnalysisState {
-  if (durableState?.status === "waiting-for-result-card") return { status: "waiting-for-result-card" };
-  if (liveState !== undefined && liveState.status !== "dismissed") return liveState;
-  if (durableState?.status === "conversion-failed") {
-    if (liveState?.status === "dismissed" && liveState.afterLogLine === durableState.lineNumber) return { status: "not-started" };
-    return { status: "failed", reason: durableState.reason };
-  }
-  return { status: "not-started" };
+  if (fields.kind !== "suggestion" || fields.link === undefined) return undefined;
+  return {
+    kind: "paper",
+    link: fields.link,
+    ...(addedSources !== undefined && addedSources.length > 0 ? { addedSources } : {}),
+  };
 }
 
 /** Lists the card files and the sources of the board, once per board read, verifying both folders are real confined directories. */
@@ -3428,7 +3101,7 @@ async function writeDemotedCards(boardFolder: string, cardIds: string[], appData
 }
 
 function emptyTargetedOutcomes(): TargetedOutcomes {
-  return { analyses: {}, remakes: {}, webSearches: {}, prompts: {}, sourceIngests: {}, handledLines: [] };
+  return { remakes: {}, webSearches: {}, prompts: {}, sourceIngests: {}, handledLines: [] };
 }
 
 function addHandledTargetedLine(outcomes: TargetedOutcomes, lineNumber: number): void {
@@ -3472,18 +3145,7 @@ export async function readTargetedOutcomes(boardFolder: string, appDataFolder?: 
   if (text === undefined) return empty;
   const parsed = parseJson(text);
   if (!isJsonObject(parsed)) return empty;
-  const analyses: Record<string, TargetedAnalysisOutcome> = {};
   const handledSet = new Set<number>();
-  if (isJsonObject(parsed.analyses)) {
-    for (const [cardId, raw] of Object.entries(parsed.analyses)) {
-      if (!isValidCardId(cardId) || !isJsonObject(raw)) continue;
-      if (typeof raw.lineNumber !== "number" || !Number.isInteger(raw.lineNumber) || raw.lineNumber < 1) continue;
-      if (typeof raw.succeeded !== "boolean") continue;
-      const reason = typeof raw.reason === "string" && raw.reason.trim() !== "" ? raw.reason.trim() : undefined;
-      analyses[cardId] = { lineNumber: raw.lineNumber, succeeded: raw.succeeded, ...(reason === undefined ? {} : { reason }) };
-      handledSet.add(raw.lineNumber);
-    }
-  }
   const remakes: Record<string, TargetedRemakeOutcome> = {};
   if (isJsonObject(parsed.remakes)) {
     for (const [cardId, raw] of Object.entries(parsed.remakes)) {
@@ -3528,7 +3190,7 @@ export async function readTargetedOutcomes(boardFolder: string, appDataFolder?: 
       if (typeof line === "number" && Number.isInteger(line) && line >= 1) handledSet.add(line);
     }
   }
-  return { analyses, remakes, webSearches, prompts, sourceIngests, handledLines: [...handledSet].sort((a, b) => a - b) };
+  return { remakes, webSearches, prompts, sourceIngests, handledLines: [...handledSet].sort((a, b) => a - b) };
 }
 
 async function writeTargetedOutcomes(boardFolder: string, outcomes: TargetedOutcomes, appDataFolder?: string): Promise<void> {
@@ -4289,7 +3951,6 @@ function applyInteractionToDerivedState(
     | WebSearchInteraction
     | PromptInteraction
     | AnswerQuestionInteraction
-    | AnalysisFinishedInteraction
     | SpecInteraction
     | MemoryEditInteraction,
 ): InteractionDerivedState {
@@ -4321,7 +3982,6 @@ async function appendInteractionAndState(
     | WebSearchInteraction
     | PromptInteraction
     | AnswerQuestionInteraction
-    | AnalysisFinishedInteraction
     | SpecInteraction
     | MemoryEditInteraction,
   appDataFolder?: string,
@@ -4612,19 +4272,6 @@ export async function removeConfinedTree(
   await removeByDescriptor(rootFolder, folderSegments, "remove-tree");
 }
 
-/** Removes all entries inside a confined folder by descriptors, creating the folder when it is missing. */
-export async function clearConfinedFolder(
-  rootFolder: string,
-  folderSegments: readonly string[],
-  _appDataFolder?: string,
-): Promise<void> {
-  if (!folderSegments.every(isSafePathSegment)) {
-    throw new NotARealFolder(`"${folderSegments.join("/")}" is not a valid folder name.`);
-  }
-  await ensureConfinedFolder(rootFolder, folderSegments);
-  await removeByDescriptor(rootFolder, folderSegments, "clear-contents");
-}
-
 async function resolveInteractionLogPath(boardFolder: string, appDataFolder?: string): Promise<string | undefined> {
   if (appDataFolder !== undefined) {
     const stateDir = await ensureAppBoardStateInitialized(boardFolder, appDataFolder);
@@ -4654,7 +4301,6 @@ interface ScannedInteractionLog {
   thumbsUpCardIds: Set<string>;
   lineCount: number;
   logByteOffset: number;
-  latestFinishedByCard: Map<string, FinishedAnalysisRecord>;
   recentPrompts: ScannedPromptRecord[];
   /** The last answer to each answered question card, by card id. */
   latestAnswers: Map<string, ScannedAnswerRecord>;
@@ -4662,34 +4308,32 @@ interface ScannedInteractionLog {
 
 /**
  * Streams `interaction-log.jsonl` line-by-line (no 16 MiB string cap) to derive pins, thumbs-up, line count,
- * latest `analysis-finished` records for shown cards, the last `MAX_PROMPT_HISTORY_ITEMS` prompt entries, and the last
- * answer to each question card.
+ * the last `MAX_PROMPT_HISTORY_ITEMS` prompt entries, and the last answer to each question card.
  */
 async function scanInteractionLogFile(
   filePath: string | undefined,
   boardFolder: string,
-  shownCardIds?: ReadonlySet<string>,
+  logsUnreadableLines = true,
 ): Promise<ScannedInteractionLog> {
   const pinnedCardIds: string[] = [];
   const thumbsUpCardIds = new Set<string>();
-  const latestFinishedByCard = new Map<string, FinishedAnalysisRecord>();
   const recentPrompts: ScannedPromptRecord[] = [];
   const latestAnswers = new Map<string, ScannedAnswerRecord>();
   let lineCount = 0;
   let logByteOffset = 0;
   if (filePath === undefined) {
-    return { pinnedCardIds, thumbsUpCardIds, lineCount, logByteOffset, latestFinishedByCard, recentPrompts, latestAnswers };
+    return { pinnedCardIds, thumbsUpCardIds, lineCount, logByteOffset, recentPrompts, latestAnswers };
   }
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
     handle = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const stats = await handle.stat();
     if (!stats.isFile() || stats.nlink !== 1) {
-      return { pinnedCardIds, thumbsUpCardIds, lineCount, logByteOffset, latestFinishedByCard, recentPrompts, latestAnswers };
+      return { pinnedCardIds, thumbsUpCardIds, lineCount, logByteOffset, recentPrompts, latestAnswers };
     }
     logByteOffset = stats.size;
     if (stats.size === 0) {
-      return { pinnedCardIds, thumbsUpCardIds, lineCount, logByteOffset, latestFinishedByCard, recentPrompts, latestAnswers };
+      return { pinnedCardIds, thumbsUpCardIds, lineCount, logByteOffset, recentPrompts, latestAnswers };
     }
     // Bounded to the size read above, which `logByteOffset` records: a line appended meanwhile is not counted.
     const stream = createReadStream("", { fd: handle.fd, end: stats.size - 1, autoClose: false, encoding: "utf8" });
@@ -4699,7 +4343,7 @@ async function scanInteractionLogFile(
       lineCount++;
       const interaction = parseJson(rawLine);
       if (!isJsonObject(interaction) || typeof interaction.action !== "string") {
-        if (shownCardIds === undefined) {
+        if (logsUnreadableLines) {
           console.error(`A line of the interaction log in "${boardFolder}" could not be read: ${rawLine.slice(0, 200)}`);
         }
         continue;
@@ -4747,18 +4391,6 @@ async function scanInteractionLogFile(
           thumbsUpCardIds.add(cardId);
         } else if (interaction.action === "withdraw-thumbs-up") {
           thumbsUpCardIds.delete(cardId);
-        } else if (
-          interaction.action === "analysis-finished" &&
-          typeof interaction.resultFile === "string" &&
-          (shownCardIds === undefined || shownCardIds.has(cardId)) &&
-          isCleanRelativePathInside(interaction.resultFile, [WORK_FOLDER, "analyses", cardId])
-        ) {
-          latestFinishedByCard.set(cardId, {
-            cardId,
-            resultFile: interaction.resultFile,
-            lineNumber: lineCount,
-            time: typeof interaction.time === "string" ? interaction.time : "",
-          });
         }
       }
     }
@@ -4769,7 +4401,7 @@ async function scanInteractionLogFile(
   } finally {
     await handle?.close().catch(() => {});
   }
-  return { pinnedCardIds, thumbsUpCardIds, lineCount, logByteOffset, latestFinishedByCard, recentPrompts, latestAnswers };
+  return { pinnedCardIds, thumbsUpCardIds, lineCount, logByteOffset, recentPrompts, latestAnswers };
 }
 
 /**
@@ -4938,54 +4570,6 @@ function isCleanRelativePathInside(relativePath: string, expectedPrefixSegments:
 function splitLogLines(text: string): string[] {
   const raw = text.split("\n");
   return raw.at(-1) === "" ? raw.slice(0, -1) : raw;
-}
-
-/** Reads the latest `failedAnalysis` error logged for `cardId` in a single confined run log file, if any. */
-export async function readFailedAnalysisReasonFromLog(
-  boardFolder: string,
-  runLogRelativePath: string,
-  cardId: string,
-): Promise<string | undefined> {
-  if (!isCleanRelativePathInside(runLogRelativePath, [RUN_LOGS_FOLDER])) return undefined;
-  const text = await readConfinedTextFile(boardFolder, runLogRelativePath.split("/"), MAX_RUN_LOG_BYTES);
-  if (text === undefined) return undefined;
-  const lines = splitLogLines(text);
-  for (let index = lines.length - 1; index >= 0; index--) {
-    const parsed = parseJson(lines[index]!);
-    if (!isJsonObject(parsed) || parsed.failedAnalysis !== cardId || typeof parsed.error !== "string") continue;
-    const trimmed = parsed.error.trim();
-    if (trimmed !== "") return trimmed;
-  }
-  return undefined;
-}
-
-/** Reads `failedAnalysis` entries from board run logs (excluding standalone background-analysis failure logs) for candidates whose run finished without replacing their suggestion card. */
-async function readRunConversionFailureReasons(
-  boardFolder: string,
-  candidates: ReadonlyMap<string, FinishedAnalysisRecord>,
-): Promise<Map<string, string>> {
-  const reasons = new Map<string, string>();
-  const runLogsFolder = await verifyConfinedPath(boardFolder, RUN_LOGS_FOLDER);
-  if (runLogsFolder === undefined) return reasons;
-  const names = (await readdir(runLogsFolder).catch(() => []))
-    .filter((name) => name.endsWith(".jsonl") && !name.includes("-analysis-"))
-    .sort();
-  for (let index = names.length - 1; index >= 0 && reasons.size < candidates.size; index--) {
-    const fileName = names[index]!;
-    const text = await readConfinedTextFile(boardFolder, [RUN_LOGS_FOLDER, fileName], MAX_RUN_LOG_BYTES);
-    if (text === undefined) continue;
-    const lines = splitLogLines(text);
-    for (let lineIdx = lines.length - 1; lineIdx >= 0; lineIdx--) {
-      const parsed = parseJson(lines[lineIdx]!);
-      if (!isJsonObject(parsed) || typeof parsed.failedAnalysis !== "string" || typeof parsed.error !== "string") continue;
-      const candidate = candidates.get(parsed.failedAnalysis);
-      if (candidate === undefined || reasons.has(parsed.failedAnalysis)) continue;
-      const minLogPrefix = candidate.time.replace(/[:.]/g, "-");
-      if (minLogPrefix !== "" && fileName < minLogPrefix) continue;
-      reasons.set(parsed.failedAnalysis, parsed.error);
-    }
-  }
-  return reasons;
 }
 
 /**

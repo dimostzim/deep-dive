@@ -2107,48 +2107,6 @@ button svg {
   padding: 3px 9px;
 }
 
-.analysis-state {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  margin-right: auto;
-  height: 26px;
-  padding: 0 9px;
-  border-radius: var(--radius-sm);
-  font-size: var(--text-small);
-  font-weight: 500;
-  white-space: nowrap;
-}
-
-.analysis-state--not-started {
-  background: var(--surface-hover);
-  color: var(--muted);
-}
-
-.analysis-state--waiting {
-  background: var(--accent-soft);
-  color: var(--accent-text);
-}
-
-.analysis-state--running {
-  background: var(--accent-soft);
-  color: var(--accent-text);
-}
-
-.analysis-state--waiting-for-result-card {
-  background: var(--surface-hover);
-  color: var(--text-secondary);
-}
-
-.analysis-state--failed {
-  background: var(--error-soft);
-  color: var(--error-text);
-}
-
-.analysis-elapsed {
-  font-variant-numeric: tabular-nums;
-}
-
 .jobs-trigger {
   flex: none;
   display: inline-flex;
@@ -2652,11 +2610,6 @@ button svg {
   font-weight: 600;
   letter-spacing: 0.01em;
   line-height: 1;
-}
-
-.process-badge--analysis {
-  background: var(--accent-soft);
-  color: var(--accent-text);
 }
 
 .process-badge--run {

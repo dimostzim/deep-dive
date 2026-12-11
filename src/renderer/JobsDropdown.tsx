@@ -14,7 +14,6 @@ import {
   runSpec,
   stopAllProcesses,
   stopRun,
-  stopSuggestedAnalysis,
   stopTargetedRun,
 } from "./api.ts";
 import { placePopover } from "./popover-position.ts";
@@ -52,8 +51,8 @@ function getFocusableElements(container: HTMLElement): HTMLElement[] {
 /**
  * Top-bar Jobs button and viewport-clamped popover with three sections. Queued: specs not run yet, with their estimate,
  * Run and Dismiss. Running: specs being carried out, with their elapsed time, Stop and, at 3 times their estimate, the
- * question whether to keep going; then the general board run, targeted subagent runs, exports, and running/waiting
- * background analyses with kind badges, live status, elapsed timers, jump-to-card, per-process Stop, and Stop all.
+ * question whether to keep going; then the general board run, targeted subagent runs and exports with kind badges,
+ * live status, elapsed timers, jump-to-card, per-process Stop, and Stop all.
  * Finished: specs whose last run ended, with its outcome, Show cards, Run again and Remove. A spec's title opens it.
  */
 export function JobsDropdown({
@@ -280,8 +279,6 @@ export function JobsDropdown({
         updated = await stopTargetedRun(boardId, process.runId);
       } else if (process.source === "export") {
         updated = await stopTargetedRun(boardId, process.id);
-      } else if (process.source === "analysis" && process.cardId !== undefined) {
-        updated = await stopSuggestedAnalysis(boardId, process.cardId);
       } else {
         return;
       }
@@ -516,8 +513,7 @@ export function JobsDropdown({
                     {runningSpecs.map(renderSpecRow)}
                     {otherProcesses.map((process, rowIndex) => {
                       const isStopping = isStoppingAll || stoppingIds.has(process.id);
-                      const badgeLabel =
-                        process.kind === "analysis" ? "Analysis" : process.kind === "export" ? "Export" : "Run";
+                      const badgeLabel = process.kind === "export" ? "Export" : "Run";
                       const mainContent = (
                         <>
                           <span className="process-row-header">

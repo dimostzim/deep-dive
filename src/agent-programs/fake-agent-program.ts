@@ -15,7 +15,6 @@ import {
   INTEREST_PROFILE_FILE,
   isValidCardId,
   JOBS_WORK_FOLDER,
-  readFinishedAnalyses,
   readLastFinishedRun,
   readPinnedAndThumbsUpCardIds,
   readPinnedCardIds,
@@ -112,8 +111,6 @@ export class FakeAgentProgram implements AgentProgram {
   cardOrder: string[] | undefined;
   /** The analyses the next run reports as failed in the run's log, after it writes its cards. */
   failedAnalyses: FailedAnalysis[] = [];
-  /** Computed cards written when a background analysis finishes for the keyed suggestion card id (`null` skips making a card). */
-  analysisCards: Record<string, FakeCard | null>;
   /** The specs the next board run writes in the jobs folder; one whose file exists is left as it is. */
   specs: FakeSpec[] = [];
   /** Optional custom Markdown (or callback) used when an export requests narrative report synthesis. */
@@ -139,12 +136,10 @@ export class FakeAgentProgram implements AgentProgram {
     cards: FakeCard[],
     pause: FakePause = async () => {},
     name = FAKE_AGENT_PROGRAM_NAME,
-    analysisCards: Record<string, FakeCard | null> = {},
   ) {
     this.cards = cards;
     this.pause = pause;
     this.name = name;
-    this.analysisCards = analysisCards;
   }
 
   async listModels(): Promise<AgentModel[]> {
@@ -166,7 +161,7 @@ export class FakeAgentProgram implements AgentProgram {
    * card id. A stop ends the run at once, also during a pause.
    */
   startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
-    const { cards, unreadSources, cardsBroughtBack, failedAnalyses, analysisCards, remakeCards, webSearchCards, promptCards, sourceIngestCards, specs, specRunWork } = this;
+    const { cards, unreadSources, cardsBroughtBack, failedAnalyses, remakeCards, webSearchCards, promptCards, sourceIngestCards, specs, specRunWork } = this;
     const explicitOrder = this.cardOrder;
     let stopped = false;
     let endPause = () => {};
@@ -199,7 +194,6 @@ export class FakeAgentProgram implements AgentProgram {
         await runFakeTargetedTask({
           request,
           agentProgram: this.name,
-          analysisCards,
           remakeCards,
           webSearchCards,
           promptCards,
@@ -207,7 +201,6 @@ export class FakeAgentProgram implements AgentProgram {
           specRunWork,
           unreadSources,
           cardsBroughtBack,
-          failedAnalyses,
           reportProgress,
           pauseUntilStopped,
         });
@@ -239,10 +232,6 @@ export class FakeAgentProgram implements AgentProgram {
       }
       const targetedOutcomes = await readTargetedOutcomes(request.boardFolder);
       const activeTargetedCardIdSet = new Set(request.activeTargetedCardIds ?? []);
-      const allFinished = await readFinishedAnalyses(request.boardFolder, 0, upToLine);
-      const newFinished = (await readFinishedAnalyses(request.boardFolder, earlierLines, upToLine)).filter(
-        (entry) => !activeTargetedCardIdSet.has(entry.cardId),
-      );
       const allRemakes = await readRemakeRequests(request.boardFolder, 0, upToLine);
       const newRemakes = (await readRemakeRequests(request.boardFolder, earlierLines, upToLine)).filter((entry) => {
         if (activeTargetedCardIdSet.has(entry.cardId)) return false;
@@ -252,22 +241,6 @@ export class FakeAgentProgram implements AgentProgram {
       const removedCardIds = new Set(await readRemovedCardIds(request.boardFolder));
       const pinnedCardIds = new Set(await readPinnedCardIds(request.boardFolder));
 
-      const newReplacements = new Map<string, FakeCard>();
-      for (const { cardId, resultFile } of newFinished) {
-        if (newReplacements.has(cardId) || !isValidCardId(cardId) || removedCardIds.has(cardId)) continue;
-        // Skip finished analyses whose suggestion card is no longer present on the board.
-        const suggestionHtml = await verifyConfinedPath(request.boardFolder, `${CARDS_FOLDER}/${cardId}.html`, [CARDS_FOLDER]);
-        const suggestionJson = await verifyConfinedPath(request.boardFolder, `${CARDS_FOLDER}/${cardId}.json`, [CARDS_FOLDER]);
-        if (suggestionHtml === undefined || suggestionJson === undefined) continue;
-        if (Object.prototype.hasOwnProperty.call(analysisCards, cardId)) {
-          const configured = analysisCards[cardId];
-          if (configured !== null && configured !== undefined) newReplacements.set(cardId, configured);
-          continue;
-        }
-        const card = await buildFallbackAnalysisCard(request.boardFolder, cardId, resultFile, this.name, request.model);
-        if (card !== undefined) newReplacements.set(cardId, card);
-      }
-
       const latestRemakeFeedback = new Map<string, string>();
       for (const { cardId, feedback } of newRemakes) {
         if (!isValidCardId(cardId) || removedCardIds.has(cardId)) continue;
@@ -276,7 +249,6 @@ export class FakeAgentProgram implements AgentProgram {
       const remakeReplacements = new Map<string, FakeCard[]>();
       const remadeOriginalsToRemove = new Set<string>();
       for (const [cardId, feedback] of latestRemakeFeedback) {
-        if (newReplacements.has(cardId)) continue;
         const existingHtmlPath = await verifyConfinedPath(request.boardFolder, `${CARDS_FOLDER}/${cardId}.html`, [CARDS_FOLDER]);
         const existingJsonPath = await verifyConfinedPath(request.boardFolder, `${CARDS_FOLDER}/${cardId}.json`, [CARDS_FOLDER]);
         if (existingHtmlPath === undefined || existingJsonPath === undefined) continue;
@@ -311,18 +283,9 @@ export class FakeAgentProgram implements AgentProgram {
         );
       };
 
-      const previousReplacements = new Map<string, string>();
-      for (const { cardId } of allFinished) {
-        if (newReplacements.has(cardId) || previousReplacements.has(cardId) || !isValidCardId(cardId)) continue;
-        const configured = analysisCards[cardId];
-        if (configured === null) continue;
-        const replacementId = configured?.id ?? `${cardId}-result`;
-        if (await cardFileExists(replacementId)) previousReplacements.set(cardId, replacementId);
-      }
-
       const previousRemakes = new Map<string, string[]>();
       for (const [cardId, outcome] of Object.entries(targetedOutcomes.remakes)) {
-        if (newReplacements.has(cardId) || remakeReplacements.has(cardId) || !isValidCardId(cardId)) continue;
+        if (remakeReplacements.has(cardId) || !isValidCardId(cardId)) continue;
         const existingIds: string[] = [];
         for (const outId of outcome.outputCardIds) {
           if (await cardFileExists(outId)) existingIds.push(outId);
@@ -330,7 +293,7 @@ export class FakeAgentProgram implements AgentProgram {
         if (existingIds.length > 0) previousRemakes.set(cardId, existingIds);
       }
       for (const { cardId } of allRemakes) {
-        if (newReplacements.has(cardId) || remakeReplacements.has(cardId) || previousRemakes.has(cardId) || !isValidCardId(cardId)) {
+        if (remakeReplacements.has(cardId) || previousRemakes.has(cardId) || !isValidCardId(cardId)) {
           continue;
         }
         const existingIds: string[] = [];
@@ -355,23 +318,13 @@ export class FakeAgentProgram implements AgentProgram {
 
       const allCards: FakeCard[] = [];
       const derivedOrder: string[] = [];
-      const placedReplacements = new Set<string>();
       const placedRemakes = new Set<string>();
-      const suggestionByReplacementId = new Map<string, string>();
-      for (const [suggestionId, replacement] of newReplacements) suggestionByReplacementId.set(replacement.id, suggestionId);
       const remakeReplacementIds = new Set<string>();
       for (const replacementList of remakeReplacements.values()) {
         for (const replacement of replacementList) remakeReplacementIds.add(replacement.id);
       }
 
       for (const card of cards) {
-        const replacement = newReplacements.get(card.id);
-        if (replacement !== undefined) {
-          allCards.push(replacement);
-          derivedOrder.push(replacement.id);
-          placedReplacements.add(card.id);
-          continue;
-        }
         const remade = remakeReplacements.get(card.id);
         if (remade !== undefined) {
           for (const remadeCard of remade) {
@@ -379,11 +332,6 @@ export class FakeAgentProgram implements AgentProgram {
             derivedOrder.push(remadeCard.id);
           }
           placedRemakes.add(card.id);
-          continue;
-        }
-        const previousReplacementId = previousReplacements.get(card.id);
-        if (previousReplacementId !== undefined) {
-          derivedOrder.push(previousReplacementId);
           continue;
         }
         const previousRemadeIds = previousRemakes.get(card.id);
@@ -402,7 +350,7 @@ export class FakeAgentProgram implements AgentProgram {
           }
           continue;
         }
-        if (suggestionByReplacementId.has(card.id) || remakeReplacementIds.has(card.id)) continue;
+        if (remakeReplacementIds.has(card.id)) continue;
         if (card.record?.kind === "direction" && pinnedCardIds.has(card.id)) {
           // A pinned direction card stays as a snapshot; the current direction card goes beside it.
           const currentCard = { ...card, id: findUnpinnedCardId(card.id, pinnedCardIds) };
@@ -415,10 +363,6 @@ export class FakeAgentProgram implements AgentProgram {
       }
 
       const extraReplacements: FakeCard[] = [];
-      for (const [suggestionId, replacement] of newReplacements) {
-        if (placedReplacements.has(suggestionId)) continue;
-        extraReplacements.push(replacement);
-      }
       for (const [originalId, remade] of remakeReplacements) {
         if (placedRemakes.has(originalId)) continue;
         for (const remadeCard of remade) extraReplacements.push(remadeCard);
@@ -427,12 +371,10 @@ export class FakeAgentProgram implements AgentProgram {
       const order = explicitOrder ?? [...new Set([...extraReplacements.map((card) => card.id), ...derivedOrder])];
 
       for (const card of cardsToWrite) {
-        if (!suggestionByReplacementId.has(card.id) && !remakeReplacementIds.has(card.id)) {
+        if (!remakeReplacementIds.has(card.id)) {
           if (activeTargetedCardIdSet.has(card.id)) continue;
           const liveOutcomes = await readTargetedOutcomes(request.boardFolder);
-          if (liveOutcomes.analyses[card.id]?.succeeded || (liveOutcomes.remakes[card.id]?.outputCardIds.length ?? 0) > 0) {
-            continue;
-          }
+          if ((liveOutcomes.remakes[card.id]?.outputCardIds.length ?? 0) > 0) continue;
         }
         reportProgress(`Writing card ${card.id}`);
         await writeFile(cardFilePath(request.boardFolder, card.id), card.html);
@@ -440,13 +382,6 @@ export class FakeAgentProgram implements AgentProgram {
         if (card.record !== undefined) {
           const record = { ...card.record, agentProgram: this.name, model: request.model };
           await writeFile(cardRecordPath(request.boardFolder, card.id), JSON.stringify(record, null, 2) + "\n");
-        }
-        const replacedSuggestionId = suggestionByReplacementId.get(card.id);
-        if (replacedSuggestionId !== undefined && isValidCardId(replacedSuggestionId)) {
-          const verifiedHtml = await verifyConfinedPath(request.boardFolder, `${CARDS_FOLDER}/${replacedSuggestionId}.html`, [CARDS_FOLDER]);
-          if (verifiedHtml !== undefined) await unlink(verifiedHtml).catch(() => {});
-          const verifiedJson = await verifyConfinedPath(request.boardFolder, `${CARDS_FOLDER}/${replacedSuggestionId}.json`, [CARDS_FOLDER]);
-          if (verifiedJson !== undefined) await unlink(verifiedJson).catch(() => {});
         }
         if (!(await pauseUntilStopped())) return;
       }
@@ -517,11 +452,10 @@ export class FakeAgentProgram implements AgentProgram {
   }
 }
 
-/** Executes a focused targeted run (analysis-result, remake-card, web-search, prompt, or source-ingest) without touching card-order.json or interest-profile.md. */
+/** Executes a focused targeted run (remake-card, web-search, prompt, source-ingest, or spec) without touching card-order.json or interest-profile.md. */
 async function runFakeTargetedTask(options: {
   request: RunRequest;
   agentProgram: string;
-  analysisCards: Record<string, FakeCard | null>;
   remakeCards: Record<string, FakeCard[]>;
   webSearchCards: FakeCard[] | undefined;
   promptCards: FakeCard[] | undefined;
@@ -529,14 +463,12 @@ async function runFakeTargetedTask(options: {
   specRunWork: Record<string, FakeSpecRunWork>;
   unreadSources: UnreadSource[];
   cardsBroughtBack: string[];
-  failedAnalyses: FailedAnalysis[];
   reportProgress: (message: string) => void;
   pauseUntilStopped: () => Promise<boolean>;
 }): Promise<void> {
   const {
     request,
     agentProgram,
-    analysisCards,
     remakeCards,
     webSearchCards,
     promptCards,
@@ -544,7 +476,6 @@ async function runFakeTargetedTask(options: {
     specRunWork,
     unreadSources,
     cardsBroughtBack,
-    failedAnalyses,
     reportProgress,
     pauseUntilStopped,
   } = options;
@@ -565,58 +496,6 @@ async function runFakeTargetedTask(options: {
     );
   };
   const removedCardIds = new Set(await readRemovedCardIds(request.boardFolder));
-
-  if (task.kind === "analysis-result") {
-    const { targetCardId, resultFile } = task;
-    reportProgress(`Turning analysis ${targetCardId} into a card`);
-    if (!(await pauseUntilStopped())) return;
-    if (!isValidCardId(targetCardId) || removedCardIds.has(targetCardId)) {
-      await writeManifest([]);
-      return;
-    }
-    const suggestionHtml = await verifyConfinedPath(request.boardFolder, `${CARDS_FOLDER}/${targetCardId}.html`, [CARDS_FOLDER]);
-    const suggestionJson = await verifyConfinedPath(request.boardFolder, `${CARDS_FOLDER}/${targetCardId}.json`, [CARDS_FOLDER]);
-    if (suggestionHtml === undefined || suggestionJson === undefined) {
-      await writeManifest([]);
-      return;
-    }
-    let replacement: FakeCard | undefined;
-    if (Object.prototype.hasOwnProperty.call(analysisCards, targetCardId)) {
-      const configured = analysisCards[targetCardId];
-      if (configured !== null && configured !== undefined) replacement = configured;
-    } else {
-      replacement = await buildFallbackAnalysisCard(request.boardFolder, targetCardId, resultFile, agentProgram, request.model);
-    }
-    if (replacement !== undefined) {
-      reportProgress(`Writing card ${replacement.id}`);
-      await writeConfinedFile(request.boardFolder, [CARDS_FOLDER], `${replacement.id}.html`, replacement.html);
-      if (!(await pauseUntilStopped())) return;
-      if (replacement.record !== undefined) {
-        const record = { ...replacement.record, agentProgram, model: request.model };
-        await writeConfinedFile(request.boardFolder, [CARDS_FOLDER], `${replacement.id}.json`, JSON.stringify(record, null, 2) + "\n");
-      }
-      // Re-check removed cards before removing the suggestion card and finishing.
-      const currentRemoved = new Set(await readRemovedCardIds(request.boardFolder));
-      if (!currentRemoved.has(targetCardId)) {
-        const verifiedHtml = await verifyConfinedPath(request.boardFolder, `${CARDS_FOLDER}/${targetCardId}.html`, [CARDS_FOLDER]);
-        if (verifiedHtml !== undefined) await unlink(verifiedHtml).catch(() => {});
-        const verifiedJson = await verifyConfinedPath(request.boardFolder, `${CARDS_FOLDER}/${targetCardId}.json`, [CARDS_FOLDER]);
-        if (verifiedJson !== undefined) await unlink(verifiedJson).catch(() => {});
-        await writeManifest([replacement.id]);
-      } else {
-        await writeManifest([]);
-      }
-      if (!(await pauseUntilStopped())) return;
-    } else {
-      await writeManifest([]);
-    }
-    for (const failedAnalysis of failedAnalyses) {
-      if (failedAnalysis.failedAnalysis === targetCardId) {
-        await appendFile(request.runLogFile, JSON.stringify(failedAnalysis) + "\n");
-      }
-    }
-    return;
-  }
 
   if (task.kind === "remake-card") {
     const { targetCardId, feedback } = task;
@@ -1462,92 +1341,4 @@ async function isReferencedByInsightCard(boardFolder: string, targetCardId: stri
     }
   }
   return false;
-}
-
-/** Synthesizes a valid computed card for a finished background analysis when no fixed replacement card was configured. */
-async function buildFallbackAnalysisCard(
-  boardFolder: string,
-  suggestionCardId: string,
-  resultFile: string,
-  agentProgram: string,
-  model: string,
-): Promise<FakeCard | undefined> {
-  if (!isValidCardId(suggestionCardId)) return undefined;
-  const verifiedResultFile = await verifyConfinedPath(boardFolder, resultFile, [WORK_FOLDER, "analyses", suggestionCardId]);
-  if (verifiedResultFile === undefined) return undefined;
-  const sources = (await readdir(path.join(boardFolder, SOURCES_FOLDER), { withFileTypes: true }).catch(() => []))
-    .filter((entry) => entry.isFile() && !isPdfFileName(entry.name))
-    .map((entry) => entry.name)
-    .sort();
-  if (sources.length === 0) return undefined;
-  let summary = `Computed from background analysis ${suggestionCardId}.`;
-  let code = `# Result of ${suggestionCardId}`;
-  let packageVersions: Record<string, string> = { python: "3.12.0" };
-  try {
-    const result = JSON.parse(await readFile(verifiedResultFile, "utf8")) as {
-      stdout?: string;
-      script?: string;
-      environmentVersions?: Record<string, unknown>;
-    };
-    const line = (result.stdout ?? "").trim().split("\n")[0]?.trim();
-    if (line) summary = line.slice(0, 140);
-    if (typeof result.script === "string") {
-      const verifiedScript = await verifyConfinedPath(boardFolder, result.script, [WORK_FOLDER, "analyses", suggestionCardId]);
-      if (verifiedScript !== undefined) {
-        code = await readFile(verifiedScript, "utf8").catch(() => code);
-      }
-    }
-    if (typeof result.environmentVersions === "object" && result.environmentVersions !== null && !Array.isArray(result.environmentVersions)) {
-      const versions: Record<string, string> = {};
-      for (const [name, version] of Object.entries(result.environmentVersions)) {
-        if (name.trim() !== "" && typeof version === "string" && version.trim() !== "") {
-          versions[name] = version;
-        }
-      }
-      if (Object.keys(versions).length > 0) packageVersions = versions;
-    }
-  } catch {
-    // Use defaults if resultFile is absent or unreadable.
-  }
-  const escapeHtml = (text: string) => text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
-  const svg = buildStyledSvg(
-    1,
-    200,
-    `Result of ${suggestionCardId}`,
-    `<path class="axis" d="M 48 16 V 156 H 284"/>
-<line class="tick" x1="44" y1="156" x2="48" y2="156"/><text class="tick-label" x="40" y="160" text-anchor="end">0</text>
-<line class="tick" x1="44" y1="36" x2="48" y2="36"/><text class="tick-label" x="40" y="40" text-anchor="end">1</text>
-<text class="axis-label" x="166" y="186" text-anchor="middle">${escapeHtml(suggestionCardId)}</text>
-<rect x="116" y="52" width="100" height="104" fill="${WONG_PALETTE.blue}" data-tip="${escapeHtml(summary)}"/>`,
-  );
-  const title = `Analysis result: ${suggestionCardId}`;
-  const html = `<!doctype html>
-<html>
-<head>
-<meta charset="utf-8">
-<meta name="card-width" content="1">
-<title>${escapeHtml(title)}</title>
-<style>${CARD_STYLE}</style>
-</head>
-<body>
-<div class="figure">${svg}</div>
-<h1>${escapeHtml(title)}</h1>
-<p>${escapeHtml(summary)}</p>
-</body>
-</html>
-`;
-  return {
-    id: `${suggestionCardId}-result`,
-    html,
-    record: {
-      kind: "computed",
-      agentProgram,
-      model,
-      date: "2026-12-08",
-      code,
-      inputFiles: [sources[0]!],
-      packageVersions,
-      followUpQuestion: `What follows from ${suggestionCardId}?`,
-    },
-  };
 }
