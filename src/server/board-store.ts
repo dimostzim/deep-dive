@@ -29,7 +29,9 @@ import {
   type TargetedRunReport,
 } from "../shared/api.ts";
 import { findSourcePage, isPdfFileName, parseHttpUrl, readCardRecordFields } from "../shared/card-record.ts";
+import { markUserEdit, MEMORY_FILE_KINDS, type MemoryFileKind } from "../shared/board-memory.ts";
 import { describeUninspectedHtml, findCardProblem, inspectCardHtml, type CardContext, type CardHtmlCheck } from "./card-checker.ts";
+import type { UserStatementCounts } from "./memory-check.ts";
 import { findSystemCommand } from "./platform.ts";
 import { buildSandboxedCommand, validateAnalysisPackages } from "./python-environment.ts";
 import { prepareUserCard } from "./user-card.ts";
@@ -41,6 +43,12 @@ export const SOURCES_FOLDER = "sources";
 export const CARDS_FOLDER = "cards";
 export const CARD_ORDER_FILE = "card-order.json";
 export const INTEREST_PROFILE_FILE = "interest-profile.md";
+/** The findings note: what the board has established. Only board runs and the user write it. */
+export const FINDINGS_FILE = "findings.md";
+/** The file of each kind of the board's memory. */
+export const MEMORY_FILES: Record<MemoryFileKind, string> = { "interest-profile": INTEREST_PROFILE_FILE, findings: FINDINGS_FILE };
+/** The action of the line of the log that records the user's edit of each file of the board's memory. */
+const MEMORY_EDIT_ACTIONS = { "interest-profile": "edit-interest-profile", findings: "edit-findings" } as const satisfies Record<MemoryFileKind, string>;
 export const INTERACTION_LOG_FILE = "interaction-log.jsonl";
 export const REMOVED_CARDS_FILE = "removed-cards.json";
 /** The ids of custom panels added directly by the user; written only by the server. */
@@ -59,7 +67,7 @@ export const END_OF_RUN_MESSAGE_FILE = "end-of-run-message.txt";
  * How many lines the log of interactions had, and which sources the board had, when the last run that
  * finished, neither stopped nor failed, took the board, as {"interactionLogLines": 12, "sources": ["paper.pdf"]};
  * the lines and sources after them are new to the next run. An interest profile update that finished after
- * that run adds "interestProfileLines".
+ * that run, or a rewrite of the interest profile that the app discarded, adds "interestProfileLines".
  */
 export const LAST_FINISHED_RUN_FILE = "last-finished-run.json";
 /**
@@ -136,7 +144,10 @@ export interface BoardAtRunStart {
   sources: string[];
   /** Specific targeted-run log lines that were still active when this run finished (replayed only if never settled). */
   unsettledTargetedLines?: number[];
-  /** How many lines of the log the interest profile has learned from, when an interest profile update after this run learned from more lines than `interactionLogLines`. */
+  /**
+   * How many lines of the log the interest profile has learned from, when it differs from `interactionLogLines`: more
+   * after an interest profile update, fewer when the app discarded the run's rewrite of the interest profile.
+   */
   interestProfileLines?: number;
 }
 
@@ -203,6 +214,12 @@ interface RemakeCardInteraction {
   action: "remake-card";
   cardId: string;
   feedback: string;
+}
+
+/** A line of the log of interactions recording that the user saved an edit of the interest profile or the findings note. */
+interface MemoryEditInteraction {
+  time: string;
+  action: (typeof MEMORY_EDIT_ACTIONS)[MemoryFileKind];
 }
 
 /** A line of the log of interactions recording that the user requested a web search for external papers and resources. */
@@ -570,21 +587,145 @@ export async function readLastFinishedRun(boardFolder: string, appDataFolder?: s
     interactionLogLines: lastRun.interactionLogLines as number,
     sources: lastRun.sources as string[],
     ...(unsettledTargetedLines !== undefined && unsettledTargetedLines.length > 0 ? { unsettledTargetedLines } : {}),
-    ...(Number.isInteger(interestProfileLines) && (interestProfileLines as number) > (lastRun.interactionLogLines as number)
+    ...(Number.isInteger(interestProfileLines) && (interestProfileLines as number) >= 0 && interestProfileLines !== lastRun.interactionLogLines
       ? { interestProfileLines: interestProfileLines as number }
       : {}),
   };
 }
 
 /**
+ * How many of the first `lines` lines of the log the last finished run took. A log shorter than it took was changed
+ * by hand, so every line of it counts as new.
+ */
+export function countLinesTakenByLastRun(lastFinishedRun: BoardAtRunStart | undefined, lines: number): number {
+  return lastFinishedRun === undefined || lastFinishedRun.interactionLogLines > lines ? 0 : lastFinishedRun.interactionLogLines;
+}
+
+/**
  * How many of the first `lines` lines of the log the interest profile has learned from: those the last finished run
- * took, or more when an interest profile update finished after it. A log shorter than they took was changed by hand,
- * so the interest profile learns from every line of it again.
+ * took, more when an interest profile update finished after it, or fewer when the app discarded the run's rewrite of
+ * the interest profile. A log shorter than they took was changed by hand, so the interest profile learns from every
+ * line of it again.
  */
 export function countInterestProfileLines(lastFinishedRun: BoardAtRunStart | undefined, lines: number): number {
   if (lastFinishedRun === undefined || lastFinishedRun.interactionLogLines > lines) return 0;
   const learnedLines = lastFinishedRun.interestProfileLines ?? lastFinishedRun.interactionLogLines;
   return learnedLines > lines ? 0 : learnedLines;
+}
+
+/**
+ * Counts the user's statements in the 0-based slice `[afterLine, upToLine)` of the log, all of them and those after
+ * the user's last edit of the file of the board's memory in that slice. A statement is a line in the user's own
+ * words: a prompt, remake feedback, a web search query, or the reason of a thumbs down or of a send to end.
+ */
+export async function countUserStatements(
+  boardFolder: string,
+  kind: MemoryFileKind,
+  afterLine: number,
+  upToLine: number,
+  appDataFolder?: string,
+): Promise<UserStatementCounts> {
+  const interactions = splitLogLines(await readInteractionLog(boardFolder, appDataFolder)).slice(afterLine, upToLine).map(parseJson);
+  const lastEdit = interactions.findLastIndex((interaction) => isJsonObject(interaction) && interaction.action === MEMORY_EDIT_ACTIONS[kind]);
+  return {
+    statements: interactions.filter(isUserStatement).length,
+    statementsAfterLastEdit: interactions.slice(lastEdit + 1).filter(isUserStatement).length,
+  };
+}
+
+function isUserStatement(interaction: unknown): boolean {
+  if (!isJsonObject(interaction)) return false;
+  const words =
+    interaction.action === "prompt"
+      ? interaction.text
+      : interaction.action === "remake-card"
+        ? interaction.feedback
+        : interaction.action === "web-search"
+          ? interaction.query
+          : interaction.action === "thumbs-down" || interaction.action === "send-to-end"
+            ? interaction.reason
+            : undefined;
+  return typeof words === "string" && words.trim() !== "";
+}
+
+/** The last rewrite of a file of the board's memory by a run that the app did not accept. */
+export interface RejectedRewrite {
+  /** Why, completing "The rewrite was not accepted: ". */
+  reason: string;
+  /** The rewrite learned from the lines of the log after the first `afterLine`. */
+  afterLine: number;
+  /** How many rewrites in a row that learned from the lines after `afterLine` were not accepted. */
+  rejectionsInARow: number;
+}
+
+/** App-private per file of the board's memory, until a run's rewrite of the file is accepted or the user saves it. */
+function rejectedRewriteFileName(kind: MemoryFileKind): string {
+  return `rejected-rewrite-${kind}.json`;
+}
+
+/** Reads the last rewrite of the file that the app did not accept; undefined when there is none since the last accepted one. */
+export async function readRejectedRewrite(boardFolder: string, kind: MemoryFileKind, appDataFolder?: string): Promise<RejectedRewrite | undefined> {
+  const text = await readAppStateText(boardFolder, rejectedRewriteFileName(kind), MAX_SMALL_METADATA_BYTES, appDataFolder);
+  const rejected = text === undefined ? undefined : parseJson(text);
+  const isRejectedRewrite =
+    isJsonObject(rejected) &&
+    typeof rejected.reason === "string" &&
+    Number.isInteger(rejected.afterLine) &&
+    Number.isInteger(rejected.rejectionsInARow);
+  return isRejectedRewrite ? (rejected as unknown as RejectedRewrite) : undefined;
+}
+
+/**
+ * Records a run's rewrite that the app did not accept, and returns the record. It counts as one more in a row when the
+ * last one not accepted learned from the same lines of the log, which happens when the learned position stayed back.
+ */
+export async function recordRejectedRewrite(
+  boardFolder: string,
+  kind: MemoryFileKind,
+  reason: string,
+  afterLine: number,
+  appDataFolder?: string,
+): Promise<RejectedRewrite> {
+  const earlier = await readRejectedRewrite(boardFolder, kind, appDataFolder);
+  const rejected = { reason, afterLine, rejectionsInARow: earlier?.afterLine === afterLine ? earlier.rejectionsInARow + 1 : 1 };
+  await writeRejectedRewriteText(boardFolder, kind, JSON.stringify(rejected, null, 2) + "\n", appDataFolder);
+  return rejected;
+}
+
+/** Why the app did not accept the last rewrite of each file of the board's memory, for the files that have one. */
+export async function readRejectedReasons(boardFolder: string, appDataFolder?: string): Promise<Partial<Record<MemoryFileKind, string>>> {
+  const reasons: Partial<Record<MemoryFileKind, string>> = {};
+  for (const kind of MEMORY_FILE_KINDS) {
+    const rejected = await readRejectedRewrite(boardFolder, kind, appDataFolder);
+    if (rejected !== undefined) reasons[kind] = rejected.reason;
+  }
+  return reasons;
+}
+
+/** Forgets the rewrite the app did not accept, once a run's rewrite is accepted or the user saves the file. */
+export async function clearRejectedRewrite(boardFolder: string, kind: MemoryFileKind, appDataFolder?: string): Promise<void> {
+  if ((await readRejectedRewrite(boardFolder, kind, appDataFolder)) === undefined) return;
+  await writeRejectedRewriteText(boardFolder, kind, "null\n", appDataFolder);
+}
+
+async function writeRejectedRewriteText(boardFolder: string, kind: MemoryFileKind, text: string, appDataFolder: string | undefined): Promise<void> {
+  if (appDataFolder === undefined) await writeConfinedFile(boardFolder, [], rejectedRewriteFileName(kind), text);
+  else await writeAppStatePrivateOnly(boardFolder, rejectedRewriteFileName(kind), text, appDataFolder);
+}
+
+/** Reads the interest profile or the findings note; undefined when it is missing or is not a regular file. */
+export async function readMemoryFile(boardFolder: string, kind: MemoryFileKind): Promise<string | undefined> {
+  return readConfinedTextFile(boardFolder, [MEMORY_FILES[kind]], MAX_CARD_RECORD_BYTES);
+}
+
+/** The ids of the cards whose card records are in the cards folder, on the board or removed, and of the removed cards. */
+export async function readKnownCardIds(boardFolder: string, appDataFolder?: string): Promise<Set<string>> {
+  const cardsFolder = await verifyConfinedPath(boardFolder, CARDS_FOLDER);
+  const recordNames = cardsFolder === undefined ? [] : await readdir(cardsFolder).catch(() => []);
+  return new Set([
+    ...recordNames.filter((name) => name.endsWith(CARD_RECORD_EXTENSION)).map((name) => name.slice(0, -CARD_RECORD_EXTENSION.length)),
+    ...(await readRemovedCards(boardFolder, appDataFolder)),
+  ]);
 }
 
 /** Records what the board held when the run that has just finished took it. */
@@ -1192,7 +1333,9 @@ export class BoardStore {
     const board = await readBoardFile(boardFolder);
     if (board === undefined) throw new BoardNotFound(`The ${BOARD_FILE} of board "${boardId}" cannot be read.`);
     // An agent program may delete the interest profile before it writes it again; until then it is empty.
-    const interestProfile = (await readConfinedTextFile(boardFolder, [INTEREST_PROFILE_FILE], MAX_CARD_RECORD_BYTES)) ?? "";
+    const interestProfile = (await readMemoryFile(boardFolder, "interest-profile")) ?? "";
+    const findings = (await readMemoryFile(boardFolder, "findings")) ?? "";
+    const rejectedRewrites = await readRejectedReasons(boardFolder, this.appDataFolder);
     const endOfRunMessage = (await readConfinedTextFile(boardFolder, [END_OF_RUN_MESSAGE_FILE], MAX_METADATA_BYTES))?.trimEnd() || null;
     const agentProgramChoice = await readAgentProgramChoice(boardFolder, this.defaultAgentProgramChoice, this.appDataFolder);
     const activeTargetedRemakeCardIds = new Set(
@@ -1221,6 +1364,8 @@ export class BoardStore {
       id: boardId,
       name: board.name,
       interestProfile,
+      findings,
+      ...(Object.keys(rejectedRewrites).length === 0 ? {} : { rejectedRewrites }),
       agentProgramChoice,
       run,
       targetedRuns,
@@ -1591,12 +1736,19 @@ export class BoardStore {
     return result;
   }
 
-  /** Replaces the interest profile with the user's edit, after the actions sent before it. */
-  async writeInterestProfile(boardId: string, text: string): Promise<void> {
+  /**
+   * Replaces the interest profile or the findings note with the user's edit, after the actions sent before it. The
+   * lines the user added or changed are marked stated, and the edit is recorded in the log of interactions.
+   */
+  async writeMemoryFile(boardId: string, kind: MemoryFileKind, text: string): Promise<void> {
     await this.boardFolder(boardId);
     return this.recordInOrder(async () => {
       const boardFolder = await this.boardFolder(boardId);
-      await writeConfinedFile(boardFolder, [], INTEREST_PROFILE_FILE, text);
+      const previousText = (await readMemoryFile(boardFolder, kind)) ?? "";
+      if (text === previousText) return;
+      await writeConfinedFile(boardFolder, [], MEMORY_FILES[kind], markUserEdit(kind, previousText, text));
+      await appendInteractionAndState(boardFolder, { time: new Date().toISOString(), action: MEMORY_EDIT_ACTIONS[kind] }, this.appDataFolder);
+      await clearRejectedRewrite(boardFolder, kind, this.appDataFolder);
     });
   }
 
@@ -2645,8 +2797,8 @@ async function readCardFileCheck(boardFolder: string, cardId: string, checkUserC
 }
 
 /**
- * Returns the stamps of the card order, the interest profile, the file of cards to bring back, every
- * file in the cards folder and every file in the jobs folder, as one text.
+ * Returns the stamps of the card order, the interest profile, the findings note, the file of cards to bring back,
+ * every file in the cards folder and every file in the jobs folder, as one text.
  */
 async function readRunFilesState(boardFolder: string): Promise<string> {
   const cardsFolder = await verifyConfinedPath(boardFolder, CARDS_FOLDER);
@@ -2656,6 +2808,7 @@ async function readRunFilesState(boardFolder: string): Promise<string> {
   const filePaths = [
     path.join(boardFolder, CARD_ORDER_FILE),
     path.join(boardFolder, INTEREST_PROFILE_FILE),
+    path.join(boardFolder, FINDINGS_FILE),
     path.join(boardFolder, CARDS_TO_BRING_BACK_FILE),
     ...(cardsFolder === undefined ? [] : cardFileNames.map((name) => path.join(cardsFolder, name))),
     ...(jobsFolder === undefined ? [] : specFileNames.map((name) => path.join(jobsFolder, name))),
@@ -3407,7 +3560,8 @@ function applyInteractionToDerivedState(
     | WebSearchInteraction
     | PromptInteraction
     | AnalysisFinishedInteraction
-    | SpecInteraction,
+    | SpecInteraction
+    | MemoryEditInteraction,
 ): InteractionDerivedState {
   let pinnedCardIds = [...current.pinnedCardIds];
   const thumbsUpSet = new Set(current.thumbsUpCardIds);
@@ -3456,7 +3610,8 @@ async function appendInteractionAndState(
     | WebSearchInteraction
     | PromptInteraction
     | AnalysisFinishedInteraction
-    | SpecInteraction,
+    | SpecInteraction
+    | MemoryEditInteraction,
   appDataFolder?: string,
 ): Promise<number> {
   const derived = await readInteractionDerivedState(boardFolder, appDataFolder);

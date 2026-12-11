@@ -27,6 +27,7 @@ import type {
   ThumbsDownRequest,
   WebSearchRequest,
 } from "../shared/api.ts";
+import type { MemoryFileKind } from "../shared/board-memory.ts";
 
 const API_TOKEN_HEADER = "X-Deep-Dive-Token";
 const ADDED_SOURCES_HEADER = "X-Deep-Dive-Added-Sources";
@@ -224,8 +225,8 @@ export const dismissSpec = (boardId: string, specId: string) =>
   requestJson<BoardReport>(`${specPath(boardId, specId)}/dismiss`, { method: "POST" });
 export const sendPrompt = (boardId: string, prompt: PromptRequest) =>
   requestJson<BoardReport>(`${boardPath(boardId)}/prompts`, { method: "POST", body: JSON.stringify(prompt) });
-export const writeInterestProfile = (boardId: string, text: string) =>
-  requestJson<BoardReport>(`${boardPath(boardId)}/interest-profile`, { method: "PUT", body: JSON.stringify({ text }) });
+export const writeMemoryFile = (boardId: string, kind: MemoryFileKind, text: string) =>
+  requestJson<BoardReport>(`${boardPath(boardId)}/${kind}`, { method: "PUT", body: JSON.stringify({ text }) });
 export const writeAgentProgramChoice = (boardId: string, choice: AgentProgramChoice) =>
   requestJson<BoardReport>(`${boardPath(boardId)}/agent-program-choice`, { method: "PUT", body: JSON.stringify(choice) });
 export const readAppUpdate = () => requestJson<AppUpdateReport>("/api/app-update");

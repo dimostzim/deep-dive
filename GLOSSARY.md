@@ -17,11 +17,19 @@ A set of cards.
 _Avoid_: View, dashboard, feed
 
 **Interest profile**:
-A statement of what the user cares about on one board, kept by the tool and editable by the user.
+A short statement of where the research on one board should go and what the user is looking to find, kept by the tool and editable by the user. It never holds results.
 _Avoid_: Memory, preferences, user model
 
+**Findings note**:
+A short statement of what one board has established, each finding naming the cards behind it, kept by the tool and editable by the user.
+_Avoid_: Summary, results, memory
+
+**Finding**:
+One line of the findings note: a result, a negative result or a dead end.
+_Avoid_: Insight, conclusion
+
 **Run**:
-One pass in which the tool updates the interest profile, the card order and the cards of a board.
+One pass in which the tool updates the interest profile, the findings note, the card order and the cards of a board.
 _Avoid_: Refresh, update, pass, iteration
 
 **Card record**:
@@ -52,7 +60,7 @@ _Avoid_: Analysis card, result card
 
 **Insight card**:
 A card stating what the model concludes from connecting sources or cards, including that no connection exists.
-_Avoid_: Association, finding, link card
+_Avoid_: Association, link card
 
 **Direction card**:
 A text card stating the general direction that follows from several results together, citing the cards it rests on.

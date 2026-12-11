@@ -23,6 +23,7 @@ import { readCardRecordFields, type CardRecordFields } from "../shared/card-reco
 import {
   BOARD_FILE,
   CARDS_FOLDER,
+  FINDINGS_FILE,
   INTEREST_PROFILE_FILE,
   isValidCardId,
   SOURCES_FOLDER,
@@ -373,6 +374,7 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
   const realDest = verifiedDest.realDest;
   const boardMetadata = await readConfinedBoardMetadata(boardFolder, boardReport.name);
   const interestProfile = await readConfinedOptionalText(boardFolder, INTEREST_PROFILE_FILE);
+  const findings = await readConfinedOptionalText(boardFolder, FINDINGS_FILE);
   const sourceIndex = await indexConfinedSources(boardFolder);
 
   const preparedCards: PreparedPinnedCard[] = [];
@@ -413,6 +415,7 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
         boardName: boardMetadata.name,
         notes,
         interestProfile,
+        findings,
         pinnedCards: briefs,
       });
       try {

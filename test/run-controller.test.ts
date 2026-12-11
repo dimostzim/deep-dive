@@ -7,11 +7,11 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { AgentModel, AgentRun, RunRequest } from "../src/agent-programs/agent-program.ts";
-import { FAKE_AGENT_PROGRAM_NAME, FakeAgentProgram } from "../src/agent-programs/fake-agent-program.ts";
+import { FAKE_AGENT_PROGRAM_NAME, FakeAgentProgram, type FakeCard } from "../src/agent-programs/fake-agent-program.ts";
 import { AnalysisController } from "../src/server/analysis-controller.ts";
-import { BoardStore, readLastFinishedRun } from "../src/server/board-store.ts";
+import { BoardStore, END_OF_RUN_MESSAGE_FILE, readLastFinishedRun } from "../src/server/board-store.ts";
 import { BoardPythonManager, pinUvDownload } from "../src/server/python-environment.ts";
-import { BOARD_CHANGED, BoardBeingDeleted, RunController, TargetedRunAlreadyGoing } from "../src/server/run-controller.ts";
+import { BOARD_CHANGED, BoardBeingDeleted, RunAlreadyGoing, RunController, TargetedRunAlreadyGoing } from "../src/server/run-controller.ts";
 import {
   createExportReportInstruction,
   createInterestProfileUpdateInstruction,
@@ -107,6 +107,11 @@ async function waitUntil(condition: () => boolean): Promise<void> {
     assert.ok(Date.now() < deadline, "the awaited condition did not hold within ten seconds");
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
+}
+
+/** The interest profile the fake agent program writes with these stated open questions. */
+function makeFakeInterestProfile(...openQuestions: string[]): string {
+  return `## Goal\n- Find what the sources show about the questions below.\n\n## Open questions\n${openQuestions.map((question) => `- [stated] ${question}\n`).join("")}\n## Out of scope\n\n## How to show results\n`;
 }
 
 async function makeBoardFolder(): Promise<string> {
@@ -283,7 +288,7 @@ test("a board run acts only on the new lines no targeted run handled, and the in
     boardInstruction,
     /lines 2 to 4 are new\. Do not act on lines 2, 4 again: handled or being handled by a targeted run \(see targeted-outcomes\.json\)\. The interest profile learns from line 4 of the log, including the lines that targeted runs handled\./,
   );
-  assert.match(boardInstruction, /rewrite it from its current text and the lines of the log that the interest profile learns from, named above, only/);
+  assert.match(boardInstruction, /rewritten from its current text and the lines of the log that the interest profile learns from, named above, in this form:/);
   // A log shorter than the interest profile learned from was changed by hand, so the interest profile learns from every line again.
   const changedLogInstruction = createRunInstruction(
     "Codex",
@@ -298,7 +303,36 @@ test("a board run acts only on the new lines no targeted run handled, and the in
   const updateInstruction = createInterestProfileUpdateInstruction(1, 3);
   assert.match(updateInstruction, /^You are updating the interest profile of one board/);
   assert.match(updateInstruction, /^The interest profile learns from lines 2 to 3 of the log, including the lines that targeted runs handled\. /m);
-  assert.match(updateInstruction, /in at most about ten lines\. It does not record what the user did and holds no answers/);
+  assert.match(updateInstruction, /^## Goal\n- <one sentence/m);
+  assert.match(updateInstruction, /Goal holds 1 line; Goal, Open questions and Out of scope hold at most 10 lines together, How to show results at most 3/);
+  assert.match(updateInstruction, /It does not describe the user, record what the user did, or hold results; results go to the findings note, findings\.md\./);
+  assert.match(updateInstruction, /Keep every \[stated\] line word for word in its section, unless a statement of the user in those lines of the log, made after the user's last edit of the file, replaces or withdraws it\./);
+  assert.match(updateInstruction, /^- "pin": an inferred line that this direction matters\. "thumbs-up": the same, weaker\./m);
+  assert.match(updateInstruction, /^- Leave an open question that a result answered in place: the next board run moves it into the findings note\.$/m);
+  assert.doesNotMatch(updateInstruction, /^## Established/m);
+  assert.match(updateInstruction, /Each statement makes at most 3 new \[stated\] lines and changes or drops at most 2\./);
+  assert.match(
+    updateInstruction,
+    /^- A spec: "dismiss-spec" is an inferred lack of interest in that analysis; "edit-spec" is at most an inferred line, since the spec says what the user wants from that one analysis, not where the board should go\.$/m,
+  );
+  assert.doesNotMatch(updateInstruction, /The app did not accept/);
+  assert.match(boardInstruction, /^- Direction card: the general direction that follows from the findings in the findings note \(findings\.md\)/m);
+  // Only a board run writes the findings note, and every run reads it instead of rereading every card.
+  assert.match(boardInstruction, /^- findings\.md, if it exists: the findings note, what this board has established, each finding naming the cards behind it\. Read it for what is known instead of rereading every card\.$/m);
+  assert.match(boardInstruction, /^- findings\.md: the findings note, rewritten \(never only appended to\) from its current text and the cards, in this form:\n## Established\n- <a result in one sentence> \(cards: <card id>, <card id>\)$/m);
+  assert.match(boardInstruction, /At most 30 lines, each one sentence of at most 200 characters before its cards: short and insightful, no filler/);
+  assert.match(boardInstruction, /^- "pin": the finding behind the card stays, also when the note is full\./m);
+  assert.match(boardInstruction, /^- "thumbs-down" with a "reason" that says it is wrong: put \[disputed\] after the dash of the finding\./m);
+  assert.match(boardInstruction, /^- An open question that a result answers leaves the interest profile and enters the findings note\.$/m);
+  assert.match(boardInstruction, /^- "edit-interest-profile" and "edit-findings": the user edited interest-profile\.md or findings\.md/m);
+  const promptInstruction = createTargetedRunInstruction("Codex", "gpt-6.2-sol", new Date(2026, 11, 10), "run-logs/run.jsonl", {
+    kind: "prompt",
+    runId: "tr-abc123",
+    promptText: "compare the strains",
+    outputManifestPath: "work/targeted-runs/tr-abc123/output-cards.json",
+  });
+  assert.match(promptInstruction, /NEVER modify card-order\.json, interest-profile\.md, findings\.md,/);
+  assert.match(promptInstruction, /^- findings\.md, if it exists: the findings note/m);
 });
 
 test("an interest profile update after a finished prompt waits for the board run that is going, and a board run that starts stops it first", async () => {
@@ -340,7 +374,7 @@ test("an interest profile update after a finished prompt waits for the board run
       "interest profile update started",
       "interest profile update ended",
     ]);
-    assert.equal(await readFile(path.join(boardFolder, "interest-profile.md"), "utf8"), "compare the strains\n");
+    assert.equal(await readFile(path.join(boardFolder, "interest-profile.md"), "utf8"), makeFakeInterestProfile("compare the strains"));
     assert.equal((await readLastFinishedRun(boardFolder, dataFolder))?.interestProfileLines, 1);
 
     // A board run that starts during an interest profile update stops it before its agent program starts, and learns from its lines.
@@ -358,7 +392,7 @@ test("an interest profile update after a finished prompt waits for the board run
       "board run started",
       "board run ended",
     ]);
-    assert.equal(await readFile(path.join(boardFolder, "interest-profile.md"), "utf8"), "compare the strains\nwhy is strain C slow\n");
+    assert.equal(await readFile(path.join(boardFolder, "interest-profile.md"), "utf8"), makeFakeInterestProfile("compare the strains", "why is strain C slow"));
     assert.deepEqual(await readLastFinishedRun(boardFolder, dataFolder), { interactionLogLines: 2, sources: ["input.csv"] });
   } finally {
     agentProgram.letGo();
@@ -443,7 +477,7 @@ for (const promptDuringUpdate of [false, true]) {
         await sendPrompt("why is strain C slow");
         await waitUntil(() => runs.readTargetedRunReports(boardId).every((report) => report.kind === "interest-profile"));
       }
-      await runs.saveInterestProfile(boardId, "growth on glucose\n");
+      await runs.saveMemoryFile(boardId, "interest-profile", "growth on glucose\n");
       assert.equal(readUpdateCount(), 1);
       assert.deepEqual(runs.readTargetedRunReports(boardId), []);
       assert.equal(await readFile(path.join(boardFolder, "interest-profile.md"), "utf8"), "growth on glucose\n");
@@ -452,8 +486,9 @@ for (const promptDuringUpdate of [false, true]) {
       agentProgram.letGo();
       await runs.startRun(boardId, boardFolder);
       await waitUntil(isIdle);
-      const learned = promptDuringUpdate ? "compare the strains\nwhy is strain C slow\n" : "compare the strains\n";
-      assert.equal(await readFile(path.join(boardFolder, "interest-profile.md"), "utf8"), `growth on glucose\n${learned}`);
+      const learned = promptDuringUpdate ? ["compare the strains", "why is strain C slow"] : ["compare the strains"];
+      // The prompts came before the user's edit, so they add stated lines to it.
+      assert.equal(await readFile(path.join(boardFolder, "interest-profile.md"), "utf8"), makeFakeInterestProfile("growth on glucose", ...learned));
       assert.equal(readUpdateCount(), 1);
     } finally {
       agentProgram.letGo();
@@ -493,7 +528,7 @@ test("two prompts that finish together start exactly one interest profile update
     agentProgram.letGo();
     await waitUntil(() => isIdle() && agentProgram.events.includes("interest profile update ended"));
     assert.equal(readUpdateCount(), 1);
-    assert.equal(await readFile(path.join(boardFolder, "interest-profile.md"), "utf8"), "compare the strains\nwhy is strain C slow\n");
+    assert.equal(await readFile(path.join(boardFolder, "interest-profile.md"), "utf8"), makeFakeInterestProfile("compare the strains", "why is strain C slow"));
   } finally {
     agentProgram.letGo();
     await runs.stopRuns();
@@ -530,7 +565,7 @@ test("run instructions define the direction card, allow insight cards a few sent
   assert.match(remakeInstruction, /- direction: "restsOn" \(list of at least two existing card ids\)/);
   assert.match(remakeInstruction, shortTextRule);
 
-  const exportInstruction = createExportReportInstruction({ reportTitle: "Report", boardName: "Board", notes: "", interestProfile: "", pinnedCards: [] });
+  const exportInstruction = createExportReportInstruction({ reportTitle: "Report", boardName: "Board", notes: "", interestProfile: "", findings: "", pinnedCards: [] });
   assert.match(exportInstruction, shortTextRule);
 });
 
@@ -667,5 +702,156 @@ test("RunController.stopRuns awaits active runs before closing all provider warm
   } finally {
     releaseClose();
     await rm(boardFolder, { recursive: true, force: true });
+  }
+});
+
+/** A fake agent program whose board runs and interest profile updates end by writing the interest profile or the findings note as the test says. */
+class MemoryWritingAgentProgram extends FakeAgentProgram {
+  profile: string | undefined;
+  findings: string | undefined;
+  /** The instructions of its board runs and interest profile updates, oldest first. */
+  readonly instructions: string[] = [];
+
+  override startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
+    const run = super.startRun(request, reportProgress);
+    if (request.instruction.startsWith(TARGETED_RUN_INSTRUCTION_HEADER)) return run;
+    this.instructions.push(request.instruction);
+    const done = run.done.then(async () => {
+      if (this.profile !== undefined) await writeFile(path.join(request.boardFolder, "interest-profile.md"), this.profile);
+      if (this.findings !== undefined) await writeFile(path.join(request.boardFolder, "findings.md"), this.findings);
+    });
+    return { done, stop: run.stop };
+  }
+}
+
+async function startMemoryBoard(cards: FakeCard[] = [], pause?: () => Promise<void>) {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-board-memory-"));
+  const boardsFolder = path.join(root, "boards");
+  const dataFolder = path.join(root, "data");
+  await Promise.all([mkdir(boardsFolder, { recursive: true }), mkdir(dataFolder, { recursive: true })]);
+  const store = new BoardStore(boardsFolder, DEFAULT_CHOICE, dataFolder);
+  const agentProgram = new MemoryWritingAgentProgram(cards, pause);
+  const runs = new RunController(store, [agentProgram], 5, { uvFolders: UV_FOLDERS, dataFolder, uvDownload: pinUvDownload() });
+  const sourceCsv = path.join(root, "input.csv");
+  await writeFile(sourceCsv, "x,y\n1,2\n");
+  const { id: boardId } = await store.createBoard({ name: "Board memory", sourcePaths: [sourceCsv], interestLine: "growth on glucose" });
+  const boardFolder = await store.boardFolder(boardId);
+  const runToEnd = async () => {
+    await runs.startRun(boardId, boardFolder);
+    await waitUntil(() => !runs.hasAnyActiveRun(boardId));
+  };
+  const readBoardFile = (name: string) => readFile(path.join(boardFolder, name), "utf8").catch(() => undefined);
+  const cleanUp = async () => {
+    await runs.stopRuns();
+    await rm(root, { recursive: true, force: true });
+  };
+  return { dataFolder, store, runs, agentProgram, boardId, boardFolder, runToEnd, readBoardFile, cleanUp };
+}
+
+const INSIGHT_CARD: FakeCard = {
+  id: "slow-strain",
+  html: '<!doctype html><html><head><meta name="card-width" content="1"></head><body><div class="figure"><svg width="80" height="40"></svg></div><h1>Strain C grows slowest</h1><p>It doubles in 3 h.</p></body></html>',
+  record: { kind: "insight", agentProgram: "", model: "", date: "2026-12-11", restsOn: ["slow-strain"], reasoning: "From the table.", followUpQuestion: "Why?" },
+};
+
+test("the fake agent program writes the interest profile and the findings note in their sections, and the app accepts them", async () => {
+  const { store, boardId, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([INSIGHT_CARD]);
+  try {
+    await runToEnd();
+    await store.recordPrompt(boardId, "compare the strains", undefined);
+    await store.recordThumbsDown(boardId, "slow-strain", "no mouse data");
+    await runToEnd();
+    assert.equal(
+      await readBoardFile("interest-profile.md"),
+      "## Goal\n- Find what the sources show about the questions below.\n\n## Open questions\n- [stated] growth on glucose\n- [stated] compare the strains\n\n## Out of scope\n- [stated] no mouse data\n\n## How to show results\n",
+    );
+    assert.equal(await readBoardFile("findings.md"), "## Established\n- Strain C grows slowest holds. (cards: slow-strain)\n\n## Negative results\n\n## Dead ends\n");
+    assert.equal(await readBoardFile(END_OF_RUN_MESSAGE_FILE), undefined);
+  } finally {
+    await cleanUp();
+  }
+});
+
+test("a board run's rewrites that break the rules are not accepted: the files are back, the reason is kept for the drawer and the next run, and the interest profile learns from the same lines once more", async () => {
+  const { dataFolder, store, runs, agentProgram, boardId, boardFolder, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([INSIGHT_CARD]);
+  try {
+    await runToEnd();
+    const profile = await readBoardFile("interest-profile.md");
+    const findings = await readBoardFile("findings.md");
+    await store.recordCardAction(boardId, "slow-strain", "pin");
+    agentProgram.profile = "## Goal\n- Find what the sources show about the questions below.\n\n## Open questions\n- [stated] growth on galactose\n";
+    agentProgram.findings = findings!.replace("## Negative results", "- Strain B lags. (cards: no-such-card)\n\n## Negative results");
+    await runToEnd();
+    assert.equal(await readBoardFile("interest-profile.md"), profile);
+    assert.equal(await readBoardFile("findings.md"), findings);
+    // The reasons stay off the board's end-of-run message; the board report carries them for the drawer.
+    assert.equal(await readBoardFile(END_OF_RUN_MESSAGE_FILE), undefined);
+    const profileReason = `1 stated line changed or dropped, such as "growth on glucose"; the user made 0 newer statements.`;
+    const findingsReason = `"Strain B lags. (cards: no-such-card)" names "no-such-card", which is neither on the board nor a removed card.`;
+    assert.deepEqual((await store.readBoard(boardId, null)).rejectedRewrites, { "interest-profile": profileReason, findings: findingsReason });
+    // The pin is line 1 of the log: the next run takes the log from line 2, but the interest profile learns from line 1 again.
+    assert.deepEqual(await readLastFinishedRun(boardFolder, dataFolder), { interactionLogLines: 1, sources: ["input.csv"], interestProfileLines: 0 });
+
+    // The next run is told why; a second rewrite in a row over the same lines that is not accepted moves the interest profile on.
+    await runToEnd();
+    const instruction = agentProgram.instructions.at(-1)!;
+    assert.ok(instruction.includes(`The app did not accept the last rewrite of interest-profile.md: ${profileReason}`));
+    assert.ok(instruction.includes(`The app did not accept the last rewrite of findings.md: ${findingsReason}`));
+    assert.deepEqual(await readLastFinishedRun(boardFolder, dataFolder), { interactionLogLines: 1, sources: ["input.csv"] });
+    assert.equal((await store.readBoard(boardId, null)).rejectedRewrites?.["interest-profile"], profileReason);
+
+    // A user save of the file, or an accepted rewrite, ends the notice.
+    await runs.saveMemoryFile(boardId, "interest-profile", `${profile}growth on galactose\n`);
+    assert.deepEqual(Object.keys((await store.readBoard(boardId, null)).rejectedRewrites ?? {}), ["findings"]);
+    agentProgram.profile = undefined;
+    agentProgram.findings = undefined;
+    agentProgram.cards = [{ ...INSIGHT_CARD, id: "fast-strain" }];
+    await runToEnd();
+    assert.equal((await store.readBoard(boardId, null)).rejectedRewrites, undefined);
+  } finally {
+    await cleanUp();
+  }
+});
+
+test("an interest profile update whose rewrite breaks the rules is not accepted and learns the same lines once more, then moves on", async () => {
+  const { dataFolder, store, runs, agentProgram, boardId, boardFolder, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard();
+  try {
+    await runToEnd();
+    const profile = await readBoardFile("interest-profile.md");
+    agentProgram.profile = "focus on strain C\n";
+    const sendPrompt = async (text: string) => {
+      const { lineNumber } = await store.recordPrompt(boardId, text, undefined);
+      await runs.startTargetedRun(boardId, boardFolder, { kind: "prompt", label: text, promptText: text, logLineNumber: lineNumber });
+      await waitUntil(() => !runs.hasAnyActiveRun(boardId));
+    };
+    await sendPrompt("focus on strain C");
+    assert.equal(await readBoardFile("interest-profile.md"), profile);
+    assert.equal(await readBoardFile(END_OF_RUN_MESSAGE_FILE), undefined);
+    assert.equal((await store.readBoard(boardId, null)).rejectedRewrites?.["interest-profile"], `"focus on strain C" is outside the sections.`);
+    assert.equal((await readLastFinishedRun(boardFolder, dataFolder))?.interestProfileLines, undefined);
+    await sendPrompt("why is strain C slow");
+    assert.match(agentProgram.instructions.at(-1)!, /^The app did not accept the last rewrite of interest-profile\.md: "focus on strain C" is outside the sections\.$/m);
+    assert.equal(await readBoardFile("interest-profile.md"), profile);
+    assert.equal((await readLastFinishedRun(boardFolder, dataFolder))?.interestProfileLines, 2);
+  } finally {
+    await cleanUp();
+  }
+});
+
+test("the findings note can be saved only while no board run is going; the user's lines become stated and the edit is logged", async () => {
+  let letGo = () => {};
+  const held = new Promise<void>((resolve) => (letGo = resolve));
+  const { runs, boardId, boardFolder, readBoardFile, cleanUp } = await startMemoryBoard([INSIGHT_CARD], () => held);
+  try {
+    await runs.startRun(boardId, boardFolder);
+    await assert.rejects(runs.saveMemoryFile(boardId, "findings", "## Established\n- Strain C is slow.\n"), RunAlreadyGoing);
+    letGo();
+    await waitUntil(() => !runs.hasAnyActiveRun(boardId));
+    await runs.saveMemoryFile(boardId, "findings", "## Established\n- Strain C is slow.\n");
+    assert.equal(await readBoardFile("findings.md"), "## Established\n- [stated] Strain C is slow.\n");
+    const lastLine = (await readBoardFile("interaction-log.jsonl"))!.trimEnd().split("\n").at(-1)!;
+    assert.equal(JSON.parse(lastLine).action, "edit-findings");
+  } finally {
+    await cleanUp();
   }
 });

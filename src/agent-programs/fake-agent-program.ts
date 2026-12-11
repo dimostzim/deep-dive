@@ -9,6 +9,7 @@ import {
   CARDS_FOLDER,
   CARDS_TO_BRING_BACK_FILE,
   countInterestProfileLines,
+  FINDINGS_FILE,
   INTEREST_PROFILE_FILE,
   isValidCardId,
   JOBS_WORK_FOLDER,
@@ -29,6 +30,7 @@ import {
   type FailedAnalysis,
   type UnreadSource,
 } from "../server/board-store.ts";
+import { formatMemoryFile, MAX_FINDINGS_LINES, parseMemoryFile, type MemoryLine } from "../shared/board-memory.ts";
 import { buildStyledSvg, CARD_STYLE, WONG_PALETTE } from "../server/figure-style.ts";
 import { SPEC_FILE_EXTENSION } from "../server/job-store.ts";
 import { countPdfPages } from "../server/pdf-tools.ts";
@@ -112,14 +114,15 @@ export class FakeAgentProgram implements AgentProgram {
   }
 
   /**
-   * Rewrites the interest profile by adding each prompt in the lines of the log of interactions that the interest
-   * profile learns from, when it is not yet a line of it, a prompt about a card as "<prompt> (about card <card id>)";
-   * an interest profile update ends there. A board run then reports the unread sources, writes
-   * every card file and card record, pausing after each, asks to bring back the removed cards it is to
-   * bring back and pauses, reports the failed analyses in the run's log, then writes the card order. A card
-   * record names this agent program and the model of the run, as the run instruction asks. A pinned direction
-   * card is left as it is, and the run writes its direction card beside it under a new card id. A stop ends the
-   * run at once, also during a pause.
+   * Rewrites the interest profile by adding, as a stated line of Open questions, each prompt in the lines of the log
+   * of interactions that the interest profile learns from when it is not yet a line of it, a prompt about a card as
+   * "<prompt> (about card <card id>)", and each thumbs-down reason as a stated line of Out of scope; an interest
+   * profile update ends there. A board run then reports the unread sources, writes every card file and card record,
+   * pausing after each, asks to bring back the removed cards it is to bring back and pauses, reports the failed
+   * analyses in the run's log, writes the card order, and adds a finding to the findings note for each computed or
+   * insight card it wrote. A card record names this agent program and the model of the run, as the run instruction
+   * asks. A pinned direction card is left as it is, and the run writes its direction card beside it under a new
+   * card id. A stop ends the run at once, also during a pause.
    */
   startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
     const { cards, unreadSources, cardsBroughtBack, failedAnalyses, analysisCards, remakeCards, webSearchCards, promptCards, sourceIngestCards, specs } = this;
@@ -432,6 +435,8 @@ export class FakeAgentProgram implements AgentProgram {
       const finalOrder = [...preservedUserCardIds, ...preservedTargetedIds, ...order];
       reportProgress("Writing the card order");
       await writeFile(path.join(request.boardFolder, CARD_ORDER_FILE), JSON.stringify(finalOrder, null, 2) + "\n");
+      const resultCards = cardsToWrite.filter((card) => card.record?.kind === "computed" || card.record?.kind === "insight");
+      await addFindings(request.boardFolder, resultCards, reportProgress);
     })();
     return {
       done,
@@ -1125,14 +1130,52 @@ async function rewriteInterestProfile(
     if (error.code === "ENOENT") return "";
     throw error;
   });
-  const lines = new Set(profile.split("\n"));
-  const promptLines = (await readPrompts(boardFolder, learnedLines, upToLine)).map(({ text, cardId }) => (cardId === undefined ? text : `${text} (about card ${cardId})`));
-  const thumbsDownLines = (await readThumbsDownReasons(boardFolder, learnedLines, upToLine)).map(({ reason }) => `Leave out: ${reason}`);
-  const newLines = [...new Set([...promptLines, ...thumbsDownLines])].filter((line) => !lines.has(line));
+  // The lines of an old free-text interest profile become stated open questions.
+  const lines = parseMemoryFile("interest-profile", profile).lines.map((line) => (line.section === undefined ? { ...line, section: "Open questions" } : line));
+  const texts = new Set(lines.map((line) => line.text));
+  const promptLines = (await readPrompts(boardFolder, learnedLines, upToLine)).map(({ text, cardId }) =>
+    makeStatedLine("Open questions", cardId === undefined ? text : `${text} (about card ${cardId})`),
+  );
+  const thumbsDownLines = (await readThumbsDownReasons(boardFolder, learnedLines, upToLine)).map(({ reason }) => makeStatedLine("Out of scope", reason));
+  const newLines: MemoryLine[] = [];
+  for (const line of [...promptLines, ...thumbsDownLines]) {
+    if (texts.has(line.text)) continue;
+    texts.add(line.text);
+    newLines.push(line);
+  }
   if (newLines.length === 0) return;
   reportProgress("Rewriting the interest profile");
-  const lineBreak = profile === "" || profile.endsWith("\n") ? "" : "\n";
-  await writeFile(profilePath, profile + lineBreak + newLines.map((line) => line + "\n").join(""));
+  const goal: MemoryLine[] = lines.some((line) => line.section === "Goal")
+    ? []
+    : [{ ...makeStatedLine("Goal", "Find what the sources show about the questions below."), isStated: false }];
+  await writeFile(profilePath, formatMemoryFile("interest-profile", [...goal, ...lines, ...newLines]));
+}
+
+/** Adds a finding to the findings note for each card that no finding names yet, while the note has room. */
+async function addFindings(boardFolder: string, cards: readonly FakeCard[], reportProgress: (message: string) => void): Promise<void> {
+  const findingsPath = path.join(boardFolder, FINDINGS_FILE);
+  const findings = await readFile(findingsPath, "utf8").catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return "";
+    throw error;
+  });
+  // The lines of a free-text findings note stay, as stated findings.
+  const lines = parseMemoryFile("findings", findings).lines.map((line) => (line.section === undefined ? { ...line, section: "Established" } : line));
+  const namedCardIds = new Set(lines.flatMap((line) => line.cardIds));
+  const newLines = cards
+    .filter((card) => !namedCardIds.has(card.id))
+    .map((card) => {
+      const title = /<h1[^>]*>([^<]*)<\/h1>/i.exec(card.html)?.[1]?.trim() || card.id;
+      const textWithoutCards = `${title} holds.`;
+      return { section: "Established", text: `${textWithoutCards} (cards: ${card.id})`, textWithoutCards, cardIds: [card.id], isStated: false, isDisputed: false };
+    })
+    .slice(0, Math.max(0, MAX_FINDINGS_LINES - lines.length));
+  if (newLines.length === 0) return;
+  reportProgress("Rewriting the findings note");
+  await writeFile(findingsPath, formatMemoryFile("findings", [...lines, ...newLines]));
+}
+
+function makeStatedLine(section: string, text: string): MemoryLine {
+  return { section, text, textWithoutCards: text, cardIds: [], isStated: true, isDisputed: false };
 }
 
 /** Synthesizes valid remade (or split) card(s) from an existing card on disk when no fixed `remakeCards` override was configured. */

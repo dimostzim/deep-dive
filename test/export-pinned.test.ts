@@ -1720,6 +1720,7 @@ assert not page_errors, f"Page errors: {page_errors}"
       boardName: "Strain A Study",
       notes: "Focus on replicate consistency.",
       interestProfile: "Compare growth rates across strains.",
+      findings: "",
       pinnedCards: [
         {
           id: "computed-a",
@@ -1735,6 +1736,7 @@ assert not page_errors, f"Page errors: {page_errors}"
     });
 
     const boardFolder = path.join(boardsFolder, boardId);
+    await writeFile(path.join(boardFolder, "findings.md"), "## Established\n- Strain A grows fastest. (cards: computed-a)\n");
     await pinCard(server, boardId, "computed-a");
     const boardBefore = (await (await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}`)).json()) as BoardReport;
 
@@ -1763,6 +1765,8 @@ assert not page_errors, f"Page errors: {page_errors}"
       assert.match(instruction, /never fabricate references/i);
       assert.match(instruction, /never invent numbers/i);
       assert.doesNotMatch(instruction, personalOrProviderLeakPattern);
+      assert.match(instruction, /use only its findings that name a pinned card/);
     }
+    assert.match(capturedInstruction, /"findings": "## Established\\n- Strain A grows fastest\. \(cards: computed-a\)"/);
   });
 });

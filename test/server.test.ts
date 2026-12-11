@@ -468,6 +468,11 @@ class App {
     return this.request(`/api/boards/${encodeURIComponent(boardId)}/interest-profile`, { method: "PUT", body: JSON.stringify({ text }) });
   }
 
+  /** Saves the user's edit of the findings note. */
+  writeFindings(boardId: string, text: unknown): Promise<Response> {
+    return this.request(`/api/boards/${encodeURIComponent(boardId)}/findings`, { method: "PUT", body: JSON.stringify({ text }) });
+  }
+
   readInterestProfile(boardId: string): Promise<string> {
     return readFile(path.join(this.boardsFolder, boardId, "interest-profile.md"), "utf8");
   }
@@ -1509,14 +1514,17 @@ describe("server with the fake agent program", () => {
     await app.restart();
     assert.equal((await app.readBoard(board.id)).interestProfile, text);
 
-    // The fake agent program rewrites the interest profile on a general board update by adding prompts it does not hold yet.
+    // The fake agent program rewrites the interest profile on a general board update by adding prompts it does not
+    // hold yet, and keeps the user's free-text lines word for word as stated open questions.
     assert.equal((await app.sendPrompt(board.id, "compare strains")).status, 201);
     await app.waitForTargetedRunsEnd(board.id);
-    assert.equal((await app.updateBoard(board.id)).interestProfile, text + "\ncompare strains\n");
+    const rewritten =
+      "## Goal\n- Find what the sources show about the questions below.\n\n## Open questions\n- [stated] growth on glucose\n- [stated] not the lag phase\n- [stated] compare strains\n\n## Out of scope\n\n## How to show results\n";
+    assert.equal((await app.updateBoard(board.id)).interestProfile, rewritten);
 
     assert.equal((await app.writeInterestProfile(board.id, 1)).status, 400);
     assert.equal((await app.writeInterestProfile("missing", "x")).status, 404);
-    assert.equal(await app.readInterestProfile(board.id), text + "\ncompare strains\n");
+    assert.equal(await app.readInterestProfile(board.id), rewritten);
   });
 
   test("a later run is told exactly which lines of the log of interactions and which sources are new since the last finished run", async () => {
@@ -3839,15 +3847,24 @@ describe("server with a fake agent program that pauses", () => {
     });
   }
 
-  test("an edit of the interest profile is refused during a run, leaves the interest profile as it was, and is saved after the run", async () => {
+  test("an edit of the interest profile or the findings note is refused during a run, leaves the file as it was, and is saved after the run", async () => {
     const created = await createHeldBoard("Edit during a run");
     const before = await app.readInterestProfile(created.id);
+    const findingsPath = path.join(app.boardsFolder, created.id, "findings.md");
     assert.equal((await app.writeInterestProfile(created.id, "the user's correction\n")).status, 409);
+    assert.equal((await app.writeFindings(created.id, "## Established\n- Strain C is slow.\n")).status, 409);
     assert.equal(await app.readInterestProfile(created.id), before);
+    await assert.rejects(readFile(findingsPath, "utf8"), { code: "ENOENT" });
     pauses.letGo();
     await app.waitForRunEnd(created.id);
     assert.equal((await app.writeInterestProfile(created.id, "the user's correction\n")).status, 200);
     assert.equal(await app.readInterestProfile(created.id), "the user's correction\n");
+    // A line the user writes in a section is marked stated, and the board reports the note.
+    const saved = await app.writeFindings(created.id, "## Established\n- Strain C is slow.\n");
+    assert.equal(saved.status, 200);
+    assert.equal(((await saved.json()) as BoardReport).findings, "## Established\n- [stated] Strain C is slow.\n");
+    assert.equal(await readFile(findingsPath, "utf8"), "## Established\n- [stated] Strain C is slow.\n");
+    assert.equal((await app.writeFindings(created.id, 7)).status, 400);
   });
 
   test("a prompt sent while the app closes starts no run after the runs are stopped", async () => {
@@ -3945,7 +3962,10 @@ describe("server with a fake agent program that pauses", () => {
     pauses.letGo();
     await app.waitForRunEnd(created.id);
     const afterUpdate = await app.waitForTargetedRunsEnd(created.id);
-    assert.equal(afterUpdate.interestProfile, "compare the strains\n");
+    assert.equal(
+      afterUpdate.interestProfile,
+      "## Goal\n- Find what the sources show about the questions below.\n\n## Open questions\n- [stated] compare the strains\n\n## Out of scope\n\n## How to show results\n",
+    );
     assert.deepEqual(JSON.parse(await readFile(lastFinishedRunPath, "utf8")), { interactionLogLines: 0, sources: ["paper.pdf"], interestProfileLines: 1 });
     await app.updateBoard(created.id);
     assert.deepEqual(JSON.parse(await readFile(lastFinishedRunPath, "utf8")), { interactionLogLines: 1, sources: ["paper.pdf"] });
@@ -5318,7 +5338,7 @@ describe("thumbs-down feedback popover API (remove, send to end, remake)", () =>
     // Next run updates interest-profile.md from the new thumbs-down reason and carries updated run instructions.
     assert.equal((await app.startRun(board.id)).status, 201);
     const afterNextRun = await app.waitForRunEnd(board.id);
-    assert.match(afterNextRun.interestProfile, /Leave out: Not interested in this topic/);
+    assert.match(afterNextRun.interestProfile, /^## Out of scope\n- \[stated\] Not interested in this topic$/m);
     assert.match(instructions.at(-1)!, /demoted-cards\.json/);
     assert.match(instructions.at(-1)!, /"remake-card"/);
     assert.match(instructions.at(-1)!, /"send-to-end"/);
@@ -5385,7 +5405,7 @@ describe("thumbs-down feedback popover API (remove, send to end, remake)", () =>
     );
     assert.deepEqual(JSON.parse(await readFile(app.demotedCardsPath(board.id), "utf8")), ["figure", "wide-table"]);
 
-    // Even when a later run rewrites card-order.json putting demoted cards first, server keeps them last and does not add "Leave out:".
+    // Even when a later run rewrites card-order.json putting demoted cards first, server keeps them last and adds nothing out of scope.
     app.agentProgram.cardOrder = ["wide-table", "figure", "plain"];
     assert.equal((await app.startRun(board.id)).status, 201);
     const afterRun = await app.waitForRunEnd(board.id);
@@ -5397,7 +5417,7 @@ describe("thumbs-down feedback popover API (remove, send to end, remake)", () =>
         ["wide-table", true, 1],
       ],
     );
-    assert.doesNotMatch(afterRun.interestProfile, /Leave out:/);
+    assert.doesNotMatch(afterRun.interestProfile, /^## Out of scope\n- /m);
 
     // Pinning a demoted card clears its demoted status cleanly and keeps it non-demoted even after unpinning.
     const pinnedBack = await app.actOnCard(board.id, "figure", "pin");

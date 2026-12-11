@@ -3,7 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { createPortal } from "react-dom";
 import type { BoardReport, PromptHistoryItem } from "../shared/api.ts";
 import { AgentProgramPicker } from "./AgentProgramPicker.tsx";
-import { InterestProfile } from "./InterestProfile.tsx";
+import { BoardMemory } from "./BoardMemory.tsx";
 import { PromptForm } from "./PromptForm.tsx";
 
 const VIEWPORT_MARGIN = 12;
@@ -34,7 +34,7 @@ function formatRelativeTime(isoTime: string, nowMs: number): { label: string; fu
   return { label, full };
 }
 
-/** The prompt box for the whole board, at the bottom right, with the picker on its left and the history and interest profile buttons on its right. */
+/** The prompt box for the whole board, at the bottom right, with the picker on its left and the history and the interest profile and findings buttons on its right. */
 export function PromptBox({
   board,
   onBoardSaved,
@@ -109,7 +109,7 @@ export function PromptBox({
   return (
     <div className="prompt-dock">
       {/* Kept in the page while closed, so that an unsaved edit survives closing it. */}
-      <InterestProfile board={board} hidden={!isProfileOpen} onClose={closeProfile} onBoardSaved={onBoardSaved} />
+      <BoardMemory board={board} hidden={!isProfileOpen} onClose={closeProfile} onBoardSaved={onBoardSaved} />
       {error !== undefined && <p className="error">{error}</p>}
       <div className="prompt-row">
         <AgentProgramPicker board={board} onBoardSaved={onBoardSaved} />
@@ -151,9 +151,9 @@ export function PromptBox({
             if (next) setIsHistoryOpen(false);
             setIsProfileOpen(next);
           }}
-          aria-label="Interest profile"
+          aria-label="Interest profile and findings"
           aria-pressed={isProfileOpen}
-          title="Interest profile"
+          title="Interest profile and findings"
         >
           <FileText size={15} strokeWidth={1.75} aria-hidden="true" />
         </button>

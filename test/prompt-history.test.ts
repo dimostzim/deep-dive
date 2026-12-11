@@ -398,14 +398,19 @@ with sync_playwright() as p:
     page.get_by_role("menuitem", name="Add data").click()
     assert "Open the desktop app" in page.locator(".top-bar .run-message").inner_text()
 
-    # Interest profile drawer closes on Escape and restores focus to its trigger button.
-    profile_btn = page.locator('button.profile-button[aria-label="Interest profile"]')
+    # Interest profile and findings drawer closes on Escape and restores focus to its trigger button.
+    profile_btn = page.locator('button.profile-button[aria-label="Interest profile and findings"]')
     profile_btn.click()
-    page.locator(".interest-profile textarea").wait_for(state="visible")
-    page.locator(".interest-profile textarea").focus()
+    page.locator(".board-memory textarea").wait_for(state="visible")
+    # The findings note is the second tab of the same drawer.
+    page.get_by_role("tab", name="Findings").click()
+    page.locator('textarea[aria-label="Findings text"]').wait_for(state="visible")
+    page.get_by_role("tab", name="Interest profile").click()
+    page.locator('textarea[aria-label="Interest profile text"]').wait_for(state="visible")
+    page.locator(".board-memory textarea").focus()
     page.keyboard.press("Escape")
-    page.locator(".interest-profile").wait_for(state="hidden")
-    assert page.evaluate("""() => document.activeElement?.getAttribute('aria-label') === 'Interest profile'"""), "Escape must restore focus to Interest profile trigger"
+    page.locator(".board-memory").wait_for(state="hidden")
+    assert page.evaluate("""() => document.activeElement?.getAttribute('aria-label') === 'Interest profile and findings'"""), "Escape must restore focus to Interest profile and findings trigger"
 
     # History button must be hidden when no prompts have been asked yet.
     assert page.locator('button[aria-label="Asked questions"]').count() == 0

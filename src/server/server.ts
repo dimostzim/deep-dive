@@ -27,7 +27,7 @@ import {
   type CreateUserCardImage,
   type CreateUserCardRequest,
   type ExportPinnedRequest,
-  type InterestProfileRequest,
+  type MemoryFileRequest,
   type PromptRequest,
   type RemakeCardRequest,
   type StartAgentProgramSetupRequest,
@@ -915,11 +915,11 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       await jobs.readSpecText(boardId, cardId);
       throw new RequestError(501, "Running a spec is not available yet.");
     }
-    // A run may read the interest profile at its start and rewrite it at its end, which would lose an edit saved in between.
-    if (parts.length === 4 && item === "interest-profile" && method === "PUT") {
-      const { text } = parseInterestProfileRequest(await readJsonBody(request));
+    // A run may read the interest profile or the findings note at its start and rewrite it at its end, which would lose an edit saved in between.
+    if (parts.length === 4 && (item === "interest-profile" || item === "findings") && method === "PUT") {
+      const { text } = parseMemoryFileRequest(await readJsonBody(request));
       return await trackBoardOperation(boardId, async (deleteSignal) => {
-        await runs.saveInterestProfile(boardId, text);
+        await runs.saveMemoryFile(boardId, item, text);
         if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
         runs.events.emit(BOARD_CHANGED, boardId);
         return sendJson(response, await readBoard(boardId));
@@ -1381,9 +1381,9 @@ function parseWriteSpecRequest(body: unknown): WriteSpecRequest {
   return { text };
 }
 
-function parseInterestProfileRequest(body: unknown): InterestProfileRequest {
-  const text = (body as Partial<InterestProfileRequest> | null)?.text;
-  if (typeof text !== "string") throw new RequestError(400, "An interest profile needs text.");
+function parseMemoryFileRequest(body: unknown): MemoryFileRequest {
+  const text = (body as Partial<MemoryFileRequest> | null)?.text;
+  if (typeof text !== "string") throw new RequestError(400, "The edit needs text.");
   return { text };
 }
 

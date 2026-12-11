@@ -3455,12 +3455,12 @@ button svg {
   }
 }
 
-/* Interest profile drawer */
-.interest-profile {
+/* Interest profile and findings drawer */
+.board-memory {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  width: 448px;
+  width: 520px;
   max-width: 100%;
   /* Below the top bar, above the prompt box. */
   max-height: calc(100vh - 116px);
@@ -3474,30 +3474,23 @@ button svg {
   animation: popover-in var(--duration-fast) var(--ease-drawer);
 }
 
-.interest-profile[hidden] {
+.board-memory[hidden] {
   display: none;
 }
 
-.interest-profile header,
-.interest-profile footer {
+.board-memory header,
+.board-memory footer {
   display: flex;
   align-items: center;
   justify-content: space-between;
 }
 
-.interest-profile footer {
+.board-memory footer {
   justify-content: flex-end;
   gap: 8px;
 }
 
-.interest-profile h2 {
-  margin: 0;
-  font-size: 14.5px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-}
-
-.interest-profile .close {
+.board-memory .close {
   display: grid;
   place-items: center;
   width: 26px;
@@ -3506,40 +3499,124 @@ button svg {
   color: var(--muted);
 }
 
-.interest-profile .close:hover {
+.board-memory .close:hover {
   color: var(--text);
   background: var(--surface-hover);
 }
 
-.interest-profile textarea {
+/* The textarea's own text is transparent; the highlights behind it draw the same text with fainter marks. */
+.board-memory-editor {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
   flex-shrink: 1;
-  min-height: 56px;
-  height: min(280px, 45vh);
-  padding: 9px 11px;
-  resize: vertical;
   background: var(--background);
+  border-radius: var(--radius-md);
+}
+
+.board-memory-editor textarea,
+.board-memory-highlights {
+  margin: 0;
+  padding: 9px 11px;
   border: 1px solid var(--input-border);
   border-radius: var(--radius-md);
   font-size: 14.5px;
   line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  scrollbar-gutter: stable;
+}
+
+.board-memory-editor textarea {
+  position: relative;
+  min-height: 56px;
+  /* A full interest profile, 4 headings and 13 lines with a blank line between sections, where the window allows. */
+  height: min(calc(20 * 1.55em + 20px), calc(100vh - 260px));
+  resize: vertical;
+  background: transparent;
+  color: transparent;
+  caret-color: var(--text);
   transition:
     border-color var(--duration-fast) var(--ease-out),
     box-shadow var(--duration-fast) var(--ease-out);
 }
 
-.interest-profile textarea:focus {
+.board-memory-editor textarea::placeholder {
+  color: var(--muted);
+}
+
+.board-memory-highlights {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  border-color: transparent;
+  color: var(--text);
+  pointer-events: none;
+}
+
+.board-memory-mark {
+  color: var(--muted);
+  opacity: 0.75;
+}
+
+.board-memory-mark.disputed {
+  color: var(--warning-text);
+  opacity: 1;
+}
+
+.board-memory-editor textarea:focus {
   outline: none;
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--ring);
 }
 
-.interest-profile p {
+.board-memory-tabs {
+  display: flex;
+  gap: 2px;
+}
+
+.board-memory-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.board-memory-tab:hover {
+  color: var(--text);
+}
+
+.board-memory-tab.active {
+  color: var(--text);
+  background: var(--surface-subtle);
+}
+
+.board-memory-unsaved {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.board-memory footer .board-memory-hint {
+  margin-right: auto;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.board-memory p {
   margin: 0;
   font-size: 13px;
   line-height: 1.45;
 }
 
-.interest-profile .primary {
+.board-memory .primary {
   align-self: auto;
 }
 

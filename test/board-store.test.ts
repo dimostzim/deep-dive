@@ -5,11 +5,11 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { watchRunFiles } from "../src/server/board-store.ts";
+import { countUserStatements, watchRunFiles } from "../src/server/board-store.ts";
 
 const CHECK_INTERVAL_MS = 5;
 
-for (const fileName of ["card-order.json", "interest-profile.md", "cards-to-bring-back.json", "cards/card.json", "work/jobs/spec.md"]) {
+for (const fileName of ["card-order.json", "interest-profile.md", "findings.md", "cards-to-bring-back.json", "cards/card.json", "work/jobs/spec.md"]) {
   test(`the check of a run's files notices a change of ${fileName}`, { timeout: 5000 }, async (t) => {
     const boardFolder = await mkdtemp(path.join(tmpdir(), "deep-dive-board-store-"));
     await mkdir(path.join(boardFolder, "cards"));
@@ -30,3 +30,22 @@ for (const fileName of ["card-order.json", "interest-profile.md", "cards-to-brin
     await changed;
   });
 }
+
+test("the user's statements are counted, all of them and those after the user's last edit of the file; spec lines and edits are not statements", async (t) => {
+  const boardFolder = await mkdtemp(path.join(tmpdir(), "deep-dive-board-store-"));
+  t.after(() => rm(boardFolder, { recursive: true, force: true }));
+  const lines = [
+    { action: "prompt", text: "compare the strains" },
+    { action: "thumbs-down", cardId: "a", reason: "no mouse data" },
+    { action: "edit-interest-profile" },
+    { action: "web-search", query: "lag phase models" },
+    { action: "edit-spec", specId: "s-1" },
+    { action: "dismiss-spec", specId: "s-2" },
+    { action: "thumbs-down", cardId: "b" },
+    { action: "pin", cardId: "c" },
+  ];
+  await writeFile(path.join(boardFolder, "interaction-log.jsonl"), lines.map((line) => JSON.stringify({ time: "2026-12-11T10:00:00Z", ...line }) + "\n").join(""));
+  assert.deepEqual(await countUserStatements(boardFolder, "interest-profile", 0, lines.length), { statements: 3, statementsAfterLastEdit: 1 });
+  assert.deepEqual(await countUserStatements(boardFolder, "findings", 0, lines.length), { statements: 3, statementsAfterLastEdit: 3 });
+  assert.deepEqual(await countUserStatements(boardFolder, "findings", 1, 3), { statements: 1, statementsAfterLastEdit: 1 });
+});

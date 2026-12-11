@@ -1,6 +1,7 @@
 // What the server and the window send each other.
 
 import type { AgentModel, ModelChoice } from "../agent-programs/agent-program.ts";
+import type { MemoryFileKind } from "./board-memory.ts";
 
 export type Theme = "dark" | "light";
 
@@ -295,7 +296,8 @@ export interface PromptHistoryItem {
   outputCardIds: string[];
 }
 
-export interface InterestProfileRequest {
+/** The user's edit of the interest profile or the findings note. */
+export interface MemoryFileRequest {
   text: string;
 }
 
@@ -355,6 +357,10 @@ export interface BoardReport {
   name: string;
   /** The text of the interest profile. */
   interestProfile: string;
+  /** The text of the findings note. */
+  findings: string;
+  /** Per file of the board's memory, why the app did not accept the last rewrite by a run, until a rewrite is accepted or the user saves the file. */
+  rejectedRewrites?: Partial<Record<MemoryFileKind, string>>;
   /** What the next run uses; a change during a run counts from the next run. */
   agentProgramChoice: AgentProgramChoice;
   /** The run that is going on the board, or null when none is. */

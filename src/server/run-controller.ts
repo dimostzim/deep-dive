@@ -22,11 +22,21 @@ import {
   BoardNotFound,
   CARDS_FOLDER,
   countInterestProfileLines,
+  countLinesTakenByLastRun,
+  clearRejectedRewrite,
+  countUserStatements,
   createRunLog,
   ensureConfinedFolder,
+  FINDINGS_FILE,
   INTEREST_PROFILE_FILE,
   isValidCardId,
+  MEMORY_FILES,
   readBoardAtRunStart,
+  readKnownCardIds,
+  readMemoryFile,
+  readRejectedReasons,
+  readRejectedRewrite,
+  recordRejectedRewrite,
   readFailedAnalysisReasonFromLog,
   readLastFinishedRun,
   readAgentProgramChoice,
@@ -41,14 +51,18 @@ import {
   RUN_LOGS_FOLDER,
   type BoardAtRunStart,
   type BoardStore,
+  type RejectedRewrite,
   type TargetedCardOrderUpdate,
   verifyConfinedPath,
   watchRunFiles,
   WORK_FOLDER,
   writeCardsBeforeRun,
+  writeConfinedFile,
   writeEndOfRunMessage,
   writeLastFinishedRun,
 } from "./board-store.ts";
+import { MEMORY_FILE_NAMES, type MemoryFileKind } from "../shared/board-memory.ts";
+import { MemoryRewriteRejected, validateMemoryRewrite } from "./memory-check.ts";
 import { checkPdfToolsInstalled } from "./pdf-tools.ts";
 import {
   BoardPythonManager,
@@ -118,6 +132,8 @@ interface BoardRun {
   /** What the board held when the run took it, and when the last finished run took it; undefined until the run is prepared. */
   boardAtStart: BoardAtRunStart | undefined;
   lastFinishedRun: BoardAtRunStart | undefined;
+  /** The interest profile and the findings note as the run found them; undefined until the run is prepared. */
+  memoryAtStart: MemorySnapshot[] | undefined;
   /** The removed cards this run has brought back so far. */
   broughtBackCardIds: Set<string>;
   /** Targeted card-order updates completed while this general board run was active, replayed after it finishes so card-order.json never drops them. */
@@ -218,8 +234,11 @@ export class RunController {
   private readonly deletingBoards = new Set<string>();
   /** Per board, the latest log line of a finished user request (see `readUserRequestLine`) that an interest profile update is yet to learn from. */
   private readonly interestProfileDueLines = new Map<string, number>();
-  /** Per board, the user's save of the interest profile in progress; no interest profile update starts during it. */
-  private readonly interestProfileSaves = new Map<string, Promise<void>>();
+  /**
+   * Per file of the board's memory and per board, the user's save in progress. A board run waits for it before it
+   * reads the board, and no interest profile update starts during a save of the interest profile.
+   */
+  private readonly memorySaves: Record<MemoryFileKind, Map<string, Promise<void>>> = { "interest-profile": new Map(), findings: new Map() };
   /** Runs that are ending and may start an interest profile update; they do not hold one back. */
   private readonly endingRuns = new Set<BoardRun | ActiveTargetedRun>();
   /** Set once the runs are being stopped for good; no run starts after that. */
@@ -542,6 +561,7 @@ export class RunController {
       stopping: new AbortController(),
       boardAtStart: undefined,
       lastFinishedRun: undefined,
+      memoryAtStart: undefined,
       broughtBackCardIds: new Set(),
       concurrentTargetedUpdates: [],
       hasFinalizedCardOrder: false,
@@ -561,11 +581,16 @@ export class RunController {
     const prepared = (async () => {
       // The run learns from every line that the interest profile update would learn from, and is the one writer of the interest profile.
       await this.stopInterestProfileUpdate(boardId);
-      await this.interestProfileSaves.get(boardId)?.catch(() => {});
+      await Promise.all(Object.values(this.memorySaves).map((saves) => saves.get(boardId)?.catch(() => {})));
       // Read when the run takes the board, so that what comes during the checks before the agent program starts is new to the next run.
       await this.store.syncMirrorsBeforeRun(boardFolder);
       boardRun.boardAtStart = await readBoardAtRunStart(boardFolder, this.store.appDataFolder);
       boardRun.lastFinishedRun = await readLastFinishedRun(boardFolder, this.store.appDataFolder);
+      const lines = boardRun.boardAtStart.interactionLogLines;
+      boardRun.memoryAtStart = await Promise.all([
+        snapshotMemoryFile(boardFolder, "interest-profile", countInterestProfileLines(boardRun.lastFinishedRun, lines), lines),
+        snapshotMemoryFile(boardFolder, "findings", countLinesTakenByLastRun(boardRun.lastFinishedRun, lines), lines),
+      ]);
       if (earlierUnreadSentences === undefined) await removeEndOfRunMessage(boardFolder, this.store.appDataFolder);
       await removeUnreadSources(boardFolder, this.store.appDataFolder);
       // Also removed here, for a run that the app did not see end (unless a prompt run is actively using it).
@@ -616,6 +641,11 @@ export class RunController {
             await this.store.updateCardOrderForTargetedRun(boardFolder, targetedUpdate);
           }
         }
+        let rejectedProfile: RejectedRewrite | undefined;
+        for (const snapshot of boardRun.memoryAtStart ?? []) {
+          const rejected = await acceptMemoryRewrite(boardFolder, snapshot, this.store.appDataFolder);
+          if (snapshot.kind === "interest-profile") rejectedProfile = rejected;
+        }
         const unreadSources = await readUnreadSources(boardFolder);
         const ownUnreadSentences = unreadSources.map(({ source, reason }) => makeSentence(`"${source}" could not be read`, reason));
         unreadSentences = [...new Set([...unreadSentences, ...ownUnreadSentences])];
@@ -650,12 +680,14 @@ export class RunController {
           ]
             .filter((line) => line >= 1 && line <= interactionLogLines)
             .sort((a, b) => a - b);
+          const profileSnapshot = boardRun.memoryAtStart!.find((snapshot) => snapshot.kind === "interest-profile")!;
           await writeLastFinishedRun(
             boardFolder,
             {
               interactionLogLines,
               sources: boardRun.boardAtStart!.sources,
               ...(unsettledTargetedLines.length > 0 ? { unsettledTargetedLines } : {}),
+              ...(shouldLearnAgain(rejectedProfile) ? { interestProfileLines: profileSnapshot.afterLine } : {}),
             },
             this.store.appDataFolder,
           );
@@ -877,9 +909,13 @@ export class RunController {
 
     let runLogRelativePath: string | undefined;
     let beforeSnapshot: TargetedCardsSnapshot = { cardIds: new Set(), targetStamp: undefined };
+    let profileAtStart: MemorySnapshot | undefined;
     const prepared = (async () => {
       await this.store.syncMirrorsBeforeRun(boardFolder, { skipCardOrderMirror: this.isRunning(boardId) });
       beforeSnapshot = await snapshotCardsBeforeTargetedRun(boardFolder, spec.targetCardId);
+      if (spec.kind === "interest-profile") {
+        profileAtStart = await snapshotMemoryFile(boardFolder, "interest-profile", spec.learnedLines, spec.interactionLogLines);
+      }
       return readAgentProgramChoice(boardFolder, this.store.defaultAgentProgramChoice, this.store.appDataFolder);
     })();
     let stopWatching = () => {};
@@ -933,10 +969,12 @@ export class RunController {
             await removeCardsToBringBack(boardFolder, this.store.appDataFolder);
           }
         }
+        const rejectedProfile =
+          profileAtStart === undefined ? undefined : await acceptMemoryRewrite(boardFolder, profileAtStart, this.store.appDataFolder);
         if (failure === undefined && !entry.isStopRequested) {
           if (spec.kind === "interest-profile") {
             const lastFinishedRun = await readLastFinishedRun(boardFolder, this.store.appDataFolder);
-            if (lastFinishedRun !== undefined) {
+            if (lastFinishedRun !== undefined && !shouldLearnAgain(rejectedProfile)) {
               await writeLastFinishedRun(boardFolder, { ...lastFinishedRun, interestProfileLines: spec.interactionLogLines }, this.store.appDataFolder);
             }
             return;
@@ -1249,7 +1287,7 @@ export class RunController {
         this.interestProfileDueLines.has(boardId) &&
         !this.isClosing &&
         !this.deletingBoards.has(boardId) &&
-        !this.interestProfileSaves.has(boardId) &&
+        !this.memorySaves["interest-profile"].has(boardId) &&
         (boardRun === undefined || (this.endingRuns.has(boardRun) && !boardRun.report.isNextRunWaiting)) &&
         ![...(this.targetedRuns.get(boardId)?.values() ?? [])].some(
           (entry) => !this.endingRuns.has(entry) && (readUserRequestLine(entry.spec) !== undefined || entry.spec.kind === "interest-profile"),
@@ -1285,25 +1323,29 @@ export class RunController {
   }
 
   /**
-   * Saves the user's edit of the interest profile, refused while a board run is going. It stops the interest profile
-   * update going on the board and starts none until the edit is written; the lines that update or a finished user
-   * request would have taught the interest profile are learned by the next update or board run, on top of the edit.
-   * A board run that starts meanwhile waits for the save before it reads the board.
+   * Saves the user's edit of the interest profile or the findings note, refused while a board run is going, since
+   * only board runs rewrite the findings note and a board run rewrites both. A save of the interest profile stops the
+   * interest profile update going on the board and starts none until the edit is written; the lines that update or a
+   * finished user request would have taught the interest profile are learned by the next update or board run, on
+   * top of the edit. A board run that starts meanwhile waits for the save before it reads the board.
    */
-  async saveInterestProfile(boardId: string, text: string): Promise<void> {
-    if (this.isRunning(boardId)) throw new RunAlreadyGoing("The interest profile can be saved when the run has ended.");
-    const earlierSave = this.interestProfileSaves.get(boardId);
+  async saveMemoryFile(boardId: string, kind: MemoryFileKind, text: string): Promise<void> {
+    if (this.isRunning(boardId)) throw new RunAlreadyGoing(`The ${MEMORY_FILE_NAMES[kind]} can be saved when the run has ended.`);
+    const saves = this.memorySaves[kind];
+    const earlierSave = saves.get(boardId);
     const save = (async () => {
       await earlierSave?.catch(() => {});
-      this.interestProfileDueLines.delete(boardId);
-      await this.stopInterestProfileUpdate(boardId);
-      await this.store.writeInterestProfile(boardId, text);
+      if (kind === "interest-profile") {
+        this.interestProfileDueLines.delete(boardId);
+        await this.stopInterestProfileUpdate(boardId);
+      }
+      await this.store.writeMemoryFile(boardId, kind, text);
     })();
-    this.interestProfileSaves.set(boardId, save);
+    saves.set(boardId, save);
     try {
       await save;
     } finally {
-      if (this.interestProfileSaves.get(boardId) === save) this.interestProfileSaves.delete(boardId);
+      if (saves.get(boardId) === save) saves.delete(boardId);
     }
   }
 
@@ -1703,6 +1745,7 @@ export class RunController {
       ingestedSources,
       activeIngestingSources,
       boardRun.synthesisOnly,
+      await readRejectedReasons(boardFolder, this.store.appDataFolder),
     );
     const { packageCacheFolder, pythonsFolder } = this;
     return agentProgram.startRun(
@@ -1767,7 +1810,11 @@ export class RunController {
     if (entry.isStopRequested || this.isClosing) return undefined;
     let instruction: string;
     if (entry.spec.kind === "interest-profile") {
-      instruction = createInterestProfileUpdateInstruction(entry.spec.learnedLines, entry.spec.interactionLogLines);
+      instruction = createInterestProfileUpdateInstruction(
+        entry.spec.learnedLines,
+        entry.spec.interactionLogLines,
+        (await readRejectedRewrite(boardFolder, "interest-profile", this.store.appDataFolder))?.reason,
+      );
     } else {
       const instructionOptions: TargetedRunInstructionOptions =
         entry.spec.kind === "analysis-result"
@@ -1873,6 +1920,55 @@ function findModelChoiceProblem({ agentProgram, model, effort }: AgentProgramCho
     return `${agentProgram} offers the effort levels [${offered.efforts.join(", ")}] for ${model}, not ${effort ?? "none"}.`;
   }
   return undefined;
+}
+
+/** The interest profile or the findings note as a run found it, with the lines of the log the run learns from for it. */
+interface MemorySnapshot {
+  kind: MemoryFileKind;
+  /** Undefined when the file was missing. */
+  text: string | undefined;
+  /** The run learns from the lines of the log after the first `afterLine`, up to line `upToLine`. */
+  afterLine: number;
+  upToLine: number;
+}
+
+async function snapshotMemoryFile(boardFolder: string, kind: MemoryFileKind, afterLine: number, upToLine: number): Promise<MemorySnapshot> {
+  return { kind, text: await readMemoryFile(boardFolder, kind), afterLine, upToLine };
+}
+
+/** Rewrites not accepted in a row over the same lines of the log after which the learned position moves on, so that a rewrite the agent program keeps getting wrong does not hold the memory back or cost a run on every prompt. */
+const REJECTED_REWRITES_BEFORE_MOVING_ON = 2;
+
+/**
+ * Checks the run's rewrite of the file against the file as the run found it, and is the one place where a run's
+ * rewrite is accepted. A rewrite that breaks a rule is not accepted: the file as the run found it is written back,
+ * and the reason is recorded for the next run and the user. Returns that record, or undefined when the run left the
+ * file as it was or its rewrite is accepted.
+ */
+async function acceptMemoryRewrite(boardFolder: string, snapshot: MemorySnapshot, appDataFolder: string | undefined): Promise<RejectedRewrite | undefined> {
+  const newText = await readMemoryFile(boardFolder, snapshot.kind);
+  if (newText === snapshot.text) return undefined;
+  try {
+    validateMemoryRewrite({
+      kind: snapshot.kind,
+      previousText: snapshot.text ?? "",
+      newText,
+      userStatements: await countUserStatements(boardFolder, snapshot.kind, snapshot.afterLine, snapshot.upToLine, appDataFolder),
+      knownCardIds: await readKnownCardIds(boardFolder, appDataFolder),
+    });
+    await clearRejectedRewrite(boardFolder, snapshot.kind, appDataFolder);
+    return undefined;
+  } catch (error) {
+    if (!(error instanceof MemoryRewriteRejected)) throw error;
+    await writeConfinedFile(boardFolder, [], MEMORY_FILES[snapshot.kind], snapshot.text ?? "");
+    console.warn(`Board folder "${boardFolder}": the run's rewrite of the ${MEMORY_FILE_NAMES[snapshot.kind]} was not accepted: ${error.message}`);
+    return recordRejectedRewrite(boardFolder, snapshot.kind, error.message, snapshot.afterLine, appDataFolder);
+  }
+}
+
+/** Whether the interest profile learns again from the lines of a rewrite that was not accepted, rather than moving on. */
+function shouldLearnAgain(rejected: RejectedRewrite | undefined): boolean {
+  return rejected !== undefined && rejected.rejectionsInARow < REJECTED_REWRITES_BEFORE_MOVING_ON;
 }
 
 /**
@@ -2081,21 +2177,16 @@ async function createEphemeralSynthesisWorkspace(
       );
     }
     const realBoard = await realpath(boardFolder);
-    const profilePath = path.join(realBoard, INTEREST_PROFILE_FILE);
-    const profileStats = await lstat(profilePath).catch((error: unknown) => {
-      if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
-      throw error;
-    });
-    if (profileStats !== undefined) {
-      if (profileStats.isSymbolicLink() || !profileStats.isFile()) {
-        throw new ExportSynthesisSecurityError(`Refused to copy ${INTEREST_PROFILE_FILE}: expected a regular file.`);
+    for (const fileName of [INTEREST_PROFILE_FILE, FINDINGS_FILE]) {
+      const fileStats = await lstat(path.join(realBoard, fileName)).catch((error: unknown) => {
+        if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
+        throw error;
+      });
+      if (fileStats === undefined) continue;
+      if (fileStats.isSymbolicLink() || !fileStats.isFile()) {
+        throw new ExportSynthesisSecurityError(`Refused to copy ${fileName}: expected a regular file.`);
       }
-      await copyConfinedFileForSynthesis(
-        boardFolder,
-        INTEREST_PROFILE_FILE,
-        [],
-        path.join(ephemeralFolder, INTEREST_PROFILE_FILE),
-      );
+      await copyConfinedFileForSynthesis(boardFolder, fileName, [], path.join(ephemeralFolder, fileName));
     }
     return ephemeralFolder;
   } catch (error) {
