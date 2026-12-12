@@ -15,6 +15,7 @@ import {
   INTEREST_PROFILE_FILE,
   isValidCardId,
   JOBS_WORK_FOLDER,
+  PROMINENT_CARDS_FILE,
   readLastFinishedRun,
   readPinnedAndThumbsUpCardIds,
   readPinnedCardIds,
@@ -125,6 +126,8 @@ export class FakeAgentProgram implements AgentProgram {
   withdrawnQuestions: WithdrawnQuestion[] = [];
   /** The specs the next board run writes in the jobs folder; one whose file exists is left as it is. */
   specs: FakeSpec[] = [];
+  /** The choice of prominent cards, as JSON, that each board run and prompt run writes after its cards; undefined writes none. */
+  prominentCards: unknown = undefined;
   /** Optional custom Markdown (or callback) used when an export requests narrative report synthesis. */
   synthesizeExportReport?: (request: RunRequest) => Promise<string | undefined>;
   /** Replacement cards written when a `remake-card` request targets the keyed card id. */
@@ -166,14 +169,14 @@ export class FakeAgentProgram implements AgentProgram {
    * and withdraws the question cards `withdrawnQuestions` in the run's log; an interest profile update ends there. A board
    * run then reports the unread sources, writes every card file and card record,
    * pausing after each, asks to bring back the removed cards it is to bring back and pauses, reports the failed
-   * analyses in the run's log, writes the card order, and adds a finding to the findings note for each computed or
+   * analyses in the run's log, writes the card order and the choice of prominent cards, and adds a finding to the findings note for each computed or
    * insight card it wrote, or rebuilds the note from the cards when the instruction asks for a rebuild, as a run that
    * only rebuilds the note does. A card record names this agent program and the model of the run, as the run instruction
    * asks. A pinned direction card is left as it is, and the run writes its direction card beside it under a new
    * card id. A stop ends the run at once, also during a pause.
    */
   startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
-    const { cards, unreadSources, cardsBroughtBack, failedAnalyses, remakeCards, webSearchCards, promptCards, sourceIngestCards, specs, specRunWork } = this;
+    const { cards, unreadSources, cardsBroughtBack, failedAnalyses, remakeCards, webSearchCards, promptCards, sourceIngestCards, specs, specRunWork, prominentCards } = this;
     const explicitOrder = this.cardOrder;
     let stopped = false;
     let endPause = () => {};
@@ -214,6 +217,7 @@ export class FakeAgentProgram implements AgentProgram {
           specRunWork,
           unreadSources,
           cardsBroughtBack,
+          prominentCards,
           reportProgress,
           pauseUntilStopped,
         });
@@ -435,6 +439,7 @@ export class FakeAgentProgram implements AgentProgram {
       const finalOrder = [...preservedUserCardIds, ...preservedTargetedIds, ...order];
       reportProgress("Writing the card order");
       await writeFile(path.join(request.boardFolder, CARD_ORDER_FILE), JSON.stringify(finalOrder, null, 2) + "\n");
+      if (prominentCards !== undefined) await writeFile(path.join(request.boardFolder, PROMINENT_CARDS_FILE), JSON.stringify(prominentCards) + "\n");
       const resultCards = cardsToWrite.filter((card) => card.record?.kind === "computed" || card.record?.kind === "insight");
       if (request.instruction.includes(FINDINGS_REBUILD_START)) await rebuildFindings(request.boardFolder, reportProgress, request.memoryCandidatePaths?.findings);
       else await addFindings(request.boardFolder, resultCards, reportProgress, request.memoryCandidatePaths?.findings);
@@ -462,6 +467,7 @@ async function runFakeTargetedTask(options: {
   specRunWork: Record<string, FakeSpecRunWork>;
   unreadSources: UnreadSource[];
   cardsBroughtBack: string[];
+  prominentCards: unknown;
   reportProgress: (message: string) => void;
   pauseUntilStopped: () => Promise<boolean>;
 }): Promise<void> {
@@ -475,6 +481,7 @@ async function runFakeTargetedTask(options: {
     specRunWork,
     unreadSources,
     cardsBroughtBack,
+    prominentCards,
     reportProgress,
     pauseUntilStopped,
   } = options;
@@ -564,6 +571,9 @@ async function runFakeTargetedTask(options: {
         if (!writtenIds.includes(id)) writtenIds.push(id);
       }
       if (!(await pauseUntilStopped())) return;
+    }
+    if (prominentCards !== undefined) {
+      await writeConfinedFile(request.boardFolder, [WORK_FOLDER, "targeted-runs", task.runId], PROMINENT_CARDS_FILE, JSON.stringify(prominentCards) + "\n");
     }
     await writeManifest(writtenIds);
     return;

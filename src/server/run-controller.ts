@@ -35,6 +35,7 @@ import {
   isValidCardId,
   JOBS_WORK_FOLDER,
   MEMORY_FILES,
+  PROMINENT_CARDS_FILE,
   readAcceptedMemoryFile,
   filterShownCardIds,
   readBoardAtRunStart,
@@ -61,6 +62,7 @@ import {
   removeEndOfRunMessage,
   removeMemoryCandidateFolder,
   removeNothingQualifiedMessage,
+  removeProminentCardsChoice,
   removeUnreadSources,
   RUN_LOGS_FOLDER,
   STATED_LINE_PROPOSALS_FILE,
@@ -219,6 +221,8 @@ interface BoardRun {
   specRunsWithoutCards: SpecRunWithoutCards[];
   /** The version of each card shown when the run was prepared, by card id; undefined until then. */
   shownCardVersionsAtStart?: ReadonlyMap<string, string>;
+  /** The candidates that earlier runs made and that this run chooses among, with the cards it makes; taken when the run is prepared. */
+  waitingCandidateIds: string[];
   /** The start of the ids of the specs this run writes; undefined until its run log is made. */
   specIdPrefix?: string;
   /** The run's log, once the agent program is about to start. */
@@ -664,6 +668,7 @@ export class RunController {
       isFirstAnalysis: options.isFirstAnalysis ?? false,
       isNextRunFirstAnalysis: false,
       specRunsWithoutCards: [],
+      waitingCandidateIds: [],
     };
     const bringBackCards = () =>
       this.store
@@ -716,6 +721,8 @@ export class RunController {
         ? await readShownCardViews(boardFolder, this.store.appDataFolder)
         : await writeCardsBeforeRun(boardFolder, this.store.appDataFolder);
       boardRun.shownCardVersionsAtStart = new Map(shownCards.map((card) => [card.id, card.version]));
+      await removeProminentCardsChoice(boardFolder, this.store.appDataFolder);
+      boardRun.waitingCandidateIds = await this.store.readWaitingCandidates(boardFolder);
       isPrepared = true;
       return readAgentProgramChoice(boardFolder, this.store.defaultAgentProgramChoice, this.store.appDataFolder);
     })();
@@ -761,7 +768,15 @@ export class RunController {
         // The choice is read just before the agent program starts; without it, a change of the files is not this run's.
         const choice = report.agentProgramChoice;
         const isSuccessfulCompletion = failure === undefined && !boardRun.isStopRequested && !this.isClosing;
-        if (isSuccessfulCompletion && boardRun.runLogFile !== undefined) await this.withdrawQuestionCards(boardId, boardFolder, boardRun.runLogFile);
+        if (isSuccessfulCompletion && boardRun.runLogFile !== undefined) {
+          await this.withdrawQuestionCards(boardId, boardFolder, boardRun.runLogFile);
+          // The run's own cards are those new since it was prepared, other than the cards of targeted runs and the cards brought back for a prompt.
+          const targetedCardIds = new Set([...replayUpdates.flatMap((update) => update.outputCardIds), ...boardRun.broughtBackCardIds]);
+          const ownCardIds = (await readShownCardViews(boardFolder, this.store.appDataFolder))
+            .map((card) => card.id)
+            .filter((cardId) => !boardRun.shownCardVersionsAtStart!.has(cardId) && !targetedCardIds.has(cardId));
+          await this.store.applyProminentCardsChoice(boardFolder, [...boardRun.waitingCandidateIds, ...ownCardIds], [PROMINENT_CARDS_FILE], boardRun.runLogFile);
+        }
         try {
           if (choice !== null && isSuccessfulCompletion) {
             const snapshots = boardRun.memoryAtStart ?? [];
@@ -1344,6 +1359,16 @@ export class RunController {
           }
           if (spec.kind === "source-ingest" && (entry.isStopRequested || this.deletingBoards.has(boardId))) {
             return;
+          }
+          if (spec.kind === "source-ingest" || spec.kind === "spec") await this.store.addWaitingCandidates(boardFolder, mergedOutputIds);
+          if (spec.kind === "prompt" && entry.runLogFile !== undefined) {
+            await this.store.applyProminentCardsChoice(
+              boardFolder,
+              outputCardIds,
+              [...TARGETED_RUNS_WORK_FOLDER.split("/"), runId, PROMINENT_CARDS_FILE],
+              entry.runLogFile,
+              spec.promptText,
+            );
           }
           if (spec.kind === "remake-card") {
             await this.store.recordTargetedRemakeOutcome(boardFolder, spec.targetCardId, {
@@ -2312,6 +2337,7 @@ export class RunController {
       boardRun.specRunsWithoutCards,
       targetedOutcomes.refusedLines,
       await readStatedLineProposalRecords(boardFolder, this.store.appDataFolder),
+      boardRun.waitingCandidateIds,
     );
     const { packageCacheFolder, pythonsFolder } = this;
     return agentProgram.startRun(

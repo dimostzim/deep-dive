@@ -98,6 +98,20 @@ export const REMOVED_CARDS_FILE = "removed-cards.json";
 export const USER_CARDS_FILE = "user-cards.json";
 /** App-owned ordered list of card ids the user sent to the end of the board without deleting them. */
 export const DEMOTED_CARDS_FILE = "demoted-cards.json";
+/**
+ * App-owned: the candidate cards, new extracted, computed and insight cards that runs made, as
+ * {"waiting": [card ids], "notChosen": [card ids]} (see CandidateCards). Cards made before the app kept it are in neither list.
+ */
+export const CANDIDATE_CARDS_FILE = "candidate-cards.json";
+/**
+ * Written by the agent program: its choice of the prominent cards among the candidates, as {"prominent": [card ids]}; a
+ * prompt run may add "promptParts". A board run writes it in the board folder, a prompt run in its own work folder.
+ */
+export const PROMINENT_CARDS_FILE = "prominent-cards.json";
+/** The most candidates one choice makes prominent; a prompt that asks for several things may get one per part. */
+export const MAX_PROMINENT_CARDS = 3;
+/** The kinds of cards that are candidates: the cards that hold a result. */
+const CANDIDATE_CARD_KINDS: readonly CardKind[] = ["extracted", "computed", "insight"];
 /** App-owned record of completed targeted subagent runs (analysis conversions and card remakes) per board. */
 export const TARGETED_OUTCOMES_FILE = "targeted-outcomes.json";
 /** App-private mapping from paper suggestion card id to the source file names added from it. */
@@ -569,6 +583,11 @@ export async function removeUnreadSources(boardFolder: string, appDataFolder?: s
 
 export async function removeCardsToBringBack(boardFolder: string, appDataFolder?: string): Promise<void> {
   await removeBoardMetadataFile(boardFolder, CARDS_TO_BRING_BACK_FILE, appDataFolder);
+}
+
+/** Removes the choice of prominent cards that an earlier board run wrote, so that a board run that writes none is not given it. */
+export async function removeProminentCardsChoice(boardFolder: string, appDataFolder?: string): Promise<void> {
+  await removeBoardMetadataFile(boardFolder, PROMINENT_CARDS_FILE, appDataFolder);
 }
 
 async function clearPlantedNonFile(boardFolder: string, fileName: string, appDataFolder?: string): Promise<void> {
@@ -2037,17 +2056,24 @@ export class BoardStore {
       const thumbsUpCardIds = new Set(derived.thumbsUpCardIds);
       const demotedCardIds = await readDemotedCards(boardFolder, this.appDataFolder);
       const isDemoted = demotedCardIds.includes(cardId);
+      const candidates = await readCandidateCards(boardFolder, this.appDataFolder);
+      const isInMoreResults = candidates.notChosen.includes(cardId);
       const changesNothing =
         (action === "thumbs-up" && thumbsUpCardIds.has(cardId) && !isDemoted) ||
         (action === "withdraw-thumbs-up" && !thumbsUpCardIds.has(cardId)) ||
         (action === "pin" && pinnedCardIds.includes(cardId) && !isDemoted) ||
-        (action === "unpin" && !pinnedCardIds.includes(cardId));
+        (action === "unpin" && !pinnedCardIds.includes(cardId)) ||
+        (action === "show-on-board" && !isInMoreResults);
       if (changesNothing) return;
 
       const interaction: CardInteraction = { time: new Date().toISOString(), action, cardId };
       await appendInteractionAndState(boardFolder, interaction, this.appDataFolder);
       if ((action === "pin" || action === "thumbs-up") && isDemoted) {
         await writeDemotedCards(boardFolder, demotedCardIds.filter((id) => id !== cardId), this.appDataFolder);
+      }
+      // A card the user moves up, pins or gives a thumbs up leaves More results for the board.
+      if ((action === "show-on-board" || action === "pin" || action === "thumbs-up") && isInMoreResults) {
+        await writeCandidateCards(boardFolder, { ...candidates, notChosen: candidates.notChosen.filter((id) => id !== cardId) }, this.appDataFolder);
       }
     });
   }
@@ -2103,6 +2129,11 @@ export class BoardStore {
       const demotedCardIds = await readDemotedCards(boardFolder, this.appDataFolder);
       const nextDemoted = [...demotedCardIds.filter((id) => id !== cardId), cardId];
       await writeDemotedCards(boardFolder, nextDemoted, this.appDataFolder);
+      // A card the user sends to the end leaves More results for the end of the board.
+      const candidates = await readCandidateCards(boardFolder, this.appDataFolder);
+      if (candidates.notChosen.includes(cardId)) {
+        await writeCandidateCards(boardFolder, { ...candidates, notChosen: candidates.notChosen.filter((id) => id !== cardId) }, this.appDataFolder);
+      }
     });
   }
 
@@ -2537,6 +2568,10 @@ export class BoardStore {
       await clearPlantedNonFile(boardFolder, DEMOTED_CARDS_FILE, appDataFolder);
       await writeConfinedFile(boardFolder, [], DEMOTED_CARDS_FILE, JSON.stringify(demoted, null, 2) + "\n").catch(() => {});
 
+      const candidates = await readCandidateCards(boardFolder, appDataFolder);
+      await clearPlantedNonFile(boardFolder, CANDIDATE_CARDS_FILE, appDataFolder);
+      await writeConfinedFile(boardFolder, [], CANDIDATE_CARDS_FILE, JSON.stringify(candidates, null, 2) + "\n").catch(() => {});
+
       const hashes = await readAppUserCardHashes(boardFolder, appDataFolder);
       await clearPlantedNonFile(boardFolder, USER_CARDS_FILE, appDataFolder);
       await writeConfinedFile(boardFolder, [], USER_CARDS_FILE, JSON.stringify(Object.keys(hashes), null, 2) + "\n").catch(() => {});
@@ -2683,6 +2718,65 @@ export class BoardStore {
       if (withdrawnCardIds.length > 0) await writeRemovedCards(boardFolder, [...removedCardIds, ...withdrawnCardIds], this.appDataFolder);
     });
     return withdrawnCardIds;
+  }
+
+  /**
+   * Adds the cards among `cardIds` that are candidates, the extracted, computed and insight cards that pass the card
+   * checker, to the candidates waiting for the choice of the next board run. Called when a source ingest or a run of a
+   * spec ends.
+   */
+  addWaitingCandidates(boardFolder: string, cardIds: readonly string[]): Promise<void> {
+    return this.recordInOrder(async () => {
+      if (!(await isExistingBoardFolder(boardFolder))) return;
+      const newCandidateIds = await filterCandidateCardIds(boardFolder, cardIds, this.appDataFolder);
+      if (newCandidateIds.length === 0) return;
+      const candidates = await readCandidateCards(boardFolder, this.appDataFolder);
+      await writeCandidateCards(boardFolder, { ...candidates, waiting: [...new Set([...candidates.waiting, ...newCandidateIds])] }, this.appDataFolder);
+    });
+  }
+
+  /** The candidates waiting for a choice that are shown and that the user did not place, which a board run that starts now chooses among. */
+  async readWaitingCandidates(boardFolder: string): Promise<string[]> {
+    const { waiting } = await readCandidateCards(boardFolder, this.appDataFolder);
+    const userPlacedCardIds = await readUserPlacedCardIds(boardFolder, this.appDataFolder);
+    return (await filterCandidateCardIds(boardFolder, waiting, this.appDataFolder)).filter((cardId) => !userPlacedCardIds.has(cardId));
+  }
+
+  /**
+   * Applies the choice of prominent cards that a run wrote at `choiceSegments` in the board folder to the candidates
+   * among `cardIds`: the others go under More results, except the cards the user placed meanwhile, which stay where they
+   * are. A choice that fails the check is ignored, with the reason appended to the run's log `runLogFile`, and the
+   * candidates stay on the board. Either way they no longer wait for a choice. Returns why the choice was ignored, if it was.
+   */
+  async applyProminentCardsChoice(
+    boardFolder: string,
+    cardIds: readonly string[],
+    choiceSegments: readonly string[],
+    runLogFile: string,
+    promptText?: string,
+  ): Promise<string | undefined> {
+    let refusal: string | undefined;
+    await this.recordInOrder(async () => {
+      if (!(await isExistingBoardFolder(boardFolder))) return;
+      const userPlacedCardIds = await readUserPlacedCardIds(boardFolder, this.appDataFolder);
+      const candidateIds = new Set(
+        (await filterCandidateCardIds(boardFolder, cardIds, this.appDataFolder)).filter((cardId) => !userPlacedCardIds.has(cardId)),
+      );
+      const choiceText = await readConfinedTextFile(boardFolder, choiceSegments, MAX_METADATA_BYTES);
+      if (candidateIds.size === 0 && choiceText === undefined) return;
+      const checked = checkProminentCardsChoice(choiceText, candidateIds, userPlacedCardIds, promptText);
+      const candidates = await readCandidateCards(boardFolder, this.appDataFolder);
+      const waiting = candidates.waiting.filter((cardId) => !cardIds.includes(cardId));
+      if ("problem" in checked) {
+        refusal = `The choice of prominent cards was ignored, and the new cards stay on the board: ${checked.problem}.`;
+        await appendConfinedLine(path.dirname(runLogFile), path.basename(runLogFile), JSON.stringify({ refusedChoice: refusal } satisfies RefusedChoice) + "\n");
+        await writeCandidateCards(boardFolder, { ...candidates, waiting }, this.appDataFolder);
+        return;
+      }
+      const notChosen = [...candidateIds].filter((cardId) => !checked.prominent.includes(cardId));
+      await writeCandidateCards(boardFolder, { waiting, notChosen: [...new Set([...candidates.notChosen, ...notChosen])] }, this.appDataFolder);
+    });
+    return refusal;
   }
 
   /**
@@ -3136,6 +3230,7 @@ async function readShownCards(
   const pinnedSet = new Set(pinnedCardIds);
   const activeDemotedIds = demotedCardIds.filter((cardId) => cardIdSet.has(cardId) && !pinnedSet.has(cardId));
   const demotedSet = new Set(activeDemotedIds);
+  const notChosenCardIds = new Set((await readCandidateCards(boardFolder, appDataFolder)).notChosen);
   const normalIds = [...order, ...cardIds].filter((cardId) => cardIdSet.has(cardId) && !pinnedSet.has(cardId) && !demotedSet.has(cardId));
   const orderedIds = new Set([...pinnedCardIds.filter((cardId) => cardIdSet.has(cardId)), ...normalIds, ...activeDemotedIds]);
 
@@ -3196,9 +3291,18 @@ async function readShownCards(
       ...(suggestion === undefined ? {} : { suggestion }),
       ...(card.record.kind === "question" ? { question: readQuestionCardInfo(card.record)! } : {}),
       ...(card.record.kind === "direction" ? { direction: readDirectionCardInfo(card.record, cardId === currentDirectionCardId) } : {}),
+      ...(notChosenCardIds.has(cardId) ? { moreResults: { sources: listResultSources(card.record, shownCards) } } : {}),
     });
   }
   return { cards, titles, hasStaleSuggestionSources, promptHistory, hiddenPinnedCards };
+}
+
+/** The file names of the sources a result card was made from: its own, or for an insight card, those of the cards it rests on. */
+function listResultSources(record: Record<string, unknown>, shownCards: ReadonlyMap<string, ShownCard>): string[] {
+  const fields = readCardRecordFields(record);
+  const restsOnCards = (fields.restsOn ?? []).flatMap((cardId) => shownCards.get(cardId) ?? []);
+  const records = fields.kind === "insight" ? restsOnCards.map((restsOnCard) => restsOnCard.record) : [record];
+  return [...new Set(records.flatMap((restsOnRecord) => listCardSources(readCardRecordFields(restsOnRecord))))];
 }
 
 /**
@@ -3688,6 +3792,93 @@ async function readDemotedCards(boardFolder: string, appDataFolder?: string): Pr
 
 async function writeDemotedCards(boardFolder: string, cardIds: string[], appDataFolder?: string): Promise<void> {
   await writeAppStateText(boardFolder, DEMOTED_CARDS_FILE, JSON.stringify(cardIds, null, 2) + "\n", appDataFolder);
+}
+
+/** The candidate cards of a board, kept in CANDIDATE_CARDS_FILE. */
+export interface CandidateCards {
+  /** Shown on the board, New, until the choice of a run makes them prominent or puts them under More results. */
+  waiting: string[];
+  /** Left out of a choice: shown under More results until the user moves them onto the board. */
+  notChosen: string[];
+}
+
+/** Reads the candidate cards; a missing or malformed file holds none, as on a board made before the app kept them. */
+async function readCandidateCards(boardFolder: string, appDataFolder?: string): Promise<CandidateCards> {
+  const text = await readAppStateText(boardFolder, CANDIDATE_CARDS_FILE, MAX_METADATA_BYTES, appDataFolder);
+  const parsed = text === undefined ? undefined : parseJson(text);
+  if (!isJsonObject(parsed) || !isCardIdList(parsed.waiting) || !isCardIdList(parsed.notChosen)) {
+    if (text !== undefined) console.warn(`The ${CANDIDATE_CARDS_FILE} in "${boardFolder}" is not {"waiting": [card ids], "notChosen": [card ids]}; it counts as empty.`);
+    return { waiting: [], notChosen: [] };
+  }
+  return { waiting: parsed.waiting.filter(isValidCardId), notChosen: parsed.notChosen.filter(isValidCardId) };
+}
+
+async function writeCandidateCards(boardFolder: string, candidates: CandidateCards, appDataFolder?: string): Promise<void> {
+  await writeAppStateText(boardFolder, CANDIDATE_CARDS_FILE, JSON.stringify(candidates, null, 2) + "\n", appDataFolder);
+}
+
+/** Returns the cards among `cardIds` that can be candidates: extracted, computed and insight cards that pass the card checker. */
+async function filterCandidateCardIds(boardFolder: string, cardIds: readonly string[], appDataFolder: string | undefined): Promise<string[]> {
+  if (cardIds.length === 0) return [];
+  const { shownCards } = await checkBoardCards(boardFolder, appDataFolder, cardIds);
+  return [...new Set(cardIds)].filter((cardId) => {
+    const kind = shownCards.get(cardId)?.record.kind;
+    return isCardKind(kind) && CANDIDATE_CARD_KINDS.includes(kind);
+  });
+}
+
+/** The cards that no choice may name, since the user placed them: pinned, with a thumbs up, sent to the end, or added by the user. */
+async function readUserPlacedCardIds(boardFolder: string, appDataFolder: string | undefined): Promise<Map<string, string>> {
+  const { pinnedCardIds, thumbsUpCardIds } = await readInteractionDerivedState(boardFolder, appDataFolder);
+  return new Map([
+    ...(await readUserCards(boardFolder, appDataFolder)).map((cardId): [string, string] => [cardId, "which the user added"]),
+    ...(await readDemotedCards(boardFolder, appDataFolder)).map((cardId): [string, string] => [cardId, "which the user sent to the end"]),
+    ...thumbsUpCardIds.map((cardId): [string, string] => [cardId, "which the user gave a thumbs up"]),
+    ...pinnedCardIds.map((cardId): [string, string] => [cardId, "which the user pinned"]),
+  ]);
+}
+
+/** What a run of the app's choice of prominent cards appends to the run's log, as one JSON line, when the app ignores the choice. */
+export interface RefusedChoice {
+  /** Why the app ignored the choice, in one sentence. */
+  refusedChoice: string;
+}
+
+/**
+ * Checks a run's choice of prominent cards, `choiceText` as the run wrote it, against `candidateIds`, the candidates
+ * that are shown and that the user did not place; returns the prominent card ids, or why the choice is ignored.
+ * `promptText` is the prompt of a prompt run, which may get one prominent card per part.
+ */
+function checkProminentCardsChoice(
+  choiceText: string | undefined,
+  candidateIds: ReadonlySet<string>,
+  userPlacedCardIds: ReadonlyMap<string, string>,
+  promptText: string | undefined,
+): { prominent: string[] } | { problem: string } {
+  if (choiceText === undefined) return { problem: `the run wrote no ${PROMINENT_CARDS_FILE}` };
+  const choice = parseJson(choiceText);
+  if (!isJsonObject(choice) || !Array.isArray(choice.prominent) || !choice.prominent.every((cardId) => typeof cardId === "string")) {
+    return { problem: `${PROMINENT_CARDS_FILE} is not {"prominent": [card ids]}` };
+  }
+  const prominent = choice.prominent as string[];
+  if (new Set(prominent).size !== prominent.length) return { problem: "it names a card twice" };
+  let limit = MAX_PROMINENT_CARDS;
+  if (choice.promptParts !== undefined) {
+    if (promptText === undefined) return { problem: "only a prompt run may name parts of its prompt" };
+    const promptParts: unknown = choice.promptParts;
+    if (!Array.isArray(promptParts) || !promptParts.every((part) => typeof part === "string")) return { problem: `its "promptParts" is not a list of texts` };
+    const normalize = (text: string) => text.replace(/\s+/g, " ").trim().toLowerCase();
+    const missingPart = promptParts.find((part) => part.trim() === "" || !normalize(promptText).includes(normalize(part)));
+    if (missingPart !== undefined) return { problem: `the part ${JSON.stringify(missingPart)} is not in the prompt` };
+    limit = Math.max(limit, new Set(promptParts.map(normalize)).size);
+  }
+  if (prominent.length > limit) return { problem: `it names ${prominent.length} cards, more than the limit of ${limit}` };
+  for (const cardId of prominent) {
+    const placement = userPlacedCardIds.get(cardId);
+    if (placement !== undefined) return { problem: `it names the card ${JSON.stringify(cardId)}, ${placement}` };
+    if (!candidateIds.has(cardId)) return { problem: `it names ${JSON.stringify(cardId)}, which is not a new candidate card that passed the card checker` };
+  }
+  return { prominent };
 }
 
 function emptyTargetedOutcomes(): TargetedOutcomes {

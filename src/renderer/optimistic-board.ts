@@ -25,6 +25,13 @@ function clearDemoted(card: CardView): CardView {
   return rest;
 }
 
+/** A card the user moves up, pins or gives a thumbs up leaves More results for the board. */
+function clearMoreResults(card: CardView): CardView {
+  if (card.moreResults === undefined) return card;
+  const { moreResults: _moreResults, ...rest } = card;
+  return rest;
+}
+
 function reindexDemoted(cards: CardView[]): CardView[] {
   let order = 0;
   return cards.map((card) => {
@@ -35,7 +42,7 @@ function reindexDemoted(cards: CardView[]): CardView[] {
 }
 
 /**
- * Applies in-flight card actions (thumbs up/down, pin/unpin, send-to-end, remake-card) on top of the
+ * Applies in-flight card actions (thumbs up/down, pin/unpin, show-on-board, send-to-end, remake-card) on top of the
  * latest authoritative board snapshot so the UI responds immediately and reconciles without flicker
  * when SSE updates arrive.
  */
@@ -52,7 +59,7 @@ export function applyOptimisticCardActions(board: BoardReport, pendingActions: r
     }
     if (action === "thumbs-up") {
       if (target.thumbsUp && !target.isDemoted) continue;
-      const updated = clearDemoted({ ...target, thumbsUp: true });
+      const updated = clearMoreResults(clearDemoted({ ...target, thumbsUp: true }));
       if (!target.isDemoted) {
         cards = cards.map((card, i) => (i === index ? updated : card));
       } else {
@@ -69,7 +76,7 @@ export function applyOptimisticCardActions(board: BoardReport, pendingActions: r
       continue;
     }
     if (action === "pin") {
-      const updated = clearDemoted({ ...target, pinned: true });
+      const updated = clearMoreResults(clearDemoted({ ...target, pinned: true }));
       const rest = cards.filter((_, i) => i !== index);
       // Matches server order: pinned cards come first, most recently pinned at index 0.
       cards = reindexDemoted([updated, ...rest]);
@@ -84,8 +91,12 @@ export function applyOptimisticCardActions(board: BoardReport, pendingActions: r
       cards = [...rest.slice(0, insertAt), updated, ...rest.slice(insertAt)];
       continue;
     }
+    if (action === "show-on-board") {
+      cards = cards.map((card, i) => (i === index ? clearMoreResults(card) : card));
+      continue;
+    }
     if (action === "send-to-end") {
-      const updated: CardView = { ...target, pinned: false, isDemoted: true };
+      const updated: CardView = clearMoreResults({ ...target, pinned: false, isDemoted: true });
       const rest = cards.filter((_, i) => i !== index);
       cards = reindexDemoted([...rest, updated]);
       continue;
@@ -173,9 +184,10 @@ export function areCardViewsEqual(a: CardView, b: CardView): boolean {
       a.demotedOrder === b.demotedOrder &&
       Boolean(a.isRemaking) === Boolean(b.isRemaking) &&
       areSuggestionsEqual(a.suggestion, b.suggestion) &&
-      // A question's options and a direction's parts are small; their JSON compares them whole.
+      // A question's options, a direction's parts and a card's sources under More results are small; their JSON compares them whole.
       JSON.stringify(a.question) === JSON.stringify(b.question) &&
-      JSON.stringify(a.direction) === JSON.stringify(b.direction))
+      JSON.stringify(a.direction) === JSON.stringify(b.direction) &&
+      JSON.stringify(a.moreResults) === JSON.stringify(b.moreResults))
   );
 }
 

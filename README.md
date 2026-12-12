@@ -7,6 +7,8 @@ Deep Dive is a desktop app for macOS and Linux. You create a board and drop sour
 - **Insight cards** state what follows from connecting other cards.
 - **Suggestion cards** propose a paper or online resource to add as a source.
 
+Each run shows at most three new results on the board, those that answer an open question, contradict a finding or another source, or change how certain a finding is; the others wait under **More results**, closed below the board, from where **Show on board** moves one up.
+
 A long analysis is not run during a run: it waits as a spec, a short plain-language plan, in the Jobs list, where you can view, edit or dismiss it.
 
 Thumbs up, thumbs down, pins and prompts shape the next runs. Pinned cards can be exported as a git repository with the analysis code and a report. Terms are defined in [GLOSSARY.md](GLOSSARY.md).

@@ -20,6 +20,11 @@ interface CommonFields {
    * when the card raises none. A question card, itself a question, has none.
    */
   followUpQuestion?: string;
+  /**
+   * The question the card answers, in one sentence; an open question of the interest profile word for word when it
+   * answers one. Cards made before the field was asked for have none.
+   */
+  answers?: string;
 }
 
 interface ExtractedFields {
@@ -138,7 +143,7 @@ export type CardRecord =
         | ({ kind: "suggestion" } & SuggestionFields)
         | ({ kind: "user" } & UserFields)
       ))
-  | (Omit<CommonFields, "kind" | "followUpQuestion"> & { kind: "question" } & QuestionFields);
+  | (Omit<CommonFields, "kind" | "followUpQuestion" | "answers"> & { kind: "question" } & QuestionFields);
 
 /** The fields of a card record that have the type their name asks for; an empty text counts as missing. */
 export type CardRecordFields = Partial<
@@ -221,6 +226,7 @@ export const COMMON_FIELD_CHECKS: Record<Exclude<keyof CommonFields, "kind">, Fi
   model: TEXT,
   date: TEXT,
   followUpQuestion: TEXT_IF_PRESENT,
+  answers: TEXT_IF_PRESENT,
 };
 
 /** The checks of the fields that the card record of each card kind holds besides the common fields. */
@@ -263,7 +269,7 @@ export function cardRecordFieldChecks(kind: CardKind): Record<string, FieldCheck
     };
   }
   if (kind === "question") {
-    const { followUpQuestion, ...checks } = COMMON_FIELD_CHECKS;
+    const { followUpQuestion, answers, ...checks } = COMMON_FIELD_CHECKS;
     return { ...checks, ...KIND_FIELD_CHECKS.question };
   }
   return { ...COMMON_FIELD_CHECKS, ...KIND_FIELD_CHECKS[kind] };

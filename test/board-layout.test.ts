@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { countBoardColumns, placeBoardCards, type CardPlacement, type PinboardCardInput } from "../src/renderer/board-layout.ts";
+import { countBoardColumns, placeBoardCards, placeMoreResults, type CardPlacement, type PinboardCardInput } from "../src/renderer/board-layout.ts";
 
 function assertNoOverlap(placements: Map<string, CardPlacement>, columns: number): void {
   const seen = new Map<string, string>();
@@ -221,5 +221,20 @@ describe("pinboard board layout", () => {
     assertNoOverlap(placements, 4);
     assert.deepEqual(placements.get("d1"), { column: 1, span: 2, row: 1, rowSpan: 20 });
     assert.deepEqual(placements.get("d2"), { column: 3, span: 2, row: 1, rowSpan: 20 });
+  });
+
+  test("More results starts below every board card, sent-to-end cards included, and its band rows stay free", () => {
+    const boardCards: PinboardCardInput[] = [
+      { id: "tall", width: 2, rows: 40, pinned: false },
+      { id: "short", width: 2, rows: 10, pinned: false },
+      { id: "sent-to-end", width: 4, rows: 12, pinned: false, isDemoted: true },
+    ];
+    const boardPlacements = placeBoardCards(boardCards, 4);
+    const lastBoardRow = Math.max(...[...boardPlacements.values()].map((placement) => placement.row + placement.rowSpan - 1));
+    const { bandRow, placements } = placeMoreResults(boardPlacements, [{ id: "more-1", width: 2, rows: 20, pinned: false }, { id: "more-2", width: 2, rows: 20, pinned: false }], 4, 7);
+    assert.equal(bandRow, lastBoardRow + 1);
+    for (const placement of placements.values()) assert.ok(placement.row >= bandRow + 7, "a More results card starts below the band");
+    assertNoOverlap(new Map([...boardPlacements, ...placements]), 4);
+    assert.equal(placeMoreResults(new Map(), [{ id: "more-1", width: 1, rows: 5, pinned: false }], 2, 7).bandRow, 1, "on an empty board the band starts at the top");
   });
 });

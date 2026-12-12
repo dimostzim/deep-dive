@@ -11,6 +11,7 @@ const FIELD_LABELS: Record<CardRecordField, string> = {
   agentProgram: "Agent program",
   model: "Model",
   date: "Date",
+  answers: "Answers",
   source: "Source",
   page: "Page",
   figure: "Figure or table",

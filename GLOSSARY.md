@@ -85,3 +85,11 @@ A card the user fixed at the top of the board.
 
 **New**:
 A card created, or brought back, in the last run.
+
+**Prominent**:
+A new extracted, computed or insight card that the run seeing the whole board, or the prompt run that made it, chose to show on the board; at most three per run, or one per part of a prompt that asks for several things.
+_Avoid_: Top card, featured, highlighted
+
+**More results**:
+The place after the cards of the board, closed until the user opens it, that holds the new extracted, computed and insight cards that a run did not choose as prominent; "Show on board" moves one onto the board.
+_Avoid_: Hidden cards, other results, archive

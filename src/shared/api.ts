@@ -175,6 +175,13 @@ export interface CardView {
   question?: QuestionCardInfo;
   /** Present only for a direction card. */
   direction?: DirectionCardInfo;
+  /** Present only for a card that a run's choice did not make prominent, which the board shows under More results. */
+  moreResults?: MoreResultsInfo;
+}
+
+/** What the window shows below a card under More results: the file names of the sources it was made from. */
+export interface MoreResultsInfo {
+  sources: string[];
 }
 
 /** A pinned card that is not shown: its card file is there, but it does not pass the check. */
@@ -324,8 +331,11 @@ export interface WriteSpecRequest {
   text: string;
 }
 
-/** What the user can do to one card; each is written to the board's log of interactions. */
-export const CARD_ACTIONS = ["thumbs-up", "withdraw-thumbs-up", "thumbs-down", "pin", "unpin"] as const;
+/**
+ * What the user can do to one card; each is written to the board's log of interactions. "show-on-board" moves a card
+ * from More results onto the board.
+ */
+export const CARD_ACTIONS = ["thumbs-up", "withdraw-thumbs-up", "thumbs-down", "pin", "unpin", "show-on-board"] as const;
 export type CardAction = (typeof CARD_ACTIONS)[number];
 
 export interface CardActionRequest {
@@ -504,7 +514,10 @@ export interface BoardReport {
   endOfRunMessage: string | null;
   /** The board runs, web searches and prompts that ended well without a new card since the last one started, one sentence per line; null when there were none. */
   nothingQualifiedMessage: string | null;
-  /** The cards that are shown: the pinned cards, most recently pinned first, then the regular cards in the card order, then any sent-to-end cards last. */
+  /**
+   * The cards that are shown: the pinned cards, most recently pinned first, then the regular cards in the card order,
+   * then any sent-to-end cards last. A regular card with `moreResults` is shown under More results, below the board.
+   */
   cards: CardView[];
   /** The pinned cards that are not shown, with why, such as a direction card whose results are gone; omitted when there are none. */
   hiddenPinnedCards?: HiddenPinnedCard[];

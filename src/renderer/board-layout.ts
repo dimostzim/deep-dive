@@ -158,3 +158,23 @@ export function placeBoardCards(cards: readonly PinboardCardInput[], columns: Bo
 
   return placements;
 }
+
+/**
+ * Places the More results band, `bandRows` grid rows high across all columns, below the board's cards placed at
+ * `boardPlacements`, and the cards under More results below the band, packed as regular cards. Returns the band's
+ * 1-based grid row and the placements of those cards.
+ */
+export function placeMoreResults(
+  boardPlacements: ReadonlyMap<string, CardPlacement>,
+  moreResultsCards: readonly PinboardCardInput[],
+  columns: BoardColumns,
+  bandRows: number,
+): { bandRow: number; placements: Map<string, CardPlacement> } {
+  const bandRow = Math.max(1, ...[...boardPlacements.values()].map((placement) => placement.row + placement.rowSpan));
+  const packed = placeBoardCards(
+    moreResultsCards.map((card) => ({ ...card, pinned: false, isDemoted: false })),
+    columns,
+  );
+  const placements = new Map([...packed].map(([cardId, placement]) => [cardId, { ...placement, row: placement.row + bandRow + bandRows - 1 }]));
+  return { bandRow, placements };
+}

@@ -2569,7 +2569,11 @@ describe("server with the fake agent program", () => {
     const runLogs = (await readdir(path.join(boardFolder, "run-logs"))).filter((name) => !name.includes("-targeted-"));
     assert.equal(runLogs.length, 1);
     const runLogFile = path.join(boardFolder, "run-logs", runLogs[0]!);
-    assert.deepEqual((await readFile(runLogFile, "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line)), [failedAnalysis]);
+    // The fake agent program writes no choice of prominent cards, so the run's log also says that its new cards stay on the board.
+    assert.deepEqual((await readFile(runLogFile, "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line)), [
+      failedAnalysis,
+      { refusedChoice: "The choice of prominent cards was ignored, and the new cards stay on the board: the run wrote no prominent-cards.json." },
+    ]);
     assert.equal(requests.length, 1);
     assert.equal(await realpath(requests[0]!.runLogFile), await realpath(runLogFile));
     assert.ok(requests[0]!.instruction.includes(`>> run-logs/${runLogs[0]}`));
