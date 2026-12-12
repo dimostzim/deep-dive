@@ -61,7 +61,7 @@ export function DirectionParts({
       {nextTestSpec.status === "waiting" ? (
         <>
           <span className="direction-run">
-            <button type="button" className="direction-link" disabled={isHeld} onClick={() => onRunSpec(specId)} title={nextTestSpec.title}>
+            <button type="button" className="primary" disabled={isHeld} onClick={() => onRunSpec(specId)} title={nextTestSpec.title}>
               Run analysis
             </button>
             {nextTestSpec.estimate !== undefined && (
@@ -70,7 +70,7 @@ export function DirectionParts({
               </span>
             )}
           </span>
-          <button type="button" className="direction-link" disabled={isHeld} onClick={() => onEditSpec(specId)} title={nextTestSpec.title}>
+          <button type="button" className="secondary" disabled={isHeld} onClick={() => onEditSpec(specId)} title={nextTestSpec.title}>
             Edit analysis plan
           </button>
         </>

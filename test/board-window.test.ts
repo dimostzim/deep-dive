@@ -619,6 +619,14 @@ with sync_playwright() as p:
     # Each label stands above its text, and each link follows the text it backs, after muted words.
     assert labels(linked) == ["What the results show", "What could change this", "What to do next"], labels(linked)
     assert linked.locator(".direction-parts dt").first.bounding_box()["y"] < linked.locator(".direction-parts dd").first.bounding_box()["y"]
+    # Each label is heavier and one size larger than its text; "Based on:" and "See:" stay at the size of the text.
+    def style(locator):
+        return locator.evaluate("el => { const style = getComputedStyle(el); return [Number(style.fontWeight), parseFloat(style.fontSize)]; }")
+    for index in range(3):
+        label_weight, label_size = style(linked.locator(".direction-parts dt").nth(index))
+        text_weight, text_size = style(linked.locator(".direction-parts dd").nth(index))
+        assert label_weight > text_weight and label_size > text_size, (index, label_weight, text_weight, label_size, text_size)
+    assert [style(lead)[1] for lead in linked.locator(".direction-parts dd .muted").all()] == [text_size, text_size]
     assert texts(linked)[0].endswith("Based on: Growth of strain A"), texts(linked)
     assert texts(linked)[1].endswith("See: Heat-killed control"), texts(linked)
     assert linked.locator(".direction-parts dd .muted").all_inner_texts() == ["Based on:", "See:"]
@@ -767,6 +775,9 @@ with sync_playwright() as p:
     assert "Bootstrap the lag phase" not in run_card.locator(".direction-bar").inner_text()
     run_button = run_card.get_by_role("button", name="Run analysis")
     edit_button = run_card.get_by_role("button", name="Edit analysis plan")
+    # The two actions are the app's buttons: Run analysis the main one, Edit analysis plan the quieter one.
+    assert run_button.get_attribute("class") == "primary", run_button.get_attribute("class")
+    assert edit_button.get_attribute("class") == "secondary", edit_button.get_attribute("class")
     assert run_button.get_attribute("title") == "Bootstrap the lag phase"
     assert edit_button.get_attribute("title") == "Bootstrap the lag phase"
     # No estimate, no text.

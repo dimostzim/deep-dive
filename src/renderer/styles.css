@@ -2018,6 +2018,7 @@ button svg {
 .suggestion-link:disabled,
 .source-page:disabled,
 .direction-link:disabled,
+.direction-actions .secondary:disabled,
 .card-band-bar .secondary:disabled {
   opacity: 0.45;
   cursor: default;
@@ -2304,9 +2305,11 @@ button svg {
   line-height: 1.45;
 }
 
+/* A label stands one size above its text, in the weight of a card's title. */
 .direction-parts dt {
   color: var(--text-secondary);
-  font-weight: 500;
+  font-size: var(--text-body);
+  font-weight: 600;
 }
 
 .direction-parts dd + dt {
@@ -2336,7 +2339,8 @@ button svg {
 .direction-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px 16px;
+  align-items: center;
+  gap: 8px 12px;
   font-size: var(--text-ui);
 }
 
@@ -2346,13 +2350,22 @@ button svg {
 }
 
 .direction-parts dd .direction-actions {
-  margin-top: 4px;
+  margin-top: 8px;
 }
 
 .direction-run {
   display: inline-flex;
-  align-items: baseline;
-  gap: 6px;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Run analysis and Edit analysis plan: the app's main and quieter buttons, at the height buttons have inside a card. */
+.direction-actions .primary,
+.direction-actions .secondary {
+  align-self: auto;
+  height: 28px;
+  padding: 0 11px;
+  font-size: var(--text-ui);
 }
 
 .question-typed {
