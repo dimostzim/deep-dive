@@ -39,7 +39,7 @@ import {
   readAcceptedMemoryFile,
   filterShownCardIds,
   readBoardAtRunStart,
-  readKnownCardKinds,
+  readMemoryCheckCards,
   readPinnedAndThumbsUpCardIds,
   readRejectedReasons,
   readRejectedRewrite,
@@ -69,6 +69,7 @@ import {
   statConfinedPath,
   type BoardAtRunStart,
   type BoardStore,
+  type PinnedAndThumbsUpCardIds,
   type RejectedRewrite,
   type RemakeOriginal,
   type TargetedCardOrderUpdate,
@@ -81,7 +82,14 @@ import {
 } from "./board-store.ts";
 import { MAX_FINDINGS_LINES, MEMORY_FILE_KINDS, MEMORY_FILE_NAMES, parseMemoryFile, type MemoryFileKind } from "../shared/board-memory.ts";
 import { JobStore, readReportedSpecRunEnd, SPEC_FILE_EXTENSION, SPEC_RUN_LOGS_FOLDER, specIdPrefix, type SpecRunEnding } from "./job-store.ts";
-import { MemoryRewriteRejected, parseStatedLineProposal, validateMemoryRewrite, validateOpenQuestionsKept, type StatedLineProposalChange } from "./memory-check.ts";
+import {
+  MemoryRewriteRejected,
+  parseStatedLineProposal,
+  validateMemoryRewrite,
+  validateOpenQuestionsKept,
+  type MemoryCheckCards,
+  type StatedLineProposalChange,
+} from "./memory-check.ts";
 import { checkPdfToolsInstalled } from "./pdf-tools.ts";
 import {
   BoardPythonManager,
@@ -786,7 +794,7 @@ export class RunController {
             const profileCheck = checks[profileIndex];
             const isFindingsRejected = checks.some((check, index) => snapshots[index]!.kind === "findings" && (check.status === "rejected" || check.status === "not-received"));
             if (profileCheck?.status === "accepted" && isFindingsRejected) {
-              checks[profileIndex] = checkOpenQuestionsKept(snapshots[profileIndex]!, profileCheck.newText);
+              checks[profileIndex] = checkOpenQuestionsKept(snapshots[profileIndex]!, profileCheck);
             }
             for (const [index, snapshot] of snapshots.entries()) {
               rejectedRewrites[snapshot.kind] = await settleMemoryRewrite(boardFolder, snapshot, { runKind: "board", choice }, checks[index]!, this.store.appDataFolder);
@@ -2305,9 +2313,10 @@ export class RunController {
     const startUpQuestions = boardRun.isFirstAnalysis ? await this.readFirstAnalysisStartUpQuestions(boardId, boardFolder, boardRun.boardAtStart!.interactionLogLines) : [];
     const findingsAtStart = boardRun.memoryAtStart!.find((snapshot) => snapshot.kind === "findings")!.text ?? "";
     const isFindingsNoteFull = parseMemoryFile("findings", findingsAtStart).lines.length >= MAX_FINDINGS_LINES;
+    const sourceChangedCardIds = await readSourceChangedCardsOfFindings(boardFolder, findingsAtStart, this.store.appDataFolder);
     const findingsRebuild: FindingsRebuild | undefined =
       boardRun.isFindingsRebuildAsked || isFindingsNoteFull
-        ? { isAskedByUser: boardRun.isFindingsRebuildAsked, cards: await readPinnedAndThumbsUpCardIds(boardFolder, this.store.appDataFolder) }
+        ? { isAskedByUser: boardRun.isFindingsRebuildAsked, cards: await readFindingsHoldingCards(boardFolder, sourceChangedCardIds, this.store.appDataFolder) }
         : undefined;
     if (boardRun.isStopRequested || this.isClosing) return undefined;
     const memoryCandidatePaths: Partial<Record<MemoryFileKind, string>> = {};
@@ -2338,6 +2347,7 @@ export class RunController {
       targetedOutcomes.refusedLines,
       await readStatedLineProposalRecords(boardFolder, this.store.appDataFolder),
       boardRun.waitingCandidateIds,
+      sourceChangedCardIds,
     );
     const { packageCacheFolder, pythonsFolder } = this;
     return agentProgram.startRun(
@@ -2423,8 +2433,10 @@ export class RunController {
         await readStatedLineProposalRecords(boardFolder, this.store.appDataFolder),
       );
     } else if (entry.spec.kind === "findings-rebuild") {
+      const sourceChangedCardIds = await readSourceChangedCardsOfFindings(boardFolder, entry.memoryAtStart?.text ?? "", this.store.appDataFolder);
       instruction = createFindingsRebuildInstruction(
-        await readPinnedAndThumbsUpCardIds(boardFolder, this.store.appDataFolder),
+        await readFindingsHoldingCards(boardFolder, sourceChangedCardIds, this.store.appDataFolder),
+        sourceChangedCardIds,
         (await readRejectedRewrite(boardFolder, "findings", this.store.appDataFolder))?.reason,
         entry.memoryAtStart?.candidatePath,
       );
@@ -2590,6 +2602,19 @@ async function snapshotMemoryFile(
   };
 }
 
+/** The cards that the findings note, `findingsText`, names and that are not shown because a source they were made from changed. */
+async function readSourceChangedCardsOfFindings(boardFolder: string, findingsText: string, appDataFolder: string | undefined): Promise<string[]> {
+  const { sourceChangedCardIds } = await readMemoryCheckCards(boardFolder, appDataFolder);
+  const namedCardIds = new Set(parseMemoryFile("findings", findingsText).lines.flatMap((line) => line.cardIds));
+  return [...namedCardIds].filter((cardId) => sourceChangedCardIds.has(cardId));
+}
+
+/** The pinned and thumbs-up cards that a rebuild of the findings note goes through first; a pinned card in `sourceChangedCardIds` holds no finding. */
+async function readFindingsHoldingCards(boardFolder: string, sourceChangedCardIds: readonly string[], appDataFolder: string | undefined): Promise<PinnedAndThumbsUpCardIds> {
+  const { pinnedCardIds, thumbsUpCardIds } = await readPinnedAndThumbsUpCardIds(boardFolder, appDataFolder);
+  return { pinnedCardIds: pinnedCardIds.filter((cardId) => !sourceChangedCardIds.includes(cardId)), thumbsUpCardIds };
+}
+
 /** Logs a run's folder for its rewrites that could not be removed; the app removes it when it next starts. */
 function reportCandidateFolderLeft(error: unknown): void {
   console.error("A run's folder for its rewrites of the board's memory could not be removed:", error);
@@ -2607,7 +2632,8 @@ interface MemoryWriter {
 /** What the check of a run's rewrite of a file of the board's memory found; see `checkMemoryRewrite`. */
 type MemoryRewriteCheck =
   | { status: "unchanged" }
-  | { status: "accepted"; newText: string }
+  /** `cards` are the cards as the check saw them. */
+  | { status: "accepted"; newText: string; cards: MemoryCheckCards }
   /** A rewrite that broke a rule, or one that was not received where the run was told to write it. */
   | { status: "rejected" | "not-received"; reason: string };
 
@@ -2639,28 +2665,28 @@ async function checkMemoryRewrite(boardFolder: string, snapshot: MemorySnapshot,
   }
   const newText = candidate.data.toString("utf8");
   if (newText === (snapshot.text ?? "")) return { status: "unchanged" };
+  const cards = await readMemoryCheckCards(boardFolder, appDataFolder);
   try {
     validateMemoryRewrite({
       kind: snapshot.kind,
       previousText: snapshot.text ?? "",
       newText,
       userStatements: await readUserStatements(boardFolder, snapshot.afterLine, snapshot.upToLine, appDataFolder),
-      knownCards: await readKnownCardKinds(boardFolder, appDataFolder),
+      ...cards,
       pinnedCardIds: new Set((await readPinnedAndThumbsUpCardIds(boardFolder, appDataFolder)).pinnedCardIds),
     });
-    return { status: "accepted", newText };
+    return { status: "accepted", newText, cards };
   } catch (error) {
     if (!(error instanceof MemoryRewriteRejected)) throw error;
-    console.warn(`Board folder "${boardFolder}": the run's rewrite of the ${MEMORY_FILE_NAMES[snapshot.kind]} was not accepted: ${error.message}`);
     return { status: "rejected", reason: error.message };
   }
 }
 
 /** The check of an accepted rewrite of the interest profile when the rewrite of the findings note was not accepted: it may not take out an open question. */
-function checkOpenQuestionsKept(snapshot: MemorySnapshot, newText: string): MemoryRewriteCheck {
+function checkOpenQuestionsKept(snapshot: MemorySnapshot, accepted: Extract<MemoryRewriteCheck, { status: "accepted" }>): MemoryRewriteCheck {
   try {
-    validateOpenQuestionsKept(snapshot.text ?? "", newText);
-    return { status: "accepted", newText };
+    validateOpenQuestionsKept(snapshot.text ?? "", accepted.newText);
+    return accepted;
   } catch (error) {
     if (!(error instanceof MemoryRewriteRejected)) throw error;
     return { status: "rejected", reason: error.message };
@@ -2682,13 +2708,16 @@ async function settleMemoryRewrite(
 ): Promise<RejectedRewrite | undefined> {
   if (check.status === "unchanged") return undefined;
   if (check.status !== "accepted") {
-    if (check.status === "rejected") await writeConfinedFile(boardFolder, [], MEMORY_FILES[snapshot.kind], snapshot.text ?? "");
+    if (check.status === "rejected") {
+      console.warn(`Board folder "${boardFolder}": the run's rewrite of the ${MEMORY_FILE_NAMES[snapshot.kind]} was not accepted: ${check.reason}`);
+      await writeConfinedFile(boardFolder, [], MEMORY_FILES[snapshot.kind], snapshot.text ?? "");
+    }
     return recordRejectedRewrite(boardFolder, snapshot.kind, check.reason, snapshot.afterLine, appDataFolder);
   }
   const { runKind, choice } = writer;
   const { afterLine, upToLine } = snapshot;
   const cause: MemoryVersionCause = { by: "run", runKind, agentProgram: choice.agentProgram, model: choice.model, afterLine, upToLine };
-  await commitAcceptedMemoryVersion(boardFolder, snapshot.kind, snapshot.text ?? "", check.newText, cause, appDataFolder);
+  await commitAcceptedMemoryVersion(boardFolder, snapshot.kind, snapshot.text ?? "", check.newText, cause, check.cards, appDataFolder);
   await writeConfinedFile(boardFolder, [], MEMORY_FILES[snapshot.kind], check.newText);
   await clearRejectedRewrite(boardFolder, snapshot.kind, appDataFolder);
   return undefined;

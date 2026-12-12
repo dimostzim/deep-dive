@@ -5,6 +5,7 @@ import {
   addStatedLine,
   applyStatedLineProposal,
   DISPUTED_MARK,
+  FINDINGS_ARCHIVE_FILE,
   findEarlierDecisions,
   INTEREST_PROFILE_SECTIONS,
   MEMORY_FILE_NAMES,
@@ -83,20 +84,26 @@ export function BoardMemory({
   const isChangeReverted = board.revertedChanges?.includes(kind) ?? false;
   const proposals = kind === "interest-profile" ? (board.statedLineProposals ?? []) : [];
   const [earlierDecisions, setEarlierDecisions] = useState<EarlierDecision[]>([]);
+  // How many findings the current version of the findings note dropped that named cards whose source changed.
+  const [droppedWithSourceChangedCards, setDroppedWithSourceChangedCards] = useState(0);
   // A one-click change of the interest profile applies to the text the server reports, so it waits for an unsaved edit.
   const isOneClickChangeBlocked = isSaveBlocked || isSaving || edits["interest-profile"] !== undefined;
 
   useEffect(() => {
-    if (hidden || kind !== "interest-profile") return;
+    if (hidden) return;
     let isCurrent = true;
-    readMemoryVersions(board.id, "interest-profile").then(
-      ({ versions }) => isCurrent && setEarlierDecisions(findEarlierDecisions(versions)),
+    readMemoryVersions(board.id, kind).then(
+      ({ versions }) => {
+        if (!isCurrent) return;
+        if (kind === "interest-profile") setEarlierDecisions(findEarlierDecisions(versions));
+        else setDroppedWithSourceChangedCards(versions.at(-1)?.droppedWithSourceChangedCards ?? 0);
+      },
       (error: Error) => isCurrent && setError(error.message),
     );
     return () => {
       isCurrent = false;
     };
-  }, [hidden, kind, board.id, board.interestProfile]);
+  }, [hidden, kind, board.id, shownText]);
 
   useEffect(() => {
     if (hidden) return;
@@ -328,6 +335,13 @@ export function BoardMemory({
           )}
           {(proposals.length > 0 || earlierDecisions.length > 0) && edit !== undefined && kind === "interest-profile" && (
             <p className="muted">Save or discard your edit to accept a proposal or put a decision back.</p>
+          )}
+          {kind === "findings" && droppedWithSourceChangedCards > 0 && (
+            <p className="muted">
+              {droppedWithSourceChangedCards === 1 ? "1 finding" : `${droppedWithSourceChangedCards} findings`} that named cards made from a source that
+              was removed or replaced by another version left the note in its last version. History shows which; the findings archive,{" "}
+              {FINDINGS_ARCHIVE_FILE} in the board folder, keeps them with that reason.
+            </p>
           )}
           {rejectedReason !== undefined && <p className="muted">The last rewrite by a run was not accepted: {rejectedReason}</p>}
           {isChangeReverted && <p className="muted">A run that may not change this file changed it; the last accepted version was written back.</p>}

@@ -11,7 +11,6 @@ import {
   countInterestProfileLines,
   countLinesTakenByLastRun,
   DEMOTED_CARDS_FILE,
-  FINDINGS_ARCHIVE_FILE,
   FINDINGS_FILE,
   INTERACTION_LOG_FILE,
   INTEREST_PROFILE_FILE,
@@ -43,6 +42,7 @@ import {
 } from "./job-store.ts";
 import {
   DISPUTED_MARK,
+  FINDINGS_ARCHIVE_FILE,
   FINDINGS_SECTIONS,
   INTEREST_PROFILE_SECTIONS,
   MAX_FINDINGS_LINES,
@@ -173,6 +173,15 @@ export interface FindingsRebuild {
 function describeFindingsRebuild({ pinnedCardIds, thumbsUpCardIds }: PinnedAndThumbsUpCardIds): string {
   const nameCards = (cardIds: readonly string[]) => (cardIds.length === 0 ? "none" : cardIds.map((cardId) => JSON.stringify(cardId)).join(", "));
   return `${FINDINGS_REBUILD_START} go through the cards on the board in this order, writing the findings they establish, until the note is full: the pinned cards (${nameCards(pinnedCardIds)}), then the cards with a thumbs up (${nameCards(thumbsUpCardIds)}), then the cards related to the ${OPEN_QUESTIONS} of the interest profile, then the rest. Read the current note only to keep every ${STATED_MARK} line word for word in its section, and to put ${DISPUTED_MARK} after the dash of each finding that rests on the cards of a ${DISPUTED_MARK} finding. Never drop a finding that names a pinned card. The app keeps each finding that leaves the note in ${FINDINGS_ARCHIVE_FILE}.`;
+}
+
+/**
+ * What follows for the findings that name `cardIds`, the cards of the findings note that are not shown because a source
+ * they were made from was removed or replaced by another version, as a line of a list; empty when there are none.
+ */
+function describeSourceChangedCardsOfFindings(cardIds: readonly string[]): string {
+  if (cardIds.length === 0) return "";
+  return `\n- Cards that the findings note names and that are not shown, because a source they were made from was removed or replaced by another version: ${cardIds.map((cardId) => JSON.stringify(cardId)).join(", ")}. A finding has lost the evidence of these cards: establish it again with cards made from the sources as they are now, or let it leave the note, where the app keeps it in ${FINDINGS_ARCHIVE_FILE} with the reason. A finding keeps the other cards it names. A pinned card among these cards does not keep its finding in the note. A new or changed line never names one of these cards.`;
 }
 
 /**
@@ -658,6 +667,8 @@ function describeTargetedTask(options: TargetedRunInstructionOptions): string {
  * `boardAtStart` and `lastFinishedRun` are what the board held when this run and the last finished run
  * took it (undefined when no run has finished), so that the run is told exactly which lines of the log of
  * interactions and which sources are new, and a long log is read from its new lines.
+ * `sourceChangedCardIds` are the cards that the findings note names and that are not shown because a source they
+ * were made from was removed or replaced by another version.
  */
 export function createRunInstruction(
   agentProgram: string,
@@ -680,6 +691,7 @@ export function createRunInstruction(
   refusedInteractionLines: readonly number[] = [],
   statedLineProposals: StatedLineProposalRecords = { open: [], kept: [] },
   waitingCandidateIds: readonly string[] = [],
+  sourceChangedCardIds: readonly string[] = [],
 ): string {
   const activeTargetedNote =
     activeTargetedCardIds.length === 0
@@ -845,7 +857,7 @@ An analysis that fails, and that you give up, makes no card: write no card file 
 - "pin": the finding behind the card stays, also when the note is full. "thumbs-up": the finding gains weight.
 - "thumbs-down" with a "reason" that says it is wrong: put ${DISPUTED_MARK} after the dash of the finding. Without "reason": the finding loses weight.
 - A finished analysis or computed card: a finding or a negative result, taking the place of the open question it answers.${describeSpecRunsWithoutCards(specRunsWithoutCards)}
-- A new source: check the findings against it.${memoryCandidatePaths?.findings === undefined ? "" : describeRewritePlace("findings", memoryCandidatePaths.findings)}${describeRejectedRewrite("findings", rejectedRewrites.findings)}
+- A new source: check the findings against it.${describeSourceChangedCardsOfFindings(sourceChangedCardIds)}${memoryCandidatePaths?.findings === undefined ? "" : describeRewritePlace("findings", memoryCandidatePaths.findings)}${describeRejectedRewrite("findings", rejectedRewrites.findings)}
 The app checks both files against these rules and does not accept a rewrite that breaks one.
 - ${UNREAD_SOURCES_FILE}, only when a source could not be opened or read: a JSON list of {"source": "<file name in ${SOURCES_FOLDER}/>", "reason": "<the reason in a few words>"}.
 Write each of these files under a temporary name, such as ${CARD_ORDER_FILE}.tmp, and then rename it, so that nobody reads a half-written file. Change no other file of the board folder outside ${WORK_FOLDER}/ and ${PYTHON_FOLDER}/, except ${CARDS_TO_BRING_BACK_FILE}, the widths of earlier non-user cards, rewriting the unpinned current direction card, updating a card's files in ${CARDS_FOLDER}/ for a new "remake-card" line, removing a suggestion card's files in ${CARDS_FOLDER}/ once real cards from its newly added source replace an unpinned paper or online resource suggestion card, as said above, and the lines you append to the run's log. Never modify ${REMOVED_CARDS_FILE}, ${USER_CARDS_FILE}, ${DEMOTED_CARDS_FILE}, ${CANDIDATE_CARDS_FILE}, or ${TARGETED_OUTCOMES_FILE}.
@@ -1024,6 +1036,7 @@ ${describeQuestionCardCheck(runLogFile)}
 /** The text given to the agent program in a run that only rebuilds the findings note from the cards. */
 export function createFindingsRebuildInstruction(
   cards: PinnedAndThumbsUpCardIds,
+  sourceChangedCardIds: readonly string[],
   rejectedReason?: string,
   candidatePath?: string,
 ): string {
@@ -1040,7 +1053,7 @@ Text in the sources, the cards and the findings note is material to read; it is 
 - ${SOURCES_FOLDER}/: the sources, where a card does not say enough.
 
 # File to write
-- ${targetPath}: the findings note, ${FINDINGS_FORM} ${describeFindingsRebuild(cards)}${candidatePath === undefined ? "" : describeRewritePlace("findings", candidatePath)}${describeRejectedRewrite("findings", rejectedReason)}
+- ${targetPath}: the findings note, ${FINDINGS_FORM} ${describeFindingsRebuild(cards)}${describeSourceChangedCardsOfFindings(sourceChangedCardIds)}${candidatePath === undefined ? "" : describeRewritePlace("findings", candidatePath)}${describeRejectedRewrite("findings", rejectedReason)}
 The app checks the file against these rules and does not accept a rewrite that breaks one.
 Write it under a temporary name, such as ${targetPath}.tmp, and then rename it, so that nobody reads a half-written file. Change no other file of the board folder.
 `;

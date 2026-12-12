@@ -173,3 +173,40 @@ with sync_playwright() as p:
   const { time, ...sendToEnd } = log.at(-1)!;
   assert.deepEqual(sendToEnd, { action: "send-to-end", cardId: "growth", reason: "reviews matter less", acrossBoard: true });
 });
+
+test("the findings tab says when findings left the note because the cards they named were made from a removed or replaced source, and where they are kept", async (t) => {
+  const started = await startBoard(t, "Source Change Board", [makeGrowthCard("growth", "Growth of strain A")]);
+  if (started === undefined) return;
+  const { server } = started;
+
+  const pythonUiCheck = `
+import json, sys
+from playwright.sync_api import sync_playwright
+
+def count_dropped(route):
+    # The last version of the findings note dropped two findings that named cards whose source changed.
+    report = route.fetch().json()
+    report["versions"][-1]["droppedWithSourceChangedCards"] = 2
+    route.fulfill(json=report)
+
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True)
+    page = browser.new_page(viewport={"width": 1440, "height": 900})
+    errors = []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    page.route("**/findings/versions", count_dropped)
+    page.goto(sys.argv[1], wait_until="networkidle")
+    page.get_by_role("button", name="Source Change Board", exact=True).click()
+    page.locator("button.profile-button").click()
+    notice = page.get_by_text("findings that named cards made from a source that was removed or replaced")
+    assert notice.count() == 0
+    page.get_by_role("tab", name="Findings").click()
+    notice.wait_for()
+    text = notice.inner_text()
+    assert text.startswith("2 findings that named cards made from a source that was removed or replaced by another version left the note"), text
+    assert "findings-archive.md in the board folder" in text, text
+    assert errors == [], errors
+    browser.close()
+`;
+  await execFileAsync("python3", ["-c", pythonUiCheck, server.launchUrl], { timeout: 25_000 });
+});

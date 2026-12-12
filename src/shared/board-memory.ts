@@ -5,6 +5,12 @@ export const MEMORY_FILE_KINDS = ["interest-profile", "findings"] as const;
 /** Which of the two files. */
 export type MemoryFileKind = (typeof MEMORY_FILE_KINDS)[number];
 
+/**
+ * The findings that runs dropped from the findings note, oldest first, one per line, as "- 2026-12-11 Established:
+ * <the line with its marks>". Only the app writes it, in app-private state; the copy in the board folder is for runs and the user to read.
+ */
+export const FINDINGS_ARCHIVE_FILE = "findings-archive.md";
+
 /** The name of each file in a sentence for the user. */
 export const MEMORY_FILE_NAMES: Record<MemoryFileKind, string> = { "interest-profile": "interest profile", findings: "findings note" };
 
@@ -217,8 +223,10 @@ export interface FindingMatch {
  * SAME_FINDING_WORD_SHARE of them); the others stay unmatched. When multiple previous lines whose card sets share a card compete for
  * one unconsumed new line, at most one matches if it uniquely meets the word-overlap threshold;
  * otherwise they remain unmatched so protected originals are retained and unmatched wording is archived.
+ * Of the cards a previous line names, only those in `namableCardIds`, the cards that a new line may name, count.
  */
-export function matchFindings(previousLines: readonly MemoryLine[], lines: readonly MemoryLine[]): FindingMatch[] {
+export function matchFindings(originalPreviousLines: readonly MemoryLine[], lines: readonly MemoryLine[], namableCardIds: ReadonlySet<string>): FindingMatch[] {
+  const previousLines = originalPreviousLines.map((line) => ({ ...line, cardIds: line.cardIds.filter((cardId) => namableCardIds.has(cardId)) }));
   const matchedNewIdx = new Array<number | undefined>(previousLines.length).fill(undefined);
   const consumedNew = new Set<number>();
 
@@ -290,15 +298,15 @@ export function matchFindings(previousLines: readonly MemoryLine[], lines: reado
     }
   }
 
-  return previousLines.map((previousLine, idx) => ({
+  return originalPreviousLines.map((previousLine, idx) => ({
     previousLine,
     matchedLine: matchedNewIdx[idx] === undefined ? undefined : lines[matchedNewIdx[idx]!],
   }));
 }
 
 /** The lines of the previous version of the findings note that no line of the new version holds (see `matchFindings`). */
-export function findDroppedFindings(previousLines: readonly MemoryLine[], lines: readonly MemoryLine[]): MemoryLine[] {
-  return matchFindings(previousLines, lines)
+export function findDroppedFindings(previousLines: readonly MemoryLine[], lines: readonly MemoryLine[], namableCardIds: ReadonlySet<string>): MemoryLine[] {
+  return matchFindings(previousLines, lines, namableCardIds)
     .filter((match) => match.matchedLine === undefined)
     .map((match) => match.previousLine);
 }

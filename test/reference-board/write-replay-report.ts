@@ -32,7 +32,8 @@ const formatChoice = (record: ReplayRecord) =>
 function formatRow(index: number, visit: VisitRecord): string {
   const repeated = visit.cardsAdded.filter((card) => card.repeats !== undefined).length;
   const { kept, changed, lost, added } = visit.statedLines;
-  const correction = visit.correction === undefined ? "-" : `${visit.correction.disputedFinding ? "yes" : "no"} / ${visit.correction.profileLine ? "yes" : "no"}`;
+  const correction = visit.correction === undefined ? "-" : `${visit.correction.disputedFinding ? "yes" : "no"} / ${visit.correction.statedProfileLine ? "yes" : "no"}`;
+  const { findings, "interest-profile": profile } = visit.memoryRewrites;
   const supported = visit.questionCards.filter((card) => card.supportedOptions >= 2).length;
   const cells = [
     String(index + 1),
@@ -42,6 +43,8 @@ function formatRow(index: number, visit: VisitRecord): string {
     `${visit.resultCardsAddedOnBoard} / ${visit.wentUnderMoreResults.length}`,
     String(visit.cardsGone.length),
     `${kept} / ${changed.length} / ${lost.length} / ${added.length}`,
+    `${findings.accepted} / ${findings.rejected.length}`,
+    `${profile.accepted} / ${profile.rejected.length}`,
     correction,
     formatSeconds(visit.secondsToFirstCard),
     formatSeconds(visit.secondsToFirstComputedCard),
@@ -60,10 +63,10 @@ function formatTable(setting: ReplaySetting, record: ReplayRecord): string {
     "",
     `App ${setting.commit} in ${setting.appFolder}; agent program ${formatChoice(record)}; started ${record.startedAt}; board ${record.boardFolder}.`,
     "",
-    "A new extracted, computed or insight card counts as on the board when the board shows it there after the visit, not under More results; a card goes under More results when the run choosing the prominent new cards did not choose it, so that the board shows it below the others, and a card can wait on the board until that run, as the cards of the source ingests do; an app without that choice shows every card on the board. A card added, on the board or under More results, repeats a claim when its title holds at least 60% of the words of the shorter of the two titles of a card shown before the visit: the word share by which the findings note matches two findings (`isSameFinding` of src/shared/board-memory.ts). Stated lines are the lines of the interest profile marked [stated]; a changed one answers the same question card or keeps 60% of its words. The correction reached the board when a finding naming the corrected card is marked [disputed] (first value) or a line of the interest profile holds the words of the reason (second value). Times count from the visit's action.",
+    "A new extracted, computed or insight card counts as on the board when the board shows it there after the visit, not under More results; a card goes under More results when the run choosing the prominent new cards did not choose it, so that the board shows it below the others, and a card can wait on the board until that run, as the cards of the source ingests do; an app without that choice shows every card on the board. A card added, on the board or under More results, repeats a claim when its title holds at least 60% of the words of the shorter of the two titles of a card shown before the visit: the word share by which the findings note matches two findings (`isSameFinding` of src/shared/board-memory.ts). Stated lines are the lines of the interest profile marked [stated]; a changed one answers the same question card or keeps 60% of its words. A rewrite of the findings note or the interest profile is a run's rewrite that the app accepted, as a new version of the file, or did not accept or did not receive, as the server logs it. The correction reached the board when a finding naming the corrected card is marked [disputed] (first value); the reason was given for that card only, not applied across the board, so it must not become a stated line of the interest profile (second value, yes when one holds its words). Times count from the visit's action.",
     "",
-    "| # | Visit | Run | Cards added (repeat a claim) | New result cards on the board / cards gone under More results | Cards gone | Stated lines kept / changed / lost / added | Correction: disputed / profile line | First card (s) | First computed card (s) | Question cards (two supported options) | Hidden cards | Visit (s) |",
-    "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+    "| # | Visit | Run | Cards added (repeat a claim) | New result cards on the board / cards gone under More results | Cards gone | Stated lines kept / changed / lost / added | Findings note rewrites accepted / not accepted | Interest profile rewrites accepted / not accepted | Correction: disputed / stated profile line | First card (s) | First computed card (s) | Question cards (two supported options) | Hidden cards | Visit (s) |",
+    "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ...record.visits.map((visit, index) => formatRow(index, visit)),
     "",
     "## What each visit did",
@@ -78,6 +81,23 @@ function formatTable(setting: ReplaySetting, record: ReplayRecord): string {
           `- visit ${index + 1}: ${card.id} (${card.kind ?? "no kind"}${card.underMoreResults ? ", under More results" : ""}) ${JSON.stringify(card.title ?? "")}${card.repeats === undefined ? "" : `, repeats ${card.repeats}`}`,
       ),
     ),
+    "",
+    "## Cards rewritten in place, with their title after the visit",
+    "",
+    ...record.visits.flatMap((visit, index) => visit.cardsRewritten.map((card) => `- visit ${index + 1}: ${card.id} ${JSON.stringify(card.title ?? "")}`)),
+    "",
+    "## Rewrites of the board's memory that the app did not accept",
+    "",
+    ...record.visits.flatMap((visit, index) =>
+      Object.entries(visit.memoryRewrites).flatMap(([kind, measure]) => measure.rejected.map((reason) => `- visit ${index + 1}, ${kind}: ${reason}`)),
+    ),
+    "",
+    "## Findings that name the negative control and the contradicting table after the last visit",
+    "",
+    "A finding names a source when its text holds the file name, or it names a card shown that was made from the source or rests on one that was.",
+    "",
+    ...formatFindingsNaming("The negative control", record.finalFindings.negativeControl),
+    ...formatFindingsNaming("The contradicting table", record.finalFindings.contradiction),
     "",
     "## Stated lines that changed, left or came",
     "",
@@ -114,6 +134,11 @@ function formatTable(setting: ReplaySetting, record: ReplayRecord): string {
     "",
   ];
   return lines.join("\n");
+}
+
+/** The findings that name a source, or that none does. */
+function formatFindingsNaming(source: string, lines: readonly string[]): string[] {
+  return lines.length === 0 ? [`- ${source}: no finding names it.`] : lines.map((line) => `- ${source}: ${line}`);
 }
 
 const escapeHtml = (text: string) => text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");

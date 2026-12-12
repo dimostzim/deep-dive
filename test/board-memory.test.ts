@@ -59,7 +59,21 @@ const NO_STATEMENTS = { statements: 0, answeredQuestionIds: new Set<string>() };
 const ONE_STATEMENT = { userStatements: { statements: 1, answeredQuestionIds: new Set<string>() } };
 
 function check(kind: MemoryFileKind, previousText: string, newText: string | undefined, overrides: Partial<MemoryRewrite> = {}): void {
-  validateMemoryRewrite({ kind, previousText, newText, userStatements: NO_STATEMENTS, knownCards: KNOWN_CARDS, pinnedCardIds: new Set(), ...overrides });
+  validateMemoryRewrite({
+    kind,
+    previousText,
+    newText,
+    userStatements: NO_STATEMENTS,
+    knownCards: KNOWN_CARDS,
+    sourceChangedCardIds: new Set(),
+    pinnedCardIds: new Set(),
+    ...overrides,
+  });
+}
+
+/** The cards that the findings note names, for matching a rewrite that may name them all. */
+function namedCards(text: string): Set<string> {
+  return new Set(parseMemoryFile("findings", text).lines.flatMap((line) => line.cardIds));
 }
 
 function assertRejected(run: () => void, reason: RegExp): void {
@@ -288,7 +302,7 @@ test("a stated finding stays word for word, and the run may mark it disputed", (
 });
 
 test("a reworded finding is the same finding, and a finding that leaves the note is dropped", () => {
-  const dropped = (newText: string) => findDroppedFindings(parseMemoryFile("findings", FINDINGS).lines, parseMemoryFile("findings", newText).lines).map((line) => line.text);
+  const dropped = (newText: string) => findDroppedFindings(parseMemoryFile("findings", FINDINGS).lines, parseMemoryFile("findings", newText).lines, namedCards(FINDINGS)).map((line) => line.text);
   const cases: { change: string; newText: string; expected: string[] }[] = [
     { change: "nothing", newText: FINDINGS, expected: [] },
     { change: "reworded, same cards", newText: FINDINGS.replace("Strain C doubles 1.4 times slower than strain A.", "Strain A outgrows strain C 1.4-fold."), expected: [] },
@@ -345,6 +359,46 @@ test("a rewrite that drops a finding naming a pinned card is discarded; rewordin
   check("findings", FINDINGS, withoutFinalDensity);
 });
 
+/** The cards of `KNOWN_CARDS` when the source of `cardIds` was removed or replaced by another version, which hides them. */
+function hideBySourceChange(...cardIds: string[]): Partial<MemoryRewrite> {
+  return {
+    knownCards: new Map([...KNOWN_CARDS].filter(([cardId]) => !cardIds.includes(cardId))),
+    sourceChangedCardIds: new Set(cardIds),
+  };
+}
+
+test("a finding may leave the note when the source of its pinned card was removed or replaced, but not when its pinned card is hidden for another reason or shown", () => {
+  const withoutDoubling = FINDINGS.replace("- Strain C doubles 1.4 times slower than strain A. (cards: growth-rates, fig-2a)\n", "");
+  check("findings", FINDINGS, withoutDoubling, { ...hideBySourceChange("fig-2a"), pinnedCardIds: new Set(["fig-2a"]) });
+  // Hidden by the card checker for another reason, such as a card file that is being written, the pinned card holds its finding.
+  assertRejected(
+    () => check("findings", FINDINGS, withoutDoubling, { ...hideBySourceChange("fig-2a"), sourceChangedCardIds: new Set(), pinnedCardIds: new Set(["fig-2a"]) }),
+    /was dropped, but it names the pinned card "fig-2a"/,
+  );
+  assertRejected(
+    () => check("findings", FINDINGS, withoutDoubling, { ...hideBySourceChange("fig-2a"), pinnedCardIds: new Set(["fig-2a", "growth-rates"]) }),
+    /was dropped, but it names the pinned card "growth-rates"/,
+  );
+});
+
+test("a finding holds without the cards hidden by a changed source and keeps the cards on the board, and a new line never names such a card", () => {
+  const options = { ...hideBySourceChange("fig-2a", "lag-times"), pinnedCardIds: new Set(["growth-rates"]) };
+  // Reworded without the hidden card, the finding that also names a pinned card on the board is held, not dropped.
+  check("findings", FINDINGS, FINDINGS.replace("Strain C doubles 1.4 times slower than strain A. (cards: growth-rates, fig-2a)", "Strain C doubles 1.4 times slower than strain A in both tables. (cards: growth-rates)"), options);
+  assertRejected(
+    () => check("findings", FINDINGS, FINDINGS.replace("strain A. (cards: growth-rates, fig-2a)", "strain A in both tables. (cards: growth-rates, fig-2a)"), options),
+    /names "fig-2a", which is not shown because a source it was made from was removed or replaced by another version/,
+  );
+  // A finding that rests only on hidden cards, established again on another card, is the same finding and keeps its mark.
+  assertRejected(
+    () => check("findings", FINDINGS, FINDINGS.replace("- [disputed] The lag phase explains it. (cards: lag-times)", "- The lag phase explains it. (cards: final-od)"), options),
+    /holds the disputed finding "The lag phase explains it\. \(cards: lag-times\)" without \[disputed\]/,
+  );
+  check("findings", FINDINGS, FINDINGS.replace("(cards: lag-times)", "(cards: final-od)"), options);
+  // Kept word for word, a line still names the hidden card: the run decides whether the finding goes.
+  check("findings", FINDINGS, FINDINGS, options);
+});
+
 test("two findings citing the same card cannot collapse silently, bypass pinned protection, or falsely fail disputed checks", () => {
   const sharedCardFindings = `## Established
 - Growth rate increased in strain A. (cards: fig-2a)
@@ -355,7 +409,7 @@ test("two findings citing the same card cannot collapse silently, bypass pinned 
 `;
   // Dropping the second line must report it as dropped (for archiving) and fail pinned protection.
   assert.deepEqual(
-    findDroppedFindings(parseMemoryFile("findings", sharedCardFindings).lines, parseMemoryFile("findings", onlyGrowth).lines).map((line) => line.text),
+    findDroppedFindings(parseMemoryFile("findings", sharedCardFindings).lines, parseMemoryFile("findings", onlyGrowth).lines, namedCards(sharedCardFindings)).map((line) => line.text),
     ["Lag time was unchanged in strain A. (cards: fig-2a)"],
   );
   assertRejected(
@@ -368,7 +422,7 @@ test("two findings citing the same card cannot collapse silently, bypass pinned 
 - Strain A behaved differently in this assay. (cards: fig-2a)
 `;
   assert.deepEqual(
-    findDroppedFindings(parseMemoryFile("findings", sharedCardFindings).lines, parseMemoryFile("findings", collapsed).lines).map((line) => line.text),
+    findDroppedFindings(parseMemoryFile("findings", sharedCardFindings).lines, parseMemoryFile("findings", collapsed).lines, namedCards(sharedCardFindings)).map((line) => line.text),
     ["Growth rate increased in strain A. (cards: fig-2a)", "Lag time was unchanged in strain A. (cards: fig-2a)"],
   );
   assertRejected(
@@ -399,7 +453,7 @@ test("two findings whose cards overlap without either holding the other cannot b
 - Growth rate increased in strain A. (cards: fig-2a, growth-rates, lag-times)
 `;
   assert.deepEqual(
-    findDroppedFindings(parseMemoryFile("findings", overlapping).lines, parseMemoryFile("findings", merged).lines).map((line) => line.text),
+    findDroppedFindings(parseMemoryFile("findings", overlapping).lines, parseMemoryFile("findings", merged).lines, namedCards(overlapping)).map((line) => line.text),
     ["Lag time was unchanged in strain A. (cards: growth-rates, lag-times)"],
   );
   assertRejected(
@@ -418,7 +472,7 @@ test("a line that takes over the card of another finding holds only the findings
 `;
   const knownCards = new Map([["il6", "computed"], ["rapamycin", "computed"]]);
   assert.deepEqual(
-    findDroppedFindings(parseMemoryFile("findings", findings).lines, parseMemoryFile("findings", takenOver).lines).map((line) => line.text),
+    findDroppedFindings(parseMemoryFile("findings", findings).lines, parseMemoryFile("findings", takenOver).lines, namedCards(findings)).map((line) => line.text),
     ["Rapamycin lowers SASP secretion by half. (cards: rapamycin)"],
   );
   assertRejected(
@@ -430,13 +484,13 @@ test("a line that takes over the card of another finding holds only the findings
   const merged = `## Established
 - Senescent cells secrete more IL-6 than proliferating cells, and rapamycin lowers SASP secretion by half. (cards: il6, rapamycin)
 `;
-  assert.deepEqual(findDroppedFindings(parseMemoryFile("findings", findings).lines, parseMemoryFile("findings", merged).lines), []);
+  assert.deepEqual(findDroppedFindings(parseMemoryFile("findings", findings).lines, parseMemoryFile("findings", merged).lines, namedCards(findings)), []);
   check("findings", findings, merged, { knownCards, pinnedCardIds: new Set(["rapamycin"]) });
 });
 
 test("a line about the same card that says something else holds no finding, while a paraphrase holds it", () => {
   const dropped = (previousText: string, newText: string) =>
-    findDroppedFindings(parseMemoryFile("findings", previousText).lines, parseMemoryFile("findings", newText).lines).map((line) => line.text);
+    findDroppedFindings(parseMemoryFile("findings", previousText).lines, parseMemoryFile("findings", newText).lines, namedCards(previousText)).map((line) => line.text);
   const yieldFinding = "## Established\n- Yield doubled at 30 degrees. (cards: fig-2a)\n";
   const temperature = "## Established\n- Temperature varied between days. (cards: fig-2a)\n";
   assert.deepEqual(dropped(yieldFinding, temperature), ["Yield doubled at 30 degrees. (cards: fig-2a)"]);

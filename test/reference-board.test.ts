@@ -11,7 +11,7 @@ import { FakeAgentProgram, type FakeCard } from "../src/agent-programs/fake-agen
 import { FIXED_CARDS, FIXED_SPECS } from "../src/agent-programs/fake-cards.ts";
 import { pinUvDownload } from "../src/server/python-environment.ts";
 import { startServer, type RunningServer } from "../src/server/server.ts";
-import { HiddenCardLog, replayReferenceBoard } from "./reference-board/replay.ts";
+import { replayReferenceBoard, ServerLogReader } from "./reference-board/replay.ts";
 import { FINAL_BOARD_PAGE_FILE, REPLAY_JSON_FILE, REPLAY_TABLE_FILE, writeReplayReport } from "./reference-board/write-replay-report.ts";
 import { REFERENCE_SOURCES, REFERENCE_SOURCES_FOLDER, writeReferenceSources } from "./reference-board/write-sources.ts";
 
@@ -85,9 +85,9 @@ test("the replay of the reference board measures what each visit changed, with t
       recommendedAnswer: "Dose response",
     },
   ];
-  const hiddenCardLog = new HiddenCardLog();
+  const serverLogReader = new ServerLogReader();
   // The server logs why the card checker does not show a card, as the server of scripts/start-server.ts does on its stderr.
-  t.mock.method(console, "warn", (message: unknown) => hiddenCardLog.readLine(String(message)));
+  t.mock.method(console, "warn", (message: unknown) => serverLogReader.readLine(String(message)));
   server = await startServer({
     boardsFolder: path.join(root, "boards"),
     settingsFile: path.join(root, "data", "settings.json"),
@@ -103,7 +103,7 @@ test("the replay of the reference board measures what each visit changed, with t
   const startedAt = Date.now();
   const record = await replayReferenceBoard({
     server: { url: new URL(server.url), authHeaders: server.authHeaders, boardsFolder: path.join(root, "boards") },
-    hiddenCardLog,
+    serverLogReader,
     runFolder,
     agentProgramChoice: undefined,
     timing: TIMING,
@@ -151,7 +151,7 @@ test("the replay of the reference board measures what each visit changed, with t
   assert.equal(replacement.runStarted, true);
   assert.match(replacement.action, /which the board keeps as \["growth-rates 2\.csv"\]$/);
   // The fake agent program marks no finding disputed and keeps no line of a reason given for one card.
-  assert.deepEqual(replacement.correction, { disputedFinding: false, profileLine: false });
+  assert.deepEqual(replacement.correction, { disputedFinding: false, statedProfileLine: false });
   // The computed card made from the removed table is hidden, with the card checker's reason.
   assert.match(replacement.hiddenCards.find((card) => card.id === "doubling-times")?.reason ?? "", /names the input file "growth-rates\.csv"/);
 
@@ -169,11 +169,22 @@ test("the replay of the reference board measures what each visit changed, with t
   // The manifest holds the time of the export.
   assert.deepEqual(exported.exports?.differingFiles, ["manifest.json"]);
 
+  // The fake agent program names in the findings note each computed card it writes, also one that is not shown, so the
+  // app accepts none of its rewrites of the note, and says why; it accepts those of the interest profile.
+  assert.deepEqual(firstAnalysis.memoryRewrites["interest-profile"], { accepted: 1, rejected: [] });
+  assert.deepEqual(firstAnalysis.memoryRewrites.findings.accepted, 0);
+  assert.match(firstAnalysis.memoryRewrites.findings.rejected.join("\n"), /names "control-repeats-claim", which is neither on the board nor a removed card/);
+  assert.match(
+    replacement.memoryRewrites.findings.rejected.join("\n"),
+    /names "doubling-times", which is not shown because a source it was made from was removed or replaced by another version/,
+  );
+  assert.deepEqual(record.finalFindings, { negativeControl: [], contradiction: [] });
   await writeReplayReport(runFolder, { appFolder: "app", commit: "test" }, record);
   const written = JSON.parse(await readFile(path.join(runFolder, REPLAY_JSON_FILE), "utf8"));
   assert.equal(written.visits.length, record.visits.length);
   const table = await readFile(path.join(runFolder, REPLAY_TABLE_FILE), "utf8");
-  assert.match(table, /\| 2 \| answer a start-up question \| yes \| 5 \(0\) \| 3 \/ 3 \|/);
+  assert.match(table, /\| 2 \| answer a start-up question \| yes \| 5 \(0\) \| 3 \/ 3 \| 0 \| 1 \/ 0 \/ 0 \/ 1 \| 0 \/ 1 \| 1 \/ 0 \|/);
+  assert.match(table, /- The negative control: no finding names it\./);
   assert.match(table, /\| 8 \| add the negative control \| yes \| \d+ \(1\) \|/);
   const page = await readFile(path.join(runFolder, FINAL_BOARD_PAGE_FILE), "utf8");
   assert.equal(record.strongestResultCardId, "control-repeats-claim");

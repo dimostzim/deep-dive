@@ -13,12 +13,11 @@ import { FIXED_CARDS } from "../src/agent-programs/fake-cards.ts";
 import {
   BoardStore,
   END_OF_RUN_MESSAGE_FILE,
-  FINDINGS_ARCHIVE_FILE,
   InvalidBoardRequest,
   readLastFinishedRun,
   STATED_LINE_PROPOSALS_FILE,
 } from "../src/server/board-store.ts";
-import { applyStatedLineProposal, findEarlierDecisions } from "../src/shared/board-memory.ts";
+import { applyStatedLineProposal, FINDINGS_ARCHIVE_FILE, findEarlierDecisions } from "../src/shared/board-memory.ts";
 import { buildStyledSvg, CARD_STYLE, WONG_PALETTE } from "../src/server/figure-style.ts";
 import { pinUvDownload } from "../src/server/python-environment.ts";
 import type { CardRecord } from "../src/shared/card-record.ts";
@@ -612,7 +611,7 @@ test("the board run and the runs that only rewrite the interest profile or the f
       `Write only to ${profilePath}, and append lines only to the run's log, ${RUN_LOG_FILE}.`,
     ),
   );
-  assert.ok(createFindingsRebuildInstruction({ pinnedCardIds: [], thumbsUpCardIds: [] }, undefined, findingsPath).includes(rule("findings.md", findingsPath)));
+  assert.ok(createFindingsRebuildInstruction({ pinnedCardIds: [], thumbsUpCardIds: [] }, [], undefined, findingsPath).includes(rule("findings.md", findingsPath)));
 });
 
 test("run instructions define the question card, its record and its cap, say what an answer and a declined question mean, and make an answer a stated line of the interest profile", () => {
@@ -1522,6 +1521,54 @@ test("a finding that a run drops goes to the findings archive once, a reworded o
       (await store.readBoard(boardId, null)).rejectedRewrites?.findings,
       `"Strain C grows slowest holds. (cards: slow-strain)" was dropped, but it names the pinned card "slow-strain".`,
     );
+  } finally {
+    await cleanUp();
+  }
+});
+
+test("after the table of a pinned card is replaced by a new version, a board run's rewrite of the findings note lets its finding leave and establishes another again on the new table; putting the old table back rejects nothing", async () => {
+  const { dataFolder, store, boardId, agentProgram, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([COMPUTED_CARD, FAST_CARD]);
+  try {
+    await runToEnd();
+    const slowFinding = "- Strain C grows slowest holds. (cards: slow-strain)\n";
+    const findings = (await readBoardFile("findings.md"))!;
+    assert.ok(findings.includes(slowFinding) && findings.includes("- Strain A grows fastest holds. (cards: fast-strain)\n"));
+    await store.recordCardAction(boardId, "slow-strain", "pin");
+
+    const newVersion = path.join(path.dirname(dataFolder), "new-version", "input.csv");
+    await mkdir(path.dirname(newVersion));
+    await writeFile(newVersion, "x,y\n1,3\n");
+    await store.removeSource(boardId, "input.csv");
+    assert.deepEqual(await store.addSources(boardId, [newVersion]), ["input 2.csv"]);
+    const board = await store.readBoard(boardId, null);
+    assert.deepEqual(board.cards.map((card) => card.id), []);
+    assert.deepEqual(board.hiddenPinnedCards?.map((card) => card.id), ["slow-strain"]);
+
+    // The run makes the fast-strain card again from the new table and establishes its finding on it, and lets the
+    // finding of the pinned slow-strain card leave the note.
+    agentProgram.cards = [{ ...FAST_CARD, id: "fast-strain-again", record: { ...FAST_CARD.record!, code: "print(open('sources/input 2.csv').read())", inputFiles: ["input 2.csv"] } as FakeCard["record"] }];
+    const rewrite = "## Established\n- Strain A grows fastest holds in the new table. (cards: fast-strain-again)\n\n## Negative results\n\n## Dead ends\n";
+    agentProgram.findings = rewrite;
+    await runToEnd();
+    assert.match(
+      agentProgram.instructions.at(-1)!,
+      /Cards that the findings note names and that are not shown, because a source they were made from was removed or replaced by another version: "slow-strain", "fast-strain"\./,
+    );
+    assert.equal((await store.readBoard(boardId, null)).rejectedRewrites?.findings, undefined);
+    assert.equal(await readBoardFile("findings.md"), rewrite);
+    assert.deepEqual(await readArchivedFindings(readBoardFile), [
+      'Established: Strain C grows slowest holds. (cards: slow-strain) It named "slow-strain", not shown because a source it was made from was removed or replaced by another version.',
+    ]);
+    assert.equal((await store.listMemoryVersions(boardId, "findings")).at(-1)!.droppedWithSourceChangedCards, 1);
+
+    // The old table back, the pinned card is shown again, and a finding may name it again.
+    assert.deepEqual(await store.addSources(boardId, [path.join(path.dirname(dataFolder), "input.csv")]), ["input.csv"]);
+    assert.equal((await store.readBoard(boardId, null)).hiddenPinnedCards, undefined);
+    agentProgram.findings = rewrite.replace("\n\n## Negative results", `\n${slowFinding}\n## Negative results`);
+    await runToEnd();
+    assert.equal((await store.readBoard(boardId, null)).rejectedRewrites?.findings, undefined);
+    assert.equal(await readBoardFile("findings.md"), agentProgram.findings);
+    assert.equal((await store.listMemoryVersions(boardId, "findings")).at(-1)!.droppedWithSourceChangedCards, undefined);
   } finally {
     await cleanUp();
   }

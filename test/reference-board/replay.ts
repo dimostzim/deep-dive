@@ -5,9 +5,9 @@
 import { createHash } from "node:crypto";
 import { mkdir, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
-import { isSameFinding, parseMemoryFile, type MemoryFileKind, type MemoryLine } from "../../src/shared/board-memory.ts";
+import { isSameFinding, MEMORY_FILE_KINDS, MEMORY_FILE_NAMES, parseMemoryFile, type MemoryFileKind, type MemoryLine } from "../../src/shared/board-memory.ts";
 import { ADDED_SOURCES_HEADER } from "../../src/server/server.ts";
-import type { AgentProgramChoice, BoardReport, CardView, ExportPinnedResponse, StartUpQuestionReport } from "../../src/shared/api.ts";
+import type { AgentProgramChoice, BoardReport, CardView, ExportPinnedResponse, MemoryVersionsReport, StartUpQuestionReport } from "../../src/shared/api.ts";
 import { REFERENCE_SOURCES, REFERENCE_SOURCES_FOLDER } from "./write-sources.ts";
 
 /** The board's name, and the interest line it is created with. */
@@ -47,23 +47,34 @@ export interface ReplayServer {
 }
 
 /**
- * The cards that the card checker does not show and why, read from the lines the server logs; a card shown since its
- * last line is no longer hidden.
+ * What the replay reads from the lines the server logs: the cards that the card checker does not show and why, where a
+ * card shown since its last line is no longer hidden; and why the app did not accept a run's rewrite of a file of the
+ * board's memory, or did not receive it.
  */
-export class HiddenCardLog {
+export class ServerLogReader {
   private readonly reasons = new Map<string, string>();
+  private readonly rejectedRewrites: Record<MemoryFileKind, string[]> = { "interest-profile": [], findings: [] };
 
   readLine(line: string): void {
-    const match = /The card "(.+?)" in ".*" is not shown: (.*)\.$/.exec(line.trim());
+    const trimmed = line.trim();
+    const match = /The card "(.+?)" in ".*" is not shown: (.*)\.$/.exec(trimmed);
     if (match !== null) this.reasons.set(match[1]!, match[2]!);
+    const rejected = /the run's rewrite of the (.+?) was not (?:accepted|received): (.*)$/.exec(trimmed);
+    const kind = MEMORY_FILE_KINDS.find((candidate) => MEMORY_FILE_NAMES[candidate] === rejected?.[1]);
+    if (kind !== undefined) this.rejectedRewrites[kind].push(rejected![2]!);
   }
 
   forgetShownCards(cards: readonly CardView[]): void {
     for (const card of cards) this.reasons.delete(card.id);
   }
 
-  list(): { id: string; reason: string }[] {
+  listHiddenCards(): { id: string; reason: string }[] {
     return [...this.reasons].map(([id, reason]) => ({ id, reason }));
+  }
+
+  /** The reasons logged for the rewrites of the file since the last call. */
+  takeRejectedRewrites(kind: MemoryFileKind): string[] {
+    return this.rejectedRewrites[kind].splice(0);
   }
 }
 
@@ -88,8 +99,24 @@ export interface QuestionCardMeasure {
 export interface CorrectionMeasure {
   /** The findings note has a line marked disputed that names the corrected card. */
   disputedFinding: boolean;
-  /** The interest profile has a line that holds the words of the reason, by the findings note's word share. */
-  profileLine: boolean;
+  /**
+   * The interest profile has a stated line that holds the words of the reason, by the findings note's word share. The
+   * reason is given for one card, not applied across the board, so a board that follows it has none: it makes at most
+   * an inferred line, in the run's own words.
+   */
+  statedProfileLine: boolean;
+}
+
+/** The runs' rewrites of a file of the board's memory in a visit: how many the app accepted, and why it did not accept the others. */
+export interface MemoryRewriteMeasure {
+  accepted: number;
+  rejected: string[];
+}
+
+/** The lines of the findings note after the last visit that name a source, by its file name or by a card made from it. */
+export interface FinalFindingsMeasure {
+  negativeControl: string[];
+  contradiction: string[];
 }
 
 export interface VisitRecord {
@@ -104,6 +131,9 @@ export interface VisitRecord {
   /** Cards that the board shows under More results after the visit and did not before it, added in the visit or earlier. */
   wentUnderMoreResults: string[];
   cardsGone: string[];
+  /** Cards shown before and after the visit whose card file or card record a run changed, with the title they have after it. */
+  cardsRewritten: { id: string; title: string | undefined }[];
+  memoryRewrites: Record<MemoryFileKind, MemoryRewriteMeasure>;
   statedLines: { kept: number; changed: { from: string; to: string }[]; lost: string[]; added: string[]; atEnd: string[] };
   /** Proposals to change a stated line that wait for the user. */
   statedLineProposals: number;
@@ -135,6 +165,7 @@ export interface ReplayRecord {
   correctedCardId?: string;
   pinnedCardIds: string[];
   visits: VisitRecord[];
+  finalFindings: FinalFindingsMeasure;
   /** On the board after the last visit, for the page for a person. */
   strongestResultCardId?: string;
   directionCardId?: string;
@@ -171,14 +202,16 @@ interface Visit {
  */
 export async function replayReferenceBoard(options: {
   server: ReplayServer;
-  hiddenCardLog: HiddenCardLog;
+  serverLogReader: ServerLogReader;
   runFolder: string;
   agentProgramChoice: AgentProgramChoice | undefined;
   timing: ReplayTiming;
   onVisit?: (record: VisitRecord) => void;
 }): Promise<ReplayRecord> {
-  const { server, hiddenCardLog, runFolder, timing } = options;
+  const { server, serverLogReader, runFolder, timing } = options;
   const kinds = new Map<string, string | undefined>();
+  /** The card records of the cards shown, read once per version of a card. */
+  const records = new Map<string, Record<string, unknown>>();
   let board: BoardReport | undefined;
   let startUpQuestion: StartUpQuestionReport | undefined;
   let firstAnswer: string | undefined;
@@ -203,13 +236,29 @@ export async function replayReferenceBoard(options: {
   const boardPath = (...parts: string[]) => ["/api/boards", board!.id, ...parts].map((part, index) => (index === 0 ? part : encodeURIComponent(part))).join("/");
   const readBoard = async () => (board = await callApi<BoardReport>("GET", boardPath()));
 
-  /** The kind of each card, from its card record, read once per card. */
+  /** The kind of each card and its card record, read once per version of a card. */
   async function readKinds(cards: readonly CardView[]): Promise<void> {
     for (const card of cards) {
-      if (kinds.has(card.id)) continue;
+      const key = `${card.id} ${card.version}`;
+      if (records.has(key)) continue;
       const report = await callApi<{ record: Record<string, unknown> }>("GET", boardPath("cards", card.id, "record"));
+      records.set(key, report.record);
       kinds.set(card.id, typeof report.record.kind === "string" ? report.record.kind : undefined);
     }
+  }
+  const readRecord = (card: CardView) => records.get(`${card.id} ${card.version}`)!;
+  /** The number of the last version of each file of the board's memory that the replay has seen. */
+  const lastVersionNumbers: Record<MemoryFileKind, number> = { "interest-profile": 0, findings: 0 };
+  /** How many versions the runs' rewrites of each file added since the last call, with the reasons logged for those not accepted. */
+  async function measureMemoryRewrites(): Promise<Record<MemoryFileKind, MemoryRewriteMeasure>> {
+    const measures = {} as Record<MemoryFileKind, MemoryRewriteMeasure>;
+    for (const kind of MEMORY_FILE_KINDS) {
+      const { versions } = await callApi<MemoryVersionsReport>("GET", boardPath(kind, "versions"));
+      const newVersions = versions.filter((version) => version.number > lastVersionNumbers[kind]);
+      lastVersionNumbers[kind] = versions.at(-1)?.number ?? 0;
+      measures[kind] = { accepted: newVersions.filter((version) => version.cause.by === "run").length, rejected: serverLogReader.takeRejectedRewrites(kind) };
+    }
+    return measures;
   }
   /** The first card shown of the first of the kinds that has one, on the board before under More results, as the user sees them. */
   const findShownCard = (cardKinds: readonly string[]) => {
@@ -345,7 +394,7 @@ export async function replayReferenceBoard(options: {
     let firstComputedCardAt: number | undefined;
     for (;;) {
       const shown = await readBoard();
-      hiddenCardLog.forgetShownCards(shown.cards);
+      serverLogReader.forgetShownCards(shown.cards);
       await readKinds(shown.cards);
       const newCards = shown.cards.filter((card) => !shownBefore.has(card.id));
       if (newCards.length > 0) firstCardAt ??= Date.now();
@@ -369,7 +418,7 @@ export async function replayReferenceBoard(options: {
     const outcome = await visit.act();
     const followed = await followVisit(visit, outcome, startedAt, shownBefore);
     const after = board!;
-    const hiddenCards = hiddenCardLog.list();
+    const hiddenCards = serverLogReader.listHiddenCards();
     const addedCards = after.cards.filter((card) => !shownBefore.has(card.id));
     const underMoreResultsBefore = new Set(before?.cards.filter((card) => card.moreResults !== undefined).map((card) => card.id) ?? []);
     const record: VisitRecord = {
@@ -387,6 +436,10 @@ export async function replayReferenceBoard(options: {
       resultCardsAddedOnBoard: addedCards.filter((card) => card.moreResults === undefined && CANDIDATE_CARD_KINDS.includes(kinds.get(card.id) ?? "")).length,
       wentUnderMoreResults: after.cards.filter((card) => card.moreResults !== undefined && !underMoreResultsBefore.has(card.id)).map((card) => card.id),
       cardsGone: [...shownBefore].filter((cardId) => !after.cards.some((card) => card.id === cardId)),
+      cardsRewritten: after.cards
+        .filter((card) => before?.cards.some((earlier) => earlier.id === card.id && earlier.version !== card.version))
+        .map((card) => ({ id: card.id, title: card.title })),
+      memoryRewrites: await measureMemoryRewrites(),
       statedLines: compareStatedLines(before?.interestProfile ?? "", after.interestProfile),
       statedLineProposals: after.statedLineProposals?.length ?? 0,
       ...(correctedCardId === undefined || visit.name === "correct a card" ? {} : { correction: measureCorrection(after, correctedCardId) }),
@@ -434,6 +487,20 @@ export async function replayReferenceBoard(options: {
     resultCards[0];
   // On a server that does not say which direction card is current, the first one the board report lists.
   const direction = board!.cards.find((card) => card.direction?.isCurrent) ?? board!.cards.find((card) => kinds.get(card.id) === "direction");
+  /** The lines of the final findings note that name the source by its file name, or name a card shown that was made from it or rests on one that was. */
+  const findFindingsNaming = (source: string) => {
+    const sourcesOf = (cardId: string, depth: number): string[] => {
+      const card = board!.cards.find((shown) => shown.id === cardId);
+      if (card === undefined) return [];
+      const record = readRecord(card);
+      const own = [...(Array.isArray(record.inputFiles) ? record.inputFiles : []), record.source].filter((name): name is string => typeof name === "string");
+      const restsOn = Array.isArray(record.restsOn) && depth > 0 ? record.restsOn.filter((id): id is string => typeof id === "string") : [];
+      return [...own, ...restsOn.flatMap((restedOnId) => sourcesOf(restedOnId, depth - 1))];
+    };
+    return parseMemoryFile("findings", board!.findings)
+      .lines.filter((line) => line.textWithoutCards.includes(source) || line.cardIds.some((cardId) => sourcesOf(cardId, 1).includes(source)))
+      .map((line) => line.text);
+  };
   return {
     boardId: board!.id,
     boardFolder: path.join(server.boardsFolder, board!.id),
@@ -442,6 +509,7 @@ export async function replayReferenceBoard(options: {
     ...(correctedCardId === undefined ? {} : { correctedCardId }),
     pinnedCardIds,
     visits,
+    finalFindings: { negativeControl: findFindingsNaming(REFERENCE_SOURCES.negativeControl), contradiction: findFindingsNaming(REFERENCE_SOURCES.contradiction) },
     ...(strongestResult === undefined ? {} : { strongestResultCardId: strongestResult.id }),
     ...(direction === undefined ? {} : { directionCardId: direction.id }),
   };
@@ -491,7 +559,7 @@ function measureCorrection(board: BoardReport, correctedCardId: string): Correct
   const profile = parseMemoryFile("interest-profile", board.interestProfile).lines;
   return {
     disputedFinding: findings.some((line) => line.isDisputed && line.cardIds.includes(correctedCardId)),
-    profileLine: profile.some((line) => isSameFinding(line, readAsLine("interest-profile", `## ${line.section ?? "Goal"}`, CORRECTION_REASON))),
+    statedProfileLine: profile.some((line) => line.isStated && isSameFinding(line, readAsLine("interest-profile", `## ${line.section ?? "Goal"}`, CORRECTION_REASON))),
   };
 }
 

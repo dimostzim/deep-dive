@@ -44,6 +44,7 @@ import {
   type CardRecordFields,
 } from "../shared/card-record.ts";
 import {
+  FINDINGS_ARCHIVE_FILE,
   findDroppedFindings,
   formatMemoryLine,
   markUserEdit,
@@ -52,6 +53,7 @@ import {
   MEMORY_FILE_NAMES,
   parseMemoryFile,
   type MemoryFileKind,
+  type MemoryLine,
   type StatedLineProposal,
 } from "../shared/board-memory.ts";
 import { describeUninspectedHtml, findCardProblem, hashCardRecord, inspectCardHtml, type CardContext, type CardHtmlCheck } from "./card-checker.ts";
@@ -64,7 +66,7 @@ import {
   type ConfinedDirectoryEntry,
   type ConfinedReadResult,
 } from "./confined-fs.ts";
-import type { StatedLineProposalChange, UserStatements } from "./memory-check.ts";
+import type { MemoryCheckCards, StatedLineProposalChange, UserStatements } from "./memory-check.ts";
 import { buildSandboxedCommand, SandboxUnavailableError } from "./python-environment.ts";
 import {
   makeStartUpQuestionCards,
@@ -83,11 +85,6 @@ export const CARD_ORDER_FILE = "card-order.json";
 export const INTEREST_PROFILE_FILE = "interest-profile.md";
 /** The findings note: what the board has established. Only board runs, rebuilds of the note from the cards and the user write it. */
 export const FINDINGS_FILE = "findings.md";
-/**
- * The findings that runs dropped from the findings note, oldest first, one per line, as "- 2026-12-11 Established:
- * <the line with its marks>". Only the app writes it, in app-private state; the copy in the board folder is for runs to read.
- */
-export const FINDINGS_ARCHIVE_FILE = "findings-archive.md";
 /** The file of each kind of the board's memory. */
 export const MEMORY_FILES: Record<MemoryFileKind, string> = { "interest-profile": INTEREST_PROFILE_FILE, findings: FINDINGS_FILE };
 /** The action of the line of the log that records the user's edit of each file of the board's memory. */
@@ -249,6 +246,10 @@ type CardCheck =
       fileCheck?: CardFileCheck;
       /** The card is an insight, direction or question card, which may be shown once the cards it rests on are. */
       restsOnCards: boolean;
+      /** Set when a source this version of the card was made from was removed, or is not that version any more. */
+      isMadeFromChangedSource?: true;
+      /** The cards its card record rests on; absent when the card record could not be read. */
+      restsOn?: string[];
     };
 
 /** What the check of every card of a board found. */
@@ -259,6 +260,8 @@ interface BoardCardChecks {
   shownCards: Map<string, ShownCard>;
   /** Each card file that the user did not remove and that is not shown, with why, and its title when its card file has one. */
   notShownCards: Map<string, { problem: string; title?: string }>;
+  /** The cards not shown because a source they were made from was removed or replaced by another version, or because they rest on such a card. */
+  sourceChangedCardIds: Set<string>;
 }
 
 interface InteractionDerivedState {
@@ -991,6 +994,8 @@ interface PendingFindingsCommit {
   versionNumber: number;
   date: string;
   droppedEntries: string[];
+  /** See `MemoryVersion`; absent in a journal written before the app counted them. */
+  droppedWithSourceChangedCards?: number;
 }
 
 async function readMemoryVersionsRaw(boardFolder: string, kind: MemoryFileKind, appDataFolder?: string): Promise<MemoryVersion[]> {
@@ -1084,10 +1089,11 @@ export async function commitAcceptedMemoryVersion(
   previousText: string,
   newText: string,
   cause: MemoryVersionCause,
+  cards: MemoryCheckCards,
   appDataFolder?: string,
 ): Promise<void> {
   return queueBoardWork(boardFolder, appDataFolder, kind, async () => {
-    if (kind === "findings") await commitFindingsVersionInQueue(boardFolder, previousText, newText, cause, appDataFolder);
+    if (kind === "findings") await commitFindingsVersionInQueue(boardFolder, previousText, newText, cause, cards, appDataFolder);
     else await recordMemoryVersionInQueue(boardFolder, kind, previousText, newText, cause, appDataFolder);
   });
 }
@@ -1097,12 +1103,23 @@ async function commitFindingsVersionInQueue(
   previousText: string,
   newText: string,
   cause: MemoryVersionCause,
+  { knownCards, sourceChangedCardIds }: MemoryCheckCards,
   appDataFolder: string | undefined,
 ): Promise<void> {
   const versions = await readMemoryVersionsInQueue(boardFolder, "findings", appDataFolder);
   const nextNumber = versions.length === 0 ? 2 : versions.at(-1)!.number + 1;
-  const dropped = findDroppedFindings(parseMemoryFile("findings", previousText).lines, parseMemoryFile("findings", newText).lines);
-  const droppedEntries = [...new Set(dropped.map((line) => `${line.section ?? "Outside the sections"}: ${formatMemoryLine(line)}`))];
+  const dropped = findDroppedFindings(parseMemoryFile("findings", previousText).lines, parseMemoryFile("findings", newText).lines, new Set(knownCards.keys()));
+  const listSourceChangedCards = (line: MemoryLine) => line.cardIds.filter((cardId) => sourceChangedCardIds.has(cardId));
+  const droppedEntries = [
+    ...new Set(
+      dropped.map((line) => {
+        const sourceChangedCards = listSourceChangedCards(line);
+        const entry = `${line.section ?? "Outside the sections"}: ${formatMemoryLine(line)}`;
+        return sourceChangedCards.length === 0 ? entry : `${entry} ${describeSourceChangedCards(sourceChangedCards)}`;
+      }),
+    ),
+  ];
+  const droppedWithSourceChangedCards = dropped.filter((line) => listSourceChangedCards(line).length > 0).length;
   const pending: PendingFindingsCommit = {
     previousText,
     newText,
@@ -1110,6 +1127,7 @@ async function commitFindingsVersionInQueue(
     versionNumber: nextNumber,
     date: new Date().toLocaleDateString("en-CA"),
     droppedEntries,
+    ...(droppedWithSourceChangedCards === 0 ? {} : { droppedWithSourceChangedCards }),
   };
   await writePendingFindingsCommit(boardFolder, JSON.stringify(pending, null, 2) + "\n", appDataFolder);
   await applyPendingFindingsCommit(boardFolder, pending, appDataFolder);
@@ -1128,7 +1146,8 @@ async function readPendingFindingsCommit(boardFolder: string, appDataFolder?: st
     !Number.isInteger(parsed.versionNumber) ||
     typeof parsed.date !== "string" ||
     !Array.isArray(parsed.droppedEntries) ||
-    !parsed.droppedEntries.every((entry) => typeof entry === "string")
+    !parsed.droppedEntries.every((entry) => typeof entry === "string") ||
+    (parsed.droppedWithSourceChangedCards !== undefined && (typeof parsed.droppedWithSourceChangedCards !== "number" || !Number.isInteger(parsed.droppedWithSourceChangedCards)))
   ) {
     return undefined;
   }
@@ -1159,7 +1178,7 @@ async function applyPendingFindingsCommit(
   const alreadyRecorded = versions.some((version) => version.number === pending.versionNumber);
   if (!alreadyRecorded) {
     if (versions.length === 0) versions.push(makeMemoryVersion(1, pending.previousText, { by: "history-start" }));
-    versions.push(makeMemoryVersion(pending.versionNumber, pending.newText, pending.cause));
+    versions.push(makeMemoryVersion(pending.versionNumber, pending.newText, pending.cause, pending.droppedWithSourceChangedCards));
     await writeMemoryVersions(boardFolder, "findings", versions, appDataFolder);
   }
   if (await isChangeReverted(boardFolder, "findings", appDataFolder)) {
@@ -1202,8 +1221,13 @@ async function restoreAcceptedMemoryFileInQueue(
   return true;
 }
 
-function makeMemoryVersion(number: number, text: string, cause: MemoryVersionCause): MemoryVersion {
-  return { number, time: new Date().toISOString(), cause, text };
+function makeMemoryVersion(number: number, text: string, cause: MemoryVersionCause, droppedWithSourceChangedCards?: number): MemoryVersion {
+  return { number, time: new Date().toISOString(), cause, text, ...(droppedWithSourceChangedCards === undefined ? {} : { droppedWithSourceChangedCards }) };
+}
+
+/** Why a finding that names these cards left the findings note, for its entry in the findings archive. */
+function describeSourceChangedCards(cardIds: readonly string[]): string {
+  return `It named ${cardIds.map((cardId) => `"${cardId}"`).join(", ")}, not shown because a source ${cardIds.length === 1 ? "it was" : "they were"} made from was removed or replaced by another version.`;
 }
 
 async function writeMemoryVersions(boardFolder: string, kind: MemoryFileKind, versions: MemoryVersion[], appDataFolder: string | undefined): Promise<void> {
@@ -1284,21 +1308,22 @@ export async function readMemoryFile(boardFolder: string, kind: MemoryFileKind):
 }
 
 /**
- * The valid cards currently shown on the board and the app-private removed cards, by id, with the kind their card
- * record gives; undefined for a removed card whose card record is gone or has no kind.
+ * What the check of a rewrite of the board's memory knows of the cards: the valid cards currently shown on the board and
+ * the app-private removed cards, by id, with the kind their card record gives (undefined for a removed card whose card
+ * record is gone or has no kind), and the cards not shown because a source they were made from changed.
  */
-export async function readKnownCardKinds(boardFolder: string, appDataFolder?: string): Promise<Map<string, CardKind | undefined>> {
-  const { removedCardIds, shownCards } = await checkBoardCards(boardFolder, appDataFolder);
-  const known = new Map<string, CardKind | undefined>();
+export async function readMemoryCheckCards(boardFolder: string, appDataFolder?: string): Promise<MemoryCheckCards> {
+  const { removedCardIds, shownCards, sourceChangedCardIds } = await checkBoardCards(boardFolder, appDataFolder);
+  const knownCards = new Map<string, CardKind | undefined>();
   for (const cardId of removedCardIds) {
     const recordText = CARD_ID_PATTERN.test(cardId)
       ? await readConfinedTextFile(boardFolder, [CARDS_FOLDER, cardId + CARD_RECORD_EXTENSION], MAX_CARD_RECORD_BYTES)
       : undefined;
     const record = recordText === undefined ? undefined : parseJson(recordText);
-    known.set(cardId, isJsonObject(record) && isCardKind(record.kind) ? record.kind : undefined);
+    knownCards.set(cardId, isJsonObject(record) && isCardKind(record.kind) ? record.kind : undefined);
   }
-  for (const [cardId, card] of shownCards) known.set(cardId, readCardRecordFields(card.record).kind);
-  return known;
+  for (const [cardId, card] of shownCards) knownCards.set(cardId, readCardRecordFields(card.record).kind);
+  return { knownCards, sourceChangedCardIds };
 }
 
 /** Records what the board held when the run that has just finished took it. */
@@ -3517,6 +3542,7 @@ async function checkBoardCards(boardFolder: string, appDataFolder?: string, only
     });
   }
   await keepCardSourceDigests(boardFolder, context, appDataFolder);
+  const sourceChangedCardIds = findSourceChangedCards(checks);
   const shownCards = new Map<string, ShownCard>();
   const notShownCards = new Map<string, { problem: string; title?: string }>();
   for (const [cardId, check] of checks) {
@@ -3531,7 +3557,20 @@ async function checkBoardCards(boardFolder: string, appDataFolder?: string, only
     if ("card" in check) shownCards.set(cardId, check.card);
     else notShownCards.set(cardId, { problem: check.problem, ...(title === undefined ? {} : { title }) });
   }
-  return { context, hasVerifiedSourcesDir, removedCardIds, shownCards, notShownCards };
+  return { context, hasVerifiedSourcesDir, removedCardIds, shownCards, notShownCards, sourceChangedCardIds };
+}
+
+/** The cards not shown because a source they were made from changed, and those that rest on one of them, as far as the checks reach. */
+function findSourceChangedCards(checks: ReadonlyMap<string, CardCheck>): Set<string> {
+  const notShown = [...checks].flatMap(([cardId, check]) => ("problem" in check ? [{ cardId, check }] : []));
+  const cardIds = new Set(notShown.filter(({ check }) => check.isMadeFromChangedSource === true).map(({ cardId }) => cardId));
+  for (let size = -1; size !== cardIds.size; ) {
+    size = cardIds.size;
+    for (const { cardId, check } of notShown) {
+      if (check.restsOn?.some((restedOnId) => cardIds.has(restedOnId))) cardIds.add(cardId);
+    }
+  }
+  return cardIds;
 }
 
 /**
@@ -3634,12 +3673,19 @@ async function checkCard(boardFolder: string, cardId: string, context: BoardCard
 
   const widthText = finalCheck.htmlCheck.widthText;
   const width = widthText === undefined ? 1 : CARD_WIDTHS.find((width) => String(width) === widthText.trim());
+  const version = hashCardVersion(recordText, finalCheck.htmlSha256);
   const problem =
     width === undefined
       ? `it asks for width "${widthText}", not 1, 2, 3 or 4`
-      : ((await findCardProblem(effectiveContext, finalCheck.htmlCheck, record, cardId)) ?? findSourceVersionProblem(context, cardId, hashCardVersion(recordText, finalCheck.htmlSha256), record));
+      : ((await findCardProblem(effectiveContext, finalCheck.htmlCheck, record, cardId)) ?? findSourceVersionProblem(context, cardId, version, record));
   if (problem !== undefined) {
-    return { problem, fileCheck: finalCheck, restsOnCards: record.kind === "insight" || record.kind === "direction" || record.kind === "question" };
+    return {
+      problem,
+      fileCheck: finalCheck,
+      restsOnCards: record.kind === "insight" || record.kind === "direction" || record.kind === "question",
+      ...(isMadeFromChangedSource(context, cardId, version) ? { isMadeFromChangedSource: true } : {}),
+      restsOn: readCardRecordFields(record).restsOn ?? [],
+    };
   }
   return {
     card: {
@@ -4765,6 +4811,16 @@ function findSourceVersionProblem(context: BoardCardContext, cardId: string, ver
   }
   const changed = Object.entries(card.sources).find(([name, digest]) => digest === null || context.sourceDigests.get(name) !== digest);
   return changed === undefined ? undefined : `its source "${changed[0]}" is not the version the card was made from`;
+}
+
+/**
+ * Whether a source that this version of the card was made from, as the board kept it when the card was first shown, was
+ * removed from the sources folder or is not that version any more. A card never shown, such as one that names a source
+ * not added yet, was made from no kept source.
+ */
+function isMadeFromChangedSource(context: BoardCardContext, cardId: string, version: string): boolean {
+  const card = context.cardSourceDigests[cardId];
+  return card?.version === version && Object.entries(card.sources).some(([name, digest]) => digest !== null && context.sourceDigests.get(name) !== digest);
 }
 
 function parseInteractionDerivedState(text: string): InteractionDerivedState | undefined {

@@ -31,7 +31,18 @@ const OPEN_QUESTIONS = INTEREST_PROFILE_SECTIONS[1];
 /** A run's rewrite broke a rule of its file; the message says which, completing "The rewrite was not accepted: ". */
 export class MemoryRewriteRejected extends Error {}
 
-export interface MemoryRewrite {
+/** What the check of a rewrite knows of the board's cards. */
+export interface MemoryCheckCards {
+  /** The cards on the board and the removed cards, by id, with their kind; undefined for a removed card whose card record is gone. */
+  knownCards: ReadonlyMap<string, string | undefined>;
+  /**
+   * The cards that are not shown because a source they were made from was removed or replaced by another version, or
+   * because they rest on such a card: a finding loses their evidence, and a pinned one among them holds no finding.
+   */
+  sourceChangedCardIds: ReadonlySet<string>;
+}
+
+export interface MemoryRewrite extends MemoryCheckCards {
   kind: MemoryFileKind;
   /** The file when the run started. */
   previousText: string;
@@ -39,14 +50,12 @@ export interface MemoryRewrite {
   newText: string | undefined;
   /** The user's statements in the lines of the log the run learned from for this file; see `validateStatedLines`. */
   userStatements: UserStatements;
-  /** The cards on the board and the removed cards, by id, with their kind; undefined for a removed card whose card record is gone. */
-  knownCards: ReadonlyMap<string, string | undefined>;
-  /** The ids of the pinned cards: a finding that names one is never dropped. */
+  /** The ids of the pinned cards: a finding that names one is never dropped, unless its source changed (see `sourceChangedCardIds`). */
   pinnedCardIds: ReadonlySet<string>;
 }
 
 /** Throws MemoryRewriteRejected when the rewrite breaks a rule of its file. */
-export function validateMemoryRewrite({ kind, previousText, newText, userStatements, knownCards, pinnedCardIds }: MemoryRewrite): void {
+export function validateMemoryRewrite({ kind, previousText, newText, userStatements, knownCards, sourceChangedCardIds, pinnedCardIds }: MemoryRewrite): void {
   if (newText === undefined) throw new MemoryRewriteRejected("the run removed the file.");
   const previous = parseMemoryFile(kind, previousText);
   const rewrite = parseMemoryFile(kind, newText);
@@ -65,7 +74,7 @@ export function validateMemoryRewrite({ kind, previousText, newText, userStateme
   );
   for (const line of rewrite.lines) {
     if (!previousTexts.has(line.text)) {
-      validateNewLine(kind, line, knownCards);
+      validateNewLine(kind, line, { knownCards, sourceChangedCardIds });
     } else if (
       kind === "findings" &&
       line.cardIds.length === 0 &&
@@ -77,13 +86,13 @@ export function validateMemoryRewrite({ kind, previousText, newText, userStateme
   }
   validateStatedLines(previous.lines, rewrite.lines, userStatements);
   if (kind === "findings") {
-    const matches = matchFindings(previous.lines, rewrite.lines);
+    const matches = matchFindings(previous.lines, rewrite.lines, new Set(knownCards.keys()));
     for (const { previousLine, matchedLine } of matches) {
       if (previousLine.isDisputed && matchedLine !== undefined && !matchedLine.isDisputed) {
         throw new MemoryRewriteRejected(`${quote(matchedLine.text)} holds the disputed finding ${quote(previousLine.text)} without ${DISPUTED_MARK}.`);
       }
       if (matchedLine === undefined) {
-        const pinnedCardId = previousLine.cardIds.find((cardId) => pinnedCardIds.has(cardId));
+        const pinnedCardId = previousLine.cardIds.find((cardId) => pinnedCardIds.has(cardId) && !sourceChangedCardIds.has(cardId));
         if (pinnedCardId !== undefined) {
           throw new MemoryRewriteRejected(`${quote(previousLine.text)} was dropped, but it names the pinned card "${pinnedCardId}".`);
         }
@@ -128,7 +137,7 @@ function validateCaps(kind: MemoryFileKind, previousLines: readonly MemoryLine[]
   }
 }
 
-function validateNewLine(kind: MemoryFileKind, line: MemoryLine, knownCards: ReadonlyMap<string, string | undefined>): void {
+function validateNewLine(kind: MemoryFileKind, line: MemoryLine, { knownCards, sourceChangedCardIds }: MemoryCheckCards): void {
   if (line.textWithoutCards.length > MAX_MEMORY_LINE_CHARACTERS) {
     throw new MemoryRewriteRejected(`${quote(line.text)} is longer than ${MAX_MEMORY_LINE_CHARACTERS} characters.`);
   }
@@ -138,6 +147,12 @@ function validateNewLine(kind: MemoryFileKind, line: MemoryLine, knownCards: Rea
   }
   if (line.cardIds.length === 0 && FINDINGS_SECTIONS_WITH_CARDS.includes(line.section!)) {
     throw new MemoryRewriteRejected(`${quote(line.text)} names no card.`);
+  }
+  const sourceChangedCardId = line.cardIds.find((cardId) => sourceChangedCardIds.has(cardId));
+  if (sourceChangedCardId !== undefined) {
+    throw new MemoryRewriteRejected(
+      `${quote(line.text)} names "${sourceChangedCardId}", which is not shown because a source it was made from was removed or replaced by another version; name cards made from the sources as they are now, or let the finding leave the note.`,
+    );
   }
   const unknownCardId = line.cardIds.find((cardId) => !knownCards.has(cardId));
   if (unknownCardId !== undefined) {
@@ -219,7 +234,7 @@ export function parseStatedLineProposal(proposal: unknown, profileText: string, 
 function parseProposedLine(text: unknown, section: string): MemoryLine {
   if (typeof text !== "string" || text.trim() === "" || text.includes("\n")) throw new MemoryRewriteRejected("a proposed line is not one line of text.");
   const line = parseMemoryFile("interest-profile", `## ${section}\n- ${text}`).lines[0]!;
-  validateNewLine("interest-profile", line, new Map());
+  validateNewLine("interest-profile", line, { knownCards: new Map(), sourceChangedCardIds: new Set() });
   return line;
 }
 

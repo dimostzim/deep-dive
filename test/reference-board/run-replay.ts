@@ -12,7 +12,7 @@ import { createInterface } from "node:readline";
 import { parseArgs, promisify } from "node:util";
 import { API_TOKEN_HEADER } from "../../src/server/server.ts";
 import type { AgentProgramChoice, AgentProgramReport } from "../../src/shared/api.ts";
-import { HiddenCardLog, replayReferenceBoard, type ReplayServer } from "./replay.ts";
+import { replayReferenceBoard, ServerLogReader, type ReplayServer } from "./replay.ts";
 import { REPLAY_TABLE_FILE, writeReplayReport } from "./write-replay-report.ts";
 
 const TIMING = { pollMs: 1000, settleMs: 10_000, runStartWaitMs: 120_000 };
@@ -40,7 +40,7 @@ const boardsFolder = path.join(runFolder, "boards");
 await mkdir(boardsFolder, { recursive: true });
 
 const serverLog = createWriteStream(path.join(runFolder, "server.log"));
-const hiddenCardLog = new HiddenCardLog();
+const serverLogReader = new ServerLogReader();
 const child = spawn(
   process.execPath,
   ["scripts/start-server.ts", "--boards-folder", boardsFolder, "--throwaway-data-folder", ...(values["fake-agent-program"] ? ["--fake-agent-program"] : [])],
@@ -49,7 +49,7 @@ const child = spawn(
 const exited = new Promise<number | null>((resolve) => child.on("exit", resolve));
 for (const stream of [child.stdout, child.stderr]) {
   stream.pipe(serverLog, { end: false });
-  createInterface({ input: stream }).on("line", (line) => hiddenCardLog.readLine(line));
+  createInterface({ input: stream }).on("line", (line) => serverLogReader.readLine(line));
 }
 // A signal stops the server, which stops the runs: the agent programs are in process groups of their own.
 for (const signal of ["SIGINT", "SIGTERM"] as const) process.on(signal, () => child.kill("SIGTERM"));
@@ -81,7 +81,7 @@ console.log(`Run folder: ${runFolder}\nApp ${commit} in ${appFolder}`);
 try {
   const record = await replayReferenceBoard({
     server,
-    hiddenCardLog,
+    serverLogReader,
     runFolder,
     agentProgramChoice: await chooseAgentProgram(),
     timing: TIMING,

@@ -29,11 +29,10 @@ import {
   readUserStatements,
   commitAcceptedMemoryVersion,
   ensureConfinedFolder,
-  FINDINGS_ARCHIVE_FILE,
   readAcceptedMemorySnapshot,
   readBoardAtRunStart,
   readConfinedTextFile,
-  readKnownCardKinds,
+  readMemoryCheckCards,
   readLastFinishedRun,
   readMemoryVersions,
   readPinnedAndThumbsUpCardIds,
@@ -46,6 +45,7 @@ import { createRunInstruction } from "../src/server/run-instruction.ts";
 import { pinUvDownload } from "../src/server/python-environment.ts";
 import { API_TOKEN_HEADER, SESSION_COOKIE_NAME, startServer, type RunningServer } from "../src/server/server.ts";
 import type { BoardReport, StartExportPinnedResponse } from "../src/shared/api.ts";
+import { FINDINGS_ARCHIVE_FILE } from "../src/shared/board-memory.ts";
 
 const execFileAsync = promisify(execFile);
 const STAND_IN_UV_FOLDER = path.resolve("test", "stand-in-uv");
@@ -1086,7 +1086,8 @@ while True:
     const cause = { by: "run", runKind: "board", agentProgram: "fake", model: "m", afterLine: 0, upToLine: 0 } as const;
     const note = (lines: string[]) => `## Established\n${lines.map((line) => `- ${line}\n`).join("")}\n## Negative results\n\n## Dead ends\n`;
     const [first, second, third] = ["Strain A grows fastest. (cards: card-a)", "Strain B grows slowest. (cards: card-b)", "Strain C lags. (cards: card-c)"];
-    await commitAcceptedMemoryVersion(boardFolder, "findings", "", note([first!, second!, third!]), cause, appDataFolder);
+    const cards = { knownCards: new Map(["card-a", "card-b", "card-c"].map((cardId) => [cardId, "computed"])), sourceChangedCardIds: new Set<string>() };
+    await commitAcceptedMemoryVersion(boardFolder, "findings", "", note([first!, second!, third!]), cause, cards, appDataFolder);
     await writeFile(privateArchive, "# Findings archive\n\n- 2026-12-01 Established: Older finding. (cards: card-z)\n");
     const versionNumber = (await readMemoryVersions(boardFolder, "findings", appDataFolder)).at(-1)!.number + 1;
     // A commit that drops the first finding was interrupted after its journal was written.
@@ -1120,7 +1121,7 @@ while True:
     try {
       await Promise.all([
         readAcceptedMemorySnapshot(boardFolder, appDataFolder),
-        commitAcceptedMemoryVersion(boardFolder, "findings", note([second!, third!]), note([third!]), cause, appDataFolder),
+        commitAcceptedMemoryVersion(boardFolder, "findings", note([second!, third!]), note([third!]), cause, cards, appDataFolder),
       ]);
     } finally {
       startSecondScan();
@@ -1186,7 +1187,7 @@ while True:
     await rm(extraHardlink);
   });
 
-  test("readKnownCardKinds excludes abandoned .json records without valid board cards while keeping shown and removed cards", async () => {
+  test("readMemoryCheckCards excludes abandoned .json records without valid board cards while keeping shown and removed cards", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "deep-dive-known-cards-"));
     cleanups.push(() => rm(root, { recursive: true, force: true }));
     const boardsFolder = path.join(root, "boards");
@@ -1210,7 +1211,7 @@ while True:
     await store.recordCardAction(created.id, removedCardId, "thumbs-down");
     const shownCardId = await store.createUserCard(created.id, { title: "Shown Note", note: "Stays on board." });
 
-    const known = await readKnownCardKinds(boardFolder, appDataFolder);
+    const known = (await readMemoryCheckCards(boardFolder, appDataFolder)).knownCards;
     assert.equal(known.has("abandoned-only-json"), false, "abandoned .json without .html must not be known");
     assert.equal(known.has(shownCardId), true, "shown valid card must be known");
     assert.equal(known.has(removedCardId), true, "removed card must remain known");

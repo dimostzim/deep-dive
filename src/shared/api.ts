@@ -425,6 +425,11 @@ export interface MemoryVersion {
   time: string;
   cause: MemoryVersionCause;
   text: string;
+  /**
+   * The findings of the version before that this version of the findings note dropped and that named a card not shown
+   * because a source it was made from was removed or replaced by another version; absent when there were none.
+   */
+  droppedWithSourceChangedCards?: number;
 }
 
 /** The versions kept of a file of the board's memory, oldest first; the last one is the file's text. */
