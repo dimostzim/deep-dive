@@ -145,48 +145,9 @@ export function applyOptimisticBoardState(
   return next;
 }
 
-function parsePromptLineNumber(promptId: string | undefined): number | undefined {
-  if (promptId === undefined || !promptId.startsWith("prompt:")) return undefined;
-  const parsed = Number(promptId.slice("prompt:".length));
-  return Number.isFinite(parsed) ? parsed : undefined;
-}
-
-/**
- * Decides whether a POST `/prompts` response snapshot should replace the current live board state.
- * Returns false when a newer SSE update arrived after the request started and either removed a targeted
- * run that still appears active in the POST snapshot or already includes the recorded prompt (or a newer one).
- */
-export function shouldAdoptPromptResponseSnapshot(
-  current: BoardReport | undefined,
-  updatedBoard: BoardReport,
-  options: { sseReceivedAfterStart: boolean; seenTargetedRunIds?: ReadonlySet<string> },
-): boolean {
-  if (current === undefined || current.id !== updatedBoard.id) return true;
-  if (!options.sseReceivedAfterStart) return true;
-
-  if (options.seenTargetedRunIds !== undefined && options.seenTargetedRunIds.size > 0) {
-    const currentRunIds = new Set(current.targetedRuns.map((run) => run.id));
-    for (const run of updatedBoard.targetedRuns) {
-      if (options.seenTargetedRunIds.has(run.id) && !currentRunIds.has(run.id)) {
-        return false;
-      }
-    }
-  }
-
-  const updatedLatestPromptId = updatedBoard.promptHistory?.[0]?.id;
-  if (updatedLatestPromptId !== undefined) {
-    const currentHistory = current.promptHistory ?? [];
-    if (currentHistory.some((item) => item.id === updatedLatestPromptId)) {
-      return false;
-    }
-    const updatedLine = parsePromptLineNumber(updatedLatestPromptId);
-    const currentLine = parsePromptLineNumber(currentHistory[0]?.id);
-    if (updatedLine !== undefined && currentLine !== undefined && currentLine >= updatedLine) {
-      return false;
-    }
-  }
-
-  return true;
+/** Whether a board report was read after the one the window shows, so that a late response does not put older state back on screen. */
+export function isNewerBoardReport(current: BoardReport | undefined, next: BoardReport): boolean {
+  return current === undefined || current.id !== next.id || next.revision > current.revision;
 }
 
 export function areSuggestionsEqual(a: SuggestionCardInfo | undefined, b: SuggestionCardInfo | undefined): boolean {
@@ -204,6 +165,7 @@ export function areCardViewsEqual(a: CardView, b: CardView): boolean {
     (a.id === b.id &&
       a.width === b.width &&
       a.version === b.version &&
+      a.title === b.title &&
       a.pinned === b.pinned &&
       a.thumbsUp === b.thumbsUp &&
       a.isNew === b.isNew &&

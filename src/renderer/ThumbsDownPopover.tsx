@@ -9,7 +9,8 @@ export interface ThumbsDownPopoverProps {
   anchor: HTMLButtonElement;
   onRemove: (cardId: string, reason?: string) => Promise<void>;
   onSendToEnd: (cardId: string, reason?: string) => Promise<void>;
-  onRemake: (cardId: string, feedback: string) => Promise<void>;
+  /** Left out for a panel the user added, which is never remade: the popover then offers no Remake. */
+  onRemake?: (cardId: string, feedback: string) => Promise<void>;
   onClose: (returnFocus: boolean) => void;
 }
 
@@ -88,7 +89,8 @@ export function ThumbsDownPopover({ cardId, anchor, onRemove, onSendToEnd, onRem
   const isSubmittingRef = useRef(false);
   const isMountedRef = useRef(true);
 
-  const activeConfig = MODES.find((item) => item.id === mode)!;
+  const modes = onRemake === undefined ? MODES.filter((item) => item.id !== "remake") : MODES;
+  const activeConfig = modes.find((item) => item.id === mode)!;
   const activeText = notes[mode];
   const canSubmit = !isSubmitting && (!activeConfig.requiresText || activeText.trim() !== "");
 
@@ -206,7 +208,7 @@ export function ThumbsDownPopover({ cardId, anchor, onRemove, onSendToEnd, onRem
     if (event.key !== "ArrowRight" && event.key !== "ArrowLeft" && event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
     event.preventDefault();
     const delta = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 : -1;
-    const next = MODES[(index + delta + MODES.length) % MODES.length]!;
+    const next = modes[(index + delta + modes.length) % modes.length]!;
     setSubmitError(undefined);
     setMode(next.id);
     modeButtonRefs.current[next.id]?.focus({ preventScroll: true });
@@ -249,7 +251,7 @@ export function ThumbsDownPopover({ cardId, anchor, onRemove, onSendToEnd, onRem
         if (isMountedRef.current) onClose(true);
         return;
       }
-      await onRemake(cardId, trimmed);
+      await onRemake!(cardId, trimmed);
       if (isMountedRef.current) onClose(true);
     } catch (error) {
       if (!isMountedRef.current) return;
@@ -306,7 +308,7 @@ export function ThumbsDownPopover({ cardId, anchor, onRemove, onSendToEnd, onRem
         </div>
 
         <div className="thumbs-down-modes" role="radiogroup" aria-label="Thumbs down action">
-          {MODES.map((option, index) => {
+          {modes.map((option, index) => {
             const isSelected = option.id === mode;
             const Icon = option.id === "remove" ? Trash2 : option.id === "send-to-end" ? ArrowDownToLine : RefreshCw;
             return (

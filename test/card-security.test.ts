@@ -417,6 +417,7 @@ describe("card-checker hardening for user cards and computed/agent cards", () =>
       leadPicture: "drawing",
       widthText: "1",
       title: "Valid",
+      heading: "Valid",
       figureStyleProblem: undefined,
       textCardChecked: true,
     });
@@ -527,6 +528,8 @@ describe("card-checker hardening for user cards and computed/agent cards", () =>
       `<!doctype html><html><head><meta name="card-width" content="2"><style>${CARD_STYLE}</style>${head}</head><body>${body}</body></html>`;
     const validBody = "<h1>Lag phase or exponential phase next?</h1><p>Card A shows strain C last; the answer decides the next analysis.</p>";
     assert.equal(await findCardProblem(context, inspectCardHtml(questionHtml(validBody)), questionRecord, "question"), undefined);
+    const spacedBody = "<h1>Lag phase  or\n exponential phase next?</h1><p>Card A shows strain C last.</p>";
+    assert.equal(await findCardProblem(context, inspectCardHtml(questionHtml(spacedBody)), questionRecord, "question"), undefined);
     const fourOptions = ["A", "B", "C", "D"].map((answer) => ({ answer, effect: `Do ${answer}.` }));
     assert.equal(
       await findCardProblem(context, inspectCardHtml(questionHtml(validBody)), { ...questionRecord, options: fourOptions, recommendedAnswer: "D" }, "question"),
@@ -548,6 +551,8 @@ describe("card-checker hardening for user cards and computed/agent cards", () =>
       ["a form field", questionHtml(`${validBody}<input type="text">`), questionRecord, /question card with disallowed <input>/],
       ["a button", questionHtml(`${validBody}<button>Lag phase</button>`), questionRecord, /question card with disallowed <button>/],
       ["a script", questionHtml(validBody, "<script>alert(1)</script>"), questionRecord, /question card with disallowed <script>/],
+      ["a card file that shows another question", questionHtml(validBody), { ...questionRecord, question: "Stationary phase or death phase next?" }, /shows the question "Lag phase or exponential phase next\?", not the question of its card record, "Stationary phase or death phase next\?"/],
+      ["a card file whose question is not in its <h1>", questionHtml("<p>Lag phase or exponential phase next?</p>"), questionRecord, /question card whose card file has no <h1> holding the question/],
     ];
     for (const [label, html, record, problem] of rejected) {
       assert.match((await findCardProblem(context, inspectCardHtml(html), record, "question")) ?? "", problem, label);

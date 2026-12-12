@@ -631,6 +631,12 @@ test("run instructions define the direction card, allow insight cards a few sent
   assert.match(remakeInstruction, /A direction card is the one card without a picture/);
   assert.match(remakeInstruction, /- direction: "restsOn" \(list of at least two existing card ids\)/);
   assert.match(remakeInstruction, shortTextRule);
+  assert.match(
+    remakeInstruction,
+    /- Never remove cards\/growth-direction\.html or cards\/growth-direction\.json: the app checks the remade cards and then decides whether "growth-direction" stays on the board\./,
+  );
+  assert.doesNotMatch(remakeInstruction, /remove cards\/growth-direction\.html and/);
+  assert.match(boardInstruction, /Never remove the files of the card "cardId": only the app takes a card off the board\./);
 
   const exportInstruction = createExportReportInstruction({ reportTitle: "Report", boardName: "Board", notes: "", interestProfile: "", pinnedCards: [] });
   assert.match(exportInstruction, shortTextRule);

@@ -84,6 +84,11 @@ function cardsOf(board: BoardReport): Omit<CardView, "version">[] {
   return board.cards.map(({ version, ...shownCard }) => shownCard);
 }
 
+/** A board report without its revision, which every read gives anew, to compare what two reads show. */
+function withoutRevision({ revision, ...shown }: BoardReport): Omit<BoardReport, "revision"> {
+  return shown;
+}
+
 /** Holds the fake agent program at each of its pauses until the test lets it go on, so that no test waits for real. */
 class Pauses {
   private isHolding = true;
@@ -643,7 +648,7 @@ describe("server with the fake agent program", () => {
     const board = await app.waitForRunEnd(created.id);
 
     assert.deepEqual(cardsOf(board), SHOWN_CARDS);
-    assert.deepEqual(await app.json<BoardReport>(`/api/boards/${board.id}`), board);
+    assert.deepEqual(withoutRevision(await app.json<BoardReport>(`/api/boards/${board.id}`)), withoutRevision(board));
     assert.deepEqual(JSON.parse(await readFile(path.join(app.boardsFolder, board.id, "card-order.json"), "utf8")), CARDS.map((c) => c.id));
     assert.deepEqual(JSON.parse(await readFile(path.join(app.cardsFolder(board.id), "figure.json"), "utf8")), RECORD);
     assert.match(await readFile(path.join(app.cardsFolder(board.id), "figure.html"), "utf8"), /<body><svg><\/svg>figure<\/body>/);
@@ -1251,7 +1256,7 @@ describe("server with the fake agent program", () => {
     await app.restart();
     assert.deepEqual(await app.json<BoardSummary[]>("/api/boards"), boardsBefore);
     const reportsAfter = await Promise.all(boardsBefore.map((b) => app.json<BoardReport>(`/api/boards/${b.id}`)));
-    assert.deepEqual(reportsAfter, reportsBefore);
+    assert.deepEqual(reportsAfter.map(withoutRevision), reportsBefore.map(withoutRevision));
     assert.deepEqual(reportsAfter.map((r) => [r.name, cardsOf(r)]), [["Second", SHOWN_CARDS], ["First", SHOWN_CARDS]]);
   });
 
@@ -1281,7 +1286,7 @@ describe("server with the fake agent program", () => {
     const before = await app.json<BoardReport>(`/api/boards/${board.id}`);
     const unchanged: [string, CardAction][] = [["plain", "thumbs-up"], ["figure", "withdraw-thumbs-up"], ["figure", "pin"], ["plain", "unpin"]];
     for (const [cardId, action] of unchanged) {
-      assert.deepEqual(await app.actOnCard(board.id, cardId, action), before, `${action} on ${cardId}`);
+      assert.deepEqual(withoutRevision(await app.actOnCard(board.id, cardId, action)), withoutRevision(before), `${action} on ${cardId}`);
     }
     assert.deepEqual((await app.readInteractionLog(board.id)).map((entry) => entry.action), ["thumbs-up", "pin"]);
   });
@@ -1545,7 +1550,7 @@ describe("server with the fake agent program", () => {
       assert.equal((await app.sendPrompt(board.id, text)).status, 400, JSON.stringify(text));
     }
     assert.equal((await app.sendPrompt("missing", "why?")).status, 404);
-    assert.deepEqual(await app.readBoard(board.id), board);
+    assert.deepEqual(withoutRevision(await app.readBoard(board.id)), withoutRevision(board));
     assert.deepEqual(await app.readInteractionLog(board.id), []);
   });
 
@@ -1688,7 +1693,7 @@ describe("server with the fake agent program", () => {
       assert.equal(response.status, 400, await response.text());
       assert.deepEqual((await readdir(app.sourcesFolder(board.id))).sort(), ["growth.csv"]);
       assert.deepEqual((await readdir(path.join(app.boardsFolder, board.id))).sort(), boardFolderBefore);
-      assert.deepEqual(await app.readBoard(board.id), board);
+      assert.deepEqual(withoutRevision(await app.readBoard(board.id)), withoutRevision(board));
     });
   }
 
@@ -2071,7 +2076,7 @@ describe("server with the fake agent program", () => {
       const html = await readFile(path.join(app.cardsFolder(board.id), `${cardId}.html`), "utf8");
       assert.deepEqual(
         inspectCardHtml(html),
-        { leadPicture: "drawing", widthText: expectedWidth, title: expectedTitle, figureStyleProblem: undefined, textCardChecked: true },
+        { leadPicture: "drawing", widthText: expectedWidth, title: expectedTitle, heading: expectedTitle, figureStyleProblem: undefined, textCardChecked: true },
         `${cardId} passes inspectCardHtml`,
       );
       await writeFile(path.join(app.cardsFolder(board.id), `${cardId}.json`), JSON.stringify(COMPUTED_RECORD));
@@ -2613,7 +2618,8 @@ describe("server with the fake agent program", () => {
   test("at most two question cards are open: the app shows no more, keeps the ones shown before a run, and shows a waiting one once an open one is answered", async () => {
     const questionCard = (id: string): FakeCard => {
       const fixed = FIXED_CARDS.find((card) => card.id === "growth-question")!;
-      return { ...fixed, id, record: { ...fixed.record!, question: `Question ${id}?` } as CardRecord };
+      // The card file shows the question of its card record, as the card checker asks.
+      return { ...fixed, id, html: fixed.html.replace(/<h1>[^<]*<\/h1>/, `<h1>Question ${id}?</h1>`), record: { ...fixed.record!, question: `Question ${id}?` } as CardRecord };
     };
     const growthCurves = FIXED_CARDS.find((card) => card.id === "growth-curves")!;
     const doublingTimes = FIXED_CARDS.find((card) => card.id === "doubling-times")!;
@@ -3837,7 +3843,7 @@ describe("server with a fake agent program that pauses", () => {
     const events = app.readBoardEvents(created.id);
     const halfWritten = (await events.next()).value as BoardReport;
     assert.deepEqual(cardsOf(halfWritten), []);
-    assert.deepEqual(await app.readBoard(created.id), halfWritten);
+    assert.deepEqual(withoutRevision(await app.readBoard(created.id)), withoutRevision(halfWritten));
     assert.equal(halfWritten.run?.progress, "Writing card wide-table");
     const startedAt = Date.parse(halfWritten.run.startedAt);
     assert.ok(startedBefore <= startedAt && startedAt <= Date.now());
@@ -3903,8 +3909,8 @@ describe("server with a fake agent program that pauses", () => {
     assert.deepEqual(cardsOf(stopped), [SHOWN_CARDS[1], SHOWN_CARDS[0]]);
     assert.ok(!(await readdir(app.cardsFolder(created.id))).includes("figure.html"));
     assert.equal((await app.request(`/api/boards/${created.id}/cards/plain`)).status, 200);
-    assert.deepEqual(await app.readBoard(created.id), stopped);
-    assert.deepEqual(await app.stopRun(created.id), stopped);
+    assert.deepEqual(withoutRevision(await app.readBoard(created.id)), withoutRevision(stopped));
+    assert.deepEqual(withoutRevision(await app.stopRun(created.id)), withoutRevision(stopped));
 
     pauses.letGo();
     const rerun = await app.updateBoard(created.id);
@@ -4207,7 +4213,7 @@ describe("server with a fake agent program that pauses", () => {
     assert.deepEqual((await readdir(app.sourcesFolder(created.id))).sort(), ["paper.pdf", "trace.bin"]);
     assert.deepEqual(await readFile(path.join(app.sourcesFolder(created.id), "trace.bin")), bytes);
     pauses.letGo();
-    assert.deepEqual(await app.waitForRunEnd(created.id), { ...added, run: null, activeProcesses: [] });
+    assert.deepEqual(withoutRevision(await app.waitForRunEnd(created.id)), withoutRevision({ ...added, run: null, activeProcesses: [] }));
   });
 
   test("sources added twice during a run lead to one waiting run, which starts when the run ends and sees them all", async () => {
@@ -4600,6 +4606,76 @@ describe("thumbs-down feedback popover API (remove, send to end, remake)", () =>
     const splitAfterLaterRun = await (await app.request(`/api/boards/${encodeURIComponent(board.id)}/cards/plain-part-2`)).text();
     assert.match(splitAfterLaterRun, /Remade panel 2: Too crammed — split into clearer panels/);
   });
+
+  test("Remake is refused for a panel the user added, and nothing is logged", async () => {
+    const board = await app.createBoardAndRun("Remake user panel");
+    const created = await app.request(`/api/boards/${encodeURIComponent(board.id)}/cards`, {
+      method: "POST",
+      body: JSON.stringify({ title: "Bench notes", note: "Strain C grew slowly." }),
+    });
+    assert.equal(created.status, 201);
+    const userCardId = ((await created.json()) as BoardReport).cards[0]!.id;
+    assert.match(userCardId, /^user-/);
+    const linesBefore = (await app.readInteractionLog(board.id)).length;
+
+    const refused = await app.sendRemakeCard(board.id, userCardId, { feedback: "Make it clearer" });
+    assert.equal(refused.status, 400);
+    assert.deepEqual(await refused.json(), { error: "A panel you added cannot be remade." });
+    assert.equal((await app.readInteractionLog(board.id)).length, linesBefore);
+    const after = await app.readBoard(board.id);
+    assert.equal(after.targetedRuns.length, 0);
+    assert.equal(after.cards.find((c) => c.id === userCardId)?.isUserCard, true);
+  });
+
+  test("a remake keeps a pinned card: in place it stays pinned, and split into new cards the original stays pinned next to them even when the run removed its files", async () => {
+    const board = await app.createBoardAndRun("Remake pinned cards");
+    await app.actOnCard(board.id, "figure", "pin");
+    await app.actOnCard(board.id, "plain", "pin");
+    const plainVersion = board.cards.find((c) => c.id === "plain")!.version;
+
+    assert.equal((await app.sendRemakeCard(board.id, "figure", { feedback: "Fix readability" })).status, 201);
+    const afterInPlace = await app.waitForAllRunsEnd(board.id);
+    const figure = afterInPlace.cards.find((c) => c.id === "figure")!;
+    assert.equal(figure.pinned, true);
+    assert.notEqual(figure.version, board.cards.find((c) => c.id === "figure")!.version);
+
+    // An agent program that removes the original anyway: the app writes it back, still pinned.
+    pauses.holdAgain();
+    assert.equal((await app.sendRemakeCard(board.id, "plain", { feedback: "Split into clearer panels" })).status, 201);
+    await pauses.waitUntilHeld();
+    // Past the start and the two files of each of the two new cards.
+    await pauses.goOn(4);
+    await rm(path.join(app.cardsFolder(board.id), "plain.html"));
+    await rm(path.join(app.cardsFolder(board.id), "plain.json"));
+    pauses.letGo();
+    const afterSplit = await app.waitForAllRunsEnd(board.id);
+    const ids = afterSplit.cards.map((c) => c.id);
+    const plain = afterSplit.cards.find((c) => c.id === "plain");
+    assert.equal(plain?.pinned, true);
+    assert.equal(plain?.version, plainVersion);
+    assert.ok(ids.includes("plain-part-1") && ids.includes("plain-part-2"));
+    assert.equal(afterSplit.cards.find((c) => c.id === "plain-part-1")?.pinned, false);
+    assert.equal(afterSplit.endOfRunMessage, null);
+  });
+
+  test("a remake whose remade card does not pass the check leaves the original as it was, pinned or not, and says so", async () => {
+    const board = await app.createBoardAndRun("Remake failing check");
+    await app.actOnCard(board.id, "figure", "pin");
+    const versions = new Map(board.cards.map((c) => [c.id, c.version]));
+    // A card asking for a width the board has not passes no check.
+    const unchecked = (id: string): FakeCard => card(id, '<meta name="card-width" content="7">');
+    app.agentProgram.remakeCards = { figure: [unchecked("figure")], plain: [unchecked("plain-v2")] };
+
+    assert.equal((await app.sendRemakeCard(board.id, "figure", { feedback: "Wider" })).status, 201);
+    assert.equal((await app.sendRemakeCard(board.id, "plain", { feedback: "Redo" })).status, 201);
+    const after = await app.waitForAllRunsEnd(board.id);
+    assert.equal(after.cards.find((c) => c.id === "figure")?.version, versions.get("figure"));
+    assert.equal(after.cards.find((c) => c.id === "figure")?.pinned, true);
+    assert.equal(after.cards.find((c) => c.id === "plain")?.version, versions.get("plain"));
+    assert.equal(after.cards.some((c) => c.id === "plain-v2"), false);
+    assert.match(after.endOfRunMessage ?? "", /Remaking "figure" failed: No remade card passed the check, so the card stays as it was\./);
+    assert.match(after.endOfRunMessage ?? "", /Remaking "plain" failed: No remade card passed the check, so the card stays as it was\./);
+  });
 });
 
 describe("parallel targeted runs, atomic card-order updates, and process stop endpoints", () => {
@@ -4638,6 +4714,36 @@ describe("parallel targeted runs, atomic card-order updates, and process stop en
       assert.ok(runCount() > before, `${name}: the request after Stop all starts a run`);
     }
     assert.deepEqual((await readdir(app.sourcesFolder(board.id))).sort(), ["growth.csv", "latest.csv", "more.csv"]);
+  });
+
+  test("a remake of a pinned card that Stop all overtakes is recorded as refused and leaves the card, its files and its pin as they were", async () => {
+    const board = await app.createBoardAndRun("Stop all overtakes a remake");
+    await app.actOnCard(board.id, "wide-table", "pin");
+    const readCardFiles = () => Promise.all(["wide-table.html", "wide-table.json"].map((name) => readFile(path.join(app.cardsFolder(board.id), name), "utf8")));
+    const readShownCards = async () => (await app.readBoard(board.id)).cards.map((card) => [card.id, card.pinned, Boolean(card.isRemaking)]);
+    const filesBefore = await readCardFiles();
+    const cardsBefore = await readShownCards();
+    assert.deepEqual(cardsBefore[0], ["wide-table", true, false]);
+    const runCount = countRuns(app.agentProgram);
+    const before = runCount();
+    const { BoardStore } = await import("../src/server/board-store.ts");
+    const refusals = mock.method(BoardStore.prototype, "recordRefusedRequest");
+    let response: Response;
+    try {
+      response = await stopAllDuringCall(app, board.id, BoardStore.prototype, "recordRemakeCard", () =>
+        app.sendRemakeCard(board.id, "wide-table", { feedback: "Split it." }),
+      );
+    } finally {
+      refusals.mock.restore();
+    }
+    assert.equal(response.status, 409);
+    await app.waitForAllRunsEnd(board.id);
+    assert.equal(runCount(), before, "no remake run starts");
+    assert.deepEqual(await readCardFiles(), filesBefore);
+    assert.deepEqual(await readShownCards(), cardsBefore);
+    const remakeLine = (await app.readInteractionLog(board.id)).findIndex((entry) => entry.action === "remake-card") + 1;
+    assert.ok(remakeLine > 0, "the remake request is in the log");
+    assert.deepEqual(refusals.mock.calls.map((call) => call.arguments[1]), [remakeLine], "the remake's line is recorded as refused");
   });
 
   test("a prompt that the app refuses after logging it is left out of the prompt history, neither acted on nor learned from by the next board run, and an interest profile update leaves it out", async () => {

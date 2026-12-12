@@ -192,6 +192,7 @@ export const startRun = (boardId: string) => requestJson<BoardReport>(`${boardPa
 export const stopRun = (boardId: string) => requestJson<BoardReport>(`${boardPath(boardId)}/run`, { method: "DELETE" });
 export const stopTargetedRun = (boardId: string, runId: string) =>
   requestJson<BoardReport>(`${boardPath(boardId)}/runs/${encodeURIComponent(runId)}/stop`, { method: "POST" });
+export const readBoard = (boardId: string) => requestJson<BoardReport>(boardPath(boardId));
 export const stopAllProcesses = (boardId: string) =>
   requestJson<BoardReport>(`${boardPath(boardId)}/processes/stop-all`, { method: "POST" });
 export const sendCardAction = (boardId: string, cardId: string, action: CardAction) =>

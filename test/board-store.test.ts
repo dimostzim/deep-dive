@@ -1,11 +1,11 @@
 // Tests of the check of a run's files, which tells the server when to report the board again during a run.
 
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { readUserStatements, watchRunFiles } from "../src/server/board-store.ts";
+import { BOARD_FILE, BoardRecordsConflict, BoardStore, readUserStatements, watchRunFiles } from "../src/server/board-store.ts";
 
 const CHECK_INTERVAL_MS = 5;
 
@@ -48,4 +48,70 @@ test("the user's statements are counted with the question cards the user answere
   await writeFile(path.join(boardFolder, "interaction-log.jsonl"), lines.map((line) => JSON.stringify({ time: "2026-12-11T10:00:00Z", ...line }) + "\n").join(""));
   assert.deepEqual(await readUserStatements(boardFolder, 0, lines.length), { statements: 4, answeredQuestionIds: new Set(["q"]) });
   assert.deepEqual(await readUserStatements(boardFolder, 1, 3), { statements: 1, answeredQuestionIds: new Set() });
+});
+
+for (const openingOrder of [["B", "A"], ["A", "B"]] as const) {
+  test(`after board folder A is renamed and board B takes A's old name, each board keeps its own private records (opening ${openingOrder.join(" then ")})`, async (t) => {
+    const root = await mkdtemp(path.join(tmpdir(), "deep-dive-board-rename-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const boardsFolder = path.join(root, "boards");
+    const appDataFolder = path.join(root, "data");
+    const sourceFile = path.join(root, "notes.txt");
+    await Promise.all([mkdir(boardsFolder), mkdir(appDataFolder), writeFile(sourceFile, "hello\n")]);
+    const store = new BoardStore(boardsFolder, { agentProgram: "fake", model: "m" }, appDataFolder);
+    const a = await store.createBoard({ name: "Board A", sourcePaths: [sourceFile], interestLine: "Study A" });
+    const b = await store.createBoard({ name: "Board B", sourcePaths: [sourceFile], interestLine: "Study B" });
+    const profileA = (await store.readBoard(a.id, null)).interestProfile;
+    const profileB = (await store.readBoard(b.id, null)).interestProfile;
+    assert.match(profileA, /Study A/);
+    assert.match(profileB, /Study B/);
+
+    await rename(path.join(boardsFolder, a.id), path.join(boardsFolder, "Board A moved"));
+    await rename(path.join(boardsFolder, b.id), path.join(boardsFolder, a.id));
+    const folderOf = { A: "Board A moved", B: a.id };
+    const profiles = new Map<string, string>();
+    for (const board of openingOrder) profiles.set(board, (await store.readBoard(folderOf[board], null)).interestProfile);
+    assert.equal(profiles.get("A"), profileA);
+    assert.equal(profiles.get("B"), profileB);
+
+    await store.writeMemoryFile(folderOf.B, "interest-profile", { text: `${profileB}\nOnly B\n` });
+    assert.doesNotMatch((await store.readBoard(folderOf.A, null)).interestProfile, /Only B/);
+    assert.match((await store.readBoard(folderOf.B, null)).interestProfile, /Only B/);
+    assert.equal((await store.listMemoryVersions(folderOf.A, "interest-profile")).length, 1);
+  });
+}
+
+test("a board folder whose folder number and board.json lead to the records of two different boards is not opened, and nothing is copied or changed", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-board-conflict-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const boardsFolder = path.join(root, "boards");
+  const appDataFolder = path.join(root, "data");
+  const sourceFile = path.join(root, "notes.txt");
+  await Promise.all([mkdir(boardsFolder), mkdir(appDataFolder), writeFile(sourceFile, "hello\n")]);
+  const store = new BoardStore(boardsFolder, { agentProgram: "fake", model: "m" }, appDataFolder);
+  const a = await store.createBoard({ name: "Board A", sourcePaths: [sourceFile], interestLine: "Study A" });
+  const b = await store.createBoard({ name: "Board B", sourcePaths: [sourceFile], interestLine: "Study B" });
+  const boardFileA = JSON.parse(await readFile(path.join(boardsFolder, a.id, BOARD_FILE), "utf8")) as { stateId: string };
+  const boardFileB = JSON.parse(await readFile(path.join(boardsFolder, b.id, BOARD_FILE), "utf8")) as Record<string, unknown>;
+  await writeFile(path.join(boardsFolder, b.id, BOARD_FILE), JSON.stringify({ ...boardFileB, stateId: boardFileA.stateId }));
+  const snapshot = async () => {
+    const files = new Map<string, string>();
+    for (const folder of [path.join(boardsFolder, b.id), appDataFolder]) {
+      for (const entry of await readdir(folder, { recursive: true, withFileTypes: true })) {
+        if (entry.isFile()) files.set(path.join(entry.parentPath, entry.name), await readFile(path.join(entry.parentPath, entry.name), "utf8"));
+      }
+    }
+    return files;
+  };
+  const before = await snapshot();
+
+  await assert.rejects(store.readBoard(b.id, null), (error: unknown) => {
+    assert.ok(error instanceof BoardRecordsConflict);
+    assert.equal(error.message, `Deep Dive did not open the folder "${b.id}" because it matches the records of two different boards. Nothing was changed.`);
+    return true;
+  });
+  await assert.rejects(store.writeMemoryFile(b.id, "interest-profile", { text: "Changed\n" }), BoardRecordsConflict);
+  await assert.rejects(store.syncMirrorsBeforeRun(path.join(boardsFolder, b.id)), BoardRecordsConflict);
+  assert.deepEqual(await snapshot(), before);
+  assert.match((await store.readBoard(a.id, null)).interestProfile, /Study A/);
 });

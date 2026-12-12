@@ -1,7 +1,10 @@
 // Starts the built-in server alone, without the window, and prints its address, so that a board can be
 // looked at in a browser. Build the window first with `npm run build`. Ctrl-C or SIGTERM stops the runs and the server.
+// The private data of the boards, such as the accepted versions of their memory, stays in a data folder kept for
+// the boards folder; --throwaway-data-folder uses a new one instead, removed at exit.
 
-import { mkdir, mkdtemp, rm, rmdir } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, realpath, rm, rmdir } from "node:fs/promises";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { createAppAgentPrograms } from "../src/agent-programs/app-agent-program.ts";
@@ -18,21 +21,29 @@ const { values } = parseArgs({
   options: {
     "boards-folder": { type: "string" },
     "fake-agent-program": { type: "boolean", default: false },
+    "throwaway-data-folder": { type: "boolean", default: false },
   },
 });
 if (values["boards-folder"] === undefined) {
-  console.error("usage: node scripts/start-server.ts --boards-folder <folder> [--fake-agent-program]");
+  console.error("usage: node scripts/start-server.ts --boards-folder <folder> [--fake-agent-program] [--throwaway-data-folder]");
   process.exit(2);
 }
+const boardsFolder = path.resolve(values["boards-folder"]);
+const isDataFolderThrowaway = values["throwaway-data-folder"];
 // Its own data folder, so that the app's settings, package cache and copy of uv are not touched.
 await mkdir(STANDALONE_DATA_ROOT, { recursive: true });
-const dataFolder = await mkdtemp(path.join(STANDALONE_DATA_ROOT, "server-"));
-const removeDataFolder = () =>
-  rm(dataFolder, { recursive: true, force: true }).finally(() => rmdir(STANDALONE_DATA_ROOT).catch(() => {}));
+const dataFolder = isDataFolderThrowaway
+  ? await mkdtemp(path.join(STANDALONE_DATA_ROOT, "throwaway-"))
+  : path.join(STANDALONE_DATA_ROOT, `boards-${createHash("sha256").update(await realpath(boardsFolder)).digest("hex").slice(0, 16)}`);
+await mkdir(dataFolder, { recursive: true });
+const removeDataFolder = async () => {
+  if (!isDataFolderThrowaway) return;
+  await rm(dataFolder, { recursive: true, force: true }).finally(() => rmdir(STANDALONE_DATA_ROOT).catch(() => {}));
+};
 let server;
 try {
   server = await startServer({
-    boardsFolder: path.resolve(values["boards-folder"]),
+    boardsFolder,
     settingsFile: path.join(dataFolder, "settings.json"),
     rendererFolder: path.resolve("dist", "renderer"),
     agentPrograms: createAppAgentPrograms(values["fake-agent-program"], {}),
@@ -50,8 +61,9 @@ try {
   await removeDataFolder();
   throw error;
 }
-console.log(server.launchUrl);
-// The runs' agent programs are in process groups of their own and would outlive this script.
+// The runs' agent programs are in process groups of their own and would outlive this script. The address is
+// printed after, so that a stop asked for as soon as the server is ready is not missed.
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => void server.close().finally(removeDataFolder).finally(() => process.exit(0)));
 }
+console.log(server.launchUrl);

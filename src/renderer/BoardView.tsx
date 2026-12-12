@@ -8,6 +8,7 @@ import {
   addSources,
   boardPath,
   dismissLastExport,
+  readBoard,
   remakeCard,
   sendCardAction,
   sendCardToEnd,
@@ -30,7 +31,7 @@ import { JobsDropdown } from "./JobsDropdown.tsx";
 import { MessageButton } from "./MessageButton.tsx";
 import {
   applyOptimisticBoardState,
-  shouldAdoptPromptResponseSnapshot,
+  isNewerBoardReport,
   type OptimisticCardAction,
   type PendingCardAction,
   type PendingPromptState,
@@ -50,20 +51,23 @@ export function BoardView({
   boardId,
   theme,
   runBarSlot,
+  onBack,
 }: {
   boardId: string;
   theme: Theme;
   runBarSlot: HTMLElement | null;
+  onBack: () => void;
 }) {
   const [serverBoard, setServerBoard] = useState<BoardReport>();
+  // Why the last read of the board failed, until a read succeeds; then the board shown may be out of date.
+  const [readError, setReadError] = useState<string>();
+  // Counts the user's retries; each opens the live updates again.
+  const [readAttempt, setReadAttempt] = useState(0);
   const [pendingCardActions, setPendingCardActions] = useState<PendingCardAction[]>([]);
   const [pendingPrompts, setPendingPrompts] = useState<PendingPromptState[]>([]);
   const [actionError, setActionError] = useState<{ cardId: string; message: string }>();
   const [openExportError, setOpenExportError] = useState<string>();
   const nextOpIdRef = useRef(0);
-  const lastSettledOpIdRef = useRef(0);
-  const sseVersionRef = useRef(0);
-  const seenTargetedRunIdsRef = useRef<Set<string>>(new Set());
   const hadActiveBoardOrIngestRunRef = useRef(false);
   const activeBoardIdRef = useRef(boardId);
   activeBoardIdRef.current = boardId;
@@ -101,9 +105,15 @@ export function BoardView({
     [serverBoard, pendingCardActions, pendingPrompts],
   );
   const enlargedCard = board?.cards.find((card) => card.id === enlargedCardId);
+  const boardRef = useRef(board);
+  boardRef.current = board;
+  // The version of the enlarged card that is shown: the one at its opening, until the user reloads it.
+  const [shownCardVersion, setShownCardVersion] = useState<string>();
+  const isEnlargedCardChanged = enlargedCard !== undefined && enlargedCard.version !== shownCardVersion;
 
   useEffect(() => {
     setServerBoard(undefined);
+    setReadError(undefined);
     setPendingCardActions([]);
     setPendingPrompts([]);
     setActionError(undefined);
@@ -117,9 +127,6 @@ export function BoardView({
     setStoppedCardIds(new Set());
     setCardHeights(new Map());
     setHighlightedCardIds(new Set());
-    lastSettledOpIdRef.current = 0;
-    sseVersionRef.current = 0;
-    seenTargetedRunIdsRef.current = new Set();
     hadActiveBoardOrIngestRunRef.current = false;
     window.clearTimeout(highlightTimerRef.current);
   }, [boardId]);
@@ -147,6 +154,12 @@ export function BoardView({
       threeColumns.removeEventListener("change", updateColumns);
       fourColumns.removeEventListener("change", updateColumns);
     };
+  }, []);
+
+  /** Shows a board report from the live updates or from a response, unless it is of another board or the window shows a later one. */
+  const adoptBoard = useCallback((next: BoardReport) => {
+    if (next.id !== activeBoardIdRef.current) return;
+    setServerBoard((current) => (isNewerBoardReport(current, next) ? next : current));
   }, []);
 
   const handleBoardHeightChange = useCallback((cardId: string, content: number, footer: number) => {
@@ -181,10 +194,7 @@ export function BoardView({
           setPendingCardActions((current) => current.filter((item) => !(item.cardId === cardId && item.opId <= opId)));
         }
         setActionError(undefined);
-        if (opId > lastSettledOpIdRef.current) {
-          lastSettledOpIdRef.current = opId;
-          setServerBoard(updatedBoard);
-        }
+        adoptBoard(updatedBoard);
       } catch (error) {
         if (activeBoardIdRef.current !== requestBoardId) throw error;
         const message = error instanceof Error ? error.message : String(error);
@@ -196,7 +206,7 @@ export function BoardView({
         throw error;
       }
     },
-    [boardId],
+    [boardId, adoptBoard],
   );
 
   const handleCardAction = useCallback(
@@ -267,7 +277,6 @@ export function BoardView({
     async (text: string, cardId?: string) => {
       const requestBoardId = boardId;
       const opId = ++nextOpIdRef.current;
-      const sseVersionAtStart = sseVersionRef.current;
       const trimmed = text.replace(/\s+/g, " ").trim();
       const label = trimmed.length <= 48 ? trimmed : `${trimmed.slice(0, 47).trimEnd()}…`;
       setPendingPrompts((current) => [
@@ -278,15 +287,7 @@ export function BoardView({
         const updatedBoard = await sendPrompt(requestBoardId, cardId === undefined ? { text } : { text, cardId });
         if (activeBoardIdRef.current !== requestBoardId) return updatedBoard;
         setPendingPrompts((current) => current.filter((item) => item.opId !== opId));
-        // Only adopt the POST snapshot when no newer SSE update has already advanced past or removed the new run.
-        setServerBoard((current) =>
-          shouldAdoptPromptResponseSnapshot(current, updatedBoard, {
-            sseReceivedAfterStart: sseVersionRef.current > sseVersionAtStart,
-            seenTargetedRunIds: seenTargetedRunIdsRef.current,
-          })
-            ? updatedBoard
-            : current,
-        );
+        adoptBoard(updatedBoard);
         return updatedBoard;
       } catch (error) {
         if (activeBoardIdRef.current === requestBoardId) {
@@ -295,7 +296,7 @@ export function BoardView({
         throw error;
       }
     },
-    [boardId],
+    [boardId, adoptBoard],
   );
 
   const handleEnlarge = useCallback((cardId: string) => {
@@ -303,6 +304,7 @@ export function BoardView({
     returnFocusRef.current =
       active instanceof HTMLElement && active !== document.body && !(active instanceof HTMLIFrameElement) ? active : null;
     setActionError((current) => (current?.cardId === cardId ? current : undefined));
+    setShownCardVersion(boardRef.current?.cards.find((card) => card.id === cardId)?.version);
     setEnlargedCardId(cardId);
   }, []);
 
@@ -350,15 +352,24 @@ export function BoardView({
   useEffect(() => {
     const events = new EventSource(`${boardPath(boardId)}/events`);
     events.onmessage = (event) => {
-      const nextBoard = JSON.parse(event.data) as BoardReport;
-      sseVersionRef.current += 1;
-      for (const run of nextBoard.targetedRuns) {
-        seenTargetedRunIdsRef.current.add(run.id);
-      }
-      setServerBoard(nextBoard);
+      setReadError(undefined);
+      adoptBoard(JSON.parse(event.data) as BoardReport);
+    };
+    // A failed read ends the stream with its reason; the browser then opens the stream again.
+    events.addEventListener("read-failed", (event) => setReadError((JSON.parse(event.data) as { error: string }).error));
+    events.onerror = () => {
+      // A stream the server refused is not opened again; the board's own read says why.
+      if (events.readyState !== EventSource.CLOSED) return;
+      readBoard(boardId).then(
+        (report) => {
+          setReadError(undefined);
+          adoptBoard(report);
+        },
+        (error: Error) => setReadError(error.message),
+      );
     };
     return () => events.close();
-  }, [boardId]);
+  }, [boardId, adoptBoard, readAttempt]);
 
   const hasActiveBoardOrIngestRun =
     serverBoard !== undefined &&
@@ -478,7 +489,8 @@ export function BoardView({
     if (!isCardEnlarged) setEnlargedCardId(undefined);
   }, [isCardEnlarged]);
 
-  const isThumbsDownCardPresent = thumbsDownTarget !== undefined && (board?.cards.some((card) => card.id === thumbsDownTarget.cardId) ?? false);
+  const thumbsDownTargetCard = thumbsDownTarget === undefined ? undefined : board?.cards.find((card) => card.id === thumbsDownTarget.cardId);
+  const isThumbsDownCardPresent = thumbsDownTargetCard !== undefined;
   useEffect(() => {
     if (thumbsDownTarget !== undefined && !isThumbsDownCardPresent) setThumbsDownTarget(undefined);
   }, [thumbsDownTarget, isThumbsDownCardPresent]);
@@ -525,15 +537,22 @@ export function BoardView({
   const shownCardIds = useMemo(() => new Set(orderedCards.map((card) => card.id)), [orderedCards]);
 
   /** Scrolls the board to the first of the cards, in the order the board shows them, and highlights all of them briefly. */
-  const scrollToCards = useCallback((cardIds: string[]) => {
-    setEnlargedCardId(undefined);
-    const selector = cardIds.map((cardId) => `.card[data-card-id="${CSS.escape(cardId)}"]`).join(", ");
-    const targetElement = selector === "" ? null : boardElement.current?.querySelector<HTMLElement>(selector);
-    targetElement?.scrollIntoView({ behavior: "smooth", block: "center" });
-    setHighlightedCardIds(new Set(cardIds));
-    window.clearTimeout(highlightTimerRef.current);
-    highlightTimerRef.current = window.setTimeout(() => setHighlightedCardIds(new Set()), 1500);
-  }, []);
+  const scrollToCards = useCallback(
+    (cardIds: string[]) => {
+      setEnlargedCardId(undefined);
+      // The page keeps the cards in the order of their ids, so the first card on the board is found by its place.
+      const [firstCardId] = cardIds
+        .filter((cardId) => placements.has(cardId))
+        .sort((a, b) => placements.get(a)!.row - placements.get(b)!.row || placements.get(a)!.column - placements.get(b)!.column);
+      const targetElement =
+        firstCardId === undefined ? null : boardElement.current?.querySelector<HTMLElement>(`.card[data-card-id="${CSS.escape(firstCardId)}"]`);
+      targetElement?.scrollIntoView({ behavior: "smooth", block: "center" });
+      setHighlightedCardIds(new Set(cardIds));
+      window.clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = window.setTimeout(() => setHighlightedCardIds(new Set()), 1500);
+    },
+    [placements],
+  );
   const scrollToCard = useCallback((cardId: string) => scrollToCards([cardId]), [scrollToCards]);
 
   const hasActiveProcesses = board !== undefined && (board.run !== null || board.activeProcesses.length > 0);
@@ -549,10 +568,31 @@ export function BoardView({
         boardId={boardId}
         questions={startUpQuestions}
         startedAt={activeStartedAt}
-        onBoardUpdated={(updated) => {
-          if (activeBoardIdRef.current === boardId) setServerBoard(updated);
-        }}
+        onBoardUpdated={adoptBoard}
       />
+    )}
+    {readError !== undefined && (
+      <div className={serverBoard === undefined ? "board-read-error board-read-error-alone" : "board-read-error"} role="alert">
+        <h2 className="board-empty-title">Deep Dive could not read this board.</h2>
+        <p className="board-empty-subtitle">
+          {serverBoard === undefined ? readError : `${readError}\nWhat is shown may be out of date.`}
+        </p>
+        <div className="board-read-error-actions">
+          <button
+            type="button"
+            className="primary"
+            onClick={() => {
+              setReadError(undefined);
+              setReadAttempt((attempt) => attempt + 1);
+            }}
+          >
+            Retry
+          </button>
+          <button type="button" className="secondary" onClick={onBack}>
+            Back to the boards
+          </button>
+        </div>
+      </div>
     )}
     <div
       ref={boardElement}
@@ -597,21 +637,30 @@ export function BoardView({
           onEnlarge={handleEnlarge}
           onClose={handleCloseEnlarged}
           onShowAgain={handleShowAgain}
+          onReload={setShownCardVersion}
+          isChanged={card.id === enlargedCard?.id && isEnlargedCardChanged}
         >
           {card.id === enlargedCard?.id && (
-            <EnlargedCardDetails board={board!} cardId={card.id} onOpenCard={handleEnlarge} onSendPrompt={handleSendPrompt} />
+            <EnlargedCardDetails
+              board={board!}
+              cardId={card.id}
+              version={shownCardVersion!}
+              isHeld={isEnlargedCardChanged}
+              onOpenCard={handleEnlarge}
+              onSendPrompt={handleSendPrompt}
+            />
           )}
         </CardFrame>
       ))}
       {isCardEnlarged && <div className="enlarged-backdrop" onClick={handleCloseEnlarged} />}
-      {thumbsDownTarget !== undefined && isThumbsDownCardPresent && (
+      {thumbsDownTarget !== undefined && isThumbsDownCardPresent && !(isEnlargedCardChanged && thumbsDownTarget.cardId === enlargedCardId) && (
         <ThumbsDownPopover
           key={thumbsDownTarget.cardId}
           cardId={thumbsDownTarget.cardId}
           anchor={thumbsDownTarget.anchor}
           onRemove={handleRemoveCard}
           onSendToEnd={handleSendCardToEnd}
-          onRemake={handleRemakeCard}
+          onRemake={thumbsDownTargetCard?.isUserCard ? undefined : handleRemakeCard}
           onClose={handleCloseThumbsDown}
         />
       )}
@@ -644,7 +693,7 @@ export function BoardView({
               shownCardIds={shownCardIds}
               onFocusCard={scrollToCard}
               onShowCards={scrollToCards}
-              onBoardUpdated={setServerBoard}
+              onBoardUpdated={adoptBoard}
             />
             <RunBar board={board} />
             <ActionsMenu
@@ -737,9 +786,7 @@ export function BoardView({
             onClick={() => {
               setOpenExportError(undefined);
               void dismissLastExport(boardId)
-                .then((updated) => {
-                  if (activeBoardIdRef.current === boardId) setServerBoard(updated);
-                })
+                .then(adoptBoard)
                 .catch((err: Error) => setOpenExportError(err.message));
             }}
           >
@@ -748,24 +795,24 @@ export function BoardView({
         </div>
       )}
       {board !== undefined && isWebSearchOpen && (
-        <WebSearchModal boardId={boardId} onClose={handleCloseWebSearch} onStarted={setServerBoard} />
+        <WebSearchModal boardId={boardId} onClose={handleCloseWebSearch} onStarted={adoptBoard} />
       )}
       {board !== undefined && isAddCardOpen && (
-        <AddCardModal boardId={boardId} onClose={handleCloseAddCard} onCreated={setServerBoard} />
+        <AddCardModal boardId={boardId} onClose={handleCloseAddCard} onCreated={adoptBoard} />
       )}
       {board !== undefined && isExportModalOpen && (
         <ExportPinnedModal
           board={board}
           pinnedCount={pinnedCount}
           onClose={handleCloseExportModal}
-          onStarted={setServerBoard}
+          onStarted={adoptBoard}
         />
       )}
       {board !== undefined && (
         <div className="prompt-dock-host" inert={isCardEnlarged}>
           <PromptBox
             board={board}
-            onBoardSaved={setServerBoard}
+            onBoardSaved={adoptBoard}
             onSendPrompt={handleSendPrompt}
             onFocusCard={scrollToCard}
           />

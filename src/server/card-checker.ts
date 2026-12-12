@@ -52,6 +52,8 @@ export interface CardHtmlCheck {
   widthText: string | undefined;
   /** First `<h1>` (or `<title>`) text extracted from the card HTML for process labels, or undefined if absent. */
   title?: string;
+  /** Text of the first `<h1>` of the card body with its white space collapsed, or undefined if absent; a question card shows its question there. */
+  heading?: string;
   /** Why a computed card's figure does not conform to the shared Nature figure style; checked only for computed cards. */
   figureStyleProblem: string | undefined;
   /** Why a non-user card's HTML fails basic safety checks (inline event handlers or scripts inside SVG). */
@@ -212,6 +214,7 @@ export function inspectCardHtml(html: string, options: { checkUserCard?: boolean
   // A frameset document has no body, and shows nothing of its own.
   const body = htmlElement.childNodes.find((node) => node.nodeName === "body") as DefaultTreeAdapterTypes.Element | undefined;
   const title = readCardTitle(document, body);
+  const heading = body === undefined ? undefined : readHeading(body);
   const lead = body === undefined ? undefined : findLeadNode(body, [htmlElement, body]);
   const leadPicture: LeadPicture =
     lead === undefined || lead.kind === "other" ? undefined : lead.kind === "image" ? "image" : "drawing";
@@ -237,6 +240,7 @@ export function inspectCardHtml(html: string, options: { checkUserCard?: boolean
     leadPicture,
     widthText,
     ...(title === undefined ? {} : { title }),
+    ...(heading === undefined ? {} : { heading }),
     figureStyleProblem,
     ...(cardSafetyProblem === undefined ? {} : { cardSafetyProblem }),
     ...(textCardProblem === undefined ? {} : { textCardProblem }),
@@ -284,6 +288,12 @@ export async function findCardProblem(
     if (htmlCheck.textCardProblem !== undefined) return `it is a ${String(record.kind)} card ${htmlCheck.textCardProblem}`;
   }
   if (record.kind === "question") {
+    // The answer is recorded against the record's question, so the card must show that question.
+    if (htmlCheck.heading === undefined) return "it is a question card whose card file has no <h1> holding the question";
+    const recordedQuestion = collapseWhiteSpace(record.question as string);
+    if (htmlCheck.heading !== recordedQuestion) {
+      return `its card file shows the question ${JSON.stringify(htmlCheck.heading)}, not the question of its card record, ${JSON.stringify(recordedQuestion)}`;
+    }
     const restsOn = (record.restsOn as string[]).filter((restsOnId) => restsOnId !== cardId);
     if (restsOn.length === 0) return "its card record rests on no card other than itself";
     const answers = (record.options as QuestionOption[]).map((option) => option.answer);
@@ -1256,10 +1266,19 @@ function readCardTitle(
 ): string | undefined {
   const candidates = [...(body === undefined ? [] : collectElements(body, "h1")), ...collectElements(document, "title")];
   for (const element of candidates) {
-    const text = readTextContent(element).replace(/\s+/g, " ").trim();
+    const text = collapseWhiteSpace(readTextContent(element));
     if (text !== "") return text;
   }
   return undefined;
+}
+
+function readHeading(body: DefaultTreeAdapterTypes.Element): string | undefined {
+  const [heading] = collectElements(body, "h1");
+  return heading === undefined ? undefined : collapseWhiteSpace(readTextContent(heading));
+}
+
+function collapseWhiteSpace(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
 }
 
 function resolveCardWidth(widthText: string | undefined): CardWidth | undefined {

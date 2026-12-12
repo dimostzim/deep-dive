@@ -255,6 +255,25 @@ describe("POST /sources header, persisted suggestion sources, and confined DELET
     assert.equal(paperBAfterDel2.addedSources, undefined);
   });
 
+  test("a suggestion card named like a built-in JavaScript property is read before and after its paper is downloaded", async () => {
+    fakeAgent.cards = [
+      makeInsightCard("overview", "Overview"),
+      makePaperSuggestionCard("constructor", "Built-in Name Paper", `${remoteOrigin}/open.pdf`),
+      makePaperSuggestionCard("toString", "Another Built-in Name", `${remoteOrigin}/missing.pdf`),
+    ];
+    const board = await createBoard("Built-in Names");
+    const enc = encodeURIComponent(board.id);
+    assert.deepEqual(board.cards.map((card) => card.id).sort(), ["constructor", "overview", "toString"]);
+    assert.equal(board.cards.find((card) => card.id === "constructor")?.suggestion?.addedSources, undefined);
+
+    const addResp = await apiFetch(`${server!.url}api/boards/${enc}/cards/constructor/add-source`, { method: "POST" });
+    assert.equal(addResp.status, 201);
+    await waitUntilIdle(board.id);
+    const reread = (await (await apiFetch(`${server!.url}api/boards/${enc}`)).json()) as BoardReport;
+    assert.deepEqual(reread.cards.find((card) => card.id === "constructor")?.suggestion?.addedSources, ["open.pdf"]);
+    assert.equal(reread.cards.find((card) => card.id === "toString")?.suggestion?.addedSources, undefined);
+  });
+
   test("add-source persists addedSources across board reads and clears when removed via DELETE /sources/:sourceName", async () => {
     const board = await createBoard("Add-source Persistence");
     const enc = encodeURIComponent(board.id);

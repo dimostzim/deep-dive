@@ -5,11 +5,14 @@ import type { CardAction, CardView } from "../shared/api.ts";
 export function CardActions({
   card,
   isThumbsDownOpen,
+  isHeld = false,
   onAction,
   onOpenThumbsDown,
 }: {
   card: CardView;
   isThumbsDownOpen: boolean;
+  /** The actions wait while the card shown is an older version than the card on the board. */
+  isHeld?: boolean;
   onAction: (cardId: string, action: CardAction) => void;
   onOpenThumbsDown: (cardId: string, anchor: HTMLButtonElement) => void;
 }) {
@@ -27,6 +30,7 @@ export function CardActions({
       <div className="card-actions">
         <button
           className="thumbs-down"
+          disabled={isHeld}
           onClick={(event) => {
             event.stopPropagation();
             onAction(card.id, "thumbs-down");
@@ -44,6 +48,7 @@ export function CardActions({
     <div className="card-actions">
       <button
         className={card.thumbsUp ? "active" : undefined}
+        disabled={isHeld}
         onClick={() => onAction(card.id, thumbsUpAction)}
         aria-label={thumbsUpLabel}
         aria-pressed={card.thumbsUp}
@@ -53,6 +58,7 @@ export function CardActions({
       </button>
       <button
         className={isThumbsDownOpen ? "thumbs-down open" : "thumbs-down"}
+        disabled={isHeld}
         onClick={(event) => {
           event.stopPropagation();
           onOpenThumbsDown(card.id, event.currentTarget);
@@ -66,6 +72,7 @@ export function CardActions({
       </button>
       <button
         className={card.pinned ? "active" : undefined}
+        disabled={isHeld}
         onClick={() => onAction(card.id, card.pinned ? "unpin" : "pin")}
         aria-label={card.pinned ? "Unpin" : "Pin to the top"}
         aria-pressed={card.pinned}

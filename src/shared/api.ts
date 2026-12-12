@@ -138,8 +138,10 @@ export interface StartUpQuestionReport {
 export interface CardView {
   id: string;
   width: CardWidth;
-  /** Changes whenever the content of the card file changes, such as when a run changes the card's width, so that the window loads the card again. */
+  /** Changes whenever the content of the card file or the card record changes, such as when a run changes the card's width, so that the window loads the card again. */
   version: string;
+  /** The title the card file shows, when it has one. */
+  title?: string;
   pinned: boolean;
   /** The user has given the card a thumbs up. */
   thumbsUp: boolean;
@@ -151,6 +153,8 @@ export interface CardView {
   demotedOrder?: number;
   /** True while a remake request for this card is pending in an active or queued board run. */
   isRemaking?: boolean;
+  /** True for a panel the user added, which is never remade. */
+  isUserCard?: boolean;
   /** Present only for a suggestion card. */
   suggestion?: SuggestionCardInfo;
   /** Present only for a question card. */
@@ -439,6 +443,8 @@ export interface AgentProgramReport {
 
 export interface BoardReport {
   id: string;
+  /** Grows with every read of a board, so that the window keeps a report only when it was read after the one it shows. */
+  revision: number;
   name: string;
   /** The text of the interest profile. */
   interestProfile: string;

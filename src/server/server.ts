@@ -41,7 +41,7 @@ import {
   type WebSearchRequest,
   type WriteSpecRequest,
 } from "../shared/api.ts";
-import { BoardNotFound, BoardStore, InvalidBoardRequest, isAgentProgramChoice, readAgentProgramChoice } from "./board-store.ts";
+import { BoardNotFound, BoardRecordsConflict, BoardStore, InvalidBoardRequest, isAgentProgramChoice, readAgentProgramChoice } from "./board-store.ts";
 import { addCardBridge, addFigureScript, CARD_CONTENT_SECURITY_POLICY, loadCardFontStyle } from "./card-page.ts";
 import {
   checkFilesystemWorker,
@@ -281,17 +281,24 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
   const appOrigin = `http://${host}`;
 
   const readBoard = (boardId: string): Promise<BoardReport> => trackBoardRead(boardId, () => readBoardUntracked(boardId));
+  /** The revision of the last board read; a read that starts later sees every change made before it started. */
+  let lastBoardRevision = 0;
   const readBoardUntracked = async (boardId: string): Promise<BoardReport> => {
     await jobs.migrateAnalysisSuggestionCards(boardId);
+    // Starting from the clock keeps revisions growing when the server starts again under an open window.
+    const revision = (lastBoardRevision = Math.max(Date.now(), lastBoardRevision + 1));
     const startUpQuestions = runs.readStartUpQuestions(boardId);
-    const board = await store.readBoard(
-      boardId,
-      runs.readRunReport(boardId),
-      runs.readTargetedRunReports(boardId),
-      runs.readActiveExportProcesses(boardId),
-      runs.readLastExport(boardId),
-      await jobs.readJobs(boardId, readSpecRuns(boardId)),
-    );
+    const board = {
+      revision,
+      ...(await store.readBoard(
+        boardId,
+        runs.readRunReport(boardId),
+        runs.readTargetedRunReports(boardId),
+        runs.readActiveExportProcesses(boardId),
+        runs.readLastExport(boardId),
+        await jobs.readJobs(boardId, readSpecRuns(boardId)),
+      )),
+    };
     return startUpQuestions.length === 0 ? board : { ...board, startUpQuestions: reportStartUpQuestions(startUpQuestions, board.promptHistory ?? []) };
   };
 
@@ -1101,16 +1108,15 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
           response.write(`data: ${JSON.stringify(report)}\n\n`);
         })
         .catch((error: unknown) => {
-          if (error instanceof BoardNotFound) {
-            isClosed = true;
-            runs.events.off(BOARD_CHANGED, onBoardChanged);
+          isClosed = true;
+          runs.events.off(BOARD_CHANGED, onBoardChanged);
+          if (closingController.signal.aborted) {
             response.destroy();
             return;
           }
-          if (!closingController.signal.aborted) {
-            console.error(`Reading board "${boardId}" failed:`, error);
-          }
-          response.destroy();
+          if (!(error instanceof BoardNotFound)) console.error(`Reading board "${boardId}" failed:`, error);
+          // The window says why it could not read the board; the browser then opens the stream again.
+          response.end(`event: read-failed\ndata: ${JSON.stringify({ error: clientErrorMessage(error, errorStatus(error)) })}\n\n`);
         })
         .finally(() => {
           inFlightSseReads.delete(pending);
@@ -1515,6 +1521,7 @@ function errorStatus(error: unknown): number {
     error instanceof RunAlreadyGoing ||
     error instanceof TargetedRunAlreadyGoing ||
     error instanceof BoardBeingDeleted ||
+    error instanceof BoardRecordsConflict ||
     error instanceof SpecIsRunning ||
     error instanceof SetupConflict
   ) {

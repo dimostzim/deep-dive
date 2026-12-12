@@ -44,6 +44,8 @@ interface CardFrameProps {
   isStopped: boolean;
   isHighlighted?: boolean;
   isThumbsDownOpen: boolean;
+  /** The card on the board changed since it was enlarged; the older version stays shown until the user reloads it. */
+  isChanged?: boolean;
   actionError?: string;
   onBoardHeightChange: (cardId: string, contentHeight: number, footerHeight: number) => void;
   onCardAction: (cardId: string, action: CardAction) => void;
@@ -51,6 +53,7 @@ interface CardFrameProps {
   onEnlarge: (cardId: string) => void;
   onClose: () => void;
   onShowAgain: (cardId: string) => void;
+  onReload: (version: string) => void;
   children: ReactNode;
 }
 
@@ -70,6 +73,7 @@ function CardFrameInner({
   isStopped,
   isHighlighted = false,
   isThumbsDownOpen,
+  isChanged = false,
   actionError,
   onBoardHeightChange,
   onCardAction,
@@ -77,6 +81,7 @@ function CardFrameInner({
   onEnlarge,
   onClose,
   onShowAgain,
+  onReload,
   children,
 }: CardFrameProps) {
   const frame = useRef<HTMLIFrameElement>(null);
@@ -87,9 +92,9 @@ function CardFrameInner({
   const heightRef = useRef(DEFAULT_CARD_HEIGHT);
   const footerHeightRef = useRef(0);
   // The theme at loading rides in the fragment, and later ones by message. The address changes, which loads
-  // the card again, only when its card file changed, and an enlarged card waits until it is closed.
+  // the card again, only when the card changed, and an enlarged card waits until the user reloads or closes it.
   const [loaded, setLoaded] = useState({ version: card.version, theme });
-  if (!isEnlarged && loaded.version !== card.version) setLoaded({ version: card.version, theme });
+  if (!isChanged && loaded.version !== card.version) setLoaded({ version: card.version, theme });
   const source = `${cardPath(boardId, card.id)}?version=${encodeURIComponent(loaded.version)}#theme=${loaded.theme}`;
 
   useEffect(() => {
@@ -202,6 +207,12 @@ function CardFrameInner({
       }}
       onClick={enlargeOnClick}
     >
+      {/* The keyboard's way to open the card, seen only while it has the focus; the focus comes back to it when the card closes. */}
+      {!isStopped && (
+        <button type="button" className="open-card" tabIndex={isEnlarged ? -1 : undefined} onClick={() => onEnlarge(card.id)} aria-label={`Open ${card.title ?? card.id}`}>
+          Open
+        </button>
+      )}
       <div
         ref={panel}
         className={isEnlarged ? `card-panel enlarged enlarged-width-${card.width}` : "card-panel"}
@@ -211,13 +222,21 @@ function CardFrameInner({
         role={isEnlarged ? "dialog" : undefined}
       >
         <div className={isEnlarged ? "enlarged-card-header" : "card-actions-slot"}>
-          <CardActions card={card} isThumbsDownOpen={isThumbsDownOpen} onAction={onCardAction} onOpenThumbsDown={onOpenThumbsDown} />
+          <CardActions card={card} isThumbsDownOpen={isThumbsDownOpen} isHeld={isChanged} onAction={onCardAction} onOpenThumbsDown={onOpenThumbsDown} />
           {isEnlarged && (
             <button className="close-card" onClick={onClose} aria-label="Close the enlarged card" title="Close">
               <X size={15} strokeWidth={1.85} aria-hidden="true" />
             </button>
           )}
         </div>
+        {isEnlarged && isChanged && (
+          <div className="card-changed" role="status">
+            <span>This card changed since you opened it.</span>
+            <button type="button" className="secondary" onClick={() => onReload(card.version)}>
+              Reload
+            </button>
+          </div>
+        )}
         {isEnlarged && actionError !== undefined && (
           <p className="enlarged-card-error" role="alert">
             {actionError}
@@ -287,13 +306,15 @@ function areCardFramePropsEqual(prev: CardFrameProps, next: CardFrameProps): boo
     prev.isStopped !== next.isStopped ||
     prev.isHighlighted !== next.isHighlighted ||
     prev.isThumbsDownOpen !== next.isThumbsDownOpen ||
+    prev.isChanged !== next.isChanged ||
     prev.actionError !== next.actionError ||
     prev.onBoardHeightChange !== next.onBoardHeightChange ||
     prev.onCardAction !== next.onCardAction ||
     prev.onOpenThumbsDown !== next.onOpenThumbsDown ||
     prev.onEnlarge !== next.onEnlarge ||
     prev.onClose !== next.onClose ||
-    prev.onShowAgain !== next.onShowAgain
+    prev.onShowAgain !== next.onShowAgain ||
+    prev.onReload !== next.onReload
   ) {
     return false;
   }

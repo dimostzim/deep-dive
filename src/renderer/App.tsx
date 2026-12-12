@@ -125,7 +125,7 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
         {board === undefined ? (
           <BoardList onOpen={setBoard} />
         ) : (
-          <BoardView boardId={board.id} theme={theme} runBarSlot={runBarSlot} />
+          <BoardView boardId={board.id} theme={theme} runBarSlot={runBarSlot} onBack={() => setBoard(undefined)} />
         )}
       </main>
     </>

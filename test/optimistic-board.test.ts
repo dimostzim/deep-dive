@@ -8,7 +8,7 @@ import {
   areCardPlacementsEqual,
   areCardViewsEqual,
   areSuggestionsEqual,
-  shouldAdoptPromptResponseSnapshot,
+  isNewerBoardReport,
 } from "../src/renderer/optimistic-board.ts";
 import { FIRST_PROGRESS, type BoardReport, type CardView } from "../src/shared/api.ts";
 
@@ -27,6 +27,7 @@ function makeCard(id: string, overrides: Partial<CardView> = {}): CardView {
 function makeBoard(cards: CardView[], overrides: Partial<BoardReport> = {}): BoardReport {
   return {
     id: "board-1",
+    revision: 1,
     name: "Board",
     interestProfile: "",
     findings: "",
@@ -243,8 +244,9 @@ describe("optimistic board updates", () => {
     assert.equal(areCardPlacementsEqual({ column: 1, span: 2, row: 1, rowSpan: 20 }, { column: 2, span: 2, row: 1, rowSpan: 20 }), false);
   });
 
-  test("shouldAdoptPromptResponseSnapshot rejects stale POST snapshots once a newer SSE has already seen or completed the run", () => {
+  test("isNewerBoardReport keeps a response read before the live update the window shows from putting older state back", () => {
     const postSnapshot = makeBoard([makeCard("card-a")], {
+      revision: 3,
       targetedRuns: [
         {
           id: "prompt-run-1",
@@ -258,56 +260,20 @@ describe("optimistic board updates", () => {
       promptHistory: [{ id: "prompt:4", text: "Compare strains", time: "2026-12-10T10:00:00.000Z", outputCardIds: [] }],
     });
 
-    // No SSE arrived while POST was in flight -> adopt the POST snapshot.
-    const beforePost = makeBoard([makeCard("card-a")]);
-    assert.equal(
-      shouldAdoptPromptResponseSnapshot(beforePost, postSnapshot, {
-        sseReceivedAfterStart: false,
-        seenTargetedRunIds: new Set(),
-      }),
-      true,
-    );
+    // Nothing shown yet, or a live update read before the response -> adopt the response.
+    assert.equal(isNewerBoardReport(undefined, postSnapshot), true);
+    assert.equal(isNewerBoardReport(makeBoard([makeCard("card-a")], { revision: 2 }), postSnapshot), true);
 
-    // Unrelated earlier SSE arrived before POST was recorded -> prompt:4 is not in current yet -> adopt POST snapshot.
-    assert.equal(
-      shouldAdoptPromptResponseSnapshot(beforePost, postSnapshot, {
-        sseReceivedAfterStart: true,
-        seenTargetedRunIds: new Set(),
-      }),
-      true,
-    );
-
-    // Newer SSE arrived showing the run completed (removed from targetedRuns, new card added, prompt:4 recorded) -> do NOT clobber!
+    // A live update read after the response showed the run completed -> keep it.
     const completedViaSse = makeBoard([makeCard("card-a"), makeCard("card-b")], {
+      revision: 4,
       targetedRuns: [],
       promptHistory: [{ id: "prompt:4", text: "Compare strains", time: "2026-12-10T10:00:00.000Z", outputCardIds: ["card-b"] }],
     });
-    assert.equal(
-      shouldAdoptPromptResponseSnapshot(completedViaSse, postSnapshot, {
-        sseReceivedAfterStart: true,
-        seenTargetedRunIds: new Set(["prompt-run-1"]),
-      }),
-      false,
-    );
+    assert.equal(isNewerBoardReport(completedViaSse, postSnapshot), false);
 
-    // Coalesced SSE missed the run start (not in seenTargetedRunIds), but already includes prompt:4 (or a newer prompt:5) -> do NOT clobber!
-    assert.equal(
-      shouldAdoptPromptResponseSnapshot(completedViaSse, postSnapshot, {
-        sseReceivedAfterStart: true,
-        seenTargetedRunIds: new Set(),
-      }),
-      false,
-    );
-    const newerPromptViaSse = makeBoard([makeCard("card-a"), makeCard("card-b")], {
-      targetedRuns: [],
-      promptHistory: [{ id: "prompt:5", text: "Later question", time: "2026-12-10T10:00:05.000Z", outputCardIds: [] }],
-    });
-    assert.equal(
-      shouldAdoptPromptResponseSnapshot(newerPromptViaSse, postSnapshot, {
-        sseReceivedAfterStart: true,
-        seenTargetedRunIds: new Set(),
-      }),
-      false,
-    );
+    // The same report twice is not adopted again; a report of another board is.
+    assert.equal(isNewerBoardReport(postSnapshot, postSnapshot), false);
+    assert.equal(isNewerBoardReport(completedViaSse, { ...postSnapshot, id: "board-2" }), true);
   });
 });

@@ -1,7 +1,7 @@
 // An agent program that writes fixed cards, so that the app and its tests run without a real one.
 
 import { execFile } from "node:child_process";
-import { appendFile, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { appendFile, readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
@@ -249,7 +249,6 @@ export class FakeAgentProgram implements AgentProgram {
         latestRemakeFeedback.set(cardId, feedback);
       }
       const remakeReplacements = new Map<string, FakeCard[]>();
-      const remadeOriginalsToRemove = new Set<string>();
       for (const [cardId, feedback] of latestRemakeFeedback) {
         const existingHtmlPath = await verifyConfinedPath(request.boardFolder, `${CARDS_FOLDER}/${cardId}.html`, [CARDS_FOLDER]);
         const existingJsonPath = await verifyConfinedPath(request.boardFolder, `${CARDS_FOLDER}/${cardId}.json`, [CARDS_FOLDER]);
@@ -270,9 +269,6 @@ export class FakeAgentProgram implements AgentProgram {
         }
         if (replacementList.length === 0) continue;
         remakeReplacements.set(cardId, replacementList);
-        if (!replacementList.some((replacement) => replacement.id === cardId)) {
-          remadeOriginalsToRemove.add(cardId);
-        }
       }
 
       const cardFileExists = async (candidateId: string): Promise<boolean> => {
@@ -326,14 +322,19 @@ export class FakeAgentProgram implements AgentProgram {
         for (const replacement of replacementList) remakeReplacementIds.add(replacement.id);
       }
 
+      // The original of a remake keeps its files and its place, and its remade cards go right after it.
+      const placeRemade = (originalId: string, remade: FakeCard[]) => {
+        if (!remade.some((remadeCard) => remadeCard.id === originalId)) derivedOrder.push(originalId);
+        for (const remadeCard of remade) {
+          allCards.push(remadeCard);
+          derivedOrder.push(remadeCard.id);
+        }
+        placedRemakes.add(originalId);
+      };
       for (const card of cards) {
         const remade = remakeReplacements.get(card.id);
         if (remade !== undefined) {
-          for (const remadeCard of remade) {
-            allCards.push(remadeCard);
-            derivedOrder.push(remadeCard.id);
-          }
-          placedRemakes.add(card.id);
+          placeRemade(card.id, remade);
           continue;
         }
         const previousRemadeIds = previousRemakes.get(card.id);
@@ -341,12 +342,8 @@ export class FakeAgentProgram implements AgentProgram {
           for (const remadeId of previousRemadeIds) {
             const chained = remakeReplacements.get(remadeId);
             if (chained !== undefined) {
-              for (const chainedCard of chained) {
-                allCards.push(chainedCard);
-                derivedOrder.push(chainedCard.id);
-              }
-              placedRemakes.add(remadeId);
-            } else if (!remadeOriginalsToRemove.has(remadeId)) {
+              placeRemade(remadeId, chained);
+            } else {
               derivedOrder.push(remadeId);
             }
           }
@@ -386,12 +383,6 @@ export class FakeAgentProgram implements AgentProgram {
           await writeFile(cardRecordPath(request.boardFolder, card.id), JSON.stringify(record, null, 2) + "\n");
         }
         if (!(await pauseUntilStopped())) return;
-      }
-      for (const originalId of remadeOriginalsToRemove) {
-        const verifiedHtml = await verifyConfinedPath(request.boardFolder, `${CARDS_FOLDER}/${originalId}.html`, [CARDS_FOLDER]);
-        if (verifiedHtml !== undefined) await unlink(verifiedHtml).catch(() => {});
-        const verifiedJson = await verifyConfinedPath(request.boardFolder, `${CARDS_FOLDER}/${originalId}.json`, [CARDS_FOLDER]);
-        if (verifiedJson !== undefined) await unlink(verifiedJson).catch(() => {});
       }
       for (const spec of specs) {
         const specFileName = spec.id + SPEC_FILE_EXTENSION;
@@ -538,12 +529,6 @@ async function runFakeTargetedTask(options: {
       }
       if (!(await pauseUntilStopped())) return;
     }
-    if (!replacementList.some((replacement) => replacement.id === targetCardId)) {
-      const verifiedHtml = await verifyConfinedPath(request.boardFolder, `${CARDS_FOLDER}/${targetCardId}.html`, [CARDS_FOLDER]);
-      if (verifiedHtml !== undefined) await unlink(verifiedHtml).catch(() => {});
-      const verifiedJson = await verifyConfinedPath(request.boardFolder, `${CARDS_FOLDER}/${targetCardId}.json`, [CARDS_FOLDER]);
-      if (verifiedJson !== undefined) await unlink(verifiedJson).catch(() => {});
-    }
     await writeManifest(replacementList.map((card) => card.id));
     return;
   }
@@ -618,7 +603,7 @@ async function runFakeTargetedTask(options: {
   }
 
   if (task.kind === "spec") {
-    const work: FakeSpecRunWork = specRunWork[task.specId] ?? {
+    const work: FakeSpecRunWork = (Object.hasOwn(specRunWork, task.specId) ? specRunWork[task.specId] : undefined) ?? {
       outputs: [{ file: "summary.csv", text: "measure,value\nlag_h,1.5\n", description: "The fitted lag phase." }],
       cards: [],
       summary: "The fake agent program saved one table.",

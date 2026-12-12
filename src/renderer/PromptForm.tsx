@@ -12,6 +12,7 @@ export function PromptForm({
   label,
   send,
   onError,
+  isHeld = false,
 }: {
   className: string;
   initialText?: string;
@@ -21,6 +22,8 @@ export function PromptForm({
   label: string;
   send: (text: string) => Promise<unknown>;
   onError: (message: string | undefined) => void;
+  /** Keeps the text but sends nothing, while what the prompt is about is not the version shown. */
+  isHeld?: boolean;
 }) {
   const [text, setText] = useState(initialText);
   const [isSending, setIsSending] = useState(false);
@@ -68,7 +71,7 @@ export function PromptForm({
   }, []);
 
   async function submitPrompt() {
-    if (isSendingRef.current || text.trim() === "") return;
+    if (isHeld || isSendingRef.current || text.trim() === "") return;
     isSendingRef.current = true;
     setIsSending(true);
     onError(undefined);
@@ -108,7 +111,7 @@ export function PromptForm({
         placeholder={placeholder}
         aria-label={label}
       />
-      <button type="submit" disabled={isSending || text.trim() === ""} aria-label="Send the prompt" title="Send the prompt">
+      <button type="submit" disabled={isHeld || isSending || text.trim() === ""} aria-label="Send the prompt" title="Send the prompt">
         <ArrowUp size={14} strokeWidth={2.1} aria-hidden="true" />
       </button>
     </form>

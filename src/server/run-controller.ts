@@ -63,6 +63,7 @@ import {
   type BoardAtRunStart,
   type BoardStore,
   type RejectedRewrite,
+  type RemakeOriginal,
   type TargetedCardOrderUpdate,
   watchRunFiles,
   WORK_FOLDER,
@@ -1093,10 +1094,12 @@ export class RunController {
     if (spec.kind === "spec") this.askBeforeOvertime(boardId, entry, spec.overtimeAfterMs);
 
     let beforeSnapshot: TargetedCardsSnapshot = { cardIds: new Set(), targetStamp: undefined };
+    let remakeOriginal: RemakeOriginal | undefined;
     const prepared = (async () => {
       await this.store.syncMirrorsBeforeRun(boardFolder, { skipCardOrderMirror: this.isRunning(boardId) });
       await this.jobs.refreshAnalysesIndex(boardFolder);
       beforeSnapshot = await snapshotCardsBeforeTargetedRun(boardFolder, spec.targetCardId);
+      if (spec.kind === "remake-card") remakeOriginal = await this.store.readRemakeOriginal(boardFolder, spec.targetCardId);
       await this.restoreUnacceptedMemoryChanges(boardId, boardFolder);
       if (spec.kind === "interest-profile") {
         entry.memoryCandidateFolder = await createMemoryCandidateFolder(boardFolder, this.store.appDataFolder, this.uvSetup.dataFolder);
@@ -1204,6 +1207,10 @@ export class RunController {
           await this.receiveStartUpQuestions(boardId, questions, choice);
           return;
         }
+        if (remakeOriginal !== undefined && (failure !== undefined || entry.isStopRequested) && !this.deletingBoards.has(boardId)) {
+          // A remake that failed or was stopped leaves no half-written card in place of the original.
+          await this.store.settleRemake(boardFolder, remakeOriginal, []);
+        }
         if (failure === undefined && !entry.isStopRequested) {
           if (spec.kind === "findings-rebuild") return;
           if (spec.kind === "interest-profile") {
@@ -1249,9 +1256,13 @@ export class RunController {
             boardClaims.set(cardId, runId);
             outputCardIds.push(cardId);
           }
-          const mergedOutputIds = [
+          const reportedOutputIds = [
             ...new Set([...outputCardIds, ...(spec.kind === "prompt" ? [...entry.broughtBackCardIds] : [])]),
           ];
+          // Of a remake, too, only the cards that are shown count, and the app decides whether the original stays.
+          const remakeSettlement =
+            remakeOriginal === undefined ? undefined : await this.store.settleRemake(boardFolder, remakeOriginal, reportedOutputIds);
+          const mergedOutputIds = remakeSettlement?.shownCardIds ?? reportedOutputIds;
           specRunCardIds = mergedOutputIds;
           const targetRemoved =
             spec.kind !== "prompt" &&
@@ -1278,6 +1289,9 @@ export class RunController {
               lineNumber: spec.logLineNumber,
               outputCardIds: mergedOutputIds.length > 0 ? mergedOutputIds : [spec.targetCardId],
             });
+            if (mergedOutputIds.length === 0 && reportedOutputIds.length > 0) {
+              await recordTargetedFailure("No remade card passed the check, so the card stays as it was");
+            }
           } else if (spec.kind === "web-search") {
             await this.store.recordTargetedWebSearchOutcome(boardFolder, runId, {
               lineNumber: spec.logLineNumber,

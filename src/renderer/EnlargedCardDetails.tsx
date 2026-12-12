@@ -42,11 +42,17 @@ const FIELD_LABELS: Record<CardRecordField, string> = {
 export function EnlargedCardDetails({
   board,
   cardId,
+  version,
+  isHeld,
   onOpenCard,
   onSendPrompt,
 }: {
   board: BoardReport;
   cardId: string;
+  /** The version of the card shown; its card record is read again when it changes. */
+  version: string;
+  /** The card on the board changed since it was shown, so the prompt about it waits. */
+  isHeld: boolean;
   onOpenCard: (cardId: string) => void;
   onSendPrompt: (text: string, cardId: string) => Promise<unknown>;
 }) {
@@ -68,7 +74,7 @@ export function EnlargedCardDetails({
     return () => {
       cancelled = true;
     };
-  }, [board.id, cardId, hasPromptOutcome]);
+  }, [board.id, cardId, version, hasPromptOutcome]);
 
   if (report === undefined) return <div className="card-details">{error !== undefined && <p className="error">{error}</p>}</div>;
   const fields = readCardRecordFields(report.record);
@@ -147,6 +153,7 @@ export function EnlargedCardDetails({
           label="Prompt about this card"
           send={(text) => onSendPrompt(text, cardId)}
           onError={setError}
+          isHeld={isHeld}
         />
       )}
       {error !== undefined && <p className="error">{error}</p>}

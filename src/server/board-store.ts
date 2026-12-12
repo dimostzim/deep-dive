@@ -346,6 +346,21 @@ export interface TargetedOutcomes {
   refusedLines: number[];
 }
 
+/** The card file and card record of a card before a remake. */
+export interface RemakeOriginal {
+  cardId: string;
+  html: string;
+  recordText: string;
+}
+
+/** What the app kept after a remake. */
+export interface RemakeSettlement {
+  /** The cards the run reported that are shown, the original among them when it was remade in its place. */
+  shownCardIds: string[];
+  /** The original was written back because the run left it changed into a card that is not shown, or removed it. */
+  isOriginalWrittenBack: boolean;
+}
+
 /** Atomic card-order splice performed by the server when a targeted run finishes. */
 export interface TargetedCardOrderUpdate {
   targetCardId?: string;
@@ -355,7 +370,7 @@ export interface TargetedCardOrderUpdate {
 
 interface ShownCard {
   width: CardWidth;
-  /** A hash of the card file's content. */
+  /** Hashes of the card file's content and of the card record. */
   version: string;
   /** Hex SHA-256 of the validated HTML bytes so served HTML cannot diverge from the checked content. */
   htmlSha256: string;
@@ -365,6 +380,8 @@ interface ShownCard {
 
 export class InvalidBoardRequest extends Error {}
 export class BoardNotFound extends Error {}
+/** A board folder whose folder number, path and board.json lead to the private records of different boards. */
+export class BoardRecordsConflict extends Error {}
 
 export function isValidCardId(cardId: string): boolean {
   return CARD_ID_PATTERN.test(cardId);
@@ -1613,7 +1630,7 @@ export class BoardStore {
     exportProcesses: readonly ActiveProcessReport[] = [],
     lastExport: ExportJobOutcome | null = null,
     queuedJobs: QueuedJobReport[] = [],
-  ): Promise<BoardReport> {
+  ): Promise<Omit<BoardReport, "revision">> {
     const boardFolder = await this.boardFolder(boardId);
     if (this.appDataFolder !== undefined) {
       await ensureAppBoardStateInitialized(boardFolder, this.appDataFolder);
@@ -1898,6 +1915,7 @@ export class BoardStore {
       if (card === undefined) {
         throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
       }
+      if (card.record.kind === "user") throw new InvalidBoardRequest("A panel you added cannot be remade.");
       const interaction: RemakeCardInteraction = {
         time: new Date().toISOString(),
         action: "remake-card",
@@ -1908,6 +1926,42 @@ export class BoardStore {
       result = { lineNumber, ...(card.title === undefined ? {} : { title: card.title }) };
     });
     return result;
+  }
+
+  /** The card file and card record of the shown card `cardId`, kept before a remake so that the app can put the card back; undefined when it is not shown. */
+  async readRemakeOriginal(boardFolder: string, cardId: string): Promise<RemakeOriginal | undefined> {
+    if ((await filterShownCardIds(boardFolder, [cardId], this.appDataFolder)).length === 0) return undefined;
+    const html = await readConfinedTextFile(boardFolder, [CARDS_FOLDER, cardId + CARD_FILE_EXTENSION], MAX_CARD_HTML_BYTES);
+    const recordText = await readConfinedTextFile(boardFolder, [CARDS_FOLDER, cardId + CARD_RECORD_EXTENSION], MAX_CARD_RECORD_BYTES);
+    return html === undefined || recordText === undefined ? undefined : { cardId, html, recordText };
+  }
+
+  /**
+   * After a remake of `original.cardId` ended, with `outputCardIds` the cards the run reported: returns those that
+   * are shown. When none of them took the original's place, or the original is pinned, the original
+   * stays, and is written back if the run changed it into a card that is not shown or removed it. Otherwise the app
+   * takes the original off the board by removing its files. A card the user removed meanwhile is left as it is.
+   */
+  async settleRemake(boardFolder: string, original: RemakeOriginal, outputCardIds: readonly string[]): Promise<RemakeSettlement> {
+    const { cardId } = original;
+    let settlement: RemakeSettlement = { shownCardIds: [], isOriginalWrittenBack: false };
+    await this.recordInOrder(async () => {
+      const shownCardIds = await filterShownCardIds(boardFolder, outputCardIds, this.appDataFolder);
+      settlement = { shownCardIds, isOriginalWrittenBack: false };
+      if ((await readRemovedCards(boardFolder, this.appDataFolder)).includes(cardId) || shownCardIds.includes(cardId)) return;
+      const isPinned = (await readPinnedAndThumbsUpCardIds(boardFolder, this.appDataFolder)).pinnedCardIds.includes(cardId);
+      if (shownCardIds.length > 0 && !isPinned) {
+        await removeConfinedTree(boardFolder, [CARDS_FOLDER, cardId + CARD_FILE_EXTENSION], this.appDataFolder);
+        await removeConfinedTree(boardFolder, [CARDS_FOLDER, cardId + CARD_RECORD_EXTENSION], this.appDataFolder);
+        return;
+      }
+      if ((await filterShownCardIds(boardFolder, [cardId], this.appDataFolder)).length > 0) return;
+      // The card record first, so that the card is complete again once its card file is back.
+      await writeConfinedFile(boardFolder, [CARDS_FOLDER], cardId + CARD_RECORD_EXTENSION, original.recordText);
+      await writeConfinedFile(boardFolder, [CARDS_FOLDER], cardId + CARD_FILE_EXTENSION, original.html);
+      settlement = { shownCardIds, isOriginalWrittenBack: true };
+    });
+    return settlement;
   }
 
   /**
@@ -2828,11 +2882,13 @@ async function readShownCards(
       id: cardId,
       width: card.width,
       version: card.version,
+      ...(card.title === undefined ? {} : { title: card.title }),
       pinned: pinnedSet.has(cardId),
       thumbsUp: thumbsUpCardIds.has(cardId),
       isNew: cardsBeforeLastRun !== undefined && !cardsBeforeLastRun.includes(cardId),
       ...(isDemoted ? { isDemoted: true, demotedOrder: demotedOrder++ } : {}),
       ...(remakingCardIds.has(cardId) ? { isRemaking: true } : {}),
+      ...(card.record.kind === "user" ? { isUserCard: true } : {}),
       ...(suggestion === undefined ? {} : { suggestion }),
       ...(card.record.kind === "question" ? { question: readQuestionCardInfo(card.record)! } : {}),
     });
@@ -3016,7 +3072,7 @@ async function readShownCard(
   return problem === undefined
     ? {
         width: width!,
-        version: finalCheck.version!,
+        version: `${finalCheck.version!}.${sha256Text(recordText)}`,
         htmlSha256: finalCheck.htmlSha256,
         ...(finalCheck.htmlCheck.title === undefined ? {} : { title: finalCheck.htmlCheck.title }),
         record,
@@ -3166,7 +3222,7 @@ async function writeDemotedCards(boardFolder: string, cardIds: string[], appData
 }
 
 function emptyTargetedOutcomes(): TargetedOutcomes {
-  return { remakes: {}, webSearches: {}, prompts: {}, sourceIngests: {}, handledLines: [], refusedLines: [] };
+  return { remakes: emptyIdKeyedObject(), webSearches: emptyIdKeyedObject(), prompts: emptyIdKeyedObject(), sourceIngests: emptyIdKeyedObject(), handledLines: [], refusedLines: [] };
 }
 
 function addHandledTargetedLine(outcomes: TargetedOutcomes, lineNumber: number): void {
@@ -3211,7 +3267,7 @@ export async function readTargetedOutcomes(boardFolder: string, appDataFolder?: 
   const parsed = parseJson(text);
   if (!isJsonObject(parsed)) return empty;
   const handledSet = new Set<number>();
-  const remakes: Record<string, TargetedRemakeOutcome> = {};
+  const remakes: Record<string, TargetedRemakeOutcome> = emptyIdKeyedObject();
   if (isJsonObject(parsed.remakes)) {
     for (const [cardId, raw] of Object.entries(parsed.remakes)) {
       if (!isValidCardId(cardId) || !isJsonObject(raw)) continue;
@@ -3221,7 +3277,7 @@ export async function readTargetedOutcomes(boardFolder: string, appDataFolder?: 
       handledSet.add(raw.lineNumber);
     }
   }
-  const webSearches: Record<string, TargetedWebSearchOutcome> = {};
+  const webSearches: Record<string, TargetedWebSearchOutcome> = emptyIdKeyedObject();
   if (isJsonObject(parsed.webSearches)) {
     for (const [runId, raw] of Object.entries(parsed.webSearches)) {
       if (!isValidCardId(runId) || !isJsonObject(raw)) continue;
@@ -3231,7 +3287,7 @@ export async function readTargetedOutcomes(boardFolder: string, appDataFolder?: 
       handledSet.add(raw.lineNumber);
     }
   }
-  const prompts: Record<string, TargetedPromptOutcome> = {};
+  const prompts: Record<string, TargetedPromptOutcome> = emptyIdKeyedObject();
   if (isJsonObject(parsed.prompts)) {
     for (const [runId, raw] of Object.entries(parsed.prompts)) {
       if (!isValidCardId(runId) || !isJsonObject(raw)) continue;
@@ -3241,7 +3297,7 @@ export async function readTargetedOutcomes(boardFolder: string, appDataFolder?: 
       handledSet.add(raw.lineNumber);
     }
   }
-  const sourceIngests: Record<string, TargetedSourceIngestOutcome> = {};
+  const sourceIngests: Record<string, TargetedSourceIngestOutcome> = emptyIdKeyedObject();
   if (isJsonObject(parsed.sourceIngests)) {
     for (const [runId, raw] of Object.entries(parsed.sourceIngests)) {
       if (!isValidCardId(runId) || !isJsonObject(raw)) continue;
@@ -3492,56 +3548,80 @@ async function removeAppBoardState(
   }
 }
 
+/** `stateId` when it is a well-formed id whose private state folder exists. */
+async function existingStateId(appDataFolder: string, stateId: string | undefined): Promise<string | undefined> {
+  if (stateId === undefined || !STATE_ID_PATTERN.test(stateId)) return undefined;
+  const stats = await lstat(path.join(appDataFolder, APP_STATE_FOLDER, stateId)).catch(() => undefined);
+  return stats !== undefined && !stats.isSymbolicLink() && stats.isDirectory() ? stateId : undefined;
+}
+
+/**
+ * Records in the folder index that the board folder at `realBoard`, with folder number `inodeKey`, has the private
+ * state `stateId`, and drops the entries of other paths for `stateId` that no longer lead to this folder, as after a rename.
+ */
+async function recordBoardStateId(
+  appDataFolder: string,
+  index: Record<string, string>,
+  realBoard: string,
+  inodeKey: string | undefined,
+  stateId: string,
+): Promise<void> {
+  let changed = false;
+  for (const [otherPath, otherId] of Object.entries(index)) {
+    if (otherId !== stateId || otherPath === realBoard || otherPath.startsWith("inode:")) continue;
+    const otherInodeKey = await boardFolderInodeKey(otherPath);
+    if (inodeKey === undefined || otherInodeKey !== inodeKey) {
+      delete index[otherPath];
+      changed = true;
+    }
+  }
+  if (index[realBoard] !== stateId) {
+    index[realBoard] = stateId;
+    changed = true;
+  }
+  if (inodeKey !== undefined && index[inodeKey] !== stateId) {
+    index[inodeKey] = stateId;
+    changed = true;
+  }
+  if (changed) await writeFolderStateIndex(appDataFolder, index).catch(() => {});
+}
+
 async function appBoardStateFolder(boardFolder: string, appDataFolder: string): Promise<string> {
   const realBoard = await requireRealDirectory(boardFolder);
   const index = await readFolderStateIndex(appDataFolder);
-  const indexedId = index[realBoard];
-  if (indexedId !== undefined) {
-    const inodeKey = await boardFolderInodeKey(realBoard);
-    if (inodeKey !== undefined && index[inodeKey] !== indexedId) {
-      index[inodeKey] = indexedId;
-      await writeFolderStateIndex(appDataFolder, index).catch(() => {});
-    }
-    return path.join(appDataFolder, APP_STATE_FOLDER, indexedId);
-  }
-  // Recover existing private state by folder (dev, ino) even if an agent stripped stateId from board.json before rename.
   const inodeKey = await boardFolderInodeKey(realBoard);
-  if (inodeKey !== undefined) {
-    const byInodeId = index[inodeKey];
-    if (byInodeId !== undefined) {
-      const candidateDir = path.join(appDataFolder, APP_STATE_FOLDER, byInodeId);
-      const exists = await lstat(candidateDir).then((s) => !s.isSymbolicLink() && s.isDirectory(), () => false);
-      if (exists) {
-        index[realBoard] = byInodeId;
-        await writeFolderStateIndex(appDataFolder, index).catch(() => {});
-        return candidateDir;
-      }
+  const board = await readBoardFile(boardFolder);
+  const byInode = await existingStateId(appDataFolder, inodeKey === undefined ? undefined : index[inodeKey]);
+  const byPath = await existingStateId(appDataFolder, index[realBoard]);
+  const byFile = await existingStateId(appDataFolder, board?.stateId);
+  // The folder's (dev, ino) is checked first: another board can have taken the folder's earlier name.
+  const recordedId = byInode ?? byPath;
+  if (recordedId !== undefined) {
+    if (byFile !== undefined && byFile !== recordedId) {
+      throw new BoardRecordsConflict(
+        `Deep Dive did not open the folder "${path.basename(realBoard)}" because it matches the records of two different boards. Nothing was changed.`,
+      );
     }
+    await recordBoardStateId(appDataFolder, index, realBoard, inodeKey, recordedId);
+    return path.join(appDataFolder, APP_STATE_FOLDER, recordedId);
   }
   // Support manual folder rename/copy: adopt board.json's stateId ONLY if its private state directory already exists
   // and is not owned by a different still-existing board folder.
-  const board = await readBoardFile(boardFolder);
-  if (board?.stateId !== undefined && STATE_ID_PATTERN.test(board.stateId)) {
-    const candidateDir = path.join(appDataFolder, APP_STATE_FOLDER, board.stateId);
-    const exists = await lstat(candidateDir).then((s) => !s.isSymbolicLink() && s.isDirectory(), () => false);
-    if (exists) {
-      let ownedElsewhere = false;
-      for (const [otherPath, otherId] of Object.entries(index)) {
-        if (otherPath.startsWith("inode:")) continue;
-        if (otherId === board.stateId && otherPath !== realBoard) {
-          const otherExists = await lstat(otherPath).then((s) => !s.isSymbolicLink() && s.isDirectory(), () => false);
-          if (otherExists) {
-            ownedElsewhere = true;
-            break;
-          }
+  if (byFile !== undefined) {
+    let ownedElsewhere = false;
+    for (const [otherPath, otherId] of Object.entries(index)) {
+      if (otherPath.startsWith("inode:")) continue;
+      if (otherId === byFile && otherPath !== realBoard) {
+        const otherExists = await lstat(otherPath).then((s) => !s.isSymbolicLink() && s.isDirectory(), () => false);
+        if (otherExists) {
+          ownedElsewhere = true;
+          break;
         }
       }
-      if (!ownedElsewhere) {
-        index[realBoard] = board.stateId;
-        if (inodeKey !== undefined) index[inodeKey] = board.stateId;
-        await writeFolderStateIndex(appDataFolder, index).catch(() => {});
-        return candidateDir;
-      }
+    }
+    if (!ownedElsewhere) {
+      await recordBoardStateId(appDataFolder, index, realBoard, inodeKey, byFile);
+      return path.join(appDataFolder, APP_STATE_FOLDER, byFile);
     }
   }
   // Fall back to legacy v0.1.1 realpath-hashed directory key if present or for one-time migration.
@@ -3612,7 +3692,7 @@ export async function ensureAppBoardStateInitialized(boardFolder: string, appDat
     // Migrate legacy v0.1.0 user-cards.json (array of card ids) into hashed app-private user-cards.json.
     const existingPrivateUserCards = await readConfinedTextFile(stateDir, [USER_CARDS_FILE], MAX_METADATA_BYTES);
     if (existingPrivateUserCards === undefined) {
-      const hashes: UserCardHashMap = {};
+      const hashes: UserCardHashMap = emptyIdKeyedObject();
       const legacyUserCardsText = await readConfinedTextFile(boardFolder, [USER_CARDS_FILE], MAX_METADATA_BYTES);
       if (legacyUserCardsText !== undefined) {
         const parsedIds = parseJson(legacyUserCardsText);
@@ -3750,7 +3830,7 @@ async function writeAppStateText(
 function parseUserCardHashMap(text: string): UserCardHashMap | undefined {
   const parsed = parseJson(text);
   if (!isJsonObject(parsed)) return undefined;
-  const result: UserCardHashMap = {};
+  const result: UserCardHashMap = emptyIdKeyedObject();
   for (const [cardId, raw] of Object.entries(parsed)) {
     if (
       !isValidCardId(cardId) ||
@@ -3790,7 +3870,7 @@ async function readAppUserCardHashes(boardFolder: string, appDataFolder: string)
   if (text !== undefined) {
     console.warn(`Private ${USER_CARDS_FILE} in "${stateDir}" is malformed and has no valid backup; existing user panels are hidden until recovered.`);
   }
-  return {};
+  return emptyIdKeyedObject();
 }
 
 async function readAppUserCardHashesForMutation(boardFolder: string, appDataFolder: string): Promise<UserCardHashMap> {
@@ -3807,7 +3887,7 @@ async function readAppUserCardHashesForMutation(boardFolder: string, appDataFold
       return recovered;
     }
   }
-  if (text === undefined) return {};
+  if (text === undefined) return emptyIdKeyedObject();
   await preserveCorruptPrivateFile(stateDir, USER_CARDS_FILE, text);
   throw new Error(
     `The app-private user-panel registry (${path.join(stateDir, USER_CARDS_FILE)}) is damaged; preserved a copy and refused to overwrite it.`,
@@ -3838,7 +3918,7 @@ function isValidSourceFileName(name: string): boolean {
 function parseSuggestionSourcesMap(text: string): SuggestionSourcesMap | undefined {
   const parsed = parseJson(text);
   if (!isJsonObject(parsed)) return undefined;
-  const result: SuggestionSourcesMap = {};
+  const result: SuggestionSourcesMap = emptyIdKeyedObject();
   for (const [cardId, raw] of Object.entries(parsed)) {
     if (!isValidCardId(cardId) || !Array.isArray(raw)) continue;
     const unique: string[] = [];
@@ -3861,10 +3941,10 @@ async function readSuggestionSources(boardFolder: string, appDataFolder?: string
     const backupText = await readConfinedTextFile(stateDir, [`${SUGGESTION_SOURCES_FILE}.bak`], MAX_METADATA_BYTES);
     const recovered = backupText === undefined ? undefined : parseSuggestionSourcesMap(backupText);
     if (recovered !== undefined) return recovered;
-    return {};
+    return emptyIdKeyedObject();
   }
   const text = await readConfinedTextFile(boardFolder, [SUGGESTION_SOURCES_FILE], MAX_METADATA_BYTES);
-  return (text === undefined ? undefined : parseSuggestionSourcesMap(text)) ?? {};
+  return (text === undefined ? undefined : parseSuggestionSourcesMap(text)) ?? emptyIdKeyedObject();
 }
 
 async function writeSuggestionSources(
@@ -4731,6 +4811,11 @@ async function appendConfinedLine(
     throw new NotARealFolder(`"${path.join(realDir, fileName)}" is not a single-link regular file inside "${dirPath}".`);
   }
   throw new Error(res.message ?? `Could not append to "${fileName}".`);
+}
+
+/** An object keyed by card ids, source names or run ids, with no prototype, so that an id such as "constructor" finds only what was stored under it. */
+function emptyIdKeyedObject<T>(): Record<string, T> {
+  return Object.create(null) as Record<string, T>;
 }
 
 function isJsonObject(value: unknown): value is Record<string, unknown> {
