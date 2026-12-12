@@ -994,6 +994,7 @@ export function BoardView({
             onBoardSaved={adoptBoard}
             onSendPrompt={handleSendPrompt}
             onFocusCard={scrollToCard}
+            onOpenCard={handleEnlarge}
           />
         </div>
       )}

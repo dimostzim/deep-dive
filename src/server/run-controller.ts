@@ -12,6 +12,7 @@ import {
   FIRST_PROGRESS,
   type ActiveProcessReport,
   type AgentProgramChoice,
+  type CardOfEarlierAnswer,
   type ExportJobOutcome,
   type ExportPinnedResponse,
   type MemoryFileRequest,
@@ -159,6 +160,16 @@ export class ExportSynthesisSecurityError extends Error {}
 
 export type TargetedRunSpec =
   | { kind: "remake-card"; targetCardId: string; label: string; feedback: string; logLineNumber: number }
+  | {
+      kind: "redo-cards";
+      /** The cards made with the earlier answer to `question`, which the run remakes when their result depends on the answer. */
+      targetCards: CardOfEarlierAnswer[];
+      label: string;
+      question: string;
+      answer: string;
+      targetCardId?: undefined;
+      logLineNumber?: undefined;
+    }
   | { kind: "web-search"; targetCardId?: string; label: string; query?: string; logLineNumber: number }
   | { kind: "prompt"; targetCardId?: string; label: string; promptText: string; logLineNumber: number }
   | {
@@ -442,7 +453,7 @@ export class RunController {
     const active = this.targetedRuns.get(boardId);
     if (active === undefined) return false;
     for (const entry of active.values()) {
-      if (entry.spec.targetCardId === cardId && entry.spec.kind !== "prompt") return true;
+      if (entry.spec.kind !== "prompt" && listTargetCardIds(entry.spec).includes(cardId)) return true;
     }
     return false;
   }
@@ -1244,8 +1255,9 @@ export class RunController {
     if (expectedStopGeneration !== undefined && this.readStopGeneration(boardId) !== expectedStopGeneration) {
       return `Processes on board "${boardId}" were stopped while starting this task.`;
     }
-    if (spec.kind !== "prompt" && spec.targetCardId !== undefined && this.hasActiveTargetedRunForCard(boardId, spec.targetCardId)) {
-      return `A targeted run for card "${spec.targetCardId}" is already running on board "${boardId}".`;
+    const busyCardId = spec.kind === "prompt" ? undefined : listTargetCardIds(spec).find((cardId) => this.hasActiveTargetedRunForCard(boardId, cardId));
+    if (busyCardId !== undefined) {
+      return `A targeted run for card "${busyCardId}" is already running on board "${boardId}".`;
     }
     if (spec.kind === "prompt") {
       let activePrompts = 0;
@@ -1334,6 +1346,8 @@ export class RunController {
     let cardIdsBefore = new Set<string>();
     let sourceVersionsAtStart: SourceVersionsAtRunStart | undefined;
     let remakeOriginal: RemakeOriginal | undefined;
+    /** For a run that redoes the cards made with an earlier answer: the cards it may remake, as they were before it. */
+    let redoOriginals: RemakeOriginal[] = [];
     const prepared = (async () => {
       await this.store.syncMirrorsBeforeRun(boardFolder, { skipCardOrderMirror: this.isRunning(boardId) });
       await this.jobs.refreshAnalysesIndex(boardFolder);
@@ -1344,6 +1358,10 @@ export class RunController {
         await removeNamedCards(boardFolder, this.store.appDataFolder);
       }
       if (spec.kind === "remake-card") remakeOriginal = await this.store.readRemakeOriginal(boardFolder, spec.targetCardId);
+      if (spec.kind === "redo-cards") {
+        const originals = await Promise.all(spec.targetCards.map((card) => this.store.readRemakeOriginal(boardFolder, card.id)));
+        redoOriginals = originals.filter((original): original is RemakeOriginal => original !== undefined);
+      }
       await this.restoreUnacceptedMemoryChanges(boardId, boardFolder);
       if (spec.kind === "interest-profile") {
         entry.memoryCandidateFolder = await createMemoryCandidateFolder(boardFolder, this.store.appDataFolder, this.uvSetup.dataFolder);
@@ -1394,7 +1412,7 @@ export class RunController {
       const sentence =
         spec.kind === "remake-card"
           ? makeSentence(`Remaking "${spec.label}" failed`, failure)
-          : spec.kind === "web-search" || spec.kind === "source-ingest" || spec.kind === "interest-profile" || spec.kind === "findings-rebuild" || spec.kind === "spec" || spec.kind === "start-up-questions"
+          : spec.kind === "redo-cards" || spec.kind === "web-search" || spec.kind === "source-ingest" || spec.kind === "interest-profile" || spec.kind === "findings-rebuild" || spec.kind === "spec" || spec.kind === "start-up-questions"
             ? makeSentence(`"${spec.label}" failed`, failure)
             : makeSentence(`Prompt "${spec.label}" failed`, failure);
       this.runs.get(boardId)?.concurrentTargetedFailures.push(sentence);
@@ -1458,8 +1476,15 @@ export class RunController {
           // A remake that failed or was stopped leaves no half-written card in place of the original.
           await this.store.restoreRemakeOriginal(boardFolder, remakeOriginal);
         }
+        if (spec.kind === "redo-cards" && (failure !== undefined || entry.isStopRequested) && !this.deletingBoards.has(boardId)) {
+          for (const original of redoOriginals) await this.store.restoreRemakeOriginal(boardFolder, original);
+        }
         if (failure === undefined && !entry.isStopRequested) {
           if (spec.kind === "findings-rebuild") return;
+          if (spec.kind === "redo-cards") {
+            await this.settleRedo(boardFolder, runId, spec.targetCards, redoOriginals, sourceVersionsAtStart!, recordTargetedFailure);
+            return;
+          }
           if (spec.kind === "interest-profile") {
             // A question the new interest profile settles stays when the profile was not accepted.
             if (entry.runLogFile !== undefined && rejectedRewrite === undefined) await this.withdrawQuestionCards(boardId, boardFolder, entry.runLogFile);
@@ -1685,7 +1710,7 @@ export class RunController {
             if (entry.stopGeneration === this.readStopGeneration(boardId)) {
               this.pendingSourceSyntheses.get(boardId)?.errorSentences.push(sentence);
             }
-          } else if (spec.kind === "interest-profile" || spec.kind === "findings-rebuild" || spec.kind === "spec") {
+          } else if (spec.kind === "interest-profile" || spec.kind === "findings-rebuild" || spec.kind === "spec" || spec.kind === "redo-cards") {
             await recordTargetedFailure(failure);
           }
         }
@@ -1728,6 +1753,34 @@ export class RunController {
       },
     );
     return { report: { ...report }, prepared: settledPrepared };
+  }
+
+  /**
+   * After a run that redoes the cards made with an earlier answer ended well: puts each card it remade in the place of
+   * its card, as a remake does, and leaves the others as they were before the run. Says so when the run wrote no valid
+   * list of the cards it remade, or when a remade card did not pass the check.
+   */
+  private async settleRedo(
+    boardFolder: string,
+    runId: string,
+    targetCards: readonly CardOfEarlierAnswer[],
+    originals: readonly RemakeOriginal[],
+    sourceVersionsAtStart: SourceVersionsAtRunStart,
+    recordTargetedFailure: (failure: string) => Promise<string>,
+  ): Promise<void> {
+    const manifest = await readTargetedOutputManifest(boardFolder, `${TARGETED_RUNS_WORK_FOLDER}/${runId}/${TARGETED_RUN_OUTPUT_FILE}`);
+    const remadeFolder = [...TARGETED_RUNS_WORK_FOLDER.split("/"), runId, REMADE_CARD_FOLDER];
+    const notRemadeTitles: string[] = [];
+    for (const original of originals) {
+      if (manifest?.cardIds.includes(original.cardId) !== true) {
+        await this.store.restoreRemakeOriginal(boardFolder, original);
+        continue;
+      }
+      const settlement = await this.store.settleRemake(boardFolder, original, [original.cardId], remadeFolder, sourceVersionsAtStart);
+      if (settlement.shownCardIds.length === 0) notRemadeTitles.push(targetCards.find((card) => card.id === original.cardId)?.title ?? original.cardId);
+    }
+    if (manifest === undefined) await recordTargetedFailure(describeOutputWithoutResult("invalid"));
+    for (const title of notRemadeTitles) await recordTargetedFailure(`the remade card "${title}" did not pass the check, so the card stays as it was`);
   }
 
   /**
@@ -2541,9 +2594,7 @@ export class RunController {
     );
     if (boardRun.isStopRequested) return undefined;
     const activeTargeted = [...(this.targetedRuns.get(boardId)?.values() ?? [])];
-    const activeTargetedCardIds = activeTargeted
-      .map((entry) => entry.spec.targetCardId)
-      .filter((cardId): cardId is string => cardId !== undefined);
+    const activeTargetedCardIds = activeTargeted.flatMap((entry) => listTargetCardIds(entry.spec));
     const activeTargetedLogLines = activeTargeted
       .map((entry) => entry.spec.logLineNumber)
       .filter((line): line is number => line !== undefined);
@@ -2711,6 +2762,15 @@ export class RunController {
               feedback: entry.spec.feedback,
               outputManifestPath,
             }
+          : entry.spec.kind === "redo-cards"
+            ? {
+                kind: "redo-cards",
+                runId: entry.report.id,
+                targetCardIds: entry.spec.targetCards.map((card) => card.id),
+                question: entry.spec.question,
+                answer: entry.spec.answer,
+                outputManifestPath,
+              }
           : entry.spec.kind === "prompt"
             ? {
                 kind: "prompt",
@@ -3033,6 +3093,12 @@ async function receiveStatedLineProposals(boardFolder: string, snapshot: MemoryS
 /** Whether a file of the board's memory learns again from the lines of a rewrite that was not accepted, rather than moving on. */
 function shouldLearnAgain(rejected: RejectedRewrite | undefined): boolean {
   return rejected !== undefined && rejected.rejectionsInARow < REJECTED_REWRITES_BEFORE_MOVING_ON;
+}
+
+/** The cards a targeted run works on: the cards it remakes, or the card it is about. */
+function listTargetCardIds(spec: TargetedRunSpec): string[] {
+  if (spec.kind === "redo-cards") return spec.targetCards.map((card) => card.id);
+  return spec.targetCardId === undefined ? [] : [spec.targetCardId];
 }
 
 /**

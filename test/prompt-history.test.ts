@@ -750,4 +750,114 @@ with sync_playwright() as p:
       .map((line) => line.answer);
     assert.deepEqual(answers, ["Lag phase", "Neither: the stationary phase"]);
   });
+
+  test("after a changed answer the asked questions list the cards made with the earlier answer, whose titles open the card, and Keep them closes the list, in dark and light mode at 1440px and 800px", async (t) => {
+    const hasDistRenderer = await stat(path.join(DIST_RENDERER_FOLDER, "index.html"))
+      .then((info) => info.isFile())
+      .catch(() => false);
+    if (!hasDistRenderer) {
+      t.skip("dist/renderer is not built yet; run npm run build first");
+      return;
+    }
+    const hasPlaywright = await execFileAsync("python3", ["-c", "import playwright.sync_api"], { timeout: 10_000 })
+      .then(() => true)
+      .catch(() => false);
+    if (!hasPlaywright) {
+      t.skip("Python Playwright is not installed on this host");
+      return;
+    }
+    const boardsFolder = path.join(root, "boards");
+    const dataFolder = path.join(root, "data");
+    await Promise.all([mkdir(boardsFolder, { recursive: true }), mkdir(dataFolder, { recursive: true })]);
+    const sourceCsv = path.join(root, "growth.csv");
+    await writeFile(sourceCsv, "strain,od\nA,0.5\nB,0.9\n");
+    const sourcePaper = path.join(root, "paper.pdf");
+    await writeTinyPaper(sourcePaper);
+    const fakeAgent = new FakeAgentProgram(FIXED_CARDS);
+    server = await startServer({
+      boardsFolder,
+      settingsFile: path.join(dataFolder, "settings.json"),
+      rendererFolder: DIST_RENDERER_FOLDER,
+      agentPrograms: [fakeAgent],
+      cardCheckIntervalMs: 20,
+      openSourcePage: async () => {},
+      openExternalLink: async () => {},
+      openSignInLink: async () => {},
+      uvSetup: { uvFolders: [STAND_IN_UV_FOLDER], dataFolder, uvDownload: pinUvDownload() },
+    });
+    const running = server;
+    const post = async (urlPath: string, body?: unknown) => {
+      const response = await fetch(`${running.url}api/boards${urlPath}`, { method: "POST", headers: running.authHeaders, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+      assert.ok(response.ok, `${urlPath}: ${response.status}`);
+      return (await response.json()) as BoardReport;
+    };
+    const created = await post("", { name: "Earlier Answer Board", sourcePaths: [sourceCsv, sourcePaper], interestLine: "" });
+    const boardPath = `/${encodeURIComponent(created.id)}`;
+    const isIdle = (board: BoardReport) => board.run === null && board.targetedRuns.length === 0;
+    await waitForBoard(server, created.id, (b) => isIdle(b) && b.cards.some((card) => card.id === "growth-question"));
+    await post(`${boardPath}/cards/growth-question/answer`, { answer: "Lag phase" });
+    await waitForBoard(server, created.id, isIdle);
+    // A run after the answer makes a computed card with it.
+    fakeAgent.cards = [...FIXED_CARDS, makeGrowthCard("lag-doubling-times", "Doubling time in the lag phase")];
+    await post(`${boardPath}/run`);
+    await waitForBoard(server, created.id, (b) => isIdle(b) && b.cards.some((card) => card.id === "lag-doubling-times"));
+    await post(`${boardPath}/cards/growth-question/answer`, { answer: "Exponential phase" });
+    await waitForBoard(server, created.id, isIdle);
+
+    const pythonUiCheck = `
+import sys
+from playwright.sync_api import sync_playwright
+
+errors = []
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True)
+    page = browser.new_page(viewport={"width": 1440, "height": 900})
+    page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    page.goto(sys.argv[1], wait_until="networkidle")
+    page.get_by_role("button", name="Earlier Answer Board", exact=True).click()
+    page.locator('.card[data-card-id="lag-doubling-times"]').wait_for()
+
+    def set_theme(theme):
+        if page.evaluate("() => document.documentElement.dataset.theme") != theme:
+            page.locator(".theme-toggle").click()
+            page.wait_for_function(f"() => document.documentElement.dataset.theme === '{theme}'")
+
+    history_btn = page.locator('button[aria-label="Asked questions"]')
+    popover = page.locator(".prompt-history-popover")
+    cards = popover.locator('.prompt-history-row[data-prompt-id="question:growth-question"] .earlier-answer-cards')
+    for theme, width in [("dark", 1440), ("light", 800)]:
+        set_theme(theme)
+        page.set_viewport_size({"width": width, "height": 900})
+        history_btn.click()
+        popover.wait_for(state="visible")
+        assert cards.locator(".earlier-answer-cards-count").inner_text().strip() == "1 card was made with the earlier answer"
+        assert cards.locator(".earlier-answer-card-link").inner_text().strip() == "Doubling time in the lag phase"
+        assert [button.inner_text().strip() for button in cards.locator(".earlier-answer-cards-actions button").all()] == ["Redo these", "Keep them"]
+        # The list and its buttons are plain text, without a box.
+        for element in [cards, *cards.locator(".earlier-answer-cards-actions button").all()]:
+            look = element.evaluate("(el) => { const style = getComputedStyle(el); return [style.borderTopStyle, style.backgroundColor]; }")
+            assert look == ["none", "rgba(0, 0, 0, 0)"], look
+        box = cards.bounding_box()
+        popover_box = popover.bounding_box()
+        assert box["x"] >= popover_box["x"] and box["x"] + box["width"] <= popover_box["x"] + popover_box["width"], (width, box, popover_box)
+        # A title opens its card.
+        cards.locator(".earlier-answer-card-link").click()
+        popover.wait_for(state="detached")
+        page.locator('.card[data-card-id="lag-doubling-times"] .card-panel.enlarged').wait_for()
+        page.keyboard.press("Escape")
+        page.wait_for_selector(".card-panel.enlarged", state="detached")
+
+    history_btn.click()
+    popover.wait_for(state="visible")
+    cards.locator("button", has_text="Keep them").click()
+    cards.wait_for(state="detached")
+    assert errors == [], errors
+    browser.close()
+`;
+    await execFileAsync("python3", ["-c", pythonUiCheck, server.launchUrl], { timeout: 25_000 });
+    const after = await waitForBoard(server, created.id, isIdle);
+    assert.equal(after.promptHistory?.find((item) => item.answeredQuestion?.cardId === "growth-question")?.answeredQuestion?.cardsOfEarlierAnswer, undefined);
+    assert.deepEqual(after.targetedRuns, []);
+  });
 });

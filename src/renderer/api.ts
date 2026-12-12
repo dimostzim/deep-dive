@@ -9,6 +9,7 @@ import type {
   AgentProgramSetupAction,
   AgentProgramSetupReport,
   AnswerQuestionRequest,
+  EarlierAnswerChoiceRequest,
   AppUpdateReport,
   BoardReport,
   BoardSummary,
@@ -209,6 +210,8 @@ export const sendCardToEnd = (boardId: string, cardId: string, request?: SendToE
   requestJson<BoardReport>(`${cardPath(boardId, cardId)}/send-to-end`, { method: "POST", body: JSON.stringify(request ?? {}) });
 export const answerQuestion = (boardId: string, cardId: string, request: AnswerQuestionRequest) =>
   requestJson<BoardReport>(`${cardPath(boardId, cardId)}/answer`, { method: "POST", body: JSON.stringify(request) });
+export const chooseAboutEarlierAnswerCards = (boardId: string, cardId: string, request: EarlierAnswerChoiceRequest) =>
+  requestJson<BoardReport>(`${cardPath(boardId, cardId)}/earlier-answer-cards`, { method: "POST", body: JSON.stringify(request) });
 export const acceptRecommendedStartUpAnswers = (boardId: string) =>
   requestJson<BoardReport>(`${boardPath(boardId)}/start-up-questions/accept-recommended`, { method: "POST" });
 export const declineStartUpQuestion = (boardId: string, cardId: string) =>

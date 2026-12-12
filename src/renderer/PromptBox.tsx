@@ -1,9 +1,9 @@
 import { CornerDownLeft, CornerDownRight, FileText, History, Pencil } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import type { AnsweredQuestion, BoardReport, PromptHistoryItem } from "../shared/api.ts";
+import type { AnsweredQuestion, BoardReport, CardOfEarlierAnswer, EarlierAnswerChoice, PromptHistoryItem } from "../shared/api.ts";
 import { BoardAgentProgramPicker } from "./AgentProgramPicker.tsx";
-import { answerQuestion } from "./api.ts";
+import { answerQuestion, chooseAboutEarlierAnswerCards } from "./api.ts";
 import { BoardMemory } from "./BoardMemory.tsx";
 import { PromptForm } from "./PromptForm.tsx";
 import { QuestionAnswers } from "./QuestionAnswers.tsx";
@@ -42,11 +42,13 @@ export function PromptBox({
   onBoardSaved,
   onSendPrompt,
   onFocusCard,
+  onOpenCard,
 }: {
   board: BoardReport;
   onBoardSaved: (board: BoardReport) => void;
   onSendPrompt: (text: string) => Promise<unknown>;
   onFocusCard: (cardId: string) => void;
+  onOpenCard: (cardId: string) => void;
 }) {
   const [error, setError] = useState<string>();
   const [isProfileOpen, setIsProfileOpen] = useState(false);
@@ -103,6 +105,19 @@ export function PromptBox({
   const handleChangeAnswer = useCallback(
     async (cardId: string, answer: string) => onBoardSaved(await answerQuestion(board.id, cardId, { answer })),
     [board.id, onBoardSaved],
+  );
+
+  const handleChooseAboutEarlierAnswerCards = useCallback(
+    async (cardId: string, choice: EarlierAnswerChoice) => onBoardSaved(await chooseAboutEarlierAnswerCards(board.id, cardId, { choice })),
+    [board.id, onBoardSaved],
+  );
+
+  const handleOpenCard = useCallback(
+    (cardId: string) => {
+      closeHistory(false);
+      onOpenCard(cardId);
+    },
+    [onOpenCard, closeHistory],
   );
 
   const handleJumpToCard = useCallback(
@@ -181,6 +196,8 @@ export function PromptBox({
           onJumpToCard={handleJumpToCard}
           onReusePrompt={handleReusePrompt}
           onChangeAnswer={handleChangeAnswer}
+          onChooseAboutEarlierAnswerCards={handleChooseAboutEarlierAnswerCards}
+          onOpenCard={handleOpenCard}
         />
       )}
     </div>
@@ -200,6 +217,8 @@ function PromptHistoryPopover({
   onJumpToCard,
   onReusePrompt,
   onChangeAnswer,
+  onChooseAboutEarlierAnswerCards,
+  onOpenCard,
 }: {
   items: readonly PromptHistoryItem[];
   shownCardIds: ReadonlySet<string>;
@@ -208,6 +227,8 @@ function PromptHistoryPopover({
   onJumpToCard: (cardId: string) => void;
   onReusePrompt: (text: string) => void;
   onChangeAnswer: (cardId: string, answer: string) => Promise<void>;
+  onChooseAboutEarlierAnswerCards: (cardId: string, choice: EarlierAnswerChoice) => Promise<void>;
+  onOpenCard: (cardId: string) => void;
 }) {
   const popoverRef = useRef<HTMLDivElement>(null);
   const [layout, setLayout] = useState<{ top: number; left: number; maxHeight: number }>({
@@ -328,6 +349,8 @@ function PromptHistoryPopover({
                   answeredQuestion={item.answeredQuestion}
                   timeInfo={formatRelativeTime(item.time, nowMs)}
                   onChangeAnswer={onChangeAnswer}
+                  onChooseAboutEarlierAnswerCards={onChooseAboutEarlierAnswerCards}
+                  onOpenCard={onOpenCard}
                 />
               );
             }
@@ -395,17 +418,24 @@ function PromptHistoryPopover({
   );
 }
 
-/** A question card the user answered: the question, the answer, and the answers to change it with. */
+/**
+ * A question card the user answered: the question, the answer, and the answers to change it with; after a change, the
+ * cards made with the earlier answer until the user chooses Redo these or Keep them.
+ */
 function AnsweredQuestionRow({
   item,
   answeredQuestion,
   timeInfo,
   onChangeAnswer,
+  onChooseAboutEarlierAnswerCards,
+  onOpenCard,
 }: {
   item: PromptHistoryItem;
   answeredQuestion: AnsweredQuestion;
   timeInfo: { label: string; full: string } | undefined;
   onChangeAnswer: (cardId: string, answer: string) => Promise<void>;
+  onChooseAboutEarlierAnswerCards: (cardId: string, choice: EarlierAnswerChoice) => Promise<void>;
+  onOpenCard: (cardId: string) => void;
 }) {
   const [isChanging, setIsChanging] = useState(false);
   return (
@@ -439,6 +469,13 @@ function AnsweredQuestionRow({
           }}
         />
       )}
+      {answeredQuestion.cardsOfEarlierAnswer !== undefined && (
+        <CardsOfEarlierAnswer
+          cards={answeredQuestion.cardsOfEarlierAnswer}
+          onChoose={(choice) => onChooseAboutEarlierAnswerCards(answeredQuestion.cardId, choice)}
+          onOpenCard={onOpenCard}
+        />
+      )}
       {timeInfo !== undefined && (
         <div className="prompt-history-meta">
           <time className="prompt-history-time" dateTime={item.time} title={timeInfo.full}>
@@ -447,5 +484,56 @@ function AnsweredQuestionRow({
         </div>
       )}
     </li>
+  );
+}
+
+/** The cards made with the earlier answer to a question whose answer the user changed, each opening its card, with Redo these and Keep them. */
+function CardsOfEarlierAnswer({
+  cards,
+  onChoose,
+  onOpenCard,
+}: {
+  cards: readonly CardOfEarlierAnswer[];
+  onChoose: (choice: EarlierAnswerChoice) => Promise<void>;
+  onOpenCard: (cardId: string) => void;
+}) {
+  const [isChoosing, setIsChoosing] = useState(false);
+  const [error, setError] = useState<string>();
+
+  async function choose(choice: EarlierAnswerChoice) {
+    setIsChoosing(true);
+    setError(undefined);
+    try {
+      await onChoose(choice);
+    } catch (chooseError) {
+      setError(chooseError instanceof Error ? chooseError.message : String(chooseError));
+      setIsChoosing(false);
+    }
+  }
+
+  return (
+    <div className="earlier-answer-cards" role="group" aria-label="Cards made with the earlier answer">
+      <p className="earlier-answer-cards-count">
+        {cards.length === 1 ? "1 card was made with the earlier answer" : `${cards.length} cards were made with the earlier answer`}
+      </p>
+      <ul className="earlier-answer-cards-list">
+        {cards.map((card) => (
+          <li key={card.id}>
+            <button type="button" className="earlier-answer-card-link" data-card-id={card.id} onClick={() => onOpenCard(card.id)}>
+              {card.title ?? card.id}
+            </button>
+          </li>
+        ))}
+      </ul>
+      {error !== undefined && <p className="error">{error}</p>}
+      <div className="earlier-answer-cards-actions">
+        <button type="button" className="earlier-answer-cards-action" disabled={isChoosing} onClick={() => void choose("redo")}>
+          Redo these
+        </button>
+        <button type="button" className="earlier-answer-cards-action" disabled={isChoosing} onClick={() => void choose("keep")}>
+          Keep them
+        </button>
+      </div>
+    </div>
   );
 }

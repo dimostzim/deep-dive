@@ -346,6 +346,14 @@ export type TargetedRunInstructionOptions =
       outputManifestPath: string;
     }
   | {
+      kind: "redo-cards";
+      runId: string;
+      targetCardIds: string[];
+      question: string;
+      answer: string;
+      outputManifestPath: string;
+    }
+  | {
       kind: "web-search";
       runId: string;
       query?: string;
@@ -607,6 +615,16 @@ function describeTargetedTask(options: TargetedRunInstructionOptions): string {
       `- Read ${CARDS_FOLDER}/${options.targetCardId}.html, ${CARDS_FOLDER}/${options.targetCardId}.json, and the relevant sources in ${SOURCES_FOLDER}/.`,
       `- Either remake the card in its place: write the remade card file and its full card record as ${remadeCardFolder}/${options.targetCardId}.html and ${remadeCardFolder}/${options.targetCardId}.json, and write \`["${options.targetCardId}"]\` to ${options.outputManifestPath}; OR write one or more clearer cards with new unique card ids in ${CARDS_FOLDER}/ and write their ids as a JSON array to ${options.outputManifestPath}.`,
       `- Never change or remove ${CARDS_FOLDER}/${options.targetCardId}.html or ${CARDS_FOLDER}/${options.targetCardId}.json: once the run has ended, the app checks the remade cards and then decides whether "${options.targetCardId}" stays on the board.`,
+    ].join("\n");
+  }
+  if (options.kind === "redo-cards") {
+    const remadeCardFolder = `${TARGETED_RUNS_WORK_FOLDER}/${options.runId}/${REMADE_CARD_FOLDER}`;
+    return [
+      `The user changed the answer to the question ${JSON.stringify(options.question)}. The answer now is ${JSON.stringify(options.answer)}. These cards were made with the earlier answer: ${options.targetCardIds.map((cardId) => JSON.stringify(cardId)).join(", ")}.`,
+      `- Read ${INTEREST_PROFILE_FILE}, and for each of these cards its card file and card record in ${CARDS_FOLDER}/ and the sources it was made from in ${SOURCES_FOLDER}/.`,
+      `- Remake in its place each of these cards whose result depends on the answer, so that it follows the answer as it is now: write the remade card file and its full card record as ${remadeCardFolder}/<card id>.html and ${remadeCardFolder}/<card id>.json, under the card's own id. Leave each card whose result does not depend on the answer as it is.`,
+      `- Write the ids of the cards you remade as a JSON array to ${options.outputManifestPath}; write \`[]\` when you remade none.`,
+      `- Never change or remove the files of these cards in ${CARDS_FOLDER}/: once the run has ended, the app checks each remade card and puts it in the place of its card.`,
     ].join("\n");
   }
   if (options.kind === "prompt") {

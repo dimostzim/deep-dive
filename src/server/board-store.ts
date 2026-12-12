@@ -15,6 +15,7 @@ import {
   type BoardReport,
   type BoardSummary,
   type CardAction,
+  type CardOfEarlierAnswer,
   type CardView,
   type CardWidth,
   type CreateBoardRequest,
@@ -183,6 +184,11 @@ const FIRST_ANALYSIS_RUN_FILE = "first-analysis-run.json";
  * what its first analysis run starts with, so that the wait goes on after the app starts again; null once it is over.
  */
 const START_UP_WAIT_FILE = "start-up-wait.json";
+/**
+ * In a board's app-private state: the changed answers for which the user chose Redo these or Keep them about the cards
+ * made with the earlier answer, as a JSON list of the numbers of the lines of the log of interactions that hold them.
+ */
+const EARLIER_ANSWER_CHOICES_FILE = "earlier-answer-choices.json";
 /** The agent program, model and effort level that the user chose in the picker; missing until the user chooses. */
 export const AGENT_PROGRAM_CHOICE_FILE = "agent-program-choice.json";
 /** One file per run, holding what the agent program printed during the run. */
@@ -243,8 +249,9 @@ interface SourceDigests {
    */
   sources: Record<string, { digest: string; stamp?: string }>;
   /**
-   * By card id, the sources of each card when the card was first read, or when a run that made it again started. A
-   * later version keeps them: an edit of the card file or the card record is no new analysis of its sources.
+   * By card id, the sources of each card when the card was first read, or when a run that made it again started, and
+   * the answers that run was given. A later version keeps them: an edit of the card file or the card record is no new
+   * analysis of its sources.
    */
   cards: Record<string, CardSourceDigests>;
 }
@@ -256,6 +263,11 @@ interface SourceDigests {
 export interface CardSourceDigests {
   version: string;
   sources: Record<string, string | null>;
+  /**
+   * The answers that the run that made the card was given, as `SourceVersionsAtRunStart.answers` holds them; left out
+   * when the run was given none, and on a card made before the app kept them.
+   */
+  answers?: Record<string, number>;
 }
 
 /** The SHA-256 of a card's record and of its card file together: a card made again with any change has a new version. */
@@ -1553,14 +1565,19 @@ function buildPromptHistory(
           outputCardIds: outputsByLine.get(prompt.lineNumber) ?? [],
         },
       })),
-    ...answeredQuestions.map(({ lineNumber, time, cardId, questionText, answer, question }) => ({
+    ...answeredQuestions.map(({ lineNumber, time, cardId, questionText, answer, question, cardsOfEarlierAnswer }) => ({
       lineNumber,
       item: {
         id: `question:${cardId}`,
         text: questionText,
         time,
         outputCardIds: [],
-        answeredQuestion: { cardId, answer, ...(question === undefined ? {} : { question }) },
+        answeredQuestion: {
+          cardId,
+          answer,
+          ...(question === undefined ? {} : { question }),
+          ...(cardsOfEarlierAnswer === undefined ? {} : { cardsOfEarlierAnswer }),
+        },
       },
     })),
   ];
@@ -2490,6 +2507,36 @@ export class BoardStore {
       }
     });
     return lineNumber;
+  }
+
+  /**
+   * The latest answer to the question card `questionCardId`, with its question and the number of its line in the log of
+   * interactions, and the cards made with the earlier answer that wait for the user's choice; undefined when none wait.
+   */
+  async readCardsOfEarlierAnswer(
+    boardId: string,
+    questionCardId: string,
+  ): Promise<{ lineNumber: number; question: string; answer: string; cards: CardOfEarlierAnswer[] } | undefined> {
+    const boardFolder = await this.boardFolder(boardId);
+    const { context, shownCards } = await checkBoardCards(boardFolder, this.appDataFolder);
+    const { pinnedCardIds } = await readInteractionDerivedState(boardFolder, this.appDataFolder);
+    const setAsideCardIds = new Set((await readDemotedCards(boardFolder, this.appDataFolder)).filter((cardId) => !pinnedCardIds.includes(cardId)));
+    const { latestAnswers } = await scanInteractionLogFile(await resolveInteractionLogPath(boardFolder, this.appDataFolder), boardFolder, false);
+    const entries = [...shownCards].map(([cardId, card]) => ({ cardId, card }));
+    const cards = findCardsOfEarlierAnswers(entries, setAsideCardIds, context, latestAnswers, await readEarlierAnswerChoices(boardFolder, this.appDataFolder)).get(questionCardId);
+    const latest = latestAnswers.get(questionCardId);
+    return cards === undefined || latest === undefined ? undefined : { lineNumber: latest.lineNumber, question: latest.questionText, answer: latest.answer, cards };
+  }
+
+  /** Records that the user chose Redo these or Keep them about the cards made with the answer before the one on line `answerLineNumber`. */
+  async recordEarlierAnswerChoice(boardId: string, answerLineNumber: number): Promise<void> {
+    await this.boardFolder(boardId);
+    await this.recordInOrder(async () => {
+      const boardFolder = await this.boardFolder(boardId);
+      const text = JSON.stringify([...(await readEarlierAnswerChoices(boardFolder, this.appDataFolder)), answerLineNumber]) + "\n";
+      if (this.appDataFolder === undefined) await writeConfinedFile(boardFolder, [], EARLIER_ANSWER_CHOICES_FILE, text);
+      else await writeAppStatePrivateOnly(boardFolder, EARLIER_ANSWER_CHOICES_FILE, text, this.appDataFolder);
+    });
   }
 
   /**
@@ -3678,7 +3725,14 @@ async function readShownCards(
   const shownEntries = checkedEntries.filter(({ cardId }) => !waitingQuestionCardIds.has(cardId));
   const shownCardIds = new Set(shownEntries.map((entry) => entry.cardId));
   const targetedOutcomes = scanned.recentPrompts.length > 0 ? await readTargetedOutcomes(boardFolder, appDataFolder) : undefined;
-  const answeredQuestions = await readAnsweredQuestions(boardFolder, scanned.latestAnswers);
+  const cardsOfEarlierAnswers = findCardsOfEarlierAnswers(
+    shownEntries,
+    demotedSet,
+    context,
+    scanned.latestAnswers,
+    await readEarlierAnswerChoices(boardFolder, appDataFolder),
+  );
+  const answeredQuestions = await readAnsweredQuestions(boardFolder, scanned.latestAnswers, cardsOfEarlierAnswers);
   const suggestionSources = await readSuggestionSources(boardFolder, appDataFolder);
   const hasStaleSuggestionSources =
     hasVerifiedSourcesDir &&
@@ -3870,22 +3924,64 @@ function readQuestionCardInfo(record: Record<string, unknown>): QuestionCardInfo
     : undefined;
 }
 
-/** A question card the user answered, as the last answer to it in the log gives it, with its options from its card record. */
+/**
+ * A question card the user answered, as the last answer to it in the log gives it, with its options from its card record
+ * and the cards made with the earlier answer that wait for the user's choice.
+ */
 interface AnsweredQuestionRecord extends ScannedAnswerRecord {
   cardId: string;
   question: QuestionCardInfo | undefined;
+  cardsOfEarlierAnswer: CardOfEarlierAnswer[] | undefined;
 }
 
 /** Reads the options of the answered question cards from their card records, which stay in the cards folder. */
-async function readAnsweredQuestions(boardFolder: string, latestAnswers: ReadonlyMap<string, ScannedAnswerRecord>): Promise<AnsweredQuestionRecord[]> {
+async function readAnsweredQuestions(
+  boardFolder: string,
+  latestAnswers: ReadonlyMap<string, ScannedAnswerRecord>,
+  cardsOfEarlierAnswers: ReadonlyMap<string, CardOfEarlierAnswer[]>,
+): Promise<AnsweredQuestionRecord[]> {
   const newestAnswers = [...latestAnswers].sort(([, a], [, b]) => b.lineNumber - a.lineNumber).slice(0, MAX_PROMPT_HISTORY_ITEMS);
   return Promise.all(
     newestAnswers.map(async ([cardId, answer]) => {
       const recordText = await readConfinedTextFile(boardFolder, [CARDS_FOLDER, cardId + CARD_RECORD_EXTENSION], MAX_CARD_RECORD_BYTES);
       const record = recordText === undefined ? undefined : parseJson(recordText);
-      return { ...answer, cardId, question: isJsonObject(record) ? readQuestionCardInfo(record) : undefined };
+      return { ...answer, cardId, question: isJsonObject(record) ? readQuestionCardInfo(record) : undefined, cardsOfEarlierAnswer: cardsOfEarlierAnswers.get(cardId) };
     }),
   );
+}
+
+/**
+ * By the card id of each question whose latest answer changed an earlier one and for which the user did not choose
+ * Redo these or Keep them yet, the computed and insight cards among `entries` that are not set aside and that a run
+ * made when it was given an earlier answer to that question; a question without such cards is left out.
+ */
+function findCardsOfEarlierAnswers(
+  entries: readonly { cardId: string; card: ShownCard }[],
+  setAsideCardIds: ReadonlySet<string>,
+  context: BoardCardContext,
+  latestAnswers: ReadonlyMap<string, ScannedAnswerRecord>,
+  chosenAnswerLines: ReadonlySet<number>,
+): Map<string, CardOfEarlierAnswer[]> {
+  const cardsByQuestion = new Map<string, CardOfEarlierAnswer[]>();
+  for (const { cardId, card } of entries) {
+    if ((card.record.kind !== "computed" && card.record.kind !== "insight") || setAsideCardIds.has(cardId)) continue;
+    const answers = (context.newCardSourceDigests.get(cardId) ?? context.cardSourceDigests[cardId])?.answers ?? {};
+    for (const [questionCardId, lineNumber] of Object.entries(answers)) {
+      const latest = latestAnswers.get(questionCardId);
+      if (latest === undefined || lineNumber >= latest.lineNumber || chosenAnswerLines.has(latest.lineNumber)) continue;
+      const cards = cardsByQuestion.get(questionCardId) ?? [];
+      cards.push({ id: cardId, ...(card.title === undefined ? {} : { title: card.title }) });
+      cardsByQuestion.set(questionCardId, cards);
+    }
+  }
+  return cardsByQuestion;
+}
+
+/** The changed answers for which the user chose Redo these or Keep them, by the numbers of their lines in the log of interactions. */
+async function readEarlierAnswerChoices(boardFolder: string, appDataFolder: string | undefined): Promise<Set<number>> {
+  const text = await readAppStateText(boardFolder, EARLIER_ANSWER_CHOICES_FILE, MAX_SMALL_METADATA_BYTES, appDataFolder);
+  const parsed = text === undefined ? undefined : parseJson(text);
+  return new Set(Array.isArray(parsed) ? parsed.filter((line): line is number => Number.isInteger(line) && line >= 1) : []);
 }
 
 export function buildActiveProcesses(
@@ -4095,27 +4191,34 @@ export async function readCheckedCards(boardFolder: string, appDataFolder: strin
   );
 }
 
-/** The sources and the cards of a board when a run starts, as `tieRunCardsToSources` needs them. */
+/** The sources, the cards and the answers of a board when a run starts, as `tieRunCardsToSources` needs them. */
 export interface SourceVersionsAtRunStart {
   /** The digest of each file in the sources folder, by its name in Unicode form NFC. */
   sourceDigests: ReadonlyMap<string, string>;
   /** Every card in the cards folder, and the version of each card that the card check tied to its sources. */
   cardVersions: ReadonlyMap<string, string | undefined>;
+  /**
+   * The latest answer to each answered question card, by the card id of the question: the number of the line of the log
+   * of interactions that holds the answer, with its question, and that tells one answer to the question from another.
+   */
+  answers: Readonly<Record<string, number>>;
 }
 
-/** Checks the board's cards and returns its sources and cards as they are now, when a run starts. */
+/** Checks the board's cards and returns its sources, cards and answers as they are now, when a run starts. */
 export async function readSourceVersionsAtRunStart(boardFolder: string, appDataFolder: string | undefined): Promise<SourceVersionsAtRunStart> {
   const { context } = await checkBoardCards(boardFolder, appDataFolder);
   const cardVersions = new Map(
     context.cardIds.map((cardId) => [cardId, (context.newCardSourceDigests.get(cardId) ?? context.cardSourceDigests[cardId])?.version]),
   );
-  return { sourceDigests: context.sourceDigests, cardVersions };
+  const { latestAnswers } = await scanInteractionLogFile(await resolveInteractionLogPath(boardFolder, appDataFolder), boardFolder, false);
+  const answers = Object.assign(emptyIdKeyedObject<number>(), Object.fromEntries([...latestAnswers].map(([cardId, answer]) => [cardId, answer.lineNumber])));
+  return { sourceDigests: context.sourceDigests, cardVersions, answers };
 }
 
 /**
  * Ties the cards that a run made, those for which `isMadeByRun` holds and that the run changed, to the sources as
  * they were when the run started: the version the run read. A card made from a source that changed during the run is
- * then not shown, and a card made again from a changed source is.
+ * then not shown, and a card made again from a changed source is. Each such card keeps the answers the run was given.
  */
 export async function tieRunCardsToSources(
   boardFolder: string,
@@ -4133,7 +4236,11 @@ export async function tieRunCardsToSources(
       const card = digests.cards[cardId];
       if (card === undefined || card.version === atRunStart.cardVersions.get(cardId)) continue;
       const sources = Object.entries(card.sources).map(([name, digest]) => [name, atRunStart.sourceDigests.get(name) ?? digest]);
-      digests.cards[cardId] = { version: card.version, sources: Object.assign(emptyIdKeyedObject<string | null>(), Object.fromEntries(sources)) };
+      digests.cards[cardId] = {
+        version: card.version,
+        sources: Object.assign(emptyIdKeyedObject<string | null>(), Object.fromEntries(sources)),
+        ...(Object.keys(atRunStart.answers).length === 0 ? {} : { answers: Object.assign(emptyIdKeyedObject<number>(), atRunStart.answers) }),
+      };
       isChanged = true;
     }
     if (isChanged) await writeSourceDigests(boardFolder, digests, appDataFolder);
@@ -5362,7 +5469,14 @@ function parseSourceDigests(text: string): SourceDigests | undefined {
     if (!isValidCardId(cardId) || !isJsonObject(card) || !isDigest(card.version) || !isJsonObject(card.sources)) continue;
     const sources = Object.entries(card.sources);
     if (!sources.every(([, digest]) => digest === null || isDigest(digest))) continue;
-    result.cards[cardId] = { version: card.version, sources: Object.assign(emptyIdKeyedObject<string | null>(), Object.fromEntries(sources)) };
+    const answers = isJsonObject(card.answers)
+      ? Object.entries(card.answers).filter((entry): entry is [string, number] => isValidCardId(entry[0]) && Number.isInteger(entry[1]) && (entry[1] as number) >= 1)
+      : [];
+    result.cards[cardId] = {
+      version: card.version,
+      sources: Object.assign(emptyIdKeyedObject<string | null>(), Object.fromEntries(sources)),
+      ...(answers.length === 0 ? {} : { answers: Object.assign(emptyIdKeyedObject<number>(), Object.fromEntries(answers)) }),
+    };
   }
   return result;
 }
@@ -5442,7 +5556,8 @@ async function keepCardSourceDigests(boardFolder: string, context: BoardCardCont
 /**
  * Says why a card is not shown with the sources as they are now: a source it names is not the version the card was
  * made from. A card read for the first time was made from the sources as they are now. A new version of a card keeps
- * the sources of its earlier version, and only a source it names for the first time is taken as it is now.
+ * the sources of its earlier version, and the answers its run was given, and only a source it names for the first time
+ * is taken as it is now.
  */
 function findSourceVersionProblem(context: BoardCardContext, cardId: string, version: string, record: Record<string, unknown>): string | undefined {
   let card = context.newCardSourceDigests.get(cardId) ?? context.cardSourceDigests[cardId];
@@ -5452,7 +5567,11 @@ function findSourceVersionProblem(context: BoardCardContext, cardId: string, ver
     if (unread !== undefined) return `the digest of its source "${unread}" could not be taken`;
     const keptSources = card?.sources ?? emptyIdKeyedObject<string | null>();
     const sources = names.map((name) => [name, Object.hasOwn(keptSources, name) ? keptSources[name]! : (context.sourceDigests.get(name) ?? null)]);
-    card = { version, sources: Object.assign(emptyIdKeyedObject<string | null>(), Object.fromEntries(sources)) };
+    card = {
+      version,
+      sources: Object.assign(emptyIdKeyedObject<string | null>(), Object.fromEntries(sources)),
+      ...(card?.answers === undefined ? {} : { answers: card.answers }),
+    };
     context.newCardSourceDigests.set(cardId, card);
   }
   const changed = Object.entries(card.sources).find(([name, digest]) => digest === null || context.sourceDigests.get(name) !== digest);

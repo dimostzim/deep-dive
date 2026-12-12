@@ -253,7 +253,7 @@ export interface RunReport {
 }
 
 /** Kind of targeted subagent run that works concurrently without waiting behind unrelated runs. */
-export type TargetedRunKind = "remake-card" | "web-search" | "prompt" | "source-ingest" | "interest-profile" | "findings-rebuild" | "spec" | "start-up-questions";
+export type TargetedRunKind = "remake-card" | "redo-cards" | "web-search" | "prompt" | "source-ingest" | "interest-profile" | "findings-rebuild" | "spec" | "start-up-questions";
 
 /** An active or queued targeted subagent run on a board. */
 export interface TargetedRunReport {
@@ -395,6 +395,10 @@ export interface AnswerQuestionRequest extends CardVersionRequest {
   answer: string;
 }
 
+export interface EarlierAnswerChoiceRequest {
+  choice: EarlierAnswerChoice;
+}
+
 export interface RemakeCardRequest extends AcrossBoardRequest {
   feedback: string;
 }
@@ -431,7 +435,22 @@ export interface AnsweredQuestion {
   answer: string;
   /** Undefined when the card record no longer holds the options; the user can then still type an answer. */
   question?: QuestionCardInfo;
+  /**
+   * After the user changed the answer: the computed and insight cards, on the board or under More results, that a run
+   * made when it was given the earlier answer, until the user chooses Redo these or Keep them.
+   */
+  cardsOfEarlierAnswer?: CardOfEarlierAnswer[];
 }
+
+/** A card made with an earlier answer to a question card. */
+export interface CardOfEarlierAnswer {
+  id: string;
+  /** The title the card file shows, when it has one. */
+  title?: string;
+}
+
+/** What the user chose about the cards made with the earlier answer: remake those that depend on the answer, or keep them. */
+export type EarlierAnswerChoice = "redo" | "keep";
 
 /** The user's edit of the interest profile or the findings note: new text, or going back to the version with this number. */
 /**

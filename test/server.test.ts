@@ -2766,6 +2766,113 @@ describe("server with the fake agent program", () => {
     assert.ok(!(await app.updateBoard(board.id)).cards.some((card) => card.id === "growth-question"));
   });
 
+  /** The cards a run makes after the answer "Lag phase": a computed card, an insight card resting on it and an extracted card, under new card ids. */
+  const LAG_PHASE_CARDS: FakeCard[] = [
+    ["doubling-times", "lag-doubling-times"],
+    ["doubling-matches-figure", "lag-insight"],
+    ["growth-curves", "lag-growth-curves"],
+  ].map(([fixedId, id]) => {
+    const fixed = FIXED_CARDS.find((card) => card.id === fixedId)!;
+    const record = fixed.record!.kind === "insight" ? { ...fixed.record!, restsOn: ["lag-growth-curves", "lag-doubling-times"] } : fixed.record;
+    return { id: id!, html: fixed.html.replace("</h1>", " in the lag phase</h1>"), record };
+  });
+
+  /** Answers the question card of the fixed cards, and returns the number of the answer's line in the log of interactions. */
+  async function answerGrowthQuestion(boardId: string, answer: string): Promise<number> {
+    assert.equal((await app.sendAnswer(boardId, "growth-question", { answer })).status, 200);
+    await app.waitForTargetedRunsEnd(boardId);
+    return (await app.readInteractionLog(boardId)).findLastIndex((line) => line.action === "answer-question") + 1;
+  }
+
+  /** The cards made with the earlier answer to the question card of the fixed cards, by card id, as the board lists them. */
+  async function readCardsOfEarlierAnswer(boardId: string): Promise<string[] | undefined> {
+    const item = (await app.readBoard(boardId)).promptHistory?.find((historyItem) => historyItem.answeredQuestion?.cardId === "growth-question");
+    return item?.answeredQuestion?.cardsOfEarlierAnswer?.map((card) => card.id);
+  }
+
+  function chooseAboutEarlierAnswerCards(boardId: string, choice: unknown): Promise<Response> {
+    return app.request(`/api/boards/${encodeURIComponent(boardId)}/cards/growth-question/earlier-answer-cards`, { method: "POST", body: JSON.stringify({ choice }) });
+  }
+
+  /** Creates a board with the fixed cards, answers its question card "Lag phase" and has a run make LAG_PHASE_CARDS; returns the answer's line. */
+  async function createBoardWithLagPhaseCards(name: string): Promise<{ board: BoardReport; lagPhaseLine: number }> {
+    const board = await createFixedCardsBoard(name);
+    const lagPhaseLine = await answerGrowthQuestion(board.id, "Lag phase");
+    app.agentProgram.cards = [...FIXED_CARDS, ...LAG_PHASE_CARDS];
+    await app.updateBoard(board.id);
+    return { board, lagPhaseLine };
+  }
+
+  test("a run records with each card it makes the answers it was given, which a card made before has none of", async () => {
+    const { board, lagPhaseLine } = await createBoardWithLagPhaseCards("Answers of a run");
+    const { stateId } = JSON.parse(await readFile(path.join(app.boardsFolder, board.id, "board.json"), "utf8")) as { stateId: string };
+    const digests = JSON.parse(await readFile(path.join(app.dataFolder, "board-state", stateId, "source-digests.json"), "utf8")) as {
+      cards: Record<string, { answers?: Record<string, number> }>;
+    };
+    for (const card of LAG_PHASE_CARDS) assert.deepEqual(digests.cards[card.id]?.answers, { "growth-question": lagPhaseLine }, card.id);
+    for (const card of ["doubling-times", "doubling-matches-figure", "growth-curves"]) assert.equal(digests.cards[card]?.answers, undefined, card);
+    // An answer given for the first time changes no earlier answer, so no card waits for a choice.
+    assert.equal(await readCardsOfEarlierAnswer(board.id), undefined);
+  });
+
+  test("after a changed answer the board lists the computed and insight cards made with the earlier answer, also after a restart, and Keep them closes the list for good", async () => {
+    const { board } = await createBoardWithLagPhaseCards("Keep the cards of the earlier answer");
+    await answerGrowthQuestion(board.id, "Exponential phase");
+    // The extracted card made with the earlier answer and the cards made before the first answer are not listed.
+    const listed = (await app.readBoard(board.id)).promptHistory![0]!.answeredQuestion!.cardsOfEarlierAnswer;
+    assert.deepEqual(listed, [
+      { id: "lag-doubling-times", title: "Doubling time per strain in the lag phase" },
+      { id: "lag-insight", title: "The computed doubling times agree with Figure 2b in the lag phase" },
+    ]);
+    await app.restart();
+    assert.deepEqual(await readCardsOfEarlierAnswer(board.id), ["lag-doubling-times", "lag-insight"]);
+
+    // The same answer changed again before the user chose: the list is made for the latest answer.
+    await answerGrowthQuestion(board.id, "Neither: the stationary phase");
+    assert.deepEqual(await readCardsOfEarlierAnswer(board.id), ["lag-doubling-times", "lag-insight"]);
+
+    assert.equal((await chooseAboutEarlierAnswerCards(board.id, "later")).status, 400);
+    const runs = countRuns(app.agentProgram);
+    const kept = await chooseAboutEarlierAnswerCards(board.id, "keep");
+    assert.equal(kept.status, 200);
+    assert.equal(((await kept.json()) as BoardReport).promptHistory![0]!.answeredQuestion!.cardsOfEarlierAnswer, undefined);
+    assert.equal(runs(), 0);
+    await app.restart();
+    assert.equal(await readCardsOfEarlierAnswer(board.id), undefined);
+    assert.equal((await chooseAboutEarlierAnswerCards(board.id, "keep")).status, 404);
+    assert.ok(cardIdsOf(await app.readBoard(board.id)).includes("lag-doubling-times"));
+  });
+
+  test("Redo these starts one run given the changed answer and the listed cards, which remakes those that depend on the answer in their place and leaves the others", async () => {
+    const { board } = await createBoardWithLagPhaseCards("Redo the cards of the earlier answer");
+    const exponentialLine = await answerGrowthQuestion(board.id, "Exponential phase");
+    const before = await app.readBoard(board.id);
+    const versionOf = (report: BoardReport, cardId: string) => report.cards.find((card) => card.id === cardId)?.version;
+    const remade = { ...LAG_PHASE_CARDS[0]!, html: LAG_PHASE_CARDS[0]!.html.replace("in the lag phase", "in the exponential phase") };
+    // The insight card does not depend on the answer: the run leaves it.
+    app.agentProgram.remakeCards = { "lag-doubling-times": [remade], "lag-insight": [] };
+    const requests = recordRunRequests(app.agentProgram);
+    const response = await chooseAboutEarlierAnswerCards(board.id, "redo");
+    assert.equal(response.status, 201);
+    const started = (await response.json()) as BoardReport;
+    assert.deepEqual(started.targetedRuns.map((run) => run.kind), ["redo-cards"]);
+    assert.equal(started.promptHistory![0]!.answeredQuestion!.cardsOfEarlierAnswer, undefined);
+    const after = await app.waitForTargetedRunsEnd(board.id);
+    assert.equal(requests.length, 1);
+    assert.match(requests[0]!.instruction, /The answer now is "Exponential phase"\. These cards were made with the earlier answer: "lag-doubling-times", "lag-insight"\./);
+    assert.match(await readFile(path.join(app.cardsFolder(board.id), "lag-doubling-times.html"), "utf8"), /in the exponential phase/);
+    assert.notEqual(versionOf(after, "lag-doubling-times"), versionOf(before, "lag-doubling-times"));
+    assert.equal(versionOf(after, "lag-insight"), versionOf(before, "lag-insight"));
+    assert.equal(after.endOfRunMessage, null);
+    assert.equal(await readCardsOfEarlierAnswer(board.id), undefined);
+    // The remade card was made with the changed answer.
+    const { stateId } = JSON.parse(await readFile(path.join(app.boardsFolder, board.id, "board.json"), "utf8")) as { stateId: string };
+    const digests = JSON.parse(await readFile(path.join(app.dataFolder, "board-state", stateId, "source-digests.json"), "utf8")) as {
+      cards: Record<string, { answers?: Record<string, number> }>;
+    };
+    assert.deepEqual(digests.cards["lag-doubling-times"]?.answers, { "growth-question": exponentialLine });
+  });
+
   test("a request about a version of a card that is no longer the card on the board is refused, and the same request about the card on the board is not", async () => {
     const board = await createFixedCardsBoard("Changed card");
     // Each card record changes in place, so the versions the window shows are earlier ones.

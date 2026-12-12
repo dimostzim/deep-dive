@@ -3447,6 +3447,66 @@ button svg {
   background: var(--accent-soft-hover);
 }
 
+.earlier-answer-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.earlier-answer-cards-count {
+  margin: 0;
+  color: var(--text);
+  font-size: var(--text-ui);
+  font-weight: 500;
+}
+
+.earlier-answer-cards-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.earlier-answer-card-link {
+  max-width: 100%;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--accent-text);
+  font-size: var(--text-small);
+  text-align: left;
+  text-decoration: underline;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.earlier-answer-cards-actions {
+  display: flex;
+  gap: 16px;
+}
+
+.earlier-answer-cards-action {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--accent-text);
+  font-size: var(--text-ui);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.earlier-answer-cards-action:hover:not(:disabled) {
+  text-decoration: underline;
+}
+
+.earlier-answer-cards-action:disabled {
+  color: var(--text-secondary);
+  cursor: default;
+}
+
 /* Model picker button & two-pane T3 Code-style glass popover, used beside the prompt box and on the home page. */
 .picker,
 .picker-split {

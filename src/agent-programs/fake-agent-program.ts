@@ -478,6 +478,31 @@ async function runFakeTargetedTask(options: {
     return;
   }
 
+  if (task.kind === "redo-cards") {
+    reportProgress(`Remaking the cards made with the earlier answer`);
+    if (!(await pauseUntilStopped())) return;
+    const remadeIds: string[] = [];
+    for (const targetCardId of task.targetCardIds) {
+      const htmlPath = await verifyConfinedPath(request.boardFolder, `${CARDS_FOLDER}/${targetCardId}.html`, [CARDS_FOLDER]);
+      const jsonPath = await verifyConfinedPath(request.boardFolder, `${CARDS_FOLDER}/${targetCardId}.json`, [CARDS_FOLDER]);
+      if (!isValidCardId(targetCardId) || removedCardIds.has(targetCardId) || htmlPath === undefined || jsonPath === undefined) continue;
+      // A card configured with no remade card, or with none under its own id, does not depend on the answer.
+      const candidates = Object.prototype.hasOwnProperty.call(remakeCards, targetCardId)
+        ? (remakeCards[targetCardId] ?? [])
+        : await buildFallbackRemakeCards(request.boardFolder, targetCardId, htmlPath, jsonPath, `for the answer ${task.answer}`, agentProgram, request.model);
+      const remade = candidates.find((card) => card.id === targetCardId);
+      if (remade === undefined) continue;
+      const folder = [WORK_FOLDER, "targeted-runs", task.runId, REMADE_CARD_FOLDER];
+      await writeConfinedFile(request.boardFolder, folder, `${targetCardId}.html`, remade.html);
+      if (remade.record !== undefined) {
+        await writeConfinedFile(request.boardFolder, folder, `${targetCardId}.json`, JSON.stringify({ ...remade.record, agentProgram, model: request.model }, null, 2) + "\n");
+      }
+      remadeIds.push(targetCardId);
+    }
+    await writeManifest(remadeIds);
+    return;
+  }
+
   if (task.kind === "prompt") {
     reportProgress(`Answering prompt: ${task.promptText.slice(0, 48)}`);
     if (!(await pauseUntilStopped())) return;

@@ -20,6 +20,7 @@ import {
   type AgentProgramSetupAction,
   type AgentProgramSetupReport,
   type AnswerQuestionRequest,
+  type EarlierAnswerChoiceRequest,
   type BoardReport,
   type CardAction,
   type CardActionRequest,
@@ -600,6 +601,34 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         await runs.learnStatement(boardId, await store.boardFolder(boardId), lineNumber, stopGen);
         runs.events.emit(BOARD_CHANGED, boardId);
         return sendJson(response, await readBoard(boardId));
+      });
+    }
+    // The user's choice about the cards made with the earlier answer to a question card: Redo these, which remakes them in one run, or Keep them.
+    if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "earlier-answer-cards") {
+      if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
+      const stopGen = runs.readStopGeneration(boardId);
+      const { choice } = parseEarlierAnswerChoiceRequest(await readJsonBody(request));
+      return await trackBoardOperation(boardId, async (deleteSignal) => {
+        const waiting = await store.readCardsOfEarlierAnswer(boardId, cardId);
+        if (waiting === undefined) throw new RequestError(404, `No cards made with an earlier answer to "${cardId}" wait for a choice on board "${boardId}".`);
+        if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+        if (choice === "redo") {
+          await runs.startTargetedRun(
+            boardId,
+            await store.boardFolder(boardId),
+            {
+              kind: "redo-cards",
+              targetCards: waiting.cards,
+              label: `Redo the cards made with the earlier answer to "${waiting.question}"`,
+              question: waiting.question,
+              answer: waiting.answer,
+            },
+            { expectedStopGeneration: stopGen },
+          );
+        }
+        await store.recordEarlierAnswerChoice(boardId, waiting.lineNumber);
+        runs.events.emit(BOARD_CHANGED, boardId);
+        return sendJson(response, await readBoard(boardId), choice === "redo" ? 201 : 200);
       });
     }
     if (method === "POST" && parts.length === 5 && item === "start-up-questions" && cardId === "accept-recommended") {
@@ -1463,6 +1492,12 @@ function parseAnswerQuestionRequest(body: unknown): AnswerQuestionRequest {
 }
 
 /** The version of the card the user saw, which a request about the card may name. */
+function parseEarlierAnswerChoiceRequest(body: unknown): EarlierAnswerChoiceRequest {
+  const choice = typeof body === "object" && body !== null && !Array.isArray(body) ? (body as Partial<EarlierAnswerChoiceRequest>).choice : undefined;
+  if (choice !== "redo" && choice !== "keep") throw new RequestError(400, 'The choice about the cards made with the earlier answer is "redo" or "keep".');
+  return { choice };
+}
+
 function parseCardVersion(body: unknown): string | undefined {
   if (typeof body !== "object" || body === null || Array.isArray(body)) throw new RequestError(400, "The request body must be a JSON object.");
   const cardVersion = (body as CardVersionRequest).cardVersion;
