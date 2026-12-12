@@ -10,7 +10,15 @@ import { fileURLToPath } from "node:url";
 import type { AgentModel, AgentRun, RunRequest } from "../src/agent-programs/agent-program.ts";
 import { FAKE_AGENT_PROGRAM_NAME, FakeAgentProgram, type FakeCard } from "../src/agent-programs/fake-agent-program.ts";
 import { FIXED_CARDS } from "../src/agent-programs/fake-cards.ts";
-import { BoardStore, END_OF_RUN_MESSAGE_FILE, FINDINGS_ARCHIVE_FILE, InvalidBoardRequest, readLastFinishedRun } from "../src/server/board-store.ts";
+import {
+  BoardStore,
+  END_OF_RUN_MESSAGE_FILE,
+  FINDINGS_ARCHIVE_FILE,
+  InvalidBoardRequest,
+  readLastFinishedRun,
+  STATED_LINE_PROPOSALS_FILE,
+} from "../src/server/board-store.ts";
+import { applyStatedLineProposal, findEarlierDecisions } from "../src/shared/board-memory.ts";
 import { buildStyledSvg, CARD_STYLE, WONG_PALETTE } from "../src/server/figure-style.ts";
 import { pinUvDownload } from "../src/server/python-environment.ts";
 import type { CardRecord } from "../src/shared/card-record.ts";
@@ -720,6 +728,8 @@ test("RunController.stopRuns awaits active runs before closing all provider warm
 class MemoryWritingAgentProgram extends FakeAgentProgram {
   profile: string | undefined;
   findings: string | undefined;
+  /** What its board runs and interest profile updates write as their proposals to change stated lines. */
+  proposals: unknown[] | undefined;
   targetedRunWrites: { profile?: string; findings?: string } = {};
   /** Holds its interest profile updates once they have written the interest profile, until `letGoUpdates`. */
   holdsInterestProfileUpdates = false;
@@ -735,9 +745,13 @@ class MemoryWritingAgentProgram extends FakeAgentProgram {
       if (profile !== undefined) await writeFile(path.join(request.boardFolder, "interest-profile.md"), profile);
       if (findings !== undefined) await writeFile(path.join(request.boardFolder, "findings.md"), findings);
     };
-    const writeCandidateFiles = async ({ profile, findings }: { profile?: string; findings?: string }) => {
+    const writeCandidateFiles = async ({ profile, findings, proposals }: { profile?: string; findings?: string; proposals?: unknown[] }) => {
       if (profile !== undefined) {
         await writeFile(request.memoryCandidatePaths?.["interest-profile"] ?? path.join(request.boardFolder, "interest-profile.md"), profile);
+      }
+      const profileCandidatePath = request.memoryCandidatePaths?.["interest-profile"];
+      if (proposals !== undefined && profileCandidatePath !== undefined) {
+        await writeFile(path.join(path.dirname(profileCandidatePath), STATED_LINE_PROPOSALS_FILE), JSON.stringify(proposals));
       }
       if (findings !== undefined) {
         await writeFile(request.memoryCandidatePaths?.findings ?? path.join(request.boardFolder, "findings.md"), findings);
@@ -836,7 +850,7 @@ test("the fake agent program writes the interest profile and the findings note i
   try {
     await runToEnd();
     await store.recordPrompt(boardId, "compare the strains", undefined);
-    await store.recordThumbsDown(boardId, "slow-strain", "no mouse data");
+    await store.recordThumbsDown(boardId, "slow-strain", "no mouse data", true);
     await runToEnd();
     assert.equal(
       await readBoardFile("interest-profile.md"),
@@ -844,6 +858,136 @@ test("the fake agent program writes the interest profile and the findings note i
     );
     assert.equal(await readBoardFile("findings.md"), "## Established\n- Strain C grows slowest holds. (cards: slow-strain)\n\n## Negative results\n\n## Dead ends\n");
     assert.equal(await readBoardFile(END_OF_RUN_MESSAGE_FILE), undefined);
+  } finally {
+    await cleanUp();
+  }
+});
+
+const GLUCOSE_PROFILE = "## Goal\n- Find what the sources show about the questions below.\n\n## Open questions\n- [stated] growth on glucose\n\n## Out of scope\n\n## How to show results\n";
+/** The board's first line, "growth on glucose", which stays outside the sections until a run has something to add. */
+const FIRST_PROFILE = "growth on glucose\n";
+
+test("a reason, remake feedback or search query about one card makes no stated line; the same reason applied across the board does", async () => {
+  const { store, agentProgram, boardId, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([COMPUTED_CARD]);
+  try {
+    await runToEnd();
+    assert.equal(await readBoardFile("interest-profile.md"), FIRST_PROFILE);
+    await store.recordRemakeCard(boardId, "slow-strain", "bigger labels here");
+    await store.recordWebSearch(boardId, "mouse growth models");
+    await store.recordSendToEnd(boardId, "slow-strain", "no mouse data");
+    // The run takes the reason about one card as a lasting decision.
+    agentProgram.profile = GLUCOSE_PROFILE.replace("## Out of scope\n", "## Out of scope\n- [stated] no mouse data\n");
+    await runToEnd();
+    assert.equal(await readBoardFile("interest-profile.md"), FIRST_PROFILE);
+    assert.equal(
+      (await store.readBoard(boardId, null)).rejectedRewrites?.["interest-profile"],
+      '1 stated line added, such as "no mouse data"; the user made 0 new statements.',
+    );
+
+    await store.recordThumbsDown(boardId, "slow-strain", "no mouse data", true);
+    await runToEnd();
+    assert.equal(await readBoardFile("interest-profile.md"), agentProgram.profile);
+  } finally {
+    await cleanUp();
+  }
+});
+
+test("a run proposes to replace a stated line that a later prompt contradicts; Accept applies it as the user's own edit and the old line becomes an earlier decision", async () => {
+  const { store, boardId, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([COMPUTED_CARD]);
+  try {
+    await runToEnd();
+    await store.writeMemoryFile(boardId, "interest-profile", { text: GLUCOSE_PROFILE });
+    const profile = (await readBoardFile("interest-profile.md"))!;
+    await store.recordPrompt(boardId, 'growth on galactose instead of "growth on glucose"', undefined);
+    await runToEnd();
+    // The run never changes the stated line itself.
+    assert.equal(await readBoardFile("interest-profile.md"), profile);
+    const [proposal, ...otherProposals] = (await store.readBoard(boardId, null)).statedLineProposals ?? [];
+    assert.deepEqual(otherProposals, []);
+    assert.deepEqual([proposal!.statedLine, proposal!.newText, proposal!.reason], [
+      "growth on glucose",
+      "growth on galactose",
+      'The later prompt "growth on galactose instead of "growth on glucose"" contradicts it.',
+    ]);
+
+    await store.writeMemoryFile(boardId, "interest-profile", { text: applyStatedLineProposal(profile, proposal!) });
+    const board = await store.readBoard(boardId, null);
+    assert.equal(board.interestProfile, profile.replace("growth on glucose", "growth on galactose"));
+    assert.equal(board.statedLineProposals, undefined);
+    const versions = await store.listMemoryVersions(boardId, "interest-profile");
+    assert.deepEqual(versions.at(-1)!.cause, { by: "user" });
+    assert.deepEqual(findEarlierDecisions(versions).map(({ section, text }) => ({ section, text })), [{ section: "Open questions", text: "growth on glucose" }]);
+  } finally {
+    await cleanUp();
+  }
+});
+
+test("Keep discards a proposal, which a run does not make again unless the reason is new; a proposal goes when the user edits its line; at most 3 wait", async () => {
+  const { store, agentProgram, boardId, runToEnd, cleanUp } = await startMemoryBoard([COMPUTED_CARD]);
+  const readProposals = async () => (await store.readBoard(boardId, null)).statedLineProposals ?? [];
+  try {
+    await runToEnd();
+    const retireGlucose = { statedLine: "growth on glucose", reason: "A finding answers it." };
+    agentProgram.proposals = [retireGlucose, { statedLine: "growth on galactose", reason: "It is not a line of the profile." }];
+    await runToEnd();
+    const [proposal] = await readProposals();
+    assert.deepEqual([proposal!.statedLine, proposal!.newText, proposal!.reason], ["growth on glucose", undefined, "A finding answers it."]);
+    assert.match(agentProgram.instructions.at(-1)!, /stated-line-proposals\.json/);
+    assert.match(agentProgram.instructions.at(-1)!, /Add no new \[stated\] line that contradicts a \[stated\] line: put the user's later statement into the proposal about that line/);
+    assert.doesNotMatch(agentProgram.instructions.at(-1)!, /the work follows that statement/, "with no proposal waiting, nothing to follow");
+
+    await runToEnd();
+    assert.equal((await readProposals()).length, 1, "a second proposal about the same line does not wait beside the first");
+    assert.ok(agentProgram.instructions.at(-1)!.includes(`These wait for the user; propose nothing about their lines: ${JSON.stringify(retireGlucose)}.`));
+    assert.match(agentProgram.instructions.at(-1)!, /Until the user decides, where one of them comes from a later statement of the user, the work follows that statement, not the line\./);
+
+    await store.keepStatedLineProposal(boardId, proposal!.id);
+    assert.deepEqual(await readProposals(), []);
+    await runToEnd();
+    assert.deepEqual(await readProposals(), []);
+    assert.ok(agentProgram.instructions.at(-1)!.includes(`The user kept the line against these; make none of them again unless the reason is new: ${JSON.stringify(retireGlucose)}.`));
+    agentProgram.proposals = [{ ...retireGlucose, reason: "A later prompt asks only for galactose." }];
+    await runToEnd();
+    assert.deepEqual((await readProposals()).map(({ reason }) => reason), ["A later prompt asks only for galactose."]);
+
+    // The user rewords the line: the proposal about it goes.
+    await store.writeMemoryFile(boardId, "interest-profile", { text: GLUCOSE_PROFILE.replace("growth on glucose", "growth on glucose and galactose") });
+    assert.deepEqual(await readProposals(), []);
+
+    await store.writeMemoryFile(boardId, "interest-profile", { text: "## Open questions\n- a\n- b\n- c\n- d\n" });
+    agentProgram.proposals = ["a", "b", "c", "d"].map((statedLine) => ({ statedLine, reason: "A finding answers it." }));
+    await runToEnd();
+    assert.deepEqual((await readProposals()).map(({ statedLine }) => statedLine), ["a", "b", "c"]);
+    await runToEnd();
+    assert.match(agentProgram.instructions.at(-1)!, /Propose nothing now: 3 proposals wait for the user\./);
+  } finally {
+    await cleanUp();
+  }
+});
+
+test("a new stated line that finds the profile full of stated lines waits in a proposal to retire one, and joins the profile only when the user accepts", async () => {
+  const { store, boardId, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([COMPUTED_CARD]);
+  try {
+    await runToEnd();
+    const questions = Array.from({ length: 9 }, (_, index) => `question ${index + 1}`);
+    await store.writeMemoryFile(boardId, "interest-profile", { text: `## Goal\n- Find what slows strain C.\n\n## Open questions\n${questions.map((question) => `- ${question}\n`).join("")}` });
+    const fullProfile = (await readBoardFile("interest-profile.md"))!;
+    await store.recordPrompt(boardId, "compare the strains", undefined);
+    await runToEnd();
+    assert.equal(await readBoardFile("interest-profile.md"), fullProfile);
+    const [proposal] = (await store.readBoard(boardId, null)).statedLineProposals ?? [];
+    assert.deepEqual([proposal!.statedLine, proposal!.newText, proposal!.waitingLine], ["question 1", undefined, { section: "Open questions", text: "compare the strains" }]);
+
+    // The statement is learned: the next run does not try to add it again, and it still waits in the proposal.
+    await runToEnd();
+    assert.equal(await readBoardFile("interest-profile.md"), fullProfile);
+    assert.equal((await store.readBoard(boardId, null)).statedLineProposals?.length, 1);
+
+    await store.writeMemoryFile(boardId, "interest-profile", { text: applyStatedLineProposal(fullProfile, proposal!) });
+    const accepted = (await readBoardFile("interest-profile.md"))!;
+    assert.ok(!accepted.includes("question 1\n") && accepted.includes("- [stated] question 9\n- [stated] compare the strains\n"), accepted);
+    // The user's own edit had replaced the board's first line.
+    assert.deepEqual(findEarlierDecisions(await store.listMemoryVersions(boardId, "interest-profile")).map(({ text }) => text), ["question 1", "growth on glucose"]);
   } finally {
     await cleanUp();
   }

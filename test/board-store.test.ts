@@ -31,7 +31,7 @@ for (const fileName of ["card-order.json", "interest-profile.md", "findings.md",
   });
 }
 
-test("the user's statements are counted with the question cards the user answered; answers to question cards are statements, spec lines and edits are not", async (t) => {
+test("the user's statements are counted with the question cards the user answered; a request about one card or one search, spec lines and edits are not statements", async (t) => {
   const boardFolder = await mkdtemp(path.join(tmpdir(), "deep-dive-board-store-"));
   t.after(() => rm(boardFolder, { recursive: true, force: true }));
   const lines = [
@@ -44,10 +44,15 @@ test("the user's statements are counted with the question cards the user answere
     { action: "thumbs-down", cardId: "b" },
     { action: "pin", cardId: "c" },
     { action: "answer-question", cardId: "q", question: "Lag phase or exponential phase?", answer: "Lag phase" },
+    { action: "send-to-end", cardId: "d", reason: "background only" },
+    { action: "remake-card", cardId: "e", feedback: "bigger labels here" },
+    { action: "thumbs-down", cardId: "f", reason: "never mouse data", acrossBoard: true },
+    { action: "send-to-end", cardId: "g", reason: "reviews matter less", acrossBoard: true },
+    { action: "remake-card", cardId: "h", feedback: "always show individual samples", acrossBoard: true },
   ];
   await writeFile(path.join(boardFolder, "interaction-log.jsonl"), lines.map((line) => JSON.stringify({ time: "2026-12-11T10:00:00Z", ...line }) + "\n").join(""));
-  assert.deepEqual(await readUserStatements(boardFolder, 0, lines.length), { statements: 4, answeredQuestionIds: new Set(["q"]) });
-  assert.deepEqual(await readUserStatements(boardFolder, 1, 3), { statements: 1, answeredQuestionIds: new Set() });
+  assert.deepEqual(await readUserStatements(boardFolder, 0, 11), { statements: 2, answeredQuestionIds: new Set(["q"]) });
+  assert.deepEqual(await readUserStatements(boardFolder, 11, lines.length), { statements: 3, answeredQuestionIds: new Set() });
 });
 
 for (const openingOrder of [["B", "A"], ["A", "B"]] as const) {

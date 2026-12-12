@@ -1,8 +1,19 @@
 import { FileClock, RefreshCw, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import type { BoardReport } from "../shared/api.ts";
-import { DISPUTED_MARK, MEMORY_FILE_NAMES, STATED_MARK, type MemoryFileKind } from "../shared/board-memory.ts";
-import { rebuildFindings, writeMemoryFile } from "./api.ts";
+import {
+  addStatedLine,
+  applyStatedLineProposal,
+  DISPUTED_MARK,
+  findEarlierDecisions,
+  INTEREST_PROFILE_SECTIONS,
+  MEMORY_FILE_NAMES,
+  STATED_MARK,
+  type EarlierDecision,
+  type MemoryFileKind,
+  type StatedLineProposal,
+} from "../shared/board-memory.ts";
+import { keepStatedLine, readMemoryVersions, rebuildFindings, writeMemoryFile } from "./api.ts";
 import { MemoryHistory } from "./MemoryHistory.tsx";
 
 /** The user's unsaved edit, and the text it started from. */
@@ -23,6 +34,12 @@ const TABS: { kind: MemoryFileKind; label: string; placeholder: string }[] = [
     placeholder: "Nothing yet. A run writes here what the board has established, with the cards behind each finding.",
   },
 ];
+
+/** Whether a line of the text is a stated line that a proposal is about. */
+function isProposedLine(rawLine: string, proposals: readonly StatedLineProposal[]): boolean {
+  const lowerLine = rawLine.toLowerCase();
+  return lowerLine.includes(STATED_MARK) && proposals.some((proposal) => rawLine.trimEnd().endsWith(proposal.statedLine));
+}
 
 /** Splits the text at its marks, so that they can be shown fainter than the lines they mark. */
 const MARK_PATTERN = new RegExp(`(${[STATED_MARK, DISPUTED_MARK].map((mark) => mark.replace(/[[\]]/g, "\\$&")).join("|")})`, "gi");
@@ -64,6 +81,22 @@ export function BoardMemory({
   const isRebuilding = board.targetedRuns.some((run) => run.kind === "findings-rebuild");
   const isSaveBlocked = board.run !== null || (kind === "findings" && isRebuilding);
   const isChangeReverted = board.revertedChanges?.includes(kind) ?? false;
+  const proposals = kind === "interest-profile" ? (board.statedLineProposals ?? []) : [];
+  const [earlierDecisions, setEarlierDecisions] = useState<EarlierDecision[]>([]);
+  // A one-click change of the interest profile applies to the text the server reports, so it waits for an unsaved edit.
+  const isOneClickChangeBlocked = isSaveBlocked || isSaving || edits["interest-profile"] !== undefined;
+
+  useEffect(() => {
+    if (hidden || kind !== "interest-profile") return;
+    let isCurrent = true;
+    readMemoryVersions(board.id, "interest-profile").then(
+      ({ versions }) => isCurrent && setEarlierDecisions(findEarlierDecisions(versions)),
+      (error: Error) => isCurrent && setError(error.message),
+    );
+    return () => {
+      isCurrent = false;
+    };
+  }, [hidden, kind, board.id, board.interestProfile]);
 
   useEffect(() => {
     if (hidden) return;
@@ -94,6 +127,31 @@ export function BoardMemory({
     } finally {
       isSavingRef.current = false;
       setIsSaving(false);
+    }
+  }
+
+  /** Saves the interest profile changed in one click, as the user's own edit. */
+  async function saveChangedProfile(changedText: string) {
+    if (isSavingRef.current) return;
+    isSavingRef.current = true;
+    setIsSaving(true);
+    setError(undefined);
+    try {
+      onBoardSaved(await writeMemoryFile(board.id, "interest-profile", { text: changedText }));
+    } catch (error) {
+      setError((error as Error).message);
+    } finally {
+      isSavingRef.current = false;
+      setIsSaving(false);
+    }
+  }
+
+  async function keep(proposal: StatedLineProposal) {
+    setError(undefined);
+    try {
+      onBoardSaved(await keepStatedLine(board.id, proposal.id));
+    } catch (error) {
+      setError((error as Error).message);
     }
   }
 
@@ -163,18 +221,71 @@ export function BoardMemory({
         <MemoryHistory key={kind} board={board} kind={kind} onBoardSaved={onBoardSaved} onDone={() => setIsHistoryOpen(false)} />
       ) : (
         <>
+          {proposals.length > 0 && (
+            <ul className="stated-line-proposals" aria-label="Proposed changes to stated lines">
+              {proposals.map((proposal) => (
+                <li key={proposal.id} className="stated-line-proposal">
+                  <p className="stated-line-proposal-line">{proposal.statedLine}</p>
+                  <p className="stated-line-proposal-change">
+                    {proposal.newText === undefined ? (
+                      <>
+                        <strong>Retire</strong>
+                        {proposal.waitingLine !== undefined && (
+                          <>
+                            {" "}
+                            and add to {proposal.waitingLine.section}: {proposal.waitingLine.text}
+                          </>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        <strong>Replace with</strong> {proposal.newText}
+                      </>
+                    )}
+                  </p>
+                  <p className="stated-line-proposal-reason">{proposal.reason}</p>
+                  <div className="stated-line-proposal-actions">
+                    {proposal.waitingLine !== undefined && <span className="stated-line-proposal-keep-note">Keep: the new line is not added.</span>}
+                    <button
+                      type="button"
+                      className="secondary"
+                      onClick={() => keep(proposal)}
+                      title={`Keep the line as it is${proposal.waitingLine === undefined ? "" : " and do not add the new line"}; a run does not propose this again with the same reason`}
+                    >
+                      Keep
+                    </button>
+                    <button
+                      type="button"
+                      className="primary"
+                      disabled={isOneClickChangeBlocked}
+                      onClick={() => saveChangedProfile(applyStatedLineProposal(board.interestProfile, proposal))}
+                    >
+                      Accept
+                    </button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
           <div className="board-memory-editor">
-            {/* Draws the text behind the textarea, whose own text is transparent, so that the marks can be fainter. */}
+            {/* Draws the text behind the textarea, whose own text is transparent, so that the marks can be fainter and a line with a proposal stands out. */}
             <div ref={highlightsRef} className="board-memory-highlights" aria-hidden="true">
-              {text.split(MARK_PATTERN).map((part, index) =>
-                index % 2 === 1 ? (
-                  <span key={index} className={part.toLowerCase() === STATED_MARK ? "board-memory-mark" : "board-memory-mark disputed"}>
-                    {part}
+              {text.split("\n").map((rawLine, lineIndex) => (
+                <Fragment key={lineIndex}>
+                  {lineIndex > 0 && "\n"}
+                  <span className={isProposedLine(rawLine, proposals) ? "board-memory-proposed" : undefined}>
+                    {rawLine.split(MARK_PATTERN).map((part, index) =>
+                      index % 2 === 1 ? (
+                        <span key={index} className={part.toLowerCase() === STATED_MARK ? "board-memory-mark" : "board-memory-mark disputed"}>
+                          {part}
+                        </span>
+                      ) : (
+                        part
+                      ),
+                    )}
                   </span>
-                ) : (
-                  part
-                ),
-              )}
+                </Fragment>
+              ))}
               {/* A last empty line needs a character to take up its height, as it does in the textarea. */}
               {"​"}
             </div>
@@ -194,6 +305,30 @@ export function BoardMemory({
               spellCheck={false}
             />
           </div>
+          {kind === "interest-profile" && earlierDecisions.length > 0 && (
+            <section className="earlier-decisions" aria-label="Earlier decisions">
+              <h3>Earlier decisions</h3>
+              <ul>
+                {earlierDecisions.map((decision) => (
+                  <li key={decision.text}>
+                    <span className="earlier-decision-text">{decision.text}</span>
+                    <time dateTime={decision.time}>{new Date(decision.time).toLocaleDateString()}</time>
+                    <button
+                      type="button"
+                      disabled={isOneClickChangeBlocked}
+                      onClick={() => saveChangedProfile(addStatedLine(board.interestProfile, decision.section ?? INTEREST_PROFILE_SECTIONS[1], decision.text))}
+                      title={`Put it back${decision.section === undefined ? "" : ` under ${decision.section}`} as a stated line`}
+                    >
+                      Put back
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+          {(proposals.length > 0 || earlierDecisions.length > 0) && edit !== undefined && kind === "interest-profile" && (
+            <p className="muted">Save or discard your edit to accept a proposal or put a decision back.</p>
+          )}
           {rejectedReason !== undefined && <p className="muted">The last rewrite by a run was not accepted: {rejectedReason}</p>}
           {isChangeReverted && <p className="muted">A run that may not change this file changed it; the last accepted version was written back.</p>}
           {isRewritten && (

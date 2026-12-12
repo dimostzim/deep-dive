@@ -1,12 +1,12 @@
 // Unit tests for process-tree signaling, Linux UID filtering, and non-throwing refusal kills.
 
 import assert from "node:assert/strict";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { chmod, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { killGroup, signalProcess, snapshotProcessTree } from "../src/agent-programs/agent-process.ts";
+import { killGroup, readProcessList, readProcessListWithoutBlocking, signalProcess, snapshotProcessTree } from "../src/agent-programs/agent-process.ts";
 import { ClaudeCodeConnection } from "../src/agent-programs/claude-code.ts";
 import { WarmAgentProcess } from "../src/agent-programs/warm-session.ts";
 
@@ -46,6 +46,21 @@ test("killGroup and signalProcess ignore EACCES, EPERM, and ESRCH without throwi
   } finally {
     einvalMock.mock.restore();
   }
+});
+
+test("the process list is read whole when it prints more than execFile's default limit of 1 MB, as on a busy machine", async (t) => {
+  const folder = await mkdtemp(path.join(tmpdir(), "deep-dive-ps-"));
+  const originalPath = process.env.PATH;
+  t.after(async () => {
+    process.env.PATH = originalPath;
+    await rm(folder, { recursive: true, force: true });
+  });
+  // A ps that prints 2 MiB of command lines.
+  await writeFile(path.join(folder, "ps"), "#!/bin/sh\nhead -c 2097152 /dev/zero | tr '\\0' x\n");
+  await chmod(path.join(folder, "ps"), 0o755);
+  process.env.PATH = `${folder}${path.delimiter}${originalPath}`;
+  assert.equal(readProcessList(["-ww", "-o", "command="]).length, 2097152);
+  assert.equal((await readProcessListWithoutBlocking(["-o", "pid="])).length, 2097152);
 });
 
 test("snapshotProcessTree on Linux includes uid= and skips other-UID processes and their process groups", () => {

@@ -26,6 +26,7 @@ import {
   readThumbsDownReasons,
   readUserCardIds,
   SOURCES_FOLDER,
+  STATED_LINE_PROPOSALS_FILE,
   UNREAD_SOURCES_FILE,
   verifyConfinedPath,
   WORK_FOLDER,
@@ -33,7 +34,14 @@ import {
   type FailedAnalysis,
   type UnreadSource,
 } from "../server/board-store.ts";
-import { formatMemoryFile, MAX_FINDINGS_LINES, parseMemoryFile, type MemoryLine } from "../shared/board-memory.ts";
+import {
+  formatMemoryFile,
+  MAX_FINDINGS_LINES,
+  MAX_INTEREST_PROFILE_LINES,
+  parseMemoryFile,
+  type MemoryLine,
+  type StatedLineProposal,
+} from "../shared/board-memory.ts";
 import { buildStyledSvg, CARD_STYLE, WONG_PALETTE } from "../server/figure-style.ts";
 import {
   SPEC_FILE_EXTENSION,
@@ -1150,23 +1158,59 @@ async function rewriteInterestProfile(
   }));
   const isReplacedAnswer = (line: MemoryLine) =>
     line.questionId !== undefined && lastAnswers.has(line.questionId) && !answerLines.some(({ text }) => text === line.text);
-  const lines = parsedLines.filter((line) => !isReplacedAnswer(line));
+  let lines = parsedLines.filter((line) => !isReplacedAnswer(line));
   const texts = new Set(lines.map((line) => line.text));
-  const promptLines = (await readPrompts(boardFolder, learnedLines, upToLine)).map(({ text, cardId }) =>
-    makeStatedLine("Open questions", cardId === undefined ? text : `${text} (about card ${cardId})`),
-  );
-  const thumbsDownLines = (await readThumbsDownReasons(boardFolder, learnedLines, upToLine)).map(({ reason }) => makeStatedLine("Out of scope", reason));
+  const statedTexts = new Set(lines.filter((line) => line.isStated).map((line) => line.text));
+  const proposals: Pick<StatedLineProposal, "statedLine" | "newText" | "reason" | "waitingLine">[] = [];
+  const promptLines: MemoryLine[] = [];
+  for (const { text, cardId } of await readPrompts(boardFolder, learnedLines, upToLine)) {
+    // A prompt such as `Study the lag phase instead of "Study the exponential phase."` contradicts that stated line.
+    const contradiction = /^(.+?)\s+instead of\s+"(.+)"$/.exec(text);
+    if (contradiction !== null && statedTexts.has(contradiction[2]!)) {
+      proposals.push({ statedLine: contradiction[2]!, newText: contradiction[1]!, reason: `The later prompt "${text}" contradicts it.` });
+    } else {
+      promptLines.push(makeStatedLine("Open questions", cardId === undefined ? text : `${text} (about card ${cardId})`));
+    }
+  }
+  const thumbsDownLines = (await readThumbsDownReasons(boardFolder, learnedLines, upToLine))
+    .filter(({ acrossBoard }) => acrossBoard)
+    .map(({ reason }) => makeStatedLine("Out of scope", reason));
   const newLines: MemoryLine[] = [];
   for (const line of [...promptLines, ...thumbsDownLines, ...answerLines]) {
     if (texts.has(line.text)) continue;
     texts.add(line.text);
     newLines.push(line);
   }
-  if (newLines.length === 0) return;
-  reportProgress("Rewriting the interest profile");
   const goal: MemoryLine[] = lines.some((line) => line.section === "Goal")
     ? []
     : [{ ...makeStatedLine("Goal", "Find what the sources show about the questions below."), isStated: false }];
+  // A full profile drops its inferred open questions and lines out of scope first; a new stated line that still has no
+  // room waits in a proposal to retire the oldest stated line of its section.
+  const isInCappedGroup = (line: MemoryLine) => line.section !== "How to show results";
+  const countInCappedGroup = () => [...goal, ...lines, ...newLines].filter(isInCappedGroup).length;
+  while (newLines.length > 0 && countInCappedGroup() > MAX_INTEREST_PROFILE_LINES) {
+    const inferredLine = lines.find((line) => !line.isStated && isInCappedGroup(line) && line.section !== "Goal");
+    if (inferredLine !== undefined) {
+      lines = lines.filter((line) => line !== inferredLine);
+      continue;
+    }
+    const waitingLine = newLines.pop()!;
+    const retiredLine = lines.find(
+      (line) => line.isStated && line.section === waitingLine.section && !proposals.some((proposal) => proposal.statedLine === line.text),
+    );
+    if (retiredLine !== undefined) {
+      proposals.push({
+        statedLine: retiredLine.text,
+        reason: "The profile is full, and it is the oldest stated line of its section.",
+        waitingLine: { section: waitingLine.section!, text: waitingLine.text },
+      });
+    }
+  }
+  if (targetPath !== undefined && proposals.length > 0) {
+    await writeFile(path.join(path.dirname(targetPath), STATED_LINE_PROPOSALS_FILE), JSON.stringify(proposals, null, 2) + "\n");
+  }
+  if (newLines.length === 0) return;
+  reportProgress("Rewriting the interest profile");
   await writeFile(targetPath ?? profilePath, formatMemoryFile("interest-profile", [...goal, ...lines, ...newLines]));
 }
 

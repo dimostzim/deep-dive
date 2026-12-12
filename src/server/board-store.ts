@@ -1,7 +1,7 @@
 // The board folder format. A board is one folder; everything the app knows about a board is read
 // from that folder, so a board survives a restart and can be copied without the app.
 
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { constants, createReadStream } from "node:fs";
 import { copyFile, lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -32,7 +32,17 @@ import {
   type TargetedRunReport,
 } from "../shared/api.ts";
 import { findSourcePage, isCardKind, isPdfFileName, listCardSources, parseHttpUrl, readCardRecordFields, SOURCES_FOLDER, type CardKind } from "../shared/card-record.ts";
-import { findDroppedFindings, formatMemoryLine, markUserEdit, MEMORY_FILE_KINDS, MEMORY_FILE_NAMES, parseMemoryFile, type MemoryFileKind } from "../shared/board-memory.ts";
+import {
+  findDroppedFindings,
+  formatMemoryLine,
+  markUserEdit,
+  MAX_OPEN_STATED_LINE_PROPOSALS,
+  MEMORY_FILE_KINDS,
+  MEMORY_FILE_NAMES,
+  parseMemoryFile,
+  type MemoryFileKind,
+  type StatedLineProposal,
+} from "../shared/board-memory.ts";
 import { describeUninspectedHtml, findCardProblem, inspectCardHtml, type CardContext, type CardHtmlCheck } from "./card-checker.ts";
 import {
   requireWorkerPython,
@@ -43,7 +53,7 @@ import {
   type ConfinedDirectoryEntry,
   type ConfinedReadResult,
 } from "./confined-fs.ts";
-import type { UserStatements } from "./memory-check.ts";
+import type { StatedLineProposalChange, UserStatements } from "./memory-check.ts";
 import { buildSandboxedCommand, SandboxUnavailableError } from "./python-environment.ts";
 import {
   makeStartUpQuestionCards,
@@ -282,6 +292,8 @@ interface CardInteraction {
   action: CardAction;
   cardId: string;
   reason?: string;
+  /** The user applied the reason across the board; see `AcrossBoardRequest`. */
+  acrossBoard?: true;
 }
 
 /** What the user can do to a spec in the Jobs queue that is written to the board's log of interactions. */
@@ -300,6 +312,8 @@ interface SendToEndInteraction {
   action: "send-to-end";
   cardId: string;
   reason?: string;
+  /** The user applied the reason across the board; see `AcrossBoardRequest`. */
+  acrossBoard?: true;
 }
 
 /** A line of the log of interactions recording that the user asked to remake a card with feedback. */
@@ -308,6 +322,8 @@ interface RemakeCardInteraction {
   action: "remake-card";
   cardId: string;
   feedback: string;
+  /** The user applied the feedback across the board; see `AcrossBoardRequest`. */
+  acrossBoard?: true;
 }
 
 /** A line of the log of interactions recording that the user saved an edit of the interest profile or the findings note. */
@@ -327,6 +343,8 @@ interface WebSearchInteraction {
 export interface ThumbsDownReasonRecord {
   cardId: string;
   reason: string;
+  /** The user applied the reason across the board. */
+  acrossBoard: boolean;
   /** 1-based line number in interaction-log.jsonl. */
   lineNumber: number;
   time: string;
@@ -677,9 +695,11 @@ function countLearnedLines(lastFinishedRun: BoardAtRunStart | undefined, learned
 }
 
 /**
- * Reads the user's statements in the 0-based slice `[afterLine, upToLine)` of the log: how many lines are in the
- * user's own words (a prompt, an answer to a question card, remake feedback, a web search query, or the reason of a
- * thumbs down or of a send to end), and which question cards the user answered. A request the app refused is not a statement.
+ * Reads the user's statements in the 0-based slice `[afterLine, upToLine)` of the log: how many lines can state
+ * something for the board (a prompt, an answer to a question card, or remake feedback or the reason of a thumbs down or
+ * of a send to end that the user applied across the board), and which question cards the user answered. A request
+ * about one card or one search, such as a web search query or a reason the user did not apply across the board, is not
+ * a statement, and neither is a request the app refused.
  */
 export async function readUserStatements(boardFolder: string, afterLine: number, upToLine: number, appDataFolder?: string): Promise<UserStatements> {
   const start = Math.max(0, afterLine);
@@ -703,10 +723,10 @@ function isUserStatement(interaction: unknown): boolean {
       ? interaction.text
       : interaction.action === "answer-question"
         ? interaction.answer
-        : interaction.action === "remake-card"
-          ? interaction.feedback
-          : interaction.action === "web-search"
-            ? interaction.query
+        : interaction.acrossBoard !== true
+          ? undefined
+          : interaction.action === "remake-card"
+            ? interaction.feedback
             : interaction.action === "thumbs-down" || interaction.action === "send-to-end"
               ? interaction.reason
               : undefined;
@@ -776,6 +796,77 @@ export async function clearRejectedRewrite(boardFolder: string, kind: MemoryFile
 async function writeRejectedRewriteText(boardFolder: string, kind: MemoryFileKind, text: string, appDataFolder: string | undefined): Promise<void> {
   if (appDataFolder === undefined) await writeConfinedFile(boardFolder, [], rejectedRewriteFileName(kind), text);
   else await writeAppStatePrivateOnly(boardFolder, rejectedRewriteFileName(kind), text, appDataFolder);
+}
+
+/** App-private: the runs' proposals to change stated lines of the interest profile, as StatedLineProposalRecords. */
+const STATED_LINE_PROPOSAL_RECORDS_FILE = "stated-line-proposal-records.json";
+/** Proposals the user kept the line against that are remembered, the newest. */
+const MAX_KEPT_STATED_LINE_PROPOSALS = 20;
+
+/** The runs' proposals to change stated lines: those that wait for the user, and those the user kept the line against, oldest first. */
+export interface StatedLineProposalRecords {
+  open: StatedLineProposal[];
+  kept: StatedLineProposal[];
+}
+
+export async function readStatedLineProposalRecords(boardFolder: string, appDataFolder?: string): Promise<StatedLineProposalRecords> {
+  const text = await readAppStateText(boardFolder, STATED_LINE_PROPOSAL_RECORDS_FILE, MAX_METADATA_BYTES, appDataFolder);
+  const records = text === undefined ? undefined : parseJson(text);
+  return isJsonObject(records) && Array.isArray(records.open) && Array.isArray(records.kept)
+    ? (records as unknown as StatedLineProposalRecords)
+    : { open: [], kept: [] };
+}
+
+async function writeStatedLineProposalRecords(boardFolder: string, records: StatedLineProposalRecords, appDataFolder: string | undefined): Promise<void> {
+  const text = JSON.stringify(records, null, 2) + "\n";
+  if (appDataFolder === undefined) await writeConfinedFile(boardFolder, [], STATED_LINE_PROPOSAL_RECORDS_FILE, text);
+  else await writeAppStatePrivateOnly(boardFolder, STATED_LINE_PROPOSAL_RECORDS_FILE, text, appDataFolder);
+}
+
+/** The texts of the stated lines of the interest profile `profileText`. */
+function readStatedTexts(profileText: string): Set<string> {
+  return new Set(parseMemoryFile("interest-profile", profileText).lines.filter((line) => line.isStated).map((line) => line.text));
+}
+
+/** Drops the open proposals about a line that is no longer a stated line of the interest profile `profileText`, which the user edited or removed. */
+async function pruneStatedLineProposalsInQueue(boardFolder: string, profileText: string, appDataFolder: string | undefined): Promise<StatedLineProposalRecords> {
+  const records = await readStatedLineProposalRecords(boardFolder, appDataFolder);
+  const statedTexts = readStatedTexts(profileText);
+  const open = records.open.filter((proposal) => statedTexts.has(proposal.statedLine));
+  if (open.length === records.open.length) return records;
+  const pruned = { ...records, open };
+  await writeStatedLineProposalRecords(boardFolder, pruned, appDataFolder);
+  return pruned;
+}
+
+/**
+ * Adds a run's proposals to change stated lines of the accepted interest profile to those that wait for the user,
+ * after dropping the open proposals that a change of the profile made stale. A proposal is left out when its line is
+ * no longer stated, when a proposal about the same line waits, when the user kept the line against the same proposal
+ * with the same reason, or when MAX_OPEN_STATED_LINE_PROPOSALS wait already.
+ */
+export async function recordStatedLineProposals(boardFolder: string, changes: readonly StatedLineProposalChange[], appDataFolder?: string): Promise<void> {
+  await queueBoardWork(boardFolder, appDataFolder, "interest-profile", async () => {
+    const profileText = await readAcceptedMemoryFileInQueue(boardFolder, "interest-profile", appDataFolder);
+    const { open, kept } = await pruneStatedLineProposalsInQueue(boardFolder, profileText, appDataFolder);
+    const statedTexts = readStatedTexts(profileText);
+    const isSame = (proposal: StatedLineProposal, change: StatedLineProposalChange) =>
+      proposal.statedLine === change.statedLine && proposal.newText === change.newText && proposal.reason === change.reason;
+    const added: StatedLineProposal[] = [];
+    for (const change of changes) {
+      const waiting = [...open, ...added];
+      if (!statedTexts.has(change.statedLine)) {
+        console.warn(`Board folder "${boardFolder}": "${change.statedLine}" is no longer a stated line; the run's proposal about it was left out.`);
+      } else if (waiting.length >= MAX_OPEN_STATED_LINE_PROPOSALS) {
+        console.warn(`Board folder "${boardFolder}": ${MAX_OPEN_STATED_LINE_PROPOSALS} proposals to change a stated line wait already; the run's proposal about "${change.statedLine}" was left out.`);
+      } else if (waiting.some((proposal) => proposal.statedLine === change.statedLine)) {
+        console.warn(`Board folder "${boardFolder}": a proposal about "${change.statedLine}" waits already; the run's proposal was left out.`);
+      } else if (!kept.some((proposal) => isSame(proposal, change))) {
+        added.push({ id: randomUUID(), ...change, time: new Date().toISOString() });
+      }
+    }
+    if (added.length > 0) await writeStatedLineProposalRecords(boardFolder, { open: [...open, ...added], kept }, appDataFolder);
+  });
 }
 
 /** Versions kept of each file of the board's memory; the oldest are dropped first. */
@@ -1324,6 +1415,7 @@ export async function readThumbsDownReasons(
     entries.push({
       cardId: interaction.cardId,
       reason,
+      acrossBoard: interaction.acrossBoard === true,
       lineNumber: index + 1,
       time: typeof interaction.time === "string" ? interaction.time : "",
     });
@@ -1688,6 +1780,7 @@ export class BoardStore {
     const { interestProfile, findings } = await readAcceptedMemorySnapshot(boardFolder, this.appDataFolder);
     const rejectedRewrites = await readRejectedReasons(boardFolder, this.appDataFolder);
     const revertedChanges = await readRevertedChanges(boardFolder, this.appDataFolder);
+    const statedLineProposals = (await readStatedLineProposalRecords(boardFolder, this.appDataFolder)).open;
     const endOfRunMessage = (await readConfinedTextFile(boardFolder, [END_OF_RUN_MESSAGE_FILE], MAX_METADATA_BYTES))?.trimEnd() || null;
     const agentProgramChoice = await readAgentProgramChoice(boardFolder, this.defaultAgentProgramChoice, this.appDataFolder);
     const activeTargetedRemakeCardIds = new Set(
@@ -1711,6 +1804,7 @@ export class BoardStore {
       findings,
       ...(Object.keys(rejectedRewrites).length === 0 ? {} : { rejectedRewrites }),
       ...(revertedChanges.length === 0 ? {} : { revertedChanges }),
+      ...(statedLineProposals.length === 0 ? {} : { statedLineProposals }),
       agentProgramChoice,
       run,
       targetedRuns,
@@ -1898,7 +1992,7 @@ export class BoardStore {
    * Records a thumbs-down removal on a shown card (with an optional reason), adds it to `removed-cards.json`,
    * and clears it from `demoted-cards.json` if present. The files of a removed card are kept.
    */
-  async recordThumbsDown(boardId: string, cardId: string, reason?: string): Promise<void> {
+  async recordThumbsDown(boardId: string, cardId: string, reason?: string, acrossBoard = false): Promise<void> {
     await this.boardFolder(boardId);
     const trimmedReason = reason?.trim();
     return this.recordInOrder(async () => {
@@ -1911,7 +2005,7 @@ export class BoardStore {
         time: new Date().toISOString(),
         action: "thumbs-down",
         cardId,
-        ...(trimmedReason ? { reason: trimmedReason } : {}),
+        ...(trimmedReason ? { reason: trimmedReason, ...(acrossBoard ? { acrossBoard } : {}) } : {}),
       };
       await appendInteractionAndState(boardFolder, interaction, this.appDataFolder);
       await writeRemovedCards(boardFolder, [...removedCardIds, cardId], this.appDataFolder);
@@ -1926,7 +2020,7 @@ export class BoardStore {
    * Sends a shown card to the end of the board without deleting it: unpins it if pinned, appends it to
    * the confined app-owned `demoted-cards.json`, and logs `{ action: "send-to-end", cardId, reason? }`.
    */
-  async recordSendToEnd(boardId: string, cardId: string, reason?: string): Promise<void> {
+  async recordSendToEnd(boardId: string, cardId: string, reason?: string, acrossBoard = false): Promise<void> {
     await this.boardFolder(boardId);
     const trimmedReason = reason?.trim();
     return this.recordInOrder(async () => {
@@ -1939,7 +2033,7 @@ export class BoardStore {
         time: new Date().toISOString(),
         action: "send-to-end",
         cardId,
-        ...(trimmedReason ? { reason: trimmedReason } : {}),
+        ...(trimmedReason ? { reason: trimmedReason, ...(acrossBoard ? { acrossBoard } : {}) } : {}),
       };
       await appendInteractionAndState(boardFolder, interaction, this.appDataFolder);
       const demotedCardIds = await readDemotedCards(boardFolder, this.appDataFolder);
@@ -1952,7 +2046,7 @@ export class BoardStore {
    * Records a user request to remake a shown card according to `feedback` in `interaction-log.jsonl`.
    * Returns the 1-based log line number and the card's title (if present).
    */
-  async recordRemakeCard(boardId: string, cardId: string, feedback: string): Promise<{ lineNumber: number; title?: string }> {
+  async recordRemakeCard(boardId: string, cardId: string, feedback: string, acrossBoard = false): Promise<{ lineNumber: number; title?: string }> {
     const trimmedFeedback = feedback.trim();
     if (trimmedFeedback === "") throw new InvalidBoardRequest("Remaking a card needs feedback.");
     await this.boardFolder(boardId);
@@ -1970,6 +2064,7 @@ export class BoardStore {
         action: "remake-card",
         cardId,
         feedback: trimmedFeedback,
+        ...(acrossBoard ? { acrossBoard } : {}),
       };
       const lineNumber = await appendInteractionAndState(boardFolder, interaction, this.appDataFolder);
       result = { lineNumber, ...(card.title === undefined ? {} : { title: card.title }) };
@@ -2222,7 +2317,23 @@ export class BoardStore {
         const cause: MemoryVersionCause = "goBackTo" in edit ? { by: "user", goBackTo: edit.goBackTo } : { by: "user" };
         await recordMemoryVersionInQueue(boardFolder, kind, previousText, text, cause, this.appDataFolder);
         await clearRejectedRewrite(boardFolder, kind, this.appDataFolder);
+        if (kind === "interest-profile") await pruneStatedLineProposalsInQueue(boardFolder, text, this.appDataFolder);
       });
+    });
+  }
+
+  /** Keep in the board memory drawer: the user keeps the stated line, and a run does not make the same proposal with the same reason again. */
+  async keepStatedLineProposal(boardId: string, proposalId: string): Promise<void> {
+    const boardFolder = await this.boardFolder(boardId);
+    await queueBoardWork(boardFolder, this.appDataFolder, "interest-profile", async () => {
+      const { open, kept } = await readStatedLineProposalRecords(boardFolder, this.appDataFolder);
+      const proposal = open.find((candidate) => candidate.id === proposalId);
+      if (proposal === undefined) throw new BoardNotFound(`No proposal "${proposalId}" to change a stated line waits on board "${boardId}".`);
+      await writeStatedLineProposalRecords(
+        boardFolder,
+        { open: open.filter((candidate) => candidate !== proposal), kept: [...kept, proposal].slice(-MAX_KEPT_STATED_LINE_PROPOSALS) },
+        this.appDataFolder,
+      );
     });
   }
 
@@ -3627,6 +3738,8 @@ async function registerBoardStateId(boardFolder: string, stateId: string, appDat
 }
 
 const MEMORY_STAGING_FOLDER = "memory-staging";
+/** The file in a run's folder for its rewrites where the run proposes changes to stated lines of the interest profile. */
+export const STATED_LINE_PROPOSALS_FILE = "stated-line-proposals.json";
 
 /**
  * Creates a fresh app-private folder outside `boardFolder` for one run's rewrites of the board's memory, the only folder

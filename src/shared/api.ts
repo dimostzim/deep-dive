@@ -1,7 +1,7 @@
 // What the server and the window send each other.
 
 import type { AgentModel, ModelChoice } from "../agent-programs/agent-program.ts";
-import type { MemoryFileKind } from "./board-memory.ts";
+import type { MemoryFileKind, StatedLineProposal } from "./board-memory.ts";
 import type { QuestionOption } from "./card-record.ts";
 
 export type Theme = "dark" | "light";
@@ -316,11 +316,19 @@ export interface CardActionRequest {
   action: CardAction;
 }
 
-export interface ThumbsDownRequest {
+/**
+ * "Apply across the board" in the feedback box of a card: the reason or feedback states something for the whole board,
+ * which the interest profile keeps as a stated line. Without it, it is about that card only.
+ */
+export interface AcrossBoardRequest {
+  acrossBoard?: boolean;
+}
+
+export interface ThumbsDownRequest extends AcrossBoardRequest {
   reason?: string;
 }
 
-export interface SendToEndRequest {
+export interface SendToEndRequest extends AcrossBoardRequest {
   reason?: string;
 }
 
@@ -329,7 +337,7 @@ export interface AnswerQuestionRequest {
   answer: string;
 }
 
-export interface RemakeCardRequest {
+export interface RemakeCardRequest extends AcrossBoardRequest {
   feedback: string;
 }
 
@@ -462,6 +470,8 @@ export interface BoardReport {
   rejectedRewrites?: Partial<Record<MemoryFileKind, string>>;
   /** The files of the board's memory that a run which may not change them changed, and that were written back to their last accepted version, until the next version is accepted. */
   revertedChanges?: MemoryFileKind[];
+  /** The runs' proposals to change stated lines of the interest profile that wait for the user, oldest first; absent when none waits. */
+  statedLineProposals?: StatedLineProposal[];
   /** What the next run uses; a change during a run counts from the next run. */
   agentProgramChoice: AgentProgramChoice;
   /** The run that is going on the board, or null when none is. */

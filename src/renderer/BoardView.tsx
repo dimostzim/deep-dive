@@ -238,11 +238,11 @@ export function BoardView({
   }, []);
 
   const handleRemoveCard = useCallback(
-    (cardId: string, reason?: string) =>
+    (cardId: string, reason: string | undefined, acrossBoard: boolean) =>
       dispatchOptimisticCardAction(
         cardId,
         "thumbs-down",
-        () => thumbsDownCard(boardId, cardId, reason === undefined ? {} : { reason }),
+        () => thumbsDownCard(boardId, cardId, reason === undefined ? {} : { reason, acrossBoard }),
         `Removing card "${cardId}"`,
         { applyOptimistic: false, reportBoardError: false },
       ),
@@ -250,11 +250,11 @@ export function BoardView({
   );
 
   const handleSendCardToEnd = useCallback(
-    (cardId: string, reason?: string) =>
+    (cardId: string, reason: string | undefined, acrossBoard: boolean) =>
       dispatchOptimisticCardAction(
         cardId,
         "send-to-end",
-        () => sendCardToEnd(boardId, cardId, reason === undefined ? {} : { reason }),
+        () => sendCardToEnd(boardId, cardId, reason === undefined ? {} : { reason, acrossBoard }),
         `Sending card "${cardId}" to the end`,
         { reportBoardError: false },
       ),
@@ -262,11 +262,11 @@ export function BoardView({
   );
 
   const handleRemakeCard = useCallback(
-    (cardId: string, feedback: string) =>
+    (cardId: string, feedback: string, acrossBoard: boolean) =>
       dispatchOptimisticCardAction(
         cardId,
         "remake-card",
-        () => remakeCard(boardId, cardId, { feedback }),
+        () => remakeCard(boardId, cardId, { feedback, acrossBoard }),
         `Remaking card "${cardId}"`,
         { reportBoardError: false },
       ),

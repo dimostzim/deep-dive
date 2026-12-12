@@ -2,6 +2,7 @@
 
 import { execFile, execFileSync, type ChildProcess } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
+import { promisify } from "node:util";
 import { AgentProgramUnavailable } from "./agent-program.ts";
 
 export interface CommandOutput {
@@ -25,6 +26,8 @@ export type LineParser = (line: string) => OutputEvent[];
 export const STDERR_TAIL_BYTES = 4000;
 /** Codex's model catalog is about 0.8 MB, close to execFile's default limit of 1 MB. */
 const SHORT_COMMAND_MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
+/** Far more than the whole process list prints, even with full command lines; execFile's default limit is 1 MB, which a busy machine passes. */
+const PROCESS_LIST_MAX_BYTES = 256 * 1024 * 1024;
 /** How long the output pipes may stay open after the process has exited, held by a process it left behind. */
 export const PIPE_CLOSE_GRACE_MS = 1000;
 /** How long a stop waits for the run to end after every process of it was killed. */
@@ -301,6 +304,16 @@ export function listDescendantSnapshot(name: string, pid: number): ProcessTreeSn
   }
 }
 
+/** Reads the whole process list: `ps -A` with `psOptions`, such as `["-o", "pid=,ppid="]`. */
+export function readProcessList(psOptions: readonly string[]): string {
+  return execFileSync("ps", ["-A", ...psOptions], { encoding: "utf8", maxBuffer: PROCESS_LIST_MAX_BYTES });
+}
+
+/** readProcessList without blocking the event loop while `ps` runs. */
+export async function readProcessListWithoutBlocking(psOptions: readonly string[]): Promise<string> {
+  return (await promisify(execFile)("ps", ["-A", ...psOptions], { encoding: "utf8", maxBuffer: PROCESS_LIST_MAX_BYTES })).stdout;
+}
+
 /** The `ps -A -o` columns that snapshotProcessTree reads on `platform`, for a caller that reads the process list itself. */
 export function choosePsFormat(platform: NodeJS.Platform): string {
   return platform === "linux" ? "pid=,ppid=,pgid=,sid=,uid=" : "pid=,ppid=,pgid=,uid=";
@@ -325,7 +338,7 @@ export function snapshotProcessTree(
   const platform = options.platform ?? process.platform;
   const ownPid = options.ownPid ?? process.pid;
   const ownUid = options.ownUid ?? (typeof process.getuid === "function" ? process.getuid() : undefined);
-  const readPsOutput = options.readPsOutput ?? ((format: string) => execFileSync("ps", ["-A", "-o", format], { encoding: "utf8" }));
+  const readPsOutput = options.readPsOutput ?? ((format: string) => readProcessList(["-o", format]));
   const isLinux = platform === "linux";
 
   const children = new Map<number, number[]>();

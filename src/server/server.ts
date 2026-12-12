@@ -11,6 +11,7 @@ import {
   AGENT_PROGRAM_SETUP_ACTIONS,
   CARD_ACTIONS,
   CARD_WIDTHS,
+  type AcrossBoardRequest,
   type AddSourcesRequest,
   type AddSuggestedPaperRequest,
   type AddSuggestedPaperResponse,
@@ -545,8 +546,8 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       return sendJson(response, await readBoard(boardId));
     }
     if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "thumbs-down") {
-      const { reason } = parseOptionalReasonRequest(await readOptionalJsonBody(request));
-      await store.recordThumbsDown(boardId, cardId, reason);
+      const { reason, acrossBoard } = parseOptionalReasonRequest(await readOptionalJsonBody(request));
+      await store.recordThumbsDown(boardId, cardId, reason, acrossBoard);
       await runs.stopTargetedRunsForCard(boardId, cardId);
       runs.events.emit(BOARD_CHANGED, boardId);
       return sendJson(response, await readBoard(boardId));
@@ -576,15 +577,15 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       });
     }
     if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "send-to-end") {
-      const { reason } = parseOptionalReasonRequest(await readOptionalJsonBody(request));
-      await store.recordSendToEnd(boardId, cardId, reason);
+      const { reason, acrossBoard } = parseOptionalReasonRequest(await readOptionalJsonBody(request));
+      await store.recordSendToEnd(boardId, cardId, reason, acrossBoard);
       runs.events.emit(BOARD_CHANGED, boardId);
       return sendJson(response, await readBoard(boardId));
     }
     if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "remake") {
       if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
       const stopGen = runs.readStopGeneration(boardId);
-      const { feedback } = parseRemakeCardRequest(await readJsonBody(request));
+      const { feedback, acrossBoard } = parseRemakeCardRequest(await readJsonBody(request));
       const trimmedFeedback = feedback.trim();
       if (trimmedFeedback === "") throw new InvalidBoardRequest("Remaking a card needs feedback.");
       return await trackBoardOperation(boardId, async (deleteSignal) => {
@@ -597,7 +598,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         }
         startingRemakes.add(remakeKey);
         try {
-          const { lineNumber, title } = await store.recordRemakeCard(boardId, cardId, trimmedFeedback);
+          const { lineNumber, title } = await store.recordRemakeCard(boardId, cardId, trimmedFeedback, acrossBoard);
           if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
           if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
           await runs.startTargetedRun(
@@ -1020,6 +1021,12 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         return sendJson(response, await readBoard(boardId));
       });
     }
+    // Keep in the board memory drawer: the user keeps the stated line that a run proposed to change.
+    if (parts.length === 6 && item === "stated-line-proposals" && cardId !== undefined && cardItem === "keep" && method === "POST") {
+      await store.keepStatedLineProposal(boardId, cardId);
+      runs.events.emit(BOARD_CHANGED, boardId);
+      return sendJson(response, await readBoard(boardId));
+    }
     // "Rebuild from cards" in the findings tab: a run that only rebuilds the findings note from the cards.
     if (parts.length === 5 && item === "findings" && cardId === "rebuild" && method === "POST") {
       if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
@@ -1373,7 +1380,13 @@ function parseOptionalReasonRequest(body: unknown): ThumbsDownRequest {
   if (reason !== undefined && typeof reason !== "string") {
     throw new RequestError(400, "The reason must be text.");
   }
-  return reason === undefined ? {} : { reason };
+  return { ...(reason === undefined ? {} : { reason }), acrossBoard: parseAcrossBoard(body) };
+}
+
+function parseAcrossBoard(body: object): boolean {
+  const acrossBoard = (body as AcrossBoardRequest).acrossBoard;
+  if (acrossBoard !== undefined && typeof acrossBoard !== "boolean") throw new RequestError(400, '"acrossBoard" must be true or false.');
+  return acrossBoard === true;
 }
 
 function parseAnswerQuestionRequest(body: unknown): AnswerQuestionRequest {
@@ -1388,7 +1401,7 @@ function parseRemakeCardRequest(body: unknown): RemakeCardRequest {
   }
   const feedback = (body as Partial<RemakeCardRequest>).feedback;
   if (typeof feedback !== "string") throw new RequestError(400, "Remaking a card needs feedback.");
-  return { feedback };
+  return { feedback, acrossBoard: parseAcrossBoard(body) };
 }
 
 const MAX_WEB_SEARCH_QUERY_CHARS = 500;

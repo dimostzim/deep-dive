@@ -6,11 +6,11 @@
 // and checks that every process started from the run's folder ends. It uses the subscription of the signed-in user. The run's
 // folder is kept, so that the run folder and the run log can be looked at afterwards.
 
-import { execFileSync } from "node:child_process";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import type { AgentProgram, ModelChoice } from "../src/agent-programs/agent-program.ts";
+import { readProcessList } from "../src/agent-programs/agent-process.ts";
 import { ANTIGRAVITY_DEFAULT_CHOICE, AntigravityConnection } from "../src/agent-programs/antigravity.ts";
 import { CLAUDE_CODE_DEFAULT_CHOICE, ClaudeCodeConnection } from "../src/agent-programs/claude-code.ts";
 import { CODEX_DEFAULT_CHOICE, CodexConnection } from "../src/agent-programs/codex.ts";
@@ -109,7 +109,7 @@ async function request(server: RunningServer, urlPath: string, init: RequestInit
 /** The ids and command lines of this user's processes whose command line names `fragment`. */
 function listProcessesNaming(fragment: string): { pid: number; args: string }[] {
   const ownUid = process.getuid?.();
-  return execFileSync("ps", ["-A", "-ww", "-o", "pid=,uid=,args="], { encoding: "utf8" })
+  return readProcessList(["-ww", "-o", "pid=,uid=,args="])
     .split("\n")
     .map((row) => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(row))
     .filter((match) => match !== null && Number(match[2]) === ownUid && match[3]!.includes(fragment))

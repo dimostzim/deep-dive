@@ -43,12 +43,14 @@ import {
   readRejectedReasons,
   readRejectedRewrite,
   recordRejectedRewrite,
+  recordStatedLineProposals,
   readLastFinishedRun,
   readMemoryFile,
   readAgentProgramChoice,
   readConfinedFileResult,
   readConfinedTextFile,
   readShownCardRecords,
+  readStatedLineProposalRecords,
   readTargetedOutcomes,
   readUnreadSources,
   readUserStatements,
@@ -59,6 +61,7 @@ import {
   removeMemoryCandidateFolder,
   removeUnreadSources,
   RUN_LOGS_FOLDER,
+  STATED_LINE_PROPOSALS_FILE,
   statConfinedPath,
   type BoardAtRunStart,
   type BoardStore,
@@ -74,7 +77,7 @@ import {
 } from "./board-store.ts";
 import { MAX_FINDINGS_LINES, MEMORY_FILE_KINDS, MEMORY_FILE_NAMES, parseMemoryFile, type MemoryFileKind } from "../shared/board-memory.ts";
 import { JobStore, readReportedSpecRunEnd, SPEC_FILE_EXTENSION, SPEC_RUN_LOGS_FOLDER, specIdPrefix, type SpecRunEnding } from "./job-store.ts";
-import { MemoryRewriteRejected, validateMemoryRewrite, validateOpenQuestionsKept } from "./memory-check.ts";
+import { MemoryRewriteRejected, parseStatedLineProposal, validateMemoryRewrite, validateOpenQuestionsKept, type StatedLineProposalChange } from "./memory-check.ts";
 import { checkPdfToolsInstalled } from "./pdf-tools.ts";
 import {
   BoardPythonManager,
@@ -739,6 +742,7 @@ export class RunController {
             }
             for (const [index, snapshot] of snapshots.entries()) {
               rejectedRewrites[snapshot.kind] = await settleMemoryRewrite(boardFolder, snapshot, { runKind: "board", choice }, checks[index]!, this.store.appDataFolder);
+              if (snapshot.kind === "interest-profile") await receiveStatedLineProposals(boardFolder, snapshot, this.store.appDataFolder);
             }
           } else if (!this.deletingBoards.has(boardId)) {
             const ownKinds = (boardRun.memoryAtStart ?? []).map((snapshot) => snapshot.kind);
@@ -1190,6 +1194,9 @@ export class RunController {
             !isSuccessfulCompletion || memoryAtStart === undefined || choice === null || (spec.kind !== "interest-profile" && spec.kind !== "findings-rebuild")
               ? undefined
               : await acceptMemoryRewrite(boardFolder, memoryAtStart, { runKind: spec.kind, choice }, this.store.appDataFolder);
+          if (isSuccessfulCompletion && choice !== null && spec.kind === "interest-profile" && memoryAtStart !== undefined) {
+            await receiveStatedLineProposals(boardFolder, memoryAtStart, this.store.appDataFolder);
+          }
           if (!isSuccessfulCompletion && memoryAtStart !== undefined && !this.deletingBoards.has(boardId)) {
             const kind = memoryAtStart.kind;
             await this.store.restoreAcceptedMemoryFiles(boardFolder, () => [kind], { recordNotice: false });
@@ -2160,6 +2167,7 @@ export class RunController {
       boardRun.startUpAnswers?.file,
       boardRun.specRunsWithoutCards,
       targetedOutcomes.refusedLines,
+      await readStatedLineProposalRecords(boardFolder, this.store.appDataFolder),
     );
     const { packageCacheFolder, pythonsFolder } = this;
     return agentProgram.startRun(
@@ -2240,6 +2248,7 @@ export class RunController {
         (await readRejectedRewrite(boardFolder, "interest-profile", this.store.appDataFolder))?.reason,
         entry.memoryAtStart?.candidatePath,
         (await readTargetedOutcomes(boardFolder, this.store.appDataFolder)).refusedLines,
+        await readStatedLineProposalRecords(boardFolder, this.store.appDataFolder),
       );
     } else if (entry.spec.kind === "findings-rebuild") {
       instruction = createFindingsRebuildInstruction(
@@ -2520,6 +2529,44 @@ async function acceptMemoryRewrite(
   appDataFolder: string | undefined,
 ): Promise<RejectedRewrite | undefined> {
   return settleMemoryRewrite(boardFolder, snapshot, writer, await checkMemoryRewrite(boardFolder, snapshot, appDataFolder), appDataFolder);
+}
+
+/**
+ * Reads the proposals to change stated lines that a run which rewrote the interest profile wrote next to its rewrite,
+ * and records those that pass the check; see `recordStatedLineProposals`, which also drops the open proposals that
+ * the run's rewrite made stale. A proposal that breaks a rule is left out.
+ */
+async function receiveStatedLineProposals(boardFolder: string, snapshot: MemorySnapshot, appDataFolder: string | undefined): Promise<void> {
+  const file = await readConfinedFileResult(snapshot.candidateFolder, [STATED_LINE_PROPOSALS_FILE], MAX_MEMORY_CANDIDATE_BYTES);
+  const changes: StatedLineProposalChange[] = [];
+  if (file.status === "ok") {
+    const proposals = parseProposalsText(file.data.toString("utf8"));
+    if (proposals === undefined) console.warn(`Board folder "${boardFolder}": the run's ${STATED_LINE_PROPOSALS_FILE} is not a JSON list; its proposals were left out.`);
+    const profileText = await readAcceptedMemoryFile(boardFolder, "interest-profile", appDataFolder);
+    const userStatements = await readUserStatements(boardFolder, snapshot.afterLine, snapshot.upToLine, appDataFolder);
+    for (const proposal of proposals ?? []) {
+      try {
+        changes.push(parseStatedLineProposal(proposal, profileText, userStatements));
+      } catch (error) {
+        if (!(error instanceof MemoryRewriteRejected)) throw error;
+        console.warn(`Board folder "${boardFolder}": a run's proposal to change a stated line was left out: ${error.message}`);
+      }
+    }
+  } else if (file.status !== "missing") {
+    console.warn(`Board folder "${boardFolder}": the run's ${STATED_LINE_PROPOSALS_FILE} is not a single regular file of at most ${MAX_MEMORY_CANDIDATE_BYTES / (1024 * 1024)} MiB.`);
+  }
+  await recordStatedLineProposals(boardFolder, changes, appDataFolder);
+}
+
+/** The proposals of a run as a list; undefined when the text is not a JSON list. */
+function parseProposalsText(text: string): unknown[] | undefined {
+  try {
+    const proposals: unknown = JSON.parse(text);
+    return Array.isArray(proposals) ? proposals : undefined;
+  } catch (error) {
+    if (error instanceof SyntaxError) return undefined;
+    throw error;
+  }
 }
 
 /** Whether a file of the board's memory learns again from the lines of a rewrite that was not accepted, rather than moving on. */

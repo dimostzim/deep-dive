@@ -2854,6 +2854,7 @@ button svg {
 }
 
 .profile-button {
+  position: relative;
   display: grid;
   flex: none;
   place-items: center;
@@ -2866,6 +2867,26 @@ button svg {
   border-radius: var(--radius-xl);
   color: var(--muted);
   box-shadow: var(--shadow-composer);
+}
+
+/* The proposals to change stated lines that wait for the user, in the style of the other counts. */
+.profile-button-count {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #ffffff;
+  font-size: var(--text-small);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
 }
 
 .profile-button:hover {
@@ -3995,6 +4016,130 @@ button svg {
   opacity: 0.75;
 }
 
+/* A stated line that a proposal is about. */
+.board-memory-proposed {
+  background: var(--accent-soft);
+  border-radius: 3px;
+}
+
+.stated-line-proposals {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 40vh;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.stated-line-proposal {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 9px 11px;
+  background: var(--surface-subtle);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius-md);
+}
+
+.board-memory .stated-line-proposal-line {
+  color: var(--text-secondary);
+  font-size: var(--text-ui);
+  text-decoration: line-through;
+  text-decoration-color: var(--muted);
+}
+
+.board-memory .stated-line-proposal-change {
+  color: var(--text);
+  font-size: var(--text-ui);
+}
+
+.board-memory .stated-line-proposal-reason {
+  color: var(--muted);
+}
+
+.stated-line-proposal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.stated-line-proposal-keep-note {
+  margin-right: auto;
+  align-self: center;
+  color: var(--muted);
+  font-size: var(--text-ui);
+}
+
+.stated-line-proposal-actions button {
+  height: 28px;
+  padding: 0 11px;
+  border-radius: var(--radius-sm);
+}
+
+.earlier-decisions {
+  flex: none;
+  max-height: 9.5em;
+  overflow-y: auto;
+}
+
+.earlier-decisions h3 {
+  margin: 0 0 4px;
+  color: var(--text-secondary);
+  font-size: var(--text-small);
+  font-weight: 600;
+}
+
+.earlier-decisions ul {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.earlier-decisions li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: var(--text-small);
+  line-height: 1.45;
+}
+
+.earlier-decision-text {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-secondary);
+}
+
+.earlier-decisions time {
+  flex: none;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.earlier-decisions button {
+  flex: none;
+  padding: 1px 6px;
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-sm);
+  color: var(--accent-text);
+  font-size: var(--text-small);
+}
+
+.earlier-decisions button:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.earlier-decisions button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
 .board-memory-mark.disputed {
   color: var(--warning-text);
   opacity: 1;
@@ -4290,6 +4435,29 @@ button svg {
   align-items: center;
   justify-content: flex-end;
   gap: 6px;
+}
+
+.thumbs-down-across-board {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: auto;
+  color: var(--text-secondary);
+  font-size: var(--text-small);
+  cursor: pointer;
+}
+
+.thumbs-down-across-board input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.thumbs-down-across-board:has(input:disabled) {
+  opacity: 0.55;
+  cursor: default;
 }
 
 .thumbs-down-cancel {

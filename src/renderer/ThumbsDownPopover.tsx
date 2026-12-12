@@ -7,10 +7,11 @@ export type ThumbsDownMode = "remove" | "send-to-end" | "remake";
 export interface ThumbsDownPopoverProps {
   cardId: string;
   anchor: HTMLButtonElement;
-  onRemove: (cardId: string, reason?: string) => Promise<void>;
-  onSendToEnd: (cardId: string, reason?: string) => Promise<void>;
+  /** `acrossBoard` is "Apply across the board": the reason states something for the whole board, not only this card. */
+  onRemove: (cardId: string, reason: string | undefined, acrossBoard: boolean) => Promise<void>;
+  onSendToEnd: (cardId: string, reason: string | undefined, acrossBoard: boolean) => Promise<void>;
   /** Left out for a panel the user added, which is never remade: the popover then offers no Remake. */
-  onRemake?: (cardId: string, feedback: string) => Promise<void>;
+  onRemake?: (cardId: string, feedback: string, acrossBoard: boolean) => Promise<void>;
   onClose: (returnFocus: boolean) => void;
 }
 
@@ -80,6 +81,7 @@ export function ThumbsDownPopover({ cardId, anchor, onRemove, onSendToEnd, onRem
     "send-to-end": "",
     remake: "",
   });
+  const [isAcrossBoard, setIsAcrossBoard] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string>();
   const [position, setPosition] = useState<{ top: number; left: number }>({ top: VIEWPORT_MARGIN, left: VIEWPORT_MARGIN });
@@ -240,18 +242,20 @@ export function ThumbsDownPopover({ cardId, anchor, onRemove, onSendToEnd, onRem
     isSubmittingRef.current = true;
     setIsSubmitting(true);
     setSubmitError(undefined);
+    // Only a reason or feedback can apply across the board.
+    const acrossBoard = isAcrossBoard && trimmed !== "";
     try {
       if (mode === "remove") {
-        await onRemove(cardId, trimmed === "" ? undefined : trimmed);
+        await onRemove(cardId, trimmed === "" ? undefined : trimmed, acrossBoard);
         if (isMountedRef.current) onClose(false);
         return;
       }
       if (mode === "send-to-end") {
-        await onSendToEnd(cardId, trimmed === "" ? undefined : trimmed);
+        await onSendToEnd(cardId, trimmed === "" ? undefined : trimmed, acrossBoard);
         if (isMountedRef.current) onClose(true);
         return;
       }
-      await onRemake!(cardId, trimmed);
+      await onRemake!(cardId, trimmed, acrossBoard);
       if (isMountedRef.current) onClose(true);
     } catch (error) {
       if (!isMountedRef.current) return;
@@ -377,6 +381,18 @@ export function ThumbsDownPopover({ cardId, anchor, onRemove, onSendToEnd, onRem
           )}
 
           <div className="thumbs-down-footer">
+            <label
+              className="thumbs-down-across-board"
+              title="Keep this as a lasting decision for the whole board, in the interest profile, not only for this card"
+            >
+              <input
+                type="checkbox"
+                checked={isAcrossBoard && activeText.trim() !== ""}
+                disabled={isSubmitting || activeText.trim() === ""}
+                onChange={(event) => setIsAcrossBoard(event.target.checked)}
+              />
+              Apply across the board
+            </label>
             <button type="button" className="thumbs-down-cancel" disabled={isSubmitting} onClick={() => onClose(true)}>
               Cancel
             </button>

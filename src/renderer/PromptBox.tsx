@@ -113,6 +113,8 @@ export function PromptBox({
     [onFocusCard, closeHistory],
   );
 
+  const proposalCount = board.statedLineProposals?.length ?? 0;
+
   return (
     <div className="prompt-dock">
       {/* Kept in the page while closed, so that an unsaved edit survives closing it. */}
@@ -158,11 +160,16 @@ export function PromptBox({
             if (next) setIsHistoryOpen(false);
             setIsProfileOpen(next);
           }}
-          aria-label="Interest profile and findings"
+          aria-label={proposalCount === 0 ? "Interest profile and findings" : `Interest profile and findings: ${describeProposalCount(proposalCount)}`}
           aria-pressed={isProfileOpen}
-          title="Interest profile and findings"
+          title={proposalCount === 0 ? "Interest profile and findings" : `Interest profile and findings: ${describeProposalCount(proposalCount)}`}
         >
           <FileText size={15} strokeWidth={1.75} aria-hidden="true" />
+          {proposalCount > 0 && (
+            <span className="profile-button-count" aria-hidden="true">
+              {proposalCount}
+            </span>
+          )}
         </button>
       </div>
       {isHistoryOpen && hasHistory && (
@@ -178,6 +185,11 @@ export function PromptBox({
       )}
     </div>
   );
+}
+
+/** The proposals to change stated lines that wait, in words, as "1 proposed change waits". */
+function describeProposalCount(count: number): string {
+  return count === 1 ? "1 proposed change waits" : `${count} proposed changes wait`;
 }
 
 function PromptHistoryPopover({

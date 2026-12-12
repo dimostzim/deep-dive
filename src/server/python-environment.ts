@@ -6,7 +6,7 @@
 // and keep the packages that uv downloads in the package cache folder, shared by all boards. The Python
 // itself comes from a folder of the app that no run can write, into which the app installs it with uv.
 
-import { execFile, execFileSync, spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { constants, existsSync, realpathSync, statSync } from "node:fs";
 import { access, chmod, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, stat, writeFile, type FileHandle } from "node:fs/promises";
@@ -17,6 +17,7 @@ import {
   choosePsFormat,
   killGroup,
   killSnapshot,
+  readProcessListWithoutBlocking,
   snapshotProcessTree,
   sweepAndKillProcessTree,
   terminateChildTree,
@@ -1135,7 +1136,7 @@ export class BackgroundScriptSupervisor {
     if (![...this.runs.values()].some((run) => run.processes.size > 0)) return;
     let psOutput: string;
     try {
-      ({ stdout: psOutput } = await promisify(execFile)("ps", ["-A", "-o", choosePsFormat(process.platform)], { encoding: "utf8" }));
+      psOutput = await readProcessListWithoutBlocking(["-o", choosePsFormat(process.platform)]);
     } catch (error) {
       // Such as at the user's limit of processes; the processes seen before stay each run's.
       console.error("The processes of the background scripts could not be listed:", error);

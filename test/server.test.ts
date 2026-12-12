@@ -3,7 +3,7 @@
 // has its own boards folder and server.
 
 import assert from "node:assert/strict";
-import { execFile, execFileSync, spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import fsPromises, { appendFile, chmod, copyFile, link, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
@@ -16,6 +16,7 @@ import { afterEach, beforeEach, describe, mock, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { AgentProgramUnavailable, type AgentModel, type AgentProgram, type RunRequest } from "../src/agent-programs/agent-program.ts";
+import { readProcessList } from "../src/agent-programs/agent-process.ts";
 import { ANTIGRAVITY_DEFAULT_CHOICE, AntigravityConnection } from "../src/agent-programs/antigravity.ts";
 import { CLAUDE_CODE_DEFAULT_CHOICE, ClaudeCodeConnection } from "../src/agent-programs/claude-code.ts";
 import { CODEX_DEFAULT_CHOICE, CodexConnection } from "../src/agent-programs/codex.ts";
@@ -1566,6 +1567,25 @@ describe("server with the fake agent program", () => {
     assert.equal((await app.sendPrompt("missing", "why?")).status, 404);
     assert.deepEqual(withoutRevision(await app.readBoard(board.id)), withoutRevision(board));
     assert.deepEqual(await app.readInteractionLog(board.id), []);
+  });
+
+  test("a reason applied across the board is written to the log with the option, which needs a reason; Keep of a proposal that does not wait is refused", async () => {
+    const board = await app.createBoardAndRun("Across the board");
+    assert.equal((await app.sendCardToEnd(board.id, "figure", { reason: "reviews matter less", acrossBoard: true })).status, 200);
+    assert.equal((await app.sendCardToEnd(board.id, "wide-table", { acrossBoard: true })).status, 200);
+    assert.equal((await app.sendThumbsDown(board.id, "plain", { reason: "duplicate" })).status, 200);
+    assert.equal((await app.sendCardToEnd(board.id, "figure", { reason: "low priority", acrossBoard: "yes" })).status, 400);
+    const log = (await app.readInteractionLog(board.id)) as { action: string; reason?: string; acrossBoard?: boolean }[];
+    assert.deepEqual(
+      log.map(({ action, reason, acrossBoard }) => [action, reason, acrossBoard]),
+      [
+        ["send-to-end", "reviews matter less", true],
+        ["send-to-end", undefined, undefined],
+        ["thumbs-down", "duplicate", undefined],
+      ],
+    );
+    const keep = await app.request(`/api/boards/${encodeURIComponent(board.id)}/stated-line-proposals/no-such-proposal/keep`, { method: "POST" });
+    assert.equal(keep.status, 404);
   });
 
   test("edits of the interest profile sent together are all saved, one after another", async () => {
@@ -3408,7 +3428,7 @@ describe("server with two agent programs to choose from", () => {
         .replace(/^(Lines \d|Every line of the log).*$/m, "")
         .replaceAll(/run-logs\/[^ ]+\.jsonl/g, "")
         .replaceAll(/j-[0-9a-f]{6}-/g, "")
-        .replaceAll(/\/run-[^/]+\/(interest-profile|findings)\.md/g, "/$1.md");
+        .replaceAll(/\/run-[^/]+\/(interest-profile\.md|findings\.md|stated-line-proposals\.json)/g, "/$1");
     assert.equal(withoutRunDetails(secondRequest.instruction.replaceAll(SECOND, FIRST)), withoutRunDetails(firstRequest.instruction));
   });
 
@@ -4428,8 +4448,8 @@ describe("thumbs-down feedback popover API (remove, send to end, remake)", () =>
     const afterEmpty = (await emptyResp.json()) as BoardReport;
     assert.deepEqual(afterEmpty.cards.map((c) => c.id), ["wide-table", "figure"]);
 
-    // Reason is trimmed and logged, and honored on the next run.
-    const withReasonResp = await app.sendThumbsDown(board.id, "figure", { reason: "  Not interested in this topic  " });
+    // Reason is trimmed and logged, and, applied across the board, honored on the next run.
+    const withReasonResp = await app.sendThumbsDown(board.id, "figure", { reason: "  Not interested in this topic  ", acrossBoard: true });
     assert.equal(withReasonResp.status, 200);
     const afterReason = (await withReasonResp.json()) as BoardReport;
     assert.deepEqual(afterReason.cards.map((c) => c.id), ["wide-table"]);
@@ -4451,7 +4471,7 @@ describe("thumbs-down feedback popover API (remove, send to end, remake)", () =>
     assert.equal((await app.sendThumbsDown(board.id, "wide-table", "[]")).status, 400);
     assert.equal((await app.sendThumbsDown(board.id, "figure", { reason: "again" })).status, 404);
 
-    // Next run updates interest-profile.md from the new thumbs-down reason and carries updated run instructions.
+    // Next run updates interest-profile.md from the thumbs-down reason applied across the board and carries updated run instructions.
     assert.equal((await app.startRun(board.id)).status, 201);
     const afterNextRun = await app.waitForRunEnd(board.id);
     assert.match(afterNextRun.interestProfile, /^## Out of scope\n- \[stated\] Not interested in this topic$/m);
@@ -5730,7 +5750,7 @@ describe("analysis specs in the Jobs queue", () => {
 
   /** The id of a process and of its child processes. */
   function findProcessAndChildren(pid: number): number[] {
-    const children = execFileSync("ps", ["-A", "-o", "pid=,ppid="], { encoding: "utf8" })
+    const children = readProcessList(["-o", "pid=,ppid="])
       .split("\n")
       .map((row) => row.trim().split(/\s+/).map(Number))
       .filter(([, ppid]) => ppid === pid)

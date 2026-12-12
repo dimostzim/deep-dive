@@ -2,9 +2,24 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { findDroppedFindings, formatMemoryFile, markUserEdit, parseMemoryFile, type MemoryFileKind } from "../src/shared/board-memory.ts";
+import {
+  addStatedLine,
+  applyStatedLineProposal,
+  findDroppedFindings,
+  findEarlierDecisions,
+  formatMemoryFile,
+  markUserEdit,
+  parseMemoryFile,
+  type MemoryFileKind,
+} from "../src/shared/board-memory.ts";
 import { compareVersions, summarizeComparison } from "../src/renderer/memory-diff.ts";
-import { MemoryRewriteRejected, validateMemoryRewrite, validateOpenQuestionsKept, type MemoryRewrite } from "../src/server/memory-check.ts";
+import {
+  MemoryRewriteRejected,
+  parseStatedLineProposal,
+  validateMemoryRewrite,
+  validateOpenQuestionsKept,
+  type MemoryRewrite,
+} from "../src/server/memory-check.ts";
 
 const PROFILE = `## Goal
 - [stated] Find what slows strain C.
@@ -465,4 +480,62 @@ test("the history marks each line of a version against the version before it and
   assert.equal(summarizeComparison(lines), "+2 lines, 2 changed");
   assert.equal(summarizeComparison(compareVersions(before, "## Open questions\n- Does C grow slower?\n")), "−2 lines");
   assert.equal(summarizeComparison(compareVersions(before, before)), "No line changed");
+});
+
+test("a run's proposal names a stated line word for word with a reason, and a waiting line only with a retirement after a statement of the user", () => {
+  const statements = ONE_STATEMENT.userStatements;
+  const reason = 'The later prompt "study the lag phase" contradicts it.';
+  assert.deepEqual(parseStatedLineProposal({ statedLine: "Mouse data.", newText: "[stated] Mouse and rat data.", reason }, PROFILE, NO_STATEMENTS), {
+    statedLine: "Mouse data.",
+    newText: "Mouse and rat data.",
+    reason,
+  });
+  assert.deepEqual(parseStatedLineProposal({ statedLine: "Mouse data.", reason }, PROFILE, NO_STATEMENTS), { statedLine: "Mouse data.", reason });
+  assert.deepEqual(parseStatedLineProposal({ statedLine: "Mouse data.", reason, waitingLine: { section: "out of scope", text: "Rat data." } }, PROFILE, statements), {
+    statedLine: "Mouse data.",
+    reason,
+    waitingLine: { section: "Out of scope", text: "Rat data." },
+  });
+  const assertProposalRejected = (proposal: unknown, reasonPattern: RegExp, userStatements = statements) =>
+    assertRejected(() => parseStatedLineProposal(proposal, PROFILE, userStatements), reasonPattern);
+  assertProposalRejected({ statedLine: "Is the lag phase longer in strain C?", reason }, /is not a stated line/);
+  assertProposalRejected({ statedLine: "Mouse data", reason }, /is not a stated line/);
+  assertProposalRejected({ statedLine: "Mouse data." }, /has no reason/);
+  assertProposalRejected({ statedLine: "Mouse data.", newText: "Mouse data.", reason }, /with the same text/);
+  assertProposalRejected({ statedLine: "Mouse data.", newText: "Mouse data. (cards: fig-2a)", reason }, /names cards/);
+  assertProposalRejected({ statedLine: "Mouse data.", newText: "x".repeat(201), reason }, /longer than 200 characters/);
+  assertProposalRejected({ statedLine: "Mouse data.", newText: "Rat data.", reason, waitingLine: { section: "Out of scope", text: "Fly data." } }, /also has a waiting line/);
+  assertProposalRejected({ statedLine: "Mouse data.", reason, waitingLine: { section: "Methods", text: "Fly data." } }, /names no section/);
+  assertProposalRejected({ statedLine: "Mouse data.", reason, waitingLine: { section: "Out of scope", text: "Fly data." } }, /made no new statement/, NO_STATEMENTS);
+});
+
+test("an accepted proposal changes only its stated line, which keeps its mark and section, or retires it and adds the waiting line", () => {
+  assert.equal(
+    applyStatedLineProposal(PROFILE, { statedLine: "Mouse data.", newText: "Mouse and rat data." }),
+    PROFILE.replace("- [stated] Mouse data.", "- [stated] Mouse and rat data."),
+  );
+  assert.equal(applyStatedLineProposal(PROFILE, { statedLine: "Mouse data." }), PROFILE.replace("- [stated] Mouse data.\n", ""));
+  assert.equal(
+    applyStatedLineProposal(PROFILE, { statedLine: "Does strain C grow slower on glucose?", waitingLine: { section: "Out of scope", text: "Rat data." } }),
+    PROFILE.replace("- [stated] Does strain C grow slower on glucose?\n", "").replace("- [stated] Mouse data.\n", "- [stated] Mouse data.\n- [stated] Rat data.\n"),
+  );
+  assert.throws(() => applyStatedLineProposal(PROFILE, { statedLine: "Is the lag phase longer in strain C?" }), /no stated line/);
+  assert.equal(addStatedLine("", "Goal", "Find what slows strain C."), "## Goal\n- [stated] Find what slows strain C.\n");
+  assert.equal(addStatedLine("growth of yeast", "Out of scope", "Mouse data."), "growth of yeast\n\n## Out of scope\n- [stated] Mouse data.\n");
+});
+
+test("earlier decisions are the stated lines that left the interest profile, newest first, without those that came back or were inferred", () => {
+  const version = (time: string, text: string) => ({ time, text });
+  const decisions = findEarlierDecisions([
+    version("2026-12-01T10:00:00.000Z", PROFILE),
+    // The user retires "Mouse data." and drops an inferred line.
+    version("2026-12-02T10:00:00.000Z", PROFILE.replace("- [stated] Mouse data.\n", "").replace("- Is the lag phase longer in strain C?\n", "")),
+    // The first answer to a question card, which a later answer replaces.
+    version("2026-12-03T10:00:00.000Z", PROFILE.replace("- [stated] Mouse data.\n", "- [stated] Lag phase. (question: q-1)\n")),
+    version("2026-12-04T10:00:00.000Z", PROFILE.replace("- [stated] Mouse data.\n", "- [stated] Stationary phase. (question: q-1)\n").replace("- [stated] Find what slows strain C.\n", "")),
+  ]);
+  assert.deepEqual(decisions, [
+    { section: "Goal", text: "Find what slows strain C.", time: "2026-12-04T10:00:00.000Z" },
+    { section: "Out of scope", text: "Mouse data.", time: "2026-12-02T10:00:00.000Z" },
+  ]);
 });

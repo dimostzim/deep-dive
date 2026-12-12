@@ -5,32 +5,34 @@ import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { FakeAgentProgram } from "../src/agent-programs/fake-agent-program.ts";
+import { FakeAgentProgram, type FakeCard } from "../src/agent-programs/fake-agent-program.ts";
 import { pinUvDownload } from "../src/server/python-environment.ts";
 import { startServer } from "../src/server/server.ts";
 import type { BoardReport } from "../src/shared/api.ts";
+import { makeGrowthCard } from "./growth-card.ts";
 
 const execFileAsync = promisify(execFile);
 const DIST_RENDERER_FOLDER = fileURLToPath(new URL("../dist/renderer", import.meta.url));
 const STAND_IN_UV_FOLDER = fileURLToPath(new URL("stand-in-uv", import.meta.url));
 
-test("typing while an edit of the interest profile is being saved cannot take off the stated mark the server added", async (t) => {
+/** A server with the fake agent program and one board on it whose first run has ended; undefined when the test is skipped. */
+async function startBoard(t: TestContext, name: string, cards: FakeCard[] = []) {
   const hasDistRenderer = await stat(path.join(DIST_RENDERER_FOLDER, "index.html"))
     .then((info) => info.isFile())
     .catch(() => false);
   if (!hasDistRenderer) {
     t.skip("dist/renderer is not built yet; run npm run build first");
-    return;
+    return undefined;
   }
   const hasPlaywright = await execFileAsync("python3", ["-c", "import playwright.sync_api"], { timeout: 10_000 })
     .then(() => true)
     .catch(() => false);
   if (!hasPlaywright) {
     t.skip("Python Playwright is not installed on this host");
-    return;
+    return undefined;
   }
   const root = await mkdtemp(path.join(tmpdir(), "deep-dive-board-memory-editor-"));
   const boardsFolder = path.join(root, "boards");
@@ -42,7 +44,7 @@ test("typing while an edit of the interest profile is being saved cannot take of
     boardsFolder,
     settingsFile: path.join(dataFolder, "settings.json"),
     rendererFolder: DIST_RENDERER_FOLDER,
-    agentPrograms: [new FakeAgentProgram([])],
+    agentPrograms: [new FakeAgentProgram(cards)],
     cardCheckIntervalMs: 20,
     openSourcePage: async () => {},
     openExternalLink: async () => {},
@@ -53,17 +55,25 @@ test("typing while an edit of the interest profile is being saved cannot take of
     await server.close();
     await rm(root, { recursive: true, force: true });
   });
-  const created = (await (
-    await fetch(`${server.url}api/boards`, {
-      method: "POST",
-      headers: server.authHeaders,
-      body: JSON.stringify({ name: "Memory Editor Board", sourcePaths: [sourceCsv], interestLine: "" }),
-    })
-  ).json()) as BoardReport;
-  for (let board = created; board.run !== null || board.targetedRuns.length > 0; ) {
-    await new Promise((resolve) => setTimeout(resolve, 25));
-    board = (await (await fetch(`${server.url}api/boards/${encodeURIComponent(created.id)}`, { headers: server.authHeaders })).json()) as BoardReport;
-  }
+  const request = async (urlPath: string, init: RequestInit = {}) =>
+    (await (await fetch(`${server.url}api/boards${urlPath}`, { headers: server.authHeaders, ...init })).json()) as BoardReport;
+  const created = await request("", { method: "POST", body: JSON.stringify({ name, sourcePaths: [sourceCsv], interestLine: "" }) });
+  const boardPath = `/${encodeURIComponent(created.id)}`;
+  /** Waits until no run is going on the board and `isDone` holds for it. */
+  const waitForBoard = async (isDone: (board: BoardReport) => boolean = () => true) => {
+    for (let board = await request(boardPath); ; board = await request(boardPath)) {
+      if (board.run === null && board.targetedRuns.length === 0 && isDone(board)) return board;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  };
+  await waitForBoard();
+  return { server, boardsFolder, board: created, boardPath, request, waitForBoard };
+}
+
+test("typing while an edit of the interest profile is being saved cannot take off the stated mark the server added", async (t) => {
+  const started = await startBoard(t, "Memory Editor Board");
+  if (started === undefined) return;
+  const { server, boardsFolder, board: created } = started;
 
   const pythonUiCheck = `
 import sys
@@ -100,4 +110,64 @@ with sync_playwright() as p:
 `;
   await execFileAsync("python3", ["-c", pythonUiCheck, server.launchUrl], { timeout: 25_000 });
   assert.equal(await readFile(path.join(boardsFolder, created.id, "interest-profile.md"), "utf8"), "## Goal\n- [stated] Study A\n");
+});
+
+test("the proposals of runs wait as a count on the board memory button and are accepted or kept in the drawer, where earlier decisions can be put back, and a card's feedback can apply across the board", async (t) => {
+  const started = await startBoard(t, "Proposals Board", [makeGrowthCard("growth", "Growth of strain A")]);
+  if (started === undefined) return;
+  const { server, boardsFolder, board, boardPath, request, waitForBoard } = started;
+  await request(`${boardPath}/interest-profile`, { method: "PUT", body: JSON.stringify({ text: "## Open questions\n- growth on glucose\n- growth at 30 C\n" }) });
+  for (const text of ['growth on galactose instead of "growth on glucose"', 'growth at 37 C instead of "growth at 30 C"']) {
+    await request(`${boardPath}/prompts`, { method: "POST", body: JSON.stringify({ text }) });
+  }
+  await waitForBoard((current) => current.statedLineProposals?.length === 2);
+
+  const pythonUiCheck = `
+import sys
+from playwright.sync_api import sync_playwright
+
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True)
+    page = browser.new_page(viewport={"width": 1440, "height": 900})
+    errors = []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    page.goto(sys.argv[1], wait_until="networkidle")
+    page.get_by_role("button", name="Proposals Board", exact=True).click()
+    button = page.locator("button.profile-button")
+    assert button.get_attribute("aria-label") == "Interest profile and findings: 2 proposed changes wait", button.get_attribute("aria-label")
+    assert page.locator(".profile-button-count").inner_text() == "2"
+    button.click()
+    proposals = page.locator(".stated-line-proposal")
+    assert proposals.count() == 2
+    assert page.locator(".board-memory-proposed").count() == 2
+    proposals.filter(has_text="growth at 30 C").get_by_role("button", name="Keep").click()
+    page.wait_for_function("() => document.querySelectorAll('.stated-line-proposal').length === 1")
+    proposals.filter(has_text="growth on glucose").get_by_role("button", name="Accept").click()
+    page.wait_for_function("() => document.querySelectorAll('.stated-line-proposal').length === 0")
+    assert page.locator(".profile-button-count").count() == 0
+    textarea = page.locator('textarea[aria-label="Interest profile text"]')
+    assert textarea.input_value() == "## Open questions\\n- [stated] growth on galactose\\n- [stated] growth at 30 C\\n", textarea.input_value()
+    decision = page.locator(".earlier-decisions li", has_text="growth on glucose")
+    decision.wait_for()
+    decision.get_by_role("button", name="Put back").click()
+    page.wait_for_function("() => document.querySelector('textarea[aria-label=\\"Interest profile text\\"]').value.includes('- [stated] growth on glucose')")
+    page.locator(".earlier-decisions li", has_text="growth on glucose").wait_for(state="detached")
+    page.get_by_role("button", name="Close the interest profile and findings").click()
+
+    page.locator('.card[data-card-id="growth"] button[aria-label="Thumbs down"]').click()
+    popover = page.locator(".thumbs-down-popover")
+    option = popover.get_by_label("Apply across the board")
+    assert option.is_disabled()
+    popover.get_by_role("radio", name="Send to end").click()
+    popover.locator("textarea").fill("reviews matter less")
+    option.check()
+    popover.get_by_role("button", name="Send to end", exact=True).click()
+    popover.wait_for(state="detached")
+    assert errors == [], errors
+    browser.close()
+`;
+  await execFileAsync("python3", ["-c", pythonUiCheck, server.launchUrl], { timeout: 25_000 });
+  const log = (await readFile(path.join(boardsFolder, board.id, "interaction-log.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+  const { time, ...sendToEnd } = log.at(-1)!;
+  assert.deepEqual(sendToEnd, { action: "send-to-end", cardId: "growth", reason: "reviews matter less", acrossBoard: true });
 });

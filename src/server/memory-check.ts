@@ -15,11 +15,12 @@ import {
   readSections,
   type MemoryFileKind,
   type MemoryLine,
+  type StatedLineProposal,
 } from "../shared/board-memory.ts";
 
 /** What the user stated in the lines of the log that a run learned from. */
 export interface UserStatements {
-  /** How many lines are in the user's own words. */
+  /** How many lines can state something for the board; see `readUserStatements`. */
   statements: number;
   /** The question cards the user answered in them. */
   answeredQuestionIds: ReadonlySet<string>;
@@ -152,10 +153,10 @@ function validateNewLine(kind: MemoryFileKind, line: MemoryLine, knownCards: Rea
  * Which stated lines a run may add, change or drop. A run never drops or rewords a stated line, or moves it to another
  * section: only the user changes it. The one exception is a line that names a question card at its end: a later
  * answer to that question card replaces it, so it may change or go when the run learned from an answer to that card.
- * Each statement, a line of the log in the user's own words (a prompt, an answer to a question card, a reason,
- * remake feedback, a search query), may add a few stated lines, since one prompt can state a goal, an exclusion and a
- * way to show results at once; a new line that names a question card needs an answer to that card. A line that was
- * outside the sections (an old free-text file) may move into any section.
+ * Each statement, a line of the log that can state something for the board (a prompt, an answer to a question card, or
+ * a reason or remake feedback the user applied across the board), may add a few stated lines, since one prompt can
+ * state a goal, an exclusion and a way to show results at once; a new line that names a question card needs an answer
+ * to that card. A line that was outside the sections (an old free-text file) may move into any section.
  */
 function validateStatedLines(previousLines: readonly MemoryLine[], lines: readonly MemoryLine[], userStatements: UserStatements): void {
   const isSameStatement = (previousLine: MemoryLine, line: MemoryLine) =>
@@ -180,6 +181,46 @@ function validateStatedLines(previousLines: readonly MemoryLine[], lines: readon
       `${count(addedLines.length, "stated line")} added, such as ${quote(addedLines[0]!.text)}; the user made ${count(statements, "new statement")}.`,
     );
   }
+}
+
+/** A run's proposal to change a stated line, as the run writes it; the app adds its id and time. */
+export type StatedLineProposalChange = Pick<StatedLineProposal, "statedLine" | "newText" | "reason" | "waitingLine">;
+
+/**
+ * Reads one proposal of a run to change a stated line of the interest profile, `profileText`, and throws
+ * MemoryRewriteRejected when it breaks a rule: it names a stated line word for word, gives a reason of one line, and
+ * either a new text for the line or none, which retires it. A waiting line, a new stated line that had no room, goes
+ * only with a retirement, and only when the user made a statement in the lines of the log the run learned from.
+ */
+export function parseStatedLineProposal(proposal: unknown, profileText: string, userStatements: UserStatements): StatedLineProposalChange {
+  if (typeof proposal !== "object" || proposal === null || Array.isArray(proposal)) throw new MemoryRewriteRejected("a proposal is not a JSON object.");
+  const { statedLine, newText, reason, waitingLine } = proposal as Record<string, unknown>;
+  if (typeof statedLine !== "string") throw new MemoryRewriteRejected('a proposal has no "statedLine".');
+  const profileLine = parseMemoryFile("interest-profile", profileText).lines.find((line) => line.isStated && line.text === statedLine);
+  if (profileLine === undefined) throw new MemoryRewriteRejected(`${quote(statedLine)} is not a stated line of the interest profile.`);
+  if (typeof reason !== "string" || reason.trim() === "" || reason.includes("\n") || reason.length > MAX_MEMORY_LINE_CHARACTERS) {
+    throw new MemoryRewriteRejected(`the proposal about ${quote(statedLine)} has no reason of one line of at most ${MAX_MEMORY_LINE_CHARACTERS} characters.`);
+  }
+  if (newText !== undefined) {
+    if (waitingLine !== undefined) throw new MemoryRewriteRejected(`the proposal about ${quote(statedLine)} replaces the line and also has a waiting line.`);
+    const line = parseProposedLine(newText, profileLine.section ?? INTEREST_PROFILE_SECTIONS[1]);
+    if (line.text === statedLine) throw new MemoryRewriteRejected(`the proposal about ${quote(statedLine)} replaces it with the same text.`);
+    return { statedLine, newText: line.text, reason: reason.trim() };
+  }
+  if (waitingLine === undefined) return { statedLine, reason: reason.trim() };
+  const { section, text } = (typeof waitingLine === "object" && waitingLine !== null ? waitingLine : {}) as Record<string, unknown>;
+  const sectionName = INTEREST_PROFILE_SECTIONS.find((name) => typeof section === "string" && name.toLowerCase() === section.toLowerCase());
+  if (sectionName === undefined) throw new MemoryRewriteRejected(`the waiting line of the proposal about ${quote(statedLine)} names no section of the interest profile.`);
+  if (userStatements.statements === 0) throw new MemoryRewriteRejected(`the proposal about ${quote(statedLine)} has a waiting line, but the user made no new statement.`);
+  return { statedLine, reason: reason.trim(), waitingLine: { section: sectionName, text: parseProposedLine(text, sectionName).text } };
+}
+
+/** A proposed text read as a line of its section, which must be one new line of the interest profile. */
+function parseProposedLine(text: unknown, section: string): MemoryLine {
+  if (typeof text !== "string" || text.trim() === "" || text.includes("\n")) throw new MemoryRewriteRejected("a proposed line is not one line of text.");
+  const line = parseMemoryFile("interest-profile", `## ${section}\n- ${text}`).lines[0]!;
+  validateNewLine("interest-profile", line, new Map());
+  return line;
 }
 
 /** The number with the noun, as "1 stated line" or "2 stated lines". */

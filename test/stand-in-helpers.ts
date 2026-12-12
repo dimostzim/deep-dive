@@ -2,10 +2,10 @@
 // processes a stand-in starts.
 
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { chmod, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { AgentRun } from "../src/agent-programs/agent-program.ts";
+import { readProcessList } from "../src/agent-programs/agent-process.ts";
 
 /**
  * How a stand-in differs from the agent program it stands in for: it is signed out, its model catalog has another
@@ -22,7 +22,7 @@ export async function writeStandInVariant(folder: string, standIn: string, varia
 }
 
 export function countProcessesRunning(commandLine: string): number {
-  return execFileSync("ps", ["-A", "-ww", "-o", "command="], { encoding: "utf8" }).split("\n").filter((row) => row.trim() === commandLine).length;
+  return readProcessList(["-ww", "-o", "command="]).split("\n").filter((row) => row.trim() === commandLine).length;
 }
 
 /** Waits until the command runs, and fails at once when the run ends first. */

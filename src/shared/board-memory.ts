@@ -30,6 +30,8 @@ export const MAX_FINDINGS_LINES = 30;
 export const MAX_STATED_LINES_ADDED_PER_STATEMENT = 3;
 /** Characters of one line, not counting its marks and the card ids at its end. */
 export const MAX_MEMORY_LINE_CHARACTERS = 200;
+/** Proposals to change a stated line that wait for the user on one board. */
+export const MAX_OPEN_STATED_LINE_PROPOSALS = 3;
 
 /** One line of either file below a heading or loose, such as "- [stated] Does p16 rise before p21?". */
 export interface MemoryLine {
@@ -46,6 +48,33 @@ export interface MemoryLine {
   /** Marked stated, or outside the sections: such a line was written by the user, in an old free-text file or above the headings. */
   isStated: boolean;
   isDisputed: boolean;
+}
+
+/**
+ * A run's proposal to change a stated line of the interest profile, which waits until the user accepts it or keeps the
+ * line: a run never changes a stated line itself.
+ */
+export interface StatedLineProposal {
+  id: string;
+  /** The text of the stated line, word for word. */
+  statedLine: string;
+  /** The text that replaces the stated line; absent when the proposal retires it. */
+  newText?: string;
+  /** One sentence that names what changed, such as a later prompt that contradicts the line. */
+  reason: string;
+  /** A new stated line that had no room in the profile: it takes the place of the retired line when the user accepts. */
+  waitingLine?: { section: string; text: string };
+  /** When the app received it, as an ISO date. */
+  time: string;
+}
+
+/** A stated line that left the interest profile, from its version history. */
+export interface EarlierDecision {
+  /** Its section; undefined for a line of an old free-text profile. */
+  section: string | undefined;
+  text: string;
+  /** When it last left the profile, as an ISO date. */
+  time: string;
 }
 
 export interface MemoryFile {
@@ -86,6 +115,69 @@ export function markUserEdit(kind: MemoryFileKind, previousText: string, editedT
       return `${bullet}${STATED_MARK} ${rawLine.replace(BULLET_PATTERN, "").trim()}`;
     })
     .join("\n");
+}
+
+/**
+ * The interest profile with the proposal applied as the user's own edit: the stated line takes the new text and keeps
+ * its section and mark, or leaves, and a waiting line joins its section as a stated line.
+ */
+export function applyStatedLineProposal(text: string, proposal: Pick<StatedLineProposal, "statedLine" | "newText" | "waitingLine">): string {
+  const entries = scanMemoryFile("interest-profile", text);
+  const index = entries.findIndex(({ line }) => line?.isStated === true && line.text === proposal.statedLine);
+  if (index === -1) throw new Error(`The interest profile has no stated line ${JSON.stringify(proposal.statedLine)}.`);
+  const { rawLine, line } = entries[index]!;
+  const rawLines = entries.map((entry) => entry.rawLine);
+  if (proposal.newText === undefined) rawLines.splice(index, 1);
+  else rawLines[index] = `${BULLET_PATTERN.exec(rawLine)?.[0] ?? "- "}${formatMemoryLine({ ...line!, text: proposal.newText, isStated: true })}`;
+  const changedText = rawLines.join("\n");
+  return proposal.waitingLine === undefined ? changedText : addStatedLine(changedText, proposal.waitingLine.section, proposal.waitingLine.text);
+}
+
+/** The interest profile with a stated line added at the end of its section; a missing section is added at the end. */
+export function addStatedLine(text: string, section: string, lineText: string): string {
+  const newRawLine = `- ${STATED_MARK} ${lineText}`;
+  const entries = scanMemoryFile("interest-profile", text);
+  let insertAt: number | undefined;
+  let isInSection = false;
+  for (const [index, { rawLine, line }] of entries.entries()) {
+    const heading = HEADING_PATTERN.exec(rawLine)?.[1];
+    if (heading !== undefined) {
+      isInSection = insertAt === undefined && heading.toLowerCase() === section.toLowerCase();
+      if (isInSection) insertAt = index + 1;
+    } else if (isInSection && line !== undefined) {
+      insertAt = index + 1;
+    }
+  }
+  if (insertAt === undefined) return text.trim() === "" ? `## ${section}\n${newRawLine}\n` : `${text.replace(/\n*$/, "\n")}\n## ${section}\n${newRawLine}\n`;
+  const rawLines = entries.map((entry) => entry.rawLine);
+  rawLines.splice(insertAt, 0, newRawLine);
+  return rawLines.join("\n");
+}
+
+/**
+ * The stated lines that left the interest profile in its versions, oldest first, and are not in the last version, newest
+ * first, each with when it last left. A line that holds an answer to a question card that a line of the last version
+ * answers again is left out: the later answer replaced it.
+ */
+export function findEarlierDecisions(versions: readonly { time: string; text: string }[]): EarlierDecision[] {
+  const decisions = new Map<string, EarlierDecision>();
+  let previousLines: MemoryLine[] = [];
+  for (const { time, text } of versions) {
+    const lines = parseMemoryFile("interest-profile", text).lines;
+    const texts = new Set(lines.map((line) => line.text));
+    for (const line of previousLines) {
+      if (line.isStated && !texts.has(line.text)) decisions.set(line.text, { section: line.section, text: line.text, time });
+    }
+    for (const text of texts) decisions.delete(text);
+    previousLines = lines;
+  }
+  const answeredQuestionIds = new Set(previousLines.flatMap((line) => (line.questionId === undefined ? [] : [line.questionId])));
+  return [...decisions.values()]
+    .filter((decision) => {
+      const questionId = QUESTION_PATTERN.exec(decision.text)?.[1];
+      return questionId === undefined || !answeredQuestionIds.has(questionId);
+    })
+    .sort((a, b) => b.time.localeCompare(a.time));
 }
 
 /**
