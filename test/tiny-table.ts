@@ -35,7 +35,7 @@ function growthCurve(hour: number, lagHours: number, doublingHours: number): num
 }
 
 /** Numbers between -1 and 1 from a fixed seed, so that the table is the same every time. */
-function createNoise(seed: number): () => number {
+export function createNoise(seed: number): () => number {
   let state = seed;
   return () => {
     state = (state * 1103515245 + 12345) % 2 ** 31;
