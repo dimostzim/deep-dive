@@ -103,7 +103,10 @@ const INTEREST_PROFILE_DESCRIPTION = `where the research on this board should go
 const FINDINGS_FILE_TO_READ = `${FINDINGS_FILE}, if it exists: the findings note, what this board has established, each finding naming the cards behind it. Read it for what is known instead of rereading every card.`;
 
 /** What a computed card's record holds in "packageVersions": the same rule in every run that makes computed cards. */
-const PACKAGE_VERSIONS_RULE = `"packageVersions": {"<package>": "<version>"} for python and every installed package the code imported, with the names and versions that \`${UV_COMMAND} pip list\` reports; leave out Python's standard library and the board's built-in ${FIGURE_STYLE_MODULE} module`;
+const PACKAGE_VERSIONS_RULE = `"packageVersions": {"python": "<the version that \`${PYTHON_COMMAND} --version\` reports>", "<package>": "<version>"}: python always, also when the code imports no installed package, and every installed package the code imported, with the name and version that \`${UV_COMMAND} pip list\` reports; leave out Python's standard library and the board's built-in ${FIGURE_STYLE_MODULE} module`;
+
+/** How a card record names a file in the sources folder: the same rule in every run that writes card records. */
+const SOURCE_FILE_NAME_RULE = `A card record names a file in ${SOURCES_FOLDER}/ ("source", "inputFiles" and the "source" of "originalFigure") by its file name alone, such as "paper.pdf", never "${SOURCES_FOLDER}/paper.pdf"`;
 
 /** What the findings archive is, in a list of files to read. */
 const FINDINGS_ARCHIVE_TO_READ = `${FINDINGS_ARCHIVE_FILE}, if it exists: the findings that runs dropped from the findings note, each with the date it was dropped (app-owned; never modify it). Do not read it whole; search it when you need to know whether the board found something before.`;
@@ -476,12 +479,13 @@ A card record is a JSON object with:
 - "date": "${formatDate(date)}"
 - "followUpQuestion": one question the user could ask next about this card
 Plus the kind-specific fields:
-- extracted: "source", "page", "figure", optional "caption"
-- computed: "code", "inputFiles" (non-PDF data files in ${SOURCES_FOLDER}/), "packageVersions", optional "originalFigure"
+- extracted: "source", "page" (the page in the PDF file, counting from 1), "figure", optional "caption" (left out, not null, when the source gives none)
+- computed: "code", "inputFiles" (non-PDF data files in ${SOURCES_FOLDER}/), "packageVersions", optional "originalFigure" ({"source": "<the file name of the PDF>", "page": <its page>, "figure": "<the figure as the source names it>"}, only when the card recreates a figure of a paper)
   - ${PACKAGE_VERSIONS_RULE}
 - insight: "restsOn" (list of existing card ids), "reasoning"
 - direction: "restsOn" (list of at least two existing card ids)
-- suggestion: "reason", "link" (external paper or online resource)
+- suggestion: "reason", "link" (the http or https address of the external paper or online resource)
+- ${SOURCE_FILE_NAME_RULE}
 ${cropGuidance}${specPrefix === undefined ? "" : `\n${describeSpecs(specPrefix)}\n`}
 # Python environment and Nature figure style (computed cards)
 - Use only ${PYTHON_COMMAND} and ${UV_COMMAND} (never modify ${PYTHON_ENVIRONMENT}/ destructively while analyses may run).
@@ -542,7 +546,7 @@ function describeTargetedTask(options: TargetedRunInstructionOptions): string {
     const shellSourcePath = shellSingleQuote(sourcePath);
     const unreadReportPath = `${TARGETED_RUNS_WORK_FOLDER}/${options.runId}/${TARGETED_RUN_UNREAD_SOURCE_FILE}`;
     const kindSpecificGuidance = isPdfFileName(options.sourceName)
-      ? `- Inspect ${quotedSourcePath} and extract focused figures, tables, or key code listings as "extracted" cards using \`pdfinfo ${shellSourcePath}\` and \`pdftoppm\` (always single-quoting ${shellSourcePath} in shell commands, and keeping temporary rendered pages under ${TARGETED_RUNS_WORK_FOLDER}/${options.runId}/). Split dense multi-panel figures with distinct concepts into separate focused cards rather than one giant vertical crop.`
+      ? `- Inspect ${quotedSourcePath} and extract focused figures, tables, or key code listings as "extracted" cards with "source": ${JSON.stringify(options.sourceName)}, using \`pdfinfo ${shellSourcePath}\` and \`pdftoppm\` (always single-quoting ${shellSourcePath} in shell commands, and keeping temporary rendered pages under ${TARGETED_RUNS_WORK_FOLDER}/${options.runId}/). Split dense multi-panel figures with distinct concepts into separate focused cards rather than one giant vertical crop.`
       : isDataSourceFileName(options.sourceName)
         ? `- Inspect ${quotedSourcePath}, run quick focused analyses (< 10 min) in ${PYTHON_COMMAND} using ${FIGURE_STYLE_MODULE} to create "computed" cards with "inputFiles": [${JSON.stringify(options.sourceName)}], and write a spec for each longer analysis (see "Specs for long analyses").`
         : `- Inspect ${quotedSourcePath} and create focused cards capturing its key findings or plots (computed cards with ${FIGURE_STYLE_MODULE} for structured data, or concise cards grounded in this source).`;
@@ -700,7 +704,7 @@ A computed card's record also has:
 - "code": the whole code that read the input files and calculated the result, as one text
 - "inputFiles": a list of the file names in ${SOURCES_FOLDER}/ of the data files the code read, at least one; a PDF is not a data file
 - ${PACKAGE_VERSIONS_RULE}
-- "originalFigure", only when the card recreates a figure of a paper, which is then reachable from the card: {"source": "<the PDF in ${SOURCES_FOLDER}/>", "page": <its page>, "figure": "<the figure as the source names it>"}, as an extracted card's record names them
+- "originalFigure", only when the card recreates a figure of a paper, which is then reachable from the card: {"source": "<the file name of the PDF>", "page": <its page>, "figure": "<the figure as the source names it>"}, as an extracted card's record names them
 An insight card's record also has:
 - "restsOn": a list of the ids of the cards on the board it rests on, at least one
 - "reasoning": the reasoning in a few sentences
@@ -714,6 +718,7 @@ A question card's record also has:
 A suggestion card's record also has:
 - "reason": why the suggested paper or online resource is worth adding, in one or two sentences
 - "link": its http or https web address (use an open-access PDF address when one is available, otherwise the paper's web page, repository, dataset, or documentation URL)
+${SOURCE_FILE_NAME_RULE}.
 
 # Crops
 pdfinfo prints the number of pages of a PDF. pdftoppm renders a page and crops it: \`pdftoppm -png -r 150 -f P -l P -x X -y Y -W W -H H -singlefile file.pdf out\` writes out.png, page P cropped to the box at X, Y of width W and height H, in pixels at 150 dpi. Look at the whole page first. A crop holds the whole figure, table or piece of code with its labels, and leaves out its caption and the text around it. When a dense multi-panel paper figure covers distinct concepts across panels (e.g. model diagram A–B vs scatter plots C–E vs bar charts F–G), split it into separate focused extracted cards rather than dumping all panels into one giant vertical crop; keep panels together only when they directly support one single comparison or claim. Look at each crop before you write its card file, and redo the crop until it is right. Keep working files, such as rendered pages, in ${WORK_FOLDER}/.

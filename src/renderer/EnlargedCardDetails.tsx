@@ -181,8 +181,12 @@ function CardRecordList({ record, onOpenLink }: { record: Record<string, unknown
 }
 
 function RecordValue({ field, value, onOpenLink }: { field: string; value: unknown; onOpenLink?: () => void }) {
-  const { originalFigure } = readCardRecordFields({ originalFigure: field === "originalFigure" ? value : undefined });
+  const { originalFigure, packageVersions } = readCardRecordFields({
+    originalFigure: field === "originalFigure" ? value : undefined,
+    packageVersions: field === "packageVersions" ? value : undefined,
+  });
   if (originalFigure !== undefined) return <>{nameFigure(originalFigure)}</>;
+  if (packageVersions !== undefined) return <>{Object.entries(packageVersions).map(([name, version]) => `${name} ${version}`).join(", ")}</>;
   if (field === "link" && onOpenLink !== undefined && parseHttpUrl(value) !== undefined) {
     return (
       <button className="record-link" onClick={onOpenLink} title={value as string}>

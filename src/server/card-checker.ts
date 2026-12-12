@@ -12,10 +12,11 @@ import { CARD_WIDTHS, type CardWidth } from "../shared/api.ts";
 import {
   CARD_KINDS,
   cardRecordFieldChecks,
+  findSourcePage,
   isCardKind,
   isPdfFileName,
+  readCardRecordFields,
   type CardKind,
-  type OriginalFigure,
   type QuestionOption,
 } from "../shared/card-record.ts";
 import {
@@ -320,7 +321,7 @@ export async function findCardProblem(
   if (htmlCheck.leadPicture === undefined) return "it does not lead with a picture: an <img> with an image data: address, an <svg> or a <canvas>, before any text";
   if (record.kind === "extracted") {
     if (htmlCheck.leadPicture !== "image") return "it is an extracted card that does not lead with an image, the crop";
-    const pageProblem = await findPageProblem(context, record.source as string, record.page as number);
+    const pageProblem = await findPageProblem(context, findSourcePage(readCardRecordFields(record))!);
     if (pageProblem !== undefined) return `its card record ${pageProblem}`;
   }
   if (record.kind === "computed") {
@@ -359,18 +360,19 @@ function findCardRecordProblem(record: Record<string, unknown>): string | undefi
 
 /** A computed card is computed from data files, so a PDF, which holds a paper, is no input file. */
 async function findComputedCardProblem(context: CardContext, record: Record<string, unknown>): Promise<string | undefined> {
-  for (const inputFile of record.inputFiles as string[]) {
+  const fields = readCardRecordFields(record);
+  for (const inputFile of fields.inputFiles!) {
     if (inputFile.startsWith(".")) return `names the hidden input file "${inputFile}", which is not allowed`;
     if (!context.sourceNames.has(inputFile.normalize("NFC"))) return `names the input file "${inputFile}", which is not a file in the sources folder`;
     if (isPdfFileName(inputFile)) return `names the input file "${inputFile}", which is a PDF, not a data file`;
   }
-  const originalFigure = record.originalFigure as OriginalFigure | undefined;
-  if (originalFigure === undefined) return undefined;
-  const pageProblem = await findPageProblem(context, originalFigure.source, originalFigure.page);
+  const sourcePage = findSourcePage(fields);
+  if (sourcePage === undefined) return undefined;
+  const pageProblem = await findPageProblem(context, sourcePage);
   return pageProblem === undefined ? undefined : `has an original figure that ${pageProblem}`;
 }
 
-async function findPageProblem(context: CardContext, source: string, page: number): Promise<string | undefined> {
+async function findPageProblem(context: CardContext, { source, page }: { source: string; page: number }): Promise<string | undefined> {
   if (source.startsWith(".")) return `names the hidden source "${source}", which is not allowed`;
   const sourceName = context.sourceNames.get(source.normalize("NFC"));
   if (sourceName === undefined) return `names the source "${source}", which is not a file in the sources folder`;

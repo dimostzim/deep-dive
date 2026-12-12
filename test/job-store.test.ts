@@ -133,6 +133,34 @@ test("the record of a run whose outputs each cite the same many scripts stays un
   assert.deepEqual(await readJob(restart(), boardId, specId), expected);
 });
 
+test("the record of a run whose script imports a helper module lists neither the __pycache__ folder nor .pyc files among its scripts and outputs", async (t) => {
+  const { boardId, boardFolder, stateDir, jobs } = await makeBoard(t);
+  await writeSpec(boardFolder, "spec-a");
+  await jobs.readJobs(boardId);
+  const started = await jobs.startSpecRun(boardId, "spec-a", "tr-helper1");
+  const runFolder = path.join(boardFolder, started.runFolder);
+  await Promise.all([mkdir(path.join(runFolder, "scripts/__pycache__")), mkdir(path.join(runFolder, "outputs/__pycache__"))]);
+  const files = ["scripts/fit.py", "scripts/helpers.py", "scripts/__pycache__/helpers.cpython-312.pyc", "scripts/stray.pyc", "outputs/rates.csv", "outputs/__pycache__/notes.txt", "outputs/old.pyc"];
+  for (const file of files) await writeFile(path.join(runFolder, file), "1\n");
+  await writeFile(
+    path.join(runFolder, "outputs.json"),
+    JSON.stringify({ outcome: "done", summary: "Rates.", outputs: [{ file: "outputs/rates.csv", description: "Rates.", scripts: ["scripts/fit.py", "scripts/__pycache__/helpers.cpython-312.pyc"] }] }),
+  );
+
+  await jobs.finishSpecRun(boardId, "spec-a", started, ending("tr-helper1", "2026-12-11T10:00:00.000Z"));
+
+  const inRun = (file: string) => `${started.runFolder}/${file}`;
+  const expected = { scripts: [inRun("scripts/fit.py"), inRun("scripts/helpers.py")], outputs: [{ file: inRun("outputs/rates.csv"), description: "Rates.", scripts: [inRun("scripts/fit.py")] }] };
+  type Record = { runId: string; scripts: string[]; outputs: { file: string; description: string | null; scripts: string[] }[] };
+  const listed = ({ scripts, outputs }: Record) => ({ scripts: [...scripts].sort(), outputs });
+  const privateRecord = JSON.parse(await readFile(path.join(stateDir, SPEC_RUNS_STATE_FOLDER, "spec-a.tr-helper1.json"), "utf8")) as Record;
+  const boardFolderManifest = JSON.parse(await readFile(path.join(runFolder, "manifest.json"), "utf8")) as Record;
+  const index = JSON.parse(await readFile(path.join(boardFolder, "work/analyses/index.json"), "utf8")) as { runs: Record[] };
+  assert.deepEqual(listed(privateRecord), expected, "the private record");
+  assert.deepEqual(listed(boardFolderManifest), expected, "manifest.json");
+  assert.deepEqual(listed(index.runs.find((run) => run.runId === "tr-helper1")!), expected, "the analyses index");
+});
+
 test("a spec's last run stays in Jobs and in the analyses index after many large runs of another spec", { timeout: 300_000 }, async (t) => {
   const { boardId, boardFolder, jobs, restart } = await makeBoard(t);
   await writeSpec(boardFolder, "spec-old");

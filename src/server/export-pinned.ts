@@ -36,7 +36,7 @@ import {
   verifyConfinedPath,
 } from "./board-store.ts";
 import { createFigureStylePythonModule, FIGURE_STYLE_MODULE, namesFigureStyleModule } from "./figure-style.ts";
-import { findSpecRunFolderOfScript, readSpecRunOutputs, SPEC_RUN_RESULTS_FOLDER } from "./job-store.ts";
+import { findSpecRunFolderOfScript, isCompiledPythonFile, readSpecRunOutputs, SPEC_RUN_RESULTS_FOLDER } from "./job-store.ts";
 import { writeLineOfOrigin } from "./line-of-origin.ts";
 import { PYTHON_VERSION } from "./python-environment.ts";
 import { ExportSynthesisSecurityError, type ExportSynthesisResult } from "./run-controller.ts";
@@ -1184,7 +1184,7 @@ async function moveFrozenFilesIntoExport(frozenDir: string, stagingDir: string, 
 }
 
 /**
- * Copies the spec run scripts that a card record lists into the frozen folder, at their paths in the board folder, and says
+ * Copies the spec run scripts that a card record lists, leaving out compiled Python, into the frozen folder, at their paths in the board folder, and says
  * why they cannot make the card when a script is not in the board folder, or when one reads a file of its run that,
  * as the run's manifest says, a script the record does not list made.
  */
@@ -1195,11 +1195,12 @@ async function freezeSpecRunScripts(
   scriptTexts: Map<string, string | undefined>,
 ): Promise<{ scripts: string[]; incomplete?: string }> {
   let incomplete: string | undefined;
-  for (const script of scripts) {
+  const listedScripts = scripts.filter((script) => !isCompiledPythonFile(script));
+  for (const script of listedScripts) {
     if (!scriptTexts.has(script)) scriptTexts.set(script, await copySpecRunScript(boardFolder, script, frozenDir));
     if (scriptTexts.get(script) === undefined) incomplete ??= `the script "${script}" is not in the board folder`;
   }
-  const copied = scripts.filter((script) => scriptTexts.get(script) !== undefined);
+  const copied = listedScripts.filter((script) => scriptTexts.get(script) !== undefined);
   for (const script of copied) {
     const runFolder = findSpecRunFolderOfScript(script)!;
     const outputs = await readSpecRunOutputs(boardFolder, runFolder);
@@ -1208,7 +1209,7 @@ async function freezeSpecRunScripts(
       continue;
     }
     for (const output of outputs) {
-      const isMadeByListedScript = output.scripts.length === 0 || output.scripts.some((maker) => scripts.includes(maker));
+      const isMadeByListedScript = output.scripts.length === 0 || output.scripts.some((maker) => listedScripts.includes(maker));
       if (!isMadeByListedScript && scriptTexts.get(script)!.includes(path.posix.basename(output.file))) {
         incomplete ??= `"${script}" reads "${output.file}", which "${output.scripts[0]}" made, and the card record does not list that script`;
       }

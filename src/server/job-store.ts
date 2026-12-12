@@ -216,6 +216,11 @@ export function specRunFolder(specId: string, runId: string): string {
   return `${ANALYSES_WORK_FOLDER}/${specId}/${SPEC_RUNS_FOLDER_NAME}/${runId}`;
 }
 
+/** Says whether a file of a spec run is compiled Python, which Python leaves in a __pycache__ folder when a script imports a module of the scripts folder: neither a script nor a result. */
+export function isCompiledPythonFile(file: string): boolean {
+  return file.endsWith(".pyc") || file.split("/").includes("__pycache__");
+}
+
 /** Returns the run folder of a board-relative path in the scripts folder of a spec run, or undefined for any other path. */
 export function findSpecRunFolderOfScript(scriptPath: string): string | undefined {
   const [specId, runs, runId, scripts, ...rest] = scriptPath.startsWith(`${ANALYSES_WORK_FOLDER}/`) ? scriptPath.slice(ANALYSES_WORK_FOLDER.length + 1).split("/") : [];
@@ -794,7 +799,7 @@ function serializeAnalysesIndex(records: readonly SpecRunManifest[]): string {
 /**
  * Builds the manifest of an ended run of a spec: the scripts in its scripts folder, the files in its outputs folder
  * and any other file of the run folder that the agent listed in its outputs file, each with the agent's description
- * when it gave one, and the agent's summary.
+ * when it gave one, and the agent's summary. Compiled Python is left out.
  */
 async function buildSpecRunManifest(boardFolder: string, specId: string, started: StartedSpecRun, ending: SpecRunEnding): Promise<SpecRunManifest> {
   const runSegments = started.runFolder.split("/");
@@ -802,11 +807,13 @@ async function buildSpecRunManifest(boardFolder: string, specId: string, started
     await readConfinedTextFile(boardFolder, [...runSegments, SPEC_RUN_OUTPUTS_FILE], MAX_SPEC_RUN_OUTPUTS_BYTES),
   );
   const runFiles = new Set(
-    await listConfinedFiles(boardFolder, runSegments).catch((error: unknown) => {
-      if (!(error instanceof NotARealFolder)) throw error;
-      console.warn(`The run folder "${started.runFolder}" of the spec "${specId}" is not a real folder, so its record lists no files:`, error);
-      return [];
-    }),
+    (
+      await listConfinedFiles(boardFolder, runSegments).catch((error: unknown) => {
+        if (!(error instanceof NotARealFolder)) throw error;
+        console.warn(`The run folder "${started.runFolder}" of the spec "${specId}" is not a real folder, so its record lists no files:`, error);
+        return [];
+      })
+    ).filter((file) => !isCompiledPythonFile(file)),
   );
   const inRunFolder = (file: string) => placeInRunFolder(started.runFolder, file);
   const scripts = [...runFiles].filter((file) => file.startsWith(`${started.runFolder}/${SPEC_RUN_SCRIPTS_FOLDER}/`));

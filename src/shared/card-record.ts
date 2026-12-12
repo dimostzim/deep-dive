@@ -1,5 +1,10 @@
 // The card record: what is kept about where a card came from and how it was made, one JSON file per card.
 
+/** The folder of a board that holds its sources. */
+export const SOURCES_FOLDER = "sources";
+/** The Python version of every board's Python environment: not the newest, so that most packages have builds for it. */
+export const PYTHON_VERSION = "3.12";
+
 export const CARD_KINDS = ["extracted", "computed", "insight", "direction", "question", "suggestion", "user"] as const;
 export type CardKind = (typeof CARD_KINDS)[number];
 
@@ -33,7 +38,7 @@ interface ComputedFields {
   code: string;
   /** The file names of the data files the card was computed from. */
   inputFiles: string[];
-  /** The version of each package the code used, by package name, at least one. */
+  /** The version of python and of each package the code used, by package name; without python, the code used the board's Python, PYTHON_VERSION. */
   packageVersions: Record<string, string>;
   /** Only when the card recreates a figure of a paper from a data file: that figure. */
   originalFigure?: OriginalFigure;
@@ -152,11 +157,10 @@ const HTTP_LINK_IF_PRESENT: FieldCheck = {
   type: "http or https address, when it is there",
   hasType: (value) => value === undefined || parseHttpUrl(value) !== undefined,
 };
-const NON_EMPTY_TEXT_MAP: FieldCheck = {
-  type: "non-empty map of texts to texts",
+const TEXT_MAP: FieldCheck = {
+  type: "map of texts to texts",
   hasType: (value) =>
-    typeof value === "object" && value !== null && !Array.isArray(value) && Object.keys(value).length > 0 &&
-    Object.entries(value).every(([key, text]) => isText(key) && isText(text)),
+    typeof value === "object" && value !== null && !Array.isArray(value) && Object.entries(value).every(([key, text]) => isText(key) && isText(text)),
 };
 const QUESTION_OPTIONS: FieldCheck = {
   type: `list of ${MIN_QUESTION_OPTIONS} to ${MAX_QUESTION_OPTIONS} options, each {"answer": a text, "effect": a text}, with different answers`,
@@ -203,7 +207,7 @@ export const KIND_FIELD_CHECKS: {
   computed: {
     code: TEXT,
     inputFiles: NON_EMPTY_TEXT_LIST,
-    packageVersions: NON_EMPTY_TEXT_MAP,
+    packageVersions: TEXT_MAP,
     originalFigure: ORIGINAL_FIGURE_IF_PRESENT,
     scripts: TEXT_LIST_IF_PRESENT,
   },
@@ -269,11 +273,32 @@ export function listCardSources(fields: CardRecordFields): string[] {
   return [];
 }
 
-/** Returns the fields of a card record that have their type; an agent program may leave a field out or write it wrongly. */
+/**
+ * Returns the file name that a card record names as a file in the sources folder. An agent program may write the
+ * sources folder in front, as "sources/paper.pdf" or "./sources/paper.pdf"; any other path stays as written, so that
+ * it names no file in the sources folder.
+ */
+function readSourceFileName(name: string): string {
+  const folder = [`./${SOURCES_FOLDER}/`, `${SOURCES_FOLDER}/`].find((start) => name.startsWith(start));
+  const fileName = folder === undefined ? name : name.slice(folder.length);
+  return fileName === "" || fileName.includes("/") ? name : fileName;
+}
+
+/**
+ * Returns the fields of a card record that have their type; an agent program may leave a field out or write it wrongly.
+ * A file in the sources folder is named by its file name, and package versions that name no python hold the board's Python.
+ */
 export function readCardRecordFields(record: Record<string, unknown>): CardRecordFields {
   const fields = Object.entries(FIELD_CHECKS).filter(
     ([field, check]) => Object.hasOwn(record, field) && record[field] !== undefined && check.hasType(record[field]),
   );
   const kind = isCardKind(record.kind) ? { kind: record.kind } : {};
-  return { ...Object.fromEntries(fields.map(([field]) => [field, record[field]])), ...kind };
+  const read: CardRecordFields = { ...Object.fromEntries(fields.map(([field]) => [field, record[field]])), ...kind };
+  if (read.source !== undefined) read.source = readSourceFileName(read.source);
+  if (read.inputFiles !== undefined) read.inputFiles = read.inputFiles.map(readSourceFileName);
+  if (read.originalFigure !== undefined) read.originalFigure = { ...read.originalFigure, source: readSourceFileName(read.originalFigure.source) };
+  if (read.packageVersions !== undefined && !Object.keys(read.packageVersions).some((name) => name.trim().toLowerCase() === "python")) {
+    read.packageVersions = { python: PYTHON_VERSION, ...read.packageVersions };
+  }
+  return read;
 }

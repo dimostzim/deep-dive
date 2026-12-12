@@ -22,7 +22,7 @@ import {
   terminateChildTree,
   type ProcessTreeSnapshot,
 } from "../agent-programs/agent-process.ts";
-import { readCardRecordFields } from "../shared/card-record.ts";
+import { PYTHON_VERSION, readCardRecordFields } from "../shared/card-record.ts";
 import {
   ensureConfinedFolder,
   listConfinedDirectoryEntries,
@@ -60,8 +60,7 @@ export const BACKGROUND_RECORD_EXTENSION = ".pid";
 export const BACKGROUND_CHANNELS_FOLDER_NAME = "background-launches";
 /** The shared figure style module written before every run outside python/env so uv venv --clear keeps it. */
 export const FIGURE_STYLE_PATH = `${PYTHON_FOLDER}/${FIGURE_STYLE_LIB_FOLDER}/${FIGURE_STYLE_MODULE}.py`;
-/** The Python version of every board's Python environment: not the newest, so that most packages have builds for it. */
-export const PYTHON_VERSION = "3.12";
+export { PYTHON_VERSION };
 /** The name of the package cache folder in the app's data folder, beside its settings: runs may write to it. */
 export const PACKAGE_CACHE_FOLDER_NAME = "package-cache";
 /** The name of the folder in the app's data folder that holds the Pythons of the boards' environments: no run may write to it. */

@@ -26,6 +26,7 @@ import { pinUvDownload } from "../src/server/python-environment.ts";
 import { createExportReportInstruction, EXPORT_REPORT_FILE } from "../src/server/run-instruction.ts";
 import { startServer, type RunningServer } from "../src/server/server.ts";
 import type { BoardReport, ExportPinnedResponse } from "../src/shared/api.ts";
+import { PYTHON_VERSION } from "../src/shared/card-record.ts";
 import { writeTinyPaper } from "./tiny-paper.ts";
 
 const execFileAsync = promisify(execFile);
@@ -528,7 +529,11 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
       packageVersions: { python: "3.12.7" },
       followUpQuestion: "Do the rates hold?",
     };
-    for (const [cardId, scripts] of [["two-step", [rates, summary]], ["summary-only", [summary]]] as const) {
+    // Importing a helper module from the scripts folder leaves a __pycache__ folder there, which an agent may list.
+    const compiledRates = `${runFolder}/scripts/__pycache__/rates.cpython-312.pyc`;
+    await mkdir(path.dirname(path.join(boardFolder, compiledRates)));
+    await writeFile(path.join(boardFolder, compiledRates), "compiled\n");
+    for (const [cardId, scripts] of [["two-step", [rates, compiledRates, summary]], ["summary-only", [summary]]] as const) {
       await writeFile(path.join(boardFolder, CARDS_FOLDER, `${cardId}.html`), cardHtml(1, `Card ${cardId}`, makeComputedSvg(cardId), "From two steps."));
       await writeFile(path.join(boardFolder, CARDS_FOLDER, `${cardId}.json`), JSON.stringify({ ...record, scripts }));
     }
@@ -920,6 +925,48 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
       InvalidExportRequest,
     );
     assert.deepEqual(await readdir(exportDest), []);
+  });
+
+  test("exports the source of a card record that names it with the sources folder in front as that file", async () => {
+    const boardFolder = path.join(boardsFolder, boardId);
+    for (const [cardId, change] of [
+      ["extracted-fig", { source: "sources/paper.pdf" }],
+      ["computed-b", { inputFiles: ["./sources/extra.csv"] }],
+    ] as const) {
+      const recordFile = path.join(boardFolder, CARDS_FOLDER, `${cardId}.json`);
+      await writeFile(recordFile, JSON.stringify({ ...JSON.parse(await readFile(recordFile, "utf8")), ...change }));
+      await pinCard(server, boardId, cardId);
+    }
+
+    const res = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ destinationFolder: exportDest, title: "Folder In Front", initGit: false }),
+    });
+    assert.equal(res.status, 201, await res.clone().text());
+    const exported = (await res.json()) as ExportPinnedResponse;
+    assert.deepEqual((await readdir(path.join(exported.exportFolder, "sources"))).sort(), ["extra.csv", "paper.pdf"]);
+    const report = await readFile(path.join(exported.exportFolder, "REPORT.md"), "utf8");
+    assert.ok(report.includes("- **Source:** `sources/paper.pdf` (page 1)") && !report.includes("sources/sources/"), report);
+    assert.match(await readFile(path.join(exported.exportFolder, "scripts", "computed-b.py"), "utf8"), /^# Input files: sources\/extra\.csv$/m);
+  });
+
+  test("exports a computed card whose card record names no package with the board's Python", async () => {
+    const recordFile = path.join(boardsFolder, boardId, CARDS_FOLDER, "computed-b.json");
+    await writeFile(recordFile, JSON.stringify({ ...JSON.parse(await readFile(recordFile, "utf8")), packageVersions: {} }));
+    await pinCard(server, boardId, "computed-b");
+
+    const res = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ destinationFolder: exportDest, title: "Standard Library Only", initGit: false }),
+    });
+    assert.equal(res.status, 201, await res.clone().text());
+    const exported = (await res.json()) as ExportPinnedResponse;
+    const manifest = JSON.parse(await readFile(path.join(exported.exportFolder, "manifest.json"), "utf8")) as { pythonVersions: Record<string, string> };
+    assert.deepEqual(manifest.pythonVersions, { "computed-b": PYTHON_VERSION });
+    assert.match(await readFile(path.join(exported.exportFolder, "pyproject.toml"), "utf8"), new RegExp(`requires-python = ">=${PYTHON_VERSION.replace(".", "\\.")}"`));
+    assert.equal((await readFile(path.join(exported.exportFolder, "requirements.txt"), "utf8")).match(/==/g), null);
   });
 
   test("copies a source through its folder descriptor, so swapping sources/ for a link after the last check exports nothing from outside", async () => {

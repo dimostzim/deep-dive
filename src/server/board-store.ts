@@ -31,7 +31,7 @@ import {
   type SuggestionCardInfo,
   type TargetedRunReport,
 } from "../shared/api.ts";
-import { findSourcePage, isCardKind, isPdfFileName, listCardSources, parseHttpUrl, readCardRecordFields, type CardKind } from "../shared/card-record.ts";
+import { findSourcePage, isCardKind, isPdfFileName, listCardSources, parseHttpUrl, readCardRecordFields, SOURCES_FOLDER, type CardKind } from "../shared/card-record.ts";
 import { findDroppedFindings, formatMemoryLine, markUserEdit, MEMORY_FILE_KINDS, MEMORY_FILE_NAMES, parseMemoryFile, type MemoryFileKind } from "../shared/board-memory.ts";
 import { describeUninspectedHtml, findCardProblem, inspectCardHtml, type CardContext, type CardHtmlCheck } from "./card-checker.ts";
 import {
@@ -56,7 +56,7 @@ import { prepareUserCard } from "./user-card.ts";
 
 
 export const BOARD_FILE = "board.json";
-export const SOURCES_FOLDER = "sources";
+export { SOURCES_FOLDER };
 export const CARDS_FOLDER = "cards";
 export const CARD_ORDER_FILE = "card-order.json";
 export const INTEREST_PROFILE_FILE = "interest-profile.md";

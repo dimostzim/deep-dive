@@ -7,6 +7,8 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 import { BOARD_FILE, BoardStore, CARDS_FOLDER, SOURCE_DIGESTS_FILE, SOURCES_FOLDER } from "../src/server/board-store.ts";
 import { buildStyledSvg, CARD_STYLE, WONG_PALETTE } from "../src/server/figure-style.ts";
+import { writeLineOfOrigin } from "../src/server/line-of-origin.ts";
+import { writeTinyPaper } from "./tiny-paper.ts";
 
 const GROWTH_CSV = "strain,od600\nA,0.82\nB,0.61\n";
 const OTHER_GROWTH_CSV = "strain,od600\nA,0.11\nB,0.95\n";
@@ -24,6 +26,23 @@ function computedCardHtml(title: string): string {
   );
   return `<!doctype html><html><head><meta name="card-width" content="1"><style>${CARD_STYLE}</style></head><body><div class="figure">${svg}</div><h1>${title}</h1><p>From growth.csv.</p></body></html>\n`;
 }
+
+// A 1x1 PNG, the crop of an extracted card.
+const CROP_PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
+const EXTRACTED_CARD_HTML = `<!doctype html><html><head><meta name="card-width" content="1"><style>${CARD_STYLE}</style></head><body><div class="figure"><img src="data:image/png;base64,${CROP_PNG_BASE64}" alt="Figure 1a"></div><h1>Strain A doubles fastest</h1><p>From paper.pdf.</p></body></html>\n`;
+
+// The card record that Claude Code with Haiku at low effort wrote for an extracted card: the source with the sources folder in front.
+const EXTRACTED_RECORD_WITH_FOLDER = {
+  kind: "extracted",
+  agentProgram: "Claude Code",
+  model: "claude-haiku-5-5",
+  date: "2026-12-12",
+  followUpQuestion: "How were the doubling times fitted from the growth curves, and over which OD range?",
+  source: "sources/paper.pdf",
+  page: 1,
+  figure: "1a",
+  caption: "a, Doubling time of each strain, from the slope of the growth curve in the exponential phase.",
+};
 
 const COMPUTED_RECORD = {
   kind: "computed",
@@ -130,6 +149,42 @@ describe("the version of the sources a card was made from", () => {
     assert.deepEqual(await shownCardIds(boardId), ["growth-card"]);
     for (const name of ["constructor", "__proto__"]) await writeFile(path.join(boardFolder, SOURCES_FOLDER, name), GROWTH_CSV);
     assert.deepEqual((await shownCardIds(boardId)).sort(), ["constructor", "growth-card", "toString"]);
+  });
+
+  test("a card record that names a source with the sources folder in front names that file in the checker, the digests, the line of origin and the removal of the source, and no other path does", async () => {
+    const paperFile = path.join(root, "first", "paper.pdf");
+    const growthFile = path.join(root, "first", "growth.csv");
+    await Promise.all([writeTinyPaper(paperFile), writeFile(growthFile, GROWTH_CSV)]);
+    const created = await store.createBoard({ name: "Folder in front", sourcePaths: [paperFile, growthFile], interestLine: "" });
+    const boardFolder = path.join(boardsFolder, created.id);
+    const computedRecord = {
+      ...COMPUTED_RECORD,
+      inputFiles: ["./sources/growth.csv"],
+      originalFigure: { source: "sources/paper.pdf", page: 1, figure: "Figure 1a" },
+    };
+    const writeCard = async (cardId: string, html: string, record: object) => {
+      await writeFile(path.join(boardFolder, CARDS_FOLDER, `${cardId}.html`), html);
+      await writeFile(path.join(boardFolder, CARDS_FOLDER, `${cardId}.json`), JSON.stringify(record));
+    };
+    await writeCard("s-918f79-fig1a", EXTRACTED_CARD_HTML, EXTRACTED_RECORD_WITH_FOLDER);
+    await writeCard("growth-card", computedCardHtml("Growth by strain"), computedRecord);
+    assert.deepEqual((await shownCardIds(created.id)).sort(), ["growth-card", "s-918f79-fig1a"]);
+    assert.equal(writeLineOfOrigin(EXTRACTED_RECORD_WITH_FOLDER), "1a, paper.pdf, page 1");
+    assert.equal(writeLineOfOrigin(computedRecord), "Computed from growth.csv, recreating Figure 1a, paper.pdf, page 1");
+
+    const elsewhere = path.join(boardFolder, SOURCES_FOLDER, "paper.pdf");
+    for (const source of ["sources/../sources/paper.pdf", "sources/./paper.pdf", elsewhere, "other/paper.pdf", "./paper.pdf", "sources//paper.pdf", "sources\\paper.pdf", "sources/missing.pdf", "sources/"]) {
+      await writeCard("other-crop", EXTRACTED_CARD_HTML, { ...EXTRACTED_RECORD_WITH_FOLDER, source });
+      await writeCard("other-growth", computedCardHtml("Growth again"), { ...COMPUTED_RECORD, inputFiles: [source.replace("paper.pdf", "growth.csv")] });
+      assert.deepEqual((await shownCardIds(created.id)).sort(), ["growth-card", "s-918f79-fig1a"], `the source ${JSON.stringify(source)} is not a file in the sources folder`);
+    }
+    await Promise.all(["other-crop", "other-growth"].flatMap((cardId) => [".html", ".json"].map((extension) => rm(path.join(boardFolder, CARDS_FOLDER, `${cardId}${extension}`)))));
+
+    await writeFile(path.join(boardFolder, SOURCES_FOLDER, "growth.csv"), OTHER_GROWTH_CSV);
+    assert.deepEqual(await shownCardIds(created.id), ["s-918f79-fig1a"], "the computed card was made from the earlier growth.csv");
+    await writeFile(path.join(boardFolder, SOURCES_FOLDER, "growth.csv"), GROWTH_CSV);
+    await store.removeSource(created.id, "paper.pdf");
+    assert.deepEqual(await shownCardIds(created.id), [], "both cards name paper.pdf, which is removed");
   });
 
   test("a board folder renamed outside the app keeps the versions its cards were made from", async () => {

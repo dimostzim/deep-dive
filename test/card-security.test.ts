@@ -13,12 +13,15 @@ import { parse, type DefaultTreeAdapterTypes } from "parse5";
 import { FakeAgentProgram } from "../src/agent-programs/fake-agent-program.ts";
 import { describeUninspectedHtml, findCardProblem, inspectCardHtml, type CardContext } from "../src/server/card-checker.ts";
 import { addCardBridge, CARD_CONTENT_SECURITY_POLICY, loadCardFontStyle } from "../src/server/card-page.ts";
+import { PYTHON_VERSION, readCardRecordFields } from "../src/shared/card-record.ts";
 import { buildStyledSvg, CARD_STYLE, LEGACY_CARD_STYLES, WONG_PALETTE } from "../src/server/figure-style.ts";
 import { pinUvDownload } from "../src/server/python-environment.ts";
 import { startServer } from "../src/server/server.ts";
 import { InvalidUserCardRequest, stripCssComments, validateAndNormalizeSvg } from "../src/server/user-card.ts";
 
 const execFileAsync = promisify(execFile);
+// The card record that Claude Code with Haiku at low effort wrote for a computed card whose code uses only Python's standard library.
+const STANDARD_LIBRARY_RECORD_FILE = fileURLToPath(new URL("haiku-growth-card-record.json", import.meta.url));
 const DIST_RENDERER_FOLDER = fileURLToPath(new URL("../dist/renderer", import.meta.url));
 const STAND_IN_UV_FOLDER = fileURLToPath(new URL("stand-in-uv", import.meta.url));
 
@@ -480,6 +483,26 @@ describe("card-checker hardening for user cards and computed/agent cards", () =>
 
     const badPingInsight = `<!doctype html><html><body><div class="figure"><img src="${PNG_DATA_URL}"></div><a href="#top" ping="https://evil.example/p">Ref</a><h1>Insight</h1></body></html>`;
     assert.ok((await findCardProblem(makeContext(), inspectCardHtml(badPingInsight), insightRecord, "bad-ping-insight")) !== undefined);
+  });
+
+  test("accepts a computed card whose card record names no python or no package at all, and reads the board's Python for it", async () => {
+    const record = JSON.parse(await readFile(STANDARD_LIBRARY_RECORD_FILE, "utf8")) as Record<string, unknown>;
+    assert.deepEqual(record.packageVersions, {});
+    const svg = buildStyledSvg(1, 200, "Growth curves", `<rect x="20" y="20" width="40" height="80" fill="${WONG_PALETTE.blue}"/><text x="20" y="120">Strain A</text>`);
+    const htmlCheck = inspectCardHtml(`<!doctype html><html><head><meta name="card-width" content="1"><style>${CARD_STYLE}</style></head><body><div class="figure">${svg}</div><h1>Strain A grows fastest</h1></body></html>`);
+    assert.equal(await findCardProblem(makeContext(), htmlCheck, record, "s-24d558-growth-curves"), undefined);
+    assert.equal(await findCardProblem(makeContext(), htmlCheck, { ...record, packageVersions: { numpy: "2.1.3" } }, "numpy-only"), undefined);
+    for (const packageVersions of [{ numpy: "" }, { "": "2.1.3" }, ["numpy"], "3.12.7", null]) {
+      assert.match(
+        (await findCardProblem(makeContext(), htmlCheck, { ...record, packageVersions }, "wrong")) ?? "",
+        /needs packageVersions as a map of texts to texts/,
+        JSON.stringify(packageVersions),
+      );
+    }
+
+    assert.deepEqual(readCardRecordFields(record).packageVersions, { python: PYTHON_VERSION });
+    assert.deepEqual(readCardRecordFields({ ...record, packageVersions: { numpy: "2.1.3" } }).packageVersions, { python: PYTHON_VERSION, numpy: "2.1.3" });
+    assert.deepEqual(readCardRecordFields({ ...record, packageVersions: { Python: "3.12.7" } }).packageVersions, { Python: "3.12.7" });
   });
 
   test("accepts a text-only direction card resting on at least two cards on the board, and rejects unsafe HTML, no text and too few cards", async () => {

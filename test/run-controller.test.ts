@@ -282,7 +282,7 @@ test("run instructions guide tool-name-free subagent fan-out across board update
 
 test("every run that can make a computed card leaves the board's own figure style module out of packageVersions", () => {
   const packageVersionsRule =
-    /"packageVersions": \{"<package>": "<version>"\} for python and every installed package the code imported, with the names and versions that `python\/uv pip list` reports; leave out Python's standard library and the board's built-in figure_style module/;
+    /"packageVersions": \{"python": "<the version that `python\/python --version` reports>", "<package>": "<version>"\}: python always, also when the code imports no installed package, and every installed package the code imported, with the name and version that `python\/uv pip list` reports; leave out Python's standard library and the board's built-in figure_style module/;
   const date = new Date(2026, 11, 11);
   const outputManifestPath = "work/targeted-runs/tr-1/output-cards.json";
   const targetedOptions: TargetedRunInstructionOptions[] = [
@@ -295,6 +295,25 @@ test("every run that can make a computed card leaves the board's own figure styl
     assert.match(createTargetedRunInstruction("Codex", "gpt-6.2-sol", date, "run-logs/run.jsonl", options), packageVersionsRule, options.kind);
   }
   assert.match(createRunInstruction("Codex", "gpt-6.2-sol", date, { interactionLogLines: 0, sources: [] }, undefined, "run-logs/run.jsonl"), packageVersionsRule);
+});
+
+test("every run that writes card records names a file in the sources folder by its file name alone, and a source ingest gives that name", () => {
+  const sourceFileNameRule = /A card record names a file in sources\/ \("source", "inputFiles" and the "source" of "originalFigure"\) by its file name alone, such as "paper\.pdf", never "sources\/paper\.pdf"/;
+  const date = new Date(2026, 11, 11);
+  const outputManifestPath = "work/targeted-runs/tr-1/output-cards.json";
+  const targetedOptions: TargetedRunInstructionOptions[] = [
+    { kind: "prompt", runId: "tr-1", promptText: "compare the strains", outputManifestPath },
+    { kind: "source-ingest", runId: "tr-1", sourceName: "paper.pdf", cardIdPrefix: "paper-", outputManifestPath },
+    { kind: "source-ingest", runId: "tr-1", sourceName: "growth.csv", cardIdPrefix: "growth-", outputManifestPath },
+    { kind: "remake-card", runId: "tr-1", targetCardId: "doubling", feedback: "Shorter", outputManifestPath },
+    { kind: "spec", runId: "tr-1", specId: "spec-1", specFile: "specs/spec-1.md", runFolder: "spec-runs/tr-1", estimateOutOfDate: false, cardIdPrefix: "s-", outputManifestPath },
+  ];
+  for (const options of targetedOptions) {
+    assert.match(createTargetedRunInstruction("Codex", "gpt-6.2-sol", date, "run-logs/run.jsonl", options), sourceFileNameRule, options.kind);
+  }
+  assert.match(createRunInstruction("Codex", "gpt-6.2-sol", date, { interactionLogLines: 0, sources: [] }, undefined, "run-logs/run.jsonl"), sourceFileNameRule);
+  assert.match(createTargetedRunInstruction("Codex", "gpt-6.2-sol", date, "run-logs/run.jsonl", targetedOptions[1]!), /"extracted" cards with "source": "paper\.pdf"/);
+  assert.match(createTargetedRunInstruction("Codex", "gpt-6.2-sol", date, "run-logs/run.jsonl", targetedOptions[2]!), /"computed" cards with "inputFiles": \["growth\.csv"\]/);
 });
 
 test("a board run acts only on the new lines no targeted run handled, and the interest profile learns from every line after those it learned from", () => {
