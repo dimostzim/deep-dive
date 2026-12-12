@@ -26,14 +26,14 @@ import {
   REMOVED_CARDS_FILE,
   SOURCES_FOLDER,
   USER_CARDS_FILE,
-  countUserStatements,
+  readUserStatements,
   commitAcceptedMemoryVersion,
   ensureConfinedFolder,
   FINDINGS_ARCHIVE_FILE,
   readAcceptedMemorySnapshot,
   readBoardAtRunStart,
   readConfinedTextFile,
-  readKnownCardIds,
+  readKnownCardKinds,
   readLastFinishedRun,
   readMemoryVersions,
   readPinnedAndThumbsUpCardIds,
@@ -1137,7 +1137,7 @@ while True:
     assert.equal((await readAcceptedMemorySnapshot(boardFolder, appDataFolder)).findings, note([third!]));
   });
 
-  test("countUserStatements streams interaction logs past 16 MiB and throws on I/O or confinement errors instead of returning zero", async () => {
+  test("readUserStatements streams interaction logs past 16 MiB and throws on I/O or confinement errors instead of returning zero", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "deep-dive-long-log-statements-"));
     cleanups.push(() => rm(root, { recursive: true, force: true }));
     const boardsFolder = path.join(root, "boards");
@@ -1167,23 +1167,23 @@ while True:
     ];
     await writeFile(privateLog, tailLines.join("\n") + "\n", { flag: "a" });
 
-    const allThree = await countUserStatements(boardFolder, "interest-profile", fillerCount, fillerCount + 3, appDataFolder);
-    assert.deepEqual(allThree, { statements: 2, statementsAfterLastEdit: 1 });
+    const allThree = await readUserStatements(boardFolder, fillerCount, fillerCount + 3, appDataFolder);
+    assert.deepEqual(allThree, { statements: 2, answeredQuestionIds: new Set(["q1"]) });
 
-    const onlyAnswer = await countUserStatements(boardFolder, "interest-profile", fillerCount, fillerCount + 1, appDataFolder);
-    assert.deepEqual(onlyAnswer, { statements: 1, statementsAfterLastEdit: 1 });
+    const onlyAnswer = await readUserStatements(boardFolder, fillerCount, fillerCount + 1, appDataFolder);
+    assert.deepEqual(onlyAnswer, { statements: 1, answeredQuestionIds: new Set(["q1"]) });
 
     // An I/O / confinement failure (extra hardlink) must throw, never silently count zero statements.
     const extraHardlink = `${privateLog}.hardlink`;
     await link(privateLog, extraHardlink);
     await assert.rejects(
-      countUserStatements(boardFolder, "interest-profile", fillerCount, fillerCount + 3, appDataFolder),
+      readUserStatements(boardFolder, fillerCount, fillerCount + 3, appDataFolder),
       NotARealFolder,
     );
     await rm(extraHardlink);
   });
 
-  test("readKnownCardIds excludes abandoned .json records without valid board cards while keeping shown and removed cards", async () => {
+  test("readKnownCardKinds excludes abandoned .json records without valid board cards while keeping shown and removed cards", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "deep-dive-known-cards-"));
     cleanups.push(() => rm(root, { recursive: true, force: true }));
     const boardsFolder = path.join(root, "boards");
@@ -1207,7 +1207,7 @@ while True:
     await store.recordCardAction(created.id, removedCardId, "thumbs-down");
     const shownCardId = await store.createUserCard(created.id, { title: "Shown Note", note: "Stays on board." });
 
-    const known = await readKnownCardIds(boardFolder, appDataFolder);
+    const known = await readKnownCardKinds(boardFolder, appDataFolder);
     assert.equal(known.has("abandoned-only-json"), false, "abandoned .json without .html must not be known");
     assert.equal(known.has(shownCardId), true, "shown valid card must be known");
     assert.equal(known.has(removedCardId), true, "removed card must remain known");

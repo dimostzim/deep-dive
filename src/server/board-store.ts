@@ -30,7 +30,7 @@ import {
   type SuggestionCardInfo,
   type TargetedRunReport,
 } from "../shared/api.ts";
-import { findSourcePage, isPdfFileName, parseHttpUrl, readCardRecordFields } from "../shared/card-record.ts";
+import { findSourcePage, isCardKind, isPdfFileName, parseHttpUrl, readCardRecordFields, type CardKind } from "../shared/card-record.ts";
 import { findDroppedFindings, formatMemoryLine, markUserEdit, MEMORY_FILE_KINDS, MEMORY_FILE_NAMES, parseMemoryFile, type MemoryFileKind } from "../shared/board-memory.ts";
 import { describeUninspectedHtml, findCardProblem, inspectCardHtml, type CardContext, type CardHtmlCheck } from "./card-checker.ts";
 import {
@@ -42,7 +42,7 @@ import {
   type ConfinedDirectoryEntry,
   type ConfinedReadResult,
 } from "./confined-fs.ts";
-import type { UserStatementCounts } from "./memory-check.ts";
+import type { UserStatements } from "./memory-check.ts";
 import { buildSandboxedCommand, SandboxUnavailableError } from "./python-environment.ts";
 import {
   makeStartUpQuestionCards,
@@ -88,7 +88,8 @@ export const END_OF_RUN_MESSAGE_FILE = "end-of-run-message.txt";
  * How many lines the log of interactions had, and which sources the board had, when the last run that
  * finished, neither stopped nor failed, took the board, as {"interactionLogLines": 12, "sources": ["paper.pdf"]};
  * the lines and sources after them are new to the next run. An interest profile update that finished after
- * that run, or a rewrite of the interest profile that the app discarded, adds "interestProfileLines".
+ * that run, or a rewrite of the interest profile that the app discarded, adds "interestProfileLines"; a rewrite of the
+ * findings note that the app discarded adds "findingsLines".
  */
 export const LAST_FINISHED_RUN_FILE = "last-finished-run.json";
 /**
@@ -177,6 +178,8 @@ export interface BoardAtRunStart {
    * after an interest profile update, fewer when the app discarded the run's rewrite of the interest profile.
    */
   interestProfileLines?: number;
+  /** How many lines of the log the findings note has learned from, when fewer than `interactionLogLines`: the app discarded the run's rewrite of the findings note. */
+  findingsLines?: number;
 }
 
 /** A source the agent program could not read, with the reason, as the agent program writes it. */
@@ -545,14 +548,16 @@ export async function readLastFinishedRun(boardFolder: string, appDataFolder?: s
   const unsettledTargetedLines = Array.isArray(lastRun.unsettledTargetedLines)
     ? lastRun.unsettledTargetedLines.filter((n): n is number => typeof n === "number" && Number.isInteger(n) && n >= 1)
     : undefined;
-  const interestProfileLines = lastRun.interestProfileLines;
+  const readLearnedLines = (learnedLines: unknown) =>
+    Number.isInteger(learnedLines) && (learnedLines as number) >= 0 && learnedLines !== lastRun.interactionLogLines ? (learnedLines as number) : undefined;
+  const interestProfileLines = readLearnedLines(lastRun.interestProfileLines);
+  const findingsLines = readLearnedLines(lastRun.findingsLines);
   return {
     interactionLogLines: lastRun.interactionLogLines as number,
     sources: lastRun.sources as string[],
     ...(unsettledTargetedLines !== undefined && unsettledTargetedLines.length > 0 ? { unsettledTargetedLines } : {}),
-    ...(Number.isInteger(interestProfileLines) && (interestProfileLines as number) >= 0 && interestProfileLines !== lastRun.interactionLogLines
-      ? { interestProfileLines: interestProfileLines as number }
-      : {}),
+    ...(interestProfileLines === undefined ? {} : { interestProfileLines }),
+    ...(findingsLines === undefined ? {} : { findingsLines }),
   };
 }
 
@@ -571,41 +576,41 @@ export function countLinesTakenByLastRun(lastFinishedRun: BoardAtRunStart | unde
  * line of it again.
  */
 export function countInterestProfileLines(lastFinishedRun: BoardAtRunStart | undefined, lines: number): number {
-  if (lastFinishedRun === undefined || lastFinishedRun.interactionLogLines > lines) return 0;
-  const learnedLines = lastFinishedRun.interestProfileLines ?? lastFinishedRun.interactionLogLines;
-  return learnedLines > lines ? 0 : learnedLines;
+  return countLearnedLines(lastFinishedRun, lastFinishedRun?.interestProfileLines, lines);
 }
 
 /**
- * Counts the user's statements in the 0-based slice `[afterLine, upToLine)` of the log, all of them and those after
- * the user's last edit of the file of the board's memory in that slice. A statement is a line in the user's own
- * words: a prompt, an answer to a question card, remake feedback, a web search query, or the reason of a thumbs down
- * or of a send to end.
+ * How many of the first `lines` lines of the log the findings note has learned from: those the last finished run took,
+ * or fewer when the app discarded the run's rewrite of the findings note. A log shorter than they took was changed by
+ * hand, so the findings note learns from every line of it again.
  */
-export async function countUserStatements(
-  boardFolder: string,
-  kind: MemoryFileKind,
-  afterLine: number,
-  upToLine: number,
-  appDataFolder?: string,
-): Promise<UserStatementCounts> {
+export function countFindingsLines(lastFinishedRun: BoardAtRunStart | undefined, lines: number): number {
+  return countLearnedLines(lastFinishedRun, lastFinishedRun?.findingsLines, lines);
+}
+
+function countLearnedLines(lastFinishedRun: BoardAtRunStart | undefined, learnedLines: number | undefined, lines: number): number {
+  if (lastFinishedRun === undefined || lastFinishedRun.interactionLogLines > lines) return 0;
+  const learned = learnedLines ?? lastFinishedRun.interactionLogLines;
+  return learned > lines ? 0 : learned;
+}
+
+/**
+ * Reads the user's statements in the 0-based slice `[afterLine, upToLine)` of the log: how many lines are in the
+ * user's own words (a prompt, an answer to a question card, remake feedback, a web search query, or the reason of a
+ * thumbs down or of a send to end), and which question cards the user answered.
+ */
+export async function readUserStatements(boardFolder: string, afterLine: number, upToLine: number, appDataFolder?: string): Promise<UserStatements> {
   const start = Math.max(0, afterLine);
-  if (upToLine <= start) return { statements: 0, statementsAfterLastEdit: 0 };
-  const editAction = MEMORY_EDIT_ACTIONS[kind];
   let statements = 0;
-  let statementsAfterLastEdit = 0;
+  const answeredQuestionIds = new Set<string>();
+  if (upToLine <= start) return { statements, answeredQuestionIds };
   await streamInteractionLogSlice(boardFolder, start, upToLine, appDataFolder, (rawLine) => {
     const interaction = parseJson(rawLine);
-    if (isJsonObject(interaction) && interaction.action === editAction) {
-      statementsAfterLastEdit = 0;
-      return;
-    }
-    if (isUserStatement(interaction)) {
-      statements++;
-      statementsAfterLastEdit++;
-    }
+    if (!isUserStatement(interaction)) return;
+    statements++;
+    if (isJsonObject(interaction) && interaction.action === "answer-question" && typeof interaction.cardId === "string") answeredQuestionIds.add(interaction.cardId);
   });
-  return { statements, statementsAfterLastEdit };
+  return { statements, answeredQuestionIds };
 }
 
 function isUserStatement(interaction: unknown): boolean {
@@ -1023,14 +1028,24 @@ export async function readMemoryFile(boardFolder: string, kind: MemoryFileKind):
   return readConfinedTextFile(boardFolder, [MEMORY_FILES[kind]], MAX_CARD_RECORD_BYTES);
 }
 
-/** The ids of the valid cards currently shown on the board, plus the app-private removed cards. */
-export async function readKnownCardIds(boardFolder: string, appDataFolder?: string): Promise<Set<string>> {
+/**
+ * The valid cards currently shown on the board and the app-private removed cards, by id, with the kind their card
+ * record gives; undefined for a removed card whose card record is gone or has no kind.
+ */
+export async function readKnownCardKinds(boardFolder: string, appDataFolder?: string): Promise<Map<string, CardKind | undefined>> {
   const { context, userCardHashes } = await readCardContextWithHashes(boardFolder, appDataFolder);
   const removedCardIds = await readRemovedCards(boardFolder, appDataFolder);
-  const known = new Set<string>(removedCardIds);
+  const known = new Map<string, CardKind | undefined>();
+  for (const cardId of removedCardIds) {
+    const recordText = CARD_ID_PATTERN.test(cardId)
+      ? await readConfinedTextFile(boardFolder, [CARDS_FOLDER, cardId + CARD_RECORD_EXTENSION], MAX_CARD_RECORD_BYTES)
+      : undefined;
+    const record = recordText === undefined ? undefined : parseJson(recordText);
+    known.set(cardId, isJsonObject(record) && isCardKind(record.kind) ? record.kind : undefined);
+  }
   for (const cardId of context.cardIds) {
     const card = await readShownCard(boardFolder, cardId, removedCardIds, context, userCardHashes);
-    if (card !== undefined) known.add(cardId);
+    if (card !== undefined) known.set(cardId, readCardRecordFields(card.record).kind);
   }
   return known;
 }

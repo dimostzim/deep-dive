@@ -9,8 +9,10 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { AgentModel, AgentRun, RunRequest } from "../src/agent-programs/agent-program.ts";
 import { FAKE_AGENT_PROGRAM_NAME, FakeAgentProgram, type FakeCard } from "../src/agent-programs/fake-agent-program.ts";
+import { FIXED_CARDS } from "../src/agent-programs/fake-cards.ts";
 import { BoardStore, END_OF_RUN_MESSAGE_FILE, FINDINGS_ARCHIVE_FILE, InvalidBoardRequest, readLastFinishedRun } from "../src/server/board-store.ts";
 import { pinUvDownload } from "../src/server/python-environment.ts";
+import type { CardRecord } from "../src/shared/card-record.ts";
 import { BoardBeingDeleted, RunAlreadyGoing, RunController, TargetedRunAlreadyGoing } from "../src/server/run-controller.ts";
 import {
   createExportReportInstruction,
@@ -327,11 +329,14 @@ test("a board run acts only on the new lines no targeted run handled, and the in
   assert.match(updateInstruction, /^## Goal\n- <one sentence/m);
   assert.match(updateInstruction, /Goal holds 1 line; Goal, Open questions and Out of scope hold at most 10 lines together, How to show results at most 3/);
   assert.match(updateInstruction, /It does not describe the user, record what the user did, or hold results; results go to the findings note, findings\.md\./);
-  assert.match(updateInstruction, /Keep every \[stated\] line word for word in its section, unless a statement of the user in those lines of the log, made after the user's last edit of the file, replaces or withdraws it\./);
+  assert.match(
+    updateInstruction,
+    /Never drop or reword a \[stated\] line, or move it to another section, even when you think it is outdated: only the user changes it\. The one exception is a \[stated\] line that ends with "\(question: <card id>\)": a later answer to that question card replaces it\./,
+  );
   assert.match(updateInstruction, /^- "pin": an inferred line that this direction matters\. "thumbs-up": the same, weaker\./m);
   assert.match(updateInstruction, /^- Leave an open question that a result answered in place: the next board run moves it into the findings note\.$/m);
   assert.doesNotMatch(updateInstruction, /^## Established/m);
-  assert.match(updateInstruction, /Each statement makes at most 3 new \[stated\] lines and changes or drops at most 2\./);
+  assert.match(updateInstruction, /Each statement makes at most 3 new \[stated\] lines\./);
   assert.match(
     updateInstruction,
     /^- A spec: "dismiss-spec" is an inferred lack of interest in that analysis; "edit-spec" is at most an inferred line, since the spec says what the user wants from that one analysis, not where the board should go; "run-spec" is an inferred interest in that analysis\.$/m,
@@ -342,6 +347,7 @@ test("a board run acts only on the new lines no targeted run handled, and the in
   assert.match(boardInstruction, /^- findings\.md, if it exists: the findings note, what this board has established, each finding naming the cards behind it\. Read it for what is known instead of rereading every card\.$/m);
   assert.match(boardInstruction, /^- findings\.md: the findings note, rewritten \(never only appended to\) from its current text and the cards, in this form:\n## Established\n- <a result in one sentence> \(cards: <card id>, <card id>\)$/m);
   assert.match(boardInstruction, /At most 30 lines, each one sentence of at most 200 characters before its cards: short and insightful, no filler/);
+  assert.match(boardInstruction, /a dead end names its cards when it has any\. A question card is not a result: no finding names one\./);
   assert.match(boardInstruction, /^- "pin": the finding behind the card stays, also when the note is full\./m);
   assert.match(boardInstruction, /^- "thumbs-down" with a "reason" that says it is wrong: put \[disputed\] after the dash of the finding\./m);
   assert.match(boardInstruction, /^- An open question that a result answers leaves the interest profile and enters the findings note\.$/m);
@@ -589,7 +595,8 @@ test("run instructions define the question card, its record and its cap, say wha
   assert.match(boardInstruction, /On a question card, it means the user declined the question: never ask it, or a question like it, again\./);
   assert.match(boardInstruction, /removed-cards\.json, if it exists: the ids of cards the user removed, and of question cards the user answered/);
   assert.match(boardInstruction, /- "followUpQuestion": one question the user could ask next about this card; a question card's record has none, since the card is itself a question/);
-  const statedAnswerRule = /- "answer-question": a \[stated\] line that states the "answer" to the "question" as where the work goes, .*; a later answer to the same question card replaces that line\./;
+  const statedAnswerRule =
+    /- "answer-question": a \[stated\] line that states the "answer" to the "question" as where the work goes and ends with the question card's "cardId", such as ".*\(question: growth-question\)"; a later answer to the same question card replaces that line\./;
   assert.match(boardInstruction, statedAnswerRule);
   const updateInstruction = createInterestProfileUpdateInstruction(0, 2);
   assert.match(updateInstruction, statedAnswerRule);
@@ -797,6 +804,71 @@ test("the fake agent program writes the interest profile and the findings note i
   }
 });
 
+test("a board run whose rewrite of the findings note is not accepted keeps the open question it answered, and the next run's findings note learns from the same lines again", async () => {
+  const { dataFolder, store, agentProgram, boardId, boardFolder, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([INSIGHT_CARD]);
+  try {
+    await runToEnd();
+    const findings = (await readBoardFile("findings.md"))!;
+    const profileWithQuestion = "## Goal\n- Find what slows strain C.\n\n## Open questions\n- [stated] growth on glucose\n- Does strain C grow slowest?\n\n## Out of scope\n\n## How to show results\n";
+    agentProgram.profile = profileWithQuestion;
+    await runToEnd();
+    assert.equal(await readBoardFile("interest-profile.md"), profileWithQuestion);
+
+    // The user disputes the finding; the run closes the open question but writes a findings note that the app does not accept.
+    await store.recordThumbsDown(boardId, "slow-strain", "the growth rates are wrong");
+    const profileWithoutQuestion = profileWithQuestion.replace("- Does strain C grow slowest?\n", "");
+    agentProgram.profile = profileWithoutQuestion;
+    agentProgram.findings = findings.replace("## Negative results", "- Strain C grows slowest of all. (cards: no-such-card)\n\n## Negative results");
+    await runToEnd();
+    assert.equal(await readBoardFile("interest-profile.md"), profileWithQuestion);
+    assert.equal(await readBoardFile("findings.md"), findings);
+    assert.equal(
+      (await store.readBoard(boardId, null)).rejectedRewrites?.["interest-profile"],
+      `the open question "Does strain C grow slowest?" was taken out, but the rewrite of the findings note, where it goes, was not accepted.`,
+    );
+    assert.deepEqual(await readLastFinishedRun(boardFolder, dataFolder), { interactionLogLines: 1, sources: ["input.csv"], interestProfileLines: 0, findingsLines: 0 });
+
+    // The next run learns from the thumbs down again for both files; its rewrites are accepted.
+    const disputed = findings.replace("- Strain C grows slowest holds.", "- [disputed] Strain C grows slowest holds.");
+    agentProgram.findings = disputed;
+    await runToEnd();
+    assert.match(
+      agentProgram.instructions.at(-1)!,
+      /No line of the log is new: its 1 line was there when the last finished run started\. The interest profile learns from line 1 of the log, including the lines that targeted runs handled\. The findings note learns from line 1 of the log\./,
+    );
+    assert.equal(await readBoardFile("findings.md"), disputed);
+    assert.equal(await readBoardFile("interest-profile.md"), profileWithoutQuestion);
+    assert.equal((await store.readBoard(boardId, null)).rejectedRewrites, undefined);
+    assert.deepEqual(await readLastFinishedRun(boardFolder, dataFolder), { interactionLogLines: 1, sources: ["input.csv"] });
+  } finally {
+    await cleanUp();
+  }
+});
+
+test("a finding that rests on a question card is not accepted, in a board run and in a rebuild, also once the question is answered", async () => {
+  const growthQuestion = FIXED_CARDS.find((card) => card.id === "growth-question")!;
+  const questionCard: FakeCard = { ...growthQuestion, record: { ...growthQuestion.record!, restsOn: ["slow-strain"] } as CardRecord };
+  const { store, runs, agentProgram, boardId, boardFolder, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([INSIGHT_CARD, questionCard]);
+  try {
+    await runToEnd();
+    assert.ok((await store.readBoard(boardId, null)).cards.some((card) => card.id === "growth-question"));
+    const findings = (await readBoardFile("findings.md"))!;
+    const reason = `"Strain C lags. (cards: growth-question)" names the question card "growth-question"; a question is not evidence.`;
+    agentProgram.findings = findings.replace("## Negative results", "- Strain C lags. (cards: growth-question)\n\n## Negative results");
+    await runToEnd();
+    assert.equal(await readBoardFile("findings.md"), findings);
+    assert.equal((await store.readBoard(boardId, null)).rejectedRewrites?.findings, reason);
+    // Answered, the question card is a removed card, and still no evidence.
+    await store.recordAnswer(boardId, "growth-question", "Lag phase");
+    await runs.startFindingsRebuild(boardId, boardFolder);
+    await waitUntil(() => !runs.hasAnyActiveRun(boardId));
+    assert.equal(await readBoardFile("findings.md"), findings);
+    assert.equal((await store.readBoard(boardId, null)).rejectedRewrites?.findings, reason);
+  } finally {
+    await cleanUp();
+  }
+});
+
 test("a board run's rewrites that break the rules are not accepted: the files are back, the reason is kept for the drawer and the next run, and the interest profile learns from the same lines once more", async () => {
   const { dataFolder, store, runs, agentProgram, boardId, boardFolder, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([INSIGHT_CARD]);
   try {
@@ -811,11 +883,11 @@ test("a board run's rewrites that break the rules are not accepted: the files ar
     assert.equal(await readBoardFile("findings.md"), findings);
     // The reasons stay off the board's end-of-run message; the board report carries them for the drawer.
     assert.equal(await readBoardFile(END_OF_RUN_MESSAGE_FILE), undefined);
-    const profileReason = `1 stated line changed or dropped, such as "growth on glucose"; the user made 0 newer statements.`;
+    const profileReason = `the stated line "growth on glucose" was changed or dropped; only the user changes a stated line.`;
     const findingsReason = `"Strain B lags. (cards: no-such-card)" names "no-such-card", which is neither on the board nor a removed card.`;
     assert.deepEqual((await store.readBoard(boardId, null)).rejectedRewrites, { "interest-profile": profileReason, findings: findingsReason });
-    // The pin is line 1 of the log: the next run takes the log from line 2, but the interest profile learns from line 1 again.
-    assert.deepEqual(await readLastFinishedRun(boardFolder, dataFolder), { interactionLogLines: 1, sources: ["input.csv"], interestProfileLines: 0 });
+    // The pin is line 1 of the log: the next run takes the log from line 2, but the interest profile and the findings note learn from line 1 again.
+    assert.deepEqual(await readLastFinishedRun(boardFolder, dataFolder), { interactionLogLines: 1, sources: ["input.csv"], interestProfileLines: 0, findingsLines: 0 });
 
     // The next run is told why; a second rewrite in a row over the same lines that is not accepted moves the interest profile on.
     await runToEnd();

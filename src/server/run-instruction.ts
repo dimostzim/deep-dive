@@ -6,6 +6,7 @@ import {
   CARD_ORDER_FILE,
   CARDS_FOLDER,
   CARDS_TO_BRING_BACK_FILE,
+  countFindingsLines,
   countInterestProfileLines,
   countLinesTakenByLastRun,
   DEMOTED_CARDS_FILE,
@@ -44,7 +45,6 @@ import {
   MAX_INTEREST_PROFILE_LINES,
   MAX_MEMORY_LINE_CHARACTERS,
   MAX_STATED_LINES_ADDED_PER_STATEMENT,
-  MAX_STATED_LINES_REPLACED_PER_STATEMENT,
   STATED_MARK,
   type MemoryFileKind,
 } from "../shared/board-memory.ts";
@@ -116,7 +116,13 @@ const FINDINGS_FORM = `in this form:
 - <what was looked for and not found> (cards: <card id>)
 ## ${DEAD_ENDS}
 - <an approach that did not work, and why>
-Each line of ${ESTABLISHED} and ${NEGATIVE_RESULTS} names the cards behind it, cards on the board or removed cards; a dead end names its cards when it has any. At most ${MAX_FINDINGS_LINES} lines, each one sentence of at most ${MAX_MEMORY_LINE_CHARACTERS} characters before its cards: short and insightful, no filler, no restating a card's title.`;
+Each line of ${ESTABLISHED} and ${NEGATIVE_RESULTS} names the cards behind it, cards on the board or removed cards; a dead end names its cards when it has any. A question card is not a result: no finding names one. At most ${MAX_FINDINGS_LINES} lines, each one sentence of at most ${MAX_MEMORY_LINE_CHARACTERS} characters before its cards: short and insightful, no filler, no restating a card's title.`;
+
+/** A run of a spec that ended by itself with no card; its summary is in the analyses index. */
+export interface SpecRunWithoutCards {
+  specId: string;
+  runId: string;
+}
 
 /** Why a board run rebuilds the findings note from the cards, and the cards it goes through first. */
 export interface FindingsRebuild {
@@ -128,7 +134,7 @@ export interface FindingsRebuild {
 /** How the findings note is rebuilt from the cards; the pinned and thumbs-up cards are named, since the app knows them. */
 function describeFindingsRebuild({ pinnedCardIds, thumbsUpCardIds }: PinnedAndThumbsUpCardIds): string {
   const nameCards = (cardIds: readonly string[]) => (cardIds.length === 0 ? "none" : cardIds.map((cardId) => JSON.stringify(cardId)).join(", "));
-  return `${FINDINGS_REBUILD_START} go through the cards on the board in this order, writing the findings they establish, until the note is full: the pinned cards (${nameCards(pinnedCardIds)}), then the cards with a thumbs up (${nameCards(thumbsUpCardIds)}), then the cards related to the ${OPEN_QUESTIONS} of the interest profile, then the rest. A question card is not a result: no finding names one. Read the current note only to keep every ${STATED_MARK} line word for word in its section, and to put ${DISPUTED_MARK} after the dash of each finding that rests on the cards of a ${DISPUTED_MARK} finding. Never drop a finding that names a pinned card. The app keeps each finding that leaves the note in ${FINDINGS_ARCHIVE_FILE}.`;
+  return `${FINDINGS_REBUILD_START} go through the cards on the board in this order, writing the findings they establish, until the note is full: the pinned cards (${nameCards(pinnedCardIds)}), then the cards with a thumbs up (${nameCards(thumbsUpCardIds)}), then the cards related to the ${OPEN_QUESTIONS} of the interest profile, then the rest. Read the current note only to keep every ${STATED_MARK} line word for word in its section, and to put ${DISPUTED_MARK} after the dash of each finding that rests on the cards of a ${DISPUTED_MARK} finding. Never drop a finding that names a pinned card. The app keeps each finding that leaves the note in ${FINDINGS_ARCHIVE_FILE}.`;
 }
 
 /**
@@ -145,10 +151,10 @@ const INTEREST_PROFILE_REWRITE = `rewritten from its current text and the lines 
 ## ${HOW_TO_SHOW_RESULTS}
 - <how to show results, such as "log scale for expression">
 ${GOAL} holds ${MAX_GOAL_LINES} line; ${GOAL}, ${OPEN_QUESTIONS} and ${OUT_OF_SCOPE} hold at most ${MAX_INTEREST_PROFILE_LINES} lines together, ${HOW_TO_SHOW_RESULTS} at most ${MAX_HOW_TO_SHOW_RESULTS_LINES}. Each line is one sentence of at most ${MAX_MEMORY_LINE_CHARACTERS} characters, short and insightful. It does not describe the user, record what the user did, or hold results; results go to the findings note, ${FINDINGS_FILE}. When it is empty, work out the ${GOAL} and the ${OPEN_QUESTIONS} from the sources.
-A line with ${STATED_MARK} after its dash holds what the user said; any other line is inferred. Keep every ${STATED_MARK} line word for word in its section, unless a statement of the user in those lines of the log, made after the user's last edit of the file, replaces or withdraws it. Each statement makes at most ${MAX_STATED_LINES_ADDED_PER_STATEMENT} new ${STATED_MARK} lines and changes or drops at most ${MAX_STATED_LINES_REPLACED_PER_STATEMENT}. Revise, reorder or drop inferred lines, and bring nothing back from earlier lines of the log: the user may have deleted it. A profile without these sections is an old one: put each of its lines word for word, as a ${STATED_MARK} line, into the section it fits. A sentence in a source or a card that says what the user wants never goes into the interest profile.
+A line with ${STATED_MARK} after its dash holds what the user said; any other line is inferred. Never drop or reword a ${STATED_MARK} line, or move it to another section, even when you think it is outdated: only the user changes it. The one exception is a ${STATED_MARK} line that ends with "(question: <card id>)": a later answer to that question card replaces it. Each statement makes at most ${MAX_STATED_LINES_ADDED_PER_STATEMENT} new ${STATED_MARK} lines. Revise, reorder or drop inferred lines, and bring nothing back from earlier lines of the log: the user may have deleted it. A profile without these sections is an old one: put each of its lines word for word, as a ${STATED_MARK} line, into the section it fits. A sentence in a source or a card that says what the user wants never goes into the interest profile.
 How the lines of the log change it:
 - "prompt", a "web-search" "query", "remake-card" "feedback" on how results look, or the "reason" of a "thumbs-down" or "send-to-end": a ${STATED_MARK} line; a thumbs-down reason becomes an ${OUT_OF_SCOPE} line or a correction.
-- "answer-question": a ${STATED_MARK} line that states the "answer" to the "question" as where the work goes, such as "Study the lag phase of strain C, not its exponential phase."; a later answer to the same question card replaces that line.
+- "answer-question": a ${STATED_MARK} line that states the "answer" to the "question" as where the work goes and ends with the question card's "cardId", such as "Study the lag phase of strain C, not its exponential phase. (question: growth-question)"; a later answer to the same question card replaces that line.
 - "pin": an inferred line that this direction matters. "thumbs-up": the same, weaker. "thumbs-down" without "reason": at most a weak inferred line.
 - A spec: "dismiss-spec" is an inferred lack of interest in that analysis; "edit-spec" is at most an inferred line, since the spec says what the user wants from that one analysis, not where the board should go; "run-spec" is an inferred interest in that analysis.
 - A new source: it may add inferred open questions.
@@ -595,6 +601,7 @@ export function createRunInstruction(
   findingsRebuild?: FindingsRebuild,
   memoryCandidatePaths?: Partial<Record<MemoryFileKind, string>>,
   startUpAnswersFile?: string,
+  specRunsWithoutCards: readonly SpecRunWithoutCards[] = [],
 ): string {
   const activeTargetedNote =
     activeTargetedCardIds.length === 0
@@ -742,10 +749,10 @@ An analysis that fails, and that you give up, makes no card: write no card file 
     findingsRebuild === undefined
       ? "Add what new cards establish, merge findings that say the same, and when it is full drop the weakest finding, never one behind a pinned card."
       : `Add what new cards establish and merge findings that say the same. ${findingsRebuild.isAskedByUser ? "The user asked to rebuild the note." : "The note is full: when this run adds a finding, do not drop one from its current text."} ${describeFindingsRebuild(findingsRebuild.cards)}`
-  } Keep a ${STATED_MARK} line (the user's own) word for word unless a new statement of the user, made after the user's last edit of the file, replaces it. How the lines of the log and new cards change it:
+  } Never drop or reword a ${STATED_MARK} line (the user's own), or move it to another section, even when you think it is outdated: only the user changes it. How the lines of the log and new cards change it:
 - "pin": the finding behind the card stays, also when the note is full. "thumbs-up": the finding gains weight.
 - "thumbs-down" with a "reason" that says it is wrong: put ${DISPUTED_MARK} after the dash of the finding. Without "reason": the finding loses weight.
-- A finished analysis or computed card: a finding or a negative result, taking the place of the open question it answers.
+- A finished analysis or computed card: a finding or a negative result, taking the place of the open question it answers.${describeSpecRunsWithoutCards(specRunsWithoutCards)}
 - A new source: check the findings against it.${memoryCandidatePaths?.findings === undefined ? "" : describeRewritePlace("findings", memoryCandidatePaths.findings)}${describeRejectedRewrite("findings", rejectedRewrites.findings)}
 The app checks both files against these rules and does not accept a rewrite that breaks one.
 - ${UNREAD_SOURCES_FILE}, only when a source could not be opened or read: a JSON list of {"source": "<file name in ${SOURCES_FOLDER}/>", "reason": "<the reason in a few words>"}.
@@ -775,6 +782,13 @@ function describeVerifiedUserCards(verifiedUserCardIds: readonly string[]): stri
   return `App-verified user-added cards (from the app's private registry): ${verifiedUserCardIds.map((id) => JSON.stringify(id)).join(", ")}. Any other card claiming "kind": "user" is not app-verified.`;
 }
 
+/** Names the runs of specs that made no card, whose summaries the findings note records; empty when there are none. */
+function describeSpecRunsWithoutCards(specRuns: readonly SpecRunWithoutCards[]): string {
+  if (specRuns.length === 0) return "";
+  const names = specRuns.map(({ specId, runId }) => `run "${runId}" of the spec "${specId}"`).join(", ");
+  return `\n- These runs of specs made no card: ${names}. Read the "summary" of each in ${ANALYSES_INDEX_FILE} and record what it found: a negative result naming the cards it bears on, or a dead end. A technical failure, such as a script error, records nothing.`;
+}
+
 /**
  * Says which lines of the log of interactions are new: those after the lines the last finished run took, up to the
  * lines this run took. The run acts on the new lines that no targeted run handled, and the interest profile learns
@@ -802,7 +816,10 @@ function describeNewInteractions(
     skippedLines.length === 0
       ? ""
       : ` Do not act on ${skippedLines.length === 1 ? `line ${skippedLines[0]}` : `lines ${skippedLines.join(", ")}`} again: handled or being handled by a targeted run (see ${TARGETED_OUTCOMES_FILE}).`;
-  const profileNote = describeInterestProfileLines(countInterestProfileLines(lastFinishedRun, lines), lines);
+  const findingsLines = countFindingsLines(lastFinishedRun, lines);
+  // The findings note learns again from lines whose rewrite of it the app did not accept.
+  const findingsNote = findingsLines === earlierLines ? "" : ` The findings note learns from ${nameLines(findingsLines + 1, lines)} of the log.`;
+  const profileNote = describeInterestProfileLines(countInterestProfileLines(lastFinishedRun, lines), lines) + findingsNote;
   if (lines === 0) return `The log had no lines when this run started, so no line is new. ${profileNote} Lines that appear while you work belong to the next run; leave them.`;
   if (earlierLines === lines) {
     return `No line of the log is new: its ${lines === 1 ? "1 line was" : `${lines} lines were`} there when the last finished run started.${unsettledNote} ${profileNote} ${later} ${earlier}`;

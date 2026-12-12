@@ -34,7 +34,9 @@ import {
   createRunInstruction,
   createTargetedRunInstruction,
   START_UP_QUESTIONS_INSTRUCTION_HEADER,
+  TARGETED_RUN_INSTRUCTION_HEADER,
 } from "../src/server/run-instruction.ts";
+import { formatMemoryFile, parseMemoryFile } from "../src/shared/board-memory.ts";
 import type { CardRecord } from "../src/shared/card-record.ts";
 import { countProcessesRunning, writeStandInVariant } from "./stand-in-helpers.ts";
 import { TOKEN_MARKER } from "./stand-in-links.ts";
@@ -2502,7 +2504,7 @@ describe("server with the fake agent program", () => {
     assert.deepEqual(JSON.parse(await readFile(app.removedCardsPath(board.id), "utf8")), ["growth-question"]);
     const { time, ...answerLine } = (await app.readInteractionLog(board.id)).at(-1)!;
     assert.deepEqual(answerLine, { action: "answer-question", cardId: "growth-question", question: questionRecord.question, answer: "Lag phase" });
-    const answerProfileLine = `- [stated] Answer to "${questionRecord.question}": Lag phase`;
+    const answerProfileLine = `- [stated] Answer to "${questionRecord.question}": Lag phase (question: growth-question)`;
     assert.ok((await app.waitForTargetedRunsEnd(board.id)).interestProfile.includes(answerProfileLine));
     const history = (await app.readBoard(board.id)).promptHistory!;
     assert.deepEqual(history[0], {
@@ -2516,7 +2518,7 @@ describe("server with the fake agent program", () => {
     // A changed answer, typed by the user, is a new statement that replaces the line of the old one.
     assert.equal((await app.sendAnswer(board.id, "growth-question", { answer: "Neither: the stationary phase" })).status, 200);
     const changedProfile = (await app.waitForTargetedRunsEnd(board.id)).interestProfile;
-    assert.ok(changedProfile.includes(`- [stated] Answer to "${questionRecord.question}": Neither: the stationary phase`), changedProfile);
+    assert.ok(changedProfile.includes(`- [stated] Answer to "${questionRecord.question}": Neither: the stationary phase (question: growth-question)`), changedProfile);
     assert.ok(!changedProfile.includes(answerProfileLine), changedProfile);
     const changedHistory = (await app.readBoard(board.id)).promptHistory!;
     assert.deepEqual(changedHistory.map((item) => item.answeredQuestion?.answer), ["Neither: the stationary phase"]);
@@ -5525,28 +5527,60 @@ describe("analysis specs in the Jobs queue", () => {
     assert.ok(afterSecond.cards.some((card) => card.id === `${cardPrefix}lag-ci`));
   });
 
-  test("a run of a spec that made a card and ended by itself has a synthesis board run follow; one that made no card does not", async () => {
+  test("a run of a spec that ended by itself has a synthesis board run follow, which records the summary of a run with no card in the findings note; a failed run does not", async () => {
     app.agentProgram.specs = [{ id: SPEC_ID, text: SPEC_TEXT }];
     app.agentProgram.specRunWork[SPEC_ID] = { outputs: [], cards: [card("lag-ci", '<meta name="card-width" content="1">')] };
     const board = await app.createBoardAndRun("Synthesis after a spec run");
     const boardInstructions: string[] = [];
+    const deadEnd = "Bootstrapping the lag phase cannot separate the strains with three replicates.";
+    let failsSpecRun = false;
     const startRun = app.agentProgram.startRun.bind(app.agentProgram);
     app.agentProgram.startRun = (request, reportProgress) => {
-      if (request.instruction.startsWith("You are filling a board")) boardInstructions.push(request.instruction);
-      return startRun(request, reportProgress);
+      const run = startRun(request, reportProgress);
+      if (failsSpecRun && request.instruction.startsWith(TARGETED_RUN_INSTRUCTION_HEADER)) {
+        return { ...run, done: run.done.then(() => Promise.reject(new Error("the agent program crashed"))) };
+      }
+      if (!request.instruction.startsWith("You are filling a board")) return run;
+      boardInstructions.push(request.instruction);
+      if (!request.instruction.includes("These runs of specs made no card")) return run;
+      // The run records the summary as a dead end, as it is told.
+      const recordDeadEnd = async () => {
+        const findings = await readFile(path.join(request.boardFolder, "findings.md"), "utf8").catch(() => "");
+        const lines = [...parseMemoryFile("findings", findings).lines, { ...parseMemoryFile("findings", `## Dead ends\n- ${deadEnd}\n`).lines[0]! }];
+        await writeFile(request.memoryCandidatePaths!.findings!, formatMemoryFile("findings", lines));
+      };
+      return { ...run, done: run.done.then(recordDeadEnd) };
     };
     assert.equal((await specRequest(board.id, SPEC_ID, "/run", { method: "POST" })).status, 201);
     const ended = await app.waitForAllRunsEnd(board.id);
     assert.equal(boardInstructions.length, 1);
     assert.match(boardInstructions[0]!, /This run is a lightweight cross-source synthesis pass following parallel per-source ingestion or a run of a spec\./);
+    assert.doesNotMatch(boardInstructions[0]!, /These runs of specs made no card/);
     // The card of the spec run is still New after the synthesis run.
     const specCard = ended.cards.find((shown) => shown.id.endsWith("-lag-ci"));
     assert.equal(specCard?.isNew, true);
 
-    app.agentProgram.specRunWork[SPEC_ID] = { outputs: [], cards: [] };
+    // A run with no card reaches the findings note through its summary.
+    app.agentProgram.specRunWork[SPEC_ID] = { outputs: [], cards: [], summary: deadEnd };
+    const started = (await (await specRequest(board.id, SPEC_ID, "/run", { method: "POST" })).json()) as BoardReport;
+    const runId = started.queuedJobs.find((job) => job.id === SPEC_ID)!.run!.id;
+    const afterEmptyRun = await app.waitForAllRunsEnd(board.id);
+    assert.equal(boardInstructions.length, 2);
+    assert.ok(
+      boardInstructions[1]!.includes(
+        `- These runs of specs made no card: run "${runId}" of the spec "${SPEC_ID}". Read the "summary" of each in work/analyses/index.json and record what it found: a negative result naming the cards it bears on, or a dead end. A technical failure, such as a script error, records nothing.`,
+      ),
+      boardInstructions[1],
+    );
+    assert.match(afterEmptyRun.findings, new RegExp(`^## Dead ends\\n- ${deadEnd.replace(/\./g, "\\.")}$`, "m"));
+    assert.equal(afterEmptyRun.rejectedRewrites, undefined);
+
+    // A run that failed stays in Jobs: no board run follows.
+    failsSpecRun = true;
     assert.equal((await specRequest(board.id, SPEC_ID, "/run", { method: "POST" })).status, 201);
-    await app.waitForAllRunsEnd(board.id);
-    assert.equal(boardInstructions.length, 1);
+    const afterFailure = await app.waitForAllRunsEnd(board.id);
+    assert.equal(afterFailure.queuedJobs.find((job) => job.id === SPEC_ID)?.lastRun?.outcome, "failed");
+    assert.equal(boardInstructions.length, 2);
   });
 
   test("a run of a spec that finishes with cards while a board run is going queues a synthesis run behind it", async () => {

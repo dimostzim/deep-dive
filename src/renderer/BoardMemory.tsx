@@ -50,6 +50,8 @@ export function BoardMemory({
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   // Blocks a second save that arrives before the first one is answered.
   const isSavingRef = useRef(false);
+  // The text is read-only while it is saved, so that nothing typed meanwhile lacks the marks the server adds.
+  const [isSaving, setIsSaving] = useState(false);
   const sectionRef = useRef<HTMLElement>(null);
   const highlightsRef = useRef<HTMLDivElement>(null);
   const [error, setError] = useState<string>();
@@ -81,22 +83,17 @@ export function BoardMemory({
   async function save() {
     if (edit === undefined || isSavingRef.current) return;
     isSavingRef.current = true;
+    setIsSaving(true);
     setError(undefined);
     const savedKind = kind;
-    const savedDraft = edit.draft;
     try {
-      const saved = await writeMemoryFile(board.id, savedKind, { text: savedDraft });
-      onBoardSaved(saved);
-      const savedText = savedKind === "interest-profile" ? saved.interestProfile : saved.findings;
-      // Text typed while the edit was being saved stays as an edit of the saved text, which has the marks the server added.
-      setEdits((current) => {
-        const latest = current[savedKind];
-        return { ...current, [savedKind]: latest === undefined || latest.draft === savedDraft ? undefined : { base: savedText, draft: latest.draft } };
-      });
+      onBoardSaved(await writeMemoryFile(board.id, savedKind, { text: edit.draft }));
+      setEdits((current) => ({ ...current, [savedKind]: undefined }));
     } catch (error) {
       setError((error as Error).message);
     } finally {
       isSavingRef.current = false;
+      setIsSaving(false);
     }
   }
 
@@ -191,6 +188,7 @@ export function BoardMemory({
               onScroll={(event) => {
                 if (highlightsRef.current !== null) highlightsRef.current.scrollTop = event.currentTarget.scrollTop;
               }}
+              readOnly={isSaving}
               placeholder={tab.placeholder}
               aria-label={`${tab.label} text`}
               spellCheck={false}
@@ -214,7 +212,7 @@ export function BoardMemory({
                 Discard
               </button>
             )}
-            <button className="primary" onClick={save} disabled={edit === undefined || isSaveBlocked}>
+            <button className="primary" onClick={save} disabled={edit === undefined || isSaveBlocked || isSaving}>
               Save
             </button>
           </footer>

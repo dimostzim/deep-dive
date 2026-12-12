@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { countUserStatements, watchRunFiles } from "../src/server/board-store.ts";
+import { readUserStatements, watchRunFiles } from "../src/server/board-store.ts";
 
 const CHECK_INTERVAL_MS = 5;
 
@@ -31,7 +31,7 @@ for (const fileName of ["card-order.json", "interest-profile.md", "findings.md",
   });
 }
 
-test("the user's statements are counted, all of them and those after the user's last edit of the file; answers to question cards are statements, spec lines and edits are not", async (t) => {
+test("the user's statements are counted with the question cards the user answered; answers to question cards are statements, spec lines and edits are not", async (t) => {
   const boardFolder = await mkdtemp(path.join(tmpdir(), "deep-dive-board-store-"));
   t.after(() => rm(boardFolder, { recursive: true, force: true }));
   const lines = [
@@ -46,7 +46,6 @@ test("the user's statements are counted, all of them and those after the user's 
     { action: "answer-question", cardId: "q", question: "Lag phase or exponential phase?", answer: "Lag phase" },
   ];
   await writeFile(path.join(boardFolder, "interaction-log.jsonl"), lines.map((line) => JSON.stringify({ time: "2026-12-11T10:00:00Z", ...line }) + "\n").join(""));
-  assert.deepEqual(await countUserStatements(boardFolder, "interest-profile", 0, lines.length), { statements: 4, statementsAfterLastEdit: 2 });
-  assert.deepEqual(await countUserStatements(boardFolder, "findings", 0, lines.length), { statements: 4, statementsAfterLastEdit: 4 });
-  assert.deepEqual(await countUserStatements(boardFolder, "findings", 1, 3), { statements: 1, statementsAfterLastEdit: 1 });
+  assert.deepEqual(await readUserStatements(boardFolder, 0, lines.length), { statements: 4, answeredQuestionIds: new Set(["q"]) });
+  assert.deepEqual(await readUserStatements(boardFolder, 1, 3), { statements: 1, answeredQuestionIds: new Set() });
 });

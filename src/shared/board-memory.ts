@@ -28,8 +28,6 @@ export const MAX_HOW_TO_SHOW_RESULTS_LINES = 3;
 export const MAX_FINDINGS_LINES = 30;
 /** Stated lines that one statement of the user may add; one statement can name a goal, an exclusion and a way to show results at once. */
 export const MAX_STATED_LINES_ADDED_PER_STATEMENT = 3;
-/** Stated lines that one statement of the user, made after the user's last edit of the file, may change or drop. */
-export const MAX_STATED_LINES_REPLACED_PER_STATEMENT = 2;
 /** Characters of one line, not counting its marks and the card ids at its end. */
 export const MAX_MEMORY_LINE_CHARACTERS = 200;
 
@@ -39,10 +37,12 @@ export interface MemoryLine {
   section: string | undefined;
   /** The line without its bullet and marks, with runs of white space made one space: two lines say the same when their texts are equal. */
   text: string;
-  /** The text without the card ids at its end. */
+  /** The text without the card ids or the question card at its end. */
   textWithoutCards: string;
   /** The card ids it names at its end, as "(cards: fig-2a, growth-rates)". */
   cardIds: string[];
+  /** The question card whose answer the line holds, named at its end as "(question: growth-question)". */
+  questionId?: string;
   /** Marked stated, or outside the sections: such a line was written by the user, in an old free-text file or above the headings. */
   isStated: boolean;
   isDisputed: boolean;
@@ -58,6 +58,7 @@ const HEADING_PATTERN = /^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$/;
 const BULLET_PATTERN = /^\s*(?:[-*+]|\d+[.)])\s+/;
 const MARK_PATTERN = /^\[(stated|disputed)\]\s*/i;
 const CARD_LIST_PATTERN = /\s*\(cards?:\s*([^()]*)\)$/i;
+const QUESTION_PATTERN = /\s*\(question:\s*([A-Za-z0-9][A-Za-z0-9_-]*)\)$/i;
 
 /** Reads the file's text; lines and headings it does not expect are kept as they are, for the check to judge. */
 export function parseMemoryFile(kind: MemoryFileKind, text: string): MemoryFile {
@@ -71,14 +72,16 @@ export function parseMemoryFile(kind: MemoryFileKind, text: string): MemoryFile 
 }
 
 /**
- * The user's edit with the stated mark added to every line in a section that the user added or changed. A line
- * whose text is in the previous version keeps the marks the user left on it, so the user can also take a mark off.
+ * The user's edit with the stated mark added to every line in a section that the user added, changed or moved to
+ * another section. A line whose text is in the same section of the previous version keeps the marks the user left on
+ * it, so the user can also take a mark off.
  */
 export function markUserEdit(kind: MemoryFileKind, previousText: string, editedText: string): string {
-  const previousTexts = new Set(parseMemoryFile(kind, previousText).lines.map((line) => line.text));
+  const placeOf = (line: MemoryLine) => JSON.stringify([line.section, line.text]);
+  const previousPlaces = new Set(parseMemoryFile(kind, previousText).lines.map(placeOf));
   return scanMemoryFile(kind, editedText)
     .map(({ rawLine, line }) => {
-      if (line === undefined || line.isStated || previousTexts.has(line.text)) return rawLine;
+      if (line === undefined || line.isStated || previousPlaces.has(placeOf(line))) return rawLine;
       const bullet = BULLET_PATTERN.exec(rawLine)?.[0] ?? "- ";
       return `${bullet}${STATED_MARK} ${rawLine.replace(BULLET_PATTERN, "").trim()}`;
     })
@@ -100,7 +103,10 @@ export function formatMemoryFile(kind: MemoryFileKind, lines: readonly MemoryLin
     .join("\n");
 }
 
-/** Share of the words of a finding without cards that a line of a new version must hold to count as the same finding. */
+/**
+ * Share of the words without cards of the shorter of two lines that the other line must hold for them to count as the
+ * same finding. A line made only of words of the other cannot state something else.
+ */
 const SAME_FINDING_WORD_SHARE = 0.6;
 
 /** One line of the previous findings note paired with the new line that holds it, or undefined when dropped/unmatched. */
@@ -112,7 +118,8 @@ export interface FindingMatch {
 /**
  * Matches each line of the previous version of the findings note to the line of the new version that holds it.
  * Exact text matches are paired one-to-one first so unchanged lines consume themselves and cannot mask a dropped
- * sibling citing the same card. Remaining lines match unconsumed new lines one-to-one; a single new line holds
+ * sibling citing the same card. Remaining lines match unconsumed new lines one-to-one, and only when the words agree
+ * (SAME_FINDING_WORD_SHARE), so a line that names the same card but says something else holds no finding; a single new line holds
  * multiple previous lines only when every pair of those previous lines cites disjoint non-empty card sets (no
  * card in common) that the new line unites, and then only those whose words it keeps (at least
  * SAME_FINDING_WORD_SHARE of them); the others stay unmatched. When multiple previous lines whose card sets share a card compete for
@@ -157,6 +164,8 @@ export function matchFindings(previousLines: readonly MemoryLine[], lines: reado
       if (availablePrevs.length === 0) continue;
       if (availablePrevs.length === 1) {
         const prevIdx = availablePrevs[0]!;
+        // A line that only shares the cards of a finding but says something else does not hold it.
+        if (wordOverlapShare(previousLines[prevIdx]!, newLine) < SAME_FINDING_WORD_SHARE) continue;
         matchedNewIdx[prevIdx] = newIdx;
         assignedPrev.add(prevIdx);
         consumedNew.add(newIdx);
@@ -205,7 +214,8 @@ export function findDroppedFindings(previousLines: readonly MemoryLine[], lines:
 /**
  * Whether a line of a new version of the findings note can hold a line of the previous version, however a run reworded
  * it: it has the same text, or names every card the previous line names, or, for a previous line that names no card,
- * is in the same section and holds at least SAME_FINDING_WORD_SHARE of its words.
+ * is in the same section and shares at least SAME_FINDING_WORD_SHARE of its words. A line that names the cards must still
+ * share the words to hold the finding (see `matchFindings`).
  */
 export function isSameFinding(previousLine: MemoryLine, line: MemoryLine): boolean {
   if (line.text === previousLine.text) return true;
@@ -226,11 +236,13 @@ function areDisjointCardSets(lines: readonly MemoryLine[]): boolean {
   return true;
 }
 
+/** The share of the words of the shorter line that the other line holds; see SAME_FINDING_WORD_SHARE. */
 function wordOverlapShare(previousLine: MemoryLine, line: MemoryLine): number {
-  const words = readWords(previousLine.textWithoutCards);
-  if (words.size === 0) return 0;
-  const lineWords = readWords(line.textWithoutCards);
-  return [...words].filter((word) => lineWords.has(word)).length / words.size;
+  const previousWords = readWords(previousLine.textWithoutCards);
+  const words = readWords(line.textWithoutCards);
+  const shorterSize = Math.min(previousWords.size, words.size);
+  if (shorterSize === 0) return 0;
+  return [...previousWords].filter((word) => words.has(word)).length / shorterSize;
 }
 
 /** The distinct words of the text, in lower case. */
@@ -277,11 +289,14 @@ function parseLine(rawLine: string, section: string | undefined): MemoryLine {
   }
   const text = rest.replace(/\s+/g, " ").trim();
   const cardList = CARD_LIST_PATTERN.exec(text);
+  const question = QUESTION_PATTERN.exec(text);
+  const end = cardList ?? question;
   return {
     section,
     text,
-    textWithoutCards: cardList === null ? text : text.slice(0, cardList.index),
+    textWithoutCards: end === null ? text : text.slice(0, end.index),
     cardIds: cardList === null ? [] : cardList[1]!.split(",").map((cardId) => cardId.trim()).filter((cardId) => cardId !== ""),
+    ...(question === null ? {} : { questionId: question[1]! }),
     isStated,
     isDisputed,
   };

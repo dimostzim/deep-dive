@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { findDroppedFindings, formatMemoryFile, markUserEdit, parseMemoryFile, type MemoryFileKind } from "../src/shared/board-memory.ts";
 import { compareVersions, summarizeComparison } from "../src/renderer/memory-diff.ts";
-import { MemoryRewriteRejected, validateMemoryRewrite, type MemoryRewrite } from "../src/server/memory-check.ts";
+import { MemoryRewriteRejected, validateMemoryRewrite, validateOpenQuestionsKept, type MemoryRewrite } from "../src/server/memory-check.ts";
 
 const PROFILE = `## Goal
 - [stated] Find what slows strain C.
@@ -31,11 +31,20 @@ const FINDINGS = `## Established
 - [stated] Clustering the time courses separates nothing.
 `;
 
-const KNOWN_CARDS = new Set(["growth-rates", "fig-2a", "lag-times", "final-od", "removed-card"]);
-const NO_STATEMENTS = { statements: 0, statementsAfterLastEdit: 0 };
+/** The cards on the board and the removed cards, with their kinds. */
+const KNOWN_CARDS = new Map<string, string | undefined>([
+  ["growth-rates", "computed"],
+  ["fig-2a", "extracted"],
+  ["lag-times", "computed"],
+  ["final-od", "computed"],
+  ["removed-card", undefined],
+]);
+const NO_STATEMENTS = { statements: 0, answeredQuestionIds: new Set<string>() };
+/** One statement of the user, such as a prompt, that answered no question card. */
+const ONE_STATEMENT = { userStatements: { statements: 1, answeredQuestionIds: new Set<string>() } };
 
 function check(kind: MemoryFileKind, previousText: string, newText: string | undefined, overrides: Partial<MemoryRewrite> = {}): void {
-  validateMemoryRewrite({ kind, previousText, newText, userStatements: NO_STATEMENTS, knownCardIds: KNOWN_CARDS, pinnedCardIds: new Set(), ...overrides });
+  validateMemoryRewrite({ kind, previousText, newText, userStatements: NO_STATEMENTS, knownCards: KNOWN_CARDS, pinnedCardIds: new Set(), ...overrides });
 }
 
 function assertRejected(run: () => void, reason: RegExp): void {
@@ -90,6 +99,9 @@ test("the lines the user adds or changes become stated, and the lines the user l
   assert.match(marked, /^- \[stated\] Show error bars$/m);
   assert.match(marked, /^- Log scale for optical density\.$/m);
   assert.match(marked, /^- \[stated\] Mouse data\.$/m);
+  // A line the user moves to another section becomes stated.
+  const moved = PROFILE.replace("- Is the lag phase longer in strain C?\n", "").replace("## Out of scope\n", "## Out of scope\n- Is the lag phase longer in strain C?\n");
+  assert.match(markUserEdit("interest-profile", PROFILE, moved), /^## Out of scope\n- \[stated\] Is the lag phase longer in strain C\?$/m);
   // A mark the user takes off an unchanged line stays off.
   assert.equal(markUserEdit("interest-profile", PROFILE, PROFILE.replace("[stated] Mouse data.", "Mouse data.")), PROFILE.replace("[stated] Mouse data.", "Mouse data."));
   // Free text stays as the user wrote it: all of it counts as stated.
@@ -104,38 +116,61 @@ test("a rewrite that keeps every stated line and revises the inferred ones is ac
   );
 });
 
-test("a rewrite that changes a stated line is discarded unless a statement newer than the user's last edit replaces it", () => {
+test("a run never changes, drops or moves a stated line, also after a newer statement of the user", () => {
   const changed = PROFILE.replace("[stated] Mouse data.", "[stated] Mouse and rat data.");
-  assertRejected(() => check("interest-profile", PROFILE, changed), /1 stated line changed or dropped, such as "Mouse data\."; the user made 0 newer statements/);
-  // An older statement can add a stated line but not replace one.
-  assertRejected(() => check("interest-profile", PROFILE, changed, { userStatements: { statements: 1, statementsAfterLastEdit: 0 } }), /changed or dropped/);
-  check("interest-profile", PROFILE, changed, { userStatements: { statements: 1, statementsAfterLastEdit: 1 } });
+  assertRejected(() => check("interest-profile", PROFILE, changed), /the stated line "Mouse data\." was changed or dropped; only the user changes a stated line\./);
+  assertRejected(() => check("interest-profile", PROFILE, changed, ONE_STATEMENT), /changed or dropped/);
   // Dropping the mark changes the line, as does moving it to another section.
-  assertRejected(() => check("interest-profile", PROFILE, PROFILE.replace("[stated] Mouse data.", "Mouse data.")), /changed or dropped/);
+  assertRejected(() => check("interest-profile", PROFILE, PROFILE.replace("[stated] Mouse data.", "Mouse data."), ONE_STATEMENT), /changed or dropped/);
   assertRejected(
-    () => check("interest-profile", PROFILE, PROFILE.replace("- [stated] Mouse data.\n", "").replace("## How to show results\n", "## How to show results\n- [stated] Mouse data.\n")),
+    () =>
+      check(
+        "interest-profile",
+        PROFILE,
+        PROFILE.replace("- [stated] Mouse data.\n", "").replace("## How to show results\n", "## How to show results\n- [stated] Mouse data.\n"),
+        ONE_STATEMENT,
+      ),
     /changed or dropped/,
+  );
+  // One unrelated prompt cannot replace two stated decisions with its own line.
+  const decisions = "## Goal\n- [stated] Compare human samples only.\n\n## Out of scope\n- [stated] Exclude mice.\n";
+  assertRejected(
+    () => check("interest-profile", decisions, "## Goal\n- [stated] Show a scatter plot.\n\n## Out of scope\n", ONE_STATEMENT),
+    /the stated line "Compare human samples only\." was changed or dropped/,
   );
 });
 
-test("one statement may add up to 3 stated lines and, when newer than the user's last edit, change or drop up to 2", () => {
+test("a later answer to a question card replaces the stated line of the earlier answer, and no other stated line", () => {
+  const answered = (...questionIds: string[]) => ({ userStatements: { statements: questionIds.length, answeredQuestionIds: new Set(questionIds) } });
+  const profile = PROFILE.replace("## Out of scope\n", "- [stated] Study the lag phase of strain C. (question: lag-or-growth)\n\n## Out of scope\n");
+  const reanswered = profile.replace("Study the lag phase of strain C.", "Study the exponential phase of strain C.");
+  check("interest-profile", profile, reanswered, answered("lag-or-growth"));
+  check("interest-profile", profile, profile.replace("- [stated] Study the lag phase of strain C. (question: lag-or-growth)\n", ""), answered("lag-or-growth"));
+  // Without a new answer to that card, or with an answer to another card, the line stays.
+  assertRejected(() => check("interest-profile", profile, reanswered, ONE_STATEMENT), /the stated line "Study the lag phase of strain C\. \(question: lag-or-growth\)" was changed or dropped/);
+  assertRejected(() => check("interest-profile", profile, reanswered, answered("other-question")), /changed or dropped/);
+  // An answer replaces only the line that names its card.
+  assertRejected(() => check("interest-profile", profile, reanswered.replace("[stated] Mouse data.", "[stated] Rat data."), answered("lag-or-growth")), /"Mouse data\." was changed or dropped/);
+  // A new line may name only a question card that the user answered.
+  assertRejected(
+    () => check("interest-profile", PROFILE, PROFILE.replace("## Out of scope\n", "- [stated] Compare strains. (question: lag-or-growth)\n\n## Out of scope\n"), ONE_STATEMENT),
+    /"Compare strains\. \(question: lag-or-growth\)" names the question card "lag-or-growth", which the user did not answer in these lines of the log\./,
+  );
+  // The question card does not count toward the length of the line.
+  check("interest-profile", "", `## Goal\n- [stated] ${"x".repeat(200)} (question: lag-or-growth)\n`, answered("lag-or-growth"));
+});
+
+test("one statement may add up to 3 stated lines", () => {
   const added = PROFILE.replace("## Out of scope\n", "## Out of scope\n- [stated] Plate reader noise.\n");
   assertRejected(() => check("interest-profile", PROFILE, added), /1 stated line added, such as "Plate reader noise\."; the user made 0 new statements/);
-  const oneStatement = { userStatements: { statements: 1, statementsAfterLastEdit: 1 } };
   // A goal, an exclusion and a way to show results from one prompt.
   const threeAdded = PROFILE.replace("## Out of scope\n", "## Out of scope\n- [stated] Plate reader noise.\n")
     .replace("## Open questions\n", "## Open questions\n- [stated] Is strain B slow too?\n")
     .replace("## How to show results\n", "## How to show results\n- [stated] Error bars as 95% intervals.\n");
-  check("interest-profile", PROFILE, threeAdded, oneStatement);
+  check("interest-profile", PROFILE, threeAdded, ONE_STATEMENT);
   assertRejected(
-    () => check("interest-profile", PROFILE, threeAdded.replace("## Open questions\n", "## Open questions\n- [stated] Is strain A fast?\n"), oneStatement),
+    () => check("interest-profile", PROFILE, threeAdded.replace("## Open questions\n", "## Open questions\n- [stated] Is strain A fast?\n"), ONE_STATEMENT),
     /4 stated lines added/,
-  );
-  const twoChanged = PROFILE.replace("[stated] Mouse data.", "[stated] Rat data.").replace("[stated] Find what slows strain C.", "[stated] Find what slows strain B.");
-  check("interest-profile", PROFILE, twoChanged, oneStatement);
-  assertRejected(
-    () => check("interest-profile", PROFILE, twoChanged.replace("- [stated] Does strain C grow slower on glucose?\n", ""), oneStatement),
-    /3 stated lines changed or dropped/,
   );
 });
 
@@ -164,6 +199,16 @@ test("a rewrite with text outside the sections, a heading that is not a section,
   assertRejected(() => check("findings", FINDINGS, undefined), /removed the file/);
 });
 
+test("while the rewrite of the findings note is not accepted, the interest profile keeps its open questions, which may still move to another section", () => {
+  const withoutQuestion = PROFILE.replace("- Is the lag phase longer in strain C?\n", "");
+  assertRejected(
+    () => validateOpenQuestionsKept(PROFILE, withoutQuestion),
+    /the open question "Is the lag phase longer in strain C\?" was taken out, but the rewrite of the findings note, where it goes, was not accepted\./,
+  );
+  validateOpenQuestionsKept(PROFILE, withoutQuestion.replace("## Out of scope\n", "## Out of scope\n- Is the lag phase longer in strain C?\n"));
+  validateOpenQuestionsKept(PROFILE, PROFILE.replace("- Log scale for optical density.\n", ""));
+});
+
 test("an interest profile line that names cards is discarded, since results go to the findings note", () => {
   assertRejected(
     () => check("interest-profile", PROFILE, PROFILE.replace("## Out of scope", "- Strain C is slower. (cards: growth-rates)\n\n## Out of scope")),
@@ -180,7 +225,7 @@ test("a finding that names no card, or a card that is neither on the board nor r
   // A removed card backs a finding, and a dead end needs no card.
   check("findings", FINDINGS, FINDINGS.replace("(cards: final-od)", "(cards: removed-card)").replace("## Dead ends\n", "## Dead ends\n- Fitting a logistic curve failed to converge.\n"));
   // A finding kept word for word passes, also when its card has gone since.
-  check("findings", FINDINGS, FINDINGS, { knownCardIds: new Set() });
+  check("findings", FINDINGS, FINDINGS, { knownCards: new Map() });
   // Moving a cardless dead end word for word into Established still requires a card citation.
   const movedDeadEnd = `## Established
 - Strain C doubles 1.4 times slower than strain A. (cards: growth-rates, fig-2a)
@@ -195,6 +240,22 @@ test("a finding that names no card, or a card that is neither on the board nor r
   assertRejected(
     () => check("findings", FINDINGS.replace("[stated] ", ""), movedDeadEnd),
     /"Clustering the time courses separates nothing\." names no card/,
+  );
+});
+
+test("a question card is never evidence of a finding, also when it was answered and removed", () => {
+  const knownCards = new Map([...KNOWN_CARDS, ["lag-or-growth", "question"], ["answered-question", "question"]]);
+  const withFinding = (finding: string) => FINDINGS.replace("## Negative results\n", `## Negative results\n- ${finding}\n`);
+  assertRejected(
+    () => check("findings", FINDINGS, withFinding("The treatment works. (cards: final-od, lag-or-growth)"), { knownCards }),
+    /"The treatment works\. \(cards: final-od, lag-or-growth\)" names the question card "lag-or-growth"; a question is not evidence\./,
+  );
+  assertRejected(() => check("findings", FINDINGS, withFinding("The treatment works. (cards: answered-question)"), { knownCards }), /names the question card "answered-question"/);
+  // A result card beside it is evidence, and a dead end may not name a question card either.
+  check("findings", FINDINGS, withFinding("The treatment works. (cards: final-od)"), { knownCards });
+  assertRejected(
+    () => check("findings", FINDINGS, FINDINGS.replace("## Dead ends\n", "## Dead ends\n- Asking about the lag phase led nowhere. (cards: lag-or-growth)\n"), { knownCards }),
+    /names the question card "lag-or-growth"/,
   );
 });
 
@@ -340,22 +401,48 @@ test("a line that takes over the card of another finding holds only the findings
   const takenOver = `## Established
 - Senescent cells secrete more IL-6 than proliferating cells. (cards: il6, rapamycin)
 `;
-  const knownCardIds = new Set(["il6", "rapamycin"]);
+  const knownCards = new Map([["il6", "computed"], ["rapamycin", "computed"]]);
   assert.deepEqual(
     findDroppedFindings(parseMemoryFile("findings", findings).lines, parseMemoryFile("findings", takenOver).lines).map((line) => line.text),
     ["Rapamycin lowers SASP secretion by half. (cards: rapamycin)"],
   );
   assertRejected(
-    () => check("findings", findings, takenOver, { knownCardIds, pinnedCardIds: new Set(["rapamycin"]) }),
+    () => check("findings", findings, takenOver, { knownCards, pinnedCardIds: new Set(["rapamycin"]) }),
     /"Rapamycin lowers SASP secretion by half\. \(cards: rapamycin\)" was dropped, but it names the pinned card "rapamycin"/,
   );
-  check("findings", findings, takenOver, { knownCardIds });
+  check("findings", findings, takenOver, { knownCards });
   // A line that keeps the words of both findings holds both, also when one of them names a pinned card.
   const merged = `## Established
 - Senescent cells secrete more IL-6 than proliferating cells, and rapamycin lowers SASP secretion by half. (cards: il6, rapamycin)
 `;
   assert.deepEqual(findDroppedFindings(parseMemoryFile("findings", findings).lines, parseMemoryFile("findings", merged).lines), []);
-  check("findings", findings, merged, { knownCardIds, pinnedCardIds: new Set(["rapamycin"]) });
+  check("findings", findings, merged, { knownCards, pinnedCardIds: new Set(["rapamycin"]) });
+});
+
+test("a line about the same card that says something else holds no finding, while a paraphrase holds it", () => {
+  const dropped = (previousText: string, newText: string) =>
+    findDroppedFindings(parseMemoryFile("findings", previousText).lines, parseMemoryFile("findings", newText).lines).map((line) => line.text);
+  const yieldFinding = "## Established\n- Yield doubled at 30 degrees. (cards: fig-2a)\n";
+  const temperature = "## Established\n- Temperature varied between days. (cards: fig-2a)\n";
+  assert.deepEqual(dropped(yieldFinding, temperature), ["Yield doubled at 30 degrees. (cards: fig-2a)"]);
+  assertRejected(
+    () => check("findings", yieldFinding, temperature, { pinnedCardIds: new Set(["fig-2a"]) }),
+    /"Yield doubled at 30 degrees\. \(cards: fig-2a\)" was dropped, but it names the pinned card "fig-2a"/,
+  );
+  // One card behind several independent findings: replacing one of them drops it, and the others stay held.
+  const several = `## Established
+- Growth rate increased in strain A. (cards: fig-2a)
+- Lag time was unchanged in strain A. (cards: fig-2a)
+- Final density was the same in both strains. (cards: fig-2a)
+`;
+  const oneReplaced = several.replace("Lag time was unchanged in strain A.", "Plates were read every ten minutes.");
+  assert.deepEqual(dropped(several, oneReplaced), ["Lag time was unchanged in strain A. (cards: fig-2a)"]);
+  assertRejected(() => check("findings", several, oneReplaced, { pinnedCardIds: new Set(["fig-2a"]) }), /"Lag time was unchanged in strain A\..*" was dropped/);
+  // A true paraphrase on the same card is the same finding, also when the card is pinned.
+  const paraphrased = several.replace("Lag time was unchanged in strain A.", "In strain A, the lag time was unchanged.");
+  assert.deepEqual(dropped(several, paraphrased), []);
+  check("findings", several, paraphrased, { pinnedCardIds: new Set(["fig-2a"]) });
+  assert.deepEqual(dropped(yieldFinding, "## Established\n- At 30 degrees the yield doubled. (cards: fig-2a)\n"), []);
 });
 
 test("the history marks each line of a version against the version before it and sums up the change", () => {

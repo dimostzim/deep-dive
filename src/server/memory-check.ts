@@ -3,6 +3,7 @@
 import {
   DISPUTED_MARK,
   FINDINGS_SECTIONS_WITH_CARDS,
+  INTEREST_PROFILE_SECTIONS,
   matchFindings,
   MAX_FINDINGS_LINES,
   MAX_GOAL_LINES,
@@ -10,18 +11,21 @@ import {
   MAX_INTEREST_PROFILE_LINES,
   MAX_MEMORY_LINE_CHARACTERS,
   MAX_STATED_LINES_ADDED_PER_STATEMENT,
-  MAX_STATED_LINES_REPLACED_PER_STATEMENT,
   parseMemoryFile,
   readSections,
   type MemoryFileKind,
   type MemoryLine,
 } from "../shared/board-memory.ts";
 
-/** The user's statements in the lines of the log that a run learned from, and those of them after the user's last edit of the file. */
-export interface UserStatementCounts {
+/** What the user stated in the lines of the log that a run learned from. */
+export interface UserStatements {
+  /** How many lines are in the user's own words. */
   statements: number;
-  statementsAfterLastEdit: number;
+  /** The question cards the user answered in them. */
+  answeredQuestionIds: ReadonlySet<string>;
 }
+
+const OPEN_QUESTIONS = INTEREST_PROFILE_SECTIONS[1];
 
 /** A run's rewrite broke a rule of its file; the message says which, completing "The rewrite was not accepted: ". */
 export class MemoryRewriteRejected extends Error {}
@@ -33,15 +37,15 @@ export interface MemoryRewrite {
   /** The file the run left; undefined when it removed the file. */
   newText: string | undefined;
   /** The user's statements in the lines of the log the run learned from for this file; see `validateStatedLines`. */
-  userStatements: UserStatementCounts;
-  /** The ids of the cards on the board and of the removed cards. */
-  knownCardIds: ReadonlySet<string>;
+  userStatements: UserStatements;
+  /** The cards on the board and the removed cards, by id, with their kind; undefined for a removed card whose card record is gone. */
+  knownCards: ReadonlyMap<string, string | undefined>;
   /** The ids of the pinned cards: a finding that names one is never dropped. */
   pinnedCardIds: ReadonlySet<string>;
 }
 
 /** Throws MemoryRewriteRejected when the rewrite breaks a rule of its file. */
-export function validateMemoryRewrite({ kind, previousText, newText, userStatements, knownCardIds, pinnedCardIds }: MemoryRewrite): void {
+export function validateMemoryRewrite({ kind, previousText, newText, userStatements, knownCards, pinnedCardIds }: MemoryRewrite): void {
   if (newText === undefined) throw new MemoryRewriteRejected("the run removed the file.");
   const previous = parseMemoryFile(kind, previousText);
   const rewrite = parseMemoryFile(kind, newText);
@@ -60,7 +64,7 @@ export function validateMemoryRewrite({ kind, previousText, newText, userStateme
   );
   for (const line of rewrite.lines) {
     if (!previousTexts.has(line.text)) {
-      validateNewLine(kind, line, knownCardIds);
+      validateNewLine(kind, line, knownCards);
     } else if (
       kind === "findings" &&
       line.cardIds.length === 0 &&
@@ -88,6 +92,19 @@ export function validateMemoryRewrite({ kind, previousText, newText, userStateme
 }
 
 /**
+ * Throws MemoryRewriteRejected when a rewrite of the interest profile takes out an open question, which may leave it
+ * only for the findings note: used when the run's rewrite of the findings note was not accepted. Moving the question
+ * to another section, such as Out of scope, is not taking it out.
+ */
+export function validateOpenQuestionsKept(previousText: string, newText: string): void {
+  const texts = new Set(parseMemoryFile("interest-profile", newText).lines.map((line) => line.text));
+  const closedQuestion = parseMemoryFile("interest-profile", previousText).lines.find((line) => line.section === OPEN_QUESTIONS && !texts.has(line.text));
+  if (closedQuestion !== undefined) {
+    throw new MemoryRewriteRejected(`the open question ${quote(closedQuestion.text)} was taken out, but the rewrite of the findings note, where it goes, was not accepted.`);
+  }
+}
+
+/**
  * Each cap holds unless the previous version already broke it: a run never makes a group of lines longer than its
  * cap, but may keep a group that the user's own lines made longer.
  */
@@ -110,7 +127,7 @@ function validateCaps(kind: MemoryFileKind, previousLines: readonly MemoryLine[]
   }
 }
 
-function validateNewLine(kind: MemoryFileKind, line: MemoryLine, knownCardIds: ReadonlySet<string>): void {
+function validateNewLine(kind: MemoryFileKind, line: MemoryLine, knownCards: ReadonlyMap<string, string | undefined>): void {
   if (line.textWithoutCards.length > MAX_MEMORY_LINE_CHARACTERS) {
     throw new MemoryRewriteRejected(`${quote(line.text)} is longer than ${MAX_MEMORY_LINE_CHARACTERS} characters.`);
   }
@@ -121,33 +138,42 @@ function validateNewLine(kind: MemoryFileKind, line: MemoryLine, knownCardIds: R
   if (line.cardIds.length === 0 && FINDINGS_SECTIONS_WITH_CARDS.includes(line.section!)) {
     throw new MemoryRewriteRejected(`${quote(line.text)} names no card.`);
   }
-  const unknownCardId = line.cardIds.find((cardId) => !knownCardIds.has(cardId));
+  const unknownCardId = line.cardIds.find((cardId) => !knownCards.has(cardId));
   if (unknownCardId !== undefined) {
     throw new MemoryRewriteRejected(`${quote(line.text)} names "${unknownCardId}", which is neither on the board nor a removed card.`);
+  }
+  const questionCardId = line.cardIds.find((cardId) => knownCards.get(cardId) === "question");
+  if (questionCardId !== undefined) {
+    throw new MemoryRewriteRejected(`${quote(line.text)} names the question card "${questionCardId}"; a question is not evidence.`);
   }
 }
 
 /**
- * Which stated lines a run may add, change or drop. The check cannot read meaning, so it counts statements: lines of
- * the log in the user's own words (a prompt, an answer to a question card, a reason, remake feedback, a search query) that the run learned from.
- * Each statement may add a few stated lines, since one prompt can state a goal, an exclusion and a way to show
- * results at once. A stated line changes or goes only by a statement newer than the user's last edit of the file,
- * since that edit already holds what the user stated before it; each such statement may change or drop a few. With
- * no statement, every stated line stays word for word in its section and the run adds none: that is the protection
- * that matters. A line that was outside the sections (an old free-text file) may move into any section.
+ * Which stated lines a run may add, change or drop. A run never drops or rewords a stated line, or moves it to another
+ * section: only the user changes it. The one exception is a line that names a question card at its end: a later
+ * answer to that question card replaces it, so it may change or go when the run learned from an answer to that card.
+ * Each statement, a line of the log in the user's own words (a prompt, an answer to a question card, a reason,
+ * remake feedback, a search query), may add a few stated lines, since one prompt can state a goal, an exclusion and a
+ * way to show results at once; a new line that names a question card needs an answer to that card. A line that was
+ * outside the sections (an old free-text file) may move into any section.
  */
-function validateStatedLines(previousLines: readonly MemoryLine[], lines: readonly MemoryLine[], userStatements: UserStatementCounts): void {
+function validateStatedLines(previousLines: readonly MemoryLine[], lines: readonly MemoryLine[], userStatements: UserStatements): void {
   const isSameStatement = (previousLine: MemoryLine, line: MemoryLine) =>
     line.text === previousLine.text && (previousLine.section === undefined || line.section === previousLine.section);
+  const { statements, answeredQuestionIds } = userStatements;
+  const isAnswered = (line: MemoryLine) => line.questionId !== undefined && answeredQuestionIds.has(line.questionId);
   const statedLines = lines.filter((line) => line.isStated);
   const previousStatedLines = previousLines.filter((line) => line.isStated);
-  const changedLines = previousStatedLines.filter((previousLine) => !statedLines.some((line) => isSameStatement(previousLine, line)));
+  const changedLine = previousStatedLines.find(
+    (previousLine) => !isAnswered(previousLine) && !statedLines.some((line) => isSameStatement(previousLine, line)),
+  );
+  if (changedLine !== undefined) {
+    throw new MemoryRewriteRejected(`the stated line ${quote(changedLine.text)} was changed or dropped; only the user changes a stated line.`);
+  }
   const addedLines = statedLines.filter((line) => !previousStatedLines.some((previousLine) => isSameStatement(previousLine, line)));
-  const { statements, statementsAfterLastEdit } = userStatements;
-  if (changedLines.length > statementsAfterLastEdit * MAX_STATED_LINES_REPLACED_PER_STATEMENT) {
-    throw new MemoryRewriteRejected(
-      `${count(changedLines.length, "stated line")} changed or dropped, such as ${quote(changedLines[0]!.text)}; the user made ${count(statementsAfterLastEdit, "newer statement")}.`,
-    );
+  const unansweredLine = addedLines.find((line) => line.questionId !== undefined && !isAnswered(line));
+  if (unansweredLine !== undefined) {
+    throw new MemoryRewriteRejected(`${quote(unansweredLine.text)} names the question card "${unansweredLine.questionId}", which the user did not answer in these lines of the log.`);
   }
   if (addedLines.length > statements * MAX_STATED_LINES_ADDED_PER_STATEMENT) {
     throw new MemoryRewriteRejected(
