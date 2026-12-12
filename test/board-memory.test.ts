@@ -16,8 +16,8 @@ import { compareVersions, summarizeComparison } from "../src/renderer/memory-dif
 import {
   MemoryRewriteRejected,
   parseStatedLineProposal,
+  readClosedOpenQuestions,
   validateMemoryRewrite,
-  validateOpenQuestionsKept,
   type MemoryRewrite,
 } from "../src/server/memory-check.ts";
 
@@ -228,14 +228,28 @@ test("a rewrite with text outside the sections, a heading that is not a section,
   assertRejected(() => check("findings", FINDINGS, undefined), /removed the file/);
 });
 
-test("while the rewrite of the findings note is not accepted, the interest profile keeps its open questions, which may still move to another section", () => {
-  const withoutQuestion = PROFILE.replace("- Is the lag phase longer in strain C?\n", "");
-  assertRejected(
-    () => validateOpenQuestionsKept(PROFILE, withoutQuestion),
-    /the open question "Is the lag phase longer in strain C\?" was taken out, but the rewrite of the findings note, where it goes, was not accepted\./,
-  );
-  validateOpenQuestionsKept(PROFILE, withoutQuestion.replace("## Out of scope\n", "## Out of scope\n- Is the lag phase longer in strain C?\n"));
-  validateOpenQuestionsKept(PROFILE, PROFILE.replace("- Log scale for optical density.\n", ""));
+test("an inferred open question leaves the interest profile only for a line of the findings note that answers it, the user's statement that puts it out of scope, or the open question that rewords it", () => {
+  const question = "Is the lag phase longer in strain C?";
+  const withoutQuestion = PROFILE.replace(`- ${question}\n`, "");
+  const close = (closedQuestions: unknown, newText = withoutQuestion, userStatements = NO_STATEMENTS) =>
+    readClosedOpenQuestions(PROFILE, newText, closedQuestions, FINDINGS, userStatements);
+  // Taken out with no entry: an unchanged, missing or unrelated rewrite of the findings note records no answer.
+  assertRejected(() => close(undefined), /the open question "Is the lag phase longer in strain C\?" was taken out, but closed-open-questions\.json does not say which finding answers it/);
+  assertRejected(() => close([{ question, finding: "The lag phase is longer in strain C." }]), /the finding that answers the open question "Is the lag phase longer in strain C\?" is not a line of the findings note/);
+  // A finding of the note, new or kept, with or without its cards.
+  assert.deepEqual(close([{ question, finding: "The lag phase explains it." }]), [{ question, finding: "The lag phase explains it. (cards: lag-times)" }]);
+  assert.deepEqual(close([{ question, finding: "No difference in final density. (cards: final-od)" }]), [{ question, finding: "No difference in final density. (cards: final-od)" }]);
+  assertRejected(() => close([{ question, outOfScope: "The user stopped the lag work." }]), /was put out of scope, but the user made no new statement/);
+  assert.deepEqual(close([{ question, outOfScope: "The user stopped the lag work." }], withoutQuestion, ONE_STATEMENT.userStatements), [{ question, outOfScope: "The user stopped the lag work." }]);
+  const reworded = withoutQuestion.replace("## Out of scope", "- Is the lag phase of strain C longer at 30 degrees?\n\n## Out of scope");
+  assert.deepEqual(close([{ question, rewordedAs: "Is the lag phase of strain C longer at 30 degrees?" }], reworded), [{ question, rewordedAs: "Is the lag phase of strain C longer at 30 degrees?" }]);
+  assertRejected(() => close([{ question, rewordedAs: "Is the lag phase of strain C longer at 30 degrees?" }]), /which is not an open question of the rewrite/);
+  assertRejected(() => close([{ question }]), /has no "finding", "outOfScope" or "rewordedAs"/);
+  assertRejected(() => close(null), /closed-open-questions\.json is not a JSON list/);
+  // Moved to another section, kept, or a stated question: nothing to record.
+  assert.deepEqual(close(undefined, withoutQuestion.replace("## Out of scope\n", `## Out of scope\n- ${question}\n`)), []);
+  assert.deepEqual(close(undefined, PROFILE.replace("- Log scale for optical density.\n", "")), []);
+  assert.deepEqual(close(undefined, PROFILE.replace("- [stated] Does strain C grow slower on glucose?\n", "")), []);
 });
 
 test("an interest profile line that names cards is discarded, since results go to the findings note", () => {
@@ -347,16 +361,27 @@ test("a finding that holds a disputed finding keeps its mark", () => {
   check("findings", FINDINGS, FINDINGS.replace("- [disputed] The lag phase explains it. (cards: lag-times)\n", ""));
 });
 
-test("a rewrite that drops a finding naming a pinned card is discarded; rewording it is accepted", () => {
+test("a rewrite that drops, rewords or moves a finding naming a pinned card is discarded; marking it disputed is accepted", () => {
   const withoutFinalDensity = FINDINGS.replace("- No difference in final density. (cards: final-od)\n", "");
   const pinnedCardIds = new Set(["final-od"]);
   assertRejected(
     () => check("findings", FINDINGS, withoutFinalDensity, { pinnedCardIds }),
-    /"No difference in final density\. \(cards: final-od\)" was dropped, but it names the pinned card "final-od"/,
+    /"No difference in final density\. \(cards: final-od\)" was dropped, but it names the pinned card "final-od": keep it word for word in its section, and when a result contradicts it, mark it \[disputed\] and add the result as a finding of its own\./,
   );
-  check("findings", FINDINGS, FINDINGS.replace("No difference in final density.", "Final density is the same in both strains."), { pinnedCardIds });
-  // Without the pin, the finding may go.
+  // Three of four words shared: the reversed claim would count as the same finding.
+  const increases = "## Established\n- The drug increases growth. (cards: final-od)\n";
+  assertRejected(
+    () => check("findings", increases, increases.replace("increases", "decreases"), { pinnedCardIds }),
+    /"The drug increases growth\. \(cards: final-od\)" was reworded or moved, but it names the pinned card "final-od"/,
+  );
+  assertRejected(
+    () => check("findings", FINDINGS, FINDINGS.replace("- No difference in final density. (cards: final-od)\n", "").replace("## Dead ends", "## Dead ends\n- No difference in final density. (cards: final-od)"), { pinnedCardIds }),
+    /"No difference in final density\. \(cards: final-od\)" was reworded or moved/,
+  );
+  check("findings", increases, increases.replace("- The drug", "- [disputed] The drug") + "- The drug decreases growth in the second lab. (cards: growth-rates)\n", { pinnedCardIds });
+  // Without the pin, the finding may go or be reworded; the app keeps its earlier wording in the findings archive.
   check("findings", FINDINGS, withoutFinalDensity);
+  check("findings", increases, increases.replace("increases", "decreases"));
 });
 
 /** The cards of `KNOWN_CARDS` when the source of `cardIds` was removed or replaced by another version, which hides them. */
@@ -382,8 +407,8 @@ test("a finding may leave the note when the source of its pinned card was remove
 });
 
 test("a finding holds without the cards hidden by a changed source and keeps the cards on the board, and a new line never names such a card", () => {
-  const options = { ...hideBySourceChange("fig-2a", "lag-times"), pinnedCardIds: new Set(["growth-rates"]) };
-  // Reworded without the hidden card, the finding that also names a pinned card on the board is held, not dropped.
+  const options = hideBySourceChange("fig-2a", "lag-times");
+  // Reworded without the hidden card, the finding is held, not dropped.
   check("findings", FINDINGS, FINDINGS.replace("Strain C doubles 1.4 times slower than strain A. (cards: growth-rates, fig-2a)", "Strain C doubles 1.4 times slower than strain A in both tables. (cards: growth-rates)"), options);
   assertRejected(
     () => check("findings", FINDINGS, FINDINGS.replace("strain A. (cards: growth-rates, fig-2a)", "strain A in both tables. (cards: growth-rates, fig-2a)"), options),
@@ -480,12 +505,16 @@ test("a line that takes over the card of another finding holds only the findings
     /"Rapamycin lowers SASP secretion by half\. \(cards: rapamycin\)" was dropped, but it names the pinned card "rapamycin"/,
   );
   check("findings", findings, takenOver, { knownCards });
-  // A line that keeps the words of both findings holds both, also when one of them names a pinned card.
+  // A line that keeps the words of both findings holds both, but a finding that names a pinned card stays word for word.
   const merged = `## Established
 - Senescent cells secrete more IL-6 than proliferating cells, and rapamycin lowers SASP secretion by half. (cards: il6, rapamycin)
 `;
   assert.deepEqual(findDroppedFindings(parseMemoryFile("findings", findings).lines, parseMemoryFile("findings", merged).lines, namedCards(findings)), []);
-  check("findings", findings, merged, { knownCards, pinnedCardIds: new Set(["rapamycin"]) });
+  check("findings", findings, merged, { knownCards });
+  assertRejected(
+    () => check("findings", findings, merged, { knownCards, pinnedCardIds: new Set(["rapamycin"]) }),
+    /"Rapamycin lowers SASP secretion by half\. \(cards: rapamycin\)" was reworded or moved, but it names the pinned card "rapamycin"/,
+  );
 });
 
 test("a line about the same card that says something else holds no finding, while a paraphrase holds it", () => {
@@ -507,10 +536,11 @@ test("a line about the same card that says something else holds no finding, whil
   const oneReplaced = several.replace("Lag time was unchanged in strain A.", "Plates were read every ten minutes.");
   assert.deepEqual(dropped(several, oneReplaced), ["Lag time was unchanged in strain A. (cards: fig-2a)"]);
   assertRejected(() => check("findings", several, oneReplaced, { pinnedCardIds: new Set(["fig-2a"]) }), /"Lag time was unchanged in strain A\..*" was dropped/);
-  // A true paraphrase on the same card is the same finding, also when the card is pinned.
+  // A true paraphrase on the same card is the same finding; when the card is pinned it may not be reworded.
   const paraphrased = several.replace("Lag time was unchanged in strain A.", "In strain A, the lag time was unchanged.");
   assert.deepEqual(dropped(several, paraphrased), []);
-  check("findings", several, paraphrased, { pinnedCardIds: new Set(["fig-2a"]) });
+  check("findings", several, paraphrased);
+  assertRejected(() => check("findings", several, paraphrased, { pinnedCardIds: new Set(["fig-2a"]) }), /"Lag time was unchanged in strain A\..*" was reworded or moved/);
   assert.deepEqual(dropped(yieldFinding, "## Established\n- At 30 degrees the yield doubled. (cards: fig-2a)\n"), []);
 });
 
@@ -561,6 +591,9 @@ test("a run's proposal names a stated line word for word with a reason, and a wa
   assertProposalRejected({ statedLine: "Mouse data.", newText: "Rat data.", reason, waitingLine: { section: "Out of scope", text: "Fly data." } }, /also has a waiting line/);
   assertProposalRejected({ statedLine: "Mouse data.", reason, waitingLine: { section: "Methods", text: "Fly data." } }, /names no section/);
   assertProposalRejected({ statedLine: "Mouse data.", reason, waitingLine: { section: "Out of scope", text: "Fly data." } }, /made no new statement/, NO_STATEMENTS);
+  // Accepted, a waiting Goal beside the Goal that stays would make two.
+  assertProposalRejected({ statedLine: "Mouse data.", reason, waitingLine: { section: "Goal", text: "Find what slows strain D." } }, /accepting the proposal about "Mouse data\." would leave Goal: 2 lines, more than 1\./);
+  parseStatedLineProposal({ statedLine: "Find what slows strain C.", reason, waitingLine: { section: "Goal", text: "Find what slows strain D." } }, PROFILE, ONE_STATEMENT.userStatements);
 });
 
 test("an accepted proposal changes only its stated line, which keeps its mark and section, or retires it and adds the waiting line", () => {

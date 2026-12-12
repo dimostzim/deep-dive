@@ -17,7 +17,7 @@ import {
   readLastFinishedRun,
   STATED_LINE_PROPOSALS_FILE,
 } from "../src/server/board-store.ts";
-import { applyStatedLineProposal, FINDINGS_ARCHIVE_FILE, findEarlierDecisions } from "../src/shared/board-memory.ts";
+import { applyStatedLineProposal, CLOSED_OPEN_QUESTIONS_FILE, FINDINGS_ARCHIVE_FILE, findEarlierDecisions } from "../src/shared/board-memory.ts";
 import { buildStyledSvg, CARD_STYLE, WONG_PALETTE } from "../src/server/figure-style.ts";
 import { pinUvDownload } from "../src/server/python-environment.ts";
 import type { CardRecord } from "../src/shared/card-record.ts";
@@ -367,7 +367,8 @@ test("a board run acts only on the new lines no targeted run handled, and the in
     /Never drop or reword a \[stated\] line, or move it to another section, even when you think it is outdated: only the user changes it\. The one exception is a \[stated\] line that ends with "\(question: <card id>\)": a later answer to that question card replaces it\./,
   );
   assert.match(updateInstruction, /^- "pin": an inferred line that this direction matters\. "thumbs-up": the same, weaker\./m);
-  assert.match(updateInstruction, /^- Leave an open question that a result answered in place: the next board run moves it into the findings note\.$/m);
+  assert.match(updateInstruction, /^- An open question that a result answered, but that no line of the findings note \(findings\.md\) answers yet, stays in place: the next board run writes the finding\. A \[stated\] open question stays until the user accepts your proposal to retire it\.$/m);
+  assert.match(updateInstruction, /^- An inferred question the user puts out of scope leaves Open questions; for a \[stated\] one, propose retiring it\.$/m);
   assert.doesNotMatch(updateInstruction, /^## Established/m);
   assert.match(updateInstruction, /Each statement makes at most 3 new \[stated\] lines\./);
   assert.match(
@@ -381,9 +382,10 @@ test("a board run acts only on the new lines no targeted run handled, and the in
   assert.match(boardInstruction, /^- findings\.md: the findings note, rewritten \(never only appended to\) from its current text and the cards, in this form:\n## Established\n- <a result in one sentence> \(cards: <card id>, <card id>\)$/m);
   assert.match(boardInstruction, /At most 30 lines, each one sentence of at most 200 characters before its cards: short and insightful, no filler/);
   assert.match(boardInstruction, /a dead end names its cards when it has any\. A question card is not a result: no finding names one\./);
-  assert.match(boardInstruction, /^- "pin": the finding behind the card stays, also when the note is full\./m);
+  assert.match(boardInstruction, /^- "pin": the finding behind the card stays word for word in its section, also when the note is full; when a result contradicts it, put \[disputed\] after its dash and add the result as a finding of its own\./m);
   assert.match(boardInstruction, /^- "thumbs-down" with a "reason" that says it is wrong: put \[disputed\] after the dash of the finding\./m);
-  assert.match(boardInstruction, /^- An open question that a result answers leaves the interest profile and enters the findings note\.$/m);
+  assert.match(boardInstruction, /when it is full drop the weakest finding, never a \[stated\] line or one behind a pinned card\./);
+  assert.match(boardInstruction, /^- An inferred open question that a result answers leaves the interest profile and enters the findings note: a line of your rewrite of the findings note answers it only when the app accepts that rewrite\. A \[stated\] open question that a result answers stays until the user accepts your proposal to retire it\.$/m);
   assert.match(boardInstruction, /^- "edit-interest-profile" and "edit-findings": the user edited interest-profile\.md or findings\.md/m);
   const promptInstruction = createTargetedRunInstruction("Codex", "gpt-6.2-sol", new Date(2026, 11, 10), "run-logs/run.jsonl", {
     kind: "prompt",
@@ -605,17 +607,18 @@ test("the board run and the runs that only rewrite the interest profile or the f
     "interest-profile": profilePath,
     findings: findingsPath,
   });
-  assert.match(boardInstruction, /Write only inside the board folder, except your rewrites of interest-profile\.md and findings\.md, as "Files to write at the end" says\./);
+  assert.match(boardInstruction, /Write only inside the board folder, except your rewrites of interest-profile\.md and findings\.md, the files next to them that "Files to write at the end" names, and temporary files next to them\./);
   assert.ok(boardInstruction.includes(rule("interest-profile.md", profilePath)));
   assert.ok(boardInstruction.includes(rule("findings.md", findingsPath)));
   assert.ok(createInterestProfileUpdateInstruction(0, 2, RUN_LOG_FILE, undefined, profilePath).includes(rule("interest-profile.md", profilePath)));
   // The update writes the profile only to its private place, but appends the withdrawals of settled question cards to its run's log.
   assert.ok(
     createInterestProfileUpdateInstruction(0, 2, RUN_LOG_FILE, undefined, profilePath).includes(
-      `Write only to ${profilePath}, and append lines only to the run's log, ${RUN_LOG_FILE}.`,
+      `Write only to ${profilePath}, the files next to it that "File to write" names, and temporary files next to them, and append lines only to the run's log, ${RUN_LOG_FILE}.`,
     ),
   );
   assert.ok(createFindingsRebuildInstruction({ pinnedCardIds: [], thumbsUpCardIds: [] }, [], undefined, findingsPath).includes(rule("findings.md", findingsPath)));
+  assert.ok(createFindingsRebuildInstruction({ pinnedCardIds: [], thumbsUpCardIds: [] }, [], undefined, findingsPath).includes(`Write only to ${findingsPath} and temporary files next to it.`));
 });
 
 test("run instructions define the question card, its record and its cap, say what an answer and a declined question mean, and make an answer a stated line of the interest profile", () => {
@@ -814,6 +817,8 @@ class MemoryWritingAgentProgram extends FakeAgentProgram {
   findings: string | undefined;
   /** What its board runs and interest profile updates write as their proposals to change stated lines. */
   proposals: unknown[] | undefined;
+  /** What its board runs and interest profile updates write as the open questions their rewrite took out. */
+  closedQuestions: unknown[] | undefined;
   targetedRunWrites: { profile?: string; findings?: string } = {};
   /** Holds its interest profile updates once they have written the interest profile, until `letGoUpdates`. */
   holdsInterestProfileUpdates = false;
@@ -829,13 +834,16 @@ class MemoryWritingAgentProgram extends FakeAgentProgram {
       if (profile !== undefined) await writeFile(path.join(request.boardFolder, "interest-profile.md"), profile);
       if (findings !== undefined) await writeFile(path.join(request.boardFolder, "findings.md"), findings);
     };
-    const writeCandidateFiles = async ({ profile, findings, proposals }: { profile?: string; findings?: string; proposals?: unknown[] }) => {
+    const writeCandidateFiles = async ({ profile, findings, proposals, closedQuestions }: { profile?: string; findings?: string; proposals?: unknown[]; closedQuestions?: unknown[] }) => {
       if (profile !== undefined) {
         await writeFile(request.memoryCandidatePaths?.["interest-profile"] ?? path.join(request.boardFolder, "interest-profile.md"), profile);
       }
       const profileCandidatePath = request.memoryCandidatePaths?.["interest-profile"];
       if (proposals !== undefined && profileCandidatePath !== undefined) {
         await writeFile(path.join(path.dirname(profileCandidatePath), STATED_LINE_PROPOSALS_FILE), JSON.stringify(proposals));
+      }
+      if (closedQuestions !== undefined && profileCandidatePath !== undefined) {
+        await writeFile(path.join(path.dirname(profileCandidatePath), CLOSED_OPEN_QUESTIONS_FILE), JSON.stringify(closedQuestions));
       }
       if (findings !== undefined) {
         await writeFile(request.memoryCandidatePaths?.findings ?? path.join(request.boardFolder, "findings.md"), findings);
@@ -1006,7 +1014,7 @@ test("a run proposes to replace a stated line that a later prompt contradicts; A
   }
 });
 
-test("Keep discards a proposal, which a run does not make again unless the reason is new; a proposal goes when the user edits its line; at most 3 wait", async () => {
+test("every proposal waits until the user decides: Keep discards one, which a run does not make again, however reworded, unless the user said something new; a later statement makes a proposal of its own; a proposal goes when the user edits its line", async () => {
   const { store, agentProgram, boardId, runToEnd, cleanUp } = await startMemoryBoard([COMPUTED_CARD]);
   const readProposals = async () => (await store.readBoard(boardId, null)).statedLineProposals ?? [];
   try {
@@ -1020,30 +1028,111 @@ test("Keep discards a proposal, which a run does not make again unless the reaso
     assert.match(agentProgram.instructions.at(-1)!, /Add no new \[stated\] line that contradicts a \[stated\] line: put the user's later statement into the proposal about that line/);
     assert.doesNotMatch(agentProgram.instructions.at(-1)!, /the work follows that statement/, "with no proposal waiting, nothing to follow");
 
+    // Made again with no new statement, it is the same decision.
+    agentProgram.proposals = [{ ...retireGlucose, reason: "A finding answers it again." }];
     await runToEnd();
-    assert.equal((await readProposals()).length, 1, "a second proposal about the same line does not wait beside the first");
-    assert.ok(agentProgram.instructions.at(-1)!.includes(`These wait for the user; propose nothing about their lines: ${JSON.stringify(retireGlucose)}.`));
+    assert.deepEqual((await readProposals()).map(({ id }) => id), [proposal!.id]);
+    assert.ok(agentProgram.instructions.at(-1)!.includes(`These wait for the user; propose about their lines again only for a statement of the user that came after them: ${JSON.stringify(retireGlucose)}.`));
     assert.match(agentProgram.instructions.at(-1)!, /Until the user decides, where one of them comes from a later statement of the user, the work follows that statement, not the line\./);
 
     await store.keepStatedLineProposal(boardId, proposal!.id);
     assert.deepEqual(await readProposals(), []);
+    agentProgram.proposals = [retireGlucose];
     await runToEnd();
     assert.deepEqual(await readProposals(), []);
-    assert.ok(agentProgram.instructions.at(-1)!.includes(`The user kept the line against these; make none of them again unless the reason is new: ${JSON.stringify(retireGlucose)}.`));
+    assert.ok(
+      agentProgram.instructions.at(-1)!.includes(
+        `The user kept the line against these; propose none of these changes again unless the user made a statement about it after it was kept: ${JSON.stringify(retireGlucose)}.`,
+      ),
+    );
+    // A reworded reason is the same change.
+    agentProgram.proposals = [{ ...retireGlucose, reason: "A later finding answers it." }];
+    await runToEnd();
+    assert.deepEqual(await readProposals(), []);
+    // After a new statement of the user, the same change is a new decision.
+    await store.recordPrompt(boardId, "only galactose from now on", undefined);
     agentProgram.proposals = [{ ...retireGlucose, reason: "A later prompt asks only for galactose." }];
     await runToEnd();
     assert.deepEqual((await readProposals()).map(({ reason }) => reason), ["A later prompt asks only for galactose."]);
+    // A second statement about the same line makes a proposal beside the first.
+    await store.recordPrompt(boardId, "growth on glucose at 30 degrees", undefined);
+    agentProgram.proposals = [{ statedLine: "growth on glucose", newText: "growth on glucose at 30 degrees", reason: "A later prompt narrows it." }];
+    await runToEnd();
+    assert.deepEqual((await readProposals()).map(({ newText }) => newText), [undefined, "growth on glucose at 30 degrees"]);
 
-    // The user rewords the line: the proposal about it goes.
+    // The user rewords the line: the proposals about it go.
     await store.writeMemoryFile(boardId, "interest-profile", { text: GLUCOSE_PROFILE.replace("growth on glucose", "growth on glucose and galactose") });
     assert.deepEqual(await readProposals(), []);
 
+    // No number of waiting proposals leaves one out; the drawer shows the first few.
     await store.writeMemoryFile(boardId, "interest-profile", { text: "## Open questions\n- a\n- b\n- c\n- d\n" });
     agentProgram.proposals = ["a", "b", "c", "d"].map((statedLine) => ({ statedLine, reason: "A finding answers it." }));
     await runToEnd();
-    assert.deepEqual((await readProposals()).map(({ statedLine }) => statedLine), ["a", "b", "c"]);
+    assert.deepEqual((await readProposals()).map(({ statedLine }) => statedLine), ["a", "b", "c", "d"]);
     await runToEnd();
-    assert.match(agentProgram.instructions.at(-1)!, /Propose nothing now: 3 proposals wait for the user\./);
+    assert.doesNotMatch(agentProgram.instructions.at(-1)!, /Propose nothing now/);
+  } finally {
+    await cleanUp();
+  }
+});
+test("Accept applies the proposal to the interest profile as it is now, only in the version the user saw, and only within its caps", async () => {
+  const { store, agentProgram, boardId, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([COMPUTED_CARD]);
+  const profileVersion = async () => (await store.listMemoryVersions(boardId, "interest-profile")).at(-1)!.number;
+  try {
+    await runToEnd();
+    const profile = "## Open questions\n- [stated] growth on glucose\n- [stated] growth at 30 C\n";
+    await store.writeMemoryFile(boardId, "interest-profile", { text: profile });
+    await store.recordPrompt(boardId, "study galactose", undefined);
+    agentProgram.profile = profile;
+    agentProgram.proposals = [
+      { statedLine: "growth on glucose", reason: "A later prompt moves the work to galactose.", waitingLine: { section: "Goal", text: "Study galactose." } },
+      { statedLine: "growth at 30 C", newText: "growth at 37 C", reason: "A later prompt asks for 37 C." },
+    ];
+    await runToEnd();
+    const [retireGlucose, replaceTemperature] = (await store.readBoard(boardId, null)).statedLineProposals ?? [];
+    assert.deepEqual([retireGlucose!.statedLine, replaceTemperature!.statedLine], ["growth on glucose", "growth at 30 C"]);
+
+    // The user adds a Goal after the proposals came.
+    const seen = await profileVersion();
+    await store.writeMemoryFile(boardId, "interest-profile", { text: `## Goal\n- Find what slows strain C.\n\n${profile}` });
+    const edited = (await readBoardFile("interest-profile.md"))!;
+    await assert.rejects(
+      store.writeMemoryFile(boardId, "interest-profile", { acceptProposal: replaceTemperature!.id, version: seen }),
+      /The interest profile changed after the proposal was shown; look at it again before you accept\./,
+    );
+    await assert.rejects(
+      store.writeMemoryFile(boardId, "interest-profile", { acceptProposal: retireGlucose!.id, version: await profileVersion() }),
+      /Accepting the proposal would leave Goal: 2 lines, more than 1\. Edit the interest profile instead\./,
+    );
+    await assert.rejects(store.writeMemoryFile(boardId, "interest-profile", { acceptProposal: "no-such-proposal", version: await profileVersion() }), /No proposal "no-such-proposal"/);
+    assert.equal(await readBoardFile("interest-profile.md"), edited);
+
+    // Accepted in the version the user sees, the change keeps the user's later edit.
+    await store.writeMemoryFile(boardId, "interest-profile", { acceptProposal: replaceTemperature!.id, version: await profileVersion() });
+    assert.equal(await readBoardFile("interest-profile.md"), edited.replace("growth at 30 C", "growth at 37 C"));
+    assert.deepEqual(((await store.readBoard(boardId, null)).statedLineProposals ?? []).map(({ id }) => id), [retireGlucose!.id]);
+  } finally {
+    await cleanUp();
+  }
+});
+
+test("a kept proposal does not hold back a later proposal with another waiting line, however alike their reasons", async () => {
+  const { store, boardId, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([COMPUTED_CARD]);
+  try {
+    await runToEnd();
+    const questions = Array.from({ length: 9 }, (_, index) => `question ${index + 1}`);
+    await store.writeMemoryFile(boardId, "interest-profile", { text: `## Goal\n- Find what slows strain C.\n\n## Open questions\n${questions.map((question) => `- ${question}\n`).join("")}` });
+    await store.recordPrompt(boardId, "compare the strains", undefined);
+    await runToEnd();
+    const [kept] = (await store.readBoard(boardId, null)).statedLineProposals ?? [];
+    await store.keepStatedLineProposal(boardId, kept!.id);
+    // The fake agent program gives every retirement of a full profile the same reason.
+    await store.recordPrompt(boardId, "compare the media", undefined);
+    await runToEnd();
+    const [proposal, ...others] = (await store.readBoard(boardId, null)).statedLineProposals ?? [];
+    assert.deepEqual(others, []);
+    assert.deepEqual([proposal!.statedLine, proposal!.reason, proposal!.waitingLine], [kept!.statedLine, kept!.reason, { section: "Open questions", text: "compare the media" }]);
+    assert.ok((await readBoardFile("interest-profile.md"))!.includes("- [stated] question 1\n"));
   } finally {
     await cleanUp();
   }
@@ -1105,7 +1194,7 @@ test("a request the app refused is no statement of the user, and a findings note
   }
 });
 
-test("a board run whose rewrite of the findings note is not accepted keeps the open question it answered, and the next run's findings note learns from the same lines again", async () => {
+test("a board run keeps an open question until a line of the findings note as the app keeps it answers it: a rejected, identical or missing rewrite of the note answers none, and the next run's findings note learns from the same lines again", async () => {
   const { dataFolder, store, agentProgram, boardId, boardFolder, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([COMPUTED_CARD]);
   try {
     await runToEnd();
@@ -1114,24 +1203,28 @@ test("a board run whose rewrite of the findings note is not accepted keeps the o
     agentProgram.profile = profileWithQuestion;
     await runToEnd();
     assert.equal(await readBoardFile("interest-profile.md"), profileWithQuestion);
+    assert.match(agentProgram.instructions.at(-1)!, /Record each one you take out in [^ ]*closed-open-questions\.json, a JSON list of \{"question": "<the open question word for word>", "finding": /);
 
-    // The user disputes the finding; the run closes the open question but writes a findings note that the app does not accept.
+    // The user disputes the finding; the run closes the open question with a finding that the app does not accept.
     await store.recordThumbsDown(boardId, "slow-strain", "the growth rates are wrong");
     const profileWithoutQuestion = profileWithQuestion.replace("- Does strain C grow slowest?\n", "");
     agentProgram.profile = profileWithoutQuestion;
+    agentProgram.closedQuestions = [{ question: "Does strain C grow slowest?", finding: "Strain C grows slowest of all." }];
     agentProgram.findings = findings.replace("## Negative results", "- Strain C grows slowest of all. (cards: no-such-card)\n\n## Negative results");
     await runToEnd();
     assert.equal(await readBoardFile("interest-profile.md"), profileWithQuestion);
     assert.equal(await readBoardFile("findings.md"), findings);
     assert.equal(
       (await store.readBoard(boardId, null)).rejectedRewrites?.["interest-profile"],
-      `the open question "Does strain C grow slowest?" was taken out, but the rewrite of the findings note, where it goes, was not accepted.`,
+      `the finding that answers the open question "Does strain C grow slowest?" is not a line of the findings note: "Strain C grows slowest of all.".`,
     );
     assert.deepEqual(await readLastFinishedRun(boardFolder, dataFolder), { interactionLogLines: 1, sources: ["input.csv"], interestProfileLines: 0, findingsLines: 0 });
 
-    // The next run learns from the thumbs down again for both files; its rewrites are accepted.
+    // The next run learns from the thumbs down again for both files; its rewrites are accepted, and the version of the
+    // interest profile keeps the finding that answered the question.
     const disputed = findings.replace("- Strain C grows slowest holds.", "- [disputed] Strain C grows slowest holds.");
     agentProgram.findings = disputed;
+    agentProgram.closedQuestions = [{ question: "Does strain C grow slowest?", finding: "Strain C grows slowest holds." }];
     await runToEnd();
     assert.match(
       agentProgram.instructions.at(-1)!,
@@ -1140,7 +1233,27 @@ test("a board run whose rewrite of the findings note is not accepted keeps the o
     assert.equal(await readBoardFile("findings.md"), disputed);
     assert.equal(await readBoardFile("interest-profile.md"), profileWithoutQuestion);
     assert.equal((await store.readBoard(boardId, null)).rejectedRewrites, undefined);
+    assert.deepEqual((await store.listMemoryVersions(boardId, "interest-profile")).at(-1)!.closedOpenQuestions, [
+      { question: "Does strain C grow slowest?", finding: "Strain C grows slowest holds. (cards: slow-strain)" },
+    ]);
     assert.deepEqual(await readLastFinishedRun(boardFolder, dataFolder), { interactionLogLines: 1, sources: ["input.csv"] });
+
+    // A run that takes out another open question while its rewrite of the findings note is the same as the note, or
+    // missing, records no answer.
+    const profileWithOtherQuestion = profileWithoutQuestion.replace("- [stated] growth on glucose\n", "- [stated] growth on glucose\n- Does strain A grow fastest?\n");
+    agentProgram.profile = profileWithOtherQuestion;
+    await runToEnd();
+    assert.equal(await readBoardFile("interest-profile.md"), profileWithOtherQuestion);
+    for (const findingsRewrite of [disputed, undefined]) {
+      agentProgram.profile = profileWithoutQuestion;
+      agentProgram.findings = findingsRewrite;
+      await runToEnd();
+      assert.equal(await readBoardFile("interest-profile.md"), profileWithOtherQuestion);
+      assert.equal(
+        (await store.readBoard(boardId, null)).rejectedRewrites?.["interest-profile"],
+        `the open question "Does strain A grow fastest?" was taken out, but closed-open-questions.json does not say which finding answers it, that the user put it out of scope, or which open question replaces it.`,
+      );
+    }
   } finally {
     await cleanUp();
   }
@@ -1481,19 +1594,22 @@ test("a finding whose card a run moves to another finding's line is dropped: it 
     assert.equal(await readBoardFile("findings.md"), findings);
     assert.equal(
       (await store.readBoard(boardId, null)).rejectedRewrites?.findings,
-      `"Strain A grows fastest holds. (cards: fast-strain)" was dropped, but it names the pinned card "fast-strain".`,
+      `"Strain A grows fastest holds. (cards: fast-strain)" was dropped, but it names the pinned card "fast-strain": keep it word for word in its section, and when a result contradicts it, mark it [disputed] and add the result as a finding of its own.`,
     );
 
     await store.recordCardAction(boardId, "fast-strain", "unpin");
     await runToEnd();
     assert.equal(await readBoardFile("findings.md"), takenOver);
-    assert.deepEqual(await readArchivedFindings(readBoardFile), ["Established: Strain A grows fastest holds. (cards: fast-strain)"]);
+    assert.deepEqual(await readArchivedFindings(readBoardFile), [
+      'Established: Strain C grows slowest holds. (cards: slow-strain) It was reworded as "Strain C is the slowest grower. (cards: slow-strain, fast-strain)".',
+      "Established: Strain A grows fastest holds. (cards: fast-strain)",
+    ]);
   } finally {
     await cleanUp();
   }
 });
 
-test("a finding that a run drops goes to the findings archive once, a reworded one does not, and one that names a pinned card cannot be dropped", async () => {
+test("a finding that a run drops goes to the findings archive once, a reworded one goes there with its new wording, and one that names a pinned card cannot be dropped", async () => {
   const { store, boardId, agentProgram, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([COMPUTED_CARD, FAST_CARD]);
   try {
     await runToEnd();
@@ -1506,18 +1622,23 @@ test("a finding that a run drops goes to the findings archive once, a reworded o
     const withoutFast = findings.replace(fastFinding, "");
     agentProgram.findings = withoutFast.replace("Strain C grows slowest holds.", "Strain C is the slowest grower.");
     await runToEnd();
-    assert.deepEqual(await readArchivedFindings(readBoardFile), ["Established: Strain A grows fastest holds. (cards: fast-strain)"]);
+    const archived = [
+      'Established: Strain C grows slowest holds. (cards: slow-strain) It was reworded as "Strain C is the slowest grower. (cards: slow-strain)".',
+      "Established: Strain A grows fastest holds. (cards: fast-strain)",
+    ];
+    assert.deepEqual(await readArchivedFindings(readBoardFile), archived);
     // Brought back and dropped again, it stays one entry.
     agentProgram.findings = findings;
     await runToEnd();
     agentProgram.findings = withoutFast;
     await runToEnd();
-    assert.deepEqual(await readArchivedFindings(readBoardFile), ["Established: Strain A grows fastest holds. (cards: fast-strain)"]);
+    archived.push('Established: Strain C is the slowest grower. (cards: slow-strain) It was reworded as "Strain C grows slowest holds. (cards: slow-strain)".');
+    assert.deepEqual(await readArchivedFindings(readBoardFile), archived);
 
     // The copy in the board folder is the app's: a run's change of it is written back before the next run.
     await writeFile(path.join(await store.boardFolder(boardId), FINDINGS_ARCHIVE_FILE), "rewritten by a run\n");
     await runToEnd();
-    assert.deepEqual(await readArchivedFindings(readBoardFile), ["Established: Strain A grows fastest holds. (cards: fast-strain)"]);
+    assert.deepEqual(await readArchivedFindings(readBoardFile), archived);
 
     await store.recordCardAction(boardId, "slow-strain", "pin");
     agentProgram.findings = "## Established\n\n## Negative results\n\n## Dead ends\n";
@@ -1525,7 +1646,7 @@ test("a finding that a run drops goes to the findings archive once, a reworded o
     assert.equal(await readBoardFile("findings.md"), withoutFast);
     assert.equal(
       (await store.readBoard(boardId, null)).rejectedRewrites?.findings,
-      `"Strain C grows slowest holds. (cards: slow-strain)" was dropped, but it names the pinned card "slow-strain".`,
+      `"Strain C grows slowest holds. (cards: slow-strain)" was dropped, but it names the pinned card "slow-strain": keep it word for word in its section, and when a result contradicts it, mark it [disputed] and add the result as a finding of its own.`,
     );
   } finally {
     await cleanUp();
@@ -1564,6 +1685,7 @@ test("after the table of a pinned card is replaced by a new version, a board run
     assert.equal(await readBoardFile("findings.md"), rewrite);
     assert.deepEqual(await readArchivedFindings(readBoardFile), [
       'Established: Strain C grows slowest holds. (cards: slow-strain) It named "slow-strain", not shown because a source it was made from was removed or replaced by another version.',
+      'Established: Strain A grows fastest holds. (cards: fast-strain) It was reworded as "Strain A grows fastest holds in the new table. (cards: fast-strain-again)". It named "fast-strain", not shown because a source it was made from was removed or replaced by another version.',
     ]);
     assert.equal((await store.listMemoryVersions(boardId, "findings")).at(-1)!.droppedWithSourceChangedCards, 1);
 
@@ -1575,6 +1697,40 @@ test("after the table of a pinned card is replaced by a new version, a board run
     assert.equal((await store.readBoard(boardId, null)).rejectedRewrites?.findings, undefined);
     assert.equal(await readBoardFile("findings.md"), agentProgram.findings);
     assert.equal((await store.listMemoryVersions(boardId, "findings")).at(-1)!.droppedWithSourceChangedCards, undefined);
+  } finally {
+    await cleanUp();
+  }
+});
+
+test("a finding the user wrote that names only cards whose source was replaced stays as written, and the board lists it for the user until it names a shown card again", async () => {
+  const { dataFolder, store, runs, boardId, agentProgram, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([COMPUTED_CARD, FAST_CARD]);
+  try {
+    await runToEnd();
+    const stated = "- [stated] Strain C grows slowest of all three. (cards: slow-strain)\n";
+    const findings = (await readBoardFile("findings.md"))!.replace("\n\n## Negative results", `\n- Strain C grows slowest of all three. (cards: slow-strain)\n\n## Negative results`);
+    await runs.saveMemoryFile(boardId, "findings", { text: findings });
+    assert.ok((await readBoardFile("findings.md"))!.includes(stated));
+    assert.equal((await store.readBoard(boardId, null)).statedFindingsWithSourceChangedCards, undefined);
+
+    const newVersion = path.join(path.dirname(dataFolder), "new-version", "input.csv");
+    await mkdir(path.dirname(newVersion));
+    await writeFile(newVersion, "x,y\n1,3\n");
+    await store.removeSource(boardId, "input.csv");
+    assert.deepEqual(await store.addSources(boardId, [newVersion]), ["input 2.csv"]);
+    // The inferred finding of the same card is not listed: a run may let it leave the note.
+    assert.deepEqual((await store.readBoard(boardId, null)).statedFindingsWithSourceChangedCards, ["Strain C grows slowest of all three. (cards: slow-strain)"]);
+
+    // A run keeps the stated finding word for word, and its rewrite is accepted.
+    const rewrite = `## Established\n${stated}\n## Negative results\n\n## Dead ends\n`;
+    agentProgram.cards = [];
+    agentProgram.findings = rewrite;
+    await runToEnd();
+    assert.equal((await store.readBoard(boardId, null)).rejectedRewrites?.findings, undefined);
+    assert.equal(await readBoardFile("findings.md"), rewrite);
+    assert.deepEqual((await store.readBoard(boardId, null)).statedFindingsWithSourceChangedCards, ["Strain C grows slowest of all three. (cards: slow-strain)"]);
+
+    assert.deepEqual(await store.addSources(boardId, [path.join(path.dirname(dataFolder), "input.csv")]), ["input.csv"]);
+    assert.equal((await store.readBoard(boardId, null)).statedFindingsWithSourceChangedCards, undefined);
   } finally {
     await cleanUp();
   }
@@ -1599,7 +1755,12 @@ test("a board run that finds the findings note full is told to rebuild it from t
     await runToEnd();
     assert.ok(
       agentProgram.instructions.at(-1)!.includes(
-        `The note is full: when this run adds a finding, do not drop one from its current text. ${FINDINGS_REBUILD_START} go through the cards on the board in this order, writing the findings they establish, until the note is full: the pinned cards ("fast-strain"), then the cards with a thumbs up ("slow-strain"), then`,
+        `The note is full: to add a finding, rebuild it as follows. ${FINDINGS_REBUILD_START} first keep, word for word in their sections, every [stated] line and every finding that names a pinned card; then go through the cards on the board in this order, writing the findings they establish, until the note is full: the pinned cards ("fast-strain"), then the cards with a thumbs up ("slow-strain"), then`,
+      ),
+    );
+    assert.ok(
+      agentProgram.instructions.at(-1)!.includes(
+        `When the lines you keep fill the note, add none. Read the current note only for the lines you keep and to put [disputed] after the dash of each finding that rests on the cards of a [disputed] finding. The other findings of the current note that do not fit leave it: the app keeps each finding that leaves the note, and the earlier wording of each finding you reword, in findings-archive.md.`,
       ),
     );
     assert.equal(

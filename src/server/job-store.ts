@@ -37,6 +37,17 @@ import {
 } from "../shared/api.ts";
 
 export const JOBS_STATE_FILE = "jobs-state.json";
+
+/** A run of a spec that ended by itself with no card; its summary is in the analyses index. */
+export interface SpecRunWithoutCards {
+  specId: string;
+  runId: string;
+}
+/**
+ * App-private: the ids of the runs of specs that ended by themselves with no card and whose summary a board run
+ * recorded in the findings note, as a JSON list; a board without it counts the runs ended before it as recorded.
+ */
+const RECORDED_SUMMARIES_FILE = "recorded-spec-run-summaries.json";
 /** Largest spec file the app reads or writes. */
 export const MAX_SPEC_BYTES = 256 * 1024;
 const MAX_JOBS_STATE_BYTES = 2 * 1024 * 1024;
@@ -445,6 +456,51 @@ export class JobStore {
       await this.writeMirrors(boardFolder, [manifest]);
       if (recordFailure !== undefined) throw recordFailure;
     });
+  }
+
+  /**
+   * The runs of specs that ended by themselves with no card and whose summary no board run recorded in the findings
+   * note yet, oldest first, from the private records of the runs. On a board that recorded none yet, the runs that
+   * ended before count as recorded.
+   */
+  async readUnrecordedSummaries(boardFolder: string): Promise<SpecRunWithoutCards[]> {
+    if (this.boards.appDataFolder === undefined) return [];
+    return this.recordInOrder(async () => {
+      const runs = (await this.readRunRecords(boardFolder))
+        .filter((record) => record.outcome === "done" && record.cardIds.length === 0)
+        .reverse()
+        .map(({ specId, runId }) => ({ specId, runId }));
+      const recorded = await this.readRecordedSummaries(boardFolder);
+      if (recorded === undefined) {
+        await this.writeRecordedSummaries(boardFolder, runs.map(({ runId }) => runId));
+        return [];
+      }
+      return runs.filter(({ runId }) => !recorded.has(runId));
+    });
+  }
+
+  /** Records that a board run recorded the summaries of these runs of specs in the findings note. */
+  async recordSummaries(boardFolder: string, runs: readonly SpecRunWithoutCards[]): Promise<void> {
+    if (runs.length === 0 || this.boards.appDataFolder === undefined) return;
+    await this.recordInOrder(async () => {
+      const recorded = (await this.readRecordedSummaries(boardFolder)) ?? new Set();
+      await this.writeRecordedSummaries(boardFolder, [...recorded, ...runs.map(({ runId }) => runId)]);
+    });
+  }
+
+  private async readRecordedSummaries(boardFolder: string): Promise<Set<string> | undefined> {
+    const text = await readAppStateText(boardFolder, RECORDED_SUMMARIES_FILE, MAX_JOBS_STATE_BYTES, this.appDataFolder);
+    if (text === undefined) return undefined;
+    const runIds = parseJsonList(text);
+    if (runIds === undefined) {
+      console.warn(`The ${RECORDED_SUMMARIES_FILE} of "${boardFolder}" is not a JSON list; the runs ended before count as recorded.`);
+      return undefined;
+    }
+    return new Set(runIds.filter((runId): runId is string => typeof runId === "string"));
+  }
+
+  private async writeRecordedSummaries(boardFolder: string, runIds: readonly string[]): Promise<void> {
+    await writeAppStatePrivateOnly(boardFolder, RECORDED_SUMMARIES_FILE, JSON.stringify([...new Set(runIds)], null, 2) + "\n", this.appDataFolder);
   }
 
   /**
@@ -919,6 +975,17 @@ function parseSpecRunManifest(raw: unknown): SpecRunManifest | undefined {
     isTextList(manifest.cardIds) &&
     (manifest.filesLeftOut === undefined || (Number.isInteger(manifest.filesLeftOut) && (manifest.filesLeftOut as number) > 0));
   return isValid ? (manifest as unknown as SpecRunManifest) : undefined;
+}
+
+/** The text as a JSON list; undefined when it is not one. */
+export function parseJsonList(text: string): unknown[] | undefined {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return Array.isArray(parsed) ? parsed : undefined;
+  } catch (error) {
+    if (error instanceof SyntaxError) return undefined;
+    throw error;
+  }
 }
 
 function parseJsonObject(text: string | undefined): Record<string, any> | undefined {

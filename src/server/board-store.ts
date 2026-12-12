@@ -45,13 +45,13 @@ import {
 } from "../shared/card-record.ts";
 import {
   FINDINGS_ARCHIVE_FILE,
-  findDroppedFindings,
   formatMemoryLine,
   markUserEdit,
-  MAX_OPEN_STATED_LINE_PROPOSALS,
+  matchFindings,
   MEMORY_FILE_KINDS,
   MEMORY_FILE_NAMES,
   parseMemoryFile,
+  type ClosedOpenQuestion,
   type MemoryFileKind,
   type MemoryLine,
   type StatedLineProposal,
@@ -66,7 +66,7 @@ import {
   type ConfinedDirectoryEntry,
   type ConfinedReadResult,
 } from "./confined-fs.ts";
-import type { MemoryCheckCards, StatedLineProposalChange, UserStatements } from "./memory-check.ts";
+import { applyStatedLineProposalWithinCaps, MemoryRewriteRejected, type MemoryCheckCards, type StatedLineProposalChange, type UserStatements } from "./memory-check.ts";
 import { buildSandboxedCommand, SandboxUnavailableError } from "./python-environment.ts";
 import {
   makeStartUpQuestionCards,
@@ -941,32 +941,46 @@ async function pruneStatedLineProposalsInQueue(boardFolder: string, profileText:
 
 /**
  * Adds a run's proposals to change stated lines of the accepted interest profile to those that wait for the user,
- * after dropping the open proposals that a change of the profile made stale. A proposal is left out when its line is
- * no longer stated, when a proposal about the same line waits, when the user kept the line against the same proposal
- * with the same reason, or when MAX_OPEN_STATED_LINE_PROPOSALS wait already.
+ * after dropping the open proposals that a change of the profile made stale. The run learned from the lines of the log
+ * after the first `afterLine`, up to line `upToLine`. A proposal is left out when its line is no longer stated, and
+ * when a proposal about the same line waits, or the user kept the line against the same change, unless the user made a
+ * statement after the lines that proposal came from: a later statement is a decision of its own.
  */
-export async function recordStatedLineProposals(boardFolder: string, changes: readonly StatedLineProposalChange[], appDataFolder?: string): Promise<void> {
+export async function recordStatedLineProposals(
+  boardFolder: string,
+  changes: readonly StatedLineProposalChange[],
+  { afterLine, upToLine }: { afterLine: number; upToLine: number },
+  appDataFolder?: string,
+): Promise<void> {
   await queueBoardWork(boardFolder, appDataFolder, "interest-profile", async () => {
     const profileText = await readAcceptedMemoryFileInQueue(boardFolder, "interest-profile", appDataFolder);
     const { open, kept } = await pruneStatedLineProposalsInQueue(boardFolder, profileText, appDataFolder);
     const statedTexts = readStatedTexts(profileText);
-    const isSame = (proposal: StatedLineProposal, change: StatedLineProposalChange) =>
-      proposal.statedLine === change.statedLine && proposal.newText === change.newText && proposal.reason === change.reason;
+    const isSameChange = (proposal: StatedLineProposal, change: StatedLineProposalChange) =>
+      proposal.statedLine === change.statedLine && proposal.newText === change.newText && JSON.stringify(proposal.waitingLine) === JSON.stringify(change.waitingLine);
+    // A proposal received before the app kept the lines it came from counts as coming from before every line.
+    const hasLaterStatement = async (proposal: StatedLineProposal) =>
+      (await readUserStatements(boardFolder, Math.max(afterLine, proposal.learnedUpToLine ?? 0), upToLine, appDataFolder)).statements > 0;
     const added: StatedLineProposal[] = [];
     for (const change of changes) {
-      const waiting = [...open, ...added];
+      const sameLine = [...open, ...added].filter((proposal) => proposal.statedLine === change.statedLine);
+      const sameChange = kept.filter((proposal) => isSameChange(proposal, change));
       if (!statedTexts.has(change.statedLine)) {
         console.warn(`Board folder "${boardFolder}": "${change.statedLine}" is no longer a stated line; the run's proposal about it was left out.`);
-      } else if (waiting.length >= MAX_OPEN_STATED_LINE_PROPOSALS) {
-        console.warn(`Board folder "${boardFolder}": ${MAX_OPEN_STATED_LINE_PROPOSALS} proposals to change a stated line wait already; the run's proposal about "${change.statedLine}" was left out.`);
-      } else if (waiting.some((proposal) => proposal.statedLine === change.statedLine)) {
-        console.warn(`Board folder "${boardFolder}": a proposal about "${change.statedLine}" waits already; the run's proposal was left out.`);
-      } else if (!kept.some((proposal) => isSame(proposal, change))) {
-        added.push({ id: randomUUID(), ...change, time: new Date().toISOString() });
+      } else if (!(await everyAsync(sameLine, hasLaterStatement))) {
+        console.warn(`Board folder "${boardFolder}": a proposal about "${change.statedLine}" waits already, and the user made no statement since; the run's proposal was left out.`);
+      } else if (await everyAsync(sameChange, hasLaterStatement)) {
+        added.push({ id: randomUUID(), ...change, time: new Date().toISOString(), learnedUpToLine: upToLine });
       }
     }
     if (added.length > 0) await writeStatedLineProposalRecords(boardFolder, { open: [...open, ...added], kept }, appDataFolder);
   });
+}
+
+/** Whether `predicate` holds for every item, asked one at a time. */
+async function everyAsync<T>(items: readonly T[], predicate: (item: T) => Promise<boolean>): Promise<boolean> {
+  for (const item of items) if (!(await predicate(item))) return false;
+  return true;
 }
 
 /** Versions kept of each file of the board's memory; the oldest are dropped first. */
@@ -1009,6 +1023,7 @@ interface PendingFindingsCommit {
   cause: MemoryVersionCause;
   versionNumber: number;
   date: string;
+  /** The entries the findings archive gains: the dropped findings and the earlier wording of the reworded ones. */
   droppedEntries: string[];
   /** See `MemoryVersion`; absent in a journal written before the app counted them. */
   droppedWithSourceChangedCards?: number;
@@ -1086,10 +1101,11 @@ async function recordMemoryVersionInQueue(
   text: string,
   cause: MemoryVersionCause,
   appDataFolder: string | undefined,
+  details: MemoryVersionDetails = {},
 ): Promise<void> {
   const versions = await readMemoryVersionsInQueue(boardFolder, kind, appDataFolder);
   if (versions.length === 0) versions.push(makeMemoryVersion(1, previousText, { by: "history-start" }));
-  versions.push(makeMemoryVersion(versions.at(-1)!.number + 1, text, cause));
+  versions.push(makeMemoryVersion(versions.at(-1)!.number + 1, text, cause, details));
   await writeMemoryVersions(boardFolder, kind, versions, appDataFolder);
   if (await isChangeReverted(boardFolder, kind, appDataFolder)) await writeRevertedChangeText(boardFolder, kind, "null\n", appDataFolder);
 }
@@ -1106,11 +1122,12 @@ export async function commitAcceptedMemoryVersion(
   newText: string,
   cause: MemoryVersionCause,
   cards: MemoryCheckCards,
+  closedOpenQuestions: readonly ClosedOpenQuestion[],
   appDataFolder?: string,
 ): Promise<void> {
   return queueBoardWork(boardFolder, appDataFolder, kind, async () => {
     if (kind === "findings") await commitFindingsVersionInQueue(boardFolder, previousText, newText, cause, cards, appDataFolder);
-    else await recordMemoryVersionInQueue(boardFolder, kind, previousText, newText, cause, appDataFolder);
+    else await recordMemoryVersionInQueue(boardFolder, kind, previousText, newText, cause, appDataFolder, closedOpenQuestions.length === 0 ? {} : { closedOpenQuestions: [...closedOpenQuestions] });
   });
 }
 
@@ -1124,18 +1141,24 @@ async function commitFindingsVersionInQueue(
 ): Promise<void> {
   const versions = await readMemoryVersionsInQueue(boardFolder, "findings", appDataFolder);
   const nextNumber = versions.length === 0 ? 2 : versions.at(-1)!.number + 1;
-  const dropped = findDroppedFindings(parseMemoryFile("findings", previousText).lines, parseMemoryFile("findings", newText).lines, new Set(knownCards.keys()));
+  const matches = matchFindings(parseMemoryFile("findings", previousText).lines, parseMemoryFile("findings", newText).lines, new Set(knownCards.keys()));
   const listSourceChangedCards = (line: MemoryLine) => line.cardIds.filter((cardId) => sourceChangedCardIds.has(cardId));
+  // A dropped finding, and the earlier wording of a reworded one, since shared words only suggest that the new line holds it.
   const droppedEntries = [
     ...new Set(
-      dropped.map((line) => {
-        const sourceChangedCards = listSourceChangedCards(line);
-        const entry = `${line.section ?? "Outside the sections"}: ${formatMemoryLine(line)}`;
-        return sourceChangedCards.length === 0 ? entry : `${entry} ${describeSourceChangedCards(sourceChangedCards)}`;
-      }),
+      matches
+        .filter(({ previousLine, matchedLine }) => matchedLine?.text !== previousLine.text)
+        .map(({ previousLine, matchedLine }) => {
+          const sourceChangedCards = listSourceChangedCards(previousLine);
+          return [
+            `${previousLine.section ?? "Outside the sections"}: ${formatMemoryLine(previousLine)}`,
+            ...(matchedLine === undefined ? [] : [`It was reworded as ${JSON.stringify(formatMemoryLine(matchedLine))}.`]),
+            ...(sourceChangedCards.length === 0 ? [] : [describeSourceChangedCards(sourceChangedCards)]),
+          ].join(" ");
+        }),
     ),
   ];
-  const droppedWithSourceChangedCards = dropped.filter((line) => listSourceChangedCards(line).length > 0).length;
+  const droppedWithSourceChangedCards = matches.filter(({ previousLine, matchedLine }) => matchedLine === undefined && listSourceChangedCards(previousLine).length > 0).length;
   const pending: PendingFindingsCommit = {
     previousText,
     newText,
@@ -1194,7 +1217,8 @@ async function applyPendingFindingsCommit(
   const alreadyRecorded = versions.some((version) => version.number === pending.versionNumber);
   if (!alreadyRecorded) {
     if (versions.length === 0) versions.push(makeMemoryVersion(1, pending.previousText, { by: "history-start" }));
-    versions.push(makeMemoryVersion(pending.versionNumber, pending.newText, pending.cause, pending.droppedWithSourceChangedCards));
+    const { droppedWithSourceChangedCards } = pending;
+    versions.push(makeMemoryVersion(pending.versionNumber, pending.newText, pending.cause, droppedWithSourceChangedCards === undefined ? {} : { droppedWithSourceChangedCards }));
     await writeMemoryVersions(boardFolder, "findings", versions, appDataFolder);
   }
   if (await isChangeReverted(boardFolder, "findings", appDataFolder)) {
@@ -1237,8 +1261,11 @@ async function restoreAcceptedMemoryFileInQueue(
   return true;
 }
 
-function makeMemoryVersion(number: number, text: string, cause: MemoryVersionCause, droppedWithSourceChangedCards?: number): MemoryVersion {
-  return { number, time: new Date().toISOString(), cause, text, ...(droppedWithSourceChangedCards === undefined ? {} : { droppedWithSourceChangedCards }) };
+/** What a version records besides its text and cause; see `MemoryVersion`. */
+type MemoryVersionDetails = Pick<MemoryVersion, "droppedWithSourceChangedCards" | "closedOpenQuestions">;
+
+function makeMemoryVersion(number: number, text: string, cause: MemoryVersionCause, details: MemoryVersionDetails = {}): MemoryVersion {
+  return { number, time: new Date().toISOString(), cause, text, ...details };
 }
 
 /** Why a finding that names these cards left the findings note, for its entry in the findings archive. */
@@ -1257,7 +1284,7 @@ async function writeMemoryVersions(boardFolder: string, kind: MemoryFileKind, ve
   else await writeAppStatePrivateOnly(boardFolder, memoryVersionsFileName(kind), text, appDataFolder);
 }
 
-const FINDINGS_ARCHIVE_HEADING = "# Findings archive\n\nFindings that runs dropped from the findings note, oldest first, with the date they were dropped.\n\n";
+const FINDINGS_ARCHIVE_HEADING = "# Findings archive\n\nFindings that runs dropped from the findings note, and the earlier wording of findings that runs reworded, oldest first, with the date.\n\n";
 
 /**
  * Adds to the findings archive each of `candidateEntries` that it does not hold yet; run in the board's "findings" queue.
@@ -1934,7 +1961,7 @@ export class BoardStore {
         .filter((targeted) => targeted.kind === "remake-card" && targeted.targetCardId !== undefined)
         .map((targeted) => targeted.targetCardId!),
     );
-    const { cards, titles, hasStaleSuggestionSources, promptHistory, hiddenPinnedCards } = await readShownCards(
+    const { cards, titles, hasStaleSuggestionSources, promptHistory, hiddenPinnedCards, sourceChangedCardIds } = await readShownCards(
       boardFolder,
       activeTargetedRemakeCardIds,
       this.appDataFolder,
@@ -1943,6 +1970,10 @@ export class BoardStore {
       await this.pruneMissingSuggestionSources(boardFolder);
     }
     const activeProcesses = [...buildActiveProcesses(run, targetedRuns, cards, titles), ...exportProcesses];
+    // A run keeps a stated finding word for word, so only the user can let one go whose cards all lost their source.
+    const statedFindingsWithSourceChangedCards = parseMemoryFile("findings", findings)
+      .lines.filter((line) => line.isStated && line.cardIds.length > 0 && line.cardIds.every((cardId) => sourceChangedCardIds.has(cardId)))
+      .map((line) => line.text);
     return {
       id: boardId,
       name: board.name,
@@ -1961,6 +1992,7 @@ export class BoardStore {
       nothingQualifiedMessage,
       cards,
       ...(hiddenPinnedCards.length === 0 ? {} : { hiddenPinnedCards }),
+      ...(statedFindingsWithSourceChangedCards.length === 0 ? {} : { statedFindingsWithSourceChangedCards }),
       ...(promptHistory.length === 0 ? {} : { promptHistory }),
     };
   }
@@ -2531,6 +2563,8 @@ export class BoardStore {
           const version = (await readMemoryVersionsInQueue(boardFolder, kind, this.appDataFolder)).find((candidate) => candidate.number === edit.goBackTo);
           if (version === undefined) throw new InvalidBoardRequest(`The ${MEMORY_FILE_NAMES[kind]} has no version ${edit.goBackTo}.`);
           text = version.text;
+        } else if ("acceptProposal" in edit) {
+          text = await this.applyStatedLineProposalInQueue(boardId, boardFolder, kind, previousText, edit);
         } else {
           text = markUserEdit(kind, previousText, edit.text);
         }
@@ -2550,7 +2584,32 @@ export class BoardStore {
     });
   }
 
-  /** Keep in the board memory drawer: the user keeps the stated line, and a run does not make the same proposal with the same reason again. */
+  /**
+   * Accept in the board memory drawer: the interest profile `previousText` with the open proposal applied, when the
+   * profile is still in the version the user saw and the change keeps its caps.
+   */
+  private async applyStatedLineProposalInQueue(
+    boardId: string,
+    boardFolder: string,
+    kind: MemoryFileKind,
+    previousText: string,
+    { acceptProposal, version }: Extract<MemoryFileRequest, { acceptProposal: string }>,
+  ): Promise<string> {
+    if (kind !== "interest-profile") throw new InvalidBoardRequest(`A proposal changes a stated line of the interest profile, not the ${MEMORY_FILE_NAMES[kind]}.`);
+    const proposal = (await readStatedLineProposalRecords(boardFolder, this.appDataFolder)).open.find((candidate) => candidate.id === acceptProposal);
+    if (proposal === undefined) throw new BoardNotFound(`No proposal "${acceptProposal}" to change a stated line waits on board "${boardId}".`);
+    if (((await readMemoryVersionsInQueue(boardFolder, kind, this.appDataFolder)).at(-1)?.number ?? 0) !== version) {
+      throw new InvalidBoardRequest("The interest profile changed after the proposal was shown; look at it again before you accept.");
+    }
+    try {
+      return applyStatedLineProposalWithinCaps(previousText, proposal);
+    } catch (error) {
+      if (!(error instanceof MemoryRewriteRejected)) throw error;
+      throw new InvalidBoardRequest(`Accepting the proposal would leave ${error.message} Edit the interest profile instead.`);
+    }
+  }
+
+  /** Keep in the board memory drawer: the user keeps the stated line, and a run does not propose the same change again unless the user makes a later statement. */
   async keepStatedLineProposal(boardId: string, proposalId: string): Promise<void> {
     const boardFolder = await this.boardFolder(boardId);
     await queueBoardWork(boardFolder, this.appDataFolder, "interest-profile", async () => {
@@ -3328,11 +3387,12 @@ async function readShownCards(
   hasStaleSuggestionSources: boolean;
   promptHistory: PromptHistoryItem[];
   hiddenPinnedCards: HiddenPinnedCard[];
+  sourceChangedCardIds: ReadonlySet<string>;
 }> {
   if (appDataFolder !== undefined) {
     await ensureAppBoardStateInitialized(boardFolder, appDataFolder);
   }
-  const { context, hasVerifiedSourcesDir, removedCardIds, shownCards, notShownCards } = await checkBoardCards(boardFolder, appDataFolder);
+  const { context, hasVerifiedSourcesDir, removedCardIds, shownCards, notShownCards, sourceChangedCardIds } = await checkBoardCards(boardFolder, appDataFolder);
   const cardIds = context.cardIds;
   const order = (await readCardOrder(boardFolder, appDataFolder)) ?? [];
   const cardsBeforeLastRun = await readCardIdList(boardFolder, CARDS_BEFORE_LAST_RUN_FILE);
@@ -3408,7 +3468,7 @@ async function readShownCards(
       ...(notChosenCardIds.has(cardId) ? { moreResults: { sources: listResultSources(card.record, shownCards) } } : {}),
     });
   }
-  return { cards, titles, hasStaleSuggestionSources, promptHistory, hiddenPinnedCards };
+  return { cards, titles, hasStaleSuggestionSources, promptHistory, hiddenPinnedCards, sourceChangedCardIds };
 }
 
 /** The file names of the sources a result card was made from: its own, or for an insight card, those of the cards it rests on. */

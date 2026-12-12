@@ -1552,10 +1552,11 @@ function parseWriteSpecRequest(body: unknown): WriteSpecRequest {
 }
 
 function parseMemoryFileRequest(body: unknown): MemoryFileRequest {
-  const { text, goBackTo } = (body ?? {}) as { text?: unknown; goBackTo?: unknown };
+  const { text, goBackTo, acceptProposal, version } = (body ?? {}) as { text?: unknown; goBackTo?: unknown; acceptProposal?: unknown; version?: unknown };
   if (typeof text === "string") return { text };
   if (Number.isInteger(goBackTo)) return { goBackTo: goBackTo as number };
-  throw new RequestError(400, "The edit needs text or the number of a version to go back to.");
+  if (typeof acceptProposal === "string" && Number.isInteger(version)) return { acceptProposal, version: version as number };
+  throw new RequestError(400, "The edit needs text, the number of a version to go back to, or a proposal to accept with the number of the version it applies to.");
 }
 
 function errorStatus(error: unknown): number {

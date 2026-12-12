@@ -210,3 +210,113 @@ with sync_playwright() as p:
 `;
   await execFileAsync("python3", ["-c", pythonUiCheck, server.launchUrl], { timeout: 25_000 });
 });
+
+test("the findings tab lists the findings the user wrote that rest only on cards made from a removed or replaced source", async (t) => {
+  const started = await startBoard(t, "Stated Findings Board", [makeGrowthCard("growth", "Growth of strain A")]);
+  if (started === undefined) return;
+  const { server, boardPath, request } = started;
+  // The board as the server reports it once the source of the card "growth" is replaced by another version.
+  const report = { ...(await request(boardPath)), statedFindingsWithSourceChangedCards: ["Strain A grows fastest. (cards: growth)"] };
+
+  const pythonUiCheck = `
+import json, sys
+from playwright.sync_api import sync_playwright
+
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True)
+    page = browser.new_page(viewport={"width": 1440, "height": 900})
+    errors = []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    page.route("**/events", lambda route: route.fulfill(status=200, headers={"Content-Type": "text/event-stream"}, body="retry: 600000\\ndata: " + sys.argv[2] + "\\n\\n"))
+    page.goto(sys.argv[1], wait_until="networkidle")
+    page.get_by_role("button", name="Stated Findings Board", exact=True).click()
+    page.locator("button.profile-button").click()
+    notice = page.get_by_text("A finding you wrote rests only on cards made from a source that was removed or replaced")
+    assert notice.count() == 0
+    page.get_by_role("tab", name="Findings").click()
+    notice.wait_for()
+    assert notice.inner_text().endswith('edit or remove it if it no longer holds: "Strain A grows fastest. (cards: growth)".'), notice.inner_text()
+    assert errors == [], errors
+    browser.close()
+`;
+  await execFileAsync("python3", ["-c", pythonUiCheck, server.launchUrl, JSON.stringify(report)], { timeout: 25_000 });
+});
+
+test("the interest profile tab lists the open questions that the last run closed, each with the finding that answers it or why it left", async (t) => {
+  const started = await startBoard(t, "Closed Questions Board", [makeGrowthCard("growth", "Growth of strain A")]);
+  if (started === undefined) return;
+  const { server } = started;
+
+  const pythonUiCheck = `
+import sys
+from playwright.sync_api import sync_playwright
+
+def close_questions(route):
+    # The last version of the interest profile closed one open question with a finding and one the user put out of scope.
+    report = route.fetch().json()
+    report["versions"][-1]["closedOpenQuestions"] = [
+        {"question": "Does strain C grow slowest?", "finding": "Strain C grows slowest. (cards: growth)"},
+        {"question": "Is the medium the cause?", "outOfScope": "The user set the medium aside."},
+    ]
+    route.fulfill(json=report)
+
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True)
+    page = browser.new_page(viewport={"width": 1440, "height": 900})
+    errors = []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    page.route("**/interest-profile/versions", close_questions)
+    page.goto(sys.argv[1], wait_until="networkidle")
+    page.get_by_role("button", name="Closed Questions Board", exact=True).click()
+    page.locator("button.profile-button").click()
+    closed = page.get_by_role("region", name="Open questions closed by the last run")
+    closed.wait_for()
+    items = closed.locator("li")
+    assert items.count() == 2
+    assert items.nth(0).inner_text().split("\\n") == ["Does strain C grow slowest?", "Answered by the finding: Strain C grows slowest. (cards: growth)"], items.nth(0).inner_text()
+    assert items.nth(1).inner_text().split("\\n") == ["Is the medium the cause?", "Put out of scope: The user set the medium aside."], items.nth(1).inner_text()
+    page.get_by_role("tab", name="Findings").click()
+    closed.wait_for(state="detached")
+    assert errors == [], errors
+    browser.close()
+`;
+  await execFileAsync("python3", ["-c", pythonUiCheck, server.launchUrl], { timeout: 25_000 });
+});
+
+test("the drawer shows the first three proposals that wait and says how many more wait behind them", async (t) => {
+  const started = await startBoard(t, "Many Proposals Board", [makeGrowthCard("growth", "Growth of strain A")]);
+  if (started === undefined) return;
+  const { server, boardPath, request, waitForBoard } = started;
+  const lines = ["growth on glucose", "growth at 30 C", "growth in rich medium", "growth in the dark"];
+  await request(`${boardPath}/interest-profile`, { method: "PUT", body: JSON.stringify({ text: `## Open questions\n${lines.map((line) => `- ${line}\n`).join("")}` }) });
+  for (const line of lines) {
+    await request(`${boardPath}/prompts`, { method: "POST", body: JSON.stringify({ text: `${line} and more instead of "${line}"` }) });
+  }
+  await waitForBoard((current) => current.statedLineProposals?.length === 4);
+
+  const pythonUiCheck = `
+import sys
+from playwright.sync_api import sync_playwright
+
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True)
+    page = browser.new_page(viewport={"width": 1440, "height": 900})
+    errors = []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    page.goto(sys.argv[1], wait_until="networkidle")
+    page.get_by_role("button", name="Many Proposals Board", exact=True).click()
+    assert page.locator(".profile-button-count").inner_text() == "4"
+    page.locator("button.profile-button").click()
+    proposals = page.locator(".stated-line-proposal")
+    proposals.first.wait_for()
+    assert proposals.count() == 3
+    more = page.get_by_text("1 more proposal waits; each shows when you accept or keep one of these.")
+    more.wait_for()
+    proposals.first.get_by_role("button", name="Keep").click()
+    more.wait_for(state="detached")
+    assert proposals.count() == 3
+    assert errors == [], errors
+    browser.close()
+`;
+  await execFileAsync("python3", ["-c", pythonUiCheck, server.launchUrl], { timeout: 25_000 });
+});

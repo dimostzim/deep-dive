@@ -1,7 +1,7 @@
 // What the server and the window send each other.
 
 import type { AgentModel, ModelChoice } from "../agent-programs/agent-program.ts";
-import type { MemoryFileKind, StatedLineProposal } from "./board-memory.ts";
+import type { ClosedOpenQuestion, MemoryFileKind, StatedLineProposal } from "./board-memory.ts";
 import type { QuestionOption } from "./card-record.ts";
 
 export type Theme = "dark" | "light";
@@ -412,7 +412,12 @@ export interface AnsweredQuestion {
 }
 
 /** The user's edit of the interest profile or the findings note: new text, or going back to the version with this number. */
-export type MemoryFileRequest = { text: string } | { goBackTo: number };
+/**
+ * The user's change of a file of the board's memory: an edit of its text, going back to a version, or accepting a run's
+ * proposal to change a stated line of the interest profile as it is in `version`, the number of its last version (0
+ * before the first).
+ */
+export type MemoryFileRequest = { text: string } | { goBackTo: number } | { acceptProposal: string; version: number };
 
 /** What made a version of the interest profile or the findings note. */
 export type MemoryVersionCause =
@@ -440,6 +445,8 @@ export interface MemoryVersion {
    * because a source it was made from was removed or replaced by another version; absent when there were none.
    */
   droppedWithSourceChangedCards?: number;
+  /** The inferred open questions that this version of the interest profile, written by a run, took out; absent when there were none. */
+  closedOpenQuestions?: ClosedOpenQuestion[];
 }
 
 /** The versions kept of a file of the board's memory, oldest first; the last one is the file's text. */
@@ -536,6 +543,12 @@ export interface BoardReport {
   cards: CardView[];
   /** The pinned cards that are not shown, with why, such as a direction card whose results are gone; omitted when there are none. */
   hiddenPinnedCards?: HiddenPinnedCard[];
+  /**
+   * The stated findings of the findings note whose cards are all not shown because a source they were made from was
+   * removed or replaced by another version: runs keep them word for word, so only the user can change them; omitted
+   * when there are none.
+   */
+  statedFindingsWithSourceChangedCards?: string[];
   /** Asked questions on this board, newest first (capped at 100), omitted when empty. */
   promptHistory?: PromptHistoryItem[];
   /** The start-up questions, most important first, while they are shown; omitted when none are. */

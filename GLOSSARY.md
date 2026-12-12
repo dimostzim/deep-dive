@@ -25,7 +25,7 @@ A short statement of what one board has established, each finding naming the car
 _Avoid_: Summary, results, memory
 
 **Findings archive**:
-The findings that runs dropped from the findings note of one board, each with the date it was dropped, kept by the tool and only added to.
+The findings that runs dropped from the findings note of one board, and the earlier wording of findings that runs reworded, each with the date, kept by the tool and only added to.
 _Avoid_: History, old findings, trash
 
 **Finding**:

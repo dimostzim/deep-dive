@@ -1177,12 +1177,13 @@ async function rewriteInterestProfile(
   const goal: MemoryLine[] = lines.some((line) => line.section === "Goal")
     ? []
     : [{ ...makeStatedLine("Goal", "Find what the sources show about the questions below."), isStated: false }];
-  // A full profile drops its inferred open questions and lines out of scope first; a new stated line that still has no
-  // room waits in a proposal to retire the oldest stated line of its section.
+  // A full profile drops its inferred lines out of scope first, never an inferred open question, which leaves only with a
+  // record of what became of it; a new stated line that still has no room waits in a proposal to retire the oldest
+  // stated line of its section.
   const isInCappedGroup = (line: MemoryLine) => line.section !== "How to show results";
   const countInCappedGroup = () => [...goal, ...lines, ...newLines].filter(isInCappedGroup).length;
   while (newLines.length > 0 && countInCappedGroup() > MAX_INTEREST_PROFILE_LINES) {
-    const inferredLine = lines.find((line) => !line.isStated && isInCappedGroup(line) && line.section !== "Goal");
+    const inferredLine = lines.find((line) => !line.isStated && isInCappedGroup(line) && line.section !== "Goal" && line.section !== "Open questions");
     if (inferredLine !== undefined) {
       lines = lines.filter((line) => line !== inferredLine);
       continue;

@@ -21,7 +21,7 @@ export const FINDINGS_SECTIONS_WITH_CARDS: readonly string[] = ["Established", "
 
 /** Marks a line that holds what the user said; a line without it was written by a run. */
 export const STATED_MARK = "[stated]";
-/** Marks a finding that the user called wrong. */
+/** Marks a finding that the user called wrong, or a finding behind a pinned card that a later result contradicts. */
 export const DISPUTED_MARK = "[disputed]";
 
 /** Lines of Goal. */
@@ -36,8 +36,8 @@ export const MAX_FINDINGS_LINES = 30;
 export const MAX_STATED_LINES_ADDED_PER_STATEMENT = 3;
 /** Characters of one line, not counting its marks and the card ids at its end. */
 export const MAX_MEMORY_LINE_CHARACTERS = 200;
-/** Proposals to change a stated line that wait for the user on one board. */
-export const MAX_OPEN_STATED_LINE_PROPOSALS = 3;
+/** Proposals to change a stated line that the board memory drawer shows at once; the others wait behind them. */
+export const MAX_SHOWN_STATED_LINE_PROPOSALS = 3;
 
 /** One line of either file below a heading or loose, such as "- [stated] Does p16 rise before p21?". */
 export interface MemoryLine {
@@ -72,7 +72,24 @@ export interface StatedLineProposal {
   waitingLine?: { section: string; text: string };
   /** When the app received it, as an ISO date. */
   time: string;
+  /** The last line of the log of interactions that the run learned from; absent in a proposal received before the app kept it. */
+  learnedUpToLine?: number;
 }
+
+/**
+ * The file next to a run's rewrite of the interest profile that says what became of each inferred open question the
+ * rewrite takes out: a JSON list of ClosedOpenQuestion.
+ */
+export const CLOSED_OPEN_QUESTIONS_FILE = "closed-open-questions.json";
+
+/** An inferred open question that a run's rewrite took out of the interest profile, with what became of it. */
+export type ClosedOpenQuestion =
+  /** `finding` is the text of the line of the findings note that answers it. */
+  | { question: string; finding: string }
+  /** `outOfScope` is what the user said that put it out of scope. */
+  | { question: string; outOfScope: string }
+  /** `rewordedAs` is the text of the open question that replaces it. */
+  | { question: string; rewordedAs: string };
 
 /** A stated line that left the interest profile, from its version history. */
 export interface EarlierDecision {
@@ -214,7 +231,9 @@ export interface FindingMatch {
 }
 
 /**
- * Matches each line of the previous version of the findings note to the line of the new version that holds it.
+ * Matches each line of the previous version of the findings note to the line of the new version that holds it. A
+ * match on shared words only suggests that a reworded line holds the finding: the app keeps the earlier wording in the
+ * findings archive, and a finding behind a pinned card may not be reworded.
  * Exact text matches are paired one-to-one first so unchanged lines consume themselves and cannot mask a dropped
  * sibling citing the same card. Remaining lines match unconsumed new lines one-to-one, and only when the words agree
  * (SAME_FINDING_WORD_SHARE), so a line that names the same card but says something else holds no finding; a single new line holds

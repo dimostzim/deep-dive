@@ -3666,7 +3666,7 @@ describe("server with two agent programs to choose from", () => {
         .replace(/^(Lines \d|Every line of the log).*$/m, "")
         .replaceAll(/run-logs\/[^ ]+\.jsonl/g, "")
         .replaceAll(/j-[0-9a-f]{6}-/g, "")
-        .replaceAll(/\/run-[^/]+\/(interest-profile\.md|findings\.md|stated-line-proposals\.json)/g, "/$1");
+        .replaceAll(/\/run-[^/]+\/(interest-profile\.md|findings\.md|stated-line-proposals\.json|closed-open-questions\.json)/g, "/$1");
     assert.equal(withoutRunDetails(secondRequest.instruction.replaceAll(SECOND, FIRST)), withoutRunDetails(firstRequest.instruction));
   });
 
@@ -6255,6 +6255,53 @@ describe("analysis specs in the Jobs queue", () => {
     assert.equal(boardInstructions.length, 2);
   });
 
+  test("what a run of a spec without a card found waits for a board run that records it, also across a restart; a run with neither card nor summary failed; a deleted board leaves none to a new board of its name", async () => {
+    app.agentProgram.specs = [{ id: SPEC_ID, text: SPEC_TEXT }];
+    const board = await app.createBoardAndRun("Summaries");
+    const boardInstructions: string[] = [];
+    let failsBoardRuns = true;
+    const startRun = app.agentProgram.startRun.bind(app.agentProgram);
+    app.agentProgram.startRun = (request, reportProgress) => {
+      const run = startRun(request, reportProgress);
+      if (!request.instruction.startsWith("You are filling a board")) return run;
+      boardInstructions.push(request.instruction);
+      return failsBoardRuns ? { ...run, done: run.done.then(() => Promise.reject(new Error("the agent program crashed"))) } : run;
+    };
+    const runSpec = async (boardId: string) => {
+      const started = (await (await specRequest(boardId, SPEC_ID, "/run", { method: "POST" })).json()) as BoardReport;
+      const runId = started.queuedJobs.find((job) => job.id === SPEC_ID)!.run!.id;
+      return { runId, ended: await app.waitForAllRunsEnd(boardId) };
+    };
+    const namesRun = (instruction: string | undefined, runId: string) => instruction?.includes(`These runs of specs made no card: run "${runId}" of the spec "${SPEC_ID}".`) ?? false;
+
+    // The synthesis board run after the spec run fails, and the app starts again before another board run.
+    app.agentProgram.specRunWork[SPEC_ID] = { outputs: [], cards: [], summary: "Bootstrapping cannot separate the strains." };
+    const { runId } = await runSpec(board.id);
+    assert.ok(namesRun(boardInstructions.at(-1), runId), boardInstructions.at(-1));
+    await app.restart();
+    failsBoardRuns = false;
+    await app.updateBoard(board.id);
+    assert.ok(namesRun(boardInstructions.at(-1), runId), boardInstructions.at(-1));
+    // Recorded, it is not named again.
+    await app.updateBoard(board.id);
+    assert.doesNotMatch(boardInstructions.at(-1)!, /These runs of specs made no card/);
+
+    // Done with no card and no summary, nothing of what it found could reach the findings note.
+    app.agentProgram.specRunWork[SPEC_ID] = { outputs: [], cards: [] };
+    const { ended } = await runSpec(board.id);
+    assert.equal(ended.queuedJobs.find((job) => job.id === SPEC_ID)?.lastRun?.outcome, "failed");
+
+    // A board deleted with a summary waiting leaves nothing to a new board of the same name.
+    failsBoardRuns = true;
+    app.agentProgram.specRunWork[SPEC_ID] = { outputs: [], cards: [], summary: "Bootstrapping cannot separate the strains." };
+    await runSpec(board.id);
+    assert.equal((await app.request(`/api/boards/${encodeURIComponent(board.id)}`, { method: "DELETE" })).status, 204);
+    failsBoardRuns = false;
+    const sameName = await app.createBoardAndRun("Summaries");
+    assert.equal(sameName.id, board.id);
+    assert.doesNotMatch(boardInstructions.at(-1)!, /These runs of specs made no card/);
+  });
+
   test("a run of a spec that finishes with cards while a board run is going queues a synthesis run behind it", async () => {
     await app.stop();
     const boardRunPause = new Pauses();
@@ -6765,7 +6812,7 @@ describe("analysis specs in the Jobs queue", () => {
     const hiddenCard = card("ghost", '<meta name="card-width" content="1">', false);
     app.agentProgram.specRunWork[specs.failed] = { outputs: [], cards: [shownCard], summary: "The fit did not converge.", reportedOutcome: "failed" };
     app.agentProgram.specRunWork[specs.silent] = { outputs: [], cards: [shownCard], reportedOutcome: null };
-    app.agentProgram.specRunWork[specs.hidden] = { outputs: [], cards: [hiddenCard] };
+    app.agentProgram.specRunWork[specs.hidden] = { outputs: [], cards: [hiddenCard], summary: "The ghost curve is flat." };
     app.agentProgram.specRunWork[specs.shown] = { outputs: [], cards: [hiddenCard, shownCard] };
     const board = await app.createBoardAndRun("Spec outcomes board");
     const instructions = keepInstructions(app.agentProgram);

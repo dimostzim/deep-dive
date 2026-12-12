@@ -4302,20 +4302,23 @@ button svg {
   border-radius: var(--radius-sm);
 }
 
-.earlier-decisions {
+.earlier-decisions,
+.closed-open-questions {
   flex: none;
   max-height: 9.5em;
   overflow-y: auto;
 }
 
-.earlier-decisions h3 {
+.earlier-decisions h3,
+.closed-open-questions h3 {
   margin: 0 0 4px;
   color: var(--text-secondary);
   font-size: var(--text-small);
   font-weight: 600;
 }
 
-.earlier-decisions ul {
+.earlier-decisions ul,
+.closed-open-questions ul {
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -4324,12 +4327,19 @@ button svg {
   list-style: none;
 }
 
-.earlier-decisions li {
+.earlier-decisions li,
+.closed-open-questions li {
   display: flex;
   align-items: baseline;
   gap: 8px;
   font-size: var(--text-small);
   line-height: 1.45;
+}
+
+.closed-open-questions li {
+  flex-direction: column;
+  gap: 0;
+  color: var(--text-secondary);
 }
 
 .earlier-decision-text {

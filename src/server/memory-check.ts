@@ -1,6 +1,8 @@
 // The app's check of a run's rewrite of the interest profile or the findings note, before the rewrite is accepted.
 
 import {
+  applyStatedLineProposal,
+  CLOSED_OPEN_QUESTIONS_FILE,
   DISPUTED_MARK,
   FINDINGS_SECTIONS_WITH_CARDS,
   INTEREST_PROFILE_SECTIONS,
@@ -13,6 +15,7 @@ import {
   MAX_STATED_LINES_ADDED_PER_STATEMENT,
   parseMemoryFile,
   readSections,
+  type ClosedOpenQuestion,
   type MemoryFileKind,
   type MemoryLine,
   type StatedLineProposal,
@@ -50,7 +53,7 @@ export interface MemoryRewrite extends MemoryCheckCards {
   newText: string | undefined;
   /** The user's statements in the lines of the log the run learned from for this file; see `validateStatedLines`. */
   userStatements: UserStatements;
-  /** The ids of the pinned cards: a finding that names one is never dropped, unless its source changed (see `sourceChangedCardIds`). */
+  /** The ids of the pinned cards: a finding that names one stays word for word in its section, unless its source changed (see `sourceChangedCardIds`). */
   pinnedCardIds: ReadonlySet<string>;
 }
 
@@ -86,32 +89,89 @@ export function validateMemoryRewrite({ kind, previousText, newText, userStateme
   }
   validateStatedLines(previous.lines, rewrite.lines, userStatements);
   if (kind === "findings") {
+    const placeOf = (line: MemoryLine) => JSON.stringify([line.section, line.text]);
+    const places = new Set(rewrite.lines.map(placeOf));
     const matches = matchFindings(previous.lines, rewrite.lines, new Set(knownCards.keys()));
     for (const { previousLine, matchedLine } of matches) {
       if (previousLine.isDisputed && matchedLine !== undefined && !matchedLine.isDisputed) {
         throw new MemoryRewriteRejected(`${quote(matchedLine.text)} holds the disputed finding ${quote(previousLine.text)} without ${DISPUTED_MARK}.`);
       }
-      if (matchedLine === undefined) {
-        const pinnedCardId = previousLine.cardIds.find((cardId) => pinnedCardIds.has(cardId) && !sourceChangedCardIds.has(cardId));
-        if (pinnedCardId !== undefined) {
-          throw new MemoryRewriteRejected(`${quote(previousLine.text)} was dropped, but it names the pinned card "${pinnedCardId}".`);
-        }
+      // Shared words only suggest that a reworded line holds the finding, so a finding behind a pinned card stays word for word.
+      const pinnedCardId = previousLine.cardIds.find((cardId) => pinnedCardIds.has(cardId) && !sourceChangedCardIds.has(cardId));
+      if (pinnedCardId !== undefined && !places.has(placeOf(previousLine))) {
+        throw new MemoryRewriteRejected(
+          `${quote(previousLine.text)} was ${matchedLine === undefined ? "dropped" : "reworded or moved"}, but it names the pinned card "${pinnedCardId}": keep it word for word in its section, and when a result contradicts it, mark it ${DISPUTED_MARK} and add the result as a finding of its own.`,
+        );
       }
     }
   }
 }
 
 /**
- * Throws MemoryRewriteRejected when a rewrite of the interest profile takes out an open question, which may leave it
- * only for the findings note: used when the run's rewrite of the findings note was not accepted. Moving the question
- * to another section, such as Out of scope, is not taking it out.
+ * What became of each inferred open question that a rewrite of the interest profile, `newText`, takes out of
+ * `previousText`, read from the run's list `closedQuestions` (undefined when the run wrote none); throws
+ * MemoryRewriteRejected when one has no entry, or its entry does not hold: a line of the findings note as the app keeps
+ * it, `findingsText`, answers it, or the user put it out of scope in a statement, or another open question of the
+ * rewrite replaces it. Moving the question to another section, such as Out of scope, is not taking it out; a stated
+ * open question is left to `validateStatedLines`.
  */
-export function validateOpenQuestionsKept(previousText: string, newText: string): void {
-  const texts = new Set(parseMemoryFile("interest-profile", newText).lines.map((line) => line.text));
-  const closedQuestion = parseMemoryFile("interest-profile", previousText).lines.find((line) => line.section === OPEN_QUESTIONS && !texts.has(line.text));
-  if (closedQuestion !== undefined) {
-    throw new MemoryRewriteRejected(`the open question ${quote(closedQuestion.text)} was taken out, but the rewrite of the findings note, where it goes, was not accepted.`);
-  }
+export function readClosedOpenQuestions(
+  previousText: string,
+  newText: string,
+  closedQuestions: unknown,
+  findingsText: string,
+  userStatements: UserStatements,
+): ClosedOpenQuestion[] {
+  if (closedQuestions !== undefined && !Array.isArray(closedQuestions)) throw new MemoryRewriteRejected(`${CLOSED_OPEN_QUESTIONS_FILE} is not a JSON list.`);
+  const newLines = parseMemoryFile("interest-profile", newText).lines;
+  const texts = new Set(newLines.map((line) => line.text));
+  const findingLines = parseMemoryFile("findings", findingsText).lines;
+  return parseMemoryFile("interest-profile", previousText)
+    .lines.filter((line) => line.section === OPEN_QUESTIONS && !line.isStated && !texts.has(line.text))
+    .map(({ text: question }) => {
+      const entry: unknown = (closedQuestions ?? []).find((candidate: unknown) => isObject(candidate) && candidate.question === question);
+      if (!isObject(entry)) {
+        throw new MemoryRewriteRejected(
+          `the open question ${quote(question)} was taken out, but ${CLOSED_OPEN_QUESTIONS_FILE} does not say which finding answers it, that the user put it out of scope, or which open question replaces it.`,
+        );
+      }
+      const { finding, outOfScope, rewordedAs } = entry;
+      if (typeof finding === "string") {
+        const findingText = finding.replace(/\s+/g, " ").trim();
+        const findingLine = findingLines.find((line) => line.text === findingText || line.textWithoutCards.trim() === findingText);
+        if (findingLine === undefined) throw new MemoryRewriteRejected(`the finding that answers the open question ${quote(question)} is not a line of the findings note: ${quote(finding)}.`);
+        return { question, finding: findingLine.text };
+      }
+      if (typeof outOfScope === "string") {
+        if (userStatements.statements === 0) throw new MemoryRewriteRejected(`the open question ${quote(question)} was put out of scope, but the user made no new statement.`);
+        if (outOfScope.trim() === "" || outOfScope.includes("\n") || outOfScope.length > MAX_MEMORY_LINE_CHARACTERS) {
+          throw new MemoryRewriteRejected(`what put the open question ${quote(question)} out of scope is not one line of at most ${MAX_MEMORY_LINE_CHARACTERS} characters.`);
+        }
+        return { question, outOfScope: outOfScope.trim() };
+      }
+      if (typeof rewordedAs === "string") {
+        const rewordedText = rewordedAs.replace(/\s+/g, " ").trim();
+        if (!newLines.some((line) => line.section === OPEN_QUESTIONS && line.text === rewordedText)) {
+          throw new MemoryRewriteRejected(`the open question ${quote(question)} was reworded as ${quote(rewordedAs)}, which is not an open question of the rewrite.`);
+        }
+        return { question, rewordedAs: rewordedText };
+      }
+      throw new MemoryRewriteRejected(`the entry of ${CLOSED_OPEN_QUESTIONS_FILE} for the open question ${quote(question)} has no "finding", "outOfScope" or "rewordedAs".`);
+    });
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Throws MemoryRewriteRejected when the interest profile `profileText` with the proposal applied breaks a cap that
+ * `profileText` holds, such as a waiting line that would make a second Goal; returns the changed profile.
+ */
+export function applyStatedLineProposalWithinCaps(profileText: string, proposal: StatedLineProposalChange): string {
+  const text = applyStatedLineProposal(profileText, proposal);
+  validateCaps("interest-profile", parseMemoryFile("interest-profile", profileText).lines, parseMemoryFile("interest-profile", text).lines);
+  return text;
 }
 
 /**
@@ -205,7 +265,8 @@ export type StatedLineProposalChange = Pick<StatedLineProposal, "statedLine" | "
  * Reads one proposal of a run to change a stated line of the interest profile, `profileText`, and throws
  * MemoryRewriteRejected when it breaks a rule: it names a stated line word for word, gives a reason of one line, and
  * either a new text for the line or none, which retires it. A waiting line, a new stated line that had no room, goes
- * only with a retirement, and only when the user made a statement in the lines of the log the run learned from.
+ * only with a retirement, only when the user made a statement in the lines of the log the run learned from, and only
+ * when accepting the proposal keeps the caps of the profile.
  */
 export function parseStatedLineProposal(proposal: unknown, profileText: string, userStatements: UserStatements): StatedLineProposalChange {
   if (typeof proposal !== "object" || proposal === null || Array.isArray(proposal)) throw new MemoryRewriteRejected("a proposal is not a JSON object.");
@@ -227,7 +288,14 @@ export function parseStatedLineProposal(proposal: unknown, profileText: string, 
   const sectionName = INTEREST_PROFILE_SECTIONS.find((name) => typeof section === "string" && name.toLowerCase() === section.toLowerCase());
   if (sectionName === undefined) throw new MemoryRewriteRejected(`the waiting line of the proposal about ${quote(statedLine)} names no section of the interest profile.`);
   if (userStatements.statements === 0) throw new MemoryRewriteRejected(`the proposal about ${quote(statedLine)} has a waiting line, but the user made no new statement.`);
-  return { statedLine, reason: reason.trim(), waitingLine: { section: sectionName, text: parseProposedLine(text, sectionName).text } };
+  const change = { statedLine, reason: reason.trim(), waitingLine: { section: sectionName, text: parseProposedLine(text, sectionName).text } };
+  try {
+    applyStatedLineProposalWithinCaps(profileText, change);
+  } catch (error) {
+    if (!(error instanceof MemoryRewriteRejected)) throw error;
+    throw new MemoryRewriteRejected(`accepting the proposal about ${quote(statedLine)} would leave ${error.message}`);
+  }
+  return change;
 }
 
 /** A proposed text read as a line of its section, which must be one new line of the interest profile. */

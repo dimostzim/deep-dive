@@ -1,15 +1,16 @@
 import { FileClock, RefreshCw, X } from "lucide-react";
 import { Fragment, useEffect, useRef, useState } from "react";
-import type { BoardReport } from "../shared/api.ts";
+import type { BoardReport, MemoryFileRequest } from "../shared/api.ts";
 import {
   addStatedLine,
-  applyStatedLineProposal,
   DISPUTED_MARK,
   FINDINGS_ARCHIVE_FILE,
   findEarlierDecisions,
   INTEREST_PROFILE_SECTIONS,
+  MAX_SHOWN_STATED_LINE_PROPOSALS,
   MEMORY_FILE_NAMES,
   STATED_MARK,
+  type ClosedOpenQuestion,
   type EarlierDecision,
   type MemoryFileKind,
   type StatedLineProposal,
@@ -82,8 +83,14 @@ export function BoardMemory({
   const isRebuilding = board.targetedRuns.some((run) => run.kind === "findings-rebuild");
   const isSaveBlocked = board.run !== null || (kind === "findings" && isRebuilding);
   const isChangeReverted = board.revertedChanges?.includes(kind) ?? false;
-  const proposals = kind === "interest-profile" ? (board.statedLineProposals ?? []) : [];
+  const waitingProposals = kind === "interest-profile" ? (board.statedLineProposals ?? []) : [];
+  // The oldest few; the others show as these are accepted or kept.
+  const proposals = waitingProposals.slice(0, MAX_SHOWN_STATED_LINE_PROPOSALS);
   const [earlierDecisions, setEarlierDecisions] = useState<EarlierDecision[]>([]);
+  // The inferred open questions that the last version of the interest profile, written by a run, took out.
+  const [closedOpenQuestions, setClosedOpenQuestions] = useState<ClosedOpenQuestion[]>([]);
+  // The number of the last version of the interest profile, which an accepted proposal applies to; undefined until read.
+  const [profileVersion, setProfileVersion] = useState<number>();
   // How many findings the current version of the findings note dropped that named cards whose source changed.
   const [droppedWithSourceChangedCards, setDroppedWithSourceChangedCards] = useState(0);
   // A one-click change of the interest profile applies to the text the server reports, so it waits for an unsaved edit.
@@ -95,8 +102,11 @@ export function BoardMemory({
     readMemoryVersions(board.id, kind).then(
       ({ versions }) => {
         if (!isCurrent) return;
-        if (kind === "interest-profile") setEarlierDecisions(findEarlierDecisions(versions));
-        else setDroppedWithSourceChangedCards(versions.at(-1)?.droppedWithSourceChangedCards ?? 0);
+        if (kind === "interest-profile") {
+          setEarlierDecisions(findEarlierDecisions(versions));
+          setClosedOpenQuestions(versions.at(-1)?.closedOpenQuestions ?? []);
+          setProfileVersion(versions.at(-1)?.number ?? 0);
+        } else setDroppedWithSourceChangedCards(versions.at(-1)?.droppedWithSourceChangedCards ?? 0);
       },
       (error: Error) => isCurrent && setError(error.message),
     );
@@ -137,14 +147,14 @@ export function BoardMemory({
     }
   }
 
-  /** Saves the interest profile changed in one click, as the user's own edit. */
-  async function saveChangedProfile(changedText: string) {
+  /** Saves the interest profile changed in one click: a decision put back as the user's own edit, or an accepted proposal. */
+  async function saveChangedProfile(change: MemoryFileRequest) {
     if (isSavingRef.current) return;
     isSavingRef.current = true;
     setIsSaving(true);
     setError(undefined);
     try {
-      onBoardSaved(await writeMemoryFile(board.id, "interest-profile", { text: changedText }));
+      onBoardSaved(await writeMemoryFile(board.id, "interest-profile", change));
     } catch (error) {
       setError((error as Error).message);
     } finally {
@@ -257,21 +267,26 @@ export function BoardMemory({
                       type="button"
                       className="secondary"
                       onClick={() => keep(proposal)}
-                      title={`Keep the line as it is${proposal.waitingLine === undefined ? "" : " and do not add the new line"}; a run does not propose this again with the same reason`}
+                      title={`Keep the line as it is${proposal.waitingLine === undefined ? "" : " and do not add the new line"}; a run does not propose this again unless you say something new about it`}
                     >
                       Keep
                     </button>
                     <button
                       type="button"
                       className="primary"
-                      disabled={isOneClickChangeBlocked}
-                      onClick={() => saveChangedProfile(applyStatedLineProposal(board.interestProfile, proposal))}
+                      disabled={isOneClickChangeBlocked || profileVersion === undefined}
+                      onClick={() => saveChangedProfile({ acceptProposal: proposal.id, version: profileVersion! })}
                     >
                       Accept
                     </button>
                   </div>
                 </li>
               ))}
+              {waitingProposals.length > proposals.length && (
+                <li className="muted">
+                  {waitingProposals.length - proposals.length} more {waitingProposals.length - proposals.length === 1 ? "proposal waits" : "proposals wait"}; each shows when you accept or keep one of these.
+                </li>
+              )}
             </ul>
           )}
           <div className="board-memory-editor">
@@ -323,11 +338,26 @@ export function BoardMemory({
                     <button
                       type="button"
                       disabled={isOneClickChangeBlocked}
-                      onClick={() => saveChangedProfile(addStatedLine(board.interestProfile, decision.section ?? INTEREST_PROFILE_SECTIONS[1], decision.text))}
+                      onClick={() => saveChangedProfile({ text: addStatedLine(board.interestProfile, decision.section ?? INTEREST_PROFILE_SECTIONS[1], decision.text) })}
                       title={`Put it back${decision.section === undefined ? "" : ` under ${decision.section}`} as a stated line`}
                     >
                       Put back
                     </button>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+          {kind === "interest-profile" && closedOpenQuestions.length > 0 && (
+            <section className="closed-open-questions" aria-label="Open questions closed by the last run">
+              <h3>Open questions closed by the last run</h3>
+              <ul>
+                {closedOpenQuestions.map((closed) => (
+                  <li key={closed.question}>
+                    <span>{closed.question}</span>
+                    <span className="muted">
+                      {"finding" in closed ? `Answered by the finding: ${closed.finding}` : "outOfScope" in closed ? `Put out of scope: ${closed.outOfScope}` : `Reworded as: ${closed.rewordedAs}`}
+                    </span>
                   </li>
                 ))}
               </ul>
@@ -341,6 +371,14 @@ export function BoardMemory({
               {droppedWithSourceChangedCards === 1 ? "1 finding" : `${droppedWithSourceChangedCards} findings`} that named cards made from a source that
               was removed or replaced by another version left the note in its last version. History shows which; the findings archive,{" "}
               {FINDINGS_ARCHIVE_FILE} in the board folder, keeps them with that reason.
+            </p>
+          )}
+          {kind === "findings" && board.statedFindingsWithSourceChangedCards !== undefined && (
+            <p className="muted">
+              {board.statedFindingsWithSourceChangedCards.length === 1
+                ? "A finding you wrote rests only on cards made from a source that was removed or replaced by another version. Runs keep it as you wrote it, so edit or remove it if it no longer holds: "
+                : "Findings you wrote rest only on cards made from a source that was removed or replaced by another version. Runs keep them as you wrote them, so edit or remove those that no longer hold: "}
+              {board.statedFindingsWithSourceChangedCards.map((text) => `"${text}"`).join(", ")}.
             </p>
           )}
           {rejectedReason !== undefined && <p className="muted">The last rewrite by a run was not accepted: {rejectedReason}</p>}
