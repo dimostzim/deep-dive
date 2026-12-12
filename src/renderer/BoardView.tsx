@@ -613,7 +613,7 @@ export function BoardView({
           <div className="board-empty">
             <h2 className="board-empty-title">No cards yet</h2>
             <p className="board-empty-subtitle">
-              {board.endOfRunMessage ?? "Click Update board or send a prompt to get started."}
+              {board.endOfRunMessage ?? board.nothingQualifiedMessage ?? "Click Update board or send a prompt to get started."}
             </p>
           </div>
         )

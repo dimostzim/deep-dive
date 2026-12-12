@@ -486,6 +486,8 @@ export interface BoardReport {
   lastExport?: ExportJobOutcome | null;
   /** What the last run reported at its end, such as why it failed or which sources it could not read; null when it reported nothing. */
   endOfRunMessage: string | null;
+  /** The board runs, web searches and prompts that ended well without a new card since the last one started, one sentence per line; null when there were none. */
+  nothingQualifiedMessage: string | null;
   /** The cards that are shown: the pinned cards, most recently pinned first, then the regular cards in the card order, then any sent-to-end cards last. */
   cards: CardView[];
   /** The pinned cards that are not shown, with why, such as a direction card whose results are gone; omitted when there are none. */

@@ -6,7 +6,8 @@ import { FAKE_AGENT_PROGRAM_NAME, FAKE_MODEL, type FakeCard, type FakeSpec } fro
 
 const RECORD_BASE = { agentProgram: FAKE_AGENT_PROGRAM_NAME, model: FAKE_MODEL.name, date: "2026-12-08" };
 
-function cardHtml(width: number, title: string, figure: string, text: string): string {
+/** A card that leads with its figure; a suggestion card without a figure of its paper, `figure` undefined, is text only. */
+function cardHtml(width: number, title: string, figure: string | undefined, text: string): string {
   return `<!doctype html>
 <html>
 <head>
@@ -16,8 +17,7 @@ function cardHtml(width: number, title: string, figure: string, text: string): s
 <style>${CARD_STYLE}</style>
 </head>
 <body>
-<div class="figure">${figure}</div>
-<h1>${title}</h1>
+${figure === undefined ? "" : `<div class="figure">${figure}</div>\n`}<h1>${title}</h1>
 <p>${text}</p>
 </body>
 </html>
@@ -104,19 +104,12 @@ const INSIGHT_FIGURE = `<svg viewBox="0 0 240 90" role="img" aria-label="Two car
 <rect x="145" y="45" width="18" height="35" fill="#0072b2"/><rect x="171" y="35" width="18" height="45" fill="#e69f00"/>
 <rect x="197" y="25" width="18" height="55" fill="#009e73"/></svg>`;
 
-const SUGGESTION_FIGURE = `<svg viewBox="0 0 240 110" role="img" aria-label="First page of the suggested paper">
-<rect x="80" y="6" width="80" height="98" fill="#fff" stroke="#000"/>
-<g fill="#000"><rect x="88" y="14" width="64" height="5"/><rect x="88" y="24" width="40" height="3"/></g>
-<g fill="#9aa0a6"><rect x="88" y="34" width="64" height="2"/><rect x="88" y="39" width="64" height="2"/>
-<rect x="88" y="44" width="52" height="2"/></g>
-<path d="M90 92 C105 90 112 62 125 55 S145 50 150 50" stroke="#56b4e9" stroke-width="1.6" fill="none"/></svg>`;
-
 export const FIXED_CARDS: FakeCard[] = [
   {
     id: "growth-curves",
     html: cardHtml(
       1,
-      "Figure 2b: growth curves",
+      "Strain C grows slowest of the three strains",
       `<img src="data:image/svg+xml;base64,${Buffer.from(GROWTH_FIGURE).toString("base64")}" alt="Growth curves of three strains">`,
       "Optical density of three strains over 48 hours.",
     ),
@@ -168,15 +161,14 @@ export const FIXED_CARDS: FakeCard[] = [
     html: cardHtml(
       1,
       "Suggested paper: lag phase in bacterial growth",
-      SUGGESTION_FIGURE,
-      "Explains the long lag of strain C.",
+      undefined,
+      "Measures lag phase separately from exponential growth, the open question behind strain C's slow growth.",
     ),
     record: {
       ...RECORD_BASE,
       kind: "suggestion",
-      reason: "Explains the long lag of strain C.",
+      reason: "Measures lag phase separately from exponential growth, the open question behind strain C's slow growth.",
       link: "https://example.org/lag-phase",
-      followUpQuestion: "Which other papers measure lag phase?",
     },
   },
   {

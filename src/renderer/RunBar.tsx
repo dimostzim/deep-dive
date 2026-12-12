@@ -8,7 +8,8 @@ import { MessageButton } from "./MessageButton.tsx";
 const REMAKE_HIDDEN_CARD_FEEDBACK = "Make this card again from its sources as they are now.";
 
 /**
- * Why a pinned card is not shown, with buttons to remake or unpin it. When idle: what the last run reported at its end, and "Update board".
+ * Why a pinned card is not shown, with buttons to remake or unpin it. When idle: what the last run reported at its end,
+ * which runs ended without anything new that qualified, and "Update board".
  * During a run: the Jobs dropdown is the single top-bar indicator, so RunBar shows only any start error.
  */
 export function RunBar({ board }: { board: BoardReport }) {
@@ -68,6 +69,9 @@ export function RunBar({ board }: { board: BoardReport }) {
       {board.run === null && (
         <>
           {board.endOfRunMessage !== null && <MessageButton key={board.endOfRunMessage} message={board.endOfRunMessage} />}
+          {board.nothingQualifiedMessage !== null && (
+            <MessageButton key={board.nothingQualifiedMessage} message={board.nothingQualifiedMessage} isProblem={false} />
+          )}
           <button className="run-button" onClick={() => send(startRun)} disabled={isSending}>
             <RefreshCw size={12} strokeWidth={1.9} className={isSending ? "spin" : undefined} aria-hidden="true" />
             <span>Update board</span>

@@ -622,7 +622,7 @@ test("run instructions define the question card, its record and its cap, say wha
   assert.match(boardInstruction, /Do what the chosen option's "effect" says, or what the typed answer asks, such as writing the specs it calls for/);
   assert.match(boardInstruction, /On a question card, it means the user declined the question: never ask it, or a question like it, again\./);
   assert.match(boardInstruction, /removed-cards\.json, if it exists: the ids of cards the user removed, and of question cards the user answered/);
-  assert.match(boardInstruction, /- "followUpQuestion": one question the user could ask next about this card; a question card's record has none, since the card is itself a question/);
+  assert.match(boardInstruction, /A card record other than a question card's, which is itself a question, may also have:\n- "followUpQuestion", only when/);
   const statedAnswerRule =
     /- "answer-question": a \[stated\] line that states the "answer" to the "question" as where the work goes and ends with the question card's "cardId", such as ".*\(question: growth-question\)"; a later answer to the same question card replaces that line\./;
   assert.match(boardInstruction, statedAnswerRule);
@@ -641,7 +641,7 @@ test("run instructions define the direction card, allow insight cards a few sent
   assert.match(boardInstruction, /After the user gave a direction card a thumbs down, make no direction card again until new sources or new cards arrive/);
   assert.match(boardInstruction, /make each next step worth taking a suggestion card/);
   assert.match(boardInstruction, /A direction card's record also has:\n- "restsOn": a list of the ids of the cards on the board it rests on, at least two/);
-  assert.match(boardInstruction, /Insight card: what you conclude from connecting sources or cards, in a few sentences or bullet points/);
+  assert.match(boardInstruction, /Insight card: what follows from the cards it rests on, in a few sentences or bullet points/);
   assert.doesNotMatch(boardInstruction, /Insight card:[^\n]*at most two sentences/);
   assert.match(boardInstruction, shortTextRule);
   assert.match(
@@ -656,7 +656,7 @@ test("run instructions define the direction card, allow insight cards a few sent
     feedback: "Shorter",
     outputManifestPath: "work/targeted-runs/tr-remake01/output-cards.json",
   });
-  assert.match(remakeInstruction, /A direction card is the one card without a picture/);
+  assert.match(remakeInstruction, /A direction card has no picture/);
   assert.match(remakeInstruction, /- direction: "restsOn" \(list of at least two existing card ids\)/);
   assert.match(remakeInstruction, shortTextRule);
   assert.match(
@@ -668,6 +668,40 @@ test("run instructions define the direction card, allow insight cards a few sent
 
   const exportInstruction = createExportReportInstruction({ reportTitle: "Report", boardName: "Board", notes: "", interestProfile: "", pinnedCards: [] });
   assert.match(exportInstruction, shortTextRule);
+});
+
+test("every instruction that makes cards asks for a follow-up question only when the card raises one, gives each card kind the same job and caption rule, draws no picture in place of a paper's figure, and lets a search or a prompt make no card", () => {
+  const date = new Date(2026, 11, 12);
+  const boardInstruction = createRunInstruction("Codex", "gpt-6.2-sol", date, { interactionLogLines: 0, sources: ["paper.pdf"] }, undefined, "run-logs/run.jsonl");
+  const targeted = (options: TargetedRunInstructionOptions) => createTargetedRunInstruction("Codex", "gpt-6.2-sol", date, "run-logs/targeted.jsonl", options);
+  const outputManifestPath = "work/targeted-runs/tr-abcdef12/output-cards.json";
+  const ingestInstruction = targeted({ kind: "source-ingest", runId: "tr-abcdef12", sourceName: "paper.pdf", cardIdPrefix: "s-abcdef-", outputManifestPath });
+  const webSearchInstruction = targeted({ kind: "web-search", runId: "tr-abcdef12", outputManifestPath });
+  const promptInstruction = targeted({ kind: "prompt", runId: "tr-abcdef12", promptText: "Compare the strains", outputManifestPath });
+  const followUpRule = '"followUpQuestion", only when the card raises a specific next question that it does not answer: that question, which fills the prompt box of the enlarged card. Otherwise leave it out';
+  const captionRule = '"caption": the caption of the figure or table, copied word for word from the source, from its label on';
+  const jobs = [
+    "Extracted card: one readable panel of a figure, or a table or a piece of code, from a PDF source, shown as a crop of the original page. Never redraw, retype or restyle it. Its title says in a few words why what it shows matters to the goal in the interest profile, such as \"Strain C lags 2 h longer than strains A and B\", not only what it shows, such as \"Lag phase across strains\"",
+    "Computed card: a new result calculated from data files in sources/, such as tables of measurements, shown as a figure drawn from the result. Its text names the comparison, the units and, when the data allow it, the uncertainty",
+    "Insight card: what follows from the cards it rests on, in a few sentences or bullet points, shown with clear versions of those cards (their crops, or the figure of a computed card as an <img> of its <svg>). A connection that was looked for and not found is an insight when knowing that is informative.",
+  ];
+  const suggestionFigureRule = "Otherwise it has no picture and shows only its title and the reason as text: never draw a picture in place of a figure";
+  for (const instruction of [boardInstruction, ingestInstruction, webSearchInstruction, promptInstruction]) {
+    assert.ok(instruction.includes(followUpRule));
+    assert.doesNotMatch(instruction, /one question the user could ask next|one specific follow-up question/);
+    assert.ok(instruction.includes(captionRule));
+    for (const job of jobs) assert.ok(instruction.includes(job), job);
+    assert.ok(instruction.includes(suggestionFigureRule));
+    assert.doesNotMatch(instruction, /<svg> picture for the card|<svg> preview card|key figure as an <img> when one could be fetched, or an <svg>/);
+  }
+  assert.match(webSearchInstruction, /Look for up to 4 external papers or online resources not yet on the board that each address a gap: one of the Open questions of the interest profile, something the findings note leaves open, or the user's query\. One good source is enough, and none is a valid result/);
+  assert.match(webSearchInstruction, /"reason": the gap on this board that the paper or online resource addresses, and how, in one or two sentences\./);
+  assert.match(webSearchInstruction, /When no source addresses a gap, make no card and write `\[\]`: the app then tells the user that nothing new qualified\./);
+  assert.doesNotMatch(webSearchInstruction, /2 to 4/);
+  assert.match(boardInstruction, /official tool\/protocol pages\. Look for up to 4 external papers or online resources/);
+  for (const instruction of [boardInstruction, promptInstruction]) {
+    assert.match(instruction, /When nothing new is worth showing, make no card: the app then tells the user that nothing new qualified\./);
+  }
 });
 
 test("RunController.stopRuns awaits active runs before closing all provider warm spares and shares shutdown across concurrent calls", async () => {

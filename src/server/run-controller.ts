@@ -50,6 +50,7 @@ import {
   readConfinedFileResult,
   readConfinedTextFile,
   readShownCardRecords,
+  readShownCardViews,
   readStatedLineProposalRecords,
   readTargetedOutcomes,
   readUnreadSources,
@@ -59,6 +60,7 @@ import {
   removeConfinedTree,
   removeEndOfRunMessage,
   removeMemoryCandidateFolder,
+  removeNothingQualifiedMessage,
   removeUnreadSources,
   RUN_LOGS_FOLDER,
   STATED_LINE_PROPOSALS_FILE,
@@ -206,6 +208,10 @@ interface BoardRun {
   startUpAnswers?: { boardFolder: string; file: string; revision: number };
   /** The runs of specs that ended by themselves with no card, whose summaries this run records in the findings note; taken when the run is prepared. */
   specRunsWithoutCards: SpecRunWithoutCards[];
+  /** The version of each card shown when the run was prepared, by card id; undefined until then. */
+  shownCardVersionsAtStart?: ReadonlyMap<string, string>;
+  /** The start of the ids of the specs this run writes; undefined until its run log is made. */
+  specIdPrefix?: string;
 }
 
 interface ActiveTargetedRun {
@@ -676,14 +682,16 @@ export class RunController {
         ),
       ]);
       if (earlierUnreadSentences === undefined) await removeEndOfRunMessage(boardFolder, this.store.appDataFolder);
+      await removeNothingQualifiedMessage(boardFolder, this.store.appDataFolder);
       await removeUnreadSources(boardFolder, this.store.appDataFolder);
       // Also removed here, for a run that the app did not see end (unless a prompt run is actively using it).
       if (!this.hasAnyActiveTargetedRunOfKind(boardId, "prompt")) {
         await removeCardsToBringBack(boardFolder, this.store.appDataFolder);
       }
-      if (!options.preserveCardsBeforeRun) {
-        await writeCardsBeforeRun(boardFolder, this.store.appDataFolder);
-      }
+      const shownCards = options.preserveCardsBeforeRun
+        ? await readShownCardViews(boardFolder, this.store.appDataFolder)
+        : await writeCardsBeforeRun(boardFolder, this.store.appDataFolder);
+      boardRun.shownCardVersionsAtStart = new Map(shownCards.map((card) => [card.id, card.version]));
       isPrepared = true;
       return readAgentProgramChoice(boardFolder, this.store.defaultAgentProgramChoice, this.store.appDataFolder);
     })();
@@ -770,6 +778,9 @@ export class RunController {
         ].filter((sentence): sentence is string => sentence !== undefined);
         if (sentences.length > 0) await writeEndOfRunMessage(boardFolder, [...new Set(sentences)].join("\n"), this.store.appDataFolder);
         else await removeEndOfRunMessage(boardFolder, this.store.appDataFolder);
+        if (isSuccessfulCompletion && choice !== null && !(await this.hasBoardRunMadeSomethingNew(boardFolder, boardRun))) {
+          await this.store.appendNothingQualifiedMessage(boardFolder, makeSentence("Update board", NOTHING_NEW_QUALIFIED));
+        }
         // A stopped, failed or cut short run may not have followed what the user did, so the next run takes it as new.
         // A run that was not stopped and did not fail or end early has been prepared and has run its agent program.
         if (failure === undefined && !boardRun.isStopRequested) {
@@ -1103,6 +1114,7 @@ export class RunController {
       await this.store.syncMirrorsBeforeRun(boardFolder, { skipCardOrderMirror: this.isRunning(boardId) });
       await this.jobs.refreshAnalysesIndex(boardFolder);
       beforeSnapshot = await snapshotCardsBeforeTargetedRun(boardFolder, spec.targetCardId);
+      if (spec.kind === "web-search" || spec.kind === "prompt") await removeNothingQualifiedMessage(boardFolder, this.store.appDataFolder);
       if (spec.kind === "remake-card") remakeOriginal = await this.store.readRemakeOriginal(boardFolder, spec.targetCardId);
       await this.restoreUnacceptedMemoryChanges(boardId, boardFolder);
       if (spec.kind === "interest-profile") {
@@ -1304,11 +1316,15 @@ export class RunController {
               lineNumber: spec.logLineNumber,
               outputCardIds: mergedOutputIds,
             });
+            if (mergedOutputIds.length === 0) await this.store.appendNothingQualifiedMessage(boardFolder, makeSentence(`"${spec.label}"`, NOTHING_NEW_QUALIFIED));
           } else if (spec.kind === "prompt") {
             await this.store.recordTargetedPromptOutcome(boardFolder, runId, {
               lineNumber: spec.logLineNumber,
               outputCardIds: mergedOutputIds,
             });
+            if (mergedOutputIds.length === 0 && (await this.jobs.readSpecIdsStartingWith(boardFolder, specIdPrefix(runId))).length === 0) {
+              await this.store.appendNothingQualifiedMessage(boardFolder, makeSentence(`Prompt "${spec.label}"`, NOTHING_NEW_QUALIFIED));
+            }
           } else if (spec.kind === "spec") {
             const reportedEnd = await readReportedSpecRunEnd(boardFolder, spec.runFolder);
             if (reportedEnd?.outcome !== "done") {
@@ -1717,6 +1733,16 @@ export class RunController {
   }
 
   /**
+   * Says whether a board run that ended well made something new: a shown card that is New or that changed since the run
+   * was prepared, such as a remade card, or a spec.
+   */
+  private async hasBoardRunMadeSomethingNew(boardFolder: string, boardRun: BoardRun): Promise<boolean> {
+    const cards = await readShownCardViews(boardFolder, this.store.appDataFolder);
+    if (cards.some((card) => card.isNew || boardRun.shownCardVersionsAtStart!.get(card.id) !== card.version)) return true;
+    return (await this.jobs.readSpecIdsStartingWith(boardFolder, boardRun.specIdPrefix!)).length > 0;
+  }
+
+  /**
    * Writes back the version that the app accepted last of the interest profile and of the findings note, where the
    * file in the board folder was changed without the app accepting the change; called as every run starts and ends.
    * Authorized memory writers write to run-specific private candidate files instead of the board folder, so any
@@ -2092,6 +2118,7 @@ export class RunController {
     // neither, and again after them, with no wait before the start, so that a stop while they are made starts nothing either.
     if (boardRun.isStopRequested) return undefined;
     const [runLogFile] = await Promise.all([createRunLog(boardFolder, boardRun.report.startedAt), this.prepareUv(boardId, boardRun, boardFolder, uv, reportProgress)]);
+    boardRun.specIdPrefix = specIdPrefix(path.relative(boardFolder, runLogFile));
     if (boardRun.isStopRequested) return undefined;
     // Switching agent programs on a board tears down any idle warm session held by another agent program before starting the new one.
     await Promise.allSettled(
@@ -2748,6 +2775,9 @@ async function resolveTargetedOutputCardIds(
 }
 
 /** Makes one line of the end-of-run message, as "The run failed: no model offered." or, without a reason, "The run failed." */
+/** What the nothing-qualified message says of a run that ended well without a new card or spec, after the run's name. */
+const NOTHING_NEW_QUALIFIED = "nothing new qualified";
+
 function makeSentence(start: string, reason: string): string {
   const oneLineReason = reason.replace(/\s+/g, " ").trim();
   if (oneLineReason === "") return start + ".";

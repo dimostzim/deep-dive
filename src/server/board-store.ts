@@ -98,6 +98,11 @@ export const CARDS_BEFORE_LAST_RUN_FILE = "cards-before-last-run.json";
 /** What the last run reported at its end, as plain text, one sentence per line; missing when it reported nothing. */
 export const END_OF_RUN_MESSAGE_FILE = "end-of-run-message.txt";
 /**
+ * The board runs, web searches and prompts that ended well without a new card since the last one started, as plain text,
+ * one sentence per line, such as "Update board: nothing new qualified."; missing when there were none.
+ */
+export const NOTHING_QUALIFIED_FILE = "nothing-qualified.txt";
+/**
  * How many lines the log of interactions had, and which sources the board had, when the last run that
  * finished, neither stopped nor failed, took the board, as {"interactionLogLines": 12, "sources": ["paper.pdf"]};
  * the lines and sources after them are new to the next run. An interest profile update that finished after
@@ -476,29 +481,55 @@ export function cardRecordPath(boardFolder: string, cardId: string): string {
   return path.join(boardFolder, CARDS_FOLDER, cardId + CARD_RECORD_EXTENSION);
 }
 
-/** Records the cards shown now as the cards before the run that is starting, so that the cards this run makes are New. */
-export async function writeCardsBeforeRun(boardFolder: string, appDataFolder?: string): Promise<void> {
-  const cardIds = (await readShownCards(boardFolder, new Set(), appDataFolder)).cards.map((card) => card.id);
+/** Returns the cards shown now, in the order they are shown. */
+export async function readShownCardViews(boardFolder: string, appDataFolder?: string): Promise<CardView[]> {
+  return (await readShownCards(boardFolder, new Set(), appDataFolder)).cards;
+}
+
+/**
+ * Records the cards shown now as the cards before the run that is starting, so that the cards this run makes are New,
+ * and returns those cards.
+ */
+export async function writeCardsBeforeRun(boardFolder: string, appDataFolder?: string): Promise<CardView[]> {
+  const cards = await readShownCardViews(boardFolder, appDataFolder);
   await clearPlantedNonFile(boardFolder, CARDS_BEFORE_LAST_RUN_FILE, appDataFolder);
-  await writeConfinedFile(boardFolder, [], CARDS_BEFORE_LAST_RUN_FILE, JSON.stringify(cardIds, null, 2) + "\n");
+  await writeConfinedFile(boardFolder, [], CARDS_BEFORE_LAST_RUN_FILE, JSON.stringify(cards.map((card) => card.id), null, 2) + "\n");
+  return cards;
 }
 
 export async function writeEndOfRunMessage(boardFolder: string, message: string, appDataFolder?: string): Promise<void> {
-  await clearPlantedNonFile(boardFolder, END_OF_RUN_MESSAGE_FILE, appDataFolder);
-  await writeConfinedFile(boardFolder, [], END_OF_RUN_MESSAGE_FILE, message + "\n");
+  await writeMessageFile(boardFolder, END_OF_RUN_MESSAGE_FILE, message, appDataFolder);
 }
 
 export async function appendEndOfRunMessage(boardFolder: string, sentence: string, appDataFolder?: string): Promise<void> {
-  const trimmed = sentence.trim();
-  if (trimmed === "") return;
-  const existing = (await readConfinedTextFile(boardFolder, [END_OF_RUN_MESSAGE_FILE], MAX_METADATA_BYTES))?.trimEnd() ?? "";
-  const lines = existing === "" ? [] : existing.split("\n").map((line) => line.trim()).filter((line) => line !== "");
-  if (!lines.includes(trimmed)) lines.push(trimmed);
-  await writeEndOfRunMessage(boardFolder, lines.join("\n"), appDataFolder);
+  await appendMessageSentence(boardFolder, END_OF_RUN_MESSAGE_FILE, sentence, appDataFolder);
 }
 
 export async function removeEndOfRunMessage(boardFolder: string, appDataFolder?: string): Promise<void> {
   await removeBoardMetadataFile(boardFolder, END_OF_RUN_MESSAGE_FILE, appDataFolder);
+}
+
+export async function appendNothingQualifiedMessage(boardFolder: string, sentence: string, appDataFolder?: string): Promise<void> {
+  await appendMessageSentence(boardFolder, NOTHING_QUALIFIED_FILE, sentence, appDataFolder);
+}
+
+export async function removeNothingQualifiedMessage(boardFolder: string, appDataFolder?: string): Promise<void> {
+  await removeBoardMetadataFile(boardFolder, NOTHING_QUALIFIED_FILE, appDataFolder);
+}
+
+async function writeMessageFile(boardFolder: string, fileName: string, message: string, appDataFolder?: string): Promise<void> {
+  await clearPlantedNonFile(boardFolder, fileName, appDataFolder);
+  await writeConfinedFile(boardFolder, [], fileName, message + "\n");
+}
+
+/** Adds a sentence as the last line of a message file of the board, unless the file holds it already. */
+async function appendMessageSentence(boardFolder: string, fileName: string, sentence: string, appDataFolder?: string): Promise<void> {
+  const trimmed = sentence.trim();
+  if (trimmed === "") return;
+  const existing = (await readConfinedTextFile(boardFolder, [fileName], MAX_METADATA_BYTES))?.trimEnd() ?? "";
+  const lines = existing === "" ? [] : existing.split("\n").map((line) => line.trim()).filter((line) => line !== "");
+  if (!lines.includes(trimmed)) lines.push(trimmed);
+  await writeMessageFile(boardFolder, fileName, lines.join("\n"), appDataFolder);
 }
 
 export async function removeUnreadSources(boardFolder: string, appDataFolder?: string): Promise<void> {
@@ -1782,6 +1813,7 @@ export class BoardStore {
     const revertedChanges = await readRevertedChanges(boardFolder, this.appDataFolder);
     const statedLineProposals = (await readStatedLineProposalRecords(boardFolder, this.appDataFolder)).open;
     const endOfRunMessage = (await readConfinedTextFile(boardFolder, [END_OF_RUN_MESSAGE_FILE], MAX_METADATA_BYTES))?.trimEnd() || null;
+    const nothingQualifiedMessage = (await readConfinedTextFile(boardFolder, [NOTHING_QUALIFIED_FILE], MAX_METADATA_BYTES))?.trimEnd() || null;
     const agentProgramChoice = await readAgentProgramChoice(boardFolder, this.defaultAgentProgramChoice, this.appDataFolder);
     const activeTargetedRemakeCardIds = new Set(
       targetedRuns
@@ -1812,6 +1844,7 @@ export class BoardStore {
       queuedJobs,
       ...(lastExport === null ? {} : { lastExport }),
       endOfRunMessage,
+      nothingQualifiedMessage,
       cards,
       ...(hiddenPinnedCards.length === 0 ? {} : { hiddenPinnedCards }),
       ...(promptHistory.length === 0 ? {} : { promptHistory }),
@@ -2719,6 +2752,14 @@ export class BoardStore {
     return this.recordInOrder(async () => {
       if (!(await isExistingBoardFolder(boardFolder))) return;
       await appendEndOfRunMessage(boardFolder, sentence, this.appDataFolder);
+    });
+  }
+
+  /** Appends one sentence to `nothing-qualified.txt` under the store lock, as `appendEndOfRunMessage` does. */
+  appendNothingQualifiedMessage(boardFolder: string, sentence: string): Promise<void> {
+    return this.recordInOrder(async () => {
+      if (!(await isExistingBoardFolder(boardFolder))) return;
+      await appendNothingQualifiedMessage(boardFolder, sentence, this.appDataFolder);
     });
   }
 

@@ -15,8 +15,11 @@ interface CommonFields {
   model: string;
   /** When the card was made. */
   date: string;
-  /** The one follow-up question that fills the prompt box of the enlarged card; a question card, itself a question, has none. */
-  followUpQuestion: string;
+  /**
+   * The next question the card raises and does not answer, which fills the prompt box of the enlarged card; left out
+   * when the card raises none. A question card, itself a question, has none.
+   */
+  followUpQuestion?: string;
 }
 
 interface ExtractedFields {
@@ -131,6 +134,7 @@ export interface FieldCheck {
 const isText = (value: unknown) => typeof value === "string" && value.trim() !== "";
 const TEXT: FieldCheck = { type: "text", hasType: isText };
 const ANY_STRING: FieldCheck = { type: "string", hasType: (value) => typeof value === "string" };
+const ANY_STRING_IF_PRESENT: FieldCheck = { type: "string, when it is there", hasType: (value) => value === undefined || typeof value === "string" };
 const PAGE_NUMBER: FieldCheck = { type: "page number", hasType: (value) => Number.isInteger(value) && (value as number) >= 1 };
 // A list that holds an empty text is wrong.
 const TEXT_LIST: FieldCheck = { type: "list of texts", hasType: (value) => Array.isArray(value) && value.every(isText) };
@@ -190,7 +194,7 @@ export const COMMON_FIELD_CHECKS: Record<Exclude<keyof CommonFields, "kind">, Fi
   agentProgram: TEXT,
   model: TEXT,
   date: TEXT,
-  followUpQuestion: TEXT,
+  followUpQuestion: TEXT_IF_PRESENT,
 };
 
 /** The checks of the fields that the card record of each card kind holds besides the common fields. */
@@ -219,15 +223,16 @@ export const KIND_FIELD_CHECKS: {
 };
 
 /**
- * Returns the field checks for a card record of the given kind. User cards allow empty model and followUpQuestion
- * strings, and a question card's record needs no followUpQuestion.
+ * Returns the field checks for a card record of the given kind. User cards allow an empty model string and, as user
+ * cards made before the follow-up question was optional hold, an empty followUpQuestion string; a question card's
+ * record needs no followUpQuestion.
  */
 export function cardRecordFieldChecks(kind: CardKind): Record<string, FieldCheck> {
   if (kind === "user") {
     return {
       ...COMMON_FIELD_CHECKS,
       model: ANY_STRING,
-      followUpQuestion: ANY_STRING,
+      followUpQuestion: ANY_STRING_IF_PRESENT,
       ...KIND_FIELD_CHECKS.user,
     };
   }

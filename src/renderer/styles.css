@@ -1835,6 +1835,20 @@ button svg {
   margin: 0;
 }
 
+/* A message that reports no problem, such as a run that found nothing new that qualified. */
+.run-message--no-problem,
+.run-message-panel.run-message--no-problem {
+  color: var(--muted);
+}
+
+.run-message--no-problem:hover {
+  background: var(--surface-hover);
+}
+
+.run-message-panel.run-message--no-problem {
+  border-color: var(--border-strong);
+}
+
 .run-message-panel p + p {
   margin-top: 6px;
 }

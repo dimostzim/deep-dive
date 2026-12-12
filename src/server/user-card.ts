@@ -118,7 +118,6 @@ export function prepareUserCard(request: CreateUserCardRequest, date = new Date(
     agentProgram: "User",
     model: "",
     date: formatLocalDate(date),
-    followUpQuestion: "",
     ...(note === undefined ? {} : { note }),
     ...(validatedImage === undefined ? {} : { imageName: validatedImage.name }),
   };

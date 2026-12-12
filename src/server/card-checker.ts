@@ -2,9 +2,10 @@
 // card record is a card record of its card kind, it leads with a picture, and, for an extracted card, its
 // card record points at a page that exists in a PDF source, and, for a computed card, it leads with an <svg>
 // using the shared Nature figure style and its card record names data files among the sources and, for a
-// recreated figure, an original figure on a page of a PDF source. A text card, a direction or question card, needs
-// no picture: it shows text and passes the strict HTML checks of a user card. A direction card rests on at least two
-// cards on the board, and a question card on at least one, and offers an option with its recommended answer.
+// recreated figure, an original figure on a page of a PDF source. A text card, a direction or question card or a
+// suggestion card without a figure of its paper, needs no picture: it shows text and passes the strict HTML checks of
+// a user card. A direction card rests on at least two cards on the board, and a question card on at least one, and
+// offers an option with its recommended answer.
 
 import path from "node:path";
 import { parse, type DefaultTreeAdapterTypes } from "parse5";
@@ -85,7 +86,10 @@ export interface CardContext {
   userCardIds: ReadonlySet<string>;
 }
 
-/** The card kinds that show only text; their HTML passes the strict safety checks: no scripts, no active elements and no external addresses. */
+/**
+ * The card kinds that show only text, as a suggestion card without a figure of its paper does; their HTML passes the
+ * strict safety checks: no scripts, no active elements and no external addresses.
+ */
 const TEXT_CARD_KINDS: readonly CardKind[] = ["direction", "question"];
 /** The fewest cards a direction card rests on. */
 const MIN_DIRECTION_RESTS_ON = 2;
@@ -288,7 +292,7 @@ export async function findCardProblem(
     return `its card id "${cardId}" is registered in user-cards.json as a user panel, not kind "${String(record.kind)}"`;
   }
   if (htmlCheck.cardSafetyProblem !== undefined) return htmlCheck.cardSafetyProblem;
-  if (TEXT_CARD_KINDS.includes(record.kind as CardKind)) {
+  if (TEXT_CARD_KINDS.includes(record.kind as CardKind) || (record.kind === "suggestion" && htmlCheck.leadPicture === undefined)) {
     if (!htmlCheck.textCardChecked) return `it is a ${String(record.kind)} card that has not passed the text-card HTML checks`;
     if (htmlCheck.textCardProblem !== undefined) return `it is a ${String(record.kind)} card ${htmlCheck.textCardProblem}`;
   }
@@ -318,7 +322,7 @@ export async function findCardProblem(
     }
     return undefined;
   }
-  if (htmlCheck.leadPicture === undefined) return "it does not lead with a picture: an <img> with an image data: address, an <svg> or a <canvas>, before any text";
+  if (htmlCheck.leadPicture === undefined && record.kind !== "suggestion") return "it does not lead with a picture: an <img> with an image data: address, an <svg> or a <canvas>, before any text";
   if (record.kind === "extracted") {
     if (htmlCheck.leadPicture !== "image") return "it is an extracted card that does not lead with an image, the crop";
     const pageProblem = await findPageProblem(context, findSourcePage(readCardRecordFields(record))!);

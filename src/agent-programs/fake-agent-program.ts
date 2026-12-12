@@ -938,7 +938,10 @@ async function buildFallbackPromptCards(
   ];
 }
 
-/** Synthesizes one open-access paper suggestion card and one non-PDF online resource suggestion card for a targeted web search. */
+/**
+ * Synthesizes one open-access paper suggestion card and one non-PDF online resource suggestion card for a targeted web
+ * search, both without a figure of their paper, and the paper's alone with a follow-up question.
+ */
 async function buildFallbackWebSearchCards(
   boardFolder: string,
   query: string | undefined,
@@ -973,35 +976,16 @@ async function buildFallbackWebSearchCards(
       .slice(0, 24) || "related";
   const topicLabel = query !== undefined && query !== "" ? query : "board sources & interest profile";
 
-  const truncate = (text: string, max: number) => (text.length <= max ? text : `${text.slice(0, max - 1).trimEnd()}…`);
-
   const paperId = pickUniqueId(`web-paper-${slug}`);
   const paperTitle = query ? `Open-access preprint: ${query}` : "Related open-access preprint";
-  const paperSummary = `Recent open-access preprint matched to ${topicLabel}, with benchmark comparisons not yet in this board's sources.`;
-  const paperSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 132" width="320" height="132" role="img" aria-label="Open-access paper suggestion">
-<rect width="320" height="132" rx="8" fill="#ffffff"/>
-<rect x="16" y="16" width="96" height="22" rx="11" fill="#e6f2fa"/>
-<text x="64" y="31" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="11" font-weight="700" fill="#0072b2">PREPRINT PDF</text>
-<text x="16" y="64" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="700" fill="#000000">${escapeHtml(truncate(paperTitle, 38))}</text>
-<text x="16" y="86" font-family="Arial, Helvetica, sans-serif" font-size="11" fill="#444444">bioRxiv / arXiv open-access PDF</text>
-<line x1="16" y1="104" x2="304" y2="104" stroke="#e5e7eb" stroke-width="1"/>
-<text x="16" y="120" font-family="Arial, Helvetica, sans-serif" font-size="10.5" fill="#555555">Query: ${escapeHtml(truncate(topicLabel, 42))}</text>
-</svg>`;
+  const paperReason = `Benchmarks ${topicLabel} on data this board does not hold yet, an open question of its interest profile.`;
 
   const resourceId = pickUniqueId(`web-resource-${slug}`);
   const resourceTitle = query ? `Benchmark repository: ${query}` : "Public benchmark & dataset repository";
-  const resourceSummary = `Public GitHub repository and dataset documentation relevant to ${topicLabel}, ready to save as a web snapshot.`;
-  const resourceSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 132" width="320" height="132" role="img" aria-label="Online resource suggestion">
-<rect width="320" height="132" rx="8" fill="#ffffff"/>
-<rect x="16" y="16" width="112" height="22" rx="11" fill="#e6f6f0"/>
-<text x="72" y="31" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="11" font-weight="700" fill="#009e73">GITHUB / DATASET</text>
-<text x="16" y="64" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="700" fill="#000000">${escapeHtml(truncate(resourceTitle, 38))}</text>
-<text x="16" y="86" font-family="Arial, Helvetica, sans-serif" font-size="11" fill="#444444">Public benchmark scripts &amp; documentation</text>
-<line x1="16" y1="104" x2="304" y2="104" stroke="#e5e7eb" stroke-width="1"/>
-<text x="16" y="120" font-family="Arial, Helvetica, sans-serif" font-size="10.5" fill="#555555">Query: ${escapeHtml(truncate(topicLabel, 42))}</text>
-</svg>`;
+  const resourceReason = `Holds the public benchmark data for ${topicLabel} that the findings note leaves untested.`;
 
-  const buildCardHtml = (title: string, summary: string, svg: string) => `<!doctype html>
+  // A suggestion card without a figure of its paper shows its title and reason as text only.
+  const buildCardHtml = (title: string, reason: string) => `<!doctype html>
 <html>
 <head>
 <meta charset="utf-8">
@@ -1010,9 +994,8 @@ async function buildFallbackWebSearchCards(
 <style>${CARD_STYLE}</style>
 </head>
 <body>
-<div class="figure">${svg}</div>
 <h1>${escapeHtml(title)}</h1>
-<p>${escapeHtml(summary)}</p>
+<p>${escapeHtml(reason)}</p>
 </body>
 </html>
 `;
@@ -1021,28 +1004,27 @@ async function buildFallbackWebSearchCards(
   return [
     {
       id: paperId,
-      html: buildCardHtml(paperTitle, paperSummary, paperSvg),
+      html: buildCardHtml(paperTitle, paperReason),
       record: {
         kind: "suggestion",
         agentProgram,
         model,
         date: today,
-        reason: `Open-access preprint relevant to ${topicLabel}.`,
+        reason: paperReason,
         link: `https://arxiv.org/pdf/2501.${slug}.pdf`,
-        followUpQuestion: `How do the results of ${paperTitle} compare with the current board sources?`,
+        followUpQuestion: `Do the benchmark results of ${paperTitle} hold on this board's data?`,
       },
     },
     {
       id: resourceId,
-      html: buildCardHtml(resourceTitle, resourceSummary, resourceSvg),
+      html: buildCardHtml(resourceTitle, resourceReason),
       record: {
         kind: "suggestion",
         agentProgram,
         model,
         date: today,
-        reason: `Public GitHub benchmark repository and dataset page relevant to ${topicLabel}.`,
+        reason: resourceReason,
         link: `https://github.com/example-lab/${slug}-benchmarks`,
-        followUpQuestion: `Which benchmark datasets from ${resourceTitle} should be brought into this board?`,
       },
     },
   ];

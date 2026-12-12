@@ -29,10 +29,11 @@ const DIST_RENDERER_FOLDER = fileURLToPath(new URL("../dist/renderer", import.me
 const SRC_RENDERER_FOLDER = fileURLToPath(new URL("../src/renderer", import.meta.url));
 const STAND_IN_UV_FOLDER = fileURLToPath(new URL("stand-in-uv", import.meta.url));
 
+/** A suggestion card without a figure of its paper: its title and reason as text only, and no follow-up question. */
 function makeLinkSuggestionCard(id: string, title: string, link: string, reason = "Recommended online resource."): FakeCard {
   return {
     id,
-    html: `<!doctype html><html><head><meta name="card-width" content="1"><style>${CARD_STYLE}</style></head><body><div class="figure"><svg width="160" height="80"></svg></div><h1>${title}</h1><p>${reason}</p></body></html>`,
+    html: `<!doctype html><html><head><meta name="card-width" content="1"><style>${CARD_STYLE}</style></head><body><h1>${title}</h1><p>${reason}</p></body></html>`,
     record: {
       kind: "suggestion",
       agentProgram: "fake agent program",
@@ -40,7 +41,6 @@ function makeLinkSuggestionCard(id: string, title: string, link: string, reason 
       date: "2026-12-10",
       reason,
       link,
-      followUpQuestion: `How does ${title} relate to this board?`,
     },
   };
 }
@@ -822,6 +822,30 @@ describe("POST /api/boards/:boardId/web-search and parallel web-search runs", ()
     assert.equal(afterUpdate.cards.filter((c) => c.suggestion?.kind === "paper").length, 4);
   });
 
+  test("a web search may find one source or none: one suggestion card is shown, and none leaves a message that nothing new qualified instead of a failure", async () => {
+    const board = await createBoard("One or none");
+    const search = async (query: string) => {
+      const response = await apiFetch(`${server!.url}api/boards/${encodeURIComponent(board.id)}/web-search`, { method: "POST", body: JSON.stringify({ query }) });
+      assert.equal(response.status, 201);
+      return waitUntilAllIdle(board.id);
+    };
+
+    fakeAgent.webSearchCards = [];
+    const afterNone = await search("lag phase kinetics");
+    assert.equal(afterNone.cards.filter((c) => c.suggestion !== undefined).length, 0);
+    assert.equal(afterNone.nothingQualifiedMessage, '"Web search: lag phase kinetics": nothing new qualified.');
+    assert.equal(afterNone.endOfRunMessage, null);
+
+    fakeAgent.webSearchCards = [makeLinkSuggestionCard("lag-paper", "Lag phase across strains", "https://example.org/lag.pdf", "Measures the lag phase the findings note leaves open.")];
+    const afterOne = await search("lag phase");
+    assert.deepEqual(
+      afterOne.cards.filter((c) => c.suggestion !== undefined).map((c) => c.id),
+      ["lag-paper"],
+    );
+    assert.equal(afterOne.nothingQualifiedMessage, null);
+    assert.equal(afterOne.endOfRunMessage, null);
+  });
+
   test("web-search runs concurrently alongside an active general board run and replays its card-order splice when the general run finishes", async () => {
     const board = await createBoard("Concurrent Search");
     const boardFolder = path.join(boardsFolder, board.id);
@@ -1311,6 +1335,148 @@ with sync_playwright() as p:
       assert.ok(sources.includes("mirna-benchmarks.md"), `Expected mirna-benchmarks.md in ${sources}`);
       assert.ok(sources.includes("preprint.pdf"), `Expected preprint.pdf in ${sources}`);
       assert.ok(sources.includes("paywall-abstract.md"), `Expected paywall-abstract.md in ${sources}`);
+    } finally {
+      await new Promise<void>((resolve) => controlServer.close(() => resolve()));
+    }
+  });
+
+  test("a search that finds no source shows a muted message that nothing new qualified, and a suggestion card without a figure shows its title, reason and link as text, with an empty prompt box when enlarged, in dark and light modes", async (t) => {
+    const hasDistRenderer = await stat(path.join(DIST_RENDERER_FOLDER, "index.html"))
+      .then((info) => info.isFile())
+      .catch(() => false);
+    if (!hasDistRenderer) {
+      t.skip("dist/renderer is not built yet; run npm run build first");
+      return;
+    }
+    const hasPlaywright = await execFileAsync("python3", ["-c", "import playwright.sync_api"], { timeout: 10_000 })
+      .then(() => true)
+      .catch(() => false);
+    if (!hasPlaywright) {
+      t.skip("Python Playwright is not installed on this host");
+      return;
+    }
+    const sourceCsv = path.join(root, "growth.csv");
+    await writeFile(sourceCsv, "strain,od\nA,0.5\nB,0.9\n");
+    const fakeAgent = new FakeAgentProgram([makeGrowthCard("overview", "Growth Overview")]);
+    fakeAgent.webSearchCards = [];
+    server = await startServer({
+      boardsFolder,
+      settingsFile: path.join(dataFolder, "settings.json"),
+      rendererFolder: DIST_RENDERER_FOLDER,
+      agentPrograms: [fakeAgent],
+      cardCheckIntervalMs: 25,
+      openSourcePage: async () => {},
+      openExternalLink: async () => {},
+      openSignInLink: async () => {},
+      paperDownload: { ...DEFAULT_PAPER_DOWNLOAD, allowPrivateAddresses: true },
+      uvSetup: { uvFolders: [STAND_IN_UV_FOLDER], dataFolder, uvDownload: pinUvDownload() },
+    });
+    // Lets the browser check give the next web search one source.
+    const controlServer = createServer((req, res) => {
+      if (req.url === "/one-source") {
+        fakeAgent.webSearchCards = [makeLinkSuggestionCard("lag-paper", "Lag phase across strains", "https://example.org/lag-phase.pdf", "Measures the lag phase that the findings note leaves open.")];
+      }
+      res.writeHead(200);
+      res.end("ok");
+    });
+    await new Promise<void>((resolve) => controlServer.listen(0, "127.0.0.1", resolve));
+    const controlOrigin = `http://127.0.0.1:${(controlServer.address() as AddressInfo).port}`;
+    try {
+      const createResp = await fetch(`${server.url}api/boards`, {
+        headers: server.authHeaders,
+        method: "POST",
+        body: JSON.stringify({ name: "Nothing qualified board", sourcePaths: [sourceCsv], interestLine: "" }),
+      });
+      assert.equal(createResp.status, 201);
+
+      const pythonUiCheck = `
+import sys, urllib.request
+from playwright.sync_api import sync_playwright
+
+url, control_url = sys.argv[1], sys.argv[2]
+errors = []
+
+def colour_of(page, css_value):
+    return page.evaluate("""(value) => {
+      const probe = document.createElement('span');
+      probe.style.color = value;
+      document.body.appendChild(probe);
+      const colour = getComputedStyle(probe).color;
+      probe.remove();
+      return colour;
+    }""", css_value)
+
+def set_theme(page, theme):
+    if page.evaluate("() => document.documentElement.dataset.theme") != theme:
+        page.locator(".theme-toggle").click()
+        page.wait_for_function(f"() => document.documentElement.dataset.theme === '{theme}'")
+
+def find_online(page, query):
+    page.locator(".actions-trigger").click()
+    page.get_by_role("menuitem", name="Find online").click()
+    page.locator("#web-search-query-input").fill(query)
+    page.locator(".web-search-submit").click()
+    page.wait_for_selector(".web-search-modal", state="detached")
+
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True)
+    page = browser.new_page(viewport={"width": 1280, "height": 840})
+    page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    page.goto(url, wait_until="networkidle")
+    page.get_by_role("button", name="Nothing qualified board", exact=True).click()
+    page.wait_for_selector('.card[data-card-id="overview"]')
+
+    find_online(page, "lag phase kinetics")
+    message = page.locator(".top-bar .run-message.run-message--no-problem")
+    message.wait_for()
+    assert message.inner_text() == '"Web search: lag phase kinetics": nothing new qualified.', message.inner_text()
+    assert page.locator(".top-bar .run-message:not(.run-message--no-problem)").count() == 0
+    for theme in ["dark", "light"]:
+        set_theme(page, theme)
+        muted = colour_of(page, "var(--muted)")
+        assert muted != colour_of(page, "var(--error-text)"), theme
+        # The colours change with a transition when the theme changes.
+        message.evaluate("(element, muted) => new Promise((resolve) => { const check = () => getComputedStyle(element).color === muted ? resolve() : setTimeout(check, 20); check(); })", muted)
+        message.click()
+        panel = page.locator(".run-message-panel.run-message--no-problem")
+        panel.wait_for()
+        assert panel.evaluate("element => getComputedStyle(element).color") == muted, theme
+        message.click()
+        panel.wait_for(state="detached")
+
+    urllib.request.urlopen(f"{control_url}/one-source").read()
+    find_online(page, "lag phase")
+    card = page.locator('.card[data-card-id="lag-paper"]')
+    card.wait_for()
+    message.wait_for(state="detached")
+    frame = page.frame_locator('.card[data-card-id="lag-paper"] iframe')
+    frame.locator("h1").wait_for()
+    body = frame.locator("body").evaluate("""body => ({
+      figures: body.querySelectorAll('.figure, img, svg, canvas').length,
+      first: body.firstElementChild.tagName,
+      text: body.innerText,
+    })""")
+    assert body["figures"] == 0, body
+    assert body["first"] == "H1", body
+    assert "Lag phase across strains" in body["text"] and "Measures the lag phase that the findings note leaves open." in body["text"], body
+    assert "example.org" in card.locator(".suggestion-link").inner_text()
+
+    for theme in ["light", "dark"]:
+        set_theme(page, theme)
+        for card_id, expected in [("lag-paper", ""), ("overview", "What next?")]:
+            page.locator(f'.card[data-card-id="{card_id}"]').click(position={"x": 30, "y": 20})
+            prompt = page.locator(".card-panel.enlarged .card-prompt textarea")
+            prompt.wait_for()
+            assert prompt.input_value() == expected, (theme, card_id, prompt.input_value())
+            assert prompt.get_attribute("placeholder") == "Prompt about this card"
+            page.keyboard.press("Escape")
+            page.wait_for_selector(".card-panel.enlarged", state="detached")
+
+    assert errors == [], errors
+    browser.close()
+`;
+      await execFileAsync("python3", ["-c", pythonUiCheck, server.launchUrl, controlOrigin], { timeout: 25_000 });
     } finally {
       await new Promise<void>((resolve) => controlServer.close(() => resolve()));
     }

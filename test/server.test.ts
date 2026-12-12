@@ -22,7 +22,7 @@ import { CLAUDE_CODE_DEFAULT_CHOICE, ClaudeCodeConnection } from "../src/agent-p
 import { CODEX_DEFAULT_CHOICE, CodexConnection } from "../src/agent-programs/codex.ts";
 import { FakeAgentProgram, type FakeCard, type FakePause } from "../src/agent-programs/fake-agent-program.ts";
 import { FIXED_CARDS } from "../src/agent-programs/fake-cards.ts";
-import type { FailedAnalysis, UnreadSource } from "../src/server/board-store.ts";
+import { NOTHING_QUALIFIED_FILE, type FailedAnalysis, type UnreadSource } from "../src/server/board-store.ts";
 import { inspectCardHtml } from "../src/server/card-checker.ts";
 import { buildStyledSvg, CARD_STYLE, FIGURE_STYLE_ID, FIGURE_STYLE_LIB_FOLDER, FIGURE_STYLE_MODULE, LEGACY_CARD_STYLES, WONG_PALETTE } from "../src/server/figure-style.ts";
 import { DEFAULT_PAPER_DOWNLOAD, type PaperDownloadOptions } from "../src/server/paper-download.ts";
@@ -784,7 +784,17 @@ describe("server with the fake agent program", () => {
     { description: "a card whose image address is empty", body: '<img src="data:">', record: RECORD, isShown: false },
     { description: "a card file that is a frameset, without a body", cardFile: "<!doctype html><html><head></head><frameset><frame></frameset></html>", record: RECORD, isShown: false },
     { description: "a card whose card record has an unknown kind", body: "<svg></svg>", record: { ...RECORD, kind: "figure" }, isShown: false },
-    { description: "a card whose card record has no follow-up question", body: "<svg></svg>", record: { ...RECORD, followUpQuestion: " " }, isShown: false },
+    { description: "a card whose card record has a blank follow-up question", body: "<svg></svg>", record: { ...RECORD, followUpQuestion: " " }, isShown: false },
+    { description: "an extracted card whose card record has no follow-up question", body: CROP, record: { ...EXTRACTED_RECORD, followUpQuestion: undefined }, isShown: true },
+    { description: "a computed card whose card record has no follow-up question", width: 1, body: `<div class="figure">${STYLED_PLOT}</div>`, record: { ...COMPUTED_RECORD, followUpQuestion: undefined }, isShown: true },
+    { description: "an insight card whose card record has no follow-up question", body: "<svg></svg>", record: { ...RECORD, followUpQuestion: undefined }, isShown: true },
+    { description: "a suggestion card whose card record has no follow-up question", body: CROP, record: { ...PAPER_SUGGESTION_RECORD, followUpQuestion: undefined }, isShown: true },
+    {
+      description: "a direction card whose card record has no follow-up question",
+      body: "<h1>Both strains point to the lag phase</h1><p>The plain and figure cards agree.</p>",
+      record: { kind: "direction", agentProgram: RECORD.agentProgram, model: RECORD.model, date: RECORD.date, restsOn: ["plain", "figure"] },
+      isShown: true,
+    },
     { description: "an insight card that rests on no card", body: "<svg></svg>", record: { ...RECORD, restsOn: [] }, isShown: false },
     { description: "an insight card that rests on a card that is not on the board", body: "<svg></svg>", record: { ...RECORD, restsOn: ["no-such-card"] }, isShown: false },
     { description: "an insight card that rests on an empty id", body: "<svg></svg>", record: { ...RECORD, restsOn: [""] }, isShown: false },
@@ -1119,7 +1129,9 @@ describe("server with the fake agent program", () => {
     { description: "a suggestion card with a link holding credentials", body: "<svg></svg>", record: { ...PAPER_SUGGESTION_RECORD, link: "https://user:pass@example.org/paper.pdf" }, isShown: false },
     { description: "a suggestion card with a link without a scheme", body: "<svg></svg>", record: { ...PAPER_SUGGESTION_RECORD, link: "example.org/paper.pdf" }, isShown: false },
     { description: "a suggestion card with a link holding whitespace", body: "<svg></svg>", record: { ...PAPER_SUGGESTION_RECORD, link: "https://example.org/a b.pdf" }, isShown: false },
-    { description: "a suggestion card with no picture", body: "<p>Suggested paper.</p>", record: PAPER_SUGGESTION_RECORD, isShown: false },
+    { description: "a suggestion card without a figure of its paper, its title and reason as text only", body: "<h1>Lag phase across strains</h1><p>Measures lag phase across strains.</p>", record: PAPER_SUGGESTION_RECORD, isShown: true },
+    { description: "a suggestion card without a figure whose text holds a script", body: "<h1>Lag phase across strains</h1><p>Measures lag phase.</p><script>let x;</script>", record: PAPER_SUGGESTION_RECORD, isShown: false },
+    { description: "a suggestion card with neither a figure nor text", body: "", record: PAPER_SUGGESTION_RECORD, isShown: false },
   ];
   for (const { description, width, body, cardFile, record, isShown, addSource } of checkedCards) {
     test(`the card checker: ${description} is ${isShown ? "shown" : "not shown"}`, async () => {
@@ -1810,6 +1822,31 @@ describe("server with the fake agent program", () => {
     assert.equal(((await response.json()) as BoardReport).endOfRunMessage, null);
     assert.equal((await app.waitForRunEnd(board.id)).endOfRunMessage, null);
     assert.ok(!(await readdir(path.join(app.boardsFolder, board.id))).includes("unread-sources.json"));
+  });
+
+  test("a board run, a prompt and a web search that end well with no new card leave a message that nothing new qualified, apart from the end-of-run message, until the user starts the next one", async () => {
+    const board = await app.createBoardAndRun("Nothing new");
+    assert.equal(board.nothingQualifiedMessage, null);
+
+    // The run writes the same cards again, so nothing on the board is new.
+    const updated = await app.updateBoard(board.id);
+    assert.deepEqual([updated.nothingQualifiedMessage, updated.endOfRunMessage], ["Update board: nothing new qualified.", null]);
+    assert.equal(await readFile(path.join(app.boardsFolder, board.id, NOTHING_QUALIFIED_FILE), "utf8"), "Update board: nothing new qualified.\n");
+
+    app.agentProgram.promptCards = [];
+    assert.equal((await app.sendPrompt(board.id, "Which strain lags longest?")).status, 201);
+    const afterPrompt = await app.waitForTargetedRunsEnd(board.id);
+    assert.deepEqual([afterPrompt.nothingQualifiedMessage, afterPrompt.endOfRunMessage], ['Prompt "Which strain lags longest?": nothing new qualified.', null]);
+
+    app.agentProgram.webSearchCards = [];
+    assert.equal((await app.request(`/api/boards/${board.id}/web-search`, { method: "POST", body: JSON.stringify({ query: "lag phase" }) })).status, 201);
+    const afterSearch = await app.waitForTargetedRunsEnd(board.id);
+    assert.deepEqual([afterSearch.nothingQualifiedMessage, afterSearch.endOfRunMessage], ['"Web search: lag phase": nothing new qualified.', null]);
+
+    app.agentProgram.cards = [...CARDS, card("lag-phase", "")];
+    const withNewCard = await app.updateBoard(board.id);
+    assert.ok(withNewCard.cards.some((shown) => shown.id === "lag-phase" && shown.isNew));
+    assert.equal(withNewCard.nothingQualifiedMessage, null);
   });
 
   test("a list of unread sources that is not a JSON list of sources and reasons is left out and does not fail the run", async () => {
@@ -4247,7 +4284,11 @@ describe("server with a fake agent program that pauses", () => {
     assert.deepEqual((await readdir(app.sourcesFolder(created.id))).sort(), ["paper.pdf", "trace.bin"]);
     assert.deepEqual(await readFile(path.join(app.sourcesFolder(created.id), "trace.bin")), bytes);
     pauses.letGo();
-    assert.deepEqual(withoutRevision(await app.waitForRunEnd(created.id)), withoutRevision({ ...added, run: null, activeProcesses: [] }));
+    // The fake agent program writes the same cards again, so the run made nothing new.
+    assert.deepEqual(
+      withoutRevision(await app.waitForRunEnd(created.id)),
+      withoutRevision({ ...added, run: null, activeProcesses: [], nothingQualifiedMessage: "Update board: nothing new qualified." }),
+    );
   });
 
   test("sources added twice during a run lead to one waiting run, which starts when the run ends and sees them all", async () => {

@@ -61,7 +61,6 @@ describe("user-card preparation, strict XML SVG sanitization, and card-checker",
       agentProgram: "User",
       model: "",
       date: "2026-12-10",
-      followUpQuestion: "",
       note: "First line\nsecond line <script>alert(1)</script>\n\nSecond paragraph & \"quotes\".",
     });
     assert.match(prepared.html, /<meta name="card-width" content="1">/);
