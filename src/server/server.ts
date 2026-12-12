@@ -133,6 +133,7 @@ const RENDERER_FILES: Record<string, { file: string; type: string }> = {
 const RENDERER_ASSET_TYPES: Record<string, string> = {
   ".woff2": "font/woff2",
   ".svg": "image/svg+xml",
+  ".png": "image/png",
 };
 const SAFE_ASSET_NAME = /^[A-Za-z0-9._-]+$/;
 const APP_CONTENT_SECURITY_POLICY = "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'";

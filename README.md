@@ -73,4 +73,6 @@ npm run dist:mac
 npm run dist:linux
 ```
 
-These build the `.dmg` and the `.deb` into `release/`. Local macOS builds are signed ad hoc. To sign and notarize, set the standard `electron-builder` variables (`CSC_LINK`, `APPLE_ID` and related) in the environment, never in the repository. After changing `assets/icon/deep-dive-icon-1024.png`, regenerate the packaging icons with `node scripts/generate-packaging-assets.ts`.
+These build the `.dmg` and the `.deb` into `release/`. Local macOS builds are signed ad hoc. To sign and notarize, set the standard `electron-builder` variables (`CSC_LINK`, `APPLE_ID` and related) in the environment, never in the repository.
+
+After changing `assets/branding/abyss.png`, run `node scripts/generate-packaging-assets.ts` on macOS to regenerate the macOS and Linux icons. The app builds the top bar directly from `assets/branding/glow.png`.

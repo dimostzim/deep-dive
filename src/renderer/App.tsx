@@ -1,6 +1,5 @@
 import { ArrowUpCircle, Moon, Sun } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import brandIconUrl from "../../assets/icon/deep-dive-icon.svg";
 import type { AppUpdateReport, Theme } from "../shared/api.ts";
 import { openAppUpdateRelease, readAppUpdate, writeSettings } from "./api.ts";
 import { BoardList } from "./BoardList.tsx";
@@ -74,10 +73,7 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
     <>
       <header className="top-bar">
         {board === undefined ? (
-          <span className="brand-mark">
-            <img className="brand-icon" src={brandIconUrl} width={22} height={22} alt="" aria-hidden="true" draggable={false} />
-            <span className="app-name">Deep Dive</span>
-          </span>
+          <span className="brand-mark">Deep Dive</span>
         ) : (
           <>
             <button
@@ -87,8 +83,7 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
               aria-label="Back to the boards"
               title="Back to the boards"
             >
-              <img className="brand-icon" src={brandIconUrl} width={22} height={22} alt="" aria-hidden="true" draggable={false} />
-              <span className="app-name">Deep Dive</span>
+              Deep Dive
             </button>
             <span className="topbar-sep" aria-hidden="true">/</span>
             <span className="board-name" title={board.name}>{board.name}</span>

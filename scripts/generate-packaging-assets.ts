@@ -1,12 +1,12 @@
 // Generates macOS .icns, multi-size Linux PNG icons, and the 1x (640x432) + @2x (1280x864) DMG background PNGs
-// from assets/icon/deep-dive-icon-1024.png and assets/packaging/dmg/dmg-background.svg.
+// from the Abyss icon and the DMG background.
 
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-const SOURCE_ICON = path.resolve("assets/icon/deep-dive-icon-1024.png");
+const SOURCE_ICON = path.resolve("assets/branding/abyss.png");
 const DMG_SVG = path.resolve("assets/packaging/dmg/dmg-background.svg");
 const DMG_PNG_1X = path.resolve("assets/packaging/dmg/dmg-background.png");
 const DMG_PNG_2X = path.resolve("assets/packaging/dmg/dmg-background@2x.png");

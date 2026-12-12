@@ -4637,7 +4637,7 @@ describe("server with a fake agent program that pauses", () => {
 });
 
 describe("renderer bundled asset serving", () => {
-  test("serves bundled .woff2 font assets and rejects traversal, unknown extensions, symlinks, and directories", async () => {
+  test("serves bundled fonts and images and rejects traversal, unknown extensions, symlinks, and directories", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "deep-dive-assets-test-"));
     const boardsFolder = path.join(root, "boards");
     const dataFolder = path.join(root, "data");
@@ -4652,6 +4652,8 @@ describe("renderer bundled asset serving", () => {
     ]);
     await writeFile(path.join(rendererFolder, "index.html"), '<html data-theme="{{theme}}"></html>');
     await writeFile(path.join(assetsFolder, "inter-latin-test.woff2"), Buffer.from("wOF2test"));
+    const banner = Buffer.from("89504e470d0a1a0a", "hex");
+    await writeFile(path.join(assetsFolder, "glow-test.png"), banner);
     await writeFile(path.join(assetsFolder, "deep-dive-icon-test.svg"), '<svg xmlns="http://www.w3.org/2000/svg"></svg>');
     await writeFile(path.join(assetsFolder, "secret.txt"), "nope");
     await writeFile(outsideFile, Buffer.from("secret-outside"));
@@ -4676,6 +4678,11 @@ describe("renderer bundled asset serving", () => {
       assert.equal(ok.headers.get("x-content-type-options"), "nosniff");
       assert.match(ok.headers.get("cache-control") ?? "", /immutable/);
       assert.equal(await ok.text(), "wOF2test");
+
+      const png = await fetch(new URL("/assets/glow-test.png", server.url));
+      assert.equal(png.status, 200);
+      assert.equal(png.headers.get("content-type"), "image/png");
+      assert.deepEqual(Buffer.from(await png.arrayBuffer()), banner);
 
       const svgOk = await fetch(new URL("/assets/deep-dive-icon-test.svg", server.url));
       assert.equal(svgOk.status, 200);

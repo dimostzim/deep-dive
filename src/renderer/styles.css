@@ -54,7 +54,8 @@
   --warning-text: #f5b942;
   --warning-soft: rgba(245, 185, 66, 0.16);
   --control-highlight: inset 0 1px rgba(255, 255, 255, 0.07);
-  --brand-icon-shadow: 0 0 0 1px rgba(255, 255, 255, 0.1);
+  --banner-fade: #000a;
+  --banner-end: 185px;
   --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.28);
   --shadow-card-hover: 0 8px 22px -12px rgba(0, 0, 0, 0.56);
   --shadow-composer: inset 0 1px rgba(255, 255, 255, 0.06), 0 12px 28px -12px rgba(0, 0, 0, 0.6);
@@ -100,7 +101,8 @@
   --warning-text: #a16207;
   --warning-soft: rgba(161, 98, 7, 0.12);
   --control-highlight: inset 0 1px rgba(255, 255, 255, 0.72);
-  --brand-icon-shadow: 0 1px 2px rgba(45, 36, 22, 0.18);
+  --banner-fade: #0003;
+  --banner-end: 137px;
   --shadow-card: 0 1px 2px rgba(45, 36, 22, 0.05);
   --shadow-card-hover: 0 8px 24px -14px rgba(45, 36, 22, 0.16);
   --shadow-composer: 0 10px 28px -12px rgba(45, 36, 22, 0.14), 0 1px 3px rgba(45, 36, 22, 0.06);
@@ -232,6 +234,7 @@ button svg {
 
 /* Top bar: translucent glass chrome; macOS inset titlebar adds left room for traffic lights and makes the bar draggable. */
 .top-bar {
+  --brand-inset: 20px;
   position: sticky;
   top: 0;
   /* Above the board and floating prompt dock; below the full-screen enlarged card modal. */
@@ -240,7 +243,7 @@ button svg {
   align-items: center;
   gap: 8px;
   height: 46px;
-  padding: 0 14px;
+  padding: 0 14px 0 calc(var(--brand-inset) - 6px);
   background: var(--topbar-bg);
   -webkit-backdrop-filter: blur(12px) saturate(1.1);
   backdrop-filter: blur(12px) saturate(1.1);
@@ -248,9 +251,27 @@ button svg {
   user-select: none;
 }
 
+/* Anchor the fade to the start of the name so it clears the macOS window controls. */
+.top-bar::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 0 auto 0 0;
+  width: calc(var(--brand-inset) + 185px);
+  pointer-events: none;
+  background: linear-gradient(#030f272e, #030f272e), url("../../assets/branding/glow.png") -12px 0 / 230px 57px no-repeat;
+  mask-image: linear-gradient(to right, #000 calc(var(--brand-inset) + 77px),
+    var(--banner-fade) calc(var(--brand-inset) + 109px), transparent calc(var(--brand-inset) + var(--banner-end)));
+}
+
 :root[data-platform="darwin"] .top-bar {
-  padding-left: 84px;
+  --brand-inset: 90px;
   -webkit-app-region: drag;
+}
+
+:root[data-platform="darwin"] .top-bar::before {
+  background-position: 0 0;
+  background-size: 100% 100%;
 }
 
 :root[data-platform="darwin"] .top-bar button {
@@ -261,37 +282,25 @@ button svg {
   flex: none;
   display: inline-flex;
   align-items: center;
-  gap: 7px;
   height: 30px;
   padding: 0 6px;
   border-radius: var(--radius-sm);
   white-space: nowrap;
-}
-
-.brand-icon {
-  flex: none;
-  display: block;
-  width: 22px;
-  height: 22px;
-  border-radius: 5px;
-  box-shadow: var(--brand-icon-shadow);
-  pointer-events: none;
-}
-
-.brand-button {
-  color: var(--text-secondary);
+  color: white;
+  font-size: 16px;
+  font-weight: 660;
+  letter-spacing: -0.5px;
+  text-shadow: 0 1px 3px #00133d88;
 }
 
 .brand-button:hover {
-  color: var(--text);
-  background: var(--surface-hover);
+  background: #ffffff1a;
 }
 
 .brand-button:active {
-  background: var(--surface-active);
+  background: #ffffff29;
 }
 
-.app-name,
 .board-name {
   font-size: var(--text-ui);
   font-weight: 600;
@@ -300,9 +309,9 @@ button svg {
 
 .topbar-sep {
   flex: none;
-  color: var(--border-strong);
+  color: #ffffffad;
   font-size: var(--text-ui);
-  margin: 0 1px 0 -4px;
+  margin: 0 14px 0 -2px;
 }
 
 /* A long board name truncates with ellipsis before crowding out top-bar controls while staying readable. */
@@ -5486,22 +5495,21 @@ button svg {
 /* Keep the board top bar single-row with no overflow on narrow 800px windows (including macOS inset titlebar). */
 @media (max-width: 960px) {
   .top-bar {
+    --brand-inset: 11px;
     gap: 4px;
-    padding: 0 8px;
+    padding: 0 8px 0 calc(var(--brand-inset) - 3px);
   }
 
   :root[data-platform="darwin"] .top-bar {
-    padding-left: 76px;
+    --brand-inset: 79px;
   }
 
   .brand-mark {
-    gap: 5px;
     padding: 0 3px;
   }
 
-  .brand-icon {
-    width: 20px;
-    height: 20px;
+  .topbar-sep {
+    margin: 0 15px 0 2px;
   }
 
   .run-bar {

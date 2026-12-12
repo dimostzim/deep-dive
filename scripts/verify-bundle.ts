@@ -170,21 +170,14 @@ export async function verifyDistBundle(distFolder: string = path.resolve("dist")
       throw new Error(`Bundled font file is empty: renderer/assets/${fontFile}`);
     }
   }
-  const brandIcons = assetEntries.filter((entry) => /^deep-dive-icon-.*\.svg$/i.test(entry)).sort();
-  if (brandIcons.length === 0) {
-    throw new Error("No bundled Deep Dive brand icon (dist/renderer/assets/deep-dive-icon-*.svg) was found.");
-  }
-  for (const iconFile of brandIcons) {
-    const info = await stat(path.join(assetsFolder, iconFile));
-    if (!info.isFile() || info.size === 0) {
-      throw new Error(`Bundled brand icon is empty: renderer/assets/${iconFile}`);
-    }
-  }
 
   const [appCss, appJs] = await Promise.all([
     readFile(path.join(distFolder, "renderer", "app.css"), "utf8"),
     readFile(path.join(distFolder, "renderer", "app.js"), "utf8"),
   ]);
+  if (!/url\(["']?\/assets\/glow-[\w-]+\.png["']?\)/.test(appCss)) {
+    throw new Error("The top bar is missing its Glow banner in app.css.");
+  }
   for (const match of appCss.matchAll(/url\(["']?\/assets\/([^"')]+)["']?\)/g)) {
     const referenced = match[1];
     if (referenced === undefined) continue;

@@ -26,6 +26,7 @@ import {
 
 // The window paints this colour before its page loads; it matches the page background.
 const WINDOW_BACKGROUNDS = { dark: "#1f2228", light: "#f5f1e8" };
+const WINDOW_ICON = path.join(app.getAppPath(), "dist", "icon.png");
 const CARD_CHECK_INTERVAL_MS = 500;
 const SERVER_CLOSE_TIMEOUT_MS = 5_000;
 /** Extension ID of Chromium's built-in PDF viewer frame inside Electron BrowserWindows with plugins enabled. */
@@ -84,6 +85,7 @@ function listDisplayWorkAreas(saved: WindowState): WindowBounds[] {
 }
 
 async function openWindow(): Promise<void> {
+  if (process.platform === "darwin" && !app.isPackaged) app.dock?.setIcon(WINDOW_ICON);
   // Deny all browser permission requests and checks (camera, mic, geolocation, USB/HID, notifications, etc.).
   session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false));
   session.defaultSession.setPermissionCheckHandler(() => false);
@@ -128,7 +130,7 @@ async function openWindow(): Promise<void> {
     // macOS uses an inset titlebar with traffic lights inside the top bar; Linux uses the native window frame with the menu bar hidden.
     ...(process.platform === "darwin"
       ? { titleBarStyle: "hiddenInset" as const }
-      : { autoHideMenuBar: true, icon: path.join(app.getAppPath(), "dist", "icon.png") }),
+      : { autoHideMenuBar: true, icon: WINDOW_ICON }),
     backgroundColor: WINDOW_BACKGROUNDS[settings.theme],
     webPreferences: { preload: path.join(app.getAppPath(), "dist", "preload.cjs"), contextIsolation: true, sandbox: true },
   });
@@ -272,7 +274,7 @@ async function openSourcePage(filePath: string, page: number): Promise<void> {
     width: 900,
     height: 1000,
     title: path.basename(filePath),
-    ...(process.platform === "darwin" ? {} : { autoHideMenuBar: true, icon: path.join(app.getAppPath(), "dist", "icon.png") }),
+    ...(process.platform === "darwin" ? {} : { autoHideMenuBar: true, icon: WINDOW_ICON }),
     webPreferences: { plugins: true, contextIsolation: true, sandbox: true },
   });
   viewer.webContents.setWebRTCIPHandlingPolicy("disable_non_proxied_udp");
