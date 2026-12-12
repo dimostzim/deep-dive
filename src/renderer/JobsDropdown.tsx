@@ -1,5 +1,5 @@
 import { ChevronDown, ListTodo, Loader2, Play, Square, X } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FocusEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FocusEvent, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import {
   FINISHED_JOB_STATES,
@@ -32,6 +32,8 @@ interface FocusMemory {
 }
 
 export interface JobsDropdownProps {
+  /** The Jobs button, which the board clicks to open Jobs from a direction card whose spec is being carried out. */
+  triggerRef: RefObject<HTMLButtonElement | null>;
   boardId: string;
   processes: readonly ActiveProcessReport[];
   queuedJobs: readonly QueuedJobReport[];
@@ -56,6 +58,7 @@ function getFocusableElements(container: HTMLElement): HTMLElement[] {
  * Finished: specs whose last run ended, with its outcome, Show cards, Run again and Remove. A spec's title opens it.
  */
 export function JobsDropdown({
+  triggerRef,
   boardId,
   processes,
   queuedJobs,
@@ -73,7 +76,6 @@ export function JobsDropdown({
   const [queuedError, setQueuedError] = useState<string>();
   const [busyJobIds, setBusyJobIds] = useState<ReadonlySet<string>>(new Set());
   const [openSpec, setOpenSpec] = useState<QueuedJobReport>();
-  const triggerRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
   const isMountedRef = useRef(true);
   const lastFocusRef = useRef<FocusMemory | null>(null);

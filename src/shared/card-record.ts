@@ -83,6 +83,13 @@ interface DirectionFields {
   nextTest?: string;
   /** The spec id of the spec in Jobs that carries out the next test, when the next test is an analysis the app can run. */
   nextTestSpec?: string;
+  /** The card id of the strongest result for the conclusion; the card checker asks for one of the results that `restsOn` leads to. */
+  supports?: string;
+  /**
+   * The card id of the strongest result against the conclusion, or of the one the limitation is about, when there is
+   * one; the card checker asks for one of the results that `restsOn` leads to.
+   */
+  against?: string;
 }
 
 interface QuestionFields {
@@ -248,7 +255,7 @@ export const KIND_FIELD_CHECKS: {
     scripts: TEXT_LIST_IF_PRESENT,
   },
   insight: { restsOn: NON_EMPTY_TEXT_LIST, reasoning: TEXT },
-  direction: { restsOn: NON_EMPTY_TEXT_LIST, conclusion: TEXT_IF_PRESENT, limitation: TEXT_IF_PRESENT, nextTest: TEXT_IF_PRESENT, nextTestSpec: TEXT_IF_PRESENT },
+  direction: { restsOn: NON_EMPTY_TEXT_LIST, conclusion: TEXT_IF_PRESENT, limitation: TEXT_IF_PRESENT, nextTest: TEXT_IF_PRESENT, nextTestSpec: TEXT_IF_PRESENT, supports: TEXT_IF_PRESENT, against: TEXT_IF_PRESENT },
   question: { question: TEXT, options: QUESTION_OPTIONS, preference: TEXT_IF_PRESENT, recommendedAnswer: TEXT, restsOn: TEXT_LIST, sources: TEXT_LIST_IF_PRESENT },
   suggestion: { reason: TEXT, link: HTTP_LINK_IF_PRESENT, code: TEXT_IF_PRESENT, packages: TEXT_LIST_IF_PRESENT },
   user: { note: TEXT_IF_PRESENT, imageName: TEXT_IF_PRESENT },

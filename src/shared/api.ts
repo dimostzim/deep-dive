@@ -129,10 +129,17 @@ export interface QuestionCardInfo {
   recommendedAnswer: string;
 }
 
-/** What the window shows below a direction card: the three parts of its card record, the spec of its next test, and whether it is the current direction. */
+/**
+ * What the window shows below a direction card: the three parts of its card record, the results that support and speak
+ * against its conclusion, the spec of its next test, and whether it is the current direction.
+ */
 export interface DirectionCardInfo {
   /** The conclusion, limitation and next test of the card record; absent on a direction card made before its card record held them. */
   parts?: { conclusion: string; limitation: string; nextTest: string };
+  /** The card id of the strongest result for the conclusion, as the card record names it. */
+  supports?: string;
+  /** The card id of the strongest result against the conclusion, as the card record names it. */
+  against?: string;
   /** The spec id of the spec that carries out the next test, as the card record names it. */
   nextTestSpec?: string;
   /** The date the card was made, as its card record gives it. */

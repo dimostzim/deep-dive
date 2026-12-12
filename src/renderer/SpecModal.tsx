@@ -9,21 +9,23 @@ const FOCUSABLE_SELECTOR =
 
 /**
  * Dialog that shows a spec of the Jobs queue as rendered Markdown, and edits its text after Edit, which a running spec
- * does not offer. Saving an edit marks the spec edited and its estimate out of date. Escape, the close button or a
- * click outside closes it.
+ * does not offer, or from its opening when `startsEditing`. Saving an edit marks the spec edited and its estimate out
+ * of date. Escape, the close button or a click outside closes it.
  */
 export function SpecModal({
   boardId,
   job,
+  startsEditing = false,
   onClose,
   onBoardUpdated,
 }: {
   boardId: string;
   job: QueuedJobReport;
+  startsEditing?: boolean;
   onClose: () => void;
   onBoardUpdated: (board: BoardReport) => void;
 }) {
-  const [mode, setMode] = useState<"view" | "edit">("view");
+  const [mode, setMode] = useState<"view" | "edit">(startsEditing ? "edit" : "view");
   const [text, setText] = useState<string>();
   const [draft, setDraft] = useState("");
   const [error, setError] = useState<string>();

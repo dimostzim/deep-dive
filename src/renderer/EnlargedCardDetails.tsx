@@ -23,9 +23,11 @@ const FIELD_LABELS: Record<CardRecordField, string> = {
   originalFigure: "Original figure",
   scripts: "Scripts",
   restsOn: "Rests on",
-  conclusion: "Conclusion",
-  limitation: "Limitation",
-  nextTest: "Next test",
+  conclusion: "What the results show",
+  limitation: "What could change this",
+  nextTest: "What to do next",
+  supports: "Supports",
+  against: "Against",
   nextTestSpec: "Spec of the next test",
   sources: "Sources",
   question: "Question",
@@ -60,6 +62,7 @@ export function EnlargedCardDetails({
   version: string;
   /** The card on the board changed since it was shown, so the prompt and the buttons that open what the card names wait. */
   isHeld: boolean;
+  /** Opens a card the card rests on, with its band when it waits under More results or Set aside. */
   onOpenCard: (cardId: string) => void;
   onSendPrompt: (text: string, cardId: string) => Promise<unknown>;
 }) {
@@ -87,7 +90,7 @@ export function EnlargedCardDetails({
   const fields = readCardRecordFields(report.record);
   const sourcePage = findSourcePage(fields);
   const restsOn = fields.kind === "insight" || fields.kind === "direction" || fields.kind === "question" ? [...new Set(fields.restsOn)] : [];
-  const shownCardIds = new Set(board.cards.map((card) => card.id));
+  const shownCards = new Map(board.cards.map((card) => [card.id, card]));
 
   return (
     <div className="card-details">
@@ -140,9 +143,9 @@ export function EnlargedCardDetails({
         <div className="rests-on">
           <span className="muted">Rests on</span>
           {restsOn.map((restsOnId) =>
-            shownCardIds.has(restsOnId) ? (
-              <button key={restsOnId} onClick={() => onOpenCard(restsOnId)}>
-                {restsOnId}
+            shownCards.has(restsOnId) ? (
+              <button key={restsOnId} onClick={() => onOpenCard(restsOnId)} title={restsOnId}>
+                {shownCards.get(restsOnId)!.title ?? restsOnId}
               </button>
             ) : (
               <span key={restsOnId} className="muted" title="This card is not on the board">

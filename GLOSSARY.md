@@ -67,7 +67,7 @@ A card stating what the model concludes from connecting sources or cards, includ
 _Avoid_: Association, link card
 
 **Direction card**:
-A text card stating where the work stands: the conclusion that at least two independent results support, its strongest limitation or a competing explanation, and the next test that would tell the two apart, citing the cards it rests on.
+A text card stating where the work stands: the conclusion that at least two independent results support, its strongest limitation or a competing explanation, and the next test that would tell the two apart, citing the cards it rests on. The card shows the record's "conclusion" under the label "What the results show", followed by "Based on:" and the title of the "supports" card; "limitation" under "What could change this", followed by "See:" and the title of the "against" card; and "nextTest" under "What to do next", followed by the analysis plan's actions or state.
 _Avoid_: Summary card, conclusion, roadmap
 
 **Question card**:

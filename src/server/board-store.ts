@@ -63,6 +63,7 @@ import {
   hashCardRecord,
   inspectCardHtml,
   isStartUpQuestionCard,
+  readDirectionResultLinks,
   type CardContext,
   type CardHtmlCheck,
 } from "./card-checker.ts";
@@ -379,6 +380,8 @@ interface CardFileCheck {
   htmlCheck: CardHtmlCheck;
   /** Why the card was not shown at the last board read; a warning is logged only when this changes. */
   lastProblem: string | undefined;
+  /** Why a shown direction card was shown without a link at the last board read; a warning is logged only when this changes. */
+  lastLinkProblem: string | undefined;
 }
 
 /** By card file path; an entry is replaced when its card file changes. */
@@ -3711,7 +3714,9 @@ async function readShownCards(
       ...(card.record.kind === "user" ? { isUserCard: true } : {}),
       ...(suggestion === undefined ? {} : { suggestion }),
       ...(card.record.kind === "question" ? { question: readQuestionCardInfo(card.record)! } : {}),
-      ...(card.record.kind === "direction" ? { direction: readDirectionCardInfo(card.record, cardId === currentDirectionCardId) } : {}),
+      ...(card.record.kind === "direction"
+        ? { direction: readDirectionCardInfo(card.record, cardId === currentDirectionCardId, readDirectionResultLinks(context, card.record)) }
+        : {}),
       ...(notChosenCardIds.has(cardId) ? { moreResults: { sources: listResultSources(card.record, shownCards) } } : {}),
     });
   }
@@ -3800,10 +3805,14 @@ async function readDirectionCards(boardFolder: string, appDataFolder: string | u
   return { current: parsed.current, versions };
 }
 
-function readDirectionCardInfo(record: Record<string, unknown>, isCurrent: boolean): DirectionCardInfo {
+/** What the window shows below a direction card; `links` are the results its "supports" and "against" name that its "restsOn" leads to. */
+function readDirectionCardInfo(record: Record<string, unknown>, isCurrent: boolean, links: { supports?: string; against?: string }): DirectionCardInfo {
   const { conclusion, limitation, nextTest, nextTestSpec, date } = readCardRecordFields(record);
+  const { supports, against } = links;
   return {
     ...(conclusion === undefined || limitation === undefined || nextTest === undefined ? {} : { parts: { conclusion, limitation, nextTest } }),
+    ...(supports === undefined ? {} : { supports }),
+    ...(against === undefined ? {} : { against }),
     ...(nextTestSpec === undefined ? {} : { nextTestSpec }),
     date: date!,
     isCurrent,
@@ -4035,6 +4044,11 @@ async function checkBoardCards(boardFolder: string, appDataFolder?: string, only
         console.warn(`The card "${cardId}" in "${boardFolder}" is not shown: ${problem}.`);
       }
       check.fileCheck.lastProblem = problem;
+      const linkProblem = "card" in check && check.card.record.kind === "direction" ? readDirectionResultLinks(context, check.card.record).problem : undefined;
+      if (linkProblem !== undefined && linkProblem !== check.fileCheck.lastLinkProblem) {
+        console.warn(`The card "${cardId}" in "${boardFolder}" is shown without a link: ${linkProblem}.`);
+      }
+      check.fileCheck.lastLinkProblem = linkProblem;
     }
     const title = check.fileCheck?.htmlCheck.title;
     if ("card" in check) shownCards.set(cardId, check.card);
@@ -4283,6 +4297,7 @@ async function readCardFileCheck(boardFolder: string, cardId: string, checkUserC
     isComplete,
     htmlCheck,
     lastProblem: known?.lastProblem,
+    lastLinkProblem: known?.lastLinkProblem,
   };
   cardFileChecks.set(verifiedPath, check);
   return check;

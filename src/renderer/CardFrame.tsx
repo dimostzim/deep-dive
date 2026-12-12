@@ -13,7 +13,7 @@ import { answerQuestion, cardPath } from "./api.ts";
 import type { CardPlacement } from "./board-layout.ts";
 import { CardActions } from "./CardActions.tsx";
 import { CardBandBar } from "./CardBand.tsx";
-import { DirectionParts } from "./DirectionParts.tsx";
+import { DirectionParts, type NextTestSpecView } from "./DirectionParts.tsx";
 import { areCardPlacementsEqual, areCardViewsEqual } from "./optimistic-board.ts";
 import { QuestionAnswers } from "./QuestionAnswers.tsx";
 import { SuggestionBar } from "./SuggestionBar.tsx";
@@ -51,8 +51,12 @@ interface CardFrameProps {
   isStopped: boolean;
   isHighlighted?: boolean;
   isThumbsDownOpen: boolean;
-  /** For a direction card whose next test a spec in Jobs carries out: the title of that spec. */
-  nextTestSpecTitle?: string;
+  /** For a direction card whose next test a spec carries out: where that spec stands, while it is in Jobs. */
+  nextTestSpec?: NextTestSpecView;
+  /** For a direction card whose card record names the result that supports its conclusion: the title of that card, while it is shown. */
+  supportsTitle?: string;
+  /** For a direction card whose card record names the result against its conclusion: the title of that card, while it is shown. */
+  againstTitle?: string;
   actionError?: string;
   onBoardHeightChange: (cardId: string, contentHeight: number, footerHeight: number) => void;
   onCardAction: (cardId: string, action: CardAction) => void;
@@ -61,7 +65,13 @@ interface CardFrameProps {
   onClose: () => void;
   onShowAgain: (cardId: string) => void;
   onReload: (card: CardView) => void;
-  onOpenSpec: (specId: string) => void;
+  /** Opens another card, such as a result that a direction card names. */
+  onOpenCard: (cardId: string) => void;
+  /** Starts the spec of a direction card's next test, as Run in Jobs does. */
+  onRunSpec: (cardId: string, specId: string) => void;
+  /** Opens the spec of a direction card's next test for editing. */
+  onEditSpec: (specId: string) => void;
+  onOpenJobs: () => void;
   children: ReactNode;
 }
 
@@ -83,7 +93,9 @@ function CardFrameInner({
   isStopped,
   isHighlighted = false,
   isThumbsDownOpen,
-  nextTestSpecTitle,
+  nextTestSpec,
+  supportsTitle,
+  againstTitle,
   actionError,
   onBoardHeightChange,
   onCardAction,
@@ -92,7 +104,10 @@ function CardFrameInner({
   onClose,
   onShowAgain,
   onReload,
-  onOpenSpec,
+  onOpenCard,
+  onRunSpec,
+  onEditSpec,
+  onOpenJobs,
   children,
 }: CardFrameProps) {
   const frame = useRef<HTMLIFrameElement>(null);
@@ -104,7 +119,7 @@ function CardFrameInner({
   const footerHeightRef = useRef(0);
   const isChanged = shownCard.version !== card.version;
   const hasDirectionBar =
-    shownCard.direction !== undefined && (!shownCard.direction.isCurrent || shownCard.direction.parts !== undefined || nextTestSpecTitle !== undefined);
+    shownCard.direction !== undefined && (!shownCard.direction.isCurrent || shownCard.direction.parts !== undefined || nextTestSpec !== undefined);
   // The theme at loading rides in the fragment, and later ones by message. The address changes, which loads
   // the card again, only when the version shown changed.
   const [loaded, setLoaded] = useState({ version: shownCard.version, theme });
@@ -319,7 +334,17 @@ function CardFrameInner({
           )}
           {hasDirectionBar && (
             <div ref={footer} className="direction-bar">
-              <DirectionParts direction={shownCard.direction!} nextTestSpecTitle={nextTestSpecTitle} isHeld={isChanged} onOpenSpec={onOpenSpec} />
+              <DirectionParts
+                direction={shownCard.direction!}
+                supportsTitle={supportsTitle}
+                againstTitle={againstTitle}
+                nextTestSpec={nextTestSpec}
+                isHeld={isChanged}
+                onOpenCard={onOpenCard}
+                onRunSpec={(specId) => onRunSpec(card.id, specId)}
+                onEditSpec={onEditSpec}
+                onOpenJobs={onOpenJobs}
+              />
             </div>
           )}
           {children}
@@ -338,7 +363,9 @@ function areCardFramePropsEqual(prev: CardFrameProps, next: CardFrameProps): boo
     prev.isStopped !== next.isStopped ||
     prev.isHighlighted !== next.isHighlighted ||
     prev.isThumbsDownOpen !== next.isThumbsDownOpen ||
-    prev.nextTestSpecTitle !== next.nextTestSpecTitle ||
+    JSON.stringify(prev.nextTestSpec) !== JSON.stringify(next.nextTestSpec) ||
+    prev.supportsTitle !== next.supportsTitle ||
+    prev.againstTitle !== next.againstTitle ||
     prev.actionError !== next.actionError ||
     prev.onBoardHeightChange !== next.onBoardHeightChange ||
     prev.onCardAction !== next.onCardAction ||
@@ -347,7 +374,10 @@ function areCardFramePropsEqual(prev: CardFrameProps, next: CardFrameProps): boo
     prev.onClose !== next.onClose ||
     prev.onShowAgain !== next.onShowAgain ||
     prev.onReload !== next.onReload ||
-    prev.onOpenSpec !== next.onOpenSpec
+    prev.onOpenCard !== next.onOpenCard ||
+    prev.onRunSpec !== next.onRunSpec ||
+    prev.onEditSpec !== next.onEditSpec ||
+    prev.onOpenJobs !== next.onOpenJobs
   ) {
     return false;
   }

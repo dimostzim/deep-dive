@@ -259,6 +259,43 @@ describe("the cards an insight or direction card rests on", () => {
     ]);
   });
 
+  test("a direction card links to the results for and against its conclusion that its cards lead to, and a link to any other card is left out without hiding the card", async (t) => {
+    const warnings = t.mock.method(console, "warn", () => {});
+    await writeCard("growth", computedCardHtml("Growth A"), computed);
+    await writeCard("growth-b", computedCardHtml("Growth B"), computedB);
+    await writeCard("growth-c", computedCardHtml("Growth C"), { ...computed, code: "print(3)" });
+    await writeCard("growth-b-insight", INSIGHT_HTML, insight(["growth-b"]));
+    await writeCard("lag-paper", SUGGESTION_HTML, suggestion);
+    // A result that the direction card rests on through an insight card counts as one of its results.
+    await writeCard("direction-named", DIRECTION_HTML, { ...direction(["growth", "growth-b-insight", "lag-paper"]), supports: "growth", against: "growth-b" });
+    await writeCard("direction-supports-only", DIRECTION_HTML, { ...direction(["growth", "growth-b"]), supports: "growth-b" });
+    await writeCard("direction-on-insight", DIRECTION_HTML, { ...direction(["growth", "growth-b-insight"]), supports: "growth-b-insight", against: "growth" });
+    await writeCard("direction-on-suggestion", DIRECTION_HTML, { ...direction(["growth", "growth-b", "lag-paper"]), against: "lag-paper" });
+    await writeCard("direction-elsewhere", DIRECTION_HTML, { ...direction(["growth", "growth-b"]), against: "growth-c" });
+    await writeCard("direction-missing", DIRECTION_HTML, { ...direction(["growth", "growth-b"]), supports: "no-such-card" });
+    const readLinks = async () =>
+      Object.fromEntries(
+        (await store.readBoard(boardId, null)).cards.filter((card) => card.direction !== undefined).map((card) => [card.id, [card.direction!.supports, card.direction!.against]]),
+      );
+    assert.deepEqual(await readLinks(), {
+      "direction-named": ["growth", "growth-b"],
+      "direction-supports-only": ["growth-b", undefined],
+      // An insight card is not itself a result: only that link is left out.
+      "direction-on-insight": [undefined, "growth"],
+      "direction-on-suggestion": [undefined, undefined],
+      "direction-elsewhere": [undefined, undefined],
+      "direction-missing": [undefined, undefined],
+    });
+    // The server log says once why a link is left out.
+    await readLinks();
+    const linkWarnings = warnings.mock.calls.map((call) => String(call.arguments[0])).filter((message) => message.includes("is shown without a link"));
+    assert.equal(linkWarnings.length, 4, linkWarnings.join("\n"));
+    assert.ok(
+      linkWarnings.some((message) => message.includes('"direction-on-insight"') && message.includes('names "growth-b-insight" in "supports", which is not one of the results its "restsOn" leads to')),
+      linkWarnings.join("\n"),
+    );
+  });
+
   test("a pinned direction card that a newer one replaced shows the date it was made, and the current one shows its three parts", async () => {
     await writeCard("growth", computedCardHtml("Growth A"), computed);
     await writeCard("growth-b", computedCardHtml("Growth B"), computedB);

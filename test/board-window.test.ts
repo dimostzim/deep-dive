@@ -1,15 +1,17 @@
 // Headless Chromium checks of the board window: what the card controls offer, Set aside, opening cards from the
-// keyboard, which board report the window keeps, a failed board read, and Show cards in Jobs.
+// keyboard, which board report the window keeps, a failed board read, Show cards in Jobs, and the results a direction card links to.
 
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { FakeAgentProgram, type FakeCard } from "../src/agent-programs/fake-agent-program.ts";
+import { FakeAgentProgram, type FakeCard, type FakePause, type FakeSpec, type FakeSpecRunWork } from "../src/agent-programs/fake-agent-program.ts";
+import { CARD_STYLE } from "../src/server/figure-style.ts";
 import { pinUvDownload } from "../src/server/python-environment.ts";
 import { startServer, type RunningServer } from "../src/server/server.ts";
 import type { BoardReport, CardWidth } from "../src/shared/api.ts";
@@ -67,8 +69,16 @@ describe("board window", () => {
     await rm(root, { recursive: true, force: true });
   });
 
-  /** Starts the server with the fake agent program writing `cards`, and makes a board; undefined when Chromium cannot run here. */
-  async function startBoard(t: TestContext, cards: FakeCard[], name: string): Promise<BoardReport | undefined> {
+  /**
+   * Starts the server with the fake agent program writing `cards`, and the specs, choice of prominent cards and pause
+   * given, and makes a board; undefined when Chromium cannot run here.
+   */
+  async function startBoard(
+    t: TestContext,
+    cards: FakeCard[],
+    name: string,
+    agent: { specs?: FakeSpec[]; specRunWork?: Record<string, FakeSpecRunWork>; prominentCards?: { prominent: string[] }; pause?: FakePause } = {},
+  ): Promise<BoardReport | undefined> {
     const hasDistRenderer = await stat(path.join(DIST_RENDERER_FOLDER, "index.html")).then(
       (info) => info.isFile(),
       () => false,
@@ -90,7 +100,10 @@ describe("board window", () => {
     await Promise.all([mkdir(boardsFolder), mkdir(dataFolder)]);
     const sourceCsv = path.join(root, "growth.csv");
     await writeFile(sourceCsv, "strain,od\nA,0.5\nB,0.9\n");
-    fakeAgent = new FakeAgentProgram(cards);
+    fakeAgent = new FakeAgentProgram(cards, agent.pause);
+    fakeAgent.prominentCards = agent.prominentCards;
+    fakeAgent.specs = agent.specs ?? [];
+    Object.assign(fakeAgent.specRunWork, agent.specRunWork);
     server = await startServer({
       boardsFolder,
       settingsFile: path.join(dataFolder, "settings.json"),
@@ -551,6 +564,331 @@ with sync_playwright() as p:
     assert panel.inner_text() == 'Prompt "How did the second strain grow?" is answered by Second growth result: It shows the growth of the second strain.', panel.inner_text()
     panel.get_by_role("button", name="Second growth result", exact=True).click()
     page.wait_for_selector('.card[data-card-id="second"] .card-panel.enlarged')
+    assert page_errors == [], page_errors
+    browser.close()
+`,
+    );
+  });
+
+  test("a direction card links to the results for and against its conclusion, on the board and enlarged, and opens one under More results or Set aside from its band", async (t) => {
+    const directionCard = (id: string, title: string, fields: Record<string, unknown>): FakeCard => ({
+      id,
+      html: `<!doctype html><html><head><meta name="card-width" content="2"><style>${CARD_STYLE}</style></head><body><h1>${title}</h1></body></html>`,
+      record: {
+        kind: "direction",
+        agentProgram: "fake agent program",
+        model: "fake-model",
+        date: "2026-12-12",
+        restsOn: ["r-first", "r-second", "r-control"],
+        conclusion: "Strain C grows slowest in both experiments.",
+        limitation: "The heat-killed control drifts upward, so part of the gap may be drift.",
+        nextTest: "Repeat the curves with a fresh control.",
+        ...fields,
+      },
+    });
+    const cards = [
+      makeGrowthCard("r-first", "Growth of strain A", 1, "print(1)"),
+      makeGrowthCard("r-second", "Growth of strain B", 1, "print(2)"),
+      makeGrowthCard("r-third", "Growth of strain C", 1, "print(3)"),
+      makeGrowthCard("r-control", "Heat-killed control", 1, "print(4)"),
+      // Written first, it is the earlier direction; it names no result, as a direction card made before the links does not.
+      directionCard("direction-plain", "Strain C may grow slowest", {}),
+      directionCard("direction-linked", "Strain C grows slowest", { supports: "r-first", against: "r-control" }),
+    ];
+    const board = await startBoard(t, cards, "Direction links", { prominentCards: { prominent: ["r-first", "r-second", "r-third"] } });
+    if (board === undefined) return;
+    assert.ok(board.cards.find((card) => card.id === "r-control")!.moreResults !== undefined, "the result against waits under More results");
+    await runCheck(
+      board,
+      `
+def card(card_id):
+    return page.locator(f'.card[data-card-id="{card_id}"]')
+def band(label):
+    return page.locator(".card-band-toggle", has_text=label)
+def labels(locator):
+    return [label.strip() for label in locator.locator(".direction-parts dt").all_inner_texts()]
+def texts(locator):
+    return [text.strip() for text in locator.locator(".direction-parts dd").all_inner_texts()]
+def enlarged(card_id):
+    return page.locator(f'.card[data-card-id="{card_id}"] .card-panel.enlarged')
+
+with sync_playwright() as p:
+    browser, page = open_board(p, 1280)
+    linked = card("direction-linked")
+    linked.locator(".direction-link").first.wait_for()
+    # Each label stands above its text, and each link follows the text it backs, after muted words.
+    assert labels(linked) == ["What the results show", "What could change this", "What to do next"], labels(linked)
+    assert linked.locator(".direction-parts dt").first.bounding_box()["y"] < linked.locator(".direction-parts dd").first.bounding_box()["y"]
+    assert texts(linked)[0].endswith("Based on: Growth of strain A"), texts(linked)
+    assert texts(linked)[1].endswith("See: Heat-killed control"), texts(linked)
+    assert linked.locator(".direction-parts dd .muted").all_inner_texts() == ["Based on:", "See:"]
+    assert linked.locator(".direction-link").all_inner_texts() == ["Growth of strain A", "Heat-killed control"]
+    # A direction card that names no result shows its three parts with no link and no words for one.
+    assert labels(card("direction-plain")) == ["What the results show", "What could change this", "What to do next"], labels(card("direction-plain"))
+    assert card("direction-plain").locator(".direction-link").count() == 0
+    assert not any("Based on:" in text or "See:" in text for text in texts(card("direction-plain"))), texts(card("direction-plain"))
+
+    # The result against waits under More results: its link opens the band and the card from there.
+    assert band("More results").get_attribute("aria-expanded") == "false"
+    linked.get_by_role("button", name="Heat-killed control").click()
+    enlarged("r-control").wait_for()
+    assert band("More results").get_attribute("aria-expanded") == "true"
+    page.keyboard.press("Escape")
+    page.locator(".card-panel.enlarged").wait_for(state="detached")
+    assert card("r-control").bounding_box()["y"] > band("More results").bounding_box()["y"], "the card is in its place under the open band"
+
+    # Enlarged, the direction card shows the same links, and Rests on shows the titles, with the card id as tooltip.
+    status, _ = api(f"api/boards/{enc}/cards/r-second/send-to-end", {})
+    assert status == 200
+    band("Set aside").wait_for()
+    linked.locator(".direction-parts dt").first.click()
+    rests_on = enlarged("direction-linked").locator(".rests-on button")
+    rests_on.first.wait_for()
+    assert [(button.inner_text(), button.get_attribute("title")) for button in rests_on.all()] == [("Growth of strain A", "r-first"), ("Growth of strain B", "r-second"), ("Heat-killed control", "r-control")]
+    assert enlarged("direction-linked").locator(".direction-link").all_inner_texts() == ["Growth of strain A", "Heat-killed control"]
+    # A card set aside opens from Rests on with its band.
+    assert band("Set aside").get_attribute("aria-expanded") == "false"
+    rests_on.get_by_text("Growth of strain B").click()
+    enlarged("r-second").wait_for()
+    assert band("Set aside").get_attribute("aria-expanded") == "true"
+    page.keyboard.press("Escape")
+    # The link for the result that supports the conclusion opens it on the board.
+    linked.get_by_role("button", name="Growth of strain A").click()
+    enlarged("r-first").wait_for()
+    assert page_errors == [], page_errors
+    browser.close()
+
+    # A link to a card that is no longer shown is not drawn.
+    status, report = api(f"api/boards/{enc}")
+    for shown in report["cards"]:
+        if shown["id"] == "direction-linked":
+            shown["direction"]["against"] = "r-gone"
+    browser = p.chromium.launch(headless=True)
+    page = browser.new_page(viewport={"width": 1280, "height": 900})
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+    page.route("**/events", lambda route: route.fulfill(status=200, headers={"Content-Type": "text/event-stream"}, body="retry: 600000\\ndata: " + json.dumps(report) + "\\n\\n"))
+    page.goto(launch_url, wait_until="networkidle")
+    page.get_by_role("button", name=board_name, exact=True).click()
+    linked = card("direction-linked")
+    linked.locator(".direction-link").first.wait_for()
+    assert labels(linked) == ["What the results show", "What could change this", "What to do next"], labels(linked)
+    assert texts(linked)[0].endswith("Based on: Growth of strain A"), texts(linked)
+    assert "See:" not in texts(linked)[1], texts(linked)
+    assert page_errors == [], page_errors
+    browser.close()
+`,
+    );
+  });
+  test("a direction card shows where the analysis of its next step stands: Run analysis with its estimate and Edit analysis plan while it waits, then running, finished, failed or stopped, and nothing once dismissed; a held card and a refusal", async (t) => {
+    // A run of a spec is held at its pauses while this file exists; the browser check makes it.
+    const holdFile = path.join(root, "hold-spec-runs");
+    const directionCard = (id: string, specId: string): FakeCard => ({
+      id,
+      html: `<!doctype html><html><head><meta name="card-width" content="2"><style>${CARD_STYLE}</style></head><body><h1>Direction ${id}</h1></body></html>`,
+      record: {
+        kind: "direction",
+        agentProgram: "fake agent program",
+        model: "fake-model",
+        date: "2026-12-12",
+        restsOn: ["r-first", "r-second"],
+        conclusion: "Strain C grows slowest.",
+        limitation: "A longer lag phase and a slower exponential phase explain it equally well.",
+        nextTest: "Resample the growth curves of each strain.",
+        nextTestSpec: specId,
+        supports: "r-first",
+        against: "r-second",
+      },
+    });
+    const spec = (id: string, title: string, estimate = ""): FakeSpec => ({ id, text: `# ${title}\n\n## Question\nHow certain is it?\n${estimate}` });
+    const board = await startBoard(
+      t,
+      [
+        makeGrowthCard("r-first", "Growth of strain A", 1, "print(1)"),
+        makeGrowthCard("r-second", "Growth of strain B", 1, "print(2)"),
+        directionCard("direction-run", "j-ui0002-lag-phase"),
+        directionCard("direction-stopped", "j-ui0002-stopped"),
+        directionCard("direction-empty", "j-ui0002-empty"),
+        directionCard("direction-failed", "j-ui0002-failed"),
+        directionCard("direction-dismissed", "j-ui0002-medium"),
+        directionCard("direction-refused", "j-ui0002-refused"),
+      ],
+      "Direction analysis",
+      {
+        specs: [
+          spec("j-ui0002-lag-phase", "Bootstrap the lag phase", "\n## Estimate\nabout 10-30 min\n"),
+          spec("j-ui0002-stopped", "Permutation test"),
+          spec("j-ui0002-empty", "Look for a fourth strain"),
+          spec("j-ui0002-failed", "Fit a growth model"),
+          spec("j-ui0002-medium", "Strain by medium model"),
+          spec("j-ui0002-refused", "Compare two media"),
+        ],
+        specRunWork: {
+          "j-ui0002-lag-phase": { outputs: [{ file: "lag.csv", text: "strain,lag_h\nA,1.5\n" }], cards: [makeGrowthCard("lag-ci", "Bootstrap lag intervals", 1, "print(5)")] },
+          "j-ui0002-empty": { outputs: [], cards: [], summary: "No fourth strain is in the data." },
+          "j-ui0002-failed": { outputs: [], cards: [], reportedOutcome: "failed" },
+        },
+        // Every board run chooses no candidate, so the card that the run of the analysis plan makes goes under More results.
+        prominentCards: { prominent: [] },
+        pause: async () => {
+          while (existsSync(holdFile)) await new Promise((resolve) => setTimeout(resolve, 20));
+        },
+      },
+    );
+    if (board === undefined) return;
+    await runCheck(
+      board,
+      `
+import os
+hold_file = ${JSON.stringify(holdFile)}
+record_file = ${JSON.stringify(path.join(root, "boards", board.id, "cards", "direction-run.json"))}
+def card(card_id):
+    return page.locator(f'.card[data-card-id="{card_id}"]')
+def actions(card_id):
+    return [text.strip() for text in card(card_id).locator(".direction-actions button").all_inner_texts()]
+def wait_for_actions(card_id, expected):
+    page.wait_for_function("([cardId, expected]) => JSON.stringify([...document.querySelectorAll('.card[data-card-id=\\"' + cardId + '\\"] .direction-actions button')].map((button) => button.textContent.trim())) === JSON.stringify(expected)", arg=[card_id, expected], timeout=20000)
+def open_jobs_from(card_id, label):
+    card(card_id).get_by_role("button", name=label).click()
+    page.locator(".jobs-popover").wait_for()
+    page.keyboard.press("Escape")
+    page.locator(".jobs-popover").wait_for(state="detached")
+
+with sync_playwright() as p:
+    browser, page = open_board(p, 1280)
+    run_card = card("direction-run")
+    run_card.locator(".direction-actions").wait_for()
+    # The actions of the analysis plan stand below the text of What to do next.
+    assert run_card.locator(".direction-parts dt").all_inner_texts()[2] == "What to do next", run_card.locator(".direction-parts dt").all_inner_texts()
+    assert run_card.locator(".direction-parts dd").nth(2).locator(".direction-actions").count() == 1
+    assert run_card.locator(".direction-actions").bounding_box()["y"] > run_card.locator(".direction-parts dt").nth(2).bounding_box()["y"] + run_card.locator(".direction-parts dt").nth(2).bounding_box()["height"]
+    # Waiting: the two actions, the estimate as Jobs shows it beside Run analysis, and the title of the analysis plan only as tooltip.
+    assert actions("direction-run") == ["Run analysis", "Edit analysis plan"], actions("direction-run")
+    assert run_card.locator(".direction-run .muted").inner_text() == "est. 10-30 min"
+    assert "Bootstrap the lag phase" not in run_card.locator(".direction-bar").inner_text()
+    run_button = run_card.get_by_role("button", name="Run analysis")
+    edit_button = run_card.get_by_role("button", name="Edit analysis plan")
+    assert run_button.get_attribute("title") == "Bootstrap the lag phase"
+    assert edit_button.get_attribute("title") == "Bootstrap the lag phase"
+    # No estimate, no text.
+    assert card("direction-dismissed").locator(".direction-run .muted").count() == 0
+
+    # Edit analysis plan opens the plan in its editing state; Cancel goes back to reading it, as from Jobs.
+    edit_button.click()
+    editor = page.locator(".spec-modal .spec-editor")
+    page.wait_for_function("() => document.querySelector('.spec-editor')?.value.includes('about 10-30 min')")
+    page.locator(".spec-modal").get_by_role("button", name="Cancel").click()
+    page.locator(".spec-modal .spec-markdown").wait_for()
+    page.keyboard.press("Escape")
+    page.locator(".spec-modal").wait_for(state="detached")
+    # Saving an edit works as from Jobs: the estimate beside Run analysis follows the new text, with the note that Jobs gives.
+    edit_button.click()
+    page.wait_for_function("() => document.querySelector('.spec-editor')?.value.includes('about 10-30 min')")
+    editor.fill(editor.input_value().replace("about 10-30 min", "about 2-3 h"))
+    page.locator(".spec-modal").get_by_role("button", name="Save").click()
+    page.locator(".spec-modal .spec-markdown").wait_for()
+    page.keyboard.press("Escape")
+    page.locator(".spec-modal").wait_for(state="detached")
+    page.wait_for_function("() => document.querySelector('.card[data-card-id=\\"direction-run\\"] .direction-run .muted')?.textContent === 'est. 2-3 h'")
+    assert run_card.locator(".direction-run .muted").get_attribute("title") == "Estimated before the analysis plan was edited"
+
+    # A held card, open while its card record changed, waits: Run analysis, Edit analysis plan and the two result links are disabled until it is reloaded.
+    run_card.locator(".direction-parts dt").first.click()
+    panel = page.locator('.card[data-card-id="direction-run"] .card-panel.enlarged')
+    panel.wait_for()
+    with open(record_file) as file:
+        record = json.load(file)
+    record["conclusion"] = "Strain C grows slowest in both experiments."
+    with open(record_file, "w") as file:
+        json.dump(record, file)
+    # Another change on the board brings the changed card to the window.
+    api(f"api/boards/{enc}/cards/r-second/actions", {"action": "pin"})
+    panel.locator(".card-changed").wait_for(timeout=10000)
+    for name in ["Run analysis", "Edit analysis plan", "Growth of strain A", "Growth of strain B"]:
+        assert panel.locator(".direction-bar").get_by_role("button", name=name, exact=True).is_disabled(), name
+    panel.locator(".card-changed").get_by_role("button", name="Reload").click()
+    panel.locator(".card-changed").wait_for(state="detached")
+    for name in ["Run analysis", "Edit analysis plan", "Growth of strain A", "Growth of strain B"]:
+        assert panel.locator(".direction-bar").get_by_role("button", name=name, exact=True).is_enabled(), name
+    page.keyboard.press("Escape")
+    panel.wait_for(state="detached")
+
+    # Run analysis starts the analysis as Run in Jobs does; while it is carried out the card says so and opens Jobs.
+    open(hold_file, "w").close()
+    run_button.click()
+    wait_for_actions("direction-run", ["Analysis running"])
+    status, report = api(f"api/boards/{enc}")
+    assert [job["state"] for job in report["queuedJobs"] if job["id"] == "j-ui0002-lag-phase"] == ["running"], report["queuedJobs"]
+    open_jobs_from("direction-run", "Analysis running")
+    # With Jobs open, Analysis running leaves it open.
+    page.locator(".jobs-trigger").click()
+    page.locator(".jobs-popover").wait_for()
+    run_card.get_by_role("button", name="Analysis running").evaluate("button => button.click()")
+    page.wait_for_timeout(300)
+    assert page.locator(".jobs-popover").count() == 1, "Jobs stays open"
+    page.keyboard.press("Escape")
+    page.locator(".jobs-popover").wait_for(state="detached")
+    # Stopped by the user, the analysis says so and opens Jobs.
+    status, report = api(f"api/boards/{enc}/jobs/j-ui0002-stopped/run", {})
+    assert status == 201, status
+    run_id = [job["run"]["id"] for job in report["queuedJobs"] if job["id"] == "j-ui0002-stopped"][0]
+    status, _ = api(f"api/boards/{enc}/runs/{run_id}/stop", {})
+    assert status == 200, status
+    wait_for_actions("direction-stopped", ["Analysis stopped"])
+    open_jobs_from("direction-stopped", "Analysis stopped")
+
+    # Finished: Analysis finished opens the card the run made, from More results when the board run that follows did not choose it.
+    os.remove(hold_file)
+    wait_for_actions("direction-run", ["Analysis finished"])
+    for attempt in range(400):
+        status, report = api(f"api/boards/{enc}")
+        if report["run"] is None and any(c["id"].endswith("lag-ci") and "moreResults" in c for c in report["cards"]):
+            break
+        page.wait_for_timeout(50)
+    else:
+        raise AssertionError("the card of the analysis did not go under More results")
+    more_results = page.locator(".card-band-toggle", has_text="More results")
+    assert more_results.get_attribute("aria-expanded") == "false"
+    run_card.get_by_role("button", name="Analysis finished").click()
+    page.locator('.card[data-card-id$="lag-ci"] .card-panel.enlarged').wait_for()
+    assert more_results.get_attribute("aria-expanded") == "true"
+    page.keyboard.press("Escape")
+    page.locator(".card-panel.enlarged").wait_for(state="detached")
+    # A run that made no card opens Jobs; a failed run says so and opens Jobs.
+    for spec_id in ["j-ui0002-empty", "j-ui0002-failed"]:
+        status, _ = api(f"api/boards/{enc}/jobs/{spec_id}/run", {})
+        assert status == 201, status
+    wait_for_actions("direction-empty", ["Analysis finished"])
+    open_jobs_from("direction-empty", "Analysis finished")
+    wait_for_actions("direction-failed", ["Analysis failed"])
+    open_jobs_from("direction-failed", "Analysis failed")
+
+    # Dismissed in Jobs, the analysis leaves the card.
+    status, _ = api(f"api/boards/{enc}/jobs/j-ui0002-medium/dismiss", {})
+    assert status == 200, status
+    card("direction-dismissed").locator(".direction-actions").wait_for(state="detached")
+
+    # A refusal of Run analysis is shown as the refusals of other actions on a card are: in the top bar for a card on the
+    # board, in the card when it is enlarged. This window keeps a board report in which the analysis still waits, and the
+    # server refuses to start it again once it runs.
+    status, report = api(f"api/boards/{enc}")
+    page = browser.new_page(viewport={"width": 1280, "height": 900})
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+    page.route("**/events", lambda route: route.fulfill(status=200, headers={"Content-Type": "text/event-stream"}, body="retry: 600000\\ndata: " + json.dumps(report) + "\\n\\n"))
+    page.goto(launch_url, wait_until="networkidle")
+    page.get_by_role("button", name=board_name, exact=True).click()
+    refused = card("direction-refused")
+    refused.get_by_role("button", name="Run analysis").wait_for()
+    open(hold_file, "w").close()
+    status, _ = api(f"api/boards/{enc}/jobs/j-ui0002-refused/run", {})
+    assert status == 201, status
+    refused.get_by_role("button", name="Run analysis").click()
+    page.locator(".run-message", has_text="already running").wait_for()
+    refused.locator(".direction-parts dt").first.click()
+    refused_panel = refused.locator(".card-panel.enlarged")
+    refused_panel.wait_for()
+    refused_panel.get_by_role("button", name="Run analysis").click()
+    refused_panel.locator(".enlarged-card-error", has_text="already running").wait_for()
+    os.remove(hold_file)
     assert page_errors == [], page_errors
     browser.close()
 `,

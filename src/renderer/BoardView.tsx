@@ -1,7 +1,7 @@
 import { AlertTriangle, Check, FileUp, FolderOpen, Loader2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import { createPortal } from "react-dom";
-import { CARD_DRAG_MESSAGE, type BoardReport, type CardAction, type CardView, type Theme } from "../shared/api.ts";
+import { CARD_DRAG_MESSAGE, WAITING_JOB_STATES, type BoardReport, type CardAction, type CardView, type Theme } from "../shared/api.ts";
 import { ActionsMenu } from "./ActionsMenu.tsx";
 import { AddCardModal } from "./AddCardModal.tsx";
 import {
@@ -10,6 +10,7 @@ import {
   dismissLastExport,
   readBoard,
   remakeCard,
+  runSpec,
   sendCardAction,
   sendCardToEnd,
   sendPrompt,
@@ -27,8 +28,10 @@ import {
 import { CardBand } from "./CardBand.tsx";
 import { calculateCardRows, CardFrame, DEFAULT_CARD_HEIGHT, GRID_GAP, GRID_ROW_HEIGHT } from "./CardFrame.tsx";
 import { readDroppedFiles } from "./dropped-files.ts";
+import type { NextTestSpecView } from "./DirectionParts.tsx";
 import { EnlargedCardDetails } from "./EnlargedCardDetails.tsx";
 import { ExportPinnedModal } from "./ExportPinnedModal.tsx";
+import { formatEstimate } from "./format-estimate.ts";
 import { JobsDropdown } from "./JobsDropdown.tsx";
 import { MessageButton } from "./MessageButton.tsx";
 import {
@@ -99,8 +102,9 @@ export function BoardView({
   const isExportModalOpenRef = useRef(false);
   isExportModalOpenRef.current = isExportModalOpen;
   const [isWebSearchOpen, setIsWebSearchOpen] = useState(false);
-  /** The spec opened from the direction card whose next test it carries out. */
+  /** The spec opened for editing from the direction card whose next test it carries out. */
   const [openSpecId, setOpenSpecId] = useState<string>();
+  const jobsButtonRef = useRef<HTMLButtonElement>(null);
   const isWebSearchOpenRef = useRef(false);
   isWebSearchOpenRef.current = isWebSearchOpen;
   // The dialogs opened from the Actions menu give the focus back to its button when they close.
@@ -330,6 +334,17 @@ export function BoardView({
     setEnlargedCardId(cardId);
   }, []);
 
+  // A card under a closed More results or Set aside opens with its band, so that it is in its place when it closes.
+  const handleOpenCard = useCallback(
+    (cardId: string) => {
+      const card = boardRef.current?.cards.find((shown) => shown.id === cardId);
+      if (card?.moreResults !== undefined) setIsMoreResultsOpen(true);
+      if (card?.isDemoted) setIsSetAsideOpen(true);
+      handleEnlarge(cardId);
+    },
+    [handleEnlarge],
+  );
+
   const handleCloseEnlarged = useCallback(() => {
     setActionError(undefined);
     setThumbsDownTarget(undefined);
@@ -357,13 +372,35 @@ export function BoardView({
     focusActionsButton();
   }, [focusActionsButton]);
 
-  // The enlarged card holds the keyboard focus, so it closes for the spec, which opens over the board.
-  const handleOpenSpec = useCallback(
+  // The enlarged card holds the keyboard focus, so it closes for the spec, which opens over the board, and for Jobs.
+  const handleEditSpec = useCallback(
     (specId: string) => {
       handleCloseEnlarged();
       setOpenSpecId(specId);
     },
     [handleCloseEnlarged],
+  );
+  const handleOpenJobs = useCallback(() => {
+    handleCloseEnlarged();
+    // The Jobs button also closes Jobs, so it is clicked only while Jobs is closed.
+    if (jobsButtonRef.current?.getAttribute("aria-expanded") !== "true") jobsButtonRef.current?.click();
+  }, [handleCloseEnlarged]);
+
+  // The same request as Run in Jobs; a refusal is shown at the card.
+  const handleRunSpec = useCallback(
+    (cardId: string, specId: string) => {
+      const requestBoardId = boardId;
+      setActionError(undefined);
+      runSpec(boardId, specId).then(
+        (updated) => {
+          if (activeBoardIdRef.current === requestBoardId) adoptBoard(updated);
+        },
+        (error: Error) => {
+          if (activeBoardIdRef.current === requestBoardId) setActionError({ cardId, message: error.message });
+        },
+      );
+    },
+    [boardId, adoptBoard],
   );
 
   const handleCloseWebSearch = useCallback(() => {
@@ -600,6 +637,26 @@ export function BoardView({
   const newMoreResultsCount = moreResultsCards.filter((card) => card.isNew).length;
 
   const shownCardIds = useMemo(() => new Set(orderedCards.map((card) => card.id)), [orderedCards]);
+  /** The title of a card that is shown, on the board or in a band, or its card id when its card file has none; undefined for a card that is not shown. */
+  const findCardTitle = (cardId: string | undefined) => {
+    const card = cardId === undefined ? undefined : orderedCards.find((shown) => shown.id === cardId);
+    return card === undefined ? undefined : (card.title ?? card.id);
+  };
+  /** Where the spec of a direction card's next test stands; undefined once it is dismissed or gone. */
+  const findNextTestSpec = (specId: string | undefined): NextTestSpecView | undefined => {
+    const job = specId === undefined ? undefined : board?.queuedJobs.find((queued) => queued.id === specId);
+    if (job === undefined) return undefined;
+    const { title } = job;
+    if (WAITING_JOB_STATES.includes(job.state)) {
+      return { status: "waiting", title, ...(job.estimate === null ? {} : { estimate: formatEstimate(job.estimate) }), isEstimateOutOfDate: job.estimateOutOfDate };
+    }
+    if (job.state === "done") {
+      const cardId = job.lastRun?.cardIds.find((madeCardId) => shownCardIds.has(madeCardId));
+      return { status: "finished", title, ...(cardId === undefined ? {} : { cardId }) };
+    }
+    if (job.state === "running" || job.state === "failed" || job.state === "stopped") return { status: job.state, title };
+    return undefined;
+  };
 
   /** Scrolls the board to the first of the cards, in the order the board shows them, and highlights all of them briefly; opens More results or Set aside first when it holds one of them. */
   const scrollToCards = useCallback(
@@ -726,8 +783,13 @@ export function BoardView({
           onClose={handleCloseEnlarged}
           onShowAgain={handleShowAgain}
           onReload={setShownCard}
-          onOpenSpec={handleOpenSpec}
-          nextTestSpecTitle={board?.queuedJobs.find((job) => job.id === findShownVersion(card).direction?.nextTestSpec)?.title}
+          onOpenCard={handleOpenCard}
+          onRunSpec={handleRunSpec}
+          onEditSpec={handleEditSpec}
+          onOpenJobs={handleOpenJobs}
+          nextTestSpec={findNextTestSpec(findShownVersion(card).direction?.nextTestSpec)}
+          supportsTitle={findCardTitle(findShownVersion(card).direction?.supports)}
+          againstTitle={findCardTitle(findShownVersion(card).direction?.against)}
         >
           {card.id === enlargedCard?.id && (
             <EnlargedCardDetails
@@ -735,7 +797,7 @@ export function BoardView({
               cardId={card.id}
               version={shownCard!.version}
               isHeld={isEnlargedCardChanged}
-              onOpenCard={handleEnlarge}
+              onOpenCard={handleOpenCard}
               onSendPrompt={handleSendPrompt}
             />
           )}
@@ -798,6 +860,7 @@ export function BoardView({
               <MessageButton key={`action:${actionError.cardId}:${actionError.message}`} message={actionError.message} />
             )}
             <JobsDropdown
+              triggerRef={jobsButtonRef}
               boardId={boardId}
               processes={board.activeProcesses}
               queuedJobs={board.queuedJobs}
@@ -911,7 +974,7 @@ export function BoardView({
       )}
       {openSpecJob !== undefined &&
         createPortal(
-          <SpecModal boardId={boardId} job={openSpecJob} onClose={() => setOpenSpecId(undefined)} onBoardUpdated={adoptBoard} />,
+          <SpecModal boardId={boardId} job={openSpecJob} startsEditing onClose={() => setOpenSpecId(undefined)} onBoardUpdated={adoptBoard} />,
           document.body,
         )}
       {board !== undefined && isAddCardOpen && (

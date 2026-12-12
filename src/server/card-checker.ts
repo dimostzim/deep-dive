@@ -425,12 +425,36 @@ export function isStartUpQuestionCard(context: Pick<CardContext, "startUpQuestio
 }
 
 /**
- * The results that the cards `cardIds` lead to, each named by `nameResult`: an extracted, computed or user card is
- * a result, an insight or direction card leads to the results of the cards it rests on, and a suggestion or question
- * card leads to none. Each card is visited once.
+ * The results that a shown direction card's "supports" and "against" name, each kept only when it is one of the results
+ * that its "restsOn" leads to, and why a field was left out. A wrong field costs the card its link, not its place.
  */
+export function readDirectionResultLinks(context: CardContext, record: Record<string, unknown>): { supports?: string; against?: string; problem?: string } {
+  const { restsOn = [], supports, against } = readCardRecordFields(record);
+  const resultCardIds = listResultCardIds(context, restsOn);
+  const named = { supports, against };
+  const wrongFields = (["supports", "against"] as const).filter((field) => named[field] !== undefined && !resultCardIds.includes(named[field]!));
+  const problems = wrongFields.map(
+    (field) => `its card record names ${JSON.stringify(named[field])} in "${field}", which is not one of the results its "restsOn" leads to (${resultCardIds.join(", ")}), so that link is left out`,
+  );
+  return {
+    ...(supports === undefined || wrongFields.includes("supports") ? {} : { supports }),
+    ...(against === undefined || wrongFields.includes("against") ? {} : { against }),
+    ...(problems.length === 0 ? {} : { problem: problems.join("; ") }),
+  };
+}
+
+/** The results that the cards `cardIds` lead to (see `listResultCardIds`), each named by `nameResult`. */
 function listResults(context: CardContext, cardIds: readonly string[]): Set<string> {
-  const results = new Set<string>();
+  return new Set(listResultCardIds(context, cardIds).map((cardId) => nameResult(cardId, context.shownCardRecords.get(cardId)!)));
+}
+
+/**
+ * The card ids of the results that the cards `cardIds` lead to: an extracted, computed or user card is a result, an
+ * insight or direction card leads to the results of the cards it rests on, and a suggestion or question card leads to
+ * none. Each card is visited once.
+ */
+function listResultCardIds(context: CardContext, cardIds: readonly string[]): string[] {
+  const resultCardIds: string[] = [];
   const visited = new Set<string>();
   const pending = [...cardIds];
   for (let cardId = pending.pop(); cardId !== undefined; cardId = pending.pop()) {
@@ -438,10 +462,10 @@ function listResults(context: CardContext, cardIds: readonly string[]): Set<stri
     visited.add(cardId);
     const fields = context.shownCardRecords.get(cardId);
     if (fields === undefined) continue;
-    if (OWN_RESULT_CARD_KINDS.includes(fields.kind!)) results.add(nameResult(cardId, fields));
+    if (OWN_RESULT_CARD_KINDS.includes(fields.kind!)) resultCardIds.push(cardId);
     else if (fields.kind === "insight" || fields.kind === "direction") pending.push(...(fields.restsOn ?? []));
   }
-  return results;
+  return resultCardIds;
 }
 
 /** A question card names what only the user can decide, and at least two of its options rest on cards on the board. */

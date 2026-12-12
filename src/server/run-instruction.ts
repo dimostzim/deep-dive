@@ -820,6 +820,9 @@ A direction card's record also has:
 - "limitation": the strongest limitation of the conclusion or a competing explanation, in one or two sentences
 - "nextTest": the next observation or analysis that would tell the conclusion and the limitation apart, in one or two sentences
 - "nextTestSpec", only when a spec carries out the next test: its spec id
+- "supports": the card id of the result that most strongly supports the conclusion
+- "against", only when a result speaks against the conclusion: the card id of the strongest such result, or of the one the limitation is about; never invent one
+- "supports" and "against" each name an extracted, computed or user card that "restsOn" leads to, directly or through insight or direction cards, and the app shows its title below the card as a link to it
 A question card's record also has:
 - "question": the question, as in its <h1>
 - "options": ${MIN_QUESTION_OPTIONS} to ${MAX_QUESTION_OPTIONS} answers the user can pick, each {"answer": "<a few words>", "effect": "<what you do next when the user picks it>", "restsOn": [<the ids of the cards on the board that support doing it>]}; at least two options each rest on cards, ${LEADS_TO_RESULTS_RULE}
