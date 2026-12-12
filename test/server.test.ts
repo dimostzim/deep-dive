@@ -3874,7 +3874,6 @@ describe("the agent programs in the picker", () => {
       new AntigravityConnection(await writeStandInVariant(folder, STAND_IN_ANTIGRAVITY, "signed-out")),
       new AntigravityConnection(STAND_IN_ANTIGRAVITY),
     ]);
-    const antigravityLimitNote = new AntigravityConnection(STAND_IN_ANTIGRAVITY).limitNote;
     const expectedClaudeCodeLimitNote = null;
     try {
       assert.deepEqual(await app.json<AgentProgramReport[]>("/api/agent-programs"), [
@@ -3891,12 +3890,11 @@ describe("the agent programs in the picker", () => {
           unavailableReason: null,
           setupAction: null,
         },
-        // The note on what Antigravity cannot limit is listed also while it is unavailable.
-        { name: "Antigravity", defaultChoice: ANTIGRAVITY_DEFAULT_CHOICE, limitNote: antigravityLimitNote, models: [], unavailableReason: "not signed in: sign in to Antigravity to use it here", setupAction: "sign-in" },
+        { name: "Antigravity", defaultChoice: ANTIGRAVITY_DEFAULT_CHOICE, limitNote: null, models: [], unavailableReason: "not signed in: sign in to Antigravity to use it here", setupAction: "sign-in" },
         {
           name: "Antigravity",
           defaultChoice: ANTIGRAVITY_DEFAULT_CHOICE,
-          limitNote: antigravityLimitNote,
+          limitNote: null,
           models: [
             { name: "gemini-stand-in", displayName: "Gemini Stand-In", efforts: ["low", "medium", "high", "xhigh"] },
             { name: "orchestrator-stand-in", displayName: "Orchestrator (Stand-In)", efforts: [] },
@@ -3948,7 +3946,7 @@ const standIns: { create: () => AgentProgram; runEnds: [string, string | null][]
       ],
       [
         "verification",
-        'The run failed: Antigravity asks you to verify the Google account it is signed in with. Run "agy" in a terminal, follow the link it shows to verify the account, then start the run again.',
+        'The run failed: Antigravity asks you to verify the Google account it is signed in with. Verify the account with Google, then sign in again from Deep Dive.',
       ],
       ["auto-mode", 'The run failed: Antigravity reported the permission mode "auto", not "request-review", in which it writes only inside the board folder without asking, so the run was refused. The mode may come from Antigravity\'s own settings or from an update of Antigravity.'],
       ["error", "The run failed: Antigravity reported an error: You have exhausted your quota on this model."],

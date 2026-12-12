@@ -31,7 +31,7 @@ const STOP_BOUND_MS = STOP_GRACE_MS + 2500;
 /** Closing must end within this time; it takes several snapshots of the process table, each of which takes seconds on a busy machine. */
 const CLOSE_BOUND_MS = 10_000;
 const VERIFICATION_REASON =
-  'Antigravity asks you to verify the Google account it is signed in with. Run "agy" in a terminal, follow the link it shows to verify the account, then start the run again.';
+  'Antigravity asks you to verify the Google account it is signed in with. Verify the account with Google, then sign in again from Deep Dive.';
 
 let boardFolder: string;
 /** Stands in for the app's data folder, outside the board folder: holds the package cache, Pythons and uv copy. */
@@ -41,7 +41,7 @@ let pythonsFolder: string;
 let uvPath: string;
 let progress: string[];
 let runs: AgentRun[];
-const connection = new AntigravityConnection(STAND_IN, { stopGraceMs: STOP_GRACE_MS });
+let connection: AntigravityConnection;
 
 /** Parent folder outside temporary folders and system caches, matching where the app keeps its data folder. */
 const TEST_DATA_PARENT = defaultUserDataParent();
@@ -50,6 +50,7 @@ beforeEach(async () => {
   boardFolder = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-antigravity-")));
   await mkdir(TEST_DATA_PARENT, { recursive: true });
   dataFolder = await realpath(await mkdtemp(path.join(TEST_DATA_PARENT, "deep-dive-test-")));
+  connection = new AntigravityConnection(STAND_IN, { profileHome: path.join(dataFolder, "antigravity"), stopGraceMs: STOP_GRACE_MS });
   packageCacheFolder = path.join(dataFolder, "package-cache");
   pythonsFolder = path.join(dataFolder, "python");
   uvPath = path.join(dataFolder, "uv-0.11.16", "uv");
@@ -88,7 +89,7 @@ function startRun(instruction: string, request: Partial<RunRequest> = {}): Agent
   return run;
 }
 
-async function readCall(folder = boardFolder): Promise<{ args: string[]; pid: number; turnCount: number; instruction: string; environmentNames: string[] }> {
+async function readCall(folder = boardFolder): Promise<{ args: string[]; pid: number; turnCount: number; instruction: string; home: string; geminiHome: string; environmentNames: string[] }> {
   return JSON.parse(await readFile(path.join(folder, "stand-in-call.json"), "utf8"));
 }
 
@@ -137,6 +138,13 @@ test("the models, with Antigravity's own names for them, are grouped from its li
     { name: "orchestrator-stand-in", displayName: "Orchestrator (Stand-In)", efforts: [] },
     { name: "gemini-small", displayName: "Gemini Small", efforts: ["low"] },
   ]);
+});
+
+test("Antigravity refuses to use a linked Gemini folder", async () => {
+  const profile = path.join(dataFolder, "antigravity");
+  await mkdir(profile);
+  await symlink(boardFolder, path.join(profile, ".gemini"));
+  await assert.rejects(connection.listModels(), /symbolic links/);
 });
 
 test("Antigravity that is not installed is reported as unavailable, with the reason", async () => {
@@ -198,6 +206,8 @@ test("a run starts a fresh session in stream-json mode with the sandbox, web rea
   ]);
   const denied: string[] = settings.permissions.deny;
   const defaultAppData = path.join(homedir(), ".gemini", "antigravity-cli");
+  assert.ok(denied.includes(`write_file(${path.join(homedir(), ".gemini")})`));
+  assert.ok(denied.includes(`write_file(${path.join(dataFolder, "antigravity", ".gemini", "antigravity-cli", "brain")})`));
   const platformDenied =
     process.platform === "darwin"
       ? [path.join(homedir(), "Library", "Caches")]
@@ -578,13 +588,18 @@ test("hot-spare single-run lifecycle pre-warms an idle Antigravity spare after t
 });
 
 test("a run and the spare pre-started after it get the app's system, proxy and Antigravity settings, but no unrelated variable", async () => {
-  const environments = await withAppEnvironment({ [UNRELATED_VARIABLE]: "unrelated", HTTPS_PROXY: "http://proxy.invalid:3128", GEMINI_API_KEY: "invented" }, async () => {
+  const environments = await withAppEnvironment({ [UNRELATED_VARIABLE]: "unrelated", HTTPS_PROXY: "http://proxy.invalid:3128", ANTIGRAVITY_APP_DATA_DIR: path.join(homedir(), ".gemini"), GEMINI_API_KEY: "invented" }, async () => {
     await startRun("finish").done;
     const first = await readCall();
     const spares = await waitForSpares(2);
     await startRun("finish").done;
     const second = await readCall();
     assert.equal(second.pid, spares[1]!.pid);
+    for (const call of [first, second]) {
+      assert.equal(call.home, path.join(dataFolder, "antigravity"));
+      assert.equal(call.geminiHome, path.join(call.home, ".gemini"));
+      assert.ok(!call.environmentNames.includes("ANTIGRAVITY_APP_DATA_DIR"));
+    }
     return [first.environmentNames, second.environmentNames];
   });
   for (const names of environments) {

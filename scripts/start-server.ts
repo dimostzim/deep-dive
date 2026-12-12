@@ -46,7 +46,7 @@ try {
     boardsFolder,
     settingsFile: path.join(dataFolder, "settings.json"),
     rendererFolder: path.resolve("dist", "renderer"),
-    agentPrograms: createAppAgentPrograms(values["fake-agent-program"], {}),
+    agentPrograms: createAppAgentPrograms(values["fake-agent-program"], {}, dataFolder),
     cardCheckIntervalMs: CARD_CHECK_INTERVAL_MS,
     // Without the window, the button of an enlarged extracted card only says what it would open.
     openSourcePage: async (filePath, page) => console.log(`Open ${filePath} at page ${page}`),

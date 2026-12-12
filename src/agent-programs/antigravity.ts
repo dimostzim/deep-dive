@@ -1,11 +1,11 @@
 // The connection to Antigravity, driven through hot-spare single-run
 // `agy --input-format stream-json --output-format stream-json` processes per
-// (boardFolder, model, effort, settings, appDataDir). Every run gets a fresh conversation context (ADR 0002),
+// (boardFolder, model, effort, settings, profileHome). Every run gets a fresh conversation context (ADR 0002),
 // preserves 100% of Deep Dive's `--sandbox`, `--disable-slash-commands`, `--settings` write-deny rules, and
 // `permission_mode === "request-review"` enforcement (which `agy acp` cannot configure via `--settings`),
 // kills its entire process group when done, and pre-warms the next idle hot spare in the background.
 
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { oneLine, parseJson, runShortCommand, selectAgentProgramEnv, type LineParser, type OutputEvent } from "./agent-process.ts";
@@ -30,11 +30,11 @@ const LIST_MODELS_TIMEOUT_MS = 20_000;
 /** How long a stop waits after SIGTERM before it kills every process of the run. */
 const STOP_GRACE_MS = 3000;
 /**
- * Antigravity's own variables, from antigravity.google/docs/cli; ANTIGRAVITY_APP_DATA_DIR, which moves its folder; and
+ * Antigravity's own variables, from antigravity.google/docs/cli; and
  * where Google's Application Default Credentials are, with which it signs in when AGY_ADC_AUTH is set.
  */
 const ANTIGRAVITY_VARIABLE =
-  /^(AGY_.*|ANTIGRAVITY_APP_DATA_DIR|GEMINI_API_KEY|GOOGLE_GEMINI_BASE_URL|GOOGLE_CLOUD_QUOTA_PROJECT|GOOGLE_CLOUD_LOCATION|GOOGLE_APPLICATION_CREDENTIALS|CLOUDSDK_CONFIG)$/;
+  /^(AGY_.*|GEMINI_API_KEY|GOOGLE_GEMINI_BASE_URL|GOOGLE_CLOUD_QUOTA_PROJECT|GOOGLE_CLOUD_LOCATION|GOOGLE_APPLICATION_CREDENTIALS|CLOUDSDK_CONFIG)$/;
 /** The effort levels Antigravity names (`agy --help`), from low to high. */
 const EFFORT_LEVELS = ["none", "low", "medium", "high", "xhigh", "max"];
 /** Antigravity lists one model per effort level, as `gemini-4-neon-high`, named "Gemini 4 Neon (High)". */
@@ -46,7 +46,7 @@ const SIGNED_OUT_TEXT = "Please sign in";
  * Antigravity 1.5.15, in the result and on stderr); its link to verify the account carries a sign-in token.
  */
 const VERIFICATION_TEXT = /verification required/i;
-const VERIFICATION_REASON = `${ANTIGRAVITY_NAME} asks you to verify the Google account it is signed in with. Run "agy" in a terminal, follow the link it shows to verify the account, then start the run again.`;
+const VERIFICATION_REASON = `${ANTIGRAVITY_NAME} asks you to verify the Google account it is signed in with. Verify the account with Google, then sign in again from Deep Dive.`;
 const VERIFICATION_UNAVAILABLE_REASON = "the Google account needs to be verified: verify your Google account to use Antigravity here";
 /** An escape of a JSON text, also of a JSON text inside another one, that can stand in a web address. */
 const ADDRESS_ESCAPE = String.raw`\\+(?:u[0-9a-fA-F]{4}|\/)`;
@@ -203,8 +203,7 @@ export class AntigravityConnection implements AgentProgram {
   readonly name = ANTIGRAVITY_NAME;
   readonly command: string;
   readonly defaultChoice: ModelChoice;
-  readonly limitNote =
-    "A run can also write to Antigravity's own folder for that run (in ~/.gemini), and it ends early at the first step that would need your approval.";
+  private readonly profileHome: string;
   readonly setup: AgentProgramSetup;
   private readonly stopGraceMs: number;
   private readonly idleTimeoutMs: number;
@@ -214,12 +213,14 @@ export class AntigravityConnection implements AgentProgram {
   constructor(
     command: string,
     {
+      profileHome = path.join(homedir(), process.platform === "darwin" ? "Library/Application Support" : ".config", "deep-dive", "antigravity"),
       defaultChoice = ANTIGRAVITY_DEFAULT_CHOICE,
       stopGraceMs = STOP_GRACE_MS,
       idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS,
       setup,
-    }: { defaultChoice?: ModelChoice; stopGraceMs?: number; idleTimeoutMs?: number; setup?: SetupOptions } = {},
+    }: { profileHome?: string; defaultChoice?: ModelChoice; stopGraceMs?: number; idleTimeoutMs?: number; setup?: SetupOptions } = {},
   ) {
+    this.profileHome = path.resolve(profileHome);
     this.command = command;
     this.defaultChoice = defaultChoice;
     this.stopGraceMs = stopGraceMs;
@@ -230,12 +231,28 @@ export class AntigravityConnection implements AgentProgram {
       ...(canInstall
         ? {
             manualInstallCommand: setupOptions.installCommand?.displayCommand ?? ANTIGRAVITY_INSTALL_COMMAND,
-            startInstall: (callbacks) => startVendorInstall(this.name, ANTIGRAVITY_INSTALL_COMMAND, buildAntigravityProgramEnv(), callbacks, setupOptions),
+            startInstall: (callbacks) => startVendorInstall(this.name, ANTIGRAVITY_INSTALL_COMMAND, buildAntigravityEnv(selectAgentProgramEnv([])), callbacks, setupOptions),
           }
         : {}),
-      manualSignInCommand: formatManualCommand(this.command, []),
-      startSignIn: (callbacks) => startAntigravitySignIn(this.name, this.command, buildAntigravityProgramEnv(), callbacks, setupOptions),
+      manualSignInCommand: formatManualCommand("env", [
+        ...Object.entries(profileEnvironment(this.profileHome)).map(([key, value]) => `${key}=${value}`),
+        this.command,
+      ]),
+      startSignIn: (callbacks) => startAntigravitySignIn(this.name, this.command, this.programEnv(), callbacks, setupOptions),
     };
+  }
+
+  private programEnv(): NodeJS.ProcessEnv {
+    const home = this.profileHome;
+    const personal = path.join(homedir(), ".gemini");
+    if (isSameOrInside(home, personal) || home === homedir()) throw new Error("Antigravity needs a separate Deep Dive profile.");
+    mkdirSync(home, { recursive: true, mode: 0o700 });
+    const gemini = path.join(home, ".gemini");
+    const directories = [home, gemini, path.join(gemini, "antigravity-cli")];
+    if (directories.some((folder) => lstatSync(folder, { throwIfNoEntry: false })?.isSymbolicLink())) {
+      throw new Error("Antigravity needs a private profile directory without symbolic links.");
+    }
+    return buildAntigravityEnv({ ...selectAgentProgramEnv([ANTIGRAVITY_VARIABLE]), ...profileEnvironment(home) });
   }
 
   /** Reads `agy models`, which lists one line per model and effort level, and groups the lines by model. */
@@ -243,7 +260,7 @@ export class AntigravityConnection implements AgentProgram {
     const commandLine = `${path.basename(this.command)} models`;
     let listing;
     try {
-      listing = await runShortCommand(this.name, this.command, ["models"], LIST_MODELS_TIMEOUT_MS, buildAntigravityProgramEnv());
+      listing = await runShortCommand(this.name, this.command, ["models"], LIST_MODELS_TIMEOUT_MS, this.programEnv());
     } catch (error) {
       if (error instanceof AgentProgramUnavailable) {
         if (VERIFICATION_TEXT.test(error.reason)) throw new AgentProgramUnavailable(this.name, VERIFICATION_UNAVAILABLE_REASON);
@@ -283,7 +300,7 @@ export class AntigravityConnection implements AgentProgram {
     const updatedAt = new Date().toISOString();
     let result;
     try {
-      result = await runShortCommand(this.name, this.command, ["usage", "--json"], LIST_MODELS_TIMEOUT_MS, buildAntigravityProgramEnv(), signal);
+      result = await runShortCommand(this.name, this.command, ["usage", "--json"], LIST_MODELS_TIMEOUT_MS, this.programEnv(), signal);
     } catch (error) {
       if (error instanceof AgentProgramUnavailable) {
         if (VERIFICATION_TEXT.test(error.reason)) throw new AgentProgramUnavailable(this.name, VERIFICATION_UNAVAILABLE_REASON);
@@ -319,18 +336,18 @@ export class AntigravityConnection implements AgentProgram {
       }
       let settings;
       try {
-        settings = createAntigravitySettings(isSpare ? { ...request, extraWritableFolders: [] } : request);
+        settings = createAntigravitySettings(isSpare ? { ...request, extraWritableFolders: [] } : request, { profileHome: this.profileHome });
       } catch (error) {
         void this.pool.retireBoardSpare(boardFolder);
         throw error;
       }
-      const env = buildAntigravityProgramEnv();
+      const env = this.programEnv();
       const modelArg = request.effort === undefined ? request.model : `${request.model}-${request.effort}`;
       const sessionKey = JSON.stringify({
         boardFolder,
         modelArg,
         settings,
-        appDataDir: env.ANTIGRAVITY_APP_DATA_DIR ?? null,
+        profileHome: this.profileHome,
       });
       const args = [
         "--input-format", "stream-json",
@@ -399,9 +416,15 @@ export class AntigravityConnection implements AgentProgram {
   }
 }
 
-/** The environment of every Antigravity process the app starts. */
-function buildAntigravityProgramEnv(): NodeJS.ProcessEnv {
-  return buildAntigravityEnv(selectAgentProgramEnv([ANTIGRAVITY_VARIABLE]));
+// agy usage reads HOME even when GEMINI_HOME is set. CLI 1.5 uses the shared OS
+// keyring unless it detects a remote session, even with file storage requested.
+function profileEnvironment(home: string) {
+  return {
+    HOME: home,
+    GEMINI_HOME: path.join(home, ".gemini"),
+    SSH_CONNECTION: "127.0.0.1 0 127.0.0.1 0",
+    AGY_ACP_FORCE_FILE_STORAGE: "1",
+  };
 }
 
 /**
@@ -417,12 +440,12 @@ function buildAntigravityProgramEnv(): NodeJS.ProcessEnv {
  */
 export function createAntigravitySettings(
   request: Pick<RunRequest, "packageCacheFolder" | "pythonsFolder" | "uvPath" | "extraWritableFolders">,
-  options: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; home?: string } = {},
+  options: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; home?: string; profileHome?: string } = {},
 ) {
   const platform = options.platform ?? process.platform;
   const env = options.env ?? process.env;
   const home = options.home ?? homedir();
-  const defaultAppDataFolder = path.join(home, ".gemini", "antigravity-cli");
+  const homes = [...new Set([home, options.profileHome ?? home])];
   const packageCachePlaces = resolvePlaces([request.packageCacheFolder]);
   const extraWritablePlaces = resolvePlaces(request.extraWritableFolders ?? []);
   const allWritablePlaces = [...new Set([...packageCachePlaces, ...extraWritablePlaces])];
@@ -430,13 +453,14 @@ export function createAntigravitySettings(
     request.pythonsFolder,
     ...(request.uvPath.trim() !== "" ? [request.uvPath] : []),
   ]);
-  const appDataFolders = [...new Set([defaultAppDataFolder, env.ANTIGRAVITY_APP_DATA_DIR].filter((folder): folder is string => !!folder))];
+  const appDataFolders = homes.map((folder) => path.join(folder, ".gemini", "antigravity-cli"));
+  if (env.ANTIGRAVITY_APP_DATA_DIR) appDataFolders.push(env.ANTIGRAVITY_APP_DATA_DIR);
   const platformWritableByDefault =
     platform === "darwin"
-      ? WRITABLE_BY_DEFAULT_IN_HOME_MACOS.map((name) => path.join(home, name))
+      ? homes.flatMap((folder) => WRITABLE_BY_DEFAULT_IN_HOME_MACOS.map((name) => path.join(folder, name)))
       : [
           ...LINUX_CACHE_ENV_VARS.map((name) => env[name]).filter((value): value is string => value !== undefined && path.isAbsolute(value)),
-          ...WRITABLE_BY_DEFAULT_IN_XDG_CONFIG.map((name) => path.join(home, ".config", name)),
+          ...homes.flatMap((folder) => WRITABLE_BY_DEFAULT_IN_XDG_CONFIG.map((name) => path.join(folder, ".config", name))),
           ...(env.XDG_CONFIG_HOME !== undefined && path.isAbsolute(env.XDG_CONFIG_HOME)
             ? WRITABLE_BY_DEFAULT_IN_XDG_CONFIG.map((name) => path.join(env.XDG_CONFIG_HOME!, name))
             : []),
@@ -444,7 +468,8 @@ export function createAntigravitySettings(
   const writableByDefault = [
     "/tmp",
     tmpdir(),
-    ...WRITABLE_BY_DEFAULT_IN_HOME_COMMON.map((name) => path.join(home, name)),
+    path.join(home, ".gemini"),
+    ...homes.flatMap((folder) => WRITABLE_BY_DEFAULT_IN_HOME_COMMON.map((name) => path.join(folder, name))),
     ...platformWritableByDefault,
     ...appDataFolders.flatMap((folder) => WRITABLE_BY_DEFAULT_IN_APP_DATA.map((name) => path.join(folder, name))),
   ];

@@ -1,5 +1,6 @@
 // The agent programs the app runs: Claude Code, Codex and Antigravity, or, for development, the fake agent program.
 
+import path from "node:path";
 import { setTimeout } from "node:timers/promises";
 import type { AgentProgram } from "./agent-program.ts";
 import { ANTIGRAVITY_NAME, AntigravityConnection } from "./antigravity.ts";
@@ -15,7 +16,7 @@ const FAKE_PAUSE_MS = 800;
  * In the order the picker lists them; the first is the default of a new board. Each is found by its command on
  * the PATH, unless `commands` names its command by the agent program's name.
  */
-export function createAppAgentPrograms(isFake: boolean, commands: Record<string, string>): AgentProgram[] {
+export function createAppAgentPrograms(isFake: boolean, commands: Record<string, string>, dataFolder: string): AgentProgram[] {
   if (isFake) {
     const fake = new FakeAgentProgram(FIXED_CARDS, () => setTimeout(FAKE_PAUSE_MS));
     fake.specs = FIXED_SPECS;
@@ -25,6 +26,6 @@ export function createAppAgentPrograms(isFake: boolean, commands: Record<string,
   return [
     new ClaudeCodeConnection(commands[CLAUDE_CODE_NAME] ?? "claude"),
     new CodexConnection(commands[CODEX_NAME] ?? "codex"),
-    new AntigravityConnection(commands[ANTIGRAVITY_NAME] ?? "agy"),
+    new AntigravityConnection(commands[ANTIGRAVITY_NAME] ?? "agy", { profileHome: path.join(dataFolder, "antigravity") }),
   ];
 }

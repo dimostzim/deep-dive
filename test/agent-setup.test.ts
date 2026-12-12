@@ -662,7 +662,8 @@ STAND_IN_VARIANT=signed-out exec "${STAND_IN_CODEX}" "$@"
 });
 
 test("Antigravity sign-in runs agy acp --login, validates code paste, refreshes models, and fails cleanly with manual command", async () => {
-  const stateFile = path.join(tempFolder, "agy-signed-in");
+  const profileHome = path.join(tempFolder, "Deep Dive", "antigravity");
+  const stateFile = path.join(profileHome, "agy-signed-in");
   const receivedFile = path.join(tempFolder, "agy-received-code");
   const modeFile = path.join(tempFolder, "agy-mode");
   const agyState = "AGY-STATE-SECRET-55";
@@ -694,6 +695,7 @@ process.stdin.on("data", (chunk) => {
   const standIn = await writeScript(
     path.join(tempFolder, "agy-signin-standin"),
     `#!/bin/sh
+[ "$HOME" = "${profileHome}" ] && [ "$GEMINI_HOME" = "$HOME/.gemini" ] && [ "$AGY_ACP_FORCE_FILE_STORAGE" = 1 ] && [ -n "$SSH_CONNECTION" ] || exit 9
 if [ "$1" = "acp" ]; then
   exec "${process.execPath}" "${loginScript}" "$@"
 fi
@@ -704,7 +706,7 @@ STAND_IN_VARIANT=signed-out exec "${STAND_IN_ANTIGRAVITY}" "$@"
 `,
   );
 
-  const agy = new AntigravityConnection(standIn, { stopGraceMs: STOP_GRACE_MS });
+  const agy = new AntigravityConnection(standIn, { profileHome, stopGraceMs: STOP_GRACE_MS });
   const harness = await startHarness([agy]);
 
   // Failure path: redacted error + exact manual command.
@@ -715,7 +717,8 @@ STAND_IN_VARIANT=signed-out exec "${STAND_IN_ANTIGRAVITY}" "$@"
   });
   const failedEvents = await harness.collectSse(`/api/agent-programs/Antigravity/setup/${failedStart.body.operationId}/events`);
   assert.equal(failedEvents.at(-1)!.phase, "failed");
-  assert.equal(failedEvents.at(-1)!.manualCommand, standIn);
+  assert.equal(failedEvents.at(-1)!.manualCommand, agy.setup.manualSignInCommand);
+  assert.ok(agy.setup.manualSignInCommand.includes(profileHome));
   assert.doesNotMatch(JSON.stringify(failedEvents), /AGY-STATE-SECRET-55|accounts\.google\.com/);
 
   // Success path: opens Google link, rejects mismatched state callback URL, accepts valid code, refreshes models.
@@ -749,6 +752,8 @@ STAND_IN_VARIANT=signed-out exec "${STAND_IN_ANTIGRAVITY}" "$@"
   assert.deepEqual(harness.openedLinks, [authUrl]);
   assert.equal(okEvents.at(-1)!.phase, "succeeded");
   assert.equal(await readFile(receivedFile, "utf8"), secretCode);
+  const reopened = new AntigravityConnection(standIn, { profileHome });
+  assert.equal((await reopened.listModels()).length, 3);
 
   const reports = (await harness.fetchJson<AgentProgramReport[]>("/api/agent-programs")).body;
   assert.equal(reports[0]!.unavailableReason, null);
@@ -1105,7 +1110,7 @@ STAND_IN_VARIANT=signed-out exec "${STAND_IN_ANTIGRAVITY}" "$@"
   });
   const final = events.at(-1)!;
   assert.equal(final.phase, "failed");
-  assert.equal(final.manualCommand, standIn);
+  assert.equal(final.manualCommand, agy.setup.manualSignInCommand);
   assert.doesNotMatch(JSON.stringify(events), /AGY_ECHO_SECRET|AGY-CB-STATE-77/);
 });
 

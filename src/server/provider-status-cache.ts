@@ -22,7 +22,8 @@ export interface AgentProgramSnapshot {
   agentPrograms: AgentProgramReport[];
 }
 
-const CACHE_VERSION = 1;
+// Discard availability from before Antigravity had a separate sign-in.
+const CACHE_VERSION = 2;
 const EMAIL_PATTERN = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 
 interface CachedProviderEntry {

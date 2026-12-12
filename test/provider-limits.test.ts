@@ -244,6 +244,7 @@ rl.on("line", (line) => {
     await writeFile(
       fakeAgy,
       `#!${process.execPath}
+if (process.env.HOME !== "${root}/antigravity" || process.env.GEMINI_HOME !== "${root}/antigravity/.gemini") process.exit(9);
 if (process.argv[2] === "usage" && process.argv[3] === "--json") {
   console.log(JSON.stringify({
     status: "SUCCESS",
@@ -272,7 +273,7 @@ process.exit(1);
 
     const claude = new ClaudeCodeConnection(fakeClaude);
     const codex = new CodexConnection(fakeCodex);
-    const agy = new AntigravityConnection(fakeAgy);
+    const agy = new AntigravityConnection(fakeAgy, { profileHome: path.join(root, "antigravity") });
     const cache = new ProviderLimitsCache([claude, codex, agy]);
     try {
       const snap = await cache.getSnapshot();

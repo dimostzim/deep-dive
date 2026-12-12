@@ -106,7 +106,7 @@ async function openWindow(): Promise<void> {
     boardsFolder: startupOptions.boardsFolder,
     settingsFile,
     rendererFolder: path.join(app.getAppPath(), "dist", "renderer"),
-    agentPrograms: createAppAgentPrograms(startupOptions.fakeAgentProgram, settings.agentProgramCommands ?? {}),
+    agentPrograms: createAppAgentPrograms(startupOptions.fakeAgentProgram, settings.agentProgramCommands ?? {}, dataFolder),
     cardCheckIntervalMs: CARD_CHECK_INTERVAL_MS,
     openSourcePage,
     openExternalLink,

@@ -93,7 +93,7 @@ if (args[0] === "models") {
     if (message.event !== "user") return;
     turnCount += 1;
     const instruction = typeof message.message?.content === "string" ? message.message.content : "";
-    writeFileSync("stand-in-call.json", JSON.stringify({ args, pid: process.pid, turnCount, instruction, environmentNames: Object.keys(process.env) }));
+    writeFileSync("stand-in-call.json", JSON.stringify({ args, pid: process.pid, turnCount, instruction, home: process.env.HOME, geminiHome: process.env.GEMINI_HOME, environmentNames: Object.keys(process.env) }));
     appendFileSync("stand-in-turns.jsonl", JSON.stringify({ pid: process.pid, turnCount, instruction }) + "\n");
     const SCENARIO_FILE = "stand-in-scenario.txt";
     const [scenario, marker] = (existsSync(SCENARIO_FILE) ? readFileSync(SCENARIO_FILE, "utf8").trim() : instruction).split(" ");

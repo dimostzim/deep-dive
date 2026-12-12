@@ -51,6 +51,8 @@ and load it with `sudo apparmor_parser -r /etc/apparmor.d/bwrap`. Antigravity (`
 
 Boards are kept in `~/Deep Dive`. App settings are in `settings.json` in `~/Library/Application Support/deep-dive/` on macOS and `~/.config/deep-dive/` on Linux. An agent program installed in an unusual place can be named there by absolute path, for example `{"agentProgramCommands": {"Antigravity": "/Users/me/bin/agy"}}`.
 
+Deep Dive uses your existing Claude Code and Codex sign-ins. For Antigravity, select **Sign in** in Deep Dive even if you already use Antigravity in a terminal. Antigravity keeps its sign-in and conversation files in the `antigravity` folder beside Deep Dive’s `settings.json`. Boards share this sign-in across restarts. If a step needs your approval, Antigravity stops the run and keeps the work already done.
+
 ## Development
 
 Needs Node.js 24 or later and poppler. On Linux, also `bubblewrap`, `socat` and `curl`.
