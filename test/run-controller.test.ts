@@ -209,7 +209,7 @@ test("markBoardDeleting refuses new/waiting runs and clearDeletedBoardState keep
       BoardBeingDeleted,
     );
     await assert.rejects(
-      () => runs.runExportReportSynthesis("board", boardFolder, [], "", "Synthesize"),
+      () => runs.runExportReportSynthesis("board", boardFolder, [], "", [], "Synthesize"),
       BoardBeingDeleted,
     );
 
@@ -731,7 +731,7 @@ test("run instructions define the direction card, allow insight cards a few sent
   assert.doesNotMatch(remakeInstruction, /remove cards\/growth-direction\.html and/);
   assert.match(boardInstruction, /Only the app's own run for that request remakes the card, so do not remake, rewrite or split the card for the line, and leave the files of the card "cardId" as they are\./);
 
-  const exportInstruction = createExportReportInstruction({ reportTitle: "Report", boardName: "Board", notes: "", interestProfile: "", pinnedCards: [] });
+  const exportInstruction = createExportReportInstruction({ reportTitle: "Report", boardName: "Board", notes: "", interestProfile: "", pinnedCards: [], parts: [] });
   assert.match(exportInstruction, shortTextRule);
 });
 
@@ -2099,5 +2099,29 @@ test("a concurrent prompt modifying board-folder memory files during an active b
   } finally {
     releaseBoardRun();
     await cleanUp();
+  }
+});
+
+test("an export report writer whose sources cannot be copied still runs, with no source in its workspace, and says why", async () => {
+  const boardFolder = await makeBoardFolder();
+  const agentProgram = new FakeAgentProgram([]);
+  const runs = new RunController(new BoardStore(tmpdir(), DEFAULT_CHOICE), [agentProgram], 5, { uvFolders: UV_FOLDERS, dataFolder: path.join(boardFolder, "data"), uvDownload: pinUvDownload() });
+  try {
+    const readable = path.join(boardFolder, "sources", "a-readable.csv");
+    await writeFile(readable, "x,y\n1,2\n");
+    let workspaceSources: string[] | undefined;
+    agentProgram.synthesizeExportReport = async (request) => {
+      workspaceSources = await readdir(path.join(request.boardFolder, "sources"));
+      return "## Summary\n\nStrain A grows fastest.\n";
+    };
+    const instruction = createExportReportInstruction({ reportTitle: "Report", boardName: "Board", notes: "", interestProfile: "", pinnedCards: [], parts: [] });
+    const result = await runs.runExportReportSynthesis("board", boardFolder, [], "", [readable, path.join(boardFolder, "sources", "b-missing.csv")], instruction);
+    assert.equal(result.ok, true);
+    assert.ok(result.ok);
+    assert.equal(result.markdown, "## Summary\n\nStrain A grows fastest.");
+    assert.match(result.sourcesProblem ?? "", /ENOENT/);
+    assert.deepEqual(workspaceSources, [], "a source copied before the failure is removed, so the writer reads none");
+  } finally {
+    await rm(boardFolder, { recursive: true, force: true });
   }
 });

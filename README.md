@@ -50,7 +50,7 @@ Each run shows at most three new results on the board, those that answer an open
 
 A long analysis is not run during a run: it waits as a spec, a short plain-language plan, in the Jobs list, where you can view, edit or dismiss it.
 
-Thumbs up, thumbs down, pins and prompts shape the next runs. Pinned cards can be exported as a git repository with the analysis code and a report. Terms are defined in [GLOSSARY.md](GLOSSARY.md).
+Thumbs up, thumbs down, pins and prompts shape the next runs. Pinned cards can be exported as a git repository with the analysis code and a report, `REPORT.md`, built like a short paper from the findings note: Summary, Introduction, Results, Negative results, Discussion, Conclusion and next steps, Methods and reproducibility, and Sources, each left out when it has nothing to say. The Limitations paragraph of the Discussion and the conclusions and next steps are the pinned direction cards' own words. Terms are defined in [GLOSSARY.md](GLOSSARY.md).
 
 ## Where things are kept
 

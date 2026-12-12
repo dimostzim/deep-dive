@@ -3,7 +3,7 @@
 
 import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, readdir, realpath, rm, unlink } from "node:fs/promises";
+import { copyFile, lstat, mkdir, open, readdir, realpath, rm, unlink } from "node:fs/promises";
 import { EventEmitter } from "node:events";
 import path from "node:path";
 import { RunCutShort, type AgentModel, type AgentProgram, type AgentRun } from "../agent-programs/agent-program.ts";
@@ -35,6 +35,7 @@ import {
   JOBS_WORK_FOLDER,
   MEMORY_FILES,
   PROMINENT_CARDS_FILE,
+  SOURCES_FOLDER,
   readAcceptedMemoryFile,
   filterShownCardIds,
   readBoardAtRunStart,
@@ -203,7 +204,8 @@ const MAX_EXPORT_REPORT_BYTES = 2 * 1024 * 1024;
 const MAX_TARGETED_MANIFEST_BYTES = 256 * 1024;
 
 export type ExportSynthesisResult =
-  | { ok: true; markdown: string }
+  /** `sourcesProblem` says why the writer's workspace holds none of the sources, when copying them failed. */
+  | { ok: true; markdown: string; sourcesProblem?: string }
   | { ok: false; reason: string };
 
 /** A pinned card as an export copied it out of the board: what the writer of the export's report is given. */
@@ -2360,6 +2362,7 @@ export class RunController {
     boardFolder: string,
     pinnedCards: readonly ExportSynthesisCard[],
     interestProfile: string,
+    sourcePaths: readonly string[],
     instruction: string,
     signal?: AbortSignal,
     reportProgress?: (message: string) => void,
@@ -2420,7 +2423,8 @@ export class RunController {
       const synthesisParent = path.join(this.uvSetup.dataFolder, "export-synthesis");
       await mkdir(synthesisParent, { recursive: true, mode: 0o700 });
       const realSynthesisParent = await realpath(synthesisParent);
-      ephemeralFolder = await createEphemeralSynthesisWorkspace(realSynthesisParent, pinnedCards, interestProfile);
+      const workspace = await createEphemeralSynthesisWorkspace(realSynthesisParent, pinnedCards, interestProfile, sourcePaths);
+      ephemeralFolder = workspace.folder;
       const runLogFile = await createExportSynthesisLog(ephemeralFolder);
       if (isStopped || this.isClosing) return { ok: false, reason: "Export narrative synthesis was cancelled." };
 
@@ -2447,7 +2451,8 @@ export class RunController {
         return { ok: false, reason: detail };
       }
       if (isStopped) return { ok: false, reason: "Export narrative synthesis was cancelled." };
-      return await readConfinedExportReport(ephemeralFolder);
+      const report = await readConfinedExportReport(ephemeralFolder);
+      return report.ok && workspace.sourcesProblem !== undefined ? { ...report, sourcesProblem: workspace.sourcesProblem } : report;
     } finally {
       signal?.removeEventListener("abort", onExternalAbort);
       if (ephemeralFolder !== undefined) {
@@ -3196,12 +3201,17 @@ function makeSentence(start: string, reason: string): string {
   return /[.!?]$/.test(oneLineReason) ? `${start}: ${oneLineReason}` : `${start}: ${oneLineReason}.`;
 }
 
-/** Makes the writer's folder with the copies of the cards and of the accepted interest profile that the export holds. */
+/**
+ * Makes the report writer's workspace with copies of the pinned cards, the interest profile and the sources at
+ * `sourcePaths`, the export's own copies. When a source cannot be copied, the workspace holds no source and
+ * `sourcesProblem` says why.
+ */
 async function createEphemeralSynthesisWorkspace(
   workFolder: string,
   pinnedCards: readonly ExportSynthesisCard[],
   interestProfile: string,
-): Promise<string> {
+  sourcePaths: readonly string[],
+): Promise<{ folder: string; sourcesProblem?: string }> {
   let ephemeralFolder: string | undefined;
   for (let attempt = 0; ; attempt++) {
     const candidate = path.join(workFolder, `export-synthesis-${randomBytes(8).toString("hex")}`);
@@ -3222,6 +3232,7 @@ async function createEphemeralSynthesisWorkspace(
   try {
     await Promise.all([
       mkdir(path.join(ephemeralFolder, CARDS_FOLDER), 0o700),
+      mkdir(path.join(ephemeralFolder, SOURCES_FOLDER), 0o700),
       mkdir(path.join(ephemeralFolder, WORK_FOLDER), 0o700),
       mkdir(path.join(ephemeralFolder, RUN_LOGS_FOLDER), 0o700),
     ]);
@@ -3232,11 +3243,24 @@ async function createEphemeralSynthesisWorkspace(
       await writeConfinedFile(ephemeralFolder, [CARDS_FOLDER], `${card.id}.html`, card.html, 0o600);
       await writeConfinedFile(ephemeralFolder, [CARDS_FOLDER], `${card.id}.json`, card.recordText, 0o600);
     }
+    // The export passes the files of its own flat sources folder, so no two of them share a file name.
+    const sourcesFolder = path.join(ephemeralFolder, SOURCES_FOLDER);
+    let sourcesProblem: string | undefined;
+    try {
+      for (const sourcePath of sourcePaths) {
+        await copyFile(sourcePath, path.join(sourcesFolder, path.basename(sourcePath)), constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+      }
+    } catch (error) {
+      if (!(error instanceof Error && "code" in error)) throw error;
+      sourcesProblem = error.message;
+      await rm(sourcesFolder, { recursive: true, force: true });
+      await mkdir(sourcesFolder, 0o700);
+    }
     // The findings note stays out: the instruction carries only the findings whose cards the user pinned.
     if (interestProfile !== "") {
       await writeConfinedFile(ephemeralFolder, [], INTEREST_PROFILE_FILE, interestProfile, 0o600);
     }
-    return ephemeralFolder;
+    return { folder: ephemeralFolder, ...(sourcesProblem === undefined ? {} : { sourcesProblem }) };
   } catch (error) {
     await removeEphemeralSynthesisWorkspace(ephemeralFolder).catch(() => {});
     throw error;

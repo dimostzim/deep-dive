@@ -789,13 +789,14 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
                 request: exportRequest,
                 signal: combinedSignal,
                 ...(options.gitLookup === undefined ? {} : { gitLookup: options.gitLookup }),
-                synthesizeNarrative: (instruction, pinnedCards, interestProfile) => {
+                synthesizeNarrative: (instruction, pinnedCards, interestProfile, sourcePaths) => {
                   reportProgress("Synthesizing narrative report…");
                   return runs.runExportReportSynthesis(
                     boardId,
                     boardFolder,
                     pinnedCards,
                     interestProfile,
+                    sourcePaths,
                     instruction,
                     combinedSignal,
                     reportProgress,
@@ -831,8 +832,8 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
               request: exportRequest,
               signal,
               ...(options.gitLookup === undefined ? {} : { gitLookup: options.gitLookup }),
-              synthesizeNarrative: (instruction, pinnedCards, interestProfile) =>
-                runs.runExportReportSynthesis(boardId, boardFolder, pinnedCards, interestProfile, instruction, signal),
+              synthesizeNarrative: (instruction, pinnedCards, interestProfile, sourcePaths) =>
+                runs.runExportReportSynthesis(boardId, boardFolder, pinnedCards, interestProfile, sourcePaths, instruction, signal),
             });
           } catch (error) {
             if (error instanceof ExportAbortedError) {

@@ -2,6 +2,7 @@
 
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { HtmlRenderer as CommonMarkHtmlRenderer, Parser as CommonMarkParser } from "commonmark";
 import { chmod, cp, link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
@@ -13,7 +14,9 @@ import { promisify } from "node:util";
 import { FakeAgentProgram, FAKE_AGENT_PROGRAM_NAME, FAKE_MODEL, type FakeCard } from "../src/agent-programs/fake-agent-program.ts";
 import {
   CARD_ORDER_FILE,
+  CARDS_BEFORE_EVIDENCE_RULES_FILE,
   CARDS_FOLDER,
+  ensureAppBoardStateInitialized,
   FINDINGS_FILE,
   INTEREST_PROFILE_FILE,
   recordMemoryVersion,
@@ -99,7 +102,7 @@ print(Path("sources/unpinned-only.csv").read_text(encoding="utf-8"))
 
 // The spec run script that the card record of "computed-a" lists is not in the board folder.
 const COMPUTED_A_INCOMPLETE =
-  'The export cannot run the spec run scripts of card "computed-a": the script "work/analyses/j-abc123-growth/runs/tr-abc123def456/scripts/fit.py" is not in the board folder.';
+  'The export cannot run the scripts of the analysis plan that made card "computed-a": the script "work/analyses/j-abc123-growth/runs/tr-abc123def456/scripts/fit.py" is not in the board folder.';
 
 function makeTestCards(): FakeCard[] {
   const base = { agentProgram: FAKE_AGENT_PROGRAM_NAME, model: FAKE_MODEL.name, date: "2026-12-10" };
@@ -433,12 +436,10 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     assert.ok(report.includes("![Computed growth rate A](figures/computed-a.svg)"));
     assert.ok(report.includes("Figure 1. Growth kinetics. a, Optical density measurements across replicates."));
     assert.ok(report.includes("The computed slope matches the slope seen in Figure 1a."));
-    assert.ok(report.includes("## Methods and Reproducibility"));
     assert.ok(!report.includes("unpinned-computed"), "Unpinned card must not appear in REPORT.md");
 
     assertInOrder(report, [
-      "## Research Notes",
-      "## Question\n\nCompare strain doubling times across datasets.",
+      "## Introduction\n\nCompare strain doubling times across datasets.",
       "## Results",
       "### Computed growth rate A holds.\n\n#### Figure 1. Computed growth rate A",
       "### Computed validation B holds.\n\n#### Figure 2. Computed validation B",
@@ -446,21 +447,25 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
       "### Other pinned cards",
       "#### Figure 4. Figure 1a: optical density crop",
       "#### Figure 5. Bench Replicate Note",
-      "## Not included in this report",
-      "Findings of the board that this report leaves out, and why:",
-      "- Unpinned extra analysis holds. *(names no pinned card)*",
-      "## Methods and Reproducibility",
+      "## Methods and reproducibility",
       "| 1 | `computed-a` | computed | Computed from growth.csv | fake agent program \\(fake-model\\) | 2026-12-10 | `sources/growth.csv` | `scripts/computed-a.py` | `figures/computed-a.svg` |",
       "| 4 | `extracted-fig` |",
       "### Card Details",
-      '- `computed-a`: **Incomplete:** the export cannot run the spec run scripts that made this card: the script "work/analyses/j-abc123-growth/runs/tr-abc123def456/scripts/fit.py" is not in the board folder.',
+      '- `computed-a`: **Incomplete:** the export cannot run the scripts of the analysis plan that made this card: the script "work/analyses/j-abc123-growth/runs/tr-abc123def456/scripts/fit.py" is not in the board folder.',
       "- `insight-link`: **Rests on:** `extracted-fig`, `computed-a`; **Reasoning:** The computed slope matches the slope seen in Figure 1a.",
+      "## Sources",
+      "## Research Notes\n\nPrimary findings from our December replicates.",
+      "## Not included in this report",
+      "Findings of the board that this report leaves out, and why:",
+      "- Unpinned extra analysis holds. *(names no pinned card)*",
     ]);
     // A figure shows its picture, its text and, for an extracted card, its source; how it was made goes to the methods.
-    assert.ok(report.includes("#### Figure 4. Figure 1a: optical density crop\n\n![Figure 1a: optical density crop](figures/extracted-fig.png)\n\nCropped from the main paper.\n\n- **Source:** `sources/paper.pdf` (page 1) — Figure 1a\n- **Source caption:** Figure 1. Growth kinetics."));
+    assert.ok(report.includes("#### Figure 4. Figure 1a: optical density crop\n\n![Figure 1a: optical density crop](figures/extracted-fig.png)\n\nCropped from the main paper.\n\n- **Source:** Figure 1a on page 1 of `sources/paper.pdf`\n- **Source caption:** Figure 1. Growth kinetics."));
     assert.ok(!report.includes("Card ID:") && !report.includes("Follow-up question") && !report.includes("**Packages:**"));
-    assert.ok(!report.includes("## Negative results"));
-    assert.ok(!report.includes("## Discussion and next steps"));
+    // A section with nothing to say is left out: no summary or discussion without the writer, no negative result, no direction card or open question.
+    for (const heading of ["## Summary", "## Negative results", "## Discussion", "## Conclusion and next steps"]) {
+      assert.ok(!report.includes(heading), `${heading} must be left out`);
+    }
 
     // manifest.json is complete and valid.
     const manifest = JSON.parse(await readFile(exported.manifestPath, "utf8")) as {
@@ -580,8 +585,8 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     const reason = `"${summary}" reads "${runFolder}/outputs/rates.csv", which "${rates}" made, and the card record does not list that script`;
     const incompleteManifest = JSON.parse(await readFile(incomplete.manifestPath, "utf8")) as { cards: ManifestCard[] };
     assert.deepEqual(incompleteManifest.cards.map(scriptFields), [{ id: "summary-only", scripts: undefined, script: "scripts/summary-only.py", incomplete: reason }]);
-    assert.ok(incomplete.warnings.includes(`The export cannot run the spec run scripts of card "summary-only": ${reason}.`));
-    assert.ok((await readFile(incomplete.reportPath, "utf8")).includes("**Incomplete:** the export cannot run the spec run scripts that made this card:"));
+    assert.ok(incomplete.warnings.includes(`The export cannot run the scripts of the analysis plan that made card "summary-only": ${reason}.`));
+    assert.ok((await readFile(incomplete.reportPath, "utf8")).includes("**Incomplete:** the export cannot run the scripts of the analysis plan that made this card:"));
 
     // A manifest shortened to stay under its size limit leaves the outputs to the run's outputs file.
     const manifestPath = path.join(boardFolder, runFolder, "manifest.json");
@@ -623,7 +628,21 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     assert.match(runResult.stdout, /No computed card scripts to run\./);
   });
 
-  test("exports a pinned direction card with its conclusion, limitation and next test and the cards it rests on", async () => {
+  test("puts the limitation of each pinned direction card under Discussion and its conclusion and next test under Conclusion and next steps, word for word, and an earlier direction card as its titled paragraph", async () => {
+    const boardFolder = path.join(boardsFolder, boardId);
+    // A direction card made before its card record held its parts stays shown on a board that had it then.
+    await writeFile(
+      path.join(boardFolder, CARDS_FOLDER, "earlier-direction.html"),
+      cardHtml(2, "Strain B slows late", "", "Strain B slows after 10 h in both datasets."),
+    );
+    await writeFile(
+      path.join(boardFolder, CARDS_FOLDER, "earlier-direction.json"),
+      JSON.stringify({ kind: "direction", agentProgram: FAKE_AGENT_PROGRAM_NAME, model: FAKE_MODEL.name, date: "2026-12-01", restsOn: ["extracted-fig", "computed-a"] }),
+    );
+    const stateFolder = await ensureAppBoardStateInitialized(boardFolder, dataFolder);
+    await rm(path.join(stateFolder, CARDS_BEFORE_EVIDENCE_RULES_FILE));
+    await rm(path.join(stateFolder, `${CARDS_BEFORE_EVIDENCE_RULES_FILE}.bak`), { force: true });
+    await pinCard(server, boardId, "earlier-direction");
     await pinCard(server, boardId, "growth-direction");
     const res = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
       method: "POST",
@@ -632,19 +651,38 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     });
     assert.equal(res.status, 201);
     const exported = (await res.json()) as ExportPinnedResponse;
+    assert.deepEqual(exported.warnings, []);
     assert.equal(exported.figuresCount, 0);
     const report = await readFile(exported.reportPath, "utf8");
     // A direction card is text: a titled paragraph without a figure number, and no figure in the methods.
     assertInOrder(report, [
-      "## Discussion and next steps",
-      "#### Growth rates hold across datasets\n\n- **Conclusion:** Both datasets give the slope of Figure 1a.\n- **Limitation:** Both datasets come from strains A and B.\n- **Next test:** Test strain C.",
+      "## Discussion\n\n**Limitations**\n\nBoth datasets come from strains A and B.\n\n## Conclusion and next steps",
+      "### Growth rates hold across datasets\n\nBoth datasets give the slope of Figure 1a.\n\n**Next step:** Test strain C.\n\n",
+      "### Strain B slows late\n\nStrain B slows after 10 h in both datasets.\n\n## Methods and reproducibility",
       "| — | `growth-direction` | direction |",
+      "| — | `earlier-direction` | direction |",
       "- `growth-direction`: **Rests on:** `extracted-fig`, `computed-a`, `insight-link`",
     ]);
     assert.ok(!report.includes("Figure 1."));
+    for (const text of ["Both datasets come from strains A and B.", "Both datasets give the slope of Figure 1a.", "Test strain C."]) {
+      assert.equal(report.split(text).length, 2, `"${text}" is written once`);
+    }
+
+    // Without a pinned direction card that holds a limitation, the discussion has no Limitations paragraph.
+    const withoutLimitation = await exportPinnedCards({
+      boardId,
+      boardFolder,
+      boardsFolder,
+      boardReport: { ...(await waitForRunEnd(server, boardId)), cards: [{ id: "earlier-direction", width: 2, version: "v1", pinned: true, thumbsUp: false, isNew: false }] },
+      appDataFolder: dataFolder,
+      request: { destinationFolder: exportDest, title: "No Limitation", initGit: false },
+    });
+    const reportWithoutLimitation = await readFile(withoutLimitation.reportPath, "utf8");
+    assert.ok(reportWithoutLimitation.includes("## Conclusion and next steps\n\n### Strain B slows late"));
+    assert.ok(!reportWithoutLimitation.includes("## Discussion") && !reportWithoutLimitation.includes("**Limitations**"));
   });
 
-  test("builds REPORT.md from the findings note: findings that name a pinned card with their cards as figures, the other findings by title", async () => {
+  test("builds REPORT.md as a short paper from the findings note: its sections in order, findings that name a pinned card with their cards as figures, the other findings by title", async () => {
     const boardFolder = path.join(boardsFolder, boardId);
     await setAcceptedMemory(
       boardFolder,
@@ -654,7 +692,7 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
         "- Strain A grows fastest. (cards: computed-a, unpinned-computed)",
         "- Strain B matches the paper. (cards: computed-b)",
         "- [disputed] Strain A lags longest. (cards: computed-a)",
-        "- Both datasets give one slope. (cards: computed-a)",
+        "- Both datasets give one slope. (cards: computed-a, growth-direction)",
         "## Negative results",
         "- Replicates do not differ. (cards: extracted-fig)",
         "## Dead ends",
@@ -666,47 +704,64 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     await setAcceptedMemory(
       boardFolder,
       "interest-profile",
-      "## Goal\n- [stated] Which strain doubles fastest?\n## Open questions\n- Does strain C follow?\n## Out of scope\n- Plate reader artefacts.\n",
+      "## Goal\n- [stated] Which strain doubles fastest?\n## Open questions\n- [stated] Does strain C follow? (question: start-up-question-1)\n## Out of scope\n- Plate reader artefacts.\n",
     );
     for (const cardId of ["growth-direction", "insight-link", "extracted-fig", "computed-a"]) await pinCard(server, boardId, cardId);
 
     const res = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ destinationFolder: exportDest, title: "Doubling Times", initGit: false, synthesizeReport: true }),
+      body: JSON.stringify({ destinationFolder: exportDest, title: "Doubling Times", notes: "Bench notes.", initGit: false, synthesizeReport: true }),
     });
     assert.equal(res.status, 201);
     const exported = (await res.json()) as ExportPinnedResponse;
     assert.equal(exported.reportSynthesized, true);
     assert.deepEqual(exported.warnings, [COMPUTED_A_INCOMPLETE]);
     const report = await readFile(exported.reportPath, "utf8");
-    assertInOrder(report, [
-      "## Question\n\nWhich strain doubles fastest?",
-      "## Summary\n\nThe 4 pinned cards support 3 findings.",
+    const digest = async (name: string) => createHash("sha256").update(await readFile(path.join(sourcesDir, name))).digest("hex");
+    // Every section, in the order of a short paper, and no other second-level heading.
+    const headings = [
+      "## Summary",
+      "## Introduction",
       "## Results",
+      "## Negative results",
+      "## Discussion",
+      "## Conclusion and next steps",
+      "## Methods and reproducibility",
+      "## Sources",
+      "## Research Notes",
+      "## Not included in this report",
+    ];
+    assert.deepEqual(report.split("\n").filter((line) => line.startsWith("## ")), headings);
+    assertInOrder(report, [
+      "## Summary\n\nThe 4 pinned cards support 3 findings.",
+      // The question, then the writer's line for each source of the report.
+      "## Introduction\n\nWhich strain doubles fastest?\n\n- `sources/growth.csv`: a source of the board.\n- `sources/paper.pdf`: a source of the board.\n\n## Results",
       // A finding with some of its cards pinned goes in, showing only its pinned cards.
       "### Strain A grows fastest.\n\n*Also rests on 1 card not in this export.*\n\nStrain A grows fastest. Figure 1 shows it.",
       "#### Figure 1. Computed growth rate A",
       // A card already shown is referred to, not repeated.
-      "### Both datasets give one slope.\n\n*See Figure 1 above.*\n\nBoth datasets give one slope. Figure 1 shows it.",
+      // A direction card that a finding names is shown under Conclusion and next steps.
+      '### Both datasets give one slope.\n\n*See Figure 1 above. See "Growth rates hold across datasets" under Conclusion and next steps.*\n\nBoth datasets give one slope. Figure 1, `growth-direction` shows it.\n\n### Other pinned cards',
       "### Other pinned cards\n\n#### Figure 2. Growth rates align across datasets",
       "## Negative results",
       "### Replicates do not differ.\n\nReplicates do not differ. Figure 3 shows it.\n\n#### Figure 3. Figure 1a: optical density crop",
-      "## Discussion and next steps\n\nThe findings rest only on the pinned cards.",
-      "#### Growth rates hold across datasets\n\n- **Conclusion:** Both datasets give the slope of Figure 1a.",
-      "**Open questions**\n\n- Does strain C follow?",
-      "## Not included in this report",
-      // A dead end is left out as a dead end, even when it names a pinned card.
-      "- Strain B matches the paper. *(names no pinned card)*\n- Strain A lags longest. *(disputed)*\n- Fitting a logistic model failed. *(dead end)*\n- Fitting a Gompertz model failed. *(dead end)*",
-      "## Methods and Reproducibility",
+      "## Discussion\n\nThe findings rest only on the pinned cards.\n\n**Limitations**\n\nBoth datasets come from strains A and B.\n\n## Conclusion and next steps",
+      "### Growth rates hold across datasets\n\nBoth datasets give the slope of Figure 1a.\n\n**Next step:** Test strain C.",
+      "**Open questions**\n\n- Does strain C follow?\n\n## Methods and reproducibility",
       "| 1 | `computed-a` |",
       "| 2 | `insight-link` |",
       "| 3 | `extracted-fig` |",
       "| — | `growth-direction` |",
+      `## Sources\n\n- \`sources/growth.csv\`, SHA-256 \`${await digest("growth.csv")}\`\n- \`sources/paper.pdf\`, SHA-256 \`${await digest("paper.pdf")}\`\n\n## Research Notes\n\nBench notes.`,
+      "## Not included in this report",
+      // A dead end is left out as a dead end, even when it names a pinned card.
+      "- Strain B matches the paper. *(names no pinned card)*\n- Strain A lags longest. *(disputed)*\n- Fitting a logistic model failed. *(dead end)*\n- Fitting a Gompertz model failed. *(dead end)*",
     ]);
     assert.equal(report.split("#### Figure 1.").length, 2, "a card named by two findings is shown once");
     assert.ok(!report.includes("unpinned-computed") && !report.includes("computed-b"), "unpinned cards must not appear in REPORT.md");
     assert.ok(!report.includes("Plate reader artefacts."), "only the Goal and the Open questions of the interest profile go into the report");
+    assert.ok(!report.includes("(question:"), "an open question is printed without the marker of its question card");
 
     // Without a pinned direction card, the discussion holds the open questions alone.
     const withoutDirection = await exportPinnedCards({
@@ -720,37 +775,77 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     const reportWithoutDirection = await readFile(withoutDirection.reportPath, "utf8");
     assertInOrder(reportWithoutDirection, [
       "### Strain A grows fastest.\n\n*Also rests on 1 card not in this export.*\n\n#### Figure 1. Computed growth rate A",
-      "## Discussion and next steps\n\n**Open questions**\n\n- Does strain C follow?",
+      "## Conclusion and next steps\n\n**Open questions**\n\n- Does strain C follow?",
       "## Not included in this report",
       "- Replicates do not differ. *(names no pinned card)*",
     ]);
-    assert.ok(!reportWithoutDirection.includes("Other pinned cards") && !reportWithoutDirection.includes("## Negative results"));
+    for (const text of ["Other pinned cards", "## Negative results", "## Discussion", "## Summary", "## Research Notes"]) {
+      assert.ok(!reportWithoutDirection.includes(text), `${text} must be left out`);
+    }
   });
 
   for (const [label, emptyFindingsNote] of [
     ["a missing findings note", undefined],
     ["a findings note with only its headings", "## Established\n\n## Negative results\n\n## Dead ends\n"],
   ] as const) {
-    test(`exports every pinned card in board order, as before the findings note, with ${label}`, async () => {
+    test(`gives the same sections with ${label}, every pinned card under Results in board order, and writes no heading of the older report`, async () => {
       const boardFolder = path.join(boardsFolder, boardId);
       await setAcceptedMemory(boardFolder, "findings", emptyFindingsNote);
+      await pinCard(server, boardId, "growth-direction");
       await pinCard(server, boardId, "computed-a");
       await pinCard(server, boardId, "extracted-fig");
+      // A writer that answers with the headings of the older report has that text left out.
+      let instructionParts: unknown;
+      fakeAgent.synthesizeExportReport = async (request) => {
+        instructionParts = (JSON.parse(/```json\n([\s\S]*?)\n```/.exec(request.instruction)![1]!) as { parts: unknown }).parts;
+        return "## Executive Summary\n\nOld summary.\n\n## Key Findings\n\nOld findings.\n\n## Connections and Limitations\n\nOld limits.\n\n## Discussion\n\nThe two results agree.\n";
+      };
       const res = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ destinationFolder: exportDest, initGit: false }),
+        body: JSON.stringify({ destinationFolder: exportDest, initGit: false, synthesizeReport: true }),
       });
+      fakeAgent.synthesizeExportReport = undefined;
       assert.equal(res.status, 201);
-      const report = await readFile(((await res.json()) as ExportPinnedResponse).reportPath, "utf8");
-      assertInOrder(report, [
-        "## Research Focus\n\nCompare strain doubling times across datasets.",
-        "## Pinned Cards",
-        "### 1. Figure 1a: optical density crop",
-        "### 2. Computed growth rate A",
-        "## Methods and Reproducibility",
+      const exported = (await res.json()) as ExportPinnedResponse;
+      assert.deepEqual(instructionParts, [
+        { heading: "Summary" },
+        { heading: "Introduction", sources: ["sources/growth.csv", "sources/paper.pdf"] },
+        { heading: "Discussion" },
       ]);
-      assert.ok(!report.includes("## Results") && !report.includes("## Not included in this report"));
+      assert.deepEqual(exported.warnings, [
+        'Left out synthesized text under headings that are not parts of the report: "Executive Summary", "Key Findings", "Connections and Limitations".',
+        COMPUTED_A_INCOMPLETE,
+      ]);
+      const report = await readFile(exported.reportPath, "utf8");
+      assert.deepEqual(
+        report.split("\n").filter((line) => line.startsWith("## ")),
+        ["## Introduction", "## Results", "## Discussion", "## Conclusion and next steps", "## Methods and reproducibility", "## Sources"],
+      );
+      assertInOrder(report, [
+        "## Introduction\n\nCompare strain doubling times across datasets.\n\n## Results\n\n#### Figure 1. Figure 1a: optical density crop",
+        "#### Figure 2. Computed growth rate A",
+        "## Discussion\n\nThe two results agree.\n\n**Limitations**\n\nBoth datasets come from strains A and B.",
+        "## Conclusion and next steps\n\n### Growth rates hold across datasets",
+        "## Methods and reproducibility",
+        "| 1 | `extracted-fig` |",
+        "| 2 | `computed-a` |",
+        "| — | `growth-direction` |",
+      ]);
+      for (const text of [
+        "Other pinned cards",
+        "Research Focus",
+        "Pinned Cards",
+        "Synthesized Narrative",
+        "Provenance Appendix",
+        "Executive Summary",
+        "Key Findings",
+        "Connections and Limitations",
+        "Old ",
+        "## Not included in this report",
+      ]) {
+        assert.ok(!report.includes(text), `"${text}" must not be in the report`);
+      }
     });
   }
 
@@ -771,6 +866,15 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
       "## Summary",
       "",
       "<script>alert(4)</script> [pwn](javascript:alert(5))",
+      "",
+      "## Introduction",
+      "",
+      "The sources are the following.",
+      "`sources/growth.csv`: Two strains, A and B, with their OD600.",
+      "- `sources/missing.csv`: A file that is not a source.",
+      "- `paper.pdf`: A source of the board that the pinned card does not use.",
+      "- The table `sources/growth.csv` again, not at the start of the line.",
+      "- `growth.csv`: The same source a second time.",
       "",
       "## Result 1",
       "",
@@ -794,8 +898,9 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     assert.deepEqual(exported.warnings, ['Left out synthesized text under headings that are not parts of the report: "Extra".', COMPUTED_A_INCOMPLETE]);
     const report = await readFile(exported.reportPath, "utf8");
     assertInOrder(report, [
-      "## Question\n\n\\# &lt;script&gt;alert\\(3\\)&lt;/script&gt; goal?",
       "## Summary",
+      // Only the first line that starts with a source of the report goes into the introduction, as a list item.
+      "## Introduction\n\n\\# &lt;script&gt;alert\\(3\\)&lt;/script&gt; goal?\n\n- `sources/growth.csv`: Two strains, A and B, with their OD600.\n\n## Results",
       "### &lt;img src=x onerror=alert\\(1\\)&gt; \\[x\\]\\(javascript:alert\\(1\\)\\) holds.\n\nWritten up.",
       "#### Figure 1. Computed growth rate A",
       '- &lt;iframe src="https://evil.example"&gt;&lt;/iframe&gt;?',
@@ -805,6 +910,56 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     const renderedHtml = new CommonMarkHtmlRenderer().render(new CommonMarkParser().parse(report));
     assert.doesNotMatch(renderedHtml, /<script\b|<iframe\b|<img\b[^>]*onerror|<[^>]+onerror\s*=/i, renderedHtml);
     assert.doesNotMatch(renderedHtml, /(?:href|src)=["']\s*javascript:/i, renderedHtml);
+  });
+
+  test("shows only the path of a source whose line in the introduction has more than 40 words, and warns", async () => {
+    const boardFolder = path.join(boardsFolder, boardId);
+    await pinCard(server, boardId, "computed-a");
+    await pinCard(server, boardId, "extracted-fig");
+    const longLine = `- \`sources/growth.csv\`: ${Array.from({ length: 41 }, (_, index) => `word${index}`).join(" ")}`;
+    const fortyWordLine = `- \`sources/paper.pdf\`: ${Array.from({ length: 40 }, (_, index) => `word${index}`).join(" ")}`;
+    const exported = await exportPinnedCards({
+      boardId,
+      boardFolder,
+      boardsFolder,
+      boardReport: await waitForRunEnd(server, boardId),
+      appDataFolder: dataFolder,
+      request: { destinationFolder: exportDest, title: "Long Lines", initGit: false, synthesizeReport: true },
+      synthesizeNarrative: async () => ({ ok: true, markdown: `## Introduction\n\n${longLine}\n${fortyWordLine}\n` }),
+    });
+    assert.deepEqual(exported.warnings, [
+      'The report writer\'s line about "growth.csv" in the Introduction has more than 40 words, so the report shows only its path.',
+      COMPUTED_A_INCOMPLETE,
+    ]);
+    const report = await readFile(exported.reportPath, "utf8");
+    assert.ok(report.includes(`\n\n- \`sources/growth.csv\`\n${fortyWordLine}\n\n## Results`), report);
+    assert.ok(!report.includes("word40 "), "no part of the long line is kept");
+  });
+
+  test("leaves the source lines out of the introduction, and warns, when the report writer could not read the sources", async () => {
+    const boardFolder = path.join(boardsFolder, boardId);
+    await pinCard(server, boardId, "computed-a");
+    const exported = await exportPinnedCards({
+      boardId,
+      boardFolder,
+      boardsFolder,
+      boardReport: await waitForRunEnd(server, boardId),
+      appDataFolder: dataFolder,
+      request: { destinationFolder: exportDest, title: "No Sources", initGit: false, synthesizeReport: true },
+      synthesizeNarrative: async () => ({
+        ok: true,
+        markdown: "## Summary\n\nStrain A grows fastest.\n\n## Introduction\n\n- `sources/growth.csv`: A table the writer could not read.\n",
+        sourcesProblem: "ENOSPC: no space left on device",
+      }),
+    });
+    assert.equal(exported.reportSynthesized, true);
+    assert.deepEqual(exported.warnings, [
+      "The report writer could not read the sources, so the Introduction names none of them: ENOSPC: no space left on device",
+      COMPUTED_A_INCOMPLETE,
+    ]);
+    const report = await readFile(exported.reportPath, "utf8");
+    assert.ok(report.includes("## Summary\n\nStrain A grows fastest."), report);
+    assert.ok(!report.includes("A table the writer could not read."), report);
   });
 
   test("never overwrites existing export folders or files, appending -2, -3, ...", async () => {
@@ -951,7 +1106,7 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     const exported = (await res.json()) as ExportPinnedResponse;
     assert.deepEqual((await readdir(path.join(exported.exportFolder, "sources"))).sort(), ["extra.csv", "paper.pdf"]);
     const report = await readFile(path.join(exported.exportFolder, "REPORT.md"), "utf8");
-    assert.ok(report.includes("- **Source:** `sources/paper.pdf` (page 1)") && !report.includes("sources/sources/"), report);
+    assert.ok(report.includes("- **Source:** Figure 1a on page 1 of `sources/paper.pdf`") && !report.includes("sources/sources/"), report);
     assert.match(await readFile(path.join(exported.exportFolder, "scripts", "computed-b.py"), "utf8"), /^# Input files: sources\/extra\.csv$/m);
   });
 
@@ -1101,10 +1256,10 @@ while True:
       leftOut.map(([title, reason]) => `Pinned card "${title}" is not in the export: ${reason}.`),
     );
     assertInOrder(await readFile(exported.reportPath, "utf8"), [
+      "## Methods and reproducibility",
       "## Not included in this report",
       "Pinned cards that this report leaves out, because they are not shown on the board:",
       ...leftOut.map(([title, reason]) => `- ${title} *(${reason})*`),
-      "## Methods and Reproducibility",
     ]);
   });
 
@@ -1250,9 +1405,13 @@ while True:
     // inside its sandboxed boardFolder cannot alter any file in the live board folder!
     let synthesisSandboxDir: string | undefined;
     let sandboxHasFindingsNote: boolean | undefined;
+    let sandboxSources: string[] | undefined;
     fakeAgent.synthesizeExportReport = async (req) => {
       synthesisSandboxDir = req.boardFolder;
       sandboxHasFindingsNote = (await lstat(path.join(req.boardFolder, FINDINGS_FILE)).catch(() => undefined)) !== undefined;
+      sandboxSources = (await readdir(path.join(req.boardFolder, SOURCES_FOLDER))).sort();
+      // A writer that changes its copy of a source changes neither the board's source nor the export's.
+      await writeFile(path.join(req.boardFolder, SOURCES_FOLDER, "growth.csv"), "TAMPERED\n");
       await writeFile(path.join(req.boardFolder, CARDS_FOLDER, "computed-a.html"), "<html><body>TAMPERED</body></html>");
       await writeFile(path.join(req.boardFolder, INTEREST_PROFILE_FILE), "TAMPERED PROFILE\n");
       return "## Summary\n\nSynthesized from `computed-a` and `extracted-fig` (Focus on strain A kinetics.).\n";
@@ -1281,6 +1440,9 @@ while True:
     assert.ok(synthesisSandboxDir.startsWith(path.join(dataFolder, "export-synthesis", "export-synthesis-")));
     assert.equal(await lstat(synthesisSandboxDir).catch(() => undefined), undefined, "ephemeral synthesis workspace must be removed");
     assert.equal(sandboxHasFindingsNote, false, "the findings note, which names unpinned cards, must stay out of the synthesis workspace");
+    assert.deepEqual(sandboxSources, ["growth.csv", "paper.pdf"], "the writer reads the sources that the pinned cards name");
+    assert.equal(await readFile(path.join(synthExport.exportFolder, SOURCES_FOLDER, "growth.csv"), "utf8"), "strain,od600\nA,0.82\nB,0.61\n");
+    assert.equal(await readFile(path.join(boardFolder, SOURCES_FOLDER, "growth.csv"), "utf8"), "strain,od600\nA,0.82\nB,0.61\n");
 
     // Live board files remain completely untouched!
     assert.equal(await readFile(path.join(boardFolder, CARD_ORDER_FILE), "utf8"), orderBefore);
@@ -1294,7 +1456,7 @@ while True:
       "## Results",
       "#### Figure 1. Computed growth rate A",
       "#### Figure 2. Figure 1a: optical density crop",
-      "## Methods and Reproducibility",
+      "## Methods and reproducibility",
     ]);
 
     // Symlinked work/export-report.md written by a misbehaving agent is refused with 400 and never read!
@@ -2104,7 +2266,7 @@ assert not page_errors, f"Page errors: {page_errors}"
 
   test("hardens Markdown/table escaping, packageVersions.python, synthesized narrative sanitization, 250-char card IDs, and Python stdlib card IDs", async () => {
     const boardFolder = path.join(boardsFolder, boardId);
-    // An empty findings note gives the report in board order, with the whole synthesized narrative in one section.
+    // With an empty findings note, the writer's text goes under Summary, Introduction and Discussion.
     await setAcceptedMemory(boardFolder, "findings", "");
     const cardsDir = path.join(boardFolder, CARDS_FOLDER);
     const baseRecord = {
@@ -2183,9 +2345,7 @@ assert not page_errors, f"Page errors: {page_errors}"
     );
 
     const maliciousNarrative = [
-      "# Top Level Narrative Heading",
-      "",
-      "## Findings",
+      "# Discussion",
       "",
       "- Valid bullet with `inline <script>safe</script>` and [Paper](https://example.org/paper).",
       "- Valid local figure: ![Math Plot](figures/math.svg).",
@@ -2268,7 +2428,7 @@ assert not page_errors, f"Page errors: {page_errors}"
     const readme = await readFile(exported.readmePath, "utf8");
 
     // Malicious python version was NOT interpolated raw into "Recorded Python versions".
-    const pyEnvSection = report.slice(report.indexOf("### Python Environment"));
+    const pyEnvSection = report.slice(report.indexOf("### Python Environment"), report.indexOf("## Sources"));
     assert.doesNotMatch(pyEnvSection, /evil\.example|javascript:/i);
     assert.ok(pyEnvSection.includes("`math`: `3.12.7`"));
 
@@ -2283,8 +2443,8 @@ assert not page_errors, f"Page errors: {page_errors}"
 
     // Synthesized narrative preserved clean Markdown, fenced code, inline code, and safe links/images,
     // while escaping raw HTML outside code and neutralizing javascript:/data:/vbscript: links and reference definitions.
-    const narrativeSection = report.slice(report.indexOf("## Synthesized Narrative"), report.indexOf("## Provenance Appendix: Pinned Cards"));
-    assert.ok(narrativeSection.includes("## Top Level Narrative Heading"), "top-level # heading should be demoted to ##");
+    const narrativeSection = report.slice(report.indexOf("## Discussion"), report.indexOf("## Methods and reproducibility"));
+    assert.ok(narrativeSection.startsWith("## Discussion\n\n- Valid bullet"), "a top-level # heading is demoted to ## and so names its part");
     assert.ok(narrativeSection.includes("`inline <script>safe</script>`"), "inline code span should stay intact");
     assert.ok(narrativeSection.includes("[Paper](https://example.org/paper)"), "safe https link should stay intact");
     assert.ok(narrativeSection.includes("![Math Plot](figures/math.svg)"), "safe local image should stay intact");
@@ -2306,7 +2466,7 @@ assert not page_errors, f"Page errors: {page_errors}"
 
   test("blocks CommonMark narrative bypasses (multi-line code spans, angle-bracket smuggling, blockquote/list/multi-line/escaped ref defs) and refuses hidden .git sources", async () => {
     const boardFolder = path.join(boardsFolder, boardId);
-    // An empty findings note gives the report in board order, with the whole synthesized narrative in one section.
+    // With an empty findings note, the writer's text goes under Summary, Introduction and Discussion.
     await setAcceptedMemory(boardFolder, "findings", "");
     const initialBoard = (await (await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}`)).json()) as BoardReport;
     await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/cards/${encodeURIComponent(initialBoard.cards[0]!.id)}/actions`, {
@@ -2316,6 +2476,7 @@ assert not page_errors, f"Page errors: {page_errors}"
     const boardBefore = (await (await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}`)).json()) as BoardReport;
 
     const payloads = [
+      "## Discussion",
       "`x\n\n<img src=x onerror=alert(1)>\n\n`",
       "[safe](<https://example.com/)[pwnA](javascript:alert(1))>)",
       "> [refB]: javascript:alert(2)\n>\n> Payload B: [pwnB][refB]",
@@ -2336,10 +2497,8 @@ assert not page_errors, f"Page errors: {page_errors}"
     });
     const reportMd = await readFile(exported.reportPath, "utf8");
     const renderedHtml = new CommonMarkHtmlRenderer().render(new CommonMarkParser().parse(reportMd));
-    const narrativeHtml = renderedHtml.slice(
-      renderedHtml.indexOf("<h2>Synthesized Narrative</h2>"),
-      renderedHtml.indexOf("<h2>Provenance Appendix: Pinned Cards</h2>"),
-    );
+    const narrativeHtml = renderedHtml.slice(renderedHtml.indexOf("<h2>Discussion</h2>"), renderedHtml.indexOf("<h2>Methods and reproducibility</h2>"));
+    assert.ok(narrativeHtml.includes("Payload B"), narrativeHtml);
     assert.doesNotMatch(narrativeHtml, /<img\b|<script\b|<[^>]+onerror\s*=/i, `narrative HTML leaked active tag/handler: ${narrativeHtml}`);
     assert.doesNotMatch(renderedHtml, /<script\b|<[^>]+onerror\s*=/i, `rendered HTML leaked active script/handler: ${renderedHtml}`);
     assert.doesNotMatch(renderedHtml, /href=["']\s*javascript:/i, `rendered HTML leaked javascript: href: ${renderedHtml}`);
@@ -2403,6 +2562,7 @@ assert not page_errors, f"Page errors: {page_errors}"
           sources: ["sources/growth.csv"],
         },
       ],
+      parts: [{ heading: "Summary" }, { heading: "Introduction", sources: ["sources/growth.csv"] }, { heading: "Discussion" }],
     });
 
     const boardFolder = path.join(boardsFolder, boardId);
@@ -2436,8 +2596,12 @@ assert not page_errors, f"Page errors: {page_errors}"
       assert.match(instruction, /never invent numbers/i);
       assert.doesNotMatch(instruction, personalOrProviderLeakPattern);
     }
-    assert.doesNotMatch(directInstruction, /"parts"/);
     assert.match(capturedInstruction, /The findings are decided: write them up, do not decide what was found\./);
+    assert.match(capturedInstruction, /"heading": "Introduction",\s*"sources": \[\s*"sources\/growth\.csv"\s*\]/);
+    assert.match(capturedInstruction, /for a paper, its title, first author and year, and nothing else; for a data file, what its rows and columns are, in at most 25 words\. Leave out what the file does not give, and never write that something is missing\./);
+    assert.match(capturedInstruction, /shows only the path when a line has more than 40 words after it\./);
+    assert.match(capturedInstruction, /in 2 to 4 sentences, each of at most 30 words\./);
+    assert.match(capturedInstruction, /State no limitation beyond those that the pinned cards and the findings in `parts` hold\./);
     assert.match(capturedInstruction, /"heading": "Result 1",\s*"finding": "Strain A grows fastest\.",\s*"cards": \[\s*"computed-a"\s*\]/);
     assert.match(capturedInstruction, /"figureNumber": 1/);
   });

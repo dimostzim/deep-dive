@@ -56,6 +56,7 @@ import { countPdfPages } from "../server/pdf-tools.ts";
 import { BACKGROUND_COMMAND } from "../server/python-environment.ts";
 import {
   EXPORT_DISCUSSION_PART,
+  EXPORT_INTRODUCTION_PART,
   EXPORT_REPORT_FILE,
   EXPORT_REPORT_INSTRUCTION_HEADER,
   EXPORT_SUMMARY_PART,
@@ -68,9 +69,7 @@ import {
   TARGETED_RUN_INSTRUCTION_HEADER,
   TARGETED_RUN_OUTPUT_FILE,
   TARGETED_RUN_UNREAD_SOURCE_FILE,
-  type ExportCardBrief,
   type ExportReportInstructionOptions,
-  type ExportReportPart,
   type TargetedRunInstructionOptions,
 } from "../server/run-instruction.ts";
 import { isPdfFileName, type CardRecord } from "../shared/card-record.ts";
@@ -981,59 +980,20 @@ function formatLocalDate(date: Date): string {
   return [date.getFullYear(), date.getMonth() + 1, date.getDate()].map((part) => String(part).padStart(2, "0")).join("-");
 }
 
-/** Synthesizes a deterministic narrative Markdown report from the JSON context in an export report instruction. */
+/** Writes the text of each part of the report, under the part's heading, from the JSON context in an export report instruction. */
 function buildFakeExportReport(instruction: string): string {
-  const match = /```json\n([\s\S]*?)\n```/.exec(instruction);
-  let parsed: Partial<ExportReportInstructionOptions> | undefined;
-  if (match?.[1] !== undefined) {
-    try {
-      parsed = JSON.parse(match[1]) as Partial<ExportReportInstructionOptions>;
-    } catch {
-      parsed = undefined;
-    }
-  }
-  const reportTitle = typeof parsed?.reportTitle === "string" && parsed.reportTitle.trim() !== "" ? parsed.reportTitle.trim() : "Pinned Cards Report";
-  const cards = Array.isArray(parsed?.pinnedCards) ? parsed.pinnedCards : [];
-  if (Array.isArray(parsed?.parts)) return buildFakeFindingsReportParts(parsed.parts, cards);
-  const findings =
-    cards.length === 0
-      ? "- No pinned cards were provided for synthesis."
-      : cards
-          .map((card) => {
-            const detail = card.summary.trim() !== "" ? card.summary.trim() : card.lineOfOrigin;
-            const figureRef = card.figures[0] !== undefined ? ` (see \`${card.figures[0]}\`)` : "";
-            return `- **${card.title}** (\`${card.id}\`, ${card.kind}): ${detail}${figureRef}`;
-          })
-          .join("\n");
-  const notesLine =
-    typeof parsed?.notes === "string" && parsed.notes.trim() !== ""
-      ? `\n\nContext from user notes: ${parsed.notes.trim()}`
-      : "";
-  return `## Executive Summary
-
-This narrative synthesizes ${cards.length} pinned ${cards.length === 1 ? "card" : "cards"} from **${reportTitle}**.${notesLine}
-
-## Key Findings
-
-${findings}
-
-## Connections and Limitations
-
-Findings are grounded strictly in the pinned cards and their referenced source files. See the provenance appendix below for complete card details, scripts, and package versions.
-`;
-}
-
-/** The text of each part of a report built from the findings note, under the part's heading. */
-function buildFakeFindingsReportParts(parts: readonly ExportReportPart[], pinnedCards: readonly ExportCardBrief[]): string {
+  const { parts, pinnedCards } = JSON.parse(/```json\n([\s\S]*?)\n```/.exec(instruction)![1]!) as ExportReportInstructionOptions;
   const nameCard = (cardId: string) => {
     const figureNumber = pinnedCards.find((card) => card.id === cardId)?.figureNumber;
     return figureNumber === undefined ? `\`${cardId}\`` : `Figure ${figureNumber}`;
   };
+  const findingCount = parts.filter((part) => part.finding !== undefined).length;
   return parts
-    .map(({ heading, finding, cards }) => {
+    .map(({ heading, finding, cards, sources }) => {
       if (heading === EXPORT_SUMMARY_PART) {
-        return `## ${heading}\n\nThe ${pinnedCards.length} pinned ${pinnedCards.length === 1 ? "card" : "cards"} support ${parts.length - 2} ${parts.length === 3 ? "finding" : "findings"}.\n`;
+        return `## ${heading}\n\nThe ${pinnedCards.length} pinned ${pinnedCards.length === 1 ? "card" : "cards"} support ${findingCount} ${findingCount === 1 ? "finding" : "findings"}.\n`;
       }
+      if (heading === EXPORT_INTRODUCTION_PART) return `## ${heading}\n\n${(sources ?? []).map((source) => `- \`${source}\`: a source of the board.`).join("\n")}\n`;
       if (heading === EXPORT_DISCUSSION_PART) return `## ${heading}\n\nThe findings rest only on the pinned cards.\n`;
       return `## ${heading}\n\n${finding ?? ""} ${(cards ?? []).map(nameCard).join(", ")} shows it.\n`;
     })
