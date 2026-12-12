@@ -19,6 +19,7 @@ import type {
   CreateUserCardRequest,
   ExportPinnedRequest,
   ExportPinnedResponse,
+  GitStatus,
   LimitsSnapshotReport,
   MemoryFileRequest,
   MemoryVersionsReport,
@@ -75,10 +76,13 @@ function withAuthHeaders(init: RequestInit = {}): RequestInit {
 
 export class ApiError extends Error {
   readonly status: number;
+  /** The server is not ready yet and asks to be asked again (Retry-After), as while the app installs Python; not a failure. */
+  readonly isNotReadyYet: boolean;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, isNotReadyYet = false) {
     super(message);
     this.status = status;
+    this.isNotReadyYet = isNotReadyYet;
   }
 }
 
@@ -86,7 +90,7 @@ async function fetchJsonWithResponse<T>(urlPath: string, init: RequestInit = {})
   const response = await fetch(urlPath, withAuthHeaders(init));
   if (response.status === 204) return { response, body: undefined as T };
   const body = await response.json();
-  if (!response.ok) throw new ApiError(response.status, body.error);
+  if (!response.ok) throw new ApiError(response.status, body.error, response.status === 503 && response.headers.has("Retry-After"));
   return { response, body: body as T };
 }
 
@@ -144,6 +148,7 @@ export const cancelAgentProgramSetup = (agentProgram: string, operationId: strin
     { method: "DELETE", keepalive: true },
   );
 export const listBoards = () => requestJson<BoardSummary[]>("/api/boards");
+export const readGitStatus = () => requestJson<GitStatus>("/api/git");
 export const createBoard = (request: CreateBoardRequest) =>
   requestJson<BoardReport>("/api/boards", { method: "POST", body: JSON.stringify(request) });
 export const deleteBoard = (boardId: string) =>

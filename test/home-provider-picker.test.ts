@@ -20,7 +20,7 @@ import {
   type RunRequest,
 } from "../src/agent-programs/agent-program.ts";
 import { FakeAgentProgram } from "../src/agent-programs/fake-agent-program.ts";
-import { INSTALLING_PYTHON_MESSAGE, SYSTEM_PYTHON } from "../src/server/confined-fs.ts";
+import { INSTALLING_PYTHON_MESSAGE, PYTHON_INSTALL_FAILED_MESSAGE, SYSTEM_PYTHON } from "../src/server/confined-fs.ts";
 import { pinUvDownload } from "../src/server/python-environment.ts";
 import { startServer, type RunningServer } from "../src/server/server.ts";
 import type { BoardReport, Settings } from "../src/shared/api.ts";
@@ -562,8 +562,8 @@ print("SET_UP_A_MODEL_OK")
     assert.equal(codexSignIn.isSignedIn(), true);
   });
 
-  test("while Python is being installed the board list says so, the picker can be used, and a board that cannot be created yet says why", async (t) => {
-    if (!(await canRunChromium(t))) return;
+  /** Starts a server with no system Python, whose own Python install finishes or fails when the gate file is written. */
+  async function startServerInstallingPython(): Promise<{ launchUrl: string; sourceCsv: string; gate: string }> {
     const sourceCsv = path.join(root, "growth.csv");
     await writeFile(sourceCsv, "strain,od\nA,0.5\nB,0.9\n");
     const commandPath = path.join(root, "stand-in-cli");
@@ -574,7 +574,7 @@ print("SET_UP_A_MODEL_OK")
       models: [{ name: "sonnet", displayName: "Sonnet 5.5", efforts: ["medium"] }],
       defaultChoice: { model: "sonnet", effort: "medium" },
     });
-    // No system Python: the app installs its own with a uv that finishes once the page writes the gate file.
+    // No system Python: the app installs its own with a uv that finishes, or fails, once the page writes the gate file.
     const gate = path.join(root, "install-may-finish");
     const uvFolder = path.join(root, "uv-bin");
     await mkdir(uvFolder);
@@ -585,6 +585,8 @@ print("SET_UP_A_MODEL_OK")
         'if [ "$1" = --version ]; then echo "uv 0.11.16"; exit 0; fi',
         'if [ "$1" != python ] || [ "$2" != install ]; then exit 3; fi',
         `while [ ! -e '${gate}' ]; do sleep 0.05; done`,
+        // A gate file that says "fail" makes the install fail, as a download that breaks off does.
+        `if grep -q fail '${gate}'; then exit 1; fi`,
         'mkdir -p "$UV_PYTHON_INSTALL_DIR/cpython-3.12.99-test-none/bin"',
         `printf '#!/bin/sh\\nexec ${SYSTEM_PYTHON} "$@"\\n' > "$UV_PYTHON_INSTALL_DIR/cpython-3.12.99-test-none/bin/python3.12"`,
         'chmod 755 "$UV_PYTHON_INSTALL_DIR/cpython-3.12.99-test-none/bin/python3.12"',
@@ -603,6 +605,13 @@ print("SET_UP_A_MODEL_OK")
       uvSetup: { uvFolders: [uvFolder], dataFolder, uvDownload: pinUvDownload() },
       systemPython: path.join(root, "no-such-folder", "python3"),
     });
+
+    return { launchUrl: server.launchUrl, sourceCsv, gate };
+  }
+
+  test("while Python is being installed the board list says so in a notice, the picker can be used, and a board that cannot be created yet says why", async (t) => {
+    if (!(await canRunChromium(t))) return;
+    const { launchUrl, sourceCsv, gate } = await startServerInstallingPython();
 
     const pythonUiCheck = `
 import json, sys
@@ -630,11 +639,15 @@ with sync_playwright() as p:
     page.on("pageerror", lambda err: errors.append(str(err)))
     page.goto(launch_url, wait_until="domcontentloaded")
 
-    # The board list says that Python is being installed, in the small text size.
-    board_error = page.locator(".board-list-error")
-    board_error.wait_for()
-    assert board_error.inner_text() == installing_message, board_error.inner_text()
-    assert page.evaluate("() => getComputedStyle(document.querySelector('.board-list-error')).fontSize") == "13px"
+    # The board list says that Python is being installed, as a muted notice with a spinner, not as an error.
+    board_notice = page.locator(".board-list-notice")
+    board_notice.wait_for()
+    assert board_notice.inner_text() == installing_message, board_notice.inner_text()
+    assert board_notice.get_attribute("role") == "status"
+    assert board_notice.locator("svg.spin").count() == 1
+    assert page.locator(".board-list-error, [role=alert]").count() == 0
+    assert page.evaluate("() => getComputedStyle(document.querySelector('.board-list-notice')).fontSize") == "13px"
+    assert page.evaluate("() => getComputedStyle(document.querySelector('.board-list-notice')).color") == page.evaluate("() => { const probe = document.createElement('span'); probe.style.color = 'var(--muted)'; document.body.append(probe); const color = getComputedStyle(probe).color; probe.remove(); return color; }")
 
     # The picker can be used meanwhile.
     button = page.locator(".new-board-footer .picker-button")
@@ -644,21 +657,22 @@ with sync_playwright() as p:
     page.keyboard.press("Escape")
     page.locator(".new-board-footer .picker-list").wait_for(state="detached")
 
-    # Create board answers with the same message, shown in the form in the small text size.
+    # Create board answers with the same message, shown in the form as the same notice.
     page.locator('input[aria-label="Name"]').fill("Yeast Growth")
     page.get_by_role("button", name="Add files").click()
     page.wait_for_selector(".file-chip")
     page.get_by_role("button", name="Create board").click()
-    form_error = page.locator(".new-board > .error")
-    form_error.wait_for()
-    assert form_error.inner_text() == installing_message, form_error.inner_text()
-    assert page.evaluate("() => getComputedStyle(document.querySelector('.new-board > .error')).fontSize") == "13px"
+    form_notice = page.locator(".new-board > .new-board-notice")
+    form_notice.wait_for()
+    assert form_notice.inner_text() == installing_message, form_notice.inner_text()
+    assert form_notice.locator("svg.spin").count() == 1
+    assert page.locator(".new-board > .error").count() == 0
     assert not page.get_by_role("button", name="Create board").is_disabled(), "Create board can be tried again"
 
     # Once Python is installed the list is asked again and shows; the board is then created.
     open(gate, "w").close()
     page.locator(".empty-boards").wait_for(timeout=15_000)
-    assert board_error.count() == 0
+    assert board_notice.count() == 0
     page.get_by_role("button", name="Create board").click()
     page.wait_for_selector(".board-name")
     browser.close()
@@ -668,9 +682,41 @@ print("INSTALLING_PYTHON_OK")
 `;
     const { stdout } = await execFileAsync(
       "python3",
-      ["-c", pythonUiCheck, server.launchUrl, sourceCsv, gate, INSTALLING_PYTHON_MESSAGE],
+      ["-c", pythonUiCheck, launchUrl, sourceCsv, gate, INSTALLING_PYTHON_MESSAGE],
       { timeout: 90_000 },
     );
     assert.match(stdout, /INSTALLING_PYTHON_OK/);
+  });
+
+  test("when the app cannot install Python, the board list shows the failure as an error, not as a wait", async (t) => {
+    if (!(await canRunChromium(t))) return;
+    const { launchUrl, gate } = await startServerInstallingPython();
+    const pythonUiCheck = `
+import sys
+from playwright.sync_api import sync_playwright
+
+launch_url, gate, installing_message, failed_message = sys.argv[1:5]
+
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True)
+    page = browser.new_page()
+    page.add_init_script("window.deepDive = { platform: 'darwin', apiToken: '', pathForFile: () => '', chooseFiles: async () => [], chooseExportFolder: async () => undefined, openExportFolder: async () => undefined };")
+    page.goto(launch_url, wait_until="domcontentloaded")
+    page.locator(".board-list-notice").wait_for()
+    with open(gate, "w") as handle:
+        handle.write("fail")
+    board_error = page.locator(".board-list-error")
+    board_error.wait_for(timeout=15_000)
+    assert board_error.inner_text() == failed_message, board_error.inner_text()
+    assert board_error.get_attribute("role") == "alert"
+    assert page.locator(".board-list-notice").count() == 0
+    browser.close()
+
+print("PYTHON_INSTALL_FAILED_OK")
+`;
+    const { stdout } = await execFileAsync("python3", ["-c", pythonUiCheck, launchUrl, gate, INSTALLING_PYTHON_MESSAGE, PYTHON_INSTALL_FAILED_MESSAGE], {
+      timeout: 90_000,
+    });
+    assert.match(stdout, /PYTHON_INSTALL_FAILED_OK/);
   });
 });

@@ -72,6 +72,8 @@ describe("Actions menu UI", () => {
       openExternalLink: async () => {},
       openSignInLink: async () => {},
       uvSetup: { uvFolders: [STAND_IN_UV_FOLDER], dataFolder, uvDownload: pinUvDownload() },
+      // No git on the PATH, as on a Mac without the Command Line Tools.
+      gitLookup: { env: { PATH: path.join(root, "no-git") } },
     });
 
     const createResp = await fetch(`${server.url}api/boards`, {
@@ -234,6 +236,12 @@ with sync_playwright() as p:
     assert box["x"] >= 11 and box["x"] + box["width"] <= 800 - 11 and box["y"] + box["height"] <= 720 - 11
     page.get_by_role("menuitem", name="Export pinned (1)").click()
     page.wait_for_selector(".export-modal")
+    # Without git, Initialize git repository is unticked and disabled, with one line that says why.
+    page.wait_for_selector("#export-git-missing")
+    git_box = page.get_by_role("checkbox", name="Initialize git repository")
+    assert not git_box.is_checked() and git_box.is_disabled()
+    assert page.locator("#export-git-missing").inner_text() == "git is not installed, so the export is a folder without a git repository."
+    assert git_box.get_attribute("aria-describedby") == "export-git-missing"
     page.keyboard.press("Escape")
     page.wait_for_selector(".export-modal", state="detached")
     assert page.evaluate("() => document.activeElement?.classList.contains('actions-trigger')")

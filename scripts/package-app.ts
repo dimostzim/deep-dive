@@ -1,6 +1,7 @@
 // Builds and verifies dist/, then runs electron-builder for macOS (.dmg) and/or Linux (.deb).
 // Local macOS builds without Apple signing environment variables are ad-hoc signed via electron-builder.config.mjs;
 // supplying standard signing/notarization environment variables enables Developer ID signing and notarization.
+// The macOS app for Apple Silicon is then checked with scripts/verify-packaged-app.ts.
 
 import { execFileSync } from "node:child_process";
 import path from "node:path";
@@ -44,6 +45,9 @@ function buildMac(macArch: "arm64" | "x64"): void {
     process.exit(1);
   }
   runBuilder(["--mac", "dmg", `--${macArch}`]);
+  if (macArch === "arm64") {
+    execFileSync(process.execPath, [path.resolve("scripts/verify-packaged-app.ts"), path.resolve("release/mac-arm64/Deep Dive.app")], { stdio: "inherit" });
+  }
 }
 
 function buildLinux(linuxArch: "arm64" | "x64"): void {

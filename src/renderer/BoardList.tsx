@@ -1,4 +1,4 @@
-import { ChevronRight, FileUp, LayoutGrid, Trash2, Upload, X } from "lucide-react";
+import { ChevronRight, FileUp, LayoutGrid, Loader2, Trash2, Upload, X } from "lucide-react";
 import { useEffect, useRef, useState, type DragEvent, type FormEvent } from "react";
 import type { AgentProgramChoice, BoardSummary } from "../shared/api.ts";
 import { AgentProgramPicker } from "./AgentProgramPicker.tsx";
@@ -8,6 +8,11 @@ import { findChoiceProblem, resolveInitialHomeChoice } from "./picker-state.ts";
 import { useAgentProgramSetup } from "./useAgentProgramSetup.ts";
 
 const BOARDS_RETRY_MS = 3_000;
+
+/** While the app installs the Python that reads board folders, the server asks to be asked again: a wait, not a failure. */
+function isPythonInstallWait(error: unknown): error is ApiError {
+  return error instanceof ApiError && error.isNotReadyYet;
+}
 
 type PendingFocus =
   | { kind: "delete-button"; boardId: string }
@@ -22,6 +27,9 @@ export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void })
   const [isDragOver, setIsDragOver] = useState(false);
   const [error, setError] = useState<string>();
   const [boardError, setBoardError] = useState<string>();
+  /** The message of a wait on the Python install, shown as a notice instead of an error, for the list and for Create board. */
+  const [boardWait, setBoardWait] = useState<string>();
+  const [createWait, setCreateWait] = useState<string>();
   const [isCreating, setIsCreating] = useState(false);
   const [savedChoice, setSavedChoice] = useState<AgentProgramChoice>();
   const [settingsLoaded, setSettingsLoaded] = useState(false);
@@ -46,15 +54,23 @@ export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void })
   useEffect(() => {
     let retry: ReturnType<typeof setTimeout> | undefined;
     let isClosed = false;
-    // The server answers 503 while the app installs the Python that reads board folders; the list is asked again until it is ready.
     const load = () =>
       listBoards().then(
         (loaded) => {
           setBoardError(undefined);
+          setBoardWait(undefined);
+          setCreateWait(undefined);
           setBoards(loaded);
         },
         (loadError: Error) => {
-          setBoardError(loadError.message);
+          if (isPythonInstallWait(loadError)) {
+            setBoardError(undefined);
+            setBoardWait(loadError.message);
+          } else {
+            setBoardWait(undefined);
+            setBoardError(loadError.message);
+          }
+          // The server answers 503 while the app installs Python, and also once that install failed; the list is asked again.
           if (!isClosed && loadError instanceof ApiError && loadError.status === 503) retry = setTimeout(load, BOARDS_RETRY_MS);
         },
       );
@@ -203,11 +219,13 @@ export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void })
     if (isCreatingRef.current || !canCreate || selectedChoice === undefined) return;
     isCreatingRef.current = true;
     setError(undefined);
+    setCreateWait(undefined);
     setIsCreating(true);
     try {
       onOpen(await createBoard({ name, sourcePaths, interestLine, agentProgramChoice: selectedChoice }));
     } catch (submitError) {
-      setError((submitError as Error).message);
+      if (isPythonInstallWait(submitError)) setCreateWait(submitError.message);
+      else setError((submitError as Error).message);
       isCreatingRef.current = false;
       setIsCreating(false);
     }
@@ -305,6 +323,7 @@ export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void })
           {boardError}
         </p>
       )}
+      {boardWait !== undefined && <PythonInstallNotice className="board-list-notice" message={boardWait} />}
 
       <form className="new-board" onSubmit={submit}>
         <h2>New board</h2>
@@ -356,6 +375,7 @@ export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void })
           aria-label="What are you looking for? (optional)"
         />
         {error !== undefined && <p className="error">{error}</p>}
+        {createWait !== undefined && <PythonInstallNotice className="new-board-notice" message={createWait} />}
         <div className="new-board-footer">
           <AgentProgramPicker
             setup={setup}
@@ -370,5 +390,15 @@ export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void })
         </div>
       </form>
     </div>
+  );
+}
+
+/** A wait that reports no problem: muted text with a spinner. */
+function PythonInstallNotice({ className, message }: { className: string; message: string }) {
+  return (
+    <p className={`notice ${className}`} role="status">
+      <Loader2 size={13} strokeWidth={2} className="spin" aria-hidden="true" />
+      <span>{message}</span>
+    </p>
   );
 }

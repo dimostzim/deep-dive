@@ -447,6 +447,15 @@ test("empty or whitespace uvPath omits uv read/write rules instead of emitting e
   }
 });
 
+test("the app's installed PDF tools are readable, so runnable, by a run's shell commands and closed to its writes", () => {
+  const pdfToolsFolder = path.join(path.dirname(pythonsFolder), "pdf-tools", "0123456789abcdef");
+  const settings = createAntigravitySettings({ packageCacheFolder, pythonsFolder, uvPath: "", pdfToolsFolder });
+  assert.ok(settings.permissions.allow.includes(`read_file(${pdfToolsFolder})`), settings.permissions.allow.join("\n"));
+  assert.ok(settings.permissions.deny.includes(`write_file(${pdfToolsFolder})`), settings.permissions.deny.join("\n"));
+  const withoutTools = createAntigravitySettings({ packageCacheFolder, pythonsFolder, uvPath: "" });
+  assert.ok(!withoutTools.permissions.allow.some((rule) => rule.includes("pdf-tools")));
+});
+
 test("Stop ends a run, which Antigravity reports as interrupted, together with the command it runs", async () => {
   const marker = String(1000 + (process.pid % 1000));
   const run = startRun(`stoppable ${marker}`);

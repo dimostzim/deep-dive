@@ -1,7 +1,7 @@
 import { Folder, X } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import type { BoardReport } from "../shared/api.ts";
-import { startExportPinned } from "./api.ts";
+import { readGitStatus, startExportPinned } from "./api.ts";
 
 const FOCUSABLE_SELECTOR =
   'button:not(:disabled), input:not(:disabled):not(.visually-hidden):not([type="hidden"]), textarea:not(:disabled), select:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])';
@@ -26,6 +26,8 @@ export function ExportPinnedModal({
   const [notes, setNotes] = useState("");
   const [destinationFolder, setDestinationFolder] = useState("");
   const [initGit, setInitGit] = useState(true);
+  /** Whether a git that runs without asking anything is installed; undefined until the server says. */
+  const [isGitInstalled, setIsGitInstalled] = useState<boolean>();
   const [synthesizeReport, setSynthesizeReport] = useState(false);
   const [isChoosingFolder, setIsChoosingFolder] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -45,6 +47,17 @@ export function ExportPinnedModal({
     return () => {
       isMountedRef.current = false;
     };
+  }, []);
+
+  useEffect(() => {
+    readGitStatus().then(
+      (status) => {
+        if (!isMountedRef.current) return;
+        setIsGitInstalled(status.isInstalled);
+        if (!status.isInstalled) setInitGit(false);
+      },
+      () => {},
+    );
   }, []);
 
   useEffect(() => {
@@ -253,10 +266,16 @@ export function ExportPinnedModal({
                 type="checkbox"
                 checked={initGit}
                 onChange={(event) => setInitGit(event.target.checked)}
-                disabled={isSubmitting}
+                disabled={isSubmitting || isGitInstalled === false}
+                aria-describedby={isGitInstalled === false ? "export-git-missing" : undefined}
               />
               <span className="export-checkbox-title">Initialize git repository</span>
             </label>
+            {isGitInstalled === false && (
+              <p id="export-git-missing" className="export-checkbox-note muted">
+                git is not installed, so the export is a folder without a git repository.
+              </p>
+            )}
 
             <label className="export-checkbox">
               <input

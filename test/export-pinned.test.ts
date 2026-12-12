@@ -2,6 +2,7 @@
 
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import { HtmlRenderer as CommonMarkHtmlRenderer, Parser as CommonMarkParser } from "commonmark";
 import { chmod, cp, link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -1209,6 +1210,30 @@ while True:
     assert.ok((await stat(path.join(noGitExport.exportFolder, "REPORT.md"))).isFile());
     const dotGit = await lstat(path.join(noGitExport.exportFolder, ".git")).catch(() => undefined);
     assert.equal(dotGit, undefined);
+
+    // On a Mac without the Command Line Tools, only the /usr/bin/git stub is on the PATH; running it would open Apple's
+    // install dialog, so the export does not run it and is saved without a repository.
+    const stubFolder = path.join(rootDir, "stand-in-usr-bin");
+    const stubRan = path.join(rootDir, "git-stub-ran");
+    const xcodeSelect = path.join(rootDir, "stand-in-xcode-select");
+    await mkdir(stubFolder, { recursive: true });
+    await writeFile(path.join(stubFolder, "git"), `#!/bin/sh\ntouch '${stubRan}'\n`);
+    await writeFile(xcodeSelect, "#!/bin/sh\nexit 2\n");
+    await Promise.all([chmod(path.join(stubFolder, "git"), 0o755), chmod(xcodeSelect, 0o755)]);
+    const stubOnlyExport = await exportPinnedCards({
+      boardId,
+      boardFolder,
+      boardReport,
+      appDataFolder: dataFolder,
+      request: { destinationFolder: exportDest, title: "Stub Git Export", initGit: true },
+      gitEnv: { PATH: stubFolder },
+      gitLookup: { platform: "darwin", macosGitStub: path.join(stubFolder, "git"), xcodeSelect },
+    });
+    assert.equal(stubOnlyExport.gitInitialized, false);
+    assert.equal(stubOnlyExport.gitWarning, "git is not installed; the files were exported without a git repository.");
+    assert.equal(existsSync(stubRan), false, "the git stub must not run");
+    assert.ok((await stat(path.join(stubOnlyExport.exportFolder, "REPORT.md"))).isFile());
+    assert.equal(await lstat(path.join(stubOnlyExport.exportFolder, ".git")).catch(() => undefined), undefined);
   });
 
   test("synthesizes narrative report in an isolated ephemeral sandbox, protects live board files, does not block prompts/sources, guards concurrent synthesis, and refuses symlinked export-report.md", async () => {

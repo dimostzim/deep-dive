@@ -12,7 +12,7 @@ const LOGIN_SHELL_TIMEOUT_MS = 2000;
 const LOGIN_SHELL_MAX_OUTPUT_BYTES = 64 * 1024;
 
 /**
- * Standard folders where agent programs (`claude`, `codex`, `agy`), poppler (`pdftoppm`, `pdfinfo`),
+ * Standard folders where agent programs (`claude`, `codex`, `agy`), poppler (`pdftoppm`, `pdfinfo`, `pdftotext`),
  * `uv`, and Node.js tools are installed on macOS and Linux. Used when an app started from Finder or a
  * Linux desktop launcher inherits a minimal PATH.
  */
@@ -111,7 +111,7 @@ export function defaultUserDataParent(
   return path.join(home, ".local", "share");
 }
 
-/** Platform-appropriate hint for installing poppler (`pdftoppm` and `pdfinfo`). */
+/** Platform-appropriate hint for installing poppler (`pdftoppm`, `pdfinfo` and `pdftotext`). */
 export function popplerInstallHint(platform: NodeJS.Platform = process.platform): string {
   return platform === "darwin"
     ? "Install poppler with: brew install poppler"

@@ -1,37 +1,27 @@
 # Deep Dive
 
-Deep Dive is a desktop app for macOS and Linux. You create a board and drop sources on it: papers as PDFs and data files such as tables. An agent program installed on your machine (Claude Code, Codex or Antigravity) reads the sources and fills the board with cards:
+Deep Dive is a desktop app for working through a research question with your own papers and data. You give it the papers as PDFs, the data files and the question. It reads them, collects the figures and tables that bear on the question, runs new analyses on the data, and shows each result as a card on a board, with the source it came from. You decide which results to keep, ask for more, and export the results you kept as a report with the analysis code.
 
-- **Extracted cards** are crops of figures, tables or text from the PDF sources.
-- **Computed cards** show new results calculated from the data files, using a Python environment kept inside the board folder.
-- **Insight cards** state what follows from connecting other cards.
-- **Suggestion cards** propose a paper or online resource to add as a source.
-
-Each run shows at most three new results on the board, those that answer an open question, contradict a finding or another source, or change how certain a finding is; the others wait under **More results**, closed below the board, from where **Show on board** moves one up. A card you set aside from its feedback waits under **Set aside**, closed below More results, from where **Bring back** returns it.
-
-A long analysis is not run during a run: it waits as a spec, a short plain-language plan, in the Jobs list, where you can view, edit or dismiss it.
-
-Thumbs up, thumbs down, pins and prompts shape the next runs. Pinned cards can be exported as a git repository with the analysis code and a report. Terms are defined in [GLOSSARY.md](GLOSSARY.md).
+Deep Dive runs on macOS and Linux. It does its work through an agent program installed on your machine (Claude Code, Codex or Antigravity), with the subscription you already have.
 
 ## Install
 
-Download the latest `.dmg` (macOS, Apple Silicon) or `.deb` (Ubuntu/Debian, amd64) from [Releases](https://github.com/dimostzim/deep-dive/releases).
+Download the latest `.dmg` (macOS 13 or later, Apple Silicon) or `.deb` (Ubuntu/Debian, amd64) from [Releases](https://github.com/dimostzim/deep-dive/releases).
 
-On macOS, drag **Deep Dive** into **Applications** and install poppler, which Deep Dive uses to read PDFs:
+On macOS, open the `.dmg` and drag **Deep Dive** into **Applications**. The app is not notarized by Apple, so macOS refuses to open it the first time:
 
-```
-brew install poppler
-```
+- On macOS 15 or later, open the app and close the message that says Apple could not verify it. Then open **System Settings**, go to **Privacy & Security**, click **Open Anyway** next to the line about Deep Dive, and confirm with your password or Touch ID.
+- On macOS 13 and 14, Control-click the app in Finder, choose **Open**, and choose **Open** again in the message.
 
-If macOS blocks the first launch, right-click the app and choose **Open**.
+After this first launch, the app opens normally.
 
-On Linux, install the package with `apt`, which also installs poppler and Python 3:
+On Linux, install the package with `apt`:
 
 ```
 sudo apt install ./deep-dive_0.1.22_amd64.deb
 ```
 
-A run needs at least one agent program installed and signed in. The model picker in the app shows which are available and can install them and start their sign-in. Deep Dive downloads uv for the board's Python environment if it does not find one. Deep Dive reads and writes board folders through Python 3: `/usr/bin/python3` when it works (on macOS it comes with the Command Line Tools), otherwise its own copy, which it installs with uv on first start; until that copy is installed, boards do not open.
+Deep Dive sets up the rest by itself. The PDF tools it uses to read papers (poppler's `pdftoppm`, `pdfinfo` and `pdftotext`) come inside the app on macOS, and `apt` installs them with the package on Linux. On macOS the app copies them at its first start into `~/Library/Application Support/deep-dive/pdf-tools/`, where they take about 70 MB, and runs them from there. Deep Dive reads and writes board folders through Python 3: `/usr/bin/python3` when it works (on macOS it comes with the Command Line Tools), otherwise its own copy, which it installs with uv on first start. Until that copy is installed, which takes about a minute, boards do not open. Deep Dive also downloads uv if it does not find one, and uses it to keep a Python environment inside each board folder. What you must do is install one agent program and sign in to it: the model picker in the app shows each agent program as ready, not installed or not signed in, and has an **Install** or **Sign in** button for the ones that are not ready. Antigravity is signed in from inside Deep Dive, with **Sign in** in the model picker, even if you already use Antigravity in a terminal.
 
 ### Ubuntu 24.04
 
@@ -46,6 +36,21 @@ profile bwrap /usr/bin/bwrap flags=(unconfined) {
 ```
 
 and load it with `sudo apparmor_parser -r /etc/apparmor.d/bwrap`. Antigravity (`agy`) needs a matching profile for its own path. Without these profiles, Deep Dive refuses sandboxed operations instead of running them unsandboxed.
+
+## How it works
+
+You create a board and drop sources on it: papers as PDFs and data files such as tables. An agent program installed on your machine (Claude Code, Codex or Antigravity) reads the sources and fills the board with cards:
+
+- **Extracted cards** are crops of figures, tables or text from the PDF sources.
+- **Computed cards** show new results calculated from the data files, using a Python environment kept inside the board folder.
+- **Insight cards** state what follows from connecting other cards.
+- **Suggestion cards** propose a paper or online resource to add as a source.
+
+Each run shows at most three new results on the board, those that answer an open question, contradict a finding or another source, or change how certain a finding is; the others wait under **More results**, closed below the board, from where **Show on board** moves one up. A card you set aside from its feedback waits under **Set aside**, closed below More results, from where **Bring back** returns it.
+
+A long analysis is not run during a run: it waits as a spec, a short plain-language plan, in the Jobs list, where you can view, edit or dismiss it.
+
+Thumbs up, thumbs down, pins and prompts shape the next runs. Pinned cards can be exported as a git repository with the analysis code and a report. Terms are defined in [GLOSSARY.md](GLOSSARY.md).
 
 ## Where things are kept
 
@@ -75,6 +80,10 @@ npm run dist:mac
 npm run dist:linux
 ```
 
-These build the `.dmg` and the `.deb` into `release/`. Local macOS builds are signed ad hoc. To sign and notarize, set the standard `electron-builder` variables (`CSC_LINK`, `APPLE_ID` and related) in the environment, never in the repository.
+These build the `.dmg` and the `.deb` into `release/`. The Apple Silicon `.dmg` carries poppler's PDF tools, which `scripts/carry-pdf-tools.ts` downloads from conda-forge, and `npm run dist:mac` then checks the built app with `scripts/verify-packaged-app.ts`: it fails when a carried PDF tool is missing or does not run, when a copy of the app marked as a browser download and opened from a read-only disk image does not install its PDF tools into its data folder and run them from there, or when the app does not quit. The Intel build finds the PDF tools on the PATH, as the development build does. Local macOS builds are signed ad hoc. To sign and notarize, set the standard `electron-builder` variables (`CSC_LINK`, `APPLE_ID` and related) in the environment, never in the repository.
 
 After changing `assets/branding/abyss.png`, run `node scripts/generate-packaging-assets.ts` on macOS to regenerate the macOS and Linux icons. The app builds the top bar directly from `assets/branding/glow.png`.
+
+## Licence
+
+Deep Dive is under the MIT licence ([LICENSE](LICENSE)). The macOS app carries the PDF tools of poppler 26.12.0, which are under the GNU General Public License, with the licence texts of poppler and of the libraries it loads in `Deep Dive.app/Contents/Resources/pdf-tools/licenses/` and the version and source of each in `SOURCES.txt` beside them; the source of poppler is https://poppler.freedesktop.org/poppler-26.12.0.tar.xz.

@@ -872,6 +872,23 @@ button svg {
   margin-top: -20px;
 }
 
+.notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--text-small);
+}
+
+.notice > svg {
+  flex: none;
+}
+
+.board-list-notice {
+  margin: 0 0 24px;
+}
+
 .new-board {
   display: flex;
   flex-direction: column;
@@ -5187,6 +5204,11 @@ button svg {
   align-items: flex-start;
   gap: 9px;
   cursor: pointer;
+}
+
+.export-checkbox-note {
+  margin: -4px 0 0 24px;
+  font-size: var(--text-small);
 }
 
 .export-checkbox input[type="checkbox"] {

@@ -54,6 +54,13 @@ function bucketTone(bucket: LimitBucketReport): "disabled" | "critical" | "warni
   return "ok";
 }
 
+/** The tooltip of the Limits button, which says what its dot means. */
+const TRIGGER_TITLES: Record<Severity, string> = {
+  none: "Usage limits",
+  warning: "Usage limits: an agent program has 15% or less left of one of its limits",
+  critical: "Usage limits: an agent program has used up one of its limits or reports a problem with them",
+};
+
 function overallSeverity(snapshot: LimitsSnapshotReport | undefined): Severity {
   if (snapshot === undefined) return "none";
   let worst: Severity = "none";
@@ -244,7 +251,7 @@ export function LimitsPopover() {
         aria-haspopup="dialog"
         aria-expanded={isOpen}
         aria-label="Usage limits"
-        title="Usage limits"
+        title={TRIGGER_TITLES[severity]}
         onClick={toggleOpen}
       >
         <Gauge size={15} strokeWidth={1.75} aria-hidden="true" />

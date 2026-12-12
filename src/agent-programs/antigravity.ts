@@ -429,17 +429,17 @@ function profileEnvironment(home: string) {
 
 /**
  * Lets every web address through, for the agent's page reading and, through the same rule, for sandboxed shell
- * commands; opens the app's package cache folder for writing and the app's Pythons folder and uv program
+ * commands; opens the app's package cache folder for writing and the app's Pythons folder, uv program and PDF tools
  * read-only (Antigravity's sandbox denies reads in most of the home folder, including ~/Library/Application Support);
  * and denies writes to every place outside the working folder that the sandbox leaves writable by default, plus
- * the read-only Python and uv paths. The sandbox matches resolved paths, such as /private/tmp for /tmp.
+ * the read-only Python, uv and PDF tools paths. The sandbox matches resolved paths, such as /private/tmp for /tmp.
  * Deny rules win over allow rules in Antigravity, so if the package cache folder (or its resolved path) overlaps
  * any denied root, the run is refused rather than dropping a deny rule. The permission mode is not set here:
  * setting `toolPermission` to "request-review" made every command ask, and "proceed-in-sandbox" made the working
  * folder read-only (Antigravity 1.5.15); the line parser refuses a run that does not start in the expected mode.
  */
 export function createAntigravitySettings(
-  request: Pick<RunRequest, "packageCacheFolder" | "pythonsFolder" | "uvPath" | "extraWritableFolders">,
+  request: Pick<RunRequest, "packageCacheFolder" | "pythonsFolder" | "uvPath" | "pdfToolsFolder" | "extraWritableFolders">,
   options: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; home?: string; profileHome?: string } = {},
 ) {
   const platform = options.platform ?? process.platform;
@@ -452,6 +452,7 @@ export function createAntigravitySettings(
   const readOnlyPlaces = resolvePlaces([
     request.pythonsFolder,
     ...(request.uvPath.trim() !== "" ? [request.uvPath] : []),
+    ...(request.pdfToolsFolder === undefined ? [] : [request.pdfToolsFolder]),
   ]);
   const appDataFolders = homes.map((folder) => path.join(folder, ".gemini", "antigravity-cli"));
   if (env.ANTIGRAVITY_APP_DATA_DIR) appDataFolders.push(env.ANTIGRAVITY_APP_DATA_DIR);

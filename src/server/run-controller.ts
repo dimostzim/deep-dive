@@ -111,7 +111,7 @@ import {
   type MemoryCheckCards,
   type StatedLineProposalChange,
 } from "./memory-check.ts";
-import { checkPdfToolsInstalled } from "./pdf-tools.ts";
+import { checkPdfToolsInstalled, installedPdfToolsFolder } from "./pdf-tools.ts";
 import {
   BoardPythonManager,
   PYTHON_VERSION,
@@ -348,6 +348,12 @@ interface ActiveExportJob {
   stopping: AbortController;
   isStopRequested: boolean;
   ended: Promise<void>;
+}
+
+/** The run request's folder of the app's installed PDF tools, when the app runs its own. */
+function pdfToolsFolderOfRun(): { pdfToolsFolder?: string } {
+  const pdfToolsFolder = installedPdfToolsFolder();
+  return pdfToolsFolder === undefined ? {} : { pdfToolsFolder };
 }
 
 export class RunController {
@@ -2513,6 +2519,7 @@ export class RunController {
         packageCacheFolder,
         pythonsFolder,
         uvPath: uv,
+        ...pdfToolsFolderOfRun(),
         interactionLogLines: boardRun.boardAtStart!.interactionLogLines,
         activeTargetedCardIds,
         ...(extraWritableFolders.length > 0 ? { extraWritableFolders } : {}),
@@ -2663,6 +2670,7 @@ export class RunController {
         packageCacheFolder: this.packageCacheFolder,
         pythonsFolder: this.pythonsFolder,
         uvPath: uv,
+        ...pdfToolsFolderOfRun(),
         ...(entry.spec.kind === "interest-profile" ? { interactionLogLines: entry.spec.interactionLogLines } : {}),
         ...(extraWritableFolders.length === 0 ? {} : { extraWritableFolders }),
         ...(memoryCandidatePaths === undefined ? {} : { memoryCandidatePaths }),

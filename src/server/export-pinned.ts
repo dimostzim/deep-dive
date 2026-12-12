@@ -36,6 +36,7 @@ import {
   verifyConfinedPath,
 } from "./board-store.ts";
 import { createFigureStylePythonModule, FIGURE_STYLE_MODULE, namesFigureStyleModule } from "./figure-style.ts";
+import { findWorkingGit, type GitLookup } from "./git-program.ts";
 import { findSpecRunFolderOfScript, isCompiledPythonFile, readSpecRunOutputs, SPEC_RUN_RESULTS_FOLDER } from "./job-store.ts";
 import { writeLineOfOrigin } from "./line-of-origin.ts";
 import { PYTHON_VERSION } from "./python-environment.ts";
@@ -57,6 +58,7 @@ const MAX_CARD_FILE_BYTES = 32 * 1024 * 1024;
 const MAX_EXPORT_STEM_LENGTH = 80;
 const GIT_TIMEOUT_MS = 30_000;
 const INITIAL_COMMIT_MESSAGE = "initial export of pinned deep dive cards";
+const GIT_NOT_INSTALLED_WARNING = "git is not installed; the files were exported without a git repository.";
 const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
 const SAFE_PEP508_NAME = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
 const SAFE_VERSION_VALUE = /^[A-Za-z0-9._+-]+$/;
@@ -289,6 +291,8 @@ export interface ExportPinnedOptions {
   signal?: AbortSignal;
   /** Optional PATH/env override (used in tests to verify git hook isolation and missing-git fallback). */
   gitEnv?: NodeJS.ProcessEnv;
+  /** How a working git is found; by default on the PATH of `gitEnv` or of the app. */
+  gitLookup?: GitLookup;
   date?: Date;
 }
 
@@ -386,7 +390,7 @@ export function makeExportSlug(title: string): string {
  * optionally runs the active agent program inside `boardFolder` to synthesize a narrative report.
  */
 export async function exportPinnedCards(options: ExportPinnedOptions): Promise<ExportPinnedResponse> {
-  const { boardId, boardFolder, boardReport, appDataFolder, request, synthesizeNarrative, signal, gitEnv } = options;
+  const { boardId, boardFolder, boardReport, appDataFolder, request, synthesizeNarrative, signal, gitEnv, gitLookup } = options;
   const now = options.date ?? new Date();
 
   checkSomePinnedCardIsShown(boardReport);
@@ -635,7 +639,7 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
     let gitInitialized = false;
     let gitWarning: string | undefined;
     if (initGit) {
-      const gitResult = await initializeGitRepository(stagingDir, gitEnv);
+      const gitResult = await initializeGitRepository(stagingDir, gitEnv, gitLookup);
       gitInitialized = gitResult.initialized;
       gitWarning = gitResult.warning;
     }
@@ -2869,22 +2873,22 @@ function escapeTableCell(text: string): string {
 async function initializeGitRepository(
   exportFolder: string,
   envOverride?: NodeJS.ProcessEnv,
+  gitLookup?: GitLookup,
 ): Promise<{ initialized: boolean; warning?: string }> {
   const env = envOverride ?? process.env;
+  // Only a git that runs without asking anything: on macOS without the Command Line Tools, running /usr/bin/git
+  // would open Apple's dialog to install them.
+  const git = await findWorkingGit({ env, ...gitLookup });
+  if (git === undefined) return { initialized: false, warning: GIT_NOT_INSTALLED_WARNING };
   const emptyHooksDir = await mkdtemp(path.join(tmpdir(), "deep-dive-git-hooks-"));
   const runGit = (args: string[]) =>
-    execFileAsync("git", ["-c", `core.hooksPath=${emptyHooksDir}`, ...args], { cwd: exportFolder, env, timeout: GIT_TIMEOUT_MS });
+    execFileAsync(git, ["-c", `core.hooksPath=${emptyHooksDir}`, ...args], { cwd: exportFolder, env, timeout: GIT_TIMEOUT_MS });
 
   try {
     try {
       await runGit(["-c", "init.templateDir=", "init"]);
     } catch (error) {
-      if (hasErrorCode(error, "ENOENT")) {
-        return {
-          initialized: false,
-          warning: "git was not found on PATH; exported files without initializing a git repository.",
-        };
-      }
+      if (hasErrorCode(error, "ENOENT")) return { initialized: false, warning: GIT_NOT_INSTALLED_WARNING };
       return {
         initialized: false,
         warning: `Could not initialize a git repository: ${formatExecError(error)}`,

@@ -343,6 +343,7 @@ describe("filesystem worker", () => {
 
     const whileInstalling = await listBoards();
     assert.equal(whileInstalling.status, 503);
+    assert.equal(whileInstalling.headers.get("retry-after"), "3");
     assert.deepEqual(await whileInstalling.json(), { error: INSTALLING_PYTHON_MESSAGE });
 
     await writeFile(gate, "");

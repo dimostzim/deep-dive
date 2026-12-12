@@ -30,6 +30,7 @@ import {
   type CreateUserCardImage,
   type CreateUserCardRequest,
   type ExportPinnedRequest,
+  type GitStatus,
   type MemoryFileRequest,
   type MemoryVersionsReport,
   type PromptRequest,
@@ -54,6 +55,7 @@ import {
   whenFilesystemWorkerReady,
 } from "./confined-fs.ts";
 import { checkSomePinnedCardIsShown, ExportAbortedError, exportPinnedCards, InvalidExportRequest, validateExportDestinationFolder } from "./export-pinned.ts";
+import { findWorkingGit, type GitLookup } from "./git-program.ts";
 import { SpecIsRunning } from "./job-store.ts";
 import { writeLineOfOrigin } from "./line-of-origin.ts";
 import { ProviderLimitsCache, type ProviderLimitsCacheOptions } from "./limits-cache.ts";
@@ -107,6 +109,8 @@ export interface ServerOptions {
   uvSetup: UvSetup;
   /** The system Python that the filesystem worker prefers to the app's own; defaults to SYSTEM_PYTHON. */
   systemPython?: string;
+  /** How the export finds a working git; by default on the app's PATH. */
+  gitLookup?: GitLookup;
 }
 
 export const API_TOKEN_HEADER = "X-Deep-Dive-Token";
@@ -147,6 +151,15 @@ class RequestError extends Error {
   constructor(status: number, message: string) {
     super(message);
     this.status = status;
+  }
+}
+
+/** A request that the app cannot answer yet but will soon, such as while it installs Python: 503 with Retry-After, which a failure lacks. */
+class NotReadyYet extends RequestError {
+  static readonly RETRY_AFTER_SECONDS = 3;
+
+  constructor(message: string) {
+    super(503, message);
   }
 }
 
@@ -433,6 +446,10 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       await settings.writeTheme(await readJsonBody(request));
       return sendJson(response, await settings.read());
     }
+    if (url.pathname === "/api/git" && method === "GET") {
+      const status: GitStatus = { isInstalled: (await findWorkingGit(options.gitLookup)) !== undefined };
+      return sendJson(response, status);
+    }
     if (url.pathname === "/api/app-update" && method === "GET") {
       return sendJson(response, await releaseChecker.check());
     }
@@ -484,7 +501,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     }
     if (parts[1] === "boards" && !areBoardsReady) {
       const worker = readFilesystemWorkerStatus();
-      if (worker.status === "installing") throw new RequestError(503, worker.message);
+      if (worker.status === "installing") throw new NotReadyYet(worker.message);
       await boardsReady;
     }
     if (url.pathname === "/api/boards" && method === "GET") return sendJson(response, await store.listBoards());
@@ -761,6 +778,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
                 appDataFolder: options.uvSetup.dataFolder,
                 request: exportRequest,
                 signal: combinedSignal,
+                ...(options.gitLookup === undefined ? {} : { gitLookup: options.gitLookup }),
                 synthesizeNarrative: (instruction, pinnedCards, interestProfile) => {
                   reportProgress("Synthesizing narrative report…");
                   return runs.runExportReportSynthesis(
@@ -802,6 +820,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
               appDataFolder: options.uvSetup.dataFolder,
               request: exportRequest,
               signal,
+              ...(options.gitLookup === undefined ? {} : { gitLookup: options.gitLookup }),
               synthesizeNarrative: (instruction, pinnedCards, interestProfile) =>
                 runs.runExportReportSynthesis(boardId, boardFolder, pinnedCards, interestProfile, instruction, signal),
             });
@@ -1241,7 +1260,8 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         response.destroy();
         return;
       }
-      sendJson(response, { error: clientErrorMessage(error, status) }, status);
+      const retryAfter = error instanceof NotReadyYet ? { "Retry-After": String(NotReadyYet.RETRY_AFTER_SECONDS) } : undefined;
+      sendJson(response, { error: clientErrorMessage(error, status) }, status, retryAfter);
     });
   });
 

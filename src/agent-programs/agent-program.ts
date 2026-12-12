@@ -32,6 +32,8 @@ export interface RunRequest {
   pythonsFolder: string;
   /** The uv program that the board's uv command runs, read-only. */
   uvPath: string;
+  /** The app's installed copy of the PDF tools it carries, which shell commands run and no run may write to; absent when the PATH provides them. */
+  pdfToolsFolder?: string;
   /** Number of lines in interaction-log.jsonl when this run started, matching the run instruction's upper bound. */
   interactionLogLines?: number;
   /** Card ids currently being handled by parallel targeted runs when this general run started; the general run must leave them untouched. */

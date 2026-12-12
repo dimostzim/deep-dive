@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { createAppAgentPrograms } from "../agent-programs/app-agent-program.ts";
+import { installCarriedPdfTools } from "../server/pdf-tools.ts";
 import { initializeDesktopPath } from "../server/platform.ts";
 import { listUvFolders, pinUvDownload } from "../server/python-environment.ts";
 import { ReleaseChecker } from "../server/release-checker.ts";
@@ -92,8 +93,11 @@ async function openWindow(): Promise<void> {
   session.defaultSession.setDevicePermissionHandler(() => false);
   // An app started from Finder or a Linux desktop launcher gets a minimal PATH; augment it from the login shell and platform install folders.
   await initializeDesktopPath();
-  await mkdir(startupOptions.boardsFolder, { recursive: true });
   const dataFolder = app.getPath("userData");
+  // The packaged app for Apple Silicon carries the PDF tools and runs them from its data folder; the Intel build, which
+  // is not released, finds them on the PATH.
+  if (app.isPackaged && process.platform === "darwin" && process.arch === "arm64") await installCarriedPdfTools(process.resourcesPath, dataFolder);
+  await mkdir(startupOptions.boardsFolder, { recursive: true });
   const settingsFile = path.join(dataFolder, "settings.json");
   const windowStateFile = path.join(dataFolder, WINDOW_STATE_FILE);
   const [settings, savedWindowState] = await Promise.all([
@@ -235,10 +239,9 @@ async function openWindow(): Promise<void> {
     if (errorMessage !== "") throw new Error(errorMessage);
   });
   // Quitting waits until the runs are stopped and the server is closed, bounded by a timeout so wedged I/O never hangs shutdown.
+  // The app then exits: once will-quit was prevented, Electron ignores a second app.quit() and the app would keep running.
   let closing: Promise<void> | undefined;
-  let isServerClosed = false;
   app.on("will-quit", (event) => {
-    if (isServerClosed) return;
     event.preventDefault();
     closing ??= Promise.race([
       server.close().catch((error: unknown) => console.error("Closing the server failed:", error)),
@@ -248,10 +251,7 @@ async function openWindow(): Promise<void> {
           resolve();
         }, SERVER_CLOSE_TIMEOUT_MS).unref(),
       ),
-    ]).finally(() => {
-      isServerClosed = true;
-      app.quit();
-    });
+    ]).finally(() => app.exit(0));
   });
   await window.loadURL(server.url);
   if (focusRequestedBeforeWindowReady) {

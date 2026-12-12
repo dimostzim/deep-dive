@@ -1,0 +1,7 @@
+#!/bin/sh
+# Runs the poppler tool of this script's name that Deep Dive carries. fontconfig, which the tool loads, looks for
+# its configuration where it was built, so the configuration file carried beside the tool is named here.
+folder=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P) || exit 2
+FONTCONFIG_FILE="$folder/etc/fonts/fonts.conf"
+export FONTCONFIG_FILE
+exec "$folder/libexec/$(basename -- "$0")" "$@"

@@ -55,6 +55,11 @@ export interface CreateUserCardRequest {
   image?: CreateUserCardImage;
 }
 
+/** Whether a git that runs without asking anything is installed, for the export's git repository. */
+export interface GitStatus {
+  isInstalled: boolean;
+}
+
 export interface ExportPinnedRequest {
   destinationFolder: string;
   title?: string;
