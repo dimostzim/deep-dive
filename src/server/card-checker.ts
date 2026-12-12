@@ -8,7 +8,8 @@
 // offers an option with its recommended answer. A direction card also states its conclusion, limitation and next test
 // and rests on two independent results, and a question card also names the preference only the user can decide and
 // offers two options backed by cards on the board; a start-up question card, and a direction or question card made
-// before these rules, need neither.
+// before these rules, need neither. The cards an insight card, a direction card and an option of a question card rest
+// on lead to results: a suggestion or question card is no evidence; cards made before this rule are checked as before.
 
 import { createHash } from "node:crypto";
 import path from "node:path";
@@ -93,6 +94,14 @@ export interface CardContext {
    * board before the card checker asked for their evidence; such a card is checked as before while its card record stays the same.
    */
   cardsBeforeEvidenceRules: ReadonlyMap<string, string>;
+  /**
+   * By card id, the hash of the card record of each insight, direction and question card that was on the board before
+   * the card checker asked that the cards it rests on lead to results; such a card is checked as before while its card
+   * record stays the same.
+   */
+  cardsBeforeResultRules: ReadonlyMap<string, string>;
+  /** By card id, the hash of the card record of each start-up question card, as the app wrote it. */
+  startUpQuestionCards: ReadonlyMap<string, string>;
   /** The ids of cards registered by the server in user-cards.json. */
   userCardIds: ReadonlySet<string>;
 }
@@ -105,8 +114,10 @@ const TEXT_CARD_KINDS: readonly CardKind[] = ["direction", "question"];
 /** The fewest cards a direction card rests on, and the fewest options with cards behind them a question card offers. */
 const MIN_DIRECTION_RESTS_ON = 2;
 const MIN_SUPPORTED_QUESTION_OPTIONS = 2;
-/** The card kinds that hold a result, which a direction card counts. */
+/** The card kinds that hold a result, which a direction card made before the card checker followed its cards to their results counts. */
 const RESULT_CARD_KINDS: readonly CardKind[] = ["extracted", "computed", "insight", "user"];
+/** The card kinds that are results themselves; an insight or direction card leads to the results of the cards it rests on. */
+const OWN_RESULT_CARD_KINDS: readonly CardKind[] = ["extracted", "computed", "user"];
 /** Elements whose content is not shown as the card's content. */
 const UNSHOWN_ELEMENTS = new Set(["script", "style", "template", "noscript"]);
 /** Maximum HTML DOM nesting depth accepted before rejecting a card without traversing deeply nested trees. */
@@ -325,7 +336,7 @@ export async function findCardProblem(
       return `its card record recommends ${JSON.stringify(record.recommendedAnswer)}, which is not the answer of one of its options`;
     }
     const restsOnProblem = findRestsOnProblem(context, restsOn);
-    if (restsOnProblem !== undefined || cardId.startsWith(START_UP_QUESTION_CARD_ID_PREFIX) || isBeforeEvidenceRules(context, record, cardId)) {
+    if (restsOnProblem !== undefined || isStartUpQuestionCard(context, record, cardId) || isBeforeEvidenceRules(context, record, cardId)) {
       return restsOnProblem;
     }
     return findQuestionEvidenceProblem(context, record, options, cardId);
@@ -344,9 +355,16 @@ export async function findCardProblem(
     }
     const missingPart = (["conclusion", "limitation", "nextTest"] as const).find((field) => record[field] === undefined);
     if (missingPart !== undefined) return `its card record has no ${missingPart}`;
-    const independentResultCount = new Set(resultIds.map((resultId) => nameEvidence(resultId, context.shownCardRecords.get(resultId)!))).size;
+    if (isBeforeResultRules(context, record, cardId)) {
+      const independentResultCount = new Set(resultIds.map((resultId) => nameEvidenceByLabel(resultId, context.shownCardRecords.get(resultId)!))).size;
+      if (independentResultCount < MIN_DIRECTION_RESTS_ON) {
+        return `its card record rests on ${independentResultCount} independent card that holds results, not on at least ${MIN_DIRECTION_RESTS_ON}: extracted cards of the same figure of the same source, and computed cards with the same input files and code, count once`;
+      }
+      return undefined;
+    }
+    const independentResultCount = listResults(context, restsOn).size;
     if (independentResultCount < MIN_DIRECTION_RESTS_ON) {
-      return `its card record rests on ${independentResultCount} independent card that holds results, not on at least ${MIN_DIRECTION_RESTS_ON}: extracted cards of the same figure of the same source, and computed cards with the same input files and code, count once`;
+      return `its card record rests on cards that lead to ${independentResultCount} independent result, not to at least ${MIN_DIRECTION_RESTS_ON}: an insight or direction card counts as the results it rests on, extracted cards of the same figure of the same source, whatever the panel, count once, and so do computed cards with the same input files and code`;
     }
     return undefined;
   }
@@ -366,6 +384,9 @@ export async function findCardProblem(
     if ((record.restsOn as string[]).includes(cardId)) return "its card record rests on itself";
     const restsOnProblem = findRestsOnProblem(context, record.restsOn as string[]);
     if (restsOnProblem !== undefined) return restsOnProblem;
+    if (!isBeforeResultRules(context, record, cardId) && listResults(context, record.restsOn as string[]).size === 0) {
+      return "its card record rests on no card that leads to a result: a suggestion or question card is no evidence";
+    }
   }
   if (record.kind === "suggestion" && (record.code !== undefined || record.packages !== undefined)) {
     return "its card record carries analysis code or packages, but a suggestion card is for a paper or online resource and an analysis is written as a spec";
@@ -390,6 +411,39 @@ function isBeforeEvidenceRules(context: CardContext, record: Record<string, unkn
   return context.cardsBeforeEvidenceRules.get(cardId) === hashCardRecord(record);
 }
 
+function isBeforeResultRules(context: CardContext, record: Record<string, unknown>, cardId: string): boolean {
+  return context.cardsBeforeResultRules.get(cardId) === hashCardRecord(record);
+}
+
+/**
+ * Whether a question card is a start-up question card: one the app wrote, as its record of them says, or, on a board
+ * made before the app kept that record, one whose card id says so and whose card record is unchanged since.
+ */
+export function isStartUpQuestionCard(context: Pick<CardContext, "startUpQuestionCards" | "cardsBeforeResultRules">, record: Record<string, unknown>, cardId: string): boolean {
+  const hash = hashCardRecord(record);
+  return context.startUpQuestionCards.get(cardId) === hash || (cardId.startsWith(START_UP_QUESTION_CARD_ID_PREFIX) && context.cardsBeforeResultRules.get(cardId) === hash);
+}
+
+/**
+ * The results that the cards `cardIds` lead to, each named by `nameResult`: an extracted, computed or user card is
+ * a result, an insight or direction card leads to the results of the cards it rests on, and a suggestion or question
+ * card leads to none. Each card is visited once.
+ */
+function listResults(context: CardContext, cardIds: readonly string[]): Set<string> {
+  const results = new Set<string>();
+  const visited = new Set<string>();
+  const pending = [...cardIds];
+  for (let cardId = pending.pop(); cardId !== undefined; cardId = pending.pop()) {
+    if (visited.has(cardId)) continue;
+    visited.add(cardId);
+    const fields = context.shownCardRecords.get(cardId);
+    if (fields === undefined) continue;
+    if (OWN_RESULT_CARD_KINDS.includes(fields.kind!)) results.add(nameResult(cardId, fields));
+    else if (fields.kind === "insight" || fields.kind === "direction") pending.push(...(fields.restsOn ?? []));
+  }
+  return results;
+}
+
 /** A question card names what only the user can decide, and at least two of its options rest on cards on the board. */
 function findQuestionEvidenceProblem(context: CardContext, record: Record<string, unknown>, options: QuestionOption[], cardId: string): string | undefined {
   if (record.preference === undefined) return "its card record has no preference, what only the user can decide";
@@ -397,21 +451,54 @@ function findQuestionEvidenceProblem(context: CardContext, record: Record<string
   if (optionRestsOn.includes(cardId)) return "its card record has an option that rests on the question card itself";
   const restsOnProblem = findRestsOnProblem(context, optionRestsOn);
   if (restsOnProblem !== undefined) return restsOnProblem;
-  const supportedCount = options.filter((option) => (option.restsOn ?? []).length > 0).length;
+  if (isBeforeResultRules(context, record, cardId)) {
+    const supportedCount = options.filter((option) => (option.restsOn ?? []).length > 0).length;
+    if (supportedCount < MIN_SUPPORTED_QUESTION_OPTIONS) {
+      return `its card record has ${supportedCount} option that rests on cards on the board, not at least ${MIN_SUPPORTED_QUESTION_OPTIONS}`;
+    }
+    return undefined;
+  }
+  const supportedCount = options.filter((option) => listResults(context, option.restsOn ?? []).size > 0).length;
   if (supportedCount < MIN_SUPPORTED_QUESTION_OPTIONS) {
-    return `its card record has ${supportedCount} option that rests on cards on the board, not at least ${MIN_SUPPORTED_QUESTION_OPTIONS}`;
+    return `its card record has ${supportedCount} option that rests on cards that lead to a result, not at least ${MIN_SUPPORTED_QUESTION_OPTIONS}: a suggestion or question card is no evidence`;
   }
   return undefined;
 }
 
 /**
- * Names what a result card shows, so that two cards of the same evidence count once: an extracted card by its source,
- * page and figure, a computed card by its input files and code, any other card by itself.
+ * Names what a result card shows, so that two cards of the same result count once: an extracted card by its source and
+ * the figure or table its "figure" names, whatever the panel (see `nameParentFigure`), a computed card by its input
+ * files and code, any other card by itself.
  */
-function nameEvidence(cardId: string, fields: CardRecordFields): string {
-  if (fields.kind === "extracted") return JSON.stringify([fields.kind, fields.source, fields.page, fields.figure]);
+function nameResult(cardId: string, fields: CardRecordFields): string {
+  if (fields.kind === "extracted") return JSON.stringify([fields.kind, fields.source, nameParentFigure(fields.figure!, fields.page!)]);
   if (fields.kind === "computed") return JSON.stringify([fields.kind, [...(fields.inputFiles ?? [])].sort(), fields.code]);
   return JSON.stringify(["card", cardId]);
+}
+
+/** A figure or table as a paper numbers it, such as "Fig. 2b", "Figure S3" or "Extended Data Table 1", before its panel. */
+const FIGURE_LABEL = /^(supplementary |extended data )?(fig(?:ure)?|tab(?:le)?)\.? ?(s?\d+)/;
+
+/**
+ * Names the figure or table that the "figure" of an extracted card shows, without its panel: "Figure 2b" and "Fig. 2c"
+ * name the same figure. A label that numbers no figure or table, such as "the code of step 3", names itself on its page.
+ */
+function nameParentFigure(figure: string, page: number): string {
+  const label = collapseWhiteSpace(figure).toLowerCase();
+  const match = FIGURE_LABEL.exec(label);
+  if (match === null) return JSON.stringify(["label", page, label]);
+  const [, collection = "", type, number] = match;
+  return JSON.stringify([collection.trim(), type!.startsWith("fig") ? "figure" : "table", number]);
+}
+
+/**
+ * How a direction card made before the card checker followed its cards to their results named what a result card
+ * shows: an extracted card by its source, page and figure as written, a computed card by its input files and code, any
+ * other card by itself.
+ */
+function nameEvidenceByLabel(cardId: string, fields: CardRecordFields): string {
+  if (fields.kind === "extracted") return JSON.stringify([fields.kind, fields.source, fields.page, fields.figure]);
+  return nameResult(cardId, fields);
 }
 
 function findCardRecordProblem(record: Record<string, unknown>): string | undefined {

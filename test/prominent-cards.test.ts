@@ -2,7 +2,7 @@
 // whole board chooses at most three of them, the app checks the choice, and the others go under More results.
 
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
@@ -40,13 +40,31 @@ function makeExtractedCard(id: string, source: string, figure: string): FakeCard
   };
 }
 
-/** A fake agent program whose source ingests write SOURCE_CARD_COUNTS cards under their run's card id prefix, and that can hold its board runs. */
+/** A fake agent program whose source ingests write SOURCE_CARD_COUNTS cards under their run's card id prefix, and that can hold its board runs and its prompts. */
 class ChoosingAgent extends FakeAgentProgram {
   readonly boardRunInstructions: string[] = [];
   boardRunGate: { started: () => void; release: Promise<void> } | undefined;
+  private readonly pauses: { next: () => Promise<void> };
 
   constructor() {
-    super([]);
+    const pauses = { next: async () => {} };
+    super([], () => pauses.next());
+    this.pauses = pauses;
+  }
+
+  /** Holds the run that writes the card record `recordPath` at its first pause after writing it, until `release` is called. */
+  holdAfterWriting(recordPath: string): { held: Promise<void>; release: () => void } {
+    let held!: () => void;
+    let release!: () => void;
+    const heldPromise = new Promise<void>((resolve) => (held = resolve));
+    const releasePromise = new Promise<void>((resolve) => (release = resolve));
+    this.pauses.next = async () => {
+      if (!(await access(recordPath).then(() => true, () => false))) return;
+      this.pauses.next = async () => {};
+      held();
+      await releasePromise;
+    };
+    return { held: heldPromise, release };
   }
 
   /** Holds the next board run once it has started, until `release` is called. */
@@ -247,8 +265,8 @@ describe("the choice of prominent cards", () => {
     assert.equal(runResponse.status, 201);
     const afterRun = await waitForBoard(server!, boardId, (next) => isIdle(next) && agent.boardRunInstructions.length === 2);
     const instruction = agent.boardRunInstructions[1]!;
-    assert.match(instruction, /"show-on-board": the user moved the card "cardId" from More results onto the board/);
-    assert.match(instruction, /"show-on-board": the same as "thumbs-up"/, "the interest profile learns from it as from a thumbs up");
+    assert.match(instruction, /"show-on-board": the user moved the card "cardId" onto the board, either from More results, where it interests the user, as a thumbs up says, or back from Set aside/);
+    assert.match(instruction, /"show-on-board": the same as "thumbs-up" when the user moved the card from More results; nothing when the user brought it back from Set aside/, "the interest profile learns from it as from a thumbs up only from More results");
     assert.deepEqual(onBoard(afterRun), [movedUp, sentToEnd], "a later run that makes no choice moves no card");
     assert.equal(inMoreResults(afterRun).length, 6);
   });
@@ -338,6 +356,108 @@ describe("the choice of prominent cards", () => {
       (await readRefusedChoices(boardId)).at(-1),
       'The choice of prominent cards was ignored, and the new cards stay on the board: the part "a part the prompt does not hold" is not in the prompt.',
     );
+  });
+
+  test("a card under More results shows the sources that the cards it rests on lead to, through other insight cards, and a panel the user added as such", async () => {
+    const { boardId, release } = await createBoardWithHeldFirstAnalysis();
+    agent.prominentCards = { prominent: [] };
+    release();
+    await waitForBoard(server!, boardId, isIdle);
+    const added = await fetch(`${server!.url}api/boards/${encodeURIComponent(boardId)}/cards`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...server!.authHeaders },
+      body: JSON.stringify({ title: "Bench notes", note: "Strain C grew slowly." }),
+    });
+    assert.equal(added.status, 201);
+    const userCardId = ((await added.json()) as BoardReport).cards[0]!.id;
+
+    const makeInsightCard = (id: string, restsOn: string[]): FakeCard => ({
+      id,
+      html: `<!doctype html><html><head><meta charset="utf-8"><meta name="card-width" content="1"><style>${CARD_STYLE}</style></head><body><svg></svg><h1>Insight ${id}</h1><p>What follows from ${restsOn.join(" and ")}.</p></body></html>`,
+      record: { kind: "insight", agentProgram: "fake agent program", model: "fake-model", date: "2026-12-12", followUpQuestion: "Why?", restsOn, reasoning: "Because." },
+    });
+    agent.promptCards = [
+      makeExtractedCard("p-base", "paper-b.pdf", "Figure 2"),
+      makeInsightCard("p-mid", ["p-base"]),
+      makeInsightCard("p-top", ["p-mid"]),
+      makeInsightCard("p-panel", [userCardId]),
+    ];
+    agent.prominentCards = { prominent: ["p-base", "p-mid"] };
+    await sendPrompt(boardId, "What follows from Figure 2 of paper B and my notes?");
+    const board = await waitForBoard(server!, boardId, (next) => isIdle(next) && next.cards.some((card) => card.id === "p-panel"));
+    const sourcesOf = (cardId: string) => board.cards.find((card) => card.id === cardId)?.moreResults?.sources;
+    assert.deepEqual(sourcesOf("p-top"), ["paper-b.pdf"]);
+    assert.deepEqual(sourcesOf("p-panel"), ["Your panel"]);
+  });
+
+  async function sendPrompt(boardId: string, text: string): Promise<void> {
+    const response = await fetch(`${server!.url}api/boards/${encodeURIComponent(boardId)}/prompts`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...server!.authHeaders },
+      body: JSON.stringify({ text }),
+    });
+    assert.equal(response.status, 201);
+  }
+
+  async function startBoardRun(boardId: string): Promise<void> {
+    const response = await fetch(`${server!.url}api/boards/${encodeURIComponent(boardId)}/run`, { method: "POST", headers: server!.authHeaders });
+    assert.equal(response.status, 201);
+  }
+
+  test("a card a prompt made while a board run worked takes the place the prompt chose, whether the board run or the prompt ends first", async () => {
+    const { boardId, release } = await createBoardWithHeldFirstAnalysis();
+    agent.prominentCards = { prominent: [] };
+    release();
+    await waitForBoard(server!, boardId, isIdle);
+    const recordPath = (cardId: string) => path.join(boardsFolder, boardId, "cards", `${cardId}.json`);
+
+    // The board run ends first, while the prompt's card is already on the board, and leaves that card out of its choice.
+    let boardRun = agent.holdBoardRun();
+    await startBoardRun(boardId);
+    await boardRun.started;
+    const prompt = agent.holdAfterWriting(recordPath("prompt-card-a"));
+    agent.promptCards = [makeExtractedCard("prompt-card-a", "paper-a.pdf", "Figure 7")];
+    agent.prominentCards = { prominent: ["prompt-card-a"] };
+    await sendPrompt(boardId, "Show Figure 7 of paper A");
+    await prompt.held;
+    agent.prominentCards = { prominent: [] };
+    boardRun.release();
+    await waitForBoard(server!, boardId, (next) => next.run === null);
+    prompt.release();
+    const afterBoardRunFirst = await waitForBoard(server!, boardId, isIdle);
+    assert.ok(onBoard(afterBoardRunFirst).includes("prompt-card-a"), "the prompt's choice puts its card on the board");
+
+    // The prompt ends first.
+    boardRun = agent.holdBoardRun();
+    await startBoardRun(boardId);
+    await boardRun.started;
+    agent.promptCards = [makeExtractedCard("prompt-card-b", "paper-b.pdf", "Figure 7")];
+    agent.prominentCards = { prominent: ["prompt-card-b"] };
+    await sendPrompt(boardId, "Show Figure 7 of paper B");
+    await waitForBoard(server!, boardId, (next) => next.targetedRuns.length === 0 && next.cards.some((card) => card.id === "prompt-card-b"));
+    agent.prominentCards = { prominent: [] };
+    boardRun.release();
+    const afterPromptFirst = await waitForBoard(server!, boardId, (next) => isIdle(next) && agent.boardRunInstructions.length === 3);
+    assert.ok(onBoard(afterPromptFirst).includes("prompt-card-b"), "the board run does not choose among the prompt's cards");
+    assert.ok(onBoard(afterPromptFirst).includes("prompt-card-a"));
+    assert.deepEqual(await readRefusedChoices(boardId), []);
+  });
+
+  test("a card the user moved onto the board stays there when a later prompt names it among its cards and chooses none", async () => {
+    const { boardId, release } = await createBoardWithHeldFirstAnalysis();
+    agent.prominentCards = { prominent: [] };
+    release();
+    const board = await waitForBoard(server!, boardId, isIdle);
+    const movedUp = inMoreResults(board)[2]!.id;
+    await postCardAction(boardId, movedUp, "show-on-board");
+
+    // The prompt writes the card again under its id and names it as its own.
+    agent.promptCards = [makeExtractedCard(movedUp, "paper-a.pdf", "Figure 1")];
+    agent.prominentCards = { prominent: [] };
+    await sendPrompt(boardId, "Show Figure 1 of paper A again");
+    const afterPrompt = await waitForBoard(server!, boardId, (next) => isIdle(next) && (next.promptHistory?.length ?? 0) > 0);
+    assert.ok(onBoard(afterPrompt).includes(movedUp));
+    assert.equal(inMoreResults(afterPrompt).length, 7);
   });
 
   test("an existing board made before candidates were kept: every card on it stays where it is, and only cards made after are candidates", async () => {

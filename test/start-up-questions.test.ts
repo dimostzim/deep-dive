@@ -12,7 +12,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, mock, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { FakeAgentProgram } from "../src/agent-programs/fake-agent-program.ts";
+import { FakeAgentProgram, type FakeCard } from "../src/agent-programs/fake-agent-program.ts";
 import { FIXED_CARDS, FIXED_START_UP_QUESTIONS } from "../src/agent-programs/fake-cards.ts";
 import { BoardStore, INTERACTION_LOG_FILE, REMOVED_CARDS_FILE } from "../src/server/board-store.ts";
 import { pinUvDownload } from "../src/server/python-environment.ts";
@@ -20,6 +20,7 @@ import { RunController } from "../src/server/run-controller.ts";
 import { startServer, type RunningServer } from "../src/server/server.ts";
 import { makeStartUpQuestionCards, parseStartUpQuestions, type StartUpQuestion } from "../src/server/start-up-questions.ts";
 import type { BoardReport, StartUpQuestionReport } from "../src/shared/api.ts";
+import type { CardRecord } from "../src/shared/card-record.ts";
 import { writeTinyPaper } from "./tiny-paper.ts";
 
 const execFileAsync = promisify(execFile);
@@ -413,6 +414,21 @@ describe("start-up questions", () => {
     assert.deepEqual(openQuestionCardIds(afterAnswer), ["start-up-question-2", "start-up-question-3"]);
   });
 
+  test("start-up question cards are open beside two other question cards, and no run's end takes one off", async () => {
+    await restartServer(SHORT_WAIT_MS);
+    gate.release();
+    const growthQuestion = FIXED_CARDS.find((card) => card.id === "growth-question")!;
+    const otherQuestion = "Should the next analyses compare strain C with strain A or with strain B?";
+    const secondQuestion = { ...growthQuestion, id: "second-question", html: growthQuestion.html.replace(/<h1>[^<]*<\/h1>/, `<h1>${otherQuestion}</h1>`), record: { ...growthQuestion.record!, question: otherQuestion } as CardRecord };
+    agentProgram.cards = [...FIXED_CARDS.filter((card) => card.record?.kind !== "question" && card.record?.kind !== "direction"), growthQuestion, secondQuestion];
+    const created = await createBoard("Separate questions", ["paper.pdf", "growth.csv"]);
+    const done = await waitForStartUpEnd(created.id);
+    assert.deepEqual(openQuestionCardIds(done).sort(), ["growth-question", "second-question", "start-up-question-1", "start-up-question-2"]);
+    assert.ok(!(await readRemovedCards(created.id).catch((): string[] => [])).includes("start-up-question-3"));
+    const afterAnswer = await answer(created.id, "start-up-question-1", "Lag phase");
+    assert.deepEqual(openQuestionCardIds(afterAnswer).sort(), ["growth-question", "second-question", "start-up-question-2", "start-up-question-3"]);
+  });
+
   test("an answer changed during the wait starts the wait again, and the first analysis run is given the changed answer", async () => {
     gate.release();
     const created = await createBoard("Changed answer", ["growth.csv"]);
@@ -454,9 +470,23 @@ describe("start-up questions", () => {
     assert.deepEqual(openQuestionCardIds(done), []);
     assert.deepEqual((await readRemovedCards(created.id)).sort(), ["start-up-question-1", "start-up-question-2"]);
     assert.deepEqual(
-      (await readJsonLines(created.id)).map(({ action, cardId }) => [action, cardId]),
-      [["thumbs-down", "start-up-question-1"], ["thumbs-down", "start-up-question-2"]],
+      (await readJsonLines(created.id)).map(({ action, cardId, question }) => [action, cardId, question]),
+      [["thumbs-down", "start-up-question-1", SCALE_QUESTION.question], ["thumbs-down", "start-up-question-2", COMPARISON_QUESTION.question]],
     );
+
+    // A later run that asks a declined question again, as an ordinary question card, has it taken off.
+    const growthQuestion = FIXED_CARDS.find((card) => card.id === "growth-question")!;
+    const growthRecord = growthQuestion.record as Extract<CardRecord, { kind: "question" }>;
+    const askedAgain: FakeCard = {
+      id: "asked-again",
+      html: growthQuestion.html.replace(/<h1>[^<]*<\/h1>/, `<h1>${SCALE_QUESTION.question}</h1>`),
+      record: { ...growthRecord, question: SCALE_QUESTION.question, restsOn: ["doubling-times"], options: growthRecord.options.map((option) => ({ ...option, restsOn: ["doubling-times"] })) },
+    };
+    agentProgram.cards = [DOUBLING_TIMES, askedAgain];
+    await request<BoardReport>(`api/boards/${encodeURIComponent(created.id)}/run`, {}, 201);
+    const askedAgainDone = await waitForBoard(created.id, (board) => board.run === null && board.targetedRuns.length === 0);
+    assert.deepEqual(openQuestionCardIds(askedAgainDone), []);
+    assert.ok((await readRemovedCards(created.id)).includes("asked-again"));
   });
 
   test("a start-up question can be declined only while it is shown", async () => {

@@ -6,8 +6,17 @@ import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
-import { BoardNotFound, BoardStore, CARDS_BEFORE_EVIDENCE_RULES_FILE, CARDS_FOLDER, ensureAppBoardStateInitialized } from "../src/server/board-store.ts";
+import {
+  BoardNotFound,
+  BoardStore,
+  CARDS_BEFORE_EVIDENCE_RULES_FILE,
+  CARDS_BEFORE_RESULT_RULES_FILE,
+  CARDS_FOLDER,
+  ensureAppBoardStateInitialized,
+  readMemoryCheckCards,
+} from "../src/server/board-store.ts";
 import { buildStyledSvg, CARD_STYLE, WONG_PALETTE } from "../src/server/figure-style.ts";
+import { writeTinyPaper } from "./tiny-paper.ts";
 
 const BASE_RECORD = { agentProgram: "fake agent program", model: "fake-model", date: "2026-12-12", followUpQuestion: "Why?" };
 
@@ -25,6 +34,9 @@ function computedCardHtml(title: string): string {
   return `<!doctype html><html><head><meta name="card-width" content="1"><style>${CARD_STYLE}</style></head><body><div class="figure">${svg}</div><h1>${title}</h1><p>From growth.csv.</p></body></html>\n`;
 }
 
+const TINY_PNG_DATA_URL =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+const EXTRACTED_HTML = `<!doctype html><html><head><meta name="card-width" content="1"><style>${CARD_STYLE}</style></head><body><div class="figure"><img src="${TINY_PNG_DATA_URL}" alt="A panel"></div><h1>A panel</h1><p>From paper.pdf.</p></body></html>\n`;
 const INSIGHT_HTML = `<!doctype html><html><head><meta name="card-width" content="1"><style>${CARD_STYLE}</style></head><body><div class="figure"><svg width="100" height="50"></svg></div><h1>Insight</h1><p>Connects cards.</p></body></html>\n`;
 const DIRECTION_HTML = `<!doctype html><html><head><meta name="card-width" content="2"><style>${CARD_STYLE}</style></head><body><h1>Growth direction</h1><p>Both results point the same way.</p></body></html>\n`;
 const QUESTION = "Lag phase or exponential phase next?";
@@ -78,6 +90,13 @@ describe("the cards an insight or direction card rests on", () => {
     restsOn: ["growth"],
   };
   const shownCardIds = async () => (await store.readBoard(boardId, null)).cards.map((card) => card.id).sort();
+  const question = (optionRestsOn: string[][]) => ({
+    ...earlierQuestion,
+    options: earlierQuestion.options.map((option, index) => ({ ...option, restsOn: optionRestsOn[index] })),
+    preference: "Whether the user cares more about the lag phase or the growth rate.",
+  });
+  const suggestion = { kind: "suggestion", reason: "It measures the lag phase.", link: "https://example.org/lag" };
+  const SUGGESTION_HTML = `<!doctype html><html><head><meta name="card-width" content="1"><style>${CARD_STYLE}</style></head><body><h1>A lag-phase paper</h1><p>It measures the lag phase.</p></body></html>\n`;
 
   test("a card resting on itself, on a card without a record, on a hidden card or on a circle of cards is not shown, and a direction needs two shown results", async () => {
     await writeCard("growth", computedCardHtml("Growth A"), computed);
@@ -156,6 +175,90 @@ describe("the cards an insight or direction card rests on", () => {
     assert.deepEqual(await shownCardIds(), ["earlier-direction", "earlier-question", "growth", "growth-b"]);
   });
 
+  test("a question or suggestion card is no evidence: an insight or an option of a question card needs cards that lead to results, and a start-up question card is one the app wrote", async () => {
+    await writeCard("growth", computedCardHtml("Growth A"), computed);
+    await writeCard("growth-b", computedCardHtml("Growth B"), computedB);
+    await writeCard("growth-insight", INSIGHT_HTML, insight(["growth"]));
+    await writeCard("lag-paper", SUGGESTION_HTML, suggestion);
+    await writeCard("backed-question", QUESTION_HTML, question([["growth"], ["growth-insight"]]));
+    await writeCard("question-on-question", QUESTION_HTML, question([["backed-question"], ["backed-question", "lag-paper"]]));
+    await writeCard("insight-on-question", INSIGHT_HTML, insight(["backed-question"]));
+    await writeCard("insight-on-suggestion", INSIGHT_HTML, insight(["lag-paper"]));
+    await writeCard("insight-on-insight", INSIGHT_HTML, insight(["growth-insight", "lag-paper"]));
+    // A card id that looks like a start-up question card's gets no exception: only the app writes start-up question cards.
+    await writeCard("start-up-question-9", QUESTION_HTML, earlierQuestion);
+    assert.deepEqual(await shownCardIds(), ["backed-question", "growth", "growth-b", "growth-insight", "insight-on-insight", "lag-paper"]);
+
+    await store.writeStartUpQuestionCards(
+      boardFolder,
+      [{ question: "Which strain matters most?", about: "The growth table has three strains.", sources: ["growth.csv"], options: earlierQuestion.options, recommendedAnswer: "Lag phase" }],
+      { agentProgram: "fake agent program", model: "fake-model" },
+    );
+    assert.ok((await shownCardIds()).includes("start-up-question-1"));
+    // A run that rewrites it makes it an ordinary question card, which needs the evidence of one.
+    await writeCard("start-up-question-1", QUESTION_HTML, earlierQuestion);
+    assert.ok(!(await shownCardIds()).includes("start-up-question-1"));
+  });
+
+  test("a removed card keeps its kind when its card record is gone, so a question card stays no evidence of a finding", async () => {
+    await writeCard("growth", computedCardHtml("Growth A"), computed);
+    await writeCard("growth-b", computedCardHtml("Growth B"), computedB);
+    await writeCard("backed-question", QUESTION_HTML, question([["growth"], ["growth-b"]]));
+    await store.recordCardAction(boardId, "backed-question", "thumbs-down");
+    await rm(path.join(cardsFolder, "backed-question.json"));
+    assert.equal((await readMemoryCheckCards(boardFolder, appDataFolder)).knownCards.get("backed-question"), "question");
+  });
+
+  test("the insight, direction and question cards on a board before the card checker followed their cards to results stay shown until their card records change", async () => {
+    await writeCard("growth", computedCardHtml("Growth A"), computed);
+    await writeCard("growth-b", computedCardHtml("Growth B"), computedB);
+    await writeCard("lag-paper", SUGGESTION_HTML, suggestion);
+    await writeCard("earlier-insight", INSIGHT_HTML, insight(["lag-paper"]));
+    await writeCard("earlier-question", QUESTION_HTML, question([["lag-paper"], ["lag-paper"]]));
+    // Another question, since a question card that asks again what another asks is not shown.
+    const otherQuestion = "Strain A or strain B as the reference?";
+    await writeCard("start-up-question-2", QUESTION_HTML.replace(QUESTION, otherQuestion), { ...earlierQuestion, question: otherQuestion });
+    assert.deepEqual(await shownCardIds(), ["growth", "growth-b", "lag-paper"]);
+
+    // A board made by an earlier version has no record of them: its first read takes the insight, direction and question cards then.
+    const stateFolder = await ensureAppBoardStateInitialized(boardFolder, appDataFolder);
+    await rm(path.join(stateFolder, CARDS_BEFORE_RESULT_RULES_FILE));
+    await rm(path.join(stateFolder, `${CARDS_BEFORE_RESULT_RULES_FILE}.bak`), { force: true });
+    assert.deepEqual(await shownCardIds(), ["earlier-insight", "earlier-question", "growth", "growth-b", "lag-paper", "start-up-question-2"]);
+    await writeCard("earlier-insight", INSIGHT_HTML, { ...insight(["lag-paper"]), date: "2026-12-13" });
+    assert.deepEqual(await shownCardIds(), ["earlier-question", "growth", "growth-b", "lag-paper", "start-up-question-2"]);
+  });
+
+  test("a direction card counts the results that the cards it rests on lead to, once each, and the panels of one figure of a paper as one result", async () => {
+    const paperFile = path.join(root, "paper.pdf");
+    await writeTinyPaper(paperFile);
+    await store.addSources(boardId, [paperFile]);
+    const extracted = (figure: string, page = 1) => ({ kind: "extracted", source: "paper.pdf", page, figure });
+    await writeCard("growth", computedCardHtml("Growth A"), computed);
+    await writeCard("growth-restated", INSIGHT_HTML, insight(["growth"]));
+    await writeCard("panel-a", EXTRACTED_HTML, extracted("Figure 1a"));
+    await writeCard("panel-b", EXTRACTED_HTML, extracted("Fig. 1b"));
+    await writeCard("table", EXTRACTED_HTML, extracted("Table 1", 2));
+    // A result and an insight that only restates it are one result.
+    await writeCard("direction-on-restatement", DIRECTION_HTML, direction(["growth", "growth-restated"]));
+    // Two panels of one figure are one result, however the paper's label is written.
+    await writeCard("direction-on-panels", DIRECTION_HTML, direction(["panel-a", "panel-b"]));
+    await writeCard("direction-on-two-results", DIRECTION_HTML, direction(["growth-restated", "table"]));
+    await writeCard("direction-through-insight", DIRECTION_HTML, direction(["growth-restated", "panel-a", "panel-b"]));
+    assert.deepEqual(await shownCardIds(), ["direction-on-two-results", "direction-through-insight", "growth", "growth-restated", "panel-a", "panel-b", "table"]);
+
+    // On a board made by an earlier version, the direction cards on it then count their cards as before.
+    const stateFolder = await ensureAppBoardStateInitialized(boardFolder, appDataFolder);
+    await rm(path.join(stateFolder, CARDS_BEFORE_RESULT_RULES_FILE));
+    await rm(path.join(stateFolder, `${CARDS_BEFORE_RESULT_RULES_FILE}.bak`), { force: true });
+    assert.deepEqual((await shownCardIds()).filter((cardId) => cardId.startsWith("direction-")), [
+      "direction-on-panels",
+      "direction-on-restatement",
+      "direction-on-two-results",
+      "direction-through-insight",
+    ]);
+  });
+
   test("a pinned direction card that a newer one replaced shows the date it was made, and the current one shows its three parts", async () => {
     await writeCard("growth", computedCardHtml("Growth A"), computed);
     await writeCard("growth-b", computedCardHtml("Growth B"), computedB);
@@ -175,9 +278,16 @@ describe("the cards an insight or direction card rests on", () => {
     await store.recordCardAction(boardId, "direction-new", "pin");
     await store.recordCardAction(boardId, "direction-old", "unpin");
     await store.recordCardAction(boardId, "direction-old", "pin");
-    assert.deepEqual(
-      Object.fromEntries(Object.entries(await readDirections()).map(([cardId, info]) => [cardId, info!.isCurrent])),
-      { "direction-old": false, "direction-new": true },
-    );
+    const readCurrent = async () => Object.fromEntries(Object.entries(await readDirections()).map(([cardId, info]) => [cardId, info!.isCurrent]));
+    assert.deepEqual(await readCurrent(), { "direction-old": false, "direction-new": true });
+    // Unpinning the older one does not make it current again.
+    await store.recordCardAction(boardId, "direction-old", "unpin");
+    assert.deepEqual(await readCurrent(), { "direction-old": false, "direction-new": true });
+    // A run that rewrites the older one makes it current.
+    await writeCard("direction-old", DIRECTION_HTML, { ...direction(["growth", "growth-b"]), date: "2026-12-13" });
+    assert.deepEqual(await readCurrent(), { "direction-old": true, "direction-new": false });
+    // With the current one removed, no direction card is current: an earlier one is never promoted.
+    await store.recordCardAction(boardId, "direction-old", "thumbs-down");
+    assert.deepEqual(await readCurrent(), { "direction-new": false });
   });
 });

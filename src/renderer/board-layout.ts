@@ -1,6 +1,6 @@
 // Pinboard placement for the board grid: packs cards of varied widths (1, 2, 3 or 4 columns) into the
 // available columns so no column stays empty while a card further down fits into it, while keeping
-// pinned cards on top, regular cards next, and sent-to-end (demoted) cards last.
+// pinned cards on top; and places the bands below the board, More results and Set aside, each with its cards.
 
 import type { CardWidth } from "../shared/api.ts";
 
@@ -16,7 +16,6 @@ export interface PinboardCardInput {
   width: CardWidth;
   rows: number;
   pinned: boolean;
-  isDemoted?: boolean;
 }
 
 export interface CardPlacement {
@@ -38,10 +37,9 @@ export function countBoardColumns(viewportWidth: number): BoardColumns {
 }
 
 /**
- * Computes explicit CSS Grid placements for cards ordered with pinned cards first, regular cards
- * next, and sent-to-end (demoted) cards last. A narrower card may stand higher than its place in
- * the order when it fills a gap beside a wider or taller card within the same tier; no regular card
- * starts above any pinned card, and sent-to-end cards start below all pinned and regular cards.
+ * Computes explicit CSS Grid placements for cards ordered with pinned cards first and regular cards
+ * next. A narrower card may stand higher than its place in the order when it fills a gap beside a
+ * wider or taller card within the same tier; no regular card starts above any pinned card.
  */
 export function placeBoardCards(cards: readonly PinboardCardInput[], columns: BoardColumns): Map<string, CardPlacement> {
   const placements = new Map<string, CardPlacement>();
@@ -140,19 +138,10 @@ export function placeBoardCards(cards: readonly PinboardCardInput[], columns: Bo
 
   const regularMinRow = hasPinned ? pinnedMaxStartRow : 0;
   for (const card of cards) {
-    if (card.pinned || card.isDemoted) continue;
+    if (card.pinned) continue;
     const span = Math.min(card.width, columns);
     const rowSpan = Math.max(1, card.rows);
     const slot = placeInFirstGap(regularMinRow, span, rowSpan);
-    placements.set(card.id, { column: slot.column + 1, span, row: slot.row + 1, rowSpan });
-  }
-
-  const demotedMinRow = occupied.length;
-  for (const card of cards) {
-    if (card.pinned || !card.isDemoted) continue;
-    const span = Math.min(card.width, columns);
-    const rowSpan = Math.max(1, card.rows);
-    const slot = placeInFirstGap(demotedMinRow, span, rowSpan);
     placements.set(card.id, { column: slot.column + 1, span, row: slot.row + 1, rowSpan });
   }
 
@@ -160,19 +149,20 @@ export function placeBoardCards(cards: readonly PinboardCardInput[], columns: Bo
 }
 
 /**
- * Places the More results band, `bandRows` grid rows high across all columns, below the board's cards placed at
- * `boardPlacements`, and the cards under More results below the band, packed as regular cards. Returns the band's
- * 1-based grid row and the placements of those cards.
+ * Places a band, such as More results, `bandRows` grid rows high across all columns, at grid row `firstFreeRow` or
+ * below the cards placed at `abovePlacements`, and the band's cards below the band, packed as regular cards. Returns
+ * the band's 1-based grid row and the placements of its cards.
  */
-export function placeMoreResults(
-  boardPlacements: ReadonlyMap<string, CardPlacement>,
-  moreResultsCards: readonly PinboardCardInput[],
+export function placeBand(
+  abovePlacements: ReadonlyMap<string, CardPlacement>,
+  firstFreeRow: number,
+  bandCards: readonly PinboardCardInput[],
   columns: BoardColumns,
   bandRows: number,
 ): { bandRow: number; placements: Map<string, CardPlacement> } {
-  const bandRow = Math.max(1, ...[...boardPlacements.values()].map((placement) => placement.row + placement.rowSpan));
+  const bandRow = Math.max(firstFreeRow, ...[...abovePlacements.values()].map((placement) => placement.row + placement.rowSpan));
   const packed = placeBoardCards(
-    moreResultsCards.map((card) => ({ ...card, pinned: false, isDemoted: false })),
+    bandCards.map((card) => ({ ...card, pinned: false })),
     columns,
   );
   const placements = new Map([...packed].map(([cardId, placement]) => [cardId, { ...placement, row: placement.row + bandRow + bandRows - 1 }]));

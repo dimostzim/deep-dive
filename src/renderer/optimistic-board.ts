@@ -42,6 +42,19 @@ function reindexDemoted(cards: CardView[]): CardView[] {
 }
 
 /**
+ * Puts `updated`, the card at `index`, on the board: out of More results, and out of Set aside to just before the cards
+ * set aside, as the server orders it.
+ */
+function bringOntoBoard(cards: CardView[], index: number, updated: CardView): CardView[] {
+  const onBoard = clearMoreResults(clearDemoted(updated));
+  if (!cards[index]!.isDemoted) return cards.map((card, i) => (i === index ? onBoard : card));
+  const rest = cards.filter((_, i) => i !== index);
+  const firstDemoted = rest.findIndex((card) => card.isDemoted);
+  const insertAt = firstDemoted === -1 ? rest.length : firstDemoted;
+  return reindexDemoted([...rest.slice(0, insertAt), onBoard, ...rest.slice(insertAt)]);
+}
+
+/**
  * Applies in-flight card actions (thumbs up/down, pin/unpin, show-on-board, send-to-end, remake-card) on top of the
  * latest authoritative board snapshot so the UI responds immediately and reconciles without flicker
  * when SSE updates arrive.
@@ -59,15 +72,7 @@ export function applyOptimisticCardActions(board: BoardReport, pendingActions: r
     }
     if (action === "thumbs-up") {
       if (target.thumbsUp && !target.isDemoted) continue;
-      const updated = clearMoreResults(clearDemoted({ ...target, thumbsUp: true }));
-      if (!target.isDemoted) {
-        cards = cards.map((card, i) => (i === index ? updated : card));
-      } else {
-        const rest = cards.filter((_, i) => i !== index);
-        const firstDemoted = rest.findIndex((card) => card.isDemoted);
-        const insertAt = firstDemoted === -1 ? rest.length : firstDemoted;
-        cards = reindexDemoted([...rest.slice(0, insertAt), updated, ...rest.slice(insertAt)]);
-      }
+      cards = bringOntoBoard(cards, index, { ...target, thumbsUp: true });
       continue;
     }
     if (action === "withdraw-thumbs-up") {
@@ -92,7 +97,7 @@ export function applyOptimisticCardActions(board: BoardReport, pendingActions: r
       continue;
     }
     if (action === "show-on-board") {
-      cards = cards.map((card, i) => (i === index ? clearMoreResults(card) : card));
+      cards = bringOntoBoard(cards, index, target);
       continue;
     }
     if (action === "send-to-end") {

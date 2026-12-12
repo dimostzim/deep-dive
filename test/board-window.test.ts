@@ -1,9 +1,9 @@
-// Headless Chromium checks of the board window: what the card controls offer, opening cards from the keyboard,
-// which board report the window keeps, a failed board read, and Show cards in Jobs.
+// Headless Chromium checks of the board window: what the card controls offer, Set aside, opening cards from the
+// keyboard, which board report the window keeps, a failed board read, and Show cards in Jobs.
 
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, test, type TestContext } from "node:test";
@@ -156,6 +156,84 @@ with sync_playwright() as p:
     assert page_errors == [], page_errors
     browser.close()
 `,
+    );
+  });
+
+  test("a card set aside from the feedback box waits under Set aside, closed below the board, and Bring back, a pin or a thumbs up moves it back", async (t) => {
+    const board = await startBoard(
+      t,
+      [makeResultCard("first", "First growth result"), makeResultCard("second", "Second growth result"), makeResultCard("third", "Third growth result")],
+      "Set aside",
+    );
+    if (board === undefined) return;
+    await runCheck(
+      board,
+      `
+def card(card_id):
+    return page.locator(f'.card[data-card-id="{card_id}"]')
+def band():
+    return page.locator(".card-band-toggle", has_text="Set aside")
+def wait_for_set_aside_count(count):
+    page.wait_for_function("(count) => [...document.querySelectorAll('.card-band-toggle')].some((toggle) => toggle.textContent.startsWith('Set aside') && toggle.querySelector('.card-band-count').textContent.trim() === '· ' + count)", arg=count)
+
+with sync_playwright() as p:
+    browser, page = open_board(p, 1440)
+    assert band().count() == 0, "no band without a card set aside"
+
+    # The feedback box sets the card aside: its card leaves the board for the closed band.
+    card("second").hover()
+    card("second").locator("button.thumbs-down").click()
+    popover = page.locator(".thumbs-down-popover")
+    popover.get_by_role("radio", name="Set aside").click()
+    assert popover.get_by_label("Optional note for setting this card aside").is_visible()
+    popover.get_by_role("button", name="Set aside", exact=True).click()
+    popover.wait_for(state="detached")
+    card("second").wait_for(state="detached")
+    wait_for_set_aside_count(1)
+    assert band().get_attribute("aria-expanded") == "false"
+
+    status, _ = api(f"api/boards/{enc}/cards/third/send-to-end", {})
+    assert status == 200
+    wait_for_set_aside_count(2)
+    card("third").wait_for(state="detached")
+
+    # Open, the band shows its cards below its line, each with Bring back.
+    band().click()
+    assert band().get_attribute("aria-expanded") == "true"
+    card("second").wait_for()
+    card("third").wait_for()
+    band_bottom = band().bounding_box()["y"] + band().bounding_box()["height"]
+    first_top = card("first").bounding_box()["y"]
+    for card_id in ["second", "third"]:
+        assert card(card_id).bounding_box()["y"] > band_bottom, card_id
+        assert card(card_id).bounding_box()["y"] > first_top, card_id
+    assert card("first").get_by_role("button", name="Bring back", exact=True).count() == 0
+
+    card("second").get_by_role("button", name="Bring back", exact=True).click()
+    wait_for_set_aside_count(1)
+    assert card("second").bounding_box()["y"] < band().bounding_box()["y"], "the card brought back is on the board, above the band"
+    assert card("second").get_by_role("button", name="Bring back", exact=True).count() == 0
+    # Bring back takes the setting aside back and gives no thumbs up.
+    card("second").hover()
+    assert card("second").locator('.card-actions button[aria-label="Thumbs up"]').get_attribute("aria-pressed") == "false"
+
+    # A pin on a card set aside brings it back too, and the band goes with its last card.
+    card("third").hover()
+    card("third").locator('.card-actions button[aria-label="Pin to the top"]').click()
+    band().wait_for(state="detached")
+    assert card("third").bounding_box()["y"] <= card("first").bounding_box()["y"]
+
+    status, current = api(f"api/boards/{enc}")
+    assert [c["id"] for c in current["cards"] if c.get("isDemoted")] == [], current["cards"]
+    assert [c["thumbsUp"] for c in current["cards"] if c["id"] == "second"] == [False], current["cards"]
+    assert page_errors == [], page_errors
+    browser.close()
+`,
+    );
+    const log = (await readFile(path.join(root, "boards", board.id, "interaction-log.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line) as { action: string; cardId: string });
+    assert.deepEqual(
+      log.filter((line) => line.cardId === "second").map((line) => line.action),
+      ["send-to-end", "show-on-board"],
     );
   });
 

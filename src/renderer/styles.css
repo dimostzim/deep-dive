@@ -1986,7 +1986,7 @@ button svg {
 .suggestion-link:disabled,
 .source-page:disabled,
 .direction-spec:disabled,
-.more-results-bar .secondary:disabled {
+.card-band-bar .secondary:disabled {
   opacity: 0.45;
   cursor: default;
 }
@@ -2174,8 +2174,8 @@ button svg {
   font-weight: 400;
 }
 
-/* Under a card under More results: the sources it was made from, and the one button that moves it onto the board. */
-.more-results-bar {
+/* Under a card in a band, More results or Set aside: a line of text, such as its sources, and the one button that moves it onto the board. */
+.card-band-bar {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -2185,7 +2185,7 @@ button svg {
   cursor: default;
 }
 
-.more-results-sources {
+.card-band-bar-text {
   flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
@@ -2194,22 +2194,22 @@ button svg {
   text-overflow: ellipsis;
 }
 
-.more-results-bar .secondary {
+.card-band-bar .secondary {
   flex: none;
   height: 26px;
   padding: 0 10px;
   font-size: var(--text-small);
 }
 
-/* The band below the board's cards that opens and closes More results: a line across the board with its count. */
-.more-results-band {
+/* A band below the board's cards that opens and closes More results or Set aside: a line across the board with its count. */
+.card-band {
   display: flex;
   align-items: center;
   align-self: stretch;
   border-top: 1px solid var(--border);
 }
 
-.more-results-toggle {
+.card-band-toggle {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -2224,20 +2224,20 @@ button svg {
   font-weight: 500;
 }
 
-.more-results-toggle:hover {
+.card-band-toggle:hover {
   background: var(--surface-hover);
   color: var(--text);
 }
 
-.more-results-toggle svg {
+.card-band-toggle svg {
   transition: transform var(--duration-normal) var(--ease-out);
 }
 
-.more-results-toggle[aria-expanded="true"] svg {
+.card-band-toggle[aria-expanded="true"] svg {
   transform: rotate(90deg);
 }
 
-.more-results-count {
+.card-band-count {
   color: var(--muted);
   font-weight: 400;
   font-variant-numeric: tabular-nums;

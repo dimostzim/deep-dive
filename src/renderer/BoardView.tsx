@@ -1,4 +1,4 @@
-import { AlertTriangle, Check, ChevronRight, FileUp, FolderOpen, Loader2, X } from "lucide-react";
+import { AlertTriangle, Check, FileUp, FolderOpen, Loader2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import { createPortal } from "react-dom";
 import { CARD_DRAG_MESSAGE, type BoardReport, type CardAction, type CardView, type Theme } from "../shared/api.ts";
@@ -18,12 +18,13 @@ import {
 import {
   countBoardColumns,
   FOUR_COLUMN_MIN_WIDTH,
+  placeBand,
   placeBoardCards,
-  placeMoreResults,
   THREE_COLUMN_MIN_WIDTH,
   TWO_COLUMN_MIN_WIDTH,
   type BoardColumns,
 } from "./board-layout.ts";
+import { CardBand } from "./CardBand.tsx";
 import { calculateCardRows, CardFrame, DEFAULT_CARD_HEIGHT, GRID_GAP, GRID_ROW_HEIGHT } from "./CardFrame.tsx";
 import { readDroppedFiles } from "./dropped-files.ts";
 import { EnlargedCardDetails } from "./EnlargedCardDetails.tsx";
@@ -52,8 +53,8 @@ const FOCUS_TAKINGS_SPAN_MS = 10_000;
 // server closed is opened again after this long.
 const RECONNECTING_NOTICE_DELAY_MS = 2_000;
 const STREAM_REOPEN_DELAY_MS = 3_000;
-// The height of the More results band in board grid rows: its line and its button, and the gap below it.
-const MORE_RESULTS_BAND_ROWS = Math.ceil((38 + GRID_GAP) / GRID_ROW_HEIGHT);
+// The height of a band below the board, such as More results, in board grid rows: its line and its button, and the gap below it.
+const BAND_ROWS = Math.ceil((38 + GRID_GAP) / GRID_ROW_HEIGHT);
 
 export function BoardView({
   boardId,
@@ -111,9 +112,10 @@ export function BoardView({
   const [cardHeights, setCardHeights] = useState<ReadonlyMap<string, { content: number; footer: number }>>(new Map());
   const [highlightedCardIds, setHighlightedCardIds] = useState<ReadonlySet<string>>(new Set());
   const highlightTimerRef = useRef<number | undefined>(undefined);
-  // More results is closed when a board opens; closed, its cards are not loaded.
+  // More results and Set aside are closed when a board opens; closed, their cards are not loaded.
   const [isMoreResultsOpen, setIsMoreResultsOpen] = useState(false);
-  // The cards to scroll to once More results has opened for them.
+  const [isSetAsideOpen, setIsSetAsideOpen] = useState(false);
+  // The cards to scroll to once More results or Set aside has opened for them.
   const pendingScrollCardIdsRef = useRef<string[] | undefined>(undefined);
 
   const board = useMemo(
@@ -275,7 +277,7 @@ export function BoardView({
         cardId,
         "send-to-end",
         () => sendCardToEnd(boardId, cardId, reason === undefined ? {} : { reason, acrossBoard }),
-        `Sending card "${cardId}" to the end`,
+        `Setting card "${cardId}" aside`,
         { reportBoardError: false },
       ),
     [boardId, dispatchOptimisticCardAction],
@@ -560,14 +562,14 @@ export function BoardView({
   const pinnedCount = orderedCards.filter((card) => card.pinned).length;
 
   const moreResultsCards = useMemo(() => orderedCards.filter((card) => card.moreResults !== undefined), [orderedCards]);
-  const { placements, moreResultsBandRow } = useMemo(() => {
+  const setAsideCards = useMemo(() => orderedCards.filter((card) => card.isDemoted), [orderedCards]);
+  const { placements, moreResultsBandRow, setAsideBandRow } = useMemo(() => {
     const toPinboardCard = (card: CardView) => {
       const measured = cardHeights.get(card.id);
       return {
         id: card.id,
         width: card.width,
         pinned: card.pinned,
-        isDemoted: Boolean(card.isDemoted),
         rows: calculateCardRows(
           measured?.content ?? DEFAULT_CARD_HEIGHT,
           measured?.footer ?? 0,
@@ -576,30 +578,39 @@ export function BoardView({
         ),
       };
     };
-    const boardPlacements = placeBoardCards(orderedCards.filter((card) => card.moreResults === undefined).map(toPinboardCard), columns);
-    if (moreResultsCards.length === 0) return { placements: boardPlacements, moreResultsBandRow: undefined };
-    const moreResults = placeMoreResults(boardPlacements, moreResultsCards.map(toPinboardCard), columns, MORE_RESULTS_BAND_ROWS);
-    return { placements: new Map([...boardPlacements, ...moreResults.placements]), moreResultsBandRow: moreResults.bandRow };
-  }, [orderedCards, moreResultsCards, cardHeights, stoppedCardIds, columns]);
-  // Closed, More results loads none of its cards, except one that is enlarged, which stays open where it is.
+    const boardPlacements = placeBoardCards(orderedCards.filter((card) => card.moreResults === undefined && !card.isDemoted).map(toPinboardCard), columns);
+    const moreResults = moreResultsCards.length === 0 ? undefined : placeBand(boardPlacements, 1, moreResultsCards.map(toPinboardCard), columns, BAND_ROWS);
+    // Set aside comes after the More results band, and after its cards when it is open.
+    const abovePlacements = moreResults !== undefined && isMoreResultsOpen ? new Map([...boardPlacements, ...moreResults.placements]) : boardPlacements;
+    const setAside = setAsideCards.length === 0 ? undefined : placeBand(abovePlacements, moreResults === undefined ? 1 : moreResults.bandRow + BAND_ROWS, setAsideCards.map(toPinboardCard), columns, BAND_ROWS);
+    return {
+      placements: new Map([...boardPlacements, ...(moreResults?.placements ?? []), ...(setAside?.placements ?? [])]),
+      moreResultsBandRow: moreResults?.bandRow,
+      setAsideBandRow: setAside?.bandRow,
+    };
+  }, [orderedCards, moreResultsCards, setAsideCards, isMoreResultsOpen, cardHeights, stoppedCardIds, columns]);
+  // A closed band loads none of its cards, except one that is enlarged, which stays open where it is.
   const cardsById = useMemo(
     () =>
       orderedCards
-        .filter((card) => card.moreResults === undefined || isMoreResultsOpen || card.id === enlargedCardId)
+        .filter((card) => ((card.moreResults === undefined || isMoreResultsOpen) && (!card.isDemoted || isSetAsideOpen)) || card.id === enlargedCardId)
         .sort((a, b) => a.id.localeCompare(b.id)),
-    [orderedCards, isMoreResultsOpen, enlargedCardId],
+    [orderedCards, isMoreResultsOpen, isSetAsideOpen, enlargedCardId],
   );
   const newMoreResultsCount = moreResultsCards.filter((card) => card.isNew).length;
 
   const shownCardIds = useMemo(() => new Set(orderedCards.map((card) => card.id)), [orderedCards]);
 
-  /** Scrolls the board to the first of the cards, in the order the board shows them, and highlights all of them briefly; opens More results first when it holds one of them. */
+  /** Scrolls the board to the first of the cards, in the order the board shows them, and highlights all of them briefly; opens More results or Set aside first when it holds one of them. */
   const scrollToCards = useCallback(
     (cardIds: string[]) => {
       setEnlargedCardId(undefined);
-      if (!isMoreResultsOpen && moreResultsCards.some((card) => cardIds.includes(card.id))) {
+      const opensMoreResults = !isMoreResultsOpen && moreResultsCards.some((card) => cardIds.includes(card.id));
+      const opensSetAside = !isSetAsideOpen && setAsideCards.some((card) => cardIds.includes(card.id));
+      if (opensMoreResults || opensSetAside) {
         pendingScrollCardIdsRef.current = cardIds;
-        setIsMoreResultsOpen(true);
+        if (opensMoreResults) setIsMoreResultsOpen(true);
+        if (opensSetAside) setIsSetAsideOpen(true);
         return;
       }
       // The page keeps the cards in the order of their ids, so the first card on the board is found by its place.
@@ -613,14 +624,14 @@ export function BoardView({
       window.clearTimeout(highlightTimerRef.current);
       highlightTimerRef.current = window.setTimeout(() => setHighlightedCardIds(new Set()), 1500);
     },
-    [placements, isMoreResultsOpen, moreResultsCards],
+    [placements, isMoreResultsOpen, moreResultsCards, isSetAsideOpen, setAsideCards],
   );
   useEffect(() => {
     const cardIds = pendingScrollCardIdsRef.current;
-    if (cardIds === undefined || !isMoreResultsOpen) return;
+    if (cardIds === undefined) return;
     pendingScrollCardIdsRef.current = undefined;
     scrollToCards(cardIds);
-  }, [isMoreResultsOpen, scrollToCards]);
+  }, [isMoreResultsOpen, isSetAsideOpen, scrollToCards]);
   const scrollToCard = useCallback((cardId: string) => scrollToCards([cardId]), [scrollToCards]);
 
   const hasActiveProcesses = board !== undefined && (board.run !== null || board.activeProcesses.length > 0);
@@ -731,20 +742,27 @@ export function BoardView({
         </CardFrame>
       ))}
       {moreResultsBandRow !== undefined && (
-        <div
-          className="more-results-band"
-          inert={isCardEnlarged}
-          style={{ gridColumn: "1 / -1", gridRow: `${moreResultsBandRow} / span ${MORE_RESULTS_BAND_ROWS}` }}
-        >
-          <button type="button" className="more-results-toggle" aria-expanded={isMoreResultsOpen} onClick={() => setIsMoreResultsOpen((isOpen) => !isOpen)}>
-            <ChevronRight size={15} strokeWidth={1.85} aria-hidden="true" />
-            <span>More results</span>
-            <span className="more-results-count">
-              {moreResultsCards.length}
-              {newMoreResultsCount > 0 && ` · ${newMoreResultsCount} new`}
-            </span>
-          </button>
-        </div>
+        <CardBand
+          label="More results"
+          count={moreResultsCards.length}
+          newCount={newMoreResultsCount}
+          row={moreResultsBandRow}
+          rows={BAND_ROWS}
+          isOpen={isMoreResultsOpen}
+          isInert={isCardEnlarged}
+          onToggle={() => setIsMoreResultsOpen((isOpen) => !isOpen)}
+        />
+      )}
+      {setAsideBandRow !== undefined && (
+        <CardBand
+          label="Set aside"
+          count={setAsideCards.length}
+          row={setAsideBandRow}
+          rows={BAND_ROWS}
+          isOpen={isSetAsideOpen}
+          isInert={isCardEnlarged}
+          onToggle={() => setIsSetAsideOpen((isOpen) => !isOpen)}
+        />
       )}
       {isCardEnlarged && <div className="enlarged-backdrop" onClick={handleCloseEnlarged} />}
       {thumbsDownTarget !== undefined && isThumbsDownCardPresent && !(isEnlargedCardChanged && thumbsDownTarget.cardId === enlargedCardId) && (

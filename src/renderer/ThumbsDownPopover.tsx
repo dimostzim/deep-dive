@@ -41,13 +41,13 @@ const MODES: readonly ModeConfig[] = [
   },
   {
     id: "send-to-end",
-    label: "Send to end",
-    hint: "Move down",
+    label: "Set aside",
+    hint: "Move below",
     chips: ["Background context", "Low priority"],
     placeholder: "Note (optional)",
-    textareaLabel: "Optional note for sending this card to the end",
-    submitLabel: "Send to end",
-    submittingLabel: "Sending…",
+    textareaLabel: "Optional note for setting this card aside",
+    submitLabel: "Set aside",
+    submittingLabel: "Setting aside…",
     requiresText: false,
   },
   {

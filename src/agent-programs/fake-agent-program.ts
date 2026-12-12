@@ -920,7 +920,13 @@ async function buildFallbackPromptCards(
 </body>
 </html>
 `;
-  const restsOn = targetCardId !== undefined && existing.has(targetCardId) ? [targetCardId] : [...existing].slice(0, 1);
+  // An insight rests on a card that holds a result; a suggestion or question card is no evidence.
+  const resultCardIds: string[] = [];
+  for (const cardId of existing) {
+    const record = await readFile(path.join(boardFolder, CARDS_FOLDER, `${cardId}.json`), "utf8").then(JSON.parse, () => undefined);
+    if (["extracted", "computed", "user"].includes(record?.kind)) resultCardIds.push(cardId);
+  }
+  const restsOn = targetCardId !== undefined && resultCardIds.includes(targetCardId) ? [targetCardId] : resultCardIds.slice(0, 1);
   return [
     {
       id: cardId,

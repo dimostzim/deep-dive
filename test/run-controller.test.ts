@@ -152,7 +152,7 @@ test("a run stopped while its agent program is starting never starts the agent p
   assert.deepEqual(await readdir(path.join(boardFolder, "cards")), []);
   // Stopped before the run log was made, so it leaves none.
   // "data" is this test's data folder of the app, which holds the Pythons installed before the agent program starts.
-  assert.deepEqual((await readdir(boardFolder)).filter((name) => name !== "data"), ["cards", "cards-before-evidence-rules.json", "cards-before-last-run.json", "sources"]);
+  assert.deepEqual((await readdir(boardFolder)).filter((name) => name !== "data"), ["cards", "cards-before-evidence-rules.json", "cards-before-last-run.json", "cards-before-result-rules.json", "sources"]);
   await rm(boardFolder, { recursive: true, force: true });
 });
 
@@ -634,7 +634,7 @@ test("run instructions define the question card, its record and its cap, say wha
   assert.match(boardInstruction, /When you decide not to ask and propose a spec for the next step, write the options you did not ask about into that spec, as alternative steps or alternative outcomes/);
   assert.match(
     boardInstruction,
-    /At most 2 question cards are open or waiting at a time, which every question card in cards\/ that is not in removed-cards\.json is; make one only while fewer are, since the app shows no more than 2\./,
+    /At most 2 question cards are open at a time, which every question card in cards\/ that is not in removed-cards\.json is, other than those whose card id starts with "start-up-question-"; make one only while fewer are\. As a run ends, the app takes off a question card beyond these 2, and one that asks again a question that was asked\./,
   );
   const questionCheck =
     /Check again every question card in cards\/ that is not in removed-cards\.json, using findings\.md and interest-profile\.md: when an answer to another question card, a finding or the interest profile has settled it, or the sources or the cards now answer it, withdraw it with one line appended to the run's log, (\S+), with a shell command such as `echo '\{"withdrawnQuestion":"<card id>","reason":"<what settled it, in one line>"\}' >> \1`, writing each single quote in it as \\u0027; the app then takes it off the board\. Never remove or change its files\./;
@@ -642,12 +642,12 @@ test("run instructions define the question card, its record and its cap, say wha
   assert.match(boardInstruction, /the app draws the options, what each one does, and a field for a typed answer below the card, so put none of them in the card file/);
   assert.match(
     boardInstruction,
-    /A question card's record also has:\n- "question": the question, as in its <h1>\n- "options": 2 to 4 answers the user can pick, each \{"answer": "<a few words>", "effect": "<what you do next when the user picks it>", "restsOn": \[<the ids of the cards on the board that support doing it>\]\}; at least two options rest on cards\n- "preference": what only the user can decide, which the cards cannot tell, in one sentence\n- "recommendedAnswer": the "answer" of the option you recommend, copied exactly\n- "restsOn": a list of the ids of the cards on the board the question is about, at least one/,
+    /A question card's record also has:\n- "question": the question, as in its <h1>\n- "options": 2 to 4 answers the user can pick, each \{"answer": "<a few words>", "effect": "<what you do next when the user picks it>", "restsOn": \[<the ids of the cards on the board that support doing it>\]\}; at least two options each rest on cards, at least one of them an extracted, computed or user card, or an insight or direction card that rests on one; a suggestion or question card is no evidence\n- "preference": what only the user can decide, which the cards cannot tell, in one sentence\n- "recommendedAnswer": the "answer" of the option you recommend, copied exactly\n- "restsOn": a list of the ids of the cards on the board the question is about, at least one/,
   );
   assert.match(boardInstruction, /- "answer-question": the user answered the question card "cardId": "question" is its question, and "answer" the user's answer/);
   assert.match(boardInstruction, /Do what the chosen option's "effect" says, or what the typed answer asks, such as writing the specs it calls for/);
   assert.match(boardInstruction, /On a question card, it means the user declined the question: never ask it, or a question like it, again\./);
-  assert.match(boardInstruction, /removed-cards\.json, if it exists: the ids of cards the user removed, of cards that remade cards replaced, and of question cards the user answered or a run withdrew/);
+  assert.match(boardInstruction, /removed-cards\.json, if it exists: the ids of cards the user removed, of cards that remade cards replaced, and of question cards the user answered, a run withdrew or the app took off/);
   assert.match(boardInstruction, /A card record other than a question card's, which is itself a question, may also have:\n- "followUpQuestion", only when/);
   const statedAnswerRule =
     /- "answer-question": a \[stated\] line that states the "answer" to the "question" as where the work goes and ends with the question card's "cardId", such as ".*\(question: growth-question\)"; a later answer to the same question card replaces that line\./;
@@ -670,7 +670,7 @@ test("run instructions define the direction card, allow insight cards a few sent
   );
   assert.match(
     boardInstruction,
-    /It rests on at least two independent cards that hold results: two extracted cards of the same figure of the same source, or two computed cards with the same input files and code, count as one\./,
+    /The cards it rests on lead to at least two independent results: an insight or direction card counts as the results it rests on, so a result and an insight that restates it are one result; extracted cards of one figure of one source, whatever the panel, are one result, and so are computed cards with the same input files and code\./,
   );
   assert.match(
     boardInstruction,
@@ -687,14 +687,14 @@ test("run instructions define the direction card, allow insight cards a few sent
   assert.match(boardInstruction, /A direction card's <body> holds the direction in one line in <h1>, and nothing else: the app shows its conclusion, limitation and next test from its card record, and the link to its spec, below the card\./);
   assert.match(
     boardInstruction,
-    /A direction card's record also has:\n- "restsOn": a list of the ids of the cards on the board it rests on, at least two of them independent cards that hold results, and the cards that speak against the conclusion\n- "conclusion": [^\n]+\n- "limitation": [^\n]+\n- "nextTest": [^\n]+\n- "nextTestSpec", only when a spec carries out the next test: its spec id\n/,
+    /A direction card's record also has:\n- "restsOn": a list of the ids of the cards on the board it rests on, which lead to at least two independent results, and the cards that speak against the conclusion\n- "conclusion": [^\n]+\n- "limitation": [^\n]+\n- "nextTest": [^\n]+\n- "nextTestSpec", only when a spec carries out the next test: its spec id\n/,
   );
   assert.match(boardInstruction, /Insight card: what follows from the cards it rests on, in a few sentences or bullet points/);
   assert.doesNotMatch(boardInstruction, /Insight card:[^\n]*at most two sentences/);
   assert.match(boardInstruction, shortTextRule);
   assert.match(
     boardInstruction,
-    /A card that a newer card shows better or supersedes goes to the bottom of the card order, which keeps it above the cards the user sent to the end; never delete it, and never move a pinned card or a user card for this reason\./,
+    /A card that a newer card shows better or supersedes goes to the bottom of the card order, which keeps it out of Set aside; never delete it, and never move a pinned card or a user card for this reason\./,
   );
 
   const remakeInstruction = createTargetedRunInstruction("Claude Code", "sonnet", new Date(2026, 11, 10), "run-logs/targeted-remake.jsonl", {
@@ -707,7 +707,7 @@ test("run instructions define the direction card, allow insight cards a few sent
   assert.match(remakeInstruction, /A direction card has no picture: its <body> holds the direction in one line in <h1>, and nothing else/);
   assert.match(
     remakeInstruction,
-    /- direction: "restsOn" \(list of existing card ids, at least two of them independent cards that hold results: [^)]+\), "conclusion" \([^)]+\), "limitation" \([^)]+\), "nextTest" \([^)]+\), each in one or two sentences, optional "nextTestSpec" \(the spec id of an existing spec that carries out the next test\)/,
+    /- direction: "restsOn" \(list of existing card ids that lead to at least two independent results: [^)]+\), "conclusion" \([^)]+\), "limitation" \([^)]+\), "nextTest" \([^)]+\), each in one or two sentences, optional "nextTestSpec" \(the spec id of an existing spec that carries out the next test\)/,
   );
   assert.match(remakeInstruction, shortTextRule);
   assert.match(
@@ -1282,6 +1282,32 @@ test("a finding that rests on a question card is not accepted, in a board run an
     await waitUntil(() => !runs.hasAnyActiveRun(boardId));
     assert.equal(await readBoardFile("findings.md"), findings);
     assert.equal((await store.readBoard(boardId, null)).rejectedRewrites?.findings, reason);
+  } finally {
+    await cleanUp();
+  }
+});
+
+test("a board run withdraws a question card only when its rewrites of the findings note and the interest profile are accepted", async () => {
+  const growthQuestion = FIXED_CARDS.find((card) => card.id === "growth-question")!;
+  const questionRecord = growthQuestion.record as Extract<CardRecord, { kind: "question" }>;
+  const questionCard: FakeCard = {
+    ...growthQuestion,
+    record: { ...questionRecord, restsOn: ["slow-strain"], options: questionRecord.options.map((option) => ({ ...option, restsOn: ["slow-strain"] })) },
+  };
+  const { store, agentProgram, boardId, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([COMPUTED_CARD, questionCard]);
+  try {
+    await runToEnd();
+    const findings = (await readBoardFile("findings.md"))!;
+    agentProgram.withdrawnQuestions = [{ withdrawnQuestion: "growth-question", reason: "The new finding settles it." }];
+    agentProgram.findings = findings.replace("## Negative results", "- Strain C lags. (cards: no-such-card)\n\n## Negative results");
+    await runToEnd();
+    assert.ok((await store.readBoard(boardId, null)).rejectedRewrites?.findings);
+    assert.ok((await store.readBoard(boardId, null)).cards.some((card) => card.id === "growth-question"));
+
+    agentProgram.findings = findings.replace("## Negative results", "- Strain C lags. (cards: slow-strain)\n\n## Negative results");
+    await runToEnd();
+    assert.equal((await store.readBoard(boardId, null)).rejectedRewrites, undefined);
+    assert.ok(!(await store.readBoard(boardId, null)).cards.some((card) => card.id === "growth-question"));
   } finally {
     await cleanUp();
   }

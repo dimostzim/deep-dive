@@ -589,11 +589,12 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     }
     // Decline in the start-up window: a decline of a start-up question that is not yet a card, which settles it as an answer does.
     if (method === "POST" && parts.length === 6 && item === "start-up-questions" && cardId !== undefined && cardItem === "decline") {
-      if (findStartUpQuestion(runs.readStartUpQuestions(boardId), cardId) === undefined) {
+      const startUpQuestion = findStartUpQuestion(runs.readStartUpQuestions(boardId), cardId);
+      if (startUpQuestion === undefined) {
         throw new RequestError(404, `No start-up question "${cardId}" is shown on board "${boardId}".`);
       }
       return await trackBoardOperation(boardId, async (deleteSignal) => {
-        await store.recordStartUpQuestionDecline(boardId, cardId);
+        await store.recordStartUpQuestionDecline(boardId, cardId, startUpQuestion.question);
         if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
         await runs.receiveStartUpAnswers(boardId);
         runs.events.emit(BOARD_CHANGED, boardId);

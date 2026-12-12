@@ -56,7 +56,15 @@ import {
   type MemoryLine,
   type StatedLineProposal,
 } from "../shared/board-memory.ts";
-import { describeUninspectedHtml, findCardProblem, hashCardRecord, inspectCardHtml, type CardContext, type CardHtmlCheck } from "./card-checker.ts";
+import {
+  describeUninspectedHtml,
+  findCardProblem,
+  hashCardRecord,
+  inspectCardHtml,
+  isStartUpQuestionCard,
+  type CardContext,
+  type CardHtmlCheck,
+} from "./card-checker.ts";
 import {
   requireWorkerPython,
   runConfinedFsOp,
@@ -91,13 +99,16 @@ export const MEMORY_FILES: Record<MemoryFileKind, string> = { "interest-profile"
 const MEMORY_EDIT_ACTIONS = { "interest-profile": "edit-interest-profile", findings: "edit-findings" } as const satisfies Record<MemoryFileKind, string>;
 export const INTERACTION_LOG_FILE = "interaction-log.jsonl";
 export const REMOVED_CARDS_FILE = "removed-cards.json";
+/** App-private: the kind of each removed card, by card id, as its card record gave it when the card was removed. */
+const REMOVED_CARD_KINDS_FILE = "removed-card-kinds.json";
 /** The ids of custom panels added directly by the user; written only by the server. */
 export const USER_CARDS_FILE = "user-cards.json";
-/** App-owned ordered list of card ids the user sent to the end of the board without deleting them. */
+/** App-owned ordered list of card ids the user set aside, which the window shows under Set aside, without deleting them. */
 export const DEMOTED_CARDS_FILE = "demoted-cards.json";
 /**
  * App-owned: the candidate cards, new extracted, computed and insight cards that runs made, as
- * {"waiting": [card ids], "notChosen": [card ids]} (see CandidateCards). Cards made before the app kept it are in neither list.
+ * {"waiting": [card ids], "notChosen": [card ids], "shownOnBoard": [card ids]} (see CandidateCards). Cards made before
+ * the app kept it are in none of the lists.
  */
 export const CANDIDATE_CARDS_FILE = "candidate-cards.json";
 /**
@@ -117,6 +128,15 @@ export const SUGGESTION_SOURCES_FILE = "suggestion-sources.json";
 export const SOURCE_DIGESTS_FILE = "source-digests.json";
 /** App-private: the direction and question cards on the board before the card checker asked for their evidence; see CardContext.cardsBeforeEvidenceRules. */
 export const CARDS_BEFORE_EVIDENCE_RULES_FILE = "cards-before-evidence-rules.json";
+/** App-private: the insight, direction and question cards on the board before the card checker followed their cards to results; see CardContext.cardsBeforeResultRules. */
+export const CARDS_BEFORE_RESULT_RULES_FILE = "cards-before-result-rules.json";
+/**
+ * App-private: the direction cards the board has shown, as {"current": card id or null, "versions": {card id: hash of
+ * its card record}}; the current one is the one whose card record the board showed last.
+ */
+const DIRECTION_CARDS_FILE = "direction-cards.json";
+/** App-private: the start-up question cards the app wrote; see CardContext.startUpQuestionCards. */
+export const START_UP_QUESTION_CARDS_FILE = "start-up-question-cards.json";
 /** The cards shown when the last run started; the cards shown now that it does not list are New. */
 export const CARDS_BEFORE_LAST_RUN_FILE = "cards-before-last-run.json";
 /** What the last run reported at its end, as plain text, one sentence per line; missing when it reported nothing. */
@@ -347,6 +367,8 @@ interface CardInteraction {
   time: string;
   action: CardAction;
   cardId: string;
+  /** On a thumbs down of a question card, which declines it: its question, so that the board never shows it again. */
+  question?: string;
   reason?: string;
   /** The user applied the reason across the board; see `AcrossBoardRequest`. */
   acrossBoard?: true;
@@ -1352,18 +1374,21 @@ export async function readMemoryFile(boardFolder: string, kind: MemoryFileKind):
 
 /**
  * What the check of a rewrite of the board's memory knows of the cards: the valid cards currently shown on the board and
- * the app-private removed cards, by id, with the kind their card record gives (undefined for a removed card whose card
- * record is gone or has no kind), and the cards not shown because a source they were made from changed.
+ * the app-private removed cards, by id, with their kind (for a removed card, the kind kept when it was removed, or the
+ * kind its card record gives; undefined when neither is known), and the cards not shown because a source they were made
+ * from changed.
  */
 export async function readMemoryCheckCards(boardFolder: string, appDataFolder?: string): Promise<MemoryCheckCards> {
   const { removedCardIds, shownCards, sourceChangedCardIds } = await checkBoardCards(boardFolder, appDataFolder);
+  const removedCardKinds = await readRemovedCardKinds(boardFolder, appDataFolder);
   const knownCards = new Map<string, CardKind | undefined>();
   for (const cardId of removedCardIds) {
-    const recordText = CARD_ID_PATTERN.test(cardId)
-      ? await readConfinedTextFile(boardFolder, [CARDS_FOLDER, cardId + CARD_RECORD_EXTENSION], MAX_CARD_RECORD_BYTES)
-      : undefined;
+    const recordText =
+      removedCardKinds[cardId] === undefined && CARD_ID_PATTERN.test(cardId)
+        ? await readConfinedTextFile(boardFolder, [CARDS_FOLDER, cardId + CARD_RECORD_EXTENSION], MAX_CARD_RECORD_BYTES)
+        : undefined;
     const record = recordText === undefined ? undefined : parseJson(recordText);
-    knownCards.set(cardId, isJsonObject(record) && isCardKind(record.kind) ? record.kind : undefined);
+    knownCards.set(cardId, removedCardKinds[cardId] ?? (isJsonObject(record) && isCardKind(record.kind) ? record.kind : undefined));
   }
   for (const [cardId, card] of shownCards) knownCards.set(cardId, readCardRecordFields(card.record).kind);
   return { knownCards, sourceChangedCardIds };
@@ -2158,17 +2183,26 @@ export class BoardStore {
         (action === "withdraw-thumbs-up" && !thumbsUpCardIds.has(cardId)) ||
         (action === "pin" && pinnedCardIds.includes(cardId) && !isDemoted) ||
         (action === "unpin" && !pinnedCardIds.includes(cardId)) ||
-        (action === "show-on-board" && !isInMoreResults);
+        (action === "show-on-board" && !isInMoreResults && !isDemoted);
       if (changesNothing) return;
 
       const interaction: CardInteraction = { time: new Date().toISOString(), action, cardId };
       await appendInteractionAndState(boardFolder, interaction, this.appDataFolder);
-      if ((action === "pin" || action === "thumbs-up") && isDemoted) {
+      // A card set aside comes back onto the board with a pin, a thumbs up, or Bring back, which is logged as "show-on-board".
+      if ((action === "pin" || action === "thumbs-up" || action === "show-on-board") && isDemoted) {
         await writeDemotedCards(boardFolder, demotedCardIds.filter((id) => id !== cardId), this.appDataFolder);
       }
-      // A card the user moves up, pins or gives a thumbs up leaves More results for the board.
+      // A card the user moves up, pins or gives a thumbs up leaves More results for the board, where no later choice moves it.
       if ((action === "show-on-board" || action === "pin" || action === "thumbs-up") && isInMoreResults) {
-        await writeCandidateCards(boardFolder, { ...candidates, notChosen: candidates.notChosen.filter((id) => id !== cardId) }, this.appDataFolder);
+        await writeCandidateCards(
+          boardFolder,
+          {
+            ...candidates,
+            notChosen: candidates.notChosen.filter((id) => id !== cardId),
+            shownOnBoard: action === "show-on-board" ? [...new Set([...candidates.shownOnBoard, cardId])] : candidates.shownOnBoard,
+          },
+          this.appDataFolder,
+        );
       }
     });
   }
@@ -2183,13 +2217,13 @@ export class BoardStore {
     return this.recordInOrder(async () => {
       const boardFolder = await this.boardFolder(boardId);
       const removedCardIds = await readRemovedCards(boardFolder, this.appDataFolder);
-      if ((await readShownCard(boardFolder, cardId, this.appDataFolder)) === undefined) {
-        throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
-      }
+      const card = await readShownCard(boardFolder, cardId, this.appDataFolder);
+      if (card === undefined) throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
       const interaction: CardInteraction = {
         time: new Date().toISOString(),
         action: "thumbs-down",
         cardId,
+        ...(card.record.kind === "question" ? { question: card.record.question as string } : {}),
         ...(trimmedReason ? { reason: trimmedReason, ...(acrossBoard ? { acrossBoard } : {}) } : {}),
       };
       await appendInteractionAndState(boardFolder, interaction, this.appDataFolder);
@@ -2439,9 +2473,8 @@ export class BoardStore {
         }
       } else {
         for (const cardId of context.cardIds) {
-          if (!cardId.startsWith(START_UP_QUESTION_CARD_ID_PREFIX)) continue;
           const openCard = shownCards.get(cardId);
-          if (openCard?.record.kind !== "question") continue;
+          if (openCard?.record.kind !== "question" || !isStartUpQuestionCard(context, openCard.record, cardId)) continue;
           const question = openCard.record.question;
           const recommendedAnswer = openCard.record.recommendedAnswer;
           if (typeof question !== "string" || typeof recommendedAnswer !== "string") continue;
@@ -2472,15 +2505,15 @@ export class BoardStore {
   }
 
   /**
-   * Records that the user declined the start-up question `cardId`, which the window shows while its card is not yet
-   * written, as a thumbs down on it in the log of interactions; its card, once written or if it already was, goes into the
-   * list of removed cards.
+   * Records that the user declined the start-up question `cardId`, which asks `question` and which the window shows while
+   * its card is not yet written, as a thumbs down on it in the log of interactions; its card, once written or if it
+   * already was, goes into the list of removed cards.
    */
-  async recordStartUpQuestionDecline(boardId: string, cardId: string): Promise<void> {
+  async recordStartUpQuestionDecline(boardId: string, cardId: string, question: string): Promise<void> {
     await this.boardFolder(boardId);
     await this.recordInOrder(async () => {
       const boardFolder = await this.boardFolder(boardId);
-      const interaction: CardInteraction = { time: new Date().toISOString(), action: "thumbs-down", cardId };
+      const interaction: CardInteraction = { time: new Date().toISOString(), action: "thumbs-down", cardId, question };
       await appendInteractionAndState(boardFolder, interaction, this.appDataFolder);
       if ((await readShownCard(boardFolder, cardId, this.appDataFolder))?.record.kind === "question") {
         await writeRemovedCards(boardFolder, [...(await readRemovedCards(boardFolder, this.appDataFolder)), cardId], this.appDataFolder);
@@ -2500,6 +2533,12 @@ export class BoardStore {
       const cards = makeStartUpQuestionCards(questions, new Set((await this.readStartUpAnswers(boardFolder)).keys()), choice, new Date());
       const settledCardIds = cards.filter((card) => card.isSettled).map((card) => card.id);
       if (settledCardIds.length > 0) await writeRemovedCards(boardFolder, [...new Set([...removedCardIds, ...settledCardIds])], this.appDataFolder);
+      // Recorded before the cards are written, so that no read sees a start-up question card the app does not know.
+      const hashes = Object.assign(emptyIdKeyedObject<string>(), Object.fromEntries(await readStartUpQuestionCardHashes(boardFolder, this.appDataFolder)));
+      for (const card of cards) hashes[card.id] = hashCardRecord({ ...card.record });
+      const hashesText = JSON.stringify(hashes, null, 2) + "\n";
+      if (this.appDataFolder === undefined) await writeConfinedFile(boardFolder, [], START_UP_QUESTION_CARDS_FILE, hashesText);
+      else await writeAppStatePrivateOnly(boardFolder, START_UP_QUESTION_CARDS_FILE, hashesText, this.appDataFolder);
       for (const card of cards) {
         await writeConfinedFile(boardFolder, [CARDS_FOLDER], card.id + CARD_FILE_EXTENSION, card.html);
         await writeConfinedFile(boardFolder, [CARDS_FOLDER], card.id + CARD_RECORD_EXTENSION, JSON.stringify(card.record, null, 2) + "\n");
@@ -2823,6 +2862,7 @@ export class BoardStore {
     await writePrivateStateFile(stateDir, TARGETED_OUTCOMES_FILE, JSON.stringify(emptyTargetedOutcomes(), null, 2) + "\n", true);
     await writePrivateStateFile(stateDir, SUGGESTION_SOURCES_FILE, "{}\n", true);
     await writePrivateStateFile(stateDir, CARDS_BEFORE_EVIDENCE_RULES_FILE, "{}\n", true);
+    await writePrivateStateFile(stateDir, CARDS_BEFORE_RESULT_RULES_FILE, "{}\n", true);
     await writePrivateStateFile(stateDir, LAST_FINISHED_RUN_FILE, "null\n", true);
     await writePrivateStateFile(
       stateDir,
@@ -2894,6 +2934,21 @@ export class BoardStore {
   }
 
   /**
+   * Takes the question cards that the board refuses (see `findWaitingQuestionCardIds`) off the board into the list of
+   * removed cards, when a run ends: a run makes a question card only while fewer than MAX_OPEN_QUESTION_CARDS ordinary
+   * ones are open, and never asks again a question that was asked.
+   */
+  takeOffRefusedQuestionCards(boardFolder: string): Promise<void> {
+    return this.recordInOrder(async () => {
+      if (!(await isExistingBoardFolder(boardFolder))) return;
+      const { refusedQuestionCardIds } = await readShownCards(boardFolder, new Set(), this.appDataFolder);
+      if (refusedQuestionCardIds.size === 0) return;
+      console.warn(`Board folder "${boardFolder}": the question cards ${[...refusedQuestionCardIds].join(", ")} were taken off: each asks again a question that was asked, or ${MAX_OPEN_QUESTION_CARDS} question cards were open.`);
+      await writeRemovedCards(boardFolder, [...(await readRemovedCards(boardFolder, this.appDataFolder)), ...refusedQuestionCardIds], this.appDataFolder);
+    });
+  }
+
+  /**
    * Adds the cards among `cardIds` that are candidates, the extracted, computed and insight cards that pass the card
    * checker, to the candidates waiting for the choice of the next board run. Called when a source ingest or a run of a
    * spec ends.
@@ -2917,9 +2972,11 @@ export class BoardStore {
 
   /**
    * Applies the choice of prominent cards that a run wrote at `choiceSegments` in the board folder to the candidates
-   * among `cardIds`: the others go under More results, except the cards the user placed meanwhile, which stay where they
-   * are. A choice that fails the check is ignored, with the reason appended to the run's log `runLogFile`, and the
-   * candidates stay on the board. Either way they no longer wait for a choice. Returns why the choice was ignored, if it was.
+   * among `cardIds`, the new cards the run made and the candidates it was given: the others go under More results, except
+   * the cards the user placed meanwhile, which stay where they are, and the chosen ones are on the board, also when an
+   * earlier choice that took them for its own put them under More results. A choice that fails the check is ignored, with
+   * the reason appended to the run's log `runLogFile`, and the candidates stay on the board. Either way they no longer
+   * wait for a choice. Returns why the choice was ignored, if it was.
    */
   async applyProminentCardsChoice(
     boardFolder: string,
@@ -2940,14 +2997,15 @@ export class BoardStore {
       const checked = checkProminentCardsChoice(choiceText, candidateIds, userPlacedCardIds, promptText);
       const candidates = await readCandidateCards(boardFolder, this.appDataFolder);
       const waiting = candidates.waiting.filter((cardId) => !cardIds.includes(cardId));
+      const earlierNotChosen = candidates.notChosen.filter((cardId) => !candidateIds.has(cardId));
       if ("problem" in checked) {
         refusal = `The choice of prominent cards was ignored, and the new cards stay on the board: ${checked.problem}.`;
         await appendConfinedLine(path.dirname(runLogFile), path.basename(runLogFile), JSON.stringify({ refusedChoice: refusal } satisfies RefusedChoice) + "\n");
-        await writeCandidateCards(boardFolder, { ...candidates, waiting }, this.appDataFolder);
+        await writeCandidateCards(boardFolder, { ...candidates, waiting, notChosen: earlierNotChosen }, this.appDataFolder);
         return;
       }
       const notChosen = [...candidateIds].filter((cardId) => !checked.prominent.includes(cardId));
-      await writeCandidateCards(boardFolder, { waiting, notChosen: [...new Set([...candidates.notChosen, ...notChosen])] }, this.appDataFolder);
+      await writeCandidateCards(boardFolder, { ...candidates, waiting, notChosen: [...new Set([...earlierNotChosen, ...notChosen])] }, this.appDataFolder);
     });
     return refusal;
   }
@@ -3374,7 +3432,7 @@ async function placeFileIntoSourcesDirFd(
 /**
  * Returns the cards that are shown: the pinned cards, most recently pinned first, then the regular
  * cards in the card order (with shown cards missing from the card order following by id), then any
- * sent-to-end cards last in their demoted order. Without a list of the cards before the last run,
+ * the cards set aside last in their order. Without a list of the cards before the last run,
  * no card is New.
  */
 async function readShownCards(
@@ -3388,6 +3446,8 @@ async function readShownCards(
   promptHistory: PromptHistoryItem[];
   hiddenPinnedCards: HiddenPinnedCard[];
   sourceChangedCardIds: ReadonlySet<string>;
+  /** The question cards that pass the card checker and that the board refuses; see `findWaitingQuestionCardIds`. */
+  refusedQuestionCardIds: Set<string>;
 }> {
   if (appDataFolder !== undefined) {
     await ensureAppBoardStateInitialized(boardFolder, appDataFolder);
@@ -3419,11 +3479,12 @@ async function readShownCards(
       ? []
       : [{ id: cardId, ...(notShown.title === undefined ? {} : { title: notShown.title }), reason: notShown.problem }];
   });
-  const waitingQuestionCardIds = findWaitingQuestionCardIds(checkedEntries, cardsBeforeLastRun);
-  const shownEntries = checkedEntries.filter(({ cardId }) => !waitingQuestionCardIds.has(cardId));
-  const shownCardIds = new Set(shownEntries.map((entry) => entry.cardId));
   const logPath = await resolveInteractionLogPath(boardFolder, appDataFolder);
   const scanned = await scanInteractionLogFile(logPath, boardFolder, false);
+  const askedQuestions = [...[...scanned.latestAnswers.values()].map((answer) => answer.questionText), ...scanned.declinedQuestions];
+  const { waitingCardIds: waitingQuestionCardIds, refusedCardIds: refusedQuestionCardIds } = findWaitingQuestionCardIds(checkedEntries, cardsBeforeLastRun, context, askedQuestions);
+  const shownEntries = checkedEntries.filter(({ cardId }) => !waitingQuestionCardIds.has(cardId));
+  const shownCardIds = new Set(shownEntries.map((entry) => entry.cardId));
   const targetedOutcomes = scanned.recentPrompts.length > 0 ? await readTargetedOutcomes(boardFolder, appDataFolder) : undefined;
   const answeredQuestions = await readAnsweredQuestions(boardFolder, scanned.latestAnswers);
   const suggestionSources = await readSuggestionSources(boardFolder, appDataFolder);
@@ -3436,7 +3497,7 @@ async function readShownCards(
   const cards: CardView[] = [];
   const titles = new Map<string, string>();
   let demotedOrder = 0;
-  const currentDirectionCardId = findCurrentDirectionCardId(shownEntries, pinnedSet);
+  const currentDirectionCardId = await keepCurrentDirectionCard(boardFolder, shownEntries, pinnedSet, cardIdSet, appDataFolder);
   for (const { cardId, card } of shownEntries) {
     if (card.title !== undefined) titles.set(cardId, card.title);
     const recordedSources = suggestionSources[cardId];
@@ -3468,28 +3529,89 @@ async function readShownCards(
       ...(notChosenCardIds.has(cardId) ? { moreResults: { sources: listResultSources(card.record, shownCards) } } : {}),
     });
   }
-  return { cards, titles, hasStaleSuggestionSources, promptHistory, hiddenPinnedCards, sourceChangedCardIds };
+  return { cards, titles, hasStaleSuggestionSources, promptHistory, hiddenPinnedCards, sourceChangedCardIds, refusedQuestionCardIds };
 }
 
-/** The file names of the sources a result card was made from: its own, or for an insight card, those of the cards it rests on. */
+/** What More results says a panel the user added is made from, when it names no source file. */
+const USER_PANEL_SOURCE = "Your panel";
+
+/**
+ * The file names of the sources a result card was made from: its own, or for an insight card, those that the cards it
+ * rests on lead to, through insight and direction cards, each card visited once. A panel the user added counts as
+ * USER_PANEL_SOURCE.
+ */
 function listResultSources(record: Record<string, unknown>, shownCards: ReadonlyMap<string, ShownCard>): string[] {
-  const fields = readCardRecordFields(record);
-  const restsOnCards = (fields.restsOn ?? []).flatMap((cardId) => shownCards.get(cardId) ?? []);
-  const records = fields.kind === "insight" ? restsOnCards.map((restsOnCard) => restsOnCard.record) : [record];
-  return [...new Set(records.flatMap((restsOnRecord) => listCardSources(readCardRecordFields(restsOnRecord))))];
+  const sources = new Set<string>();
+  const visited = new Set<Record<string, unknown>>();
+  const visit = (visitedRecord: Record<string, unknown>) => {
+    if (visited.has(visitedRecord)) return;
+    visited.add(visitedRecord);
+    const fields = readCardRecordFields(visitedRecord);
+    if (fields.kind === "insight" || fields.kind === "direction") {
+      for (const cardId of fields.restsOn ?? []) {
+        const restsOnCard = shownCards.get(cardId);
+        if (restsOnCard !== undefined) visit(restsOnCard.record);
+      }
+      return;
+    }
+    if (fields.kind === "user") sources.add(USER_PANEL_SOURCE);
+    for (const source of listCardSources(fields)) sources.add(source);
+  };
+  visit(record);
+  return [...sources];
+}
+
+/** The direction cards a board has shown (see DIRECTION_CARDS_FILE). */
+interface DirectionCards {
+  current: string | null;
+  versions: Record<string, string>;
 }
 
 /**
- * The current direction card among the shown cards, in the order they are shown: the first one the user did not pin,
- * since a run rewrites that one when the direction changes; when the user pinned them all, the one made last, and of
- * those made the same day the one pinned last.
+ * Returns the current direction card: the one the board showed last in a new version of its card record, a new card or
+ * one a run rewrote. Pinning or unpinning a card changes nothing, and a current direction card that is not shown leaves
+ * the board without a current one, rather than making an earlier one current again. A board that has no record of its
+ * direction cards yet, one made by an earlier version, takes as current the one the window showed as current until
+ * then: the first one, in the order shown, that the user did not pin, or the one made last when the user pinned them all.
  */
-function findCurrentDirectionCardId(entries: readonly { cardId: string; card: ShownCard }[], pinnedCardIds: ReadonlySet<string>): string | undefined {
-  const directions = entries.filter(({ card }) => card.record.kind === "direction");
-  const unpinned = directions.find(({ cardId }) => !pinnedCardIds.has(cardId));
-  if (unpinned !== undefined) return unpinned.cardId;
-  const newestFirst = directions.toSorted((a, b) => String(b.card.record.date).localeCompare(String(a.card.record.date)));
-  return newestFirst[0]?.cardId;
+async function keepCurrentDirectionCard(
+  boardFolder: string,
+  entries: readonly { cardId: string; card: ShownCard }[],
+  pinnedCardIds: ReadonlySet<string>,
+  cardIdsOnDisk: ReadonlySet<string>,
+  appDataFolder: string | undefined,
+): Promise<string | undefined> {
+  const directions = entries
+    .filter(({ card }) => card.record.kind === "direction")
+    .map(({ cardId, card }) => ({ cardId, date: String(card.record.date), version: hashCardRecord(card.record) }));
+  const recorded = await readDirectionCards(boardFolder, appDataFolder);
+  if (recorded === undefined && directions.length === 0) return undefined;
+  if (recorded !== undefined && directions.every(({ cardId, version }) => recorded.versions[cardId] === version)) return recorded.current ?? undefined;
+  return queueBoardWork(boardFolder, appDataFolder, DIRECTION_CARDS_FILE, async () => {
+    const before = await readDirectionCards(boardFolder, appDataFolder);
+    const newestFirst = (list: typeof directions) => list.toSorted((a, b) => b.date.localeCompare(a.date));
+    const accepted = before === undefined ? [] : directions.filter(({ cardId, version }) => before.versions[cardId] !== version);
+    const current =
+      before === undefined
+        ? (directions.find(({ cardId }) => !pinnedCardIds.has(cardId)) ?? newestFirst(directions)[0])?.cardId ?? null
+        : (newestFirst(accepted)[0]?.cardId ?? before.current);
+    const versions = emptyIdKeyedObject<string>();
+    for (const [cardId, version] of Object.entries(before?.versions ?? {})) if (cardIdsOnDisk.has(cardId)) versions[cardId] = version;
+    for (const { cardId, version } of directions) versions[cardId] = version;
+    const text = JSON.stringify({ current, versions } satisfies DirectionCards, null, 2) + "\n";
+    if (appDataFolder === undefined) await writeConfinedFile(boardFolder, [], DIRECTION_CARDS_FILE, text);
+    else await writeAppStatePrivateOnly(boardFolder, DIRECTION_CARDS_FILE, text, appDataFolder);
+    return current ?? undefined;
+  });
+}
+
+async function readDirectionCards(boardFolder: string, appDataFolder: string | undefined): Promise<DirectionCards | undefined> {
+  const text = await readAppStateText(boardFolder, DIRECTION_CARDS_FILE, MAX_METADATA_BYTES, appDataFolder);
+  const parsed = text === undefined ? undefined : parseJson(text);
+  if (!isJsonObject(parsed) || !(parsed.current === null || typeof parsed.current === "string") || !isJsonObject(parsed.versions)) return undefined;
+  const versions = emptyIdKeyedObject<string>();
+  for (const [cardId, version] of Object.entries(parsed.versions)) if (typeof version === "string") versions[cardId] = version;
+  return { current: parsed.current, versions };
 }
 
 function readDirectionCardInfo(record: Record<string, unknown>, isCurrent: boolean): DirectionCardInfo {
@@ -3503,20 +3625,43 @@ function readDirectionCardInfo(record: Record<string, unknown>, isCurrent: boole
 }
 
 /**
- * The question cards beyond the first MAX_OPEN_QUESTION_CARDS, which wait, not shown, until the user answers or declines
- * an open one. The question cards shown when the last run started come first, then the start-up questions, which the
- * user saw as the board was made, in their order, so a new one never hides one the user saw.
+ * The question cards that wait, not shown, until the user answers or declines an open one. Start-up question cards and
+ * the other, ordinary, question cards are open up to MAX_OPEN_QUESTION_CARDS each, the ones shown when the last run
+ * started first, so that a new one never hides one the user saw. An ordinary question card also waits when it asks again
+ * a question the user answered or declined, `askedQuestions`, or that a start-up or open question card asks. The
+ * ordinary ones that wait are the refused ones, which the board takes off when a run ends (see
+ * `BoardStore.takeOffRefusedQuestionCards`); a start-up question card is never refused.
  */
 function findWaitingQuestionCardIds(
   entries: readonly { cardId: string; card: ShownCard }[],
   cardsBeforeLastRun: readonly string[] | undefined,
-): Set<string> {
-  const questionCardIds = entries.filter(({ card }) => card.record.kind === "question").map(({ cardId }) => cardId);
-  const shownCardIds = questionCardIds.filter((cardId) => cardsBeforeLastRun?.includes(cardId));
-  const startUpCardIds = questionCardIds.filter((cardId) => !shownCardIds.includes(cardId) && cardId.startsWith(START_UP_QUESTION_CARD_ID_PREFIX)).sort();
-  const seenCardIds = [...shownCardIds, ...startUpCardIds];
-  const rankedCardIds = [...seenCardIds, ...questionCardIds.filter((cardId) => !seenCardIds.includes(cardId))];
-  return new Set(rankedCardIds.slice(MAX_OPEN_QUESTION_CARDS));
+  context: CardContext,
+  askedQuestions: readonly string[],
+): { waitingCardIds: Set<string>; refusedCardIds: Set<string> } {
+  const wasShown = (cardId: string) => cardsBeforeLastRun?.includes(cardId) === true;
+  const questions = entries
+    .filter(({ card }) => card.record.kind === "question")
+    .map(({ cardId, card }) => ({ cardId, question: normalizeQuestion(String(card.record.question)), isStartUp: isStartUpQuestionCard(context, card.record, cardId) }));
+  const startUpCardIds = questions.filter(({ isStartUp }) => isStartUp).map(({ cardId }) => cardId);
+  const rankedStartUpCardIds = [...startUpCardIds.filter(wasShown), ...startUpCardIds.filter((cardId) => !wasShown(cardId)).sort()];
+  const asked = new Set([...askedQuestions.map(normalizeQuestion), ...questions.filter(({ isStartUp }) => isStartUp).map(({ question }) => question)]);
+  const ordinary = questions.filter(({ isStartUp }) => !isStartUp);
+  const refusedCardIds = new Set<string>();
+  let openCount = 0;
+  for (const { cardId, question } of [...ordinary.filter(({ cardId }) => wasShown(cardId)), ...ordinary.filter(({ cardId }) => !wasShown(cardId))]) {
+    if (asked.has(question) || openCount === MAX_OPEN_QUESTION_CARDS) {
+      refusedCardIds.add(cardId);
+      continue;
+    }
+    asked.add(question);
+    openCount++;
+  }
+  return { waitingCardIds: new Set([...rankedStartUpCardIds.slice(MAX_OPEN_QUESTION_CARDS), ...refusedCardIds]), refusedCardIds };
+}
+
+/** A question as the board compares it with another: its words in lower case, without the punctuation at its end. */
+function normalizeQuestion(question: string): string {
+  return question.replace(/\s+/g, " ").trim().toLowerCase().replace(/[\s?.!]+$/, "");
 }
 
 /** The question and options of a question card's record; undefined when the record is not a question card's or lacks them. */
@@ -3644,7 +3789,8 @@ async function readCardContextWithHashes(
   const userCardIds = new Set(
     userCardHashes !== undefined ? Object.keys(userCardHashes) : await readUserCards(boardFolder),
   );
-  const cardsBeforeEvidenceRules = await readCardsBeforeEvidenceRules(boardFolder, cardIds, appDataFolder);
+  const cardsBeforeEvidenceRules = await readCardsBeforeRules(boardFolder, cardIds, appDataFolder, CARDS_BEFORE_EVIDENCE_RULES_FILE, ["direction", "question"]);
+  const cardsBeforeResultRules = await readCardsBeforeRules(boardFolder, cardIds, appDataFolder, CARDS_BEFORE_RESULT_RULES_FILE, ["insight", "direction", "question"]);
   return {
     context: {
       sourcesFolder,
@@ -3652,6 +3798,8 @@ async function readCardContextWithHashes(
       cardIds,
       userCardIds,
       cardsBeforeEvidenceRules,
+      cardsBeforeResultRules,
+      startUpQuestionCards: await readStartUpQuestionCardHashes(boardFolder, appDataFolder),
       sourceDigests,
       cardSourceDigests,
       newCardSourceDigests: new Map(),
@@ -4017,12 +4165,37 @@ async function readRemovedCards(boardFolder: string, appDataFolder?: string): Pr
   return removed;
 }
 
+/** Writes the list of removed cards, and keeps the kind of each card it adds, so that the kind outlives the card's files. */
 async function writeRemovedCards(boardFolder: string, cardIds: string[], appDataFolder?: string): Promise<void> {
+  const keptKinds = await readRemovedCardKinds(boardFolder, appDataFolder);
+  // A card brought back loses its kept kind, and gets the kind of its card record then if it is removed again.
+  const kinds = emptyIdKeyedObject<CardKind>();
+  for (const cardId of cardIds.filter((id) => CARD_ID_PATTERN.test(id))) {
+    const recordText = keptKinds[cardId] === undefined ? await readConfinedTextFile(boardFolder, [CARDS_FOLDER, cardId + CARD_RECORD_EXTENSION], MAX_CARD_RECORD_BYTES) : undefined;
+    const record = recordText === undefined ? undefined : parseJson(recordText);
+    const kind = keptKinds[cardId] ?? (isJsonObject(record) && isCardKind(record.kind) ? record.kind : undefined);
+    if (kind !== undefined) kinds[cardId] = kind;
+  }
+  if (JSON.stringify(kinds) !== JSON.stringify(keptKinds)) {
+    const text = JSON.stringify(kinds, null, 2) + "\n";
+    if (appDataFolder === undefined) await writeConfinedFile(boardFolder, [], REMOVED_CARD_KINDS_FILE, text);
+    else await writeAppStatePrivateOnly(boardFolder, REMOVED_CARD_KINDS_FILE, text, appDataFolder);
+  }
   await writeAppStateText(boardFolder, REMOVED_CARDS_FILE, JSON.stringify(cardIds, null, 2) + "\n", appDataFolder);
 }
 
+/** The kinds that `writeRemovedCards` kept, by card id; none for a card removed before the app kept them. */
+async function readRemovedCardKinds(boardFolder: string, appDataFolder?: string): Promise<Record<string, CardKind>> {
+  const text = await readAppStateText(boardFolder, REMOVED_CARD_KINDS_FILE, MAX_METADATA_BYTES, appDataFolder);
+  const parsed = text === undefined ? undefined : parseJson(text);
+  const kinds = emptyIdKeyedObject<CardKind>();
+  if (!isJsonObject(parsed)) return kinds;
+  for (const [cardId, kind] of Object.entries(parsed)) if (isCardKind(kind)) kinds[cardId] = kind;
+  return kinds;
+}
+
 /**
- * Reads the ordered list of demoted (sent-to-end) cards without ever following symlinks.
+ * Reads the ordered list of the cards set aside without ever following symlinks.
  * A missing, non-regular, symlinked, or malformed file counts as empty.
  */
 async function readDemotedCards(boardFolder: string, appDataFolder?: string): Promise<string[]> {
@@ -4053,17 +4226,21 @@ export interface CandidateCards {
   waiting: string[];
   /** Left out of a choice: shown under More results until the user moves them onto the board. */
   notChosen: string[];
+  /** Moved from More results onto the board by the user: no later choice moves them again. */
+  shownOnBoard: string[];
 }
 
 /** Reads the candidate cards; a missing or malformed file holds none, as on a board made before the app kept them. */
 async function readCandidateCards(boardFolder: string, appDataFolder?: string): Promise<CandidateCards> {
   const text = await readAppStateText(boardFolder, CANDIDATE_CARDS_FILE, MAX_METADATA_BYTES, appDataFolder);
   const parsed = text === undefined ? undefined : parseJson(text);
-  if (!isJsonObject(parsed) || !isCardIdList(parsed.waiting) || !isCardIdList(parsed.notChosen)) {
-    if (text !== undefined) console.warn(`The ${CANDIDATE_CARDS_FILE} in "${boardFolder}" is not {"waiting": [card ids], "notChosen": [card ids]}; it counts as empty.`);
-    return { waiting: [], notChosen: [] };
+  // A file written before the app kept the cards the user moved onto the board has no "shownOnBoard".
+  const shownOnBoard = isJsonObject(parsed) && parsed.shownOnBoard === undefined ? [] : isJsonObject(parsed) ? parsed.shownOnBoard : undefined;
+  if (!isJsonObject(parsed) || !isCardIdList(parsed.waiting) || !isCardIdList(parsed.notChosen) || !isCardIdList(shownOnBoard)) {
+    if (text !== undefined) console.warn(`The ${CANDIDATE_CARDS_FILE} in "${boardFolder}" is not {"waiting": [card ids], "notChosen": [card ids], "shownOnBoard": [card ids]}; it counts as empty.`);
+    return { waiting: [], notChosen: [], shownOnBoard: [] };
   }
-  return { waiting: parsed.waiting.filter(isValidCardId), notChosen: parsed.notChosen.filter(isValidCardId) };
+  return { waiting: parsed.waiting.filter(isValidCardId), notChosen: parsed.notChosen.filter(isValidCardId), shownOnBoard: shownOnBoard.filter(isValidCardId) };
 }
 
 async function writeCandidateCards(boardFolder: string, candidates: CandidateCards, appDataFolder?: string): Promise<void> {
@@ -4080,12 +4257,13 @@ async function filterCandidateCardIds(boardFolder: string, cardIds: readonly str
   });
 }
 
-/** The cards that no choice may name, since the user placed them: pinned, with a thumbs up, sent to the end, or added by the user. */
+/** The cards that no choice may name, since the user placed them: pinned, with a thumbs up, set aside, moved onto the board, or added by the user. */
 async function readUserPlacedCardIds(boardFolder: string, appDataFolder: string | undefined): Promise<Map<string, string>> {
   const { pinnedCardIds, thumbsUpCardIds } = await readInteractionDerivedState(boardFolder, appDataFolder);
   return new Map([
     ...(await readUserCards(boardFolder, appDataFolder)).map((cardId): [string, string] => [cardId, "which the user added"]),
-    ...(await readDemotedCards(boardFolder, appDataFolder)).map((cardId): [string, string] => [cardId, "which the user sent to the end"]),
+    ...(await readCandidateCards(boardFolder, appDataFolder)).shownOnBoard.map((cardId): [string, string] => [cardId, "which the user moved onto the board"]),
+    ...(await readDemotedCards(boardFolder, appDataFolder)).map((cardId): [string, string] => [cardId, "which the user set aside"]),
     ...thumbsUpCardIds.map((cardId): [string, string] => [cardId, "which the user gave a thumbs up"]),
     ...pinnedCardIds.map((cardId): [string, string] => [cardId, "which the user pinned"]),
   ]);
@@ -4307,7 +4485,13 @@ const boardWorkQueues = new Map<string, Promise<void>>();
 async function queueBoardWork<T>(
   boardFolder: string,
   appDataFolder: string | undefined,
-  queueName: "interaction-state" | "source-digests" | "cards-before-evidence-rules" | MemoryFileKind,
+  queueName:
+    | "interaction-state"
+    | "source-digests"
+    | typeof CARDS_BEFORE_EVIDENCE_RULES_FILE
+    | typeof CARDS_BEFORE_RESULT_RULES_FILE
+    | typeof DIRECTION_CARDS_FILE
+    | MemoryFileKind,
   work: () => Promise<T>,
 ): Promise<T> {
   const folder =
@@ -4872,13 +5056,20 @@ async function writeSuggestionSources(
 }
 
 /**
- * Returns the direction and question cards that were on the board before the card checker asked for their evidence.
- * A board that has no record of them yet, one made by an earlier version, gets it now from the cards `cardIds`.
+ * Returns the cards of the kinds `kinds` that were on the board before the card checker asked what the rules kept in
+ * `rulesFile` ask, by card id, with the hash of their card records. A board that has no record of them yet, one made by
+ * an earlier version, gets it now from the cards `cardIds`.
  */
-async function readCardsBeforeEvidenceRules(boardFolder: string, cardIds: readonly string[], appDataFolder: string | undefined): Promise<Map<string, string>> {
+async function readCardsBeforeRules(
+  boardFolder: string,
+  cardIds: readonly string[],
+  appDataFolder: string | undefined,
+  rulesFile: typeof CARDS_BEFORE_EVIDENCE_RULES_FILE | typeof CARDS_BEFORE_RESULT_RULES_FILE,
+  kinds: readonly CardKind[],
+): Promise<Map<string, string>> {
   const folder = appDataFolder === undefined ? boardFolder : await ensureAppBoardStateInitialized(boardFolder, appDataFolder);
   const readRecorded = async () => {
-    for (const fileName of [CARDS_BEFORE_EVIDENCE_RULES_FILE, `${CARDS_BEFORE_EVIDENCE_RULES_FILE}.bak`]) {
+    for (const fileName of [rulesFile, `${rulesFile}.bak`]) {
       const text = await readConfinedTextFile(folder, [fileName], MAX_METADATA_BYTES);
       const parsed = text === undefined ? undefined : parseJson(text);
       if (isJsonObject(parsed)) return new Map(Object.entries(parsed).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
@@ -4887,7 +5078,7 @@ async function readCardsBeforeEvidenceRules(boardFolder: string, cardIds: readon
   };
   const recorded = await readRecorded();
   if (recorded !== undefined) return recorded;
-  return queueBoardWork(boardFolder, appDataFolder, "cards-before-evidence-rules", async () => {
+  return queueBoardWork(boardFolder, appDataFolder, rulesFile, async () => {
     // Another read may have recorded them while this one waited; the cards on the board now may be newer.
     const recordedMeanwhile = await readRecorded();
     if (recordedMeanwhile !== undefined) return recordedMeanwhile;
@@ -4895,13 +5086,20 @@ async function readCardsBeforeEvidenceRules(boardFolder: string, cardIds: readon
     for (const cardId of cardIds.filter((id) => CARD_ID_PATTERN.test(id))) {
       const recordText = await readConfinedTextFile(boardFolder, [CARDS_FOLDER, cardId + CARD_RECORD_EXTENSION], MAX_CARD_RECORD_BYTES);
       const record = recordText === undefined ? undefined : parseJson(recordText);
-      if (isJsonObject(record) && (record.kind === "direction" || record.kind === "question")) hashes[cardId] = hashCardRecord(record);
+      if (isJsonObject(record) && isCardKind(record.kind) && kinds.includes(record.kind)) hashes[cardId] = hashCardRecord(record);
     }
     const content = JSON.stringify(hashes, null, 2) + "\n";
-    if (appDataFolder === undefined) await writeConfinedFile(boardFolder, [], CARDS_BEFORE_EVIDENCE_RULES_FILE, content);
-    else await writeAppStatePrivateOnly(boardFolder, CARDS_BEFORE_EVIDENCE_RULES_FILE, content, appDataFolder, true);
+    if (appDataFolder === undefined) await writeConfinedFile(boardFolder, [], rulesFile, content);
+    else await writeAppStatePrivateOnly(boardFolder, rulesFile, content, appDataFolder, true);
     return new Map(Object.entries(hashes));
   });
+}
+
+/** The start-up question cards the app wrote, by card id, with the hash of their card records; none on a board made before the app kept them. */
+async function readStartUpQuestionCardHashes(boardFolder: string, appDataFolder: string | undefined): Promise<Map<string, string>> {
+  const text = await readAppStateText(boardFolder, START_UP_QUESTION_CARDS_FILE, MAX_SMALL_METADATA_BYTES, appDataFolder);
+  const parsed = text === undefined ? undefined : parseJson(text);
+  return isJsonObject(parsed) ? new Map(Object.entries(parsed).filter((entry): entry is [string, string] => typeof entry[1] === "string")) : new Map();
 }
 
 /** Source digests keyed in objects without a prototype, so that a source or card named like a property of every object is an entry like any other. */
@@ -5545,6 +5743,8 @@ interface ScannedInteractionLog {
   recentPrompts: ScannedPromptRecord[];
   /** The last answer to each answered question card, by card id. */
   latestAnswers: Map<string, ScannedAnswerRecord>;
+  /** The questions of the question cards the user declined, as the lines of the log that declined them hold them. */
+  declinedQuestions: string[];
 }
 
 /**
@@ -5560,21 +5760,22 @@ async function scanInteractionLogFile(
   const thumbsUpCardIds = new Set<string>();
   const recentPrompts: ScannedPromptRecord[] = [];
   const latestAnswers = new Map<string, ScannedAnswerRecord>();
+  const declinedQuestions: string[] = [];
   let lineCount = 0;
   let logByteOffset = 0;
   if (filePath === undefined) {
-    return { pinnedCardIds, thumbsUpCardIds, lineCount, logByteOffset, recentPrompts, latestAnswers };
+    return { pinnedCardIds, thumbsUpCardIds, lineCount, logByteOffset, recentPrompts, latestAnswers, declinedQuestions };
   }
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
     handle = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const stats = await handle.stat();
     if (!stats.isFile() || stats.nlink !== 1) {
-      return { pinnedCardIds, thumbsUpCardIds, lineCount, logByteOffset, recentPrompts, latestAnswers };
+      return { pinnedCardIds, thumbsUpCardIds, lineCount, logByteOffset, recentPrompts, latestAnswers, declinedQuestions };
     }
     logByteOffset = stats.size;
     if (stats.size === 0) {
-      return { pinnedCardIds, thumbsUpCardIds, lineCount, logByteOffset, recentPrompts, latestAnswers };
+      return { pinnedCardIds, thumbsUpCardIds, lineCount, logByteOffset, recentPrompts, latestAnswers, declinedQuestions };
     }
     // Bounded to the size read above, which `logByteOffset` records: a line appended meanwhile is not counted.
     const stream = createReadStream("", { fd: handle.fd, end: stats.size - 1, autoClose: false, encoding: "utf8" });
@@ -5628,6 +5829,7 @@ async function scanInteractionLogFile(
           const i = pinnedCardIds.indexOf(cardId);
           if (i !== -1) pinnedCardIds.splice(i, 1);
           if (interaction.action === "thumbs-down") thumbsUpCardIds.delete(cardId);
+          if (interaction.action === "thumbs-down" && typeof interaction.question === "string") declinedQuestions.push(interaction.question);
         } else if (interaction.action === "thumbs-up") {
           thumbsUpCardIds.add(cardId);
         } else if (interaction.action === "withdraw-thumbs-up") {
@@ -5642,7 +5844,7 @@ async function scanInteractionLogFile(
   } finally {
     await handle?.close().catch(() => {});
   }
-  return { pinnedCardIds, thumbsUpCardIds, lineCount, logByteOffset, recentPrompts, latestAnswers };
+  return { pinnedCardIds, thumbsUpCardIds, lineCount, logByteOffset, recentPrompts, latestAnswers, declinedQuestions };
 }
 
 /**

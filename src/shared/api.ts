@@ -132,7 +132,7 @@ export interface DirectionCardInfo {
   nextTestSpec?: string;
   /** The date the card was made, as its card record gives it. */
   date: string;
-  /** False for a direction card that a newer direction card on the board replaced, which the user pinned and so kept. */
+  /** True only for the direction card whose card record the board showed last; false for one that a newer one replaced, and for every one while that newer one is not shown. */
   isCurrent: boolean;
 }
 
@@ -166,9 +166,9 @@ export interface CardView {
   thumbsUp: boolean;
   /** Made in the last run. */
   isNew: boolean;
-  /** True when the user sent the card to the end of the board without deleting it. */
+  /** True when the user set the card aside, which shows it under Set aside, without deleting it. */
   isDemoted?: boolean;
-  /** 0-based order among shown demoted cards when `isDemoted` is true. */
+  /** 0-based order among the cards set aside when `isDemoted` is true. */
   demotedOrder?: number;
   /** True while a remake request for this card is pending in an active or queued board run. */
   isRemaking?: boolean;
@@ -343,7 +343,7 @@ export interface WriteSpecRequest {
 
 /**
  * What the user can do to one card; each is written to the board's log of interactions. "show-on-board" moves a card
- * from More results onto the board.
+ * from More results onto the board, or brings a card set aside back onto it.
  */
 export const CARD_ACTIONS = ["thumbs-up", "withdraw-thumbs-up", "thumbs-down", "pin", "unpin", "show-on-board"] as const;
 export type CardAction = (typeof CARD_ACTIONS)[number];
@@ -538,7 +538,8 @@ export interface BoardReport {
   nothingQualifiedMessage: string | null;
   /**
    * The cards that are shown: the pinned cards, most recently pinned first, then the regular cards in the card order,
-   * then any sent-to-end cards last. A regular card with `moreResults` is shown under More results, below the board.
+   * then the cards set aside. A regular card with `moreResults` is shown under More results, below the board, and a card
+   * set aside under Set aside, below More results.
    */
   cards: CardView[];
   /** The pinned cards that are not shown, with why, such as a direction card whose results are gone; omitted when there are none. */

@@ -64,20 +64,23 @@ const RECORD: CardRecord = {
   reasoning: "Because.",
 };
 
-// The card the other cards rest on: a paper suggestion card, which rests on no card.
+// The card the other cards rest on: a computed card made from growth.csv, which holds a result and rests on no card.
 const WIDE_TABLE_RECORD: CardRecord = {
-  kind: "suggestion",
+  kind: "computed",
   agentProgram: RECORD.agentProgram,
   model: RECORD.model,
   date: RECORD.date,
   followUpQuestion: RECORD.followUpQuestion,
-  reason: "Holds the wide table.",
-  link: "https://example.org/wide-table.pdf",
+  code: "print(open('sources/growth.csv').read())",
+  inputFiles: ["growth.csv"],
+  packageVersions: { python: "3.15.2" },
 };
 
 function card(id: string, widthMeta: string, hasRecord = true): FakeCard {
+  // The computed card's figure is as wide as its card, as the card checker asks.
+  const figure = id === "wide-table" ? `<div class="figure">${buildStyledSvg(Number(/content="(\d)"/.exec(widthMeta)![1]) as 1 | 2 | 3 | 4, 220, "Wide table", "")}</div>` : "<svg></svg>";
   const record = id === "wide-table" ? WIDE_TABLE_RECORD : RECORD;
-  return { id, html: `<!doctype html><html><head>${widthMeta}</head><body><svg></svg>${id}</body></html>`, record: hasRecord ? record : undefined };
+  return { id, html: `<!doctype html><html><head>${widthMeta}</head><body>${figure}${id}</body></html>`, record: hasRecord ? record : undefined };
 }
 
 // The fake agent program writes the card order in this order.
@@ -89,7 +92,7 @@ const CARDS: FakeCard[] = [
 ];
 // As shown after the first run, in which all cards are New.
 const SHOWN_CARDS = [
-  { id: "wide-table", width: 3, pinned: false, thumbsUp: false, isNew: true, suggestion: { kind: "paper" as const, link: "https://example.org/wide-table.pdf" } },
+  { id: "wide-table", width: 3, pinned: false, thumbsUp: false, isNew: true },
   { id: "plain", width: 1, pinned: false, thumbsUp: false, isNew: true },
   { id: "figure", width: 2, pinned: false, thumbsUp: false, isNew: true },
 ];
@@ -679,13 +682,13 @@ describe("server with the fake agent program", () => {
   });
 
   test("a run writes card files, card records and a card order, and the board shows the cards in that order with their widths", async () => {
-    const created = (await (await app.createBoard({ name: "Run", sourcePaths: [app.droppedFiles[0]!], interestLine: "" })).json()) as BoardReport;
+    const created = (await (await app.createBoard({ name: "Run", sourcePaths: [app.droppedFiles[1]!], interestLine: "" })).json()) as BoardReport;
     assert.deepEqual([created.run, created.targetedRuns.some((run) => run.kind === "source-ingest")], [null, true]);
     const board = await app.waitForRunEnd(created.id);
 
     assert.deepEqual(cardsOf(board), SHOWN_CARDS);
     assert.deepEqual(withoutRevision(await app.json<BoardReport>(`/api/boards/${board.id}`)), withoutRevision(board));
-    // The card of the source ingest of paper.pdf, then the cards of the first analysis run.
+    // The card of the source ingest of growth.csv, then the cards of the first analysis run.
     const cardOrder = JSON.parse(await readFile(path.join(app.boardsFolder, board.id, "card-order.json"), "utf8")) as string[];
     assert.match(cardOrder[0]!, SOURCE_INGEST_CARD_ID);
     assert.deepEqual(cardOrder.slice(1), CARDS.map((c) => c.id));
@@ -792,7 +795,7 @@ describe("server with the fake agent program", () => {
   // "Müller 2020.pdf" with a separate combining accent, as many Mac programs write names, and with the composed letter.
   const DECOMPOSED_NAME = "Mu\u0308ller 2020.pdf";
   const COMPOSED_NAME = "M\u00fcller 2020.pdf";
-  const checkedCards: { description: string; width?: number; body?: string; cardFile?: string; record: unknown; isShown: boolean; addSource?: (sourcesFolder: string) => Promise<void> }[] = [
+  const checkedCards: { description: string; width?: number; body?: string; cardFile?: string; record: unknown; isShown: boolean; prepareBoard?: (boardFolder: string) => Promise<void> }[] = [
     { description: "an extracted card that leads with an image inside the card file", body: `<!-- crop --><script>let x;</script>${CROP}<p>Table 1</p>`, record: EXTRACTED_RECORD, isShown: true },
     { description: "an extracted card with non-Nature colours and serif font is never restyled or rejected", body: EXTRACTED_RED_GREEN_CROP, record: EXTRACTED_RECORD, isShown: true },
     { description: "an extracted card whose card record has a caption", body: CROP, record: { ...EXTRACTED_RECORD, caption: "Table 1. Growth parameters of the three strains at 30 °C." }, isShown: true },
@@ -822,12 +825,17 @@ describe("server with the fake agent program", () => {
         agentProgram: RECORD.agentProgram,
         model: RECORD.model,
         date: RECORD.date,
-        restsOn: ["plain", "figure"],
-        conclusion: "The plain and figure cards agree on the lag phase.",
+        restsOn: ["plain", "crop"],
+        conclusion: "The plain and crop cards agree on the lag phase.",
         limitation: "Both come from one experiment.",
         nextTest: "Repeat the measurement at another temperature.",
       },
       isShown: true,
+      // A result of the paper beside the one the plain card rests on.
+      prepareBoard: async (boardFolder) => {
+        await writeFile(path.join(boardFolder, "cards", "crop.html"), `<!doctype html><html><head><style>p { margin: 0; }</style></head><body>${CROP}<p>Table 1</p></body></html>`);
+        await writeFile(path.join(boardFolder, "cards", "crop.json"), JSON.stringify(EXTRACTED_RECORD));
+      },
     },
     { description: "an insight card that rests on no card", body: "<svg></svg>", record: { ...RECORD, restsOn: [] }, isShown: false },
     { description: "an insight card that rests on a card that is not on the board", body: "<svg></svg>", record: { ...RECORD, restsOn: ["no-such-card"] }, isShown: false },
@@ -1135,14 +1143,14 @@ describe("server with the fake agent program", () => {
       body: CROP,
       record: { ...EXTRACTED_RECORD, source: COMPOSED_NAME },
       isShown: true,
-      addSource: (sourcesFolder) => writeTinyPaper(path.join(sourcesFolder, DECOMPOSED_NAME)),
+      prepareBoard: (boardFolder) => writeTinyPaper(path.join(boardFolder, "sources", DECOMPOSED_NAME)),
     },
     {
       description: "an extracted card whose source is a symbolic link",
       body: CROP,
       record: { ...EXTRACTED_RECORD, source: "linked.pdf" },
       isShown: false,
-      addSource: (sourcesFolder) => symlink(path.join(sourcesFolder, "tiny-paper.pdf"), path.join(sourcesFolder, "linked.pdf")),
+      prepareBoard: (boardFolder) => symlink(path.join(boardFolder, "sources", "tiny-paper.pdf"), path.join(boardFolder, "sources", "linked.pdf")),
     },
     { description: "a paper suggestion card that leads with a fetched key figure image", body: CROP, record: PAPER_SUGGESTION_RECORD, isShown: true },
     { description: "a paper suggestion card that leads with an svg and has an http link", body: "<svg></svg>", record: { ...PAPER_SUGGESTION_RECORD, link: "http://example.org/paper" }, isShown: true },
@@ -1167,12 +1175,12 @@ describe("server with the fake agent program", () => {
     { description: "a suggestion card without a figure whose text holds a script", body: "<h1>Lag phase across strains</h1><p>Measures lag phase.</p><script>let x;</script>", record: PAPER_SUGGESTION_RECORD, isShown: false },
     { description: "a suggestion card with neither a figure nor text", body: "", record: PAPER_SUGGESTION_RECORD, isShown: false },
   ];
-  for (const { description, width, body, cardFile, record, isShown, addSource } of checkedCards) {
+  for (const { description, width, body, cardFile, record, isShown, prepareBoard } of checkedCards) {
     test(`the card checker: ${description} is ${isShown ? "shown" : "not shown"}`, async () => {
       const board = await app.createBoardAndRun("Checker");
       await copyFile(app.droppedFiles[0]!, path.join(app.sourcesFolder(board.id), "paper.pdf"));
       await writeTinyPaper(path.join(app.sourcesFolder(board.id), "tiny-paper.pdf"));
-      await addSource?.(app.sourcesFolder(board.id));
+      await prepareBoard?.(path.join(app.boardsFolder, board.id));
       const widthMeta = width === undefined ? "" : `<meta name="card-width" content="${width}">`;
       const html = cardFile ?? `<!doctype html><html><head>${widthMeta}<style>p { margin: 0; }</style></head><body>${body}</body></html>`;
       await writeFile(path.join(app.cardsFolder(board.id), "checked.html"), html);
@@ -2827,21 +2835,48 @@ describe("server with the fake agent program", () => {
 
   const questionIds = (report: BoardReport) => report.cards.filter((card) => card.question !== undefined).map((card) => card.id);
 
-  test("at most two question cards are open: the app shows no more, keeps the ones shown before a run, and shows a waiting one once an open one is answered", async () => {
+  test("at most two question cards are open: a run's question card beyond them is taken off as the run ends, and the two shown before the run stay", async () => {
     const growthCurves = FIXED_CARDS.find((card) => card.id === "growth-curves")!;
     const doublingTimes = FIXED_CARDS.find((card) => card.id === "doubling-times")!;
     app.agentProgram.cards = [growthCurves, doublingTimes, questionCard("question-a"), questionCard("question-b")];
     const board = await createFixedCardsBoardWith("Question cap");
     assert.deepEqual(questionIds(board), ["question-a", "question-b"]);
 
-    // A new question card that the run puts first in the card order waits behind the two shown before the run.
+    // A new question card that the run puts first in the card order is beyond the two shown before the run.
     app.agentProgram.cards = [questionCard("question-c"), growthCurves, doublingTimes, questionCard("question-a"), questionCard("question-b")];
     assert.deepEqual(questionIds(await app.updateBoard(board.id)), ["question-a", "question-b"]);
-    assert.ok((await readFile(path.join(app.cardsFolder(board.id), "question-c.json"), "utf8")).includes("Question question-c?"));
+    assert.deepEqual(JSON.parse(await readFile(app.removedCardsPath(board.id), "utf8")), ["question-c"]);
 
     const afterAnswer = (await (await app.sendAnswer(board.id, "question-a", { answer: "Lag phase" })).json()) as BoardReport;
-    assert.deepEqual(questionIds(afterAnswer), ["question-c", "question-b"]);
+    assert.deepEqual(questionIds(afterAnswer), ["question-b"]);
     await app.waitForTargetedRunsEnd(board.id);
+  });
+
+  test("a question card that asks again a question that was asked never takes a place: copies are taken off as the run ends, and a copy of a declined or answered question stays off the board", async () => {
+    const growthCurves = FIXED_CARDS.find((card) => card.id === "growth-curves")!;
+    const doublingTimes = FIXED_CARDS.find((card) => card.id === "doubling-times")!;
+    // A copy of question-a under another card id, written with other capitals and spaces.
+    const copyOfA = (id: string): FakeCard => {
+      const card = questionCard(id);
+      return { ...card, html: card.html.replace(`Question ${id}?`, "question  QUESTION-A ?"), record: { ...card.record!, question: "question  QUESTION-A ?" } as CardRecord };
+    };
+    app.agentProgram.cards = [growthCurves, doublingTimes, questionCard("question-a"), copyOfA("copy-1"), questionCard("question-b"), copyOfA("copy-2")];
+    const board = await createFixedCardsBoardWith("Question copies");
+    assert.deepEqual(questionIds(board), ["question-a", "question-b"]);
+    assert.deepEqual(JSON.parse(await readFile(app.removedCardsPath(board.id), "utf8")), ["copy-1", "copy-2"]);
+
+    // Declining question-a shows no copy of it, also not one that the next run writes, which still has room for another question.
+    assert.deepEqual(questionIds(await app.actOnCard(board.id, "question-a", "thumbs-down")), ["question-b"]);
+    app.agentProgram.cards = [growthCurves, doublingTimes, questionCard("question-b"), copyOfA("copy-3"), questionCard("question-c")];
+    assert.deepEqual(questionIds(await app.updateBoard(board.id)), ["question-b", "question-c"]);
+    assert.ok(JSON.parse(await readFile(app.removedCardsPath(board.id), "utf8")).includes("copy-3"));
+
+    assert.equal((await app.sendAnswer(board.id, "question-b", { answer: "Lag phase" })).status, 200);
+    await app.waitForTargetedRunsEnd(board.id);
+    const copyOfB = { ...questionCard("copy-of-b"), record: { ...questionCard("copy-of-b").record!, question: "Question question-b?" } as CardRecord };
+    copyOfB.html = copyOfB.html.replace("Question copy-of-b?", "Question question-b?");
+    app.agentProgram.cards = [growthCurves, doublingTimes, questionCard("question-c"), copyOfB];
+    assert.deepEqual(questionIds(await app.updateBoard(board.id)), ["question-c"]);
   });
 
   test("a question card whose option rests on a card that the question is not about is served and its card record read", async () => {
@@ -3636,7 +3671,7 @@ describe("server with two agent programs to choose from", () => {
   }
 
   test("a board started with one agent program continues with the other in the next run, which reads the same interest profile, cards and log; the cards made before keep their agent program", async () => {
-    const created = await app.createBoard({ name: "Move", sourcePaths: [app.droppedFiles[0]!], interestLine: "growth of yeast" });
+    const created = await app.createBoard({ name: "Move", sourcePaths: [app.droppedFiles[1]!], interestLine: "growth of yeast" });
     const board = await app.waitForRunEnd(((await created.json()) as BoardReport).id);
     await app.actOnCard(board.id, "wide-table", "thumbs-up");
     await app.updateBoard(board.id);
@@ -3672,7 +3707,7 @@ describe("server with two agent programs to choose from", () => {
 
   test("a choice changed during a run is shown at once and counts from the next run", async () => {
     pauses.holdAgain();
-    const created = await app.createBoard({ name: "During", sourcePaths: [app.droppedFiles[0]!], interestLine: "" });
+    const created = await app.createBoard({ name: "During", sourcePaths: [app.droppedFiles[1]!], interestLine: "" });
     const board = (await created.json()) as BoardReport;
     await holdFirstAnalysisRun(app, pauses, board.id);
     const changed = await choose(board.id, SECOND_CHOICE);
@@ -4100,9 +4135,9 @@ describe("server with a fake agent program that pauses", () => {
     await app.stop();
   });
 
-  /** Creates a board with paper.pdf and waits until its first analysis run is held at its first pause. */
+  /** Creates a board with growth.csv and waits until its first analysis run is held at its first pause. */
   async function createHeldBoard(name: string): Promise<BoardReport> {
-    const response = await app.createBoard({ name, sourcePaths: [app.droppedFiles[0]!], interestLine: "" });
+    const response = await app.createBoard({ name, sourcePaths: [app.droppedFiles[1]!], interestLine: "" });
     assert.equal(response.status, 201);
     const { id } = (await response.json()) as BoardReport;
     await holdFirstAnalysisRun(app, pauses, id);
@@ -4438,9 +4473,9 @@ describe("server with a fake agent program that pauses", () => {
       afterUpdate.interestProfile,
       "## Goal\n- Find what the sources show about the questions below.\n\n## Open questions\n- [stated] compare the strains\n\n## Out of scope\n\n## How to show results\n",
     );
-    assert.deepEqual(JSON.parse(await readFile(lastFinishedRunPath, "utf8")), { interactionLogLines: 0, sources: ["paper.pdf"], interestProfileLines: 1 });
+    assert.deepEqual(JSON.parse(await readFile(lastFinishedRunPath, "utf8")), { interactionLogLines: 0, sources: ["growth.csv"], interestProfileLines: 1 });
     await app.updateBoard(created.id);
-    assert.deepEqual(JSON.parse(await readFile(lastFinishedRunPath, "utf8")), { interactionLogLines: 1, sources: ["paper.pdf"] });
+    assert.deepEqual(JSON.parse(await readFile(lastFinishedRunPath, "utf8")), { interactionLogLines: 1, sources: ["growth.csv"] });
     assert.equal(instructions.length, 4);
     assert.match(instructions[0]!, /^The log had no lines when this run started, so no line is new\. /m);
     assert.match(instructions[2]!, /^You are updating the interest profile of one board/);
@@ -4484,7 +4519,7 @@ describe("server with a fake agent program that pauses", () => {
     assert.notEqual(added.run, null);
     assert.equal(added.run?.isNextRunWaiting, false);
     assert.deepEqual(cardsOf(added), NOT_NEW_CARDS);
-    assert.deepEqual((await readdir(app.sourcesFolder(created.id))).sort(), ["paper.pdf", "trace.bin"]);
+    assert.deepEqual((await readdir(app.sourcesFolder(created.id))).sort(), ["growth.csv", "trace.bin"]);
     assert.deepEqual(await readFile(path.join(app.sourcesFolder(created.id), "trace.bin")), bytes);
     pauses.letGo();
     // The fake agent program writes the same cards again, so the run made nothing new.
@@ -4514,7 +4549,7 @@ describe("server with a fake agent program that pauses", () => {
     assert.equal(waitingRunStarted.run?.isNextRunWaiting, false);
     // The cards of the first run are no longer New, so the waiting run has started.
     assert.deepEqual(cardsOf(waitingRunStarted), NOT_NEW_CARDS);
-    assert.deepEqual((await readdir(app.sourcesFolder(created.id))).sort(), ["first.txt", "paper.pdf", "second.txt"]);
+    assert.deepEqual((await readdir(app.sourcesFolder(created.id))).sort(), ["first.txt", "growth.csv", "second.txt"]);
 
     pauses.letGo();
     const ended = await app.waitForRunEnd(created.id);
@@ -4522,20 +4557,20 @@ describe("server with a fake agent program that pauses", () => {
   });
 
   const unreadInWaitingRun: [string, UnreadSource[], string][] = [
-    ["nothing unread", [], '"paper.pdf" could not be read: the file is encrypted.'],
+    ["nothing unread", [], '"growth.csv" could not be read: the file is not UTF-8.'],
     [
       "the same source and another one unread",
-      [{ source: "paper.pdf", reason: "the file is encrypted" }, { source: "notes.txt", reason: "It is empty." }],
-      '"paper.pdf" could not be read: the file is encrypted.\n"notes.txt" could not be read: It is empty.',
+      [{ source: "growth.csv", reason: "the file is not UTF-8" }, { source: "notes.txt", reason: "It is empty." }],
+      '"growth.csv" could not be read: the file is not UTF-8.\n"notes.txt" could not be read: It is empty.',
     ],
   ];
   for (const [waitingRunCase, unreadSources, message] of unreadInWaitingRun) {
     test(`an unread source is still named after the waiting run that follows, which has ${waitingRunCase}`, async () => {
-      const response = await app.createBoard({ name: "Unread then waiting", sourcePaths: [app.droppedFiles[0]!], interestLine: "" });
+      const response = await app.createBoard({ name: "Unread then waiting", sourcePaths: [app.droppedFiles[1]!], interestLine: "" });
       const created = (await response.json()) as BoardReport;
       // The source ingest has started, held at its first pause, so only the first analysis run is given the unread source.
       await pauses.waitUntilHeld();
-      app.agentProgram.unreadSources = [{ source: "paper.pdf", reason: "the file is encrypted" }];
+      app.agentProgram.unreadSources = [{ source: "growth.csv", reason: "the file is not UTF-8" }];
       await holdFirstAnalysisRun(app, pauses, created.id);
       app.agentProgram.unreadSources = unreadSources;
       assert.equal((await app.addSources(created.id, [await app.writeUserFile("notes.txt", "")])).status, 201);

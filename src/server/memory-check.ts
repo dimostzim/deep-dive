@@ -30,6 +30,8 @@ export interface UserStatements {
 }
 
 const OPEN_QUESTIONS = INTEREST_PROFILE_SECTIONS[1];
+/** The kinds of the cards that can stand behind a finding: results, and the insight and direction cards that rest on them. */
+const EVIDENCE_CARD_KINDS: readonly (string | undefined)[] = ["extracted", "computed", "insight", "direction", "user"];
 
 /** A run's rewrite broke a rule of its file; the message says which, completing "The rewrite was not accepted: ". */
 export class MemoryRewriteRejected extends Error {}
@@ -221,6 +223,9 @@ function validateNewLine(kind: MemoryFileKind, line: MemoryLine, { knownCards, s
   const questionCardId = line.cardIds.find((cardId) => knownCards.get(cardId) === "question");
   if (questionCardId !== undefined) {
     throw new MemoryRewriteRejected(`${quote(line.text)} names the question card "${questionCardId}"; a question is not evidence.`);
+  }
+  if (FINDINGS_SECTIONS_WITH_CARDS.includes(line.section!) && !line.cardIds.some((cardId) => EVIDENCE_CARD_KINDS.includes(knownCards.get(cardId)!))) {
+    throw new MemoryRewriteRejected(`${quote(line.text)} names no card that holds a result or leads to one; a suggestion card is not evidence.`);
   }
 }
 

@@ -842,7 +842,6 @@ export class RunController {
         const isSuccessfulCompletion = failure === undefined && !boardRun.isStopRequested && !this.isClosing;
         const targetedCardIds = new Set([...replayUpdates.flatMap((update) => update.outputCardIds), ...boardRun.broughtBackCardIds]);
         if (isSuccessfulCompletion && boardRun.runLogFile !== undefined) {
-          await this.withdrawQuestionCards(boardId, boardFolder, boardRun.runLogFile);
           // The run's own cards are those new since it was prepared, other than the cards of targeted runs and the cards brought back for a prompt.
           const ownCardIds = (await readShownCardViews(boardFolder, this.store.appDataFolder))
             .map((card) => card.id)
@@ -868,6 +867,11 @@ export class RunController {
           if (boardRun.memoryCandidateFolder !== undefined) await removeMemoryCandidateFolder(boardRun.memoryCandidateFolder).catch(reportCandidateFolderLeft);
         }
         await this.restoreUnacceptedMemoryChanges(boardId, boardFolder);
+        // A run may withdraw a question that its findings note or interest profile settles, so only when both were accepted.
+        if (isSuccessfulCompletion && boardRun.runLogFile !== undefined && Object.values(rejectedRewrites).every((rejected) => rejected === undefined)) {
+          await this.withdrawQuestionCards(boardId, boardFolder, boardRun.runLogFile);
+        }
+        if (!this.deletingBoards.has(boardId)) await this.takeOffRefusedQuestionCards(boardId, boardFolder);
         // The next run records in the findings note the summaries that this one did not.
         if (isSuccessfulCompletion && choice !== null && !shouldLearnAgain(rejectedRewrites.findings)) {
           await this.jobs.recordSummaries(boardFolder, boardRun.specRunsWithoutCards);
@@ -1364,7 +1368,8 @@ export class RunController {
         if (failure === undefined && !entry.isStopRequested) {
           if (spec.kind === "findings-rebuild") return;
           if (spec.kind === "interest-profile") {
-            if (entry.runLogFile !== undefined) await this.withdrawQuestionCards(boardId, boardFolder, entry.runLogFile);
+            // A question the new interest profile settles stays when the profile was not accepted.
+            if (entry.runLogFile !== undefined && rejectedRewrite === undefined) await this.withdrawQuestionCards(boardId, boardFolder, entry.runLogFile);
             const lastFinishedRun = await readLastFinishedRun(boardFolder, this.store.appDataFolder);
             if (lastFinishedRun !== undefined && !shouldLearnAgain(rejectedRewrite)) {
               await writeLastFinishedRun(boardFolder, { ...lastFinishedRun, interestProfileLines: spec.interactionLogLines }, this.store.appDataFolder);
@@ -1447,9 +1452,10 @@ export class RunController {
           }
           if (spec.kind === "source-ingest" || spec.kind === "spec") await this.store.addWaitingCandidates(boardFolder, mergedOutputIds);
           if (spec.kind === "prompt" && entry.runLogFile !== undefined) {
+            // A prompt chooses among the new cards it made: a card it names that was on the board before it started is not its own.
             await this.store.applyProminentCardsChoice(
               boardFolder,
-              outputCardIds,
+              outputCardIds.filter((cardId) => !cardIdsBefore.has(cardId)),
               [...TARGETED_RUNS_WORK_FOLDER.split("/"), runId, PROMINENT_CARDS_FILE],
               entry.runLogFile,
               spec.promptText,
@@ -1588,6 +1594,8 @@ export class RunController {
         specRunFailure = await recordTargetedFailure(makeSentence(SPEC_RUN_END_UNCHECKED, error instanceof Error ? error.message : String(error))).catch(() => specRunFailure);
       })
       .finally(async () => {
+        // A board run that goes on may yet withdraw a question card to make room for its own; it takes them off as it ends.
+        if (!this.isRunning(boardId) && !this.deletingBoards.has(boardId)) await this.takeOffRefusedQuestionCards(boardId, boardFolder);
         if (spec.kind === "spec") await this.endSpecRun(boardId, boardFolder, entry, spec, specRunFailure, specRunCardIds);
         await removeConfinedTree(boardFolder, [WORK_FOLDER, "targeted-runs", runId], this.store.appDataFolder).catch(() => {});
         // Started before this run leaves the list, so that the board never shows a moment with neither of them.
@@ -1936,6 +1944,13 @@ export class RunController {
     await this.store
       .withdrawQuestionCards(boardFolder, runLogFile)
       .catch((error: unknown) => console.error(`Withdrawing the question cards that the run on board "${boardId}" settled failed:`, error));
+  }
+
+  /** Takes off the board the question cards that the board refuses (see `BoardStore.takeOffRefusedQuestionCards`); a failure is logged and leaves them. */
+  private async takeOffRefusedQuestionCards(boardId: string, boardFolder: string): Promise<void> {
+    await this.store
+      .takeOffRefusedQuestionCards(boardFolder)
+      .catch((error: unknown) => console.error(`Taking off the refused question cards on board "${boardId}" failed:`, error));
   }
 
   /**

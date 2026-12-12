@@ -71,7 +71,7 @@ A text card stating where the work stands: the conclusion that at least two inde
 _Avoid_: Summary card, conclusion, roadmap
 
 **Question card**:
-A text card that asks the user one question at a fork in the work that only the user can decide, with options to pick, each with what it leads to and the cards that support it, one of them recommended, and a field to type an answer; the answer goes into the interest profile.
+A text card that asks the user one question at a fork in the work that only the user can decide, with options to pick, each with what it leads to and the cards that support it, one of them recommended, and a field to type an answer; the answer goes into the interest profile. At most two question cards are open at a time, and apart from them at most two start-up question cards, made from the start-up questions the user did not answer; when a run ends, the app takes off a question card beyond its two, and one that asks again a question that was asked.
 _Avoid_: Prompt card, poll, survey
 
 **Suggestion card**:
@@ -93,3 +93,7 @@ _Avoid_: Top card, featured, highlighted
 **More results**:
 The place after the cards of the board, closed until the user opens it, that holds the new extracted, computed and insight cards that a run did not choose as prominent; "Show on board" moves one onto the board.
 _Avoid_: Hidden cards, other results, archive
+
+**Set aside**:
+The place after More results, closed until the user opens it, that holds the cards the user set aside from the card's feedback, without removing them; "Bring back", a pin or a thumbs up moves one back onto the board.
+_Avoid_: Send to end, demoted, sent to the end

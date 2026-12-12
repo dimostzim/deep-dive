@@ -160,10 +160,10 @@ with sync_playwright() as p:
     popover = page.locator(".thumbs-down-popover")
     option = popover.get_by_label("Apply across the board")
     assert option.is_disabled()
-    popover.get_by_role("radio", name="Send to end").click()
+    popover.get_by_role("radio", name="Set aside").click()
     popover.locator("textarea").fill("reviews matter less")
     option.check()
-    popover.get_by_role("button", name="Send to end", exact=True).click()
+    popover.get_by_role("button", name="Set aside", exact=True).click()
     popover.wait_for(state="detached")
     assert errors == [], errors
     browser.close()

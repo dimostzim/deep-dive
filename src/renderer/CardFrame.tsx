@@ -12,6 +12,7 @@ import {
 import { answerQuestion, cardPath } from "./api.ts";
 import type { CardPlacement } from "./board-layout.ts";
 import { CardActions } from "./CardActions.tsx";
+import { CardBandBar } from "./CardBand.tsx";
 import { DirectionParts } from "./DirectionParts.tsx";
 import { areCardPlacementsEqual, areCardViewsEqual } from "./optimistic-board.ts";
 import { QuestionAnswers } from "./QuestionAnswers.tsx";
@@ -30,7 +31,7 @@ const STOPPED_NOTICE_HEIGHT = 96;
 const FOCUSABLE_SELECTOR =
   'button:not(:disabled):not([tabindex="-1"]), input:not(:disabled):not(.visually-hidden):not([type="hidden"]):not([tabindex="-1"]), textarea:not(:disabled):not([tabindex="-1"]), select:not(:disabled):not([tabindex="-1"]), a[href]:not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])';
 
-/** How many board grid rows a card spans on the board, including its border, status strip (New / Remaking), suggestion, question, direction or More results bar and vertical gap. */
+/** How many board grid rows a card spans on the board, including its border, status strip (New / Remaking), suggestion, question, direction or band bar and vertical gap. */
 export function calculateCardRows(boardHeight: number, footerHeight: number, hasStatusStrip: boolean, isStopped: boolean): number {
   return Math.ceil(((isStopped ? STOPPED_NOTICE_HEIGHT : boardHeight) + (hasStatusStrip ? NEW_STRIP_HEIGHT : 0) + footerHeight + 2 * CARD_BORDER + GRID_GAP) / GRID_ROW_HEIGHT);
 }
@@ -142,7 +143,7 @@ function CardFrameInner({
     const observer = new ResizeObserver(measure);
     observer.observe(element);
     return () => observer.disconnect();
-  }, [card.id, shownCard.suggestion !== undefined, shownCard.question !== undefined, hasDirectionBar, shownCard.moreResults !== undefined, isEnlarged, onBoardHeightChange]);
+  }, [card.id, shownCard.suggestion !== undefined, shownCard.question !== undefined, hasDirectionBar, shownCard.moreResults !== undefined, shownCard.isDemoted, isEnlarged, onBoardHeightChange]);
 
   useLayoutEffect(() => {
     if (isEnlarged && bodyScroll.current !== null) bodyScroll.current.scrollTop = 0;
@@ -206,7 +207,7 @@ function CardFrameInner({
 
   /** A click anywhere on a card on the board enlarges it, since its frame lets the pointer through to the card. */
   function enlargeOnClick(event: MouseEvent) {
-    if (!isEnlarged && !isStopped && !(event.target as Element).closest("button, .suggestion-bar, .question-bar, .more-results-bar")) onEnlarge(card.id);
+    if (!isEnlarged && !isStopped && !(event.target as Element).closest("button, .suggestion-bar, .question-bar, .card-band-bar")) onEnlarge(card.id);
   }
 
   return (
@@ -305,22 +306,16 @@ function CardFrameInner({
             </div>
           )}
           {shownCard.moreResults !== undefined && (
-            <div ref={footer} className="more-results-bar">
-              <span className="more-results-sources" title={shownCard.moreResults.sources.join(", ")}>
-                {shownCard.moreResults.sources.join(", ")}
-              </span>
-              <button
-                type="button"
-                className="secondary"
-                disabled={isChanged}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onCardAction(card.id, "show-on-board");
-                }}
-              >
-                Show on board
-              </button>
-            </div>
+            <CardBandBar
+              ref={footer}
+              text={shownCard.moreResults.sources.join(", ")}
+              buttonLabel="Show on board"
+              isDisabled={isChanged}
+              onClick={() => onCardAction(card.id, "show-on-board")}
+            />
+          )}
+          {shownCard.isDemoted && (
+            <CardBandBar ref={footer} buttonLabel="Bring back" isDisabled={isChanged} onClick={() => onCardAction(card.id, "show-on-board")} />
           )}
           {hasDirectionBar && (
             <div ref={footer} className="direction-bar">

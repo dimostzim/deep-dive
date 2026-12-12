@@ -52,7 +52,9 @@ const KNOWN_CARDS = new Map<string, string | undefined>([
   ["fig-2a", "extracted"],
   ["lag-times", "computed"],
   ["final-od", "computed"],
-  ["removed-card", undefined],
+  ["removed-card", "computed"],
+  ["removed-card-of-unknown-kind", undefined],
+  ["suggested-paper", "suggestion"],
 ]);
 const NO_STATEMENTS = { statements: 0, answeredQuestionIds: new Set<string>() };
 /** One statement of the user, such as a prompt, that answered no question card. */
@@ -267,6 +269,13 @@ test("a finding that names no card, or a card that is neither on the board nor r
   );
   // A removed card backs a finding, and a dead end needs no card.
   check("findings", FINDINGS, FINDINGS.replace("(cards: final-od)", "(cards: removed-card)").replace("## Dead ends\n", "## Dead ends\n- Fitting a logistic curve failed to converge.\n"));
+  // A suggestion card, or a removed card whose kind is not known, backs no new finding, but may stand beside a result.
+  assertRejected(
+    () => check("findings", FINDINGS, FINDINGS.replace("(cards: final-od)", "(cards: suggested-paper)")),
+    /"No difference in final density\. \(cards: suggested-paper\)" names no card that holds a result or leads to one/,
+  );
+  assertRejected(() => check("findings", FINDINGS, FINDINGS.replace("(cards: final-od)", "(cards: removed-card-of-unknown-kind)")), /names no card that holds a result/);
+  check("findings", FINDINGS, FINDINGS.replace("(cards: final-od)", "(cards: final-od, suggested-paper, removed-card-of-unknown-kind)"));
   // A finding kept word for word passes, also when its card has gone since.
   check("findings", FINDINGS, FINDINGS, { knownCards: new Map() });
   // Moving a cardless dead end word for word into Established still requires a card citation.

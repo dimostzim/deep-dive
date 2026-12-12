@@ -38,6 +38,8 @@ function makeContext(overrides: Partial<CardContext> = {}): CardContext {
     shownCardRecords: new Map(cardIds.map((cardId) => [cardId, { kind: "computed", inputFiles: ["growth.csv"], code: `print("${cardId}")` }])),
     userCardIds: new Set<string>(),
     cardsBeforeEvidenceRules: new Map(),
+    cardsBeforeResultRules: new Map(),
+    startUpQuestionCards: new Map(),
     ...overrides,
   };
 }
@@ -526,8 +528,8 @@ describe("card-checker hardening for user cards and computed/agent cards", () =>
     assert.equal(await findCardProblem(context, inspectCardHtml(directionHtml(validBody)), directionRecord, "direction"), undefined);
 
     const rejected: [string, string, Record<string, unknown>, RegExp][] = [
-      ["one card", directionHtml(validBody), { ...directionRecord, restsOn: ["card-a"] }, /rests on 1 independent card that holds results, not on at least 2/],
-      ["one card named twice", directionHtml(validBody), { ...directionRecord, restsOn: ["card-a", "card-a"] }, /rests on 1 independent card/],
+      ["one card", directionHtml(validBody), { ...directionRecord, restsOn: ["card-a"] }, /rests on cards that lead to 1 independent result, not to at least 2/],
+      ["one card named twice", directionHtml(validBody), { ...directionRecord, restsOn: ["card-a", "card-a"] }, /lead to 1 independent result/],
       ["no conclusion", directionHtml(validBody), { ...directionRecord, conclusion: undefined }, /has no conclusion/],
       ["no limitation", directionHtml(validBody), { ...directionRecord, limitation: undefined }, /has no limitation/],
       ["no next test", directionHtml(validBody), { ...directionRecord, nextTest: undefined }, /has no nextTest/],
@@ -544,7 +546,7 @@ describe("card-checker hardening for user cards and computed/agent cards", () =>
     }
   });
 
-  test("a direction card counts two crops of one figure of one source, or two computed cards with the same input files and code, as one result", async () => {
+  test("a direction card counts two crops of one figure of one source, whatever the panel, two computed cards with the same input files and code, or a result and an insight that restates it, as one result", async () => {
     const directionRecord: Record<string, unknown> = {
       kind: "direction",
       agentProgram: "Claude Code",
@@ -559,22 +561,38 @@ describe("card-checker hardening for user cards and computed/agent cards", () =>
     const html = inspectCardHtml(`<!doctype html><html><head><style>${CARD_STYLE}</style></head><body><h1>Strain C grows slowest</h1></body></html>`);
     const figure2b: CardRecordFields = { kind: "extracted", source: "paper.pdf", page: 3, figure: "Figure 2b" };
     const computed: CardRecordFields = { kind: "computed", inputFiles: ["growth.csv", "strains.csv"], code: "fit(growth)" };
+    const code: CardRecordFields = { kind: "extracted", source: "paper.pdf", page: 3, figure: "Fitting code" };
     const cases: [string, CardRecordFields, CardRecordFields, boolean][] = [
       ["two crops of one figure", figure2b, { ...figure2b }, false],
-      ["two figures of one source", figure2b, { ...figure2b, figure: "Figure 2c" }, true],
-      ["one figure on two pages", figure2b, { ...figure2b, page: 4 }, true],
+      ["two panels of one figure", figure2b, { ...figure2b, figure: "Figure 2c" }, false],
+      ["one panel labelled two ways", figure2b, { ...figure2b, figure: "Fig. 2 b" }, false],
+      ["one figure on two pages", figure2b, { ...figure2b, page: 4 }, false],
+      ["two figures of one source", figure2b, { ...figure2b, figure: "Figure 3" }, true],
+      ["a figure and a table of one source", figure2b, { ...figure2b, figure: "Table 2" }, true],
+      ["a figure and a supplementary figure of one source", figure2b, { ...figure2b, figure: "Supplementary Figure 2" }, true],
       ["one figure of two sources", figure2b, { ...figure2b, source: "preprint.pdf" }, true],
+      ["one piece of code on one page", code, { ...code }, false],
+      ["two pieces of code on two pages", code, { ...code, page: 4 }, true],
       ["the same input files, in another order, and code", computed, { ...computed, inputFiles: ["strains.csv", "growth.csv"] }, false],
       ["the same input files and other code", computed, { ...computed, code: "fit(growth, window=6)" }, true],
       ["other input files and the same code", computed, { ...computed, inputFiles: ["growth.csv"] }, true],
       ["a crop and a computed card", figure2b, computed, true],
-      ["two insight cards", { kind: "insight" }, { kind: "insight" }, true],
+      ["a result and an insight that restates it", computed, { kind: "insight", restsOn: ["first"] }, false],
+      ["two insight cards that rest on one result", { kind: "insight", restsOn: ["base"] }, { kind: "insight", restsOn: ["base"] }, false],
+      ["two insight cards that rest on two results", { kind: "insight", restsOn: ["base"] }, { kind: "insight", restsOn: ["base-2"] }, true],
+      ["two insight cards that rest on no result", { kind: "insight", restsOn: [] }, { kind: "insight", restsOn: [] }, false],
     ];
     for (const [label, first, second, isIndependent] of cases) {
-      const context = makeContext({ cardIds: ["first", "second"], shownCardRecords: new Map([["first", first], ["second", second]]) });
+      const shownCardRecords = new Map<string, CardRecordFields>([
+        ["first", first],
+        ["second", second],
+        ["base", computed],
+        ["base-2", { ...computed, code: "fit(strains)" }],
+      ]);
+      const context = makeContext({ cardIds: [...shownCardRecords.keys()], shownCardRecords });
       const problem = await findCardProblem(context, html, directionRecord, "direction");
       if (isIndependent) assert.equal(problem, undefined, label);
-      else assert.match(problem ?? "", /rests on 1 independent card that holds results, not on at least 2: extracted cards of the same figure of the same source, and computed cards with the same input files and code, count once/, label);
+      else assert.match(problem ?? "", /rests on cards that lead to [01] independent result, not to at least 2: an insight or direction card counts as the results it rests on/, label);
     }
   });
 
@@ -676,7 +694,7 @@ describe("card-checker hardening for user cards and computed/agent cards", () =>
         "one option resting on cards",
         questionHtml(validBody),
         { ...questionRecord, options: [{ answer: "Lag phase", effect: "Spec.", restsOn: ["card-a", "card-b"] }, { answer: "Exponential phase", effect: "Fit.", restsOn: [] }] },
-        /has 1 option that rests on cards on the board, not at least 2/,
+        /has 1 option that rests on cards that lead to a result, not at least 2/,
       ],
       [
         "an option resting on a card not on the board",
@@ -703,8 +721,12 @@ describe("card-checker hardening for user cards and computed/agent cards", () =>
 
     // A start-up question card is asked before the board has the cards its options would rest on, and may rest on no card but on its sources.
     const startUpRecord = { ...questionRecord, options: [option("Lag phase"), option("Exponential phase")], preference: undefined, restsOn: [], sources: ["growth.csv"] };
-    assert.equal(await findCardProblem(makeContext({ cardIds: ["card-a", "start-up-question-1"] }), inspectCardHtml(questionHtml(validBody)), startUpRecord, "start-up-question-1"), undefined);
+    const startUpContext = makeContext({ cardIds: ["card-a", "start-up-question-1"], startUpQuestionCards: new Map([["start-up-question-1", hashCardRecord(startUpRecord)]]) });
+    assert.equal(await findCardProblem(startUpContext, inspectCardHtml(questionHtml(validBody)), startUpRecord, "start-up-question-1"), undefined);
     assert.match((await findCardProblem(context, inspectCardHtml(questionHtml(validBody)), startUpRecord, "question")) ?? "", /has no preference/);
+    // Its card id alone makes no start-up question card: the app's record of the start-up question cards does.
+    const lookalikeContext = makeContext({ cardIds: ["card-a", "start-up-question-1"] });
+    assert.match((await findCardProblem(lookalikeContext, inspectCardHtml(questionHtml(validBody)), startUpRecord, "start-up-question-1")) ?? "", /has no preference/);
   });
 
   test("hides a direction card whose HTML was not inspected or that counts itself among the cards it rests on", async () => {

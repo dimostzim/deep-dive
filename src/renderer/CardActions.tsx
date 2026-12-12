@@ -16,10 +16,10 @@ export function CardActions({
   onAction: (cardId: string, action: CardAction) => void;
   onOpenThumbsDown: (cardId: string, anchor: HTMLButtonElement) => void;
 }) {
-  // On a sent-to-end card (even if previously thumbed up), one click sends "thumbs-up" to restore it immediately.
+  // On a card set aside (even if previously thumbed up), one click sends "thumbs-up" to bring it back at once.
   const thumbsUpAction: CardAction = card.thumbsUp && !card.isDemoted ? "withdraw-thumbs-up" : "thumbs-up";
   const thumbsUpLabel = card.isDemoted
-    ? "Thumbs up: restore from the end"
+    ? "Thumbs up: bring back"
     : card.thumbsUp
       ? "Withdraw the thumbs up"
       : "Thumbs up";

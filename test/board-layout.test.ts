@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { countBoardColumns, placeBoardCards, placeMoreResults, type CardPlacement, type PinboardCardInput } from "../src/renderer/board-layout.ts";
+import { countBoardColumns, placeBand, placeBoardCards, type CardPlacement, type PinboardCardInput } from "../src/renderer/board-layout.ts";
 
 function assertNoOverlap(placements: Map<string, CardPlacement>, columns: number): void {
   const seen = new Map<string, string>();
@@ -180,61 +180,32 @@ describe("pinboard board layout", () => {
     );
   });
 
-  test("places pinned cards first, regular cards next, and sent-to-end (demoted) cards strictly last", () => {
-    const cards: PinboardCardInput[] = [
-      { id: "pin-wide", width: 3, rows: 30, pinned: true },
-      { id: "regular-wide", width: 3, rows: 30, pinned: false },
-      { id: "regular-tall", width: 2, rows: 40, pinned: false },
-      { id: "demoted-narrow-1", width: 1, rows: 20, pinned: false, isDemoted: true },
-      { id: "demoted-narrow-2", width: 1, rows: 20, pinned: false, isDemoted: true },
-      { id: "demoted-wide", width: 2, rows: 25, pinned: false, isDemoted: true },
-    ];
-    const placements = placeBoardCards(cards, 4);
-    assertNoOverlap(placements, 4);
-
-    const pin = placements.get("pin-wide")!;
-    const regWide = placements.get("regular-wide")!;
-    const regTall = placements.get("regular-tall")!;
-    const dem1 = placements.get("demoted-narrow-1")!;
-    const dem2 = placements.get("demoted-narrow-2")!;
-    const demWide = placements.get("demoted-wide")!;
-
-    assert.equal(pin.row, 1);
-    assert.ok(regWide.row >= pin.row);
-    const nonDemotedEnd = Math.max(pin.row + pin.rowSpan, regWide.row + regWide.rowSpan, regTall.row + regTall.rowSpan);
-    // Even narrow demoted cards never sneak into gaps beside pinned or regular cards.
-    assert.equal(dem1.row, nonDemotedEnd);
-    assert.equal(dem1.column, 1);
-    // Multiple demoted cards pack cleanly side by side at the bottom.
-    assert.equal(dem2.row, nonDemotedEnd);
-    assert.equal(dem2.column, 2);
-    assert.equal(demWide.row, nonDemotedEnd);
-    assert.equal(demWide.column, 3);
-  });
-
-  test("packs a board with only demoted cards starting at row 1", () => {
-    const cards: PinboardCardInput[] = [
-      { id: "d1", width: 2, rows: 20, pinned: false, isDemoted: true },
-      { id: "d2", width: 2, rows: 20, pinned: false, isDemoted: true },
-    ];
-    const placements = placeBoardCards(cards, 4);
-    assertNoOverlap(placements, 4);
-    assert.deepEqual(placements.get("d1"), { column: 1, span: 2, row: 1, rowSpan: 20 });
-    assert.deepEqual(placements.get("d2"), { column: 3, span: 2, row: 1, rowSpan: 20 });
-  });
-
-  test("More results starts below every board card, sent-to-end cards included, and its band rows stay free", () => {
+  test("More results starts below every board card, and its band rows stay free", () => {
     const boardCards: PinboardCardInput[] = [
       { id: "tall", width: 2, rows: 40, pinned: false },
       { id: "short", width: 2, rows: 10, pinned: false },
-      { id: "sent-to-end", width: 4, rows: 12, pinned: false, isDemoted: true },
     ];
     const boardPlacements = placeBoardCards(boardCards, 4);
     const lastBoardRow = Math.max(...[...boardPlacements.values()].map((placement) => placement.row + placement.rowSpan - 1));
-    const { bandRow, placements } = placeMoreResults(boardPlacements, [{ id: "more-1", width: 2, rows: 20, pinned: false }, { id: "more-2", width: 2, rows: 20, pinned: false }], 4, 7);
+    const { bandRow, placements } = placeBand(boardPlacements, 1, [{ id: "more-1", width: 2, rows: 20, pinned: false }, { id: "more-2", width: 2, rows: 20, pinned: false }], 4, 7);
     assert.equal(bandRow, lastBoardRow + 1);
     for (const placement of placements.values()) assert.ok(placement.row >= bandRow + 7, "a More results card starts below the band");
     assertNoOverlap(new Map([...boardPlacements, ...placements]), 4);
-    assert.equal(placeMoreResults(new Map(), [{ id: "more-1", width: 1, rows: 5, pinned: false }], 2, 7).bandRow, 1, "on an empty board the band starts at the top");
+    assert.equal(placeBand(new Map(), 1, [{ id: "more-1", width: 1, rows: 5, pinned: false }], 2, 7).bandRow, 1, "on an empty board the band starts at the top");
+  });
+
+  test("Set aside starts below the More results band when it is closed, below its cards when it is open, and packs its cards as regular ones", () => {
+    const boardPlacements = placeBoardCards([{ id: "board", width: 4, rows: 30, pinned: false }], 4);
+    const moreResults = placeBand(boardPlacements, 1, [{ id: "more", width: 2, rows: 20, pinned: false }], 4, 7);
+    const setAsideCards: PinboardCardInput[] = [
+      { id: "aside-1", width: 1, rows: 20, pinned: false },
+      { id: "aside-2", width: 2, rows: 25, pinned: false },
+    ];
+    const belowClosed = placeBand(boardPlacements, moreResults.bandRow + 7, setAsideCards, 4, 7);
+    assert.equal(belowClosed.bandRow, moreResults.bandRow + 7);
+    const belowOpen = placeBand(new Map([...boardPlacements, ...moreResults.placements]), moreResults.bandRow + 7, setAsideCards, 4, 7);
+    assert.equal(belowOpen.bandRow, moreResults.placements.get("more")!.row + 20);
+    assert.deepEqual([belowOpen.placements.get("aside-1")!.column, belowOpen.placements.get("aside-2")!.column], [1, 2]);
+    assertNoOverlap(new Map([...boardPlacements, ...moreResults.placements, ...belowOpen.placements]), 4);
   });
 });

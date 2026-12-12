@@ -43,6 +43,8 @@ function makeContext(userCardIds: string[] = []): CardContext {
     shownCardRecords: new Map(),
     userCardIds: new Set(userCardIds),
     cardsBeforeEvidenceRules: new Map(),
+    cardsBeforeResultRules: new Map(),
+    startUpQuestionCards: new Map(),
   };
 }
 
