@@ -207,13 +207,16 @@ interface SourceDigests {
    * taken. A removed source keeps its entry, so that a file with other contents added later gets a fresh name.
    */
   sources: Record<string, { digest: string; stamp?: string }>;
-  /** By card id, the sources of each card when this version of the card was first read. */
+  /**
+   * By card id, the sources of each card when the card was first read, or when a run that made it again started. A
+   * later version keeps them: an edit of the card file or the card record is no new analysis of its sources.
+   */
   cards: Record<string, CardSourceDigests>;
 }
 
 /**
- * The version of a card, as `hashCardVersion` gives it, and the digest of each source it names when that version was
- * first read: null for a source that was missing then.
+ * The version of a card, as `hashCardVersion` gives it, and the digest of each source it names when the card was made
+ * from it: null for a source that was missing then.
  */
 export interface CardSourceDigests {
   version: string;
@@ -231,7 +234,7 @@ interface BoardCardContext extends CardContext {
   sourceDigests: ReadonlyMap<string, string>;
   /** The sources of each card as the board keeps them. */
   cardSourceDigests: Readonly<Record<string, CardSourceDigests>>;
-  /** The cards read for the first time, or in a new version, in this read, with their sources now; the read keeps them. */
+  /** The cards read for the first time, or in a new version, in this read, with their sources; the read keeps them. */
   newCardSourceDigests: Map<string, CardSourceDigests>;
   /** Filled as the cards pass the check. */
   shownCardRecords: Map<string, CardRecordFields>;
@@ -1715,6 +1718,29 @@ export class BoardStore {
   }
 
   /**
+   * Takes the unpinned paper or online resource suggestion cards whose paper or resource the user added as a source
+   * off the board, by removing their files, once a card made from that source is shown. Whether a card is pinned is read
+   * in the store's queue, so a pin recorded before cannot be missed.
+   */
+  async retireFulfilledSuggestionCards(boardFolder: string): Promise<void> {
+    await this.recordInOrder(async () => {
+      if (!(await isExistingBoardFolder(boardFolder))) return;
+      const suggestionSources = await readSuggestionSources(boardFolder, this.appDataFolder);
+      if (Object.keys(suggestionSources).length === 0) return;
+      const { shownCards } = await checkBoardCards(boardFolder, this.appDataFolder);
+      const resultSources = new Set([...shownCards.values()].flatMap((card) => listCardSources(readCardRecordFields(card.record)).map((name) => name.normalize("NFC"))));
+      const { pinnedCardIds } = await readPinnedAndThumbsUpCardIds(boardFolder, this.appDataFolder);
+      for (const [cardId, names] of Object.entries(suggestionSources)) {
+        const card = shownCards.get(cardId);
+        if (card === undefined || readSuggestionInfo(card.record) === undefined || pinnedCardIds.includes(cardId)) continue;
+        if (!names.some((name) => resultSources.has(name.normalize("NFC")))) continue;
+        await removeConfinedTree(boardFolder, [CARDS_FOLDER, cardId + CARD_FILE_EXTENSION], this.appDataFolder);
+        await removeConfinedTree(boardFolder, [CARDS_FOLDER, cardId + CARD_RECORD_EXTENSION], this.appDataFolder);
+      }
+    });
+  }
+
+  /**
    * Removes a regular source file strictly confined inside the board's `sources/` folder, refusing
    * traversal, slashes, leading dots, symlinks, directories, and missing files, and clears any
    * persisted paper-suggestion link referencing it.
@@ -2067,7 +2093,6 @@ export class BoardStore {
     await this.boardFolder(boardId);
     return this.recordInOrder(async () => {
       const boardFolder = await this.boardFolder(boardId);
-      const removedCardIds = await readRemovedCards(boardFolder, this.appDataFolder);
       const derived = await readInteractionDerivedState(boardFolder, this.appDataFolder);
       const pinnedCardIds = derived.pinnedCardIds;
       // A pinned card that is not shown can still be unpinned, from the notice that lists such cards.
@@ -2140,7 +2165,6 @@ export class BoardStore {
     const trimmedReason = reason?.trim();
     return this.recordInOrder(async () => {
       const boardFolder = await this.boardFolder(boardId);
-      const removedCardIds = await readRemovedCards(boardFolder, this.appDataFolder);
       if ((await readShownCard(boardFolder, cardId, this.appDataFolder)) === undefined) {
         throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
       }
@@ -2173,7 +2197,6 @@ export class BoardStore {
     let result: { lineNumber: number; title?: string } = { lineNumber: 0 };
     await this.recordInOrder(async () => {
       const boardFolder = await this.boardFolder(boardId);
-      const removedCardIds = await readRemovedCards(boardFolder, this.appDataFolder);
       const card = await readShownOrHiddenPinnedCard(boardFolder, cardId, this.appDataFolder);
       if (card === undefined) {
         throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
@@ -3593,6 +3616,51 @@ export async function readCheckedCards(boardFolder: string, appDataFolder: strin
   );
 }
 
+/** The sources and the cards of a board when a run starts, as `tieRunCardsToSources` needs them. */
+export interface SourceVersionsAtRunStart {
+  /** The digest of each file in the sources folder, by its name in Unicode form NFC. */
+  sourceDigests: ReadonlyMap<string, string>;
+  /** Every card in the cards folder, and the version of each card that the card check tied to its sources. */
+  cardVersions: ReadonlyMap<string, string | undefined>;
+}
+
+/** Checks the board's cards and returns its sources and cards as they are now, when a run starts. */
+export async function readSourceVersionsAtRunStart(boardFolder: string, appDataFolder: string | undefined): Promise<SourceVersionsAtRunStart> {
+  const { context } = await checkBoardCards(boardFolder, appDataFolder);
+  const cardVersions = new Map(
+    context.cardIds.map((cardId) => [cardId, (context.newCardSourceDigests.get(cardId) ?? context.cardSourceDigests[cardId])?.version]),
+  );
+  return { sourceDigests: context.sourceDigests, cardVersions };
+}
+
+/**
+ * Ties the cards that a run made, those for which `isMadeByRun` holds and that the run changed, to the sources as
+ * they were when the run started: the version the run read. A card made from a source that changed during the run is
+ * then not shown, and a card made again from a changed source is.
+ */
+export async function tieRunCardsToSources(
+  boardFolder: string,
+  appDataFolder: string | undefined,
+  atRunStart: SourceVersionsAtRunStart,
+  isMadeByRun: (cardId: string) => boolean,
+): Promise<void> {
+  const { context } = await checkBoardCards(boardFolder, appDataFolder);
+  const cardIds = context.cardIds.filter(isMadeByRun);
+  if (cardIds.length === 0) return;
+  await queueBoardWork(boardFolder, appDataFolder, "source-digests", async () => {
+    const digests = await readSourceDigests(boardFolder, appDataFolder);
+    let isChanged = false;
+    for (const cardId of cardIds) {
+      const card = digests.cards[cardId];
+      if (card === undefined || card.version === atRunStart.cardVersions.get(cardId)) continue;
+      const sources = Object.entries(card.sources).map(([name, digest]) => [name, atRunStart.sourceDigests.get(name) ?? digest]);
+      digests.cards[cardId] = { version: card.version, sources: Object.assign(emptyIdKeyedObject<string | null>(), Object.fromEntries(sources)) };
+      isChanged = true;
+    }
+    if (isChanged) await writeSourceDigests(boardFolder, digests, appDataFolder);
+  });
+}
+
 /** Returns a card that is shown; undefined for a card that is not. */
 async function readShownCard(boardFolder: string, cardId: string, appDataFolder: string | undefined): Promise<ShownCard | undefined> {
   return (await checkBoardCards(boardFolder, appDataFolder, [cardId])).shownCards.get(cardId);
@@ -4195,17 +4263,11 @@ async function removeAppBoardState(
 ): Promise<void> {
   const stateRoot = path.join(appDataFolder, APP_STATE_FOLDER);
   const index = await readFolderStateIndex(appDataFolder);
+  // Only the records `appBoardStateFolder` found for this folder: an index entry of the same path or folder number can belong to another board.
   const stateIdsToRemove = new Set<string>();
-
   if (stateDir !== undefined) {
     const candidateId = path.basename(stateDir);
     if (STATE_ID_PATTERN.test(candidateId)) stateIdsToRemove.add(candidateId);
-  }
-  const byPath = index[realBoard];
-  if (byPath !== undefined && STATE_ID_PATTERN.test(byPath)) stateIdsToRemove.add(byPath);
-  if (inodeKey !== undefined) {
-    const byInode = index[inodeKey];
-    if (byInode !== undefined && STATE_ID_PATTERN.test(byInode)) stateIdsToRemove.add(byInode);
   }
 
   let indexChanged = false;
@@ -4302,8 +4364,10 @@ async function appBoardStateFolder(boardFolder: string, appDataFolder: string): 
   const byInode = await existingStateId(appDataFolder, inodeKey === undefined ? undefined : index[inodeKey]);
   const byPath = await existingStateId(appDataFolder, index[realBoard]);
   const byFile = await existingStateId(appDataFolder, board?.stateId);
-  // The folder's (dev, ino) is checked first: another board can have taken the folder's earlier name.
-  const recordedId = byInode ?? byPath;
+  // The folder's (dev, ino) is checked first: another board can have taken the folder's earlier name. The earlier name
+  // alone is not trusted when board.json names a different board, which may come from another installation.
+  const byPathOfThisBoard = board?.stateId === undefined || board.stateId === byPath ? byPath : undefined;
+  const recordedId = byInode ?? byPathOfThisBoard;
   if (recordedId !== undefined) {
     if (byFile !== undefined && byFile !== recordedId) {
       throw new BoardRecordsConflict(
@@ -4798,7 +4862,8 @@ async function keepCardSourceDigests(boardFolder: string, context: BoardCardCont
 
 /**
  * Says why a card is not shown with the sources as they are now: a source it names is not the version the card was
- * made from. A card read for the first time, or in a new version, was made from the sources as they are now.
+ * made from. A card read for the first time was made from the sources as they are now. A new version of a card keeps
+ * the sources of its earlier version, and only a source it names for the first time is taken as it is now.
  */
 function findSourceVersionProblem(context: BoardCardContext, cardId: string, version: string, record: Record<string, unknown>): string | undefined {
   let card = context.newCardSourceDigests.get(cardId) ?? context.cardSourceDigests[cardId];
@@ -4806,7 +4871,9 @@ function findSourceVersionProblem(context: BoardCardContext, cardId: string, ver
     const names = listCardSources(readCardRecordFields(record)).map((name) => name.normalize("NFC"));
     const unread = names.find((name) => context.sourceNames.has(name) && !context.sourceDigests.has(name));
     if (unread !== undefined) return `the digest of its source "${unread}" could not be taken`;
-    card = { version, sources: Object.assign(emptyIdKeyedObject<string | null>(), Object.fromEntries(names.map((name) => [name, context.sourceDigests.get(name) ?? null]))) };
+    const keptSources = card?.sources ?? emptyIdKeyedObject<string | null>();
+    const sources = names.map((name) => [name, Object.hasOwn(keptSources, name) ? keptSources[name]! : (context.sourceDigests.get(name) ?? null)]);
+    card = { version, sources: Object.assign(emptyIdKeyedObject<string | null>(), Object.fromEntries(sources)) };
     context.newCardSourceDigests.set(cardId, card);
   }
   const changed = Object.entries(card.sources).find(([name, digest]) => digest === null || context.sourceDigests.get(name) !== digest);
@@ -4814,12 +4881,12 @@ function findSourceVersionProblem(context: BoardCardContext, cardId: string, ver
 }
 
 /**
- * Whether a source that this version of the card was made from, as the board kept it when the card was first shown, was
- * removed from the sources folder or is not that version any more. A card never shown, such as one that names a source
- * not added yet, was made from no kept source.
+ * Whether a source that this version of the card was made from, as the board keeps it (see `findSourceVersionProblem`),
+ * was removed from the sources folder or is not that version any more. A card that names a source not added yet was
+ * made from no kept source.
  */
 function isMadeFromChangedSource(context: BoardCardContext, cardId: string, version: string): boolean {
-  const card = context.cardSourceDigests[cardId];
+  const card = context.newCardSourceDigests.get(cardId) ?? context.cardSourceDigests[cardId];
   return card?.version === version && Object.entries(card.sources).some(([name, digest]) => digest !== null && context.sourceDigests.get(name) !== digest);
 }
 

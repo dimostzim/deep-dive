@@ -2417,6 +2417,38 @@ assert not page_errors, f"Page errors: {page_errors}"
     assert.match(capturedInstruction, /"figureNumber": 1/);
   });
 
+  test("the report writer is given the cards and the interest profile that the export copied, also when the board changes before its folder is filled", async () => {
+    const boardFolder = path.join(boardsFolder, boardId);
+    const profileAtExport = "## Goal\n- [stated] Goal at export.\n";
+    await setAcceptedMemory(boardFolder, "interest-profile", profileAtExport);
+    await pinCard(server, boardId, "computed-a");
+    const cardFiles = ["computed-a.html", "computed-a.json"].map((name) => path.join(boardFolder, CARDS_FOLDER, name));
+    const cardsAtExport = await Promise.all(cardFiles.map((file) => readFile(file, "utf8")));
+
+    // The writer's model list is read after the export copied the cards and before the writer's folder is filled.
+    const listModels = fakeAgent.listModels.bind(fakeAgent);
+    fakeAgent.listModels = async () => {
+      await Promise.all(cardFiles.map((file, index) => writeFile(file, cardsAtExport[index]!.replace("Growth", "Changed growth"))));
+      await setAcceptedMemory(boardFolder, "interest-profile", "## Goal\n- [stated] Changed goal.\n");
+      return listModels();
+    };
+    let writerFiles: string[] | undefined;
+    fakeAgent.synthesizeExportReport = async (req) => {
+      writerFiles = await Promise.all(
+        [...["computed-a.html", "computed-a.json"].map((name) => path.join(CARDS_FOLDER, name)), INTEREST_PROFILE_FILE].map((name) => readFile(path.join(req.boardFolder, name), "utf8")),
+      );
+      return "## Summary\n\nSummary.\n";
+    };
+    const synthRes = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ destinationFolder: exportDest, title: "Copies for the writer", initGit: false, synthesizeReport: true }),
+    });
+    assert.equal(synthRes.status, 201);
+    assert.notDeepEqual(await Promise.all(cardFiles.map((file) => readFile(file, "utf8"))), cardsAtExport, "the card changed on the board");
+    assert.deepEqual(writerFiles, [...cardsAtExport, profileAtExport]);
+  });
+
   test("board reads, exports without synthesis, and synthesis workspaces use the authoritative accepted memory snapshot and ignore unaccepted drafts on disk", async () => {
     const boardFolder = path.join(boardsFolder, boardId);
     const acceptedFindings = "## Established\n- Accepted finding from computed-a. (cards: computed-a)\n";

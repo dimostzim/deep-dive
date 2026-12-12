@@ -209,7 +209,7 @@ test("markBoardDeleting refuses new/waiting runs and clearDeletedBoardState keep
       BoardBeingDeleted,
     );
     await assert.rejects(
-      () => runs.runExportReportSynthesis("board", boardFolder, [], "Synthesize"),
+      () => runs.runExportReportSynthesis("board", boardFolder, [], "", "Synthesize"),
       BoardBeingDeleted,
     );
 
@@ -237,7 +237,7 @@ test("markBoardDeleting refuses new/waiting runs and clearDeletedBoardState keep
   }
 });
 
-test("run instructions guide tool-name-free subagent fan-out across board updates, prompts, and web searches and replace unpinned fulfilled paper suggestions", () => {
+test("run instructions guide tool-name-free subagent fan-out across board updates, prompts, and web searches, let a board run neither remove a suggestion card nor change a user card, and put a result from a replaced source into a new card", () => {
   const forbiddenToolNames = /\b(invoke_subagent|spawn_agent|multi_agent_v2|WebSearch|WebFetch)\b/;
 
   const boardInstruction = createRunInstruction(
@@ -250,9 +250,13 @@ test("run instructions guide tool-name-free subagent fan-out across board update
   );
   assert.match(boardInstruction, /fan out parallel subagents across independent items/i);
   assert.match(boardInstruction, /same card file/i);
-  assert.match(boardInstruction, /fulfills an existing unpinned paper or online resource suggestion card/i);
-  assert.match(boardInstruction, /NEVER remove a card that the user pinned/i);
-  assert.match(boardInstruction, /unpinned paper or online resource suggestion cards replaced by real cards/i);
+  assert.doesNotMatch(boardInstruction, /remove[^.]*suggestion card/i);
+  assert.doesNotMatch(boardInstruction, /unless the user explicitly asks/i);
+  assert.match(boardInstruction, /When the user asks for a change of a user card, make a new card with the change and leave the user card as it is\./);
+  assert.match(
+    boardInstruction,
+    /Put a result made from a source that was replaced by another version into a new card under a new id, and leave the files of the earlier card made from that source as they are: a card that is not shown because a source it was made from was removed or replaced by another version stays not shown whatever is written under its id/,
+  );
   assert.doesNotMatch(boardInstruction, forbiddenToolNames);
 
   const promptInstruction = createTargetedRunInstruction(

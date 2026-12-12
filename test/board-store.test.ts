@@ -55,35 +55,48 @@ test("the user's statements are counted with the question cards the user answere
   assert.deepEqual(await readUserStatements(boardFolder, 11, lines.length), { statements: 3, answeredQuestionIds: new Set() });
 });
 
-for (const openingOrder of [["B", "A"], ["A", "B"]] as const) {
-  test(`after board folder A is renamed and board B takes A's old name, each board keeps its own private records (opening ${openingOrder.join(" then ")})`, async (t) => {
-    const root = await mkdtemp(path.join(tmpdir(), "deep-dive-board-rename-"));
-    t.after(() => rm(root, { recursive: true, force: true }));
-    const boardsFolder = path.join(root, "boards");
-    const appDataFolder = path.join(root, "data");
-    const sourceFile = path.join(root, "notes.txt");
-    await Promise.all([mkdir(boardsFolder), mkdir(appDataFolder), writeFile(sourceFile, "hello\n")]);
-    const store = new BoardStore(boardsFolder, { agentProgram: "fake", model: "m" }, appDataFolder);
-    const a = await store.createBoard({ name: "Board A", sourcePaths: [sourceFile], interestLine: "Study A" });
-    const b = await store.createBoard({ name: "Board B", sourcePaths: [sourceFile], interestLine: "Study B" });
-    const profileA = (await store.readBoard(a.id, null)).interestProfile;
-    const profileB = (await store.readBoard(b.id, null)).interestProfile;
-    assert.match(profileA, /Study A/);
-    assert.match(profileB, /Study B/);
+for (const installationOfB of ["this", "another"] as const) {
+  for (const openingOrder of [["B", "A"], ["A", "B"], ["B deleted unopened", "A"]] as const) {
+    test(`after board folder A is renamed and board B from ${installationOfB} installation takes A's old name, each board keeps its own private records (${openingOrder.join(" then ")})`, async (t) => {
+      const root = await mkdtemp(path.join(tmpdir(), "deep-dive-board-rename-"));
+      t.after(() => rm(root, { recursive: true, force: true }));
+      const boardsFolder = path.join(root, "boards");
+      const appDataFolder = path.join(root, "data");
+      const otherBoardsFolder = path.join(root, "other-boards");
+      const otherAppDataFolder = path.join(root, "other-data");
+      const sourceFile = path.join(root, "notes.txt");
+      await Promise.all([mkdir(boardsFolder), mkdir(appDataFolder), mkdir(otherBoardsFolder), mkdir(otherAppDataFolder), writeFile(sourceFile, "hello\n")]);
+      const store = new BoardStore(boardsFolder, { agentProgram: "fake", model: "m" }, appDataFolder);
+      const storeOfB =
+        installationOfB === "this" ? store : new BoardStore(otherBoardsFolder, { agentProgram: "fake", model: "m" }, otherAppDataFolder);
+      const a = await store.createBoard({ name: "Board A", sourcePaths: [sourceFile], interestLine: "Study A" });
+      const b = await storeOfB.createBoard({ name: "Board B", sourcePaths: [sourceFile], interestLine: "Study B" });
+      await store.writeMemoryFile(a.id, "interest-profile", { text: "Study A\nAlso A\n" });
+      const profileA = (await store.readBoard(a.id, null)).interestProfile;
+      const profileB = (await storeOfB.readBoard(b.id, null)).interestProfile;
+      assert.match(profileA, /Study A/);
+      assert.match(profileB, /Study B/);
 
-    await rename(path.join(boardsFolder, a.id), path.join(boardsFolder, "Board A moved"));
-    await rename(path.join(boardsFolder, b.id), path.join(boardsFolder, a.id));
-    const folderOf = { A: "Board A moved", B: a.id };
-    const profiles = new Map<string, string>();
-    for (const board of openingOrder) profiles.set(board, (await store.readBoard(folderOf[board], null)).interestProfile);
-    assert.equal(profiles.get("A"), profileA);
-    assert.equal(profiles.get("B"), profileB);
+      await rename(path.join(boardsFolder, a.id), path.join(boardsFolder, "Board A moved"));
+      await rename(path.join(storeOfB === store ? boardsFolder : otherBoardsFolder, b.id), path.join(boardsFolder, a.id));
+      const folderOf = { A: "Board A moved", B: a.id };
+      if (openingOrder[0] === "B deleted unopened") {
+        await store.deleteBoard(folderOf.B);
+        assert.equal((await store.readBoard(folderOf.A, null)).interestProfile, profileA);
+        assert.equal((await store.listMemoryVersions(folderOf.A, "interest-profile")).length, 2);
+        return;
+      }
+      const profiles = new Map<string, string>();
+      for (const board of openingOrder) profiles.set(board, (await store.readBoard(folderOf[board], null)).interestProfile);
+      assert.equal(profiles.get("A"), profileA);
+      assert.equal(profiles.get("B"), profileB);
 
-    await store.writeMemoryFile(folderOf.B, "interest-profile", { text: `${profileB}\nOnly B\n` });
-    assert.doesNotMatch((await store.readBoard(folderOf.A, null)).interestProfile, /Only B/);
-    assert.match((await store.readBoard(folderOf.B, null)).interestProfile, /Only B/);
-    assert.equal((await store.listMemoryVersions(folderOf.A, "interest-profile")).length, 1);
-  });
+      await store.writeMemoryFile(folderOf.B, "interest-profile", { text: `${profileB}\nOnly B\n` });
+      assert.doesNotMatch((await store.readBoard(folderOf.A, null)).interestProfile, /Only B/);
+      assert.match((await store.readBoard(folderOf.B, null)).interestProfile, /Only B/);
+      assert.equal((await store.listMemoryVersions(folderOf.A, "interest-profile")).length, 2);
+    });
+  }
 }
 
 test("a board folder whose folder number and board.json lead to the records of two different boards is not opened, and nothing is copied or changed", async (t) => {

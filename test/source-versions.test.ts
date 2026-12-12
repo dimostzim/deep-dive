@@ -5,10 +5,42 @@ import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promise
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
-import { BOARD_FILE, BoardStore, CARDS_FOLDER, SOURCE_DIGESTS_FILE, SOURCES_FOLDER } from "../src/server/board-store.ts";
+import { fileURLToPath } from "node:url";
+import type { AgentRun, RunRequest } from "../src/agent-programs/agent-program.ts";
+import { FakeAgentProgram } from "../src/agent-programs/fake-agent-program.ts";
+import { BOARD_FILE, BoardStore, CARDS_FOLDER, readMemoryCheckCards, SOURCE_DIGESTS_FILE, SOURCES_FOLDER } from "../src/server/board-store.ts";
 import { buildStyledSvg, CARD_STYLE, WONG_PALETTE } from "../src/server/figure-style.ts";
 import { writeLineOfOrigin } from "../src/server/line-of-origin.ts";
+import { pinUvDownload } from "../src/server/python-environment.ts";
+import { RunController } from "../src/server/run-controller.ts";
 import { writeTinyPaper } from "./tiny-paper.ts";
+
+const UV_FOLDERS = [fileURLToPath(new URL("stand-in-uv", import.meta.url))];
+
+/** A fake agent program that can do something, such as replace a source, once a run has started and before its agent program works. */
+class ReplacingAgentProgram extends FakeAgentProgram {
+  beforeRun: (() => Promise<void>) | undefined;
+
+  constructor() {
+    super([]);
+  }
+
+  override startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
+    const beforeRun = this.beforeRun;
+    this.beforeRun = undefined;
+    if (beforeRun === undefined) return super.startRun(request, reportProgress);
+    const done = beforeRun().then(() => super.startRun(request, reportProgress).done);
+    return { done, stop: async () => {} };
+  }
+}
+
+async function waitUntil(condition: () => boolean): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  while (!condition()) {
+    assert.ok(Date.now() < deadline, "the awaited condition did not hold within ten seconds");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
 
 const GROWTH_CSV = "strain,od600\nA,0.82\nB,0.61\n";
 const OTHER_GROWTH_CSV = "strain,od600\nA,0.11\nB,0.95\n";
@@ -45,7 +77,7 @@ const EXTRACTED_RECORD_WITH_FOLDER = {
 };
 
 const COMPUTED_RECORD = {
-  kind: "computed",
+  kind: "computed" as const,
   agentProgram: "fake agent program",
   model: "fake-model",
   date: "2026-12-12",
@@ -66,7 +98,7 @@ describe("the version of the sources a card was made from", () => {
     boardsFolder = path.join(root, "boards");
     appDataFolder = path.join(root, "data");
     await Promise.all([mkdir(boardsFolder), mkdir(appDataFolder), mkdir(path.join(root, "first")), mkdir(path.join(root, "second"))]);
-    store = new BoardStore(boardsFolder, { agentProgram: "fake agent program", model: "fake-model" }, appDataFolder);
+    store = new BoardStore(boardsFolder, { agentProgram: "fake agent program", model: "fake-model", effort: "none" }, appDataFolder);
   });
 
   afterEach(async () => {
@@ -104,7 +136,7 @@ describe("the version of the sources a card was made from", () => {
     assert.deepEqual(await shownCardIds(boardId), ["growth-card"], "the same table brings the card back");
   });
 
-  test("a source changed in place hides the cards made from its earlier version, also on a board whose digests are computed on first read", async () => {
+  test("a source changed in place hides the cards made from its earlier version, also on a board whose digests are computed on first read, and an edit of such a card does not show it again", async () => {
     const { boardId, boardFolder } = await createBoardWithGrowthCard("Changed table");
     // A board made by an earlier version has no digests: they are computed on its first read.
     const { stateId } = JSON.parse(await readFile(path.join(boardFolder, BOARD_FILE), "utf8")) as { stateId: string };
@@ -117,16 +149,49 @@ describe("the version of the sources a card was made from", () => {
     await writeFile(path.join(boardFolder, SOURCES_FOLDER, "growth.csv"), GROWTH_CSV);
     assert.deepEqual(await shownCardIds(boardId), ["growth-card"]);
 
-    // A card made again from the changed table is shown.
+    // A new date, the question the card answers or a new card file is no new analysis of the changed table.
     await writeFile(path.join(boardFolder, SOURCES_FOLDER, "growth.csv"), OTHER_GROWTH_CSV);
-    await writeFile(path.join(boardFolder, CARDS_FOLDER, "growth-card.json"), JSON.stringify({ ...COMPUTED_RECORD, date: "2026-12-13" }));
-    assert.deepEqual(await shownCardIds(boardId), ["growth-card"]);
+    for (const record of [{ ...COMPUTED_RECORD, date: "2026-12-13" }, { ...COMPUTED_RECORD, date: "2026-12-13", answers: "Which strain grows fastest?" }]) {
+      await writeFile(path.join(boardFolder, CARDS_FOLDER, "growth-card.json"), JSON.stringify(record));
+      // Also in the read that first sees the edited card, it was made from a changed source, so its finding may leave the findings note.
+      assert.deepEqual([...(await readMemoryCheckCards(boardFolder, appDataFolder)).sourceChangedCardIds], ["growth-card"]);
+      assert.deepEqual(await shownCardIds(boardId), [], `the card record ${JSON.stringify(record)} does not make the card from the changed table`);
+      assert.deepEqual([...(await readMemoryCheckCards(boardFolder, appDataFolder)).sourceChangedCardIds], ["growth-card"]);
+    }
+    await writeFile(path.join(boardFolder, CARDS_FOLDER, "growth-card.html"), computedCardHtml("Growth by strain, relabelled"));
+    assert.deepEqual(await shownCardIds(boardId), [], "a new card file does not make the card from the changed table");
 
-    // So is a card made again with the same card record, such as on the same day with the same code, and a new card file.
+    // The edited card was still made from the earlier table.
     await writeFile(path.join(boardFolder, SOURCES_FOLDER, "growth.csv"), GROWTH_CSV);
-    assert.deepEqual(await shownCardIds(boardId), []);
-    await writeFile(path.join(boardFolder, CARDS_FOLDER, "growth-card.html"), computedCardHtml("Growth by strain, first table"));
     assert.deepEqual(await shownCardIds(boardId), ["growth-card"]);
+  });
+
+  test("a remake of a card hidden by a changed source shows it again, and a card that a run made while its source was replaced is tied to the version the run started with", async (t) => {
+    const agentProgram = new ReplacingAgentProgram();
+    const runs = new RunController(store, [agentProgram], 5, { uvFolders: UV_FOLDERS, dataFolder: appDataFolder, uvDownload: pinUvDownload() });
+    t.after(() => runs.stopRuns());
+    const { boardId, boardFolder } = await createBoardWithGrowthCard("Remade card");
+    const isIdle = () => !runs.hasAnyActiveRun(boardId);
+    await store.recordCardAction(boardId, "growth-card", "pin");
+    assert.deepEqual(await shownCardIds(boardId), ["growth-card"]);
+    await writeFile(path.join(boardFolder, SOURCES_FOLDER, "growth.csv"), OTHER_GROWTH_CSV);
+    assert.deepEqual((await store.readBoard(boardId, null)).hiddenPinnedCards?.map((card) => card.id), ["growth-card"]);
+
+    agentProgram.remakeCards["growth-card"] = [{ id: "growth-card", html: computedCardHtml("Growth by strain, second table"), record: COMPUTED_RECORD }];
+    const remake = await store.recordRemakeCard(boardId, "growth-card", "Use the new table", false);
+    await runs.startTargetedRun(boardId, boardFolder, { kind: "remake-card", targetCardId: "growth-card", label: "Growth by strain", feedback: "Use the new table", logLineNumber: remake.lineNumber });
+    await waitUntil(isIdle);
+    assert.deepEqual(await shownCardIds(boardId), ["growth-card"], "the remade card was made from the second table");
+
+    // The table is replaced after the prompt run started, before its card is written.
+    agentProgram.promptCards = [{ id: "growth-again", html: computedCardHtml("Growth again"), record: COMPUTED_RECORD }];
+    agentProgram.beforeRun = () => writeFile(path.join(boardFolder, SOURCES_FOLDER, "growth.csv"), GROWTH_CSV);
+    const prompt = await store.recordPrompt(boardId, "plot growth again", undefined);
+    await runs.startTargetedRun(boardId, boardFolder, { kind: "prompt", label: "plot growth again", promptText: "plot growth again", logLineNumber: prompt.lineNumber });
+    await waitUntil(isIdle);
+    assert.deepEqual(await shownCardIds(boardId), [], "both cards were made from the second table");
+    await writeFile(path.join(boardFolder, SOURCES_FOLDER, "growth.csv"), OTHER_GROWTH_CSV);
+    assert.deepEqual((await shownCardIds(boardId)).sort(), ["growth-again", "growth-card"]);
   });
 
   test("a source or a card named like a property of every object keeps its own version", async () => {

@@ -740,12 +740,13 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
                 appDataFolder: options.uvSetup.dataFolder,
                 request: exportRequest,
                 signal: combinedSignal,
-                synthesizeNarrative: (instruction, pinnedCardIds) => {
+                synthesizeNarrative: (instruction, pinnedCards, interestProfile) => {
                   reportProgress("Synthesizing narrative report…");
                   return runs.runExportReportSynthesis(
                     boardId,
                     boardFolder,
-                    pinnedCardIds,
+                    pinnedCards,
+                    interestProfile,
                     instruction,
                     combinedSignal,
                     reportProgress,
@@ -780,8 +781,8 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
               appDataFolder: options.uvSetup.dataFolder,
               request: exportRequest,
               signal,
-              synthesizeNarrative: (instruction, pinnedCardIds) =>
-                runs.runExportReportSynthesis(boardId, boardFolder, pinnedCardIds, instruction, signal),
+              synthesizeNarrative: (instruction, pinnedCards, interestProfile) =>
+                runs.runExportReportSynthesis(boardId, boardFolder, pinnedCards, interestProfile, instruction, signal),
             });
           } catch (error) {
             if (error instanceof ExportAbortedError) {

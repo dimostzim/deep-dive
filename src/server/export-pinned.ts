@@ -39,7 +39,7 @@ import { createFigureStylePythonModule, FIGURE_STYLE_MODULE, namesFigureStyleMod
 import { findSpecRunFolderOfScript, isCompiledPythonFile, readSpecRunOutputs, SPEC_RUN_RESULTS_FOLDER } from "./job-store.ts";
 import { writeLineOfOrigin } from "./line-of-origin.ts";
 import { PYTHON_VERSION } from "./python-environment.ts";
-import { ExportSynthesisSecurityError, type ExportSynthesisResult } from "./run-controller.ts";
+import { ExportSynthesisSecurityError, type ExportSynthesisCard, type ExportSynthesisResult } from "./run-controller.ts";
 import {
   createExportReportInstruction,
   EXPORT_DISCUSSION_PART,
@@ -284,7 +284,8 @@ export interface ExportPinnedOptions {
   boardReport: BoardReport;
   appDataFolder: string;
   request: ExportPinnedRequest;
-  synthesizeNarrative?: (instruction: string, pinnedCardIds: readonly string[]) => Promise<ExportSynthesisResult>;
+  /** Asks for the narrative report, giving the writer the copies of the cards and the interest profile that the export holds. */
+  synthesizeNarrative?: (instruction: string, pinnedCards: readonly ExportSynthesisCard[], interestProfile: string) => Promise<ExportSynthesisResult>;
   signal?: AbortSignal;
   /** Optional PATH/env override (used in tests to verify git hook isolation and missing-git fallback). */
   gitEnv?: NodeJS.ProcessEnv;
@@ -489,7 +490,8 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
         try {
           const result = await synthesizeNarrative(
             instruction,
-            preparedCards.map((card) => card.view.id),
+            preparedCards.map(({ view }) => ({ id: view.id, html: frozenCards.get(view.id)!.html, recordText: frozenCards.get(view.id)!.recordText })),
+            interestProfile,
           );
           if (result.ok) {
             const sanitized = sanitizeSynthesizedNarrative(toWellFormedString(result.markdown));
@@ -1079,6 +1081,7 @@ function allocateUniqueFigureFileName(desiredStem: string, ext: string, usedLowe
 /** A pinned card as copied out of the board for an export. */
 interface FrozenPinnedCard {
   html: string;
+  recordText: string;
   record: Record<string, unknown>;
   /** The file names in the export's sources folder of the sources the card names. */
   sources: string[];
@@ -1108,7 +1111,7 @@ async function freezePinnedCards(
   const cardsDir = path.join(frozenDir, CARDS_FOLDER);
   await mkdir(path.join(frozenDir, SOURCES_FOLDER));
   await mkdir(cardsDir);
-  const frozenCards = new Map<string, FrozenPinnedCard & { recordText: string }>();
+  const frozenCards = new Map<string, FrozenPinnedCard>();
   const sourceDigests = new Map<string, string>();
   const specScriptTexts = new Map<string, string | undefined>();
   for (const view of views) {

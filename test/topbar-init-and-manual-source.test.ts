@@ -170,6 +170,9 @@ describe("POST /sources header, persisted suggestion sources, and confined DELET
     await writeFile(file1, validPdf);
     const unicodeFile = path.join(root, "αβγ-study.pdf");
     await writeFile(unicodeFile, validPdf);
+    // Pinned, so that the app keeps the suggestion card once cards made from the papers added from it are shown.
+    const pinResp = await apiFetch(`${server!.url}api/boards/${enc}/cards/paper-b/actions`, { method: "POST", body: JSON.stringify({ action: "pin" }) });
+    assert.equal(pinResp.status, 200);
 
     // 1. Add with suggestionCardId -> header returns exact saved names, BoardReport exposes addedSources on paper-b.
     const firstResp = await apiFetch(`${server!.url}api/boards/${enc}/sources`, {

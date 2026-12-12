@@ -27,7 +27,6 @@ import {
   countFindingsLines,
   countInterestProfileLines,
   clearRejectedRewrite,
-  copyConfinedFileToPath,
   createRunLog,
   ensureConfinedFolder,
   createMemoryCandidateFolder,
@@ -52,6 +51,7 @@ import {
   readConfinedTextFile,
   readShownCardRecords,
   readShownCardViews,
+  readSourceVersionsAtRunStart,
   readStatedLineProposalRecords,
   readTargetedOutcomes,
   readUnreadSources,
@@ -72,7 +72,9 @@ import {
   type PinnedAndThumbsUpCardIds,
   type RejectedRewrite,
   type RemakeOriginal,
+  type SourceVersionsAtRunStart,
   type TargetedCardOrderUpdate,
+  tieRunCardsToSources,
   watchRunFiles,
   WORK_FOLDER,
   writeCardsBeforeRun,
@@ -184,6 +186,13 @@ export type ExportSynthesisResult =
   | { ok: true; markdown: string }
   | { ok: false; reason: string };
 
+/** A pinned card as an export copied it out of the board: what the writer of the export's report is given. */
+export interface ExportSynthesisCard {
+  id: string;
+  html: string;
+  recordText: string;
+}
+
 interface BoardRun {
   report: RunReport;
   /** Set by a stop, so that a run stopped before its agent program started never starts it. */
@@ -229,6 +238,8 @@ interface BoardRun {
   specRunsWithoutCards: SpecRunWithoutCards[];
   /** The version of each card shown when the run was prepared, by card id; undefined until then. */
   shownCardVersionsAtStart?: ReadonlyMap<string, string>;
+  /** The sources and the cards when the run was prepared; undefined until then. */
+  sourceVersionsAtStart?: SourceVersionsAtRunStart;
   /** The candidates that earlier runs made and that this run chooses among, with the cards it makes; taken when the run is prepared. */
   waitingCandidateIds: string[];
   /** The start of the ids of the specs this run writes; undefined until its run log is made. */
@@ -729,6 +740,7 @@ export class RunController {
         ? await readShownCardViews(boardFolder, this.store.appDataFolder)
         : await writeCardsBeforeRun(boardFolder, this.store.appDataFolder);
       boardRun.shownCardVersionsAtStart = new Map(shownCards.map((card) => [card.id, card.version]));
+      boardRun.sourceVersionsAtStart = await readSourceVersionsAtRunStart(boardFolder, this.store.appDataFolder);
       await removeProminentCardsChoice(boardFolder, this.store.appDataFolder);
       boardRun.waitingCandidateIds = await this.store.readWaitingCandidates(boardFolder);
       isPrepared = true;
@@ -771,6 +783,14 @@ export class RunController {
           for (const targetedUpdate of replayUpdates) {
             await this.store.updateCardOrderForTargetedRun(boardFolder, targetedUpdate);
           }
+        }
+        if (isPrepared && !this.deletingBoards.has(boardId)) {
+          // The run made the cards new since it was prepared, other than the cards of targeted runs.
+          const atStart = boardRun.sourceVersionsAtStart!;
+          const targetedOutputCardIds = new Set(replayUpdates.flatMap((update) => update.outputCardIds));
+          await tieRunCardsToSources(boardFolder, this.store.appDataFolder, atStart, (cardId) => !atStart.cardVersions.has(cardId) && !targetedOutputCardIds.has(cardId));
+          // The cards made from a source added from a suggestion card are written by the board run, or before it by the source's ingest.
+          await this.store.retireFulfilledSuggestionCards(boardFolder);
         }
         const rejectedRewrites: Partial<Record<MemoryFileKind, RejectedRewrite>> = {};
         // The choice is read just before the agent program starts; without it, a change of the files is not this run's.
@@ -1173,11 +1193,13 @@ export class RunController {
     if (spec.kind === "spec") this.askBeforeOvertime(boardId, entry, spec.overtimeAfterMs);
 
     let beforeSnapshot: TargetedCardsSnapshot = { cardIds: new Set(), targetStamp: undefined };
+    let sourceVersionsAtStart: SourceVersionsAtRunStart | undefined;
     let remakeOriginal: RemakeOriginal | undefined;
     const prepared = (async () => {
       await this.store.syncMirrorsBeforeRun(boardFolder, { skipCardOrderMirror: this.isRunning(boardId) });
       await this.jobs.refreshAnalysesIndex(boardFolder);
       beforeSnapshot = await snapshotCardsBeforeTargetedRun(boardFolder, spec.targetCardId);
+      sourceVersionsAtStart = await readSourceVersionsAtRunStart(boardFolder, this.store.appDataFolder);
       if (spec.kind === "web-search" || spec.kind === "prompt") await removeNothingQualifiedMessage(boardFolder, this.store.appDataFolder);
       if (spec.kind === "remake-card") remakeOriginal = await this.store.readRemakeOriginal(boardFolder, spec.targetCardId);
       await this.restoreUnacceptedMemoryChanges(boardId, boardFolder);
@@ -1317,6 +1339,7 @@ export class RunController {
             beforeSnapshot,
             spec.kind === "source-ingest" ? sourceIngestCardIdPrefix(runId) : spec.kind === "spec" ? specRunCardIdPrefix(runId) : undefined,
           );
+          await tieRunCardsToSources(boardFolder, this.store.appDataFolder, sourceVersionsAtStart!, (cardId) => claimedOutputCardIds.includes(cardId));
           // A source ingest and a run of a spec count only the cards that are shown, which decide whether a synthesis run follows.
           const rawOutputCardIds =
             spec.kind === "source-ingest" || spec.kind === "spec"
@@ -2104,7 +2127,8 @@ export class RunController {
   async runExportReportSynthesis(
     boardId: string,
     boardFolder: string,
-    pinnedCardIds: readonly string[],
+    pinnedCards: readonly ExportSynthesisCard[],
+    interestProfile: string,
     instruction: string,
     signal?: AbortSignal,
     reportProgress?: (message: string) => void,
@@ -2165,7 +2189,7 @@ export class RunController {
       const synthesisParent = path.join(this.uvSetup.dataFolder, "export-synthesis");
       await mkdir(synthesisParent, { recursive: true, mode: 0o700 });
       const realSynthesisParent = await realpath(synthesisParent);
-      ephemeralFolder = await createEphemeralSynthesisWorkspace(boardFolder, realSynthesisParent, pinnedCardIds, this.store.appDataFolder);
+      ephemeralFolder = await createEphemeralSynthesisWorkspace(realSynthesisParent, pinnedCards, interestProfile);
       const runLogFile = await createExportSynthesisLog(ephemeralFolder);
       if (isStopped || this.isClosing) return { ok: false, reason: "Export narrative synthesis was cancelled." };
 
@@ -2959,11 +2983,11 @@ function makeSentence(start: string, reason: string): string {
   return /[.!?]$/.test(oneLineReason) ? `${start}: ${oneLineReason}` : `${start}: ${oneLineReason}.`;
 }
 
+/** Makes the writer's folder with the copies of the cards and of the accepted interest profile that the export holds. */
 async function createEphemeralSynthesisWorkspace(
-  boardFolder: string,
   workFolder: string,
-  pinnedCardIds: readonly string[],
-  appDataFolder?: string,
+  pinnedCards: readonly ExportSynthesisCard[],
+  interestProfile: string,
 ): Promise<string> {
   let ephemeralFolder: string | undefined;
   for (let attempt = 0; ; attempt++) {
@@ -2988,52 +3012,22 @@ async function createEphemeralSynthesisWorkspace(
       mkdir(path.join(ephemeralFolder, WORK_FOLDER), 0o700),
       mkdir(path.join(ephemeralFolder, RUN_LOGS_FOLDER), 0o700),
     ]);
-    for (const cardId of pinnedCardIds) {
-      if (!isValidCardId(cardId)) {
-        throw new ExportSynthesisSecurityError(`Invalid pinned card id "${cardId}".`);
+    for (const card of pinnedCards) {
+      if (!isValidCardId(card.id)) {
+        throw new ExportSynthesisSecurityError(`Invalid pinned card id "${card.id}".`);
       }
-      await copyConfinedFileForSynthesis(
-        boardFolder,
-        `${CARDS_FOLDER}/${cardId}.html`,
-        [CARDS_FOLDER],
-        path.join(ephemeralFolder, CARDS_FOLDER, `${cardId}.html`),
-      );
-      await copyConfinedFileForSynthesis(
-        boardFolder,
-        `${CARDS_FOLDER}/${cardId}.json`,
-        [CARDS_FOLDER],
-        path.join(ephemeralFolder, CARDS_FOLDER, `${cardId}.json`),
-      );
+      await writeConfinedFile(ephemeralFolder, [CARDS_FOLDER], `${card.id}.html`, card.html, 0o600);
+      await writeConfinedFile(ephemeralFolder, [CARDS_FOLDER], `${card.id}.json`, card.recordText, 0o600);
     }
     // The findings note stays out: the instruction carries only the findings whose cards the user pinned.
-    // Copy the authoritative accepted interest profile (never the editable board draft) into the synthesis workspace.
-    const acceptedProfile = await readAcceptedMemoryFile(boardFolder, "interest-profile", appDataFolder);
-    if (acceptedProfile !== "") {
-      await writeConfinedFile(ephemeralFolder, [], INTEREST_PROFILE_FILE, acceptedProfile, 0o600);
+    if (interestProfile !== "") {
+      await writeConfinedFile(ephemeralFolder, [], INTEREST_PROFILE_FILE, interestProfile, 0o600);
     }
     return ephemeralFolder;
   } catch (error) {
     await removeEphemeralSynthesisWorkspace(ephemeralFolder).catch(() => {});
     throw error;
   }
-}
-
-async function copyConfinedFileForSynthesis(
-  boardFolder: string,
-  relativePath: string,
-  expectedPrefixSegments: readonly string[],
-  destinationPath: string,
-): Promise<void> {
-  const segments = splitConfinedRelativePath(relativePath, expectedPrefixSegments);
-  if (segments === undefined) {
-    throw new ExportSynthesisSecurityError(`Refused to copy "${relativePath}" into synthesis workspace: missing or symlinked.`);
-  }
-  const status = await copyConfinedFileToPath(boardFolder, segments, destinationPath, 32 * 1024 * 1024, 0o600);
-  if (status === "ok") return;
-  if (status === "missing" || status === "confinement") {
-    throw new ExportSynthesisSecurityError(`Refused to copy "${relativePath}" into synthesis workspace: missing or symlinked.`);
-  }
-  throw new ExportSynthesisSecurityError(`Refused to copy "${relativePath}" into synthesis workspace: not a bounded regular file.`);
 }
 
 async function removeEphemeralSynthesisWorkspace(ephemeralFolder: string): Promise<void> {

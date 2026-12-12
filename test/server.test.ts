@@ -3035,6 +3035,25 @@ describe("server with the fake agent program", () => {
       assert.deepEqual((await readdir(app.sourcesFolder(board.id))).sort(), ["growth.csv", "lag-phase 2.pdf", "lag-phase.pdf", "paper.pdf"]);
     });
 
+    for (const isPinned of [false, true]) {
+      test(`a${isPinned ? " pinned" : "n unpinned"} paper suggestion card ${isPinned ? "stays" : "leaves the board"} once a card made from the paper added from it is shown`, async () => {
+        routeHandler = (request, response) => {
+          response.writeHead(request.url === "/papers/lag-phase.pdf" ? 200 : 404, { "Content-Type": "application/pdf" });
+          response.end(request.url === "/papers/lag-phase.pdf" ? validPdf : undefined);
+        };
+        const board = await createFixedCardsBoard(isPinned ? "Pinned suggestion" : "Fulfilled suggestion");
+        await setSuggestionLink(board.id, `${remoteOrigin}/papers/lag-phase.pdf`);
+        if (isPinned) await app.actOnCard(board.id, "lag-phase-paper", "pin");
+        const growthCurves = FIXED_CARDS.find((card) => card.id === "growth-curves")!;
+        app.agentProgram.cards = [...app.agentProgram.cards, { ...growthCurves, id: "lag-phase-figure", record: { ...growthCurves.record!, source: "lag-phase.pdf" } as CardRecord }];
+
+        assert.equal((await app.addSuggestedPaper(board.id, "lag-phase-paper")).status, 201);
+        const updated = await app.waitForRunEnd(board.id);
+        assert.ok(updated.cards.some((card) => card.id === "lag-phase-figure"));
+        assert.equal(updated.cards.some((card) => card.id === "lag-phase-paper"), isPinned);
+      });
+    }
+
     test("a download that ends after Stop all keeps the paper and starts no run, and Add as source after Stop all starts one", async () => {
       let markRequested!: () => void;
       const requested = new Promise<void>((resolve) => (markRequested = resolve));
@@ -4976,12 +4995,12 @@ describe("parallel targeted runs, atomic card-order updates, and process stop en
     assert.equal(remade.hiddenPinnedCards, undefined);
   });
 
-  test("a pinned card whose source was replaced is shown again once a board run makes it from the new version", async () => {
-    const board = await pinCardOfReplacedSource("Made again by a board run");
+  test("a pinned card whose source was replaced stays hidden when a board run writes it again under its id, which may be only an edit of its card file or card record", async () => {
+    const board = await pinCardOfReplacedSource("Written again by a board run");
     app.agentProgram.cards = [...CARDS, makeGrowthCard("growth-card", "Growth by strain, new table")];
     const updated = await app.updateBoard(board.id);
-    assert.equal(updated.cards.find((card) => card.id === "growth-card")?.pinned, true);
-    assert.equal(updated.hiddenPinnedCards, undefined);
+    assert.ok(!updated.cards.some((card) => card.id === "growth-card"));
+    assert.deepEqual(updated.hiddenPinnedCards?.map((card) => card.id), ["growth-card"]);
   });
 
   test("concurrent targeted remake runs execute in parallel without clobbering card-order.json or interest-profile.md", async () => {
