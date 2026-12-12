@@ -205,6 +205,8 @@ export const answerQuestion = (boardId: string, cardId: string, request: AnswerQ
   requestJson<BoardReport>(`${cardPath(boardId, cardId)}/answer`, { method: "POST", body: JSON.stringify(request) });
 export const acceptRecommendedStartUpAnswers = (boardId: string) =>
   requestJson<BoardReport>(`${boardPath(boardId)}/start-up-questions/accept-recommended`, { method: "POST" });
+export const declineStartUpQuestion = (boardId: string, cardId: string) =>
+  requestJson<BoardReport>(`${boardPath(boardId)}/start-up-questions/${encodeURIComponent(cardId)}/decline`, { method: "POST" });
 export const startFirstAnalysis = (boardId: string) =>
   requestJson<BoardReport>(`${boardPath(boardId)}/start-up-questions/start-first-analysis`, { method: "POST" });
 export const remakeCard = (boardId: string, cardId: string, request: RemakeCardRequest) =>

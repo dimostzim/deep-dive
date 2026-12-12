@@ -145,8 +145,13 @@ export interface StartUpQuestionReport {
   about: string;
   /** The user's latest answer, once the user answered. */
   answer?: string;
-  /** With an answer: whether the first analysis run is given it, or it applies from the next run, since it came after that run started. */
-  answerUse?: "first-analysis" | "next-run";
+  /** Set when the user's latest choice was to decline the question, which settles it without an answer. */
+  isDeclined?: true;
+  /**
+   * With an answer or a decline: saved for the first analysis run, which has not taken it yet; given to that run; or
+   * applied from the next run, since it came after that run started.
+   */
+  answerUse?: "saved" | "first-analysis" | "next-run";
 }
 
 export interface CardView {

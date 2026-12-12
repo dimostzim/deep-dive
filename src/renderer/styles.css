@@ -1232,6 +1232,25 @@ button svg {
   color: var(--muted);
 }
 
+.start-up-question-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+}
+
+.start-up-question-answered.declined {
+  color: var(--text-secondary);
+}
+
+.start-up-question-decline {
+  height: 26px;
+  margin-left: auto;
+  padding: 0 10px;
+  font-size: var(--text-small);
+}
+
 .start-up-question-use.next-run {
   color: var(--warning-text);
 }

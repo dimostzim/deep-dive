@@ -532,6 +532,11 @@ export function cardRecordPath(boardFolder: string, cardId: string): string {
   return path.join(boardFolder, CARDS_FOLDER, cardId + CARD_RECORD_EXTENSION);
 }
 
+/** Reads the text of a card's card record; undefined when it has none that can be read. */
+export async function readCardRecordText(boardFolder: string, cardId: string): Promise<string | undefined> {
+  return readConfinedTextFile(boardFolder, [CARDS_FOLDER, cardId + CARD_RECORD_EXTENSION], MAX_CARD_RECORD_BYTES);
+}
+
 /** Returns the cards shown now, in the order they are shown. */
 export async function readShownCardViews(boardFolder: string, appDataFolder?: string): Promise<CardView[]> {
   return (await readShownCards(boardFolder, new Set(), appDataFolder)).cards;
@@ -2335,9 +2340,9 @@ export class BoardStore {
   }
 
   /**
-   * Accepts the recommended answer for every start-up question that is still unanswered, under the same serialized
-   * queue as `recordAnswer` so an explicit answer submitted before or concurrently can never be overwritten.
-   * Returns the last appended 1-based interaction-log line number, or undefined when every question was already answered.
+   * Accepts the recommended answer for every start-up question that is still unanswered and not declined, under the same
+   * serialized queue as `recordAnswer` so an explicit answer submitted before or concurrently can never be overwritten.
+   * Returns the last appended 1-based interaction-log line number, or undefined when every question was already settled.
    */
   async recordRecommendedStartUpAnswers(boardId: string, questions: readonly StartUpQuestion[]): Promise<number | undefined> {
     await this.boardFolder(boardId);
@@ -2345,7 +2350,7 @@ export class BoardStore {
     await this.recordInOrder(async () => {
       const boardFolder = await this.boardFolder(boardId);
       const { context, removedCardIds, shownCards } = await checkBoardCards(boardFolder, this.appDataFolder);
-      const { latestAnswers } = await scanInteractionLogFile(await resolveInteractionLogPath(boardFolder, this.appDataFolder), boardFolder);
+      const settled = await this.readStartUpAnswers(boardFolder);
       const candidates: { cardId: string; question: string; recommendedAnswer: string; isOpenCard: boolean }[] = [];
       if (questions.length > 0) {
         for (let index = 0; index < questions.length; index++) {
@@ -2371,9 +2376,9 @@ export class BoardStore {
         }
       }
       // An answer already in the log takes its open card off the board too, as after a batch that failed part way.
-      const newlyRemoved = candidates.filter((candidate) => candidate.isOpenCard && latestAnswers.has(candidate.cardId)).map((candidate) => candidate.cardId);
+      const newlyRemoved = candidates.filter((candidate) => candidate.isOpenCard && settled.has(candidate.cardId)).map((candidate) => candidate.cardId);
       for (const candidate of candidates) {
-        if (latestAnswers.has(candidate.cardId)) continue;
+        if (settled.has(candidate.cardId)) continue;
         const trimmedAnswer = candidate.recommendedAnswer.trim();
         if (trimmedAnswer === "") continue;
         const interaction: AnswerQuestionInteraction = {
@@ -2394,40 +2399,58 @@ export class BoardStore {
   }
 
   /**
+   * Records that the user declined the start-up question `cardId`, which the window shows while its card is not yet
+   * written, as a thumbs down on it in the log of interactions; its card, once written or if it already was, goes into the
+   * list of removed cards.
+   */
+  async recordStartUpQuestionDecline(boardId: string, cardId: string): Promise<void> {
+    await this.boardFolder(boardId);
+    await this.recordInOrder(async () => {
+      const boardFolder = await this.boardFolder(boardId);
+      const interaction: CardInteraction = { time: new Date().toISOString(), action: "thumbs-down", cardId };
+      await appendInteractionAndState(boardFolder, interaction, this.appDataFolder);
+      if ((await readShownCard(boardFolder, cardId, this.appDataFolder))?.record.kind === "question") {
+        await writeRemovedCards(boardFolder, [...(await readRemovedCards(boardFolder, this.appDataFolder)), cardId], this.appDataFolder);
+      }
+    });
+  }
+
+  /**
    * Writes the start-up questions as question cards (see `makeStartUpQuestionCards`), after the actions sent before it;
-   * an answered one goes into the list of removed cards before its card is written. Returns the ids of the unanswered ones.
+   * an answered or declined one goes into the list of removed cards before its card is written. Returns the ids of the others.
    */
   async writeStartUpQuestionCards(boardFolder: string, questions: readonly StartUpQuestion[], choice: AgentProgramChoice): Promise<string[]> {
     let unansweredCardIds: string[] = [];
     await this.recordInOrder(async () => {
       if (!(await isExistingBoardFolder(boardFolder))) return;
-      const checked = await checkBoardCards(boardFolder, this.appDataFolder);
-      const removedCardIds = checked.removedCardIds;
-      const shownCards = [...checked.shownCards].map(([id, card]) => ({ id, record: card.record }));
-      const { latestAnswers } = await scanInteractionLogFile(await resolveInteractionLogPath(boardFolder, this.appDataFolder), boardFolder);
-      const cards = makeStartUpQuestionCards(questions, shownCards, new Set(latestAnswers.keys()), choice, new Date());
-      const answeredCardIds = cards.filter((card) => card.isAnswered).map((card) => card.id);
-      if (answeredCardIds.length > 0) await writeRemovedCards(boardFolder, [...new Set([...removedCardIds, ...answeredCardIds])], this.appDataFolder);
+      const removedCardIds = await readRemovedCards(boardFolder, this.appDataFolder);
+      const cards = makeStartUpQuestionCards(questions, new Set((await this.readStartUpAnswers(boardFolder)).keys()), choice, new Date());
+      const settledCardIds = cards.filter((card) => card.isSettled).map((card) => card.id);
+      if (settledCardIds.length > 0) await writeRemovedCards(boardFolder, [...new Set([...removedCardIds, ...settledCardIds])], this.appDataFolder);
       for (const card of cards) {
         await writeConfinedFile(boardFolder, [CARDS_FOLDER], card.id + CARD_FILE_EXTENSION, card.html);
         await writeConfinedFile(boardFolder, [CARDS_FOLDER], card.id + CARD_RECORD_EXTENSION, JSON.stringify(card.record, null, 2) + "\n");
       }
-      unansweredCardIds = cards.filter((card) => !card.isAnswered).map((card) => card.id);
+      unansweredCardIds = cards.filter((card) => !card.isSettled).map((card) => card.id);
     });
     return unansweredCardIds;
   }
 
   /**
-   * The user's latest answer to each start-up question, with the number of the line of the log of interactions that
-   * holds it, by card id: in the first `upToLine` lines of the log, or in the whole log when `upToLine` is undefined.
+   * The user's latest answer to or decline of each start-up question, with the number of the line of the log of
+   * interactions that holds it, by card id: in the first `upToLine` lines of the log, or in the whole log when `upToLine`
+   * is undefined.
    */
   async readStartUpAnswers(boardFolder: string, upToLine?: number): Promise<Map<string, StartUpAnswer>> {
     const answers = new Map<string, StartUpAnswer>();
     await streamInteractionLogSlice(boardFolder, 0, upToLine, this.appDataFolder, (rawLine, lineIndex) => {
       const interaction = parseJson(rawLine);
-      if (!isJsonObject(interaction) || interaction.action !== "answer-question" || typeof interaction.answer !== "string") return;
-      if (typeof interaction.cardId !== "string" || !interaction.cardId.startsWith(START_UP_QUESTION_CARD_ID_PREFIX)) return;
-      answers.set(interaction.cardId, { answer: interaction.answer, lineNumber: lineIndex + 1 });
+      if (!isJsonObject(interaction) || typeof interaction.cardId !== "string" || !interaction.cardId.startsWith(START_UP_QUESTION_CARD_ID_PREFIX)) return;
+      if (interaction.action === "answer-question" && typeof interaction.answer === "string") {
+        answers.set(interaction.cardId, { answer: interaction.answer, lineNumber: lineIndex + 1 });
+      } else if (interaction.action === "thumbs-down") {
+        answers.set(interaction.cardId, { isDeclined: true, lineNumber: lineIndex + 1 });
+      }
     });
     return answers;
   }

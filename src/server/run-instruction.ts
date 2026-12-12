@@ -613,7 +613,7 @@ function describeTargetedTask(options: TargetedRunInstructionOptions): string {
       `- Prefix every new card id with "${runPrefix}" (for example "${runPrefix}summary") so parallel prompt runs never overwrite each other's card files.`,
       `- Of the extracted, computed and insight cards you make, choose which are prominent: at most ${MAX_PROMINENT_CARDS}, or, when the prompt explicitly asks for several things, one per part. Write ${TARGETED_RUNS_WORK_FOLDER}/${options.runId}/${PROMINENT_CARDS_FILE} as {"prominent": ["<card id>", ...]}, most important first, adding "promptParts": ["<part>", ...] only when the prompt asks for several things, each part copied word for word from the prompt. The app shows the other cards under More results, below the board, where the user can move them onto the board.`,
       `- Never duplicate a card already on the board or recreate a removed card unless the prompt explicitly asks to bring it back (in which case write its id into ${CARDS_TO_BRING_BACK_FILE} and include it in ${options.outputManifestPath}).`,
-      `- Write each new card's .html completely first and its .json card record after it, then write the JSON array of created (or brought-back) card ids to ${options.outputManifestPath} (write to ${options.outputManifestPath}.tmp and rename it into place).`,
+      `- Write each new card's .html completely first and its .json card record after it, then write the JSON array of created (or brought-back) card ids to ${options.outputManifestPath} (write to ${options.outputManifestPath}.tmp and rename it into place; write \`[]\` when you made and brought back none).`,
     ].join("\n");
   }
   if (options.kind === "source-ingest") {
@@ -669,6 +669,7 @@ function describeTargetedTask(options: TargetedRunInstructionOptions): string {
  * interactions and which sources are new, and a long log is read from its new lines.
  * `sourceChangedCardIds` are the cards that the findings note names and that are not shown because a source they
  * were made from was removed or replaced by another version.
+ * `startUpQuestions` is given to the first analysis run of a new board alone, with its start-up questions, also when there are none.
  */
 export function createRunInstruction(
   agentProgram: string,
@@ -686,7 +687,7 @@ export function createRunInstruction(
   rejectedRewrites: Partial<Record<MemoryFileKind, string>> = {},
   findingsRebuild?: FindingsRebuild,
   memoryCandidatePaths?: Partial<Record<MemoryFileKind, string>>,
-  startUpQuestions: readonly AnsweredStartUpQuestion[] = [],
+  startUpQuestions: readonly AnsweredStartUpQuestion[] | undefined = undefined,
   specRunsWithoutCards: readonly SpecRunWithoutCards[] = [],
   refusedInteractionLines: readonly number[] = [],
   statedLineProposals: StatedLineProposalRecords = { open: [], kept: [] },
@@ -698,12 +699,12 @@ export function createRunInstruction(
       ? ""
       : `\nParallel targeted tasks are currently handling these cards — leave their files untouched and do NOT remake or replace them during this run: ${activeTargetedCardIds.map((id) => JSON.stringify(id)).join(", ")}.`;
   const synthesisNote =
-    startUpQuestions.length > 0
+    startUpQuestions !== undefined
       ? `\nThis run is the first analysis run of this new board, after the source ingests: they made the cards that need no choice. Make the first analyses of the sources (computed cards), connect findings across the board's sources and cards with insight cards, and write an updated ${INTEREST_PROFILE_FILE} and ${FINDINGS_FILE} and a clean complete ${CARD_ORDER_FILE}.`
       : synthesisOnly
     ? `\nThis run is a lightweight cross-source synthesis pass following parallel per-source ingestion or a run of a spec. Do NOT re-extract individual figures/tables or re-run individual single-source plots for sources that were already ingested, and do not run the analysis of a spec again; focus on connecting findings across the board's sources and existing cards with cross-source Insight cards, cross-source Suggestion cards if genuinely warranted, an updated ${INTEREST_PROFILE_FILE} and ${FINDINGS_FILE}, and a clean complete ${CARD_ORDER_FILE}.`
     : "";
-  const startUpQuestionsNote = describeStartUpQuestions(startUpQuestions);
+  const startUpQuestionsNote = describeStartUpQuestions(startUpQuestions ?? []);
   const verifiedUserCardsNote = describeVerifiedUserCards(verifiedUserCardIds);
   return `You are filling a board of cards in the current folder, the board folder. A card is one item on the board: a self-contained HTML page that leads with a picture, except direction and question cards and a suggestion card without a figure of its paper, which are text only. Write only inside the board folder${memoryCandidatePaths === undefined ? "" : `, except your rewrites of ${INTEREST_PROFILE_FILE} and ${FINDINGS_FILE}, as "Files to write at the end" says`}.
 
@@ -884,14 +885,18 @@ A card that repeats what the board already shows is never prominent. Write ${PRO
 /** The start-up questions that the first analysis run of a new board chooses its analyses with, each with the user's answer or the recommended one. */
 function describeStartUpQuestions(questions: readonly AnsweredStartUpQuestion[]): string {
   if (questions.length === 0) return "";
-  const listed = questions.map(({ cardId, question, options, recommendedAnswer, answer }) => {
-    const answerText = answer === undefined ? `No answer; recommended: ${JSON.stringify(recommendedAnswer)}.` : `The user's answer: ${JSON.stringify(answer)}.`;
+  const listed = questions.map(({ cardId, question, options, recommendedAnswer, answer, isDeclined }) => {
+    const answerText = isDeclined
+      ? `The user declined it; recommended: ${JSON.stringify(recommendedAnswer)}.`
+      : answer === undefined
+        ? `No answer; recommended: ${JSON.stringify(recommendedAnswer)}.`
+        : `The user's answer: ${JSON.stringify(answer)}.`;
     return `- ${cardId}: ${JSON.stringify(question)} Options: ${JSON.stringify(options)}. ${answerText}`;
   });
   return `
 As the board was made, the user was asked these start-up questions:
 ${listed.join("\n")}
-Choose this run's analyses with them. For a question the user answered, do what the "effect" of the chosen option says, or what a typed answer asks: it is the user's stated decision. The app makes each question with no answer into a start-up question card after this run: follow its recommended answer as "Question card" below says of those, and make no question card that asks it again.`;
+Choose this run's analyses with them. For a question the user answered, do what the "effect" of the chosen option says, or what a typed answer asks: it is the user's stated decision. For a question the user declined, the user made no decision: follow its recommended answer, held in the interest profile only as an inferred line, and ask no question like it again. The app makes each question with no answer into a start-up question card after this run: follow its recommended answer as "Question card" below says of those, and make no question card that asks it again.`;
 }
 
 function describeSpecs(prefix: string): string {

@@ -101,12 +101,20 @@ test("the replay of the reference board measures what each visit changed, with t
   });
   const runFolder = path.join(root, "run");
   const startedAt = Date.now();
+  // After the negative control is added, which first shows the direction card, the board run rewrites it under its id.
+  const rewrittenDirection = "Strain C grows slowest, by the new version of the growth table.";
   const record = await replayReferenceBoard({
     server: { url: new URL(server.url), authHeaders: server.authHeaders, boardsFolder: path.join(root, "boards") },
     serverLogReader,
     runFolder,
     agentProgramChoice: undefined,
     timing: TIMING,
+    onVisit: (done) => {
+      if (done.visit !== "add the negative control") return;
+      agentProgram.cards = agentProgram.cards.map((card) =>
+        card.record?.kind === "direction" ? { ...card, record: { ...card.record, conclusion: rewrittenDirection } as FakeCard["record"] } : card,
+      );
+    },
   });
   assert.ok(Date.now() - startedAt < 30_000, `the replay took ${Date.now() - startedAt} ms`);
   const visit = (name: string) => record.visits.find((each) => each.visit === name)!;
@@ -124,8 +132,11 @@ test("the replay of the reference board measures what each visit changed, with t
     "add the copy of the first table",
     "export the report twice",
   ]);
-  assert.match(visit("answer a start-up question").action, /^answered "kxrA deletion" to .* and started the first analysis$/);
+  assert.match(visit("answer a start-up question").action, /^answered "kxrA deletion" to .* and asked to start the first analysis$/);
   const firstAnalysis = visit("answer a start-up question");
+  // The visit ends once the first analysis run has ended, which took the answer.
+  assert.equal(firstAnalysis.firstAnalysisAnswer, "kxrA deletion");
+  assert.equal(firstAnalysis.runStarted, true);
   assert.ok(firstAnalysis.cardsAdded.some((card) => card.id === "doubling-times" && card.kind === "computed"));
   assert.notEqual(firstAnalysis.secondsToFirstComputedCard, null);
   assert.ok(firstAnalysis.secondsToFirstCard! <= firstAnalysis.secondsToFirstComputedCard!);
@@ -161,13 +172,22 @@ test("the replay of the reference board measures what each visit changed, with t
     ["growth-curves"],
   );
 
+  // The rewritten direction card keeps its id, and is among the cards changed in place, with the field that changed.
+  const contradiction = visit("add the contradicting table");
+  assert.deepEqual(
+    contradiction.cardsRewritten.map((card) => [card.id, card.fields, card.fromVersion !== card.toVersion]),
+    [["growth-direction", ["conclusion"], true]],
+  );
+  assert.deepEqual(contradiction.cardsAdded, []);
+
   const exported = visit("export the report twice");
   // The pinned card was made from the removed table, so the replay pins another before it exports.
   assert.equal(exported.action, "pinned the computed card control-repeats-claim, since no pinned card is shown, and exported twice");
   assert.equal(exported.exports?.error, undefined);
   assert.equal(exported.exports?.folders.length, 2);
-  // The manifest holds the time of the export.
+  // The manifest holds the time of the export, and the exports are the same without it.
   assert.deepEqual(exported.exports?.differingFiles, ["manifest.json"]);
+  assert.deepEqual(exported.exports?.differingFilesWithoutExportTime, []);
 
   // The fake agent program names in the findings note each computed card it writes, also one that is not shown, so the
   // app accepts none of its rewrites of the note, and says why; it accepts those of the interest profile.
@@ -185,6 +205,9 @@ test("the replay of the reference board measures what each visit changed, with t
   const table = await readFile(path.join(runFolder, REPLAY_TABLE_FILE), "utf8");
   assert.match(table, /\| 2 \| answer a start-up question \| yes \| 5 \(0\) \| 3 \/ 3 \| 0 \| 1 \/ 0 \/ 0 \/ 1 \| 0 \/ 1 \| 1 \/ 0 \|/);
   assert.match(table, /- The negative control: no finding names it\./);
+  assert.match(table, /- visit 9: growth-direction "[^"]*", changed conclusion/);
+  assert.match(table, /The first analysis run took the answer "kxrA deletion"\./);
+  assert.match(table, /Outside their git folders, the two exports differ in manifest\.json; without the time of the export in manifest\.json they are the same/);
   assert.match(table, /\| 8 \| add the negative control \| yes \| \d+ \(1\) \|/);
   const page = await readFile(path.join(runFolder, FINAL_BOARD_PAGE_FILE), "utf8");
   assert.equal(record.strongestResultCardId, "control-repeats-claim");

@@ -309,6 +309,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     const [answers, firstAnalysisRun] = await Promise.all([store.readStartUpAnswers(boardFolder), store.readFirstAnalysisRun(boardFolder)]);
     return {
       ...board,
+      activeProcesses: [...runs.readFirstAnalysisWaitProcesses(boardId), ...board.activeProcesses],
       startUpQuestions: reportStartUpQuestions(startUpQuestions, answers, firstAnalysisRun?.startUpAnswersLines),
       ...(firstAnalysisStartsAt === undefined ? {} : { firstAnalysisStartsAt }),
     };
@@ -561,25 +562,40 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     }
     // The user's answer to an open question card, or a changed answer to one answered before: a statement the interest profile learns.
     if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "answer") {
+      const stopGen = runs.readStopGeneration(boardId);
       const { answer } = parseAnswerQuestionRequest(await readJsonBody(request));
       return await trackBoardOperation(boardId, async (deleteSignal) => {
         const lineNumber = await store.recordAnswer(boardId, cardId, answer, findStartUpQuestion(runs.readStartUpQuestions(boardId), cardId)?.question);
         if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
         await runs.receiveStartUpAnswers(boardId);
-        await runs.learnStatement(boardId, await store.boardFolder(boardId), lineNumber);
+        await runs.learnStatement(boardId, await store.boardFolder(boardId), lineNumber, stopGen);
         runs.events.emit(BOARD_CHANGED, boardId);
         return sendJson(response, await readBoard(boardId));
       });
     }
     if (method === "POST" && parts.length === 5 && item === "start-up-questions" && cardId === "accept-recommended") {
+      const stopGen = runs.readStopGeneration(boardId);
       return await trackBoardOperation(boardId, async (deleteSignal) => {
         const lineNumber = await store.recordRecommendedStartUpAnswers(boardId, runs.readStartUpQuestions(boardId));
         if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
         if (lineNumber !== undefined) {
           await runs.receiveStartUpAnswers(boardId);
-          await runs.learnStatement(boardId, await store.boardFolder(boardId), lineNumber);
+          await runs.learnStatement(boardId, await store.boardFolder(boardId), lineNumber, stopGen);
           runs.events.emit(BOARD_CHANGED, boardId);
         }
+        return sendJson(response, await readBoard(boardId));
+      });
+    }
+    // Decline in the start-up window: a decline of a start-up question that is not yet a card, which settles it as an answer does.
+    if (method === "POST" && parts.length === 6 && item === "start-up-questions" && cardId !== undefined && cardItem === "decline") {
+      if (findStartUpQuestion(runs.readStartUpQuestions(boardId), cardId) === undefined) {
+        throw new RequestError(404, `No start-up question "${cardId}" is shown on board "${boardId}".`);
+      }
+      return await trackBoardOperation(boardId, async (deleteSignal) => {
+        await store.recordStartUpQuestionDecline(boardId, cardId);
+        if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+        await runs.receiveStartUpAnswers(boardId);
+        runs.events.emit(BOARD_CHANGED, boardId);
         return sendJson(response, await readBoard(boardId));
       });
     }
@@ -706,6 +722,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     // Export all pinned cards into a self-contained reproducible repository and scientific report.
     if (parts.length === 4 && item === "export-pinned" && method === "POST") {
       if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
+      const stopGen = runs.readStopGeneration(boardId);
       const exportRequest = parseExportPinnedRequest(await readJsonBody(request));
       return await trackBoardOperation(boardId, async (deleteSignal) => {
         const boardFolder = await store.boardFolder(boardId);
@@ -727,6 +744,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
           }
           const rawTitle = (exportRequest.title ?? boardReport.name).replace(/\s+/g, " ").trim() || boardReport.name;
           const jobLabel = `Export: ${rawTitle.length > 36 ? `${rawTitle.slice(0, 35).trimEnd()}…` : rawTitle}`;
+          if (runs.readStopGeneration(boardId) !== stopGen) throw new RequestError(409, `Processes on board "${boardId}" were stopped while starting this export.`);
           const jobId = runs.startBackgroundExport(
             boardId,
             jobLabel,
@@ -847,10 +865,11 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     }
     // The run going on a board: POST starts one ("Update board"), DELETE (or POST /run/stop) stops it ("Stop").
     if (parts.length === 4 && item === "run" && method === "POST") {
+      const stopGen = runs.readStopGeneration(boardId);
       return await trackBoardOperation(boardId, async (deleteSignal) => {
         const boardFolder = await store.boardFolder(boardId);
         if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
-        await runs.startRun(boardId, boardFolder);
+        await runs.startRun(boardId, boardFolder, stopGen);
         if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
         return sendJson(response, await readBoard(boardId), 201);
       });
@@ -1042,8 +1061,9 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     // "Rebuild from cards" in the findings tab: a run that only rebuilds the findings note from the cards.
     if (parts.length === 5 && item === "findings" && cardId === "rebuild" && method === "POST") {
       if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
+      const stopGen = runs.readStopGeneration(boardId);
       return await trackBoardOperation(boardId, async (deleteSignal) => {
-        await runs.startFindingsRebuild(boardId, await store.boardFolder(boardId));
+        await runs.startFindingsRebuild(boardId, await store.boardFolder(boardId), stopGen);
         if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
         return sendJson(response, await readBoard(boardId), 201);
       });

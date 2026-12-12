@@ -330,6 +330,32 @@ echo "Done installing"
   assert.doesNotMatch(allCombined, /INSTALL-SECRET-TOKEN|claude\.ai\/releases/);
 });
 
+test("install and the three sign-ins give the agent program the environment its runs get, with their own setup variables added, and no unrelated variable of the app", async (t) => {
+  process.env.DEEP_DIVE_UNRELATED_SERVICE_TOKEN = "unrelated-dummy-value";
+  t.after(() => delete process.env.DEEP_DIVE_UNRELATED_SERVICE_TOKEN);
+  const envFolder = path.join(tempFolder, "setup-env");
+  await mkdir(envFolder);
+  // Each stand-in writes the environment it was given and fails, so that no install or sign-in happens.
+  const recordEnv = (name: string) => writeScript(path.join(tempFolder, name), `#!/bin/sh\nenv > "${envFolder}/${name}"\nexit 1\n`);
+  const setup = { signInTimeoutMs: 5000, installCommand: { command: await recordEnv("install"), args: [] } };
+  const claude = new ClaudeCodeConnection(await recordEnv("claude"), { stopGraceMs: STOP_GRACE_MS, setup });
+  const codex = new CodexConnection(await recordEnv("codex"), { stopGraceMs: STOP_GRACE_MS, setup });
+  const antigravity = new AntigravityConnection(await recordEnv("agy"), { stopGraceMs: STOP_GRACE_MS, setup });
+  const callbacks = { openSignInLink: async () => {}, onUpdate: () => {} };
+  const running = [claude.setup.startInstall!(callbacks), claude.setup.startSignIn(callbacks), codex.setup.startSignIn(callbacks), antigravity.setup.startSignIn(callbacks)];
+  assert.deepEqual((await Promise.allSettled(running.map((setup) => setup.done))).map((ended) => ended.status), ["rejected", "rejected", "rejected", "rejected"]);
+
+  const readNames = async (name: string) =>
+    new Set((await readFile(path.join(envFolder, name), "utf8")).split("\n").filter((line) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(line)).map((line) => line.slice(0, line.indexOf("="))));
+  const names = Object.fromEntries(await Promise.all(["install", "claude", "codex", "agy"].map(async (name) => [name, await readNames(name)] as const)));
+  for (const [name, given] of Object.entries(names)) {
+    assert.ok(!given.has("DEEP_DIVE_UNRELATED_SERVICE_TOKEN"), `${name} got the unrelated variable`);
+    assert.ok(given.has("PATH") && given.has("HOME"), `${name} got PATH and HOME`);
+  }
+  assert.ok(names.claude!.has("BROWSER") && names.agy!.has("BROWSER"), "the sign-ins that open a link get the app's browser helper");
+  assert.equal(names.agy!.has("AGY_CLI_DISABLE_AUTO_UPDATE"), true);
+});
+
 test("install success into a signed-out CLI transitions picker to Sign in", async () => {
   const targetBin = path.join(tempFolder, "installed-codex");
   const installerScript = await writeScript(
@@ -1017,6 +1043,7 @@ test("failed installer download in a pipeline fails via pipefail and surfaces th
   const running = startVendorInstall(
     "Claude Code",
     failingPipeline,
+    process.env,
     {
       openSignInLink: async () => {},
       onUpdate: () => {},

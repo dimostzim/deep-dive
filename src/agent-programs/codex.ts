@@ -87,11 +87,11 @@ export class CodexConnection implements AgentProgram {
       ...(canInstall
         ? {
             manualInstallCommand: setupOptions.installCommand?.displayCommand ?? CODEX_INSTALL_COMMAND,
-            startInstall: (callbacks) => startVendorInstall(this.name, CODEX_INSTALL_COMMAND, callbacks, setupOptions),
+            startInstall: (callbacks) => startVendorInstall(this.name, CODEX_INSTALL_COMMAND, selectAgentProgramEnv([CODEX_VARIABLE]), callbacks, setupOptions),
           }
         : {}),
       manualSignInCommand: formatManualCommand(this.command, ["login"]),
-      startSignIn: (callbacks) => startCodexSignIn(this.name, this.command, callbacks, setupOptions),
+      startSignIn: (callbacks) => startCodexSignIn(this.name, this.command, selectAgentProgramEnv([CODEX_VARIABLE]), callbacks, setupOptions),
     };
   }
 

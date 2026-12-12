@@ -71,7 +71,10 @@ function formatTable(setting: ReplaySetting, record: ReplayRecord): string {
     "",
     "## What each visit did",
     "",
-    ...record.visits.map((visit, index) => `${index + 1}. ${visit.visit}: ${visit.action}.`),
+    ...record.visits.map(
+      (visit, index) =>
+        `${index + 1}. ${visit.visit}: ${visit.action}.${visit.firstAnalysisAnswer === undefined ? "" : ` The first analysis run took the answer ${JSON.stringify(visit.firstAnalysisAnswer)}.`}`,
+    ),
     "",
     "## Cards added",
     "",
@@ -84,7 +87,11 @@ function formatTable(setting: ReplaySetting, record: ReplayRecord): string {
     "",
     "## Cards rewritten in place, with their title after the visit",
     "",
-    ...record.visits.flatMap((visit, index) => visit.cardsRewritten.map((card) => `- visit ${index + 1}: ${card.id} ${JSON.stringify(card.title ?? "")}`)),
+    ...record.visits.flatMap((visit, index) =>
+      visit.cardsRewritten.map(
+        (card) => `- visit ${index + 1}: ${card.id} ${JSON.stringify(card.title ?? "")}, ${card.fields.length === 0 ? "changed its card file only" : `changed ${card.fields.join(", ")}`}`,
+      ),
+    ),
     "",
     "## Rewrites of the board's memory that the app did not accept",
     "",
@@ -123,7 +130,7 @@ function formatTable(setting: ReplaySetting, record: ReplayRecord): string {
         ? `The export failed: ${exportVisit.exports.error}`
         : exportVisit.exports.differingFiles.length === 0
           ? `The two exports are the same outside their git folders: ${exportVisit.exports.folders.join(" and ")}.`
-          : `Outside their git folders, the two exports differ in ${exportVisit.exports.differingFiles.join(", ")}: ${exportVisit.exports.folders.join(" and ")}.`,
+          : `Outside their git folders, the two exports differ in ${exportVisit.exports.differingFiles.join(", ")}; without the time of the export in manifest.json ${exportVisit.exports.differingFilesWithoutExportTime.length === 0 ? "they are the same" : `they differ in ${exportVisit.exports.differingFilesWithoutExportTime.join(", ")}`}: ${exportVisit.exports.folders.join(" and ")}.`,
     "",
     "## Messages of the runs",
     "",

@@ -1,19 +1,21 @@
-import { Check, Loader2 } from "lucide-react";
+import { Check, Loader2, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { BoardReport, StartUpQuestionReport } from "../shared/api.ts";
-import { acceptRecommendedStartUpAnswers, answerQuestion, startFirstAnalysis } from "./api.ts";
+import { acceptRecommendedStartUpAnswers, answerQuestion, declineStartUpQuestion, startFirstAnalysis } from "./api.ts";
 import { QuestionAnswers } from "./QuestionAnswers.tsx";
 import { ElapsedTime } from "./RunBar.tsx";
 
-/** What the window says of an answer: whether the first analysis run is given it. */
+/** What the window says of an answer or a decline: whether the first analysis run is given it. */
 const ANSWER_USE_TEXT: Record<NonNullable<StartUpQuestionReport["answerUse"]>, string> = {
+  saved: "saved for the first analysis",
   "first-analysis": "used for the first analysis",
   "next-run": "applies from the next run",
 };
 
 /**
  * The "Initializing board…" screen while the start-up questions are shown: each question with its answers, the
- * recommended one preselected, one button that accepts every recommended answer not yet changed by the user, and what
+ * recommended one preselected, and a button that declines it; one button that accepts every recommended answer of the
+ * questions the user has not answered or declined; and what
  * the first analysis waits for: the sources to be read, or answers, with how long it still waits and a button that starts
  * it now.
  */
@@ -36,12 +38,24 @@ export function StartUpQuestions({
   const [isStarting, setIsStarting] = useState(false);
   const [pendingAnswers, setPendingAnswers] = useState(0);
   const [error, setError] = useState<string>();
-  const unanswered = questions.filter((question) => question.answer === undefined);
+  const unanswered = questions.filter((question) => question.answer === undefined && question.isDeclined === undefined);
 
   async function answer(cardId: string, text: string) {
     setPendingAnswers((count) => count + 1);
     try {
       onBoardUpdated(await answerQuestion(boardId, cardId, { answer: text }));
+    } finally {
+      setPendingAnswers((count) => count - 1);
+    }
+  }
+
+  async function decline(cardId: string) {
+    setPendingAnswers((count) => count + 1);
+    setError(undefined);
+    try {
+      onBoardUpdated(await declineStartUpQuestion(boardId, cardId));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setPendingAnswers((count) => count - 1);
     }
@@ -86,7 +100,7 @@ export function StartUpQuestions({
         starts.
       </p>
       <ol className="start-up-question-list">
-        {questions.map(({ cardId, question, about, answer: givenAnswer, answerUse }) => (
+        {questions.map(({ cardId, question, about, answer: givenAnswer, isDeclined, answerUse }) => (
           <li key={cardId} className="start-up-question">
             <h3 className="start-up-question-text">{question.text}</h3>
             <p className="start-up-question-about">{about}</p>
@@ -96,15 +110,29 @@ export function StartUpQuestions({
               disabled={isAccepting}
               onAnswer={(text) => answer(cardId, text)}
             />
-            {givenAnswer !== undefined && (
-              <p className="start-up-question-answered">
-                <Check size={13} strokeWidth={2.2} aria-hidden="true" />
-                <span>
-                  Your answer: <strong>{givenAnswer}</strong>
-                </span>
-                {answerUse !== undefined && <span className={`start-up-question-use ${answerUse}`}>· {ANSWER_USE_TEXT[answerUse]}</span>}
-              </p>
-            )}
+            <div className="start-up-question-status">
+              {givenAnswer !== undefined && (
+                <p className="start-up-question-answered">
+                  <Check size={13} strokeWidth={2.2} aria-hidden="true" />
+                  <span>
+                    Your answer: <strong>{givenAnswer}</strong>
+                  </span>
+                  {answerUse !== undefined && <span className={`start-up-question-use ${answerUse}`}>· {ANSWER_USE_TEXT[answerUse]}</span>}
+                </p>
+              )}
+              {isDeclined !== undefined && (
+                <p className="start-up-question-answered declined">
+                  <X size={13} strokeWidth={2.2} aria-hidden="true" />
+                  <span>Declined</span>
+                  {answerUse !== undefined && <span className={`start-up-question-use ${answerUse}`}>· {ANSWER_USE_TEXT[answerUse]}</span>}
+                </p>
+              )}
+              {isDeclined === undefined && (
+                <button type="button" className="secondary start-up-question-decline" disabled={isAccepting} onClick={() => void decline(cardId)}>
+                  Decline
+                </button>
+              )}
+            </div>
           </li>
         ))}
       </ol>
@@ -137,7 +165,7 @@ export function StartUpQuestions({
         )}
         <p className="start-up-questions-note">
           {unanswered.length > 0
-            ? "Questions you leave go ahead on the recommended answer, and stay on the board as question cards."
+            ? "Questions you leave go ahead on the recommended answer, and stay on the board as question cards. A declined question does not."
             : "The board follows your answers. Change one here, or later in the prompt history."}
         </p>
       </div>

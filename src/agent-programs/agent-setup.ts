@@ -219,10 +219,14 @@ export function validateAntigravityLoginResponse(pending: AntigravityAuthorizati
   return trimmed;
 }
 
-/** Runs an agent program's official installer script with pipefail, redacted progress updates and clean cancellation. */
+/**
+ * Runs an agent program's official installer script with pipefail, redacted progress updates and clean cancellation,
+ * in `programEnv`, the environment the agent program's runs get, with the folders programs install to added to PATH.
+ */
 export function startVendorInstall(
   name: string,
   officialCommand: string,
+  programEnv: NodeJS.ProcessEnv,
   callbacks: SetupCallbacks,
   options: SetupOptions = {},
 ): RunningSetup {
@@ -230,7 +234,7 @@ export function startVendorInstall(
   const timeoutMs = options.installTimeoutMs ?? INSTALL_TIMEOUT_MS;
   // pipefail ensures a failing `curl` in `curl ... | bash` fails the install with curl's error instead of exiting 0.
   const script = options.installCommand ?? { command: "/bin/bash", args: ["-o", "pipefail", "-c", officialCommand] };
-  const env = options.installEnv ?? mergeProgramPath(process.env);
+  const env = options.installEnv ?? mergeProgramPath(programEnv);
 
   callbacks.onUpdate({ phase: "running", message: `Running the ${name} installer…` });
   const child = spawn(script.command, script.args, {
@@ -282,11 +286,13 @@ export function startVendorInstall(
 /**
  * Signs in to Claude Code via `claude auth login --claudeai`, modelled on T3 Code's ClaudeAuth.ts.
  * Captures the browser link via a temporary BROWSER helper (or stdout) and opens it with openSignInLink;
- * supports both localhost-callback completion and pasting a one-time code to stdin.
+ * supports both localhost-callback completion and pasting a one-time code to stdin. Runs in `programEnv`, the
+ * environment Claude Code's runs get, with the BROWSER helper added.
  */
 export function startClaudeSignIn(
   name: string,
   command: string,
+  programEnv: NodeJS.ProcessEnv,
   callbacks: SetupCallbacks,
   options: SetupOptions = {},
 ): RunningSetup {
@@ -311,7 +317,7 @@ export function startClaudeSignIn(
     capture = await createBrowserCapture("deep-dive-claude-login-");
     if (cancelled) return;
 
-    const env: NodeJS.ProcessEnv = { ...process.env, BROWSER: capture.helperPath };
+    const env: NodeJS.ProcessEnv = { ...programEnv, BROWSER: capture.helperPath };
     const child = spawn(command, ["auth", "login", "--claudeai"], {
       cwd: capture.dir,
       detached: true,
@@ -444,11 +450,12 @@ export function startClaudeSignIn(
 
 /**
  * Signs in to Codex via a short-lived `codex app-server` JSON-RPC session (`account/login/start`),
- * modelled on T3 Code's CodexCliAuth.ts. Codex keeps owning its auth.json.
+ * modelled on T3 Code's CodexCliAuth.ts, in `programEnv`, the environment Codex's runs get. Codex keeps owning its auth.json.
  */
 export function startCodexSignIn(
   name: string,
   command: string,
+  programEnv: NodeJS.ProcessEnv,
   callbacks: SetupCallbacks,
   options: SetupOptions = {},
 ): RunningSetup {
@@ -467,7 +474,7 @@ export function startCodexSignIn(
   const child = spawn(command, ["app-server"], {
     cwd: homedir(),
     detached: true,
-    env: process.env,
+    env: programEnv,
     stdio: ["pipe", "pipe", "pipe"],
   });
   child.stdin!.on("error", () => {});
@@ -664,11 +671,13 @@ export function startCodexSignIn(
 /**
  * Signs in to Antigravity via `agy acp --login`, modelled on T3 Code's AntigravityDriver.ts and
  * antigravityAuthSupport.ts. Opens the validated Google sign-in page and submits the pasted code or
- * redirect URL back to stdin without ever reading or storing credentials.
+ * redirect URL back to stdin without ever reading or storing credentials. Runs in `programEnv`, the environment
+ * Antigravity's runs get, with the BROWSER helper added.
  */
 export function startAntigravitySignIn(
   name: string,
   command: string,
+  programEnv: NodeJS.ProcessEnv,
   callbacks: SetupCallbacks,
   options: SetupOptions = {},
 ): RunningSetup {
@@ -692,9 +701,9 @@ export function startAntigravitySignIn(
     if (cancelled) return;
 
     // Omit DISPLAY/WAYLAND_DISPLAY and capture $BROWSER so agy prints or hands off the link instead of opening a second tab.
-    const { DISPLAY: _display, WAYLAND_DISPLAY: _wayland, ...restEnv } = process.env;
+    const { DISPLAY: _display, WAYLAND_DISPLAY: _wayland, ...restEnv } = programEnv;
     const env: NodeJS.ProcessEnv = {
-      ...buildAntigravityEnv(restEnv),
+      ...restEnv,
       BROWSER: capture.helperPath,
       PYTHONUNBUFFERED: "1",
     };

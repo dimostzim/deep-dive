@@ -2,7 +2,7 @@
 // analysis run is given with their answers, and the question cards they become once that run has ended.
 
 import type { AgentProgramChoice, StartUpQuestionReport } from "../shared/api.ts";
-import { KIND_FIELD_CHECKS, readCardRecordFields, type CardRecord, type QuestionOption } from "../shared/card-record.ts";
+import { KIND_FIELD_CHECKS, type CardRecord, type QuestionOption } from "../shared/card-record.ts";
 import { CARD_STYLE } from "./figure-style.ts";
 import { escapeHtml, formatLocalDate } from "./user-card.ts";
 
@@ -24,24 +24,25 @@ export interface StartUpQuestion {
   recommendedAnswer: string;
 }
 
-/** A start-up question as the first analysis run is given it: with its card id, and the user's answer when there is one. */
+/** A start-up question as the first analysis run is given it: with its card id, and the user's answer or decline when there is one. */
 export interface AnsweredStartUpQuestion extends StartUpQuestion {
   cardId: string;
   answer: string | undefined;
+  isDeclined: boolean;
 }
 
-/** The user's latest answer to a start-up question and the number of the line of the log of interactions that holds it. */
-export interface StartUpAnswer {
-  answer: string;
-  lineNumber: number;
-}
+/**
+ * What the user did last to a start-up question, answer it or decline it, either of which settles it, and the number of
+ * the line of the log of interactions that holds it.
+ */
+export type StartUpAnswer = { answer: string; lineNumber: number } | { isDeclined: true; lineNumber: number };
 
-/** A question card made from a start-up question: its card file and card record, and whether the user answered it. */
+/** A question card made from a start-up question: its card file and card record, and whether the user answered or declined it. */
 export interface StartUpQuestionCard {
   id: string;
   html: string;
   record: Extract<CardRecord, { kind: "question" }>;
-  isAnswered: boolean;
+  isSettled: boolean;
 }
 
 /** The card id of the start-up question with this 0-based index. */
@@ -55,9 +56,9 @@ export function findStartUpQuestion(questions: readonly StartUpQuestion[], cardI
 }
 
 /**
- * What the window shows of the start-up questions, each with the user's latest answer from `answers`, by card id, and
- * whether the first analysis run is given that answer: it is, unless the run took the first `startUpAnswersLines` lines
- * of the log of interactions and the answer came after them.
+ * What the window shows of the start-up questions, each with the user's latest answer or decline from `answers`, by card
+ * id, and what becomes of it: saved until the first analysis run takes the first `startUpAnswersLines` lines of the log
+ * of interactions, then given to that run when it is in them, else applied from the next run.
  */
 export function reportStartUpQuestions(
   questions: readonly StartUpQuestion[],
@@ -69,8 +70,8 @@ export function reportStartUpQuestions(
     const report: StartUpQuestionReport = { cardId, question: { text: question, options, recommendedAnswer }, about };
     const answer = answers.get(cardId);
     if (answer === undefined) return report;
-    const isLate = startUpAnswersLines !== undefined && answer.lineNumber > startUpAnswersLines;
-    return { ...report, answer: answer.answer, answerUse: isLate ? "next-run" : "first-analysis" };
+    const answerUse = startUpAnswersLines === undefined ? "saved" : answer.lineNumber > startUpAnswersLines ? "next-run" : "first-analysis";
+    return { ...report, ...("isDeclined" in answer ? { isDeclined: true } : { answer: answer.answer }), answerUse };
   });
 }
 
@@ -123,26 +124,18 @@ function findStartUpQuestionProblem(item: unknown, sourceNames: readonly string[
 }
 
 /**
- * Makes the question cards of the start-up questions. A question card names the sources its question is about and rests
- * on the cards made from them: extracted cards from them and computed cards from their data, when there are any. An
- * answered question gets its card too, so that the prompt history can show its options; the card is never shown.
+ * Makes the question cards of the start-up questions. A question card rests on the sources its question is about alone,
+ * so that it stays while they do, whatever happens to the cards made from them. An answered or declined question gets
+ * its card too, so that the prompt history can show its options; the card is never shown.
  */
 export function makeStartUpQuestionCards(
   questions: readonly StartUpQuestion[],
-  shownCards: readonly { id: string; record: Record<string, unknown> }[],
-  answeredCardIds: ReadonlySet<string>,
+  settledCardIds: ReadonlySet<string>,
   choice: AgentProgramChoice,
   date: Date,
 ): StartUpQuestionCard[] {
   return questions.map((question, index) => {
     const id = nameStartUpQuestionCard(index);
-    const restsOn = shownCards
-      .filter(({ record }) => {
-        const fields = readCardRecordFields(record);
-        const cardSources = fields.kind === "extracted" ? [fields.source] : fields.kind === "computed" ? (fields.inputFiles ?? []) : [];
-        return cardSources.some((source) => source !== undefined && question.sources.includes(source));
-      })
-      .map((card) => card.id);
     const record: StartUpQuestionCard["record"] = {
       kind: "question",
       agentProgram: choice.agentProgram,
@@ -151,10 +144,10 @@ export function makeStartUpQuestionCards(
       question: question.question,
       options: question.options,
       recommendedAnswer: question.recommendedAnswer,
-      restsOn,
+      restsOn: [],
       sources: question.sources,
     };
-    return { id, html: writeQuestionCardHtml(question), record, isAnswered: answeredCardIds.has(id) };
+    return { id, html: writeQuestionCardHtml(question), record, isSettled: settledCardIds.has(id) };
   });
 }
 

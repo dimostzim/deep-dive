@@ -230,11 +230,11 @@ export class AntigravityConnection implements AgentProgram {
       ...(canInstall
         ? {
             manualInstallCommand: setupOptions.installCommand?.displayCommand ?? ANTIGRAVITY_INSTALL_COMMAND,
-            startInstall: (callbacks) => startVendorInstall(this.name, ANTIGRAVITY_INSTALL_COMMAND, callbacks, setupOptions),
+            startInstall: (callbacks) => startVendorInstall(this.name, ANTIGRAVITY_INSTALL_COMMAND, buildAntigravityProgramEnv(), callbacks, setupOptions),
           }
         : {}),
       manualSignInCommand: formatManualCommand(this.command, []),
-      startSignIn: (callbacks) => startAntigravitySignIn(this.name, this.command, callbacks, setupOptions),
+      startSignIn: (callbacks) => startAntigravitySignIn(this.name, this.command, buildAntigravityProgramEnv(), callbacks, setupOptions),
     };
   }
 
@@ -399,7 +399,7 @@ export class AntigravityConnection implements AgentProgram {
   }
 }
 
-/** The environment of every Antigravity process the app starts, except the one that signs in. */
+/** The environment of every Antigravity process the app starts. */
 function buildAntigravityProgramEnv(): NodeJS.ProcessEnv {
   return buildAntigravityEnv(selectAgentProgramEnv([ANTIGRAVITY_VARIABLE]));
 }

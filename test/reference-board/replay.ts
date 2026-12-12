@@ -27,6 +27,8 @@ const RESULT_CARD_KINDS = ["computed", "insight"];
 const CANDIDATE_CARD_KINDS = ["extracted", "computed", "insight"];
 /** The section a claim is put in to be compared with another by the findings note's word share (`isSameFinding`). */
 const CLAIM_SECTION = "## Established";
+/** The field of an export's manifest.json that holds the time of the export. */
+const EXPORT_TIME_FIELD = "exportedAt";
 /** The job states of a spec the user can dismiss. */
 const DISMISSABLE_JOB_STATES = ["proposed", "edited", "queued"];
 
@@ -131,8 +133,11 @@ export interface VisitRecord {
   /** Cards that the board shows under More results after the visit and did not before it, added in the visit or earlier. */
   wentUnderMoreResults: string[];
   cardsGone: string[];
-  /** Cards shown before and after the visit whose card file or card record a run changed, with the title they have after it. */
-  cardsRewritten: { id: string; title: string | undefined }[];
+  /**
+   * Cards shown before and after the visit whose card file or card record a run changed, with the title they have after
+   * it, their versions, and the fields of the card record whose values changed (none when only the card file changed).
+   */
+  cardsRewritten: { id: string; title: string | undefined; fromVersion: string; toVersion: string; fields: string[] }[];
   memoryRewrites: Record<MemoryFileKind, MemoryRewriteMeasure>;
   statedLines: { kept: number; changed: { from: string; to: string }[]; lost: string[]; added: string[]; atEnd: string[] };
   /** Proposals to change a stated line that wait for the user. */
@@ -148,12 +153,16 @@ export interface VisitRecord {
   /** Null when the server does not report it. */
   nothingQualifiedMessage: string | null;
   exports?: ExportComparison;
+  /** The answer to the replay's start-up question that the board reported given to the first analysis run during the visit. */
+  firstAnalysisAnswer?: string;
 }
 
 export interface ExportComparison {
   folders: string[];
   /** Files outside the git folder that differ between the two exports or are in one only; empty when the exports are the same. */
   differingFiles: string[];
+  /** The same, with the time of the export left out of manifest.json. */
+  differingFilesWithoutExportTime: string[];
   error?: string;
 }
 
@@ -303,8 +312,9 @@ export async function replayReferenceBoard(options: {
         // An answer other than the recommended one, so that the changed answer can go back to it.
         firstAnswer = (question.question.options.find((option) => option.answer !== question.question.recommendedAnswer) ?? question.question.options[0]!).answer;
         await callApi("POST", boardPath("cards", question.cardId, "answer"), { answer: firstAnswer });
+        // Start now does nothing while the sources are read; the visit follows the first analysis run until it has ended.
         const started = await callApi("POST", boardPath("start-up-questions", "start-first-analysis")).then(
-          () => "and started the first analysis",
+          () => "and asked to start the first analysis",
           (error: unknown) => {
             if (error instanceof ApiError && error.status === 404) return "(the server cannot start the first analysis at once)";
             throw error;
@@ -384,14 +394,16 @@ export async function replayReferenceBoard(options: {
 
   /**
    * Reads the board until the visit's runs have ended: a run went and none has gone for `settleMs`, or, for a visit
-   * that starts no run or whose run never starts, none went for `settleMs` or `runStartWaitMs`. Notes when the first new
-   * card and the first new computed card are shown.
+   * that starts no run or whose run never starts, none went for `settleMs` or `runStartWaitMs`. A start-up that has not
+   * ended, such as a wait for answers counting down, is a run going. Notes when the first new card and the first new
+   * computed card are shown, and the answer the first analysis run was given.
    */
   async function followVisit(visit: Visit, outcome: VisitOutcome, startedAt: number, shownBefore: ReadonlySet<string>) {
     let runStarted = false;
     let idleSince: number | undefined;
     let firstCardAt: number | undefined;
     let firstComputedCardAt: number | undefined;
+    let firstAnalysisAnswer: string | undefined;
     for (;;) {
       const shown = await readBoard();
       serverLogReader.forgetShownCards(shown.cards);
@@ -399,7 +411,10 @@ export async function replayReferenceBoard(options: {
       const newCards = shown.cards.filter((card) => !shownBefore.has(card.id));
       if (newCards.length > 0) firstCardAt ??= Date.now();
       if (newCards.some((card) => kinds.get(card.id) === "computed")) firstComputedCardAt ??= Date.now();
-      const isIdle = shown.run === null && shown.targetedRuns.length === 0 && shown.activeProcesses.length === 0;
+      const answered = shown.startUpQuestions?.find((question) => question.cardId === startUpQuestion?.cardId);
+      if (answered?.answerUse === "first-analysis" && answered.answer !== undefined) firstAnalysisAnswer = answered.answer;
+      const isStartUpGoing = shown.startUpQuestions !== undefined || shown.firstAnalysisStartsAt !== undefined;
+      const isIdle = shown.run === null && shown.targetedRuns.length === 0 && shown.activeProcesses.length === 0 && !isStartUpGoing;
       runStarted ||= !isIdle;
       idleSince = isIdle ? (idleSince ?? Date.now()) : undefined;
       const idleMs = idleSince === undefined ? 0 : Date.now() - idleSince;
@@ -407,7 +422,12 @@ export async function replayReferenceBoard(options: {
       await new Promise((resolve) => setTimeout(resolve, timing.pollMs));
     }
     const secondsSince = (time: number | undefined) => (time === undefined ? null : round((time - startedAt) / 1000));
-    return { runStarted, secondsToFirstCard: secondsSince(firstCardAt), secondsToFirstComputedCard: secondsSince(firstComputedCardAt) };
+    return {
+      runStarted,
+      secondsToFirstCard: secondsSince(firstCardAt),
+      secondsToFirstComputedCard: secondsSince(firstComputedCardAt),
+      ...(firstAnalysisAnswer === undefined ? {} : { firstAnalysisAnswer }),
+    };
   }
 
   const replayStartedAt = new Date().toISOString();
@@ -436,9 +456,12 @@ export async function replayReferenceBoard(options: {
       resultCardsAddedOnBoard: addedCards.filter((card) => card.moreResults === undefined && CANDIDATE_CARD_KINDS.includes(kinds.get(card.id) ?? "")).length,
       wentUnderMoreResults: after.cards.filter((card) => card.moreResults !== undefined && !underMoreResultsBefore.has(card.id)).map((card) => card.id),
       cardsGone: [...shownBefore].filter((cardId) => !after.cards.some((card) => card.id === cardId)),
-      cardsRewritten: after.cards
-        .filter((card) => before?.cards.some((earlier) => earlier.id === card.id && earlier.version !== card.version))
-        .map((card) => ({ id: card.id, title: card.title })),
+      cardsRewritten: after.cards.flatMap((card) => {
+        const earlier = before?.cards.find((shown) => shown.id === card.id && shown.version !== card.version);
+        return earlier === undefined
+          ? []
+          : [{ id: card.id, title: card.title, fromVersion: earlier.version, toVersion: card.version, fields: listChangedFields(readRecord(earlier), readRecord(card)) }];
+      }),
       memoryRewrites: await measureMemoryRewrites(),
       statedLines: compareStatedLines(before?.interestProfile ?? "", after.interestProfile),
       statedLineProposals: after.statedLineProposals?.length ?? 0,
@@ -454,6 +477,7 @@ export async function replayReferenceBoard(options: {
       endOfRunMessage: after.endOfRunMessage,
       nothingQualifiedMessage: after.nothingQualifiedMessage ?? null,
       ...(exports === undefined ? {} : { exports }),
+      ...(followed.firstAnalysisAnswer === undefined ? {} : { firstAnalysisAnswer: followed.firstAnalysisAnswer }),
     };
     exports = undefined;
     visits.push(record);
@@ -472,11 +496,12 @@ export async function replayReferenceBoard(options: {
       }
     } catch (error) {
       if (!(error instanceof ApiError)) throw error;
-      return { folders, differingFiles: [], error: error.message };
+      return { folders, differingFiles: [], differingFilesWithoutExportTime: [], error: error.message };
     }
     const [first, second] = await Promise.all(folders.map(hashFiles));
     const names = [...new Set([...first!.keys(), ...second!.keys()])].sort();
-    return { folders, differingFiles: names.filter((name) => first!.get(name) !== second!.get(name)) };
+    const differ = (side: "exact" | "withoutExportTime") => names.filter((name) => first!.get(name)?.[side] !== second!.get(name)?.[side]);
+    return { folders, differingFiles: differ("exact"), differingFilesWithoutExportTime: differ("withoutExportTime") };
   }
 
   // The board shows pinned cards first; the replay's own pins say nothing of which result the board puts first.
@@ -516,6 +541,12 @@ export async function replayReferenceBoard(options: {
 }
 
 const round = (value: number) => Math.round(value * 10) / 10;
+
+/** The fields of a card record whose values differ between two versions of the card. */
+function listChangedFields(earlier: Record<string, unknown>, later: Record<string, unknown>): string[] {
+  const fields = [...new Set([...Object.keys(earlier), ...Object.keys(later)])].sort();
+  return fields.filter((field) => JSON.stringify(earlier[field]) !== JSON.stringify(later[field]));
+}
 
 /** A memory line that holds the text, in the given section, to compare texts by the findings note's word share. */
 function readAsLine(kind: MemoryFileKind, section: string, text: string): MemoryLine {
@@ -574,14 +605,27 @@ function measureQuestionCard(card: CardView, shownCards: readonly CardView[]): Q
   };
 }
 
-/** The SHA-256 of each file in the export folder outside its git folder, whose commit holds the time of the export, by its path relative to the folder. */
-async function hashFiles(folder: string): Promise<Map<string, string>> {
+/**
+ * The SHA-256 of each file in the export folder outside its git folder, whose commit holds the time of the export, by its
+ * path relative to the folder: of the file as it is, and of the file without the time of the export, which only
+ * manifest.json holds.
+ */
+async function hashFiles(folder: string): Promise<Map<string, { exact: string; withoutExportTime: string }>> {
   const entries = await readdir(folder, { recursive: true, withFileTypes: true });
   const files = entries
     .filter((entry) => entry.isFile())
     .map((entry) => path.join(entry.parentPath, entry.name))
     .filter((file) => path.relative(folder, file).split(path.sep)[0] !== ".git");
+  const hash = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
   return new Map(
-    await Promise.all(files.map(async (file) => [path.relative(folder, file), createHash("sha256").update(await readFile(file)).digest("hex")] as const)),
+    await Promise.all(
+      files.map(async (file) => {
+        const relativePath = path.relative(folder, file);
+        const data = await readFile(file);
+        if (relativePath !== "manifest.json") return [relativePath, { exact: hash(data), withoutExportTime: hash(data) }] as const;
+        const { [EXPORT_TIME_FIELD]: _exportTime, ...manifest } = JSON.parse(data.toString("utf8")) as Record<string, unknown>;
+        return [relativePath, { exact: hash(data), withoutExportTime: hash(JSON.stringify(manifest)) }] as const;
+      }),
+    ),
   );
 }

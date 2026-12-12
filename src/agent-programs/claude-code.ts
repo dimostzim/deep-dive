@@ -135,11 +135,11 @@ export class ClaudeCodeConnection implements AgentProgram {
       ...(canInstall
         ? {
             manualInstallCommand: setupOptions.installCommand?.displayCommand ?? CLAUDE_CODE_INSTALL_COMMAND,
-            startInstall: (callbacks) => startVendorInstall(this.name, CLAUDE_CODE_INSTALL_COMMAND, callbacks, setupOptions),
+            startInstall: (callbacks) => startVendorInstall(this.name, CLAUDE_CODE_INSTALL_COMMAND, buildClaudeCodeEnv(), callbacks, setupOptions),
           }
         : {}),
       manualSignInCommand: formatManualCommand(this.command, ["auth", "login"]),
-      startSignIn: (callbacks) => startClaudeSignIn(this.name, this.command, callbacks, setupOptions),
+      startSignIn: (callbacks) => startClaudeSignIn(this.name, this.command, buildClaudeCodeEnv(), callbacks, setupOptions),
     };
   }
 

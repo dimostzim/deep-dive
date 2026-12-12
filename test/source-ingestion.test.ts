@@ -328,7 +328,8 @@ describe("parallel per-source ingestion workers and synthesis pass", () => {
       assert.equal(duringSynthesis.cards.length, 3);
       assert.equal(gated.generalInstructions.length, 1);
       const synthesisInstruction = gated.generalInstructions[0]!;
-      assert.match(synthesisInstruction, /lightweight cross-source synthesis pass/i);
+      // A new board with no start-up question: the run after the source ingests is its first analysis run.
+      assert.match(synthesisInstruction, /This run is the first analysis run of this new board/);
       assert.match(synthesisInstruction, /already ingested by parallel per-source workers/i);
       for (const sourceName of ["cohort.tsv", "metrics.csv", "paper-a.pdf"]) {
         assert.ok(synthesisInstruction.includes(JSON.stringify(sourceName)));

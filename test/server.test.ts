@@ -1884,6 +1884,73 @@ describe("server with the fake agent program", () => {
     assert.equal(withNewCard.nothingQualifiedMessage, null);
   });
 
+  test("a web search or a prompt that wrote no valid list of the cards it made, or listed only cards that did not pass the check, fails instead of saying that nothing new qualified", async () => {
+    const board = await app.createBoardAndRun("Unchecked lists");
+    let rewriteList: ((file: string) => Promise<void>) | undefined;
+    const startRun = app.agentProgram.startRun.bind(app.agentProgram);
+    app.agentProgram.startRun = (request, reportProgress) => {
+      const run = startRun(request, reportProgress);
+      const listPath = /"outputManifestPath": "([^"]+)"/.exec(request.instruction)?.[1];
+      const rewrite = rewriteList;
+      if (listPath === undefined || rewrite === undefined) return run;
+      return { ...run, done: run.done.then(() => rewrite(path.join(request.boardFolder, listPath))) };
+    };
+    const rejectedCard = card("too-wide", '<meta name="card-width" content="7">');
+    const readMessages = async (start: () => Promise<Response>) => {
+      assert.equal((await start()).status, 201);
+      const ended = await app.waitForTargetedRunsEnd(board.id);
+      return [ended.nothingQualifiedMessage, ended.endOfRunMessage?.split("\n").at(-1)];
+    };
+    const search = () => app.request(`/api/boards/${board.id}/web-search`, { method: "POST", body: JSON.stringify({ query: "lag phase" }) });
+    const prompt = () => app.sendPrompt(board.id, "Which strain lags longest?");
+    const noList = '"Web search: lag phase" failed: the agent program wrote no valid list of the cards it made.';
+    const noCheckedCard = '"Web search: lag phase" failed: no card it made passed the check.';
+
+    app.agentProgram.webSearchCards = [];
+    rewriteList = (file) => rm(file);
+    assert.deepEqual(await readMessages(search), [null, noList]);
+    rewriteList = (file) => writeFile(file, '["too-wide"');
+    assert.deepEqual(await readMessages(search), [null, noList]);
+    rewriteList = undefined;
+    app.agentProgram.webSearchCards = [rejectedCard];
+    assert.deepEqual(await readMessages(search), [null, noCheckedCard]);
+    app.agentProgram.webSearchCards = [];
+    rewriteList = (file) => writeFile(file, '["no-such-card"]\n');
+    assert.deepEqual(await readMessages(search), [null, noCheckedCard]);
+
+    app.agentProgram.promptCards = [];
+    rewriteList = (file) => rm(file);
+    assert.deepEqual(await readMessages(prompt), [null, 'Prompt "Which strain lags longest?" failed: the agent program wrote no valid list of the cards it made.']);
+    rewriteList = undefined;
+    app.agentProgram.promptCards = [rejectedCard];
+    assert.deepEqual(await readMessages(prompt), [null, 'Prompt "Which strain lags longest?" failed: no card it made passed the check.']);
+  });
+
+  test("an update of the board that only changes the width of a card, while a web search adds a card, leaves a message that nothing new qualified", async () => {
+    const board = await app.createBoardAndRun("Own results");
+    let letBoardRunEnd!: () => void;
+    const boardRunMayEnd = new Promise<void>((resolve) => (letBoardRunEnd = resolve));
+    const startRun = app.agentProgram.startRun.bind(app.agentProgram);
+    app.agentProgram.startRun = (request, reportProgress) => {
+      const run = startRun(request, reportProgress);
+      if (request.instruction.startsWith(TARGETED_RUN_INSTRUCTION_HEADER) || isStartUpRun(request.instruction)) return run;
+      return { ...run, done: run.done.then(() => boardRunMayEnd) };
+    };
+    app.agentProgram.cards = [card("wide-table", '<meta name="card-width" content="2">'), ...CARDS.slice(1)];
+    app.agentProgram.webSearchCards = [card("searched", '<meta name="card-width" content="1">')];
+
+    assert.equal((await app.startRun(board.id)).status, 201);
+    assert.equal((await app.request(`/api/boards/${board.id}/web-search`, { method: "POST", body: JSON.stringify({ query: "lag phase" }) })).status, 201);
+    await app.waitForTargetedRunsEnd(board.id);
+    letBoardRunEnd();
+    const ended = await app.waitForAllRunsEnd(board.id);
+    assert.deepEqual(
+      ended.cards.filter((shown) => shown.id === "wide-table" || shown.id === "searched").map((shown) => [shown.id, shown.width]).sort(),
+      [["searched", 1], ["wide-table", 2]],
+    );
+    assert.equal(ended.nothingQualifiedMessage, "Update board: nothing new qualified.");
+  });
+
   test("a list of unread sources that is not a JSON list of sources and reasons is left out and does not fail the run", async () => {
     app.agentProgram.unreadSources = [{ source: "paper.pdf" } as UnreadSource];
     const board = await app.createBoardAndRun("Broken unread");
@@ -4905,6 +4972,57 @@ describe("parallel targeted runs, atomic card-order updates, and process stop en
     assert.deepEqual((await readdir(app.sourcesFolder(board.id))).sort(), ["growth.csv", "latest.csv", "more.csv"]);
   });
 
+  test("Update board, a rebuild of the findings note and a background export that Stop all overtakes while the app looks up the board start nothing, and the same request after Stop all starts", async () => {
+    const board = await app.createBoardAndRun("Stop all overtakes lookups");
+    await app.actOnCard(board.id, "wide-table", "pin");
+    const runCount = countRuns(app.agentProgram);
+    const { BoardStore } = await import("../src/server/board-store.ts");
+    const exportFolder = path.join(app.folder, "exports");
+    await mkdir(exportFolder);
+    const boardPath = `/api/boards/${encodeURIComponent(board.id)}`;
+    const cases: { name: string; send: () => Promise<Response>; stoppedStatus: number; startedStatus: number; isRun: boolean }[] = [
+      { name: "Update board", send: () => app.request(`${boardPath}/run`, { method: "POST" }), stoppedStatus: 201, startedStatus: 201, isRun: true },
+      { name: "rebuild", send: () => app.request(`${boardPath}/findings/rebuild`, { method: "POST" }), stoppedStatus: 409, startedStatus: 201, isRun: true },
+      {
+        name: "export",
+        send: () => app.request(`${boardPath}/export-pinned`, { method: "POST", body: JSON.stringify({ destinationFolder: exportFolder, initGit: false, async: true }) }),
+        stoppedStatus: 409,
+        startedStatus: 202,
+        isRun: false,
+      },
+    ];
+    for (const { name, send, stoppedStatus, startedStatus, isRun } of cases) {
+      const before = runCount();
+      const response = await stopAllDuringCall(app, board.id, BoardStore.prototype, "boardFolder", send);
+      assert.equal(response.status, stoppedStatus, name);
+      const stopped = await app.waitForAllRunsEnd(board.id);
+      assert.equal(runCount(), before, `${name}: no run starts after Stop all`);
+      assert.equal(stopped.lastExport, undefined, `${name}: no export starts after Stop all`);
+      assert.equal((await send()).status, startedStatus, name);
+      const started = await app.waitForAllRunsEnd(board.id);
+      assert.ok(isRun ? runCount() > before : started.lastExport?.status === "succeeded", `${name}: the request after Stop all starts`);
+    }
+  });
+
+  test("an answer that Stop all overtakes while the app records it is kept, starts no interest profile update, and the next board run learns it", async () => {
+    app.agentProgram.cards = FIXED_CARDS;
+    const created = await app.createBoardAndRun("Stop all overtakes an answer");
+    const tinyPaperPath = path.join(app.folder, "user-files", "paper.pdf");
+    await mkdir(path.dirname(tinyPaperPath), { recursive: true });
+    await writeTinyPaper(tinyPaperPath);
+    const board = await app.addSourcesAndRun(created.id, [tinyPaperPath]);
+    assert.ok(board.cards.some((card) => card.id === "growth-question"));
+    const runCount = countRuns(app.agentProgram);
+    const { BoardStore } = await import("../src/server/board-store.ts");
+    const response = await stopAllDuringCall(app, board.id, BoardStore.prototype, "recordAnswer", () => app.sendAnswer(board.id, "growth-question", { answer: "Lag phase" }));
+    assert.equal(response.status, 200);
+    await app.waitForAllRunsEnd(board.id);
+    assert.equal(runCount(), 0, "no interest profile update starts after Stop all");
+    assert.deepEqual(Object.entries((await app.readInteractionLog(board.id)).at(-1)!).filter(([key]) => key === "answer"), [["answer", "Lag phase"]]);
+    const updated = await app.updateBoard(board.id);
+    assert.ok(updated.interestProfile.includes("Lag phase (question: growth-question)"), updated.interestProfile);
+  });
+
   test("a remake of a pinned card that Stop all overtakes is recorded as refused and leaves the card, its files and its pin as they were", async () => {
     const board = await app.createBoardAndRun("Stop all overtakes a remake");
     await app.actOnCard(board.id, "wide-table", "pin");
@@ -6602,6 +6720,43 @@ describe("analysis specs in the Jobs queue", () => {
     assert.deepEqual(instructions.filter(isSynthesisRun).map(namesRunWithoutCards), [true]);
     assert.deepEqual(await runSpec(specs.shown).then(({ state, cardIds }) => [state, cardIds]), ["done", ["lag"]]);
     assert.deepEqual(instructions.filter(isSynthesisRun).map(namesRunWithoutCards), [true, false]);
+  });
+
+  test("a run of a spec whose cards could not be checked is failed in Jobs, and one whose private record could not be saved starts no synthesis run until the next board run", async (t) => {
+    app.agentProgram.specs = [{ id: SPEC_ID, text: SPEC_TEXT }];
+    app.agentProgram.specRunWork[SPEC_ID] = { outputs: [], cards: [card("lag", '<meta name="card-width" content="1">')] };
+    const board = await app.createBoardAndRun("Unconfirmed spec outcomes board");
+    const instructions = keepInstructions(app.agentProgram);
+    const isSynthesisRun = (instruction: string) => instruction.includes("lightweight cross-source synthesis pass");
+    const runSpec = async () => {
+      assert.equal((await specRequest(board.id, SPEC_ID, "/run", { method: "POST" })).status, 201);
+      const ended = await app.waitForAllRunsEnd(board.id);
+      const job = ended.queuedJobs.find((item) => item.id === SPEC_ID)!;
+      return { state: job.state, outcome: job.lastRun?.outcome, endOfRunMessage: ended.endOfRunMessage };
+    };
+
+    const { BoardStore } = await import("../src/server/board-store.ts");
+    const addWaitingCandidates = mock.method(BoardStore.prototype, "addWaitingCandidates", async () => {
+      throw new Error("The disk is full.");
+    }, { times: 1 });
+    t.after(() => addWaitingCandidates.mock.restore());
+    const unchecked = await runSpec();
+    assert.deepEqual([unchecked.state, unchecked.outcome], ["failed", "failed"]);
+    assert.match(unchecked.endOfRunMessage ?? "", /failed: the app could not check how the analysis ended: The disk is full\./);
+    assert.equal(instructions.filter(isSynthesisRun).length, 0, "no synthesis run follows a run whose cards were not checked");
+
+    const writeRunRecord = mock.method(JobStore.prototype as unknown as { writeRunRecord: () => Promise<void> }, "writeRunRecord", async () => {
+      throw new Error("The disk is full.");
+    }, { times: 1 });
+    t.after(() => writeRunRecord.mock.restore());
+    const unsaved = await runSpec();
+    assert.deepEqual([unsaved.state, unsaved.outcome], ["done", "done"]);
+    assert.match(unsaved.endOfRunMessage ?? "", /The record of the run of "[^"]+" could not be saved: The disk is full\. The next board run takes in what it found\./);
+    assert.equal(instructions.filter(isSynthesisRun).length, 0, "no synthesis run follows a run whose private record was not saved");
+
+    await app.updateBoard(board.id);
+    await app.waitForAllRunsEnd(board.id);
+    assert.equal((await readAnalysesIndex(board.id)).runs.filter((run) => run.outcome === "done").length, 1, "the next board run reads the saved record");
   });
 
   test("a run of a spec whose estimate is out of date is told to rewrite it and the mark goes once it did; an app that quits during a run records it as stopped", async () => {

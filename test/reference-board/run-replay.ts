@@ -48,8 +48,11 @@ const child = spawn(
 );
 const exited = new Promise<number | null>((resolve) => child.on("exit", resolve));
 for (const stream of [child.stdout, child.stderr]) {
-  stream.pipe(serverLog, { end: false });
-  createInterface({ input: stream }).on("line", (line) => serverLogReader.readLine(line));
+  createInterface({ input: stream }).on("line", (line) => {
+    serverLogReader.readLine(line);
+    // The launch address holds the access token of the server, which the replay keeps in memory only.
+    serverLog.write(line.includes("token=") ? "[the launch address, with its access token, left out]\n" : `${line}\n`);
+  });
 }
 // A signal stops the server, which stops the runs: the agent programs are in process groups of their own.
 for (const signal of ["SIGINT", "SIGTERM"] as const) process.on(signal, () => child.kill("SIGTERM"));

@@ -750,6 +750,7 @@ test("every instruction that makes cards asks for a follow-up question only when
   for (const instruction of [boardInstruction, promptInstruction]) {
     assert.match(instruction, /When nothing new is worth showing, make no card: the app then tells the user that nothing new qualified\./);
   }
+  assert.match(promptInstruction, /rename it into place; write `\[\]` when you made and brought back none\)\./);
 });
 
 test("RunController.stopRuns awaits active runs before closing all provider warm spares and shares shutdown across concurrent calls", async () => {
