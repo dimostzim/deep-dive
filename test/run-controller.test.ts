@@ -310,6 +310,19 @@ test("every run that can make a computed card leaves the board's own figure styl
   assert.match(createRunInstruction("Codex", "gpt-6.2-sol", date, { interactionLogLines: 0, sources: [] }, undefined, "run-logs/run.jsonl"), packageVersionsRule);
 });
 
+test("only a prompt run is told to name an existing card that answers a part of the prompt instead of making it again", () => {
+  const date = new Date(2026, 11, 12);
+  const outputManifestPath = "work/targeted-runs/tr-1/output-cards.json";
+  const namedCardsRule = /When a card that already exists answers a part of the prompt, whether it is on the board, under More results or under Set aside, do not make it again: name it in the same file, adding "namedCards"/;
+  const promptInstruction = createTargetedRunInstruction("Codex", "gpt-6.2-sol", date, "run-logs/run.jsonl", { kind: "prompt", runId: "tr-1", promptText: "compare the strains", outputManifestPath });
+  assert.match(promptInstruction, namedCardsRule);
+  assert.match(promptInstruction, /"sentence": "<one sentence of at most 25 words that says which part of the prompt the card answers>"/);
+  assert.match(promptInstruction, /The app refuses a new extracted card that shows the same figure or table on the same page of the same source as an existing extracted card/);
+  const remakeInstruction = createTargetedRunInstruction("Codex", "gpt-6.2-sol", date, "run-logs/run.jsonl", { kind: "remake-card", runId: "tr-1", targetCardId: "doubling", feedback: "Shorter", outputManifestPath });
+  assert.doesNotMatch(remakeInstruction, /namedCards/);
+  assert.doesNotMatch(createRunInstruction("Codex", "gpt-6.2-sol", date, { interactionLogLines: 0, sources: [] }, undefined, "run-logs/run.jsonl"), /namedCards/);
+});
+
 test("every run that writes card records names a file in the sources folder by its file name alone, and a source ingest gives that name", () => {
   const sourceFileNameRule = /A card record names a file in sources\/ \("source", "inputFiles" and the "source" of "originalFigure"\) by its file name alone, such as "paper\.pdf", never "sources\/paper\.pdf"/;
   const date = new Date(2026, 11, 11);

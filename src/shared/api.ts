@@ -197,6 +197,16 @@ export interface HiddenPinnedCard {
   reason: string;
 }
 
+/** A card that already existed and that a prompt named as the answer to a part of it, as the message at the prompt's end lists it. */
+export interface NamedCard {
+  /** The prompt as the Jobs list labels it. */
+  prompt: string;
+  cardId: string;
+  title?: string;
+  /** The run's sentence that says which part of the prompt the card answers. */
+  sentence: string;
+}
+
 /** Whether an added external resource was downloaded as a PDF or saved as a Markdown web snapshot. */
 export type DownloadedSourceKind = "pdf" | "web-snapshot";
 
@@ -534,6 +544,8 @@ export interface BoardReport {
   endOfRunMessage: string | null;
   /** The board runs, web searches and prompts that ended well without a new card since the last one started, one sentence per line; null when there were none. */
   nothingQualifiedMessage: string | null;
+  /** The shown cards that prompts named as answers since the last board run, web search or prompt started; omitted when there are none. */
+  namedCards?: NamedCard[];
   /**
    * The cards that are shown: the pinned cards, most recently pinned first, then the regular cards in the card order,
    * then the cards set aside. A regular card with `moreResults` is shown under More results, below the board, and a card

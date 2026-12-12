@@ -62,6 +62,7 @@ import {
   removeConfinedTree,
   removeEndOfRunMessage,
   removeMemoryCandidateFolder,
+  removeNamedCards,
   removeNothingQualifiedMessage,
   removeProminentCardsChoice,
   removeUnreadSources,
@@ -774,6 +775,7 @@ export class RunController {
       ]);
       if (earlierUnreadSentences === undefined) await removeEndOfRunMessage(boardFolder, this.store.appDataFolder);
       await removeNothingQualifiedMessage(boardFolder, this.store.appDataFolder);
+      await removeNamedCards(boardFolder, this.store.appDataFolder);
       await removeUnreadSources(boardFolder, this.store.appDataFolder);
       // Also removed here, for a run that the app did not see end (unless a prompt run is actively using it).
       if (!this.hasAnyActiveTargetedRunOfKind(boardId, "prompt")) {
@@ -1249,7 +1251,10 @@ export class RunController {
       await this.jobs.refreshAnalysesIndex(boardFolder);
       cardIdsBefore = await listCardFileIds(boardFolder);
       sourceVersionsAtStart = await readSourceVersionsAtRunStart(boardFolder, this.store.appDataFolder);
-      if (spec.kind === "web-search" || spec.kind === "prompt") await removeNothingQualifiedMessage(boardFolder, this.store.appDataFolder);
+      if (spec.kind === "web-search" || spec.kind === "prompt") {
+        await removeNothingQualifiedMessage(boardFolder, this.store.appDataFolder);
+        await removeNamedCards(boardFolder, this.store.appDataFolder);
+      }
       if (spec.kind === "remake-card") remakeOriginal = await this.store.readRemakeOriginal(boardFolder, spec.targetCardId);
       await this.restoreUnacceptedMemoryChanges(boardId, boardFolder);
       if (spec.kind === "interest-profile") {
@@ -1390,11 +1395,16 @@ export class RunController {
             spec.kind === "source-ingest" ? sourceIngestCardIdPrefix(runId) : spec.kind === "spec" ? specRunCardIdPrefix(runId) : undefined,
           );
           await tieRunCardsToSources(boardFolder, this.store.appDataFolder, sourceVersionsAtStart!, (cardId) => claimedOutputCardIds.includes(cardId));
+          // A prompt names an existing card instead of making its crop again.
+          const { refusedCardIds, repeatedCardIds } =
+            spec.kind === "prompt" && entry.runLogFile !== undefined
+              ? await this.store.refuseRepeatedCrops(boardFolder, claimedOutputCardIds.filter((cardId) => !cardIdsBefore.has(cardId)), entry.runLogFile)
+              : { refusedCardIds: [], repeatedCardIds: [] };
           // A source ingest and a run of a spec count only the cards that are shown, which decide whether a synthesis run follows.
           const rawOutputCardIds =
             spec.kind === "source-ingest" || spec.kind === "spec"
               ? await filterShownCardIds(boardFolder, claimedOutputCardIds, this.store.appDataFolder)
-              : claimedOutputCardIds;
+              : claimedOutputCardIds.filter((cardId) => !refusedCardIds.includes(cardId));
           if (spec.kind === "source-ingest" && (entry.isStopRequested || this.deletingBoards.has(boardId))) {
             return;
           }
@@ -1451,15 +1461,18 @@ export class RunController {
             return;
           }
           if (spec.kind === "source-ingest" || spec.kind === "spec") await this.store.addWaitingCandidates(boardFolder, mergedOutputIds);
+          let namedCardIds: string[] = [];
           if (spec.kind === "prompt" && entry.runLogFile !== undefined) {
+            const choiceSegments = [...TARGETED_RUNS_WORK_FOLDER.split("/"), runId, PROMINENT_CARDS_FILE];
             // A prompt chooses among the new cards it made: a card it names that was on the board before it started is not its own.
             await this.store.applyProminentCardsChoice(
               boardFolder,
               outputCardIds.filter((cardId) => !cardIdsBefore.has(cardId)),
-              [...TARGETED_RUNS_WORK_FOLDER.split("/"), runId, PROMINENT_CARDS_FILE],
+              choiceSegments,
               entry.runLogFile,
               spec.promptText,
             );
+            namedCardIds = await this.store.applyNamedCards(boardFolder, choiceSegments, cardIdsBefore, repeatedCardIds, entry.runLogFile, spec.label);
           }
           if (spec.kind === "remake-card") {
             await this.store.recordTargetedRemakeOutcome(boardFolder, spec.targetCardId, {
@@ -1489,6 +1502,7 @@ export class RunController {
               outputCardIds: mergedOutputIds,
             });
             if (
+              namedCardIds.length === 0 &&
               (await filterShownCardIds(boardFolder, mergedOutputIds, this.store.appDataFolder)).length === 0 &&
               (await this.jobs.readSpecIdsStartingWith(boardFolder, specIdPrefix(runId))).length === 0
             ) {

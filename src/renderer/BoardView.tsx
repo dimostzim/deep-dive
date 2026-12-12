@@ -807,7 +807,7 @@ export function BoardView({
               onShowCards={scrollToCards}
               onBoardUpdated={adoptBoard}
             />
-            <RunBar board={board} />
+            <RunBar board={board} onOpenCard={handleEnlarge} />
             <ActionsMenu
               triggerRef={actionsButtonRef}
               pinnedCount={pinnedCount}

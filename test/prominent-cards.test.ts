@@ -40,6 +40,15 @@ function makeExtractedCard(id: string, source: string, figure: string): FakeCard
   };
 }
 
+/** An insight card that rests on the cards `restsOn` and passes the card checker. */
+function makeInsightCard(id: string, restsOn: string[]): FakeCard {
+  return {
+    id,
+    html: `<!doctype html><html><head><meta charset="utf-8"><meta name="card-width" content="1"><style>${CARD_STYLE}</style></head><body><svg></svg><h1>Insight ${id}</h1><p>What follows from ${restsOn.join(" and ")}.</p></body></html>`,
+    record: { kind: "insight", agentProgram: "fake agent program", model: "fake-model", date: "2026-12-12", followUpQuestion: "Why?", restsOn, reasoning: "Because." },
+  };
+}
+
 /** A fake agent program whose source ingests write SOURCE_CARD_COUNTS cards under their run's card id prefix, and that can hold its board runs and its prompts. */
 class ChoosingAgent extends FakeAgentProgram {
   readonly boardRunInstructions: string[] = [];
@@ -197,11 +206,14 @@ describe("the choice of prominent cards", () => {
     return (await response.json()) as BoardReport;
   }
 
-  async function readRefusedChoices(boardId: string): Promise<string[]> {
+  /** Returns the values of `field` in the lines of the board's run logs that have it. */
+  async function readRunLogField(boardId: string, field: string): Promise<string[]> {
     const logsFolder = path.join(boardsFolder, boardId, RUN_LOGS_FOLDER);
     const lines = (await Promise.all((await readdir(logsFolder)).map((name) => readFile(path.join(logsFolder, name), "utf8")))).flatMap((text) => text.split("\n"));
-    return lines.filter((line) => line.includes('"refusedChoice"')).map((line) => (JSON.parse(line) as { refusedChoice: string }).refusedChoice);
+    return lines.filter((line) => line.includes(`"${field}"`)).map((line) => (JSON.parse(line) as Record<string, string>)[field]!);
   }
+
+  const readRefusedChoices = (boardId: string) => readRunLogField(boardId, "refusedChoice");
 
   async function readBoardReport(boardId: string): Promise<BoardReport> {
     const response = await fetch(`${server!.url}api/boards/${encodeURIComponent(boardId)}`, { headers: server!.authHeaders });
@@ -371,19 +383,14 @@ describe("the choice of prominent cards", () => {
     assert.equal(added.status, 201);
     const userCardId = ((await added.json()) as BoardReport).cards[0]!.id;
 
-    const makeInsightCard = (id: string, restsOn: string[]): FakeCard => ({
-      id,
-      html: `<!doctype html><html><head><meta charset="utf-8"><meta name="card-width" content="1"><style>${CARD_STYLE}</style></head><body><svg></svg><h1>Insight ${id}</h1><p>What follows from ${restsOn.join(" and ")}.</p></body></html>`,
-      record: { kind: "insight", agentProgram: "fake agent program", model: "fake-model", date: "2026-12-12", followUpQuestion: "Why?", restsOn, reasoning: "Because." },
-    });
     agent.promptCards = [
-      makeExtractedCard("p-base", "paper-b.pdf", "Figure 2"),
+      makeExtractedCard("p-base", "paper-b.pdf", "Figure 4"),
       makeInsightCard("p-mid", ["p-base"]),
       makeInsightCard("p-top", ["p-mid"]),
       makeInsightCard("p-panel", [userCardId]),
     ];
     agent.prominentCards = { prominent: ["p-base", "p-mid"] };
-    await sendPrompt(boardId, "What follows from Figure 2 of paper B and my notes?");
+    await sendPrompt(boardId, "What follows from Figure 4 of paper B and my notes?");
     const board = await waitForBoard(server!, boardId, (next) => isIdle(next) && next.cards.some((card) => card.id === "p-panel"));
     const sourcesOf = (cardId: string) => board.cards.find((card) => card.id === cardId)?.moreResults?.sources;
     assert.deepEqual(sourcesOf("p-top"), ["paper-b.pdf"]);
@@ -474,5 +481,139 @@ describe("the choice of prominent cards", () => {
     const afterRun = await waitForBoard(server!, boardId, (next) => isIdle(next) && next.cards.length === 9);
     assert.deepEqual(onBoard(afterRun).sort(), board.cards.map((card) => card.id).sort());
     assert.deepEqual(inMoreResults(afterRun).map((card) => card.id), ["later-card"]);
+  });
+
+  test("a prompt names existing cards as answers: one under More results and one set aside move onto the board without a thumbs up, a pinned one stays where the user placed it, a name of no card is dropped, and the message lists them", async () => {
+    const { boardId, release } = await createBoardWithHeldFirstAnalysis();
+    const [chosen, pinned] = (await readBoardReport(boardId)).cards.map((card) => card.id);
+    agent.prominentCards = { prominent: [chosen, pinned] };
+    release();
+    const board = await waitForBoard(server!, boardId, isIdle);
+    const [waiting, setAside] = inMoreResults(board).map((card) => card.id);
+    await postCardAction(boardId, pinned!, "pin");
+    const sendResponse = await fetch(`${server!.url}api/boards/${encodeURIComponent(boardId)}/cards/${encodeURIComponent(setAside!)}/send-to-end`, {
+      method: "POST",
+      headers: server!.authHeaders,
+    });
+    assert.equal(sendResponse.status, 200);
+    assert.equal(((await sendResponse.json()) as BoardReport).cards.find((card) => card.id === setAside)!.isDemoted, true);
+    const title = (cardId: string) => board.cards.find((card) => card.id === cardId)!.title;
+
+    const prompt = "Show the growth, table and curve, and compare";
+    agent.promptCards = [makeExtractedCard("p-new", "paper-c.pdf", "Figure 9")];
+    agent.prominentCards = {
+      prominent: ["p-new"],
+      namedCards: [
+        { cardId: waiting, sentence: "It shows the growth figure of paper A." },
+        { cardId: setAside, sentence: "It shows the table\nof paper B." },
+        { cardId: pinned, sentence: "It shows the curve of paper C." },
+        { cardId: "no-such-card", sentence: "It shows nothing." },
+        { cardId: "p-new", sentence: "It is the new comparison." },
+      ],
+    };
+    await sendPrompt(boardId, prompt);
+    const afterPrompt = await waitForBoard(server!, boardId, (next) => isIdle(next) && next.cards.some((card) => card.id === "p-new"));
+    assert.equal(afterPrompt.cards[0]!.id, pinned, "the pinned card stays pinned at the top");
+    assert.equal(afterPrompt.cards[0]!.pinned, true);
+    for (const cardId of [chosen, waiting, setAside, "p-new"]) assert.ok(onBoard(afterPrompt).includes(cardId!), `${cardId} is on the board`);
+    assert.equal(afterPrompt.cards.find((card) => card.id === setAside)!.isDemoted, undefined, "the card set aside is back on the board");
+    assert.deepEqual(afterPrompt.namedCards, [
+      { prompt, cardId: waiting, title: title(waiting!), sentence: "It shows the growth figure of paper A." },
+      { prompt, cardId: setAside, title: title(setAside!), sentence: "It shows the table of paper B." },
+      { prompt, cardId: pinned, title: title(pinned!), sentence: "It shows the curve of paper C." },
+    ]);
+    assert.equal(afterPrompt.nothingQualifiedMessage, null);
+    assert.deepEqual(await readRunLogField(boardId, "droppedNamedCard"), [
+      'The named card "no-such-card" was dropped: it is not a card shown on the board, under More results or under Set aside.',
+      'The named card "p-new" was dropped: it is a card that this prompt made, not one that already existed.',
+    ]);
+    const logLines = (await readFile(path.join(boardsFolder, boardId, INTERACTION_LOG_FILE), "utf8")).trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+    assert.deepEqual(
+      logLines.filter((line) => line.action === "thumbs-up" || line.action === "show-on-board"),
+      [],
+      "naming a card records neither a thumbs up nor a move of the user",
+    );
+
+    // A prompt answered only by an existing card is not a prompt without a result, and the next prompt replaces the list.
+    agent.promptCards = [];
+    agent.prominentCards = { prominent: [], namedCards: [{ cardId: chosen, sentence: "It shows the curve of paper C." }] };
+    await sendPrompt(boardId, "Show the curve of paper C");
+    const afterSecond = await waitForBoard(server!, boardId, (next) => isIdle(next) && next.namedCards?.length === 1);
+    assert.equal(afterSecond.nothingQualifiedMessage, null);
+    assert.equal(afterSecond.endOfRunMessage, null);
+    assert.deepEqual(afterSecond.namedCards, [{ prompt: "Show the curve of paper C", cardId: chosen, title: title(chosen!), sentence: "It shows the curve of paper C." }]);
+  });
+
+  test("a prompt's new extracted card that repeats a crop on the board is refused with the existing card to name instead, while another panel of the same figure and an insight card about existing cards are kept", async () => {
+    const { boardId, release } = await createBoardWithHeldFirstAnalysis();
+    agent.prominentCards = { prominent: [] };
+    release();
+    const board = await waitForBoard(server!, boardId, isIdle);
+    const figureOneOfPaperA = board.cards.find((card) => card.title === "Figure 1 of paper-a.pdf")!.id;
+
+    const otherPage = makeExtractedCard("p-other-page", "paper-a.pdf", "Figure 1");
+    agent.promptCards = [
+      makeExtractedCard("p-repeat", "paper-a.pdf", "fig.  1"),
+      makeExtractedCard("p-panel", "paper-a.pdf", "Figure 1b"),
+      { ...otherPage, record: { ...otherPage.record!, page: 2 } as FakeCard["record"] },
+      makeInsightCard("p-insight", [figureOneOfPaperA]),
+    ];
+    agent.prominentCards = { prominent: ["p-panel", "p-insight"] };
+    await sendPrompt(boardId, "Show Figure 1 of paper A and what follows from it");
+    const afterPrompt = await waitForBoard(server!, boardId, (next) => isIdle(next) && next.cards.some((card) => card.id === "p-insight"));
+    const shown = afterPrompt.cards.map((card) => card.id);
+    assert.ok(!shown.includes("p-repeat"), "the repeated crop is refused");
+    for (const cardId of ["p-panel", "p-other-page", "p-insight"]) assert.ok(shown.includes(cardId), `${cardId} is kept`);
+    assert.deepEqual(await readRunLogField(boardId, "refusedCard"), [
+      `The card "p-repeat" was refused: it shows fig.  1 on page 1 of "paper-a.pdf", as the card ${JSON.stringify(figureOneOfPaperA)} does. Name ${JSON.stringify(figureOneOfPaperA)} in "namedCards" of prominent-cards.json instead.`,
+    ]);
+    assert.deepEqual(await readRefusedChoices(boardId), []);
+    assert.ok(onBoard(afterPrompt).includes(figureOneOfPaperA), "the existing card the refused crop repeats is moved onto the board");
+    assert.deepEqual(afterPrompt.namedCards, [
+      { prompt: "Show Figure 1 of paper A and what follows from…", cardId: figureOneOfPaperA, title: "Figure 1 of paper-a.pdf", sentence: "It already shows Figure 1 on page 1 of paper-a.pdf." },
+    ]);
+  });
+
+  test("a prompt answered only by a refused repeated crop shows the existing card instead, named once when the run named it too, and a name with an over-long sentence keeps its card with the app's sentence", async () => {
+    const { boardId, release } = await createBoardWithHeldFirstAnalysis();
+    agent.prominentCards = { prominent: [] };
+    release();
+    const board = await waitForBoard(server!, boardId, isIdle);
+    const cardIdOf = (title: string) => board.cards.find((card) => card.title === title)!.id;
+    const [figureOneOfPaperB, figureTwoOfPaperB, figureThreeOfPaperB] = ["Figure 1", "Figure 2", "Figure 3"].map((figure) => cardIdOf(`${figure} of paper-b.pdf`));
+
+    // The run makes the crop again and names nothing.
+    agent.promptCards = [makeExtractedCard("p-again", "paper-b.pdf", "Figure 1")];
+    agent.prominentCards = { prominent: [] };
+    await sendPrompt(boardId, "Show Figure 1 of paper B");
+    const afterRepeat = await waitForBoard(server!, boardId, (next) => isIdle(next) && next.namedCards !== undefined);
+    assert.ok(!afterRepeat.cards.some((card) => card.id === "p-again"), "the repeated crop is refused");
+    assert.ok(onBoard(afterRepeat).includes(figureOneOfPaperB!), "the existing card leaves More results for the board");
+    assert.deepEqual(afterRepeat.namedCards, [
+      { prompt: "Show Figure 1 of paper B", cardId: figureOneOfPaperB, title: "Figure 1 of paper-b.pdf", sentence: "It already shows Figure 1 on page 1 of paper-b.pdf." },
+    ]);
+    assert.equal(afterRepeat.nothingQualifiedMessage, null);
+    assert.equal(afterRepeat.endOfRunMessage, null);
+
+    // The run makes the crop again and also names the card; a name whose sentence is too long keeps its card.
+    const longSentence = Array.from({ length: 61 }, () => "word").join(" ");
+    agent.promptCards = [makeExtractedCard("p-again-2", "paper-b.pdf", "Figure 2")];
+    agent.prominentCards = {
+      prominent: [],
+      namedCards: [
+        { cardId: figureTwoOfPaperB, sentence: "It shows Figure 2 of paper B." },
+        { cardId: figureThreeOfPaperB, sentence: longSentence },
+      ],
+    };
+    await sendPrompt(boardId, "Show Figures 2 and 3 of paper B");
+    const afterBoth = await waitForBoard(server!, boardId, (next) => isIdle(next) && next.namedCards?.length === 2);
+    assert.deepEqual(afterBoth.namedCards, [
+      { prompt: "Show Figures 2 and 3 of paper B", cardId: figureTwoOfPaperB, title: "Figure 2 of paper-b.pdf", sentence: "It shows Figure 2 of paper B." },
+      { prompt: "Show Figures 2 and 3 of paper B", cardId: figureThreeOfPaperB, title: "Figure 3 of paper-b.pdf", sentence: "It already shows Figure 3 on page 1 of paper-b.pdf." },
+    ]);
+    for (const cardId of [figureTwoOfPaperB, figureThreeOfPaperB]) assert.ok(onBoard(afterBoth).includes(cardId!), `${cardId} is on the board`);
+    assert.deepEqual(await readRunLogField(boardId, "droppedNamedCard"), [
+      `The sentence for the named card ${JSON.stringify(figureThreeOfPaperB)} was dropped: it has 61 words, more than 60. The card is listed with a sentence of the app.`,
+    ]);
   });
 });

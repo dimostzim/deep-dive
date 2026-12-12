@@ -522,4 +522,38 @@ with sync_playwright() as p:
 `,
     );
   });
+
+  test("the message at the end of a prompt lists the existing card it named, back from Set aside, and its title opens the card", async (t) => {
+    const board = await startBoard(t, [makeResultCard("first", "First growth result"), makeResultCard("second", "Second growth result")], "Named cards");
+    if (board === undefined) return;
+    const boardUrl = `${server!.url}api/boards/${encodeURIComponent(board.id)}`;
+    assert.equal((await fetch(`${boardUrl}/cards/second/send-to-end`, { method: "POST", headers: server!.authHeaders })).status, 200);
+    fakeAgent.promptCards = [];
+    fakeAgent.prominentCards = { prominent: [], namedCards: [{ cardId: "second", sentence: "It shows the growth of the second strain." }] };
+    const prompted = await fetch(`${boardUrl}/prompts`, { method: "POST", headers: server!.authHeaders, body: JSON.stringify({ text: "How did the second strain grow?" }) });
+    assert.equal(prompted.status, 201);
+    for (let attempt = 0; attempt < 200; attempt++) {
+      const current = (await (await fetch(boardUrl, { headers: server!.authHeaders })).json()) as BoardReport;
+      if (current.targetedRuns.length === 0 && current.namedCards !== undefined) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    await runCheck(
+      board,
+      `
+with sync_playwright() as p:
+    browser, page = open_board(p, 1440)
+    page.locator('.card[data-card-id="second"]').wait_for()
+    assert page.locator(".card-band-toggle", has_text="Set aside").count() == 0, "the named card left Set aside"
+    message = page.locator(".run-message.run-message--no-problem")
+    assert message.inner_text() == 'Prompt "How did the second strain grow?" is answered by "Second growth result": It shows the growth of the second strain.', message.inner_text()
+    message.click()
+    panel = page.locator(".run-message-panel")
+    assert panel.inner_text() == 'Prompt "How did the second strain grow?" is answered by Second growth result: It shows the growth of the second strain.', panel.inner_text()
+    panel.get_by_role("button", name="Second growth result", exact=True).click()
+    page.wait_for_selector('.card[data-card-id="second"] .card-panel.enlarged')
+    assert page_errors == [], page_errors
+    browser.close()
+`,
+    );
+  });
 });

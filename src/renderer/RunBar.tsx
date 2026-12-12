@@ -9,10 +9,11 @@ const REMAKE_HIDDEN_CARD_FEEDBACK = "Make this card again from its sources as th
 
 /**
  * Why a pinned card is not shown, with buttons to remake or unpin it. When idle: what the last run reported at its end,
- * which runs ended without anything new that qualified, and "Update board".
+ * which runs ended without anything new that qualified, the cards that prompts named as answers, each opening the card
+ * with `onOpenCard`, and "Update board".
  * During a run: the Jobs dropdown is the single top-bar indicator, so RunBar shows only any start error.
  */
-export function RunBar({ board }: { board: BoardReport }) {
+export function RunBar({ board, onOpenCard }: { board: BoardReport; onOpenCard: (cardId: string) => void }) {
   const [isSending, setIsSending] = useState(false);
   // Blocks a second click that arrives before the disabled button is rendered.
   const isSendingRef = useRef(false);
@@ -38,6 +39,9 @@ export function RunBar({ board }: { board: BoardReport }) {
 
   const hiddenPinnedMessage = board.hiddenPinnedCards
     ?.map(({ id, title, reason }) => `Pinned card ${JSON.stringify(title ?? id)} is not shown: ${reason}.`)
+    .join("\n");
+  const namedCardsMessage = board.namedCards
+    ?.map(({ prompt, cardId, title, sentence }) => `Prompt ${JSON.stringify(prompt)} is answered by ${JSON.stringify(title ?? cardId)}: ${sentence}`)
     .join("\n");
 
   return (
@@ -71,6 +75,25 @@ export function RunBar({ board }: { board: BoardReport }) {
           {board.endOfRunMessage !== null && <MessageButton key={board.endOfRunMessage} message={board.endOfRunMessage} />}
           {board.nothingQualifiedMessage !== null && (
             <MessageButton key={board.nothingQualifiedMessage} message={board.nothingQualifiedMessage} isProblem={false} />
+          )}
+          {namedCardsMessage !== undefined && (
+            <MessageButton
+              key={namedCardsMessage}
+              message={namedCardsMessage}
+              isProblem={false}
+              renderLine={(index) => {
+                const { prompt, cardId, title, sentence } = board.namedCards![index]!;
+                return (
+                  <>
+                    Prompt {JSON.stringify(prompt)} is answered by{" "}
+                    <button className="run-message-card-link" onClick={() => onOpenCard(cardId)}>
+                      {title ?? cardId}
+                    </button>
+                    : {sentence}
+                  </>
+                );
+              }}
+            />
           )}
           <button className="run-button" onClick={() => send(startRun)} disabled={isSending}>
             <RefreshCw size={12} strokeWidth={1.9} className={isSending ? "spin" : undefined} aria-hidden="true" />

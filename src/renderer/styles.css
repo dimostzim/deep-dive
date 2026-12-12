@@ -1919,6 +1919,12 @@ button svg {
   text-decoration: underline;
 }
 
+.run-message-card-link {
+  padding: 0;
+  color: var(--text);
+  text-decoration: underline;
+}
+
 .run-elapsed {
   flex: none;
   white-space: nowrap;

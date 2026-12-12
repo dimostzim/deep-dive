@@ -25,6 +25,7 @@ import {
   type MemoryFileRequest,
   type MemoryVersion,
   type MemoryVersionCause,
+  type NamedCard,
   type PromptHistoryItem,
   type QuestionCardInfo,
   type QueuedJobReport,
@@ -113,7 +114,8 @@ export const DEMOTED_CARDS_FILE = "demoted-cards.json";
 export const CANDIDATE_CARDS_FILE = "candidate-cards.json";
 /**
  * Written by the agent program: its choice of the prominent cards among the candidates, as {"prominent": [card ids]}; a
- * prompt run may add "promptParts". A board run writes it in the board folder, a prompt run in its own work folder.
+ * prompt run may add "promptParts" and "namedCards". A board run writes it in the board folder, a prompt run in its own
+ * work folder.
  */
 export const PROMINENT_CARDS_FILE = "prominent-cards.json";
 /** The most candidates one choice makes prominent; a prompt that asks for several things may get one per part. */
@@ -146,6 +148,11 @@ export const END_OF_RUN_MESSAGE_FILE = "end-of-run-message.txt";
  * one sentence per line, such as "Update board: nothing new qualified."; missing when there were none.
  */
 export const NOTHING_QUALIFIED_FILE = "nothing-qualified.txt";
+/**
+ * The cards that prompts named as answers since the last board run, web search or prompt started, as a JSON list of
+ * {"prompt", "cardId", "sentence"}; missing when there were none.
+ */
+export const NAMED_CARDS_FILE = "named-cards.json";
 /**
  * How many lines the log of interactions had, and which sources the board had, when the last run that
  * finished, neither stopped nor failed, took the board, as {"interactionLogLines": 12, "sources": ["paper.pdf"]};
@@ -601,6 +608,20 @@ export async function appendNothingQualifiedMessage(boardFolder: string, sentenc
 
 export async function removeNothingQualifiedMessage(boardFolder: string, appDataFolder?: string): Promise<void> {
   await removeBoardMetadataFile(boardFolder, NOTHING_QUALIFIED_FILE, appDataFolder);
+}
+
+export async function removeNamedCards(boardFolder: string, appDataFolder?: string): Promise<void> {
+  await removeBoardMetadataFile(boardFolder, NAMED_CARDS_FILE, appDataFolder);
+}
+
+/** Reads the cards that prompts named as answers; a file that is not such a list holds none. */
+async function readNamedCards(boardFolder: string): Promise<Omit<NamedCard, "title">[]> {
+  const text = await readConfinedTextFile(boardFolder, [NAMED_CARDS_FILE], MAX_METADATA_BYTES);
+  const parsed = text === undefined ? undefined : parseJson(text);
+  const isNamedCard = (value: unknown): value is Omit<NamedCard, "title"> =>
+    isJsonObject(value) && typeof value.prompt === "string" && typeof value.cardId === "string" && typeof value.sentence === "string";
+  if (!Array.isArray(parsed) || !parsed.every(isNamedCard)) return [];
+  return parsed.map(({ prompt, cardId, sentence }) => ({ prompt, cardId, sentence }));
 }
 
 async function writeMessageFile(boardFolder: string, fileName: string, message: string, appDataFolder?: string): Promise<void> {
@@ -1994,6 +2015,10 @@ export class BoardStore {
     if (hasStaleSuggestionSources) {
       await this.pruneMissingSuggestionSources(boardFolder);
     }
+    const shownCardIds = new Set(cards.map((card) => card.id));
+    const namedCards = (await readNamedCards(boardFolder))
+      .filter(({ cardId }) => shownCardIds.has(cardId))
+      .map((namedCard): NamedCard => ({ ...namedCard, ...(titles.has(namedCard.cardId) ? { title: titles.get(namedCard.cardId)! } : {}) }));
     const activeProcesses = [...buildActiveProcesses(run, targetedRuns, cards, titles), ...exportProcesses];
     // A run keeps a stated finding word for word, so only the user can let one go whose cards all lost their source.
     const statedFindingsWithSourceChangedCards = parseMemoryFile("findings", findings)
@@ -2015,6 +2040,7 @@ export class BoardStore {
       ...(lastExport === null ? {} : { lastExport }),
       endOfRunMessage,
       nothingQualifiedMessage,
+      ...(namedCards.length === 0 ? {} : { namedCards }),
       cards,
       ...(hiddenPinnedCards.length === 0 ? {} : { hiddenPinnedCards }),
       ...(statedFindingsWithSourceChangedCards.length === 0 ? {} : { statedFindingsWithSourceChangedCards }),
@@ -3008,6 +3034,123 @@ export class BoardStore {
       await writeCandidateCards(boardFolder, { ...candidates, waiting, notChosen: [...new Set([...earlierNotChosen, ...notChosen])] }, this.appDataFolder);
     });
     return refusal;
+  }
+
+  /**
+   * Refuses the extracted cards among `newCardIds`, the new cards of a prompt run, that show the same crop (see
+   * `nameCrop`) as another extracted card that is shown: each goes to the list of removed cards, with the reason appended
+   * to the run's log `runLogFile`. Returns the refused card ids and the existing cards they repeat.
+   */
+  async refuseRepeatedCrops(
+    boardFolder: string,
+    newCardIds: readonly string[],
+    runLogFile: string,
+  ): Promise<{ refusedCardIds: string[]; repeatedCardIds: string[] }> {
+    const refusedCardIds: string[] = [];
+    const repeatedCardIds: string[] = [];
+    await this.recordInOrder(async () => {
+      if (newCardIds.length === 0 || !(await isExistingBoardFolder(boardFolder))) return;
+      const { shownCards } = await checkBoardCards(boardFolder, this.appDataFolder);
+      const existingCardIdsByCrop = new Map<string, string>();
+      for (const [cardId, card] of shownCards) {
+        const crop = nameCrop(card.record);
+        if (crop !== undefined && !newCardIds.includes(cardId)) existingCardIdsByCrop.set(crop, cardId);
+      }
+      for (const cardId of newCardIds) {
+        const record = shownCards.get(cardId)?.record;
+        const crop = record === undefined ? undefined : nameCrop(record);
+        const existingCardId = crop === undefined ? undefined : existingCardIdsByCrop.get(crop);
+        if (existingCardId === undefined) continue;
+        refusedCardIds.push(cardId);
+        repeatedCardIds.push(existingCardId);
+        const { source, page, figure } = readCardRecordFields(record!);
+        const refusal = `The card ${JSON.stringify(cardId)} was refused: it shows ${figure} on page ${page} of ${JSON.stringify(source)}, as the card ${JSON.stringify(existingCardId)} does. Name ${JSON.stringify(existingCardId)} in "namedCards" of ${PROMINENT_CARDS_FILE} instead.`;
+        await appendConfinedLine(path.dirname(runLogFile), path.basename(runLogFile), JSON.stringify({ refusedCard: refusal } satisfies RefusedCard) + "\n");
+      }
+      if (refusedCardIds.length > 0) {
+        await writeRemovedCards(boardFolder, [...(await readRemovedCards(boardFolder, this.appDataFolder)), ...refusedCardIds], this.appDataFolder);
+      }
+    });
+    return { refusedCardIds, repeatedCardIds };
+  }
+
+  /**
+   * Takes the cards that a prompt run named as answers to parts of the prompt `prompt`, under "namedCards" of its
+   * choice of prominent cards at `choiceSegments`. A named card must be shown, on the board, under More results or under
+   * Set aside, and must have been there before the run started, `cardIdsBefore`; a name that fails is dropped, with the
+   * reason appended to the run's log `runLogFile`. The app itself names, with a sentence of its own (see
+   * `describeExistingCard`), each card of `repeatedCardIds`, the existing cards that the run's refused crops repeat, and
+   * each card whose name the run gave a sentence of more than MAX_NAMED_CARD_SENTENCE_WORDS words. A named card under
+   * More results or Set aside moves onto the board, as "Show on board" and "Bring back" move it, without an entry in
+   * the log of interactions. The named cards are added to NAMED_CARDS_FILE, and their ids returned.
+   */
+  async applyNamedCards(
+    boardFolder: string,
+    choiceSegments: readonly string[],
+    cardIdsBefore: ReadonlySet<string>,
+    repeatedCardIds: readonly string[],
+    runLogFile: string,
+    prompt: string,
+  ): Promise<string[]> {
+    const namedCardIds: string[] = [];
+    await this.recordInOrder(async () => {
+      if (!(await isExistingBoardFolder(boardFolder))) return;
+      const choiceText = await readConfinedTextFile(boardFolder, choiceSegments, MAX_METADATA_BYTES);
+      const choice = choiceText === undefined ? undefined : parseJson(choiceText);
+      const runNames: unknown = isJsonObject(choice) ? choice.namedCards : undefined;
+      const dropName = (reason: string) =>
+        appendConfinedLine(path.dirname(runLogFile), path.basename(runLogFile), JSON.stringify({ droppedNamedCard: reason } satisfies DroppedNamedCard) + "\n");
+      if (runNames !== undefined && !Array.isArray(runNames)) {
+        await dropName(`Every named card was dropped: "namedCards" is not a list of {"cardId", "sentence"}.`);
+      }
+      const { shownCards } = await checkBoardCards(boardFolder, this.appDataFolder);
+      const namedCards: Omit<NamedCard, "title">[] = [];
+      const cardIdsNamedByApp = [...repeatedCardIds];
+      for (const name of Array.isArray(runNames) ? (runNames as unknown[]) : []) {
+        if (!isJsonObject(name) || typeof name.cardId !== "string" || typeof name.sentence !== "string" || name.sentence.trim() === "") {
+          await dropName(`The named card ${JSON.stringify(name)} was dropped: it is not {"cardId", "sentence"} with a sentence.`);
+          continue;
+        }
+        const cardId = name.cardId;
+        const problem = !shownCards.has(cardId)
+          ? "it is not a card shown on the board, under More results or under Set aside"
+          : !cardIdsBefore.has(cardId)
+            ? "it is a card that this prompt made, not one that already existed"
+            : namedCardIds.includes(cardId)
+              ? "it is named twice"
+              : undefined;
+        if (problem !== undefined) {
+          await dropName(`The named card ${JSON.stringify(cardId)} was dropped: ${problem}.`);
+          continue;
+        }
+        const sentence = name.sentence.replace(/\s+/g, " ").trim();
+        const wordCount = sentence.split(" ").length;
+        if (wordCount > MAX_NAMED_CARD_SENTENCE_WORDS) {
+          await dropName(`The sentence for the named card ${JSON.stringify(cardId)} was dropped: it has ${wordCount} words, more than ${MAX_NAMED_CARD_SENTENCE_WORDS}. The card is listed with a sentence of the app.`);
+          cardIdsNamedByApp.push(cardId);
+          continue;
+        }
+        namedCardIds.push(cardId);
+        namedCards.push({ prompt, cardId, sentence });
+      }
+      for (const cardId of cardIdsNamedByApp) {
+        const card = shownCards.get(cardId);
+        if (card === undefined || namedCardIds.includes(cardId)) continue;
+        namedCardIds.push(cardId);
+        namedCards.push({ prompt, cardId, sentence: describeExistingCard(card.record) });
+      }
+      if (namedCards.length === 0) return;
+      const candidates = await readCandidateCards(boardFolder, this.appDataFolder);
+      if (candidates.notChosen.some((cardId) => namedCardIds.includes(cardId))) {
+        await writeCandidateCards(boardFolder, { ...candidates, notChosen: candidates.notChosen.filter((cardId) => !namedCardIds.includes(cardId)) }, this.appDataFolder);
+      }
+      const demotedCardIds = await readDemotedCards(boardFolder, this.appDataFolder);
+      if (demotedCardIds.some((cardId) => namedCardIds.includes(cardId))) {
+        await writeDemotedCards(boardFolder, demotedCardIds.filter((cardId) => !namedCardIds.includes(cardId)), this.appDataFolder);
+      }
+      await writeMessageFile(boardFolder, NAMED_CARDS_FILE, JSON.stringify([...(await readNamedCards(boardFolder)), ...namedCards], null, 2), this.appDataFolder);
+    });
+    return namedCardIds;
   }
 
   /**
@@ -4273,6 +4416,41 @@ async function readUserPlacedCardIds(boardFolder: string, appDataFolder: string 
 export interface RefusedChoice {
   /** Why the app ignored the choice, in one sentence. */
   refusedChoice: string;
+}
+
+/** What a prompt run's refusal of a new extracted card that repeats a crop on the board appends to the run's log, as one JSON line. */
+export interface RefusedCard {
+  /** Which card was refused, why, and which existing card to name instead, in two sentences. */
+  refusedCard: string;
+}
+
+/** What a prompt run appends to the run's log, as one JSON line, for a card it named as an answer that the app dropped. */
+export interface DroppedNamedCard {
+  /** Which name was dropped and why, in one sentence. */
+  droppedNamedCard: string;
+}
+
+/** The most words of the sentence a run gives for a card it names as an answer; a longer one is replaced by `describeExistingCard`. */
+const MAX_NAMED_CARD_SENTENCE_WORDS = 60;
+
+/** The app's sentence for an existing card that answers a prompt, from its card record. */
+function describeExistingCard(record: Record<string, unknown>): string {
+  const { kind, source, page, figure, inputFiles } = readCardRecordFields(record);
+  if (kind === "extracted") return `It already shows ${figure} on page ${page} of ${source}.`;
+  if (kind === "computed" && inputFiles !== undefined && inputFiles.length > 0) return `It already shows a result computed from ${inputFiles.join(", ")}.`;
+  return "It is a card that already exists.";
+}
+
+/**
+ * Names the crop that an extracted card shows by its source and page as written and its figure with case, spaces and
+ * the words "Figure" and "Fig." made alike, so that "Figure 1b" and "fig. 1B" name the same crop and "Figure 1c" another
+ * one; undefined for any other card.
+ */
+function nameCrop(record: Record<string, unknown>): string | undefined {
+  const { kind, source, page, figure } = readCardRecordFields(record);
+  if (kind !== "extracted") return undefined;
+  const label = figure!.toLowerCase().replace(/\bfig(?:ure\b|\.|\b)/g, "fig").replace(/\s+/g, "");
+  return JSON.stringify([source, page, label]);
 }
 
 /**
