@@ -32,6 +32,7 @@ const FIELD_LABELS: Record<CardRecordField, string> = {
   sources: "Sources",
   question: "Question",
   options: "Options",
+  why: "Why",
   preference: "Only you can decide",
   recommendedAnswer: "Recommended answer",
   reasoning: "Reasoning",

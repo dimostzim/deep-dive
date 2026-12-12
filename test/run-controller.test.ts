@@ -152,7 +152,7 @@ test("a run stopped while its agent program is starting never starts the agent p
   assert.deepEqual(await readdir(path.join(boardFolder, "cards")), []);
   // Stopped before the run log was made, so it leaves none.
   // "data" is this test's data folder of the app, which holds the Pythons installed before the agent program starts.
-  assert.deepEqual((await readdir(boardFolder)).filter((name) => name !== "data"), ["cards", "cards-before-evidence-rules.json", "cards-before-last-run.json", "cards-before-result-rules.json", "sources"]);
+  assert.deepEqual((await readdir(boardFolder)).filter((name) => name !== "data"), ["cards", "cards-before-evidence-rules.json", "cards-before-last-run.json", "cards-before-result-rules.json", "cards-before-short-question-rules.json", "sources"]);
   await rm(boardFolder, { recursive: true, force: true });
 });
 
@@ -652,18 +652,19 @@ test("run instructions define the question card, its record and its cap, say wha
   const questionCheck =
     /Check again every question card in cards\/ that is not in removed-cards\.json, using findings\.md and interest-profile\.md: when an answer to another question card, a finding or the interest profile has settled it, or the sources or the cards now answer it, withdraw it with one line appended to the run's log, (\S+), with a shell command such as `echo '\{"withdrawnQuestion":"<card id>","reason":"<what settled it, in one line>"\}' >> \1`, writing each single quote in it as \\u0027; the app then takes it off the board\. Never remove or change its files\./;
   assert.equal(questionCheck.exec(boardInstruction)?.[1], "run-logs/run.jsonl");
-  assert.match(boardInstruction, /the app draws the options, what each one does, and a field for a typed answer below the card, so put none of them in the card file/);
+  assert.match(boardInstruction, /A question card's <body> holds the question in <h1>, and nothing else: the app draws its why, its options and a field for a typed answer below the card, so put none of them in the card file/);
   assert.match(
     boardInstruction,
-    /A question card's record also has:\n- "question": the question, as in its <h1>\n- "options": 2 to 4 answers the user can pick, each \{"answer": "<a few words>", "effect": "<what you do next when the user picks it>", "restsOn": \[<the ids of the cards on the board that support doing it>\]\}; at least two options each rest on cards, at least one of them an extracted, computed or user card, or an insight or direction card that rests on one; a suggestion or question card is no evidence\n- "preference": what only the user can decide, which the cards cannot tell, in one sentence\n- "recommendedAnswer": the "answer" of the option you recommend, copied exactly\n- "restsOn": a list of the ids of the cards on the board the question is about, at least one/,
+    /A question card's record also has:\n- "question": the question, as in its <h1>\n- "why": what the choice changes, which only the user can decide and the cards cannot tell\n- "options": 2 to 4 answers the user can pick, each \{"answer": "<a label>", "restsOn": \[<the ids of the cards on the board that support picking it>\]\}; at least two options each rest on cards, at least one of them an extracted, computed or user card, or an insight or direction card that rests on one; a suggestion or question card is no evidence\n- "recommendedAnswer": the "answer" of the option you recommend, copied exactly\n- "restsOn": a list of the ids of the cards on the board the question is about, at least one\nA question is quick to answer: "question" is one line of at most 12 words and names no file and no sheet; the "answer" of each option is a label of at most 8 words and nothing else; "why" is one sentence of at most 30 words that says what the choice changes, and may name a file or a sheet\. The app counts the words and refuses a question with a longer text; it never shortens one\. For example: \{"question":"Which phase of growth should the first analyses follow\?","why":"[^"]+","options":\[\{"answer":"Lag phase"\},\{"answer":"Exponential phase"\},\{"answer":"Both equally"\}\],"recommendedAnswer":"Lag phase"\}\n/,
   );
+  assert.doesNotMatch(boardInstruction, /"effect"|"preference"/);
   assert.match(boardInstruction, /- "answer-question": the user answered the question card "cardId": "question" is its question, and "answer" the user's answer/);
-  assert.match(boardInstruction, /Do what the chosen option's "effect" says, or what the typed answer asks, such as writing the specs it calls for/);
+  assert.match(boardInstruction, /Do what the chosen answer asks, read with the card record's "question" and "why", or what the typed answer asks, such as writing the specs it calls for/);
   assert.match(boardInstruction, /On a question card, it means the user declined the question: never ask it, or a question like it, again\./);
   assert.match(boardInstruction, /removed-cards\.json, if it exists: the ids of cards the user removed, of cards that remade cards replaced, and of question cards the user answered, a run withdrew or the app took off/);
   assert.match(boardInstruction, /A card record other than a question card's, which is itself a question, may also have:\n- "followUpQuestion", only when/);
   const statedAnswerRule =
-    /- "answer-question": a \[stated\] line that states the "answer" to the "question" as where the work goes and ends with the question card's "cardId", such as ".*\(question: growth-question\)"; a later answer to the same question card replaces that line\./;
+    /- "answer-question": a \[stated\] line that states the "answer" to the "question" as where the work goes, in a sentence that reads without the question, and ends with the question card's "cardId", such as ".*\(question: growth-question\)"; a later answer to the same question card replaces that line\./;
   assert.match(boardInstruction, statedAnswerRule);
   const updateInstruction = createInterestProfileUpdateInstruction(0, 2, RUN_LOG_FILE);
   assert.match(updateInstruction, statedAnswerRule);

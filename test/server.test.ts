@@ -2733,7 +2733,7 @@ describe("server with the fake agent program", () => {
   test("an answer to a question card is logged with the question, takes the card off the board for good, becomes a stated line of the interest profile, and stays in the prompt history, where a changed answer replaces it", async () => {
     const board = await createFixedCardsBoard("Question");
     const questionRecord = FIXED_CARDS.find((card) => card.id === "growth-question")!.record as Extract<CardRecord, { kind: "question" }>;
-    const questionInfo = { text: questionRecord.question, options: questionRecord.options, recommendedAnswer: questionRecord.recommendedAnswer };
+    const questionInfo = { text: questionRecord.question, options: questionRecord.options, recommendedAnswer: questionRecord.recommendedAnswer, why: questionRecord.why };
     assert.deepEqual(board.cards.find((card) => card.id === "growth-question")?.question, questionInfo);
     assert.equal(board.cards.find((card) => card.id === "growth-direction")?.question, undefined);
 

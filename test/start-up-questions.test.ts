@@ -18,6 +18,7 @@ import { BoardStore, INTERACTION_LOG_FILE, REMOVED_CARDS_FILE } from "../src/ser
 import { pinUvDownload } from "../src/server/python-environment.ts";
 import { RunController } from "../src/server/run-controller.ts";
 import { startServer, type RunningServer } from "../src/server/server.ts";
+import { createStartUpQuestionsInstruction } from "../src/server/run-instruction.ts";
 import { makeStartUpQuestionCards, parseStartUpQuestions, type StartUpQuestion } from "../src/server/start-up-questions.ts";
 import type { BoardReport, StartUpQuestionReport } from "../src/shared/api.ts";
 import type { CardRecord } from "../src/shared/card-record.ts";
@@ -40,7 +41,7 @@ const [, SCALE_QUESTION, COMPARISON_QUESTION] = FIXED_START_UP_QUESTIONS as [Sta
 
 /** What the board reports of a start-up question that the user has not answered. */
 function reportQuestion(question: StartUpQuestion, cardId: string): StartUpQuestionReport {
-  return { cardId, question: { text: question.question, options: question.options, recommendedAnswer: question.recommendedAnswer }, about: question.about };
+  return { cardId, question: { text: question.question, options: question.options, recommendedAnswer: question.recommendedAnswer, why: question.why } };
 }
 
 /** Holds the runs that wait for it until `release`. */
@@ -56,7 +57,7 @@ class Gate {
 /** The line of the first analysis run's instruction about one start-up question, as `describeStartUpQuestions` writes it. */
 function describeQuestion(question: StartUpQuestion, cardId: string, answer: string | undefined): string {
   const answerText = answer === undefined ? `No answer; recommended: ${JSON.stringify(question.recommendedAnswer)}.` : `The user's answer: ${JSON.stringify(answer)}.`;
-  return `- ${cardId}: ${JSON.stringify(question.question)} Options: ${JSON.stringify(question.options)}. ${answerText}`;
+  return `- ${cardId}: ${JSON.stringify(question.question)} Why: ${JSON.stringify(question.why)} Options: ${JSON.stringify(question.options)}. ${answerText}`;
 }
 
 describe("start-up questions", () => {
@@ -378,7 +379,7 @@ describe("start-up questions", () => {
     assert.ok(boardRunInstructions[0]!.includes(describeQuestion(SCALE_QUESTION, "start-up-question-1", undefined)));
     assert.ok(boardRunInstructions[0]!.includes(describeQuestion(COMPARISON_QUESTION, "start-up-question-2", undefined)));
     assert.ok(boardRunInstructions[0]!.includes(`The app makes each question with no answer into a start-up question card after this run: follow its recommended answer as "Question card" below says of those`));
-    assert.ok(boardRunInstructions[0]!.includes(`until the user answers it, do what the "effect" of its recommended answer says, and hold that answer in the interest profile only as an inferred line`));
+    assert.ok(boardRunInstructions[0]!.includes(`until the user answers it, follow its recommended answer, and hold that answer in the interest profile only as an inferred line`));
     assert.ok(!(await readJsonLines(created.id).catch(() => [])).some((line) => line.action === "answer-question"));
     assert.ok(!done.interestProfile.includes("[stated]"), done.interestProfile);
     assert.deepEqual(openQuestionCardIds(done), ["start-up-question-1", "start-up-question-2"]);
@@ -418,7 +419,7 @@ describe("start-up questions", () => {
     await restartServer(SHORT_WAIT_MS);
     gate.release();
     const growthQuestion = FIXED_CARDS.find((card) => card.id === "growth-question")!;
-    const otherQuestion = "Should the next analyses compare strain C with strain A or with strain B?";
+    const otherQuestion = "Compare strain C with strain A or with strain B next?";
     const secondQuestion = { ...growthQuestion, id: "second-question", html: growthQuestion.html.replace(/<h1>[^<]*<\/h1>/, `<h1>${otherQuestion}</h1>`), record: { ...growthQuestion.record!, question: otherQuestion } as CardRecord };
     agentProgram.cards = [...FIXED_CARDS.filter((card) => card.record?.kind !== "question" && card.record?.kind !== "direction"), growthQuestion, secondQuestion];
     const created = await createBoard("Separate questions", ["paper.pdf", "growth.csv"]);
@@ -463,7 +464,7 @@ describe("start-up questions", () => {
     await request<BoardReport>(`api/boards/${encodeURIComponent(created.id)}/start-up-questions/start-up-question-2/decline`, {});
     const running = await waitForBoard(created.id, (board) => board.run !== null && boardRunInstructions.length === 1 && board.startUpQuestions?.[0]?.answerUse === "first-analysis");
     assert.deepEqual(running.startUpQuestions?.map((question) => question.answerUse), ["first-analysis", "first-analysis"]);
-    assert.ok(boardRunInstructions[0]!.includes(`- start-up-question-1: ${JSON.stringify(SCALE_QUESTION.question)} Options: ${JSON.stringify(SCALE_QUESTION.options)}. The user declined it; recommended: ${JSON.stringify(SCALE_QUESTION.recommendedAnswer)}.`));
+    assert.ok(boardRunInstructions[0]!.includes(`- start-up-question-1: ${JSON.stringify(SCALE_QUESTION.question)} Why: ${JSON.stringify(SCALE_QUESTION.why)} Options: ${JSON.stringify(SCALE_QUESTION.options)}. The user declined it; recommended: ${JSON.stringify(SCALE_QUESTION.recommendedAnswer)}.`));
     gate.release();
     const done = await waitForStartUpEnd(created.id);
     assert.ok(!done.interestProfile.includes("[stated]"), done.interestProfile);
@@ -719,6 +720,27 @@ describe("start-up questions", () => {
     assert.ok(!done.cards.some((card) => card.id.startsWith("start-up-question-")));
   });
 
+  test("start-up questions that are too long are refused: the window shows the others, or none, and the first analysis run starts once the source is read", async (t) => {
+    const warnings: string[] = [];
+    t.mock.method(console, "warn", (message: unknown) => warnings.push(String(message)));
+    const tooLong = { ...SCALE_QUESTION, question: "Should growth from growth.csv be drawn on a log or a linear scale?" };
+    agentProgram.startUpQuestions = [tooLong, COMPARISON_QUESTION];
+    const kept = await createBoard("One question too long", ["growth.csv"]);
+    const keptAsked = await waitForBoard(kept.id, (board) => board.startUpQuestions !== undefined);
+    assert.deepEqual(keptAsked.startUpQuestions, [reportQuestion(COMPARISON_QUESTION, "start-up-question-1")]);
+    assert.ok(warnings.includes("A start-up question was left out: it has a question of 13 words, more than 12."), warnings.join("\n"));
+
+    agentProgram.startUpQuestions = [tooLong];
+    const refused = await createBoard("Every question too long", ["growth.csv"]);
+    const refusedAsked = await waitForBoard(refused.id, (board) => !board.targetedRuns.some((run) => run.kind === "start-up-questions"));
+    assert.equal(refusedAsked.startUpQuestions, undefined);
+    gate.release();
+    const done = await waitForStartUpEnd(refused.id);
+    assert.ok(boardRunInstructions.some((instruction) => instruction.includes(FIRST_ANALYSIS_TASK) && !instruction.includes("start-up questions:")));
+    assert.ok(done.cards.some((card) => card.id === "doubling-times"), "the first analysis run ran");
+    assert.ok(!done.cards.some((card) => card.id.startsWith("start-up-question-")));
+  });
+
   test("answering a waiting start-up question after initialization keeps it off the board, and a start-up questions run cannot rewrite the interest profile", async () => {
     // Have the start-up questions run try to write interest-profile.md; the app must revert the unaccepted write.
     const origStartRun = agentProgram.startRun.bind(agentProgram);
@@ -779,7 +801,7 @@ describe("start-up questions", () => {
     }
   });
 
-  test("the initializing screen shows the questions with the recommended answers preselected; a typed answer and accepting the recommended answers answer them all, in dark and light mode at 1440px and 800px", async (t) => {
+  test("the initializing screen shows the questions without boxes or borders, with Why? closed and the recommended answers preselected; a typed answer and accepting the recommended answers answer them all, in dark and light mode at 1440px and 800px", async (t) => {
     const hasDistRenderer = await stat(path.join(DIST_RENDERER_FOLDER, "index.html"))
       .then((info) => info.isFile())
       .catch(() => false);
@@ -798,9 +820,12 @@ describe("start-up questions", () => {
     await waitForQuestions(created.id);
 
     const pythonUiCheck = `
+import json
 import sys
 from playwright.sync_api import sync_playwright
 
+QUESTION_TEXTS = json.loads(sys.argv[2])
+QUESTION_WHYS = json.loads(sys.argv[3])
 errors = []
 with sync_playwright() as p:
     browser = p.chromium.launch(headless=True)
@@ -825,17 +850,53 @@ with sync_playwright() as p:
             page.wait_for_timeout(50)
             assert panel.locator("h2").inner_text().strip() == "Initializing board…"
             assert questions.count() == 3
+            assert [questions.nth(i).locator(".question-text").inner_text().strip() for i in range(3)] == QUESTION_TEXTS
             pressed = [questions.nth(i).locator('.question-option[aria-pressed="true"] .question-option-answer').inner_text().strip() for i in range(3)]
             assert pressed == ["Lag phase recommended", "Log scale recommended", "Recreate the figures recommended"], pressed
+            assert panel.locator(".question-option-effect").count() == 0
+            # Why? sits on the line of the question and is closed until it is clicked.
+            assert [questions.nth(i).locator(".question-line .question-why-toggle").get_attribute("aria-expanded") for i in range(3)] == ["false"] * 3
+            assert panel.locator(".question-why").count() == 0
+            # No box around a question or an option: no border, no shadow and no background, until an option is chosen.
+            boxes = panel.evaluate("""panel => [...panel.querySelectorAll('.start-up-question, .question-option:not([aria-pressed="true"])')].map((element) => {
+                const style = getComputedStyle(element);
+                return [style.borderTopWidth, style.borderRightWidth, style.borderBottomWidth, style.borderLeftWidth, style.boxShadow, style.backgroundColor];
+            })""")
+            assert len(boxes) == 3 + 4 and all(box == ["0px", "0px", "0px", "0px", "none", "rgba(0, 0, 0, 0)"] for box in boxes), boxes
+            chosen = panel.evaluate("""panel => [...panel.querySelectorAll('.question-option[aria-pressed="true"]')].map((element) => {
+                const style = getComputedStyle(element);
+                return [style.borderTopWidth, style.boxShadow, style.backgroundColor !== "rgba(0, 0, 0, 0)"];
+            })""")
+            assert chosen == [["0px", "none", True]] * 3, chosen
+            # The typed answer keeps one underline.
+            field = questions.nth(0).locator(".question-typed").evaluate("""element => {
+                const style = getComputedStyle(element);
+                return [style.borderTopWidth, style.borderRightWidth, style.borderBottomWidth, style.borderLeftWidth];
+            }""")
+            assert field == ["0px", "0px", "1px", "0px"], field
+            assert " ".join(questions.nth(0).locator(".question-typed-line").inner_text().split()) == "· Decline"
+            assert panel.locator(".start-up-questions-note").inner_text().strip() == "Questions you leave use the recommended answer."
+            assert "waits until the sources are read" not in panel.inner_text()
             assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth"), width
+
+    why = questions.nth(0).locator(".question-why-toggle")
+    why.click()
+    assert why.get_attribute("aria-expanded") == "true"
+    assert questions.nth(0).locator(".question-why").inner_text().strip() == QUESTION_WHYS[0]
+    assert panel.locator(".question-why").count() == 1
+    why.click()
+    assert panel.locator(".question-why").count() == 0
 
     set_theme("dark")
     page.set_viewport_size({"width": 1440, "height": 900})
     questions.nth(1).locator(".question-typed input").fill("Log scale, with a linear inset")
     questions.nth(1).locator(".question-typed input").press("Enter")
     questions.nth(1).locator(".start-up-question-answered").wait_for()
+    questions.nth(0).locator(".question-option", has_text="Exponential phase").click()
+    questions.nth(0).locator(".start-up-question-answered").wait_for()
+    assert questions.nth(0).locator('.question-option[aria-pressed="true"] .question-option-answer').inner_text().strip() == "Exponential phase"
     accept = panel.locator(".start-up-questions-accept")
-    assert accept.inner_text().strip() == "Accept the 2 recommended answers"
+    assert accept.inner_text().strip() == "Accept the recommended answer"
     batch_requests = []
     controls_disabled_during_batch = []
 
@@ -856,15 +917,19 @@ with sync_playwright() as p:
     assert len(batch_requests) == 1, batch_requests
     assert controls_disabled_during_batch == [True, True, True], controls_disabled_during_batch
     answered = [questions.nth(i).locator(".start-up-question-answered strong").inner_text() for i in range(3)]
-    assert answered == ["Lag phase", "Log scale, with a linear inset", "Recreate the figures"], answered
+    assert answered == ["Exponential phase", "Log scale, with a linear inset", "Recreate the figures"], answered
     assert errors == [], errors
     browser.close()
 `;
-    await execFileAsync("python3", ["-c", pythonUiCheck, server!.launchUrl], { timeout: 25_000 });
+    await execFileAsync(
+      "python3",
+      ["-c", pythonUiCheck, server!.launchUrl, JSON.stringify(FIXED_START_UP_QUESTIONS.map((question) => question.question)), JSON.stringify(FIXED_START_UP_QUESTIONS.map((question) => question.why))],
+      { timeout: 25_000 },
+    );
     const answers = (await readJsonLines(created.id)).map((line) => [line.cardId, line.answer]);
     assert.deepEqual(answers, [
       ["start-up-question-2", "Log scale, with a linear inset"],
-      ["start-up-question-1", "Lag phase"],
+      ["start-up-question-1", "Exponential phase"],
       ["start-up-question-3", "Recreate the figures"],
     ]);
   });
@@ -1017,12 +1082,19 @@ with sync_playwright() as p:
 
 describe("reading the start-up questions file", () => {
   const valid = FIXED_START_UP_QUESTIONS[1]!;
+  const words = (count: number) => Array.from({ length: count }, (_, index) => `word${index + 1}`).join(" ");
   const cases: [string, unknown, number][] = [
     ["a valid question", [valid], 1],
     ["a question about a source the board lacks", [{ ...valid, sources: ["other.csv"] }], 0],
     ["a question that recommends no option", [{ ...valid, recommendedAnswer: "Neither" }], 0],
     ["a question with one option", [{ ...valid, options: [valid.options[0]] }], 0],
-    ["a question without what it is about", [{ ...valid, about: " " }], 0],
+    ["a question without a why", [{ ...valid, why: " " }], 0],
+    ["a question whose why is missing", [{ ...valid, why: undefined }], 0],
+    ["a question, answers and a why at their word limits", [{ ...valid, question: words(12), options: [{ answer: words(8) }, { answer: "Other" }], recommendedAnswer: words(8), why: words(30) }], 1],
+    ["a question of 13 words", [{ ...valid, question: words(13) }], 0],
+    ["an answer of 9 words", [{ ...valid, options: [{ answer: words(9) }, { answer: "Other" }], recommendedAnswer: words(9) }], 0],
+    ["a why of 31 words", [{ ...valid, why: words(31) }], 0],
+    ["an option that says what it does next", [{ ...valid, options: [{ answer: "Log scale", effect: "Draw every growth figure with a log y axis." }, { answer: "Linear scale" }] }], 0],
     ["more questions than the most a run asks", [valid, valid, valid, valid, valid], 4],
     ["a file that is not a list", { questions: [valid] }, 0],
   ];
@@ -1031,6 +1103,23 @@ describe("reading the start-up questions file", () => {
       assert.equal(parseStartUpQuestions(JSON.stringify(content), ["growth.csv", "paper.pdf"]).length, count);
     });
   }
+});
+
+describe("the start-up questions instruction", () => {
+  test("states the word limits with one example, which the app accepts, and asks for a why and options that are labels", () => {
+    const instruction = createStartUpQuestionsInstruction("work/start-up-questions.json");
+    assert.ok(
+      instruction.includes(
+        '- A question is quick to answer: "question" is one line of at most 12 words and names no file and no sheet; the "answer" of each option is a label of at most 8 words and nothing else; "why" is one sentence of at most 30 words that says what the choice changes, and may name a file or a sheet. The app counts the words and refuses a question with a longer text; it never shortens one. For example: {',
+      ),
+      instruction,
+    );
+    assert.ok(instruction.includes('- "why": what the choice changes\n'), instruction);
+    assert.ok(instruction.includes('- "options": the answers, each {"answer": a label}\n'), instruction);
+    assert.doesNotMatch(instruction, /"about"|"effect"/);
+    const example = JSON.parse(/For example: (\{.*\})\n/.exec(instruction)![1]!) as Omit<StartUpQuestion, "sources">;
+    assert.equal(parseStartUpQuestions(JSON.stringify([{ ...example, sources: ["paper.pdf"] }]), ["paper.pdf"]).length, 1);
+  });
 });
 
 describe("making the start-up questions into question cards", () => {
@@ -1043,5 +1132,8 @@ describe("making the start-up questions into question cards", () => {
       cards.map(({ id, record, isSettled }) => ({ id, restsOn: record.restsOn, sources: record.sources, isSettled })),
       [{ id: "start-up-question-1", restsOn: [], sources: ["growth.csv"], isSettled: false }],
     );
+    // The card shows the question alone; its why is in its card record, which the window shows below the card.
+    assert.equal(cards[0]!.record.why, SCALE_QUESTION.why);
+    assert.match(cards[0]!.html, /<body>\n<h1>Draw growth on a log or a linear scale\?<\/h1>\n<\/body>/);
   });
 });

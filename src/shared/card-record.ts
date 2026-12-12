@@ -93,14 +93,16 @@ interface DirectionFields {
 }
 
 interface QuestionFields {
-  /** The question to the user, in one sentence. */
+  /** The question to the user, in one line of at most MAX_QUESTION_WORDS words. */
   question: string;
-  /** The answers the user can pick, 2 to 4, each with what the app does next when the user picks it and the cards that support it. */
+  /** The answers the user can pick, 2 to 4, each with the cards that support it. */
   options: QuestionOption[];
   /**
-   * What only the user can decide, which the cards on the board cannot, in one sentence. A start-up question card, and
-   * a question card made before its card record held it, have none; the card checker asks any other question card for it.
+   * What the choice changes, in one sentence of at most MAX_WHY_WORDS words, which the window shows when the user asks
+   * why. A question card made before short questions has none; the card checker asks any other question card for it.
    */
+  why?: string;
+  /** Only in a question card made before short questions: what only the user can decide, in one sentence. */
   preference?: string;
   /** The answer of the option the run recommends. */
   recommendedAnswer: string;
@@ -112,16 +114,41 @@ interface QuestionFields {
 
 /** One answer of a question card that the user can pick. */
 export interface QuestionOption {
+  /** The answer, a label of at most MAX_OPTION_WORDS words. */
   answer: string;
-  /** What the app does next when the user picks this answer. */
-  effect: string;
-  /** The ids of the cards on the board that support doing what `effect` says. */
+  /** Only in a question card made before short questions: what the app does next when the user picks this answer. */
+  effect?: string;
+  /** The ids of the cards on the board that support picking this answer. */
   restsOn?: string[];
 }
 
 /** The fewest and most options of a question card. */
 export const MIN_QUESTION_OPTIONS = 2;
 export const MAX_QUESTION_OPTIONS = 4;
+/** The most words of a question, of the answer of an option, and of the why of a question. */
+export const MAX_QUESTION_WORDS = 12;
+export const MAX_OPTION_WORDS = 8;
+export const MAX_WHY_WORDS = 30;
+
+/** The number of words of a text: its runs of characters between white space. */
+function countWords(text: string): number {
+  return text.split(/\s+/).filter((word) => word !== "").length;
+}
+
+/**
+ * What makes a question too long to answer quickly, for the start-up questions and the question cards a run writes,
+ * whose fields have the types their checks ask for: a question, an answer or a why with more words than its limit, a
+ * missing why, or an option that says what it does next; undefined when there is none. The app never shortens a text.
+ */
+export function findLongQuestionProblem({ question, options, why }: { question: string; options: readonly QuestionOption[]; why: unknown }): string | undefined {
+  if (countWords(question) > MAX_QUESTION_WORDS) return `has a question of ${countWords(question)} words, more than ${MAX_QUESTION_WORDS}`;
+  const longAnswer = options.find((option) => countWords(option.answer) > MAX_OPTION_WORDS);
+  if (longAnswer !== undefined) return `has the answer ${JSON.stringify(longAnswer.answer)} of ${countWords(longAnswer.answer)} words, more than ${MAX_OPTION_WORDS}`;
+  if (options.some((option) => option.effect !== undefined)) return 'has an option with an "effect": an option is its answer alone';
+  if (typeof why !== "string" || why.trim() === "") return 'has no "why", what the choice changes';
+  if (countWords(why) > MAX_WHY_WORDS) return `has a why of ${countWords(why)} words, more than ${MAX_WHY_WORDS}`;
+  return undefined;
+}
 
 interface SuggestionFields {
   reason: string;
@@ -200,7 +227,7 @@ const TEXT_MAP: FieldCheck = {
     typeof value === "object" && value !== null && !Array.isArray(value) && Object.entries(value).every(([key, text]) => isText(key) && isText(text)),
 };
 const QUESTION_OPTIONS: FieldCheck = {
-  type: `list of ${MIN_QUESTION_OPTIONS} to ${MAX_QUESTION_OPTIONS} options, each {"answer": a text, "effect": a text, "restsOn": a list of texts, when it is there}, with different answers`,
+  type: `list of ${MIN_QUESTION_OPTIONS} to ${MAX_QUESTION_OPTIONS} options, each {"answer": a text, "restsOn": a list of texts, when it is there}, with different answers`,
   hasType: (value) => {
     if (!Array.isArray(value) || value.length < MIN_QUESTION_OPTIONS || value.length > MAX_QUESTION_OPTIONS) return false;
     const isOption = (option: unknown) =>
@@ -208,7 +235,7 @@ const QUESTION_OPTIONS: FieldCheck = {
       option !== null &&
       !Array.isArray(option) &&
       isText((option as Record<string, unknown>).answer) &&
-      isText((option as Record<string, unknown>).effect) &&
+      TEXT_IF_PRESENT.hasType((option as Record<string, unknown>).effect) &&
       TEXT_LIST_IF_PRESENT.hasType((option as Record<string, unknown>).restsOn);
     return value.every(isOption) && new Set(value.map((option: QuestionOption) => option.answer.trim())).size === value.length;
   },
@@ -256,7 +283,15 @@ export const KIND_FIELD_CHECKS: {
   },
   insight: { restsOn: NON_EMPTY_TEXT_LIST, reasoning: TEXT },
   direction: { restsOn: NON_EMPTY_TEXT_LIST, conclusion: TEXT_IF_PRESENT, limitation: TEXT_IF_PRESENT, nextTest: TEXT_IF_PRESENT, nextTestSpec: TEXT_IF_PRESENT, supports: TEXT_IF_PRESENT, against: TEXT_IF_PRESENT },
-  question: { question: TEXT, options: QUESTION_OPTIONS, preference: TEXT_IF_PRESENT, recommendedAnswer: TEXT, restsOn: TEXT_LIST, sources: TEXT_LIST_IF_PRESENT },
+  question: {
+    question: TEXT,
+    options: QUESTION_OPTIONS,
+    why: TEXT_IF_PRESENT,
+    preference: TEXT_IF_PRESENT,
+    recommendedAnswer: TEXT,
+    restsOn: TEXT_LIST,
+    sources: TEXT_LIST_IF_PRESENT,
+  },
   suggestion: { reason: TEXT, link: HTTP_LINK_IF_PRESENT, code: TEXT_IF_PRESENT, packages: TEXT_LIST_IF_PRESENT },
   user: { note: TEXT_IF_PRESENT, imageName: TEXT_IF_PRESENT },
 };

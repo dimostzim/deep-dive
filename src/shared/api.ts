@@ -121,12 +121,14 @@ export type CardWidth = (typeof CARD_WIDTHS)[number];
 /** What the window needs to show a suggestion card's action bar: a paper or online resource link with "Add as source" / "Remove source". */
 export type SuggestionCardInfo = { kind: "paper"; link: string; addedSources?: string[] };
 
-/** What the window needs to ask a question card's question: the question and its options, the recommended one marked. */
+/** What the window needs to ask a question card's question: the question, its why, and its options, the recommended one marked. */
 export interface QuestionCardInfo {
   /** The question, as the card record's "question" holds it. */
   text: string;
   options: QuestionOption[];
   recommendedAnswer: string;
+  /** What the choice changes, shown when the user asks why; absent on a question card made before short questions. */
+  why?: string;
 }
 
 /**
@@ -153,8 +155,6 @@ export interface StartUpQuestionReport {
   /** The card id to which its answer is sent, and which its question card keeps. */
   cardId: string;
   question: QuestionCardInfo;
-  /** What in the sources the question is about and what changes depending on the answer. */
-  about: string;
   /** The user's latest answer, once the user answered. */
   answer?: string;
   /** Set when the user's latest choice was to decline the question, which settles it without an answer. */

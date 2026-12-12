@@ -704,7 +704,6 @@ export function BoardView({
         boardId={boardId}
         questions={startUpQuestions}
         firstAnalysisStartsAt={board?.firstAnalysisStartsAt}
-        areSourcesBeingRead={board?.targetedRuns.some((run) => run.kind === "source-ingest") ?? false}
         startedAt={activeStartedAt}
         onBoardUpdated={adoptBoard}
       />

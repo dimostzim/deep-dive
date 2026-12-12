@@ -584,7 +584,7 @@ describe("Question card answers UI", () => {
     await rm(root, { recursive: true, force: true });
   });
 
-  test("a question card shows its options, the recommended one marked, and a field below the card; an answer takes the card off the board and the prompt history changes it, in dark and light mode at 1440px and 800px", async (t) => {
+  test("a question card shows Why?, closed, and its options without boxes or borders, the recommended one marked, and a field below the card; an answer takes the card off the board and the prompt history changes it, in dark and light mode at 1440px and 800px", async (t) => {
     const hasDistRenderer = await stat(path.join(DIST_RENDERER_FOLDER, "index.html"))
       .then((info) => info.isFile())
       .catch(() => false);
@@ -670,15 +670,30 @@ with sync_playwright() as p:
             assert card.locator(".card-actions button").count() == 1
             options = card.locator(".question-option")
             assert [options.nth(i).locator(".question-option-answer").inner_text().strip() for i in range(options.count())] == ["Lag phase recommended", "Exponential phase"]
-            # What each option does is shown beside it, not on hover.
-            assert options.nth(1).locator(".question-option-effect").inner_text().strip() == "Fit growth rates per replicate and compare strain C with strains A and B."
-            assert options.nth(1).locator(".question-option-effect").is_visible()
+            # An option is its answer alone, a line of text without a box.
+            assert card.locator(".question-option-effect").count() == 0
             assert options.nth(1).get_attribute("title") is None
+            boxes = card.evaluate("""card => [...card.querySelectorAll('.question-option')].map((element) => {
+                const style = getComputedStyle(element);
+                return [style.borderTopWidth, style.borderRightWidth, style.borderBottomWidth, style.borderLeftWidth, style.boxShadow, style.backgroundColor];
+            })""")
+            assert boxes == [["0px", "0px", "0px", "0px", "none", "rgba(0, 0, 0, 0)"]] * 2, boxes
+            why = card.locator(".question-why-toggle")
+            assert why.get_attribute("aria-expanded") == "false" and card.locator(".question-why").count() == 0
             card_box, bar_box = measure_when_still()
             assert bar_box["y"] + bar_box["height"] <= card_box["y"] + card_box["height"] + 1, (width, card_box, bar_box)
             card.locator(".question-typed input").click()
             assert page.locator(".card-panel.enlarged").count() == 0
             assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth"), width
+
+    why = card.locator(".question-why-toggle")
+    why.click()
+    assert page.locator(".card-panel.enlarged").count() == 0
+    assert card.locator(".question-why").inner_text().strip() == "Figure 2b and the computed doubling times both put strain C last, but neither tells the lag phase and the exponential phase apart."
+    card_box, bar_box = measure_when_still()
+    assert bar_box["y"] + bar_box["height"] <= card_box["y"] + card_box["height"] + 1, (card_box, bar_box)
+    why.click()
+    assert card.locator(".question-why").count() == 0
 
     # The enlarged question card has the answer field and no prompt box of its own.
     card.locator("iframe").click(position={"x": 30, "y": 20}, force=True)
@@ -702,7 +717,7 @@ with sync_playwright() as p:
         page.set_viewport_size({"width": width, "height": 900})
         history_btn.click()
         popover.wait_for(state="visible")
-        assert row.locator(".prompt-history-text").inner_text().strip() == "Should the next analyses study strain C's lag phase or its exponential phase?"
+        assert row.locator(".prompt-history-text").inner_text().strip() == "Study strain C's lag phase or its exponential phase next?"
         assert row.locator(".prompt-history-answer-text").inner_text().strip() == "Lag phase"
         row.locator('button[aria-label="Change the answer"]').click()
         assert row.locator('.question-option[aria-pressed="true"]').inner_text().startswith("Lag phase")

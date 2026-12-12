@@ -15,22 +15,19 @@ const ANSWER_USE_TEXT: Record<NonNullable<StartUpQuestionReport["answerUse"]>, s
 /**
  * The "Initializing board…" screen while the start-up questions are shown: each question with its answers, the
  * recommended one preselected, and a button that declines it; one button that accepts every recommended answer of the
- * questions the user has not answered or declined; and what
- * the first analysis waits for: the sources to be read, or answers, with how long it still waits and a button that starts
- * it now.
+ * questions the user has not answered or declined; and, while the first analysis waits for answers, how long it still
+ * waits and a button that starts it now.
  */
 export function StartUpQuestions({
   boardId,
   questions,
   firstAnalysisStartsAt,
-  areSourcesBeingRead,
   startedAt,
   onBoardUpdated,
 }: {
   boardId: string;
   questions: StartUpQuestionReport[];
   firstAnalysisStartsAt: string | undefined;
-  areSourcesBeingRead: boolean;
   startedAt: string | undefined;
   onBoardUpdated: (board: BoardReport) => void;
 }) {
@@ -100,47 +97,45 @@ export function StartUpQuestions({
         starts.
       </p>
       <ol className="start-up-question-list">
-        {questions.map(({ cardId, question, about, answer: givenAnswer, isDeclined, answerUse }) => (
+        {questions.map(({ cardId, question, answer: givenAnswer, isDeclined, answerUse }) => (
           <li key={cardId} className="start-up-question">
-            <h3 className="start-up-question-text">{question.text}</h3>
-            <p className="start-up-question-about">{about}</p>
             <QuestionAnswers
               question={question}
+              showsQuestion
               currentAnswer={givenAnswer ?? question.recommendedAnswer}
               disabled={isAccepting}
               onAnswer={(text) => answer(cardId, text)}
-            />
-            <div className="start-up-question-status">
-              {givenAnswer !== undefined && (
-                <p className="start-up-question-answered">
-                  <Check size={13} strokeWidth={2.2} aria-hidden="true" />
-                  <span>
-                    Your answer: <strong>{givenAnswer}</strong>
-                  </span>
-                  {answerUse !== undefined && <span className={`start-up-question-use ${answerUse}`}>· {ANSWER_USE_TEXT[answerUse]}</span>}
-                </p>
-              )}
-              {isDeclined !== undefined && (
-                <p className="start-up-question-answered declined">
-                  <X size={13} strokeWidth={2.2} aria-hidden="true" />
-                  <span>Declined</span>
-                  {answerUse !== undefined && <span className={`start-up-question-use ${answerUse}`}>· {ANSWER_USE_TEXT[answerUse]}</span>}
-                </p>
-              )}
+            >
               {isDeclined === undefined && (
-                <button type="button" className="secondary start-up-question-decline" disabled={isAccepting} onClick={() => void decline(cardId)}>
-                  Decline
-                </button>
+                <>
+                  <span className="question-separator" aria-hidden="true">
+                    ·
+                  </span>
+                  <button type="button" className="start-up-question-decline" disabled={isAccepting} onClick={() => void decline(cardId)}>
+                    Decline
+                  </button>
+                </>
               )}
-            </div>
+            </QuestionAnswers>
+            {givenAnswer !== undefined && (
+              <p className="start-up-question-answered">
+                <Check size={13} strokeWidth={2.2} aria-hidden="true" />
+                <span>
+                  Your answer: <strong>{givenAnswer}</strong>
+                </span>
+                {answerUse !== undefined && <span className={`start-up-question-use ${answerUse}`}>· {ANSWER_USE_TEXT[answerUse]}</span>}
+              </p>
+            )}
+            {isDeclined !== undefined && (
+              <p className="start-up-question-answered declined">
+                <X size={13} strokeWidth={2.2} aria-hidden="true" />
+                <span>Declined</span>
+                {answerUse !== undefined && <span className={`start-up-question-use ${answerUse}`}>· {ANSWER_USE_TEXT[answerUse]}</span>}
+              </p>
+            )}
           </li>
         ))}
       </ol>
-      {areSourcesBeingRead && (
-        <div className="start-up-questions-wait" role="status">
-          <span>The first analysis waits until the sources are read.</span>
-        </div>
-      )}
       {firstAnalysisStartsAt !== undefined && (
         <div className="start-up-questions-wait" role="status">
           <span>
@@ -164,9 +159,7 @@ export function StartUpQuestions({
           </button>
         )}
         <p className="start-up-questions-note">
-          {unanswered.length > 0
-            ? "Questions you leave go ahead on the recommended answer, and stay on the board as question cards. A declined question does not."
-            : "The board follows your answers. Change one here, or later in the prompt history."}
+          {unanswered.length > 0 ? "Questions you leave use the recommended answer." : "The board follows your answers. Change one here, or later in the prompt history."}
         </p>
       </div>
       {error !== undefined && <p className="question-status error">{error}</p>}

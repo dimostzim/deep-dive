@@ -11,6 +11,7 @@ import {
   BoardStore,
   CARDS_BEFORE_EVIDENCE_RULES_FILE,
   CARDS_BEFORE_RESULT_RULES_FILE,
+  CARDS_BEFORE_SHORT_QUESTION_RULES_FILE,
   CARDS_FOLDER,
   ensureAppBoardStateInitialized,
   readMemoryCheckCards,
@@ -92,8 +93,8 @@ describe("the cards an insight or direction card rests on", () => {
   const shownCardIds = async () => (await store.readBoard(boardId, null)).cards.map((card) => card.id).sort();
   const question = (optionRestsOn: string[][]) => ({
     ...earlierQuestion,
-    options: earlierQuestion.options.map((option, index) => ({ ...option, restsOn: optionRestsOn[index] })),
-    preference: "Whether the user cares more about the lag phase or the growth rate.",
+    options: earlierQuestion.options.map(({ answer }, index) => ({ answer, restsOn: optionRestsOn[index] })),
+    why: "Whether the lag phase or the growth rate matters more decides the next analysis.",
   });
   const suggestion = { kind: "suggestion", reason: "It measures the lag phase.", link: "https://example.org/lag" };
   const SUGGESTION_HTML = `<!doctype html><html><head><meta name="card-width" content="1"><style>${CARD_STYLE}</style></head><body><h1>A lag-phase paper</h1><p>It measures the lag phase.</p></body></html>\n`;
@@ -161,8 +162,10 @@ describe("the cards an insight or direction card rests on", () => {
 
     // A board made by an earlier version has no record of them: its first read takes the direction and question cards then.
     const stateFolder = await ensureAppBoardStateInitialized(boardFolder, appDataFolder);
-    await rm(path.join(stateFolder, CARDS_BEFORE_EVIDENCE_RULES_FILE));
-    await rm(path.join(stateFolder, `${CARDS_BEFORE_EVIDENCE_RULES_FILE}.bak`), { force: true });
+    for (const rulesFile of [CARDS_BEFORE_EVIDENCE_RULES_FILE, CARDS_BEFORE_SHORT_QUESTION_RULES_FILE]) {
+      await rm(path.join(stateFolder, rulesFile));
+      await rm(path.join(stateFolder, `${rulesFile}.bak`), { force: true });
+    }
     assert.deepEqual(await shownCardIds(), ["earlier-direction", "earlier-question", "growth", "growth-b"]);
 
     await writeCard("later-direction", DIRECTION_HTML, earlierDirection(["growth", "growth-b"]));
@@ -173,6 +176,31 @@ describe("the cards an insight or direction card rests on", () => {
     assert.deepEqual(await shownCardIds(), ["earlier-question", "growth", "growth-b"]);
     await writeCard("earlier-direction", DIRECTION_HTML, { ...direction(["growth", "growth-b"]), date: "2026-12-13" });
     assert.deepEqual(await shownCardIds(), ["earlier-direction", "earlier-question", "growth", "growth-b"]);
+  });
+
+  test("a question card on a board before the card checker asked for short questions keeps its long question, its options with what they do next and no why, and a later one in that form is not shown", async () => {
+    const longQuestion = "Should the next analyses study strain C's lag phase or its exponential phase first?";
+    const longQuestionHtml = QUESTION_HTML.replace(QUESTION, longQuestion);
+    const longOptions = [
+      { answer: "Lag phase", effect: "Queue the bootstrap lag-phase intervals on growth.csv as a spec.", restsOn: ["growth"] },
+      { answer: "Exponential phase", effect: "Fit growth rates per replicate and compare strain C with strains A and B.", restsOn: ["growth-b"] },
+    ];
+    const longRecord = { ...earlierQuestion, question: longQuestion, options: longOptions, preference: "Whether the start or the rate of growth matters more." };
+    await writeCard("growth", computedCardHtml("Growth A"), computed);
+    await writeCard("growth-b", computedCardHtml("Growth B"), computedB);
+    await writeCard("long-question", longQuestionHtml, longRecord);
+    assert.deepEqual(await shownCardIds(), ["growth", "growth-b"]);
+
+    const stateFolder = await ensureAppBoardStateInitialized(boardFolder, appDataFolder);
+    await rm(path.join(stateFolder, CARDS_BEFORE_SHORT_QUESTION_RULES_FILE));
+    await rm(path.join(stateFolder, `${CARDS_BEFORE_SHORT_QUESTION_RULES_FILE}.bak`), { force: true });
+    const board = await store.readBoard(boardId, null);
+    assert.deepEqual(
+      board.cards.find((card) => card.id === "long-question")?.question,
+      { text: longQuestion, options: longOptions, recommendedAnswer: "Lag phase" },
+    );
+    await writeCard("later-long-question", longQuestionHtml.replace("first?", "next?"), { ...longRecord, question: longQuestion.replace("first?", "next?") });
+    assert.deepEqual(await shownCardIds(), ["growth", "growth-b", "long-question"]);
   });
 
   test("a question or suggestion card is no evidence: an insight or an option of a question card needs cards that lead to results, and a start-up question card is one the app wrote", async () => {
@@ -191,7 +219,15 @@ describe("the cards an insight or direction card rests on", () => {
 
     await store.writeStartUpQuestionCards(
       boardFolder,
-      [{ question: "Which strain matters most?", about: "The growth table has three strains.", sources: ["growth.csv"], options: earlierQuestion.options, recommendedAnswer: "Lag phase" }],
+      [
+        {
+          question: "Which strain matters most?",
+          why: "The growth table has three strains.",
+          sources: ["growth.csv"],
+          options: [{ answer: "Lag phase" }, { answer: "Exponential phase" }],
+          recommendedAnswer: "Lag phase",
+        },
+      ],
       { agentProgram: "fake agent program", model: "fake-model" },
     );
     assert.ok((await shownCardIds()).includes("start-up-question-1"));

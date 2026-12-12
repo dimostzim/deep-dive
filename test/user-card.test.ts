@@ -44,6 +44,7 @@ function makeContext(userCardIds: string[] = []): CardContext {
     userCardIds: new Set(userCardIds),
     cardsBeforeEvidenceRules: new Map(),
     cardsBeforeResultRules: new Map(),
+    cardsBeforeShortQuestionRules: new Map(),
     startUpQuestionCards: new Map(),
   };
 }

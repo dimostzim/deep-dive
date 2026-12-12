@@ -133,6 +133,8 @@ export const SOURCE_DIGESTS_FILE = "source-digests.json";
 export const CARDS_BEFORE_EVIDENCE_RULES_FILE = "cards-before-evidence-rules.json";
 /** App-private: the insight, direction and question cards on the board before the card checker followed their cards to results; see CardContext.cardsBeforeResultRules. */
 export const CARDS_BEFORE_RESULT_RULES_FILE = "cards-before-result-rules.json";
+/** App-private: the question cards on the board before the card checker asked for short questions; see CardContext.cardsBeforeShortQuestionRules. */
+export const CARDS_BEFORE_SHORT_QUESTION_RULES_FILE = "cards-before-short-question-rules.json";
 /**
  * App-private: the direction cards the board has shown, as {"current": card id or null, "versions": {card id: hash of
  * its card record}}; the current one is the one whose card record the board showed last.
@@ -2935,6 +2937,7 @@ export class BoardStore {
     await writePrivateStateFile(stateDir, SUGGESTION_SOURCES_FILE, "{}\n", true);
     await writePrivateStateFile(stateDir, CARDS_BEFORE_EVIDENCE_RULES_FILE, "{}\n", true);
     await writePrivateStateFile(stateDir, CARDS_BEFORE_RESULT_RULES_FILE, "{}\n", true);
+    await writePrivateStateFile(stateDir, CARDS_BEFORE_SHORT_QUESTION_RULES_FILE, "{}\n", true);
     await writePrivateStateFile(stateDir, LAST_FINISHED_RUN_FILE, "null\n", true);
     await writePrivateStateFile(
       stateDir,
@@ -3861,9 +3864,9 @@ function normalizeQuestion(question: string): string {
 
 /** The question and options of a question card's record; undefined when the record is not a question card's or lacks them. */
 function readQuestionCardInfo(record: Record<string, unknown>): QuestionCardInfo | undefined {
-  const { kind, question, options, recommendedAnswer } = readCardRecordFields(record);
+  const { kind, question, options, recommendedAnswer, why } = readCardRecordFields(record);
   return kind === "question" && question !== undefined && options !== undefined && recommendedAnswer !== undefined
-    ? { text: question, options, recommendedAnswer }
+    ? { text: question, options, recommendedAnswer, ...(why === undefined ? {} : { why }) }
     : undefined;
 }
 
@@ -3986,6 +3989,7 @@ async function readCardContextWithHashes(
   );
   const cardsBeforeEvidenceRules = await readCardsBeforeRules(boardFolder, cardIds, appDataFolder, CARDS_BEFORE_EVIDENCE_RULES_FILE, ["direction", "question"]);
   const cardsBeforeResultRules = await readCardsBeforeRules(boardFolder, cardIds, appDataFolder, CARDS_BEFORE_RESULT_RULES_FILE, ["insight", "direction", "question"]);
+  const cardsBeforeShortQuestionRules = await readCardsBeforeRules(boardFolder, cardIds, appDataFolder, CARDS_BEFORE_SHORT_QUESTION_RULES_FILE, ["question"]);
   return {
     context: {
       sourcesFolder,
@@ -3994,6 +3998,7 @@ async function readCardContextWithHashes(
       userCardIds,
       cardsBeforeEvidenceRules,
       cardsBeforeResultRules,
+      cardsBeforeShortQuestionRules,
       startUpQuestionCards: await readStartUpQuestionCardHashes(boardFolder, appDataFolder),
       sourceDigests,
       cardSourceDigests,
@@ -4726,6 +4731,7 @@ async function queueBoardWork<T>(
     | "source-digests"
     | typeof CARDS_BEFORE_EVIDENCE_RULES_FILE
     | typeof CARDS_BEFORE_RESULT_RULES_FILE
+    | typeof CARDS_BEFORE_SHORT_QUESTION_RULES_FILE
     | typeof DIRECTION_CARDS_FILE
     | MemoryFileKind,
   work: () => Promise<T>,
@@ -5300,7 +5306,7 @@ async function readCardsBeforeRules(
   boardFolder: string,
   cardIds: readonly string[],
   appDataFolder: string | undefined,
-  rulesFile: typeof CARDS_BEFORE_EVIDENCE_RULES_FILE | typeof CARDS_BEFORE_RESULT_RULES_FILE,
+  rulesFile: typeof CARDS_BEFORE_EVIDENCE_RULES_FILE | typeof CARDS_BEFORE_RESULT_RULES_FILE | typeof CARDS_BEFORE_SHORT_QUESTION_RULES_FILE,
   kinds: readonly CardKind[],
 ): Promise<Map<string, string>> {
   const folder = appDataFolder === undefined ? boardFolder : await ensureAppBoardStateInitialized(boardFolder, appDataFolder);

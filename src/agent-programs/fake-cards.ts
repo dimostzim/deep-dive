@@ -41,8 +41,8 @@ function directionCardHtml(width: number, title: string): string {
 `;
 }
 
-/** A question card is text only: the question and what it is about, with no picture and no options, which the app draws. */
-function questionCardHtml(width: number, question: string, text: string): string {
+/** A question card is text only: the question, with no picture, no why and no options, which the app draws. */
+function questionCardHtml(width: number, question: string): string {
   return `<!doctype html>
 <html>
 <head>
@@ -53,13 +53,12 @@ function questionCardHtml(width: number, question: string, text: string): string
 </head>
 <body>
 <h1>${question}</h1>
-<p>${text}</p>
 </body>
 </html>
 `;
 }
 
-const GROWTH_QUESTION = "Should the next analyses study strain C's lag phase or its exponential phase?";
+const GROWTH_QUESTION = "Study strain C's lag phase or its exponential phase next?";
 
 // An extracted card leads with an image, as a crop does; this one is an SVG image, so that it needs no PNG here.
 const GROWTH_FIGURE = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 150" font-family="Arial, Helvetica, sans-serif">
@@ -184,20 +183,16 @@ export const FIXED_CARDS: FakeCard[] = [
   },
   {
     id: "growth-question",
-    html: questionCardHtml(
-      2,
-      GROWTH_QUESTION,
-      "Figure 2b and the computed doubling times both put strain C last, but neither tells the lag phase and the exponential phase apart. Which phase matters is up to you.",
-    ),
+    html: questionCardHtml(2, GROWTH_QUESTION),
     record: {
       ...RECORD_BASE,
       kind: "question",
       question: GROWTH_QUESTION,
       options: [
-        { answer: "Lag phase", effect: "Queue the bootstrap lag-phase intervals on growth.csv as a spec.", restsOn: ["growth-curves"] },
-        { answer: "Exponential phase", effect: "Fit growth rates per replicate and compare strain C with strains A and B.", restsOn: ["doubling-times"] },
+        { answer: "Lag phase", restsOn: ["growth-curves"] },
+        { answer: "Exponential phase", restsOn: ["doubling-times"] },
       ],
-      preference: "Whether the start of growth or the rate of growth of strain C matters more to your work.",
+      why: "Figure 2b and the computed doubling times both put strain C last, but neither tells the lag phase and the exponential phase apart.",
       recommendedAnswer: "Lag phase",
       restsOn: ["growth-curves", "doubling-times"],
     },
@@ -207,34 +202,24 @@ export const FIXED_CARDS: FakeCard[] = [
 /** The start-up questions the fake agent program asks about the sources of the fixed cards, paper.pdf and growth.csv. */
 export const FIXED_START_UP_QUESTIONS: StartUpQuestion[] = [
   {
-    question: "Should the first cards follow strain C's lag phase or its exponential phase?",
-    about: "Figure 2 of paper.pdf and growth.csv cover both phases for strains A to C. Lag phase puts the lag-time results first; exponential phase puts the growth rates first.",
+    question: "Which phase of strain C should the first cards follow?",
+    why: "Figure 2 of paper.pdf and growth.csv cover both phases; lag phase puts the lag-time results first, exponential phase the growth rates.",
     sources: ["paper.pdf", "growth.csv"],
-    options: [
-      { answer: "Lag phase", effect: "Show the lag-time results first and queue a spec that fits lag times per strain." },
-      { answer: "Exponential phase", effect: "Show the growth rates first and fit growth rates per replicate." },
-      { answer: "Both equally", effect: "Give both phases the same weight on the board." },
-    ],
+    options: [{ answer: "Lag phase" }, { answer: "Exponential phase" }, { answer: "Both equally" }],
     recommendedAnswer: "Lag phase",
   },
   {
-    question: "Should growth from growth.csv be drawn on a log or a linear scale?",
-    about: "growth.csv spans three orders of magnitude of optical density. A log scale shows the exponential phase as a straight line; a linear scale shows the plateau.",
+    question: "Draw growth on a log or a linear scale?",
+    why: "growth.csv spans three orders of magnitude of optical density: a log scale shows the exponential phase as a line, a linear scale the plateau.",
     sources: ["growth.csv"],
-    options: [
-      { answer: "Log scale", effect: "Draw every growth figure with a log y axis." },
-      { answer: "Linear scale", effect: "Draw every growth figure with a linear y axis." },
-    ],
+    options: [{ answer: "Log scale" }, { answer: "Linear scale" }],
     recommendedAnswer: "Log scale",
   },
   {
-    question: "Should growth.csv recreate the figures of paper.pdf or test comparisons the paper did not make?",
-    about: "growth.csv holds the measurements behind Figure 2 of paper.pdf. Recreating checks the paper; new comparisons look for what it did not report.",
+    question: "Recreate the paper's figures or test new comparisons?",
+    why: "growth.csv holds the measurements behind Figure 2 of paper.pdf: recreating checks the paper, new comparisons look for what it did not report.",
     sources: ["growth.csv"],
-    options: [
-      { answer: "Recreate the figures", effect: "Recreate the paper's figures from growth.csv first." },
-      { answer: "New comparisons", effect: "Compare the strains in ways the paper did not." },
-    ],
+    options: [{ answer: "Recreate the figures" }, { answer: "New comparisons" }],
     recommendedAnswer: "Recreate the figures",
   },
 ];

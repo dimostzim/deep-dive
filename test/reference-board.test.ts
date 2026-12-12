@@ -75,13 +75,10 @@ test("the replay of the reference board measures what each visit changed, with t
   agentProgram.prominentCards = { prominent: ["doubling-times", "doubling-matches-figure", "growth-curves"] };
   agentProgram.startUpQuestions = [
     {
-      question: "Should the first cards test the dose response or the kxrA deletion?",
-      about: "Figure 1 of kx417-growth-paper.pdf and growth-rates.csv hold both.",
+      question: "Test the dose response or the kxrA deletion first?",
+      why: "Figure 1 of kx417-growth-paper.pdf and growth-rates.csv hold both: the dose response fits the growth rate against the dose, the deletion compares two strains.",
       sources: [REFERENCE_SOURCES.growthPaper, REFERENCE_SOURCES.growthTable],
-      options: [
-        { answer: "Dose response", effect: "Fit the growth rate against the dose first." },
-        { answer: "kxrA deletion", effect: "Compare the two strains first." },
-      ],
+      options: [{ answer: "Dose response" }, { answer: "kxrA deletion" }],
       recommendedAnswer: "Dose response",
     },
   ];

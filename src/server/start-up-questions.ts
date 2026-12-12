@@ -2,7 +2,7 @@
 // analysis run is given with their answers, and the question cards they become once that run has ended.
 
 import type { AgentProgramChoice, StartUpQuestionReport } from "../shared/api.ts";
-import { KIND_FIELD_CHECKS, type CardRecord, type QuestionOption } from "../shared/card-record.ts";
+import { findLongQuestionProblem, KIND_FIELD_CHECKS, type CardRecord, type QuestionOption } from "../shared/card-record.ts";
 import { CARD_STYLE } from "./figure-style.ts";
 import { escapeHtml, formatLocalDate } from "./user-card.ts";
 
@@ -16,8 +16,8 @@ export const START_UP_QUESTION_CARD_ID_PREFIX = "start-up-question-";
 /** One question of the start-up questions run, as it writes it. */
 export interface StartUpQuestion {
   question: string;
-  /** At most two sentences: what in the sources the question is about and what changes depending on the answer. */
-  about: string;
+  /** What the choice changes, in one sentence, which the window shows when the user asks why. */
+  why: string;
   /** The file names of the sources the question is about. */
   sources: string[];
   options: QuestionOption[];
@@ -65,9 +65,9 @@ export function reportStartUpQuestions(
   answers: ReadonlyMap<string, StartUpAnswer>,
   startUpAnswersLines: number | undefined,
 ): StartUpQuestionReport[] {
-  return questions.map(({ question, about, options, recommendedAnswer }, index) => {
+  return questions.map(({ question, why, options, recommendedAnswer }, index) => {
     const cardId = nameStartUpQuestionCard(index);
-    const report: StartUpQuestionReport = { cardId, question: { text: question, options, recommendedAnswer }, about };
+    const report: StartUpQuestionReport = { cardId, question: { text: question, options, recommendedAnswer, why } };
     const answer = answers.get(cardId);
     if (answer === undefined) return report;
     const answerUse = startUpAnswersLines === undefined ? "saved" : answer.lineNumber > startUpAnswersLines ? "next-run" : "first-analysis";
@@ -77,8 +77,10 @@ export function reportStartUpQuestions(
 
 /**
  * Reads the questions from the text of the start-up questions file: a JSON array of questions. A question that is not
- * in the form the run instruction asks for, or names no source of the board, is left out, with a warning, as the card
- * checker leaves out a card that breaks a rule; the questions after the first MAX_START_UP_QUESTIONS are left out too.
+ * in the form the run instruction asks for, is too long, or names no source of the board, is left out, with a warning,
+ * as the card checker leaves out a card that breaks a rule; the questions after the first MAX_START_UP_QUESTIONS are
+ * left out too. When every question is left out, the board has no start-up questions and its first analysis run starts
+ * once its sources are read.
  */
 export function parseStartUpQuestions(text: string, sourceNames: readonly string[]): StartUpQuestion[] {
   let parsed: unknown;
@@ -100,8 +102,8 @@ export function parseStartUpQuestions(text: string, sourceNames: readonly string
       console.warn(`A start-up question was left out: it ${problem}.`);
       continue;
     }
-    const { question, about, sources, options, recommendedAnswer } = item as StartUpQuestion;
-    questions.push({ question, about, sources, options, recommendedAnswer });
+    const { question, why, sources, options, recommendedAnswer } = item as StartUpQuestion;
+    questions.push({ question, why, sources, options, recommendedAnswer });
   }
   return questions;
 }
@@ -111,9 +113,11 @@ function findStartUpQuestionProblem(item: unknown, sourceNames: readonly string[
   const fields = item as Record<string, unknown>;
   // The fields a question card's record shares with a start-up question are checked as the card checker checks them.
   const { question: text, options, recommendedAnswer } = KIND_FIELD_CHECKS.question;
-  for (const [field, check] of Object.entries({ question: text, about: text, options, recommendedAnswer })) {
+  for (const [field, check] of Object.entries({ question: text, why: text, options, recommendedAnswer })) {
     if (!check.hasType(fields[field])) return `needs ${field} as a ${check.type}`;
   }
+  const longQuestionProblem = findLongQuestionProblem({ question: fields.question as string, options: fields.options as QuestionOption[], why: fields.why });
+  if (longQuestionProblem !== undefined) return longQuestionProblem;
   const answers = (fields.options as QuestionOption[]).map((option) => option.answer);
   if (!answers.includes(fields.recommendedAnswer as string)) return `recommends ${JSON.stringify(fields.recommendedAnswer)}, which is not the answer of one of its options`;
   const sources = fields.sources;
@@ -143,6 +147,7 @@ export function makeStartUpQuestionCards(
       date: formatLocalDate(date),
       question: question.question,
       options: question.options,
+      why: question.why,
       recommendedAnswer: question.recommendedAnswer,
       restsOn: [],
       sources: question.sources,
@@ -151,8 +156,8 @@ export function makeStartUpQuestionCards(
   });
 }
 
-/** A question card is text only: the question and what it is about; the app draws the options below it. */
-function writeQuestionCardHtml({ question, about }: StartUpQuestion): string {
+/** A question card is text only: the question; the app draws its why and its options below it. */
+function writeQuestionCardHtml({ question }: StartUpQuestion): string {
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -163,7 +168,6 @@ function writeQuestionCardHtml({ question, about }: StartUpQuestion): string {
 </head>
 <body>
 <h1>${escapeHtml(question)}</h1>
-<p>${escapeHtml(about)}</p>
 </body>
 </html>
 `;

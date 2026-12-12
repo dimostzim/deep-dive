@@ -39,6 +39,7 @@ function makeContext(overrides: Partial<CardContext> = {}): CardContext {
     userCardIds: new Set<string>(),
     cardsBeforeEvidenceRules: new Map(),
     cardsBeforeResultRules: new Map(),
+    cardsBeforeShortQuestionRules: new Map(),
     startUpQuestionCards: new Map(),
     ...overrides,
   };
@@ -621,12 +622,14 @@ describe("card-checker hardening for user cards and computed/agent cards", () =>
     };
     const cases: [string, Record<string, unknown>, string, RegExp][] = [
       ["direction", earlierDirection, "Lag phase drives the gap", /has no conclusion/],
-      ["question", earlierQuestion, "Lag phase or exponential phase next?", /has no preference, what only the user can decide/],
+      ["question", earlierQuestion, "Lag phase or exponential phase next?", /has an option with an "effect"/],
     ];
     for (const [cardId, record, title, newProblem] of cases) {
       const cardIds = ["card-a", "card-b", cardId];
       assert.match((await findCardProblem(makeContext({ cardIds }), html(title), record, cardId)) ?? "", newProblem, cardId);
-      const before = makeContext({ cardIds, cardsBeforeEvidenceRules: new Map([[cardId, hashCardRecord(record)]]) });
+      // A card on the board before the evidence rules was also on it before the short question rules.
+      const hashes = new Map([[cardId, hashCardRecord(record)]]);
+      const before = makeContext({ cardIds, cardsBeforeEvidenceRules: hashes, cardsBeforeShortQuestionRules: hashes });
       assert.equal(await findCardProblem(before, html(title), record, cardId), undefined, cardId);
       // A card record that changed since, such as a rewritten direction, is checked by the rules of a new one.
       assert.match((await findCardProblem(before, html(title), { ...record, date: "2026-12-12" }, cardId)) ?? "", newProblem, cardId);
@@ -640,7 +643,7 @@ describe("card-checker hardening for user cards and computed/agent cards", () =>
     );
   });
 
-  test("accepts a text-only question card about a card on the board or about a source, with 2 to 4 options, two of them resting on cards, a recommended one, a preference and no follow-up question, and rejects bad records and HTML", async () => {
+  test("accepts a text-only question card about a card on the board or about a source, with 2 to 4 options, two of them resting on cards, a recommended one, a why and no follow-up question, and rejects bad records and HTML", async () => {
     const questionRecord: Record<string, unknown> = {
       kind: "question",
       agentProgram: "Claude Code",
@@ -648,33 +651,39 @@ describe("card-checker hardening for user cards and computed/agent cards", () =>
       date: "2026-12-11",
       question: "Lag phase or exponential phase next?",
       options: [
-        { answer: "Lag phase", effect: "Queue the bootstrap lag-phase spec.", restsOn: ["card-a"] },
-        { answer: "Exponential phase", effect: "Fit growth rates per replicate.", restsOn: ["card-b"] },
+        { answer: "Lag phase", restsOn: ["card-a"] },
+        { answer: "Exponential phase", restsOn: ["card-b"] },
       ],
-      preference: "Whether the start or the rate of growth matters more to the user.",
+      why: "Card A shows strain C last; the answer decides whether the next analysis fits lag times or growth rates.",
       recommendedAnswer: "Lag phase",
       restsOn: ["card-a"],
     };
     const context = makeContext({ cardIds: ["card-a", "card-b", "question"] });
     const questionHtml = (body: string, head = "") =>
       `<!doctype html><html><head><meta name="card-width" content="2"><style>${CARD_STYLE}</style>${head}</head><body>${body}</body></html>`;
-    const validBody = "<h1>Lag phase or exponential phase next?</h1><p>Card A shows strain C last; the answer decides the next analysis.</p>";
+    const validBody = "<h1>Lag phase or exponential phase next?</h1>";
     assert.equal(await findCardProblem(context, inspectCardHtml(questionHtml(validBody)), questionRecord, "question"), undefined);
-    const spacedBody = "<h1>Lag phase  or\n exponential phase next?</h1><p>Card A shows strain C last.</p>";
+    const spacedBody = "<h1>Lag phase  or\n exponential phase next?</h1>";
     assert.equal(await findCardProblem(context, inspectCardHtml(questionHtml(spacedBody)), questionRecord, "question"), undefined);
-    const fourOptions = ["A", "B", "C", "D"].map((answer) => ({ answer, effect: `Do ${answer}.`, ...(answer === "D" ? {} : { restsOn: ["card-a"] }) }));
+    const fourOptions = ["A", "B", "C", "D"].map((answer) => ({ answer, ...(answer === "D" ? {} : { restsOn: ["card-a"] }) }));
     assert.equal(
       await findCardProblem(context, inspectCardHtml(questionHtml(validBody)), { ...questionRecord, options: fourOptions, recommendedAnswer: "D" }, "question"),
       undefined,
     );
     assert.equal(await findCardProblem(context, inspectCardHtml(questionHtml(validBody)), { ...questionRecord, restsOn: [], sources: ["growth.csv"] }, "question"), undefined);
 
-    const option = (answer: string) => ({ answer, effect: "Something." });
+    const option = (answer: string) => ({ answer });
     const rejected: [string, string, Record<string, unknown>, RegExp][] = [
       ["one option", questionHtml(validBody), { ...questionRecord, options: [option("Lag phase")] }, /needs options as a list of 2 to 4 options/],
       ["five options", questionHtml(validBody), { ...questionRecord, options: ["A", "B", "C", "D", "E"].map(option) }, /needs options/],
       ["the same answer twice", questionHtml(validBody), { ...questionRecord, options: [option("Lag phase"), option("Lag phase ")] }, /needs options/],
-      ["an option without an effect", questionHtml(validBody), { ...questionRecord, options: [{ answer: "Lag phase" }, option("Other")] }, /needs options/],
+      ["an option without an answer", questionHtml(validBody), { ...questionRecord, options: [{ answer: " " }, option("Other")] }, /needs options/],
+      [
+        "an option that says what it does next",
+        questionHtml(validBody),
+        { ...questionRecord, options: [{ answer: "Lag phase", effect: "Queue the lag-phase spec.", restsOn: ["card-a"] }, { answer: "Exponential phase", restsOn: ["card-b"] }] },
+        /has an option with an "effect": an option is its answer alone/,
+      ],
       ["a recommendation that is no option", questionHtml(validBody), { ...questionRecord, recommendedAnswer: "Stationary phase" }, /recommends "Stationary phase", which is not the answer of one of its options/],
       ["no question", questionHtml(validBody), { ...questionRecord, question: "" }, /needs question as a text/],
       ["no card", questionHtml(validBody), { ...questionRecord, restsOn: [] }, /rests on no card other than itself and names no source/],
@@ -688,30 +697,30 @@ describe("card-checker hardening for user cards and computed/agent cards", () =>
       ["a script", questionHtml(validBody, "<script>alert(1)</script>"), questionRecord, /question card with disallowed <script>/],
       ["a card file that shows another question", questionHtml(validBody), { ...questionRecord, question: "Stationary phase or death phase next?" }, /shows the question "Lag phase or exponential phase next\?", not the question of its card record, "Stationary phase or death phase next\?"/],
       ["a card file whose question is not in its <h1>", questionHtml("<p>Lag phase or exponential phase next?</p>"), questionRecord, /question card whose card file has no <h1> holding the question/],
-      ["no preference", questionHtml(validBody), { ...questionRecord, preference: undefined }, /has no preference, what only the user can decide/],
-      ["an empty preference", questionHtml(validBody), { ...questionRecord, preference: "" }, /needs preference as a text, when it is there/],
+      ["no why", questionHtml(validBody), { ...questionRecord, why: undefined }, /has no "why", what the choice changes/],
+      ["an empty why", questionHtml(validBody), { ...questionRecord, why: "" }, /needs why as a text, when it is there/],
       [
         "one option resting on cards",
         questionHtml(validBody),
-        { ...questionRecord, options: [{ answer: "Lag phase", effect: "Spec.", restsOn: ["card-a", "card-b"] }, { answer: "Exponential phase", effect: "Fit.", restsOn: [] }] },
+        { ...questionRecord, options: [{ answer: "Lag phase", restsOn: ["card-a", "card-b"] }, { answer: "Exponential phase", restsOn: [] }] },
         /has 1 option that rests on cards that lead to a result, not at least 2/,
       ],
       [
         "an option resting on a card not on the board",
         questionHtml(validBody),
-        { ...questionRecord, options: [{ answer: "Lag phase", effect: "Spec.", restsOn: ["card-a"] }, { answer: "Exponential phase", effect: "Fit.", restsOn: ["gone"] }] },
+        { ...questionRecord, options: [{ answer: "Lag phase", restsOn: ["card-a"] }, { answer: "Exponential phase", restsOn: ["gone"] }] },
         /not on the board: gone/,
       ],
       [
         "an option resting on the question card",
         questionHtml(validBody),
-        { ...questionRecord, options: [{ answer: "Lag phase", effect: "Spec.", restsOn: ["card-a"] }, { answer: "Exponential phase", effect: "Fit.", restsOn: ["question"] }] },
+        { ...questionRecord, options: [{ answer: "Lag phase", restsOn: ["card-a"] }, { answer: "Exponential phase", restsOn: ["question"] }] },
         /an option that rests on the question card itself/,
       ],
       [
         "an option whose cards are not a list",
         questionHtml(validBody),
-        { ...questionRecord, options: [{ answer: "Lag phase", effect: "Spec.", restsOn: "card-a" }, { answer: "Exponential phase", effect: "Fit.", restsOn: ["card-b"] }] },
+        { ...questionRecord, options: [{ answer: "Lag phase", restsOn: "card-a" }, { answer: "Exponential phase", restsOn: ["card-b"] }] },
         /needs options as a list/,
       ],
     ];
@@ -720,13 +729,73 @@ describe("card-checker hardening for user cards and computed/agent cards", () =>
     }
 
     // A start-up question card is asked before the board has the cards its options would rest on, and may rest on no card but on its sources.
-    const startUpRecord = { ...questionRecord, options: [option("Lag phase"), option("Exponential phase")], preference: undefined, restsOn: [], sources: ["growth.csv"] };
+    const startUpRecord = { ...questionRecord, options: [option("Lag phase"), option("Exponential phase")], restsOn: [], sources: ["growth.csv"] };
     const startUpContext = makeContext({ cardIds: ["card-a", "start-up-question-1"], startUpQuestionCards: new Map([["start-up-question-1", hashCardRecord(startUpRecord)]]) });
     assert.equal(await findCardProblem(startUpContext, inspectCardHtml(questionHtml(validBody)), startUpRecord, "start-up-question-1"), undefined);
-    assert.match((await findCardProblem(context, inspectCardHtml(questionHtml(validBody)), startUpRecord, "question")) ?? "", /has no preference/);
+    assert.match((await findCardProblem(context, inspectCardHtml(questionHtml(validBody)), startUpRecord, "question")) ?? "", /has 0 option that rests on cards/);
     // Its card id alone makes no start-up question card: the app's record of the start-up question cards does.
     const lookalikeContext = makeContext({ cardIds: ["card-a", "start-up-question-1"] });
-    assert.match((await findCardProblem(lookalikeContext, inspectCardHtml(questionHtml(validBody)), startUpRecord, "start-up-question-1")) ?? "", /has no preference/);
+    assert.match((await findCardProblem(lookalikeContext, inspectCardHtml(questionHtml(validBody)), startUpRecord, "start-up-question-1")) ?? "", /has 0 option that rests on cards/);
+  });
+
+  test("accepts a question card whose question, answers and why are at their word limits, and refuses one with a word more, which it does not shorten", async () => {
+    const words = (count: number) => Array.from({ length: count }, (_, index) => `word${index + 1}`).join(" ");
+    const questionHtml = (question: string) => inspectCardHtml(`<!doctype html><html><head><style>${CARD_STYLE}</style></head><body><h1>${question}</h1></body></html>`);
+    const record = (question: string, answer: string, why: string): Record<string, unknown> => ({
+      kind: "question",
+      agentProgram: "Claude Code",
+      model: "claude",
+      date: "2026-12-12",
+      question,
+      options: [
+        { answer, restsOn: ["card-a"] },
+        { answer: "Other", restsOn: ["card-b"] },
+      ],
+      why,
+      recommendedAnswer: answer,
+      restsOn: ["card-a"],
+    });
+    const context = makeContext({ cardIds: ["card-a", "card-b", "question"] });
+    const atLimits = record(`${words(11)} last?`, words(8), `${words(29)} end.`);
+    assert.equal(await findCardProblem(context, questionHtml(atLimits.question as string), atLimits, "question"), undefined);
+    const cases: [string, Record<string, unknown>, RegExp][] = [
+      ["a question of 13 words", record(`${words(12)} last?`, words(8), words(30)), /has a question of 13 words, more than 12/],
+      ["an answer of 9 words", record(words(12), words(9), words(30)), /has the answer "word1 word2 word3 word4 word5 word6 word7 word8 word9" of 9 words, more than 8/],
+      ["a why of 31 words", record(words(12), words(8), words(31)), /has a why of 31 words, more than 30/],
+    ];
+    for (const [label, refused, problem] of cases) {
+      assert.match((await findCardProblem(context, questionHtml(refused.question as string), refused, "question")) ?? "", problem, label);
+    }
+  });
+
+  test("a question card on the board before the card checker asked for short questions is shown with its long texts while its card record stays the same", async () => {
+    const question = "Should the next analyses study strain C's lag phase or its exponential phase first?";
+    const html = inspectCardHtml(`<!doctype html><html><head><style>${CARD_STYLE}</style></head><body><h1>${question}</h1><p>Figure 2b puts strain C last.</p></body></html>`);
+    const earlierQuestion: Record<string, unknown> = {
+      kind: "question",
+      agentProgram: "Claude Code",
+      model: "claude",
+      date: "2026-12-01",
+      question,
+      options: [
+        { answer: "Lag phase", effect: "Queue the bootstrap lag-phase intervals on growth.csv as a spec.", restsOn: ["card-a"] },
+        { answer: "Exponential phase", effect: "Fit growth rates per replicate and compare strain C with strains A and B.", restsOn: ["card-b"] },
+      ],
+      preference: "Whether the start of growth or the rate of growth of strain C matters more to your work.",
+      recommendedAnswer: "Lag phase",
+      restsOn: ["card-a"],
+    };
+    const cardIds = ["card-a", "card-b", "question"];
+    assert.match((await findCardProblem(makeContext({ cardIds }), html, earlierQuestion, "question")) ?? "", /has a question of 14 words, more than 12/);
+    const before = makeContext({ cardIds, cardsBeforeShortQuestionRules: new Map([["question", hashCardRecord(earlierQuestion)]]) });
+    assert.equal(await findCardProblem(before, html, earlierQuestion, "question"), undefined);
+    // It still names what only the user can decide, as the rules before short questions asked.
+    assert.match((await findCardProblem(before, html, { ...earlierQuestion, preference: undefined }, "question")) ?? "", /has a question of 14 words/);
+    const withoutPreference = { ...earlierQuestion, preference: undefined };
+    const beforeWithoutPreference = makeContext({ cardIds, cardsBeforeShortQuestionRules: new Map([["question", hashCardRecord(withoutPreference)]]) });
+    assert.match((await findCardProblem(beforeWithoutPreference, html, withoutPreference, "question")) ?? "", /has no preference, what only the user can decide/);
+    // A card record that changed since is checked by the rules of a new one.
+    assert.match((await findCardProblem(before, html, { ...earlierQuestion, date: "2026-12-12" }, "question")) ?? "", /has a question of 14 words/);
   });
 
   test("hides a direction card whose HTML was not inspected or that counts itself among the cards it rests on", async () => {

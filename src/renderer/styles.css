@@ -1220,11 +1220,12 @@ button svg {
   margin: 0 0 0 4px;
 }
 
+/* Each question is its line, its options and its field, set apart from the next by space alone. */
 .start-up-question-list {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  margin: 10px 0 0;
+  gap: 26px;
+  margin: 18px 0 0;
   padding: 0;
   list-style: none;
 }
@@ -1233,27 +1234,6 @@ button svg {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 14px 16px 16px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  background: var(--card-bg);
-  box-shadow: var(--shadow-card);
-}
-
-.start-up-question-text {
-  margin: 0;
-  color: var(--text);
-  font-size: var(--text-body);
-  font-weight: 600;
-  line-height: 1.4;
-  letter-spacing: -0.01em;
-}
-
-.start-up-question-about {
-  margin: 0 0 4px;
-  color: var(--text-secondary);
-  font-size: var(--text-small);
-  line-height: 1.5;
 }
 
 .start-up-question-answered {
@@ -1269,23 +1249,34 @@ button svg {
   color: var(--muted);
 }
 
-.start-up-question-status {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px 12px;
-}
-
 .start-up-question-answered.declined {
   color: var(--text-secondary);
 }
 
-.start-up-question-decline {
+.start-up-question-decline,
+.question-why-toggle {
+  flex: none;
   height: 26px;
-  margin-left: auto;
-  padding: 0 10px;
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--muted);
   font-size: var(--text-small);
+  font-weight: 500;
+  transition: background-color var(--duration-fast) var(--ease-out);
+}
+
+.start-up-question-decline:hover:not(:disabled),
+.question-why-toggle:hover,
+.question-why-toggle[aria-expanded="true"] {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.start-up-question-decline:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 
 .start-up-question-use.next-run {
@@ -1297,9 +1288,7 @@ button svg {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px 14px;
-  padding: 10px 14px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
+  margin-top: 8px;
   color: var(--text);
   font-size: var(--text-ui);
   font-variant-numeric: tabular-nums;
@@ -2119,8 +2108,10 @@ button svg {
 }
 
 /*
- * The answers under a question card: one option button per row, its answer and beside it, or below it in a narrow
- * card, what the app does next; the recommended one in the accent colour, and a one-line field.
+ * The answers to a question, under a question card and on the start-up screen: "Why?", one option per line, a line of
+ * text that shows on hover and when chosen that it can be chosen, and a field with an underline. An option of a
+ * question card made before short questions also shows, beside its answer or below it in a narrow card, what the app
+ * does next.
  */
 .question-bar {
   padding: 10px 12px 12px;
@@ -2134,14 +2125,48 @@ button svg {
 .question-answers {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  align-items: flex-start;
+  gap: 6px;
   min-width: 0;
+}
+
+.question-answers > * {
+  max-width: 100%;
+}
+
+.question-answers > .question-why-toggle {
+  margin-left: -8px;
+}
+
+.question-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 6px;
+}
+
+.question-text {
+  margin: 0;
+  color: var(--text);
+  font-size: var(--text-body);
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: -0.01em;
+}
+
+.question-why {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-small);
+  line-height: 1.5;
 }
 
 .question-options {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  align-self: stretch;
+  gap: 2px;
+  margin-inline: -8px;
 }
 
 .question-option {
@@ -2151,11 +2176,11 @@ button svg {
   column-gap: 10px;
   row-gap: 2px;
   width: 100%;
-  min-height: 30px;
-  padding: 5px 11px;
+  min-height: 28px;
+  padding: 4px 8px;
   border: none;
   border-radius: var(--radius-md);
-  background: var(--surface-hover);
+  background: transparent;
   color: var(--text);
   font-size: var(--text-ui);
   font-weight: 500;
@@ -2166,20 +2191,16 @@ button svg {
 }
 
 .question-option:hover:not(:disabled) {
-  background: var(--surface-active);
+  background: var(--surface-hover);
 }
 
-.question-option.recommended {
+.question-option.current {
   background: var(--accent-soft);
   color: var(--accent-text);
 }
 
-.question-option.recommended:hover:not(:disabled) {
+.question-option.current:hover:not(:disabled) {
   background: var(--accent-soft-hover);
-}
-
-.question-option.current {
-  box-shadow: inset 0 0 0 1px var(--accent-border);
 }
 
 .question-option:disabled {
@@ -2188,9 +2209,9 @@ button svg {
 }
 
 .question-recommended {
+  color: var(--muted);
   font-size: var(--text-small);
   font-weight: 400;
-  opacity: 0.8;
 }
 
 .question-option-answer {
@@ -2368,20 +2389,36 @@ button svg {
   font-size: var(--text-ui);
 }
 
+/* The field for a typed answer, then what follows it on its line, such as "· Decline". */
+.question-typed-line {
+  display: flex;
+  align-items: center;
+  align-self: stretch;
+  gap: 6px;
+  min-width: 0;
+}
+
+.question-separator {
+  flex: none;
+  color: var(--muted);
+}
+
 .question-typed {
   display: flex;
+  flex: 1 1 auto;
   align-items: center;
   gap: 6px;
   min-width: 0;
-  padding: 3px 3px 3px 10px;
-  border: 1px solid var(--input-border);
-  border-radius: var(--radius-md);
-  background: var(--surface);
+  max-width: 420px;
+  padding: 2px 0;
+  border: none;
+  border-bottom: 1px solid var(--input-border);
+  background: transparent;
   transition: border-color var(--duration-fast) var(--ease-out);
 }
 
 .question-typed:focus-within {
-  border-color: var(--accent);
+  border-bottom-color: var(--accent);
 }
 
 .question-typed input {

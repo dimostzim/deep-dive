@@ -6,10 +6,13 @@
 // suggestion card without a figure of its paper, needs no picture: it shows text and passes the strict HTML checks of
 // a user card. A direction card rests on at least two cards on the board, and a question card on at least one, and
 // offers an option with its recommended answer. A direction card also states its conclusion, limitation and next test
-// and rests on two independent results, and a question card also names the preference only the user can decide and
-// offers two options backed by cards on the board; a start-up question card, and a direction or question card made
-// before these rules, need neither. The cards an insight card, a direction card and an option of a question card rest
-// on lead to results: a suggestion or question card is no evidence; cards made before this rule are checked as before.
+// and rests on two independent results, and a question card also offers two options backed by cards on the board; a
+// start-up question card, and a direction or question card made before these rules, need neither. A question card is
+// short: a question, answers and a why within their word limits, and options without what they do next; a start-up
+// question card, which the app wrote from a start-up question checked the same way, and a question card made before
+// this rule, which named the preference only the user can decide instead of a why, are checked as before. The cards an
+// insight card, a direction card and an option of a question card rest on lead to results: a suggestion or question
+// card is no evidence; cards made before this rule are checked as before.
 
 import { createHash } from "node:crypto";
 import path from "node:path";
@@ -24,6 +27,7 @@ import {
   readCardRecordFields,
   type CardKind,
   type CardRecordFields,
+  findLongQuestionProblem,
   type QuestionOption,
 } from "../shared/card-record.ts";
 import {
@@ -100,6 +104,11 @@ export interface CardContext {
    * record stays the same.
    */
   cardsBeforeResultRules: ReadonlyMap<string, string>;
+  /**
+   * By card id, the hash of the card record of each question card that was on the board before the card checker asked
+   * for short questions; such a card is checked as before while its card record stays the same.
+   */
+  cardsBeforeShortQuestionRules: ReadonlyMap<string, string>;
   /** By card id, the hash of the card record of each start-up question card, as the app wrote it. */
   startUpQuestionCards: ReadonlyMap<string, string>;
   /** The ids of cards registered by the server in user-cards.json. */
@@ -336,9 +345,12 @@ export async function findCardProblem(
       return `its card record recommends ${JSON.stringify(record.recommendedAnswer)}, which is not the answer of one of its options`;
     }
     const restsOnProblem = findRestsOnProblem(context, restsOn);
-    if (restsOnProblem !== undefined || isStartUpQuestionCard(context, record, cardId) || isBeforeEvidenceRules(context, record, cardId)) {
-      return restsOnProblem;
+    if (restsOnProblem !== undefined || isStartUpQuestionCard(context, record, cardId)) return restsOnProblem;
+    if (!isBeforeShortQuestionRules(context, record, cardId)) {
+      const longQuestionProblem = findLongQuestionProblem({ question: record.question as string, options, why: record.why });
+      if (longQuestionProblem !== undefined) return `its card record ${longQuestionProblem}`;
     }
+    if (isBeforeEvidenceRules(context, record, cardId)) return undefined;
     return findQuestionEvidenceProblem(context, record, options, cardId);
   }
   if (record.kind === "direction") {
@@ -415,6 +427,10 @@ function isBeforeResultRules(context: CardContext, record: Record<string, unknow
   return context.cardsBeforeResultRules.get(cardId) === hashCardRecord(record);
 }
 
+function isBeforeShortQuestionRules(context: CardContext, record: Record<string, unknown>, cardId: string): boolean {
+  return context.cardsBeforeShortQuestionRules.get(cardId) === hashCardRecord(record);
+}
+
 /**
  * Whether a question card is a start-up question card: one the app wrote, as its record of them says, or, on a board
  * made before the app kept that record, one whose card id says so and whose card record is unchanged since.
@@ -468,9 +484,12 @@ function listResultCardIds(context: CardContext, cardIds: readonly string[]): st
   return resultCardIds;
 }
 
-/** A question card names what only the user can decide, and at least two of its options rest on cards on the board. */
+/**
+ * At least two options of a question card rest on cards on the board; a question card made before short questions also
+ * names what only the user can decide.
+ */
 function findQuestionEvidenceProblem(context: CardContext, record: Record<string, unknown>, options: QuestionOption[], cardId: string): string | undefined {
-  if (record.preference === undefined) return "its card record has no preference, what only the user can decide";
+  if (isBeforeShortQuestionRules(context, record, cardId) && record.preference === undefined) return "its card record has no preference, what only the user can decide";
   const optionRestsOn = options.flatMap((option) => option.restsOn ?? []);
   if (optionRestsOn.includes(cardId)) return "its card record has an option that rests on the question card itself";
   const restsOnProblem = findRestsOnProblem(context, optionRestsOn);
