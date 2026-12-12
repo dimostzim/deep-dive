@@ -1839,6 +1839,12 @@ button svg {
   margin-top: 6px;
 }
 
+.run-message-line-button {
+  margin-left: 8px;
+  padding: 0;
+  text-decoration: underline;
+}
+
 .run-elapsed {
   flex: none;
   white-space: nowrap;

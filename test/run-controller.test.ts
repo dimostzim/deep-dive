@@ -11,6 +11,7 @@ import type { AgentModel, AgentRun, RunRequest } from "../src/agent-programs/age
 import { FAKE_AGENT_PROGRAM_NAME, FakeAgentProgram, type FakeCard } from "../src/agent-programs/fake-agent-program.ts";
 import { FIXED_CARDS } from "../src/agent-programs/fake-cards.ts";
 import { BoardStore, END_OF_RUN_MESSAGE_FILE, FINDINGS_ARCHIVE_FILE, InvalidBoardRequest, readLastFinishedRun } from "../src/server/board-store.ts";
+import { buildStyledSvg, CARD_STYLE, WONG_PALETTE } from "../src/server/figure-style.ts";
 import { pinUvDownload } from "../src/server/python-environment.ts";
 import type { CardRecord } from "../src/shared/card-record.ts";
 import { BoardBeingDeleted, RunAlreadyGoing, RunController, TargetedRunAlreadyGoing } from "../src/server/run-controller.ts";
@@ -786,14 +787,33 @@ async function startMemoryBoard(cards: FakeCard[] = [], pause?: () => Promise<vo
   return { dataFolder, store, runs, agentProgram, boardId, boardFolder, runToEnd, readBoardFile, startPrompt, cleanUp };
 }
 
-const INSIGHT_CARD: FakeCard = {
+const DOUBLING_TIME_SVG = buildStyledSvg(
+  1,
+  200,
+  "Doubling time",
+  `<path class="axis" d="M 48 16 V 156 H 284"/>
+<line class="tick" x1="44" y1="156" x2="48" y2="156"/><text class="tick-label" x="40" y="160" text-anchor="end">0</text>
+<text class="axis-label" x="166" y="186" text-anchor="middle">Strain</text>
+<rect x="116" y="52" width="100" height="104" fill="${WONG_PALETTE.blue}" data-tip="C: 3 h"/>`,
+);
+
+const COMPUTED_CARD: FakeCard = {
   id: "slow-strain",
-  html: '<!doctype html><html><head><meta name="card-width" content="1"></head><body><div class="figure"><svg width="80" height="40"></svg></div><h1>Strain C grows slowest</h1><p>It doubles in 3 h.</p></body></html>',
-  record: { kind: "insight", agentProgram: "", model: "", date: "2026-12-11", restsOn: ["slow-strain"], reasoning: "From the table.", followUpQuestion: "Why?" },
+  html: `<!doctype html><html><head><meta name="card-width" content="1"><style>${CARD_STYLE}</style></head><body><div class="figure">${DOUBLING_TIME_SVG}</div><h1>Strain C grows slowest</h1><p>It doubles in 3 h.</p></body></html>`,
+  record: {
+    kind: "computed",
+    agentProgram: "",
+    model: "",
+    date: "2026-12-11",
+    followUpQuestion: "Why?",
+    code: "print(open('sources/input.csv').read())",
+    inputFiles: ["input.csv"],
+    packageVersions: { python: "3.12.7" },
+  },
 };
 
 test("the fake agent program writes the interest profile and the findings note in their sections, and the app accepts them", async () => {
-  const { store, boardId, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([INSIGHT_CARD]);
+  const { store, boardId, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([COMPUTED_CARD]);
   try {
     await runToEnd();
     await store.recordPrompt(boardId, "compare the strains", undefined);
@@ -811,7 +831,7 @@ test("the fake agent program writes the interest profile and the findings note i
 });
 
 test("a request the app refused is no statement of the user, and a findings note that learns from its line again is told to leave it out", async () => {
-  const { store, agentProgram, boardId, boardFolder, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([INSIGHT_CARD]);
+  const { store, agentProgram, boardId, boardFolder, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([COMPUTED_CARD]);
   try {
     await runToEnd();
     const findings = (await readBoardFile("findings.md"))!;
@@ -839,7 +859,7 @@ test("a request the app refused is no statement of the user, and a findings note
 });
 
 test("a board run whose rewrite of the findings note is not accepted keeps the open question it answered, and the next run's findings note learns from the same lines again", async () => {
-  const { dataFolder, store, agentProgram, boardId, boardFolder, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([INSIGHT_CARD]);
+  const { dataFolder, store, agentProgram, boardId, boardFolder, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([COMPUTED_CARD]);
   try {
     await runToEnd();
     const findings = (await readBoardFile("findings.md"))!;
@@ -882,7 +902,7 @@ test("a board run whose rewrite of the findings note is not accepted keeps the o
 test("a finding that rests on a question card is not accepted, in a board run and in a rebuild, also once the question is answered", async () => {
   const growthQuestion = FIXED_CARDS.find((card) => card.id === "growth-question")!;
   const questionCard: FakeCard = { ...growthQuestion, record: { ...growthQuestion.record!, restsOn: ["slow-strain"] } as CardRecord };
-  const { store, runs, agentProgram, boardId, boardFolder, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([INSIGHT_CARD, questionCard]);
+  const { store, runs, agentProgram, boardId, boardFolder, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([COMPUTED_CARD, questionCard]);
   try {
     await runToEnd();
     assert.ok((await store.readBoard(boardId, null)).cards.some((card) => card.id === "growth-question"));
@@ -904,7 +924,7 @@ test("a finding that rests on a question card is not accepted, in a board run an
 });
 
 test("a board run's rewrites that break the rules are not accepted: the files are back, the reason is kept for the drawer and the next run, and the interest profile learns from the same lines once more", async () => {
-  const { dataFolder, store, runs, agentProgram, boardId, boardFolder, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([INSIGHT_CARD]);
+  const { dataFolder, store, runs, agentProgram, boardId, boardFolder, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([COMPUTED_CARD]);
   try {
     await runToEnd();
     const profile = await readBoardFile("interest-profile.md");
@@ -936,7 +956,7 @@ test("a board run's rewrites that break the rules are not accepted: the files ar
     assert.deepEqual(Object.keys((await store.readBoard(boardId, null)).rejectedRewrites ?? {}), ["findings"]);
     agentProgram.profile = undefined;
     agentProgram.findings = undefined;
-    agentProgram.cards = [{ ...INSIGHT_CARD, id: "fast-strain" }];
+    agentProgram.cards = [{ ...COMPUTED_CARD, id: "fast-strain" }];
     await runToEnd();
     assert.equal((await store.readBoard(boardId, null)).rejectedRewrites, undefined);
   } finally {
@@ -945,7 +965,7 @@ test("a board run's rewrites that break the rules are not accepted: the files ar
 });
 
 test("a memory writer that changes the board folder's copy instead of writing its rewrite where it was told fails its submission and keeps the lines to learn, while one with nothing to change moves on", async () => {
-  const { dataFolder, store, runs, agentProgram, boardId, boardFolder, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([INSIGHT_CARD]);
+  const { dataFolder, store, runs, agentProgram, boardId, boardFolder, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([COMPUTED_CARD]);
   try {
     await runToEnd();
     const acceptedProfile = (await readBoardFile("interest-profile.md"))!;
@@ -1038,7 +1058,7 @@ test("an interest profile update whose rewrite breaks the rules is not accepted 
 test("the findings note can be saved only while no board run is going; the user's lines become stated and the edit is logged", async () => {
   let letGo = () => {};
   const held = new Promise<void>((resolve) => (letGo = resolve));
-  const { runs, boardId, boardFolder, readBoardFile, cleanUp } = await startMemoryBoard([INSIGHT_CARD], () => held);
+  const { runs, boardId, boardFolder, readBoardFile, cleanUp } = await startMemoryBoard([COMPUTED_CARD], () => held);
   try {
     await runs.startRun(boardId, boardFolder);
     await assert.rejects(runs.saveMemoryFile(boardId, "findings", { text: "## Established\n- Strain C is slow.\n" }), RunAlreadyGoing);
@@ -1054,7 +1074,7 @@ test("the findings note can be saved only while no board run is going; the user'
 });
 
 test("every accepted change of either file is kept as a version with its cause, and a rewrite that is not accepted is not", async () => {
-  const { store, runs, agentProgram, boardId, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([INSIGHT_CARD]);
+  const { store, runs, agentProgram, boardId, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([COMPUTED_CARD]);
   try {
     await store.recordPrompt(boardId, "compare the strains", undefined);
     await runToEnd();
@@ -1093,7 +1113,7 @@ test("going back to a version writes it as it was kept, is logged as the user's 
   let letGo = () => {};
   let isHeld = false;
   const held = new Promise<void>((resolve) => (letGo = resolve));
-  const { store, runs, boardId, boardFolder, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([INSIGHT_CARD], () => (isHeld ? held : Promise.resolve()));
+  const { store, runs, boardId, boardFolder, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([COMPUTED_CARD], () => (isHeld ? held : Promise.resolve()));
   try {
     await store.recordPrompt(boardId, "compare the strains", undefined);
     await runToEnd();
@@ -1137,7 +1157,7 @@ test("the last 100 versions of a file are kept", async () => {
 });
 
 test("a change of either file that the app did not accept is written back at the end of a run, but not while a run that may write the file is going", async () => {
-  const { store, runs, agentProgram, boardId, runToEnd, readBoardFile, startPrompt, cleanUp } = await startMemoryBoard([INSIGHT_CARD]);
+  const { store, runs, agentProgram, boardId, runToEnd, readBoardFile, startPrompt, cleanUp } = await startMemoryBoard([COMPUTED_CARD]);
   const lastVersionText = async (kind: "interest-profile" | "findings") => (await store.listMemoryVersions(boardId, kind)).at(-1)!.text;
   try {
     await runToEnd();
@@ -1179,9 +1199,9 @@ test("a change of either file that the app did not accept is written back at the
 });
 
 const FAST_CARD: FakeCard = {
-  ...INSIGHT_CARD,
+  ...COMPUTED_CARD,
   id: "fast-strain",
-  html: INSIGHT_CARD.html.replace("Strain C grows slowest", "Strain A grows fastest"),
+  html: COMPUTED_CARD.html.replace("Strain C grows slowest", "Strain A grows fastest"),
 };
 
 /** The lines of the findings archive after its heading, without the date each finding was dropped. */
@@ -1193,7 +1213,7 @@ async function readArchivedFindings(readBoardFile: (name: string) => Promise<str
 }
 
 test("a finding whose card a run moves to another finding's line is dropped: it goes to the findings archive, and cannot be dropped when it names a pinned card", async () => {
-  const { store, boardId, agentProgram, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([INSIGHT_CARD, FAST_CARD]);
+  const { store, boardId, agentProgram, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([COMPUTED_CARD, FAST_CARD]);
   try {
     await runToEnd();
     const findings = (await readBoardFile("findings.md"))!;
@@ -1223,7 +1243,7 @@ test("a finding whose card a run moves to another finding's line is dropped: it 
 });
 
 test("a finding that a run drops goes to the findings archive once, a reworded one does not, and one that names a pinned card cannot be dropped", async () => {
-  const { store, boardId, agentProgram, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([INSIGHT_CARD, FAST_CARD]);
+  const { store, boardId, agentProgram, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([COMPUTED_CARD, FAST_CARD]);
   try {
     await runToEnd();
     const findings = (await readBoardFile("findings.md"))!;
@@ -1262,7 +1282,7 @@ test("a finding that a run drops goes to the findings archive once, a reworded o
 });
 
 test("a board run that finds the findings note full is told to rebuild it from the cards, keeping the stated lines and disputed marks", async () => {
-  const { store, runs, boardId, agentProgram, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([INSIGHT_CARD, FAST_CARD]);
+  const { store, runs, boardId, agentProgram, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([COMPUTED_CARD, FAST_CARD]);
   try {
     await runToEnd();
     const deadEnd = "- [stated] Clustering the time courses separates nothing.\n";
@@ -1298,7 +1318,7 @@ test("rebuild from cards starts a run that only rebuilds the findings note, refu
   let letGo = () => {};
   const held = new Promise<void>((resolve) => (letGo = resolve));
   const { store, runs, boardId, boardFolder, agentProgram, runToEnd, readBoardFile, startPrompt, cleanUp } = await startMemoryBoard(
-    [INSIGHT_CARD, FAST_CARD],
+    [COMPUTED_CARD, FAST_CARD],
     () => (isHeld ? held : Promise.resolve()),
   );
   try {
@@ -1346,7 +1366,7 @@ test("rebuild from cards starts a run that only rebuilds the findings note, refu
 });
 
 test("incomplete findings commit replays missing archive entries on reopen, and archives past 16 MiB never block subsequent runs", async () => {
-  const { dataFolder, store, agentProgram, boardId, boardFolder, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([INSIGHT_CARD, FAST_CARD]);
+  const { dataFolder, store, agentProgram, boardId, boardFolder, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([COMPUTED_CARD, FAST_CARD]);
   try {
     await runToEnd();
     const boardJson = JSON.parse(await readFile(path.join(boardFolder, "board.json"), "utf8")) as { stateId: string };
@@ -1398,7 +1418,7 @@ test("incomplete findings commit replays missing archive entries on reopen, and 
 });
 
 test("an interrupted or failed board run or findings rebuild that truncates findings.md restores the accepted findings without advancing history", async () => {
-  const { store, runs, agentProgram, boardId, boardFolder, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([INSIGHT_CARD, FAST_CARD]);
+  const { store, runs, agentProgram, boardId, boardFolder, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([COMPUTED_CARD, FAST_CARD]);
   try {
     await runToEnd();
     const acceptedFindings = (await readBoardFile("findings.md"))!;
@@ -1461,7 +1481,7 @@ test("an interrupted or failed board run or findings rebuild that truncates find
 });
 
 test("an interest profile update and a findings rebuild going at once each write their rewrite in a private folder of their own, removed when they end", async () => {
-  const { dataFolder, store, runs, agentProgram, boardId, boardFolder, runToEnd, cleanUp } = await startMemoryBoard([INSIGHT_CARD, FAST_CARD]);
+  const { dataFolder, store, runs, agentProgram, boardId, boardFolder, runToEnd, cleanUp } = await startMemoryBoard([COMPUTED_CARD, FAST_CARD]);
   try {
     await runToEnd();
     const memoryRequests: RunRequest[] = [];
@@ -1506,7 +1526,7 @@ test("a concurrent prompt modifying board-folder memory files during an active b
   const waitBoardRunEntered = new Promise<void>((resolve) => (boardRunEnteredResolve = resolve));
   const boardRunHold = new Promise<void>((resolve) => (releaseBoardRun = resolve));
   const { store, runs, agentProgram, boardId, boardFolder, runToEnd, readBoardFile, startPrompt, cleanUp } = await startMemoryBoard([
-    INSIGHT_CARD,
+    COMPUTED_CARD,
     FAST_CARD,
   ]);
   try {

@@ -1,11 +1,14 @@
 import { RefreshCw } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { BoardReport } from "../shared/api.ts";
-import { startRun } from "./api.ts";
+import { remakeCard, sendCardAction, startRun } from "./api.ts";
 import { MessageButton } from "./MessageButton.tsx";
 
+/** The feedback of a Remake asked for from the notice of pinned cards that are not shown. */
+const REMAKE_HIDDEN_CARD_FEEDBACK = "Make this card again from its sources as they are now.";
+
 /**
- * When idle: what the last run reported at its end, and "Update board".
+ * Why a pinned card is not shown, with buttons to remake or unpin it. When idle: what the last run reported at its end, and "Update board".
  * During a run: the Jobs dropdown is the single top-bar indicator, so RunBar shows only any start error.
  */
 export function RunBar({ board }: { board: BoardReport }) {
@@ -32,9 +35,36 @@ export function RunBar({ board }: { board: BoardReport }) {
     }
   }
 
+  const hiddenPinnedMessage = board.hiddenPinnedCards
+    ?.map(({ id, title, reason }) => `Pinned card ${JSON.stringify(title ?? id)} is not shown: ${reason}.`)
+    .join("\n");
+
   return (
     <>
       {error !== undefined && <MessageButton key={error} message={error} />}
+      {hiddenPinnedMessage !== undefined && (
+        <MessageButton
+          key={hiddenPinnedMessage}
+          message={hiddenPinnedMessage}
+          lineButtons={(index) => {
+            const cardId = board.hiddenPinnedCards![index]!.id;
+            return (
+              <>
+                <button
+                  className="run-message-line-button"
+                  onClick={() => send((boardId) => remakeCard(boardId, cardId, { feedback: REMAKE_HIDDEN_CARD_FEEDBACK }))}
+                  disabled={isSending}
+                >
+                  Remake
+                </button>
+                <button className="run-message-line-button" onClick={() => send((boardId) => sendCardAction(boardId, cardId, "unpin"))} disabled={isSending}>
+                  Unpin
+                </button>
+              </>
+            );
+          }}
+        />
+      )}
       {board.run === null && (
         <>
           {board.endOfRunMessage !== null && <MessageButton key={board.endOfRunMessage} message={board.endOfRunMessage} />}

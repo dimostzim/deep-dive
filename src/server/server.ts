@@ -51,7 +51,7 @@ import {
   SYSTEM_PYTHON,
   whenFilesystemWorkerReady,
 } from "./confined-fs.ts";
-import { ExportAbortedError, exportPinnedCards, InvalidExportRequest, validateExportDestinationFolder } from "./export-pinned.ts";
+import { checkSomePinnedCardIsShown, ExportAbortedError, exportPinnedCards, InvalidExportRequest, validateExportDestinationFolder } from "./export-pinned.ts";
 import { SpecIsRunning } from "./job-store.ts";
 import { writeLineOfOrigin } from "./line-of-origin.ts";
 import { ProviderLimitsCache, type ProviderLimitsCacheOptions } from "./limits-cache.ts";
@@ -588,7 +588,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       const trimmedFeedback = feedback.trim();
       if (trimmedFeedback === "") throw new InvalidBoardRequest("Remaking a card needs feedback.");
       return await trackBoardOperation(boardId, async (deleteSignal) => {
-        await store.readShownCardTitle(boardId, cardId);
+        await store.readRemakeCardTitle(boardId, cardId);
         if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
         if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
         const remakeKey = `${boardId}\0${cardId}`;
@@ -701,9 +701,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
         if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
         if (exportRequest.async === true) {
-          if (!boardReport.cards.some((card) => card.pinned)) {
-            throw new InvalidExportRequest("Pin at least one card before exporting.");
-          }
+          checkSomePinnedCardIsShown(boardReport);
           await validateExportDestinationFolder(exportRequest.destinationFolder, [
             boardFolder,
             options.boardsFolder,

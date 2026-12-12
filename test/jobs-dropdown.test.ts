@@ -14,12 +14,13 @@ import { CARD_STYLE } from "../src/server/figure-style.ts";
 import { pinUvDownload } from "../src/server/python-environment.ts";
 import { startServer, type RunningServer } from "../src/server/server.ts";
 import type { BoardReport } from "../src/shared/api.ts";
+import { makeGrowthCard } from "./growth-card.ts";
 
 const execFileAsync = promisify(execFile);
 const DIST_RENDERER_FOLDER = fileURLToPath(new URL("../dist/renderer", import.meta.url));
 const STAND_IN_UV_FOLDER = fileURLToPath(new URL("stand-in-uv", import.meta.url));
 
-function makeInsightCard(id: string, title: string, restsOn: string[] = [id]): FakeCard {
+function makeInsightCard(id: string, title: string, restsOn: string[]): FakeCard {
   return {
     id,
     html: `<!doctype html><html><head><meta name="card-width" content="2"><style>${CARD_STYLE}</style></head><body><div class="figure"><svg width="160" height="80"></svg></div><h1>${title}</h1><p>Summary for ${title}.</p></body></html>`,
@@ -81,11 +82,11 @@ describe("Jobs dropdown UI", () => {
 
     const fakeAgent = new FakeAgentProgram(
       [
-        makeInsightCard("overview", "Growth Overview"),
-        makeInsightCard("c-1", "Nonlinear Growth Fit"),
-        makeInsightCard("c-2", "Lag Phase Bootstrap"),
-        makeInsightCard("c-3", "Strain Interaction ANOVA"),
-        makeInsightCard("c-4", "Residual Diagnostics"),
+        makeGrowthCard("overview", "Growth Overview"),
+        makeGrowthCard("c-1", "Nonlinear Growth Fit"),
+        makeGrowthCard("c-2", "Lag Phase Bootstrap"),
+        makeGrowthCard("c-3", "Strain Interaction ANOVA"),
+        makeGrowthCard("c-4", "Residual Diagnostics"),
       ],
       () => {
         if (!isHolding) return Promise.resolve();
@@ -372,7 +373,7 @@ with sync_playwright() as p:
     await writeFile(sourceCsv, "strain,od\nA,0.5\nB,0.9\n");
     // A run of a spec is held at its pauses while this file exists; the browser check makes it.
     const holdFile = path.join(root, "hold-spec-runs");
-    const fakeAgent = new FakeAgentProgram([makeInsightCard("overview", "Growth Overview")], async () => {
+    const fakeAgent = new FakeAgentProgram([makeGrowthCard("overview", "Growth Overview")], async () => {
       while (existsSync(holdFile)) await new Promise((resolve) => setTimeout(resolve, 20));
     });
     fakeAgent.specs = [

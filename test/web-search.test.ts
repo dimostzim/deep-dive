@@ -21,28 +21,13 @@ import { createTargetedRunInstruction } from "../src/server/run-instruction.ts";
 import { pinUvDownload } from "../src/server/python-environment.ts";
 import { startServer, type RunningServer } from "../src/server/server.ts";
 import type { AddSuggestedPaperResponse, BoardReport } from "../src/shared/api.ts";
+import { makeGrowthCard } from "./growth-card.ts";
 import { writeTinyPaper } from "./tiny-paper.ts";
 
 const execFileAsync = promisify(execFile);
 const DIST_RENDERER_FOLDER = fileURLToPath(new URL("../dist/renderer", import.meta.url));
 const SRC_RENDERER_FOLDER = fileURLToPath(new URL("../src/renderer", import.meta.url));
 const STAND_IN_UV_FOLDER = fileURLToPath(new URL("stand-in-uv", import.meta.url));
-
-function makeInsightCard(id: string, title: string): FakeCard {
-  return {
-    id,
-    html: `<!doctype html><html><head><meta name="card-width" content="2"><style>${CARD_STYLE}</style></head><body><div class="figure"><svg width="160" height="80"></svg></div><h1>${title}</h1><p>Summary for ${title}.</p></body></html>`,
-    record: {
-      kind: "insight",
-      agentProgram: "fake agent program",
-      model: "fake-model",
-      date: "2026-12-10",
-      restsOn: [id],
-      reasoning: "Observed from data.",
-      followUpQuestion: "What next?",
-    },
-  };
-}
 
 function makeLinkSuggestionCard(id: string, title: string, link: string, reason = "Recommended online resource."): FakeCard {
   return {
@@ -719,7 +704,7 @@ describe("POST /api/boards/:boardId/web-search and parallel web-search runs", ()
     releaseWaiters = [];
     isHolding = false;
     recordedInstructions = [];
-    fakeAgent = new FakeAgentProgram([makeInsightCard("overview", "Growth Overview")], () => {
+    fakeAgent = new FakeAgentProgram([makeGrowthCard("overview", "Growth Overview")], () => {
       if (!isHolding) return Promise.resolve();
       return new Promise<void>((resolve) => releaseWaiters.push(resolve));
     });
@@ -929,7 +914,7 @@ describe("POST /api/boards/:boardId/web-search and parallel web-search runs", ()
       if (request.instruction.includes('"kind": "web-search"')) {
         const done = (async () => {
           reportProgress("Writing unrelated concurrent card without manifest");
-          const unrelated = makeInsightCard("unrelated-concurrent", "Unrelated Card");
+          const unrelated = makeGrowthCard("unrelated-concurrent", "Unrelated Card");
           await writeFile(path.join(boardFolder, "cards/unrelated-concurrent.html"), unrelated.html);
           await writeFile(path.join(boardFolder, "cards/unrelated-concurrent.json"), JSON.stringify(unrelated.record));
         })();
@@ -1015,7 +1000,7 @@ describe("POST /api/boards/:boardId/web-search and parallel web-search runs", ()
     const webOrigin = `http://127.0.0.1:${(webServer.address() as AddressInfo).port}`;
     try {
       fakeAgent.cards = [
-        makeInsightCard("overview", "Overview"),
+        makeGrowthCard("overview", "Overview"),
         makeLinkSuggestionCard("web-dataset", "miRNA Benchmark Dataset", `${webOrigin}/lab/mirna-dataset`),
       ];
       const board = await createBoard("Save Web Snapshot");
@@ -1128,7 +1113,7 @@ describe("Find online UI (headless Chromium dark and light modes)", () => {
     const sourceCsv = path.join(root, "growth.csv");
     await writeFile(sourceCsv, "strain,od\nA,0.5\nB,0.9\n");
 
-    const fakeAgent = new FakeAgentProgram([makeInsightCard("overview", "Growth Overview")], () => {
+    const fakeAgent = new FakeAgentProgram([makeGrowthCard("overview", "Growth Overview")], () => {
       if (!isHolding) return Promise.resolve();
       return new Promise<void>((resolve) => releaseWaiters.push(resolve));
     });

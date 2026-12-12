@@ -25,12 +25,12 @@ const SAMPLE_CARD: FakeCard = {
   id: "overview",
   html: `<!doctype html><html><head><meta name="card-width" content="2"><style>${CARD_STYLE}</style></head><body><div class="figure"><svg width="160" height="80"></svg></div><h1>Overview</h1><p>Summary.</p></body></html>`,
   record: {
-    kind: "insight",
+    kind: "suggestion",
     agentProgram: "fake agent program",
     model: "fake-model",
     date: "2026-12-10",
-    restsOn: ["overview"],
-    reasoning: "Observed from data.",
+    reason: "Observed from data.",
+    link: "https://example.org/overview.pdf",
     followUpQuestion: "What next?",
   },
 };

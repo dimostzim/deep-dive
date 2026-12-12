@@ -161,6 +161,14 @@ export interface CardView {
   question?: QuestionCardInfo;
 }
 
+/** A pinned card that is not shown: its card file is there, but it does not pass the check. */
+export interface HiddenPinnedCard {
+  id: string;
+  title?: string;
+  /** Why it is not shown, as the card checker says it, such as "its card record rests on cards that are not on the board: growth". */
+  reason: string;
+}
+
 /** Whether an added external resource was downloaded as a PDF or saved as a Markdown web snapshot. */
 export type DownloadedSourceKind = "pdf" | "web-snapshot";
 
@@ -470,6 +478,8 @@ export interface BoardReport {
   endOfRunMessage: string | null;
   /** The cards that are shown: the pinned cards, most recently pinned first, then the regular cards in the card order, then any sent-to-end cards last. */
   cards: CardView[];
+  /** The pinned cards that are not shown, with why, such as a direction card whose results are gone; omitted when there are none. */
+  hiddenPinnedCards?: HiddenPinnedCard[];
   /** Asked questions on this board, newest first (capped at 100), omitted when empty. */
   promptHistory?: PromptHistoryItem[];
   /** The start-up questions, most important first, while they are shown; omitted when none are. */

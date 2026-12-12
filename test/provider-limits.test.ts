@@ -349,12 +349,12 @@ describe("Limits API routes and headless Chromium dark/light popover UI", () => 
       id: "growth-summary",
       html: `<!doctype html><html><head><meta name="card-width" content="2"><style>${CARD_STYLE}</style></head><body><div class="figure"><svg width="650" height="240" viewBox="0 0 650 240"><rect x="20" y="30" width="180" height="160" fill="#4678f5" rx="6"/></svg></div><h1>Growth Summary</h1><p>Observed exponential phase.</p></body></html>`,
       record: {
-        kind: "insight",
+        kind: "suggestion",
         agentProgram: "Claude Code",
         model: "claude-opus-5-5",
         date: "2026-12-10",
-        restsOn: ["growth-summary"],
-        reasoning: "Direct observation.",
+        reason: "Direct observation.",
+        link: "https://example.org/growth-summary.pdf",
         followUpQuestion: "What changes at saturation?",
       },
     };

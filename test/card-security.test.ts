@@ -26,10 +26,13 @@ const PNG_DATA_URL =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
 
 function makeContext(overrides: Partial<CardContext> = {}): CardContext {
+  const cardIds = overrides.cardIds ?? ["other-card"];
   return {
     sourcesFolder: "/nonexistent",
     sourceNames: new Map([["growth.csv", "growth.csv"]]),
-    cardIds: ["other-card"],
+    cardIds,
+    // The cards on the board passed the check, as computed cards.
+    shownCardKinds: new Map(cardIds.map((cardId) => [cardId, "computed"])),
     userCardIds: new Set<string>(),
     ...overrides,
   };
@@ -577,7 +580,7 @@ describe("card-checker hardening for user cards and computed/agent cards", () =>
 
     const selfCounting = { ...directionRecord, restsOn: ["direction", "card-a"] };
     const validHtml = `<!doctype html><html><head><style>${CARD_STYLE}</style></head><body><h1>Title</h1><p>Text.</p></body></html>`;
-    assert.match((await findCardProblem(context, inspectCardHtml(validHtml), selfCounting, "direction")) ?? "", /rests on 1 card, not on at least 2 cards/);
+    assert.match((await findCardProblem(context, inspectCardHtml(validHtml), selfCounting, "direction")) ?? "", /rests on itself/);
   });
 
   test("rejects deeply nested HTML (5,000+ divs) cleanly without throwing RangeError", async () => {

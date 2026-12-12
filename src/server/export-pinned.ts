@@ -2,8 +2,8 @@
 
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { constants } from "node:fs";
-import { chmod, lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { constants, createReadStream } from "node:fs";
+import { chmod, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -20,19 +20,23 @@ import {
   type UserCardImageMimeType,
 } from "../shared/api.ts";
 import { FINDINGS_SECTIONS_WITH_CARDS, parseMemoryFile, type MemoryLine } from "../shared/board-memory.ts";
-import { readCardRecordFields, type CardRecordFields } from "../shared/card-record.ts";
+import { listCardSources, readCardRecordFields, type CardRecordFields } from "../shared/card-record.ts";
 import {
   BOARD_FILE,
   CARDS_FOLDER,
   copyConfinedFileToPath,
+  hashCardVersion,
+  isSafePathSegment,
   isValidCardId,
   listConfinedDirectoryEntries,
   readAcceptedMemorySnapshot,
+  readCheckedCards,
   readConfinedFileResult,
   SOURCES_FOLDER,
   verifyConfinedPath,
 } from "./board-store.ts";
 import { createFigureStylePythonModule, FIGURE_STYLE_MODULE, namesFigureStyleModule } from "./figure-style.ts";
+import { findSpecRunFolderOfScript, readSpecRunOutputs, SPEC_RUN_RESULTS_FOLDER } from "./job-store.ts";
 import { writeLineOfOrigin } from "./line-of-origin.ts";
 import { PYTHON_VERSION } from "./python-environment.ts";
 import { ExportSynthesisSecurityError, type ExportSynthesisResult } from "./run-controller.ts";
@@ -310,9 +314,13 @@ interface PreparedPinnedCard {
   omittedFigures: OmittedFigure[];
   /** Disk file names inside `sources/` referenced by this card. */
   referencedSources: string[];
-  /** Export-relative script path (`scripts/<stem>.py`), set only for computed cards. */
+  /** Export-relative script path (`scripts/<stem>.py`) of the card's code, set only for a computed card whose spec run scripts are not exported in its place. */
   scriptPath?: string;
   scriptContent?: string;
+  /** The spec run scripts that made the card, at their paths in the board folder, in the order they run. */
+  specScripts?: string[];
+  /** Why the export cannot run the spec run scripts that made the card. */
+  incomplete?: string;
 }
 
 /** A finding in a report built from the findings note. */
@@ -380,10 +388,8 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
   const { boardId, boardFolder, boardReport, appDataFolder, request, synthesizeNarrative, signal, gitEnv } = options;
   const now = options.date ?? new Date();
 
+  checkSomePinnedCardIsShown(boardReport);
   const pinnedViews = boardReport.cards.filter((card) => card.pinned);
-  if (pinnedViews.length === 0) {
-    throw new InvalidExportRequest("Pin at least one card before exporting.");
-  }
 
   const rawTitle = toWellFormedString(request.title === undefined ? boardReport.name : request.title)
     .replace(/[\r\n]+/g, " ")
@@ -416,89 +422,9 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
   const { interestProfile, findings } = await readAcceptedMemorySnapshot(boardFolder, appDataFolder);
   const sourceIndex = await indexConfinedSources(boardFolder);
 
-  const preparedCards: PreparedPinnedCard[] = [];
-  const referencedSourceNames = new Set<string>();
-  const usedScriptStems = new Set<string>(RESERVED_SCRIPT_STEMS);
-  const usedFigureNames = new Set<string>();
-
-  for (const view of pinnedViews) {
-    const card = await preparePinnedCard(boardFolder, view, sourceIndex, referencedSourceNames, usedScriptStems, usedFigureNames);
-    preparedCards.push(card);
-  }
-
-  const allOmittedFigures: OmittedFigure[] = preparedCards.flatMap((card) => card.omittedFigures);
-  const mergedPackages = mergePackageVersions(preparedCards);
-  const exportedSources = [...referencedSourceNames].sort((a, b) => a.localeCompare(b));
-  const computedCards = preparedCards.filter((card) => card.scriptPath !== undefined);
-  const findingsReport = planFindingsReport(findings, interestProfile, preparedCards);
-
-  let synthesizedNarrative: string | undefined;
-  let narrativeParts = new Map<string, string>();
-  let synthesisWarning: string | undefined;
-  if (synthesizeReport) {
-    if (synthesizeNarrative === undefined) {
-      synthesisWarning = "Narrative report synthesis is not available in this server configuration.";
-    } else {
-      const briefs: ExportCardBrief[] = preparedCards.map((card) => ({
-        id: card.view.id,
-        kind: card.fields.kind ?? "unknown",
-        title: card.title,
-        summary: card.summary,
-        lineOfOrigin: card.lineOfOrigin,
-        figures: card.figures.map((figure) => figure.relativePath),
-        ...(card.scriptPath === undefined ? {} : { script: card.scriptPath }),
-        sources: card.referencedSources.map((name) => `${SOURCES_FOLDER}/${name}`),
-        ...(card.fields.caption === undefined ? {} : { caption: card.fields.caption }),
-        ...(card.fields.reasoning === undefined ? {} : { reasoning: card.fields.reasoning }),
-        ...(findingsReport?.figureNumbers.has(card) ? { figureNumber: findingsReport.figureNumbers.get(card)! } : {}),
-      }));
-      const parts = findingsReport === undefined ? undefined : listReportParts(findingsReport);
-      const instruction = createExportReportInstruction({
-        reportTitle: title,
-        boardName: boardMetadata.name,
-        notes,
-        interestProfile,
-        pinnedCards: briefs,
-        ...(parts === undefined ? {} : { parts }),
-      });
-      try {
-        const result = await synthesizeNarrative(
-          instruction,
-          preparedCards.map((card) => card.view.id),
-        );
-        if (result.ok) {
-          const sanitized = sanitizeSynthesizedNarrative(toWellFormedString(result.markdown));
-          const split = parts === undefined ? undefined : splitNarrativeParts(sanitized, parts.map((part) => part.heading));
-          if (hasUnsafeCommonMarkNodes(sanitized) || [...(split?.parts.values() ?? [])].some(hasUnsafeCommonMarkNodes)) {
-            synthesisWarning = "Omitted synthesized narrative because it contained disallowed HTML or link schemes after sanitization.";
-          } else if (split === undefined) {
-            synthesizedNarrative = sanitized;
-          } else {
-            narrativeParts = split.parts;
-            if (split.leftOutHeadings.length > 0) {
-              synthesisWarning = `Left out synthesized text under headings that are not parts of the report: ${split.leftOutHeadings.map((heading) => `"${heading}"`).join(", ")}.`;
-            }
-          }
-        } else {
-          synthesisWarning = result.reason;
-        }
-      } catch (error) {
-        if (error instanceof ExportSynthesisSecurityError) {
-          throw new InvalidExportRequest(error.message);
-        }
-        throw error;
-      }
-    }
-  }
-
-  const reportSynthesized = synthesizedNarrative !== undefined || narrativeParts.size > 0;
-
-  if (signal?.aborted) {
-    throw new ExportAbortedError("Export was cancelled before writing files.");
-  }
-
   const slug = makeExportSlug(title);
   const stagingDir = await createPrivateExportStagingDir(appDataFolder);
+  const frozenDir = await createPrivateExportStagingDir(appDataFolder);
   let exportFolder: string | undefined;
 
   try {
@@ -507,9 +433,93 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
     const figuresDir = path.join(stagingDir, "figures");
     await Promise.all([mkdir(sourcesDir), mkdir(scriptsDir), mkdir(figuresDir)]);
 
-    // Copy only source files referenced by pinned cards, refusing links, hard links and non-regular files.
-    for (const sourceName of exportedSources) {
-      await copyBoardSource(boardFolder, sourceName, path.join(sourcesDir, sourceName));
+    // Everything the export holds comes from these copies, made and checked before the report text is asked for.
+    const frozen = await freezePinnedCards(boardFolder, appDataFolder, pinnedViews, sourceIndex, frozenDir);
+    const frozenCards = frozen.frozenCards;
+    const leftOutCards = [
+      ...(boardReport.hiddenPinnedCards ?? []).map(({ id, title, reason }) => ({ id, title: title ?? id, reason })),
+      ...frozen.leftOutCards,
+    ];
+    if (frozenCards.size === 0) throw describeNoShownPinnedCard(leftOutCards);
+    await moveFrozenFilesIntoExport(frozenDir, stagingDir, frozenCards.values());
+
+    const usedScriptStems = new Set<string>(RESERVED_SCRIPT_STEMS);
+    const usedFigureNames = new Set<string>();
+    const preparedCards = pinnedViews
+      .filter((view) => frozenCards.has(view.id))
+      .map((view) => preparePinnedCard(view, frozenCards.get(view.id)!, usedScriptStems, usedFigureNames));
+
+    const allOmittedFigures: OmittedFigure[] = preparedCards.flatMap((card) => card.omittedFigures);
+    const mergedPackages = mergePackageVersions(preparedCards);
+    const exportedSources = [...new Set(preparedCards.flatMap((card) => card.referencedSources))].sort((a, b) => a.localeCompare(b));
+    const computedCards = preparedCards.filter((card) => card.scriptPath !== undefined || card.specScripts !== undefined);
+    // The scripts run_all.py runs, by their paths in the export: each card's own, in board order, a spec run script once.
+    const runAllScripts = [...new Set(computedCards.flatMap((card) => card.specScripts ?? [card.scriptPath!]))];
+    const findingsReport = planFindingsReport(findings, interestProfile, preparedCards);
+
+    let synthesizedNarrative: string | undefined;
+    let narrativeParts = new Map<string, string>();
+    let synthesisWarning: string | undefined;
+    if (synthesizeReport) {
+      if (synthesizeNarrative === undefined) {
+        synthesisWarning = "Narrative report synthesis is not available in this server configuration.";
+      } else {
+        const briefs: ExportCardBrief[] = preparedCards.map((card) => ({
+          id: card.view.id,
+          kind: card.fields.kind ?? "unknown",
+          title: card.title,
+          summary: card.summary,
+          lineOfOrigin: card.lineOfOrigin,
+          figures: card.figures.map((figure) => figure.relativePath),
+          ...(card.scriptPath === undefined ? {} : { script: card.scriptPath }),
+          sources: card.referencedSources.map((name) => `${SOURCES_FOLDER}/${name}`),
+          ...(card.fields.caption === undefined ? {} : { caption: card.fields.caption }),
+          ...(card.fields.reasoning === undefined ? {} : { reasoning: card.fields.reasoning }),
+          ...(findingsReport?.figureNumbers.has(card) ? { figureNumber: findingsReport.figureNumbers.get(card)! } : {}),
+        }));
+        const parts = findingsReport === undefined ? undefined : listReportParts(findingsReport);
+        const instruction = createExportReportInstruction({
+          reportTitle: title,
+          boardName: boardMetadata.name,
+          notes,
+          interestProfile,
+          pinnedCards: briefs,
+          ...(parts === undefined ? {} : { parts }),
+        });
+        try {
+          const result = await synthesizeNarrative(
+            instruction,
+            preparedCards.map((card) => card.view.id),
+          );
+          if (result.ok) {
+            const sanitized = sanitizeSynthesizedNarrative(toWellFormedString(result.markdown));
+            const split = parts === undefined ? undefined : splitNarrativeParts(sanitized, parts.map((part) => part.heading));
+            if (hasUnsafeCommonMarkNodes(sanitized) || [...(split?.parts.values() ?? [])].some(hasUnsafeCommonMarkNodes)) {
+              synthesisWarning = "Omitted synthesized narrative because it contained disallowed HTML or link schemes after sanitization.";
+            } else if (split === undefined) {
+              synthesizedNarrative = sanitized;
+            } else {
+              narrativeParts = split.parts;
+              if (split.leftOutHeadings.length > 0) {
+                synthesisWarning = `Left out synthesized text under headings that are not parts of the report: ${split.leftOutHeadings.map((heading) => `"${heading}"`).join(", ")}.`;
+              }
+            }
+          } else {
+            synthesisWarning = result.reason;
+          }
+        } catch (error) {
+          if (error instanceof ExportSynthesisSecurityError) {
+            throw new InvalidExportRequest(error.message);
+          }
+          throw error;
+        }
+      }
+    }
+
+    const reportSynthesized = synthesizedNarrative !== undefined || narrativeParts.size > 0;
+
+    if (signal?.aborted) {
+      throw new ExportAbortedError("Export was cancelled before writing files.");
     }
 
     // Write extracted figures.
@@ -521,11 +531,12 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
       }
     }
 
-    // Write computed card scripts, figure_style.py (when any computed card is exported), and run_all.py.
-    const exportedScripts: string[] = [];
+    // Write computed card scripts, figure_style.py (when any computed card is exported), and run_all.py; the spec run scripts are copied already.
+    const exportedScripts: string[] = [...new Set(preparedCards.flatMap((card) => frozenCards.get(card.view.id)!.specRun?.scripts ?? []))];
     for (const card of computedCards) {
-      await writeExclusiveFile(path.join(stagingDir, card.scriptPath!), card.scriptContent!, 0o644);
-      exportedScripts.push(card.scriptPath!);
+      if (card.scriptPath === undefined) continue;
+      await writeExclusiveFile(path.join(stagingDir, card.scriptPath), card.scriptContent!, 0o644);
+      exportedScripts.push(card.scriptPath);
     }
     if (computedCards.length > 0) {
       const styleScriptRel = `scripts/${FIGURE_STYLE_MODULE}.py`;
@@ -535,14 +546,18 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
     const runAllRel = "scripts/run_all.py";
     await writeExclusiveFile(
       path.join(stagingDir, runAllRel),
-      buildRunAllScript(computedCards.map((card) => path.basename(card.scriptPath!))),
+      buildRunAllScript(runAllScripts),
       0o755,
     );
     exportedScripts.push(runAllRel);
 
     await writeExclusiveFile(path.join(stagingDir, "requirements.txt"), buildRequirementsTxt(mergedPackages));
     await writeExclusiveFile(path.join(stagingDir, "pyproject.toml"), buildPyprojectToml(slug, title, mergedPackages));
-    await writeExclusiveFile(path.join(stagingDir, ".gitignore"), ".venv/\n__pycache__/\n*.pyc\n.DS_Store\nwork/\ncards/\n");
+    // Everything under work/ but the spec run scripts is made by running the scripts.
+    await writeExclusiveFile(
+      path.join(stagingDir, ".gitignore"),
+      ".venv/\n__pycache__/\n*.pyc\n.DS_Store\n/work/**\n!/work/**/\n!/work/analyses/*/runs/*/scripts/**\n/cards/\n",
+    );
 
     await writeExclusiveFile(
       path.join(stagingDir, "README.md"),
@@ -556,6 +571,7 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
         computedCount: computedCards.length,
         figuresCount: allFigurePaths.length,
         mergedPackages,
+        hasSpecRunScripts: computedCards.some((card) => card.specScripts !== undefined),
       }),
     );
 
@@ -571,6 +587,7 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
         findingsReport,
         narrativeParts,
         cards: preparedCards,
+        leftOutCards,
         mergedPackages,
       }),
     );
@@ -597,6 +614,8 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
         figures: card.figures.map((figure) => figure.relativePath),
         ...(card.omittedFigures.length === 0 ? {} : { omittedFigures: card.omittedFigures.map((item) => item.reason) }),
         ...(card.scriptPath === undefined ? {} : { script: card.scriptPath }),
+        ...(card.specScripts === undefined ? {} : { scripts: card.specScripts }),
+        ...(card.incomplete === undefined ? {} : { incomplete: card.incomplete }),
         sources: card.referencedSources.map((name) => `${SOURCES_FOLDER}/${name}`),
         record: card.record,
       })),
@@ -632,11 +651,14 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
       throw new ExportAbortedError("Export was cancelled before completing.");
     }
 
-    const warnings: string[] = [];
+    const warnings: string[] = leftOutCards.map(({ title, reason }) => `Pinned card ${JSON.stringify(title)} is not in the export: ${reason}.`);
     if (gitWarning !== undefined) warnings.push(gitWarning);
     if (synthesisWarning !== undefined) warnings.push(synthesisWarning);
     for (const omitted of allOmittedFigures) {
       warnings.push(`Omitted unsafe SVG figure from card "${omitted.cardId}": ${omitted.reason}`);
+    }
+    for (const card of preparedCards) {
+      if (card.incomplete !== undefined) warnings.push(`The export cannot run the spec run scripts of card "${card.view.id}": ${card.incomplete}.`);
     }
     if (mergedPackages.skippedPackages.length > 0) {
       const names = mergedPackages.skippedPackages.map((entry) => `${entry.name} (${entry.version})`).join(", ");
@@ -652,7 +674,7 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
       manifestPath,
       pinnedCount: preparedCards.length,
       sourcesCount: exportedSources.length,
-      scriptsCount: computedCards.length,
+      scriptsCount: runAllScripts.length,
       figuresCount: allFigurePaths.length,
       gitInitialized,
       ...(gitWarning === undefined ? {} : { gitWarning }),
@@ -669,6 +691,7 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
     throw error;
   } finally {
     await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+    await rm(frozenDir, { recursive: true, force: true }).catch(() => {});
   }
 }
 
@@ -921,32 +944,11 @@ async function readConfinedBoardMetadata(boardFolder: string, fallbackName: stri
   }
 }
 
-async function readConfinedOptionalText(boardFolder: string, relativePath: string): Promise<string> {
-  const realBoard = await realpath(boardFolder);
-  const candidate = path.join(realBoard, relativePath);
-  const stats = await lstat(candidate).catch((error: unknown) => {
-    if (hasErrorCode(error, "ENOENT")) return undefined;
-    throw error;
-  });
-  if (stats === undefined) return "";
-  if (stats.isSymbolicLink() || !stats.isFile() || stats.nlink !== 1) {
-    throw new InvalidExportRequest(`Refused to read "${relativePath}": expected a single-linked regular file inside the board folder.`);
-  }
-  return (await readConfinedTextFile(boardFolder, relativePath)).replace(/\r\n?/g, "\n").trim();
-}
-
-async function readConfinedTextFile(
-  boardFolder: string,
-  relativePath: string,
-  expectedPrefixSegments: readonly string[] = [],
-): Promise<string> {
+async function readConfinedTextFile(boardFolder: string, relativePath: string): Promise<string> {
   if (relativePath === "" || relativePath.startsWith("/") || relativePath.includes("\\")) {
     throw new InvalidExportRequest(`Refused to read "${relativePath}": file is missing, symlinked, or outside the board folder.`);
   }
   const segments = relativePath.split("/");
-  if (segments.length <= expectedPrefixSegments.length || !expectedPrefixSegments.every((prefix, index) => segments[index] === prefix)) {
-    throw new InvalidExportRequest(`Refused to read "${relativePath}": file is missing, symlinked, or outside the board folder.`);
-  }
   const result = await readConfinedFileResult(boardFolder, segments, MAX_CARD_FILE_BYTES);
   if (result.status === "ok") return result.data.toString("utf8");
   if (result.status === "hardlink") {
@@ -1010,14 +1012,26 @@ async function resolveReferencedSource(
   return diskName;
 }
 
-/** Copies a source into the export through the descriptor of the board's verified sources folder, never by its pathname. */
-async function copyBoardSource(boardFolder: string, sourceName: string, destinationPath: string): Promise<void> {
-  const relativePath = `${SOURCES_FOLDER}/${sourceName}`;
-  const status = await copyConfinedFileToPath(boardFolder, [SOURCES_FOLDER, sourceName], destinationPath, Number.MAX_SAFE_INTEGER, 0o644);
+/** Copies a board file out of the board through the descriptor of its verified folder, never by its pathname. */
+async function copyBoardFile(boardFolder: string, segments: readonly string[], destinationPath: string, maxBytes: number): Promise<void> {
+  const relativePath = segments.join("/");
+  const status = await copyConfinedFileToPath(boardFolder, segments, destinationPath, maxBytes, 0o644);
   if (status === "ok") return;
   if (status === "hardlink") throw new InvalidExportRequest(`Refused to copy "${relativePath}": hard-linked files are not allowed.`);
   if (status === "not_regular") throw new InvalidExportRequest(`Refused to copy "${relativePath}": not a regular file.`);
+  if (status === "too_large") throw new InvalidExportRequest(`"${relativePath}" exceeds the maximum readable file size.`);
   throw new InvalidExportRequest(`Refused to copy "${relativePath}": file is missing, symlinked, or outside the board folder.`);
+}
+
+/** Hex SHA-256 of a file the export made, as the filesystem worker takes the digest of a source. */
+async function digestFile(filePath: string): Promise<string> {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(filePath)) hash.update(chunk as Buffer);
+  return hash.digest("hex");
+}
+
+function sha256Text(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
 async function writeExclusiveFile(filePath: string, content: string | Buffer, mode = 0o644): Promise<void> {
@@ -1062,32 +1076,181 @@ function allocateUniqueFigureFileName(desiredStem: string, ext: string, usedLowe
   }
 }
 
-async function preparePinnedCard(
+/** A pinned card as copied out of the board for an export. */
+interface FrozenPinnedCard {
+  html: string;
+  record: Record<string, unknown>;
+  /** The file names in the export's sources folder of the sources the card names. */
+  sources: string[];
+  /** For a card of a spec run: the scripts its record lists that the export holds, and why they cannot make the card, if they cannot. */
+  specRun?: { scripts: string[]; incomplete?: string };
+}
+
+/** A pinned card that the export leaves out, with why: the card check does not show it. */
+interface LeftOutCard {
+  id: string;
+  title: string;
+  reason: string;
+}
+
+/**
+ * Copies the pinned cards' card files, card records, sources and spec run scripts out of the board into the frozen
+ * folder, and checks the copies against the versions the card check accepts once they are made: a copy that differs
+ * ends the export, and a card the check does not show is left out.
+ */
+async function freezePinnedCards(
   boardFolder: string,
-  view: CardView,
+  appDataFolder: string,
+  views: readonly CardView[],
   sourceIndex: { exact: Map<string, { diskName: string; isSymlink: boolean; isFile: boolean }>; byNfc: Map<string, string> },
-  referencedSourceNames: Set<string>,
+  frozenDir: string,
+): Promise<{ frozenCards: Map<string, FrozenPinnedCard>; leftOutCards: LeftOutCard[] }> {
+  const cardsDir = path.join(frozenDir, CARDS_FOLDER);
+  await mkdir(path.join(frozenDir, SOURCES_FOLDER));
+  await mkdir(cardsDir);
+  const frozenCards = new Map<string, FrozenPinnedCard & { recordText: string }>();
+  const sourceDigests = new Map<string, string>();
+  const specScriptTexts = new Map<string, string | undefined>();
+  for (const view of views) {
+    if (!isValidCardId(view.id)) {
+      throw new InvalidExportRequest(`Refused invalid card id "${view.id}".`);
+    }
+    const [html, recordText] = await Promise.all(
+      [`${view.id}.html`, `${view.id}.json`].map(async (fileName) => {
+        await copyBoardFile(boardFolder, [CARDS_FOLDER, fileName], path.join(cardsDir, fileName), MAX_CARD_FILE_BYTES);
+        return readFile(path.join(cardsDir, fileName), "utf8");
+      }),
+    );
+    let parsedRecord: unknown;
+    try {
+      parsedRecord = JSON.parse(recordText!);
+    } catch {
+      throw new InvalidExportRequest(`Card record for "${view.id}" is not valid JSON.`);
+    }
+    if (typeof parsedRecord !== "object" || parsedRecord === null || Array.isArray(parsedRecord)) {
+      throw new InvalidExportRequest(`Card record for "${view.id}" is not a JSON object.`);
+    }
+    const record = parsedRecord as Record<string, unknown>;
+    const fields = readCardRecordFields(record);
+    const sources: string[] = [];
+    for (const requested of listCardSources(fields)) {
+      const diskName = await resolveReferencedSource(boardFolder, requested, sourceIndex);
+      if (!sourceDigests.has(diskName)) {
+        const copyPath = path.join(frozenDir, SOURCES_FOLDER, diskName);
+        await copyBoardFile(boardFolder, [SOURCES_FOLDER, diskName], copyPath, Number.MAX_SAFE_INTEGER);
+        sourceDigests.set(diskName, await digestFile(copyPath));
+      }
+      if (!sources.includes(diskName)) sources.push(diskName);
+    }
+    const specRun =
+      fields.kind === "computed" && fields.scripts !== undefined && fields.scripts.length > 0
+        ? await freezeSpecRunScripts(boardFolder, fields.scripts, frozenDir, specScriptTexts)
+        : undefined;
+    frozenCards.set(view.id, { html: html!, recordText: recordText!, record, sources, ...(specRun === undefined ? {} : { specRun }) });
+  }
+
+  const checkedCards = await readCheckedCards(boardFolder, appDataFolder, [...frozenCards.keys()]);
+  const leftOutCards: LeftOutCard[] = [];
+  for (const [cardId, card] of frozenCards) {
+    const checked = checkedCards.get(cardId)!;
+    const madeFrom = checked.madeFrom;
+    const version = hashCardVersion(card.recordText, sha256Text(card.html));
+    if (madeFrom?.version === version) {
+      const changedSource = card.sources.find((name) => madeFrom.sources[name.normalize("NFC")] !== sourceDigests.get(name));
+      if (changedSource !== undefined) throw describeChangedFile(`${SOURCES_FOLDER}/${changedSource}`);
+    }
+    if ("problem" in checked) {
+      leftOutCards.push({ id: cardId, title: extractCardHtmlContent(card.html, cardId, new Set()).title || cardId, reason: checked.problem });
+      frozenCards.delete(cardId);
+      continue;
+    }
+    if (checked.htmlSha256 !== sha256Text(card.html)) throw describeChangedFile(`${CARDS_FOLDER}/${cardId}.html`);
+    if (checked.madeFrom.version !== version) throw describeChangedFile(`${CARDS_FOLDER}/${cardId}.json`);
+  }
+  return { frozenCards, leftOutCards };
+}
+
+/** Moves the frozen sources and spec run scripts of the cards the export holds into the export, at their paths there. */
+async function moveFrozenFilesIntoExport(frozenDir: string, stagingDir: string, cards: Iterable<FrozenPinnedCard>): Promise<void> {
+  const relativePaths = new Set<string>();
+  for (const card of cards) {
+    for (const name of card.sources) relativePaths.add(path.join(SOURCES_FOLDER, name));
+    for (const script of card.specRun?.scripts ?? []) relativePaths.add(path.join(...script.split("/")));
+  }
+  for (const relativePath of relativePaths) {
+    await mkdir(path.dirname(path.join(stagingDir, relativePath)), { recursive: true });
+    await rename(path.join(frozenDir, relativePath), path.join(stagingDir, relativePath));
+  }
+}
+
+/**
+ * Copies the spec run scripts that a card record lists into the frozen folder, at their paths in the board folder, and says
+ * why they cannot make the card when a script is not in the board folder, or when one reads a file of its run that,
+ * as the run's manifest says, a script the record does not list made.
+ */
+async function freezeSpecRunScripts(
+  boardFolder: string,
+  scripts: readonly string[],
+  frozenDir: string,
+  scriptTexts: Map<string, string | undefined>,
+): Promise<{ scripts: string[]; incomplete?: string }> {
+  let incomplete: string | undefined;
+  for (const script of scripts) {
+    if (!scriptTexts.has(script)) scriptTexts.set(script, await copySpecRunScript(boardFolder, script, frozenDir));
+    if (scriptTexts.get(script) === undefined) incomplete ??= `the script "${script}" is not in the board folder`;
+  }
+  const copied = scripts.filter((script) => scriptTexts.get(script) !== undefined);
+  for (const script of copied) {
+    const runFolder = findSpecRunFolderOfScript(script)!;
+    const outputs = await readSpecRunOutputs(boardFolder, runFolder);
+    if (outputs === undefined) {
+      incomplete ??= `neither the manifest nor the outputs file of the run "${runFolder}" lists all its files with the scripts that made them`;
+      continue;
+    }
+    for (const output of outputs) {
+      const isMadeByListedScript = output.scripts.length === 0 || output.scripts.some((maker) => scripts.includes(maker));
+      if (!isMadeByListedScript && scriptTexts.get(script)!.includes(path.posix.basename(output.file))) {
+        incomplete ??= `"${script}" reads "${output.file}", which "${output.scripts[0]}" made, and the card record does not list that script`;
+      }
+    }
+  }
+  return { scripts: copied, ...(incomplete === undefined ? {} : { incomplete }) };
+}
+
+/** Copies a spec run script into the given folder at its path in the board folder and returns its text, or undefined when it is not a file there. */
+async function copySpecRunScript(boardFolder: string, script: string, frozenDir: string): Promise<string | undefined> {
+  const segments = script.split("/");
+  if (findSpecRunFolderOfScript(script) === undefined || !segments.every(isSafePathSegment)) return undefined;
+  const copyPath = path.join(frozenDir, ...segments);
+  await mkdir(path.dirname(copyPath), { recursive: true });
+  const status = await copyConfinedFileToPath(boardFolder, segments, copyPath, MAX_CARD_FILE_BYTES, 0o644);
+  return status === "ok" ? readFile(copyPath, "utf8") : undefined;
+}
+
+/** Refuses an export of a board with no pinned card shown, and says why each pinned card is not shown. */
+export function checkSomePinnedCardIsShown(boardReport: BoardReport): void {
+  if (boardReport.cards.some((card) => card.pinned)) return;
+  const hiddenPinnedCards = (boardReport.hiddenPinnedCards ?? []).map(({ id, title, reason }) => ({ id, title: title ?? id, reason }));
+  if (hiddenPinnedCards.length > 0) throw describeNoShownPinnedCard(hiddenPinnedCards);
+  throw new InvalidExportRequest("Pin at least one card before exporting.");
+}
+
+function describeNoShownPinnedCard(leftOutCards: readonly LeftOutCard[]): InvalidExportRequest {
+  const reasons = leftOutCards.map(({ title, reason }) => `Pinned card ${JSON.stringify(title)} is not shown: ${reason}.`);
+  return new InvalidExportRequest(`No pinned card is shown, so nothing was exported. ${reasons.join(" ")}`);
+}
+
+function describeChangedFile(relativePath: string): InvalidExportRequest {
+  return new InvalidExportRequest(`"${relativePath}" changed during the export, so nothing was exported.`);
+}
+
+function preparePinnedCard(
+  view: CardView,
+  frozen: FrozenPinnedCard,
   usedScriptStems: Set<string>,
   usedFigureNames: Set<string>,
-): Promise<PreparedPinnedCard> {
-  if (!isValidCardId(view.id)) {
-    throw new InvalidExportRequest(`Refused invalid card id "${view.id}".`);
-  }
-  const [html, recordText] = await Promise.all([
-    readConfinedTextFile(boardFolder, `${CARDS_FOLDER}/${view.id}.html`, [CARDS_FOLDER]),
-    readConfinedTextFile(boardFolder, `${CARDS_FOLDER}/${view.id}.json`, [CARDS_FOLDER]),
-  ]);
-
-  let parsedRecord: unknown;
-  try {
-    parsedRecord = JSON.parse(recordText);
-  } catch {
-    throw new InvalidExportRequest(`Card record for "${view.id}" is not valid JSON.`);
-  }
-  if (typeof parsedRecord !== "object" || parsedRecord === null || Array.isArray(parsedRecord)) {
-    throw new InvalidExportRequest(`Card record for "${view.id}" is not a JSON object.`);
-  }
-  const record = parsedRecord as Record<string, unknown>;
+): PreparedPinnedCard {
+  const { html, record, sources: cardSources, specRun } = frozen;
   const fields = readCardRecordFields(record);
 
   const parsedHtml = extractCardHtmlContent(html, view.id, usedFigureNames);
@@ -1096,31 +1259,10 @@ async function preparePinnedCard(
   const summary = paragraphs.join("\n\n");
   const lineOfOrigin = writeLineOfOrigin(record);
 
-  const requestedSources: string[] = [];
-  if (fields.kind === "extracted" && fields.source !== undefined) {
-    requestedSources.push(fields.source);
-  }
-  if (fields.kind === "computed") {
-    for (const inputFile of fields.inputFiles ?? []) {
-      requestedSources.push(inputFile);
-    }
-    if (fields.originalFigure?.source !== undefined) {
-      requestedSources.push(fields.originalFigure.source);
-    }
-  }
-
-  const cardSources: string[] = [];
-  for (const requested of requestedSources) {
-    const diskName = await resolveReferencedSource(boardFolder, requested, sourceIndex);
-    referencedSourceNames.add(diskName);
-    if (!cardSources.includes(diskName)) {
-      cardSources.push(diskName);
-    }
-  }
-
+  const specScripts = specRun !== undefined && specRun.incomplete === undefined ? specRun.scripts : undefined;
   let scriptPath: string | undefined;
   let scriptContent: string | undefined;
-  if (fields.kind === "computed" && fields.code !== undefined) {
+  if (fields.kind === "computed" && fields.code !== undefined && specScripts === undefined) {
     const scriptStem = allocateUniqueFileStem(capFileStem(view.id), usedScriptStems);
     const scriptFileName = `${scriptStem}.py`;
     scriptPath = `scripts/${scriptFileName}`;
@@ -1139,6 +1281,8 @@ async function preparePinnedCard(
     omittedFigures: parsedHtml.omittedFigures,
     referencedSources: cardSources,
     ...(scriptPath === undefined ? {} : { scriptPath, scriptContent }),
+    ...(specScripts === undefined ? {} : { specScripts }),
+    ...(specRun?.incomplete === undefined ? {} : { incomplete: specRun.incomplete }),
   };
 }
 
@@ -1532,8 +1676,10 @@ function buildStandalonePythonScript(
   return header + trimmedBody + ending;
 }
 
-function buildRunAllScript(scriptNames: readonly string[]): string {
-  const listLiteral = JSON.stringify(scriptNames, null, 4);
+/** Builds run_all.py, which runs the scripts, given by their paths in the export, in order; a spec run script gets its run's outputs folder first. */
+function buildRunAllScript(scripts: readonly string[]): string {
+  const listLiteral = JSON.stringify(scripts, null, 4);
+  const outputFolders = [...new Set(scripts.flatMap((script) => findSpecRunFolderOfScript(script) ?? []))].map((runFolder) => `${runFolder}/${SPEC_RUN_RESULTS_FOLDER}`);
   return `#!/usr/bin/env python3
 """Run all exported Deep Dive computed-card scripts in board order from the repository root."""
 
@@ -1547,6 +1693,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = Path(__file__).resolve().parent
 SCRIPTS = ${listLiteral}
+OUTPUT_FOLDERS = ${JSON.stringify(outputFolders, null, 4)}
 
 
 def main() -> int:
@@ -1557,6 +1704,8 @@ def main() -> int:
     # Ensure standard board-relative scratch directories exist for scripts that write card HTML or work files.
     (REPO_ROOT / "cards").mkdir(exist_ok=True)
     (REPO_ROOT / "work").mkdir(exist_ok=True)
+    for folder in OUTPUT_FOLDERS:
+        (REPO_ROOT / folder).mkdir(parents=True, exist_ok=True)
 
     env = os.environ.copy()
     existing_pythonpath = env.get("PYTHONPATH", "")
@@ -1564,10 +1713,9 @@ def main() -> int:
         f"{SCRIPTS_DIR}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else str(SCRIPTS_DIR)
     )
 
-    for script_name in SCRIPTS:
-        script_path = SCRIPTS_DIR / script_name
-        print(f"==> Running scripts/{script_name}")
-        subprocess.run([sys.executable, str(script_path)], cwd=REPO_ROOT, env=env, check=True)
+    for script in SCRIPTS:
+        print(f"==> Running {script}")
+        subprocess.run([sys.executable, str(REPO_ROOT / script)], cwd=REPO_ROOT, env=env, check=True)
 
     print(f"Finished {len(SCRIPTS)} script(s).")
     return 0
@@ -1744,8 +1892,9 @@ function buildReadmeMarkdown(params: {
   computedCount: number;
   figuresCount: number;
   mergedPackages: MergedPackages;
+  hasSpecRunScripts: boolean;
 }): string {
-  const { title, boardName, exportedDate, notes, pinnedCount, sourcesCount, computedCount, figuresCount, mergedPackages } = params;
+  const { title, boardName, exportedDate, notes, pinnedCount, sourcesCount, computedCount, figuresCount, mergedPackages, hasSpecRunScripts } = params;
   const lines: string[] = [
     `# ${escapeMarkdownInline(title)}`,
     "",
@@ -1765,6 +1914,7 @@ function buildReadmeMarkdown(params: {
     "- `sources/` — Copies of the source files referenced by the pinned cards.",
     "- `figures/` — Extracted figures (`.svg`, `.png`, `.jpg`, `.webp`) from the pinned cards.",
     `- \`scripts/\` — Standalone Python scripts (\`<cardId>.py\`), ${computedCount > 0 ? "`figure_style.py`, " : ""}and \`run_all.py\` to run every script in order from the repository root.`,
+    ...(hasSpecRunScripts ? ["- `work/analyses/` — The scripts of the spec runs that made computed cards, at their paths in the board folder; `run_all.py` runs them too."] : []),
     "- `requirements.txt` and `pyproject.toml` — Merged Python package requirements across exported computed cards.",
     "",
     "## Reproducing Computed Analyses with `uv`",
@@ -1836,9 +1986,11 @@ function buildReportMarkdown(params: {
   /** The agent's text of a report built from the findings note, by part heading. */
   narrativeParts: ReadonlyMap<string, string>;
   cards: readonly PreparedPinnedCard[];
+  leftOutCards: readonly LeftOutCard[];
   mergedPackages: MergedPackages;
 }): string {
-  const { title, boardName, exportedDate, notes, interestProfile, synthesizedNarrative, findingsReport, narrativeParts, cards, mergedPackages } = params;
+  const { title, boardName, exportedDate, notes, interestProfile, synthesizedNarrative, findingsReport, narrativeParts, cards, leftOutCards, mergedPackages } =
+    params;
   const lines: string[] = [
     `# ${escapeMarkdownInline(title)}`,
     "",
@@ -1856,6 +2008,26 @@ function buildReportMarkdown(params: {
     pushBoardOrderReport(lines, interestProfile, synthesizedNarrative, cards);
   } else {
     pushFindingsReport(lines, findingsReport, narrativeParts);
+  }
+  const notIncludedFindings = findingsReport?.notIncluded ?? [];
+  if (notIncludedFindings.length > 0 || leftOutCards.length > 0) {
+    lines.push("## Not included in this report", "");
+    if (notIncludedFindings.length > 0) {
+      lines.push(
+        "Findings of the board that this report leaves out, and why:",
+        "",
+        ...notIncludedFindings.map((line) => `- ${escapeMarkdownInline(line.textWithoutCards)} *(${describeWhyLeftOut(line)})*`),
+        "",
+      );
+    }
+    if (leftOutCards.length > 0) {
+      lines.push(
+        "Pinned cards that this report leaves out, because they are not shown on the board:",
+        "",
+        ...leftOutCards.map(({ title, reason }) => `- ${escapeMarkdownInline(title)} *(${escapeMarkdownInline(reason)})*`),
+        "",
+      );
+    }
   }
 
   lines.push(
@@ -1942,7 +2114,7 @@ function pushBoardOrderReport(
 
 /**
  * The report as the results of a short paper: the question, the findings with their pinned cards as figures, the
- * negative results, the discussion, and the findings left out. The agent's text of each part goes under its heading.
+ * negative results and the discussion. The agent's text of each part goes under its heading.
  */
 function pushFindingsReport(lines: string[], report: FindingsReport, narrativeParts: ReadonlyMap<string, string>): void {
   const { figureNumbers } = report;
@@ -2006,16 +2178,14 @@ function pushFindingsReport(lines: string[], report: FindingsReport, narrativePa
       lines.push("**Open questions**", "", ...report.openQuestions.map((question) => `- ${escapeMarkdownInline(question)}`), "");
     }
   }
-  if (report.notIncluded.length > 0) {
-    lines.push(
-      "## Not included in this report",
-      "",
-      "Findings of the board that name no pinned card, or that the user disputed:",
-      "",
-      ...report.notIncluded.map((line) => `- ${escapeMarkdownInline(line.textWithoutCards)}${line.isDisputed ? " *(disputed)*" : ""}`),
-      "",
-    );
-  }
+}
+
+/** Why a line of the findings note is left out of the report; the other section than those with cards is the dead ends. */
+function describeWhyLeftOut(line: MemoryLine): string {
+  if (line.isDisputed) return "disputed";
+  if (line.section === undefined) return "outside the sections of the findings note";
+  if (!FINDINGS_SECTIONS_WITH_CARDS.includes(line.section)) return "dead end";
+  return "names no pinned card";
 }
 
 /** The card below its heading: its pictures, its text, and the citation of the source it was cut from or suggests. */
@@ -2049,19 +2219,20 @@ function pushCardBody(lines: string[], card: PreparedPinnedCard): void {
 
 /**
  * How the card was made, beyond the columns of the methods table: the cards it rests on, its reasoning, the figure it
- * recreates, the saved scripts of the spec run that produced it, why it was suggested.
+ * recreates, the spec run scripts that made it or why the export cannot run them, why it was suggested.
  */
 function describeCardMethods(card: PreparedPinnedCard): string[] {
-  const { restsOn, reasoning, originalFigure, reason, scripts } = card.fields;
+  const { restsOn, reasoning, originalFigure, reason } = card.fields;
   return [
     ...(restsOn === undefined || restsOn.length === 0 ? [] : [`**Rests on:** ${restsOn.map((id) => formatInlineCode(id)).join(", ")}`]),
     ...(reasoning === undefined ? [] : [`**Reasoning:** ${escapeMarkdownInline(reasoning)}`]),
     ...(originalFigure === undefined
       ? []
       : [`**Recreates:** ${escapeMarkdownInline(originalFigure.figure)} from ${formatInlineCode(`sources/${originalFigure.source}`)} (page ${originalFigure.page})`]),
-    ...(card.fields.kind === "computed" && scripts !== undefined && scripts.length > 0
-      ? [`**Saved scripts in the board folder:** ${scripts.map((script) => formatInlineCode(script)).join(", ")}`]
-      : []),
+    ...(card.specScripts === undefined ? [] : [`**Scripts, in the order they run:** ${card.specScripts.map((script) => formatInlineCode(script)).join(", ")}`]),
+    ...(card.incomplete === undefined
+      ? []
+      : [`**Incomplete:** the export cannot run the spec run scripts that made this card: ${escapeMarkdownInline(card.incomplete)}.`]),
     ...(card.fields.kind === "suggestion" && reason !== undefined ? [`**Reason:** ${escapeMarkdownInline(reason)}`] : []),
   ];
 }

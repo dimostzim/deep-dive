@@ -20,6 +20,7 @@ import {
   type CreateBoardRequest,
   type CreateUserCardRequest,
   type ExportJobOutcome,
+  type HiddenPinnedCard,
   type MemoryFileRequest,
   type MemoryVersion,
   type MemoryVersionCause,
@@ -30,7 +31,7 @@ import {
   type SuggestionCardInfo,
   type TargetedRunReport,
 } from "../shared/api.ts";
-import { findSourcePage, isCardKind, isPdfFileName, parseHttpUrl, readCardRecordFields, type CardKind } from "../shared/card-record.ts";
+import { findSourcePage, isCardKind, isPdfFileName, listCardSources, parseHttpUrl, readCardRecordFields, type CardKind } from "../shared/card-record.ts";
 import { findDroppedFindings, formatMemoryLine, markUserEdit, MEMORY_FILE_KINDS, MEMORY_FILE_NAMES, parseMemoryFile, type MemoryFileKind } from "../shared/board-memory.ts";
 import { describeUninspectedHtml, findCardProblem, inspectCardHtml, type CardContext, type CardHtmlCheck } from "./card-checker.ts";
 import {
@@ -80,6 +81,8 @@ export const DEMOTED_CARDS_FILE = "demoted-cards.json";
 export const TARGETED_OUTCOMES_FILE = "targeted-outcomes.json";
 /** App-private mapping from paper suggestion card id to the source file names added from it. */
 export const SUGGESTION_SOURCES_FILE = "suggestion-sources.json";
+/** App-private digests of the sources' contents and of the sources each card was made from; see SourceDigests. */
+export const SOURCE_DIGESTS_FILE = "source-digests.json";
 /** The cards shown when the last run started; the cards shown now that it does not list are New. */
 export const CARDS_BEFORE_LAST_RUN_FILE = "cards-before-last-run.json";
 /** What the last run reported at its end, as plain text, one sentence per line; missing when it reported nothing. */
@@ -118,7 +121,6 @@ const CARD_RECORD_EXTENSION = ".json";
 const CARD_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 /** A card file is complete when it ends with its closing html tag; one still being written does not. */
 const CARD_FILE_END_PATTERN = /<\/html>\s*$/i;
-const MAX_FILE_NAME_BYTES = 255;
 // This leaves room in the Mac's 255 bytes for the number added to a repeated name.
 const MAX_FOLDER_NAME_BYTES = 200;
 const APP_STATE_FOLDER = "board-state";
@@ -150,6 +152,67 @@ interface UserCardHashEntry {
 
 type UserCardHashMap = Record<string, UserCardHashEntry>;
 type SuggestionSourcesMap = Record<string, string[]>;
+
+/**
+ * The digests (SHA-256 of the contents, in hex) that tie each card to the version of the sources it was made from. A
+ * board made by an earlier version has none: its first read takes the digests of the sources and of the cards then.
+ */
+interface SourceDigests {
+  /**
+   * By file name in Unicode form NFC, every source the board has had, with the stamp of the file when its digest was
+   * taken. A removed source keeps its entry, so that a file with other contents added later gets a fresh name.
+   */
+  sources: Record<string, { digest: string; stamp?: string }>;
+  /** By card id, the sources of each card when this version of the card was first read. */
+  cards: Record<string, CardSourceDigests>;
+}
+
+/**
+ * The version of a card, as `hashCardVersion` gives it, and the digest of each source it names when that version was
+ * first read: null for a source that was missing then.
+ */
+export interface CardSourceDigests {
+  version: string;
+  sources: Record<string, string | null>;
+}
+
+/** The SHA-256 of a card's record and of its card file together: a card made again with any change has a new version. */
+export function hashCardVersion(recordText: string, htmlSha256: string): string {
+  return sha256Text(`${htmlSha256}\n${recordText}`);
+}
+
+/** What a board read knows of the board around a card: what the card checker needs, and the versions of the sources. */
+interface BoardCardContext extends CardContext {
+  /** The digest of each file in the sources folder, by its name in Unicode form NFC; a file whose digest could not be taken is left out. */
+  sourceDigests: ReadonlyMap<string, string>;
+  /** The sources of each card as the board keeps them. */
+  cardSourceDigests: Readonly<Record<string, CardSourceDigests>>;
+  /** The cards read for the first time, or in a new version, in this read, with their sources now; the read keeps them. */
+  newCardSourceDigests: Map<string, CardSourceDigests>;
+  /** Filled as the cards pass the check. */
+  shownCardKinds: Map<string, CardKind>;
+}
+
+/** The check of one card: the card when it is shown, or why it is not. */
+type CardCheck =
+  | { card: ShownCard; fileCheck: CardFileCheck }
+  | {
+      problem: string;
+      /** Absent when the card file could not be read. */
+      fileCheck?: CardFileCheck;
+      /** The card is an insight, direction or question card, which may be shown once the cards it rests on are. */
+      restsOnCards: boolean;
+    };
+
+/** What the check of every card of a board found. */
+interface BoardCardChecks {
+  context: BoardCardContext;
+  hasVerifiedSourcesDir: boolean;
+  removedCardIds: string[];
+  shownCards: Map<string, ShownCard>;
+  /** Each card file that the user did not remove and that is not shown, with why, and its title when its card file has one. */
+  notShownCards: Map<string, { problem: string; title?: string }>;
+}
 
 interface InteractionDerivedState {
   pinnedCardIds: string[];
@@ -1053,8 +1116,7 @@ export async function readMemoryFile(boardFolder: string, kind: MemoryFileKind):
  * record gives; undefined for a removed card whose card record is gone or has no kind.
  */
 export async function readKnownCardKinds(boardFolder: string, appDataFolder?: string): Promise<Map<string, CardKind | undefined>> {
-  const { context, userCardHashes } = await readCardContextWithHashes(boardFolder, appDataFolder);
-  const removedCardIds = await readRemovedCards(boardFolder, appDataFolder);
+  const { removedCardIds, shownCards } = await checkBoardCards(boardFolder, appDataFolder);
   const known = new Map<string, CardKind | undefined>();
   for (const cardId of removedCardIds) {
     const recordText = CARD_ID_PATTERN.test(cardId)
@@ -1063,10 +1125,7 @@ export async function readKnownCardKinds(boardFolder: string, appDataFolder?: st
     const record = recordText === undefined ? undefined : parseJson(recordText);
     known.set(cardId, isJsonObject(record) && isCardKind(record.kind) ? record.kind : undefined);
   }
-  for (const cardId of context.cardIds) {
-    const card = await readShownCard(boardFolder, cardId, removedCardIds, context, userCardHashes);
-    if (card !== undefined) known.set(cardId, readCardRecordFields(card.record).kind);
-  }
+  for (const [cardId, card] of shownCards) known.set(cardId, readCardRecordFields(card.record).kind);
   return known;
 }
 
@@ -1109,26 +1168,14 @@ export function watchRunFiles(boardFolder: string, intervalMs: number, onChange:
 
 /** Returns the card records of the cards shown on the board. */
 export async function readShownCardRecords(boardFolder: string, appDataFolder?: string): Promise<Record<string, unknown>[]> {
-  const { context, userCardHashes } = await readCardContextWithHashes(boardFolder, appDataFolder);
-  const removedCardIds = await readRemovedCards(boardFolder, appDataFolder);
-  const records: Record<string, unknown>[] = [];
-  for (const cardId of context.cardIds) {
-    const card = await readShownCard(boardFolder, cardId, removedCardIds, context, userCardHashes);
-    if (card !== undefined) records.push(card.record);
-  }
-  return records;
+  return [...(await checkBoardCards(boardFolder, appDataFolder)).shownCards.values()].map((card) => card.record);
 }
 
 /** Returns the cards among `cardIds` that are shown: their files pass the card checker and the user has not removed them. */
 export async function filterShownCardIds(boardFolder: string, cardIds: readonly string[], appDataFolder?: string): Promise<string[]> {
   if (cardIds.length === 0) return [];
-  const { context, userCardHashes } = await readCardContextWithHashes(boardFolder, appDataFolder);
-  const removedCardIds = await readRemovedCards(boardFolder, appDataFolder);
-  const shown: string[] = [];
-  for (const cardId of cardIds) {
-    if ((await readShownCard(boardFolder, cardId, removedCardIds, context, userCardHashes)) !== undefined) shown.push(cardId);
-  }
-  return shown;
+  const { shownCards } = await checkBoardCards(boardFolder, appDataFolder, cardIds);
+  return cardIds.filter((cardId) => shownCards.has(cardId));
 }
 
 /** Returns every prompt in the 0-based slice `[afterLine, upToLine)` of the board's log of interactions, oldest first; lines that are not JSON objects are left out. */
@@ -1400,7 +1447,7 @@ export class BoardStore {
     try {
       await mkdir(path.join(boardFolder, SOURCES_FOLDER));
       await mkdir(path.join(boardFolder, CARDS_FOLDER));
-      sourceNames = await copySources(boardFolder, request.sourcePaths, this.appDataFolder);
+      sourceNames = await copySources(boardFolder, request.sourcePaths, true, this.appDataFolder);
       const interestLine = request.interestLine.trim();
       const initialInterestProfile = interestLine === "" ? "" : interestLine + "\n";
       await writeFile(path.join(boardFolder, INTEREST_PROFILE_FILE), initialInterestProfile);
@@ -1418,13 +1465,14 @@ export class BoardStore {
 
   /**
    * Copies the dropped or chosen files into the board folder as sources and returns their saved file names.
-   * A source never overwrites another: a name already taken gets a number, as "paper 2.pdf" next to "paper.pdf".
+   * A source never overwrites another: a name already taken gets a number, as "paper 2.pdf" next to "paper.pdf",
+   * and so does the name of a removed source with other contents.
    */
   async addSources(boardId: string, sourcePaths: string[]): Promise<string[]> {
     const boardFolder = await this.boardFolder(boardId);
     if (sourcePaths.length === 0) throw new InvalidBoardRequest("No sources to add.");
     await validateSourcePaths(sourcePaths);
-    return copySources(boardFolder, sourcePaths, this.appDataFolder);
+    return copySources(boardFolder, sourcePaths, false, this.appDataFolder);
   }
 
   /**
@@ -1441,7 +1489,7 @@ export class BoardStore {
     try {
       const copyPath = path.join(copyFolder, "0");
       await writeFile(copyPath, bytes, { flag: "wx" });
-      return await putIntoSources(copyPath, sourcesFolder, fileName, this.appDataFolder !== undefined);
+      return await putIntoSourcesUnderFreshName(boardFolder, copyPath, sourcesFolder, fileName, this.appDataFolder);
     } finally {
       await rm(copyFolder, { recursive: true, force: true });
     }
@@ -1647,7 +1695,7 @@ export class BoardStore {
         .filter((targeted) => targeted.kind === "remake-card" && targeted.targetCardId !== undefined)
         .map((targeted) => targeted.targetCardId!),
     );
-    const { cards, titles, hasStaleSuggestionSources, promptHistory } = await readShownCards(
+    const { cards, titles, hasStaleSuggestionSources, promptHistory, hiddenPinnedCards } = await readShownCards(
       boardFolder,
       activeTargetedRemakeCardIds,
       this.appDataFolder,
@@ -1671,13 +1719,16 @@ export class BoardStore {
       ...(lastExport === null ? {} : { lastExport }),
       endOfRunMessage,
       cards,
+      ...(hiddenPinnedCards.length === 0 ? {} : { hiddenPinnedCards }),
       ...(promptHistory.length === 0 ? {} : { promptHistory }),
     };
   }
 
-  /** Returns the title (or undefined) of a currently shown card, throwing BoardNotFound if it is not shown. */
-  async readShownCardTitle(boardId: string, cardId: string): Promise<string | undefined> {
-    return (await this.readShownCardOfBoard(boardId, cardId)).title;
+  /** Returns the title of a card that can be remade: one that is shown, or a pinned card that is not shown. */
+  async readRemakeCardTitle(boardId: string, cardId: string): Promise<string | undefined> {
+    const card = await readShownOrHiddenPinnedCard(await this.boardFolder(boardId), cardId, this.appDataFolder);
+    if (card === undefined) throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
+    return card.title;
   }
 
   /** Returns the HTML of a card that is shown; a card that is not shown is not served. */
@@ -1815,15 +1866,16 @@ export class BoardStore {
     return this.recordInOrder(async () => {
       const boardFolder = await this.boardFolder(boardId);
       const removedCardIds = await readRemovedCards(boardFolder, this.appDataFolder);
-      const { context, userCardHashes } = await readCardContextWithHashes(boardFolder, this.appDataFolder);
-      const card = await readShownCard(boardFolder, cardId, removedCardIds, context, userCardHashes);
-      if (card === undefined) throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
-      // A question card is answered or declined, never kept: it has no pin and no thumbs up.
-      if (card.record.kind === "question" && (action === "pin" || action === "thumbs-up")) {
-        throw new InvalidBoardRequest(`The question card "${cardId}" cannot be given a ${action === "pin" ? "pin" : "thumbs up"}; answer it or give it a thumbs down.`);
-      }
       const derived = await readInteractionDerivedState(boardFolder, this.appDataFolder);
       const pinnedCardIds = derived.pinnedCardIds;
+      // A pinned card that is not shown can still be unpinned, from the notice that lists such cards.
+      const isUnpinOfPinned = action === "unpin" && pinnedCardIds.includes(cardId);
+      const card = isUnpinOfPinned ? undefined : await readShownCard(boardFolder, cardId, this.appDataFolder);
+      if (card === undefined && !isUnpinOfPinned) throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
+      // A question card is answered or declined, never kept: it has no pin and no thumbs up.
+      if (card?.record.kind === "question" && (action === "pin" || action === "thumbs-up")) {
+        throw new InvalidBoardRequest(`The question card "${cardId}" cannot be given a ${action === "pin" ? "pin" : "thumbs up"}; answer it or give it a thumbs down.`);
+      }
       const thumbsUpCardIds = new Set(derived.thumbsUpCardIds);
       const demotedCardIds = await readDemotedCards(boardFolder, this.appDataFolder);
       const isDemoted = demotedCardIds.includes(cardId);
@@ -1852,8 +1904,7 @@ export class BoardStore {
     return this.recordInOrder(async () => {
       const boardFolder = await this.boardFolder(boardId);
       const removedCardIds = await readRemovedCards(boardFolder, this.appDataFolder);
-      const { context, userCardHashes } = await readCardContextWithHashes(boardFolder, this.appDataFolder);
-      if ((await readShownCard(boardFolder, cardId, removedCardIds, context, userCardHashes)) === undefined) {
+      if ((await readShownCard(boardFolder, cardId, this.appDataFolder)) === undefined) {
         throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
       }
       const interaction: CardInteraction = {
@@ -1881,8 +1932,7 @@ export class BoardStore {
     return this.recordInOrder(async () => {
       const boardFolder = await this.boardFolder(boardId);
       const removedCardIds = await readRemovedCards(boardFolder, this.appDataFolder);
-      const { context, userCardHashes } = await readCardContextWithHashes(boardFolder, this.appDataFolder);
-      if ((await readShownCard(boardFolder, cardId, removedCardIds, context, userCardHashes)) === undefined) {
+      if ((await readShownCard(boardFolder, cardId, this.appDataFolder)) === undefined) {
         throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
       }
       const interaction: SendToEndInteraction = {
@@ -1910,12 +1960,11 @@ export class BoardStore {
     await this.recordInOrder(async () => {
       const boardFolder = await this.boardFolder(boardId);
       const removedCardIds = await readRemovedCards(boardFolder, this.appDataFolder);
-      const { context, userCardHashes } = await readCardContextWithHashes(boardFolder, this.appDataFolder);
-      const card = await readShownCard(boardFolder, cardId, removedCardIds, context, userCardHashes);
+      const card = await readShownOrHiddenPinnedCard(boardFolder, cardId, this.appDataFolder);
       if (card === undefined) {
         throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
       }
-      if (card.record.kind === "user") throw new InvalidBoardRequest("A panel you added cannot be remade.");
+      if (card.kind === "user") throw new InvalidBoardRequest("A panel you added cannot be remade.");
       const interaction: RemakeCardInteraction = {
         time: new Date().toISOString(),
         action: "remake-card",
@@ -1928,9 +1977,12 @@ export class BoardStore {
     return result;
   }
 
-  /** The card file and card record of the shown card `cardId`, kept before a remake so that the app can put the card back; undefined when it is not shown. */
+  /**
+   * The card file and card record of `cardId`, kept before a remake so that the app can put the card back; undefined
+   * unless it is shown or is a pinned card that is not shown, the cards that can be remade.
+   */
   async readRemakeOriginal(boardFolder: string, cardId: string): Promise<RemakeOriginal | undefined> {
-    if ((await filterShownCardIds(boardFolder, [cardId], this.appDataFolder)).length === 0) return undefined;
+    if ((await readShownOrHiddenPinnedCard(boardFolder, cardId, this.appDataFolder)) === undefined) return undefined;
     const html = await readConfinedTextFile(boardFolder, [CARDS_FOLDER, cardId + CARD_FILE_EXTENSION], MAX_CARD_HTML_BYTES);
     const recordText = await readConfinedTextFile(boardFolder, [CARDS_FOLDER, cardId + CARD_RECORD_EXTENSION], MAX_CARD_RECORD_BYTES);
     return html === undefined || recordText === undefined ? undefined : { cardId, html, recordText };
@@ -1994,8 +2046,7 @@ export class BoardStore {
       const boardFolder = await this.boardFolder(boardId);
       let title: string | undefined;
       if (cardId !== undefined) {
-        const { context, userCardHashes } = await readCardContextWithHashes(boardFolder, this.appDataFolder);
-        const card = await readShownCard(boardFolder, cardId, await readRemovedCards(boardFolder, this.appDataFolder), context, userCardHashes);
+        const card = await readShownCard(boardFolder, cardId, this.appDataFolder);
         if (card === undefined) {
           throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
         }
@@ -2022,8 +2073,7 @@ export class BoardStore {
     await this.recordInOrder(async () => {
       const boardFolder = await this.boardFolder(boardId);
       const removedCardIds = await readRemovedCards(boardFolder, this.appDataFolder);
-      const { context, userCardHashes } = await readCardContextWithHashes(boardFolder, this.appDataFolder);
-      const openCard = await readShownCard(boardFolder, cardId, removedCardIds, context, userCardHashes);
+      const openCard = await readShownCard(boardFolder, cardId, this.appDataFolder);
       const openQuestionText = openCard?.record.kind === "question" ? (openCard.record.question as string) : undefined;
       const questionText =
         openQuestionText ??
@@ -2056,15 +2106,14 @@ export class BoardStore {
     let lastLineNumber: number | undefined;
     await this.recordInOrder(async () => {
       const boardFolder = await this.boardFolder(boardId);
-      const removedCardIds = await readRemovedCards(boardFolder, this.appDataFolder);
-      const { context, userCardHashes } = await readCardContextWithHashes(boardFolder, this.appDataFolder);
+      const { context, removedCardIds, shownCards } = await checkBoardCards(boardFolder, this.appDataFolder);
       const { latestAnswers } = await scanInteractionLogFile(await resolveInteractionLogPath(boardFolder, this.appDataFolder), boardFolder);
       const candidates: { cardId: string; question: string; recommendedAnswer: string; isOpenCard: boolean }[] = [];
       if (questions.length > 0) {
         for (let index = 0; index < questions.length; index++) {
           const item = questions[index]!;
           const cardId = nameStartUpQuestionCard(index);
-          const openCard = await readShownCard(boardFolder, cardId, removedCardIds, context, userCardHashes);
+          const openCard = shownCards.get(cardId);
           candidates.push({
             cardId,
             question: item.question,
@@ -2075,7 +2124,7 @@ export class BoardStore {
       } else {
         for (const cardId of context.cardIds) {
           if (!cardId.startsWith(START_UP_QUESTION_CARD_ID_PREFIX)) continue;
-          const openCard = await readShownCard(boardFolder, cardId, removedCardIds, context, userCardHashes);
+          const openCard = shownCards.get(cardId);
           if (openCard?.record.kind !== "question") continue;
           const question = openCard.record.question;
           const recommendedAnswer = openCard.record.recommendedAnswer;
@@ -2114,13 +2163,9 @@ export class BoardStore {
     let unansweredCardIds: string[] = [];
     await this.recordInOrder(async () => {
       if (!(await isExistingBoardFolder(boardFolder))) return;
-      const removedCardIds = await readRemovedCards(boardFolder, this.appDataFolder);
-      const { context, userCardHashes } = await readCardContextWithHashes(boardFolder, this.appDataFolder);
-      const shownCards: { id: string; record: Record<string, unknown> }[] = [];
-      for (const cardId of context.cardIds) {
-        const card = await readShownCard(boardFolder, cardId, removedCardIds, context, userCardHashes);
-        if (card !== undefined) shownCards.push({ id: cardId, record: card.record });
-      }
+      const checked = await checkBoardCards(boardFolder, this.appDataFolder);
+      const removedCardIds = checked.removedCardIds;
+      const shownCards = [...checked.shownCards].map(([id, card]) => ({ id, record: card.record }));
       const { latestAnswers } = await scanInteractionLogFile(await resolveInteractionLogPath(boardFolder, this.appDataFolder), boardFolder);
       const cards = makeStartUpQuestionCards(questions, shownCards, new Set(latestAnswers.keys()), choice, new Date());
       const answeredCardIds = cards.filter((card) => card.isAnswered).map((card) => card.id);
@@ -2401,8 +2446,7 @@ export class BoardStore {
 
   private async readShownCardOfBoard(boardId: string, cardId: string): Promise<ShownCard> {
     const boardFolder = await this.boardFolder(boardId);
-    const { context, userCardHashes } = await readCardContextWithHashes(boardFolder, this.appDataFolder);
-    const card = await readShownCard(boardFolder, cardId, await readRemovedCards(boardFolder, this.appDataFolder), context, userCardHashes);
+    const card = await readShownCard(boardFolder, cardId, this.appDataFolder);
     if (card === undefined) throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
     return card;
   }
@@ -2628,9 +2672,9 @@ async function createStagingFolder(boardFolder: string, appDataFolder?: string):
  * Copies the files into the sources folder. All of them are copied into an app-private staging folder
  * outside the board first, and only when every copy has succeeded are they placed into the verified
  * real `sources/` folder, so that `sources/` never holds a half-copied file and agents cannot swap
- * symlinks into staging to forge hard links.
+ * symlinks into staging to forge hard links. A new board has had no sources, so its names need no digests.
  */
-async function copySources(boardFolder: string, sourcePaths: string[], appDataFolder?: string): Promise<string[]> {
+async function copySources(boardFolder: string, sourcePaths: string[], isNewBoard: boolean, appDataFolder?: string): Promise<string[]> {
   const sourcesFolder = await ensureConfinedFolder(boardFolder, [SOURCES_FOLDER]);
   const copyFolder = await createStagingFolder(boardFolder, appDataFolder);
   try {
@@ -2646,7 +2690,12 @@ async function copySources(boardFolder: string, sourcePaths: string[], appDataFo
     const isPrivateStaging = appDataFolder !== undefined;
     const savedNames: string[] = [];
     for (const [index, sourcePath] of sourcePaths.entries()) {
-      savedNames.push(await putIntoSources(copyPaths[index]!, sourcesFolder, path.basename(sourcePath), isPrivateStaging));
+      const fileName = path.basename(sourcePath);
+      savedNames.push(
+        isNewBoard
+          ? await putIntoSources(copyPaths[index]!, sourcesFolder, fileName, isPrivateStaging, [])
+          : await putIntoSourcesUnderFreshName(boardFolder, copyPaths[index]!, sourcesFolder, fileName, appDataFolder),
+      );
     }
     return savedNames;
   } finally {
@@ -2655,13 +2704,44 @@ async function copySources(boardFolder: string, sourcePaths: string[], appDataFo
 }
 
 /**
+ * Puts the copied file into the sources folder under a name that no source has had with other contents, and keeps
+ * its digest, so that a card made from a removed source never comes back as a result of a different file.
+ */
+async function putIntoSourcesUnderFreshName(
+  boardFolder: string,
+  copyPath: string,
+  sourcesFolder: string,
+  fileName: string,
+  appDataFolder: string | undefined,
+): Promise<string> {
+  const copied = await digestConfinedFile(path.dirname(copyPath), [path.basename(copyPath)]);
+  if (copied === undefined) throw new Error(`The copy of "${fileName}" changed or disappeared while it was added.`);
+  return queueBoardWork(boardFolder, appDataFolder, "source-digests", async () => {
+    const digests = await readSourceDigests(boardFolder, appDataFolder);
+    const namesOfOtherContents = Object.entries(digests.sources)
+      .filter(([, source]) => source.digest !== copied.digest)
+      .map(([name]) => name);
+    const savedName = await putIntoSources(copyPath, sourcesFolder, fileName, appDataFolder !== undefined, namesOfOtherContents);
+    digests.sources[savedName.normalize("NFC")] = { digest: copied.digest };
+    await writeSourceDigests(boardFolder, digests, appDataFolder);
+    return savedName;
+  });
+}
+
+/**
  * Puts the copied file into the verified real sources folder under its own name, or with the first number
- * that makes the name free, as "paper 2.pdf"; neither a link nor an exclusive copy replaces an existing
- * file, so no source is overwritten. Uses kernel `dir_fd` operations (`O_DIRECTORY | O_NOFOLLOW` +
+ * that makes the name free, as "paper 2.pdf", skipping `takenNames` (in Unicode form NFC); neither a link nor
+ * an exclusive copy replaces an existing file, so no source is overwritten. Uses kernel `dir_fd` operations (`O_DIRECTORY | O_NOFOLLOW` +
  * `F_GETPATH` / `/proc/self/fd`) so a concurrent `renamex_np(RENAME_SWAP)` on `sources/` can NEVER
  * redirect the write outside the board folder. Returns the saved file name.
  */
-async function putIntoSources(copyPath: string, sourcesFolder: string, fileName: string, isPrivateStaging: boolean): Promise<string> {
+async function putIntoSources(
+  copyPath: string,
+  sourcesFolder: string,
+  fileName: string,
+  isPrivateStaging: boolean,
+  takenNames: readonly string[],
+): Promise<string> {
   if (!isValidSourceFileName(fileName)) {
     throw new InvalidBoardRequest(`"${fileName}" is not a valid source file name.`);
   }
@@ -2677,11 +2757,11 @@ async function putIntoSources(copyPath: string, sourcesFolder: string, fileName:
   if (realBoard === undefined || path.join(realBoard, SOURCES_FOLDER) !== sourcesFolder) {
     throw new NotARealFolder(`"${sourcesFolder}" changed while adding sources.`);
   }
-  return await placeFileIntoSourcesDirFd(realBoard, copyPath, fileName, initialStats.dev, initialStats.ino, isPrivateStaging);
+  return await placeFileIntoSourcesDirFd(realBoard, copyPath, fileName, initialStats.dev, initialStats.ino, isPrivateStaging, takenNames);
 }
 
 const DIR_FD_PLACE_SOURCE_SCRIPT = `
-import errno, fcntl, os, shutil, stat, sys
+import errno, fcntl, json, os, shutil, stat, sys, unicodedata
 
 real_board = sys.argv[1]
 copy_path = sys.argv[2]
@@ -2689,6 +2769,7 @@ file_name = sys.argv[3]
 expected_dev = int(sys.argv[4])
 expected_ino = int(sys.argv[5])
 is_private = sys.argv[6] == "1"
+taken_names = set(json.loads(sys.argv[7]))
 
 def fd_real_path(fd):
     if sys.platform == "darwin":
@@ -2724,6 +2805,9 @@ try:
     copy = 1
     while True:
         target = make_source_name(file_name, copy)
+        if unicodedata.normalize("NFC", target) in taken_names:
+            copy += 1
+            continue
         if is_private:
             try:
                 os.link(copy_path, target, dst_dir_fd=sources_fd)
@@ -2772,6 +2856,7 @@ async function placeFileIntoSourcesDirFd(
   expectedDev: number,
   expectedIno: number,
   isPrivateStaging: boolean,
+  takenNames: readonly string[],
 ): Promise<string> {
   const result = await runIsolatedProcess(
     await requireWorkerPython(),
@@ -2785,6 +2870,7 @@ async function placeFileIntoSourcesDirFd(
       String(expectedDev),
       String(expectedIno),
       isPrivateStaging && process.env.DEEP_DIVE_DISABLE_SOURCE_HARDLINK !== "1" ? "1" : "0",
+      JSON.stringify(takenNames),
     ],
     { isLong: true },
   );
@@ -2793,23 +2879,6 @@ async function placeFileIntoSourcesDirFd(
     throw new NotARealFolder(`"${path.join(realBoard, SOURCES_FOLDER)}" changed while adding sources.`);
   }
   throw new Error(`Adding "${fileName}" to the sources failed: ${result.stderr.trim() || `exit code ${String(result.code)}`}`);
-}
-
-/**
- * Makes the name of the given copy of a source, as "paper 2.pdf" for the second. A name that does not fit
- * the Mac's 255 bytes with its number is shortened before the number, keeping its first character, and
- * then at the end of its extension.
- */
-function makeSourceName(fileName: string, copy: number): string {
-  const { name, ext } = path.parse(fileName);
-  const number = copy === 1 ? "" : ` ${copy}`;
-  const stem = Array.from(name);
-  const extension = Array.from(ext);
-  while (Buffer.byteLength(stem.join("") + number + extension.join("")) > MAX_FILE_NAME_BYTES) {
-    if (stem.length > 1) stem.pop();
-    else extension.pop();
-  }
-  return stem.join("") + number + extension.join("");
 }
 
 /**
@@ -2822,18 +2891,23 @@ async function readShownCards(
   boardFolder: string,
   activeTargetedRemakeCardIds: ReadonlySet<string> = new Set(),
   appDataFolder?: string,
-): Promise<{ cards: CardView[]; titles: Map<string, string>; hasStaleSuggestionSources: boolean; promptHistory: PromptHistoryItem[] }> {
+): Promise<{
+  cards: CardView[];
+  titles: Map<string, string>;
+  hasStaleSuggestionSources: boolean;
+  promptHistory: PromptHistoryItem[];
+  hiddenPinnedCards: HiddenPinnedCard[];
+}> {
   if (appDataFolder !== undefined) {
     await ensureAppBoardStateInitialized(boardFolder, appDataFolder);
   }
-  const { context, userCardHashes, hasVerifiedSourcesDir } = await readCardContextWithHashes(boardFolder, appDataFolder);
+  const { context, hasVerifiedSourcesDir, removedCardIds, shownCards, notShownCards } = await checkBoardCards(boardFolder, appDataFolder);
   const cardIds = context.cardIds;
   const order = (await readCardOrder(boardFolder, appDataFolder)) ?? [];
   const cardsBeforeLastRun = await readCardIdList(boardFolder, CARDS_BEFORE_LAST_RUN_FILE);
   const derived = await readInteractionDerivedState(boardFolder, appDataFolder);
   const pinnedCardIds = derived.pinnedCardIds;
   const thumbsUpCardIds = new Set(derived.thumbsUpCardIds);
-  const removedCardIds = await readRemovedCards(boardFolder, appDataFolder);
   const demotedCardIds = await readDemotedCards(boardFolder, appDataFolder);
   const cardIdSet = new Set(cardIds);
   const pinnedSet = new Set(pinnedCardIds);
@@ -2842,11 +2916,17 @@ async function readShownCards(
   const normalIds = [...order, ...cardIds].filter((cardId) => cardIdSet.has(cardId) && !pinnedSet.has(cardId) && !demotedSet.has(cardId));
   const orderedIds = new Set([...pinnedCardIds.filter((cardId) => cardIdSet.has(cardId)), ...normalIds, ...activeDemotedIds]);
 
-  const checkedEntries: { cardId: string; card: ShownCard }[] = [];
-  for (const cardId of orderedIds) {
-    const card = await readShownCard(boardFolder, cardId, removedCardIds, context, userCardHashes);
-    if (card !== undefined) checkedEntries.push({ cardId, card });
-  }
+  const checkedEntries = [...orderedIds].flatMap((cardId) => {
+    const card = shownCards.get(cardId);
+    return card === undefined ? [] : [{ cardId, card }];
+  });
+  // A pinned card that the user did not remove is explained when it is not shown, such as a direction card whose results are gone.
+  const hiddenPinnedCards = pinnedCardIds.flatMap((cardId): HiddenPinnedCard[] => {
+    const notShown = notShownCards.get(cardId);
+    return notShown === undefined || removedCardIds.includes(cardId)
+      ? []
+      : [{ id: cardId, ...(notShown.title === undefined ? {} : { title: notShown.title }), reason: notShown.problem }];
+  });
   const waitingQuestionCardIds = findWaitingQuestionCardIds(checkedEntries, cardsBeforeLastRun);
   const shownEntries = checkedEntries.filter(({ cardId }) => !waitingQuestionCardIds.has(cardId));
   const shownCardIds = new Set(shownEntries.map((entry) => entry.cardId));
@@ -2893,7 +2973,7 @@ async function readShownCards(
       ...(card.record.kind === "question" ? { question: readQuestionCardInfo(card.record)! } : {}),
     });
   }
-  return { cards, titles, hasStaleSuggestionSources, promptHistory };
+  return { cards, titles, hasStaleSuggestionSources, promptHistory, hiddenPinnedCards };
 }
 
 /**
@@ -2990,7 +3070,7 @@ function readSuggestionInfo(record: Record<string, unknown>, addedSources?: stri
 async function readCardContextWithHashes(
   boardFolder: string,
   appDataFolder?: string,
-): Promise<{ context: CardContext; userCardHashes: UserCardHashMap | undefined; hasVerifiedSourcesDir: boolean }> {
+): Promise<{ context: BoardCardContext; userCardHashes: UserCardHashMap | undefined; hasVerifiedSourcesDir: boolean }> {
   const cardsDir = await verifyConfinedPath(boardFolder, CARDS_FOLDER);
   const cardIds =
     cardsDir === undefined
@@ -3001,55 +3081,152 @@ async function readCardContextWithHashes(
           .sort();
   const sourcesDir = await verifyConfinedPath(boardFolder, SOURCES_FOLDER);
   const sourcesFolder = sourcesDir ?? path.join(boardFolder, SOURCES_FOLDER);
+  const sourceFiles =
+    sourcesDir === undefined ? [] : ((await listConfinedDirectoryEntries(boardFolder, [SOURCES_FOLDER])) ?? []).filter((entry) => entry.kind === "file");
   // Mac programs write some names with separate accents; an agent program may write them composed.
-  const sourceNames = new Map(
-    sourcesDir === undefined
-      ? []
-      : (await readdir(sourcesDir, { withFileTypes: true }).catch(() => []))
-          .filter((entry) => entry.isFile())
-          .map((entry) => [entry.name.normalize("NFC"), entry.name]),
-  );
+  const sourceNames = new Map(sourceFiles.map((entry) => [entry.name.normalize("NFC"), entry.name]));
+  const { sourceDigests, cardSourceDigests } = await readSourceVersions(boardFolder, sourceFiles, appDataFolder);
   const userCardHashes = appDataFolder !== undefined ? await readAppUserCardHashes(boardFolder, appDataFolder) : undefined;
   const userCardIds = new Set(
     userCardHashes !== undefined ? Object.keys(userCardHashes) : await readUserCards(boardFolder),
   );
-  return { context: { sourcesFolder, sourceNames, cardIds, userCardIds }, userCardHashes, hasVerifiedSourcesDir: sourcesDir !== undefined };
+  return {
+    context: { sourcesFolder, sourceNames, cardIds, userCardIds, sourceDigests, cardSourceDigests, newCardSourceDigests: new Map(), shownCardKinds: new Map() },
+    userCardHashes,
+    hasVerifiedSourcesDir: sourcesDir !== undefined,
+  };
 }
 
 /**
- * The one place that decides whether a card is shown: it needs a card file that ends with </html>, a
- * card record that is a JSON object, and a width of 1, 2, 3 or 4 columns, it must pass the card checker,
- * and it must not be in the list of removed cards. The card file is read again only when its stamp (size,
- * change times and inode) changed, and why a card is not shown is logged only when that changes.
- * Returns undefined for a card that is not shown.
+ * The one place that decides which cards are shown. A card needs a card file that ends with </html>, a card record
+ * that is a JSON object, and a width of 1, 2, 3 or 4 columns, it must pass the card checker, and it must not be in
+ * the list of removed cards. A card rests only on cards that are shown, so the cards that rest on others are checked
+ * again once more cards are shown, and a card resting on itself or on a circle of cards is never shown. A card file
+ * is read again only when its stamp (size, change times and inode) changed, and why a card is not shown is logged
+ * only when that changes. Given card ids, only those cards and the cards they rest on are checked, which decides
+ * whether those cards are shown as a check of the whole board does.
  */
-async function readShownCard(
+async function checkBoardCards(boardFolder: string, appDataFolder?: string, onlyCardIds?: readonly string[]): Promise<BoardCardChecks> {
+  const { context, userCardHashes, hasVerifiedSourcesDir } = await readCardContextWithHashes(boardFolder, appDataFolder);
+  const removedCardIds = await readRemovedCards(boardFolder, appDataFolder);
+  const checks = new Map<string, CardCheck>();
+  const cardIds = onlyCardIds === undefined ? context.cardIds : await listCardsRestedOn(boardFolder, onlyCardIds, new Set(context.cardIds));
+  let unchecked = cardIds.filter((cardId) => !removedCardIds.includes(cardId));
+  while (unchecked.length > 0) {
+    const shownBefore = context.shownCardKinds.size;
+    for (const cardId of unchecked) {
+      const check = await checkCard(boardFolder, cardId, context, userCardHashes);
+      checks.set(cardId, check);
+      if ("card" in check) context.shownCardKinds.set(cardId, check.card.record.kind as CardKind);
+    }
+    if (context.shownCardKinds.size === shownBefore) break;
+    unchecked = unchecked.filter((cardId) => {
+      const check = checks.get(cardId)!;
+      return "problem" in check && check.restsOnCards;
+    });
+  }
+  await keepCardSourceDigests(boardFolder, context, appDataFolder);
+  const shownCards = new Map<string, ShownCard>();
+  const notShownCards = new Map<string, { problem: string; title?: string }>();
+  for (const [cardId, check] of checks) {
+    const problem = "problem" in check ? check.problem : undefined;
+    if (check.fileCheck !== undefined) {
+      if (problem !== undefined && problem !== check.fileCheck.lastProblem) {
+        console.warn(`The card "${cardId}" in "${boardFolder}" is not shown: ${problem}.`);
+      }
+      check.fileCheck.lastProblem = problem;
+    }
+    const title = check.fileCheck?.htmlCheck.title;
+    if ("card" in check) shownCards.set(cardId, check.card);
+    else notShownCards.set(cardId, { problem: check.problem, ...(title === undefined ? {} : { title }) });
+  }
+  return { context, hasVerifiedSourcesDir, removedCardIds, shownCards, notShownCards };
+}
+
+/**
+ * A card as the card check sees it now: shown, with the hash of its card file, or not shown, with why. `madeFrom` holds
+ * the hash of its card record and the digest of each source it was made from, once the check has recorded them.
+ */
+export type CheckedCard = { htmlSha256: string; madeFrom: CardSourceDigests } | { problem: string; madeFrom?: CardSourceDigests };
+
+/** Checks the given cards and returns how the check sees each of them. */
+export async function readCheckedCards(boardFolder: string, appDataFolder: string, cardIds: readonly string[]): Promise<Map<string, CheckedCard>> {
+  const { context, shownCards, notShownCards } = await checkBoardCards(boardFolder, appDataFolder, cardIds);
+  return new Map(
+    cardIds.map((cardId): [string, CheckedCard] => {
+      const madeFrom = context.newCardSourceDigests.get(cardId) ?? context.cardSourceDigests[cardId];
+      const card = shownCards.get(cardId);
+      if (card !== undefined) return [cardId, { htmlSha256: card.htmlSha256, madeFrom: madeFrom! }];
+      const problem = notShownCards.get(cardId)?.problem ?? "it is not on the board";
+      return [cardId, { problem, ...(madeFrom === undefined ? {} : { madeFrom }) }];
+    }),
+  );
+}
+
+/** Returns a card that is shown; undefined for a card that is not. */
+async function readShownCard(boardFolder: string, cardId: string, appDataFolder: string | undefined): Promise<ShownCard | undefined> {
+  return (await checkBoardCards(boardFolder, appDataFolder, [cardId])).shownCards.get(cardId);
+}
+
+/**
+ * Returns the title and the kind of a card that is shown, or of a pinned card that is not shown and that the user did
+ * not remove, as the notice of pinned cards that are not shown lists it; undefined for any other card. The kind of a
+ * card that is not shown is that of its card record, if it has one.
+ */
+async function readShownOrHiddenPinnedCard(
   boardFolder: string,
   cardId: string,
-  removedCardIds: string[],
-  context: CardContext,
-  userCardHashes?: UserCardHashMap,
-): Promise<ShownCard | undefined> {
-  // Exact match against context.cardIds prevents case-insensitive APFS lookups (e.g. "SLOW-A" matching "slow-a").
-  if (!CARD_ID_PATTERN.test(cardId) || !context.cardIds.includes(cardId) || removedCardIds.includes(cardId)) return undefined;
+  appDataFolder: string | undefined,
+): Promise<{ title?: string; kind?: unknown } | undefined> {
+  const { shownCards, notShownCards } = await checkBoardCards(boardFolder, appDataFolder, [cardId]);
+  const shown = shownCards.get(cardId);
+  if (shown !== undefined) return { ...(shown.title === undefined ? {} : { title: shown.title }), kind: shown.record.kind };
+  const notShown = notShownCards.get(cardId);
+  if (notShown === undefined || !(await readInteractionDerivedState(boardFolder, appDataFolder)).pinnedCardIds.includes(cardId)) return undefined;
   const recordText = await readConfinedTextFile(boardFolder, [CARDS_FOLDER, cardId + CARD_RECORD_EXTENSION], MAX_CARD_RECORD_BYTES);
-  if (recordText === undefined) return undefined;
+  const record = recordText === undefined ? undefined : parseJson(recordText);
+  return { ...(notShown.title === undefined ? {} : { title: notShown.title }), ...(isJsonObject(record) ? { kind: record.kind } : {}) };
+}
+
+/** The given card files and every card file they rest on, directly or through other cards, by their card records. */
+async function listCardsRestedOn(boardFolder: string, cardIds: readonly string[], cardFileIds: ReadonlySet<string>): Promise<string[]> {
+  const found = new Set<string>();
+  const unread = [...cardIds];
+  while (unread.length > 0) {
+    const cardId = unread.pop()!;
+    if (found.has(cardId) || !cardFileIds.has(cardId)) continue;
+    found.add(cardId);
+    if (!CARD_ID_PATTERN.test(cardId)) continue;
+    const recordText = await readConfinedTextFile(boardFolder, [CARDS_FOLDER, cardId + CARD_RECORD_EXTENSION], MAX_CARD_RECORD_BYTES);
+    const record = recordText === undefined ? undefined : parseJson(recordText);
+    if (isJsonObject(record) && Array.isArray(record.restsOn)) {
+      unread.push(...record.restsOn.filter((restsOnId): restsOnId is string => typeof restsOnId === "string"));
+    }
+  }
+  return [...found].sort();
+}
+
+/** Checks one card against the cards shown so far; see checkBoardCards. */
+async function checkCard(boardFolder: string, cardId: string, context: BoardCardContext, userCardHashes?: UserCardHashMap): Promise<CardCheck> {
+  if (!CARD_ID_PATTERN.test(cardId)) return { problem: "its card id is not valid", restsOnCards: false };
+  const recordText = await readConfinedTextFile(boardFolder, [CARDS_FOLDER, cardId + CARD_RECORD_EXTENSION], MAX_CARD_RECORD_BYTES);
+  if (recordText === undefined) return { problem: "it has no card record", restsOnCards: false };
   const expectedHashes = userCardHashes?.[cardId];
   const candidateUserCard =
     userCardHashes !== undefined
       ? expectedHashes !== undefined && sha256Text(recordText) === expectedHashes.jsonSha256
       : context.userCardIds.has(cardId);
   const check = await readCardFileCheck(boardFolder, cardId, candidateUserCard);
-  if (check === undefined || !check.isComplete) return undefined;
+  if (check === undefined || !check.isComplete) return { problem: "its card file is not complete", restsOnCards: false };
   const verifiedUserCard =
     userCardHashes !== undefined
       ? candidateUserCard && expectedHashes !== undefined && check.htmlSha256 === expectedHashes.htmlSha256
       : candidateUserCard;
   const finalCheck =
     verifiedUserCard === candidateUserCard ? check : await readCardFileCheck(boardFolder, cardId, false);
-  if (finalCheck === undefined || !finalCheck.isComplete) return undefined;
+  if (finalCheck === undefined || !finalCheck.isComplete) return { problem: "its card file is not complete", restsOnCards: false };
   const record = parseJson(recordText);
-  if (!isJsonObject(record)) return undefined;
+  if (!isJsonObject(record)) return { problem: "its card record is not a JSON object", fileCheck: finalCheck, restsOnCards: false };
 
   const effectiveContext =
     verifiedUserCard === context.userCardIds.has(cardId)
@@ -3064,20 +3241,20 @@ async function readShownCard(
   const problem =
     width === undefined
       ? `it asks for width "${widthText}", not 1, 2, 3 or 4`
-      : await findCardProblem(effectiveContext, finalCheck.htmlCheck, record, cardId);
-  if (problem !== undefined && problem !== finalCheck.lastProblem) {
-    console.warn(`The card "${cardId}" in "${boardFolder}" is not shown: ${problem}.`);
+      : ((await findCardProblem(effectiveContext, finalCheck.htmlCheck, record, cardId)) ?? findSourceVersionProblem(context, cardId, hashCardVersion(recordText, finalCheck.htmlSha256), record));
+  if (problem !== undefined) {
+    return { problem, fileCheck: finalCheck, restsOnCards: record.kind === "insight" || record.kind === "direction" || record.kind === "question" };
   }
-  finalCheck.lastProblem = problem;
-  return problem === undefined
-    ? {
-        width: width!,
-        version: `${finalCheck.version!}.${sha256Text(recordText)}`,
-        htmlSha256: finalCheck.htmlSha256,
-        ...(finalCheck.htmlCheck.title === undefined ? {} : { title: finalCheck.htmlCheck.title }),
-        record,
-      }
-    : undefined;
+  return {
+    card: {
+      width: width!,
+      version: `${finalCheck.version!}.${sha256Text(recordText)}`,
+      htmlSha256: finalCheck.htmlSha256,
+      ...(finalCheck.htmlCheck.title === undefined ? {} : { title: finalCheck.htmlCheck.title }),
+      record,
+    },
+    fileCheck: finalCheck,
+  };
 }
 
 /** What the card record holds of an analysis suggestion card: "code" and no "link"; undefined for any other card record. */
@@ -3394,7 +3571,7 @@ const boardWorkQueues = new Map<string, Promise<void>>();
 async function queueBoardWork<T>(
   boardFolder: string,
   appDataFolder: string | undefined,
-  queueName: "interaction-state" | MemoryFileKind,
+  queueName: "interaction-state" | "source-digests" | MemoryFileKind,
   work: () => Promise<T>,
 ): Promise<T> {
   const folder =
@@ -3960,6 +4137,118 @@ async function writeSuggestionSources(
   await writeConfinedFile(boardFolder, [], SUGGESTION_SOURCES_FILE, content);
 }
 
+/** Source digests keyed in objects without a prototype, so that a source or card named like a property of every object is an entry like any other. */
+function makeEmptySourceDigests(): SourceDigests {
+  return { sources: emptyIdKeyedObject(), cards: emptyIdKeyedObject() };
+}
+
+function parseSourceDigests(text: string): SourceDigests | undefined {
+  const parsed = parseJson(text);
+  if (!isJsonObject(parsed) || !isJsonObject(parsed.sources) || !isJsonObject(parsed.cards)) return undefined;
+  const isDigest = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+  const result = makeEmptySourceDigests();
+  for (const [name, source] of Object.entries(parsed.sources)) {
+    if (!isJsonObject(source) || !isDigest(source.digest)) continue;
+    result.sources[name] = { digest: source.digest, ...(typeof source.stamp === "string" ? { stamp: source.stamp } : {}) };
+  }
+  for (const [cardId, card] of Object.entries(parsed.cards)) {
+    if (!isValidCardId(cardId) || !isJsonObject(card) || !isDigest(card.version) || !isJsonObject(card.sources)) continue;
+    const sources = Object.entries(card.sources);
+    if (!sources.every(([, digest]) => digest === null || isDigest(digest))) continue;
+    result.cards[cardId] = { version: card.version, sources: Object.assign(emptyIdKeyedObject<string | null>(), Object.fromEntries(sources)) };
+  }
+  return result;
+}
+
+async function readSourceDigests(boardFolder: string, appDataFolder?: string): Promise<SourceDigests> {
+  if (appDataFolder !== undefined) {
+    const stateDir = await ensureAppBoardStateInitialized(boardFolder, appDataFolder);
+    for (const fileName of [SOURCE_DIGESTS_FILE, `${SOURCE_DIGESTS_FILE}.bak`]) {
+      const text = await readConfinedTextFile(stateDir, [fileName], MAX_METADATA_BYTES);
+      const parsed = text === undefined ? undefined : parseSourceDigests(text);
+      if (parsed !== undefined) return parsed;
+    }
+    return makeEmptySourceDigests();
+  }
+  const text = await readConfinedTextFile(boardFolder, [SOURCE_DIGESTS_FILE], MAX_METADATA_BYTES);
+  return (text === undefined ? undefined : parseSourceDigests(text)) ?? makeEmptySourceDigests();
+}
+
+async function writeSourceDigests(boardFolder: string, digests: SourceDigests, appDataFolder?: string): Promise<void> {
+  const content = JSON.stringify(digests, null, 2) + "\n";
+  if (appDataFolder !== undefined) {
+    await writeAppStatePrivateOnly(boardFolder, SOURCE_DIGESTS_FILE, content, appDataFolder, true);
+    return;
+  }
+  await writeConfinedFile(boardFolder, [], SOURCE_DIGESTS_FILE, content);
+}
+
+/**
+ * Takes the digest of each file in the sources folder whose stamp changed since its digest was taken, keeps it, and
+ * returns the digest of every file there by its name in Unicode form NFC, with the sources of each card as kept.
+ */
+async function readSourceVersions(
+  boardFolder: string,
+  sourceFiles: readonly ConfinedDirectoryEntry[],
+  appDataFolder: string | undefined,
+): Promise<{ sourceDigests: Map<string, string>; cardSourceDigests: Record<string, CardSourceDigests> }> {
+  return queueBoardWork(boardFolder, appDataFolder, "source-digests", async () => {
+    const digests = await readSourceDigests(boardFolder, appDataFolder);
+    const sourceDigests = new Map<string, string>();
+    let isChanged = false;
+    for (const file of sourceFiles) {
+      const name = file.name.normalize("NFC");
+      const known = digests.sources[name];
+      if (known !== undefined && known.stamp !== undefined && known.stamp === file.stamp) {
+        sourceDigests.set(name, known.digest);
+        continue;
+      }
+      const taken = await digestConfinedFile(boardFolder, [SOURCES_FOLDER, file.name]);
+      if (taken === undefined) continue;
+      digests.sources[name] = { digest: taken.digest, stamp: taken.stamp };
+      sourceDigests.set(name, taken.digest);
+      isChanged = true;
+    }
+    if (isChanged) await writeSourceDigests(boardFolder, digests, appDataFolder);
+    return { sourceDigests, cardSourceDigests: digests.cards };
+  });
+}
+
+/** Keeps the sources of the cards read for the first time, or in a new version, and forgets the cards whose files are gone. */
+async function keepCardSourceDigests(boardFolder: string, context: BoardCardContext, appDataFolder: string | undefined): Promise<void> {
+  const cardIds = new Set(context.cardIds);
+  const isStale = Object.keys(context.cardSourceDigests).some((cardId) => !cardIds.has(cardId));
+  if (context.newCardSourceDigests.size === 0 && !isStale) return;
+  await queueBoardWork(boardFolder, appDataFolder, "source-digests", async () => {
+    const digests = await readSourceDigests(boardFolder, appDataFolder);
+    for (const [cardId, card] of context.newCardSourceDigests) {
+      // A card first read by another read at the same time keeps the sources that read saw first.
+      if (digests.cards[cardId]?.version !== card.version) digests.cards[cardId] = card;
+    }
+    for (const cardId of Object.keys(digests.cards)) {
+      if (!cardIds.has(cardId)) delete digests.cards[cardId];
+    }
+    await writeSourceDigests(boardFolder, digests, appDataFolder);
+  });
+}
+
+/**
+ * Says why a card is not shown with the sources as they are now: a source it names is not the version the card was
+ * made from. A card read for the first time, or in a new version, was made from the sources as they are now.
+ */
+function findSourceVersionProblem(context: BoardCardContext, cardId: string, version: string, record: Record<string, unknown>): string | undefined {
+  let card = context.newCardSourceDigests.get(cardId) ?? context.cardSourceDigests[cardId];
+  if (card?.version !== version) {
+    const names = listCardSources(readCardRecordFields(record)).map((name) => name.normalize("NFC"));
+    const unread = names.find((name) => context.sourceNames.has(name) && !context.sourceDigests.has(name));
+    if (unread !== undefined) return `the digest of its source "${unread}" could not be taken`;
+    card = { version, sources: Object.assign(emptyIdKeyedObject<string | null>(), Object.fromEntries(names.map((name) => [name, context.sourceDigests.get(name) ?? null]))) };
+    context.newCardSourceDigests.set(cardId, card);
+  }
+  const changed = Object.entries(card.sources).find(([name, digest]) => digest === null || context.sourceDigests.get(name) !== digest);
+  return changed === undefined ? undefined : `its source "${changed[0]}" is not the version the card was made from`;
+}
+
 function parseInteractionDerivedState(text: string): InteractionDerivedState | undefined {
   const parsed = parseJson(text);
   if (!isJsonObject(parsed)) return undefined;
@@ -4241,6 +4530,20 @@ export async function readConfinedFileResult(
     return { status: res.status };
   }
   throw new Error(res.message ?? `Confined read failed for "${segments.join("/")}".`);
+}
+
+/**
+ * Takes the digest (SHA-256 of the contents, in hex) of a confined regular file inside `rootFolder`, with the stamp
+ * of the file it read; undefined when the file is missing, not a regular file, outside confinement or changed while read.
+ */
+export async function digestConfinedFile(rootFolder: string, segments: readonly string[]): Promise<{ digest: string; stamp: string } | undefined> {
+  if (segments.length === 0 || !segments.every(isSafePathSegment)) return undefined;
+  const realRoot = await resolveRealDirectory(rootFolder);
+  if (realRoot === undefined) return undefined;
+  const res = await runConfinedFsOp({ op: "digest_file", root: realRoot, segments });
+  if (res.status === "ok" && typeof res.digest === "string" && typeof res.stamp === "string") return { digest: res.digest, stamp: res.stamp };
+  if (res.status === "missing" || res.status === "not_regular" || res.status === "changed" || res.status === "confinement") return undefined;
+  throw new Error(res.message ?? `Could not take the digest of "${segments.join("/")}".`);
 }
 
 /**
@@ -4714,7 +5017,7 @@ export async function listConfinedFiles(
   throw new Error(res.message ?? `Could not list confined files in "${folderSegments.join("/")}".`);
 }
 
-function isSafePathSegment(segment: string): boolean {
+export function isSafePathSegment(segment: string): boolean {
   return segment !== "" && segment !== "." && segment !== ".." && !/[/\\]/.test(segment) && !segment.includes("\0");
 }
 

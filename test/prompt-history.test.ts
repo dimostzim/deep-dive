@@ -9,34 +9,19 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { FakeAgentProgram, type FakeCard } from "../src/agent-programs/fake-agent-program.ts";
+import { FakeAgentProgram } from "../src/agent-programs/fake-agent-program.ts";
 import { FIXED_CARDS } from "../src/agent-programs/fake-cards.ts";
 import { INTERACTION_LOG_FILE, TARGETED_OUTCOMES_FILE } from "../src/server/board-store.ts";
-import { CARD_STYLE } from "../src/server/figure-style.ts";
 import { pinUvDownload } from "../src/server/python-environment.ts";
 import { startServer, type RunningServer } from "../src/server/server.ts";
 import type { BoardReport, CardRecordReport } from "../src/shared/api.ts";
+import { makeGrowthCard } from "./growth-card.ts";
+import { writeTinyPaper } from "./tiny-paper.ts";
 
 const execFileAsync = promisify(execFile);
 const DIST_RENDERER_FOLDER = fileURLToPath(new URL("../dist/renderer", import.meta.url));
 const SRC_RENDERER_FOLDER = fileURLToPath(new URL("../src/renderer", import.meta.url));
 const STAND_IN_UV_FOLDER = fileURLToPath(new URL("stand-in-uv", import.meta.url));
-
-function makeInsightCard(id: string, title: string): FakeCard {
-  return {
-    id,
-    html: `<!doctype html><html><head><meta name="card-width" content="2"><style>${CARD_STYLE}</style></head><body><div class="figure"><svg width="160" height="80"></svg></div><h1>${title}</h1><p>Summary for ${title}.</p></body></html>`,
-    record: {
-      kind: "insight",
-      agentProgram: "fake agent program",
-      model: "fake-model",
-      date: "2026-12-10",
-      restsOn: [id],
-      reasoning: "Observed from data.",
-      followUpQuestion: "What next?",
-    },
-  };
-}
 
 async function waitForBoard(
   server: RunningServer,
@@ -81,10 +66,10 @@ describe("Prompt provenance and history API", () => {
   });
 
   test("records prompts newest-first in board.promptHistory, returns authoritative askedPrompt on card records, and filters removed cards from outputCardIds", async () => {
-    const fakeAgent = new FakeAgentProgram([makeInsightCard("overview", "Growth Overview")]);
+    const fakeAgent = new FakeAgentProgram([makeGrowthCard("overview", "Growth Overview")]);
     fakeAgent.promptCards = [
-      makeInsightCard("answer-a", "Strain Lag Analysis"),
-      makeInsightCard("answer-b", "Control Baseline"),
+      makeGrowthCard("answer-a", "Strain Lag Analysis"),
+      makeGrowthCard("answer-b", "Control Baseline"),
     ];
 
     server = await startServer({
@@ -142,7 +127,7 @@ describe("Prompt provenance and history API", () => {
 
     // Ask second (card-specific) prompt producing one card.
     const secondQuestion = "Compare variance across replicates";
-    fakeAgent.promptCards = [makeInsightCard("answer-c", "Replicate Variance")];
+    fakeAgent.promptCards = [makeGrowthCard("answer-c", "Replicate Variance")];
     const secondPromptResp = await fetch(`${server.url}api/boards/${encodeURIComponent(created.id)}/prompts`, {
       method: "POST",
       headers: server.authHeaders,
@@ -228,8 +213,8 @@ describe("Prompt provenance and history API", () => {
   });
 
   test("caps board.promptHistory at 100 newest prompts while still resolving askedPrompt for older prompt-created cards", async () => {
-    const fakeAgent = new FakeAgentProgram([makeInsightCard("overview", "Growth Overview")]);
-    fakeAgent.promptCards = [makeInsightCard("early-answer", "Early Prompt Card")];
+    const fakeAgent = new FakeAgentProgram([makeGrowthCard("overview", "Growth Overview")]);
+    fakeAgent.promptCards = [makeGrowthCard("early-answer", "Early Prompt Card")];
 
     server = await startServer({
       boardsFolder,
@@ -342,8 +327,8 @@ describe("Prompt history and enlarged card provenance UI", () => {
     await writeFile(sourceCsv, "strain,od\nA,0.5\nB,0.9\n");
 
     const fakeAgent = new FakeAgentProgram([
-      makeInsightCard("overview", "Growth Overview"),
-      makeInsightCard("baseline", "Baseline Controls"),
+      makeGrowthCard("overview", "Growth Overview"),
+      makeGrowthCard("baseline", "Baseline Controls"),
     ]);
 
     server = await startServer({
@@ -618,6 +603,9 @@ describe("Question card answers UI", () => {
     await Promise.all([mkdir(boardsFolder, { recursive: true }), mkdir(dataFolder, { recursive: true })]);
     const sourceCsv = path.join(root, "growth.csv");
     await writeFile(sourceCsv, "strain,od\nA,0.5\nB,0.9\n");
+    // The extracted card that the question card rests on is made from paper.pdf.
+    const sourcePaper = path.join(root, "paper.pdf");
+    await writeTinyPaper(sourcePaper);
     server = await startServer({
       boardsFolder,
       settingsFile: path.join(dataFolder, "settings.json"),
@@ -632,7 +620,7 @@ describe("Question card answers UI", () => {
     const createResp = await fetch(`${server.url}api/boards`, {
       method: "POST",
       headers: server.authHeaders,
-      body: JSON.stringify({ name: "Question UI Board", sourcePaths: [sourceCsv], interestLine: "" }),
+      body: JSON.stringify({ name: "Question UI Board", sourcePaths: [sourceCsv, sourcePaper], interestLine: "" }),
     });
     assert.equal(createResp.status, 201);
     const created = (await createResp.json()) as BoardReport;

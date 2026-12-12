@@ -8,31 +8,15 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { FakeAgentProgram, type FakeCard } from "../src/agent-programs/fake-agent-program.ts";
-import { CARD_STYLE } from "../src/server/figure-style.ts";
+import { FakeAgentProgram } from "../src/agent-programs/fake-agent-program.ts";
 import { pinUvDownload } from "../src/server/python-environment.ts";
 import { startServer, type RunningServer } from "../src/server/server.ts";
 import type { BoardReport } from "../src/shared/api.ts";
+import { makeGrowthCard } from "./growth-card.ts";
 
 const execFileAsync = promisify(execFile);
 const DIST_RENDERER_FOLDER = fileURLToPath(new URL("../dist/renderer", import.meta.url));
 const STAND_IN_UV_FOLDER = fileURLToPath(new URL("stand-in-uv", import.meta.url));
-
-function makeInsightCard(id: string, title: string): FakeCard {
-  return {
-    id,
-    html: `<!doctype html><html><head><meta name="card-width" content="2"><style>${CARD_STYLE}</style></head><body><div class="figure"><svg width="160" height="80"></svg></div><h1>${title}</h1><p>Summary for ${title}.</p></body></html>`,
-    record: {
-      kind: "insight",
-      agentProgram: "fake agent program",
-      model: "fake-model",
-      date: "2026-12-10",
-      restsOn: [id],
-      reasoning: "Observed from data.",
-      followUpQuestion: "What next?",
-    },
-  };
-}
 
 describe("Actions menu UI", () => {
   let root: string;
@@ -82,7 +66,7 @@ describe("Actions menu UI", () => {
       boardsFolder,
       settingsFile: path.join(dataFolder, "settings.json"),
       rendererFolder: DIST_RENDERER_FOLDER,
-      agentPrograms: [new FakeAgentProgram([makeInsightCard("overview", "Growth Overview")])],
+      agentPrograms: [new FakeAgentProgram([makeGrowthCard("overview", "Growth Overview")])],
       cardCheckIntervalMs: 20,
       openSourcePage: async () => {},
       openExternalLink: async () => {},

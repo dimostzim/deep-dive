@@ -14,7 +14,7 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 const CONFINED_FS_WORKER_SCRIPT = `
-import base64, errno, fcntl, json, os, stat, sys
+import base64, errno, fcntl, hashlib, json, os, stat, sys
 
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 CHUNK_SIZE = 64 * 1024
@@ -106,6 +106,46 @@ def handle_read_file(req):
             chunks.append(buf)
         assert_inside_root(parent_fd, real_root, allow_root=(len(segments) == 1))
         return {"status": "ok", "dataBase64": base64.b64encode(b"".join(chunks)).decode("ascii")}
+    except ConfinementError as exc:
+        return {"status": "confinement", "message": str(exc)}
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return {"status": "missing"}
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR, errno.ENXIO, errno.EAGAIN, errno.EACCES, errno.EPERM):
+            return {"status": "not_regular", "errno": exc.errno, "message": exc.strerror or str(exc)}
+        return {"status": "error", "errno": exc.errno, "message": exc.strerror or str(exc)}
+    finally:
+        if leaf_fd >= 0:
+            os.close(leaf_fd)
+        if parent_fd >= 0:
+            os.close(parent_fd)
+
+def file_stamp(st):
+    return f"{st.st_size} {st.st_mtime_ns} {st.st_ctime_ns} {st.st_ino}"
+
+def handle_digest_file(req):
+    real_root = req["root"]
+    segments = req["segments"]
+    parent_fd = -1
+    leaf_fd = -1
+    try:
+        parent_fd = walk_dir(real_root, segments[:-1], create=False)
+        assert_inside_root(parent_fd, real_root, allow_root=(len(segments) == 1))
+        leaf_fd = os.open(segments[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+        before = os.fstat(leaf_fd)
+        if not stat.S_ISREG(before.st_mode):
+            return {"status": "not_regular"}
+        digest = hashlib.sha256()
+        while True:
+            buf = os.read(leaf_fd, CHUNK_SIZE)
+            if not buf:
+                break
+            digest.update(buf)
+        after = os.fstat(leaf_fd)
+        if file_stamp(after) != file_stamp(before):
+            return {"status": "changed"}
+        assert_inside_root(parent_fd, real_root, allow_root=(len(segments) == 1))
+        return {"status": "ok", "digest": digest.hexdigest(), "stamp": file_stamp(before)}
     except ConfinementError as exc:
         return {"status": "confinement", "message": str(exc)}
     except OSError as exc:
@@ -550,6 +590,7 @@ def handle_remove_entry(req):
 
 HANDLERS = {
     "read_file": handle_read_file,
+    "digest_file": handle_digest_file,
     "ensure_dir": handle_ensure_dir,
     "write_file": handle_write_file,
     "append_file": handle_append_file,
@@ -589,6 +630,8 @@ interface WorkerResponse {
   size?: number;
   nlink?: number;
   stamp?: string | null;
+  /** The SHA-256 of the contents of the file that digest_file read, in hex. */
+  digest?: string;
   /** Device and inode numbers, in decimal, of what stat_confined found. */
   dev?: string;
   ino?: string;
@@ -620,8 +663,8 @@ export const PYTHON_INSTALL_FAILED_MESSAGE =
 export const NO_PYTHON_MESSAGE = "Deep Dive found no Python, which it needs to open boards.";
 const PYTHON_CHECK_SCRIPT = "import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)";
 const PYTHON_CHECK_TIMEOUT_MS = 10_000;
-/** The operations that copy whole files or remove whole folders, which may take minutes, so they run in a worker of their own. */
-const LONG_OPERATIONS = new Set(["copy_to_confined", "copy_from_confined", "remove_entry"]);
+/** The operations that read or copy whole files or remove whole folders, which may take minutes, so they run in a worker of their own. */
+const LONG_OPERATIONS = new Set(["copy_to_confined", "copy_from_confined", "remove_entry", "digest_file"]);
 
 /** Where the filesystem worker's Python comes from. */
 export interface WorkerPythonSource {

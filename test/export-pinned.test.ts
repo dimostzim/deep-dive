@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { HtmlRenderer as CommonMarkHtmlRenderer, Parser as CommonMarkParser } from "commonmark";
-import { chmod, link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
+import { chmod, cp, link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
@@ -94,6 +94,10 @@ Path("work/computed-b-out.json").write_text(json.dumps({"rows": len(rows)}), enc
 const UNPINNED_SCRIPT = `from pathlib import Path
 print(Path("sources/unpinned-only.csv").read_text(encoding="utf-8"))
 `;
+
+// The spec run script that the card record of "computed-a" lists is not in the board folder.
+const COMPUTED_A_INCOMPLETE =
+  'The export cannot run the spec run scripts of card "computed-a": the script "work/analyses/j-abc123-growth/runs/tr-abc123def456/scripts/fit.py" is not in the board folder.';
 
 function makeTestCards(): FakeCard[] {
   const base = { agentProgram: FAKE_AGENT_PROGRAM_NAME, model: FAKE_MODEL.name, date: "2026-12-10" };
@@ -438,12 +442,13 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
       "#### Figure 4. Figure 1a: optical density crop",
       "#### Figure 5. Bench Replicate Note",
       "## Not included in this report",
-      "- Unpinned extra analysis holds.",
+      "Findings of the board that this report leaves out, and why:",
+      "- Unpinned extra analysis holds. *(names no pinned card)*",
       "## Methods and Reproducibility",
       "| 1 | `computed-a` | computed | Computed from growth.csv | fake agent program \\(fake-model\\) | 2026-12-10 | `sources/growth.csv` | `scripts/computed-a.py` | `figures/computed-a.svg` |",
       "| 4 | `extracted-fig` |",
       "### Card Details",
-      "- `computed-a`: **Saved scripts in the board folder:** `work/analyses/j-abc123-growth/runs/tr-abc123def456/scripts/fit.py`",
+      '- `computed-a`: **Incomplete:** the export cannot run the spec run scripts that made this card: the script "work/analyses/j-abc123-growth/runs/tr-abc123def456/scripts/fit.py" is not in the board folder.',
       "- `insight-link`: **Rests on:** `extracted-fig`, `computed-a`; **Reasoning:** The computed slope matches the slope seen in Figure 1a.",
     ]);
     // A figure shows its picture, its text and, for an extracted card, its source; how it was made goes to the methods.
@@ -476,6 +481,122 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     assert.equal(outB.rows, 3);
     const regeneratedCard = await readFile(path.join(exported.exportFolder, "cards", "computed-a.html"), "utf8");
     assert.match(regeneratedCard, /deep-dive-nature-v2/);
+  });
+
+  test("exports the spec run scripts that made a card in the order they ran, so that run_all.py makes its results in an empty folder, and marks a card whose scripts read a file that no script it lists made", async () => {
+    const boardFolder = path.join(boardsFolder, boardId);
+    const runFolder = "work/analyses/j-abc123-two-step/runs/tr-0123456789ab";
+    const rates = `${runFolder}/scripts/rates.py`;
+    const summary = `${runFolder}/scripts/summary.py`;
+    await mkdir(path.join(boardFolder, runFolder, "scripts"), { recursive: true });
+    await mkdir(path.join(boardFolder, runFolder, "outputs"), { recursive: true });
+    await writeFile(
+      path.join(boardFolder, rates),
+      `import csv\nrows = list(csv.DictReader(open("sources/growth.csv")))\nwith open("${runFolder}/outputs/rates.csv", "w") as out:\n    out.write("strain,rate\\n")\n    for row in rows:\n        out.write(f"{row['strain']},{float(row['od600']) * 2}\\n")\n`,
+    );
+    await writeFile(
+      path.join(boardFolder, summary),
+      `lines = open("${runFolder}/outputs/rates.csv").read().splitlines()[1:]\nopen("${runFolder}/outputs/summary.txt", "w").write(f"{len(lines)} strains\\n")\n`,
+    );
+    await writeFile(
+      path.join(boardFolder, runFolder, "manifest.json"),
+      JSON.stringify({
+        specId: "j-abc123-two-step",
+        title: "Two steps",
+        runId: "tr-0123456789ab",
+        startedAt: "2026-12-12T10:00:00.000Z",
+        endedAt: "2026-12-12T10:05:00.000Z",
+        outcome: "done",
+        agentProgram: FAKE_AGENT_PROGRAM_NAME,
+        model: FAKE_MODEL.name,
+        summary: "Rates and their summary.",
+        scripts: [rates, summary],
+        outputs: [
+          { file: `${runFolder}/outputs/rates.csv`, description: "Rates.", scripts: [rates] },
+          { file: `${runFolder}/outputs/summary.txt`, description: "Summary.", scripts: [summary] },
+        ],
+        cardIds: ["two-step", "summary-only"],
+      }),
+    );
+    const record = {
+      agentProgram: FAKE_AGENT_PROGRAM_NAME,
+      model: FAKE_MODEL.name,
+      date: "2026-12-12",
+      kind: "computed",
+      code: "print('made by the spec run scripts')",
+      inputFiles: ["growth.csv"],
+      packageVersions: { python: "3.12.7" },
+      followUpQuestion: "Do the rates hold?",
+    };
+    for (const [cardId, scripts] of [["two-step", [rates, summary]], ["summary-only", [summary]]] as const) {
+      await writeFile(path.join(boardFolder, CARDS_FOLDER, `${cardId}.html`), cardHtml(1, `Card ${cardId}`, makeComputedSvg(cardId), "From two steps."));
+      await writeFile(path.join(boardFolder, CARDS_FOLDER, `${cardId}.json`), JSON.stringify({ ...record, scripts }));
+    }
+    const exportCards = async (title: string): Promise<ExportPinnedResponse> => {
+      const res = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ destinationFolder: exportDest, title, initGit: true }),
+      });
+      assert.equal(res.status, 201);
+      return (await res.json()) as ExportPinnedResponse;
+    };
+
+    await pinCard(server, boardId, "two-step");
+    const complete = await exportCards("Two Steps");
+    const emptyFolder = await mkdtemp(path.join(tmpdir(), "deep-dive-export-run-"));
+    try {
+      await cp(complete.exportFolder, emptyFolder, { recursive: true });
+      const runResult = await execFileAsync("python3", ["scripts/run_all.py"], { cwd: emptyFolder, timeout: 20_000 });
+      assert.match(runResult.stdout, new RegExp(`==> Running ${rates}\\n==> Running ${summary}\\n`));
+      assert.equal(await readFile(path.join(emptyFolder, runFolder, "outputs", "summary.txt"), "utf8"), "2 strains\n");
+      assert.equal((await execFileAsync("git", ["status", "--porcelain"], { cwd: emptyFolder })).stdout, "");
+      assert.deepEqual((await execFileAsync("git", ["ls-files", "work"], { cwd: emptyFolder })).stdout.trim().split("\n"), [rates, summary]);
+    } finally {
+      await rm(emptyFolder, { recursive: true, force: true });
+    }
+    type ManifestCard = { id: string; scripts?: string[]; script?: string; incomplete?: string };
+    const scriptFields = ({ id, scripts, script, incomplete }: ManifestCard): ManifestCard => ({ id, scripts, script, incomplete });
+    const completeManifest = JSON.parse(await readFile(complete.manifestPath, "utf8")) as { cards: ManifestCard[] };
+    assert.deepEqual(completeManifest.cards.map(scriptFields), [{ id: "two-step", scripts: [rates, summary], script: undefined, incomplete: undefined }]);
+    assert.ok((await readFile(complete.reportPath, "utf8")).includes(`**Scripts, in the order they run:** \`${rates}\`, \`${summary}\``));
+
+    await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/cards/two-step/actions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "unpin" }),
+    });
+    await pinCard(server, boardId, "summary-only");
+    const incomplete = await exportCards("Summary Only");
+    const reason = `"${summary}" reads "${runFolder}/outputs/rates.csv", which "${rates}" made, and the card record does not list that script`;
+    const incompleteManifest = JSON.parse(await readFile(incomplete.manifestPath, "utf8")) as { cards: ManifestCard[] };
+    assert.deepEqual(incompleteManifest.cards.map(scriptFields), [{ id: "summary-only", scripts: undefined, script: "scripts/summary-only.py", incomplete: reason }]);
+    assert.ok(incomplete.warnings.includes(`The export cannot run the spec run scripts of card "summary-only": ${reason}.`));
+    assert.ok((await readFile(incomplete.reportPath, "utf8")).includes("**Incomplete:** the export cannot run the spec run scripts that made this card:"));
+
+    // A manifest shortened to stay under its size limit leaves the outputs to the run's outputs file.
+    const manifestPath = path.join(boardFolder, runFolder, "manifest.json");
+    const fullManifest = JSON.parse(await readFile(manifestPath, "utf8")) as Record<string, unknown>;
+    await writeFile(manifestPath, JSON.stringify({ ...fullManifest, outputs: [], filesLeftOut: 2 }));
+    await writeFile(
+      path.join(boardFolder, runFolder, "outputs.json"),
+      JSON.stringify({
+        outcome: "done",
+        summary: "Rates and their summary.",
+        outputs: [
+          { file: "outputs/rates.csv", description: "Rates.", scripts: ["scripts/rates.py"] },
+          { file: "outputs/summary.txt", description: "Summary.", scripts: ["scripts/summary.py"] },
+        ],
+      }),
+    );
+    const fromOutputsFile = JSON.parse(await readFile((await exportCards("Shortened Manifest")).manifestPath, "utf8")) as { cards: ManifestCard[] };
+    assert.equal(fromOutputsFile.cards[0]?.incomplete, reason);
+    await rm(path.join(boardFolder, runFolder, "outputs.json"));
+    const unknownMakers = JSON.parse(await readFile((await exportCards("No Outputs File")).manifestPath, "utf8")) as { cards: ManifestCard[] };
+    assert.equal(
+      unknownMakers.cards[0]?.incomplete,
+      `neither the manifest nor the outputs file of the run "${runFolder}" lists all its files with the scripts that made them`,
+    );
   });
 
   test("omits figure_style.py when no computed cards are pinned and still runs scripts/run_all.py cleanly", async () => {
@@ -529,6 +650,7 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
         "- Replicates do not differ. (cards: extracted-fig)",
         "## Dead ends",
         "- Fitting a logistic model failed.",
+        "- Fitting a Gompertz model failed. (cards: computed-a)",
         "",
       ].join("\n"),
     );
@@ -547,7 +669,7 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     assert.equal(res.status, 201);
     const exported = (await res.json()) as ExportPinnedResponse;
     assert.equal(exported.reportSynthesized, true);
-    assert.deepEqual(exported.warnings, []);
+    assert.deepEqual(exported.warnings, [COMPUTED_A_INCOMPLETE]);
     const report = await readFile(exported.reportPath, "utf8");
     assertInOrder(report, [
       "## Question\n\nWhich strain doubles fastest?",
@@ -565,7 +687,8 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
       "#### Growth rates hold across datasets\n\nBoth datasets give the slope of Figure 1a.",
       "**Open questions**\n\n- Does strain C follow?",
       "## Not included in this report",
-      "- Strain B matches the paper.\n- Strain A lags longest. *(disputed)*\n- Fitting a logistic model failed.",
+      // A dead end is left out as a dead end, even when it names a pinned card.
+      "- Strain B matches the paper. *(names no pinned card)*\n- Strain A lags longest. *(disputed)*\n- Fitting a logistic model failed. *(dead end)*\n- Fitting a Gompertz model failed. *(dead end)*",
       "## Methods and Reproducibility",
       "| 1 | `computed-a` |",
       "| 2 | `insight-link` |",
@@ -590,7 +713,7 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
       "### Strain A grows fastest.\n\n*Also rests on 1 card not in this export.*\n\n#### Figure 1. Computed growth rate A",
       "## Discussion and next steps\n\n**Open questions**\n\n- Does strain C follow?",
       "## Not included in this report",
-      "- Replicates do not differ.",
+      "- Replicates do not differ. *(names no pinned card)*",
     ]);
     assert.ok(!reportWithoutDirection.includes("Other pinned cards") && !reportWithoutDirection.includes("## Negative results"));
   });
@@ -659,7 +782,7 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
       synthesizeNarrative: async () => ({ ok: true, markdown: narrative }),
     });
     assert.equal(exported.reportSynthesized, true);
-    assert.deepEqual(exported.warnings, ['Left out synthesized text under headings that are not parts of the report: "Extra".']);
+    assert.deepEqual(exported.warnings, ['Left out synthesized text under headings that are not parts of the report: "Extra".', COMPUTED_A_INCOMPLETE]);
     const report = await readFile(exported.reportPath, "utf8");
     assertInOrder(report, [
       "## Question\n\n\\# &lt;script&gt;alert\\(3\\)&lt;/script&gt; goal?",
@@ -860,6 +983,118 @@ while True:
       configureFilesystemWorker({ systemPython: SYSTEM_PYTHON });
     }
     assert.ok((await readFile(swapLog, "utf8")).includes("swap"), "the proxy never swapped sources/, so the test checked nothing");
+  });
+
+  test("a source changed during the export, before it was copied, stops the export with the name of the file", async () => {
+    await pinCard(server, boardId, "computed-a");
+    const boardFolder = path.join(boardsFolder, boardId);
+    const boardReport = (await (await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}`)).json()) as BoardReport;
+    await writeFile(path.join(boardFolder, "sources", "growth.csv"), "strain,od600\nA,0.11\nB,0.95\n");
+    await assert.rejects(
+      exportPinnedCards({
+        boardId,
+        boardFolder,
+        boardReport,
+        appDataFolder: dataFolder,
+        request: { destinationFolder: exportDest, title: "Changed During Export", initGit: false },
+      }),
+      (error: unknown) => error instanceof InvalidExportRequest && error.message === '"sources/growth.csv" changed during the export, so nothing was exported.',
+    );
+    assert.deepEqual(await readdir(exportDest), []);
+  });
+
+  test("a card file and a source changed while the report text is written leave the export with the versions the card check accepted", async () => {
+    await pinCard(server, boardId, "computed-a");
+    const boardFolder = path.join(boardsFolder, boardId);
+    const boardReport = (await (await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}`)).json()) as BoardReport;
+    const exported = await exportPinnedCards({
+      boardId,
+      boardFolder,
+      boardReport,
+      appDataFolder: dataFolder,
+      request: { destinationFolder: exportDest, title: "Changed After Freeze", initGit: false, synthesizeReport: true },
+      synthesizeNarrative: async () => {
+        await writeFile(path.join(boardFolder, "sources", "growth.csv"), "strain,od600\nA,0.11\nB,0.95\n");
+        await writeFile(path.join(boardFolder, "cards", "computed-a.html"), cardHtml(1, "Rewritten growth rate", makeComputedSvg("Rewritten"), "Rewritten."));
+        return { ok: true, markdown: "The pinned card holds." };
+      },
+    });
+    assert.equal(await readFile(path.join(exported.exportFolder, "sources", "growth.csv"), "utf8"), "strain,od600\nA,0.82\nB,0.61\n");
+    const report = await readFile(exported.reportPath, "utf8");
+    assert.ok(report.includes("Computed growth rate A"));
+    assert.ok(!report.includes("Rewritten growth rate"));
+  });
+
+  test("a card whose source was replaced before the export began is not exported, nor is the new version of its source, and the report and the warnings say why", async () => {
+    await pinCard(server, boardId, "computed-b");
+    await pinCard(server, boardId, "computed-a");
+    await pinCard(server, boardId, "insight-link");
+    await writeFile(path.join(boardsFolder, boardId, "sources", "growth.csv"), "strain,od600\nA,0.11\nB,0.95\n");
+    const exportRes = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ destinationFolder: exportDest, title: "Replaced Before Export", initGit: false }),
+    });
+    assert.equal(exportRes.status, 201);
+    const exported = (await exportRes.json()) as ExportPinnedResponse;
+    const manifest = JSON.parse(await readFile(exported.manifestPath, "utf8")) as { cards: { id: string }[]; sources: string[] };
+    assert.deepEqual(manifest.cards.map((card) => card.id), ["computed-b"]);
+    assert.deepEqual(manifest.sources, ["sources/extra.csv"]);
+    assert.deepEqual(await readdir(path.join(exported.exportFolder, "sources")), ["extra.csv"]);
+    const leftOut = [
+      ["Growth rates align across datasets", "its card record rests on cards that are not on the board: computed-a"],
+      ["Computed growth rate A", 'its source "growth.csv" is not the version the card was made from'],
+    ];
+    assert.deepEqual(
+      exported.warnings.slice(0, 2),
+      leftOut.map(([title, reason]) => `Pinned card "${title}" is not in the export: ${reason}.`),
+    );
+    assertInOrder(await readFile(exported.reportPath, "utf8"), [
+      "## Not included in this report",
+      "Pinned cards that this report leaves out, because they are not shown on the board:",
+      ...leftOut.map(([title, reason]) => `- ${title} *(${reason})*`),
+      "## Methods and Reproducibility",
+    ]);
+  });
+
+  test("a pinned card hidden after the board was read is left out of the export with why", async () => {
+    await pinCard(server, boardId, "computed-b");
+    await pinCard(server, boardId, "insight-link");
+    const boardFolder = path.join(boardsFolder, boardId);
+    const boardReport = (await (await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}`)).json()) as BoardReport;
+    const thumbsDown = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/cards/extracted-fig/thumbs-down`, { method: "POST" });
+    assert.equal(thumbsDown.status, 200);
+    const exported = await exportPinnedCards({
+      boardId,
+      boardFolder,
+      boardReport,
+      appDataFolder: dataFolder,
+      request: { destinationFolder: exportDest, title: "Hidden During Export", initGit: false },
+    });
+    const manifest = JSON.parse(await readFile(exported.manifestPath, "utf8")) as { cards: { id: string }[] };
+    assert.deepEqual(manifest.cards.map((card) => card.id), ["computed-b"]);
+    assert.equal(
+      exported.warnings[0],
+      'Pinned card "Growth rates align across datasets" is not in the export: its card record rests on cards that are not on the board: extracted-fig.',
+    );
+  });
+
+  test("an export with no pinned card shown fails and says why each pinned card is not shown", async () => {
+    await pinCard(server, boardId, "computed-a");
+    await writeFile(path.join(boardsFolder, boardId, "sources", "growth.csv"), "strain,od600\nA,0.11\nB,0.95\n");
+    for (const isAsync of [false, true]) {
+      const exportRes = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ destinationFolder: exportDest, title: "Nothing Shown", initGit: false, async: isAsync }),
+      });
+      assert.equal(exportRes.status, 400);
+      assert.equal(
+        ((await exportRes.json()) as { error: string }).error,
+        'No pinned card is shown, so nothing was exported. Pinned card "Computed growth rate A" is not shown: its source "growth.csv" is not the version the card was made from.',
+      );
+    }
+    assert.deepEqual(await readdir(exportDest), []);
   });
 
   test("initializes a clean git repository with local author fallback, disables global hooks, keeps working tree clean after run_all.py, and falls back gracefully when git is missing", async () => {
@@ -1350,6 +1585,66 @@ assert not page_errors, f"Page errors: {page_errors}"
     }
   });
 
+  test("the top bar lists a pinned card that is not shown with Remake and Unpin buttons, and Unpin takes it off the list", async (t) => {
+    const hasDistRenderer = await stat(path.join(DIST_RENDERER_FOLDER, "index.html"))
+      .then((s) => s.isFile())
+      .catch(() => false);
+    if (!hasDistRenderer) {
+      t.skip("dist/renderer is not built yet; run npm run build first");
+      return;
+    }
+    const hasPlaywright = await execFileAsync("python3", ["-c", "import playwright.sync_api"], { timeout: 10_000 })
+      .then(() => true)
+      .catch(() => false);
+    if (!hasPlaywright) {
+      t.skip("Python Playwright is not installed on this host");
+      return;
+    }
+    await pinCard(server, boardId, "computed-a");
+    await writeFile(path.join(boardsFolder, boardId, "sources", "growth.csv"), "strain,od600\nA,0.11\nB,0.95\n");
+    const uiServer = await startServer({
+      boardsFolder,
+      settingsFile: path.join(dataFolder, "ui-settings.json"),
+      rendererFolder: DIST_RENDERER_FOLDER,
+      agentPrograms: [fakeAgent],
+      cardCheckIntervalMs: 25,
+      openSourcePage: async () => {},
+      openExternalLink: async () => {},
+      openSignInLink: async () => {},
+      uvSetup: { uvFolders: [STAND_IN_UV_FOLDER], dataFolder, uvDownload: pinUvDownload() },
+    });
+    const pythonUiCheck = `
+import sys
+from playwright.sync_api import sync_playwright
+
+launch_url = sys.argv[1]
+page_errors = []
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True)
+    page = browser.new_page(viewport={"width": 1360, "height": 860})
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+    page.goto(launch_url, wait_until="networkidle")
+    page.get_by_role("button", name="Bacterial Growth Study", exact=True).click()
+    notice = page.locator(".top-bar .run-message", has_text="Pinned card")
+    notice.click()
+    panel = page.locator(".run-message-panel")
+    line = 'Pinned card "Computed growth rate A" is not shown: its source "growth.csv" is not the version the card was made from.'
+    assert line in panel.inner_text(), panel.inner_text()
+    assert panel.get_by_role("button", name="Remake").is_visible()
+    panel.get_by_role("button", name="Unpin").click()
+    notice.wait_for(state="detached")
+    browser.close()
+assert not page_errors, f"Page errors: {page_errors}"
+`;
+    try {
+      await execFileAsync("python3", ["-c", pythonUiCheck, uiServer.launchUrl], { timeout: 25_000 });
+    } finally {
+      await uiServer.close();
+    }
+    const board = (await (await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}`)).json()) as BoardReport;
+    assert.equal(board.hiddenPinnedCards, undefined);
+  });
+
   test("extracts JPEG, WebP, and SVG data URI images and rejects path traversal in card inputFiles", async () => {
     const tinyJpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9]);
     const tinyWebpBytes = Buffer.from("524946461a00000057454250565038200e0000003001009d012a010001000200", "hex");
@@ -1441,11 +1736,11 @@ assert not page_errors, f"Page errors: {page_errors}"
       followUpQuestion: "Check <img src=x onerror=alert(1)>?",
     };
 
-    // 1. Unsafe inline SVG (with <script>) and unsafe data-URI SVG (with onload=) must be omitted, never written to figures/.
+    // 1. Unsafe inline SVG (with <foreignObject>, which the card check lets through) and unsafe data-URI SVG (with onload=) must be omitted, never written to figures/.
     const unsafeInlineSvgHtml = cardHtml(
       1,
       "Title &lt;img src=x onerror=alert(1)&gt; &amp; [click](javascript:alert(1))",
-      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50"><script>alert(1)</script><rect width="100" height="50" fill="#0072b2"/></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50"><foreignObject width="100" height="50"><p xmlns="http://www.w3.org/1999/xhtml">x</p></foreignObject><rect width="100" height="50" fill="#0072b2"/></svg>',
       'Summary with &lt;iframe src="https://evil.example"&gt;&lt;/iframe&gt; and ![tracker](https://evil.example/p.png).',
     );
     await writeFile(path.join(cardsDir, "unsafe-inline-svg.html"), unsafeInlineSvgHtml);
@@ -1496,8 +1791,15 @@ assert not page_errors, f"Page errors: {page_errors}"
     await writeFile(path.join(cardsDir, "bad-link-angle.html"), safeLinkHtml);
     await writeFile(
       path.join(cardsDir, "bad-link-angle.json"),
-      JSON.stringify({ ...baseRecord, kind: "suggestion", reason: "Angle link.", link: "https://example.org/a><img src=x onerror=alert(1)>" }),
+      JSON.stringify({ ...baseRecord, kind: "suggestion", reason: "Angle link.", link: "https://example.org/a><img/src=x/onerror=alert(1)>" }),
     );
+
+    // A card that the card check does not show, such as one with a <script> inside its <svg> or a javascript: link, is never exported.
+    await writeFile(
+      path.join(cardsDir, "script-svg.html"),
+      cardHtml(1, "Script SVG", '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50"><script>alert(1)</script><rect width="100" height="50"/></svg>', "Script."),
+    );
+    await writeFile(path.join(cardsDir, "script-svg.json"), JSON.stringify({ ...baseRecord, kind: "insight", restsOn: ["extracted-fig"], reasoning: "Script." }));
 
     // 3. Reserved script names: computed cards named `run_all` and `figure_style` must NOT collide with scripts/run_all.py or scripts/figure_style.py.
     await writeFile(path.join(cardsDir, "run_all.html"), cardHtml(1, "Run All Card", makeComputedSvg("RunAll"), "Reserved name test."));
@@ -1543,11 +1845,24 @@ assert not page_errors, f"Page errors: {page_errors}"
     );
 
     const boardBefore = (await (await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}`)).json()) as BoardReport;
+    for (const hiddenId of ["script-svg", "bad-link-js"]) {
+      await assert.rejects(
+        exportPinnedCards({
+          boardId,
+          boardFolder,
+          boardReport: { ...boardBefore, cards: [{ id: hiddenId, width: 1, version: "v1", pinned: true, thumbsUp: false, isNew: false }] },
+          appDataFolder: dataFolder,
+          request: { destinationFolder: exportDest, title: "Hidden card", initGit: false },
+        }),
+        (error: unknown) =>
+          error instanceof InvalidExportRequest && /^No pinned card is shown, so nothing was exported\. Pinned card "[^"]+" is not shown: .+\.$/.test(error.message),
+      );
+    }
+    assert.deepEqual(await readdir(exportDest), []);
     const pinnedIds = [
       "unsafe-inline-svg",
       "unsafe-data-svg",
       "safe-link",
-      "bad-link-js",
       "bad-link-angle",
       "run_all",
       "figure_style",
@@ -1605,7 +1920,6 @@ assert not page_errors, f"Page errors: {page_errors}"
     assert.ok(report.includes("\\!\\[tracker\\]\\(https://evil.example/p.png\\)"));
     assert.ok(report.includes("Figure omitted during export for safety:"));
     assert.ok(report.includes("- **Link:** <https://example.org/paper?id=1>"));
-    assert.ok(report.includes("- **Link:** (omitted unsafe link)"));
     assert.doesNotMatch(report, /<javascript:/i);
 
     const manifest = JSON.parse(await readFile(exported.manifestPath, "utf8")) as {
@@ -1725,8 +2039,8 @@ assert not page_errors, f"Page errors: {page_errors}"
       followUpQuestion: "Any \\`backticks\\` or \\[x\\](javascript:alert(1))?",
     };
 
-    // 1. Card with malicious packageVersions.python, backtick-breaking skipped package, backslash/bracket/bang injection,
-    //    and an ISO-2022-JP SVG payload.
+    // 1. Card with malicious packageVersions.python, backtick-breaking skipped package and backslash/bracket/bang injection,
+    //    and an extracted card with an ISO-2022-JP SVG payload.
     const iso2022Svg =
       '<?xml version="1.0" encoding="ISO-2022-JP"?><svg xmlns="http://www.w3.org/2000/svg">\x1b$B<!--\x1b(B<script>alert(1)</script>--></svg>';
     const weirdSourceName = "data`[evil](javascript:alert(1))`.csv";
@@ -1736,9 +2050,17 @@ assert not page_errors, f"Page errors: {page_errors}"
       cardHtml(
         1,
         "Backslash \\[x\\](javascript:alert(1)) and ![img](https://evil.example/p.png)",
-        `<img src="data:image/svg+xml;base64,${Buffer.from(iso2022Svg, "utf8").toString("base64")}" alt="iso">`,
+        makeComputedSvg("Injection"),
         "Body \\[link\\](javascript:alert(1)) and ![pic](https://evil.example/a.png).",
       ),
+    );
+    await writeFile(
+      path.join(cardsDir, "iso-svg.html"),
+      cardHtml(1, "ISO-2022-JP figure", `<img src="data:image/svg+xml;base64,${Buffer.from(iso2022Svg, "utf8").toString("base64")}" alt="iso">`, "Cropped."),
+    );
+    await writeFile(
+      path.join(cardsDir, "iso-svg.json"),
+      JSON.stringify({ ...baseRecord, kind: "extracted", source: "paper.pdf", page: 1, figure: "Figure 1a" }),
     );
     await writeFile(
       path.join(cardsDir, "md-inject.json"),
@@ -1760,7 +2082,7 @@ assert not page_errors, f"Page errors: {page_errors}"
     const longCardId = `long-card-${"a".repeat(240)}`;
     assert.equal(longCardId.length, 250);
     const twoSvgs = `${makeComputedSvg("Long 1")}${makeComputedSvg("Long 2")}`;
-    await writeFile(path.join(cardsDir, `${longCardId}.html`), cardHtml(2, "Long ID Card", twoSvgs, "Long card ID test."));
+    await writeFile(path.join(cardsDir, `${longCardId}.html`), cardHtml(1, "Long ID Card", twoSvgs, "Long card ID test."));
     await writeFile(
       path.join(cardsDir, `${longCardId}.json`),
       JSON.stringify({
@@ -1813,7 +2135,8 @@ assert not page_errors, f"Page errors: {page_errors}"
         ...boardBefore,
         cards: [
           { id: "md-inject", width: 1, version: "v1", pinned: true, thumbsUp: false, isNew: false },
-          { id: longCardId, width: 2, version: "v1", pinned: true, thumbsUp: false, isNew: false },
+          { id: "iso-svg", width: 1, version: "v1", pinned: true, thumbsUp: false, isNew: false },
+          { id: longCardId, width: 1, version: "v1", pinned: true, thumbsUp: false, isNew: false },
           { id: "math", width: 1, version: "v1", pinned: true, thumbsUp: false, isNew: false },
         ],
       },
@@ -1829,10 +2152,10 @@ assert not page_errors, f"Page errors: {page_errors}"
 
     // ISO-2022-JP SVG was omitted with generic "The SVG..." wording.
     const figures = (await readdir(path.join(exported.exportFolder, "figures"))).sort();
-    assert.ok(!figures.some((name) => name.startsWith("md-inject")), "ISO-2022-JP SVG must not be exported");
+    assert.ok(!figures.some((name) => name.startsWith("iso-svg")), "ISO-2022-JP SVG must not be exported");
     assert.ok(
-      exported.warnings.some((w) => w.includes("md-inject") && w.includes("The SVG") && !w.includes("The uploaded SVG")),
-      `expected generic SVG warning for md-inject, got ${JSON.stringify(exported.warnings)}`,
+      exported.warnings.some((w) => w.includes("iso-svg") && w.includes("The SVG") && !w.includes("The uploaded SVG")),
+      `expected generic SVG warning for iso-svg, got ${JSON.stringify(exported.warnings)}`,
     );
 
     // Malicious packageVersions.python was skipped (recorded in skippedPackages, NOT in pythonVersions).

@@ -40,6 +40,7 @@ import { formatMemoryFile, parseMemoryFile } from "../src/shared/board-memory.ts
 import type { CardRecord } from "../src/shared/card-record.ts";
 import { countProcessesRunning, writeStandInVariant } from "./stand-in-helpers.ts";
 import { TOKEN_MARKER } from "./stand-in-links.ts";
+import { makeGrowthCard } from "./growth-card.ts";
 import { TINY_PAPER_PAGE_COUNT, writeTinyPaper } from "./tiny-paper.ts";
 import { startServer, type RunningServer } from "../src/server/server.ts";
 import type { AddSuggestedPaperResponse, AgentProgramReport, BoardReport, BoardSummary, CardAction, CardRecordReport, CardView, CreateBoardRequest, MemoryVersionsReport, Settings } from "../src/shared/api.ts";
@@ -60,8 +61,20 @@ const RECORD: CardRecord = {
   reasoning: "Because.",
 };
 
+// The card the other cards rest on: a paper suggestion card, which rests on no card.
+const WIDE_TABLE_RECORD: CardRecord = {
+  kind: "suggestion",
+  agentProgram: RECORD.agentProgram,
+  model: RECORD.model,
+  date: RECORD.date,
+  followUpQuestion: RECORD.followUpQuestion,
+  reason: "Holds the wide table.",
+  link: "https://example.org/wide-table.pdf",
+};
+
 function card(id: string, widthMeta: string, hasRecord = true): FakeCard {
-  return { id, html: `<!doctype html><html><head>${widthMeta}</head><body><svg></svg>${id}</body></html>`, record: hasRecord ? RECORD : undefined };
+  const record = id === "wide-table" ? WIDE_TABLE_RECORD : RECORD;
+  return { id, html: `<!doctype html><html><head>${widthMeta}</head><body><svg></svg>${id}</body></html>`, record: hasRecord ? record : undefined };
 }
 
 // The fake agent program writes the card order in this order.
@@ -73,7 +86,7 @@ const CARDS: FakeCard[] = [
 ];
 // As shown after the first run, in which all cards are New.
 const SHOWN_CARDS = [
-  { id: "wide-table", width: 3, pinned: false, thumbsUp: false, isNew: true },
+  { id: "wide-table", width: 3, pinned: false, thumbsUp: false, isNew: true, suggestion: { kind: "paper" as const, link: "https://example.org/wide-table.pdf" } },
   { id: "plain", width: 1, pinned: false, thumbsUp: false, isNew: true },
   { id: "figure", width: 2, pinned: false, thumbsUp: false, isNew: true },
 ];
@@ -1299,8 +1312,8 @@ describe("server with the fake agent program", () => {
     assert.deepEqual((await events.next()).value?.cards.map((c: CardView) => [c.id, c.pinned]), [["figure", true], ["wide-table", false], ["plain", false]]);
     await app.actOnCard(board.id, "plain", "thumbs-up");
     assert.equal((await events.next()).value?.cards.find((c: CardView) => c.id === "plain")?.thumbsUp, true);
-    await app.actOnCard(board.id, "wide-table", "thumbs-down");
-    assert.deepEqual((await events.next()).value?.cards.map((c: CardView) => c.id), ["figure", "plain"]);
+    await app.actOnCard(board.id, "plain", "thumbs-down");
+    assert.deepEqual((await events.next()).value?.cards.map((c: CardView) => c.id), ["figure", "wide-table"]);
     await events.return(undefined);
   });
 
@@ -1338,20 +1351,20 @@ describe("server with the fake agent program", () => {
 
   test("a thumbs down removes the card at once, the card stays removed after a later run and a restart, and its files are kept", async () => {
     const board = await app.createBoardAndRun("Thumbs down");
-    const cardFile = path.join(app.cardsFolder(board.id), "wide-table.html");
-    const cardRecordFile = path.join(app.cardsFolder(board.id), "wide-table.json");
+    const cardFile = path.join(app.cardsFolder(board.id), "plain.html");
+    const cardRecordFile = path.join(app.cardsFolder(board.id), "plain.json");
     const filesBefore = [await readFile(cardFile, "utf8"), await readFile(cardRecordFile, "utf8")];
-    const removed = await app.actOnCard(board.id, "wide-table", "thumbs-down");
-    assert.deepEqual(removed.cards.map((c) => c.id), ["plain", "figure"]);
-    assert.deepEqual(JSON.parse(await readFile(app.removedCardsPath(board.id), "utf8")), ["wide-table"]);
+    const removed = await app.actOnCard(board.id, "plain", "thumbs-down");
+    assert.deepEqual(removed.cards.map((c) => c.id), ["wide-table", "figure"]);
+    assert.deepEqual(JSON.parse(await readFile(app.removedCardsPath(board.id), "utf8")), ["plain"]);
     assert.deepEqual([await readFile(cardFile, "utf8"), await readFile(cardRecordFile, "utf8")], filesBefore);
 
-    // The later run writes the removed card again, first in its card order.
+    // The later run writes the removed card again.
     await app.updateBoard(board.id);
-    assert.deepEqual(await app.shownCardIds(board.id), ["plain", "figure"]);
+    assert.deepEqual(await app.shownCardIds(board.id), ["wide-table", "figure"]);
     await app.restart();
-    assert.deepEqual(await app.shownCardIds(board.id), ["plain", "figure"]);
-    assert.equal((await app.request(`/api/boards/${board.id}/cards/wide-table`)).status, 404);
+    assert.deepEqual(await app.shownCardIds(board.id), ["wide-table", "figure"]);
+    assert.equal((await app.request(`/api/boards/${board.id}/cards/plain`)).status, 404);
     assert.deepEqual([await readFile(cardFile, "utf8"), await readFile(cardRecordFile, "utf8")], filesBefore);
   });
 
@@ -1631,25 +1644,25 @@ describe("server with the fake agent program", () => {
   test("a later run's card order, width change and added card are shown with pinned cards on top, and removed or missing cards in the order do no harm", async () => {
     const first = await app.createBoardAndRun("Later run");
     await app.actOnCard(first.id, "plain", "pin");
-    await app.actOnCard(first.id, "wide-table", "thumbs-down");
+    await app.actOnCard(first.id, "figure", "thumbs-down");
     const versions = new Map(first.cards.map((c) => [c.id, c.version]));
 
-    // The later run makes "figure" one column wide, adds "added", and writes the pinned card last and
+    // The later run makes "wide-table" one column wide, adds "added", and writes the pinned card last and
     // the removed card, a card that does not exist and an id that is no card id into its card order.
     // It also writes the card file of "plain" again, unchanged, which keeps its version.
-    const narrowFigure = card("figure", '<meta name="card-width" content="1">');
-    app.agentProgram.cards = [narrowFigure, card("added", ""), card("plain", "")];
-    app.agentProgram.cardOrder = ["wide-table", "missing", "added", "../board.json", "figure", "plain"];
+    const narrowTable = card("wide-table", '<meta name="card-width" content="1">');
+    app.agentProgram.cards = [narrowTable, card("added", ""), card("plain", "")];
+    app.agentProgram.cardOrder = ["figure", "missing", "added", "../board.json", "wide-table", "plain"];
     const later = await app.updateBoard(first.id);
     assert.deepEqual(cardsOf(later), [
       { id: "plain", width: 1, pinned: true, thumbsUp: false, isNew: false },
       { id: "added", width: 1, pinned: false, thumbsUp: false, isNew: true },
-      { id: "figure", width: 1, pinned: false, thumbsUp: false, isNew: false },
+      { ...SHOWN_CARDS[0]!, width: 1, isNew: false },
     ]);
     const laterVersions = new Map(later.cards.map((c) => [c.id, c.version]));
-    assert.notEqual(laterVersions.get("figure"), versions.get("figure"));
+    assert.notEqual(laterVersions.get("wide-table"), versions.get("wide-table"));
     assert.equal(laterVersions.get("plain"), versions.get("plain"));
-    assert.match(await (await app.request(`/api/boards/${first.id}/cards/figure`)).text(), /<meta name="card-width" content="1">/);
+    assert.match(await (await app.request(`/api/boards/${first.id}/cards/wide-table`)).text(), /<meta name="card-width" content="1">/);
     assert.equal(later.endOfRunMessage, null);
   });
 
@@ -3876,9 +3889,9 @@ describe("server with a fake agent program that pauses", () => {
     // Held after the card record of "plain".
     await pauses.goOn(5);
     const actions: [string, CardAction, (board: BoardReport) => unknown, unknown][] = [
-      ["plain", "thumbs-up", (board) => board.cards.map((c) => [c.id, c.thumbsUp]), [["plain", true], ["wide-table", false]]],
-      ["plain", "pin", (board) => board.cards.map((c) => [c.id, c.pinned]), [["plain", true], ["wide-table", false]]],
-      ["wide-table", "thumbs-down", (board) => board.cards.map((c) => c.id), ["plain"]],
+      ["wide-table", "thumbs-up", (board) => board.cards.map((c) => [c.id, c.thumbsUp]), [["plain", false], ["wide-table", true]]],
+      ["wide-table", "pin", (board) => board.cards.map((c) => [c.id, c.pinned]), [["wide-table", true], ["plain", false]]],
+      ["plain", "thumbs-down", (board) => board.cards.map((c) => c.id), ["wide-table"]],
     ];
     for (const [count, [cardId, action, readShown, shown]] of actions.entries()) {
       const board = await app.actOnCard(created.id, cardId, action);
@@ -3891,12 +3904,12 @@ describe("server with a fake agent program that pauses", () => {
     pauses.letGo();
     const ended = await app.waitForRunEnd(created.id);
     assert.deepEqual(cardsOf(ended), [
-      { id: "plain", width: 1, pinned: true, thumbsUp: true, isNew: true },
+      { ...SHOWN_CARDS[0]!, pinned: true, thumbsUp: true },
       { id: "figure", width: 2, pinned: false, thumbsUp: false, isNew: true },
     ]);
     assert.deepEqual(
       JSON.parse(await readFile(path.join(app.boardsFolder, created.id, "card-order.json"), "utf8")),
-      CARDS.map((c) => c.id).filter((id) => id !== "wide-table"),
+      CARDS.map((c) => c.id).filter((id) => id !== "plain"),
     );
   });
 
@@ -3965,7 +3978,7 @@ describe("server with a fake agent program that pauses", () => {
     test(`a prompt sent during a run keeps running independently when the current run ${ending}`, async () => {
       const runCount = countRuns(app.agentProgram);
       // A card id with a folder in it makes the fake agent program fail when it writes that card file.
-      if (ending === "fails") app.agentProgram.cards = [CARDS[2]!, card("missing-folder/card", "")];
+      if (ending === "fails") app.agentProgram.cards = [CARDS[0]!, card("missing-folder/card", "")];
       const created = await createHeldBoard(`Parallel ${ending}`);
       app.agentProgram.cards = CARDS;
       // Past the card record of "wide-table", which this run makes New.
@@ -4769,6 +4782,49 @@ describe("parallel targeted runs, atomic card-order updates, and process stop en
       ((await app.readBoard(board.id)).promptHistory ?? []).map((item) => item.text),
       ["Plot the asked thing"],
     );
+  });
+
+  // A pinned card made from growth.csv whose source is then replaced in place, so that the card is not shown.
+  async function pinCardOfReplacedSource(name: string): Promise<BoardReport> {
+    const board = await app.createBoardAndRun(name);
+    const growthCard = makeGrowthCard("growth-card", "Growth by strain");
+    const cardsFolder = path.join(app.boardsFolder, board.id, "cards");
+    await writeFile(path.join(cardsFolder, "growth-card.html"), growthCard.html);
+    await writeFile(path.join(cardsFolder, "growth-card.json"), JSON.stringify(growthCard.record));
+    await app.actOnCard(board.id, "growth-card", "pin");
+    await writeFile(path.join(app.boardsFolder, board.id, "sources", "growth.csv"), "strain,od\nA,0.9\n");
+    const hidden = await app.readBoard(board.id);
+    assert.ok(!hidden.cards.some((card) => card.id === "growth-card"));
+    assert.deepEqual(hidden.hiddenPinnedCards, [
+      { id: "growth-card", title: "Growth by strain", reason: 'its source "growth.csv" is not the version the card was made from' },
+    ]);
+    return hidden;
+  }
+
+  test("a pinned card whose source was replaced is shown again once Remake makes it from the new version, and kept as it was until then", async () => {
+    const board = await pinCardOfReplacedSource("Remade from the new source");
+    const readCardFiles = () => Promise.all(["growth-card.html", "growth-card.json"].map((name) => readFile(path.join(app.cardsFolder(board.id), name), "utf8")));
+    const filesBefore = await readCardFiles();
+    // A remake that makes a card the check refuses leaves the original, still listed with why.
+    app.agentProgram.remakeCards["growth-card"] = [{ ...makeGrowthCard("growth-card", "Growth by strain"), html: "<!doctype html><html><body><p>No picture.</p></body></html>" }];
+    assert.equal((await app.sendRemakeCard(board.id, "growth-card", { feedback: "Try again." })).status, 201);
+    const refused = await app.waitForAllRunsEnd(board.id);
+    assert.deepEqual(await readCardFiles(), filesBefore);
+    assert.deepEqual(refused.hiddenPinnedCards?.map((card) => card.id), ["growth-card"]);
+
+    delete app.agentProgram.remakeCards["growth-card"];
+    assert.equal((await app.sendRemakeCard(board.id, "growth-card", { feedback: "Make this card again from its sources as they are now." })).status, 201);
+    const remade = await app.waitForAllRunsEnd(board.id);
+    assert.equal(remade.cards.find((card) => card.id === "growth-card")?.pinned, true);
+    assert.equal(remade.hiddenPinnedCards, undefined);
+  });
+
+  test("a pinned card whose source was replaced is shown again once a board run makes it from the new version", async () => {
+    const board = await pinCardOfReplacedSource("Made again by a board run");
+    app.agentProgram.cards = [...CARDS, makeGrowthCard("growth-card", "Growth by strain, new table")];
+    const updated = await app.updateBoard(board.id);
+    assert.equal(updated.cards.find((card) => card.id === "growth-card")?.pinned, true);
+    assert.equal(updated.hiddenPinnedCards, undefined);
   });
 
   test("concurrent targeted remake runs execute in parallel without clobbering card-order.json or interest-profile.md", async () => {
@@ -6456,7 +6512,7 @@ describe("analysis specs in the Jobs queue", () => {
       "Never wait for a script in one long command, and wait for each check to finish: never run a check in the background and never end your turn while a script runs.",
       "as few as possible, judged against the spec's Question, the results and interest-profile.md",
       `Prefix every new card id with "r-abc123-"`,
-      `"scripts": the paths in the board folder of the saved scripts that produced it`,
+      `"scripts": the paths in the board folder of all the saved scripts that produced it, in the order they ran, including each script whose results it reads`,
       `${runFolder}/outputs.json`,
       `Download each public data file the spec names into ${runFolder}/ first. Once it is complete, move it into sources/ under a name that no file there has, compared without regard to case, never replacing a source.`,
       `the files in this run's folder ${runFolder}/, public data files you move into sources/ as said below, the "## Estimate" section of work/jobs/${SPEC_ID}.md,`,

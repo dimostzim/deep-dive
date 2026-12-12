@@ -41,17 +41,18 @@ function createDeferred(): Deferred {
   return { promise, resolve };
 }
 
-function makeSynthesisInsightCard(id = "cross-source-insight"): FakeCard {
+// A card that rests on no other card.
+function makePaperSuggestionCard(id = "cross-source-insight"): FakeCard {
   return {
     id,
     html: `<!doctype html><html><head><meta charset="utf-8"><meta name="card-width" content="2"><style>${CARD_STYLE}</style></head><body><div class="figure"><svg width="200" height="80"></svg></div><h1>Cross-source synthesis</h1><p>Connects findings across all ingested board sources.</p></body></html>`,
     record: {
-      kind: "insight",
+      kind: "suggestion",
       agentProgram: "fake agent program",
       model: "fake-model",
       date: "2026-12-10",
-      restsOn: [id],
-      reasoning: "Synthesized across parallel source-ingest cards.",
+      reason: "Synthesized across parallel source-ingest cards.",
+      link: `https://example.org/${id}.pdf`,
       followUpQuestion: "Which follow-up experiment tests this synthesis?",
     },
   };
@@ -78,7 +79,7 @@ class GatedSourceIngestAgent extends FakeAgentProgram {
   generalStarted: Deferred | undefined;
   startUpQuestionsGate: Deferred | undefined;
 
-  constructor(cards: FakeCard[] = [makeSynthesisInsightCard()]) {
+  constructor(cards: FakeCard[] = [makePaperSuggestionCard()]) {
     super(cards);
   }
 
@@ -373,7 +374,7 @@ describe("parallel per-source ingestion workers and synthesis pass", () => {
       writeFile(extraJson, '{"genes": 42}\n'),
     ]);
 
-    const gated = new GatedSourceIngestAgent([makeSynthesisInsightCard("base-card")]);
+    const gated = new GatedSourceIngestAgent([makePaperSuggestionCard("base-card")]);
     const srv = await boot(gated);
 
     // Create 1-source board first (single board-run path).
@@ -610,7 +611,7 @@ describe("parallel per-source ingestion workers and synthesis pass", () => {
             const rogueId = "rogue-unprefixed-card";
             const cardsDir = path.join(request.boardFolder, "cards");
             for (const cardId of [validId, rogueId]) {
-              const card = makeSynthesisInsightCard(cardId);
+              const card = makePaperSuggestionCard(cardId);
               await writeFile(path.join(cardsDir, `${cardId}.html`), card.html);
               await writeFile(
                 path.join(cardsDir, `${cardId}.json`),
@@ -639,7 +640,7 @@ describe("parallel per-source ingestion workers and synthesis pass", () => {
       }
     }
 
-    const spoofing = new SpoofingSourceIngestAgent([makeSynthesisInsightCard("existing-card")]);
+    const spoofing = new SpoofingSourceIngestAgent([makePaperSuggestionCard("existing-card")]);
     const srv = await boot(spoofing);
 
     // Start with a 1-source board so "existing-card" is already present.

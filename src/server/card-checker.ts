@@ -78,6 +78,8 @@ export interface CardContext {
   sourceNames: Map<string, string>;
   /** The ids of the card files in the cards folder. */
   cardIds: string[];
+  /** The cards that passed the check, with their kind: the only cards a card can rest on. */
+  shownCardKinds: ReadonlyMap<string, CardKind>;
   /** The ids of cards registered by the server in user-cards.json. */
   userCardIds: ReadonlySet<string>;
 }
@@ -86,6 +88,8 @@ export interface CardContext {
 const TEXT_CARD_KINDS: readonly CardKind[] = ["direction", "question"];
 /** The fewest cards a direction card rests on. */
 const MIN_DIRECTION_RESTS_ON = 2;
+/** The card kinds that hold a result, which a direction card counts. */
+const RESULT_CARD_KINDS: readonly CardKind[] = ["extracted", "computed", "insight", "user"];
 /** Elements whose content is not shown as the card's content. */
 const UNSHOWN_ELEMENTS = new Set(["script", "style", "template", "noscript"]);
 /** Maximum HTML DOM nesting depth accepted before rejecting a card without traversing deeply nested trees. */
@@ -303,12 +307,15 @@ export async function findCardProblem(
     return findRestsOnProblem(context, restsOn);
   }
   if (record.kind === "direction") {
-    const restsOn = (record.restsOn as string[]).filter((restsOnId) => restsOnId !== cardId);
-    const cardCount = new Set(restsOn).size;
-    if (cardCount < MIN_DIRECTION_RESTS_ON) {
-      return `its card record rests on ${cardCount} card, not on at least ${MIN_DIRECTION_RESTS_ON} cards`;
+    const restsOn = record.restsOn as string[];
+    if (restsOn.includes(cardId)) return "its card record rests on itself";
+    const restsOnProblem = findRestsOnProblem(context, restsOn);
+    if (restsOnProblem !== undefined) return restsOnProblem;
+    const resultCount = new Set(restsOn.filter((restsOnId) => RESULT_CARD_KINDS.includes(context.shownCardKinds.get(restsOnId)!))).size;
+    if (resultCount < MIN_DIRECTION_RESTS_ON) {
+      return `its card record rests on ${resultCount} card, not on at least ${MIN_DIRECTION_RESTS_ON} cards that hold results`;
     }
-    return findRestsOnProblem(context, restsOn);
+    return undefined;
   }
   if (htmlCheck.leadPicture === undefined) return "it does not lead with a picture: an <img> with an image data: address, an <svg> or a <canvas>, before any text";
   if (record.kind === "extracted") {
@@ -323,6 +330,7 @@ export async function findCardProblem(
     if (computedProblem !== undefined) return `its card record ${computedProblem}`;
   }
   if (record.kind === "insight") {
+    if ((record.restsOn as string[]).includes(cardId)) return "its card record rests on itself";
     const restsOnProblem = findRestsOnProblem(context, record.restsOn as string[]);
     if (restsOnProblem !== undefined) return restsOnProblem;
   }
@@ -336,7 +344,7 @@ export async function findCardProblem(
 }
 
 function findRestsOnProblem(context: CardContext, restsOn: string[]): string | undefined {
-  const missing = restsOn.filter((cardId) => !context.cardIds.includes(cardId));
+  const missing = restsOn.filter((cardId) => !context.shownCardKinds.has(cardId));
   return missing.length > 0 ? `its card record rests on cards that are not on the board: ${missing.join(", ")}` : undefined;
 }
 

@@ -50,14 +50,15 @@ import type { BoardReport, StartExportPinnedResponse } from "../src/shared/api.t
 const execFileAsync = promisify(execFile);
 const STAND_IN_UV_FOLDER = path.resolve("test", "stand-in-uv");
 
-function makeInsightCard(id: string, title: string) {
+// A card that rests on no other card.
+function makePaperSuggestionCard(id: string, title: string) {
   return {
     id,
     html: `<!doctype html><html><head><meta name="card-width" content="1"></head><body><div class="figure"><svg width="100" height="50"></svg></div><h1>${title}</h1><p>Summary.</p></body></html>`,
     record: {
-      kind: "insight" as const,
-      restsOn: [id],
-      reasoning: "Summary.",
+      kind: "suggestion" as const,
+      reason: "Summary.",
+      link: `https://example.org/${id}.pdf`,
       agentProgram: "fake agent program",
       model: "fake-model",
       date: "2026-12-10",
@@ -123,7 +124,7 @@ describe("security, confinement, and targeted-run concurrency hardening", () => 
   });
 
   test("per-launch API token blocks unauthenticated local processes while cookie+header auth works cleanly", async () => {
-    const fake = new FakeAgentProgram([makeInsightCard("card-a", "Card A")]);
+    const fake = new FakeAgentProgram([makePaperSuggestionCard("card-a", "Card A")]);
     const ctx = await createTestServer([fake]);
     cleanups.push(() => ctx.cleanup());
 
@@ -208,7 +209,7 @@ describe("security, confinement, and targeted-run concurrency hardening", () => 
   });
 
   test("symlink attacks on interaction-log, sources/, cards/, and run logs cannot read or write outside the board", async () => {
-    const fake = new FakeAgentProgram([makeInsightCard("card-a", "Card A")]);
+    const fake = new FakeAgentProgram([makePaperSuggestionCard("card-a", "Card A")]);
     const ctx = await createTestServer([fake]);
     cleanups.push(() => ctx.cleanup());
 
@@ -278,7 +279,7 @@ describe("security, confinement, and targeted-run concurrency hardening", () => 
   });
 
   test("FIFO, directory in place of card file, forged user panel, and tampered user card cannot hang or spoof the board", async () => {
-    const fake = new FakeAgentProgram([makeInsightCard("card-a", "Card A")]);
+    const fake = new FakeAgentProgram([makePaperSuggestionCard("card-a", "Card A")]);
     const ctx = await createTestServer([fake]);
     cleanups.push(() => ctx.cleanup());
 
@@ -344,7 +345,7 @@ describe("security, confinement, and targeted-run concurrency hardening", () => 
       runStarted = r;
     });
     const fake = new FakeAgentProgram(
-      [makeInsightCard("c1", "Card 1"), makeInsightCard("c2", "Card 2")],
+      [makePaperSuggestionCard("c1", "Card 1"), makePaperSuggestionCard("c2", "Card 2")],
       async () => {
         if (!holdNext) return;
         holdNext = false;
@@ -447,7 +448,7 @@ describe("security, confinement, and targeted-run concurrency hardening", () => 
   });
 
   test("app-private card-order ignores direct board-folder tampering, and private state backup recovers corrupt user-cards.json", async () => {
-    const fake = new FakeAgentProgram([makeInsightCard("card-a", "Card A"), makeInsightCard("card-b", "Card B")]);
+    const fake = new FakeAgentProgram([makePaperSuggestionCard("card-a", "Card A"), makePaperSuggestionCard("card-b", "Card B")]);
     const ctx = await createTestServer([fake]);
     cleanups.push(() => ctx.cleanup());
 
@@ -501,7 +502,7 @@ describe("security, confinement, and targeted-run concurrency hardening", () => 
   });
 
   test("pins and thumbs-up survive when private interaction-log.jsonl grows past 16 MiB, and hardlinks are rejected", async () => {
-    const fake = new FakeAgentProgram([makeInsightCard("card-a", "Card A")]);
+    const fake = new FakeAgentProgram([makePaperSuggestionCard("card-a", "Card A")]);
     const ctx = await createTestServer([fake]);
     cleanups.push(() => ctx.cleanup());
 
@@ -568,7 +569,7 @@ describe("security, confinement, and targeted-run concurrency hardening", () => 
   test("parallel prompts execute concurrently as separate processes and background export completes into lastExport", async () => {
     let holdPrompts = false;
     const releasePrompts: (() => void)[] = [];
-    const fake = new FakeAgentProgram([makeInsightCard("card-a", "Card A")], () => {
+    const fake = new FakeAgentProgram([makePaperSuggestionCard("card-a", "Card A")], () => {
       if (!holdPrompts) return Promise.resolve();
       return new Promise<void>((resolve) => {
         releasePrompts.push(resolve);
@@ -679,7 +680,7 @@ describe("security, confinement, and targeted-run concurrency hardening", () => 
   });
 
   test("crossing 16 MiB interaction log preserves board mirror on syncMirrorsBeforeRun and survives board rename even without stateId", async () => {
-    const fake = new FakeAgentProgram([makeInsightCard("card-a", "Card A")]);
+    const fake = new FakeAgentProgram([makePaperSuggestionCard("card-a", "Card A")]);
     const ctx = await createTestServer([fake]);
     cleanups.push(() => ctx.cleanup());
 
@@ -790,7 +791,7 @@ describe("security, confinement, and targeted-run concurrency hardening", () => 
 
     const created = await store.createBoard({ name: "Race Delete", sourcePaths: [sourceFile], interestLine: "" });
     const boardFolder = path.join(boardsFolder, created.id);
-    const card = makeInsightCard("card-a", "Card A");
+    const card = makePaperSuggestionCard("card-a", "Card A");
     await writeFile(path.join(boardFolder, CARDS_FOLDER, `${card.id}.html`), card.html);
     await writeFile(path.join(boardFolder, CARDS_FOLDER, `${card.id}.json`), JSON.stringify(card.record, null, 2) + "\n");
 
@@ -852,7 +853,7 @@ describe("security, confinement, and targeted-run concurrency hardening", () => 
     ]);
     await writeFile(path.join(boardFolder, BOARD_FILE), JSON.stringify({ name: boardId, createdAt: "2026-12-01T00:00:00.000Z" }));
 
-    for (const card of [makeInsightCard("card-withdrawn", "Withdrawn"), makeInsightCard("card-kept", "Kept")]) {
+    for (const card of [makePaperSuggestionCard("card-withdrawn", "Withdrawn"), makePaperSuggestionCard("card-kept", "Kept")]) {
       await writeFile(path.join(boardFolder, CARDS_FOLDER, `${card.id}.html`), card.html);
       await writeFile(path.join(boardFolder, CARDS_FOLDER, `${card.id}.json`), JSON.stringify(card.record, null, 2) + "\n");
     }

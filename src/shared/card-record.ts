@@ -37,7 +37,7 @@ interface ComputedFields {
   packageVersions: Record<string, string>;
   /** Only when the card recreates a figure of a paper from a data file: that figure. */
   originalFigure?: OriginalFigure;
-  /** Only for a card made by a run of a spec: the board-relative paths of the saved scripts that produced it. */
+  /** Only for a card made by a run of a spec: the board-relative paths of the saved scripts that produced it, in the order they ran. */
   scripts?: string[];
 }
 
@@ -260,6 +260,13 @@ export function findSourcePage(fields: CardRecordFields): { source: string; page
   if (fields.kind === "extracted" && fields.source !== undefined && fields.page !== undefined) return { source: fields.source, page: fields.page };
   if (fields.kind === "computed" && fields.originalFigure !== undefined) return fields.originalFigure;
   return undefined;
+}
+
+/** Returns the file names in the sources folder that a card record names: an extracted card's source, a computed card's input files and the paper of the figure it recreates. */
+export function listCardSources(fields: CardRecordFields): string[] {
+  if (fields.kind === "extracted") return fields.source === undefined ? [] : [fields.source];
+  if (fields.kind === "computed") return [...(fields.inputFiles ?? []), ...(fields.originalFigure === undefined ? [] : [fields.originalFigure.source])];
+  return [];
 }
 
 /** Returns the fields of a card record that have their type; an agent program may leave a field out or write it wrongly. */

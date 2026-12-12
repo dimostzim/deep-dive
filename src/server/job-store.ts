@@ -216,6 +216,13 @@ export function specRunFolder(specId: string, runId: string): string {
   return `${ANALYSES_WORK_FOLDER}/${specId}/${SPEC_RUNS_FOLDER_NAME}/${runId}`;
 }
 
+/** Returns the run folder of a board-relative path in the scripts folder of a spec run, or undefined for any other path. */
+export function findSpecRunFolderOfScript(scriptPath: string): string | undefined {
+  const [specId, runs, runId, scripts, ...rest] = scriptPath.startsWith(`${ANALYSES_WORK_FOLDER}/`) ? scriptPath.slice(ANALYSES_WORK_FOLDER.length + 1).split("/") : [];
+  if (specId === undefined || runId === undefined || runs !== SPEC_RUNS_FOLDER_NAME || scripts !== SPEC_RUN_SCRIPTS_FOLDER || rest.length === 0) return undefined;
+  return specRunFolder(specId, runId);
+}
+
 /** Writes the spec that an analysis suggestion card becomes, keeping its reason and its script, and pointing to the outputs of its earlier run. */
 export function writeMigratedSpecText(suggestion: AnalysisSuggestion, earlierOutputs: LegacyAnalysisOutputs): string {
   const title = suggestion.title ?? suggestion.cardId;
@@ -677,6 +684,30 @@ function runRecordName(specId: string, runId: string): string {
   return `${specId}.${runId}${SPEC_RUN_RECORD_EXTENSION}`;
 }
 
+/**
+ * Returns the outputs of a spec run, each with the scripts that made it, by their paths in the board folder: as the
+ * manifest in its run folder lists them, or, when the manifest leaves out files to stay under its size limit or cannot
+ * be read, as the outputs file of the run lists them. Undefined when neither can be read.
+ */
+export async function readSpecRunOutputs(boardFolder: string, runFolder: string): Promise<SpecRunManifest["outputs"] | undefined> {
+  const runSegments = runFolder.split("/");
+  const read = await readConfinedFileResult(boardFolder, [...runSegments, SPEC_RUN_MANIFEST_FILE], MAX_SPEC_RUN_MANIFEST_BYTES);
+  const manifest = read.status === "ok" ? parseSpecRunManifest(parseJsonObject(read.data.toString("utf8"))) : undefined;
+  if (manifest !== undefined && manifest.filesLeftOut === undefined) return manifest.outputs;
+  const reportedText = await readConfinedTextFile(boardFolder, [...runSegments, SPEC_RUN_OUTPUTS_FILE], MAX_SPEC_RUN_OUTPUTS_BYTES);
+  if (reportedText === undefined) return undefined;
+  return parseReportedOutputs(reportedText).outputs.map((output) => ({
+    ...output,
+    file: placeInRunFolder(runFolder, output.file),
+    scripts: output.scripts.map((script) => placeInRunFolder(runFolder, script)),
+  }));
+}
+
+/** The path in the board folder of a file of a run, which the agent names by its path in the run folder or in the board folder. */
+function placeInRunFolder(runFolder: string, file: string): string {
+  return `${runFolder}/${file.startsWith(`${runFolder}/`) ? file.slice(runFolder.length + 1) : file}`;
+}
+
 /** Reads one private run record; undefined, with a warning, when it is not a readable file of a run of its name. */
 async function readRunRecord(stateDir: string, name: string): Promise<SpecRunManifest | undefined> {
   const read = await readConfinedFileResult(stateDir, [SPEC_RUNS_STATE_FOLDER, name], MAX_SPEC_RUN_MANIFEST_BYTES);
@@ -777,7 +808,7 @@ async function buildSpecRunManifest(boardFolder: string, specId: string, started
       return [];
     }),
   );
-  const inRunFolder = (file: string) => `${started.runFolder}/${file.startsWith(`${started.runFolder}/`) ? file.slice(started.runFolder.length + 1) : file}`;
+  const inRunFolder = (file: string) => placeInRunFolder(started.runFolder, file);
   const scripts = [...runFiles].filter((file) => file.startsWith(`${started.runFolder}/${SPEC_RUN_SCRIPTS_FOLDER}/`));
   const described = new Map(
     reported.outputs

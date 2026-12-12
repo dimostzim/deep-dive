@@ -10,29 +10,18 @@ import { afterEach, beforeEach, describe, test, type TestContext } from "node:te
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { FakeAgentProgram, type FakeCard } from "../src/agent-programs/fake-agent-program.ts";
-import { CARD_STYLE } from "../src/server/figure-style.ts";
 import { pinUvDownload } from "../src/server/python-environment.ts";
 import { startServer, type RunningServer } from "../src/server/server.ts";
-import type { BoardReport } from "../src/shared/api.ts";
+import type { BoardReport, CardWidth } from "../src/shared/api.ts";
+import { makeGrowthCard } from "./growth-card.ts";
 
 const execFileAsync = promisify(execFile);
 const DIST_RENDERER_FOLDER = fileURLToPath(new URL("../dist/renderer", import.meta.url));
 const STAND_IN_UV_FOLDER = fileURLToPath(new URL("stand-in-uv", import.meta.url));
 
-function makeInsightCard(id: string, title: string, width = 2): FakeCard {
-  return {
-    id,
-    html: `<!doctype html><html><head><meta name="card-width" content="${width}"><style>${CARD_STYLE}</style></head><body><div class="figure"><svg width="160" height="80"></svg></div><h1>${title}</h1><p>Summary for ${title}.</p></body></html>`,
-    record: {
-      kind: "insight",
-      agentProgram: "fake agent program",
-      model: "fake-model",
-      date: "2026-12-10",
-      restsOn: [id],
-      reasoning: "Observed from data.",
-      followUpQuestion: "What next?",
-    },
-  };
+// A computed card made from the board's growth.csv, whose code the card details show.
+function makeResultCard(id: string, title: string, width: CardWidth = 2): FakeCard {
+  return makeGrowthCard(id, title, width, "# Observed from data.\nprint(open('sources/growth.csv').read())");
 }
 
 /** The Python preamble of every check: opens the board named `board_name` in headless Chromium at `width` pixels. */
@@ -135,7 +124,7 @@ describe("board window", () => {
   }
 
   test("the card feedback offers no Remake for a panel the user added, and offers it for other cards", async (t) => {
-    const board = await startBoard(t, [makeInsightCard("overview", "Growth overview")], "Remake offer");
+    const board = await startBoard(t, [makeResultCard("overview", "Growth overview")], "Remake offer");
     if (board === undefined) return;
     const created = await fetch(`${server!.url}api/boards/${encodeURIComponent(board.id)}/cards`, {
       method: "POST",
@@ -170,7 +159,7 @@ with sync_playwright() as p:
   });
 
   test("a card action's response that comes after a newer live update does not put the older board back on screen", async (t) => {
-    const board = await startBoard(t, [makeInsightCard("overview", "Growth overview")], "Late response");
+    const board = await startBoard(t, [makeResultCard("overview", "Growth overview")], "Late response");
     if (board === undefined) return;
     await runCheck(
       board,
@@ -202,7 +191,7 @@ with sync_playwright() as p:
     );
   });
   test("a failed board read says why and offers Retry and Back, and the message goes once a read succeeds", async (t) => {
-    const board = await startBoard(t, [makeInsightCard("overview", "Growth overview")], "Unreadable board");
+    const board = await startBoard(t, [makeResultCard("overview", "Growth overview")], "Unreadable board");
     if (board === undefined) return;
     await runCheck(
       board,
@@ -249,7 +238,7 @@ with sync_playwright() as p:
   test("a keyboard user opens a card with Tab and Enter, closes it with Escape, and gets the focus back on the card at 800px", async (t) => {
     const board = await startBoard(
       t,
-      [makeInsightCard("overview", "Growth overview"), makeInsightCard("lag-phase", "Lag phase by strain", 1)],
+      [makeResultCard("overview", "Growth overview"), makeResultCard("lag-phase", "Lag phase by strain", 1)],
       "Keyboard opening",
     );
     if (board === undefined) return;
@@ -283,7 +272,7 @@ with sync_playwright() as p:
   test("an open card whose card record changed says so, holds its actions until it is reloaded, and then shows the new record", async (t) => {
     const board = await startBoard(
       t,
-      [makeInsightCard("overview", "Growth overview"), makeInsightCard("lag-phase", "Lag phase by strain", 1)],
+      [makeResultCard("overview", "Growth overview"), makeResultCard("lag-phase", "Lag phase by strain", 1)],
       "Changed while open",
     );
     if (board === undefined) return;
@@ -301,7 +290,7 @@ with sync_playwright() as p:
     page.wait_for_function("() => document.querySelector('.card-details')?.textContent.includes('Observed from data.')")
     with open(record_file) as file:
         record = json.load(file)
-    record["reasoning"] = "Observed again in new data."
+    record["code"] = "# Observed again in new data."
     with open(record_file, "w") as file:
         json.dump(record, file)
     # Another change on the board brings the changed card to the window.
@@ -323,7 +312,7 @@ with sync_playwright() as p:
   test("Show cards in Jobs scrolls to the matching card that comes first on the board and highlights every match", async (t) => {
     // The page keeps cards in the order of their ids; on the board "zeta" comes first and "alpha" last.
     const ids = ["zeta", "beta", "gamma", "delta", "epsilon", "alpha"];
-    const board = await startBoard(t, ids.map((id) => makeInsightCard(id, `Result ${id}`, 4)), "Show cards");
+    const board = await startBoard(t, ids.map((id) => makeResultCard(id, `Result ${id}`, 4)), "Show cards");
     if (board === undefined) return;
     await runCheck(
       board,
