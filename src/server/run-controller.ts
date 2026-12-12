@@ -212,6 +212,8 @@ interface BoardRun {
   shownCardVersionsAtStart?: ReadonlyMap<string, string>;
   /** The start of the ids of the specs this run writes; undefined until its run log is made. */
   specIdPrefix?: string;
+  /** The run's log, once the agent program is about to start. */
+  runLogFile?: string;
 }
 
 interface ActiveTargetedRun {
@@ -232,6 +234,8 @@ interface ActiveTargetedRun {
   memoryAtStart?: MemorySnapshot;
   /** For interest-profile and findings-rebuild runs: the run's own folder for its rewrite (see `createMemoryCandidateFolder`). */
   memoryCandidateFolder?: string;
+  /** The run's log, once the agent program is about to start. */
+  runLogFile?: string;
 }
 
 interface QueuedSourceIngest {
@@ -737,6 +741,7 @@ export class RunController {
         // The choice is read just before the agent program starts; without it, a change of the files is not this run's.
         const choice = report.agentProgramChoice;
         const isSuccessfulCompletion = failure === undefined && !boardRun.isStopRequested && !this.isClosing;
+        if (isSuccessfulCompletion && boardRun.runLogFile !== undefined) await this.withdrawQuestionCards(boardId, boardFolder, boardRun.runLogFile);
         try {
           if (choice !== null && isSuccessfulCompletion) {
             const snapshots = boardRun.memoryAtStart ?? [];
@@ -1233,6 +1238,7 @@ export class RunController {
         if (failure === undefined && !entry.isStopRequested) {
           if (spec.kind === "findings-rebuild") return;
           if (spec.kind === "interest-profile") {
+            if (entry.runLogFile !== undefined) await this.withdrawQuestionCards(boardId, boardFolder, entry.runLogFile);
             const lastFinishedRun = await readLastFinishedRun(boardFolder, this.store.appDataFolder);
             if (lastFinishedRun !== undefined && !shouldLearnAgain(rejectedRewrite)) {
               await writeLastFinishedRun(boardFolder, { ...lastFinishedRun, interestProfileLines: spec.interactionLogLines }, this.store.appDataFolder);
@@ -1670,6 +1676,13 @@ export class RunController {
       { stopGeneration, emitOnStart: true },
     );
     void launched.prepared.catch(() => {});
+  }
+
+  /** Takes off the board the question cards that a run withdrew in its log `runLogFile`; a failure is logged and leaves them. */
+  private async withdrawQuestionCards(boardId: string, boardFolder: string, runLogFile: string): Promise<void> {
+    await this.store
+      .withdrawQuestionCards(boardFolder, runLogFile)
+      .catch((error: unknown) => console.error(`Withdrawing the question cards that the run on board "${boardId}" settled failed:`, error));
   }
 
   /**
@@ -2119,6 +2132,7 @@ export class RunController {
     if (boardRun.isStopRequested) return undefined;
     const [runLogFile] = await Promise.all([createRunLog(boardFolder, boardRun.report.startedAt), this.prepareUv(boardId, boardRun, boardFolder, uv, reportProgress)]);
     boardRun.specIdPrefix = specIdPrefix(path.relative(boardFolder, runLogFile));
+    boardRun.runLogFile = runLogFile;
     if (boardRun.isStopRequested) return undefined;
     // Switching agent programs on a board tears down any idle warm session held by another agent program before starting the new one.
     await Promise.allSettled(
@@ -2247,6 +2261,7 @@ export class RunController {
       ensureConfinedFolder(boardFolder, [WORK_FOLDER, "targeted-runs", entry.report.id]),
     ]);
     const runLogRelativePath = path.relative(boardFolder, runLogFile);
+    entry.runLogFile = runLogFile;
     if (entry.isStopRequested) return undefined;
     await Promise.allSettled(
       this.agentPrograms
@@ -2272,6 +2287,7 @@ export class RunController {
       instruction = createInterestProfileUpdateInstruction(
         entry.spec.learnedLines,
         entry.spec.interactionLogLines,
+        runLogRelativePath,
         (await readRejectedRewrite(boardFolder, "interest-profile", this.store.appDataFolder))?.reason,
         entry.memoryAtStart?.candidatePath,
         (await readTargetedOutcomes(boardFolder, this.store.appDataFolder)).refusedLines,

@@ -38,6 +38,7 @@ import {
 } from "./optimistic-board.ts";
 import { PromptBox } from "./PromptBox.tsx";
 import { ElapsedTime, RunBar } from "./RunBar.tsx";
+import { SpecModal } from "./SpecModal.tsx";
 import { StartUpQuestions } from "./StartUpQuestions.tsx";
 import { ThumbsDownPopover } from "./ThumbsDownPopover.tsx";
 import { WebSearchModal } from "./WebSearchModal.tsx";
@@ -88,6 +89,8 @@ export function BoardView({
   const isExportModalOpenRef = useRef(false);
   isExportModalOpenRef.current = isExportModalOpen;
   const [isWebSearchOpen, setIsWebSearchOpen] = useState(false);
+  /** The spec opened from the direction card whose next test it carries out. */
+  const [openSpecId, setOpenSpecId] = useState<string>();
   const isWebSearchOpenRef = useRef(false);
   isWebSearchOpenRef.current = isWebSearchOpen;
   // The dialogs opened from the Actions menu give the focus back to its button when they close.
@@ -335,6 +338,15 @@ export function BoardView({
     focusActionsButton();
   }, [focusActionsButton]);
 
+  // The enlarged card holds the keyboard focus, so it closes for the spec, which opens over the board.
+  const handleOpenSpec = useCallback(
+    (specId: string) => {
+      handleCloseEnlarged();
+      setOpenSpecId(specId);
+    },
+    [handleCloseEnlarged],
+  );
+
   const handleCloseWebSearch = useCallback(() => {
     setIsWebSearchOpen(false);
     focusActionsButton();
@@ -484,6 +496,8 @@ export function BoardView({
   }, []);
 
   const isCardEnlarged = enlargedCard !== undefined;
+  // A spec that leaves Jobs, such as one the user dismissed, closes.
+  const openSpecJob = board?.queuedJobs.find((job) => job.id === openSpecId);
   // A card that is no longer shown, after a thumbs down for example, is closed, so that it does not open by itself when it comes back.
   useEffect(() => {
     if (!isCardEnlarged) setEnlargedCardId(undefined);
@@ -638,6 +652,8 @@ export function BoardView({
           onClose={handleCloseEnlarged}
           onShowAgain={handleShowAgain}
           onReload={setShownCardVersion}
+          onOpenSpec={handleOpenSpec}
+          nextTestSpecTitle={board?.queuedJobs.find((job) => job.id === card.direction?.nextTestSpec)?.title}
           isChanged={card.id === enlargedCard?.id && isEnlargedCardChanged}
         >
           {card.id === enlargedCard?.id && (
@@ -797,6 +813,11 @@ export function BoardView({
       {board !== undefined && isWebSearchOpen && (
         <WebSearchModal boardId={boardId} onClose={handleCloseWebSearch} onStarted={adoptBoard} />
       )}
+      {openSpecJob !== undefined &&
+        createPortal(
+          <SpecModal boardId={boardId} job={openSpecJob} onClose={() => setOpenSpecId(undefined)} onBoardUpdated={adoptBoard} />,
+          document.body,
+        )}
       {board !== undefined && isAddCardOpen && (
         <AddCardModal boardId={boardId} onClose={handleCloseAddCard} onCreated={adoptBoard} />
       )}

@@ -11,9 +11,9 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { parse, type DefaultTreeAdapterTypes } from "parse5";
 import { FakeAgentProgram } from "../src/agent-programs/fake-agent-program.ts";
-import { describeUninspectedHtml, findCardProblem, inspectCardHtml, type CardContext } from "../src/server/card-checker.ts";
+import { describeUninspectedHtml, findCardProblem, hashCardRecord, inspectCardHtml, type CardContext } from "../src/server/card-checker.ts";
 import { addCardBridge, CARD_CONTENT_SECURITY_POLICY, loadCardFontStyle } from "../src/server/card-page.ts";
-import { PYTHON_VERSION, readCardRecordFields } from "../src/shared/card-record.ts";
+import { PYTHON_VERSION, readCardRecordFields, type CardRecordFields } from "../src/shared/card-record.ts";
 import { buildStyledSvg, CARD_STYLE, LEGACY_CARD_STYLES, WONG_PALETTE } from "../src/server/figure-style.ts";
 import { pinUvDownload } from "../src/server/python-environment.ts";
 import { startServer } from "../src/server/server.ts";
@@ -34,9 +34,10 @@ function makeContext(overrides: Partial<CardContext> = {}): CardContext {
     sourcesFolder: "/nonexistent",
     sourceNames: new Map([["growth.csv", "growth.csv"]]),
     cardIds,
-    // The cards on the board passed the check, as computed cards.
-    shownCardKinds: new Map(cardIds.map((cardId) => [cardId, "computed"])),
+    // The cards on the board passed the check, as computed cards with code of their own.
+    shownCardRecords: new Map(cardIds.map((cardId) => [cardId, { kind: "computed", inputFiles: ["growth.csv"], code: `print("${cardId}")` }])),
     userCardIds: new Set<string>(),
+    cardsBeforeEvidenceRules: new Map(),
     ...overrides,
   };
 }
@@ -505,7 +506,7 @@ describe("card-checker hardening for user cards and computed/agent cards", () =>
     assert.deepEqual(readCardRecordFields({ ...record, packageVersions: { Python: "3.12.7" } }).packageVersions, { Python: "3.12.7" });
   });
 
-  test("accepts a text-only direction card resting on at least two cards on the board, and rejects unsafe HTML, no text and too few cards", async () => {
+  test("accepts a text-only direction card resting on at least two independent cards on the board, with its conclusion, limitation and next test, and rejects unsafe HTML, no text, a missing part and too few cards", async () => {
     const directionRecord: Record<string, unknown> = {
       kind: "direction",
       agentProgram: "Claude Code",
@@ -513,16 +514,24 @@ describe("card-checker hardening for user cards and computed/agent cards", () =>
       date: "2026-12-10",
       followUpQuestion: "What next?",
       restsOn: ["card-a", "card-b"],
+      conclusion: "Strain C grows slowest in both cards.",
+      limitation: "A slower exponential phase explains it as well as a longer lag phase.",
+      nextTest: "Bootstrap intervals of the lag phase of each strain.",
+      nextTestSpec: "j-run01-bootstrap-lag-phase",
     };
     const context = makeContext({ cardIds: ["card-a", "card-b"] });
     const directionHtml = (body: string, head = "") =>
       `<!doctype html><html><head><meta name="card-width" content="2"><style>${CARD_STYLE}</style>${head}</head><body>${body}</body></html>`;
-    const validBody = "<h1>Lag phase drives the gap</h1><ul><li>Strain C lags in both cards.</li><li>Test the lag phase next.</li></ul>";
+    const validBody = "<h1>Lag phase drives the gap</h1>";
     assert.equal(await findCardProblem(context, inspectCardHtml(directionHtml(validBody)), directionRecord, "direction"), undefined);
 
     const rejected: [string, string, Record<string, unknown>, RegExp][] = [
-      ["one card", directionHtml(validBody), { ...directionRecord, restsOn: ["card-a"] }, /rests on 1 card, not on at least 2 cards/],
-      ["one card named twice", directionHtml(validBody), { ...directionRecord, restsOn: ["card-a", "card-a"] }, /rests on 1 card/],
+      ["one card", directionHtml(validBody), { ...directionRecord, restsOn: ["card-a"] }, /rests on 1 independent card that holds results, not on at least 2/],
+      ["one card named twice", directionHtml(validBody), { ...directionRecord, restsOn: ["card-a", "card-a"] }, /rests on 1 independent card/],
+      ["no conclusion", directionHtml(validBody), { ...directionRecord, conclusion: undefined }, /has no conclusion/],
+      ["no limitation", directionHtml(validBody), { ...directionRecord, limitation: undefined }, /has no limitation/],
+      ["no next test", directionHtml(validBody), { ...directionRecord, nextTest: undefined }, /has no nextTest/],
+      ["an empty next test", directionHtml(validBody), { ...directionRecord, nextTest: " " }, /needs nextTest as a text, when it is there/],
       ["a card not on the board", directionHtml(validBody), { ...directionRecord, restsOn: ["card-a", "gone"] }, /not on the board: gone/],
       ["no text", directionHtml("<div></div>"), directionRecord, /direction card with no text/],
       ["a script", directionHtml(validBody, "<script>alert(1)</script>"), directionRecord, /direction card with disallowed <script>/],
@@ -535,12 +544,55 @@ describe("card-checker hardening for user cards and computed/agent cards", () =>
     }
   });
 
-  test("accepts a text-only question card about a card on the board with 2 to 4 options and a recommended one and no follow-up question, and rejects bad records and HTML", async () => {
-    const questionRecord: Record<string, unknown> = {
+  test("a direction card counts two crops of one figure of one source, or two computed cards with the same input files and code, as one result", async () => {
+    const directionRecord: Record<string, unknown> = {
+      kind: "direction",
+      agentProgram: "Claude Code",
+      model: "claude",
+      date: "2026-12-12",
+      followUpQuestion: "What next?",
+      restsOn: ["first", "second"],
+      conclusion: "Strain C grows slowest.",
+      limitation: "One experiment only.",
+      nextTest: "Repeat the growth curves.",
+    };
+    const html = inspectCardHtml(`<!doctype html><html><head><style>${CARD_STYLE}</style></head><body><h1>Strain C grows slowest</h1></body></html>`);
+    const figure2b: CardRecordFields = { kind: "extracted", source: "paper.pdf", page: 3, figure: "Figure 2b" };
+    const computed: CardRecordFields = { kind: "computed", inputFiles: ["growth.csv", "strains.csv"], code: "fit(growth)" };
+    const cases: [string, CardRecordFields, CardRecordFields, boolean][] = [
+      ["two crops of one figure", figure2b, { ...figure2b }, false],
+      ["two figures of one source", figure2b, { ...figure2b, figure: "Figure 2c" }, true],
+      ["one figure on two pages", figure2b, { ...figure2b, page: 4 }, true],
+      ["one figure of two sources", figure2b, { ...figure2b, source: "preprint.pdf" }, true],
+      ["the same input files, in another order, and code", computed, { ...computed, inputFiles: ["strains.csv", "growth.csv"] }, false],
+      ["the same input files and other code", computed, { ...computed, code: "fit(growth, window=6)" }, true],
+      ["other input files and the same code", computed, { ...computed, inputFiles: ["growth.csv"] }, true],
+      ["a crop and a computed card", figure2b, computed, true],
+      ["two insight cards", { kind: "insight" }, { kind: "insight" }, true],
+    ];
+    for (const [label, first, second, isIndependent] of cases) {
+      const context = makeContext({ cardIds: ["first", "second"], shownCardRecords: new Map([["first", first], ["second", second]]) });
+      const problem = await findCardProblem(context, html, directionRecord, "direction");
+      if (isIndependent) assert.equal(problem, undefined, label);
+      else assert.match(problem ?? "", /rests on 1 independent card that holds results, not on at least 2: extracted cards of the same figure of the same source, and computed cards with the same input files and code, count once/, label);
+    }
+  });
+
+  test("a direction or question card on the board before the card checker asked for evidence is checked as before while its card record stays the same", async () => {
+    const html = (title: string) => inspectCardHtml(`<!doctype html><html><head><style>${CARD_STYLE}</style></head><body><h1>${title}</h1><p>Text.</p></body></html>`);
+    const earlierDirection: Record<string, unknown> = {
+      kind: "direction",
+      agentProgram: "Claude Code",
+      model: "claude",
+      date: "2026-12-01",
+      followUpQuestion: "What next?",
+      restsOn: ["card-a", "card-b"],
+    };
+    const earlierQuestion: Record<string, unknown> = {
       kind: "question",
       agentProgram: "Claude Code",
       model: "claude",
-      date: "2026-12-11",
+      date: "2026-12-01",
       question: "Lag phase or exponential phase next?",
       options: [
         { answer: "Lag phase", effect: "Queue the bootstrap lag-phase spec." },
@@ -549,14 +601,50 @@ describe("card-checker hardening for user cards and computed/agent cards", () =>
       recommendedAnswer: "Lag phase",
       restsOn: ["card-a"],
     };
-    const context = makeContext({ cardIds: ["card-a", "question"] });
+    const cases: [string, Record<string, unknown>, string, RegExp][] = [
+      ["direction", earlierDirection, "Lag phase drives the gap", /has no conclusion/],
+      ["question", earlierQuestion, "Lag phase or exponential phase next?", /has no preference, what only the user can decide/],
+    ];
+    for (const [cardId, record, title, newProblem] of cases) {
+      const cardIds = ["card-a", "card-b", cardId];
+      assert.match((await findCardProblem(makeContext({ cardIds }), html(title), record, cardId)) ?? "", newProblem, cardId);
+      const before = makeContext({ cardIds, cardsBeforeEvidenceRules: new Map([[cardId, hashCardRecord(record)]]) });
+      assert.equal(await findCardProblem(before, html(title), record, cardId), undefined, cardId);
+      // A card record that changed since, such as a rewritten direction, is checked by the rules of a new one.
+      assert.match((await findCardProblem(before, html(title), { ...record, date: "2026-12-12" }, cardId)) ?? "", newProblem, cardId);
+      // Another card under the card id of an earlier one is not that card.
+      assert.match((await findCardProblem(before, html(title), record, `${cardId}-2`)) ?? "", newProblem, cardId);
+    }
+    const before = makeContext({ cardIds: ["card-a", "direction"], cardsBeforeEvidenceRules: new Map([["direction", hashCardRecord({ ...earlierDirection, restsOn: ["card-a"] })]]) });
+    assert.match(
+      (await findCardProblem(before, html("Lag phase drives the gap"), { ...earlierDirection, restsOn: ["card-a"] }, "direction")) ?? "",
+      /rests on 1 card, not on at least 2 cards that hold results/,
+    );
+  });
+
+  test("accepts a text-only question card about a card on the board with 2 to 4 options, two of them resting on cards, a recommended one, a preference and no follow-up question, and rejects bad records and HTML", async () => {
+    const questionRecord: Record<string, unknown> = {
+      kind: "question",
+      agentProgram: "Claude Code",
+      model: "claude",
+      date: "2026-12-11",
+      question: "Lag phase or exponential phase next?",
+      options: [
+        { answer: "Lag phase", effect: "Queue the bootstrap lag-phase spec.", restsOn: ["card-a"] },
+        { answer: "Exponential phase", effect: "Fit growth rates per replicate.", restsOn: ["card-b"] },
+      ],
+      preference: "Whether the start or the rate of growth matters more to the user.",
+      recommendedAnswer: "Lag phase",
+      restsOn: ["card-a"],
+    };
+    const context = makeContext({ cardIds: ["card-a", "card-b", "question"] });
     const questionHtml = (body: string, head = "") =>
       `<!doctype html><html><head><meta name="card-width" content="2"><style>${CARD_STYLE}</style>${head}</head><body>${body}</body></html>`;
     const validBody = "<h1>Lag phase or exponential phase next?</h1><p>Card A shows strain C last; the answer decides the next analysis.</p>";
     assert.equal(await findCardProblem(context, inspectCardHtml(questionHtml(validBody)), questionRecord, "question"), undefined);
     const spacedBody = "<h1>Lag phase  or\n exponential phase next?</h1><p>Card A shows strain C last.</p>";
     assert.equal(await findCardProblem(context, inspectCardHtml(questionHtml(spacedBody)), questionRecord, "question"), undefined);
-    const fourOptions = ["A", "B", "C", "D"].map((answer) => ({ answer, effect: `Do ${answer}.` }));
+    const fourOptions = ["A", "B", "C", "D"].map((answer) => ({ answer, effect: `Do ${answer}.`, ...(answer === "D" ? {} : { restsOn: ["card-a"] }) }));
     assert.equal(
       await findCardProblem(context, inspectCardHtml(questionHtml(validBody)), { ...questionRecord, options: fourOptions, recommendedAnswer: "D" }, "question"),
       undefined,
@@ -579,10 +667,41 @@ describe("card-checker hardening for user cards and computed/agent cards", () =>
       ["a script", questionHtml(validBody, "<script>alert(1)</script>"), questionRecord, /question card with disallowed <script>/],
       ["a card file that shows another question", questionHtml(validBody), { ...questionRecord, question: "Stationary phase or death phase next?" }, /shows the question "Lag phase or exponential phase next\?", not the question of its card record, "Stationary phase or death phase next\?"/],
       ["a card file whose question is not in its <h1>", questionHtml("<p>Lag phase or exponential phase next?</p>"), questionRecord, /question card whose card file has no <h1> holding the question/],
+      ["no preference", questionHtml(validBody), { ...questionRecord, preference: undefined }, /has no preference, what only the user can decide/],
+      ["an empty preference", questionHtml(validBody), { ...questionRecord, preference: "" }, /needs preference as a text, when it is there/],
+      [
+        "one option resting on cards",
+        questionHtml(validBody),
+        { ...questionRecord, options: [{ answer: "Lag phase", effect: "Spec.", restsOn: ["card-a", "card-b"] }, { answer: "Exponential phase", effect: "Fit.", restsOn: [] }] },
+        /has 1 option that rests on cards on the board, not at least 2/,
+      ],
+      [
+        "an option resting on a card not on the board",
+        questionHtml(validBody),
+        { ...questionRecord, options: [{ answer: "Lag phase", effect: "Spec.", restsOn: ["card-a"] }, { answer: "Exponential phase", effect: "Fit.", restsOn: ["gone"] }] },
+        /not on the board: gone/,
+      ],
+      [
+        "an option resting on the question card",
+        questionHtml(validBody),
+        { ...questionRecord, options: [{ answer: "Lag phase", effect: "Spec.", restsOn: ["card-a"] }, { answer: "Exponential phase", effect: "Fit.", restsOn: ["question"] }] },
+        /an option that rests on the question card itself/,
+      ],
+      [
+        "an option whose cards are not a list",
+        questionHtml(validBody),
+        { ...questionRecord, options: [{ answer: "Lag phase", effect: "Spec.", restsOn: "card-a" }, { answer: "Exponential phase", effect: "Fit.", restsOn: ["card-b"] }] },
+        /needs options as a list/,
+      ],
     ];
     for (const [label, html, record, problem] of rejected) {
       assert.match((await findCardProblem(context, inspectCardHtml(html), record, "question")) ?? "", problem, label);
     }
+
+    // A start-up question card is asked before the board has the cards its options would rest on.
+    const startUpRecord = { ...questionRecord, options: [option("Lag phase"), option("Exponential phase")], preference: undefined };
+    assert.equal(await findCardProblem(makeContext({ cardIds: ["card-a", "start-up-question-1"] }), inspectCardHtml(questionHtml(validBody)), startUpRecord, "start-up-question-1"), undefined);
+    assert.match((await findCardProblem(context, inspectCardHtml(questionHtml(validBody)), startUpRecord, "question")) ?? "", /has no preference/);
   });
 
   test("hides a direction card whose HTML was not inspected or that counts itself among the cards it rests on", async () => {

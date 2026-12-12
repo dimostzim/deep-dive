@@ -38,6 +38,8 @@ import {
 
 const DEFAULT_CHOICE = { agentProgram: FAKE_AGENT_PROGRAM_NAME, model: "fake-model", effort: "none" };
 const UV_FOLDERS = [fileURLToPath(new URL("stand-in-uv", import.meta.url))];
+/** The run's log named in an interest profile update instruction. */
+const RUN_LOG_FILE = "run-logs/interest-profile-update.jsonl";
 
 /** A fake agent program whose model list waits until the test lets it answer, and which counts its runs. */
 class SlowStartingAgentProgram extends FakeAgentProgram {
@@ -151,7 +153,7 @@ test("a run stopped while its agent program is starting never starts the agent p
   assert.deepEqual(await readdir(path.join(boardFolder, "cards")), []);
   // Stopped before the run log was made, so it leaves none.
   // "data" is this test's data folder of the app, which holds the Pythons installed before the agent program starts.
-  assert.deepEqual((await readdir(boardFolder)).filter((name) => name !== "data"), ["cards", "cards-before-last-run.json", "sources"]);
+  assert.deepEqual((await readdir(boardFolder)).filter((name) => name !== "data"), ["cards", "cards-before-evidence-rules.json", "cards-before-last-run.json", "sources"]);
   await rm(boardFolder, { recursive: true, force: true });
 });
 
@@ -351,7 +353,7 @@ test("a board run acts only on the new lines no targeted run handled, and the in
   );
   assert.match(changedLogInstruction, /The interest profile learns from lines 1 to 2 of the log/);
 
-  const updateInstruction = createInterestProfileUpdateInstruction(1, 3);
+  const updateInstruction = createInterestProfileUpdateInstruction(1, 3, RUN_LOG_FILE);
   assert.match(updateInstruction, /^You are updating the interest profile of one board/);
   assert.match(updateInstruction, /^The interest profile learns from lines 2 to 3 of the log, including the lines that targeted runs handled\. /m);
   assert.match(updateInstruction, /^## Goal\n- <one sentence/m);
@@ -370,7 +372,7 @@ test("a board run acts only on the new lines no targeted run handled, and the in
     /^- A spec: "dismiss-spec" is an inferred lack of interest in that analysis; "edit-spec" is at most an inferred line, since the spec says what the user wants from that one analysis, not where the board should go; "run-spec" is an inferred interest in that analysis\.$/m,
   );
   assert.doesNotMatch(updateInstruction, /The app did not accept/);
-  assert.match(boardInstruction, /^- Direction card: the general direction that follows from the findings in the findings note \(findings\.md\)/m);
+  assert.match(boardInstruction, /^- Direction card: where the work stands and what to test next, from the findings in the findings note \(findings\.md\)/m);
   // Only a board run writes the findings note, and every run reads it instead of rereading every card.
   assert.match(boardInstruction, /^- findings\.md, if it exists: the findings note, what this board has established, each finding naming the cards behind it\. Read it for what is known instead of rereading every card\.$/m);
   assert.match(boardInstruction, /^- findings\.md: the findings note, rewritten \(never only appended to\) from its current text and the cards, in this form:\n## Established\n- <a result in one sentence> \(cards: <card id>, <card id>\)$/m);
@@ -603,44 +605,84 @@ test("the board run and the runs that only rewrite the interest profile or the f
   assert.match(boardInstruction, /Write only inside the board folder, except your rewrites of interest-profile\.md and findings\.md, as "Files to write at the end" says\./);
   assert.ok(boardInstruction.includes(rule("interest-profile.md", profilePath)));
   assert.ok(boardInstruction.includes(rule("findings.md", findingsPath)));
-  assert.ok(createInterestProfileUpdateInstruction(0, 2, undefined, profilePath).includes(rule("interest-profile.md", profilePath)));
+  assert.ok(createInterestProfileUpdateInstruction(0, 2, RUN_LOG_FILE, undefined, profilePath).includes(rule("interest-profile.md", profilePath)));
+  // The update writes the profile only to its private place, but appends the withdrawals of settled question cards to its run's log.
+  assert.ok(
+    createInterestProfileUpdateInstruction(0, 2, RUN_LOG_FILE, undefined, profilePath).includes(
+      `Write only to ${profilePath}, and append lines only to the run's log, ${RUN_LOG_FILE}.`,
+    ),
+  );
   assert.ok(createFindingsRebuildInstruction({ pinnedCardIds: [], thumbsUpCardIds: [] }, undefined, findingsPath).includes(rule("findings.md", findingsPath)));
 });
 
 test("run instructions define the question card, its record and its cap, say what an answer and a declined question mean, and make an answer a stated line of the interest profile", () => {
   const boardInstruction = createRunInstruction("Codex", "gpt-6.2-sol", new Date(2026, 11, 11), { interactionLogLines: 0, sources: [] }, undefined, "run-logs/run.jsonl");
-  assert.match(boardInstruction, /Question card: one question to the user at a real fork in the work, when the results support two directions and the user's answer changes what you do next\./);
-  assert.match(boardInstruction, /Its text names the specific cards or results the question is about and what changes depending on the answer\. No fork, no question card\./);
-  assert.match(boardInstruction, /Never ask what you can find out yourself from the sources, the cards, the interest profile or the findings note, never ask a generic question/);
-  assert.match(boardInstruction, /At most 2 question cards are open at a time, shown on the board and neither answered nor declined; the app shows no more/);
-  assert.match(boardInstruction, /the app draws the options and a field for a typed answer below the card, so put neither in the card file/);
   assert.match(
     boardInstruction,
-    /A question card's record also has:\n- "question": the question, as in its <h1>\n- "options": 2 to 4 answers the user can pick, each \{"answer": "<a few words>", "effect": "<what you do next when the user picks it>"\}\n- "recommendedAnswer": the "answer" of the option you recommend, copied exactly\n- "restsOn": a list of the ids of the cards on the board the question is about, at least one/,
+    /Question card: one question to the user, only when at least two next actions are each supported by cards on the board and the choice between them depends on what the user wants, which the cards cannot tell\. Ask no question when one option is clearly better on the evidence: do it, or make it the next test of the direction card\./,
+  );
+  assert.match(
+    boardInstruction,
+    /Never ask what the sources, the cards, the interest profile or the findings note already answer, never ask only for a confirmation of what you would do anyway, never ask a generic question/,
+  );
+  assert.match(boardInstruction, /When you decide not to ask and propose a spec for the next step, write the options you did not ask about into that spec, as alternative steps or alternative outcomes/);
+  assert.match(
+    boardInstruction,
+    /At most 2 question cards are open or waiting at a time, which every question card in cards\/ that is not in removed-cards\.json is; make one only while fewer are, since the app shows no more than 2\./,
+  );
+  const questionCheck =
+    /Check again every question card in cards\/ that is not in removed-cards\.json, using findings\.md and interest-profile\.md: when an answer to another question card, a finding or the interest profile has settled it, or the sources or the cards now answer it, withdraw it with one line appended to the run's log, (\S+), with a shell command such as `echo '\{"withdrawnQuestion":"<card id>","reason":"<what settled it, in one line>"\}' >> \1`, writing each single quote in it as \\u0027; the app then takes it off the board\. Never remove or change its files\./;
+  assert.equal(questionCheck.exec(boardInstruction)?.[1], "run-logs/run.jsonl");
+  assert.match(boardInstruction, /the app draws the options, what each one does, and a field for a typed answer below the card, so put none of them in the card file/);
+  assert.match(
+    boardInstruction,
+    /A question card's record also has:\n- "question": the question, as in its <h1>\n- "options": 2 to 4 answers the user can pick, each \{"answer": "<a few words>", "effect": "<what you do next when the user picks it>", "restsOn": \[<the ids of the cards on the board that support doing it>\]\}; at least two options rest on cards\n- "preference": what only the user can decide, which the cards cannot tell, in one sentence\n- "recommendedAnswer": the "answer" of the option you recommend, copied exactly\n- "restsOn": a list of the ids of the cards on the board the question is about, at least one/,
   );
   assert.match(boardInstruction, /- "answer-question": the user answered the question card "cardId": "question" is its question, and "answer" the user's answer/);
   assert.match(boardInstruction, /Do what the chosen option's "effect" says, or what the typed answer asks, such as writing the specs it calls for/);
   assert.match(boardInstruction, /On a question card, it means the user declined the question: never ask it, or a question like it, again\./);
-  assert.match(boardInstruction, /removed-cards\.json, if it exists: the ids of cards the user removed, and of question cards the user answered/);
+  assert.match(boardInstruction, /removed-cards\.json, if it exists: the ids of cards the user removed, and of question cards the user answered or a run withdrew/);
   assert.match(boardInstruction, /A card record other than a question card's, which is itself a question, may also have:\n- "followUpQuestion", only when/);
   const statedAnswerRule =
     /- "answer-question": a \[stated\] line that states the "answer" to the "question" as where the work goes and ends with the question card's "cardId", such as ".*\(question: growth-question\)"; a later answer to the same question card replaces that line\./;
   assert.match(boardInstruction, statedAnswerRule);
-  const updateInstruction = createInterestProfileUpdateInstruction(0, 2);
+  const updateInstruction = createInterestProfileUpdateInstruction(0, 2, RUN_LOG_FILE);
   assert.match(updateInstruction, statedAnswerRule);
   assert.match(updateInstruction, /An "answer-question" line holds the "question" of a question card and the user's "answer"\./);
+  // An answer can settle another question card, so the update that follows each answer checks them too.
+  assert.equal(questionCheck.exec(updateInstruction)?.[1], RUN_LOG_FILE);
+  assert.match(updateInstruction, /Change no other file of the board folder, except the lines you append to the run's log\./);
 });
 
 test("run instructions define the direction card, allow insight cards a few sentences or bullet points, ask for short insightful text everywhere, and move superseded cards to the bottom", () => {
   const shortTextRule = /Short, insightful text: .*write no filler, and never restate in words what a figure already shows/;
   const boardInstruction = createRunInstruction("Codex", "gpt-6.2-sol", new Date(2026, 11, 10), { interactionLogLines: 0, sources: [] }, undefined, "run-logs/run.jsonl");
   assert.match(boardInstruction, /Make cards of these six kinds only/);
-  assert.match(boardInstruction, /Make one only when enough results support it, such as several pinned or thumbs-up cards that connect/);
-  assert.match(boardInstruction, /Keep at most one current direction card, and rewrite it under its card id when the direction changes/);
+  assert.match(
+    boardInstruction,
+    /in three parts of its card record: the conclusion that the cards it rests on have in common; its strongest limitation or a competing explanation, naming the cards on the board that speak against the conclusion when there are any; and the next test, the one observation or analysis that would tell the conclusion and the limitation apart\./,
+  );
+  assert.match(
+    boardInstruction,
+    /It rests on at least two independent cards that hold results: two extracted cards of the same figure of the same source, or two computed cards with the same input files and code, count as one\./,
+  );
+  assert.match(
+    boardInstruction,
+    /When the next test is an analysis that a spec can carry out, name that spec in its card record: a spec already in work\/jobs\/, or one new spec that you write in this run \(see "Specs for long analyses"\)\. One next test, not a list\./,
+  );
+  assert.match(boardInstruction, /When the results support two directions and only what the user wants tells them apart, write a question card instead\./);
+  assert.match(boardInstruction, /No direction yet is a valid state: make no direction card while the results do not support one\./);
+  assert.match(
+    boardInstruction,
+    /Keep at most one current direction card, and rewrite it under its card id only after materially new evidence since it was made: a new source, a finished run of a spec, a corrected or disputed finding, or a new answer to a question card\./,
+  );
   assert.match(boardInstruction, /Never overwrite or remove a pinned direction card: it stays as a snapshot, and a changed direction goes into a new direction card beside it/);
   assert.match(boardInstruction, /After the user gave a direction card a thumbs down, make no direction card again until new sources or new cards arrive/);
-  assert.match(boardInstruction, /make each next step worth taking a suggestion card/);
-  assert.match(boardInstruction, /A direction card's record also has:\n- "restsOn": a list of the ids of the cards on the board it rests on, at least two/);
+  assert.match(boardInstruction, /A direction card's <body> holds the direction in one line in <h1>, and nothing else: the app shows its conclusion, limitation and next test from its card record, and the link to its spec, below the card\./);
+  assert.match(
+    boardInstruction,
+    /A direction card's record also has:\n- "restsOn": a list of the ids of the cards on the board it rests on, at least two of them independent cards that hold results, and the cards that speak against the conclusion\n- "conclusion": [^\n]+\n- "limitation": [^\n]+\n- "nextTest": [^\n]+\n- "nextTestSpec", only when a spec carries out the next test: its spec id\n/,
+  );
   assert.match(boardInstruction, /Insight card: what follows from the cards it rests on, in a few sentences or bullet points/);
   assert.doesNotMatch(boardInstruction, /Insight card:[^\n]*at most two sentences/);
   assert.match(boardInstruction, shortTextRule);
@@ -656,8 +698,11 @@ test("run instructions define the direction card, allow insight cards a few sent
     feedback: "Shorter",
     outputManifestPath: "work/targeted-runs/tr-remake01/output-cards.json",
   });
-  assert.match(remakeInstruction, /A direction card has no picture/);
-  assert.match(remakeInstruction, /- direction: "restsOn" \(list of at least two existing card ids\)/);
+  assert.match(remakeInstruction, /A direction card has no picture: its <body> holds the direction in one line in <h1>, and nothing else/);
+  assert.match(
+    remakeInstruction,
+    /- direction: "restsOn" \(list of existing card ids, at least two of them independent cards that hold results: [^)]+\), "conclusion" \([^)]+\), "limitation" \([^)]+\), "nextTest" \([^)]+\), each in one or two sentences, optional "nextTestSpec" \(the spec id of an existing spec that carries out the next test\)/,
+  );
   assert.match(remakeInstruction, shortTextRule);
   assert.match(
     remakeInstruction,
@@ -1098,7 +1143,11 @@ test("a board run whose rewrite of the findings note is not accepted keeps the o
 
 test("a finding that rests on a question card is not accepted, in a board run and in a rebuild, also once the question is answered", async () => {
   const growthQuestion = FIXED_CARDS.find((card) => card.id === "growth-question")!;
-  const questionCard: FakeCard = { ...growthQuestion, record: { ...growthQuestion.record!, restsOn: ["slow-strain"] } as CardRecord };
+  const questionRecord = growthQuestion.record as Extract<CardRecord, { kind: "question" }>;
+  const questionCard: FakeCard = {
+    ...growthQuestion,
+    record: { ...questionRecord, restsOn: ["slow-strain"], options: questionRecord.options.map((option) => ({ ...option, restsOn: ["slow-strain"] })) },
+  };
   const { store, runs, agentProgram, boardId, boardFolder, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([COMPUTED_CARD, questionCard]);
   try {
     await runToEnd();

@@ -3,8 +3,8 @@ import { useState, type FormEvent } from "react";
 import type { QuestionCardInfo } from "../shared/api.ts";
 
 /**
- * The answers to a question: a button for each option, the recommended one marked and each showing what it changes on
- * hover, and a field for a typed answer. Under a question card it answers the card; in the prompt history it changes an
+ * The answers to a question: a button for each option, the recommended one marked and each showing beside its answer
+ * what the app does next when the user picks it, and a field for a typed answer. Under a question card it answers the card; in the prompt history it changes an
  * earlier answer, which it marks as the current one. Without options only the field is shown.
  */
 export function QuestionAnswers({
@@ -55,13 +55,15 @@ export function QuestionAnswers({
                 key={option.answer}
                 type="button"
                 className={classNames}
-                title={option.effect}
                 aria-pressed={currentAnswer === undefined ? undefined : isCurrent}
                 disabled={isDisabled}
                 onClick={() => void send(option.answer)}
               >
-                <span>{option.answer}</span>
-                {isRecommended && <span className="question-recommended">recommended</span>}
+                <span className="question-option-answer">
+                  {option.answer}
+                  {isRecommended && <> <span className="question-recommended">recommended</span></>}
+                </span>
+                <span className="question-option-effect">{option.effect}</span>
               </button>
             );
           })}

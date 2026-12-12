@@ -24,8 +24,8 @@ ${figure === undefined ? "" : `<div class="figure">${figure}</div>\n`}<h1>${titl
 `;
 }
 
-/** A direction card is text only: a title and bullet points, with no picture. */
-function directionCardHtml(width: number, title: string, points: string[]): string {
+/** A direction card is text only: the direction in its title, with no picture; the app shows the parts of its card record below it. */
+function directionCardHtml(width: number, title: string): string {
   return `<!doctype html>
 <html>
 <head>
@@ -36,9 +36,6 @@ function directionCardHtml(width: number, title: string, points: string[]): stri
 </head>
 <body>
 <h1>${title}</h1>
-<ul>
-${points.map((point) => `<li>${point}</li>`).join("\n")}
-</ul>
 </body>
 </html>
 `;
@@ -173,15 +170,15 @@ export const FIXED_CARDS: FakeCard[] = [
   },
   {
     id: "growth-direction",
-    html: directionCardHtml(2, "Strain C's slow growth points to its lag phase", [
-      "Strain C is the slowest strain in Figure 2b and in the computed doubling times, so the gap is consistent across the paper and the data.",
-      "The open question is whether a longer lag phase, rather than a slower exponential phase, causes it.",
-      "Next step: the bootstrap lag-phase intervals on growth.csv, queued as a spec in Jobs.",
-    ]),
+    html: directionCardHtml(2, "Strain C's slow growth points to its lag phase"),
     record: {
       ...RECORD_BASE,
       kind: "direction",
       restsOn: ["growth-curves", "doubling-times", "doubling-matches-figure"],
+      conclusion: "Strain C is the slowest strain both in Figure 2b of the paper and in the doubling times computed from growth.csv.",
+      limitation: "A slower exponential phase would explain the gap as well as a longer lag phase; neither card tells the two apart.",
+      nextTest: "Bootstrap intervals of the lag phase of each strain: strain C's interval clear of A's and B's points to the lag phase.",
+      nextTestSpec: "j-fake01-bootstrap-lag-phase",
       followUpQuestion: "Does strain C have a longer lag phase than strains A and B?",
     },
   },
@@ -190,16 +187,17 @@ export const FIXED_CARDS: FakeCard[] = [
     html: questionCardHtml(
       2,
       GROWTH_QUESTION,
-      "Figure 2b and the computed doubling times both put strain C last, but neither tells the two phases apart. Lag phase queues the bootstrap lag-phase spec; exponential phase fits growth rates per replicate instead.",
+      "Figure 2b and the computed doubling times both put strain C last, but neither tells the lag phase and the exponential phase apart. Which phase matters is up to you.",
     ),
     record: {
       ...RECORD_BASE,
       kind: "question",
       question: GROWTH_QUESTION,
       options: [
-        { answer: "Lag phase", effect: "Queue the bootstrap lag-phase intervals on growth.csv as a spec." },
-        { answer: "Exponential phase", effect: "Fit growth rates per replicate and compare strain C with strains A and B." },
+        { answer: "Lag phase", effect: "Queue the bootstrap lag-phase intervals on growth.csv as a spec.", restsOn: ["growth-curves"] },
+        { answer: "Exponential phase", effect: "Fit growth rates per replicate and compare strain C with strains A and B.", restsOn: ["doubling-times"] },
       ],
+      preference: "Whether the start of growth or the rate of growth of strain C matters more to your work.",
       recommendedAnswer: "Lag phase",
       restsOn: ["growth-curves", "doubling-times"],
     },

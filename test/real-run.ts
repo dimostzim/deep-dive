@@ -263,15 +263,17 @@ const targetedRunLogIds = new Set(runLogs.map((name) => /-targeted-(.+)\.jsonl$/
 const boardRunLogs = runLogs.filter((name) => !/-targeted-.+\.jsonl$/.test(name));
 const runLog = [...runLogTexts.values()].join("\n");
 const countTargetedRuns = (kind: TargetedRunKind) => [...targetedRunKinds.values()].filter((seen) => seen === kind).length;
-// Question cards beyond the open ones the board shows wait, written but not shown, until one is answered.
-const removedCardIds: unknown = await readJson(path.join(boardFolder, REMOVED_CARDS_FILE));
+// Question cards beyond the open ones the board shows wait, written but not shown, until one is answered. A question
+// card that a run withdrew is in the list of removed cards, as an answered one is.
+const removedCardList: unknown = await readJson(path.join(boardFolder, REMOVED_CARDS_FILE));
+const removedCardIds = Array.isArray(removedCardList) ? removedCardList.filter((id): id is string => typeof id === "string") : [];
 const writtenCardIds = (await readdir(path.join(boardFolder, CARDS_FOLDER))).filter((name) => name.endsWith(".html")).map((name) => name.slice(0, -".html".length));
 const shownCards = await Promise.all(
   board.cards.map(async (card) => ({ ...card, record: await readJson(path.join(boardFolder, CARDS_FOLDER, card.id + ".json")) })),
 );
 const waitingQuestionCardIds: string[] = [];
 for (const id of writtenCardIds) {
-  if (board.cards.some((card) => card.id === id) || (Array.isArray(removedCardIds) && removedCardIds.includes(id))) continue;
+  if (board.cards.some((card) => card.id === id) || removedCardIds.includes(id)) continue;
   if ((await readJson(path.join(boardFolder, CARDS_FOLDER, id + ".json")))?.kind === "question") waitingQuestionCardIds.push(id);
 }
 for (const { id, width, record } of shownCards) {
@@ -333,11 +335,16 @@ const failures = [
   ...wrongPackageVersions,
   ...changedUserFiles.map((filePath) => `a file of the user's Pythons, uv, pip or conda changed: ${filePath}`),
   linkedEnvironmentFiles.length > 0 && `files of the board's Python environment are links: ${linkedEnvironmentFiles.slice(0, 5).join(", ")}`,
-  ...writtenCardIds.filter((id) => !shownCardIds.includes(id) && !waitingQuestionCardIds.includes(id)).map((id) => `the card ${id} does not pass the card checker`),
+  ...writtenCardIds
+    .filter((id) => !shownCardIds.includes(id) && !waitingQuestionCardIds.includes(id) && !removedCardIds.includes(id))
+    .map((id) => `the card ${id} does not pass the card checker`),
   ...shownCards.filter((card) => card.record.agentProgram !== agentProgram.name).map((card) => `the card record of ${card.id} does not name ${agentProgram.name}`),
   agentWidthCards.length >= 3 && new Set(agentWidthCards.map((card) => card.width)).size === 1 && `every card has the same width (${agentWidthCards[0]!.width})`,
   interestProfile === "" && "the interest profile is empty",
-  !(Array.isArray(cardOrder) && JSON.stringify(cardOrder.filter((id) => !waitingQuestionCardIds.includes(id)).sort()) === JSON.stringify([...shownCardIds].sort())) &&
+  !(
+    Array.isArray(cardOrder) &&
+    JSON.stringify(cardOrder.filter((id) => !waitingQuestionCardIds.includes(id) && !removedCardIds.includes(id)).sort()) === JSON.stringify([...shownCardIds].sort())
+  ) &&
     "the card order does not list exactly the cards shown",
 ].filter((failure) => failure !== false);
 const countKind = (kind: string) => shownCards.filter((card) => card.record.kind === kind).length;

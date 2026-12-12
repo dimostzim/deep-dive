@@ -63,16 +63,33 @@ interface InsightFields {
   reasoning: string;
 }
 
+/**
+ * A direction card made before its card record held its three parts has none of them; the card checker asks the card
+ * record of any other direction card for its three parts.
+ */
 interface DirectionFields {
-  /** The ids of the cards the direction card rests on; the card checker asks for at least two. */
+  /** The ids of the cards the direction card rests on; the card checker asks for at least two independent cards that hold results. */
   restsOn: string[];
+  /** What the cards it rests on have in common, in one or two sentences. */
+  conclusion?: string;
+  /** The strongest limitation of the conclusion, or a competing explanation, in one or two sentences. */
+  limitation?: string;
+  /** The next observation or analysis that would tell the conclusion and its limitation apart, in one or two sentences. */
+  nextTest?: string;
+  /** The spec id of the spec in Jobs that carries out the next test, when the next test is an analysis the app can run. */
+  nextTestSpec?: string;
 }
 
 interface QuestionFields {
   /** The question to the user, in one sentence. */
   question: string;
-  /** The answers the user can pick, 2 to 4, each with what the app does next when the user picks it. */
+  /** The answers the user can pick, 2 to 4, each with what the app does next when the user picks it and the cards that support it. */
   options: QuestionOption[];
+  /**
+   * What only the user can decide, which the cards on the board cannot, in one sentence. A start-up question card, and
+   * a question card made before its card record held it, have none; the card checker asks any other question card for it.
+   */
+  preference?: string;
   /** The answer of the option the run recommends. */
   recommendedAnswer: string;
   /** The ids of the cards the question is about; the card checker asks for at least one. */
@@ -84,6 +101,8 @@ export interface QuestionOption {
   answer: string;
   /** What the app does next when the user picks this answer. */
   effect: string;
+  /** The ids of the cards on the board that support doing what `effect` says. */
+  restsOn?: string[];
 }
 
 /** The fewest and most options of a question card. */
@@ -167,11 +186,16 @@ const TEXT_MAP: FieldCheck = {
     typeof value === "object" && value !== null && !Array.isArray(value) && Object.entries(value).every(([key, text]) => isText(key) && isText(text)),
 };
 const QUESTION_OPTIONS: FieldCheck = {
-  type: `list of ${MIN_QUESTION_OPTIONS} to ${MAX_QUESTION_OPTIONS} options, each {"answer": a text, "effect": a text}, with different answers`,
+  type: `list of ${MIN_QUESTION_OPTIONS} to ${MAX_QUESTION_OPTIONS} options, each {"answer": a text, "effect": a text, "restsOn": a list of texts, when it is there}, with different answers`,
   hasType: (value) => {
     if (!Array.isArray(value) || value.length < MIN_QUESTION_OPTIONS || value.length > MAX_QUESTION_OPTIONS) return false;
     const isOption = (option: unknown) =>
-      typeof option === "object" && option !== null && !Array.isArray(option) && isText((option as Record<string, unknown>).answer) && isText((option as Record<string, unknown>).effect);
+      typeof option === "object" &&
+      option !== null &&
+      !Array.isArray(option) &&
+      isText((option as Record<string, unknown>).answer) &&
+      isText((option as Record<string, unknown>).effect) &&
+      TEXT_LIST_IF_PRESENT.hasType((option as Record<string, unknown>).restsOn);
     return value.every(isOption) && new Set(value.map((option: QuestionOption) => option.answer.trim())).size === value.length;
   },
 };
@@ -216,8 +240,8 @@ export const KIND_FIELD_CHECKS: {
     scripts: TEXT_LIST_IF_PRESENT,
   },
   insight: { restsOn: NON_EMPTY_TEXT_LIST, reasoning: TEXT },
-  direction: { restsOn: NON_EMPTY_TEXT_LIST },
-  question: { question: TEXT, options: QUESTION_OPTIONS, recommendedAnswer: TEXT, restsOn: NON_EMPTY_TEXT_LIST },
+  direction: { restsOn: NON_EMPTY_TEXT_LIST, conclusion: TEXT_IF_PRESENT, limitation: TEXT_IF_PRESENT, nextTest: TEXT_IF_PRESENT, nextTestSpec: TEXT_IF_PRESENT },
+  question: { question: TEXT, options: QUESTION_OPTIONS, preference: TEXT_IF_PRESENT, recommendedAnswer: TEXT, restsOn: NON_EMPTY_TEXT_LIST },
   suggestion: { reason: TEXT, link: HTTP_LINK_IF_PRESENT, code: TEXT_IF_PRESENT, packages: TEXT_LIST_IF_PRESENT },
   user: { note: TEXT_IF_PRESENT, imageName: TEXT_IF_PRESENT },
 };

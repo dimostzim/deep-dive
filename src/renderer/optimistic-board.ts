@@ -173,8 +173,9 @@ export function areCardViewsEqual(a: CardView, b: CardView): boolean {
       a.demotedOrder === b.demotedOrder &&
       Boolean(a.isRemaking) === Boolean(b.isRemaking) &&
       areSuggestionsEqual(a.suggestion, b.suggestion) &&
-      // A question's options are small; their JSON compares them whole.
-      JSON.stringify(a.question) === JSON.stringify(b.question))
+      // A question's options and a direction's parts are small; their JSON compares them whole.
+      JSON.stringify(a.question) === JSON.stringify(b.question) &&
+      JSON.stringify(a.direction) === JSON.stringify(b.direction))
   );
 }
 

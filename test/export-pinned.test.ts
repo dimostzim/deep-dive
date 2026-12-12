@@ -164,11 +164,14 @@ function makeTestCards(): FakeCard[] {
     },
     {
       id: "growth-direction",
-      html: `<!doctype html><html><head><meta charset="utf-8"><meta name="card-width" content="2"><style>${CARD_STYLE}</style></head><body><h1>Growth rates hold across datasets</h1><ul><li>Both datasets give the slope of Figure 1a.</li><li>Next: test strain C.</li></ul></body></html>\n`,
+      html: `<!doctype html><html><head><meta charset="utf-8"><meta name="card-width" content="2"><style>${CARD_STYLE}</style></head><body><h1>Growth rates hold across datasets</h1></body></html>\n`,
       record: {
         ...base,
         kind: "direction",
         restsOn: ["extracted-fig", "computed-a", "insight-link"],
+        conclusion: "Both datasets give the slope of Figure 1a.",
+        limitation: "Both datasets come from strains A and B.",
+        nextTest: "Test strain C.",
         followUpQuestion: "Does strain C follow?",
       },
     },
@@ -619,7 +622,7 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     assert.match(runResult.stdout, /No computed card scripts to run\./);
   });
 
-  test("exports a pinned direction card with every bullet point and the cards it rests on", async () => {
+  test("exports a pinned direction card with its conclusion, limitation and next test and the cards it rests on", async () => {
     await pinCard(server, boardId, "growth-direction");
     const res = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
       method: "POST",
@@ -633,7 +636,7 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     // A direction card is text: a titled paragraph without a figure number, and no figure in the methods.
     assertInOrder(report, [
       "## Discussion and next steps",
-      "#### Growth rates hold across datasets\n\nBoth datasets give the slope of Figure 1a.\n\nNext: test strain C.",
+      "#### Growth rates hold across datasets\n\n- **Conclusion:** Both datasets give the slope of Figure 1a.\n- **Limitation:** Both datasets come from strains A and B.\n- **Next test:** Test strain C.",
       "| — | `growth-direction` | direction |",
       "- `growth-direction`: **Rests on:** `extracted-fig`, `computed-a`, `insight-link`",
     ]);
@@ -689,7 +692,7 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
       "## Negative results",
       "### Replicates do not differ.\n\nReplicates do not differ. Figure 3 shows it.\n\n#### Figure 3. Figure 1a: optical density crop",
       "## Discussion and next steps\n\nThe findings rest only on the pinned cards.",
-      "#### Growth rates hold across datasets\n\nBoth datasets give the slope of Figure 1a.",
+      "#### Growth rates hold across datasets\n\n- **Conclusion:** Both datasets give the slope of Figure 1a.",
       "**Open questions**\n\n- Does strain C follow?",
       "## Not included in this report",
       // A dead end is left out as a dead end, even when it names a pinned card.

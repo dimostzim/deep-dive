@@ -12,6 +12,7 @@ import {
 import { answerQuestion, cardPath } from "./api.ts";
 import type { CardPlacement } from "./board-layout.ts";
 import { CardActions } from "./CardActions.tsx";
+import { DirectionParts } from "./DirectionParts.tsx";
 import { areCardPlacementsEqual, areCardViewsEqual } from "./optimistic-board.ts";
 import { QuestionAnswers } from "./QuestionAnswers.tsx";
 import { SuggestionBar } from "./SuggestionBar.tsx";
@@ -29,7 +30,7 @@ const STOPPED_NOTICE_HEIGHT = 96;
 const FOCUSABLE_SELECTOR =
   'button:not(:disabled):not([tabindex="-1"]), input:not(:disabled):not(.visually-hidden):not([type="hidden"]):not([tabindex="-1"]), textarea:not(:disabled):not([tabindex="-1"]), select:not(:disabled):not([tabindex="-1"]), a[href]:not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])';
 
-/** How many board grid rows a card spans on the board, including its border, status strip (New / Remaking), suggestion or question bar and vertical gap. */
+/** How many board grid rows a card spans on the board, including its border, status strip (New / Remaking), suggestion, question or direction bar and vertical gap. */
 export function calculateCardRows(boardHeight: number, footerHeight: number, hasStatusStrip: boolean, isStopped: boolean): number {
   return Math.ceil(((isStopped ? STOPPED_NOTICE_HEIGHT : boardHeight) + (hasStatusStrip ? NEW_STRIP_HEIGHT : 0) + footerHeight + 2 * CARD_BORDER + GRID_GAP) / GRID_ROW_HEIGHT);
 }
@@ -46,6 +47,8 @@ interface CardFrameProps {
   isThumbsDownOpen: boolean;
   /** The card on the board changed since it was enlarged; the older version stays shown until the user reloads it. */
   isChanged?: boolean;
+  /** For a direction card whose next test a spec in Jobs carries out: the title of that spec. */
+  nextTestSpecTitle?: string;
   actionError?: string;
   onBoardHeightChange: (cardId: string, contentHeight: number, footerHeight: number) => void;
   onCardAction: (cardId: string, action: CardAction) => void;
@@ -54,6 +57,7 @@ interface CardFrameProps {
   onClose: () => void;
   onShowAgain: (cardId: string) => void;
   onReload: (version: string) => void;
+  onOpenSpec: (specId: string) => void;
   children: ReactNode;
 }
 
@@ -74,6 +78,7 @@ function CardFrameInner({
   isHighlighted = false,
   isThumbsDownOpen,
   isChanged = false,
+  nextTestSpecTitle,
   actionError,
   onBoardHeightChange,
   onCardAction,
@@ -82,6 +87,7 @@ function CardFrameInner({
   onClose,
   onShowAgain,
   onReload,
+  onOpenSpec,
   children,
 }: CardFrameProps) {
   const frame = useRef<HTMLIFrameElement>(null);
@@ -91,6 +97,8 @@ function CardFrameInner({
   const [height, setHeight] = useState(DEFAULT_CARD_HEIGHT);
   const heightRef = useRef(DEFAULT_CARD_HEIGHT);
   const footerHeightRef = useRef(0);
+  const hasDirectionBar =
+    card.direction !== undefined && (!card.direction.isCurrent || card.direction.parts !== undefined || nextTestSpecTitle !== undefined);
   // The theme at loading rides in the fragment, and later ones by message. The address changes, which loads
   // the card again, only when the card changed, and an enlarged card waits until the user reloads or closes it.
   const [loaded, setLoaded] = useState({ version: card.version, theme });
@@ -129,7 +137,7 @@ function CardFrameInner({
     const observer = new ResizeObserver(measure);
     observer.observe(element);
     return () => observer.disconnect();
-  }, [card.id, card.suggestion !== undefined, card.question !== undefined, isEnlarged, onBoardHeightChange]);
+  }, [card.id, card.suggestion !== undefined, card.question !== undefined, hasDirectionBar, isEnlarged, onBoardHeightChange]);
 
   useLayoutEffect(() => {
     if (isEnlarged && bodyScroll.current !== null) bodyScroll.current.scrollTop = 0;
@@ -290,6 +298,11 @@ function CardFrameInner({
               />
             </div>
           )}
+          {hasDirectionBar && (
+            <div ref={footer} className="direction-bar">
+              <DirectionParts direction={card.direction!} nextTestSpecTitle={nextTestSpecTitle} onOpenSpec={onOpenSpec} />
+            </div>
+          )}
           {children}
         </div>
       </div>
@@ -307,6 +320,7 @@ function areCardFramePropsEqual(prev: CardFrameProps, next: CardFrameProps): boo
     prev.isHighlighted !== next.isHighlighted ||
     prev.isThumbsDownOpen !== next.isThumbsDownOpen ||
     prev.isChanged !== next.isChanged ||
+    prev.nextTestSpecTitle !== next.nextTestSpecTitle ||
     prev.actionError !== next.actionError ||
     prev.onBoardHeightChange !== next.onBoardHeightChange ||
     prev.onCardAction !== next.onCardAction ||
@@ -314,7 +328,8 @@ function areCardFramePropsEqual(prev: CardFrameProps, next: CardFrameProps): boo
     prev.onEnlarge !== next.onEnlarge ||
     prev.onClose !== next.onClose ||
     prev.onShowAgain !== next.onShowAgain ||
-    prev.onReload !== next.onReload
+    prev.onReload !== next.onReload ||
+    prev.onOpenSpec !== next.onOpenSpec
   ) {
     return false;
   }

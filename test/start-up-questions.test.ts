@@ -432,7 +432,7 @@ with sync_playwright() as p:
             page.wait_for_timeout(50)
             assert panel.locator("h2").inner_text().strip() == "Initializing board…"
             assert questions.count() == 3
-            pressed = [questions.nth(i).locator('.question-option[aria-pressed="true"]').inner_text().replace("\\n", " ").strip() for i in range(3)]
+            pressed = [questions.nth(i).locator('.question-option[aria-pressed="true"] .question-option-answer').inner_text().strip() for i in range(3)]
             assert pressed == ["Lag phase recommended", "Log scale recommended", "Recreate the figures recommended"], pressed
             assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth"), width
 

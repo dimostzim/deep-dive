@@ -22,7 +22,7 @@ import { CLAUDE_CODE_DEFAULT_CHOICE, ClaudeCodeConnection } from "../src/agent-p
 import { CODEX_DEFAULT_CHOICE, CodexConnection } from "../src/agent-programs/codex.ts";
 import { FakeAgentProgram, type FakeCard, type FakePause } from "../src/agent-programs/fake-agent-program.ts";
 import { FIXED_CARDS } from "../src/agent-programs/fake-cards.ts";
-import { NOTHING_QUALIFIED_FILE, type FailedAnalysis, type UnreadSource } from "../src/server/board-store.ts";
+import { NOTHING_QUALIFIED_FILE, type FailedAnalysis, type UnreadSource, type WithdrawnQuestion } from "../src/server/board-store.ts";
 import { inspectCardHtml } from "../src/server/card-checker.ts";
 import { buildStyledSvg, CARD_STYLE, FIGURE_STYLE_ID, FIGURE_STYLE_LIB_FOLDER, FIGURE_STYLE_MODULE, LEGACY_CARD_STYLES, WONG_PALETTE } from "../src/server/figure-style.ts";
 import { DEFAULT_PAPER_DOWNLOAD, type PaperDownloadOptions } from "../src/server/paper-download.ts";
@@ -51,6 +51,8 @@ const RENDERER_FOLDER = fileURLToPath(new URL("../src/renderer", import.meta.url
 const STAND_IN_UV_FOLDER = fileURLToPath(new URL("stand-in-uv", import.meta.url));
 // Short, so that a card that is finished during a run reaches the test without a noticeable wait.
 const CARD_CHECK_INTERVAL_MS = 5;
+/** The run's log named in an interest profile update instruction. */
+const RUN_LOG_FILE = "run-logs/interest-profile-update.jsonl";
 
 const RECORD: CardRecord = {
   kind: "insight",
@@ -791,8 +793,17 @@ describe("server with the fake agent program", () => {
     { description: "a suggestion card whose card record has no follow-up question", body: CROP, record: { ...PAPER_SUGGESTION_RECORD, followUpQuestion: undefined }, isShown: true },
     {
       description: "a direction card whose card record has no follow-up question",
-      body: "<h1>Both strains point to the lag phase</h1><p>The plain and figure cards agree.</p>",
-      record: { kind: "direction", agentProgram: RECORD.agentProgram, model: RECORD.model, date: RECORD.date, restsOn: ["plain", "figure"] },
+      body: "<h1>Both strains point to the lag phase</h1>",
+      record: {
+        kind: "direction",
+        agentProgram: RECORD.agentProgram,
+        model: RECORD.model,
+        date: RECORD.date,
+        restsOn: ["plain", "figure"],
+        conclusion: "The plain and figure cards agree on the lag phase.",
+        limitation: "Both come from one experiment.",
+        nextTest: "Repeat the measurement at another temperature.",
+      },
       isShown: true,
     },
     { description: "an insight card that rests on no card", body: "<svg></svg>", record: { ...RECORD, restsOn: [] }, isShown: false },
@@ -2603,7 +2614,7 @@ describe("server with the fake agent program", () => {
     await app.actOnCard(board.id, "growth-direction", "pin");
     const changedDirection = FIXED_CARDS.find((card) => card.id === "growth-direction")!;
     app.agentProgram.cards = FIXED_CARDS.map((card) =>
-      card === changedDirection ? { ...card, html: card.html.replace("Next step:", "Changed next step:") } : card,
+      card === changedDirection ? { ...card, record: { ...card.record!, nextTest: "Changed next test." } as CardRecord } : card,
     );
     for (let run = 0; run < 2; run++) {
       const updated = await app.updateBoard(board.id);
@@ -2613,7 +2624,7 @@ describe("server with the fake agent program", () => {
         [{ id: "growth-direction", pinned: true }, { id: "growth-direction-2", pinned: false }],
       );
     }
-    assert.match(await readFile(path.join(app.cardsFolder(board.id), "growth-direction-2.html"), "utf8"), /Changed next step:/);
+    assert.match(await readFile(path.join(app.cardsFolder(board.id), "growth-direction-2.json"), "utf8"), /Changed next test\./);
   });
 
   test("an answer to a question card is logged with the question, takes the card off the board for good, becomes a stated line of the interest profile, and stays in the prompt history, where a changed answer replaces it", async () => {
@@ -2686,17 +2697,20 @@ describe("server with the fake agent program", () => {
     );
   });
 
+  /** A copy of the fixed question card under the card id `id`, asking its own question. */
+  function questionCard(id: string): FakeCard {
+    const fixed = FIXED_CARDS.find((card) => card.id === "growth-question")!;
+    // The card file shows the question of its card record, as the card checker asks.
+    return { ...fixed, id, html: fixed.html.replace(/<h1>[^<]*<\/h1>/, `<h1>Question ${id}?</h1>`), record: { ...fixed.record!, question: `Question ${id}?` } as CardRecord };
+  }
+
+  const questionIds = (report: BoardReport) => report.cards.filter((card) => card.question !== undefined).map((card) => card.id);
+
   test("at most two question cards are open: the app shows no more, keeps the ones shown before a run, and shows a waiting one once an open one is answered", async () => {
-    const questionCard = (id: string): FakeCard => {
-      const fixed = FIXED_CARDS.find((card) => card.id === "growth-question")!;
-      // The card file shows the question of its card record, as the card checker asks.
-      return { ...fixed, id, html: fixed.html.replace(/<h1>[^<]*<\/h1>/, `<h1>Question ${id}?</h1>`), record: { ...fixed.record!, question: `Question ${id}?` } as CardRecord };
-    };
     const growthCurves = FIXED_CARDS.find((card) => card.id === "growth-curves")!;
     const doublingTimes = FIXED_CARDS.find((card) => card.id === "doubling-times")!;
     app.agentProgram.cards = [growthCurves, doublingTimes, questionCard("question-a"), questionCard("question-b")];
     const board = await createFixedCardsBoardWith("Question cap");
-    const questionIds = (report: BoardReport) => report.cards.filter((card) => card.question !== undefined).map((card) => card.id);
     assert.deepEqual(questionIds(board), ["question-a", "question-b"]);
 
     // A new question card that the run puts first in the card order waits behind the two shown before the run.
@@ -2707,6 +2721,53 @@ describe("server with the fake agent program", () => {
     const afterAnswer = (await (await app.sendAnswer(board.id, "question-a", { answer: "Lag phase" })).json()) as BoardReport;
     assert.deepEqual(questionIds(afterAnswer), ["question-c", "question-b"]);
     await app.waitForTargetedRunsEnd(board.id);
+  });
+
+  test("a question card whose option rests on a card that the question is not about is served and its card record read", async () => {
+    const fixed = questionCard("question-a");
+    const record = fixed.record as Extract<CardRecord, { kind: "question" }>;
+    const options = [record.options[0]!, { ...record.options[1]!, restsOn: ["doubling-matches-figure"] }];
+    app.agentProgram.cards = [...FIXED_CARDS.filter((card) => card.record?.kind !== "question"), { ...fixed, record: { ...record, options } }];
+    const board = await createFixedCardsBoardWith("Option evidence");
+    assert.deepEqual(questionIds(board), ["question-a"]);
+    assert.equal((await app.request(`/api/boards/${board.id}/cards/question-a`)).status, 200);
+    assert.equal((await app.readCardRecord(board.id, "question-a")).status, 200);
+  });
+
+  test("a run withdraws a question card that is settled: it leaves the board for good and the reason stays in the run's log; a withdrawal without a reason or of a card that is not a question card changes nothing", async () => {
+    const board = await createFixedCardsBoard("Withdrawn question");
+    const boardFolder = path.join(app.boardsFolder, board.id);
+    app.agentProgram.withdrawnQuestions = [
+      { withdrawnQuestion: "growth-direction", reason: "It is not a question card." },
+      { withdrawnQuestion: "growth-question", reason: " " },
+    ];
+    const unchanged = await app.updateBoard(board.id);
+    assert.deepEqual(questionIds(unchanged), ["growth-question"]);
+    assert.ok(unchanged.cards.some((card) => card.id === "growth-direction"));
+    assert.deepEqual(JSON.parse(await readFile(app.removedCardsPath(board.id), "utf8")), []);
+
+    const settled: WithdrawnQuestion = { withdrawnQuestion: "growth-question", reason: "The doubling times show that strain C starts late." };
+    app.agentProgram.withdrawnQuestions = [settled];
+    assert.deepEqual(questionIds(await app.updateBoard(board.id)), []);
+    assert.deepEqual(JSON.parse(await readFile(app.removedCardsPath(board.id), "utf8")), ["growth-question"]);
+    const runLogs = (await readdir(path.join(boardFolder, "run-logs"))).filter((name) => !name.includes("-targeted-")).sort();
+    const runLog = (await readFile(path.join(boardFolder, "run-logs", runLogs.at(-1)!), "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line));
+    assert.deepEqual(runLog.filter((line) => "withdrawnQuestion" in line), [settled]);
+
+    // The next run writes the question card again, as the fake agent program writes every card each run, and it stays off the board.
+    app.agentProgram.withdrawnQuestions = [];
+    assert.deepEqual(questionIds(await app.updateBoard(board.id)), []);
+  });
+
+  test("the interest profile update after an answer withdraws a question card that the answer settled", async () => {
+    const growthCurves = FIXED_CARDS.find((card) => card.id === "growth-curves")!;
+    const doublingTimes = FIXED_CARDS.find((card) => card.id === "doubling-times")!;
+    app.agentProgram.cards = [growthCurves, doublingTimes, questionCard("question-a"), questionCard("question-b")];
+    const board = await createFixedCardsBoardWith("Settled by an answer");
+    app.agentProgram.withdrawnQuestions = [{ withdrawnQuestion: "question-b", reason: "The answer to question-a settles it." }];
+    assert.equal((await app.sendAnswer(board.id, "question-a", { answer: "Lag phase" })).status, 200);
+    assert.deepEqual(questionIds(await app.waitForTargetedRunsEnd(board.id)), []);
+    assert.deepEqual(JSON.parse(await readFile(app.removedCardsPath(board.id), "utf8")), ["question-a", "question-b"]);
   });
 
   test("an enlarged extracted card gets its caption with its card record", async () => {
@@ -4834,7 +4895,7 @@ describe("parallel targeted runs, atomic card-order updates, and process stop en
     const instruction = instructions.at(-1)!;
     assert.match(instruction, new RegExp(`Do not act on line ${refusedLine}: the app refused it\\.`));
     assert.match(instruction, new RegExp(`The interest profile learns from [^.]*, but not from line ${refusedLine}, which the app refused\\.`));
-    const update = createInterestProfileUpdateInstruction(0, refusedLine + 1, undefined, undefined, [refusedLine]);
+    const update = createInterestProfileUpdateInstruction(0, refusedLine + 1, RUN_LOG_FILE, undefined, undefined, [refusedLine]);
     assert.match(update, new RegExp(`but not from line ${refusedLine}, which the app refused\\.`));
 
     // The prompt history lists the prompts the app ran, not the refused one.
@@ -6592,7 +6653,7 @@ describe("analysis specs in the Jobs queue", () => {
       outputManifestPath: "work/targeted-runs/tr-prompt1/output-cards.json",
     });
     assert.match(promptInstruction, /work\/analyses\/index\.json \(the ended runs of specs and the files they saved\)/);
-    assert.match(createInterestProfileUpdateInstruction(0, 3), /"run-spec" that the user wants that analysis/);
+    assert.match(createInterestProfileUpdateInstruction(0, 3, RUN_LOG_FILE), /"run-spec" that the user wants that analysis/);
   });
 
   test("run instructions tell runs to write specs, with a prefix per run, instead of analysis suggestion cards", () => {
@@ -6632,7 +6693,7 @@ describe("analysis specs in the Jobs queue", () => {
     assert.match(promptInstruction, /new specs in work\/jobs\/ whose id starts with "j-[0-9a-f]{6}-"/);
     assert.match(boardInstructions[0]!, /- "edit-spec": the user edited the spec "specId"/);
     assert.match(boardInstructions[0]!, /- "dismiss-spec": the user dismissed the spec "specId"; the user is not interested in that analysis/);
-    const profileInstruction = createInterestProfileUpdateInstruction(2, 5);
+    const profileInstruction = createInterestProfileUpdateInstruction(2, 5, RUN_LOG_FILE);
     assert.match(profileInstruction, /A line with "specId" is about the spec work\/jobs\/<spec-id>\.md/);
     assert.doesNotMatch(profileInstruction, /# Specs for long analyses/);
     assert.doesNotMatch(webSearchInstruction, /# Specs for long analyses|work\/jobs/);

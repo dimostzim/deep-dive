@@ -40,8 +40,9 @@ function makeContext(userCardIds: string[] = []): CardContext {
     sourcesFolder: "/nonexistent",
     sourceNames: new Map(),
     cardIds: [],
-    shownCardKinds: new Map(),
+    shownCardRecords: new Map(),
     userCardIds: new Set(userCardIds),
+    cardsBeforeEvidenceRules: new Map(),
   };
 }
 

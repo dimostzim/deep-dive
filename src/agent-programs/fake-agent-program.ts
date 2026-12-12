@@ -33,6 +33,7 @@ import {
   writeConfinedFile,
   type FailedAnalysis,
   type UnreadSource,
+  type WithdrawnQuestion,
 } from "../server/board-store.ts";
 import {
   formatMemoryFile,
@@ -121,6 +122,8 @@ export class FakeAgentProgram implements AgentProgram {
   cardOrder: string[] | undefined;
   /** The analyses the next run reports as failed in the run's log, after it writes its cards. */
   failedAnalyses: FailedAnalysis[] = [];
+  /** The question cards the next board run or interest profile update withdraws in the run's log as settled. */
+  withdrawnQuestions: WithdrawnQuestion[] = [];
   /** The specs the next board run writes in the jobs folder; one whose file exists is left as it is. */
   specs: FakeSpec[] = [];
   /** Optional custom Markdown (or callback) used when an export requests narrative report synthesis. */
@@ -160,8 +163,8 @@ export class FakeAgentProgram implements AgentProgram {
    * Rewrites the interest profile by adding, as a stated line of Open questions, each prompt in the lines of the log
    * of interactions that the interest profile learns from when it is not yet a line of it, a prompt about a card as
    * "<prompt> (about card <card id>)", each thumbs-down reason as a stated line of Out of scope, and each answer to a
-   * question card as a stated line of Open questions that names the card and replaces the line of an earlier answer to it; an
-   * interest profile update ends there. A board run told to read the start-up answers waits for `startUpAnswersPause` and then records the answers
+   * question card as a stated line of Open questions that names the card and replaces the line of an earlier answer to it,
+   * and withdraws the question cards `withdrawnQuestions` in the run's log; an interest profile update ends there. A board run told to read the start-up answers waits for `startUpAnswersPause` and then records the answers
    * it chooses its analyses with (see `chooseStartUpAnalyses`). A board run then reports the unread sources, writes every card file and card record,
    * pausing after each, asks to bring back the removed cards it is to bring back and pauses, reports the failed
    * analyses in the run's log, writes the card order, and adds a finding to the findings note for each computed or
@@ -230,6 +233,7 @@ export class FakeAgentProgram implements AgentProgram {
         reportProgress,
         request.memoryCandidatePaths?.["interest-profile"],
       );
+      for (const withdrawnQuestion of this.withdrawnQuestions) await appendFile(request.runLogFile, JSON.stringify(withdrawnQuestion) + "\n");
       if (request.instruction.startsWith(INTEREST_PROFILE_UPDATE_INSTRUCTION_HEADER)) return;
       const startUpAnswersFile = new RegExp(`${START_UP_ANSWERS_WORK_FOLDER}/\\S+?\\.json`).exec(request.instruction)?.[0];
       if (startUpAnswersFile !== undefined) {

@@ -668,8 +668,11 @@ with sync_playwright() as p:
             # Only the thumbs down, which declines the question; the answers are the app's, below the card.
             assert card.locator(".card-actions button").count() == 1
             options = card.locator(".question-option")
-            assert [options.nth(i).inner_text().replace("\\n", " ").strip() for i in range(options.count())] == ["Lag phase recommended", "Exponential phase"]
-            assert options.nth(1).get_attribute("title") == "Fit growth rates per replicate and compare strain C with strains A and B."
+            assert [options.nth(i).locator(".question-option-answer").inner_text().strip() for i in range(options.count())] == ["Lag phase recommended", "Exponential phase"]
+            # What each option does is shown beside it, not on hover.
+            assert options.nth(1).locator(".question-option-effect").inner_text().strip() == "Fit growth rates per replicate and compare strain C with strains A and B."
+            assert options.nth(1).locator(".question-option-effect").is_visible()
+            assert options.nth(1).get_attribute("title") is None
             card_box, bar_box = measure_when_still()
             assert bar_box["y"] + bar_box["height"] <= card_box["y"] + card_box["height"] + 1, (width, card_box, bar_box)
             card.locator(".question-typed input").click()

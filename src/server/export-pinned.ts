@@ -2210,6 +2210,16 @@ function pushCardBody(lines: string[], card: PreparedPinnedCard): void {
       lines.push(`- **Source caption:** ${escapeMarkdownInline(card.fields.caption)}`);
     }
     lines.push("");
+  } else if (card.fields.kind === "direction") {
+    const { conclusion, limitation, nextTest } = card.fields;
+    if (conclusion !== undefined && limitation !== undefined && nextTest !== undefined) {
+      lines.push(
+        `- **Conclusion:** ${escapeMarkdownInline(conclusion)}`,
+        `- **Limitation:** ${escapeMarkdownInline(limitation)}`,
+        `- **Next test:** ${escapeMarkdownInline(nextTest)}`,
+        "",
+      );
+    }
   } else if (card.fields.kind === "suggestion") {
     const rawLink = card.fields.link ?? (typeof card.record.link === "string" ? card.record.link : undefined);
     if (rawLink !== undefined) {

@@ -67,11 +67,11 @@ A card stating what the model concludes from connecting sources or cards, includ
 _Avoid_: Association, link card
 
 **Direction card**:
-A text card stating the general direction that follows from several results together, citing the cards it rests on.
+A text card stating where the work stands: the conclusion that at least two independent results support, its strongest limitation or a competing explanation, and the next test that would tell the two apart, citing the cards it rests on.
 _Avoid_: Summary card, conclusion, roadmap
 
 **Question card**:
-A text card that asks the user one question at a fork in the work, with options to pick, one of them recommended, and a field to type an answer; the answer goes into the interest profile.
+A text card that asks the user one question at a fork in the work that only the user can decide, with options to pick, each with what it leads to and the cards that support it, one of them recommended, and a field to type an answer; the answer goes into the interest profile.
 _Avoid_: Prompt card, poll, survey
 
 **Suggestion card**:

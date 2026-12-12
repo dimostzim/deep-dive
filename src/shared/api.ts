@@ -124,6 +124,18 @@ export interface QuestionCardInfo {
   recommendedAnswer: string;
 }
 
+/** What the window shows below a direction card: the three parts of its card record, the spec of its next test, and whether it is the current direction. */
+export interface DirectionCardInfo {
+  /** The conclusion, limitation and next test of the card record; absent on a direction card made before its card record held them. */
+  parts?: { conclusion: string; limitation: string; nextTest: string };
+  /** The spec id of the spec that carries out the next test, as the card record names it. */
+  nextTestSpec?: string;
+  /** The date the card was made, as its card record gives it. */
+  date: string;
+  /** False for a direction card that a newer direction card on the board replaced, which the user pinned and so kept. */
+  isCurrent: boolean;
+}
+
 /** A question asked while a new board's sources are read; it is shown until the board's first cards are made. */
 export interface StartUpQuestionReport {
   /** The card id to which its answer is sent, and which its question card keeps. */
@@ -159,6 +171,8 @@ export interface CardView {
   suggestion?: SuggestionCardInfo;
   /** Present only for a question card. */
   question?: QuestionCardInfo;
+  /** Present only for a direction card. */
+  direction?: DirectionCardInfo;
 }
 
 /** A pinned card that is not shown: its card file is there, but it does not pass the check. */
