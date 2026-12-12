@@ -644,7 +644,7 @@ test("run instructions define the question card, its record and its cap, say wha
   assert.match(boardInstruction, /- "answer-question": the user answered the question card "cardId": "question" is its question, and "answer" the user's answer/);
   assert.match(boardInstruction, /Do what the chosen option's "effect" says, or what the typed answer asks, such as writing the specs it calls for/);
   assert.match(boardInstruction, /On a question card, it means the user declined the question: never ask it, or a question like it, again\./);
-  assert.match(boardInstruction, /removed-cards\.json, if it exists: the ids of cards the user removed, and of question cards the user answered or a run withdrew/);
+  assert.match(boardInstruction, /removed-cards\.json, if it exists: the ids of cards the user removed, of cards that remade cards replaced, and of question cards the user answered or a run withdrew/);
   assert.match(boardInstruction, /A card record other than a question card's, which is itself a question, may also have:\n- "followUpQuestion", only when/);
   const statedAnswerRule =
     /- "answer-question": a \[stated\] line that states the "answer" to the "question" as where the work goes and ends with the question card's "cardId", such as ".*\(question: growth-question\)"; a later answer to the same question card replaces that line\./;
@@ -709,8 +709,9 @@ test("run instructions define the direction card, allow insight cards a few sent
   assert.match(remakeInstruction, shortTextRule);
   assert.match(
     remakeInstruction,
-    /- Never remove cards\/growth-direction\.html or cards\/growth-direction\.json: the app checks the remade cards and then decides whether "growth-direction" stays on the board\./,
+    /- Never change or remove cards\/growth-direction\.html or cards\/growth-direction\.json: once the run has ended, the app checks the remade cards and then decides whether "growth-direction" stays on the board\./,
   );
+  assert.match(remakeInstruction, /write the remade card file and its full card record as work\/targeted-runs\/tr-remake01\/remade-card\/growth-direction\.html and work\/targeted-runs\/tr-remake01\/remade-card\/growth-direction\.json/);
   assert.doesNotMatch(remakeInstruction, /remove cards\/growth-direction\.html and/);
   assert.match(boardInstruction, /Never remove the files of the card "cardId": only the app takes a card off the board\./);
 
@@ -1163,7 +1164,7 @@ test("a finding that rests on a question card is not accepted, in a board run an
     assert.equal(await readBoardFile("findings.md"), findings);
     assert.equal((await store.readBoard(boardId, null)).rejectedRewrites?.findings, reason);
     // Answered, the question card is a removed card, and still no evidence.
-    await store.recordAnswer(boardId, "growth-question", "Lag phase");
+    await store.recordAnswer(boardId, "growth-question", "Lag phase", undefined);
     await runs.startFindingsRebuild(boardId, boardFolder);
     await waitUntil(() => !runs.hasAnyActiveRun(boardId));
     assert.equal(await readBoardFile("findings.md"), findings);

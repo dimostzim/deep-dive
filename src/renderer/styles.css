@@ -1150,6 +1150,17 @@ button svg {
   text-align: center;
 }
 
+.board-reconnecting {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin: 0;
+  padding: 12px 24px 4px;
+  color: var(--text-secondary);
+  font-size: var(--text-small);
+}
+
 .board-read-error-alone {
   justify-content: center;
   min-height: calc(100vh - 220px);
@@ -1971,7 +1982,11 @@ button svg {
 }
 
 .run-button:disabled,
-.suggestion-action:disabled {
+.suggestion-action:disabled,
+.suggestion-link:disabled,
+.source-page:disabled,
+.direction-spec:disabled,
+.more-results-bar .secondary:disabled {
   opacity: 0.45;
   cursor: default;
 }

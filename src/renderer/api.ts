@@ -14,6 +14,7 @@ import type {
   BoardSummary,
   CardAction,
   CardRecordReport,
+  CardVersionRequest,
   CreateBoardRequest,
   CreateUserCardRequest,
   ExportPinnedRequest,
@@ -211,16 +212,14 @@ export const startFirstAnalysis = (boardId: string) =>
   requestJson<BoardReport>(`${boardPath(boardId)}/start-up-questions/start-first-analysis`, { method: "POST" });
 export const remakeCard = (boardId: string, cardId: string, request: RemakeCardRequest) =>
   requestJson<BoardReport>(`${cardPath(boardId, cardId)}/remake`, { method: "POST", body: JSON.stringify(request) });
-export const readCardRecord = (boardId: string, cardId: string) => requestJson<CardRecordReport>(`${cardPath(boardId, cardId)}/record`);
-export const openSourcePage = (boardId: string, cardId: string) =>
-  requestJson<void>(`${cardPath(boardId, cardId)}/source-page`, { method: "POST" });
-export const openSuggestionLink = (boardId: string, cardId: string) =>
-  requestJson<void>(`${cardPath(boardId, cardId)}/link`, { method: "POST" });
-export const addSuggestedPaper = (boardId: string, cardId: string, request?: AddSuggestedPaperRequest) =>
-  requestJson<AddSuggestedPaperResponse>(
-    `${cardPath(boardId, cardId)}/add-source`,
-    request === undefined ? { method: "POST" } : { method: "POST", body: JSON.stringify(request) },
-  );
+export const readCardRecord = (boardId: string, cardId: string, version: string) =>
+  requestJson<CardRecordReport>(`${cardPath(boardId, cardId)}/record?version=${encodeURIComponent(version)}`);
+export const openSourcePage = (boardId: string, cardId: string, request: CardVersionRequest) =>
+  requestJson<void>(`${cardPath(boardId, cardId)}/source-page`, { method: "POST", body: JSON.stringify(request) });
+export const openSuggestionLink = (boardId: string, cardId: string, request: CardVersionRequest) =>
+  requestJson<void>(`${cardPath(boardId, cardId)}/link`, { method: "POST", body: JSON.stringify(request) });
+export const addSuggestedPaper = (boardId: string, cardId: string, request: AddSuggestedPaperRequest) =>
+  requestJson<AddSuggestedPaperResponse>(`${cardPath(boardId, cardId)}/add-source`, { method: "POST", body: JSON.stringify(request) });
 export const startWebSearch = (boardId: string, request?: WebSearchRequest) =>
   requestJson<BoardReport>(`${boardPath(boardId)}/web-search`, {
     method: "POST",

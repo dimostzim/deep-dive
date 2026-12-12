@@ -310,6 +310,107 @@ with sync_playwright() as p:
 `,
     );
   });
+  test("an open suggestion card that changed keeps its suggestion with the card shown and holds every button that acts on it until it is reloaded", async (t) => {
+    const suggestion: FakeCard = {
+      id: "paper",
+      html: `<!doctype html><html><head><meta name="card-width" content="2"></head><body><h1>A paper on lag phase</h1><p>It measures the lag phase.</p></body></html>`,
+      record: { kind: "suggestion", agentProgram: "fake agent program", model: "fake-model", date: "2026-12-10", reason: "It measures the lag phase.", link: "https://example.org/first.pdf" },
+    };
+    const board = await startBoard(t, [suggestion, makeResultCard("overview", "Growth overview")], "Suggestion changed while open");
+    if (board === undefined) return;
+    await runCheck(
+      board,
+      `
+import urllib.error
+record_file = ${JSON.stringify(path.join(root, "boards", board.id, "cards", "paper.json"))}
+with sync_playwright() as p:
+    browser, page = open_board(p, 1440)
+    page.locator('.card[data-card-id="paper"] .open-card').focus()
+    page.keyboard.press("Enter")
+    panel = page.locator('.card[data-card-id="paper"] .card-panel.enlarged')
+    panel.wait_for()
+    shown_version = next(card["version"] for card in api(f"api/boards/{enc}")[1]["cards"] if card["id"] == "paper")
+    with open(record_file) as file:
+        record = json.load(file)
+    record["link"] = "https://example.org/second.pdf"
+    with open(record_file, "w") as file:
+        json.dump(record, file)
+    # Another change on the board brings the changed card to the window.
+    api(f"api/boards/{enc}/cards/overview/actions", {"action": "pin"})
+    panel.locator(".card-changed").wait_for(timeout=10000)
+    bar = panel.locator(".suggestion-bar")
+    assert "example.org/first.pdf" in bar.inner_text(), bar.inner_text()
+    assert bar.locator(".suggestion-link").is_disabled(), "the link waits for the reload"
+    assert bar.get_by_role("button", name="Add as source").is_disabled(), "Add as source waits for the reload"
+    # A request about the version shown is refused now that the card changed.
+    try:
+        api(f"api/boards/{enc}/cards/paper/add-source", {"cardVersion": shown_version})
+        raise AssertionError("Add as source of the earlier version was not refused")
+    except urllib.error.HTTPError as error:
+        assert error.code == 409, error.code
+    panel.locator(".card-changed").get_by_role("button", name="Reload").click()
+    panel.locator(".card-changed").wait_for(state="detached")
+    assert "example.org/second.pdf" in bar.inner_text(), bar.inner_text()
+    assert bar.get_by_role("button", name="Add as source").is_enabled()
+    assert bar.locator(".suggestion-link").is_enabled()
+    assert page_errors == [], page_errors
+    browser.close()
+`,
+    );
+  });
+  test("a board whose live updates broke or were closed says it is reconnecting, opens them again, and stops saying so at the first live board report", async (t) => {
+    const board = await startBoard(t, [makeResultCard("overview", "Growth overview")], "Reconnecting");
+    if (board === undefined) return;
+    await runCheck(
+      board,
+      `
+status, report = api(f"api/boards/{enc}")
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True)
+    page = browser.new_page(viewport={"width": 1440, "height": 900})
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+    # The server closes the stream: an answer that is not a stream, which the browser does not retry.
+    mode = {"events": "closed"}
+    def answer_events(route):
+        if mode["events"] == "closed":
+            route.fulfill(status=503, body="")
+        elif mode["events"] == "broken":
+            # A stream that ends at once, after one board report the first time; the browser opens it again by itself.
+            body = "retry: 300\\n\\n" if mode.get("reported") else "retry: 300\\ndata: " + json.dumps(report) + "\\n\\n"
+            mode["reported"] = True
+            route.fulfill(status=200, headers={"Content-Type": "text/event-stream"}, body=body)
+        else:
+            route.continue_()
+    is_board_events = lambda address: address.endswith(f"/api/boards/{enc}/events")
+    page.route(is_board_events, answer_events)
+    page.goto(launch_url, wait_until="networkidle")
+    page.get_by_role("button", name=board_name, exact=True).click()
+    page.wait_for_selector('.card[data-card-id="overview"]')
+    notice = page.locator(".board-reconnecting")
+    notice.wait_for(timeout=10000)
+    assert "Reconnecting" in notice.inner_text(), notice.inner_text()
+    mode["events"] = "live"
+    notice.wait_for(state="detached", timeout=10000)
+    api(f"api/boards/{enc}/cards/overview/actions", {"action": "pin"})
+    page.locator('.card[data-card-id="overview"] .card-actions button[aria-label="Unpin"]').wait_for(timeout=10000)
+
+    page2 = browser.new_page(viewport={"width": 1440, "height": 900})
+    page2.on("pageerror", lambda err: page_errors.append(str(err)))
+    mode["events"] = "broken"
+    page2.route(is_board_events, answer_events)
+    page2.goto(launch_url, wait_until="networkidle")
+    page2.get_by_role("button", name=board_name, exact=True).click()
+    page2.wait_for_selector('.card[data-card-id="overview"]')
+    notice2 = page2.locator(".board-reconnecting")
+    notice2.wait_for(timeout=10000)
+    mode["events"] = "live"
+    notice2.wait_for(state="detached", timeout=10000)
+    page2.locator('.card[data-card-id="overview"] .card-actions button[aria-label="Unpin"]').wait_for(timeout=10000)
+    assert page_errors == [], page_errors
+    browser.close()
+`,
+    );
+  });
   test("Show cards in Jobs scrolls to the matching card that comes first on the board and highlights every match", async (t) => {
     // The page keeps cards in the order of their ids; on the board "zeta" comes first and "alpha" last.
     const ids = ["zeta", "beta", "gamma", "delta", "epsilon", "alpha"];

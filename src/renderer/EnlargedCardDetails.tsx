@@ -58,7 +58,7 @@ export function EnlargedCardDetails({
   cardId: string;
   /** The version of the card shown; its card record is read again when it changes. */
   version: string;
-  /** The card on the board changed since it was shown, so the prompt about it waits. */
+  /** The card on the board changed since it was shown, so the prompt and the buttons that open what the card names wait. */
   isHeld: boolean;
   onOpenCard: (cardId: string) => void;
   onSendPrompt: (text: string, cardId: string) => Promise<unknown>;
@@ -70,7 +70,7 @@ export function EnlargedCardDetails({
 
   useEffect(() => {
     let cancelled = false;
-    readCardRecord(board.id, cardId).then(
+    readCardRecord(board.id, cardId, version).then(
       (next) => {
         if (!cancelled) setReport(next);
       },
@@ -111,9 +111,10 @@ export function EnlargedCardDetails({
         {sourcePage !== undefined && isPdfFileName(sourcePage.source) && (
           <button
             className="source-page"
+            disabled={isHeld}
             onClick={() => {
               setError(undefined);
-              openSourcePage(board.id, cardId).catch((error: Error) => setError(error.message));
+              openSourcePage(board.id, cardId, { cardVersion: version }).catch((error: Error) => setError(error.message));
             }}
             title={`Open ${sourcePage.source} at page ${sourcePage.page}`}
           >
@@ -126,10 +127,10 @@ export function EnlargedCardDetails({
         <CardRecordList
           record={report.record}
           onOpenLink={
-            fields.kind === "suggestion" && fields.link !== undefined
+            fields.kind === "suggestion" && fields.link !== undefined && !isHeld
               ? () => {
                   setError(undefined);
-                  openSuggestionLink(board.id, cardId).catch((err: Error) => setError(err.message));
+                  openSuggestionLink(board.id, cardId, { cardVersion: version }).catch((err: Error) => setError(err.message));
                 }
               : undefined
           }

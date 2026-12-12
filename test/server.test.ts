@@ -2758,6 +2758,32 @@ describe("server with the fake agent program", () => {
     assert.ok(!(await app.updateBoard(board.id)).cards.some((card) => card.id === "growth-question"));
   });
 
+  test("a request about a version of a card that is no longer the card on the board is refused, and the same request about the card on the board is not", async () => {
+    const board = await createFixedCardsBoard("Changed card");
+    // Each card record changes in place, so the versions the window shows are earlier ones.
+    for (const cardId of ["growth-curves", "growth-question"]) {
+      const file = path.join(app.cardsFolder(board.id), `${cardId}.json`);
+      await writeFile(file, JSON.stringify({ ...JSON.parse(await readFile(file, "utf8")), followUpQuestion: "Changed?" }));
+    }
+    const changed = await app.readBoard(board.id);
+    const cardUrl = (cardId: string) => `/api/boards/${encodeURIComponent(board.id)}/cards/${cardId}`;
+    const requestAbout = (versions: BoardReport, cardId: string) => {
+      const version = versions.cards.find((c) => c.id === cardId)!.version;
+      return [
+        app.request(`${cardUrl(cardId)}?version=${encodeURIComponent(version)}`),
+        app.request(`${cardUrl(cardId)}/record?version=${encodeURIComponent(version)}`),
+        app.request(`${cardUrl(cardId)}/source-page`, { method: "POST", body: JSON.stringify({ cardVersion: version }) }),
+      ];
+    };
+    assert.deepEqual(await Promise.all(requestAbout(board, "growth-curves").map(async (response) => (await response).status)), [409, 409, 409]);
+    assert.deepEqual(await Promise.all(requestAbout(changed, "growth-curves").map(async (response) => (await response).status)), [200, 200, 204]);
+    const answer = (versions: BoardReport) => app.sendAnswer(board.id, "growth-question", { answer: "Lag phase", cardVersion: versions.cards.find((c) => c.id === "growth-question")!.version });
+    const refused = await answer(board);
+    assert.equal(refused.status, 409);
+    assert.deepEqual(await refused.json(), { error: "This card changed since you opened it. Reload it and try again." });
+    assert.equal((await answer(changed)).status, 200);
+  });
+
   test("an answer is refused when it is empty or when the card is neither an open nor an answered question card", async () => {
     const board = await createFixedCardsBoard("Bad answers");
     assert.equal((await app.sendAnswer(board.id, "growth-question", { answer: "  " })).status, 400);
@@ -4931,6 +4957,48 @@ describe("thumbs-down feedback popover API (remove, send to end, remake)", () =>
     assert.equal(after.cards.some((c) => c.id === "plain-v2"), false);
     assert.match(after.endOfRunMessage ?? "", /Remaking "figure" failed: No remade card passed the check, so the card stays as it was\./);
     assert.match(after.endOfRunMessage ?? "", /Remaking "plain" failed: No remade card passed the check, so the card stays as it was\./);
+  });
+
+  test("a remake keeps the original while a card shown or pinned rests on it, and otherwise retires it into the removed cards with its files kept", async () => {
+    const board = await app.createBoardAndRun("Remake a card others rest on");
+    // "plain", pinned, and "figure" rest on "wide-table", and so does the card that replaces it.
+    await app.actOnCard(board.id, "plain", "pin");
+    app.agentProgram.remakeCards = { "wide-table": [card("wide-table-v2", "")], figure: [card("figure-v2", "")] };
+    const wideTableVersion = board.cards.find((c) => c.id === "wide-table")!.version;
+
+    assert.equal((await app.sendRemakeCard(board.id, "wide-table", { feedback: "Clearer" })).status, 201);
+    const afterKept = await app.waitForAllRunsEnd(board.id);
+    assert.deepEqual(cardIdsOf(afterKept).sort(), ["figure", "plain", "wide-table", "wide-table-v2"]);
+    assert.equal(afterKept.cards.find((c) => c.id === "wide-table")?.version, wideTableVersion);
+    assert.match(afterKept.endOfRunMessage ?? "", /Remaking "wide-table": the original stays, because other cards rest on it\./);
+    assert.deepEqual(JSON.parse(await readFile(app.removedCardsPath(board.id), "utf8")), []);
+
+    const figureFiles = ["figure.html", "figure.json"].map((name) => path.join(app.cardsFolder(board.id), name));
+    const figureFilesBefore = await Promise.all(figureFiles.map((file) => readFile(file, "utf8")));
+    assert.equal((await app.sendRemakeCard(board.id, "figure", { feedback: "Clearer" })).status, 201);
+    const afterRetired = await app.waitForAllRunsEnd(board.id);
+    assert.deepEqual(cardIdsOf(afterRetired).sort(), ["figure-v2", "plain", "wide-table", "wide-table-v2"]);
+    assert.deepEqual(JSON.parse(await readFile(app.removedCardsPath(board.id), "utf8")), ["figure"]);
+    assert.deepEqual(await Promise.all(figureFiles.map((file) => readFile(file, "utf8"))), figureFilesBefore);
+  });
+
+  test("Stop during a remake leaves both files of the original as they were, and no reader sees the remade card before the run ends well", async () => {
+    const board = await app.createBoardAndRun("Stop a remake");
+    const figureVersion = board.cards.find((c) => c.id === "figure")!.version;
+    const figureFile = path.join(app.cardsFolder(board.id), "figure.html");
+    const figureHtml = await readFile(figureFile, "utf8");
+    pauses.holdAgain();
+    const remaking = (await (await app.sendRemakeCard(board.id, "figure", { feedback: "Bigger labels" })).json()) as BoardReport;
+    // Past the start: the remade card file is written, its card record not yet.
+    await pauses.goOn(1);
+    assert.equal((await app.readBoard(board.id)).cards.find((c) => c.id === "figure")?.version, figureVersion);
+    // An agent program that writes a new card file in place anyway, before its card record.
+    await writeFile(figureFile, figureHtml.replace("</body>", "<p>Half remade.</p></body>"));
+
+    assert.equal((await app.stopTargetedRun(board.id, remaking.targetedRuns[0]!.id)).status, 200);
+    const after = await app.waitForAllRunsEnd(board.id);
+    assert.equal(after.cards.find((c) => c.id === "figure")?.version, figureVersion);
+    assert.equal(await readFile(figureFile, "utf8"), figureHtml);
   });
 });
 

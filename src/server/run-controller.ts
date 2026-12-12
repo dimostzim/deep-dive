@@ -3,7 +3,7 @@
 
 import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, readdir, realpath, rm, stat, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, realpath, rm, unlink } from "node:fs/promises";
 import { EventEmitter } from "node:events";
 import path from "node:path";
 import { RunCutShort, type AgentModel, type AgentProgram, type AgentRun } from "../agent-programs/agent-program.ts";
@@ -108,6 +108,7 @@ import {
   EXPORT_REPORT_FILE,
   EXPORT_REPORT_WORK_PATH,
   formatSourceIngestLabel,
+  REMADE_CARD_FOLDER,
   sourceIngestCardIdPrefix,
   specRunCardIdPrefix,
   TARGETED_RUN_OUTPUT_FILE,
@@ -1230,13 +1231,13 @@ export class RunController {
     boardTargeted.set(runId, entry);
     if (spec.kind === "spec") this.askBeforeOvertime(boardId, entry, spec.overtimeAfterMs);
 
-    let beforeSnapshot: TargetedCardsSnapshot = { cardIds: new Set(), targetStamp: undefined };
+    let cardIdsBefore = new Set<string>();
     let sourceVersionsAtStart: SourceVersionsAtRunStart | undefined;
     let remakeOriginal: RemakeOriginal | undefined;
     const prepared = (async () => {
       await this.store.syncMirrorsBeforeRun(boardFolder, { skipCardOrderMirror: this.isRunning(boardId) });
       await this.jobs.refreshAnalysesIndex(boardFolder);
-      beforeSnapshot = await snapshotCardsBeforeTargetedRun(boardFolder, spec.targetCardId);
+      cardIdsBefore = await listCardFileIds(boardFolder);
       sourceVersionsAtStart = await readSourceVersionsAtRunStart(boardFolder, this.store.appDataFolder);
       if (spec.kind === "web-search" || spec.kind === "prompt") await removeNothingQualifiedMessage(boardFolder, this.store.appDataFolder);
       if (spec.kind === "remake-card") remakeOriginal = await this.store.readRemakeOriginal(boardFolder, spec.targetCardId);
@@ -1352,7 +1353,7 @@ export class RunController {
         }
         if (remakeOriginal !== undefined && (failure !== undefined || entry.isStopRequested) && !this.deletingBoards.has(boardId)) {
           // A remake that failed or was stopped leaves no half-written card in place of the original.
-          await this.store.settleRemake(boardFolder, remakeOriginal, []);
+          await this.store.restoreRemakeOriginal(boardFolder, remakeOriginal);
         }
         if (failure === undefined && !entry.isStopRequested) {
           if (spec.kind === "findings-rebuild") return;
@@ -1374,7 +1375,7 @@ export class RunController {
             boardFolder,
             manifestRelativePath,
             spec.kind === "prompt" || spec.kind === "source-ingest" ? undefined : spec.targetCardId,
-            beforeSnapshot,
+            cardIdsBefore,
             spec.kind === "source-ingest" ? sourceIngestCardIdPrefix(runId) : spec.kind === "spec" ? specRunCardIdPrefix(runId) : undefined,
           );
           await tieRunCardsToSources(boardFolder, this.store.appDataFolder, sourceVersionsAtStart!, (cardId) => claimedOutputCardIds.includes(cardId));
@@ -1406,14 +1407,23 @@ export class RunController {
           ];
           // Of a remake, too, only the cards that are shown count, and the app decides whether the original stays.
           const remakeSettlement =
-            remakeOriginal === undefined ? undefined : await this.store.settleRemake(boardFolder, remakeOriginal, reportedOutputIds);
+            remakeOriginal === undefined
+              ? undefined
+              : await this.store.settleRemake(
+                  boardFolder,
+                  remakeOriginal,
+                  reportedOutputIds,
+                  [...TARGETED_RUNS_WORK_FOLDER.split("/"), runId, REMADE_CARD_FOLDER],
+                  sourceVersionsAtStart!,
+                );
           const mergedOutputIds = remakeSettlement?.shownCardIds ?? reportedOutputIds;
           specRunCardIds = mergedOutputIds;
           const targetRemoved =
-            spec.kind !== "prompt" &&
-            spec.kind !== "source-ingest" &&
-            spec.targetCardId !== undefined &&
-            !(await isCardPresentOnDisk(boardFolder, spec.targetCardId));
+            remakeSettlement?.isOriginalRetired === true ||
+            (spec.kind !== "prompt" &&
+              spec.kind !== "source-ingest" &&
+              spec.targetCardId !== undefined &&
+              !(await isCardPresentOnDisk(boardFolder, spec.targetCardId)));
           if (spec.kind === "source-ingest" && (entry.isStopRequested || this.deletingBoards.has(boardId))) {
             return;
           }
@@ -1446,6 +1456,11 @@ export class RunController {
             });
             if (mergedOutputIds.length === 0 && reportedOutputIds.length > 0) {
               await recordTargetedFailure("No remade card passed the check, so the card stays as it was");
+            }
+            if (remakeSettlement?.isOriginalRestedOn === true) {
+              const sentence = makeSentence(`Remaking "${spec.label}"`, "the original stays, because other cards rest on it");
+              this.runs.get(boardId)?.concurrentTargetedFailures.push(sentence);
+              await this.store.appendEndOfRunMessage(boardFolder, sentence);
             }
           } else if (spec.kind === "web-search") {
             await this.store.recordTargetedWebSearchOutcome(boardFolder, runId, {
@@ -2903,22 +2918,6 @@ async function stopActiveTargetedRun(entry: ActiveTargetedRun): Promise<void> {
   await entry.ended;
 }
 
-interface TargetedCardsSnapshot {
-  cardIds: Set<string>;
-  targetStamp: string | undefined;
-}
-
-async function readCardStamp(boardFolder: string, cardId: string): Promise<string | undefined> {
-  if (!isValidCardId(cardId)) return undefined;
-  const htmlPath = path.join(boardFolder, CARDS_FOLDER, `${cardId}.html`);
-  try {
-    const info = await stat(htmlPath);
-    return info.isFile() ? `${info.size} ${info.mtimeMs} ${info.ctimeMs} ${info.ino}` : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 async function isCardPresentOnDisk(boardFolder: string, cardId: string): Promise<boolean> {
   if (!isValidCardId(cardId)) return false;
   const [htmlStat, jsonStat] = await Promise.all([
@@ -2928,16 +2927,10 @@ async function isCardPresentOnDisk(boardFolder: string, cardId: string): Promise
   return htmlStat?.kind === "file" && jsonStat?.kind === "file";
 }
 
-async function snapshotCardsBeforeTargetedRun(
-  boardFolder: string,
-  targetCardId: string | undefined,
-): Promise<TargetedCardsSnapshot> {
+/** The ids of the card files in the board's cards folder. */
+async function listCardFileIds(boardFolder: string): Promise<Set<string>> {
   const entries = await readdir(path.join(boardFolder, CARDS_FOLDER)).catch(() => []);
-  const cardIds = new Set(
-    entries.filter((name) => name.endsWith(".html")).map((name) => name.slice(0, -".html".length)),
-  );
-  const targetStamp = targetCardId === undefined ? undefined : await readCardStamp(boardFolder, targetCardId);
-  return { cardIds, targetStamp };
+  return new Set(entries.filter((name) => name.endsWith(".html")).map((name) => name.slice(0, -".html".length)));
 }
 
 function splitConfinedRelativePath(relativePath: string, expectedPrefixSegments: readonly string[]): string[] | undefined {
@@ -3017,7 +3010,7 @@ async function resolveTargetedOutputCardIds(
   boardFolder: string,
   manifestRelativePath: string,
   targetCardId: string | undefined,
-  before: TargetedCardsSnapshot,
+  cardIdsBefore: ReadonlySet<string>,
   runCardIdPrefix?: string,
 ): Promise<{ cardIds: string[]; list: TargetedOutputList }> {
   const manifest = await readTargetedOutputManifest(boardFolder, manifestRelativePath);
@@ -3025,21 +3018,21 @@ async function resolveTargetedOutputCardIds(
     const cardIds = runCardIdPrefix === undefined ? manifest.cardIds : manifest.cardIds.filter((id) => id.startsWith(runCardIdPrefix));
     return { cardIds, list: manifest.isEmpty ? "empty" : "named" };
   }
-  return { cardIds: await findTargetedOutputCardIdsWithoutList(boardFolder, targetCardId, before, runCardIdPrefix), list: "invalid" };
+  return { cardIds: await findTargetedOutputCardIdsWithoutList(boardFolder, targetCardId, cardIdsBefore, runCardIdPrefix), list: "invalid" };
 }
 
 async function findTargetedOutputCardIdsWithoutList(
   boardFolder: string,
   targetCardId: string | undefined,
-  before: TargetedCardsSnapshot,
+  cardIdsBefore: ReadonlySet<string>,
   runCardIdPrefix: string | undefined,
 ): Promise<string[]> {
   // Without a targetCardId or run-scoped prefix, never claim unrelated cards created concurrently when output-cards.json is absent.
   if (targetCardId === undefined && runCardIdPrefix === undefined) return [];
-  // Fallback when an agent omits the manifest: detect in-place update or newly written cards matching targetCardId or this run's unique prefix.
+  // Fallback when an agent omits the manifest: detect newly written cards matching targetCardId or this run's unique prefix.
   const entries = await readdir(path.join(boardFolder, CARDS_FOLDER)).catch(() => []);
   const afterIds = entries.filter((name) => name.endsWith(".html")).map((name) => name.slice(0, -".html".length)).sort();
-  const newlyAdded = afterIds.filter((id) => isValidCardId(id) && !before.cardIds.has(id));
+  const newlyAdded = afterIds.filter((id) => isValidCardId(id) && !cardIdsBefore.has(id));
   const verifiedNew: string[] = [];
   for (const id of newlyAdded) {
     if (await isCardPresentOnDisk(boardFolder, id)) verifiedNew.push(id);
@@ -3047,12 +3040,8 @@ async function findTargetedOutputCardIdsWithoutList(
   if (runCardIdPrefix !== undefined) {
     return verifiedNew.filter((id) => id.startsWith(runCardIdPrefix));
   }
-  const prefixed = verifiedNew.filter((id) => id.startsWith(`${targetCardId}-`));
-  if (prefixed.length > 0) return prefixed;
-  const currentStamp = await readCardStamp(boardFolder, targetCardId!);
-  if (currentStamp !== undefined && currentStamp !== before.targetStamp) return [targetCardId!];
   // Never claim unrelated new cards created by concurrent processes when output-cards.json is absent.
-  return [];
+  return verifiedNew.filter((id) => id.startsWith(`${targetCardId}-`));
 }
 
 /** Makes one line of the end-of-run message, as "The run failed: no model offered." or, without a reason, "The run failed." */

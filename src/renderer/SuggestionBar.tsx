@@ -8,9 +8,22 @@ import { ApiError, addSourcesWithNames, addSuggestedPaper, openSuggestionLink, r
  * A suggested paper or online resource shows its validated link and "Add as source" (which downloads an
  * open-access PDF, saves a clean Markdown snapshot for readable non-PDF web resources, or explains that
  * the PDF could not be accessed and switches to "Manually add" / "Save web page"); once added, the add
- * button is replaced with "Remove source".
+ * button is replaced with "Remove source". Its buttons wait while the card shown is an older version than the card on the board.
  */
-export function SuggestionBar({ boardId, cardId, suggestion }: { boardId: string; cardId: string; suggestion: SuggestionCardInfo }) {
+export function SuggestionBar({
+  boardId,
+  cardId,
+  cardVersion,
+  isHeld,
+  suggestion,
+}: {
+  boardId: string;
+  cardId: string;
+  /** The version of the card shown, which the requests about the card name. */
+  cardVersion: string;
+  isHeld: boolean;
+  suggestion: SuggestionCardInfo;
+}) {
   const [isBusy, setIsBusy] = useState(false);
   const [status, setStatus] = useState<string>();
   const [error, setError] = useState<string>();
@@ -74,7 +87,7 @@ export function SuggestionBar({ boardId, cardId, suggestion }: { boardId: string
     setStatus(undefined);
     setError(undefined);
     try {
-      const result = await addSuggestedPaper(boardId, cardId, allowWebSnapshot ? { allowWebSnapshot: true } : undefined);
+      const result = await addSuggestedPaper(boardId, cardId, { cardVersion, ...(allowWebSnapshot ? { allowWebSnapshot: true } : {}) });
       if (result.status === "added") {
         setLocalAddedSources([result.sourceName]);
         setNeedsManualAdd(false);
@@ -143,7 +156,7 @@ export function SuggestionBar({ boardId, cardId, suggestion }: { boardId: string
 
   function openLink() {
     setError(undefined);
-    openSuggestionLink(boardId, cardId).catch((err: Error) => setError(err.message));
+    openSuggestionLink(boardId, cardId, { cardVersion }).catch((err: Error) => setError(err.message));
   }
 
   const displayStatus =
@@ -160,6 +173,7 @@ export function SuggestionBar({ boardId, cardId, suggestion }: { boardId: string
         <button
           className="suggestion-link"
           onClick={openLink}
+          disabled={isHeld}
           title={suggestion.link}
           aria-label={`Open ${suggestion.link}`}
         >
@@ -171,18 +185,18 @@ export function SuggestionBar({ boardId, cardId, suggestion }: { boardId: string
             type="button"
             className="suggestion-action suggestion-action--remove"
             onClick={() => void removeAddedSources()}
-            disabled={isBusy}
+            disabled={isBusy || isHeld}
           >
             {isBusy ? <Loader2 size={12} strokeWidth={2} className="spin" aria-hidden="true" /> : <Trash2 size={12} strokeWidth={1.9} aria-hidden="true" />}
             <span>{isBusy ? "Removing…" : "Remove source"}</span>
           </button>
         ) : needsManualAdd ? (
-          <button type="button" className="suggestion-action" onClick={() => void chooseFileAction()} disabled={isBusy}>
+          <button type="button" className="suggestion-action" onClick={() => void chooseFileAction()} disabled={isBusy || isHeld}>
             {isBusy ? <Loader2 size={12} strokeWidth={2} className="spin" aria-hidden="true" /> : <FolderOpen size={12} strokeWidth={1.85} aria-hidden="true" />}
             <span>{isBusy ? "Adding…" : "Manually add"}</span>
           </button>
         ) : (
-          <button type="button" className="suggestion-action" onClick={() => void addPaper(false)} disabled={isBusy}>
+          <button type="button" className="suggestion-action" onClick={() => void addPaper(false)} disabled={isBusy || isHeld}>
             {isBusy ? <Loader2 size={12} strokeWidth={2} className="spin" aria-hidden="true" /> : <Plus size={12} strokeWidth={2} aria-hidden="true" />}
             <span>{isBusy ? "Adding…" : "Add as source"}</span>
           </button>
@@ -194,7 +208,7 @@ export function SuggestionBar({ boardId, cardId, suggestion }: { boardId: string
             type="button"
             className="suggestion-action suggestion-action--secondary"
             onClick={() => void addPaper(true)}
-            disabled={isBusy}
+            disabled={isBusy || isHeld}
           >
             <FileText size={12} strokeWidth={1.85} aria-hidden="true" />
             <span>Save web page</span>

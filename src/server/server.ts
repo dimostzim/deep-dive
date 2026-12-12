@@ -24,6 +24,7 @@ import {
   type CardAction,
   type CardActionRequest,
   type CardRecordReport,
+  type CardVersionRequest,
   type CardWidth,
   type CreateBoardRequest,
   type CreateUserCardImage,
@@ -42,7 +43,7 @@ import {
   type WebSearchRequest,
   type WriteSpecRequest,
 } from "../shared/api.ts";
-import { BoardNotFound, BoardRecordsConflict, BoardStore, InvalidBoardRequest, isAgentProgramChoice, readAgentProgramChoice } from "./board-store.ts";
+import { BoardNotFound, BoardRecordsConflict, BoardStore, CardChanged, InvalidBoardRequest, isAgentProgramChoice, readAgentProgramChoice } from "./board-store.ts";
 import { addCardBridge, addFigureScript, CARD_CONTENT_SECURITY_POLICY, loadCardFontStyle } from "./card-page.ts";
 import {
   checkFilesystemWorker,
@@ -563,9 +564,9 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     // The user's answer to an open question card, or a changed answer to one answered before: a statement the interest profile learns.
     if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "answer") {
       const stopGen = runs.readStopGeneration(boardId);
-      const { answer } = parseAnswerQuestionRequest(await readJsonBody(request));
+      const { answer, cardVersion } = parseAnswerQuestionRequest(await readJsonBody(request));
       return await trackBoardOperation(boardId, async (deleteSignal) => {
-        const lineNumber = await store.recordAnswer(boardId, cardId, answer, findStartUpQuestion(runs.readStartUpQuestions(boardId), cardId)?.question);
+        const lineNumber = await store.recordAnswer(boardId, cardId, answer, cardVersion, findStartUpQuestion(runs.readStartUpQuestions(boardId), cardId)?.question);
         if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
         await runs.receiveStartUpAnswers(boardId);
         await runs.learnStatement(boardId, await store.boardFolder(boardId), lineNumber, stopGen);
@@ -650,7 +651,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     // The button of an enlarged extracted card, or of a computed card that recreates a figure: the source at
     // the page its card record names.
     if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "source-page") {
-      const { filePath, page } = await store.readSourcePage(boardId, cardId);
+      const { filePath, page } = await store.readSourcePage(boardId, cardId, parseCardVersion(await readOptionalJsonBody(request)));
       await options.openSourcePage(filePath, page);
       response.writeHead(204, API_HEADERS);
       response.end();
@@ -658,7 +659,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     }
     // Opens the validated http/https link of a paper suggestion card in the user's default browser.
     if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "link") {
-      const link = await store.readSuggestionLink(boardId, cardId);
+      const link = await store.readSuggestionLink(boardId, cardId, parseCardVersion(await readOptionalJsonBody(request)));
       await options.openExternalLink(link);
       response.writeHead(204, API_HEADERS);
       response.end();
@@ -668,7 +669,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     // clean Markdown web snapshot into sources/ and requests a run, or reports that the window must ask for a file.
     if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "add-source") {
       const stopGen = runs.readStopGeneration(boardId);
-      const { allowWebSnapshot } = parseAddSuggestedPaperRequest(await readOptionalJsonBody(request));
+      const { allowWebSnapshot, cardVersion } = parseAddSuggestedPaperRequest(await readOptionalJsonBody(request));
       return await trackBoardOperation(boardId, async (deleteSignal) => {
         const clientDisconnected = new AbortController();
         const onResponseClose = () => {
@@ -678,7 +679,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         if (response.destroyed || response.closed) clientDisconnected.abort();
         let downloaded;
         try {
-          const link = await store.readSuggestionLink(boardId, cardId);
+          const link = await store.readSuggestionLink(boardId, cardId, cardVersion);
           if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
           if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
           if (clientDisconnected.signal.aborted) return;
@@ -830,7 +831,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       const { sourcePaths, suggestionCardId } = parseAddSourcesRequest(await readJsonBody(request));
       return await trackBoardOperation(boardId, async (deleteSignal) => {
         if (suggestionCardId !== undefined) {
-          await store.readSuggestionLink(boardId, suggestionCardId);
+          await store.readSuggestionLink(boardId, suggestionCardId, undefined);
           if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
         }
         const addedSources = await store.addSources(boardId, sourcePaths);
@@ -1080,7 +1081,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       return sendJson(response, report);
     }
     if (parts.length === 5 && item === "cards" && cardId !== undefined) {
-      const { html: cardHtml, record } = await store.readCardPage(boardId, cardId);
+      const { html: cardHtml, record } = await store.readCardPage(boardId, cardId, url.searchParams.get("version") ?? undefined);
       const isComputed = record.kind === "computed";
       response.writeHead(200, {
         "Content-Type": "text/html; charset=utf-8",
@@ -1092,7 +1093,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       return;
     }
     if (parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "record") {
-      const record = await store.readCardRecord(boardId, cardId);
+      const record = await store.readCardRecord(boardId, cardId, url.searchParams.get("version") ?? undefined);
       const askedPrompt = await store.readAskedPromptForCard(boardId, cardId);
       const report: CardRecordReport = {
         lineOfOrigin: writeLineOfOrigin(record),
@@ -1424,7 +1425,16 @@ function parseAcrossBoard(body: object): boolean {
 function parseAnswerQuestionRequest(body: unknown): AnswerQuestionRequest {
   const answer = typeof body === "object" && body !== null && !Array.isArray(body) ? (body as Partial<AnswerQuestionRequest>).answer : undefined;
   if (typeof answer !== "string") throw new RequestError(400, "An answer needs text.");
-  return { answer };
+  const cardVersion = parseCardVersion(body);
+  return cardVersion === undefined ? { answer } : { answer, cardVersion };
+}
+
+/** The version of the card the user saw, which a request about the card may name. */
+function parseCardVersion(body: unknown): string | undefined {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) throw new RequestError(400, "The request body must be a JSON object.");
+  const cardVersion = (body as CardVersionRequest).cardVersion;
+  if (cardVersion !== undefined && typeof cardVersion !== "string") throw new RequestError(400, '"cardVersion" must be text.');
+  return cardVersion;
 }
 
 function parseRemakeCardRequest(body: unknown): RemakeCardRequest {
@@ -1468,7 +1478,8 @@ function parseAddSuggestedPaperRequest(body: unknown): AddSuggestedPaperRequest 
   if (allowWebSnapshot !== undefined && typeof allowWebSnapshot !== "boolean") {
     throw new RequestError(400, "allowWebSnapshot must be a boolean.");
   }
-  return allowWebSnapshot === undefined ? {} : { allowWebSnapshot };
+  const cardVersion = parseCardVersion(body);
+  return { ...(allowWebSnapshot === undefined ? {} : { allowWebSnapshot }), ...(cardVersion === undefined ? {} : { cardVersion }) };
 }
 
 function parsePromptRequest(body: unknown): PromptRequest {
@@ -1565,6 +1576,7 @@ function errorStatus(error: unknown): number {
     error instanceof TargetedRunAlreadyGoing ||
     error instanceof BoardBeingDeleted ||
     error instanceof BoardRecordsConflict ||
+    error instanceof CardChanged ||
     error instanceof SpecIsRunning ||
     error instanceof SetupConflict
   ) {

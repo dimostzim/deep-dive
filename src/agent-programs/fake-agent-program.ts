@@ -64,6 +64,7 @@ import {
   formatSourceIngestLabel,
   INTEREST_PROFILE_UPDATE_INSTRUCTION_HEADER,
   START_UP_QUESTIONS_INSTRUCTION_HEADER,
+  REMADE_CARD_FOLDER,
   TARGETED_RUN_INSTRUCTION_HEADER,
   TARGETED_RUN_OUTPUT_FILE,
   TARGETED_RUN_UNREAD_SOURCE_FILE,
@@ -534,11 +535,13 @@ async function runFakeTargetedTask(options: {
     }
     for (const replacement of replacementList) {
       reportProgress(`Writing card ${replacement.id}`);
-      await writeConfinedFile(request.boardFolder, [CARDS_FOLDER], `${replacement.id}.html`, replacement.html);
+      // A card remade in its place goes to the run's own folder, from where the app installs it.
+      const folder = replacement.id === targetCardId ? [WORK_FOLDER, "targeted-runs", task.runId, REMADE_CARD_FOLDER] : [CARDS_FOLDER];
+      await writeConfinedFile(request.boardFolder, folder, `${replacement.id}.html`, replacement.html);
       if (!(await pauseUntilStopped())) return;
       if (replacement.record !== undefined) {
         const record = { ...replacement.record, agentProgram, model: request.model };
-        await writeConfinedFile(request.boardFolder, [CARDS_FOLDER], `${replacement.id}.json`, JSON.stringify(record, null, 2) + "\n");
+        await writeConfinedFile(request.boardFolder, folder, `${replacement.id}.json`, JSON.stringify(record, null, 2) + "\n");
       }
       if (!(await pauseUntilStopped())) return;
     }

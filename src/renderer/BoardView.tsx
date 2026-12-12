@@ -48,6 +48,10 @@ import { WebSearchModal } from "./WebSearchModal.tsx";
 // a card may take it once or twice by accident, while one that takes it in a loop would keep catching keys.
 const FOCUS_TAKINGS_TO_STOP_CARD = 3;
 const FOCUS_TAKINGS_SPAN_MS = 10_000;
+// A broken stream of live updates is said to be reconnecting once it has stayed broken this long, and a stream the
+// server closed is opened again after this long.
+const RECONNECTING_NOTICE_DELAY_MS = 2_000;
+const STREAM_REOPEN_DELAY_MS = 3_000;
 // The height of the More results band in board grid rows: its line and its button, and the gap below it.
 const MORE_RESULTS_BAND_ROWS = Math.ceil((38 + GRID_GAP) / GRID_ROW_HEIGHT);
 
@@ -67,6 +71,8 @@ export function BoardView({
   const [readError, setReadError] = useState<string>();
   // Counts the user's retries; each opens the live updates again.
   const [readAttempt, setReadAttempt] = useState(0);
+  // The live updates broke a while ago and have not come back yet, so the board shown may be out of date.
+  const [isReconnecting, setIsReconnecting] = useState(false);
   const [pendingCardActions, setPendingCardActions] = useState<PendingCardAction[]>([]);
   const [pendingPrompts, setPendingPrompts] = useState<PendingPromptState[]>([]);
   const [actionError, setActionError] = useState<{ cardId: string; message: string }>();
@@ -117,9 +123,11 @@ export function BoardView({
   const enlargedCard = board?.cards.find((card) => card.id === enlargedCardId);
   const boardRef = useRef(board);
   boardRef.current = board;
-  // The version of the enlarged card that is shown: the one at its opening, until the user reloads it.
-  const [shownCardVersion, setShownCardVersion] = useState<string>();
-  const isEnlargedCardChanged = enlargedCard !== undefined && enlargedCard.version !== shownCardVersion;
+  // The enlarged card as it is shown: the version at its opening, until the user reloads it, kept up to date while it is that version.
+  const [shownCard, setShownCard] = useState<CardView>();
+  const isEnlargedCardChanged = enlargedCard !== undefined && enlargedCard.version !== shownCard?.version;
+  if (enlargedCard !== undefined && !isEnlargedCardChanged && enlargedCard !== shownCard) setShownCard(enlargedCard);
+  const findShownVersion = (card: CardView) => (card.id === enlargedCard?.id && isEnlargedCardChanged ? shownCard! : card);
 
   useEffect(() => {
     setServerBoard(undefined);
@@ -316,7 +324,7 @@ export function BoardView({
     returnFocusRef.current =
       active instanceof HTMLElement && active !== document.body && !(active instanceof HTMLIFrameElement) ? active : null;
     setActionError((current) => (current?.cardId === cardId ? current : undefined));
-    setShownCardVersion(boardRef.current?.cards.find((card) => card.id === cardId)?.version);
+    setShownCard(boardRef.current?.cards.find((card) => card.id === cardId));
     setEnlargedCardId(cardId);
   }, []);
 
@@ -371,25 +379,43 @@ export function BoardView({
   }, []);
 
   useEffect(() => {
-    const events = new EventSource(`${boardPath(boardId)}/events`);
-    events.onmessage = (event) => {
-      setReadError(undefined);
-      adoptBoard(JSON.parse(event.data) as BoardReport);
+    let events: EventSource;
+    let reconnectingTimer: number | undefined;
+    let reopenTimer: number | undefined;
+    const openEvents = () => {
+      events = new EventSource(`${boardPath(boardId)}/events`);
+      // Only a board report from the stream shows that the live updates are back.
+      events.onmessage = (event) => {
+        window.clearTimeout(reconnectingTimer);
+        reconnectingTimer = undefined;
+        setIsReconnecting(false);
+        setReadError(undefined);
+        adoptBoard(JSON.parse(event.data) as BoardReport);
+      };
+      // A failed read ends the stream with its reason; the browser then opens the stream again.
+      events.addEventListener("read-failed", (event) => setReadError((JSON.parse(event.data) as { error: string }).error));
+      events.onerror = () => {
+        reconnectingTimer ??= window.setTimeout(() => setIsReconnecting(true), RECONNECTING_NOTICE_DELAY_MS);
+        // The browser opens a broken stream again by itself, but not one the server closed: the board's own read
+        // says why, and the stream is opened again a little later.
+        if (events.readyState !== EventSource.CLOSED) return;
+        readBoard(boardId).then(
+          (report) => {
+            setReadError(undefined);
+            adoptBoard(report);
+          },
+          (error: Error) => setReadError(error.message),
+        );
+        reopenTimer = window.setTimeout(openEvents, STREAM_REOPEN_DELAY_MS);
+      };
     };
-    // A failed read ends the stream with its reason; the browser then opens the stream again.
-    events.addEventListener("read-failed", (event) => setReadError((JSON.parse(event.data) as { error: string }).error));
-    events.onerror = () => {
-      // A stream the server refused is not opened again; the board's own read says why.
-      if (events.readyState !== EventSource.CLOSED) return;
-      readBoard(boardId).then(
-        (report) => {
-          setReadError(undefined);
-          adoptBoard(report);
-        },
-        (error: Error) => setReadError(error.message),
-      );
+    openEvents();
+    return () => {
+      events.close();
+      window.clearTimeout(reconnectingTimer);
+      window.clearTimeout(reopenTimer);
+      setIsReconnecting(false);
     };
-    return () => events.close();
   }, [boardId, adoptBoard, readAttempt]);
 
   const hasActiveBoardOrIngestRun =
@@ -615,6 +641,12 @@ export function BoardView({
         onBoardUpdated={adoptBoard}
       />
     )}
+    {isReconnecting && readError === undefined && (
+      <p className="board-reconnecting" role="status">
+        <Loader2 size={14} strokeWidth={1.85} className="spin" aria-hidden="true" />
+        <span>Reconnecting… What is shown may be out of date.</span>
+      </p>
+    )}
     {readError !== undefined && (
       <div className={serverBoard === undefined ? "board-read-error board-read-error-alone" : "board-read-error"} role="alert">
         <h2 className="board-empty-title">Deep Dive could not read this board.</h2>
@@ -667,6 +699,7 @@ export function BoardView({
           key={card.id}
           boardId={boardId}
           card={card}
+          shownCard={findShownVersion(card)}
           placement={placements.get(card.id)!}
           theme={theme}
           isEnlarged={card.id === enlargedCard?.id}
@@ -681,16 +714,15 @@ export function BoardView({
           onEnlarge={handleEnlarge}
           onClose={handleCloseEnlarged}
           onShowAgain={handleShowAgain}
-          onReload={setShownCardVersion}
+          onReload={setShownCard}
           onOpenSpec={handleOpenSpec}
-          nextTestSpecTitle={board?.queuedJobs.find((job) => job.id === card.direction?.nextTestSpec)?.title}
-          isChanged={card.id === enlargedCard?.id && isEnlargedCardChanged}
+          nextTestSpecTitle={board?.queuedJobs.find((job) => job.id === findShownVersion(card).direction?.nextTestSpec)?.title}
         >
           {card.id === enlargedCard?.id && (
             <EnlargedCardDetails
               board={board!}
               cardId={card.id}
-              version={shownCardVersion!}
+              version={shownCard!.version}
               isHeld={isEnlargedCardChanged}
               onOpenCard={handleEnlarge}
               onSendPrompt={handleSendPrompt}

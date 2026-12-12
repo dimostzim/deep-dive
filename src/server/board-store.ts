@@ -492,10 +492,12 @@ export interface RemakeOriginal {
 
 /** What the app kept after a remake. */
 export interface RemakeSettlement {
-  /** The cards the run reported that are shown, the original among them when it was remade in its place. */
+  /** The cards the run reported that are shown, the original first when it was remade in its place. */
   shownCardIds: string[];
-  /** The original was written back because the run left it changed into a card that is not shown, or removed it. */
-  isOriginalWrittenBack: boolean;
+  /** The original left the board for the new cards and joined the removed cards. */
+  isOriginalRetired: boolean;
+  /** The original stays beside the new cards because a card shown or pinned rests on it. */
+  isOriginalRestedOn: boolean;
 }
 
 /** Atomic card-order splice performed by the server when a targeted run finishes. */
@@ -517,6 +519,12 @@ interface ShownCard {
 
 export class InvalidBoardRequest extends Error {}
 export class BoardNotFound extends Error {}
+/** A request about a version of a card that is no longer the one on the board. */
+export class CardChanged extends Error {
+  constructor() {
+    super("This card changed since you opened it. Reload it and try again.");
+  }
+}
 /** A board folder whose folder number, path and board.json lead to the private records of different boards. */
 export class BoardRecordsConflict extends Error {}
 
@@ -1969,9 +1977,9 @@ export class BoardStore {
    * Returns the validated HTML and record of a card that is shown, verifying that the served bytes match
    * the SHA-256 hash inspected during validation so a concurrent rewrite cannot slip unchecked HTML through.
    */
-  async readCardPage(boardId: string, cardId: string): Promise<{ html: string; record: Record<string, unknown> }> {
+  async readCardPage(boardId: string, cardId: string, cardVersion: string | undefined): Promise<{ html: string; record: Record<string, unknown> }> {
     for (let attempt = 0; attempt < 2; attempt++) {
-      const shown = await this.readShownCardOfBoard(boardId, cardId);
+      const shown = await this.readShownCardOfBoard(boardId, cardId, cardVersion);
       const boardFolder = await this.boardFolder(boardId);
       const html = await readConfinedTextFile(boardFolder, [CARDS_FOLDER, cardId + CARD_FILE_EXTENSION], MAX_CARD_HTML_BYTES);
       if (html === undefined) throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
@@ -1984,12 +1992,12 @@ export class BoardStore {
 
   /** Returns the HTML of a card that is shown, as it is in the board folder. */
   async readCardHtml(boardId: string, cardId: string): Promise<string> {
-    return (await this.readCardPage(boardId, cardId)).html;
+    return (await this.readCardPage(boardId, cardId, undefined)).html;
   }
 
   /** Returns the card record of a card that is shown, as it is in the board folder. */
-  async readCardRecord(boardId: string, cardId: string): Promise<Record<string, unknown>> {
-    return (await this.readShownCardOfBoard(boardId, cardId)).record;
+  async readCardRecord(boardId: string, cardId: string, cardVersion: string | undefined): Promise<Record<string, unknown>> {
+    return (await this.readShownCardOfBoard(boardId, cardId, cardVersion)).record;
   }
 
   /**
@@ -2020,8 +2028,8 @@ export class BoardStore {
    * folder itself, not a link to a file elsewhere, since an agent program that writes in the board folder
    * can also write links.
    */
-  async readSourcePage(boardId: string, cardId: string): Promise<{ filePath: string; page: number }> {
-    const sourcePage = findSourcePage(readCardRecordFields(await this.readCardRecord(boardId, cardId)));
+  async readSourcePage(boardId: string, cardId: string, cardVersion: string | undefined): Promise<{ filePath: string; page: number }> {
+    const sourcePage = findSourcePage(readCardRecordFields((await this.readShownCardOfBoard(boardId, cardId, cardVersion)).record));
     if (sourcePage === undefined) throw new InvalidBoardRequest(`The card record of card "${cardId}" names no page of a source.`);
     const { source, page } = sourcePage;
     const notFound = new BoardNotFound(`The source "${source}" of card "${cardId}" is not a file in the ${SOURCES_FOLDER} folder of board "${boardId}".`);
@@ -2038,8 +2046,8 @@ export class BoardStore {
   }
 
   /** Returns the validated http or https link of a shown paper suggestion card. */
-  async readSuggestionLink(boardId: string, cardId: string): Promise<string> {
-    const fields = readCardRecordFields(await this.readCardRecord(boardId, cardId));
+  async readSuggestionLink(boardId: string, cardId: string, cardVersion: string | undefined): Promise<string> {
+    const fields = readCardRecordFields((await this.readShownCardOfBoard(boardId, cardId, cardVersion)).record);
     if (fields.kind !== "suggestion" || fields.link === undefined) {
       throw new InvalidBoardRequest(`The card "${cardId}" is not a suggested paper with a link.`);
     }
@@ -2232,31 +2240,63 @@ export class BoardStore {
   }
 
   /**
-   * After a remake of `original.cardId` ended, with `outputCardIds` the cards the run reported: returns those that
-   * are shown. When none of them took the original's place, or the original is pinned, the original
-   * stays, and is written back if the run changed it into a card that is not shown or removed it. Otherwise the app
-   * takes the original off the board by removing its files. A card the user removed meanwhile is left as it is.
+   * After a remake of `original.cardId` ended well, with `outputCardIds` the new cards the run reported and
+   * `remadeCardFolder` where the run left the remade card file and card record of an in-place remake: returns the cards
+   * that are shown. The original's files are first put back as they were before the run. A complete remade pair, tied
+   * to the sources as they were when the run started, that passes the check then takes their place; otherwise, when a
+   * new card is shown, the original is retired: it leaves the board and joins the removed cards, its files kept for the
+   * findings that name it. The original stays on the board when it is pinned or when a card shown or pinned rests on
+   * it. A card the user removed meanwhile is left as it is.
    */
-  async settleRemake(boardFolder: string, original: RemakeOriginal, outputCardIds: readonly string[]): Promise<RemakeSettlement> {
+  async settleRemake(
+    boardFolder: string,
+    original: RemakeOriginal,
+    outputCardIds: readonly string[],
+    remadeCardFolder: readonly string[],
+    sourceVersionsAtStart: SourceVersionsAtRunStart,
+  ): Promise<RemakeSettlement> {
     const { cardId } = original;
-    let settlement: RemakeSettlement = { shownCardIds: [], isOriginalWrittenBack: false };
+    const newCardIds = outputCardIds.filter((id) => id !== cardId);
+    let settlement: RemakeSettlement = { shownCardIds: [], isOriginalRetired: false, isOriginalRestedOn: false };
     await this.recordInOrder(async () => {
-      const shownCardIds = await filterShownCardIds(boardFolder, outputCardIds, this.appDataFolder);
-      settlement = { shownCardIds, isOriginalWrittenBack: false };
-      if ((await readRemovedCards(boardFolder, this.appDataFolder)).includes(cardId) || shownCardIds.includes(cardId)) return;
-      const isPinned = (await readPinnedAndThumbsUpCardIds(boardFolder, this.appDataFolder)).pinnedCardIds.includes(cardId);
-      if (shownCardIds.length > 0 && !isPinned) {
-        await removeConfinedTree(boardFolder, [CARDS_FOLDER, cardId + CARD_FILE_EXTENSION], this.appDataFolder);
-        await removeConfinedTree(boardFolder, [CARDS_FOLDER, cardId + CARD_RECORD_EXTENSION], this.appDataFolder);
+      if ((await readRemovedCards(boardFolder, this.appDataFolder)).includes(cardId)) {
+        settlement = { ...settlement, shownCardIds: await filterShownCardIds(boardFolder, newCardIds, this.appDataFolder) };
         return;
       }
-      if ((await filterShownCardIds(boardFolder, [cardId], this.appDataFolder)).length > 0) return;
-      // The card record first, so that the card is complete again once its card file is back.
-      await writeConfinedFile(boardFolder, [CARDS_FOLDER], cardId + CARD_RECORD_EXTENSION, original.recordText);
-      await writeConfinedFile(boardFolder, [CARDS_FOLDER], cardId + CARD_FILE_EXTENSION, original.html);
-      settlement = { shownCardIds, isOriginalWrittenBack: true };
+      await writeBackRemakeOriginal(boardFolder, original);
+      const remadeRecordText = await readConfinedTextFile(boardFolder, [...remadeCardFolder, cardId + CARD_RECORD_EXTENSION], MAX_CARD_RECORD_BYTES);
+      const remadeHtml = await readConfinedTextFile(boardFolder, [...remadeCardFolder, cardId + CARD_FILE_EXTENSION], MAX_CARD_HTML_BYTES);
+      if (remadeRecordText !== undefined && remadeHtml !== undefined) {
+        await writeCardFiles(boardFolder, cardId, remadeRecordText, remadeHtml);
+        await tieRunCardsToSources(boardFolder, this.appDataFolder, sourceVersionsAtStart, (id) => id === cardId);
+        if ((await filterShownCardIds(boardFolder, [cardId], this.appDataFolder)).length > 0) {
+          settlement = { ...settlement, shownCardIds: [cardId, ...(await filterShownCardIds(boardFolder, newCardIds, this.appDataFolder))] };
+          return;
+        }
+        await writeBackRemakeOriginal(boardFolder, original);
+      }
+      const { context, removedCardIds, shownCards } = await checkBoardCards(boardFolder, this.appDataFolder);
+      const shownCardIds = newCardIds.filter((id) => shownCards.has(id));
+      settlement = { ...settlement, shownCardIds };
+      const { pinnedCardIds } = await readInteractionDerivedState(boardFolder, this.appDataFolder);
+      if (shownCardIds.length === 0 || pinnedCardIds.includes(cardId)) return;
+      const retainedCardIds = [...new Set([...shownCards.keys(), ...pinnedCardIds])].filter((id) => id !== cardId && !removedCardIds.includes(id));
+      if ((await listCardsRestedOn(boardFolder, retainedCardIds, new Set(context.cardIds))).includes(cardId)) {
+        settlement = { ...settlement, isOriginalRestedOn: true };
+        return;
+      }
+      await writeRemovedCards(boardFolder, [...removedCardIds, cardId], this.appDataFolder);
+      settlement = { ...settlement, isOriginalRetired: true };
     });
     return settlement;
+  }
+
+  /** After a remake of `original.cardId` failed or was stopped: puts the original's files back as they were before the run, unless the user removed the card meanwhile. */
+  async restoreRemakeOriginal(boardFolder: string, original: RemakeOriginal): Promise<void> {
+    await this.recordInOrder(async () => {
+      if ((await readRemovedCards(boardFolder, this.appDataFolder)).includes(original.cardId)) return;
+      await writeBackRemakeOriginal(boardFolder, original);
+    });
   }
 
   /**
@@ -2308,7 +2348,7 @@ export class BoardStore {
    * question not yet made into a card, whose question is `startUpQuestion`, or one the user answered before, whose answer
    * this one replaces. Returns the 1-based line number of the answer.
    */
-  async recordAnswer(boardId: string, cardId: string, answer: string, startUpQuestion?: string): Promise<number> {
+  async recordAnswer(boardId: string, cardId: string, answer: string, cardVersion: string | undefined, startUpQuestion?: string): Promise<number> {
     const trimmedAnswer = answer.trim();
     if (trimmedAnswer === "") throw new InvalidBoardRequest("An answer needs text.");
     await this.boardFolder(boardId);
@@ -2317,6 +2357,7 @@ export class BoardStore {
       const boardFolder = await this.boardFolder(boardId);
       const removedCardIds = await readRemovedCards(boardFolder, this.appDataFolder);
       const openCard = await readShownCard(boardFolder, cardId, this.appDataFolder);
+      if (cardVersion !== undefined && openCard?.version !== cardVersion) throw new CardChanged();
       const openQuestionText = openCard?.record.kind === "question" ? (openCard.record.question as string) : undefined;
       const questionText =
         openQuestionText ??
@@ -2747,10 +2788,12 @@ export class BoardStore {
     await writePrivateStateFile(stateDir, APP_STATE_INIT_MARKER, "1\n", false);
   }
 
-  private async readShownCardOfBoard(boardId: string, cardId: string): Promise<ShownCard> {
+  /** The card shown; when `cardVersion` is given, only while the card shown is that version. */
+  private async readShownCardOfBoard(boardId: string, cardId: string, cardVersion: string | undefined): Promise<ShownCard> {
     const boardFolder = await this.boardFolder(boardId);
     const card = await readShownCard(boardFolder, cardId, this.appDataFolder);
     if (card === undefined) throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
+    if (cardVersion !== undefined && card.version !== cardVersion) throw new CardChanged();
     return card;
   }
 
@@ -3730,6 +3773,19 @@ async function listCardsRestedOn(boardFolder: string, cardIds: readonly string[]
     }
   }
   return [...found].sort();
+}
+
+/** Writes a card's record and then its card file, so that the card is complete again once its card file is written. */
+async function writeCardFiles(boardFolder: string, cardId: string, recordText: string, html: string): Promise<void> {
+  await writeConfinedFile(boardFolder, [CARDS_FOLDER], cardId + CARD_RECORD_EXTENSION, recordText);
+  await writeConfinedFile(boardFolder, [CARDS_FOLDER], cardId + CARD_FILE_EXTENSION, html);
+}
+
+/** Puts the files of the original of a remake back as they were before the run, where they changed or are gone. */
+async function writeBackRemakeOriginal(boardFolder: string, original: RemakeOriginal): Promise<void> {
+  const recordText = await readConfinedTextFile(boardFolder, [CARDS_FOLDER, original.cardId + CARD_RECORD_EXTENSION], MAX_CARD_RECORD_BYTES);
+  const html = await readConfinedTextFile(boardFolder, [CARDS_FOLDER, original.cardId + CARD_FILE_EXTENSION], MAX_CARD_HTML_BYTES);
+  if (recordText !== original.recordText || html !== original.html) await writeCardFiles(boardFolder, original.cardId, original.recordText, original.html);
 }
 
 /** Checks one card against the cards shown so far; see checkBoardCards. */

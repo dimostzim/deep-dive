@@ -200,7 +200,12 @@ export interface HiddenPinnedCard {
 /** Whether an added external resource was downloaded as a PDF or saved as a Markdown web snapshot. */
 export type DownloadedSourceKind = "pdf" | "web-snapshot";
 
-export interface AddSuggestedPaperRequest {
+/** A request about a card, with the version of the card the user saw; the app refuses it when the card changed since. */
+export interface CardVersionRequest {
+  cardVersion?: string;
+}
+
+export interface AddSuggestedPaperRequest extends CardVersionRequest {
   /** When true, saves a readable non-PDF web page as a Markdown snapshot even when paywall/short-page checks would otherwise ask for a file. */
   allowWebSnapshot?: boolean;
 }
@@ -364,7 +369,7 @@ export interface SendToEndRequest extends AcrossBoardRequest {
 }
 
 /** The user's answer to a question card: one of its options or a line the user typed. */
-export interface AnswerQuestionRequest {
+export interface AnswerQuestionRequest extends CardVersionRequest {
   answer: string;
 }
 

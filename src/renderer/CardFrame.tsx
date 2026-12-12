@@ -38,6 +38,11 @@ export function calculateCardRows(boardHeight: number, footerHeight: number, has
 interface CardFrameProps {
   boardId: string;
   card: CardView;
+  /**
+   * The version of the card that is shown, with its suggestion, question, direction and More results: the card on the board,
+   * or, enlarged, the older version shown before the card on the board changed, until the user reloads it.
+   */
+  shownCard: CardView;
   placement: CardPlacement;
   theme: Theme;
   isEnlarged: boolean;
@@ -45,8 +50,6 @@ interface CardFrameProps {
   isStopped: boolean;
   isHighlighted?: boolean;
   isThumbsDownOpen: boolean;
-  /** The card on the board changed since it was enlarged; the older version stays shown until the user reloads it. */
-  isChanged?: boolean;
   /** For a direction card whose next test a spec in Jobs carries out: the title of that spec. */
   nextTestSpecTitle?: string;
   actionError?: string;
@@ -56,7 +59,7 @@ interface CardFrameProps {
   onEnlarge: (cardId: string) => void;
   onClose: () => void;
   onShowAgain: (cardId: string) => void;
-  onReload: (version: string) => void;
+  onReload: (card: CardView) => void;
   onOpenSpec: (specId: string) => void;
   children: ReactNode;
 }
@@ -64,12 +67,14 @@ interface CardFrameProps {
 /**
  * One card, in a frame that runs the card's scripts in an opaque origin, apart from the app and other cards.
  * Enlarged, the card floats over the board with `children` below it; its frame stays where it is in the
- * page, so that the card is not loaded again, and its place on the board is kept. A stopped card, one that
- * kept taking the keyboard focus, has no frame, so its script no longer runs, and a notice in its place.
+ * page, so that the card is not loaded again, and its place on the board is kept. While the card on the board is a
+ * newer version than the one shown, every control that acts on the card waits until the user reloads it. A stopped
+ * card, one that kept taking the keyboard focus, has no frame, so its script no longer runs, and a notice in its place.
  */
 function CardFrameInner({
   boardId,
   card,
+  shownCard,
   placement,
   theme,
   isEnlarged,
@@ -77,7 +82,6 @@ function CardFrameInner({
   isStopped,
   isHighlighted = false,
   isThumbsDownOpen,
-  isChanged = false,
   nextTestSpecTitle,
   actionError,
   onBoardHeightChange,
@@ -97,12 +101,13 @@ function CardFrameInner({
   const [height, setHeight] = useState(DEFAULT_CARD_HEIGHT);
   const heightRef = useRef(DEFAULT_CARD_HEIGHT);
   const footerHeightRef = useRef(0);
+  const isChanged = shownCard.version !== card.version;
   const hasDirectionBar =
-    card.direction !== undefined && (!card.direction.isCurrent || card.direction.parts !== undefined || nextTestSpecTitle !== undefined);
+    shownCard.direction !== undefined && (!shownCard.direction.isCurrent || shownCard.direction.parts !== undefined || nextTestSpecTitle !== undefined);
   // The theme at loading rides in the fragment, and later ones by message. The address changes, which loads
-  // the card again, only when the card changed, and an enlarged card waits until the user reloads or closes it.
-  const [loaded, setLoaded] = useState({ version: card.version, theme });
-  if (!isChanged && loaded.version !== card.version) setLoaded({ version: card.version, theme });
+  // the card again, only when the version shown changed.
+  const [loaded, setLoaded] = useState({ version: shownCard.version, theme });
+  if (loaded.version !== shownCard.version) setLoaded({ version: shownCard.version, theme });
   const source = `${cardPath(boardId, card.id)}?version=${encodeURIComponent(loaded.version)}#theme=${loaded.theme}`;
 
   useEffect(() => {
@@ -137,7 +142,7 @@ function CardFrameInner({
     const observer = new ResizeObserver(measure);
     observer.observe(element);
     return () => observer.disconnect();
-  }, [card.id, card.suggestion !== undefined, card.question !== undefined, hasDirectionBar, card.moreResults !== undefined, isEnlarged, onBoardHeightChange]);
+  }, [card.id, shownCard.suggestion !== undefined, shownCard.question !== undefined, hasDirectionBar, shownCard.moreResults !== undefined, isEnlarged, onBoardHeightChange]);
 
   useLayoutEffect(() => {
     if (isEnlarged && bodyScroll.current !== null) bodyScroll.current.scrollTop = 0;
@@ -240,7 +245,7 @@ function CardFrameInner({
         {isEnlarged && isChanged && (
           <div className="card-changed" role="status">
             <span>This card changed since you opened it.</span>
-            <button type="button" className="secondary" onClick={() => onReload(card.version)}>
+            <button type="button" className="secondary" onClick={() => onReload(card)}>
               Reload
             </button>
           </div>
@@ -282,30 +287,32 @@ function CardFrameInner({
               inert={!isEnlarged}
             />
           )}
-          {card.suggestion !== undefined && (
+          {shownCard.suggestion !== undefined && (
             <div ref={footer}>
-              <SuggestionBar boardId={boardId} cardId={card.id} suggestion={card.suggestion} />
+              <SuggestionBar boardId={boardId} cardId={card.id} cardVersion={shownCard.version} isHeld={isChanged} suggestion={shownCard.suggestion} />
             </div>
           )}
-          {card.question !== undefined && (
+          {shownCard.question !== undefined && (
             <div ref={footer} className="question-bar">
               <QuestionAnswers
-                question={card.question}
+                question={shownCard.question}
+                disabled={isChanged}
                 onAnswer={async (answer) => {
                   // The board without the card arrives with the board's next change.
-                  await answerQuestion(boardId, card.id, { answer });
+                  await answerQuestion(boardId, card.id, { answer, cardVersion: shownCard.version });
                 }}
               />
             </div>
           )}
-          {card.moreResults !== undefined && (
+          {shownCard.moreResults !== undefined && (
             <div ref={footer} className="more-results-bar">
-              <span className="more-results-sources" title={card.moreResults.sources.join(", ")}>
-                {card.moreResults.sources.join(", ")}
+              <span className="more-results-sources" title={shownCard.moreResults.sources.join(", ")}>
+                {shownCard.moreResults.sources.join(", ")}
               </span>
               <button
                 type="button"
                 className="secondary"
+                disabled={isChanged}
                 onClick={(event) => {
                   event.stopPropagation();
                   onCardAction(card.id, "show-on-board");
@@ -317,7 +324,7 @@ function CardFrameInner({
           )}
           {hasDirectionBar && (
             <div ref={footer} className="direction-bar">
-              <DirectionParts direction={card.direction!} nextTestSpecTitle={nextTestSpecTitle} onOpenSpec={onOpenSpec} />
+              <DirectionParts direction={shownCard.direction!} nextTestSpecTitle={nextTestSpecTitle} isHeld={isChanged} onOpenSpec={onOpenSpec} />
             </div>
           )}
           {children}
@@ -336,7 +343,6 @@ function areCardFramePropsEqual(prev: CardFrameProps, next: CardFrameProps): boo
     prev.isStopped !== next.isStopped ||
     prev.isHighlighted !== next.isHighlighted ||
     prev.isThumbsDownOpen !== next.isThumbsDownOpen ||
-    prev.isChanged !== next.isChanged ||
     prev.nextTestSpecTitle !== next.nextTestSpecTitle ||
     prev.actionError !== next.actionError ||
     prev.onBoardHeightChange !== next.onBoardHeightChange ||
@@ -350,7 +356,7 @@ function areCardFramePropsEqual(prev: CardFrameProps, next: CardFrameProps): boo
   ) {
     return false;
   }
-  if (!areCardViewsEqual(prev.card, next.card)) return false;
+  if (!areCardViewsEqual(prev.card, next.card) || !areCardViewsEqual(prev.shownCard, next.shownCard)) return false;
   if (!areCardPlacementsEqual(prev.placement, next.placement)) return false;
   // When neither is enlarged, children is false/null; when enlarged, re-render so EnlargedCardDetails stays fresh.
   if (prev.isEnlarged || next.isEnlarged) return prev.children === next.children;
