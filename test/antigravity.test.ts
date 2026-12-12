@@ -12,7 +12,15 @@ import { fileURLToPath } from "node:url";
 import { AgentProgramUnavailable, RunCutShort, type AgentRun, type RunRequest } from "../src/agent-programs/agent-program.ts";
 import { AntigravityConnection, createAntigravitySettings } from "../src/agent-programs/antigravity.ts";
 import { defaultUserDataParent } from "../src/server/platform.ts";
-import { countProcessesRunning, waitUntilGone, waitUntilRunning, writeStandInVariant } from "./stand-in-helpers.ts";
+import {
+  assertEnvironmentNames,
+  countProcessesRunning,
+  UNRELATED_VARIABLE,
+  waitUntilGone,
+  waitUntilRunning,
+  withAppEnvironment,
+  writeStandInVariant,
+} from "./stand-in-helpers.ts";
 import { LINK_FORMS, TOKEN_MARKER } from "./stand-in-links.ts";
 
 const STAND_IN = fileURLToPath(new URL("stand-in-antigravity.ts", import.meta.url));
@@ -80,7 +88,7 @@ function startRun(instruction: string, request: Partial<RunRequest> = {}): Agent
   return run;
 }
 
-async function readCall(folder = boardFolder): Promise<{ args: string[]; pid: number; turnCount: number; instruction: string }> {
+async function readCall(folder = boardFolder): Promise<{ args: string[]; pid: number; turnCount: number; instruction: string; environmentNames: string[] }> {
   return JSON.parse(await readFile(path.join(folder, "stand-in-call.json"), "utf8"));
 }
 
@@ -567,6 +575,21 @@ test("hot-spare single-run lifecycle pre-warms an idle Antigravity spare after t
   assert.equal(progress[progressAfterTurn1], "Antigravity started with gemini-stand-in-medium");
   assert.match(await readFile(path.join(boardFolder, "turn1.jsonl"), "utf8"), /"event":"result"/);
   assert.match(await readFile(path.join(boardFolder, "turn2.jsonl"), "utf8"), /"event":"result"/);
+});
+
+test("a run and the spare pre-started after it get the app's system, proxy and Antigravity settings, but no unrelated variable", async () => {
+  const environments = await withAppEnvironment({ [UNRELATED_VARIABLE]: "unrelated", HTTPS_PROXY: "http://proxy.invalid:3128", GEMINI_API_KEY: "invented" }, async () => {
+    await startRun("finish").done;
+    const first = await readCall();
+    const spares = await waitForSpares(2);
+    await startRun("finish").done;
+    const second = await readCall();
+    assert.equal(second.pid, spares[1]!.pid);
+    return [first.environmentNames, second.environmentNames];
+  });
+  for (const names of environments) {
+    assertEnvironmentNames(names, ["PATH", "HOME", "HTTPS_PROXY", "GEMINI_API_KEY", "AGY_CLI_DISABLE_AUTO_UPDATE"], [UNRELATED_VARIABLE]);
+  }
 });
 
 test("a spare Antigravity session pre-started after a run with an extra writable folder does not get that folder, and a run with another one takes no spare", async () => {

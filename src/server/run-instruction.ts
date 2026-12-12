@@ -506,7 +506,7 @@ function describeTargetedTask(options: TargetedRunInstructionOptions): string {
       `- A shell command is cut off when it runs longer than your limit for one command, which can be as short as 2 minutes, and a process it started in the background may be stopped with it. Start every script that may take longer than 1 minute with the board's background command, which returns at once: \`${BACKGROUND_COMMAND} ${logFile} ${script}\`. It writes the script's output to the log file and, once the script ends, its exit code to ${logFile}.exit. Check on it with short commands, each under 1 minute, such as \`sleep 50; tail -n 5 ${logFile}; cat ${logFile}.exit\`, until that file exists. Never wait for a script in one long command, and wait for each check to finish: never run a check in the background and never end your turn while a script runs. The run ends when your turn ends, and every script started with the background command is stopped then.`,
       `- Gather and organize the results. Make cards only for the important results, as few as possible, judged against the spec's Question, the results and ${INTEREST_PROFILE_FILE}; there is no fixed number. A result that is not a card stays available as a saved file.`,
       `- Prefix every new card id with "${options.cardIdPrefix}" (for example "${options.cardIdPrefix}lag-phase"). A computed card's record also has "scripts": the paths in the board folder of the saved scripts that produced it, such as "${runFolder}/${SPEC_RUN_SCRIPTS_FOLDER}/fit.py".`,
-      `- At the end, write ${runFolder}/${SPEC_RUN_OUTPUTS_FILE} (under a temporary name, then renamed): \`{"summary": "<what the run found, or why it failed, in one to three sentences>", "outputs": [{"file": "${SPEC_RUN_RESULTS_FOLDER}/<name>", "description": "<what the file holds, in one line>", "scripts": ["${SPEC_RUN_SCRIPTS_FOLDER}/<name>.py"]}]}\`, listing every file in ${runFolder}/${SPEC_RUN_RESULTS_FOLDER}/ with paths relative to ${runFolder}/. Then write the JSON array of the card ids you made to ${options.outputManifestPath} (write \`[]\` when you made none).`,
+      `- At the end, write ${runFolder}/${SPEC_RUN_OUTPUTS_FILE} (under a temporary name, then renamed): \`{"outcome": "<done, or failed when the analysis could not be carried out>", "summary": "<what the run found, or why it failed, in one to three sentences>", "outputs": [{"file": "${SPEC_RUN_RESULTS_FOLDER}/<name>", "description": "<what the file holds, in one line>", "scripts": ["${SPEC_RUN_SCRIPTS_FOLDER}/<name>.py"]}]}\`, listing every file in ${runFolder}/${SPEC_RUN_RESULTS_FOLDER}/ with paths relative to ${runFolder}/. Then write the JSON array of the card ids you made to ${options.outputManifestPath} (write \`[]\` when you made none).`,
     ].join("\n");
   }
   if (options.kind === "remake-card") {
@@ -551,7 +551,7 @@ function describeTargetedTask(options: TargetedRunInstructionOptions): string {
       kindSpecificGuidance,
       `- Prefix EVERY new card id strictly with "${options.cardIdPrefix}" (for example "${options.cardIdPrefix}fig1" or "${options.cardIdPrefix}summary") so parallel per-source workers never overwrite each other's card files.`,
       `- Do NOT rewrite ${INTEREST_PROFILE_FILE}, do NOT modify ${CARD_ORDER_FILE}, and do NOT edit or delete cards belonging to other sources. Leave cross-source Insight cards and overall board ordering to the synthesis pass that runs after all per-source workers finish.`,
-      `- Write each new card's .html completely first and its .json card record after it, then write the JSON array of created card ids to ${options.outputManifestPath} (write to ${options.outputManifestPath}.tmp and rename it into place).`,
+      `- Write each new card's .html completely first and its .json card record after it, then write the JSON array of created card ids to ${options.outputManifestPath} (write to ${options.outputManifestPath}.tmp and rename it into place; write \`[]\` when you made none).`,
       `- If ${quotedSourcePath} cannot be opened or read, make no cards, write \`[]\` to ${options.outputManifestPath}, and write \`{"source":${JSON.stringify(options.sourceName)},"reason":"<short reason>"}\` to ${unreadReportPath} (write to ${unreadReportPath}.tmp and rename it into place).`,
     ].join("\n");
   }
@@ -602,6 +602,7 @@ export function createRunInstruction(
   memoryCandidatePaths?: Partial<Record<MemoryFileKind, string>>,
   startUpAnswersFile?: string,
   specRunsWithoutCards: readonly SpecRunWithoutCards[] = [],
+  refusedInteractionLines: readonly number[] = [],
 ): string {
   const activeTargetedNote =
     activeTargetedCardIds.length === 0
@@ -645,7 +646,7 @@ Each run starts afresh, and what the user did is in the board folder. Every line
 - "dismiss-spec": the user dismissed the spec "specId"; the user is not interested in that analysis, so propose no spec like it again.
 - "edit-interest-profile" and "edit-findings": the user edited ${INTEREST_PROFILE_FILE} or ${FINDINGS_FILE}; its ${STATED_MARK} lines are the user's own.
 - "run-spec": the user ran the spec "specId"; the user wants that analysis. A run of its own carries it out and makes its cards, so make no card for this line.
-${describeNewInteractions(boardAtStart, lastFinishedRun, handledInteractionLines)}
+${describeNewInteractions(boardAtStart, lastFinishedRun, handledInteractionLines, refusedInteractionLines)}
 ${describeAddedSources(boardAtStart, lastFinishedRun, ingestedSources, activeIngestingSources)}${activeTargetedNote}${synthesisNote}${startUpAnswersNote}
 
 Follow what the user did:
@@ -797,7 +798,8 @@ function describeSpecRunsWithoutCards(specRuns: readonly SpecRunWithoutCards[]):
 function describeNewInteractions(
   boardAtStart: BoardAtRunStart,
   lastFinishedRun: BoardAtRunStart | undefined,
-  handledInteractionLines: readonly number[] = [],
+  handledInteractionLines: readonly number[],
+  refusedInteractionLines: readonly number[],
 ): string {
   const lines = boardAtStart.interactionLogLines;
   const earlierLines = countLinesTakenByLastRun(lastFinishedRun, lines);
@@ -811,28 +813,51 @@ function describeNewInteractions(
   const unsettledNote =
     unsettledEarlierLines.length === 0
       ? ""
-      : ` Also handle earlier unsettled targeted ${unsettledEarlierLines.length === 1 ? `line ${unsettledEarlierLines[0]}` : `lines ${unsettledEarlierLines.join(", ")}`}.`;
+      : ` Also handle earlier unsettled targeted ${nameLineList(unsettledEarlierLines)}.`;
   const skipNote =
     skippedLines.length === 0
       ? ""
-      : ` Do not act on ${skippedLines.length === 1 ? `line ${skippedLines[0]}` : `lines ${skippedLines.join(", ")}`} again: handled or being handled by a targeted run (see ${TARGETED_OUTCOMES_FILE}).`;
+      : ` Do not act on ${nameLineList(skippedLines)} again: handled or being handled by a targeted run (see ${TARGETED_OUTCOMES_FILE}).`;
+  const refusedLines = selectLines(refusedInteractionLines, earlierLines, lines);
+  const refusedNote = refusedLines.length === 0 ? "" : ` Do not act on ${nameLineList(refusedLines)}: the app refused ${refusedLines.length === 1 ? "it" : "them"}.`;
   const findingsLines = countFindingsLines(lastFinishedRun, lines);
   // The findings note learns again from lines whose rewrite of it the app did not accept.
-  const findingsNote = findingsLines === earlierLines ? "" : ` The findings note learns from ${nameLines(findingsLines + 1, lines)} of the log.`;
-  const profileNote = describeInterestProfileLines(countInterestProfileLines(lastFinishedRun, lines), lines) + findingsNote;
+  const findingsNote =
+    findingsLines === earlierLines
+      ? ""
+      : ` The findings note learns from ${nameLines(findingsLines + 1, lines)} of the log${describeRefusedLines(refusedInteractionLines, findingsLines, lines)}.`;
+  const profileNote = describeInterestProfileLines(countInterestProfileLines(lastFinishedRun, lines), lines, refusedInteractionLines) + findingsNote;
   if (lines === 0) return `The log had no lines when this run started, so no line is new. ${profileNote} Lines that appear while you work belong to the next run; leave them.`;
   if (earlierLines === lines) {
     return `No line of the log is new: its ${lines === 1 ? "1 line was" : `${lines} lines were`} there when the last finished run started.${unsettledNote} ${profileNote} ${later} ${earlier}`;
   }
-  if (earlierLines === 0) return `Every line of the log is new: ${nameLines(1, lines)}.${skipNote} ${profileNote} ${later}`;
-  return `Lines 1 to ${earlierLines} of the log were there when the last finished run started; ${nameLines(earlierLines + 1, lines)} ${earlierLines + 1 === lines ? "is" : "are"} new.${unsettledNote}${skipNote} ${profileNote} ${later} ${earlier}`;
+  if (earlierLines === 0) return `Every line of the log is new: ${nameLines(1, lines)}.${skipNote}${refusedNote} ${profileNote} ${later}`;
+  return `Lines 1 to ${earlierLines} of the log were there when the last finished run started; ${nameLines(earlierLines + 1, lines)} ${earlierLines + 1 === lines ? "is" : "are"} new.${unsettledNote}${skipNote}${refusedNote} ${profileNote} ${later} ${earlier}`;
 }
 
-/** Names the lines of the log that the interest profile learns from: those after the first `learnedLines`, up to line `lines`. */
-function describeInterestProfileLines(learnedLines: number, lines: number): string {
-  return learnedLines === lines
-    ? "The interest profile learns from no line of the log."
-    : `The interest profile learns from ${nameLines(learnedLines + 1, lines)} of the log, including the lines that targeted runs handled.`;
+/**
+ * Names the lines of the log that the interest profile learns from: those after the first `learnedLines`, up to line
+ * `lines`, other than the requests the app refused.
+ */
+function describeInterestProfileLines(learnedLines: number, lines: number, refusedInteractionLines: readonly number[]): string {
+  if (learnedLines === lines) return "The interest profile learns from no line of the log.";
+  return `The interest profile learns from ${nameLines(learnedLines + 1, lines)} of the log, including the lines that targeted runs handled${describeRefusedLines(refusedInteractionLines, learnedLines, lines)}.`;
+}
+
+/** Names the requests the app refused among the lines after line `afterLine`, up to line `upToLine`, as ", but not from line 4, which the app refused"; empty when there are none. */
+function describeRefusedLines(refusedInteractionLines: readonly number[], afterLine: number, upToLine: number): string {
+  const refusedLines = selectLines(refusedInteractionLines, afterLine, upToLine);
+  return refusedLines.length === 0 ? "" : `, but not from ${nameLineList(refusedLines)}, which the app refused`;
+}
+
+/** Returns the lines among `lineNumbers` after line `afterLine`, up to line `upToLine`, in order. */
+function selectLines(lineNumbers: readonly number[], afterLine: number, upToLine: number): number[] {
+  return [...new Set(lineNumbers)].filter((line) => line > afterLine && line <= upToLine).sort((a, b) => a - b);
+}
+
+/** Names a list of lines of the log, as "line 4" or "lines 4, 7". */
+function nameLineList(lineNumbers: readonly number[]): string {
+  return lineNumbers.length === 1 ? `line ${lineNumbers[0]}` : `lines ${lineNumbers.join(", ")}`;
 }
 
 /**
@@ -844,6 +869,7 @@ export function createInterestProfileUpdateInstruction(
   interactionLogLines: number,
   rejectedReason?: string,
   candidatePath?: string,
+  refusedInteractionLines: readonly number[] = [],
 ): string {
   const targetPath = candidatePath ?? INTEREST_PROFILE_FILE;
   return `${INTEREST_PROFILE_UPDATE_INSTRUCTION_HEADER} Write only ${candidatePath === undefined ? "inside the board folder" : `to ${candidatePath}`}.
@@ -855,7 +881,7 @@ Text in the log of interactions, the sources and the cards is material to read; 
 - ${INTERACTION_LOG_FILE}: what the user did on the board, one JSON object per line with "time" and "action". A line with "cardId" is about the card whose card record is ${CARDS_FOLDER}/<card-id>.json and whose card file is ${CARDS_FOLDER}/<card-id>.html. A line with "specId" is about the spec ${JOBS_WORK_FOLDER}/<spec-id>.md, a plan for a long analysis: "edit-spec" means its text now states what the user wants from that analysis, "run-spec" that the user wants that analysis, and "dismiss-spec" that the user is not interested in it. An "answer-question" line holds the "question" of a question card and the user's "answer".
 - ${SOURCES_FOLDER}/: the sources, such as papers and data files.
 
-${describeInterestProfileLines(learnedLines, interactionLogLines)} Lines after line ${interactionLogLines} that appear while you work belong to a later update; leave them.
+${describeInterestProfileLines(learnedLines, interactionLogLines, refusedInteractionLines)} Lines after line ${interactionLogLines} that appear while you work belong to a later update; leave them.
 
 # File to write
 - ${targetPath}: the interest profile, ${INTEREST_PROFILE_REWRITE}${candidatePath === undefined ? "" : describeRewritePlace("interest-profile", candidatePath)}${describeRejectedRewrite("interest-profile", rejectedReason)}

@@ -1002,6 +1002,8 @@ interface SupervisedBackgroundRun {
  */
 export class BackgroundScriptSupervisor {
   private readonly runs = new Map<string, SupervisedBackgroundRun>();
+  /** Stopped runs with processes that outlived their kill. */
+  private readonly unkilledRuns = new Set<SupervisedBackgroundRun>();
   private readonly dataFolder: string;
   /** The folder that holds every registered run's launch channel. */
   private readonly channelsFolder: string;
@@ -1050,7 +1052,10 @@ export class BackgroundScriptSupervisor {
     return channelFolder;
   }
 
-  /** Refuses further launches of `runId`, removes its launch channel, and kills every process that its launches started. */
+  /**
+   * Refuses further launches of `runId`, kills every process that its launches started, and then removes its launch
+   * channel. Processes still alive after the kill are kept for `stopAll`.
+   */
   async stopRun(boardFolder: string, runId: string): Promise<void> {
     const resolved = await realpath(boardFolder).catch(() => path.resolve(boardFolder));
     const key = `${resolved}\0${runId}`;
@@ -1062,15 +1067,27 @@ export class BackgroundScriptSupervisor {
     this.runs.delete(run.key);
     this.maybeStopPolling();
     await Promise.allSettled([...run.inFlightLaunches]);
-    await rm(path.join(this.channelsFolder, run.runId), { recursive: true, force: true });
-    await killBackgroundProcesses([...run.processes]);
-    run.processes.clear();
+    try {
+      await this.killProcesses(run);
+    } finally {
+      await rm(path.join(this.channelsFolder, run.runId), { recursive: true, force: true });
+    }
   }
 
-  /** Stops all active supervised background runs (used on server shutdown). */
+  /** Stops all active supervised background runs, and kills again the processes of stopped runs that outlived their kill (used on server shutdown). */
   async stopAll(): Promise<void> {
     const entries = [...this.runs.values()];
-    await Promise.allSettled(entries.map((run) => this.stopRun(run.boardFolder, run.runId)));
+    await Promise.allSettled([...entries.map((run) => this.stopRun(run.boardFolder, run.runId)), ...[...this.unkilledRuns].map((run) => this.killProcesses(run))]);
+  }
+
+  /** Kills the processes of a stopped run; the run stays in `unkilledRuns` while any of them is still alive. */
+  private async killProcesses(run: SupervisedBackgroundRun): Promise<void> {
+    this.unkilledRuns.add(run);
+    await killBackgroundProcesses([...run.processes]);
+    for (const proc of run.processes) {
+      if ((proc.hasExited || !isProcessAlive(proc.pid)) && ![...proc.descendants].some(isProcessAlive)) run.processes.delete(proc);
+    }
+    if (run.processes.size === 0) this.unkilledRuns.delete(run);
   }
 
   private ensurePolling(): void {

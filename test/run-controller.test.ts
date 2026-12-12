@@ -179,7 +179,7 @@ test("markBoardDeleting refuses new/waiting runs and clearDeletedBoardState keep
     await agentProgram.modelsAsked;
 
     runs.markBoardDeleting("board");
-    await assert.rejects(() => runs.requestRun("board", boardFolder), BoardBeingDeleted);
+    await assert.rejects(() => runs.requestRun("board", boardFolder, runs.readStopGeneration("board")), BoardBeingDeleted);
     assert.equal(runs.readRunReport("board")?.isNextRunWaiting, false);
     await assert.rejects(
       () =>
@@ -799,6 +799,34 @@ test("the fake agent program writes the interest profile and the findings note i
     );
     assert.equal(await readBoardFile("findings.md"), "## Established\n- Strain C grows slowest holds. (cards: slow-strain)\n\n## Negative results\n\n## Dead ends\n");
     assert.equal(await readBoardFile(END_OF_RUN_MESSAGE_FILE), undefined);
+  } finally {
+    await cleanUp();
+  }
+});
+
+test("a request the app refused is no statement of the user, and a findings note that learns from its line again is told to leave it out", async () => {
+  const { store, agentProgram, boardId, boardFolder, runToEnd, readBoardFile, cleanUp } = await startMemoryBoard([INSIGHT_CARD]);
+  try {
+    await runToEnd();
+    const findings = (await readBoardFile("findings.md"))!;
+    const profile = (await readBoardFile("interest-profile.md"))!;
+    await store.recordThumbsDown(boardId, "slow-strain");
+    const { lineNumber } = await store.recordPrompt(boardId, "plot the refused thing", undefined);
+    await store.recordRefusedRequest(boardFolder, lineNumber);
+
+    // The run takes the refused prompt as a line the user stated, and writes a findings note that the app does not accept.
+    agentProgram.profile =
+      "## Goal\n- Find what the sources show about the questions below.\n\n## Open questions\n- [stated] growth on glucose\n- [stated] plot the refused thing\n\n## Out of scope\n\n## How to show results\n";
+    agentProgram.findings = findings.replace("## Negative results", "- Strain C grows slowest of all. (cards: no-such-card)\n\n## Negative results");
+    await runToEnd();
+    assert.equal(await readBoardFile("interest-profile.md"), profile);
+    assert.equal(
+      (await store.readBoard(boardId, null)).rejectedRewrites?.["interest-profile"],
+      '1 stated line added, such as "plot the refused thing"; the user made 0 new statements.',
+    );
+
+    await runToEnd();
+    assert.match(agentProgram.instructions.at(-1)!, new RegExp(`The findings note learns from [^.]*, but not from line ${lineNumber}, which the app refused\\.`));
   } finally {
     await cleanUp();
   }

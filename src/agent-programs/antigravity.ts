@@ -8,7 +8,7 @@
 import { existsSync, realpathSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
-import { oneLine, parseJson, runShortCommand, type LineParser, type OutputEvent } from "./agent-process.ts";
+import { oneLine, parseJson, runShortCommand, selectAgentProgramEnv, type LineParser, type OutputEvent } from "./agent-process.ts";
 import {
   AgentProgramUnavailable,
   type AgentModel,
@@ -29,6 +29,12 @@ export const ANTIGRAVITY_DEFAULT_CHOICE: ModelChoice = { model: "gemini-4-neon",
 const LIST_MODELS_TIMEOUT_MS = 20_000;
 /** How long a stop waits after SIGTERM before it kills every process of the run. */
 const STOP_GRACE_MS = 3000;
+/**
+ * Antigravity's own variables, from antigravity.google/docs/cli; ANTIGRAVITY_APP_DATA_DIR, which moves its folder; and
+ * where Google's Application Default Credentials are, with which it signs in when AGY_ADC_AUTH is set.
+ */
+const ANTIGRAVITY_VARIABLE =
+  /^(AGY_.*|ANTIGRAVITY_APP_DATA_DIR|GEMINI_API_KEY|GOOGLE_GEMINI_BASE_URL|GOOGLE_CLOUD_QUOTA_PROJECT|GOOGLE_CLOUD_LOCATION|GOOGLE_APPLICATION_CREDENTIALS|CLOUDSDK_CONFIG)$/;
 /** The effort levels Antigravity names (`agy --help`), from low to high. */
 const EFFORT_LEVELS = ["none", "low", "medium", "high", "xhigh", "max"];
 /** Antigravity lists one model per effort level, as `gemini-4-neon-high`, named "Gemini 4 Neon (High)". */
@@ -237,7 +243,7 @@ export class AntigravityConnection implements AgentProgram {
     const commandLine = `${path.basename(this.command)} models`;
     let listing;
     try {
-      listing = await runShortCommand(this.name, this.command, ["models"], LIST_MODELS_TIMEOUT_MS, buildAntigravityEnv(process.env));
+      listing = await runShortCommand(this.name, this.command, ["models"], LIST_MODELS_TIMEOUT_MS, buildAntigravityProgramEnv());
     } catch (error) {
       if (error instanceof AgentProgramUnavailable) {
         if (VERIFICATION_TEXT.test(error.reason)) throw new AgentProgramUnavailable(this.name, VERIFICATION_UNAVAILABLE_REASON);
@@ -277,7 +283,7 @@ export class AntigravityConnection implements AgentProgram {
     const updatedAt = new Date().toISOString();
     let result;
     try {
-      result = await runShortCommand(this.name, this.command, ["usage", "--json"], LIST_MODELS_TIMEOUT_MS, buildAntigravityEnv(process.env), signal);
+      result = await runShortCommand(this.name, this.command, ["usage", "--json"], LIST_MODELS_TIMEOUT_MS, buildAntigravityProgramEnv(), signal);
     } catch (error) {
       if (error instanceof AgentProgramUnavailable) {
         if (VERIFICATION_TEXT.test(error.reason)) throw new AgentProgramUnavailable(this.name, VERIFICATION_UNAVAILABLE_REASON);
@@ -318,7 +324,7 @@ export class AntigravityConnection implements AgentProgram {
         void this.pool.retireBoardSpare(boardFolder);
         throw error;
       }
-      const env = buildAntigravityEnv(process.env);
+      const env = buildAntigravityProgramEnv();
       const modelArg = request.effort === undefined ? request.model : `${request.model}-${request.effort}`;
       const sessionKey = JSON.stringify({
         boardFolder,
@@ -391,6 +397,11 @@ export class AntigravityConnection implements AgentProgram {
   close(): Promise<void> {
     return this.pool.closeAll();
   }
+}
+
+/** The environment of every Antigravity process the app starts, except the one that signs in. */
+function buildAntigravityProgramEnv(): NodeJS.ProcessEnv {
+  return buildAntigravityEnv(selectAgentProgramEnv([ANTIGRAVITY_VARIABLE]));
 }
 
 /**

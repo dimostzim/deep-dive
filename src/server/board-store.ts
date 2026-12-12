@@ -342,6 +342,8 @@ export interface TargetedOutcomes {
   sourceIngests: Record<string, TargetedSourceIngestOutcome>;
   /** All interaction-log line numbers handled (succeeded, failed, or stopped) by any targeted run. */
   handledLines: number[];
+  /** The interaction-log line numbers of requests the app refused to start after logging them; no run acts on them and the interest profile does not learn from them. */
+  refusedLines: number[];
 }
 
 /** Atomic card-order splice performed by the server when a targeted run finishes. */
@@ -597,16 +599,17 @@ function countLearnedLines(lastFinishedRun: BoardAtRunStart | undefined, learned
 /**
  * Reads the user's statements in the 0-based slice `[afterLine, upToLine)` of the log: how many lines are in the
  * user's own words (a prompt, an answer to a question card, remake feedback, a web search query, or the reason of a
- * thumbs down or of a send to end), and which question cards the user answered.
+ * thumbs down or of a send to end), and which question cards the user answered. A request the app refused is not a statement.
  */
 export async function readUserStatements(boardFolder: string, afterLine: number, upToLine: number, appDataFolder?: string): Promise<UserStatements> {
   const start = Math.max(0, afterLine);
   let statements = 0;
   const answeredQuestionIds = new Set<string>();
   if (upToLine <= start) return { statements, answeredQuestionIds };
-  await streamInteractionLogSlice(boardFolder, start, upToLine, appDataFolder, (rawLine) => {
+  const refusedLines = new Set((await readTargetedOutcomes(boardFolder, appDataFolder)).refusedLines);
+  await streamInteractionLogSlice(boardFolder, start, upToLine, appDataFolder, (rawLine, lineIndex) => {
     const interaction = parseJson(rawLine);
-    if (!isUserStatement(interaction)) return;
+    if (refusedLines.has(lineIndex + 1) || !isUserStatement(interaction)) return;
     statements++;
     if (isJsonObject(interaction) && interaction.action === "answer-question" && typeof interaction.cardId === "string") answeredQuestionIds.add(interaction.cardId);
   });
@@ -1099,6 +1102,18 @@ export async function readShownCardRecords(boardFolder: string, appDataFolder?: 
   return records;
 }
 
+/** Returns the cards among `cardIds` that are shown: their files pass the card checker and the user has not removed them. */
+export async function filterShownCardIds(boardFolder: string, cardIds: readonly string[], appDataFolder?: string): Promise<string[]> {
+  if (cardIds.length === 0) return [];
+  const { context, userCardHashes } = await readCardContextWithHashes(boardFolder, appDataFolder);
+  const removedCardIds = await readRemovedCards(boardFolder, appDataFolder);
+  const shown: string[] = [];
+  for (const cardId of cardIds) {
+    if ((await readShownCard(boardFolder, cardId, removedCardIds, context, userCardHashes)) !== undefined) shown.push(cardId);
+  }
+  return shown;
+}
+
 /** Returns every prompt in the 0-based slice `[afterLine, upToLine)` of the board's log of interactions, oldest first; lines that are not JSON objects are left out. */
 export async function readPrompts(boardFolder: string, afterLine = 0, upToLine?: number, appDataFolder?: string): Promise<Prompt[]> {
   const prompts: Prompt[] = [];
@@ -1134,7 +1149,7 @@ export async function readQuestionAnswers(
   return answers;
 }
 
-/** The prompts and the answered question cards, newest first, at most MAX_PROMPT_HISTORY_ITEMS of them. */
+/** The prompts, other than those the app refused, and the answered question cards, newest first, at most MAX_PROMPT_HISTORY_ITEMS of them. */
 function buildPromptHistory(
   recentPrompts: readonly ScannedPromptRecord[],
   answeredQuestions: readonly AnsweredQuestionRecord[],
@@ -1154,17 +1169,20 @@ function buildPromptHistory(
       }
     }
   }
+  const refusedLines = new Set(targetedOutcomes?.refusedLines ?? []);
   const items: { lineNumber: number; item: PromptHistoryItem }[] = [
-    ...recentPrompts.map((prompt) => ({
-      lineNumber: prompt.lineNumber,
-      item: {
-        id: `prompt:${prompt.lineNumber}`,
-        text: prompt.text,
-        time: prompt.time,
-        ...(prompt.cardId === undefined ? {} : { cardId: prompt.cardId }),
-        outputCardIds: outputsByLine.get(prompt.lineNumber) ?? [],
-      },
-    })),
+    ...recentPrompts
+      .filter((prompt) => !refusedLines.has(prompt.lineNumber))
+      .map((prompt) => ({
+        lineNumber: prompt.lineNumber,
+        item: {
+          id: `prompt:${prompt.lineNumber}`,
+          text: prompt.text,
+          time: prompt.time,
+          ...(prompt.cardId === undefined ? {} : { cardId: prompt.cardId }),
+          outputCardIds: outputsByLine.get(prompt.lineNumber) ?? [],
+        },
+      })),
     ...answeredQuestions.map(({ lineNumber, time, cardId, questionText, answer, question }) => ({
       lineNumber,
       item: {
@@ -2376,6 +2394,17 @@ export class BoardStore {
     });
   }
 
+  /** Records that the app refused to start the request at line `lineNumber` of the log of interactions. */
+  recordRefusedRequest(boardFolder: string, lineNumber: number): Promise<void> {
+    return this.recordInOrder(async () => {
+      if (!(await isExistingBoardFolder(boardFolder))) return;
+      const outcomes = await readTargetedOutcomes(boardFolder, this.appDataFolder);
+      if (outcomes.refusedLines.includes(lineNumber)) return;
+      outcomes.refusedLines = [...outcomes.refusedLines, lineNumber].sort((a, b) => a - b);
+      await writeTargetedOutcomes(boardFolder, outcomes, this.appDataFolder);
+    });
+  }
+
   /** Atomically records the completion outcome of a targeted remake-card run. */
   recordTargetedRemakeOutcome(boardFolder: string, cardId: string, outcome: TargetedRemakeOutcome): Promise<void> {
     return this.recordInOrder(async () => {
@@ -3137,7 +3166,7 @@ async function writeDemotedCards(boardFolder: string, cardIds: string[], appData
 }
 
 function emptyTargetedOutcomes(): TargetedOutcomes {
-  return { remakes: {}, webSearches: {}, prompts: {}, sourceIngests: {}, handledLines: [] };
+  return { remakes: {}, webSearches: {}, prompts: {}, sourceIngests: {}, handledLines: [], refusedLines: [] };
 }
 
 function addHandledTargetedLine(outcomes: TargetedOutcomes, lineNumber: number): void {
@@ -3226,7 +3255,20 @@ export async function readTargetedOutcomes(boardFolder: string, appDataFolder?: 
       if (typeof line === "number" && Number.isInteger(line) && line >= 1) handledSet.add(line);
     }
   }
-  return { remakes, webSearches, prompts, sourceIngests, handledLines: [...handledSet].sort((a, b) => a - b) };
+  const refusedSet = new Set<number>();
+  if (Array.isArray(parsed.refusedLines)) {
+    for (const line of parsed.refusedLines) {
+      if (typeof line === "number" && Number.isInteger(line) && line >= 1) refusedSet.add(line);
+    }
+  }
+  return {
+    remakes,
+    webSearches,
+    prompts,
+    sourceIngests,
+    handledLines: [...handledSet].sort((a, b) => a - b),
+    refusedLines: [...refusedSet].sort((a, b) => a - b),
+  };
 }
 
 async function writeTargetedOutcomes(boardFolder: string, outcomes: TargetedOutcomes, appDataFolder?: string): Promise<void> {

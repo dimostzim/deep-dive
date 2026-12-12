@@ -59,8 +59,11 @@ type LegacyAnalysisOutputs = "none" | "unfinished" | "finished";
 export const ANALYSES_INDEX_FILE = `${ANALYSES_WORK_FOLDER}/index.json`;
 /** In a run folder: the spec as it stood when the run started, written by the app. */
 export const SPEC_RUN_SPEC_FILE = "spec.md";
-/** In a run folder: the agent's summary and list of outputs, `{"summary", "outputs": [{"file", "description", "scripts"}]}`. */
+/** In a run folder: how the agent says the analysis ended, its summary and list of outputs, `{"outcome", "summary", "outputs": [{"file", "description", "scripts"}]}`. */
 export const SPEC_RUN_OUTPUTS_FILE = "outputs.json";
+/** The outcomes an agent can report in the outputs file of a run of a spec. */
+const REPORTED_SPEC_RUN_OUTCOMES = ["done", "failed"] as const;
+type ReportedSpecRunOutcome = (typeof REPORTED_SPEC_RUN_OUTCOMES)[number];
 /** In a run folder: a copy of the app's private record of the run, written when the run ends. */
 export const SPEC_RUN_MANIFEST_FILE = "manifest.json";
 /** In a run folder: every script that ran. */
@@ -76,6 +79,8 @@ export const FALLBACK_ESTIMATE_UPPER_MINUTES = 90;
 const MAX_SPEC_RUN_OUTPUTS_BYTES = 256 * 1024;
 /** Largest record of one ended run; a record that would be larger lists fewer of the run's files. */
 const MAX_SPEC_RUN_MANIFEST_BYTES = 1024 * 1024;
+/** A record that is still too large with no file listed keeps at least this much of the spec's title. */
+const MIN_TITLE_CHARACTERS_KEPT = 100;
 /** The analyses index lists the last run of every spec, and other runs only while it stays under this size. */
 const MAX_ANALYSES_INDEX_BYTES = 8 * 1024 * 1024;
 const SPEC_RUN_RECORD_EXTENSION = ".json";
@@ -120,7 +125,7 @@ interface SpecRunManifest {
   scripts: string[];
   outputs: { file: string; description: string | null; scripts: string[] }[];
   cardIds: string[];
-  /** How many scripts and outputs without a description the manifest leaves out to stay under its size limit. */
+  /** How many paths of the run's files the manifest leaves out to stay under its size limit. */
   filesLeftOut?: number;
 }
 
@@ -175,20 +180,33 @@ export function readSpecEstimate(text: string): string | null {
 }
 
 /**
- * Returns the time range of an estimate such as "about 10-30 min" or "1-2 h", in minutes, from the lowest to the
- * highest time it names, with no upper end for one such as "10 min or longer"; undefined when it names no time.
+ * Returns the time range of an estimate such as "about 10-30 min", "1-2 h", "1 h 30 min" or "30 min to 2 h", in
+ * minutes, with no upper end for one such as "10 min or longer"; undefined when it names no time, or several times
+ * that are not one range.
  */
 export function readEstimateRange(estimate: string): EstimateRange | undefined {
-  const times = /(\d+(?:\.\d+)?)(?:\s*(?:-|–|—|to)\s*(\d+(?:\.\d+)?))?\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?|h|days?|d)\b/gi;
-  const ranges = [...estimate.matchAll(times)].map(([, low, high, unit]) => {
+  const terms = /(\d+(?:\.\d+)?)(?:\s*(?:-|–|—|to)\s*(\d+(?:\.\d+)?))?\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?|h|days?|d)\b/gi;
+  const times: { from: number; to: number; unitMinutes: number; isRange: boolean; end: number }[] = [];
+  for (const match of estimate.matchAll(terms)) {
+    const [text, low, high, unit] = match;
     const first = unit!.toLowerCase()[0];
     const unitMinutes = first === "s" ? 1 / 60 : first === "m" ? 1 : first === "h" ? 60 : 24 * 60;
-    return { from: Number(low) * unitMinutes, to: Number(high ?? low) * unitMinutes };
-  });
-  if (ranges.length === 0) return undefined;
+    const term = { from: Number(low) * unitMinutes, to: Number(high ?? low) * unitMinutes, unitMinutes, isRange: high !== undefined, end: match.index + text.length };
+    const previous = times.at(-1);
+    const between = previous === undefined ? "" : estimate.slice(previous.end, match.index);
+    if (previous !== undefined && !previous.isRange && !term.isRange && unitMinutes < previous.unitMinutes && /^\s*(?:and\s+)?$/i.test(between)) {
+      // A smaller unit right after a time adds to it, as in "1 h 30 min".
+      times[times.length - 1] = { ...term, from: previous.from + term.from, to: previous.to + term.to };
+    } else if (previous !== undefined && !previous.isRange && !term.isRange && /^\s*(?:-|–|—|to)\s*$/i.test(between)) {
+      times[times.length - 1] = { ...term, from: previous.from, isRange: true };
+    } else {
+      times.push(term);
+    }
+  }
+  if (times.length !== 1) return undefined;
   const isOpenEnded = /\bor (?:longer|more)\b|\bat least\b|\+/i.test(estimate);
-  const fromMinutes = Math.min(...ranges.map((range) => range.from));
-  const toMinutes = isOpenEnded ? null : Math.max(...ranges.map((range) => range.to));
+  const fromMinutes = times[0]!.from;
+  const toMinutes = isOpenEnded ? null : times[0]!.to;
   if (toMinutes !== null ? toMinutes <= 0 : fromMinutes <= 0) return undefined;
   return { fromMinutes, toMinutes };
 }
@@ -299,6 +317,11 @@ export class JobStore {
           };
         });
     });
+  }
+
+  /** Returns the ids of the spec files of the jobs folder whose id starts with `prefix`, such as the specs one run wrote. */
+  async readSpecIdsStartingWith(boardFolder: string, prefix: string): Promise<string[]> {
+    return (await this.readSpecSummaries(boardFolder)).map((spec) => spec.id).filter((id) => id.startsWith(prefix));
   }
 
   /** Returns the text of a spec that is in the queue. */
@@ -592,6 +615,24 @@ export class JobStore {
     await writeConfinedFile(stateDir, [], SPEC_RUNS_MIGRATED_MARKER, "1\n", 0o600);
   }
 
+  /**
+   * Rebuilds the analyses index from the private records when it differs from them, such as after a failed write or
+   * a run that changed it, so that the run about to start reads what Jobs shows. A board with no record and no index
+   * keeps none.
+   */
+  async refreshAnalysesIndex(boardFolder: string): Promise<void> {
+    if (this.boards.appDataFolder === undefined) return;
+    await this.recordInOrder(async () => {
+      const records = await this.readRunRecords(boardFolder);
+      const indexSegments = ANALYSES_INDEX_FILE.split("/");
+      const current = await readConfinedFileResult(boardFolder, indexSegments, 2 * MAX_ANALYSES_INDEX_BYTES);
+      if (records.length === 0 && current.status === "missing") return;
+      const index = serializeAnalysesIndex(records);
+      if (current.status === "ok" && current.data.toString("utf8") === index) return;
+      await this.writeAnalysesIndex(boardFolder, index);
+    });
+  }
+
   /** Copies the records of `ended` into their run folders and rebuilds the analyses index from the private records; a copy that fails is only warned about. */
   private async writeMirrors(boardFolder: string, ended: readonly SpecRunManifest[]): Promise<void> {
     for (const manifest of ended) {
@@ -599,7 +640,11 @@ export class JobStore {
         (error: unknown) => console.warn(`Copying the record of the run "${manifest.runId}" of the spec "${manifest.specId}" into its run folder failed:`, error),
       );
     }
-    const index = serializeAnalysesIndex(await this.readRunRecords(boardFolder));
+    await this.writeAnalysesIndex(boardFolder, serializeAnalysesIndex(await this.readRunRecords(boardFolder)));
+  }
+
+  /** Writes the analyses index; a write that fails is only warned about, and the next run's start writes it again. */
+  private async writeAnalysesIndex(boardFolder: string, index: string): Promise<void> {
     await writeConfinedFile(boardFolder, ANALYSES_WORK_FOLDER.split("/"), path.basename(ANALYSES_INDEX_FILE), index).catch((error: unknown) =>
       console.warn(`Rebuilding the analyses index of "${boardFolder}" failed:`, error),
     );
@@ -656,21 +701,47 @@ function serializeManifest(manifest: SpecRunManifest): string {
 }
 
 /**
- * Returns the manifest with as many of its scripts and of its outputs without a description as fit under the size
- * limit, counting those left out; the run folder still holds them all.
+ * Returns the manifest with as many of its paths as fit under the size limit, counting those left out; the run folder
+ * still holds them all. It leaves out first the scripts of each output, then the scripts and the outputs without a
+ * description, then the outputs with one, and last shortens the summary and the title, so that the outcome is always recorded.
  */
 function fitManifestInSize(manifest: SpecRunManifest): SpecRunManifest {
   const fits = (candidate: SpecRunManifest) => Buffer.byteLength(serializeManifest(candidate)) <= MAX_SPEC_RUN_MANIFEST_BYTES;
   if (fits(manifest)) return manifest;
-  const undescribed = manifest.outputs.filter((output) => output.description === null);
-  const listable = manifest.scripts.length + undescribed.length;
-  for (let kept = Math.floor(listable / 2); ; kept = Math.floor(kept / 2)) {
+  const countPaths = (candidate: SpecRunManifest) => candidate.scripts.length + candidate.outputs.reduce((total, output) => total + 1 + output.scripts.length, 0);
+  const allPaths = countPaths(manifest);
+  /** The first of `shorten(kept)`, for `kept` from `count` halving down to 0, that fits; the one for 0 when none does. */
+  const shortenUntilFits = (count: number, shorten: (kept: number) => SpecRunManifest): SpecRunManifest => {
+    for (let kept = count; ; kept = Math.floor(kept / 2)) {
+      const candidate = shorten(kept);
+      const leftOut = allPaths - countPaths(candidate);
+      const counted = leftOut > 0 ? { ...candidate, filesLeftOut: leftOut } : candidate;
+      if (kept === 0 || fits(counted)) return counted;
+    }
+  };
+  const longestScriptList = Math.max(0, ...manifest.outputs.map((output) => output.scripts.length));
+  const fewerOutputScripts = shortenUntilFits(longestScriptList, (kept) => ({
+    ...manifest,
+    outputs: manifest.outputs.map((output) => ({ ...output, scripts: output.scripts.slice(0, kept) })),
+  }));
+  if (fits(fewerOutputScripts)) return fewerOutputScripts;
+  const undescribed = fewerOutputScripts.outputs.filter((output) => output.description === null);
+  const fewerFiles = shortenUntilFits(manifest.scripts.length + undescribed.length, (kept) => {
     const scripts = manifest.scripts.slice(0, kept);
     const keptUndescribed = new Set(undescribed.slice(0, kept - scripts.length));
-    const outputs = manifest.outputs.filter((output) => output.description !== null || keptUndescribed.has(output));
-    const fitted = { ...manifest, scripts, outputs, filesLeftOut: listable - kept };
-    if (kept === 0 || fits(fitted)) return fitted;
-  }
+    return { ...fewerOutputScripts, scripts, outputs: fewerOutputScripts.outputs.filter((output) => output.description !== null || keptUndescribed.has(output)) };
+  });
+  if (fits(fewerFiles)) return fewerFiles;
+  const fewerDescribed = shortenUntilFits(fewerFiles.outputs.length, (kept) => ({ ...fewerFiles, outputs: fewerFiles.outputs.slice(0, kept) }));
+  if (fits(fewerDescribed)) return fewerDescribed;
+  const summary = fewerDescribed.summary ?? "";
+  const shorterText = shortenUntilFits(Math.max(summary.length, manifest.title.length), (kept) => ({
+    ...fewerDescribed,
+    title: manifest.title.slice(0, Math.max(kept, MIN_TITLE_CHARACTERS_KEPT)),
+    summary: kept === 0 ? null : summary.slice(0, kept),
+  }));
+  if (!fits(shorterText)) throw new Error(`The record of the run "${manifest.runId}" of the spec "${manifest.specId}" does not fit in ${MAX_SPEC_RUN_MANIFEST_BYTES} bytes.`);
+  return shorterText;
 }
 
 /** Serializes the analyses index: the last run of every spec, and the other runs while the index stays under its size limit, newest first. */
@@ -710,7 +781,7 @@ async function buildSpecRunManifest(boardFolder: string, specId: string, started
   const scripts = [...runFiles].filter((file) => file.startsWith(`${started.runFolder}/${SPEC_RUN_SCRIPTS_FOLDER}/`));
   const described = new Map(
     reported.outputs
-      .map((output) => ({ ...output, file: inRunFolder(output.file), scripts: output.scripts.map(inRunFolder).filter((script) => runFiles.has(script)) }))
+      .map((output) => ({ ...output, file: inRunFolder(output.file), scripts: [...new Set(output.scripts.map(inRunFolder))].filter((script) => runFiles.has(script)) }))
       .filter((output) => runFiles.has(output.file))
       .map((output) => [output.file, output]),
   );
@@ -736,11 +807,22 @@ async function buildSpecRunManifest(boardFolder: string, specId: string, started
   };
 }
 
+/** How the agent said a run of a spec ended, in its outputs file, and its summary; undefined when the file is missing or names no outcome. */
+export async function readReportedSpecRunEnd(boardFolder: string, runFolder: string): Promise<{ outcome: ReportedSpecRunOutcome; summary: string | null } | undefined> {
+  const reported = parseReportedOutputs(await readConfinedTextFile(boardFolder, [...runFolder.split("/"), SPEC_RUN_OUTPUTS_FILE], MAX_SPEC_RUN_OUTPUTS_BYTES));
+  return reported.outcome === null ? undefined : { outcome: reported.outcome, summary: reported.summary };
+}
+
 /** Reads the agent's outputs file; a missing or unreadable one, or a part of it with the wrong shape, counts as saying nothing. */
-function parseReportedOutputs(text: string | undefined): { summary: string | null; outputs: { file: string; description: string | null; scripts: string[] }[] } {
+function parseReportedOutputs(text: string | undefined): {
+  outcome: ReportedSpecRunOutcome | null;
+  summary: string | null;
+  outputs: { file: string; description: string | null; scripts: string[] }[];
+} {
   const parsed = parseJsonObject(text);
   const outputs = Array.isArray(parsed?.outputs) ? parsed.outputs : [];
   return {
+    outcome: REPORTED_SPEC_RUN_OUTCOMES.find((outcome) => outcome === parsed?.outcome) ?? null,
     summary: typeof parsed?.summary === "string" && parsed.summary.trim() !== "" ? parsed.summary.trim() : null,
     outputs: outputs.flatMap((output: unknown) => {
       const { file, description, scripts } = (typeof output === "object" && output !== null ? output : {}) as Record<string, unknown>;

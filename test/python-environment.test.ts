@@ -857,6 +857,39 @@ describe("background script supervisor", () => {
     }
   });
 
+  test("stopping a run kills its scripts even when its launch channel cannot be removed, and a script it could not kill is killed at shutdown", async (t) => {
+    const board = await setUpBackgroundBoard("deep-dive-background-cleanup-");
+    const channelsFolder = path.join(board.dataFolder, BACKGROUND_CHANNELS_FOLDER_NAME);
+    const startSleeper = async (runId: string): Promise<number> => {
+      const runFolder = await board.makeRunFolder("spec-a", runId);
+      await board.register(runId, runFolder);
+      await writeFile(path.join(board.boardFolder, runFolder, "sleep.py"), "import time\ntime.sleep(60)\n");
+      assert.equal((await runBackgroundCommand(board.boardFolder, [`${runFolder}/logs/sleep.log`, `${runFolder}/sleep.py`])).code, 0);
+      return (JSON.parse(await readFile(path.join(board.boardFolder, runFolder, "logs", "sleep.log.pid"), "utf8")) as { pid: number }).pid;
+    };
+    const pids: number[] = [];
+    try {
+      pids.push(await startSleeper("tr-cleanup000001"));
+      await chmod(channelsFolder, 0o555);
+      await assert.rejects(board.manager.stopBackgroundRun(board.boardFolder, "tr-cleanup000001"));
+      await chmod(channelsFolder, 0o700);
+      assert.deepEqual(await waitUntilDead(pids), [], "the script is killed although its launch channel stayed");
+
+      pids.push(await startSleeper("tr-cleanup000002"));
+      const originalKill = process.kill.bind(process);
+      const kill = t.mock.method(process, "kill", (pid: number, signal?: string | number) => (signal === "SIGKILL" ? true : originalKill(pid, signal)));
+      await board.manager.stopBackgroundRun(board.boardFolder, "tr-cleanup000002");
+      kill.mock.restore();
+      assert.equal(isAlive(pids[1]!), true, "the kill was held back");
+      await board.manager.stopAllBackgroundRuns();
+      assert.deepEqual(await waitUntilDead(pids), []);
+    } finally {
+      await chmod(channelsFolder, 0o700);
+      for (const pid of pids.filter(isAlive)) process.kill(pid, "SIGKILL");
+      await board.cleanUp();
+    }
+  });
+
   test("python/background starts nothing for a log folder that no running spec run registered", async () => {
     const board = await setUpBackgroundBoard("deep-dive-background-unregistered-");
     try {

@@ -31,6 +31,19 @@ export const PIPE_CLOSE_GRACE_MS = 1000;
 export const KILL_WAIT_MS = 3000;
 /** Brief settle pause before the post-kill sweep that catches late-spawning or setsid-orphaned children. */
 const POST_KILL_SWEEP_DELAY_MS = 40;
+/** The system, locale, proxy and certificate settings, on macOS and Linux, that every agent program gets from the app. */
+const SHARED_AGENT_PROGRAM_VARIABLE =
+  /^(PATH|HOME|USER|LOGNAME|SHELL|TMPDIR|TERM|TZ|LANG|LC_.*|XDG_.*|DBUS_SESSION_BUS_ADDRESS|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|http_proxy|https_proxy|all_proxy|no_proxy|SSL_CERT_FILE|SSL_CERT_DIR|NIX_SSL_CERT_FILE|NODE_EXTRA_CA_CERTS|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE)$/;
+
+/**
+ * The app's environment without the variables an agent program has no use for, such as the credentials of other
+ * services: only the shared settings and the agent program's own variables, those that one of `ownVariables` matches.
+ */
+export function selectAgentProgramEnv(ownVariables: readonly RegExp[], baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return Object.fromEntries(
+    Object.entries(baseEnv).filter(([name]) => SHARED_AGENT_PROGRAM_VARIABLE.test(name) || ownVariables.some((pattern) => pattern.test(name))),
+  );
+}
 
 /** Sends `signal` to every process group leader and PID in `snapshot`; when `includeRootGroup` is false, leaves `rootPid` alone. */
 export function signalSnapshot(

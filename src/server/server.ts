@@ -52,7 +52,7 @@ import {
   whenFilesystemWorkerReady,
 } from "./confined-fs.ts";
 import { ExportAbortedError, exportPinnedCards, InvalidExportRequest, validateExportDestinationFolder } from "./export-pinned.ts";
-import { JobStore, SpecIsRunning } from "./job-store.ts";
+import { SpecIsRunning } from "./job-store.ts";
 import { writeLineOfOrigin } from "./line-of-origin.ts";
 import { ProviderLimitsCache, type ProviderLimitsCacheOptions } from "./limits-cache.ts";
 import { DEFAULT_PAPER_DOWNLOAD, downloadSuggestedPaper, type PaperDownloadOptions } from "./paper-download.ts";
@@ -203,7 +203,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     python,
     options.maxConcurrentSourceIngests,
   );
-  const jobs = new JobStore(store, options.uvSetup.dataFolder);
+  const jobs = runs.jobs;
   const setup = new SetupController(options.agentPrograms, options.openSignInLink, options.setupAttachGraceMs);
   const statusCache = new ProviderStatusCache(options.agentPrograms, path.join(options.uvSetup.dataFolder, "provider-status-cache.json"));
   const limitsCache = new ProviderLimitsCache(options.agentPrograms, options.limitsCacheOptions);
@@ -479,7 +479,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       }
       const boardFolder = await store.boardFolder(boardId);
       if (sourceNames.length >= 2) {
-        await runs.startSourceIngestionBatch(boardId, boardFolder, sourceNames);
+        await runs.startSourceIngestionBatch(boardId, boardFolder, sourceNames, runs.readStopGeneration(boardId));
       } else {
         // With no source ingests to wait for, the first board run reads the start-up answers given while it examines the source.
         await runs.startRun(boardId, boardFolder, { readsStartUpAnswers: sourceNames.length === 1 });
@@ -576,6 +576,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     }
     if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "remake") {
       if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
+      const stopGen = runs.readStopGeneration(boardId);
       const { feedback } = parseRemakeCardRequest(await readJsonBody(request));
       const trimmedFeedback = feedback.trim();
       if (trimmedFeedback === "") throw new InvalidBoardRequest("Remaking a card needs feedback.");
@@ -592,13 +593,18 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
           const { lineNumber, title } = await store.recordRemakeCard(boardId, cardId, trimmedFeedback);
           if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
           if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
-          await runs.startTargetedRun(boardId, await store.boardFolder(boardId), {
-            kind: "remake-card",
-            targetCardId: cardId,
-            label: title ?? cardId,
-            feedback: trimmedFeedback,
-            logLineNumber: lineNumber,
-          });
+          await runs.startTargetedRun(
+            boardId,
+            await store.boardFolder(boardId),
+            {
+              kind: "remake-card",
+              targetCardId: cardId,
+              label: title ?? cardId,
+              feedback: trimmedFeedback,
+              logLineNumber: lineNumber,
+            },
+            { expectedStopGeneration: stopGen },
+          );
         } finally {
           startingRemakes.delete(remakeKey);
         }
@@ -626,6 +632,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     // "Add as source" on a paper or web resource suggestion card: downloads an open-access PDF or saves a
     // clean Markdown web snapshot into sources/ and requests a run, or reports that the window must ask for a file.
     if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "add-source") {
+      const stopGen = runs.readStopGeneration(boardId);
       const { allowWebSnapshot } = parseAddSuggestedPaperRequest(await readOptionalJsonBody(request));
       return await trackBoardOperation(boardId, async (deleteSignal) => {
         const clientDisconnected = new AbortController();
@@ -660,7 +667,8 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         }
         const sourceName = await store.addDownloadedSource(boardId, downloaded.fileName, downloaded.bytes);
         await store.recordSuggestionSources(boardId, cardId, [sourceName]);
-        await runs.requestRun(boardId, await store.boardFolder(boardId));
+        // A paper downloaded after Stop all stays a source, and no run starts for it.
+        await runs.requestRun(boardId, await store.boardFolder(boardId), stopGen);
         const result: AddSuggestedPaperResponse = {
           status: "added",
           sourceName,
@@ -782,6 +790,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     // Sources dropped on the board or chosen with "+": 2+ sources run parallel per-source ingestion followed by synthesis;
     // 1 source uses the single board-run path (or queues one waiting run if a board run is already going).
     if (parts.length === 4 && item === "sources" && method === "POST") {
+      const stopGen = runs.readStopGeneration(boardId);
       const { sourcePaths, suggestionCardId } = parseAddSourcesRequest(await readJsonBody(request));
       return await trackBoardOperation(boardId, async (deleteSignal) => {
         if (suggestionCardId !== undefined) {
@@ -797,9 +806,9 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         const boardFolder = await store.boardFolder(boardId);
         if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
         if (addedSources.length >= 2) {
-          await runs.startSourceIngestionBatch(boardId, boardFolder, addedSources);
+          await runs.startSourceIngestionBatch(boardId, boardFolder, addedSources, stopGen);
         } else {
-          await runs.requestRun(boardId, boardFolder);
+          await runs.requestRun(boardId, boardFolder, stopGen);
         }
         if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
         return sendJson(response, await readBoard(boardId), 201, {
@@ -880,6 +889,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     // Parallel targeted web search for external papers and online resources.
     if (parts.length === 4 && item === "web-search" && method === "POST") {
       if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
+      const stopGen = runs.readStopGeneration(boardId);
       const { query } = parseWebSearchRequest(await readOptionalJsonBody(request));
       return await trackBoardOperation(boardId, async (deleteSignal) => {
         if (closingController.signal.aborted) throw new RequestError(503, "The server is closing.");
@@ -890,12 +900,17 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
           trimmedQuery === undefined
             ? "Find related papers & resources"
             : `Web search: ${trimmedQuery.length > MAX_WEB_SEARCH_LABEL_CHARS ? `${trimmedQuery.slice(0, MAX_WEB_SEARCH_LABEL_CHARS - 1)}…` : trimmedQuery}`;
-        await runs.startTargetedRun(boardId, await store.boardFolder(boardId), {
-          kind: "web-search",
-          label,
-          ...(trimmedQuery === undefined ? {} : { query: trimmedQuery }),
-          logLineNumber: lineNumber,
-        });
+        await runs.startTargetedRun(
+          boardId,
+          await store.boardFolder(boardId),
+          {
+            kind: "web-search",
+            label,
+            ...(trimmedQuery === undefined ? {} : { query: trimmedQuery }),
+            logLineNumber: lineNumber,
+          },
+          { expectedStopGeneration: stopGen },
+        );
         if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
         return sendJson(response, await readBoard(boardId), 201);
       });

@@ -9,7 +9,15 @@ import { afterEach, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { AgentRun, RunRequest } from "../src/agent-programs/agent-program.ts";
 import { ClaudeCodeConnection } from "../src/agent-programs/claude-code.ts";
-import { countProcessesRunning, waitUntilGone, waitUntilRunning, writeStandInVariant } from "./stand-in-helpers.ts";
+import {
+  assertEnvironmentNames,
+  countProcessesRunning,
+  UNRELATED_VARIABLE,
+  waitUntilGone,
+  waitUntilRunning,
+  withAppEnvironment,
+  writeStandInVariant,
+} from "./stand-in-helpers.ts";
 
 const STAND_IN = fileURLToPath(new URL("stand-in-claude.ts", import.meta.url));
 // Short, so that a stop of a stand-in that ignores SIGTERM does not wait long.
@@ -58,7 +66,7 @@ function startRun(instruction: string, request: Partial<RunRequest> = {}): Agent
   return run;
 }
 
-async function readCall(): Promise<{ args: string[]; temporaryFolder: string; pid: number; turnCount: number; instruction: string }> {
+async function readCall(): Promise<{ args: string[]; temporaryFolder: string; pid: number; turnCount: number; instruction: string; environmentNames: string[] }> {
   return JSON.parse(await readFile(path.join(boardFolder, "stand-in-call.json"), "utf8"));
 }
 
@@ -283,6 +291,29 @@ test("hot-spare single-run lifecycle pre-warms an idle Claude Code spare after t
   assert.equal(isPidAlive(sparesAfterTurn2[2]!.pid), true);
   assert.match(await readFile(path.join(boardFolder, "turn1.jsonl"), "utf8"), /"type":"result"/);
   assert.match(await readFile(path.join(boardFolder, "turn2.jsonl"), "utf8"), /"type":"result"/);
+});
+
+test("a run and the spare pre-started after it get the app's system, proxy and Claude Code settings, but no unrelated variable and no cloud credentials that Claude Code is not set to use", async () => {
+  const environments = await withAppEnvironment(
+    { [UNRELATED_VARIABLE]: "unrelated", HTTPS_PROXY: "http://proxy.invalid:3128", ANTHROPIC_BASE_URL: "https://anthropic.invalid", AWS_SECRET_ACCESS_KEY: "invented" },
+    async () => {
+      await startRun("finish").done;
+      const first = await readCall();
+      const spares = await waitForSpares(2);
+      await startRun("finish").done;
+      const second = await readCall();
+      assert.equal(second.pid, spares[1]!.pid);
+      return [first.environmentNames, second.environmentNames];
+    },
+  );
+  for (const names of environments) {
+    assertEnvironmentNames(names, ["PATH", "HOME", "HTTPS_PROXY", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_TMPDIR"], [UNRELATED_VARIABLE, "AWS_SECRET_ACCESS_KEY"]);
+  }
+});
+
+test("a run of Claude Code that is set to use Amazon Bedrock gets the app's AWS settings", async () => {
+  await withAppEnvironment({ CLAUDE_CODE_USE_BEDROCK: "1", AWS_REGION: "us-east-1", AWS_PROFILE: "invented" }, () => startRun("finish").done);
+  assertEnvironmentNames((await readCall()).environmentNames, ["CLAUDE_CODE_USE_BEDROCK", "AWS_REGION", "AWS_PROFILE"], []);
 });
 
 test("a spare Claude Code session pre-started after a run with an extra writable folder does not get that folder, and a run with another one takes no spare", async () => {

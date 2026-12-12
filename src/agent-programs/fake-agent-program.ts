@@ -85,6 +85,8 @@ export interface FakeSpecRunWork {
   outputs: { file: string; text: string; description?: string }[];
   cards: FakeCard[];
   summary?: string;
+  /** The outcome the run reports in its outputs file, "done" when not given; null writes no outputs file. */
+  reportedOutcome?: "done" | "failed" | null;
   /**
    * Starts a process in a session of its own that sleeps until it is killed, as the board's background command starts
    * a script: its command line names the board's Python command, and it is recorded next to its log in the run folder.
@@ -658,6 +660,7 @@ async function runFakeTargetedTask(options: {
       if (!(await pauseUntilStopped())) return;
     }
     const reported = {
+      outcome: work.reportedOutcome ?? "done",
       summary: work.summary,
       outputs: work.outputs.map((output) => ({
         file: `${SPEC_RUN_RESULTS_FOLDER}/${output.file}`,
@@ -665,7 +668,7 @@ async function runFakeTargetedTask(options: {
         scripts: [`${SPEC_RUN_SCRIPTS_FOLDER}/analysis.py`],
       })),
     };
-    await writeConfinedFile(request.boardFolder, runSegments, SPEC_RUN_OUTPUTS_FILE, JSON.stringify(reported, null, 2) + "\n");
+    if (work.reportedOutcome !== null) await writeConfinedFile(request.boardFolder, runSegments, SPEC_RUN_OUTPUTS_FILE, JSON.stringify(reported, null, 2) + "\n");
     await writeManifest(writtenIds);
     return;
   }

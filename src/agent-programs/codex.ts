@@ -8,7 +8,7 @@ import { spawn } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import { killGroup, killSnapshot, listDescendantSnapshot, oneLine, parseJson, runShortCommand, type LineParser } from "./agent-process.ts";
+import { killGroup, killSnapshot, listDescendantSnapshot, oneLine, parseJson, runShortCommand, selectAgentProgramEnv, type LineParser } from "./agent-process.ts";
 import {
   AgentProgramUnavailable,
   type AgentModel,
@@ -35,6 +35,8 @@ const STOP_GRACE_MS = 3000;
  * Its sandbox keeps a Codex run from creating them, but another agent program's run can.
  */
 const SKILLS_FOLDER_NAMES = [".agents", ".codex"];
+/** Codex's own variables, from learn.chatgpt.com/docs/config-file/environment-variables, and the OpenAI API key. */
+const CODEX_VARIABLE = /^(CODEX_.*|OPENAI_.*|RUST_LOG)$/;
 
 interface CodexModel {
   slug: string;
@@ -98,12 +100,12 @@ export class CodexConnection implements AgentProgram {
    * from Codex's own picker are left out. The catalog is listed also when Codex is signed out.
    */
   async listModels(): Promise<AgentModel[]> {
-    const status = await runShortCommand(this.name, this.command, ["login", "status"], LIST_MODELS_TIMEOUT_MS);
+    const status = await runShortCommand(this.name, this.command, ["login", "status"], LIST_MODELS_TIMEOUT_MS, selectAgentProgramEnv([CODEX_VARIABLE]));
     // Signed out, it prints "Not logged in" on stderr and exits with 1 (seen with an empty CODEX_HOME).
     const statusText = oneLine(status.stdout + status.stderr);
     if (statusText === "Not logged in") throw new AgentProgramUnavailable(this.name, "not signed in: sign in to Codex to use it here", "not-signed-in");
     if (status.exitCode !== 0) throw new AgentProgramUnavailable(this.name, `codex login status failed (exit code ${status.exitCode}): ${statusText}`);
-    const catalog = await runShortCommand(this.name, this.command, ["debug", "models"], LIST_MODELS_TIMEOUT_MS);
+    const catalog = await runShortCommand(this.name, this.command, ["debug", "models"], LIST_MODELS_TIMEOUT_MS, selectAgentProgramEnv([CODEX_VARIABLE]));
     if (catalog.exitCode !== 0) {
       throw new AgentProgramUnavailable(this.name, `codex debug models failed (exit code ${catalog.exitCode}): ${oneLine(catalog.stderr)}`);
     }
@@ -120,7 +122,7 @@ export class CodexConnection implements AgentProgram {
   /** Reads live rate limits via Codex's `app-server` JSON-RPC `account/rateLimits/read` method (zero LLM turns). */
   async readLimits(signal?: AbortSignal): Promise<ProviderLimitsReport> {
     const updatedAt = new Date().toISOString();
-    const status = await runShortCommand(this.name, this.command, ["login", "status"], LIST_MODELS_TIMEOUT_MS, undefined, signal);
+    const status = await runShortCommand(this.name, this.command, ["login", "status"], LIST_MODELS_TIMEOUT_MS, selectAgentProgramEnv([CODEX_VARIABLE]), signal);
     const statusText = oneLine(status.stdout + status.stderr);
     if (statusText === "Not logged in") {
       return { name: this.name, status: "unavailable", unavailableReason: "Not signed in", buckets: [], updatedAt };
@@ -128,7 +130,7 @@ export class CodexConnection implements AgentProgram {
     if (status.exitCode !== 0) {
       throw new AgentProgramUnavailable(this.name, `codex login status failed (exit code ${status.exitCode}): ${statusText}`);
     }
-    const child = spawn(this.command, ["app-server", "--stdio"], { detached: true, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(this.command, ["app-server", "--stdio"], { detached: true, env: selectAgentProgramEnv([CODEX_VARIABLE]), stdio: ["pipe", "pipe", "pipe"] });
     child.stdin!.on("error", () => {});
     let stderrTail = "";
     child.stderr!.on("data", (chunk: Buffer) => (stderrTail = (stderrTail + chunk.toString()).slice(-4000)));
@@ -276,7 +278,7 @@ export class CodexConnection implements AgentProgram {
           command: this.command,
           args: launch.args,
           cwd: launch.boardFolder,
-          env: process.env,
+          env: selectAgentProgramEnv([CODEX_VARIABLE]),
           stopGraceMs: this.stopGraceMs,
           idleTimeoutMs: this.idleTimeoutMs,
           onIdleRemoved: () => this.pool.deleteSpareIfSame(launch.boardFolder, session),

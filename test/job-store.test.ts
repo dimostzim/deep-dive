@@ -104,6 +104,35 @@ test("a completed run of a spec whose private record could not be written at its
   assert.deepEqual(await readIndexRunIds(boardFolder), ["tr-unwritten1"]);
 });
 
+test("the record of a run whose outputs each cite the same many scripts stays under its size limit, lists each path once, and is read after a restart", async (t) => {
+  const { boardId, boardFolder, stateDir, jobs, restart } = await makeBoard(t);
+  const specId = "spec-with-a-longer-name";
+  const runId = "tr-0123456789ab";
+  await writeSpec(boardFolder, specId);
+  await jobs.readJobs(boardId);
+  const started = await jobs.startSpecRun(boardId, specId, runId);
+  const runFolder = path.join(boardFolder, started.runFolder);
+  const scripts = Array.from({ length: 100 }, (_, index) => `scripts/a${String(index).padStart(2, "0")}.py`);
+  const outputs = Array.from({ length: 145 }, (_, index) => `outputs/o${String(index).padStart(3, "0")}.csv`);
+  for (const file of [...scripts, ...outputs]) await writeFile(path.join(runFolder, file), "1\n");
+  const described = outputs.map((file, index) => ({ file, description: `Table ${index}.`, scripts: index === 0 ? [scripts[0], scripts[0], `${started.runFolder}/${scripts[0]}`] : scripts }));
+  const outputsText = JSON.stringify({ summary: "Many tables.", outputs: described });
+  assert.ok(Buffer.byteLength(outputsText) < 256 * 1024, "the agent's outputs file is under its own limit");
+  await writeFile(path.join(runFolder, "outputs.json"), outputsText);
+
+  await jobs.finishSpecRun(boardId, specId, started, ending(runId, "2026-12-11T10:00:00.000Z"));
+
+  const recordText = await readFile(path.join(stateDir, SPEC_RUNS_STATE_FOLDER, `${specId}.${runId}.json`), "utf8");
+  assert.ok(Buffer.byteLength(recordText) <= 1024 * 1024, `the record holds ${Buffer.byteLength(recordText)} bytes`);
+  const record = JSON.parse(recordText) as { outcome: string; summary: string; filesLeftOut?: number; outputs: { file: string; scripts: string[] }[] };
+  assert.equal(record.outcome, "done");
+  assert.equal(record.summary, "Many tables.");
+  assert.ok((record.filesLeftOut ?? 0) > 0);
+  for (const output of record.outputs) assert.equal(new Set(output.scripts).size, output.scripts.length, output.file);
+  const expected = { state: "done", lastRunId: runId, lastOutcome: "done" };
+  assert.deepEqual(await readJob(restart(), boardId, specId), expected);
+});
+
 test("a spec's last run stays in Jobs and in the analyses index after many large runs of another spec", { timeout: 300_000 }, async (t) => {
   const { boardId, boardFolder, jobs, restart } = await makeBoard(t);
   await writeSpec(boardFolder, "spec-old");

@@ -7,7 +7,17 @@ import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import { killGroup, killSnapshot, listDescendantSnapshot, oneLine, parseJson, runShortCommand, type LineParser, type OutputEvent } from "./agent-process.ts";
+import {
+  killGroup,
+  killSnapshot,
+  listDescendantSnapshot,
+  oneLine,
+  parseJson,
+  runShortCommand,
+  selectAgentProgramEnv,
+  type LineParser,
+  type OutputEvent,
+} from "./agent-process.ts";
 import {
   AgentProgramUnavailable,
   type AgentModel,
@@ -36,6 +46,13 @@ const TEMP_FOLDER_NAME = ".claude-tmp";
 const RUN_TOOLS = ["Bash", "Read", "Write", "Edit", "NotebookEdit", "Glob", "Grep", "WebFetch", "WebSearch", "Task"];
 /** Leaves out the user's own CLAUDE.md, skills, agents, hooks, MCP servers and settings files; the sign-in is kept. */
 const WITHOUT_USER_SETUP = ["--safe-mode", "--setting-sources", ""];
+/** Claude Code's own variables, from code.claude.com/docs/en/env-vars. */
+const CLAUDE_CODE_VARIABLE =
+  /^(ANTHROPIC_.*|CLAUDE_.*|VERTEX_REGION_.*|CLOUD_ML_REGION|DISABLE_.*|ENABLE_.*|FORCE_.*|MCP_.*|OTEL_.*|BASH_.*|API_TIMEOUT_MS|API_FORCE_IDLE_TIMEOUT|MAX_THINKING_TOKENS|MAX_MCP_OUTPUT_TOKENS|MAX_STRUCTURED_OUTPUT_RETRIES|DO_NOT_TRACK|DEBUG|USE_BUILTIN_RIPGREP|SLASH_COMMAND_TOOL_CHAR_BUDGET|BETA_TRACING_ENDPOINT)$/;
+/** The settings that make Claude Code use Amazon Web Services, which then signs in through the AWS SDK's own variables. */
+const AWS_SWITCHES = ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_MANTLE", "CLAUDE_CODE_USE_ANTHROPIC_AWS"];
+/** The settings that make Claude Code use Google Cloud, which then signs in through Google Cloud's own variables. */
+const GOOGLE_CLOUD_SWITCHES = ["CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD"];
 
 /**
  * Sandbox for shell commands: writes only to the working folder and the package cache folder, network to
@@ -134,14 +151,14 @@ export class ClaudeCodeConnection implements AgentProgram {
     // Its output names the account, so only its loggedIn field is read. Signed out, it reports
     // "loggedIn": false and exits with 1 (seen with an empty CLAUDE_CONFIG_DIR); the initialize answer then
     // still lists models, and its account still names an API provider.
-    const status = await runShortCommand(this.name, this.command, ["auth", "status", "--json"], this.listModelsTimeoutMs);
+    const status = await runShortCommand(this.name, this.command, ["auth", "status", "--json"], this.listModelsTimeoutMs, buildClaudeCodeEnv());
     const loggedIn = parseJson(status.stdout)?.loggedIn;
     if (loggedIn === false) throw this.unavailable("not signed in: sign in to Claude Code to use it here", "not-signed-in");
     if (status.exitCode !== 0 || loggedIn !== true) {
       throw this.unavailable(`claude auth status failed (exit code ${status.exitCode}): ${oneLine(status.stderr)}`);
     }
     const args = ["-p", ...WITHOUT_USER_SETUP, "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence"];
-    const child = spawn(this.command, args, { detached: true, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(this.command, args, { detached: true, env: buildClaudeCodeEnv(), stdio: ["pipe", "pipe", "pipe"] });
     child.stdin!.on("error", () => {}); // An EPIPE when claude is missing is reported through the child's own error event.
     child.stdin!.write(JSON.stringify({ type: "control_request", request_id: "models", request: { subtype: "initialize" } }) + "\n");
     const answer = await this.readAnswer(child);
@@ -158,7 +175,7 @@ export class ClaudeCodeConnection implements AgentProgram {
   /** Reads live 5h / 7d usage limits via Claude Code's stream-json `get_usage` control request (zero LLM turns). */
   async readLimits(signal?: AbortSignal): Promise<ProviderLimitsReport> {
     const updatedAt = new Date().toISOString();
-    const status = await runShortCommand(this.name, this.command, ["auth", "status", "--json"], this.listModelsTimeoutMs, undefined, signal);
+    const status = await runShortCommand(this.name, this.command, ["auth", "status", "--json"], this.listModelsTimeoutMs, buildClaudeCodeEnv(), signal);
     const loggedIn = parseJson(status.stdout)?.loggedIn;
     if (loggedIn === false) {
       return { name: this.name, status: "unavailable", unavailableReason: "Not signed in", buckets: [], updatedAt };
@@ -167,7 +184,7 @@ export class ClaudeCodeConnection implements AgentProgram {
       throw this.unavailable(`claude auth status failed (exit code ${status.exitCode}): ${oneLine(status.stderr)}`);
     }
     const args = ["-p", ...WITHOUT_USER_SETUP, "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence"];
-    const child = spawn(this.command, args, { detached: true, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(this.command, args, { detached: true, env: buildClaudeCodeEnv(), stdio: ["pipe", "pipe", "pipe"] });
     child.stdin!.on("error", () => {});
     const response = await this.readUsageAnswer(child, signal);
     return parseClaudeUsagePayload(response, updatedAt);
@@ -208,7 +225,7 @@ export class ClaudeCodeConnection implements AgentProgram {
         "--settings", JSON.stringify(createSettings(packageCacheFolder, extraWritableFolders)),
       ];
       // Without this the scratchpad is under /private/tmp/claude-<uid>, outside the board folder.
-      const env = { ...process.env, CLAUDE_CODE_TMPDIR: path.join(boardFolder, TEMP_FOLDER_NAME) };
+      const env = { ...buildClaudeCodeEnv(), CLAUDE_CODE_TMPDIR: path.join(boardFolder, TEMP_FOLDER_NAME) };
       return { boardFolder, sessionKey, args, env };
     };
     const initial = prepareLaunch(false);
@@ -404,6 +421,19 @@ function formatPlanLabel(raw: unknown): string | undefined {
   const trimmed = raw.trim();
   if (trimmed === "") return undefined;
   return trimmed[0]!.toUpperCase() + trimmed.slice(1).toLowerCase();
+}
+
+/**
+ * The app's environment cut to what Claude Code uses; the credentials of Amazon Web Services or Google Cloud only
+ * when Claude Code is set to use that cloud (code.claude.com/docs/en/amazon-bedrock and google-vertex-ai).
+ */
+function buildClaudeCodeEnv(): NodeJS.ProcessEnv {
+  const isSet = (name: string) => (process.env[name] ?? "") !== "";
+  return selectAgentProgramEnv([
+    CLAUDE_CODE_VARIABLE,
+    ...(AWS_SWITCHES.some(isSet) ? [/^AWS_/] : []),
+    ...(GOOGLE_CLOUD_SWITCHES.some(isSet) ? [/^(GOOGLE_|GCLOUD_|CLOUDSDK_)/] : []),
+  ]);
 }
 
 /** Parses only quota windows and plan tier from Claude Code's `get_usage` response; drops all logs, emails, and recommendations. */

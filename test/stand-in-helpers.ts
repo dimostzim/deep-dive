@@ -40,3 +40,26 @@ export async function waitUntilGone(commandLine: string): Promise<number> {
   for (let attempt = 0; attempt < 50 && countProcessesRunning(commandLine) > 0; attempt++) await new Promise((resolve) => setTimeout(resolve, 20));
   return countProcessesRunning(commandLine);
 }
+
+/** An invented variable that no agent program reads, standing in for the credentials of another service. */
+export const UNRELATED_VARIABLE = "DEEP_DIVE_TEST_UNRELATED_SECRET";
+
+/** Sets the variables in the app's environment while `run` runs, then puts back what was there. */
+export async function withAppEnvironment<T>(variables: Record<string, string>, run: () => Promise<T>): Promise<T> {
+  const previous = Object.fromEntries(Object.keys(variables).map((name) => [name, process.env[name]]));
+  Object.assign(process.env, variables);
+  try {
+    return await run();
+  } finally {
+    for (const [name, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+}
+
+/** Checks that an agent program had each of the `kept` environment variables and none of the `leftOut` ones. */
+export function assertEnvironmentNames(names: string[], kept: string[], leftOut: string[]): void {
+  assert.deepEqual(kept.filter((name) => !names.includes(name)), []);
+  assert.deepEqual(leftOut.filter((name) => names.includes(name)), []);
+}

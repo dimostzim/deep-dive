@@ -13,6 +13,7 @@ import type { AgentRun, RunRequest } from "../src/agent-programs/agent-program.t
 import { FakeAgentProgram, type FakeCard } from "../src/agent-programs/fake-agent-program.ts";
 import { readTargetedOutcomes } from "../src/server/board-store.ts";
 import { CARD_STYLE } from "../src/server/figure-style.ts";
+import { specIdPrefix } from "../src/server/job-store.ts";
 import { pinUvDownload } from "../src/server/python-environment.ts";
 import {
   START_UP_QUESTIONS_INSTRUCTION_HEADER,
@@ -738,6 +739,80 @@ describe("parallel per-source ingestion workers and synthesis pass", () => {
     assert.equal(removeRes.status, 200);
     const outcomesAfterRemove = await readTargetedOutcomes(path.join(boardsFolder, board.id), dataFolder);
     assert.deepEqual(Object.values(outcomesAfterRemove.sourceIngests), []);
+  });
+
+  test("a source ingest whose only card fails the card checker counts no success and starts no synthesis run", async () => {
+    const fileA = path.join(incomingFolder, "alpha.csv");
+    const fileB = path.join(incomingFolder, "beta.csv");
+    await Promise.all([writeFile(fileA, "x\n1\n"), writeFile(fileB, "x\n2\n")]);
+    class HiddenCardAgent extends GatedSourceIngestAgent {
+      override startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
+        const task = parseTargetedTask(request.instruction);
+        if (task?.kind !== "source-ingest") return super.startRun(request, reportProgress);
+        const cardId = `${task.cardIdPrefix}hidden`;
+        const manifestPath = path.join(request.boardFolder, task.outputManifestPath);
+        const done = (async () => {
+          await writeFile(path.join(request.boardFolder, "cards", `${cardId}.html`), "<!doctype html><html><body><p>No picture.</p></body></html>");
+          await writeFile(path.join(request.boardFolder, "cards", `${cardId}.json`), "{}\n");
+          await mkdir(path.dirname(manifestPath), { recursive: true });
+          await writeFile(manifestPath, JSON.stringify([cardId]));
+        })();
+        return { done, stop: async () => {} };
+      }
+    }
+    const hiddenAgent = new HiddenCardAgent();
+    const srv = await boot(hiddenAgent);
+    const boardRes = await fetch(`${srv.url}api/boards`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...srv.authHeaders },
+      body: JSON.stringify({ name: "Hidden Cards", sourcePaths: [fileA, fileB], interestLine: "" }),
+    });
+    assert.equal(boardRes.status, 201);
+    const board = (await boardRes.json()) as BoardReport;
+    const settled = await waitForAllIdle(srv, board.id);
+    assert.deepEqual(settled.cards, []);
+    const outcomes = await readTargetedOutcomes(path.join(boardsFolder, board.id), dataFolder);
+    assert.deepEqual(Object.values(outcomes.sourceIngests), []);
+    assert.deepEqual(hiddenAgent.generalInstructions, []);
+  });
+
+  test("a source ingest that wrote only a spec, or read its source and found nothing for a card, is not reported as a failure, and the synthesis run starts", async () => {
+    const fileA = path.join(incomingFolder, "alpha.csv");
+    const fileB = path.join(incomingFolder, "beta.csv");
+    await Promise.all([writeFile(fileA, "x\n1\n"), writeFile(fileB, "x\n2\n")]);
+    class SpecOnlyAgent extends GatedSourceIngestAgent {
+      override startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
+        const task = parseTargetedTask(request.instruction);
+        if (task?.kind !== "source-ingest") return super.startRun(request, reportProgress);
+        const manifestPath = path.join(request.boardFolder, task.outputManifestPath);
+        const done = (async () => {
+          if (task.sourceName === "alpha.csv") {
+            await mkdir(path.join(request.boardFolder, "work", "jobs"), { recursive: true });
+            await writeFile(path.join(request.boardFolder, "work", "jobs", `${specIdPrefix(task.runId)}alpha-fit.md`), "# Fit alpha\n\n## Estimate\nabout 1-2 h\n");
+          }
+          await mkdir(path.dirname(manifestPath), { recursive: true });
+          await writeFile(manifestPath, "[]");
+        })();
+        return { done, stop: async () => {} };
+      }
+    }
+    const specOnlyAgent = new SpecOnlyAgent();
+    const srv = await boot(specOnlyAgent);
+    const boardRes = await fetch(`${srv.url}api/boards`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...srv.authHeaders },
+      body: JSON.stringify({ name: "Spec Only", sourcePaths: [fileA, fileB], interestLine: "" }),
+    });
+    assert.equal(boardRes.status, 201);
+    const board = (await boardRes.json()) as BoardReport;
+    const settled = await waitForAllIdle(srv, board.id);
+    assert.doesNotMatch(settled.endOfRunMessage ?? "", /could not be processed/);
+    assert.doesNotMatch(settled.endOfRunMessage ?? "", /alpha\.csv/);
+    assert.match(settled.endOfRunMessage ?? "", /"beta\.csv" was read: it gave no result for a card\./);
+    assert.deepEqual(settled.queuedJobs.map((job) => job.title), ["Fit alpha"]);
+    const outcomes = await readTargetedOutcomes(path.join(boardsFolder, board.id), dataFolder);
+    assert.deepEqual(Object.values(outcomes.sourceIngests).map((outcome) => outcome.sourceName).sort(), ["alpha.csv", "beta.csv"]);
+    assert.equal(specOnlyAgent.generalInstructions.length, 1, "the synthesis run starts");
   });
 
   test("creating a 1-source board and adding 1 source preserve the existing single board-run path", async () => {

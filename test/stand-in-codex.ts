@@ -3,8 +3,8 @@
 // `login status` and `debug models` as Codex does; with STAND_IN_VARIANT=signed-out it is signed out, and
 // with STAND_IN_VARIANT=changed-catalog its model catalog has another shape.
 // In hot-spare `exec ... -` mode, it appends its startup PID to `stand-in-spares.jsonl`, waits for the
-// instruction on stdin until EOF, and writes its startup args and run record to `stand-in-call.json` and
-// `stand-in-turns.jsonl`.
+// instruction on stdin until EOF, and writes its startup args, the names of its environment variables and its
+// run record to `stand-in-call.json` and `stand-in-turns.jsonl`.
 
 import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -47,7 +47,7 @@ if (args[0] === "login" && args[1] === "status") {
 } else if (args[0] === "exec") {
   appendFileSync("stand-in-spares.jsonl", JSON.stringify({ pid: process.pid, args }) + "\n");
   const runWithInstruction = (instruction: string) => {
-    writeFileSync("stand-in-call.json", JSON.stringify({ args, pid: process.pid, turnCount: 1, instruction }));
+    writeFileSync("stand-in-call.json", JSON.stringify({ args, pid: process.pid, turnCount: 1, instruction, environmentNames: Object.keys(process.env) }));
     appendFileSync("stand-in-turns.jsonl", JSON.stringify({ pid: process.pid, turnCount: 1, instruction }) + "\n");
     const SCENARIO_FILE = "stand-in-scenario.txt";
     const [scenario, marker] = (existsSync(SCENARIO_FILE) ? readFileSync(SCENARIO_FILE, "utf8").trim() : instruction).split(" ");

@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Stands in for Antigravity in the tests: answers `models` as Antigravity does, and in hot-spare
 // `--input-format stream-json --output-format stream-json` mode appends its startup PID to `stand-in-spares.jsonl`,
-// waits on stdin for `{"event":"user","message":{"role":"user","content":"..."}}`, and writes its startup args
-// and run record to `stand-in-call.json` and `stand-in-turns.jsonl`.
+// waits on stdin for `{"event":"user","message":{"role":"user","content":"..."}}`, and writes its startup args,
+// the names of its environment variables and its run record to `stand-in-call.json` and `stand-in-turns.jsonl`.
 
 import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -93,7 +93,7 @@ if (args[0] === "models") {
     if (message.event !== "user") return;
     turnCount += 1;
     const instruction = typeof message.message?.content === "string" ? message.message.content : "";
-    writeFileSync("stand-in-call.json", JSON.stringify({ args, pid: process.pid, turnCount, instruction }));
+    writeFileSync("stand-in-call.json", JSON.stringify({ args, pid: process.pid, turnCount, instruction, environmentNames: Object.keys(process.env) }));
     appendFileSync("stand-in-turns.jsonl", JSON.stringify({ pid: process.pid, turnCount, instruction }) + "\n");
     const SCENARIO_FILE = "stand-in-scenario.txt";
     const [scenario, marker] = (existsSync(SCENARIO_FILE) ? readFileSync(SCENARIO_FILE, "utf8").trim() : instruction).split(" ");

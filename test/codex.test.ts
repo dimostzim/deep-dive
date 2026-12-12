@@ -11,7 +11,15 @@ import { afterEach, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { AgentRun, RunRequest } from "../src/agent-programs/agent-program.ts";
 import { CodexConnection } from "../src/agent-programs/codex.ts";
-import { countProcessesRunning, waitUntilGone, waitUntilRunning, writeStandInVariant } from "./stand-in-helpers.ts";
+import {
+  assertEnvironmentNames,
+  countProcessesRunning,
+  UNRELATED_VARIABLE,
+  waitUntilGone,
+  waitUntilRunning,
+  withAppEnvironment,
+  writeStandInVariant,
+} from "./stand-in-helpers.ts";
 
 const STAND_IN = fileURLToPath(new URL("stand-in-codex.ts", import.meta.url));
 // Short, so that a stop of a stand-in that ignores SIGTERM does not wait long.
@@ -61,7 +69,7 @@ function startRun(instruction: string, request: Partial<RunRequest> = {}): Agent
   return run;
 }
 
-async function readCall(folder = boardFolder): Promise<{ args: string[]; pid: number; turnCount: number; instruction: string }> {
+async function readCall(folder = boardFolder): Promise<{ args: string[]; pid: number; turnCount: number; instruction: string; environmentNames: string[] }> {
   return JSON.parse(await readFile(path.join(folder, "stand-in-call.json"), "utf8"));
 }
 
@@ -285,6 +293,22 @@ test("hot-spare single-run lifecycle pre-warms an idle codex exec spare after tu
   assert.equal(isPidAlive(sparesAfterTurn2[2]!.pid), true);
   assert.match(await readFile(path.join(boardFolder, "turn1.jsonl"), "utf8"), /"type":"turn.completed"/);
   assert.match(await readFile(path.join(boardFolder, "turn2.jsonl"), "utf8"), /"type":"turn.completed"/);
+});
+
+test("a run and the spare pre-started after it get the app's system, proxy and Codex settings, but no unrelated variable", async () => {
+  const environments = await withAppEnvironment(
+    { [UNRELATED_VARIABLE]: "unrelated", HTTPS_PROXY: "http://proxy.invalid:3128", CODEX_API_KEY: "invented", RUST_LOG: "error" },
+    async () => {
+      await startRun("finish").done;
+      const first = await readCall();
+      const spares = await waitForSpares(2);
+      await startRun("finish").done;
+      const second = await readCall();
+      assert.equal(second.pid, spares[1]!.pid);
+      return [first.environmentNames, second.environmentNames];
+    },
+  );
+  for (const names of environments) assertEnvironmentNames(names, ["PATH", "HOME", "HTTPS_PROXY", "CODEX_API_KEY", "RUST_LOG"], [UNRELATED_VARIABLE]);
 });
 
 test("a spare Codex session pre-started after a run with an extra writable folder does not get that folder, and a run with another one takes no spare", async () => {

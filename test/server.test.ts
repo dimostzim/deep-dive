@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import fsPromises, { appendFile, chmod, copyFile, link, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer, request as httpRequest, type Server } from "node:http";
 import { Socket, type AddressInfo } from "node:net";
@@ -176,6 +176,54 @@ function keepInstructions(agentProgram: FakeAgentProgram): string[] {
     return startRun(request, reportProgress);
   };
   return instructions;
+}
+
+/**
+ * Holds the next call of the method `name` of `prototype` until `release` is called; `entered` resolves when that call
+ * comes. Later calls go through at once.
+ */
+function holdNextCall(prototype: object, name: string): { entered: Promise<void>; release: () => void; restore: () => void } {
+  const original = (prototype as Record<string, (...args: unknown[]) => unknown>)[name]!;
+  let markEntered!: () => void;
+  const entered = new Promise<void>((resolve) => (markEntered = resolve));
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => (release = resolve));
+  let isHeld = false;
+  const mocked = mock.method(prototype as Record<string, (...args: unknown[]) => unknown>, name, async function (this: unknown, ...args: unknown[]) {
+    if (!isHeld) {
+      isHeld = true;
+      markEntered();
+      await released;
+    }
+    return original.apply(this, args);
+  });
+  return { entered, release, restore: () => mocked.mock.restore() };
+}
+
+/** Presses Stop all while the next call of the method `name` of `prototype` is held, and lets that call go on once Stop all has begun. */
+async function stopAllDuringCall(app: App, boardId: string, prototype: object, name: string, request: () => Promise<Response>): Promise<Response> {
+  const held = holdNextCall(prototype, name);
+  const { RunController } = await import("../src/server/run-controller.ts");
+  const stopAll = RunController.prototype.stopAllBoardRuns;
+  let markStopping!: () => void;
+  const stopping = new Promise<void>((resolve) => (markStopping = resolve));
+  const observed = mock.method(RunController.prototype, "stopAllBoardRuns", function (this: InstanceType<typeof RunController>, id: string) {
+    const stopped = stopAll.call(this, id);
+    markStopping();
+    return stopped;
+  });
+  try {
+    const response = request();
+    await held.entered;
+    const stopAllResponse = app.stopAllProcesses(boardId);
+    await stopping;
+    held.release();
+    assert.equal((await stopAllResponse).status, 200);
+    return await response;
+  } finally {
+    held.restore();
+    observed.mock.restore();
+  }
 }
 
 class App {
@@ -2821,6 +2869,58 @@ describe("server with the fake agent program", () => {
       assert.deepEqual((await readdir(app.sourcesFolder(board.id))).sort(), ["growth.csv", "lag-phase 2.pdf", "lag-phase.pdf", "paper.pdf"]);
     });
 
+    test("a download that ends after Stop all keeps the paper and starts no run, and Add as source after Stop all starts one", async () => {
+      let markRequested!: () => void;
+      const requested = new Promise<void>((resolve) => (markRequested = resolve));
+      let releaseDownload!: () => void;
+      const downloadReleased = new Promise<void>((resolve) => (releaseDownload = resolve));
+      routeHandler = (request, response) => {
+        if (request.url !== "/papers/slow.pdf") {
+          response.writeHead(404);
+          response.end();
+          return;
+        }
+        markRequested();
+        void downloadReleased.then(() => {
+          response.writeHead(200, { "Content-Type": "application/pdf" });
+          response.end(validPdf);
+        });
+      };
+      const board = await createFixedCardsBoard("Stopped download");
+      await setSuggestionLink(board.id, `${remoteOrigin}/papers/slow.pdf`);
+      const runCount = countRuns(app.agentProgram);
+
+      const response = app.addSuggestedPaper(board.id, "lag-phase-paper");
+      await requested;
+      const { RunController } = await import("../src/server/run-controller.ts");
+      const stopAll = RunController.prototype.stopAllBoardRuns;
+      let markStopping!: () => void;
+      const stopping = new Promise<void>((resolve) => (markStopping = resolve));
+      const observed = mock.method(RunController.prototype, "stopAllBoardRuns", function (this: InstanceType<typeof RunController>, id: string) {
+        const stopped = stopAll.call(this, id);
+        markStopping();
+        return stopped;
+      });
+      const stopAllResponse = app.stopAllProcesses(board.id);
+      await stopping;
+      observed.mock.restore();
+      releaseDownload();
+      assert.equal((await stopAllResponse).status, 200);
+      const added = await response;
+      assert.equal(added.status, 201);
+      const body = (await added.json()) as AddSuggestedPaperResponse;
+      assert.equal(body.status, "added");
+      assert.equal(body.board.run, null);
+      assert.ok((await readdir(app.sourcesFolder(board.id))).includes("slow.pdf"));
+      assert.equal(runCount(), 0);
+
+      const again = (await (await app.addSuggestedPaper(board.id, "lag-phase-paper")).json()) as AddSuggestedPaperResponse;
+      assert.equal(again.status, "added");
+      assert.notEqual(again.board.run, null);
+      await app.waitForRunEnd(board.id);
+      assert.equal(runCount(), 1);
+    });
+
     test("accepts valid PDFs regardless of duplicated or generic download Content-Type headers", async () => {
       const cases: [string, string, [string, string][]][] = [
         ["duplicated octet-stream header", "/zenodo.pdf", [["Content-Type", "application/octet-stream"], ["Content-Type", "application/octet-stream"]]],
@@ -4517,6 +4617,54 @@ describe("parallel targeted runs, atomic card-order updates, and process stop en
     await app.stop();
   });
 
+  test("a remake, a web search or added sources that Stop all overtakes while the app records them start no run, and the same request after Stop all starts one", async () => {
+    const board = await app.createBoardAndRun("Stop all overtakes requests");
+    const runCount = countRuns(app.agentProgram);
+    const { BoardStore } = await import("../src/server/board-store.ts");
+    const csvFiles = [await app.writeUserFile("more.csv", "strain,od\nB,0.5\n"), await app.writeUserFile("latest.csv", "strain,od\nC,0.6\n")];
+    const cases: { name: string; send: (attempt: number) => Promise<Response>; stoppedStatus: number }[] = [
+      { name: "recordRemakeCard", send: () => app.sendRemakeCard(board.id, "wide-table", { feedback: "Split it." }), stoppedStatus: 409 },
+      { name: "recordWebSearch", send: () => app.sendWebSearch(board.id, { query: "lag phase" }), stoppedStatus: 409 },
+      { name: "addSources", send: (attempt) => app.addSources(board.id, [csvFiles[attempt]!]), stoppedStatus: 201 },
+    ];
+    for (const { name, send, stoppedStatus } of cases) {
+      const before = runCount();
+      const response = await stopAllDuringCall(app, board.id, BoardStore.prototype, name, () => send(0));
+      assert.equal(response.status, stoppedStatus, name);
+      await app.waitForAllRunsEnd(board.id);
+      assert.equal(runCount(), before, `${name}: no run starts after Stop all`);
+      assert.equal((await send(1)).status, 201, name);
+      await app.waitForAllRunsEnd(board.id);
+      assert.ok(runCount() > before, `${name}: the request after Stop all starts a run`);
+    }
+    assert.deepEqual((await readdir(app.sourcesFolder(board.id))).sort(), ["growth.csv", "latest.csv", "more.csv"]);
+  });
+
+  test("a prompt that the app refuses after logging it is left out of the prompt history, neither acted on nor learned from by the next board run, and an interest profile update leaves it out", async () => {
+    const board = await app.createBoardAndRun("Refused prompt board");
+    const { BoardStore } = await import("../src/server/board-store.ts");
+    const refused = await stopAllDuringCall(app, board.id, BoardStore.prototype, "recordPrompt", () => app.sendPrompt(board.id, "Plot the refused thing"));
+    assert.equal(refused.status, 409);
+    const log = await app.readInteractionLog(board.id);
+    const refusedLine = log.findIndex((line) => line.action === "prompt" && line.text === "Plot the refused thing") + 1;
+    assert.ok(refusedLine > 0);
+    const instructions = keepInstructions(app.agentProgram);
+    await app.updateBoard(board.id);
+    const instruction = instructions.at(-1)!;
+    assert.match(instruction, new RegExp(`Do not act on line ${refusedLine}: the app refused it\\.`));
+    assert.match(instruction, new RegExp(`The interest profile learns from [^.]*, but not from line ${refusedLine}, which the app refused\\.`));
+    const update = createInterestProfileUpdateInstruction(0, refusedLine + 1, undefined, undefined, [refusedLine]);
+    assert.match(update, new RegExp(`but not from line ${refusedLine}, which the app refused\\.`));
+
+    // The prompt history lists the prompts the app ran, not the refused one.
+    assert.equal((await app.sendPrompt(board.id, "Plot the asked thing")).status, 201);
+    await app.waitForTargetedRunsEnd(board.id);
+    assert.deepEqual(
+      ((await app.readBoard(board.id)).promptHistory ?? []).map((item) => item.text),
+      ["Plot the asked thing"],
+    );
+  });
+
   test("concurrent targeted remake runs execute in parallel without clobbering card-order.json or interest-profile.md", async () => {
     app.agentProgram.cards = [
       CARDS[0]!, // wide-table
@@ -6034,6 +6182,90 @@ describe("analysis specs in the Jobs queue", () => {
     assert.deepEqual(afterSecondTamper.queuedJobs.find((job) => job.id === specA)?.lastRun?.cardIds, ["legacy-imported-card"]);
   });
 
+  test("a run that starts finds the analyses index rebuilt from the private records when it was changed, also after a restart, or is missing", async () => {
+    app.agentProgram.specs = [{ id: SPEC_ID, text: SPEC_TEXT }];
+    const board = await app.createBoardAndRun("Analyses index refresh board");
+    const indexPath = path.join(app.boardsFolder, board.id, "work/analyses/index.json");
+    assert.equal((await specRequest(board.id, SPEC_ID, "/run", { method: "POST" })).status, 201);
+    const ended = await app.waitForAllRunsEnd(board.id);
+    const runId = ended.queuedJobs.find((job) => job.id === SPEC_ID)!.lastRun!.runId;
+    const indexAtRunStart: string[] = [];
+    const startRun = app.agentProgram.startRun.bind(app.agentProgram);
+    app.agentProgram.startRun = (request, reportProgress) => {
+      indexAtRunStart.push(existsSync(indexPath) ? JSON.stringify(JSON.parse(readFileSync(indexPath, "utf8")).runs.map((run: { runId: string }) => run.runId)) : "missing");
+      return startRun(request, reportProgress);
+    };
+
+    await writeFile(indexPath, JSON.stringify({ runs: [] }) + "\n");
+    await app.restart();
+    await app.updateBoard(board.id);
+    await rm(indexPath);
+    assert.equal((await app.sendPrompt(board.id, "Show the lag phase")).status, 201);
+    await app.waitForAllRunsEnd(board.id);
+
+    assert.deepEqual(indexAtRunStart.slice(0, 2), [JSON.stringify([runId]), JSON.stringify([runId])]);
+  });
+
+  test("Stop all while the end of a spec run is being recorded starts no synthesis run, also for a run with no card, and a spec run after Stop all does", async () => {
+    app.agentProgram.specs = [{ id: SPEC_ID, text: SPEC_TEXT }];
+    const specCard = card("lag", '<meta name="card-width" content="1">');
+    app.agentProgram.specRunWork[SPEC_ID] = { outputs: [], cards: [specCard] };
+    const board = await app.createBoardAndRun("Spec synthesis after Stop all board");
+    const instructions = keepInstructions(app.agentProgram);
+    const isSynthesisRun = (instruction: string) => instruction.includes("lightweight cross-source synthesis pass");
+    const runSpecDuringStopAll = async () => {
+      const started = await stopAllDuringCall(app, board.id, JobStore.prototype, "finishSpecRun", () => specRequest(board.id, SPEC_ID, "/run", { method: "POST" }));
+      assert.equal(started.status, 201);
+      await app.waitForAllRunsEnd(board.id);
+    };
+
+    await runSpecDuringStopAll();
+    assert.equal(instructions.filter(isSynthesisRun).length, 0);
+    app.agentProgram.specRunWork[SPEC_ID] = { outputs: [], cards: [], summary: "Nothing separates the strains." };
+    await runSpecDuringStopAll();
+    assert.equal(instructions.filter(isSynthesisRun).length, 0);
+
+    // The run with no card stays for the next board run, which records its summary in the findings note.
+    app.agentProgram.specRunWork[SPEC_ID] = { outputs: [], cards: [specCard] };
+    assert.equal((await specRequest(board.id, SPEC_ID, "/run", { method: "POST" })).status, 201);
+    await app.waitForAllRunsEnd(board.id);
+    const synthesisRuns = instructions.filter(isSynthesisRun);
+    assert.equal(synthesisRuns.length, 1);
+    assert.match(synthesisRuns[0]!, new RegExp(`These runs of specs made no card: run "[^"]+" of the spec "${SPEC_ID}"\\.`));
+  });
+
+  test("a run of a spec that reports a failure or no outcome is failed in Jobs with no synthesis run, and only its cards that are shown are counted; one with no shown card reaches the findings note", async () => {
+    const specs = { failed: "spec-reported-failed", silent: "spec-no-report", hidden: "spec-hidden-card", shown: "spec-shown-card" };
+    app.agentProgram.specs = Object.values(specs).map((id) => ({ id, text: SPEC_TEXT.replace("# Bootstrap the lag phase", `# ${id}`) }));
+    const shownCard = card("lag", '<meta name="card-width" content="1">');
+    const hiddenCard = card("ghost", '<meta name="card-width" content="1">', false);
+    app.agentProgram.specRunWork[specs.failed] = { outputs: [], cards: [shownCard], summary: "The fit did not converge.", reportedOutcome: "failed" };
+    app.agentProgram.specRunWork[specs.silent] = { outputs: [], cards: [shownCard], reportedOutcome: null };
+    app.agentProgram.specRunWork[specs.hidden] = { outputs: [], cards: [hiddenCard] };
+    app.agentProgram.specRunWork[specs.shown] = { outputs: [], cards: [hiddenCard, shownCard] };
+    const board = await app.createBoardAndRun("Spec outcomes board");
+    const instructions = keepInstructions(app.agentProgram);
+    const isSynthesisRun = (instruction: string) => instruction.includes("lightweight cross-source synthesis pass");
+    const runSpec = async (specId: string) => {
+      assert.equal((await specRequest(board.id, specId, "/run", { method: "POST" })).status, 201);
+      const ended = await app.waitForAllRunsEnd(board.id);
+      const job = ended.queuedJobs.find((item) => item.id === specId)!;
+      return { state: job.state, outcome: job.lastRun?.outcome, cardIds: job.lastRun?.cardIds.map((id) => id.replace(/^r-[0-9a-f]{6}-/, "")), endOfRunMessage: ended.endOfRunMessage };
+    };
+
+    const failed = await runSpec(specs.failed);
+    assert.deepEqual([failed.state, failed.outcome], ["failed", "failed"]);
+    assert.match(failed.endOfRunMessage ?? "", /"spec-reported-failed" failed: The fit did not converge\./);
+    const silent = await runSpec(specs.silent);
+    assert.deepEqual([silent.state, silent.outcome], ["failed", "failed"]);
+    assert.equal(instructions.filter(isSynthesisRun).length, 0, "no synthesis run follows a failed run");
+    assert.deepEqual(await runSpec(specs.hidden).then(({ state, cardIds }) => [state, cardIds]), ["done", []]);
+    const namesRunWithoutCards = (instruction: string) => new RegExp(`These runs of specs made no card: run "[^"]+" of the spec "${specs.hidden}"\\.`).test(instruction);
+    assert.deepEqual(instructions.filter(isSynthesisRun).map(namesRunWithoutCards), [true]);
+    assert.deepEqual(await runSpec(specs.shown).then(({ state, cardIds }) => [state, cardIds]), ["done", ["lag"]]);
+    assert.deepEqual(instructions.filter(isSynthesisRun).map(namesRunWithoutCards), [true, false]);
+  });
+
   test("a run of a spec whose estimate is out of date is told to rewrite it and the mark goes once it did; an app that quits during a run records it as stopped", async () => {
     const { pauses, board } = await startHeldAppWithBoard(SPEC_TEXT);
     const edited = SPEC_TEXT.replace("How certain is it?", "How certain is it per medium?");
@@ -6078,6 +6310,11 @@ describe("analysis specs in the Jobs queue", () => {
       ["0.5-1 min", 0.5, 1, "est. 1 min"],
       ["10 min or longer", 10, null, "est. 10 min or more"],
       ["at least 2 h", 120, null, "est. 2 h or more"],
+      ["1 h 30 min", 90, 90, "est. 1.5 h"],
+      ["about 2 hours and 15 minutes", 135, 135, "est. 2.3 h"],
+      ["1 h 30 min to 2 h", 90, 120, "est. 1.5-2 h"],
+      ["1 h 30 min or longer", 90, null, "est. 1.5 h or more"],
+      ["10 min to set up, then 2 h to run", undefined, undefined, undefined],
       ["0 min", undefined, undefined, undefined],
       ["a while", undefined, undefined, undefined],
     ];
