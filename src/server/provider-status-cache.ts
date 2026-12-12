@@ -47,34 +47,32 @@ interface PersistedCacheFile {
  */
 export async function probeAgentProgram(agentProgram: AgentProgram): Promise<AgentProgramReport> {
   const { name, defaultChoice } = agentProgram;
-  const limitNote = agentProgram.limitNote ?? null;
   try {
-    return { name, defaultChoice, limitNote, models: await agentProgram.listModels(), unavailableReason: null, setupAction: null };
+    return { name, defaultChoice, models: await agentProgram.listModels(), unavailableReason: null, setupAction: null };
   } catch (error) {
     if (error instanceof AgentProgramUnavailable) {
       if (error.kind === "not-installed") {
         if (agentProgram.setup?.startInstall !== undefined) {
-          return { name, defaultChoice, limitNote, models: [], unavailableReason: error.reason, setupAction: "install" };
+          return { name, defaultChoice, models: [], unavailableReason: error.reason, setupAction: "install" };
         }
         if (agentProgram.setup !== undefined) {
           return {
             name,
             defaultChoice,
-            limitNote,
             models: [],
             unavailableReason: `${error.reason}. Check agentProgramCommands["${name}"] in settings.json.`,
             setupAction: null,
           };
         }
-        return { name, defaultChoice, limitNote, models: [], unavailableReason: error.reason, setupAction: null };
+        return { name, defaultChoice, models: [], unavailableReason: error.reason, setupAction: null };
       }
       const setupAction: AgentProgramSetupAction | null =
         agentProgram.setup !== undefined && error.kind === "not-signed-in" ? "sign-in" : null;
-      return { name, defaultChoice, limitNote, models: [], unavailableReason: error.reason, setupAction };
+      return { name, defaultChoice, models: [], unavailableReason: error.reason, setupAction };
     }
     console.error(`Listing the models of ${name} failed:`, error);
     const reason = `its models could not be listed: ${error instanceof Error ? error.message : String(error)}`;
-    return { name, defaultChoice, limitNote, models: [], unavailableReason: reason, setupAction: null };
+    return { name, defaultChoice, models: [], unavailableReason: reason, setupAction: null };
   }
 }
 
@@ -402,7 +400,6 @@ function hydrateReport(agentProgram: AgentProgram, cached: CachedProviderEntry):
   return {
     name: agentProgram.name,
     defaultChoice: agentProgram.defaultChoice,
-    limitNote: agentProgram.limitNote ?? null,
     models: cached.models.map((model) => ({ ...model, efforts: [...model.efforts] })),
     unavailableReason: cached.unavailableReason,
     setupAction: cached.setupAction,

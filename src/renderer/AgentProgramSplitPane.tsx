@@ -317,7 +317,6 @@ export function AgentProgramSplitPane({
                     ) : (
                       <ProviderLogo name={report.name} size={20} />
                     )}
-                    {!isRunningHere && <span className={`picker-status-dot picker-status-dot--${status.kind}`} aria-hidden="true" />}
                   </span>
                   <span className="picker-provider-name">{report.name}</span>
                 </span>
@@ -377,7 +376,6 @@ export function AgentProgramSplitPane({
               </h3>
               <span className={`picker-badge picker-badge--${status.kind}`}>{status.label}</span>
             </header>
-            {report.limitNote !== null && <p className="picker-note">{report.limitNote}</p>}
             <div className="picker-pane-body">
               {report.unavailableReason !== null ? (
                 <div className="picker-unavailable-block">

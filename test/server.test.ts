@@ -3874,15 +3874,13 @@ describe("the agent programs in the picker", () => {
       new AntigravityConnection(await writeStandInVariant(folder, STAND_IN_ANTIGRAVITY, "signed-out")),
       new AntigravityConnection(STAND_IN_ANTIGRAVITY),
     ]);
-    const expectedClaudeCodeLimitNote = null;
     try {
       assert.deepEqual(await app.json<AgentProgramReport[]>("/api/agent-programs"), [
-        { name: "Claude Code", defaultChoice: CLAUDE_CODE_DEFAULT_CHOICE, limitNote: expectedClaudeCodeLimitNote, models: [], unavailableReason: `not installed: ${path.join(folder, "no-claude")} was not found. Check agentProgramCommands["Claude Code"] in settings.json.`, setupAction: null },
-        { name: "Codex", defaultChoice: CODEX_DEFAULT_CHOICE, limitNote: null, models: [], unavailableReason: "not signed in: sign in to Codex to use it here", setupAction: "sign-in" },
+        { name: "Claude Code", defaultChoice: CLAUDE_CODE_DEFAULT_CHOICE, models: [], unavailableReason: `not installed: ${path.join(folder, "no-claude")} was not found. Check agentProgramCommands["Claude Code"] in settings.json.`, setupAction: null },
+        { name: "Codex", defaultChoice: CODEX_DEFAULT_CHOICE, models: [], unavailableReason: "not signed in: sign in to Codex to use it here", setupAction: "sign-in" },
         {
           name: "Claude Code",
           defaultChoice: CLAUDE_CODE_DEFAULT_CHOICE,
-          limitNote: expectedClaudeCodeLimitNote,
           models: [
             { name: "sonnet", displayName: "Sonnet 5.5", efforts: ["low", "medium", "high"] },
             { name: "old-model", displayName: "Old model", efforts: [] },
@@ -3890,11 +3888,10 @@ describe("the agent programs in the picker", () => {
           unavailableReason: null,
           setupAction: null,
         },
-        { name: "Antigravity", defaultChoice: ANTIGRAVITY_DEFAULT_CHOICE, limitNote: null, models: [], unavailableReason: "not signed in: sign in to Antigravity to use it here", setupAction: "sign-in" },
+        { name: "Antigravity", defaultChoice: ANTIGRAVITY_DEFAULT_CHOICE, models: [], unavailableReason: "not signed in: sign in to Antigravity to use it here", setupAction: "sign-in" },
         {
           name: "Antigravity",
           defaultChoice: ANTIGRAVITY_DEFAULT_CHOICE,
-          limitNote: null,
           models: [
             { name: "gemini-stand-in", displayName: "Gemini Stand-In", efforts: ["low", "medium", "high", "xhigh"] },
             { name: "orchestrator-stand-in", displayName: "Orchestrator (Stand-In)", efforts: [] },

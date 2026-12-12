@@ -21,7 +21,6 @@ function makeReport(name: string, overrides: Partial<AgentProgramReport> = {}): 
     name,
     unavailableReason: null,
     setupAction: null,
-    limitNote: null,
     models: [{ name: "m1", displayName: "Model 1", efforts: ["low", "medium", "high"] }],
     defaultChoice: { model: "m1", effort: "medium" },
     ...overrides,

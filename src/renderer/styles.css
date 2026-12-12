@@ -3363,14 +3363,12 @@ button svg {
 /* Model picker button & two-pane T3 Code-style glass popover, used beside the prompt box and on the home page. */
 .picker,
 .picker-split {
-  --picker-warning-dot: #f59e0b;
   --picker-warning-text: #fbbf24;
   --picker-warning-soft: rgba(245, 158, 11, 0.14);
 }
 
 :root[data-theme="light"] .picker,
 :root[data-theme="light"] .picker-split {
-  --picker-warning-dot: #d97706;
   --picker-warning-text: #b45309;
   --picker-warning-soft: rgba(217, 119, 6, 0.12);
 }
@@ -3584,39 +3582,12 @@ button svg {
 }
 
 .picker-provider-icon {
-  position: relative;
   flex: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 20px;
   height: 20px;
-}
-
-.picker-status-dot {
-  position: absolute;
-  right: -2px;
-  bottom: -2px;
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  border: 1.5px solid var(--surface);
-}
-
-.picker-status-dot--ready {
-  background: var(--success-text);
-}
-
-.picker-status-dot--not-signed-in {
-  background: var(--picker-warning-dot);
-}
-
-.picker-status-dot--not-installed {
-  background: var(--muted);
-}
-
-.picker-status-dot--unavailable {
-  background: var(--error-text);
 }
 
 .picker-provider-name {
@@ -3630,6 +3601,11 @@ button svg {
 
 .picker-provider.unavailable:not(.focused) .picker-provider-name {
   color: var(--muted);
+}
+
+.picker-provider.unavailable:not(.focused) .provider-logo {
+  filter: grayscale(1);
+  opacity: 0.45;
 }
 
 .picker-provider-status {
@@ -3716,14 +3692,6 @@ button svg {
 .picker-badge--unavailable {
   background: var(--error-soft);
   color: var(--error-text);
-}
-
-.picker-note {
-  flex: none;
-  margin: 0 12px 6px;
-  color: var(--muted);
-  font-size: var(--text-small);
-  line-height: 1.4;
 }
 
 .picker-pane-body {

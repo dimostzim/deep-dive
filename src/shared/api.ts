@@ -494,8 +494,6 @@ export interface AgentProgramReport {
   unavailableReason: string | null;
   /** Setup action offered in the picker when the agent program is not installed or not signed in; null otherwise. */
   setupAction: AgentProgramSetupAction | null;
-  /** What a run of this agent program can do beyond the limits of a run, for the picker; null when nothing. */
-  limitNote: string | null;
   /** Its models with their effort levels, from low to high; empty when it is unavailable. */
   models: AgentModel[];
   /**

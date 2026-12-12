@@ -85,7 +85,6 @@ test("ProviderStatusCache returns immediately when warm, refreshes in the backgr
     name: "Test Program",
     command: commandPath,
     defaultChoice: { model: "model-v1", effort: "medium" },
-    limitNote: "Live limit note",
     async listModels(): Promise<AgentModel[]> {
       probeCount += 1;
       if (probeDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, probeDelayMs));
@@ -102,7 +101,6 @@ test("ProviderStatusCache returns immediately when warm, refreshes in the backgr
     const initial = await cache1.getReports();
     assert.equal(probeCount, 1);
     assert.equal(initial[0]!.models[0]!.name, "model-v1");
-    assert.equal(initial[0]!.limitNote, "Live limit note");
 
     // Verify persisted JSON exists and contains no secrets.
     const persistedRaw = await readFile(cacheFile, "utf8");
@@ -135,7 +133,6 @@ test("ProviderStatusCache returns immediately when warm, refreshes in the backgr
     const hydrated = await cache2.getReports();
     assert.ok(Date.now() - startedAt < 100, `disk-hydrated cache took ${Date.now() - startedAt} ms`);
     assert.equal(hydrated[0]!.models[0]!.name, "model-v2");
-    assert.equal(hydrated[0]!.limitNote, "Live limit note");
   } finally {
     cache2.close();
   }

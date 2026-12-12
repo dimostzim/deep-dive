@@ -110,8 +110,6 @@ export interface AgentProgram {
   name: string;
   /** Command configured for this agent program (bare name on PATH or absolute path), used for status cache fingerprinting. */
   readonly command?: string;
-  /** What a run of this agent program can do beyond the limits of a run, in a sentence or two for the picker; undefined when nothing. */
-  limitNote?: string;
   /** The model and effort level of a board that has not chosen any. */
   defaultChoice: ModelChoice;
   /** Present when the picker can install or sign in to this agent program. */

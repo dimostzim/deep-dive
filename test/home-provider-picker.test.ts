@@ -324,6 +324,14 @@ with sync_playwright() as p:
     assert "Not signed in" in codex_tab.inner_text(), codex_tab.inner_text()
     assert "Not installed" in agy_tab.inner_text(), agy_tab.inner_text()
     assert popover.locator(".picker-option[aria-pressed='true']").count() == 0
+    # No mark on the logos: a program that cannot be used is told apart by its text and its muted logo.
+    assert "focused" in claude_tab.get_attribute("class").split()
+    for tab in [claude_tab, codex_tab, agy_tab]:
+        assert tab.locator(".picker-provider-icon > *").count() == 1, tab.get_attribute("data-provider")
+    def logo_opacity(tab):
+        return float(tab.locator(".provider-logo").evaluate("(logo) => getComputedStyle(logo).opacity"))
+    assert logo_opacity(claude_tab) == 1
+    assert logo_opacity(codex_tab) < 1 and logo_opacity(agy_tab) < 1, (logo_opacity(codex_tab), logo_opacity(agy_tab))
 
     # Install and Cancel on Antigravity inside the popover.
     agy_tab.click()

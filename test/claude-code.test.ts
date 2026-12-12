@@ -264,10 +264,6 @@ test("sandbox_required_unavailable startup failure (e.g. missing socat on Linux)
   });
 });
 
-test("Claude Code exposes no picker limitNote", () => {
-  assert.equal("limitNote" in connection, false);
-});
-
 test("hot-spare single-run lifecycle pre-warms an idle Claude Code spare after turn 1, claims it for a fresh turn 2, and kills each process after its run", async () => {
   await startRun("finish", { runLogFile: path.join(boardFolder, "turn1.jsonl") }).done;
   const sparesAfterTurn1 = await waitForSpares(2);
