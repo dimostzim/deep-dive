@@ -14,9 +14,15 @@ const FAKE_PAUSE_MS = 800;
 
 /**
  * In the order the picker lists them; the first is the default of a new board. Each is found by its command on
- * the PATH, unless `commands` names its command by the agent program's name.
+ * the PATH, unless `commands` names its command by the agent program's name. Antigravity keeps its sign-in in the
+ * profile folder `antigravityProfile`, by default the folder `antigravity` of the data folder.
  */
-export function createAppAgentPrograms(isFake: boolean, commands: Record<string, string>, dataFolder: string): AgentProgram[] {
+export function createAppAgentPrograms(
+  isFake: boolean,
+  commands: Record<string, string>,
+  dataFolder: string,
+  antigravityProfile = path.join(dataFolder, "antigravity"),
+): AgentProgram[] {
   if (isFake) {
     const fake = new FakeAgentProgram(FIXED_CARDS, () => setTimeout(FAKE_PAUSE_MS));
     fake.specs = FIXED_SPECS;
@@ -26,6 +32,6 @@ export function createAppAgentPrograms(isFake: boolean, commands: Record<string,
   return [
     new ClaudeCodeConnection(commands[CLAUDE_CODE_NAME] ?? "claude"),
     new CodexConnection(commands[CODEX_NAME] ?? "codex"),
-    new AntigravityConnection(commands[ANTIGRAVITY_NAME] ?? "agy", { profileHome: path.join(dataFolder, "antigravity") }),
+    new AntigravityConnection(commands[ANTIGRAVITY_NAME] ?? "agy", { profileHome: antigravityProfile }),
   ];
 }

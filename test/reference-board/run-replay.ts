@@ -27,10 +27,12 @@ const { values } = parseArgs({
     // The agent program's default model and effort level when absent.
     model: { type: "string" },
     effort: { type: "string" },
+    // The Antigravity profile folder, with its sign-in; otherwise one in the throwaway data folder, not signed in.
+    "antigravity-profile": { type: "string" },
   },
 });
 if (values["runs-folder"] === undefined) {
-  console.error("usage: node test/reference-board/run-replay.ts --runs-folder <folder> [--app-folder <folder>] [--fake-agent-program | --agent-program <name> [--model <model>] [--effort <level>]]");
+  console.error("usage: node test/reference-board/run-replay.ts --runs-folder <folder> [--app-folder <folder>] [--fake-agent-program | --agent-program <name> [--model <model>] [--effort <level>]] [--antigravity-profile <folder>]");
   process.exit(2);
 }
 const appFolder = path.resolve(values["app-folder"]);
@@ -43,7 +45,14 @@ const serverLog = createWriteStream(path.join(runFolder, "server.log"));
 const serverLogReader = new ServerLogReader();
 const child = spawn(
   process.execPath,
-  ["scripts/start-server.ts", "--boards-folder", boardsFolder, "--throwaway-data-folder", ...(values["fake-agent-program"] ? ["--fake-agent-program"] : [])],
+  [
+    "scripts/start-server.ts",
+    "--boards-folder",
+    boardsFolder,
+    "--throwaway-data-folder",
+    ...(values["fake-agent-program"] ? ["--fake-agent-program"] : []),
+    ...(values["antigravity-profile"] === undefined ? [] : ["--antigravity-profile", path.resolve(values["antigravity-profile"])]),
+  ],
   { cwd: appFolder, stdio: ["ignore", "pipe", "pipe"] },
 );
 const exited = new Promise<number | null>((resolve) => child.on("exit", resolve));

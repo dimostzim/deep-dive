@@ -201,18 +201,6 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     systemPython: options.systemPython ?? SYSTEM_PYTHON,
     installAppPython: (signal) => python.installWorkerPython(signal),
   });
-  // Every board file goes through the filesystem worker. When the system Python is unusable, the server
-  // starts while the app installs its own, and board requests get the worker's message until it is ready.
-  let areBoardsReady = false;
-  const boardsReady = (async () => {
-    await whenFilesystemWorkerReady();
-    await store.removeUnfinishedSourceCopies();
-    areBoardsReady = true;
-  })();
-  boardsReady.catch(() => {});
-  if ((await checkFilesystemWorker()).status === "ready") await boardsReady;
-  const cardFontStyle = await loadCardFontStyle(options.rendererFolder);
-  await python.clearStaleActiveGuards();
   const runs = new RunController(
     store,
     options.agentPrograms,
@@ -222,6 +210,28 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     options.maxConcurrentSourceIngests,
     options.firstAnalysisWaitMs,
   );
+  // Every board file goes through the filesystem worker. When the system Python is unusable, the server
+  // starts while the app installs its own, and board requests get the worker's message until it is ready.
+  let areBoardsReady = false;
+  const boardsReady = (async () => {
+    await whenFilesystemWorkerReady();
+    await store.removeUnfinishedSourceCopies();
+    for (const { id: boardId } of await store.listBoards()) {
+      const boardFolder = await store.boardFolder(boardId);
+      // One board whose records cannot be read must not keep the others from opening.
+      await runs.endRemakesLeftUnhandled(boardId, boardFolder).catch((error: unknown) =>
+        console.error(`Ending the Remake requests that the app left unhandled on board "${boardId}" failed:`, error),
+      );
+      await runs.resumeStartUpWait(boardId, boardFolder).catch((error: unknown) =>
+        console.error(`Showing again the start-up questions of board "${boardId}" failed:`, error),
+      );
+    }
+    areBoardsReady = true;
+  })();
+  boardsReady.catch(() => {});
+  if ((await checkFilesystemWorker()).status === "ready") await boardsReady;
+  const cardFontStyle = await loadCardFontStyle(options.rendererFolder);
+  await python.clearStaleActiveGuards();
   const jobs = runs.jobs;
   const setup = new SetupController(options.agentPrograms, options.openSignInLink, options.setupAttachGraceMs);
   const statusCache = new ProviderStatusCache(options.agentPrograms, path.join(options.uvSetup.dataFolder, "provider-status-cache.json"));

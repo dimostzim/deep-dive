@@ -56,7 +56,7 @@ Thumbs up, thumbs down, pins and prompts shape the next runs. Pinned cards can b
 
 Boards are kept in `~/Deep Dive`. App settings are in `settings.json` in `~/Library/Application Support/deep-dive/` on macOS and `~/.config/deep-dive/` on Linux. An agent program installed in an unusual place can be named there by absolute path, for example `{"agentProgramCommands": {"Antigravity": "/Users/me/bin/agy"}}`.
 
-Deep Dive uses your existing Claude Code and Codex sign-ins. For Antigravity, select **Sign in** in Deep Dive even if you already use Antigravity in a terminal. Antigravity keeps its sign-in and conversation files in the `antigravity` folder beside Deep Dive’s `settings.json`. Boards share this sign-in across restarts. If a step needs your approval, Antigravity stops the run and keeps the work already done.
+Deep Dive uses your existing Claude Code and Codex sign-ins. For Antigravity, select **Sign in** in Deep Dive even if you already use Antigravity in a terminal. Antigravity keeps its sign-in and conversation files in the `antigravity` folder beside Deep Dive’s `settings.json`. Boards share this sign-in across restarts. If a step needs your approval, which a run cannot give, Antigravity refuses that step, tells the run that it may write only inside the board folder, and lets the run go on. After three refused steps, the run ends; the work already done is kept, and **Update board** starts the run again.
 
 ## Development
 
@@ -72,6 +72,8 @@ npm start
 `npm start -- --boards-folder=/path/to/folder` uses another boards folder. `npm start -- --fake-agent-program` runs a fake agent program that writes a fixed set of cards, for working on the app without an agent program.
 
 `npm run real-run-test -- --runs-folder=/path/to/folder` makes a board from a small invented paper and table and lets a real agent program fill it (`--agent-program=codex` or `--agent-program=antigravity` for the others). It uses the agent program's subscription, takes a few minutes and is not part of `npm test`.
+
+The development scripts `scripts/start-server.ts`, `npm run real-run-test`, `npm run real-spec-run-test` and `npm run reference-board-replay` take `--antigravity-profile=/path/to/folder` to use another Antigravity profile folder, with its own sign-in. Without it, `scripts/start-server.ts` uses the folder `antigravity` of its own data folder, `npm run reference-board-replay` uses one in a throwaway data folder, which is never signed in, and the two real-run tests use the app's folder `antigravity` beside `settings.json`.
 
 ## Packaging
 

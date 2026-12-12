@@ -14,6 +14,8 @@ export interface CommandOutput {
 /** What one output line of the agent program says. */
 export type OutputEvent =
   | { kind: "progress"; message: string }
+  /** A line for the agent program's input that starts another turn of the same run, such as one that says a step was refused. */
+  | { kind: "reply"; line: string }
   /**
    * "cut short": the agent program ended the run early without failing; "refused": the agent program started
    * without the expected write limit, and is stopped at once.

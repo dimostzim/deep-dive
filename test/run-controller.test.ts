@@ -729,7 +729,7 @@ test("run instructions define the direction card, allow insight cards a few sent
   );
   assert.match(remakeInstruction, /write the remade card file and its full card record as work\/targeted-runs\/tr-remake01\/remade-card\/growth-direction\.html and work\/targeted-runs\/tr-remake01\/remade-card\/growth-direction\.json/);
   assert.doesNotMatch(remakeInstruction, /remove cards\/growth-direction\.html and/);
-  assert.match(boardInstruction, /Never remove the files of the card "cardId": only the app takes a card off the board\./);
+  assert.match(boardInstruction, /Only the app's own run for that request remakes the card, so do not remake, rewrite or split the card for the line, and leave the files of the card "cardId" as they are\./);
 
   const exportInstruction = createExportReportInstruction({ reportTitle: "Report", boardName: "Board", notes: "", interestProfile: "", pinnedCards: [] });
   assert.match(exportInstruction, shortTextRule);

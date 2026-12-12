@@ -175,6 +175,11 @@ const SOURCES_BEING_COPIED_PREFIX = ".sources-being-copied-";
  * board took it, as {"startUpAnswersLines": 4}; the start-up answers on those lines are the ones the run was given.
  */
 const FIRST_ANALYSIS_RUN_FILE = "first-analysis-run.json";
+/**
+ * In a board's app-private state: the start-up questions of a new board while its window waits for answers, with
+ * what its first analysis run starts with, so that the wait goes on after the app starts again; null once it is over.
+ */
+const START_UP_WAIT_FILE = "start-up-wait.json";
 /** The agent program, model and effort level that the user chose in the picker; missing until the user chooses. */
 export const AGENT_PROGRAM_CHOICE_FILE = "agent-program-choice.json";
 /** One file per run, holding what the agent program printed during the run. */
@@ -312,6 +317,16 @@ interface BoardFile {
 /** What the app records with the first analysis run of a new board (see FIRST_ANALYSIS_RUN_FILE). */
 export interface FirstAnalysisRun {
   startUpAnswersLines: number;
+}
+
+/** What the app records while the window of a new board waits for answers to its start-up questions (see START_UP_WAIT_FILE). */
+export interface StartUpWait {
+  questions: StartUpQuestion[];
+  /** The agent program, model and effort level of the start-up questions run, which the question cards name. */
+  choice: AgentProgramChoice;
+  /** What the source ingests could not read, which the first analysis run reports. */
+  errorSentences: string[];
+  preserveCardsBeforeRun: boolean;
 }
 
 /** What the board held when a run took it, kept for the next run once the run has finished. */
@@ -2610,6 +2625,34 @@ export class BoardStore {
       return undefined;
     }
     return { startUpAnswersLines: record.startUpAnswersLines as number };
+  }
+
+  /** Records the start-up questions that the window of a new board waits on, or, with null, that the wait is over. */
+  async writeStartUpWait(boardFolder: string, wait: StartUpWait | null): Promise<void> {
+    const text = JSON.stringify(wait, null, 2) + "\n";
+    if (this.appDataFolder === undefined) await writeConfinedFile(boardFolder, [], START_UP_WAIT_FILE, text);
+    else await writeAppStatePrivateOnly(boardFolder, START_UP_WAIT_FILE, text, this.appDataFolder);
+  }
+
+  /** What `writeStartUpWait` recorded last; undefined when the window of the board waits on no start-up questions. */
+  async readStartUpWait(boardFolder: string): Promise<StartUpWait | undefined> {
+    const text = await readAppStateText(boardFolder, START_UP_WAIT_FILE, MAX_METADATA_BYTES, this.appDataFolder);
+    if (text === undefined) return undefined;
+    const wait = parseJson(text);
+    if (wait === null) return undefined;
+    if (
+      !isJsonObject(wait) ||
+      !Array.isArray(wait.questions) ||
+      !wait.questions.every(isJsonObject) ||
+      !isAgentProgramChoice(wait.choice) ||
+      !Array.isArray(wait.errorSentences) ||
+      !wait.errorSentences.every((sentence) => typeof sentence === "string") ||
+      typeof wait.preserveCardsBeforeRun !== "boolean"
+    ) {
+      console.warn(`The ${START_UP_WAIT_FILE} of "${boardFolder}" is not a record of start-up questions; it counts as missing.`);
+      return undefined;
+    }
+    return wait as unknown as StartUpWait;
   }
 
   /**

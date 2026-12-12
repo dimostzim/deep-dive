@@ -93,6 +93,11 @@ const WRITABLE_BY_DEFAULT_IN_APP_DATA = ["brain", "browser_recordings", "html_ar
 /** Error substring reported by `agy --sandbox` when its Linux sandbox could not start (e.g. AppArmor userns restriction) and fell back to unsandboxed. */
 const UNSANDBOXED_COMMAND_DENIED = /permission check failed for unsandboxed\b/i;
 
+/** How many times a run is told that a refused step was refused and goes on; at the next refused step it is cut short. */
+export const MAX_REFUSED_STEP_REPLIES = 3;
+/** What Antigravity's error for a tool step says when the step needed approval, which print mode denies. */
+const DENIED_STEP = /user denied permission/i;
+
 interface StepUpdate {
   conversation_id?: string;
   step_index: number;
@@ -355,7 +360,7 @@ export class AntigravityConnection implements AgentProgram {
         // The effort level is part of the model's name, as `agy models` lists it.
         "--model", modelArg,
         // Shell commands run in the terminal sandbox, which also lets them run without asking. Anything that
-        // would ask, such as a file write outside the folder, is denied, and print mode then ends the run.
+        // would ask, such as a file write outside the folder, is denied, and print mode then ends the turn.
         "--sandbox",
         // A slash or a skill's name in the instruction stays text.
         "--disable-slash-commands",
@@ -391,7 +396,7 @@ export class AntigravityConnection implements AgentProgram {
       buildTurnOptions: (onFinishedCleanly, onDone) => ({
         logFile: request.runLogFile,
         sendTurnInput: (proc, onError) => {
-          proc.writeLine(JSON.stringify({ event: "user", message: { role: "user", content: request.instruction } }), onError);
+          proc.writeLine(formatUserMessage(request.instruction), onError);
         },
         redactOutput: createOutputFilter(),
         parseStderrLine,
@@ -414,6 +419,11 @@ export class AntigravityConnection implements AgentProgram {
   close(): Promise<void> {
     return this.pool.closeAll();
   }
+}
+
+/** The message with which a run is told, in a turn of its own, that a step was refused and that it may write only inside the board folder `boardFolder`. */
+export function refusedStepReply(boardFolder: string): string {
+  return `That step was refused: it needed approval, which a run cannot give. A run may write only inside the board folder, ${boardFolder}, which is your working folder, so name every file you write by a path inside it. Go on with your task from where you stopped.`;
 }
 
 // agy usage reads HOME even when GEMINI_HOME is set. CLI 1.5 uses the shared OS
@@ -551,12 +561,26 @@ function parseStderrLine(line: string): OutputEvent[] {
   return VERIFICATION_TEXT.test(line) ? [{ kind: "end", outcome: "failed", reason: VERIFICATION_REASON }] : [];
 }
 
-/** Turns Antigravity's stream-json lines into progress for the status line and the end of the run. */
+/** One line of Antigravity's stream-json input: a user message, which starts a turn. */
+function formatUserMessage(text: string): string {
+  return JSON.stringify({ event: "user", message: { role: "user", content: text } });
+}
+
+/**
+ * Turns Antigravity's stream-json lines into progress for the status line and the end of the run. Print mode ends a
+ * turn at the first step that would need approval and denies it; the run is then told so in a turn of its own and goes
+ * on in the same conversation, up to MAX_REFUSED_STEP_REPLIES times, and is cut short at the next refused step.
+ */
 function createLineParser(boardFolder: string): LineParser {
   let isModeConfirmed = false;
   const reportedToolSteps = new Set<string>();
   // What the last tool step that ended in an error did, with its tool name: it names the step at which a run is cut short when it matches a denied action.
   let lastFailedStep: { toolName: string; description: string } | undefined;
+  // The step of this turn that Antigravity denied, as it needed approval.
+  let deniedStep: { toolName: string; description: string } | undefined;
+  // A result lists every action denied in the conversation so far: those of the earlier turns are not new.
+  let earlierDeniedActionCount = 0;
+  let replyCount = 0;
   return (line) => {
     const message = JSON.parse(line);
     switch (message.event) {
@@ -590,38 +614,47 @@ function createLineParser(boardFolder: string): LineParser {
             .replace(/^\w+/, (verb) => verb.toLowerCase())
             .replace(/^running: /, "running ");
           lastFailedStep = { toolName: step.tool_name!, description };
+          if (DENIED_STEP.test(errorMessage)) deniedStep = lastFailedStep;
         }
         return describeStep(message.step_update, boardFolder, reportedToolSteps);
-      case "result":
+      case "result": {
         // An error at the start, such as the account check, keeps its own reason; work that ends without a known permission mode does not count.
         if (!isModeConfirmed && message.result.status === "SUCCESS") {
           return [{ kind: "end", outcome: "failed", reason: `${ANTIGRAVITY_NAME} did not report its permission mode, so the run does not count as finished.` }];
         }
-        return [describeResult(message.result, lastFailedStep)];
+        const result: Result = message.result;
+        if (result.status !== "SUCCESS") return [describeFailure(result)];
+        const newDeniedActions = (result.denied_actions ?? []).slice(earlierDeniedActionCount);
+        earlierDeniedActionCount += newDeniedActions.length;
+        const turnDeniedStep = deniedStep;
+        deniedStep = undefined;
+        if (turnDeniedStep === undefined && newDeniedActions.length === 0) return [{ kind: "end", outcome: "finished", reason: "" }];
+        const isMatched =
+          lastFailedStep !== undefined &&
+          newDeniedActions.some((denied) => denied.action === lastFailedStep!.toolName || (lastFailedStep!.toolName === "run_command" && denied.action === "command"));
+        const stepDescription = turnDeniedStep?.description ?? (isMatched ? lastFailedStep!.description : newDeniedActions.map((denied) => denied.display_name ?? denied.action).join("; "));
+        if (replyCount < MAX_REFUSED_STEP_REPLIES) {
+          replyCount++;
+          return [
+            { kind: "progress", message: `Refused: ${stepDescription}; the run goes on` },
+            { kind: "reply", line: formatUserMessage(refusedStepReply(boardFolder)) },
+          ];
+        }
+        const reason = `${ANTIGRAVITY_NAME} ended the run at a step that needed your approval, which a run cannot give (${stepDescription}), after it was told ${MAX_REFUSED_STEP_REPLIES} times that a run writes only inside the board folder. What the run wrote before is kept, and "Update board" starts the run again.`;
+        return [{ kind: "end", outcome: "cut short", reason }];
+      }
       default:
         return [];
     }
   };
 }
 
-/** `lastFailedStep`: what the last tool step that ended in an error did, which names a step that needed approval when it matches a denied action. */
-function describeResult(result: Result, lastFailedStep: { toolName: string; description: string } | undefined): OutputEvent {
-  if (result.status !== "SUCCESS") {
-    const fullError = typeof result.error === "string" ? result.error : JSON.stringify(result.error ?? "");
-    if (VERIFICATION_TEXT.test(fullError)) return { kind: "end", outcome: "failed", reason: VERIFICATION_REASON };
-    const error = oneLine(removeLinkQueries(typeof result.error === "string" ? result.error : JSON.stringify(result.error ?? ""))) || result.status;
-    return { kind: "end", outcome: "failed", reason: `${ANTIGRAVITY_NAME} reported an error: ${error}` };
-  }
-  // Print mode cannot ask, so it ends the whole run at the first action that would ask, and still reports SUCCESS.
-  if (result.denied_actions !== undefined && result.denied_actions.length > 0) {
-    const isMatched =
-      lastFailedStep !== undefined &&
-      result.denied_actions.some((denied) => denied.action === lastFailedStep.toolName || (lastFailedStep.toolName === "run_command" && denied.action === "command"));
-    const step = isMatched ? lastFailedStep.description : result.denied_actions.map((denied) => denied.display_name ?? denied.action).join("; ");
-    const reason = `${ANTIGRAVITY_NAME} ended the run at a step that needed your approval, which a run cannot give (${step}). What it wrote before is kept.`;
-    return { kind: "end", outcome: "cut short", reason };
-  }
-  return { kind: "end", outcome: "finished", reason: "" };
+/** The end of a run whose result is not SUCCESS. */
+function describeFailure(result: Result): OutputEvent {
+  const fullError = typeof result.error === "string" ? result.error : JSON.stringify(result.error ?? "");
+  if (VERIFICATION_TEXT.test(fullError)) return { kind: "end", outcome: "failed", reason: VERIFICATION_REASON };
+  const error = oneLine(removeLinkQueries(typeof result.error === "string" ? result.error : JSON.stringify(result.error ?? ""))) || result.status;
+  return { kind: "end", outcome: "failed", reason: `${ANTIGRAVITY_NAME} reported an error: ${error}` };
 }
 
 /** `step`: as the output filter left it, with the whole text of an agent response in the line that ends it. */

@@ -384,12 +384,13 @@ export class HotSpareSession {
     return this.trackClose(this.process.close({ gracefulStdinCloseMs: gracefulMs }));
   }
 
-  private handlePromptDeliveryError(run: ActiveRunState, error: Error): void {
+  /** `input`: what the agent program was sent, such as "the run instruction". */
+  private handlePromptDeliveryError(run: ActiveRunState, error: Error, input = "the run instruction"): void {
     if (run.isSettling || run.isStopRequested || this.isClosed || run.end !== undefined) return;
     run.end = {
       kind: "end",
       outcome: "failed",
-      reason: `${this.process.name} could not receive the run instruction: ${oneLine(error.message)}`,
+      reason: `${this.process.name} could not receive ${input}: ${oneLine(error.message)}`,
     };
     this.isClosed = true;
     this.process.setStdinErrorHandler(undefined);
@@ -440,6 +441,13 @@ export class HotSpareSession {
     }
     // A refusal stays the end even when the agent program reports its own end while being killed.
     if (run.end?.outcome === "refused") return;
+    if (event.kind === "reply") {
+      if (run.end !== undefined || run.isStopRequested) return;
+      const onDeliveryError = (error: Error) => this.handlePromptDeliveryError(run, error, "the next turn of the run");
+      this.process.setStdinErrorHandler(onDeliveryError);
+      this.process.writeLine(event.line, onDeliveryError);
+      return;
+    }
     run.end = event;
     this.process.setStdinErrorHandler(undefined);
     if (event.outcome === "refused") {

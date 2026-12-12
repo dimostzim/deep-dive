@@ -45,6 +45,7 @@ import {
   recordRejectedRewrite,
   recordStatedLineProposals,
   readLastFinishedRun,
+  readRemakeRequests,
   readMemoryFile,
   readAgentProgramChoice,
   readConfinedFileResult,
@@ -887,8 +888,14 @@ export class RunController {
         const unreadSources = await readUnreadSources(boardFolder);
         const ownUnreadSentences = unreadSources.map(({ source, reason }) => makeSentence(`"${source}" could not be read`, reason));
         unreadSentences = [...new Set([...unreadSentences, ...ownUnreadSentences])];
+        // A run that is not stopped and does not fail takes the lines of the log; a Remake request among them that no Remake run handled would be lost.
+        const unhandledRemakeSentences =
+          failure === undefined && !boardRun.isStopRequested
+            ? await this.endUnhandledRemakeRequests(boardId, boardFolder, boardRun.lastFinishedRun, boardRun.boardAtStart!.interactionLogLines)
+            : [];
         const sentences = [
           ...boardRun.concurrentTargetedFailures,
+          ...unhandledRemakeSentences,
           failure,
           boardRun.environmentSentence,
           ...unreadSentences,
@@ -1094,6 +1101,79 @@ export class RunController {
       { stopGeneration: this.readStopGeneration(boardId), emitOnStart: true },
     );
     void launched.prepared.catch(() => {});
+  }
+
+  /**
+   * After the app started, before any run on the board: ends the Remake requests that an earlier app left unhandled,
+   * because it closed or ended during their runs (see `endUnhandledRemakeRequests`), in the end-of-run message.
+   */
+  async endRemakesLeftUnhandled(boardId: string, boardFolder: string): Promise<void> {
+    const sentences = await this.endUnhandledRemakeRequests(boardId, boardFolder, await readLastFinishedRun(boardFolder, this.store.appDataFolder), undefined);
+    for (const sentence of sentences) await this.store.appendEndOfRunMessage(boardFolder, sentence);
+  }
+
+  /**
+   * Records as ended without a card each Remake request that a board run takes as new (after the lines that the last
+   * finished run `lastFinishedRun` took, or among its unsettled targeted lines), up to line `upToLine` of the log of
+   * interactions, and that no Remake run handled or handles now and the app did not refuse: its run did not start, or
+   * its end could not be recorded. Only a Remake run carries out a Remake request. Returns, for each whose card is still
+   * shown, the sentence that says that Remake on the card starts it again.
+   */
+  private async endUnhandledRemakeRequests(
+    boardId: string,
+    boardFolder: string,
+    lastFinishedRun: BoardAtRunStart | undefined,
+    upToLine: number | undefined,
+  ): Promise<string[]> {
+    const earlierLines = lastFinishedRun?.interactionLogLines ?? 0;
+    const unsettledEarlierLines = new Set(lastFinishedRun?.unsettledTargetedLines ?? []);
+    const outcomes = await readTargetedOutcomes(boardFolder, this.store.appDataFolder);
+    const settledLines = new Set([
+      ...outcomes.handledLines,
+      ...outcomes.refusedLines,
+      ...Object.values(outcomes.remakes).map((outcome) => outcome.lineNumber),
+      ...[...(this.targetedRuns.get(boardId)?.values() ?? [])].map((entry) => entry.spec.logLineNumber),
+    ]);
+    const unhandled = (await readRemakeRequests(boardFolder, 0, upToLine, this.store.appDataFolder)).filter(
+      ({ lineNumber }) => (lineNumber > earlierLines || unsettledEarlierLines.has(lineNumber)) && !settledLines.has(lineNumber),
+    );
+    const sentences: string[] = [];
+    for (const { cardId, lineNumber } of unhandled) {
+      await this.store.recordTargetedRemakeOutcome(boardFolder, cardId, { lineNumber, outputCardIds: [] });
+      let title: string | undefined;
+      try {
+        title = await this.store.readRemakeCardTitle(boardId, cardId);
+      } catch (error) {
+        // A card that is no longer shown is not remade.
+        if (error instanceof BoardNotFound) continue;
+        throw error;
+      }
+      sentences.push(makeSentence(`Remaking "${title ?? cardId}" did not finish`, "Remake on the card starts it again"));
+    }
+    return sentences;
+  }
+
+  /**
+   * After the app started, before any run on the board: shows again the start-up questions that the window of a new
+   * board waited on when an earlier app closed or ended, with the answers and declines in the log of interactions, and
+   * waits for answers again from now, unless the first analysis run took the board. No start-up questions run starts.
+   */
+  async resumeStartUpWait(boardId: string, boardFolder: string): Promise<void> {
+    const wait = await this.store.readStartUpWait(boardFolder);
+    if (wait === undefined) return;
+    if ((await readLastFinishedRun(boardFolder, this.store.appDataFolder)) !== undefined || (await this.store.readFirstAnalysisRun(boardFolder)) !== undefined) return;
+    this.startUpQuestions.set(boardId, {
+      boardFolder,
+      questions: wait.questions,
+      choice: wait.choice,
+      firstAnalysis: { boardFolder, succeededCount: 0, readCount: 0, errorSentences: wait.errorSentences, preserveCardsBeforeRun: wait.preserveCardsBeforeRun },
+      answersDueAt: Date.now() + this.firstAnalysisWaitMs,
+      wait: undefined,
+      isFirstAnalysisStarted: false,
+      isStartUpOver: false,
+      isBeingMadeIntoCards: false,
+    });
+    await this.startFirstAnalysisWhenDue(boardId);
   }
 
   /** The start-up questions of the board while they are shown, most important first; empty when none are. */
@@ -1743,6 +1823,21 @@ export class RunController {
       this.startFirstAnalysis(boardId);
       return;
     }
+    if (state.wait === undefined) {
+      const { questions, choice, firstAnalysis } = state;
+      await this.store.writeStartUpWait(state.boardFolder, {
+        questions,
+        choice: choice!,
+        errorSentences: firstAnalysis.errorSentences,
+        preserveCardsBeforeRun: firstAnalysis.preserveCardsBeforeRun,
+      });
+      // The questions may have been made into question cards while the record was written.
+      if (this.startUpQuestions.get(boardId) !== state || state.isStartUpOver) {
+        await this.store.writeStartUpWait(state.boardFolder, null);
+        return;
+      }
+      if (state.firstAnalysis === undefined) return;
+    }
     clearTimeout(state.wait?.timer);
     const timer = setTimeout(() => this.startFirstAnalysis(boardId), waitLeftMs);
     timer.unref();
@@ -1804,6 +1899,7 @@ export class RunController {
     try {
       if (this.isClosing || this.deletingBoards.has(boardId) || state.questions!.length === 0) return;
       const shownCardIds = await this.store.writeStartUpQuestionCards(state.boardFolder, state.questions!, state.choice!);
+      await this.store.writeStartUpWait(state.boardFolder, null);
       if (shownCardIds.length > 0) {
         await this.updateCardOrderBesideBoardRun(boardId, state.boardFolder, { outputCardIds: shownCardIds, targetRemoved: false });
       }

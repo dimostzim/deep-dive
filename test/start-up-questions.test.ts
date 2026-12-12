@@ -623,20 +623,60 @@ describe("start-up questions", () => {
     assert.ok(boardRunInstructions[1]!.includes(FIRST_ANALYSIS_TASK));
   });
 
-  test("an app restarted during the wait shows the board with its source ingest cards, no wait and no start-up questions, and Update board starts a board run with the first-analysis task", async () => {
+  test("an app restarted during the wait shows the same start-up questions with the answers given, asks no new ones, and starts the first analysis run once when the last is settled; a later restart shows none", async () => {
     gate.release();
     const created = await createBoard("Restart during wait", ["growth.csv"]);
     await waitForWait(created.id);
-    await restartServer(SHORT_WAIT_MS);
+    const scaleAnswer = SCALE_QUESTION.options[0]!.answer;
+    await answer(created.id, "start-up-question-1", scaleAnswer);
+    let startUpQuestionsRuns = 0;
+    const startRun = agentProgram.startRun.bind(agentProgram);
+    agentProgram.startRun = (runRequest, reportProgress) => {
+      if (runRequest.instruction.startsWith("You are asking the user a few questions")) startUpQuestionsRuns++;
+      return startRun(runRequest, reportProgress);
+    };
+    await restartServer(LONG_WAIT_MS);
+
     const restarted = await request<BoardReport>(`api/boards/${encodeURIComponent(created.id)}`);
-    assert.deepEqual([restarted.run, restarted.targetedRuns, restarted.firstAnalysisStartsAt, restarted.startUpQuestions], [null, [], undefined, undefined]);
-    assert.equal(restarted.cards.length, 1);
+    assert.deepEqual(restarted.startUpQuestions, [
+      { ...reportQuestion(SCALE_QUESTION, "start-up-question-1"), answer: scaleAnswer, answerUse: "saved" },
+      reportQuestion(COMPARISON_QUESTION, "start-up-question-2"),
+    ]);
+    assert.notEqual(restarted.firstAnalysisStartsAt, undefined);
+    assert.deepEqual(restarted.activeProcesses, [
+      { id: "first-analysis", kind: "run", source: "board-run", title: "First analysis", status: "Waiting for answers", isWaiting: true },
+    ]);
     await settle();
-    assert.equal(boardRunInstructions.length, 0);
-    await request<BoardReport>(`api/boards/${encodeURIComponent(created.id)}/run`, {}, 201);
-    await waitForBoard(created.id, (board) => board.run === null && board.cards.some((card) => card.id === "doubling-times"));
+    assert.deepEqual([startUpQuestionsRuns, boardRunInstructions.length], [0, 0]);
+
+    await request<BoardReport>(`api/boards/${encodeURIComponent(created.id)}/start-up-questions/start-up-question-2/decline`, {});
+    const done = await waitForBoard(created.id, (board) => board.run === null && board.startUpQuestions === undefined && board.cards.some((card) => card.id === "doubling-times"));
+    await settle();
     assert.equal(boardRunInstructions.length, 1);
     assert.ok(boardRunInstructions[0]!.includes(FIRST_ANALYSIS_TASK));
+    assert.ok(boardRunInstructions[0]!.includes(describeQuestion(SCALE_QUESTION, "start-up-question-1", scaleAnswer)));
+    assert.deepEqual(openQuestionCardIds(done), []);
+
+    await restartServer(LONG_WAIT_MS);
+    const again = await request<BoardReport>(`api/boards/${encodeURIComponent(created.id)}`);
+    assert.deepEqual([again.startUpQuestions, again.firstAnalysisStartsAt], [undefined, undefined]);
+    await settle();
+    assert.deepEqual([startUpQuestionsRuns, boardRunInstructions.length], [0, 1]);
+  });
+
+  test("an app restarted during the wait starts the first analysis run once on Update board", async () => {
+    gate.release();
+    const created = await createBoard("Update board after restart", ["growth.csv"]);
+    await waitForWait(created.id);
+    await restartServer(LONG_WAIT_MS);
+    await waitForWait(created.id);
+    const updated = await request<BoardReport>(`api/boards/${encodeURIComponent(created.id)}/run`, {}, 201);
+    assert.equal(updated.firstAnalysisStartsAt, undefined);
+    await waitForStartUpEnd(created.id);
+    await startFirstAnalysis(created.id);
+    await settle();
+    assert.equal(boardRunInstructions.length, 1);
+    assert.ok(boardRunInstructions[0]!.includes(describeQuestion(SCALE_QUESTION, "start-up-question-1", undefined)));
   });
 
   test("a start-up questions run that fails does not hold the first analysis run back", async () => {

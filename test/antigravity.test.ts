@@ -10,7 +10,7 @@ import path from "node:path";
 import { afterEach, beforeEach, mock, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { AgentProgramUnavailable, RunCutShort, type AgentRun, type RunRequest } from "../src/agent-programs/agent-program.ts";
-import { AntigravityConnection, createAntigravitySettings } from "../src/agent-programs/antigravity.ts";
+import { AntigravityConnection, createAntigravitySettings, MAX_REFUSED_STEP_REPLIES, refusedStepReply } from "../src/agent-programs/antigravity.ts";
 import { defaultUserDataParent } from "../src/server/platform.ts";
 import {
   assertEnvironmentNames,
@@ -308,19 +308,37 @@ test("a run with a model that has no effort level is started with the model's na
   assert.equal(args[args.indexOf("--model") + 1], "orchestrator-stand-in");
 });
 
-test("a run that Antigravity ends at a step that needed approval is cut short, with the reason, and what it wrote is kept", async () => {
+test("a step that Antigravity refuses ends only that turn: the run is told to write inside the board folder and goes on in the same conversation", async () => {
+  await startRun("denied-then-finish").done;
+  const turns = await readTurns();
+  assert.deepEqual(turns.map((turn) => turn.turnCount), [1, 2]);
+  assert.equal(turns[1]!.pid, turns[0]!.pid);
+  assert.equal(turns[1]!.instruction, refusedStepReply(boardFolder));
+  assert.equal(await readFile(path.join(boardFolder, "written-before.txt"), "utf8"), "kept");
+  assert.equal(await readFile(path.join(boardFolder, "written-after.txt"), "utf8"), "kept");
+  assert.ok(progress.includes("Refused: writing /etc/deep-dive-outside.txt; the run goes on"), progress.join("\n"));
+});
+
+test("a run whose steps Antigravity keeps refusing is cut short after the replies, with the reason, and what it wrote is kept", async () => {
   await assert.rejects(startRun("cut-short").done, (error: unknown) => {
     assert.ok(error instanceof RunCutShort);
-    assert.equal(error.message, "Antigravity ended the run at a step that needed your approval, which a run cannot give (writing /etc/deep-dive-outside.txt). What it wrote before is kept.");
+    assert.equal(
+      error.message,
+      `Antigravity ended the run at a step that needed your approval, which a run cannot give (writing /etc/deep-dive-outside.txt), after it was told ${MAX_REFUSED_STEP_REPLIES} times that a run writes only inside the board folder. What the run wrote before is kept, and "Update board" starts the run again.`,
+    );
     return true;
   });
+  assert.equal((await readTurns()).length, MAX_REFUSED_STEP_REPLIES + 1);
   assert.equal(await readFile(path.join(boardFolder, "written-before.txt"), "utf8"), "kept");
 });
 
 test("a run cut short after an unrelated tool error names the denied action rather than the earlier tool", async () => {
   await assert.rejects(startRun("cut-short-unrelated-error").done, (error: unknown) => {
     assert.ok(error instanceof RunCutShort);
-    assert.equal(error.message, "Antigravity ended the run at a step that needed your approval, which a run cannot give (Edit). What it wrote before is kept.");
+    assert.equal(
+      error.message,
+      `Antigravity ended the run at a step that needed your approval, which a run cannot give (Edit), after it was told ${MAX_REFUSED_STEP_REPLIES} times that a run writes only inside the board folder. What the run wrote before is kept, and "Update board" starts the run again.`,
+    );
     return true;
   });
 });

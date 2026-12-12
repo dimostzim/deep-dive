@@ -57,6 +57,14 @@ if (args[0] === "models") {
 } else if (args.includes("--input-format")) {
   appendFileSync("stand-in-spares.jsonl", JSON.stringify({ pid: process.pid, args }) + "\n");
   let turnCount = 0;
+  let runScenario: string[] | undefined;
+  // As Antigravity reports them: every action denied in the conversation so far, in each result.
+  const deniedActions: { action: string; display_name: string }[] = [];
+  const denyWrite = (stepIndex: number, filePath: string) => {
+    tool(stepIndex, "ACTIVE", "write_file", { Path: filePath });
+    tool(stepIndex, "ERROR", "write_file", { Path: filePath }, { error: { type: "TOOL_ERROR", message: `permission check failed for write_file "${filePath}": user denied permission for write_file(${filePath})` } });
+    deniedActions.push({ action: "write_file", display_name: "Edit" });
+  };
   let hasSentInit = false;
   let ignoreClose = false;
   let keepAlive: NodeJS.Timeout | undefined;
@@ -96,7 +104,9 @@ if (args[0] === "models") {
     writeFileSync("stand-in-call.json", JSON.stringify({ args, pid: process.pid, turnCount, instruction, home: process.env.HOME, geminiHome: process.env.GEMINI_HOME, environmentNames: Object.keys(process.env) }));
     appendFileSync("stand-in-turns.jsonl", JSON.stringify({ pid: process.pid, turnCount, instruction }) + "\n");
     const SCENARIO_FILE = "stand-in-scenario.txt";
-    const [scenario, marker] = (existsSync(SCENARIO_FILE) ? readFileSync(SCENARIO_FILE, "utf8").trim() : instruction).split(" ");
+    // A later turn of the same run, such as the app's reply to a refused step, goes on with the scenario of the first.
+    runScenario ??= (existsSync(SCENARIO_FILE) ? readFileSync(SCENARIO_FILE, "utf8").trim() : instruction).split(" ");
+    const [scenario, marker] = runScenario!;
     const baseStep = (turnCount - 1) * 10;
     switch (scenario) {
       case "finish":
@@ -141,12 +151,24 @@ if (args[0] === "models") {
         result("SUCCESS", { response: "Done." });
         break;
       case "cut-short":
-        // As print mode ends a run at an action it would have to ask about: the write is denied, and the result still says SUCCESS.
+        // As print mode ends a turn at an action it would have to ask about: the write is denied, and the result still says SUCCESS. This model tries the same write in every turn.
         initOnce();
-        writeFileSync("written-before.txt", "kept");
-        tool(baseStep + 1, "ACTIVE", "write_file", { Path: "/etc/deep-dive-outside.txt" });
-        tool(baseStep + 1, "ERROR", "write_file", { Path: "/etc/deep-dive-outside.txt" }, { error: { type: "TOOL_ERROR", message: "permission check failed for write_file: user denied permission" } });
-        result("SUCCESS", { denied_actions: [{ action: "write_file", display_name: "Edit" }] });
+        if (turnCount === 1) writeFileSync("written-before.txt", "kept");
+        denyWrite(baseStep + 1, "/etc/deep-dive-outside.txt");
+        result("SUCCESS", { num_turns: turnCount, denied_actions: deniedActions });
+        break;
+      case "denied-then-finish":
+        // As agy 1.5.27 did when asked to write outside its working folder and then given a second message: the turn ends at the denied write, and the next one goes on in the same conversation.
+        initOnce();
+        if (turnCount === 1) {
+          writeFileSync("written-before.txt", "kept");
+          denyWrite(baseStep + 1, "/etc/deep-dive-outside.txt");
+        } else {
+          tool(baseStep + 1, "ACTIVE", "write_file", { Path: path.resolve("written-after.txt") });
+          writeFileSync("written-after.txt", "kept");
+          tool(baseStep + 1, "DONE", "write_file", { Path: path.resolve("written-after.txt") });
+        }
+        result("SUCCESS", { num_turns: turnCount, denied_actions: deniedActions });
         break;
       case "sandbox-unavailable":
         // Observed on Ubuntu 24.04 when AppArmor restricts unprivileged user namespaces for agy.
@@ -160,7 +182,8 @@ if (args[0] === "models") {
         initOnce();
         tool(baseStep + 1, "ACTIVE", "run_command", { CommandLine: "false" });
         tool(baseStep + 1, "ERROR", "run_command", { CommandLine: "false" }, { error: { type: "TOOL_ERROR", message: "command exited with code 1" } });
-        result("SUCCESS", { denied_actions: [{ action: "write_file", display_name: "Edit" }] });
+        deniedActions.push({ action: "write_file", display_name: "Edit" });
+        result("SUCCESS", { num_turns: turnCount, denied_actions: deniedActions });
         break;
       case "error":
         initOnce();

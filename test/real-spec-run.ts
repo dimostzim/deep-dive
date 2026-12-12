@@ -29,13 +29,15 @@ const SPEC_ID = "j-realrn-background-timing";
 const AGENT_PROGRAMS: Record<string, { defaultChoice: ModelChoice; connect: (choice: ModelChoice) => AgentProgram }> = {
   "claude-code": { defaultChoice: CLAUDE_CODE_DEFAULT_CHOICE, connect: (defaultChoice) => new ClaudeCodeConnection("claude", { defaultChoice }) },
   codex: { defaultChoice: CODEX_DEFAULT_CHOICE, connect: (defaultChoice) => new CodexConnection("codex", { defaultChoice }) },
-  antigravity: { defaultChoice: ANTIGRAVITY_DEFAULT_CHOICE, connect: (defaultChoice) => new AntigravityConnection("agy", { defaultChoice }) },
+  antigravity: { defaultChoice: ANTIGRAVITY_DEFAULT_CHOICE, connect: (defaultChoice) => new AntigravityConnection("agy", { defaultChoice, ...antigravityProfileHome() }) },
 };
 
 const { values } = parseArgs({
   options: {
     "runs-folder": { type: "string" },
     "agent-program": { type: "string", default: "claude-code" },
+    // The Antigravity profile folder, with its sign-in; the one of the app's data folder when absent.
+    "antigravity-profile": { type: "string" },
     model: { type: "string" },
     effort: { type: "string" },
     // How long the spec's script runs; longer than the agent program's limit on one shell command.
@@ -43,12 +45,17 @@ const { values } = parseArgs({
     stop: { type: "boolean", default: false },
   },
 });
+/** The Antigravity profile folder that --antigravity-profile names, or nothing for the default one. */
+function antigravityProfileHome(): { profileHome?: string } {
+  const profile = values["antigravity-profile"];
+  return profile === undefined ? {} : { profileHome: path.resolve(profile) };
+}
 const agentProgramName = values["agent-program"];
 const agentProgramChoice = AGENT_PROGRAMS[agentProgramName];
 const scriptMinutes = Number(values["script-minutes"]);
 if (values["runs-folder"] === undefined || agentProgramChoice === undefined || !(scriptMinutes > 0)) {
   console.error(
-    `usage: node test/real-spec-run.ts --runs-folder <folder> [--agent-program ${Object.keys(AGENT_PROGRAMS).join(" | ")}] [--model <model>] [--effort <level>] [--script-minutes <minutes>] [--stop]`,
+    `usage: node test/real-spec-run.ts --runs-folder <folder> [--agent-program ${Object.keys(AGENT_PROGRAMS).join(" | ")}] [--antigravity-profile <folder>] [--model <model>] [--effort <level>] [--script-minutes <minutes>] [--stop]`,
   );
   process.exit(2);
 }

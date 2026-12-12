@@ -229,7 +229,6 @@ export class FakeAgentProgram implements AgentProgram {
         return;
       }
       const lastFinishedRun = await readLastFinishedRun(request.boardFolder);
-      const earlierLines = lastFinishedRun?.interactionLogLines ?? 0;
       const upToLine = request.interactionLogLines!;
       await rewriteInterestProfile(
         request.boardFolder,
@@ -246,41 +245,7 @@ export class FakeAgentProgram implements AgentProgram {
       const targetedOutcomes = await readTargetedOutcomes(request.boardFolder);
       const activeTargetedCardIdSet = new Set(request.activeTargetedCardIds ?? []);
       const allRemakes = await readRemakeRequests(request.boardFolder, 0, upToLine);
-      const newRemakes = (await readRemakeRequests(request.boardFolder, earlierLines, upToLine)).filter((entry) => {
-        if (activeTargetedCardIdSet.has(entry.cardId)) return false;
-        const completed = targetedOutcomes.remakes[entry.cardId];
-        return completed === undefined || entry.lineNumber > completed.lineNumber;
-      });
-      const removedCardIds = new Set(await readRemovedCardIds(request.boardFolder));
       const pinnedCardIds = new Set(await readPinnedCardIds(request.boardFolder));
-
-      const latestRemakeFeedback = new Map<string, string>();
-      for (const { cardId, feedback } of newRemakes) {
-        if (!isValidCardId(cardId) || removedCardIds.has(cardId)) continue;
-        latestRemakeFeedback.set(cardId, feedback);
-      }
-      const remakeReplacements = new Map<string, FakeCard[]>();
-      for (const [cardId, feedback] of latestRemakeFeedback) {
-        const existingHtmlPath = await verifyConfinedPath(request.boardFolder, `${CARDS_FOLDER}/${cardId}.html`, [CARDS_FOLDER]);
-        const existingJsonPath = await verifyConfinedPath(request.boardFolder, `${CARDS_FOLDER}/${cardId}.json`, [CARDS_FOLDER]);
-        if (existingHtmlPath === undefined || existingJsonPath === undefined) continue;
-        let replacementList: FakeCard[];
-        if (Object.prototype.hasOwnProperty.call(remakeCards, cardId)) {
-          replacementList = remakeCards[cardId] ?? [];
-        } else {
-          replacementList = await buildFallbackRemakeCards(
-            request.boardFolder,
-            cardId,
-            existingHtmlPath,
-            existingJsonPath,
-            feedback,
-            this.name,
-            request.model,
-          );
-        }
-        if (replacementList.length === 0) continue;
-        remakeReplacements.set(cardId, replacementList);
-      }
 
       const cardFileExists = async (candidateId: string): Promise<boolean> => {
         if (!isValidCardId(candidateId)) return false;
@@ -294,7 +259,7 @@ export class FakeAgentProgram implements AgentProgram {
 
       const previousRemakes = new Map<string, string[]>();
       for (const [cardId, outcome] of Object.entries(targetedOutcomes.remakes)) {
-        if (remakeReplacements.has(cardId) || !isValidCardId(cardId)) continue;
+        if (!isValidCardId(cardId)) continue;
         const existingIds: string[] = [];
         for (const outId of outcome.outputCardIds) {
           if (await cardFileExists(outId)) existingIds.push(outId);
@@ -302,7 +267,7 @@ export class FakeAgentProgram implements AgentProgram {
         if (existingIds.length > 0) previousRemakes.set(cardId, existingIds);
       }
       for (const { cardId } of allRemakes) {
-        if (remakeReplacements.has(cardId) || previousRemakes.has(cardId) || !isValidCardId(cardId)) {
+        if (previousRemakes.has(cardId) || !isValidCardId(cardId)) {
           continue;
         }
         const existingIds: string[] = [];
@@ -327,40 +292,13 @@ export class FakeAgentProgram implements AgentProgram {
 
       const allCards: FakeCard[] = [];
       const derivedOrder: string[] = [];
-      const placedRemakes = new Set<string>();
-      const remakeReplacementIds = new Set<string>();
-      for (const replacementList of remakeReplacements.values()) {
-        for (const replacement of replacementList) remakeReplacementIds.add(replacement.id);
-      }
-
-      // The original of a remake keeps its files and its place, and its remade cards go right after it.
-      const placeRemade = (originalId: string, remade: FakeCard[]) => {
-        if (!remade.some((remadeCard) => remadeCard.id === originalId)) derivedOrder.push(originalId);
-        for (const remadeCard of remade) {
-          allCards.push(remadeCard);
-          derivedOrder.push(remadeCard.id);
-        }
-        placedRemakes.add(originalId);
-      };
       for (const card of cards) {
-        const remade = remakeReplacements.get(card.id);
-        if (remade !== undefined) {
-          placeRemade(card.id, remade);
-          continue;
-        }
+        // The original of a remake keeps its place, and its remade cards go right after it.
         const previousRemadeIds = previousRemakes.get(card.id);
         if (previousRemadeIds !== undefined) {
-          for (const remadeId of previousRemadeIds) {
-            const chained = remakeReplacements.get(remadeId);
-            if (chained !== undefined) {
-              placeRemade(remadeId, chained);
-            } else {
-              derivedOrder.push(remadeId);
-            }
-          }
+          derivedOrder.push(...previousRemadeIds);
           continue;
         }
-        if (remakeReplacementIds.has(card.id)) continue;
         if (card.record?.kind === "direction" && pinnedCardIds.has(card.id)) {
           // A pinned direction card stays as a snapshot; the current direction card goes beside it.
           const currentCard = { ...card, id: findUnpinnedCardId(card.id, pinnedCardIds) };
@@ -372,20 +310,12 @@ export class FakeAgentProgram implements AgentProgram {
         derivedOrder.push(card.id);
       }
 
-      const extraReplacements: FakeCard[] = [];
-      for (const [originalId, remade] of remakeReplacements) {
-        if (placedRemakes.has(originalId)) continue;
-        for (const remadeCard of remade) extraReplacements.push(remadeCard);
-      }
-      const cardsToWrite = [...extraReplacements, ...allCards];
-      const order = explicitOrder ?? [...new Set([...extraReplacements.map((card) => card.id), ...derivedOrder])];
+      const order = explicitOrder ?? [...new Set(derivedOrder)];
 
-      for (const card of cardsToWrite) {
-        if (!remakeReplacementIds.has(card.id)) {
-          if (activeTargetedCardIdSet.has(card.id)) continue;
-          const liveOutcomes = await readTargetedOutcomes(request.boardFolder);
-          if ((liveOutcomes.remakes[card.id]?.outputCardIds.length ?? 0) > 0) continue;
-        }
+      for (const card of allCards) {
+        if (activeTargetedCardIdSet.has(card.id)) continue;
+        const liveOutcomes = await readTargetedOutcomes(request.boardFolder);
+        if ((liveOutcomes.remakes[card.id]?.outputCardIds.length ?? 0) > 0) continue;
         reportProgress(`Writing card ${card.id}`);
         await writeFile(cardFilePath(request.boardFolder, card.id), card.html);
         if (!(await pauseUntilStopped())) return;
@@ -441,7 +371,7 @@ export class FakeAgentProgram implements AgentProgram {
       reportProgress("Writing the card order");
       await writeFile(path.join(request.boardFolder, CARD_ORDER_FILE), JSON.stringify(finalOrder, null, 2) + "\n");
       if (prominentCards !== undefined) await writeFile(path.join(request.boardFolder, PROMINENT_CARDS_FILE), JSON.stringify(prominentCards) + "\n");
-      const resultCards = cardsToWrite.filter((card) => card.record?.kind === "computed" || card.record?.kind === "insight");
+      const resultCards = allCards.filter((card) => card.record?.kind === "computed" || card.record?.kind === "insight");
       if (request.instruction.includes(FINDINGS_REBUILD_START)) await rebuildFindings(request.boardFolder, reportProgress, request.memoryCandidatePaths?.findings);
       else await addFindings(request.boardFolder, resultCards, reportProgress, request.memoryCandidatePaths?.findings);
     })();
@@ -552,12 +482,12 @@ async function runFakeTargetedTask(options: {
   if (task.kind === "prompt") {
     reportProgress(`Answering prompt: ${task.promptText.slice(0, 48)}`);
     if (!(await pauseUntilStopped())) return;
-    const cardsToWrite =
+    const allCards =
       promptCards !== undefined
         ? promptCards
         : await buildFallbackPromptCards(request.boardFolder, task.runId, task.promptText, task.targetCardId, agentProgram, request.model);
     const writtenIds: string[] = [];
-    for (const card of cardsToWrite) {
+    for (const card of allCards) {
       reportProgress(`Writing card ${card.id}`);
       await writeConfinedFile(request.boardFolder, [CARDS_FOLDER], `${card.id}.html`, card.html);
       if (!(await pauseUntilStopped())) return;
@@ -596,7 +526,7 @@ async function runFakeTargetedTask(options: {
       await writeManifest([]);
       return;
     }
-    const cardsToWrite = Object.prototype.hasOwnProperty.call(sourceIngestCards, task.sourceName)
+    const allCards = Object.prototype.hasOwnProperty.call(sourceIngestCards, task.sourceName)
       ? (sourceIngestCards[task.sourceName] ?? [])
       : await buildFallbackSourceIngestCards(
           request.boardFolder,
@@ -606,7 +536,7 @@ async function runFakeTargetedTask(options: {
           request.model,
         );
     const writtenIds: string[] = [];
-    for (const card of cardsToWrite) {
+    for (const card of allCards) {
       reportProgress(`Writing card ${card.id}`);
       await writeConfinedFile(request.boardFolder, [CARDS_FOLDER], `${card.id}.html`, card.html);
       if (!(await pauseUntilStopped())) return;
@@ -684,12 +614,12 @@ async function runFakeTargetedTask(options: {
       : "Searching the web for related papers & resources",
   );
   if (!(await pauseUntilStopped())) return;
-  const cardsToWrite =
+  const allCards =
     webSearchCards !== undefined
       ? webSearchCards
       : await buildFallbackWebSearchCards(request.boardFolder, queryText, agentProgram, request.model);
   const writtenIds: string[] = [];
-  for (const card of cardsToWrite) {
+  for (const card of allCards) {
     reportProgress(`Writing card ${card.id}`);
     await writeConfinedFile(request.boardFolder, [CARDS_FOLDER], `${card.id}.html`, card.html);
     if (!(await pauseUntilStopped())) return;

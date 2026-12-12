@@ -3939,8 +3939,9 @@ const standIns: { create: () => AgentProgram; runEnds: [string, string | null][]
     runEnds: [
       [
         "cut-short",
-        "The run was cut short: Antigravity ended the run at a step that needed your approval, which a run cannot give (writing /etc/deep-dive-outside.txt). What it wrote before is kept.",
+        'The run was cut short: Antigravity ended the run at a step that needed your approval, which a run cannot give (writing /etc/deep-dive-outside.txt), after it was told 3 times that a run writes only inside the board folder. What the run wrote before is kept, and "Update board" starts the run again.',
       ],
+      ["denied-then-finish", null],
       [
         "verification",
         'The run failed: Antigravity asks you to verify the Google account it is signed in with. Verify the account with Google, then sign in again from Deep Dive.',
@@ -4765,6 +4766,7 @@ describe("thumbs-down feedback popover API (remove, send to end, remake)", () =>
     assert.match(instructions.at(-1)!, /"send-to-end"/);
     assert.match(instructions.at(-1)!, /When "reason" is present/);
     assert.match(instructions.at(-1)!, /do not recreate a card that was already replaced or split for a "remake-card" line/);
+    assert.match(instructions.at(-1)!, /Only the app's own run for that request remakes the card, so do not remake, rewrite or split the card for the line/);
   });
 
   test("send-to-end unpins, persists demoted order across reloads and runs, refuses symlinks, and clears on pin or thumbs-up", async () => {
@@ -5036,6 +5038,46 @@ describe("thumbs-down feedback popover API (remove, send to end, remake)", () =>
     const after = await app.waitForAllRunsEnd(board.id);
     assert.equal(after.cards.find((c) => c.id === "figure")?.version, figureVersion);
     assert.equal(await readFile(figureFile, "utf8"), figureHtml);
+  });
+
+  test("a remake that the app closed during is left to Remake: after the restart the board says so, and Update board leaves the card as it was", async () => {
+    const board = await app.createBoardAndRun("Close during a remake");
+    const figureFiles = ["figure.html", "figure.json"].map((name) => path.join(app.cardsFolder(board.id), name));
+    const figureFilesBefore = await Promise.all(figureFiles.map((file) => readFile(file, "utf8")));
+    pauses.holdAgain();
+    assert.equal((await app.sendRemakeCard(board.id, "figure", { feedback: "Bigger labels" })).status, 201);
+    await pauses.waitUntilHeld();
+    await app.restart();
+    pauses.letGo();
+
+    const afterRestart = await app.readBoard(board.id);
+    assert.equal(afterRestart.endOfRunMessage, 'Remaking "figure" did not finish: Remake on the card starts it again.');
+    assert.deepEqual(await Promise.all(figureFiles.map((file) => readFile(file, "utf8"))), figureFilesBefore);
+    const afterRun = await app.updateBoard(board.id);
+    assert.equal(afterRun.endOfRunMessage, null);
+    assert.deepEqual(await Promise.all(figureFiles.map((file) => readFile(file, "utf8"))), figureFilesBefore);
+    assert.deepEqual(cardIdsOf(afterRun).sort(), cardIdsOf(board).sort());
+  });
+
+  test("a remake whose end could not be recorded is not lost: the board run that takes its line says that it did not finish, once, and leaves the card as it was", async () => {
+    const board = await app.createBoardAndRun("Remake end not recorded");
+    const figureFiles = ["figure.html", "figure.json"].map((name) => path.join(app.cardsFolder(board.id), name));
+    const figureFilesBefore = await Promise.all(figureFiles.map((file) => readFile(file, "utf8")));
+    const { BoardStore } = await import("../src/server/board-store.ts");
+    const settling = mock.method(BoardStore.prototype, "settleRemake", async () => {
+      throw new Error("The disk is full.");
+    });
+    try {
+      assert.equal((await app.sendRemakeCard(board.id, "figure", { feedback: "Bigger labels" })).status, 201);
+      assert.equal((await app.waitForAllRunsEnd(board.id)).endOfRunMessage, null);
+    } finally {
+      settling.mock.restore();
+    }
+
+    const afterRun = await app.updateBoard(board.id);
+    assert.equal(afterRun.endOfRunMessage, 'Remaking "figure" did not finish: Remake on the card starts it again.');
+    assert.deepEqual(await Promise.all(figureFiles.map((file) => readFile(file, "utf8"))), figureFilesBefore);
+    assert.equal((await app.updateBoard(board.id)).endOfRunMessage, null);
   });
 });
 

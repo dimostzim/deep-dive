@@ -1,7 +1,8 @@
 // Starts the built-in server alone, without the window, and prints its address, so that a board can be
 // looked at in a browser. Build the window first with `npm run build`. Ctrl-C or SIGTERM stops the runs and the server.
 // The private data of the boards, such as the accepted versions of their memory, stays in a data folder kept for
-// the boards folder; --throwaway-data-folder uses a new one instead, removed at exit.
+// the boards folder; --throwaway-data-folder uses a new one instead, removed at exit. Antigravity keeps its sign-in in
+// the folder `antigravity` of the data folder, or in the folder that --antigravity-profile names.
 
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, realpath, rm, rmdir } from "node:fs/promises";
@@ -22,10 +23,11 @@ const { values } = parseArgs({
     "boards-folder": { type: "string" },
     "fake-agent-program": { type: "boolean", default: false },
     "throwaway-data-folder": { type: "boolean", default: false },
+    "antigravity-profile": { type: "string" },
   },
 });
 if (values["boards-folder"] === undefined) {
-  console.error("usage: node scripts/start-server.ts --boards-folder <folder> [--fake-agent-program] [--throwaway-data-folder]");
+  console.error("usage: node scripts/start-server.ts --boards-folder <folder> [--fake-agent-program] [--throwaway-data-folder] [--antigravity-profile <folder>]");
   process.exit(2);
 }
 const boardsFolder = path.resolve(values["boards-folder"]);
@@ -46,7 +48,12 @@ try {
     boardsFolder,
     settingsFile: path.join(dataFolder, "settings.json"),
     rendererFolder: path.resolve("dist", "renderer"),
-    agentPrograms: createAppAgentPrograms(values["fake-agent-program"], {}, dataFolder),
+    agentPrograms: createAppAgentPrograms(
+      values["fake-agent-program"],
+      {},
+      dataFolder,
+      values["antigravity-profile"] === undefined ? undefined : path.resolve(values["antigravity-profile"]),
+    ),
     cardCheckIntervalMs: CARD_CHECK_INTERVAL_MS,
     // Without the window, the button of an enlarged extracted card only says what it would open.
     openSourcePage: async (filePath, page) => console.log(`Open ${filePath} at page ${page}`),
