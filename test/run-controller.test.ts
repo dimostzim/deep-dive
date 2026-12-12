@@ -297,7 +297,7 @@ test("every run that can make a computed card leaves the board's own figure styl
   const outputManifestPath = "work/targeted-runs/tr-1/output-cards.json";
   const targetedOptions: TargetedRunInstructionOptions[] = [
     { kind: "prompt", runId: "tr-1", promptText: "compare the strains", outputManifestPath },
-    { kind: "source-ingest", runId: "tr-1", sourceName: "growth.csv", cardIdPrefix: "growth-", outputManifestPath },
+    { kind: "source-ingest", runId: "tr-1", sourceName: "growth.csv", isNewBoard: false, cardIdPrefix: "growth-", outputManifestPath },
     { kind: "remake-card", runId: "tr-1", targetCardId: "doubling", feedback: "Shorter", outputManifestPath },
     { kind: "spec", runId: "tr-1", specId: "spec-1", specFile: "specs/spec-1.md", runFolder: "spec-runs/tr-1", estimateOutOfDate: false, cardIdPrefix: "s-", outputManifestPath },
   ];
@@ -313,8 +313,8 @@ test("every run that writes card records names a file in the sources folder by i
   const outputManifestPath = "work/targeted-runs/tr-1/output-cards.json";
   const targetedOptions: TargetedRunInstructionOptions[] = [
     { kind: "prompt", runId: "tr-1", promptText: "compare the strains", outputManifestPath },
-    { kind: "source-ingest", runId: "tr-1", sourceName: "paper.pdf", cardIdPrefix: "paper-", outputManifestPath },
-    { kind: "source-ingest", runId: "tr-1", sourceName: "growth.csv", cardIdPrefix: "growth-", outputManifestPath },
+    { kind: "source-ingest", runId: "tr-1", sourceName: "paper.pdf", isNewBoard: false, cardIdPrefix: "paper-", outputManifestPath },
+    { kind: "source-ingest", runId: "tr-1", sourceName: "growth.csv", isNewBoard: false, cardIdPrefix: "growth-", outputManifestPath },
     { kind: "remake-card", runId: "tr-1", targetCardId: "doubling", feedback: "Shorter", outputManifestPath },
     { kind: "spec", runId: "tr-1", specId: "spec-1", specFile: "specs/spec-1.md", runFolder: "spec-runs/tr-1", estimateOutOfDate: false, cardIdPrefix: "s-", outputManifestPath },
   ];
@@ -720,7 +720,7 @@ test("every instruction that makes cards asks for a follow-up question only when
   const boardInstruction = createRunInstruction("Codex", "gpt-6.2-sol", date, { interactionLogLines: 0, sources: ["paper.pdf"] }, undefined, "run-logs/run.jsonl");
   const targeted = (options: TargetedRunInstructionOptions) => createTargetedRunInstruction("Codex", "gpt-6.2-sol", date, "run-logs/targeted.jsonl", options);
   const outputManifestPath = "work/targeted-runs/tr-abcdef12/output-cards.json";
-  const ingestInstruction = targeted({ kind: "source-ingest", runId: "tr-abcdef12", sourceName: "paper.pdf", cardIdPrefix: "s-abcdef-", outputManifestPath });
+  const ingestInstruction = targeted({ kind: "source-ingest", runId: "tr-abcdef12", sourceName: "paper.pdf", isNewBoard: true, cardIdPrefix: "s-abcdef-", outputManifestPath });
   const webSearchInstruction = targeted({ kind: "web-search", runId: "tr-abcdef12", outputManifestPath });
   const promptInstruction = targeted({ kind: "prompt", runId: "tr-abcdef12", promptText: "Compare the strains", outputManifestPath });
   const followUpRule = '"followUpQuestion", only when the card raises a specific next question that it does not answer: that question, which fills the prompt box of the enlarged card. Otherwise leave it out';

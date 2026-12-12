@@ -377,7 +377,7 @@ describe("parallel per-source ingestion workers and synthesis pass", () => {
     const gated = new GatedSourceIngestAgent([makePaperSuggestionCard("base-card")]);
     const srv = await boot(gated);
 
-    // Create 1-source board first (single board-run path).
+    // Create 1-source board first: its source ingest, then its first analysis run.
     const createRes = await fetch(`${srv.url}api/boards`, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...srv.authHeaders },
@@ -385,8 +385,8 @@ describe("parallel per-source ingestion workers and synthesis pass", () => {
     });
     assert.equal(createRes.status, 201);
     const created = (await createRes.json()) as BoardReport;
-    assert.notEqual(created.run, null);
-    assert.equal(created.targetedRuns.filter((run) => run.kind === "source-ingest").length, 0);
+    assert.equal(created.run, null);
+    assert.equal(created.targetedRuns.filter((run) => run.kind === "source-ingest").length, 1);
     await waitForAllIdle(srv, created.id);
     assert.equal(gated.generalInstructions.length, 1);
 
@@ -816,7 +816,7 @@ describe("parallel per-source ingestion workers and synthesis pass", () => {
     assert.equal(specOnlyAgent.generalInstructions.length, 1, "the synthesis run starts");
   });
 
-  test("creating a 1-source board and adding 1 source preserve the existing single board-run path", async () => {
+  test("creating a 1-source board starts its source ingest and then its first analysis run, and adding 1 source keeps the single board-run path", async () => {
     const firstCsv = path.join(incomingFolder, "single-1.csv");
     const secondPdf = path.join(incomingFolder, "single-2.pdf");
     await Promise.all([writeFile(firstCsv, "a,b\n1,2\n"), writeTinyPaper(secondPdf)]);
@@ -831,10 +831,10 @@ describe("parallel per-source ingestion workers and synthesis pass", () => {
     });
     assert.equal(createRes.status, 201);
     const created = (await createRes.json()) as BoardReport;
-    assert.notEqual(created.run, null, "1-source creation must start the single board-run path");
-    assert.deepEqual(created.targetedRuns.filter((r) => r.kind === "source-ingest"), []);
+    assert.equal(created.run, null, "1-source creation starts the source ingest, not a board run");
+    assert.equal(created.targetedRuns.filter((r) => r.kind === "source-ingest").length, 1);
     await waitForAllIdle(srv, created.id);
-    assert.deepEqual(gated.startedSourceOrder, []);
+    assert.deepEqual(gated.startedSourceOrder, ["single-1.csv"]);
     assert.equal(gated.generalInstructions.length, 1);
 
     const addRes = await fetch(`${srv.url}api/boards/${encodeURIComponent(created.id)}/sources`, {
@@ -847,7 +847,7 @@ describe("parallel per-source ingestion workers and synthesis pass", () => {
     assert.notEqual(afterAdd.run, null, "1-source addSources must use the single board-run path");
     assert.deepEqual(afterAdd.targetedRuns, []);
     await waitForAllIdle(srv, created.id);
-    assert.deepEqual(gated.startedSourceOrder, []);
+    assert.deepEqual(gated.startedSourceOrder, ["single-1.csv"]);
     assert.equal(gated.generalInstructions.length, 2);
   });
 

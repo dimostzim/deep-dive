@@ -248,7 +248,7 @@ describe("POST /sources header, persisted suggestion sources, and confined DELET
     ];
     const board = await createBoard("Built-in Names");
     const enc = encodeURIComponent(board.id);
-    assert.deepEqual(board.cards.map((card) => card.id).sort(), ["constructor", "overview", "toString"]);
+    assert.deepEqual(board.cards.map((card) => card.id.replace(/^s-[0-9a-f]{6}-/, "s-<run>-")).sort(), ["constructor", "overview", "s-<run>-growth", "toString"]);
     assert.equal(board.cards.find((card) => card.id === "constructor")?.suggestion?.addedSources, undefined);
 
     const addResp = await apiFetch(`${server!.url}api/boards/${enc}/cards/constructor/add-source`, { method: "POST" });
@@ -540,7 +540,7 @@ describe("Ticket 32 headless Chromium UI: clean top bar, initial board state, ma
     await new Promise<void>((resolve) => controlServer!.listen(0, "127.0.0.1", resolve));
     const controlOrigin = `http://127.0.0.1:${(controlServer.address() as AddressInfo).port}`;
 
-    // Hold the initial 0-card run so Chromium observes "Initializing board…".
+    // Hold the source ingest of the new board so Chromium observes "Initializing board…".
     isHolding = true;
     const createResp = await fetch(`${server.url}api/boards`, {
       method: "POST",
@@ -568,9 +568,9 @@ with sync_playwright() as p:
     page.goto(launch_url, wait_until="networkidle")
     page.get_by_role("button", name="Init & Manual Add Board", exact=True).click()
 
-    # 1. 0-card initializing state: pill & centered board state show "Initializing board…" with NO raw shell command.
+    # 1. 0-card initializing state: the centered board state shows "Initializing board…" and the pill counts the source ingest, with NO raw shell command.
     page.wait_for_selector(".board-initializing")
-    page.wait_for_function("() => document.querySelector('.jobs-trigger')?.textContent?.includes('Initializing board…')")
+    page.wait_for_function("() => document.querySelector('.jobs-trigger')?.textContent?.includes('1 running')")
     assert page.locator(".run-status").count() == 0, "Raw .run-status must be removed from top bar"
     assert page.locator(".run-button--stop").count() == 0, "Standalone Stop button must be removed from top bar"
     top_bar_text = page.locator(".top-bar").inner_text()
@@ -584,15 +584,15 @@ with sync_playwright() as p:
     elapsed = page.locator(".board-initializing-elapsed").inner_text().strip()
     assert re.match(r"^\\d+:\\d{2}(:\\d{2})?$", elapsed), f"Unexpected init timer: {elapsed}"
 
-    # Open dropdown -> raw command, "Initializing board", elapsed timer, and Stop ARE inside popover.
+    # Open dropdown -> raw command, the source ingest, elapsed timer, and Stop ARE inside popover.
     page.locator(".jobs-trigger").click()
     page.wait_for_selector(".jobs-popover")
     popover_text = page.locator(".jobs-popover").inner_text()
-    assert "Initializing board" in popover_text
+    assert "Analyzing growth.csv" in popover_text
     assert raw_cmd in popover_text
     assert page.locator(".process-stop-button").is_visible()
 
-    # Stop the 0-card run -> idle 0-card board shows clean .board-empty and "Update board" button; the open Jobs dropdown shows nothing running.
+    # Stop the source ingest -> idle 0-card board shows clean .board-empty and "Update board" button; the open Jobs dropdown shows nothing running.
     page.locator(".process-stop-button").click()
     page.wait_for_selector(".board-empty")
     page.wait_for_selector(".jobs-trigger.is-active", state="detached")

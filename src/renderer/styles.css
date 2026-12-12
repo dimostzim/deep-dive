@@ -1228,6 +1228,27 @@ button svg {
   font-size: var(--text-small);
 }
 
+.start-up-question-use {
+  color: var(--muted);
+}
+
+.start-up-question-use.next-run {
+  color: var(--warning-text);
+}
+
+.start-up-questions-wait {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  color: var(--text);
+  font-size: var(--text-ui);
+  font-variant-numeric: tabular-nums;
+}
+
 .start-up-questions-footer {
   display: flex;
   flex-wrap: wrap;

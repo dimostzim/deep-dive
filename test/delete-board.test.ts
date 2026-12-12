@@ -98,7 +98,7 @@ describe("Home page board deletion UI", () => {
         const current = (
           await (await fetch(`${server!.url}api/boards/${encodeURIComponent(created.id)}`, { headers: server!.authHeaders })).json()
         ) as BoardReport;
-        if (current.run === null) return current;
+        if (current.run === null && !current.targetedRuns.some((run) => run.kind === "source-ingest" || run.kind === "start-up-questions")) return current;
         await new Promise((resolve) => setTimeout(resolve, 30));
       }
       throw new Error(`Board "${name}" run did not finish in time.`);
@@ -331,7 +331,7 @@ with sync_playwright() as p:
           const cur = (
             await (await fetch(`${server!.url}api/boards/${encodeURIComponent(created.id)}`, { headers: server!.authHeaders })).json()
           ) as BoardReport;
-          if (cur.run === null) return cur;
+          if (cur.run === null && !cur.targetedRuns.some((run) => run.kind === "source-ingest" || run.kind === "start-up-questions")) return cur;
           await new Promise((r) => setTimeout(r, 25));
         }
         throw new Error("Timed out waiting for board run");
@@ -423,7 +423,7 @@ with sync_playwright() as p:
       const cur = (
         await (await fetch(`${server.url}api/boards/${encodeURIComponent(created.id)}`, { headers: server.authHeaders })).json()
       ) as BoardReport;
-      if (cur.run === null) break;
+      if (cur.run === null && !cur.targetedRuns.some((run) => run.kind === "source-ingest" || run.kind === "start-up-questions")) break;
       await new Promise((r) => setTimeout(r, 25));
     }
 

@@ -622,7 +622,7 @@ describe("card-checker hardening for user cards and computed/agent cards", () =>
     );
   });
 
-  test("accepts a text-only question card about a card on the board with 2 to 4 options, two of them resting on cards, a recommended one, a preference and no follow-up question, and rejects bad records and HTML", async () => {
+  test("accepts a text-only question card about a card on the board or about a source, with 2 to 4 options, two of them resting on cards, a recommended one, a preference and no follow-up question, and rejects bad records and HTML", async () => {
     const questionRecord: Record<string, unknown> = {
       kind: "question",
       agentProgram: "Claude Code",
@@ -649,6 +649,7 @@ describe("card-checker hardening for user cards and computed/agent cards", () =>
       await findCardProblem(context, inspectCardHtml(questionHtml(validBody)), { ...questionRecord, options: fourOptions, recommendedAnswer: "D" }, "question"),
       undefined,
     );
+    assert.equal(await findCardProblem(context, inspectCardHtml(questionHtml(validBody)), { ...questionRecord, restsOn: [], sources: ["growth.csv"] }, "question"), undefined);
 
     const option = (answer: string) => ({ answer, effect: "Something." });
     const rejected: [string, string, Record<string, unknown>, RegExp][] = [
@@ -658,7 +659,9 @@ describe("card-checker hardening for user cards and computed/agent cards", () =>
       ["an option without an effect", questionHtml(validBody), { ...questionRecord, options: [{ answer: "Lag phase" }, option("Other")] }, /needs options/],
       ["a recommendation that is no option", questionHtml(validBody), { ...questionRecord, recommendedAnswer: "Stationary phase" }, /recommends "Stationary phase", which is not the answer of one of its options/],
       ["no question", questionHtml(validBody), { ...questionRecord, question: "" }, /needs question as a text/],
-      ["no card", questionHtml(validBody), { ...questionRecord, restsOn: [] }, /needs restsOn/],
+      ["no card", questionHtml(validBody), { ...questionRecord, restsOn: [] }, /rests on no card other than itself and names no source/],
+      ["no card and no source", questionHtml(validBody), { ...questionRecord, restsOn: [], sources: [] }, /rests on no card other than itself and names no source/],
+      ["a source not in the sources folder", questionHtml(validBody), { ...questionRecord, restsOn: [], sources: ["gone.csv"] }, /names sources that are not in the sources folder: gone\.csv/],
       ["only itself", questionHtml(validBody), { ...questionRecord, restsOn: ["question"] }, /rests on no card other than itself/],
       ["a card not on the board", questionHtml(validBody), { ...questionRecord, restsOn: ["gone"] }, /not on the board: gone/],
       ["no text", questionHtml("<div></div>"), questionRecord, /question card with no text/],
@@ -698,8 +701,8 @@ describe("card-checker hardening for user cards and computed/agent cards", () =>
       assert.match((await findCardProblem(context, inspectCardHtml(html), record, "question")) ?? "", problem, label);
     }
 
-    // A start-up question card is asked before the board has the cards its options would rest on.
-    const startUpRecord = { ...questionRecord, options: [option("Lag phase"), option("Exponential phase")], preference: undefined };
+    // A start-up question card is asked before the board has the cards its options would rest on, and may rest on no card but on its sources.
+    const startUpRecord = { ...questionRecord, options: [option("Lag phase"), option("Exponential phase")], preference: undefined, restsOn: [], sources: ["growth.csv"] };
     assert.equal(await findCardProblem(makeContext({ cardIds: ["card-a", "start-up-question-1"] }), inspectCardHtml(questionHtml(validBody)), startUpRecord, "start-up-question-1"), undefined);
     assert.match((await findCardProblem(context, inspectCardHtml(questionHtml(validBody)), startUpRecord, "question")) ?? "", /has no preference/);
   });

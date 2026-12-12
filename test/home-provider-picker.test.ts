@@ -433,17 +433,17 @@ print("HOME_PICKER_OK")
     const boards = (await boardsResp.json()) as { id: string; name: string }[];
     assert.equal(boards.length, 1);
 
-    // Wait for the board's initial runs (board run and start-up questions) to settle before checking run requests.
+    // Wait for the board's initial runs (source ingest, start-up questions and first analysis run) to settle before checking run requests.
     let boardReport!: BoardReport;
     for (let attempt = 0; attempt < 100; attempt++) {
       const boardResp = await fetch(`${server.url}api/boards/${encodeURIComponent(boards[0]!.id)}`, { headers: server.authHeaders });
       boardReport = (await boardResp.json()) as BoardReport;
-      if (boardReport.run === null && boardReport.targetedRuns.length === 0) break;
+      if (boardReport.run === null && boardReport.targetedRuns.length === 0 && codex.requests.length === 3) break;
       await new Promise((resolve) => setTimeout(resolve, 40));
     }
     assert.equal(boardReport.run, null);
     assert.equal(claude.requests.length, 0, "Claude Code must not have run when Codex was chosen");
-    assert.equal(codex.requests.length, 2, "Codex must have run for the board run and start-up questions");
+    assert.equal(codex.requests.length, 3, "Codex must have run for the source ingest, the start-up questions and the first analysis run");
     assert.ok(codex.requests.every((req) => req.model === "gpt-5.4" && req.effort === "high"));
 
     // Verify persisted settings and board choice file.

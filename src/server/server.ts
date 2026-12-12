@@ -94,6 +94,8 @@ export interface ServerOptions {
   onExportCreated?(exportFolder: string): void;
   /** Optional override for the per-board parallel per-source ingestion concurrency ceiling (defaults to MAX_CONCURRENT_SOURCE_INGESTS). */
   maxConcurrentSourceIngests?: number;
+  /** How long the start-up window waits for answers before the first analysis run starts by itself; defaults to FIRST_ANALYSIS_WAIT_MS. */
+  firstAnalysisWaitMs?: number;
   /** Whether authenticated `GET /` responses embed the API token in `<meta>` for standalone browsers (false in Electron, where preload supplies it). Defaults to true. */
   embedTokenInHtml?: boolean;
   /** Optional GitHub Release update checker (provided by the Electron main process; disabled by default in tests). */
@@ -203,6 +205,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     options.uvSetup,
     python,
     options.maxConcurrentSourceIngests,
+    options.firstAnalysisWaitMs,
   );
   const jobs = runs.jobs;
   const setup = new SetupController(options.agentPrograms, options.openSignInLink, options.setupAttachGraceMs);
@@ -289,6 +292,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     // Starting from the clock keeps revisions growing when the server starts again under an open window.
     const revision = (lastBoardRevision = Math.max(Date.now(), lastBoardRevision + 1));
     const startUpQuestions = runs.readStartUpQuestions(boardId);
+    const firstAnalysisStartsAt = runs.readFirstAnalysisStart(boardId);
     const board = {
       revision,
       ...(await store.readBoard(
@@ -300,7 +304,14 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         await jobs.readJobs(boardId, readSpecRuns(boardId)),
       )),
     };
-    return startUpQuestions.length === 0 ? board : { ...board, startUpQuestions: reportStartUpQuestions(startUpQuestions, board.promptHistory ?? []) };
+    if (startUpQuestions.length === 0) return board;
+    const boardFolder = await store.boardFolder(boardId);
+    const [answers, firstAnalysisRun] = await Promise.all([store.readStartUpAnswers(boardFolder), store.readFirstAnalysisRun(boardFolder)]);
+    return {
+      ...board,
+      startUpQuestions: reportStartUpQuestions(startUpQuestions, answers, firstAnalysisRun?.startUpAnswersLines),
+      ...(firstAnalysisStartsAt === undefined ? {} : { firstAnalysisStartsAt }),
+    };
   };
 
   /** The runs of specs going on the board, by spec id. */
@@ -486,13 +497,9 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         if (newBoardChoice !== undefined) await store.writeAgentProgramChoice(boardId, newBoardChoice);
       }
       const boardFolder = await store.boardFolder(boardId);
-      if (sourceNames.length >= 2) {
-        await runs.startSourceIngestionBatch(boardId, boardFolder, sourceNames, runs.readStopGeneration(boardId));
-      } else {
-        // With no source ingests to wait for, the first board run reads the start-up answers given while it examines the source.
-        await runs.startRun(boardId, boardFolder, { readsStartUpAnswers: sourceNames.length === 1 });
-      }
-      if (sourceNames.length > 0) await runs.startStartUpQuestions(boardId, boardFolder);
+      // Started first, so that the first analysis run, which follows the source ingests, also waits for the start-up questions.
+      await runs.startStartUpQuestions(boardId, boardFolder);
+      await runs.startSourceIngestionBatch(boardId, boardFolder, sourceNames, runs.readStopGeneration(boardId));
       return sendJson(response, await readBoard(boardId), 201);
     }
 
@@ -558,7 +565,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       return await trackBoardOperation(boardId, async (deleteSignal) => {
         const lineNumber = await store.recordAnswer(boardId, cardId, answer, findStartUpQuestion(runs.readStartUpQuestions(boardId), cardId)?.question);
         if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
-        await runs.publishStartUpAnswers(boardId);
+        await runs.receiveStartUpAnswers(boardId);
         await runs.learnStatement(boardId, await store.boardFolder(boardId), lineNumber);
         runs.events.emit(BOARD_CHANGED, boardId);
         return sendJson(response, await readBoard(boardId));
@@ -569,12 +576,16 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         const lineNumber = await store.recordRecommendedStartUpAnswers(boardId, runs.readStartUpQuestions(boardId));
         if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
         if (lineNumber !== undefined) {
-          await runs.publishStartUpAnswers(boardId);
+          await runs.receiveStartUpAnswers(boardId);
           await runs.learnStatement(boardId, await store.boardFolder(boardId), lineNumber);
           runs.events.emit(BOARD_CHANGED, boardId);
         }
         return sendJson(response, await readBoard(boardId));
       });
+    }
+    if (method === "POST" && parts.length === 5 && item === "start-up-questions" && cardId === "start-first-analysis") {
+      runs.startFirstAnalysisNow(boardId);
+      return sendJson(response, await readBoard(boardId));
     }
     if (method === "POST" && parts.length === 6 && item === "cards" && cardId !== undefined && cardItem === "send-to-end") {
       const { reason, acrossBoard } = parseOptionalReasonRequest(await readOptionalJsonBody(request));

@@ -31,7 +31,8 @@ function findOriginParts(fields: CardRecordFields): string[] {
     case "direction":
     case "question": {
       const cardCount = new Set(fields.restsOn).size;
-      return cardCount === 0 ? [] : [`Rests on ${cardCount} ${cardCount === 1 ? "card" : "cards"}`];
+      if (cardCount > 0) return [`Rests on ${cardCount} ${cardCount === 1 ? "card" : "cards"}`];
+      return fields.sources === undefined || fields.sources.length === 0 ? [] : [`About ${fields.sources.join(", ")}`];
     }
     case "suggestion": {
       const suggested = fields.link ?? fields.reason;

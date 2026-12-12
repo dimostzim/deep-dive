@@ -70,7 +70,7 @@ import {
   makeStartUpQuestionCards,
   nameStartUpQuestionCard,
   START_UP_QUESTION_CARD_ID_PREFIX,
-  writeStartUpAnswersText,
+  type StartUpAnswer,
   type StartUpQuestion,
 } from "./start-up-questions.ts";
 import { prepareUserCard } from "./user-card.ts";
@@ -132,6 +132,11 @@ export const CARDS_TO_BRING_BACK_FILE = "cards-to-bring-back.json";
 export const UNREAD_SOURCES_FILE = "unread-sources.json";
 /** Added files are copied into a hidden folder of this name first, so that the sources folder never holds a half-copied file. */
 const SOURCES_BEING_COPIED_PREFIX = ".sources-being-copied-";
+/**
+ * In a board's app-private state: how many lines the log of interactions had when the first analysis run of the new
+ * board took it, as {"startUpAnswersLines": 4}; the start-up answers on those lines are the ones the run was given.
+ */
+const FIRST_ANALYSIS_RUN_FILE = "first-analysis-run.json";
 /** The agent program, model and effort level that the user chose in the picker; missing until the user chooses. */
 export const AGENT_PROGRAM_CHOICE_FILE = "agent-program-choice.json";
 /** One file per run, holding what the agent program printed during the run. */
@@ -255,6 +260,11 @@ interface BoardFile {
   createdAt: string;
   /** Stable 128-bit hex identifier tying a board to its app-private state directory across folder renames. */
   stateId?: string;
+}
+
+/** What the app records with the first analysis run of a new board (see FIRST_ANALYSIS_RUN_FILE). */
+export interface FirstAnalysisRun {
+  startUpAnswersLines: number;
 }
 
 /** What the board held when a run took it, kept for the next run once the run has finished. */
@@ -2329,16 +2339,37 @@ export class BoardStore {
   }
 
   /**
-   * Writes revision `revision` of the start-up answers file `file` (board-relative) whole, after the answers recorded
-   * before it, so that it holds every answer recorded so far.
+   * The user's latest answer to each start-up question, with the number of the line of the log of interactions that
+   * holds it, by card id: in the first `upToLine` lines of the log, or in the whole log when `upToLine` is undefined.
    */
-  async writeStartUpAnswers(boardFolder: string, file: string, revision: number, questions: readonly StartUpQuestion[]): Promise<void> {
-    await this.recordInOrder(async () => {
-      if (!(await isExistingBoardFolder(boardFolder))) return;
-      const { latestAnswers } = await scanInteractionLogFile(await resolveInteractionLogPath(boardFolder, this.appDataFolder), boardFolder);
-      const answers = new Map([...latestAnswers].map(([cardId, { answer }]) => [cardId, answer]));
-      await writeConfinedFile(boardFolder, path.dirname(file).split("/"), path.basename(file), writeStartUpAnswersText(revision, questions, answers));
+  async readStartUpAnswers(boardFolder: string, upToLine?: number): Promise<Map<string, StartUpAnswer>> {
+    const answers = new Map<string, StartUpAnswer>();
+    await streamInteractionLogSlice(boardFolder, 0, upToLine, this.appDataFolder, (rawLine, lineIndex) => {
+      const interaction = parseJson(rawLine);
+      if (!isJsonObject(interaction) || interaction.action !== "answer-question" || typeof interaction.answer !== "string") return;
+      if (typeof interaction.cardId !== "string" || !interaction.cardId.startsWith(START_UP_QUESTION_CARD_ID_PREFIX)) return;
+      answers.set(interaction.cardId, { answer: interaction.answer, lineNumber: lineIndex + 1 });
     });
+    return answers;
+  }
+
+  /** Records with the first analysis run of a new board how many lines of the log of interactions it took. */
+  async writeFirstAnalysisRun(boardFolder: string, firstAnalysisRun: FirstAnalysisRun): Promise<void> {
+    const text = JSON.stringify(firstAnalysisRun, null, 2) + "\n";
+    if (this.appDataFolder === undefined) await writeConfinedFile(boardFolder, [], FIRST_ANALYSIS_RUN_FILE, text);
+    else await writeAppStatePrivateOnly(boardFolder, FIRST_ANALYSIS_RUN_FILE, text, this.appDataFolder);
+  }
+
+  /** What `writeFirstAnalysisRun` recorded; undefined until the first analysis run of the board took the board. */
+  async readFirstAnalysisRun(boardFolder: string): Promise<FirstAnalysisRun | undefined> {
+    const text = await readAppStateText(boardFolder, FIRST_ANALYSIS_RUN_FILE, MAX_SMALL_METADATA_BYTES, this.appDataFolder);
+    if (text === undefined) return undefined;
+    const record = parseJson(text);
+    if (!isJsonObject(record) || !Number.isInteger(record.startUpAnswersLines)) {
+      console.warn(`The ${FIRST_ANALYSIS_RUN_FILE} of "${boardFolder}" does not hold a count of lines; it counts as missing.`);
+      return undefined;
+    }
+    return { startUpAnswersLines: record.startUpAnswersLines as number };
   }
 
   /**

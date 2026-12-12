@@ -99,18 +99,25 @@ import {
   specRunCardIdPrefix,
   TARGETED_RUN_OUTPUT_FILE,
   TARGETED_RUN_UNREAD_SOURCE_FILE,
-  START_UP_ANSWERS_WORK_FOLDER,
   TARGETED_RUNS_WORK_FOLDER,
   type FindingsRebuild,
   type SpecRunWithoutCards,
   type TargetedRunInstructionOptions,
 } from "./run-instruction.ts";
-import { parseStartUpQuestions, START_UP_QUESTIONS_FILE, type StartUpQuestion } from "./start-up-questions.ts";
+import {
+  nameStartUpQuestionCard,
+  parseStartUpQuestions,
+  START_UP_QUESTIONS_FILE,
+  type AnsweredStartUpQuestion,
+  type StartUpQuestion,
+} from "./start-up-questions.ts";
 
 export const BOARD_CHANGED = "board-changed";
 
 /** Default per-board concurrency ceiling for parallel per-source ingestion workers. */
 export const MAX_CONCURRENT_SOURCE_INGESTS = 6;
+/** How long the start-up window waits for answers before the first analysis run may start, counted from when the questions are shown or from the last saved answer, whichever is later. */
+export const FIRST_ANALYSIS_WAIT_MS = 45_000;
 
 export class RunAlreadyGoing extends Error {}
 export class TargetedRunAlreadyGoing extends Error {}
@@ -126,6 +133,8 @@ export type TargetedRunSpec =
       sourceName: string;
       label: string;
       batchId: string;
+      /** Set for a source ingest of a new board, whose first analysis run chooses the analyses with the start-up questions. */
+      isNewBoard: boolean;
       targetCardId?: undefined;
       logLineNumber?: undefined;
     }
@@ -202,10 +211,10 @@ interface BoardRun {
   nextRunUnreadSentences: string[];
   /** Set when this run stopped the rebuild of the findings note that the user asked for, which it then carries out. */
   isFindingsRebuildAsked: boolean;
-  /** Set for the first board run of a board with one source, which reads the start-up answers before it chooses its analyses. */
-  readsStartUpAnswers: boolean;
-  /** The board-relative start-up answers file of the run and its last published revision, once the agent program is about to start. */
-  startUpAnswers?: { boardFolder: string; file: string; revision: number };
+  /** Set for the first analysis run of a new board, which is given the start-up questions with their answers. */
+  isFirstAnalysis: boolean;
+  /** True when a waiting next run was queued as the first analysis run of a new board. */
+  isNextRunFirstAnalysis: boolean;
   /** The runs of specs that ended by themselves with no card, whose summaries this run records in the findings note; taken when the run is prepared. */
   specRunsWithoutCards: SpecRunWithoutCards[];
   /** The version of each card shown when the run was prepared, by card id; undefined until then. */
@@ -257,8 +266,9 @@ const MAX_CONCURRENT_PROMPTS = 16;
 
 /**
  * The start-up questions of a new board, from the start of the start-up questions run until they are made into
- * question cards. That happens once the board's first cards are made, when the source ingests have finished or the first
- * board run has ended, or once the questions are written, if that is later.
+ * question cards. The first analysis run starts once the source ingests and the start-up questions run have ended, at
+ * once when no question is open or the wait for answers is over, else when it is over. The questions become question
+ * cards once the first analysis run has ended or will not start, or once they are written, if that is later.
  */
 interface StartUpQuestions {
   boardFolder: string;
@@ -266,7 +276,13 @@ interface StartUpQuestions {
   questions: StartUpQuestion[] | undefined;
   /** The agent program, model and effort level of the start-up questions run, which the question cards name. */
   choice: AgentProgramChoice | undefined;
-  /** Set once the source ingests have finished or the first board run has ended. */
+  /** What the first analysis run starts with, from the end of the source ingests until it starts; undefined otherwise. */
+  firstAnalysis: PendingSourceSynthesis | undefined;
+  /** When the wait for answers is over, in ms since the epoch: the wait after the questions were shown or after the last saved answer; undefined until they are shown. */
+  answersDueAt: number | undefined;
+  /** While the source ingests have ended and the window still waits for answers: when the first analysis run starts by itself, and the timer that starts it. */
+  wait: { startsAt: string; timer: NodeJS.Timeout } | undefined;
+  /** Set once the first analysis run has ended or will not start. */
   isStartUpOver: boolean;
   /** Set once they are being made into question cards. */
   isBeingMadeIntoCards: boolean;
@@ -311,6 +327,7 @@ export class RunController {
   private readonly pendingSourceSyntheses = new Map<string, PendingSourceSynthesis>();
   private readonly startUpQuestions = new Map<string, StartUpQuestions>();
   private readonly maxConcurrentSourceIngests: number;
+  private readonly firstAnalysisWaitMs: number;
   private readonly claimedTargetedCardIds = new Map<string, Map<string, string>>();
   private readonly boardStopGenerations = new Map<string, number>();
   private readonly exportSyntheses = new Map<string, { stop(): Promise<void> }>();
@@ -340,6 +357,7 @@ export class RunController {
     uvSetup: UvSetup,
     python = new BoardPythonManager(uvSetup),
     maxConcurrentSourceIngests = MAX_CONCURRENT_SOURCE_INGESTS,
+    firstAnalysisWaitMs = FIRST_ANALYSIS_WAIT_MS,
   ) {
     this.store = store;
     this.agentPrograms = agentPrograms;
@@ -347,6 +365,7 @@ export class RunController {
     this.uvSetup = uvSetup;
     this.python = python;
     this.maxConcurrentSourceIngests = Math.max(1, Math.floor(maxConcurrentSourceIngests));
+    this.firstAnalysisWaitMs = firstAnalysisWaitMs;
     this.packageCacheFolder = python.packageCacheFolder;
     this.pythonsFolder = python.pythonsFolder;
     this.jobs = new JobStore(store, uvSetup.dataFolder);
@@ -594,8 +613,8 @@ export class RunController {
    * and the cards made before the run are recorded, so that the board read afterwards shows them as no
    * longer New; rejects, and starts no run, when that fails.
    */
-  async startRun(boardId: string, boardFolder: string, options: { readsStartUpAnswers?: boolean } = {}): Promise<void> {
-    await this.startBoardRun(boardId, boardFolder, undefined, options);
+  async startRun(boardId: string, boardFolder: string): Promise<void> {
+    await this.startBoardRun(boardId, boardFolder, undefined);
   }
 
   /**
@@ -609,7 +628,7 @@ export class RunController {
     boardId: string,
     boardFolder: string,
     earlierUnreadSentences: string[] | undefined,
-    options: { preserveCardsBeforeRun?: boolean; synthesisOnly?: boolean; readsStartUpAnswers?: boolean } = {},
+    options: { preserveCardsBeforeRun?: boolean; synthesisOnly?: boolean; isFirstAnalysis?: boolean } = {},
   ): Promise<void> {
     if (this.isClosing) throw new Error(`No run starts on board "${boardId}": the runs are being stopped for good.`);
     if (this.deletingBoards.has(boardId)) throw new BoardBeingDeleted(`Board "${boardId}" is being deleted.`);
@@ -642,7 +661,8 @@ export class RunController {
       nextRunSynthesisOnly: false,
       nextRunUnreadSentences: [],
       isFindingsRebuildAsked: false,
-      readsStartUpAnswers: options.readsStartUpAnswers ?? false,
+      isFirstAnalysis: options.isFirstAnalysis ?? false,
+      isNextRunFirstAnalysis: false,
       specRunsWithoutCards: [],
     };
     const bringBackCards = () =>
@@ -821,8 +841,7 @@ export class RunController {
             this.store.appDataFolder,
           );
         }
-        if (failure !== undefined || boardRun.isStopRequested) await this.stopStartUpQuestions(boardId);
-        await this.endStartUp(boardId);
+        if (boardRun.isFirstAnalysis) await this.endStartUp(boardId);
       })
       .catch((error: unknown) => console.error(`Recording the end of the run on board "${boardId}" failed:`, error))
       .finally(async () => {
@@ -837,6 +856,7 @@ export class RunController {
           const nextUnread = [...new Set([...unreadSentences, ...boardRun.nextRunUnreadSentences])];
           await this.startBoardRun(boardId, boardFolder, nextUnread, {
             synthesisOnly: boardRun.nextRunSynthesisOnly,
+            isFirstAnalysis: boardRun.isNextRunFirstAnalysis,
           }).catch(() => {});
         } else {
           emitBoardChanged();
@@ -909,6 +929,7 @@ export class RunController {
     }
 
     const batchId = `sb-${randomBytes(6).toString("hex")}`;
+    const isNewBoard = this.startUpQuestions.get(boardId)?.isStartUpOver === false;
     const reports: TargetedRunReport[] = [];
     const initialPrepared: Promise<unknown>[] = [];
     for (const sourceName of sourceNames) {
@@ -918,6 +939,7 @@ export class RunController {
         sourceName,
         label: formatSourceIngestLabel(sourceName),
         batchId,
+        isNewBoard,
       };
       if (this.activeSourceIngestCount(boardId) < this.maxConcurrentSourceIngests) {
         const launched = this.launchTargetedRun(boardId, boardFolder, spec, {
@@ -952,16 +974,25 @@ export class RunController {
   }
 
   /**
-   * Starts the start-up questions run of a new board, beside its source ingests or its first board run. Does nothing
-   * when the board has no sources. The questions are shown until the board's first cards are made, and then become
-   * question cards (see `StartUpQuestions`); nothing waits for them.
+   * Starts the start-up questions run of a new board, beside its source ingests. Does nothing when the board has no
+   * sources. The first analysis run waits for it, and the questions are shown until that run has ended, and then become
+   * question cards (see `StartUpQuestions`).
    */
   async startStartUpQuestions(boardId: string, boardFolder: string): Promise<void> {
     if (this.isClosing) throw new Error(`No start-up questions run starts on board "${boardId}": the runs are being stopped for good.`);
     if (this.deletingBoards.has(boardId)) throw new BoardBeingDeleted(`Board "${boardId}" is being deleted.`);
     if ((await readBoardAtRunStart(boardFolder, this.store.appDataFolder)).sources.length === 0) return;
     if (this.isClosing || this.deletingBoards.has(boardId)) return;
-    this.startUpQuestions.set(boardId, { boardFolder, questions: undefined, choice: undefined, isStartUpOver: false, isBeingMadeIntoCards: false });
+    this.startUpQuestions.set(boardId, {
+      boardFolder,
+      questions: undefined,
+      choice: undefined,
+      firstAnalysis: undefined,
+      answersDueAt: undefined,
+      wait: undefined,
+      isStartUpOver: false,
+      isBeingMadeIntoCards: false,
+    });
     const launched = this.launchTargetedRun(
       boardId,
       boardFolder,
@@ -976,17 +1007,22 @@ export class RunController {
     return this.startUpQuestions.get(boardId)?.questions ?? [];
   }
 
-  /**
-   * Publishes a new revision of the start-up answers file of the board run going on the board, when it reads one. A
-   * failed write leaves the run with the revision before, so it is only logged.
-   */
-  async publishStartUpAnswers(boardId: string): Promise<void> {
-    const startUpAnswers = this.runs.get(boardId)?.startUpAnswers;
-    if (startUpAnswers === undefined) return;
-    startUpAnswers.revision++;
-    await this.store
-      .writeStartUpAnswers(startUpAnswers.boardFolder, startUpAnswers.file, startUpAnswers.revision, this.readStartUpQuestions(boardId))
-      .catch((error: unknown) => console.error(`Publishing the start-up answers to the run on board "${boardId}" failed:`, error));
+  /** When the first analysis run starts by itself, while the start-up window waits for answers; undefined otherwise. */
+  readFirstAnalysisStart(boardId: string): string | undefined {
+    return this.startUpQuestions.get(boardId)?.wait?.startsAt;
+  }
+
+  /** Called once the user answered start-up questions: the wait for answers starts again from now, and the first analysis run starts when it is due. */
+  async receiveStartUpAnswers(boardId: string): Promise<void> {
+    const state = this.startUpQuestions.get(boardId);
+    if (state?.questions === undefined || state.isStartUpOver) return;
+    state.answersDueAt = Date.now() + this.firstAnalysisWaitMs;
+    await this.startFirstAnalysisWhenDue(boardId);
+  }
+
+  /** Starts the first analysis run at once, while the start-up window waits for answers; does nothing otherwise. */
+  startFirstAnalysisNow(boardId: string): void {
+    if (this.startUpQuestions.get(boardId)?.wait !== undefined) this.startFirstAnalysis(boardId);
   }
 
   /**
@@ -1485,7 +1521,7 @@ export class RunController {
     if (cardIds.length === 0) this.specRunsWithoutCards.set(boardId, [...(this.specRunsWithoutCards.get(boardId) ?? []), { specId: spec.specId, runId: entry.report.id }]);
     // Its cards stay New through the synthesis run, which a Stop all during the recording cancels.
     const isStoppedSince = entry.isStopRequested || entry.stopGeneration !== this.readStopGeneration(boardId) || this.isClosing;
-    if (!isStoppedSince) this.requestSynthesisRun(boardId, boardFolder, [], true);
+    if (!isStoppedSince) this.requestSynthesisRun(boardId, { boardFolder, succeededCount: 0, errorSentences: [], preserveCardsBeforeRun: true });
   }
 
   /** Updates the card order for cards made outside a board run; a board run going on the board replays the update when it ends. */
@@ -1500,25 +1536,86 @@ export class RunController {
     });
   }
 
-  /** Keeps the questions the start-up questions run wrote, and makes them into question cards at once when the start-up is over. */
+  /**
+   * Keeps the questions the start-up questions run wrote, and makes them into question cards at once when the start-up is
+   * over. With no question, the first analysis run starts at once once the source ingests have ended.
+   */
   private async receiveStartUpQuestions(boardId: string, questions: StartUpQuestion[], choice: AgentProgramChoice | null): Promise<void> {
     const state = this.startUpQuestions.get(boardId);
     if (state === undefined) return;
     if (questions.length === 0 || choice === null) {
       this.startUpQuestions.delete(boardId);
+      if (state.firstAnalysis !== undefined) this.requestSynthesisRun(boardId, state.firstAnalysis);
       return;
     }
     state.questions = questions;
     state.choice = choice;
-    await this.publishStartUpAnswers(boardId);
+    state.answersDueAt = Date.now() + this.firstAnalysisWaitMs;
     if (state.isStartUpOver) await this.makeStartUpQuestionsIntoCards(boardId, state);
+    else await this.startFirstAnalysisWhenDue(boardId);
   }
 
-  /** Called when the source ingests have finished or a board run has ended: the start-up questions become question cards once they are written. */
+  /**
+   * Once the source ingests and the start-up questions run have ended: starts the first analysis run when every
+   * start-up question is answered or the wait for answers is over, else when it is over.
+   */
+  private async startFirstAnalysisWhenDue(boardId: string): Promise<void> {
+    const state = this.startUpQuestions.get(boardId);
+    if (state?.firstAnalysis === undefined || state.questions === undefined || state.answersDueAt === undefined) return;
+    const answers = await this.store.readStartUpAnswers(state.boardFolder);
+    // The wait may have ended, or Stop all been pressed, while the answers were read.
+    if (state.firstAnalysis === undefined) return;
+    const waitLeftMs = state.answersDueAt - Date.now();
+    if (waitLeftMs <= 0 || state.questions.every((_, index) => answers.has(nameStartUpQuestionCard(index)))) {
+      this.startFirstAnalysis(boardId);
+      return;
+    }
+    clearTimeout(state.wait?.timer);
+    const timer = setTimeout(() => this.startFirstAnalysis(boardId), waitLeftMs);
+    timer.unref();
+    state.wait = { startsAt: new Date(state.answersDueAt).toISOString(), timer };
+    this.events.emit(BOARD_CHANGED, boardId);
+  }
+
+  /** Starts the first analysis run of a new board, which ends its wait for answers. */
+  private startFirstAnalysis(boardId: string): void {
+    const state = this.startUpQuestions.get(boardId);
+    const firstAnalysis = state?.firstAnalysis;
+    if (state === undefined || firstAnalysis === undefined || this.isClosing || this.deletingBoards.has(boardId)) return;
+    clearTimeout(state.wait?.timer);
+    state.wait = undefined;
+    state.firstAnalysis = undefined;
+    this.requestSynthesisRun(boardId, firstAnalysis, true);
+    this.events.emit(BOARD_CHANGED, boardId);
+  }
+
+  /**
+   * The start-up questions that the first analysis run is given, each with the user's latest answer in the first
+   * `interactionLogLines` lines of the log, the lines the run takes; records that count with the run, so that the window
+   * can tell an answer the run was given from a later one.
+   */
+  private async readFirstAnalysisStartUpQuestions(boardId: string, boardFolder: string, interactionLogLines: number): Promise<AnsweredStartUpQuestion[]> {
+    const questions = this.readStartUpQuestions(boardId);
+    if (questions.length === 0) return [];
+    await this.store.writeFirstAnalysisRun(boardFolder, { startUpAnswersLines: interactionLogLines });
+    const answers = await this.store.readStartUpAnswers(boardFolder, interactionLogLines);
+    return questions.map((question, index) => {
+      const cardId = nameStartUpQuestionCard(index);
+      return { ...question, cardId, answer: answers.get(cardId)?.answer };
+    });
+  }
+
+  /**
+   * Called when the first analysis run has ended or will not start: ends any wait for answers, and the start-up
+   * questions become question cards once they are written.
+   */
   private async endStartUp(boardId: string): Promise<void> {
     const state = this.startUpQuestions.get(boardId);
     if (state === undefined) return;
     state.isStartUpOver = true;
+    clearTimeout(state.wait?.timer);
+    state.wait = undefined;
+    state.firstAnalysis = undefined;
     if (state.questions !== undefined) await this.makeStartUpQuestionsIntoCards(boardId, state);
   }
 
@@ -1595,21 +1692,28 @@ export class RunController {
     if (pending === undefined) return;
     this.pendingSourceSyntheses.delete(boardId);
     if (this.isClosing || this.deletingBoards.has(boardId)) return;
-    const stopGeneration = this.readStopGeneration(boardId);
-    // The synthesis pass starts once the start-up questions are question cards, so that it finds them on the board.
-    void this.endStartUp(boardId)
-      .catch((error: unknown) => console.error(`Making the start-up questions of board "${boardId}" into question cards failed:`, error))
-      .then(() => {
-        if (this.isClosing || this.deletingBoards.has(boardId) || this.readStopGeneration(boardId) !== stopGeneration || pending.succeededCount <= 0) return;
-        this.requestSynthesisRun(boardId, pending.boardFolder, pending.errorSentences, pending.preserveCardsBeforeRun);
-      });
+    const startUp = this.startUpQuestions.get(boardId);
+    if (startUp === undefined || startUp.isStartUpOver) {
+      if (pending.succeededCount > 0) this.requestSynthesisRun(boardId, pending);
+      return;
+    }
+    // A new board: its first analysis run waits for the start-up questions too, and none starts when no source gave a result.
+    if (pending.succeededCount <= 0) {
+      void this.endStartUp(boardId).catch((error: unknown) =>
+        console.error(`Making the start-up questions of board "${boardId}" into question cards failed:`, error),
+      );
+      return;
+    }
+    startUp.firstAnalysis = pending;
+    void this.startFirstAnalysisWhenDue(boardId).catch((error: unknown) =>
+      console.error(`Starting the first analysis run on board "${boardId}" failed:`, error),
+    );
   }
 
   private requestSynthesisRun(
     boardId: string,
-    boardFolder: string,
-    errorSentences: readonly string[],
-    preserveCardsBeforeRun: boolean,
+    { boardFolder, errorSentences, preserveCardsBeforeRun }: PendingSourceSynthesis,
+    isFirstAnalysis = false,
   ): void {
     const running = this.runs.get(boardId);
     if (running !== undefined) {
@@ -1617,6 +1721,7 @@ export class RunController {
         running.report.isNextRunWaiting = true;
         running.nextRunSynthesisOnly = true;
       }
+      running.isNextRunFirstAnalysis ||= isFirstAnalysis;
       running.nextRunUnreadSentences.push(...errorSentences);
       return;
     }
@@ -1624,6 +1729,7 @@ export class RunController {
     void this.startBoardRun(boardId, boardFolder, earlierUnread, {
       preserveCardsBeforeRun,
       synthesisOnly: true,
+      isFirstAnalysis,
     }).catch((error: unknown) => {
       console.error(`Starting a synthesis run on board "${boardId}" failed:`, error);
     });
@@ -2171,10 +2277,7 @@ export class RunController {
       ...Object.values(targetedOutcomes.prompts).map((outcome) => outcome.lineNumber),
       ...activeTargetedLogLines,
     ];
-    if (boardRun.readsStartUpAnswers) {
-      boardRun.startUpAnswers = { boardFolder, file: `${START_UP_ANSWERS_WORK_FOLDER}/${path.basename(runLogFile, path.extname(runLogFile))}.json`, revision: 0 };
-      await this.publishStartUpAnswers(boardId);
-    }
+    const startUpQuestions = boardRun.isFirstAnalysis ? await this.readFirstAnalysisStartUpQuestions(boardId, boardFolder, boardRun.boardAtStart!.interactionLogLines) : [];
     const findingsAtStart = boardRun.memoryAtStart!.find((snapshot) => snapshot.kind === "findings")!.text ?? "";
     const isFindingsNoteFull = parseMemoryFile("findings", findingsAtStart).lines.length >= MAX_FINDINGS_LINES;
     const findingsRebuild: FindingsRebuild | undefined =
@@ -2205,7 +2308,7 @@ export class RunController {
       await readRejectedReasons(boardFolder, this.store.appDataFolder),
       findingsRebuild,
       memoryCandidatePaths,
-      boardRun.startUpAnswers?.file,
+      startUpQuestions,
       boardRun.specRunsWithoutCards,
       targetedOutcomes.refusedLines,
       await readStatedLineProposalRecords(boardFolder, this.store.appDataFolder),
@@ -2322,6 +2425,7 @@ export class RunController {
                   kind: "source-ingest",
                   runId: entry.report.id,
                   sourceName: entry.spec.sourceName,
+                  isNewBoard: entry.spec.isNewBoard,
                   cardIdPrefix: sourceIngestCardIdPrefix(entry.report.id),
                   outputManifestPath,
                 }

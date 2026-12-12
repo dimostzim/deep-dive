@@ -498,7 +498,7 @@ describe("POST /api/boards/:boardId/cards server endpoint", () => {
     // Wait for initial fake run to settle.
     for (let attempt = 0; attempt < 100; attempt++) {
       const current = (await (await apiFetch(new URL(`/api/boards/${encodeURIComponent(boardId)}`, server.url))).json()) as BoardReport;
-      if (current.run === null) break;
+      if (current.run === null && !current.targetedRuns.some((run) => run.kind === "source-ingest" || run.kind === "start-up-questions")) break;
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
   });
@@ -533,8 +533,11 @@ describe("POST /api/boards/:boardId/cards server endpoint", () => {
 
     try {
       const initialBoard = await readNextSseBoard();
-      assert.equal(initialBoard.cards.length, 1);
-      assert.equal(initialBoard.cards[0]?.id, "agent-card");
+      // The card of the source ingest of paper.pdf, then the card of the first analysis run.
+      assert.equal(initialBoard.cards.length, 2);
+      const ingestCardId = initialBoard.cards[0]!.id;
+      assert.match(ingestCardId, /^s-[0-9a-f]{6}-paper$/);
+      assert.equal(initialBoard.cards[1]?.id, "agent-card");
 
       // 1. Text-only panel (defaults to width 1).
       const textResp = await apiFetch(new URL(`/api/boards/${encodeURIComponent(boardId)}/cards`, server.url), {
@@ -544,7 +547,7 @@ describe("POST /api/boards/:boardId/cards server endpoint", () => {
       });
       assert.equal(textResp.status, 201);
       const boardAfterText = (await textResp.json()) as BoardReport;
-      assert.equal(boardAfterText.cards.length, 2);
+      assert.equal(boardAfterText.cards.length, 3);
       const textCard = boardAfterText.cards[0]!;
       assert.match(textCard.id, /^user-key-observation-[0-9a-f]{8}$/);
       assert.equal(textCard.width, 1);
@@ -617,7 +620,7 @@ describe("POST /api/boards/:boardId/cards server endpoint", () => {
       const registeredUserCards = JSON.parse(await readFile(path.join(boardsFolder, boardId, USER_CARDS_FILE), "utf8")) as string[];
       assert.deepEqual(registeredUserCards, [textCard.id, pngCard.id, jpegCard.id, svgCard.id]);
       const order = JSON.parse(await readFile(path.join(boardsFolder, boardId, CARD_ORDER_FILE), "utf8")) as string[];
-      assert.deepEqual(order, [svgCard.id, jpegCard.id, pngCard.id, textCard.id, "agent-card"]);
+      assert.deepEqual(order, [svgCard.id, jpegCard.id, pngCard.id, textCard.id, ingestCardId, "agent-card"]);
 
       // Starting a subsequent agent run preserves existing user card IDs in card-order.json.
       const runResp = await apiFetch(new URL(`/api/boards/${encodeURIComponent(boardId)}/run`, server.url), { method: "POST" });
@@ -628,7 +631,7 @@ describe("POST /api/boards/:boardId/cards server endpoint", () => {
         await new Promise((resolve) => setTimeout(resolve, 10));
       }
       const orderAfterRun = JSON.parse(await readFile(path.join(boardsFolder, boardId, CARD_ORDER_FILE), "utf8")) as string[];
-      assert.deepEqual(orderAfterRun, [svgCard.id, jpegCard.id, pngCard.id, textCard.id, "agent-card"]);
+      assert.deepEqual(orderAfterRun, [svgCard.id, jpegCard.id, pngCard.id, textCard.id, ingestCardId, "agent-card"]);
 
       // Pin and thumbs-down actions work cleanly on user cards.
       const pinResp = await apiFetch(new URL(`/api/boards/${encodeURIComponent(boardId)}/cards/${textCard.id}/actions`, server.url), {

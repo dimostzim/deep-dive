@@ -1,7 +1,7 @@
-// The start-up questions of a new board: the questions a short run asks while the sources are read, and the question
-// cards they become once the board's first cards are made.
+// The start-up questions of a new board: the questions a short run asks while the sources are read, which the first
+// analysis run is given with their answers, and the question cards they become once that run has ended.
 
-import type { AgentProgramChoice, PromptHistoryItem, StartUpQuestionReport } from "../shared/api.ts";
+import type { AgentProgramChoice, StartUpQuestionReport } from "../shared/api.ts";
 import { KIND_FIELD_CHECKS, readCardRecordFields, type CardRecord, type QuestionOption } from "../shared/card-record.ts";
 import { CARD_STYLE } from "./figure-style.ts";
 import { escapeHtml, formatLocalDate } from "./user-card.ts";
@@ -24,6 +24,18 @@ export interface StartUpQuestion {
   recommendedAnswer: string;
 }
 
+/** A start-up question as the first analysis run is given it: with its card id, and the user's answer when there is one. */
+export interface AnsweredStartUpQuestion extends StartUpQuestion {
+  cardId: string;
+  answer: string | undefined;
+}
+
+/** The user's latest answer to a start-up question and the number of the line of the log of interactions that holds it. */
+export interface StartUpAnswer {
+  answer: string;
+  lineNumber: number;
+}
+
 /** A question card made from a start-up question: its card file and card record, and whether the user answered it. */
 export interface StartUpQuestionCard {
   id: string;
@@ -42,27 +54,24 @@ export function findStartUpQuestion(questions: readonly StartUpQuestion[], cardI
   return questions.find((_, index) => nameStartUpQuestionCard(index) === cardId);
 }
 
-/** What the window shows of the start-up questions, each with the user's latest answer as the prompt history holds it. */
-export function reportStartUpQuestions(questions: readonly StartUpQuestion[], promptHistory: readonly PromptHistoryItem[]): StartUpQuestionReport[] {
+/**
+ * What the window shows of the start-up questions, each with the user's latest answer from `answers`, by card id, and
+ * whether the first analysis run is given that answer: it is, unless the run took the first `startUpAnswersLines` lines
+ * of the log of interactions and the answer came after them.
+ */
+export function reportStartUpQuestions(
+  questions: readonly StartUpQuestion[],
+  answers: ReadonlyMap<string, StartUpAnswer>,
+  startUpAnswersLines: number | undefined,
+): StartUpQuestionReport[] {
   return questions.map(({ question, about, options, recommendedAnswer }, index) => {
     const cardId = nameStartUpQuestionCard(index);
-    const answer = promptHistory.find((item) => item.answeredQuestion?.cardId === cardId)?.answeredQuestion?.answer;
-    return { cardId, question: { text: question, options, recommendedAnswer }, about, ...(answer === undefined ? {} : { answer }) };
-  });
-}
-
-/**
- * Writes revision `revision` of the start-up answers file that the first board run of a board with one source reads:
- * each start-up question with its options, its recommended answer and, once the user answered it, the user's latest
- * answer from `answers`, by card id.
- */
-export function writeStartUpAnswersText(revision: number, questions: readonly StartUpQuestion[], answers: ReadonlyMap<string, string>): string {
-  const listed = questions.map(({ question, about, options, recommendedAnswer }, index) => {
-    const cardId = nameStartUpQuestionCard(index);
+    const report: StartUpQuestionReport = { cardId, question: { text: question, options, recommendedAnswer }, about };
     const answer = answers.get(cardId);
-    return { cardId, question, about, options, recommendedAnswer, ...(answer === undefined ? {} : { answer }) };
+    if (answer === undefined) return report;
+    const isLate = startUpAnswersLines !== undefined && answer.lineNumber > startUpAnswersLines;
+    return { ...report, answer: answer.answer, answerUse: isLate ? "next-run" : "first-analysis" };
   });
-  return JSON.stringify({ revision, questions: listed }, null, 2) + "\n";
 }
 
 /**
@@ -114,10 +123,9 @@ function findStartUpQuestionProblem(item: unknown, sourceNames: readonly string[
 }
 
 /**
- * Makes the question cards of the start-up questions. A question card rests on the cards made from the sources its
- * question is about: extracted cards from them and computed cards from their data. An unanswered question about sources
- * that no card was made from gets no card, since a question card rests on at least one card. An answered question gets
- * its card even then, so that the prompt history can show its options; the card is never shown.
+ * Makes the question cards of the start-up questions. A question card names the sources its question is about and rests
+ * on the cards made from them: extracted cards from them and computed cards from their data, when there are any. An
+ * answered question gets its card too, so that the prompt history can show its options; the card is never shown.
  */
 export function makeStartUpQuestionCards(
   questions: readonly StartUpQuestion[],
@@ -126,7 +134,7 @@ export function makeStartUpQuestionCards(
   choice: AgentProgramChoice,
   date: Date,
 ): StartUpQuestionCard[] {
-  return questions.flatMap((question, index) => {
+  return questions.map((question, index) => {
     const id = nameStartUpQuestionCard(index);
     const restsOn = shownCards
       .filter(({ record }) => {
@@ -135,8 +143,6 @@ export function makeStartUpQuestionCards(
         return cardSources.some((source) => source !== undefined && question.sources.includes(source));
       })
       .map((card) => card.id);
-    const isAnswered = answeredCardIds.has(id);
-    if (restsOn.length === 0 && !isAnswered) return [];
     const record: StartUpQuestionCard["record"] = {
       kind: "question",
       agentProgram: choice.agentProgram,
@@ -146,8 +152,9 @@ export function makeStartUpQuestionCards(
       options: question.options,
       recommendedAnswer: question.recommendedAnswer,
       restsOn,
+      sources: question.sources,
     };
-    return [{ id, html: writeQuestionCardHtml(question), record, isAnswered }];
+    return { id, html: writeQuestionCardHtml(question), record, isAnswered: answeredCardIds.has(id) };
   });
 }
 

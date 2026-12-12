@@ -1,26 +1,39 @@
 import { Check, Loader2 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { BoardReport, StartUpQuestionReport } from "../shared/api.ts";
-import { acceptRecommendedStartUpAnswers, answerQuestion } from "./api.ts";
+import { acceptRecommendedStartUpAnswers, answerQuestion, startFirstAnalysis } from "./api.ts";
 import { QuestionAnswers } from "./QuestionAnswers.tsx";
 import { ElapsedTime } from "./RunBar.tsx";
 
+/** What the window says of an answer: whether the first analysis run is given it. */
+const ANSWER_USE_TEXT: Record<NonNullable<StartUpQuestionReport["answerUse"]>, string> = {
+  "first-analysis": "used for the first analysis",
+  "next-run": "applies from the next run",
+};
+
 /**
  * The "Initializing board…" screen while the start-up questions are shown: each question with its answers, the
- * recommended one preselected, and one button that accepts every recommended answer not yet changed by the user.
+ * recommended one preselected, one button that accepts every recommended answer not yet changed by the user, and what
+ * the first analysis waits for: the sources to be read, or answers, with how long it still waits and a button that starts
+ * it now.
  */
 export function StartUpQuestions({
   boardId,
   questions,
+  firstAnalysisStartsAt,
+  areSourcesBeingRead,
   startedAt,
   onBoardUpdated,
 }: {
   boardId: string;
   questions: StartUpQuestionReport[];
+  firstAnalysisStartsAt: string | undefined;
+  areSourcesBeingRead: boolean;
   startedAt: string | undefined;
   onBoardUpdated: (board: BoardReport) => void;
 }) {
   const [isAccepting, setIsAccepting] = useState(false);
+  const [isStarting, setIsStarting] = useState(false);
   const [pendingAnswers, setPendingAnswers] = useState(0);
   const [error, setError] = useState<string>();
   const unanswered = questions.filter((question) => question.answer === undefined);
@@ -47,6 +60,18 @@ export function StartUpQuestions({
     }
   }
 
+  async function startNow() {
+    setIsStarting(true);
+    setError(undefined);
+    try {
+      onBoardUpdated(await startFirstAnalysis(boardId));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsStarting(false);
+    }
+  }
+
   return (
     <section className="start-up-questions" aria-labelledby="start-up-questions-title">
       <div className="board-initializing-header">
@@ -57,10 +82,11 @@ export function StartUpQuestions({
         {startedAt !== undefined && <ElapsedTime since={startedAt} className="board-initializing-elapsed" />}
       </div>
       <p className="board-initializing-subtitle">
-        While your sources are read, a few questions about what you want from them. Each answer steers the first cards.
+        While your sources are read, a few questions about what you want from them. The first analysis uses the answers given before it
+        starts.
       </p>
       <ol className="start-up-question-list">
-        {questions.map(({ cardId, question, about, answer: givenAnswer }) => (
+        {questions.map(({ cardId, question, about, answer: givenAnswer, answerUse }) => (
           <li key={cardId} className="start-up-question">
             <h3 className="start-up-question-text">{question.text}</h3>
             <p className="start-up-question-about">{about}</p>
@@ -76,11 +102,27 @@ export function StartUpQuestions({
                 <span>
                   Your answer: <strong>{givenAnswer}</strong>
                 </span>
+                {answerUse !== undefined && <span className={`start-up-question-use ${answerUse}`}>· {ANSWER_USE_TEXT[answerUse]}</span>}
               </p>
             )}
           </li>
         ))}
       </ol>
+      {areSourcesBeingRead && (
+        <div className="start-up-questions-wait" role="status">
+          <span>The first analysis waits until the sources are read.</span>
+        </div>
+      )}
+      {firstAnalysisStartsAt !== undefined && (
+        <div className="start-up-questions-wait" role="status">
+          <span>
+            The first analysis starts in <Countdown until={firstAnalysisStartsAt} /> s
+          </span>
+          <button type="button" className="secondary" disabled={isStarting} onClick={() => void startNow()}>
+            Start now
+          </button>
+        </div>
+      )}
       <div className="start-up-questions-footer">
         {unanswered.length > 0 && (
           <button
@@ -95,11 +137,24 @@ export function StartUpQuestions({
         )}
         <p className="start-up-questions-note">
           {unanswered.length > 0
-            ? "Questions you leave go ahead on the recommended answer once the sources are read, and stay on the board as question cards."
+            ? "Questions you leave go ahead on the recommended answer, and stay on the board as question cards."
             : "The board follows your answers. Change one here, or later in the prompt history."}
         </p>
       </div>
       {error !== undefined && <p className="question-status error">{error}</p>}
     </section>
   );
+}
+
+/** The whole seconds left until `until`, counted down every second, never below 0. */
+function Countdown({ until }: { until: string }) {
+  const [now, setNow] = useState(Date.now);
+
+  useEffect(() => {
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [until]);
+
+  return <>{Math.max(0, Math.ceil((Date.parse(until) - now) / 1000))}</>;
 }

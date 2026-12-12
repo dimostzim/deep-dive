@@ -95,9 +95,17 @@ const SHOWN_CARDS = [
 ];
 const NOT_NEW_CARDS = SHOWN_CARDS.map((c) => ({ ...c, isNew: false }));
 
-/** The shown cards of the board without their versions, which are hashes of the card files. */
+/** The id of a card a source ingest made, which every board created with a source has before its first analysis run. */
+const SOURCE_INGEST_CARD_ID = /^s-[0-9a-f]{6}-/;
+
+/** The shown cards of the board without their versions, which are hashes of the card files, and without the cards of source ingests. */
 function cardsOf(board: BoardReport): Omit<CardView, "version">[] {
-  return board.cards.map(({ version, ...shownCard }) => shownCard);
+  return board.cards.filter((c) => !SOURCE_INGEST_CARD_ID.test(c.id)).map(({ version, ...shownCard }) => shownCard);
+}
+
+/** The ids of the shown cards of the board, without the cards of source ingests. */
+function cardIdsOf(board: BoardReport): string[] {
+  return board.cards.filter((c) => !SOURCE_INGEST_CARD_ID.test(c.id)).map((c) => c.id);
 }
 
 /** A board report without its revision, which every read gives anew, to compare what two reads show. */
@@ -166,34 +174,45 @@ class SwitchableFakeAgentProgram extends FakeAgentProgram {
   }
 }
 
-/** Keeps what the agent program is asked to do in each non-start-up-questions run it starts from now on, oldest first. */
+/** Lets a new board's source ingest go on past its pauses, and waits until the board's first analysis run is held at its first pause. */
+async function holdFirstAnalysisRun(app: App, pauses: Pauses, boardId: string): Promise<void> {
+  await pauses.waitUntilHeld();
+  while ((await app.readBoard(boardId)).run === null) await pauses.goOn();
+}
+
+/** Whether a run is one a new board starts before its first analysis run: its start-up questions run or a source ingest. */
+function isStartUpRun(instruction: string): boolean {
+  return instruction.startsWith(START_UP_QUESTIONS_INSTRUCTION_HEADER) || (instruction.startsWith(TARGETED_RUN_INSTRUCTION_HEADER) && instruction.includes('"kind": "source-ingest"'));
+}
+
+/** Keeps what the agent program is asked to do in each run other than start-up runs it starts from now on, oldest first. */
 function recordRunRequests(agentProgram: FakeAgentProgram): RunRequest[] {
   const requests: RunRequest[] = [];
   const startRun = agentProgram.startRun.bind(agentProgram);
   agentProgram.startRun = (request, reportProgress) => {
-    if (!request.instruction.startsWith(START_UP_QUESTIONS_INSTRUCTION_HEADER)) requests.push(request);
+    if (!isStartUpRun(request.instruction)) requests.push(request);
     return startRun(request, reportProgress);
   };
   return requests;
 }
 
-/** Counts the non-start-up-questions runs the fake agent program starts from now on. */
+/** Counts the runs other than start-up runs the fake agent program starts from now on. */
 function countRuns(agentProgram: FakeAgentProgram): () => number {
   let runCount = 0;
   const startRun = agentProgram.startRun.bind(agentProgram);
   agentProgram.startRun = (request, reportProgress) => {
-    if (!request.instruction.startsWith(START_UP_QUESTIONS_INSTRUCTION_HEADER)) runCount++;
+    if (!isStartUpRun(request.instruction)) runCount++;
     return startRun(request, reportProgress);
   };
   return () => runCount;
 }
 
-/** Keeps the instruction of each non-start-up-questions run the fake agent program starts from now on. */
+/** Keeps the instruction of each run other than start-up runs the fake agent program starts from now on. */
 function keepInstructions(agentProgram: FakeAgentProgram): string[] {
   const instructions: string[] = [];
   const startRun = agentProgram.startRun.bind(agentProgram);
   agentProgram.startRun = (request, reportProgress) => {
-    if (!request.instruction.startsWith(START_UP_QUESTIONS_INSTRUCTION_HEADER)) instructions.push(request.instruction);
+    if (!isStartUpRun(request.instruction)) instructions.push(request.instruction);
     return startRun(request, reportProgress);
   };
   return instructions;
@@ -366,7 +385,7 @@ class App {
     return this.request("/api/boards", { method: "POST", body: JSON.stringify(request) });
   }
 
-  /** Creates a board with one dropped file (`growth.csv`, single board-run path) and waits until its first run has ended. */
+  /** Creates a board with one dropped file (`growth.csv`) and waits until its source ingest and its first analysis run have ended. */
   async createBoardAndRun(name: string): Promise<BoardReport> {
     const response = await this.createBoard({ name, sourcePaths: [this.droppedFiles[1]!], interestLine: "" });
     assert.equal(response.status, 201);
@@ -394,7 +413,7 @@ class App {
     try {
       return await this.waitForBoard(
         events,
-        (board) => board.run === null && !board.targetedRuns.some((run) => run.kind === "start-up-questions"),
+        (board) => board.run === null && !board.targetedRuns.some((run) => run.kind === "source-ingest" || run.kind === "start-up-questions"),
       );
     } finally {
       await events.return(undefined);
@@ -426,8 +445,9 @@ class App {
     return this.json<BoardReport>(`/api/boards/${encodeURIComponent(boardId)}`);
   }
 
+  /** The ids of the shown cards, without the cards of source ingests. */
   shownCardIds(boardId: string): Promise<string[]> {
-    return this.readBoard(boardId).then((board) => board.cards.map((c) => c.id));
+    return this.readBoard(boardId).then(cardIdsOf);
   }
 
   sourcesFolder(boardId: string): string {
@@ -660,12 +680,15 @@ describe("server with the fake agent program", () => {
 
   test("a run writes card files, card records and a card order, and the board shows the cards in that order with their widths", async () => {
     const created = (await (await app.createBoard({ name: "Run", sourcePaths: [app.droppedFiles[0]!], interestLine: "" })).json()) as BoardReport;
-    assert.notEqual(created.run, null);
+    assert.deepEqual([created.run, created.targetedRuns.some((run) => run.kind === "source-ingest")], [null, true]);
     const board = await app.waitForRunEnd(created.id);
 
     assert.deepEqual(cardsOf(board), SHOWN_CARDS);
     assert.deepEqual(withoutRevision(await app.json<BoardReport>(`/api/boards/${board.id}`)), withoutRevision(board));
-    assert.deepEqual(JSON.parse(await readFile(path.join(app.boardsFolder, board.id, "card-order.json"), "utf8")), CARDS.map((c) => c.id));
+    // The card of the source ingest of paper.pdf, then the cards of the first analysis run.
+    const cardOrder = JSON.parse(await readFile(path.join(app.boardsFolder, board.id, "card-order.json"), "utf8")) as string[];
+    assert.match(cardOrder[0]!, SOURCE_INGEST_CARD_ID);
+    assert.deepEqual(cardOrder.slice(1), CARDS.map((c) => c.id));
     assert.deepEqual(JSON.parse(await readFile(path.join(app.cardsFolder(board.id), "figure.json"), "utf8")), RECORD);
     assert.match(await readFile(path.join(app.cardsFolder(board.id), "figure.html"), "utf8"), /<body><svg><\/svg>figure<\/body>/);
   });
@@ -680,7 +703,7 @@ describe("server with the fake agent program", () => {
     await writeFile(path.join(app.cardsFolder(board.id), "bad-width.json"), JSON.stringify(RECORD));
     const shown = await app.json<BoardReport>(`/api/boards/${board.id}`);
     assert.deepEqual(
-      shown.cards.map((c) => ({ id: c.id, width: c.width })),
+      cardsOf(shown).map((c) => ({ id: c.id, width: c.width })),
       [...SHOWN_CARDS.map((c) => ({ id: c.id, width: c.width })), { id: "full-width", width: 4 }],
     );
   });
@@ -1274,7 +1297,7 @@ describe("server with the fake agent program", () => {
       await rm(path.join(app.dataFolder, "board-state"), { recursive: true, force: true });
       await writeFile(path.join(app.boardsFolder, board.id, "card-order.json"), orderText);
       assert.deepEqual(await app.shownCardIds(board.id), ["figure", "plain", "wide-table"]);
-      assert.equal((await app.waitForRunEnd(board.id)).cards.length, 3);
+      assert.equal(cardIdsOf(await app.waitForRunEnd(board.id)).length, 3);
     });
   }
 
@@ -1334,19 +1357,19 @@ describe("server with the fake agent program", () => {
     const events = app.readBoardEvents(board.id);
     assert.deepEqual(cardsOf((await events.next()).value!), SHOWN_CARDS);
     await app.actOnCard(board.id, "figure", "pin");
-    assert.deepEqual((await events.next()).value?.cards.map((c: CardView) => [c.id, c.pinned]), [["figure", true], ["wide-table", false], ["plain", false]]);
+    assert.deepEqual(cardsOf((await events.next()).value!).map((c) => [c.id, c.pinned]), [["figure", true], ["wide-table", false], ["plain", false]]);
     await app.actOnCard(board.id, "plain", "thumbs-up");
     assert.equal((await events.next()).value?.cards.find((c: CardView) => c.id === "plain")?.thumbsUp, true);
     await app.actOnCard(board.id, "plain", "thumbs-down");
-    assert.deepEqual((await events.next()).value?.cards.map((c: CardView) => c.id), ["figure", "wide-table"]);
+    assert.deepEqual(cardIdsOf((await events.next()).value!), ["figure", "wide-table"]);
     await events.return(undefined);
   });
 
   test("a pinned card moves to the top at once, stays on top after a later run and a restart, and can be unpinned", async () => {
     const board = await app.createBoardAndRun("Pins");
     const pinned = await app.actOnCard(board.id, "figure", "pin");
-    assert.deepEqual(pinned.cards.map((c) => [c.id, c.pinned]), [["figure", true], ["wide-table", false], ["plain", false]]);
-    assert.deepEqual((await app.actOnCard(board.id, "plain", "pin")).cards.map((c) => c.id), ["plain", "figure", "wide-table"]);
+    assert.deepEqual(cardsOf(pinned).map((c) => [c.id, c.pinned]), [["figure", true], ["wide-table", false], ["plain", false]]);
+    assert.deepEqual(cardIdsOf(await app.actOnCard(board.id, "plain", "pin")), ["plain", "figure", "wide-table"]);
 
     // The later run writes a card order with the pinned cards last.
     await app.updateBoard(board.id);
@@ -1355,7 +1378,7 @@ describe("server with the fake agent program", () => {
     assert.deepEqual(await app.shownCardIds(board.id), ["plain", "figure", "wide-table"]);
 
     const unpinned = await app.actOnCard(board.id, "plain", "unpin");
-    assert.deepEqual(unpinned.cards.map((c) => [c.id, c.pinned]), [["figure", true], ["wide-table", false], ["plain", false]]);
+    assert.deepEqual(cardsOf(unpinned).map((c) => [c.id, c.pinned]), [["figure", true], ["wide-table", false], ["plain", false]]);
   });
 
   test("a thumbs up is shown on the card, does not move it, and is kept after a restart", async () => {
@@ -1380,7 +1403,7 @@ describe("server with the fake agent program", () => {
     const cardRecordFile = path.join(app.cardsFolder(board.id), "plain.json");
     const filesBefore = [await readFile(cardFile, "utf8"), await readFile(cardRecordFile, "utf8")];
     const removed = await app.actOnCard(board.id, "plain", "thumbs-down");
-    assert.deepEqual(removed.cards.map((c) => c.id), ["wide-table", "figure"]);
+    assert.deepEqual(cardIdsOf(removed), ["wide-table", "figure"]);
     assert.deepEqual(JSON.parse(await readFile(app.removedCardsPath(board.id), "utf8")), ["plain"]);
     assert.deepEqual([await readFile(cardFile, "utf8"), await readFile(cardRecordFile, "utf8")], filesBefore);
 
@@ -1420,7 +1443,7 @@ describe("server with the fake agent program", () => {
       '{"time":"2026-12-08T19:59:00.000Z","action":"pin","cardId":"figure"}\nnot json\n{"time":"2026-12-08T20:00:00.000Z","action":"thumbs-up","cardId":"plain"}\n{"time":"2026-12-',
     );
     const reported = await app.json<BoardReport>(`/api/boards/${board.id}`);
-    assert.deepEqual(reported.cards.map((c) => [c.id, c.pinned, c.thumbsUp]), [["figure", true, false], ["wide-table", false, false], ["plain", false, true]]);
+    assert.deepEqual(cardsOf(reported).map((c) => [c.id, c.pinned, c.thumbsUp]), [["figure", true, false], ["wide-table", false, false], ["plain", false, true]]);
 
     await app.actOnCard(board.id, "wide-table", "pin");
     assert.deepEqual(await app.shownCardIds(board.id), ["wide-table", "figure", "plain"]);
@@ -1510,7 +1533,7 @@ describe("server with the fake agent program", () => {
     const newCards = [{ id: "later", width: 1, pinned: false, thumbsUp: false, isNew: true }, ...[...NOT_NEW_CARDS].reverse()];
     assert.deepEqual(cardsOf(second), newCards);
     const cardsBefore = JSON.parse(await readFile(path.join(app.boardsFolder, first.id, "cards-before-last-run.json"), "utf8"));
-    assert.deepEqual(cardsBefore, SHOWN_CARDS.map((c) => c.id));
+    assert.deepEqual(cardsBefore.filter((id: string) => !SOURCE_INGEST_CARD_ID.test(id)), SHOWN_CARDS.map((c) => c.id));
 
     await app.restart();
     assert.deepEqual(cardsOf(await app.readBoard(first.id)), newCards);
@@ -1656,7 +1679,7 @@ describe("server with the fake agent program", () => {
     const learnsFrom = (lines: string) => `The interest profile learns from ${lines} of the log, including the lines that targeted runs handled\\.`;
     const learnsFromNoLine = "The interest profile learns from no line of the log\\.";
     const expected = [
-      [`^The log had no lines when this run started, so no line is new\\. ${learnsFromNoLine} Lines that appear while you work ${later}$`, `^No run has finished on this board before, so every source is new: "growth\\.csv"\\. ${laterSources}$`],
+      [`^The log had no lines when this run started, so no line is new\\. ${learnsFromNoLine} Lines that appear while you work ${later}$`, `^These sources in sources/ were already ingested by parallel per-source workers and their individual cards are already in cards/ \\(do not make again a figure, table or plot that is already on the board\\): "growth\\.csv"\\. ${laterSources}$`],
       [`^Every line of the log is new: lines 1 to 2\\. ${learnsFrom("lines 1 to 2")} Lines after line 2 that appear while you work ${later}$`, `^No source was added since the last finished run started\\. ${laterSources}$`],
       [`^Lines 1 to 2 of the log were there when the last finished run started; line 3 is new\\. ${learnsFrom("line 3")} Lines after line 3 `, "^No source was added"],
       [`^No line of the log is new: its 3 lines were there when the last finished run started\\. ${learnsFromNoLine} `, `^These sources in sources/ were added since the last finished run started: "notes\\.txt"\\. ${laterSources}$`],
@@ -1815,14 +1838,15 @@ describe("server with the fake agent program", () => {
   });
 
   test("an unread source is reported at the end of the run, kept after a restart, and removed when the next run starts", async () => {
+    const created = await app.createBoardAndRun("Unread");
     app.agentProgram.unreadSources = [
       { source: "paper.pdf", reason: "the file is encrypted" },
       { source: "growth.csv", reason: "It is empty." },
     ];
-    const board = await app.createBoardAndRun("Unread");
+    const board = await app.updateBoard(created.id);
     const message = '"paper.pdf" could not be read: the file is encrypted.\n"growth.csv" could not be read: It is empty.';
     assert.equal(board.endOfRunMessage, message);
-    assert.deepEqual(cardsOf(board), SHOWN_CARDS);
+    assert.deepEqual(cardIdsOf(board), SHOWN_CARDS.map((c) => c.id));
     assert.equal(await readFile(path.join(app.boardsFolder, board.id, "end-of-run-message.txt"), "utf8"), message + "\n");
     await app.restart();
     assert.equal((await app.readBoard(board.id)).endOfRunMessage, message);
@@ -2253,12 +2277,12 @@ describe("server with the fake agent program", () => {
     assert.deepEqual(await readdir(outsideFolder), []);
   });
 
-  test("a run fails at its start, with the reason, when uv is neither found nor downloaded, and starts no agent program", async () => {
+  test("a new board's source ingest fails at its start, with the reason, when uv is neither found nor downloaded, and starts no agent program", async () => {
     app.uvFolders = [path.join(app.folder, "no-uv-here")];
     await app.restart();
     const runCount = countRuns(app.agentProgram);
     const board = await app.createBoardAndRun("No uv");
-    assert.ok((board.endOfRunMessage ?? "").startsWith("The run failed: uv was not found, and downloading uv 0.0.0-test from http://127.0.0.1:9/uv.tar.gz failed: "));
+    assert.ok((board.endOfRunMessage ?? "").startsWith('"Analyzing growth.csv" failed: The run failed: uv was not found, and downloading uv 0.0.0-test from http://127.0.0.1:9/uv.tar.gz failed: '));
     assert.ok((board.endOfRunMessage ?? "").endsWith(`. ${uvInstallHint()}`));
     assert.equal(runCount(), 0);
     assert.deepEqual(board.cards, []);
@@ -2332,7 +2356,7 @@ describe("server with the fake agent program", () => {
       const board = await app.createBoardAndRun("Wrong checksum");
       assert.equal(
         board.endOfRunMessage,
-        `The run failed: uv was not found, and downloading uv 0.0.0-test from ${app.uvDownload.url} failed: the download does not have the expected SHA-256. ${uvInstallHint()}`,
+        `"Analyzing growth.csv" failed: The run failed: uv was not found, and downloading uv 0.0.0-test from ${app.uvDownload.url} failed: the download does not have the expected SHA-256. ${uvInstallHint()}`,
       );
       assert.equal(runCount(), 0);
       await assert.rejects(stat(copyPath()));
@@ -2342,12 +2366,13 @@ describe("server with the fake agent program", () => {
       );
     });
 
-    /** Starts a run on a new board and waits until its status line says that it downloads uv. */
+    /** Creates a board and waits until the status line of its source ingest says that it downloads uv. */
     async function startDownloadingRun(name: string): Promise<string> {
-      const created = await app.createBoard({ name, sourcePaths: [app.droppedFiles[0]!], interestLine: "" });
+      const created = await app.createBoard({ name, sourcePaths: [app.droppedFiles[1]!], interestLine: "" });
       assert.equal(created.status, 201);
       const boardId = ((await created.json()) as BoardReport).id;
-      while (!(await app.readBoard(boardId)).run?.progress.startsWith("Downloading uv")) await new Promise((resolve) => setTimeout(resolve, 10));
+      const isDownloading = (board: BoardReport) => board.targetedRuns.some((run) => run.kind === "source-ingest" && run.progress.startsWith("Downloading uv"));
+      while (!isDownloading(await app.readBoard(boardId))) await new Promise((resolve) => setTimeout(resolve, 10));
       return boardId;
     }
 
@@ -2357,7 +2382,7 @@ describe("server with the fake agent program", () => {
       await app.restart();
       const boardId = await startDownloadingRun("Stop during download");
       let startedAt = Date.now();
-      const stopped = await app.stopRun(boardId);
+      const stopped = (await (await app.stopAllProcesses(boardId)).json()) as BoardReport;
       assert.ok(Date.now() - startedAt < 3000, `the stop took ${Date.now() - startedAt} ms`);
       assert.equal((await app.waitForRunEnd(boardId)).endOfRunMessage, null);
       assert.equal(stopped.cards.length, 0);
@@ -2380,7 +2405,7 @@ describe("server with the fake agent program", () => {
       answers = false;
       await app.restart();
       const board = await app.createBoardAndRun("No answer");
-      assert.match(board.endOfRunMessage ?? "", /^The run failed: uv was not found, and downloading uv 0\.0\.0-test from .+ failed: .*(timeout|timed out|aborted).*/i);
+      assert.match(board.endOfRunMessage ?? "", /^"Analyzing growth\.csv" failed: The run failed: uv was not found, and downloading uv 0\.0\.0-test from .+ failed: .*(timeout|timed out|aborted).*/i);
       await assert.rejects(stat(copyPath()));
     });
   });
@@ -2544,8 +2569,7 @@ describe("server with the fake agent program", () => {
     const runLogs = (await readdir(path.join(boardFolder, "run-logs"))).filter((name) => !name.includes("-targeted-"));
     assert.equal(runLogs.length, 1);
     const runLogFile = path.join(boardFolder, "run-logs", runLogs[0]!);
-    // The first run of a board with one source also records the revision of the start-up answers it read; this board's run asks none.
-    assert.deepEqual((await readFile(runLogFile, "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line)), [{ startUpAnswersRevision: 1 }, failedAnalysis]);
+    assert.deepEqual((await readFile(runLogFile, "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line)), [failedAnalysis]);
     assert.equal(requests.length, 1);
     assert.equal(await realpath(requests[0]!.runLogFile), await realpath(runLogFile));
     assert.ok(requests[0]!.instruction.includes(`>> run-logs/${runLogs[0]}`));
@@ -3458,13 +3482,13 @@ describe("server with two agent programs to choose from", () => {
     assert.deepEqual([firstRequests.length, secondRequests.length], [0, 1]);
   });
 
-  test("a new board when no agent program is available gets no choice, and its first run fails with the reason", async () => {
+  test("a new board when no agent program is available gets no choice, and its source ingest fails with the reason", async () => {
     first.unavailableReason = "not installed";
     second.unavailableReason = "not signed in";
     const board = await app.createBoardAndRun("None available");
     assert.deepEqual(board.agentProgramChoice, FIRST_CHOICE);
     await assert.rejects(readChoiceFile(board.id), { code: "ENOENT" });
-    assert.equal(board.endOfRunMessage, "The run failed: fake agent program A is unavailable: not installed.");
+    assert.equal(board.endOfRunMessage, '"Analyzing growth.csv" failed: The run failed: fake agent program A is unavailable: not installed.');
   });
 
   test("a model without effort levels is chosen without one, and the run is started without one", async () => {
@@ -3509,7 +3533,7 @@ describe("server with two agent programs to choose from", () => {
     assert.equal(secondRequests.length, 1);
     // The second agent program read the interest profile the first one wrote, and the whole log of interactions.
     assert.equal(moved.interestProfile, "growth of yeast\n");
-    assert.deepEqual(moved.cards.map((card) => [card.id, card.isNew]), [["wide-table", false], ["figure", true]]);
+    assert.deepEqual(cardsOf(moved).map((card) => [card.id, card.isNew]), [["wide-table", false], ["figure", true]]);
     assert.deepEqual(
       [(await readCardRecordFile(board.id, "wide-table")).agentProgram, (await readCardRecordFile(board.id, "figure")).agentProgram],
       [FIRST, SECOND],
@@ -3534,7 +3558,7 @@ describe("server with two agent programs to choose from", () => {
     pauses.holdAgain();
     const created = await app.createBoard({ name: "During", sourcePaths: [app.droppedFiles[0]!], interestLine: "" });
     const board = (await created.json()) as BoardReport;
-    await pauses.waitUntilHeld();
+    await holdFirstAnalysisRun(app, pauses, board.id);
     const changed = await choose(board.id, SECOND_CHOICE);
     assert.notEqual(changed.run, null);
     assert.deepEqual(changed.agentProgramChoice, SECOND_CHOICE);
@@ -3898,7 +3922,7 @@ describe("server with Antigravity, played by a stand-in program: refusals, runs 
       const board = await overlappingApp.createBoardAndRun("Overlapping cache");
       assert.match(
         board.endOfRunMessage ?? "",
-        /^The run failed: Antigravity was not started: the package cache folder .+ overlaps .+, which Antigravity keeps closed to writes\./,
+        /^"Analyzing growth\.csv" failed: The run failed: Antigravity was not started: the package cache folder .+ overlaps .+, which Antigravity keeps closed to writes\./,
       );
       await assert.rejects(stat(path.join(overlappingApp.boardsFolder, board.id, "stand-in-call.json")));
     } finally {
@@ -3936,8 +3960,8 @@ test("one board moves from Claude Code to Codex to Antigravity and back to Claud
       assert.equal(moved.endOfRunMessage, null, choice.agentProgram);
       assert.deepEqual(moved.agentProgramChoice, choice);
       const runLogs = (await readdir(path.join(boardFolder, "run-logs"))).filter((name) => !name.includes("-targeted-")).sort();
-      // The first run of the board, before the scenario file, failed; one run log per run follows.
-      assert.equal(runLogs.length, index + 2);
+      // The source ingest of the new board, before the scenario file, failed, so no first analysis run followed; one run log per run follows.
+      assert.equal(runLogs.length, index + 1);
       const runLog = (await readFile(path.join(boardFolder, "run-logs", runLogs.at(-1)!), "utf8")).trim().split("\n");
       assert.match(runLog.at(-1)!, lastLines[index]!, choice.agentProgram);
     }
@@ -3960,11 +3984,13 @@ describe("server with a fake agent program that pauses", () => {
     await app.stop();
   });
 
+  /** Creates a board with paper.pdf and waits until its first analysis run is held at its first pause. */
   async function createHeldBoard(name: string): Promise<BoardReport> {
     const response = await app.createBoard({ name, sourcePaths: [app.droppedFiles[0]!], interestLine: "" });
     assert.equal(response.status, 201);
-    await pauses.waitUntilHeld();
-    return (await response.json()) as BoardReport;
+    const { id } = (await response.json()) as BoardReport;
+    await holdFirstAnalysisRun(app, pauses, id);
+    return app.readBoard(id);
   }
 
   test("during a run each card appears once its card file and card record are complete, and the status line follows the agent program", async () => {
@@ -3991,11 +4017,11 @@ describe("server with a fake agent program that pauses", () => {
     // progress report has to be through before the card record is written, so that it cannot bring the card.
     await pauses.goOn(3);
     const plainStarted = await app.waitForBoard(events, (board) => board.run?.progress === "Writing card plain");
-    assert.deepEqual(plainStarted.cards.map((c) => c.id), ["wide-table"]);
+    assert.deepEqual(cardIdsOf(plainStarted), ["wide-table"]);
     await pauses.goOn();
     const twoCards = await app.waitForBoard(events, (board) => board.cards.length > 1);
     // No card order is written yet, so the cards follow by id.
-    assert.deepEqual(twoCards.cards.map((c) => c.id), ["plain", "wide-table"]);
+    assert.deepEqual(cardIdsOf(twoCards), ["plain", "wide-table"]);
     assert.equal(twoCards.run?.progress, "Writing card plain");
     await events.return(undefined);
 
@@ -4008,9 +4034,9 @@ describe("server with a fake agent program that pauses", () => {
     // Held after the card record of "plain".
     await pauses.goOn(5);
     const actions: [string, CardAction, (board: BoardReport) => unknown, unknown][] = [
-      ["wide-table", "thumbs-up", (board) => board.cards.map((c) => [c.id, c.thumbsUp]), [["plain", false], ["wide-table", true]]],
-      ["wide-table", "pin", (board) => board.cards.map((c) => [c.id, c.pinned]), [["wide-table", true], ["plain", false]]],
-      ["plain", "thumbs-down", (board) => board.cards.map((c) => c.id), ["wide-table"]],
+      ["wide-table", "thumbs-up", (board) => cardsOf(board).map((c) => [c.id, c.thumbsUp]), [["plain", false], ["wide-table", true]]],
+      ["wide-table", "pin", (board) => cardsOf(board).map((c) => [c.id, c.pinned]), [["wide-table", true], ["plain", false]]],
+      ["plain", "thumbs-down", (board) => cardIdsOf(board), ["wide-table"]],
     ];
     for (const [count, [cardId, action, readShown, shown]] of actions.entries()) {
       const board = await app.actOnCard(created.id, cardId, action);
@@ -4027,7 +4053,7 @@ describe("server with a fake agent program that pauses", () => {
       { id: "figure", width: 2, pinned: false, thumbsUp: false, isNew: true },
     ]);
     assert.deepEqual(
-      JSON.parse(await readFile(path.join(app.boardsFolder, created.id, "card-order.json"), "utf8")),
+      (JSON.parse(await readFile(path.join(app.boardsFolder, created.id, "card-order.json"), "utf8")) as string[]).filter((id) => !SOURCE_INGEST_CARD_ID.test(id)),
       CARDS.map((c) => c.id).filter((id) => id !== "plain"),
     );
   });
@@ -4204,7 +4230,7 @@ describe("server with a fake agent program that pauses", () => {
     const startRun = app.agentProgram.startRun.bind(app.agentProgram);
     // Each run takes until the test lets it stop, as a real agent program takes a while to end.
     app.agentProgram.startRun = (request, reportProgress) => {
-      if (!request.instruction.startsWith(START_UP_QUESTIONS_INSTRUCTION_HEADER)) runCount++;
+      if (!isStartUpRun(request.instruction)) runCount++;
       const run = startRun(request, reportProgress);
       return { done: run.done, stop: () => stopHeld.then(() => run.stop()) };
     };
@@ -4263,7 +4289,7 @@ describe("server with a fake agent program that pauses", () => {
     await app.actOnCard(created.id, "plain", "thumbs-down");
     pauses.letGo();
     const ended = await app.waitForRunEnd(created.id);
-    assert.deepEqual(ended.cards.map((c) => c.id), ["added", "wide-table"]);
+    assert.deepEqual(cardIdsOf(ended), ["added", "wide-table"]);
     assert.deepEqual(JSON.parse(await readFile(app.removedCardsPath(created.id), "utf8")), ["figure", "plain"]);
   });
 
@@ -4280,7 +4306,7 @@ describe("server with a fake agent program that pauses", () => {
     await writeFile(path.join(app.boardsFolder, created.id, "cards-to-bring-back.json"), '{"cards": ["plain"]}');
     pauses.letGo();
     const ended = await app.waitForRunEnd(created.id);
-    assert.deepEqual([ended.cards.map((c) => c.id), ended.endOfRunMessage], [["wide-table", "figure"], null]);
+    assert.deepEqual([cardIdsOf(ended), ended.endOfRunMessage], [["wide-table", "figure"], null]);
     assert.deepEqual(JSON.parse(await readFile(app.removedCardsPath(created.id), "utf8")), ["plain"]);
   });
 
@@ -4389,8 +4415,12 @@ describe("server with a fake agent program that pauses", () => {
   ];
   for (const [waitingRunCase, unreadSources, message] of unreadInWaitingRun) {
     test(`an unread source is still named after the waiting run that follows, which has ${waitingRunCase}`, async () => {
+      const response = await app.createBoard({ name: "Unread then waiting", sourcePaths: [app.droppedFiles[0]!], interestLine: "" });
+      const created = (await response.json()) as BoardReport;
+      // The source ingest has started, held at its first pause, so only the first analysis run is given the unread source.
+      await pauses.waitUntilHeld();
       app.agentProgram.unreadSources = [{ source: "paper.pdf", reason: "the file is encrypted" }];
-      const created = await createHeldBoard("Unread then waiting");
+      await holdFirstAnalysisRun(app, pauses, created.id);
       app.agentProgram.unreadSources = unreadSources;
       assert.equal((await app.addSources(created.id, [await app.writeUserFile("notes.txt", "")])).status, 201);
       pauses.letGo();
@@ -4447,7 +4477,7 @@ describe("server with a fake agent program that pauses", () => {
       pauses.letGo();
       const ended = await app.waitForRunEnd(board.id);
       assert.ok((await readdir(app.sourcesFolder(board.id))).includes("queued-paper.pdf"));
-      assert.deepEqual(ended.cards.map((c) => c.id), ["lag-phase-paper"]);
+      assert.deepEqual(cardIdsOf(ended), ["lag-phase-paper"]);
     } finally {
       remote.closeAllConnections();
       await new Promise((resolve) => remote.close(resolve));
@@ -4548,13 +4578,13 @@ describe("thumbs-down feedback popover API (remove, send to end, remake)", () =>
     const emptyResp = await app.sendThumbsDown(board.id, "plain");
     assert.equal(emptyResp.status, 200);
     const afterEmpty = (await emptyResp.json()) as BoardReport;
-    assert.deepEqual(afterEmpty.cards.map((c) => c.id), ["wide-table", "figure"]);
+    assert.deepEqual(cardIdsOf(afterEmpty), ["wide-table", "figure"]);
 
     // Reason is trimmed and logged, and, applied across the board, honored on the next run.
     const withReasonResp = await app.sendThumbsDown(board.id, "figure", { reason: "  Not interested in this topic  ", acrossBoard: true });
     assert.equal(withReasonResp.status, 200);
     const afterReason = (await withReasonResp.json()) as BoardReport;
-    assert.deepEqual(afterReason.cards.map((c) => c.id), ["wide-table"]);
+    assert.deepEqual(cardIdsOf(afterReason), ["wide-table"]);
     assert.deepEqual(JSON.parse(await readFile(app.removedCardsPath(board.id), "utf8")), ["plain", "figure"]);
 
     const log = await app.readInteractionLog(board.id);
@@ -4593,7 +4623,7 @@ describe("thumbs-down feedback popover API (remove, send to end, remake)", () =>
     assert.equal(demote1Resp.status, 200);
     const demote1 = (await demote1Resp.json()) as BoardReport;
     assert.deepEqual(
-      demote1.cards.map((c) => [c.id, c.pinned, c.isDemoted, c.demotedOrder]),
+      cardsOf(demote1).map((c) => [c.id, c.pinned, c.isDemoted, c.demotedOrder]),
       [
         ["wide-table", false, undefined, undefined],
         ["plain", false, undefined, undefined],
@@ -4606,7 +4636,7 @@ describe("thumbs-down feedback popover API (remove, send to end, remake)", () =>
     assert.equal(demote2Resp.status, 200);
     const demote2 = (await demote2Resp.json()) as BoardReport;
     assert.deepEqual(
-      demote2.cards.map((c) => [c.id, c.isDemoted, c.demotedOrder]),
+      cardsOf(demote2).map((c) => [c.id, c.isDemoted, c.demotedOrder]),
       [
         ["plain", undefined, undefined],
         ["figure", true, 0],
@@ -4620,7 +4650,7 @@ describe("thumbs-down feedback popover API (remove, send to end, remake)", () =>
     assert.equal((await app.startRun(board.id)).status, 201);
     const afterRun = await app.waitForRunEnd(board.id);
     assert.deepEqual(
-      afterRun.cards.map((c) => [c.id, c.isDemoted, c.demotedOrder]),
+      cardsOf(afterRun).map((c) => [c.id, c.isDemoted, c.demotedOrder]),
       [
         ["plain", undefined, undefined],
         ["figure", true, 0],
@@ -4632,7 +4662,7 @@ describe("thumbs-down feedback popover API (remove, send to end, remake)", () =>
     // Pinning a demoted card clears its demoted status cleanly and keeps it non-demoted even after unpinning.
     const pinnedBack = await app.actOnCard(board.id, "figure", "pin");
     assert.deepEqual(
-      pinnedBack.cards.map((c) => [c.id, c.pinned, c.isDemoted, c.demotedOrder]),
+      cardsOf(pinnedBack).map((c) => [c.id, c.pinned, c.isDemoted, c.demotedOrder]),
       [
         ["figure", true, undefined, undefined],
         ["plain", false, undefined, undefined],
@@ -4733,7 +4763,7 @@ describe("thumbs-down feedback popover API (remove, send to end, remake)", () =>
     const afterLaterRun = await app.waitForRunEnd(board.id);
     assert.equal(afterLaterRun.run, null);
     assert.deepEqual(
-      afterLaterRun.cards.map((c) => c.id),
+      cardIdsOf(afterLaterRun),
       ["wide-table", "plain-part-1", "plain-part-2", "figure"],
     );
     assert.equal(afterLaterRun.cards.find((c) => c.id === "figure")?.version, updatedFigure.version);
@@ -4785,7 +4815,7 @@ describe("thumbs-down feedback popover API (remove, send to end, remake)", () =>
     await rm(path.join(app.cardsFolder(board.id), "plain.json"));
     pauses.letGo();
     const afterSplit = await app.waitForAllRunsEnd(board.id);
-    const ids = afterSplit.cards.map((c) => c.id);
+    const ids = cardIdsOf(afterSplit);
     const plain = afterSplit.cards.find((c) => c.id === "plain");
     assert.equal(plain?.pinned, true);
     assert.equal(plain?.version, plainVersion);
@@ -4856,7 +4886,7 @@ describe("parallel targeted runs, atomic card-order updates, and process stop en
     const board = await app.createBoardAndRun("Stop all overtakes a remake");
     await app.actOnCard(board.id, "wide-table", "pin");
     const readCardFiles = () => Promise.all(["wide-table.html", "wide-table.json"].map((name) => readFile(path.join(app.cardsFolder(board.id), name), "utf8")));
-    const readShownCards = async () => (await app.readBoard(board.id)).cards.map((card) => [card.id, card.pinned, Boolean(card.isRemaking)]);
+    const readShownCards = async () => cardsOf(await app.readBoard(board.id)).map((card) => [card.id, card.pinned, Boolean(card.isRemaking)]);
     const filesBefore = await readCardFiles();
     const cardsBefore = await readShownCards();
     assert.deepEqual(cardsBefore[0], ["wide-table", true, false]);
@@ -4958,7 +4988,7 @@ describe("parallel targeted runs, atomic card-order updates, and process stop en
     ];
     const board = await app.createBoardAndRun("Parallel targeted runs");
     assert.deepEqual(
-      board.cards.map((c) => c.id),
+      cardIdsOf(board),
       ["wide-table", "plain", "figure"],
     );
     await app.writeInterestProfile(board.id, "Keep this exact profile\n");
@@ -4991,7 +5021,7 @@ describe("parallel targeted runs, atomic card-order updates, and process stop en
       pauses.letGo();
       const done = await app.waitForBoard(events, (b) => b.targetedRuns.length === 0 && b.activeProcesses.length === 0);
       assert.deepEqual(
-        done.cards.map((c) => c.id),
+        cardIdsOf(done),
         ["wide-table", "plain-part-1", "plain-part-2", "figure"],
       );
       assert.equal(done.interestProfile, "Edited while targeted runs active\n");
@@ -5114,10 +5144,10 @@ describe("parallel targeted runs, atomic card-order updates, and process stop en
       assert.equal(createdResp.status, 201);
       const created = (await createdResp.json()) as BoardReport;
 
-      // Wait for initial run to finish.
+      // Wait for the source ingest and the first analysis run to finish.
       for (let i = 0; i < 100; i++) {
         const current = (await (await fetch(new URL(`/api/boards/${encodeURIComponent(created.id)}`, symServer.url), { headers: symServer.authHeaders })).json()) as BoardReport;
-        if (current.run === null) break;
+        if (current.run === null && current.targetedRuns.length === 0 && recordedInstructions.length > 0) break;
         await new Promise((r) => setTimeout(r, 20));
       }
       // General board run instruction must name `run-logs/<stamp>.jsonl` with no `..` traversal.
@@ -5148,7 +5178,7 @@ describe("parallel targeted runs, atomic card-order updates, and process stop en
     const board = await app.createBoardAndRun("No output manifest");
     const boardFolder = path.join(app.boardsFolder, board.id);
     assert.deepEqual(
-      board.cards.map((c) => c.id),
+      cardIdsOf(board),
       ["wide-table", "plain", "figure"],
     );
 
@@ -5170,7 +5200,7 @@ describe("parallel targeted runs, atomic card-order updates, and process stop en
     await app.waitForAllRunsEnd(board.id);
 
     const savedOrder = JSON.parse(await readFile(path.join(boardFolder, "card-order.json"), "utf8")) as string[];
-    assert.deepEqual(savedOrder, ["wide-table", "no-record", "plain", "figure"]);
+    assert.deepEqual(savedOrder.filter((id) => !SOURCE_INGEST_CARD_ID.test(id)), ["wide-table", "no-record", "plain", "figure"]);
     assert.ok(!savedOrder.includes("unrelated-other"));
   });
 
@@ -5739,7 +5769,7 @@ describe("analysis specs in the Jobs queue", () => {
 
     // The next read, with no restart, turns the cards into specs; the paper suggestion card stays on the board.
     const migrated = await app.readBoard(board.id);
-    assert.deepEqual(migrated.cards.map((card) => card.id).sort(), [CARDS[0]!.id, "lag-phase-paper"].sort());
+    assert.deepEqual(cardsOf(migrated).map((card) => card.id).sort(), [CARDS[0]!.id, "lag-phase-paper"].sort());
     assert.deepEqual(
       migrated.queuedJobs.map((job) => [job.id, job.title, job.estimate, job.state]).sort(),
       [
@@ -5805,8 +5835,8 @@ describe("analysis specs in the Jobs queue", () => {
       .filter((chunk): chunk is string => typeof chunk === "string" && chunk.startsWith('{"op":"read_file"'))
       .map((line) => (JSON.parse(line) as { segments: string[] }).segments)
       .filter((segments) => segments[0] === "cards" && segments.at(-1)!.endsWith(".json"))
-      .map((segments) => segments.at(-1)!);
-    assert.deepEqual(recordReads.sort(), [`${CARDS[0]!.id}.json`, "lag-check.json", "lag-phase-paper.json"].sort());
+      .map((segments) => segments.at(-1)!.replace(SOURCE_INGEST_CARD_ID, "s-<run>-"));
+    assert.deepEqual(recordReads.sort(), [`${CARDS[0]!.id}.json`, "lag-check.json", "lag-phase-paper.json", "s-<run>-growth.json"].sort());
   });
 
   test("a spec edit or dismissal while the board is being deleted is refused and writes nothing", async () => {
@@ -6673,6 +6703,7 @@ describe("analysis specs in the Jobs queue", () => {
       kind: "source-ingest",
       runId: "tr-ingest1",
       sourceName: "growth.csv",
+      isNewBoard: false,
       cardIdPrefix: "s-ingest-",
       outputManifestPath: "work/targeted-runs/tr-ingest1/output-cards.json",
     });

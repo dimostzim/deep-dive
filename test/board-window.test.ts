@@ -111,7 +111,8 @@ describe("board window", () => {
     const board = (await created.json()) as BoardReport;
     for (let attempt = 0; attempt < 200; attempt++) {
       const current = (await (await fetch(`${server.url}api/boards/${encodeURIComponent(board.id)}`, { headers: server.authHeaders })).json()) as BoardReport;
-      if (current.run === null && current.targetedRuns.length === 0 && current.cards.length >= cards.length) return current;
+      // The card of the source ingest and every card of the first analysis run.
+      if (current.run === null && current.targetedRuns.length === 0 && current.cards.length > cards.length) return current;
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
     throw new Error("The first run did not end");
@@ -322,7 +323,8 @@ with sync_playwright() as p:
     page = browser.new_page(viewport={"width": 1440, "height": 900})
     page.on("pageerror", lambda err: page_errors.append(str(err)))
     status, report = api(f"api/boards/{enc}")
-    assert [card["id"] for card in report["cards"]] == ${JSON.stringify(ids)}, [card["id"] for card in report["cards"]]
+    # The board's cards after the card of the source ingest of the board's source.
+    assert [card["id"] for card in report["cards"]][1:] == ${JSON.stringify(ids)}, [card["id"] for card in report["cards"]]
     report["queuedJobs"] = [{"id": "job-1", "title": "Growth curves", "estimate": None, "estimateOutOfDate": False, "state": "done", "run": None, "lastRun": {"runId": "tr-111111222222", "outcome": "done", "cardIds": ["alpha", "zeta"]}}]
     page.route("**/events", lambda route: route.fulfill(status=200, headers={"Content-Type": "text/event-stream"}, body="retry: 600000\\ndata: " + json.dumps(report) + "\\n\\n"))
     page.goto(launch_url, wait_until="networkidle")

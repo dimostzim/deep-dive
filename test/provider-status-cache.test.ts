@@ -695,7 +695,7 @@ test("server.close() kills reparented backgrounded child processes left by an ac
     ).json()) as BoardReport;
     for (let i = 0; i < 100; i++) {
       const current = (await (await fetch(new URL(`/api/boards/${encodeURIComponent(board.id)}`, server.url), { headers: server.authHeaders })).json()) as BoardReport;
-      if (current.run === null) break;
+      if (current.run === null && !current.targetedRuns.some((run) => run.kind === "source-ingest" || run.kind === "start-up-questions")) break;
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
 

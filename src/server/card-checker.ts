@@ -316,7 +316,10 @@ export async function findCardProblem(
       return `its card file shows the question ${JSON.stringify(htmlCheck.heading)}, not the question of its card record, ${JSON.stringify(recordedQuestion)}`;
     }
     const restsOn = (record.restsOn as string[]).filter((restsOnId) => restsOnId !== cardId);
-    if (restsOn.length === 0) return "its card record rests on no card other than itself";
+    const sources = (record.sources as string[] | undefined) ?? [];
+    if (restsOn.length === 0 && sources.length === 0) return "its card record rests on no card other than itself and names no source";
+    const missingSources = sources.filter((source) => !context.sourceNames.has(source.normalize("NFC")));
+    if (missingSources.length > 0) return `its card record names sources that are not in the sources folder: ${missingSources.join(", ")}`;
     const options = record.options as QuestionOption[];
     if (!options.some((option) => option.answer === record.recommendedAnswer)) {
       return `its card record recommends ${JSON.stringify(record.recommendedAnswer)}, which is not the answer of one of its options`;

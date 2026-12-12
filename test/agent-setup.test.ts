@@ -296,7 +296,7 @@ echo "Done installing"
   // Wait for the initial run (which fails because Claude is not installed) to finish before installing.
   for (let i = 0; i < 50; i++) {
     const check = await harness.fetchJson<BoardReport>(`/api/boards/${encodeURIComponent(created.body.id)}`);
-    if (check.body.run === null) break;
+    if (check.body.run === null && !check.body.targetedRuns.some((run) => run.kind === "source-ingest" || run.kind === "start-up-questions")) break;
     await new Promise((r) => setTimeout(r, 40));
   }
   const boardBefore = (await harness.fetchJson<BoardReport>(`/api/boards/${encodeURIComponent(created.body.id)}`)).body;

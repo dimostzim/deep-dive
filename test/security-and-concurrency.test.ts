@@ -102,7 +102,7 @@ async function createTestServer(agentPrograms: AgentProgram[], options?: { embed
           headers: server.authHeaders,
         });
         const board = (await res.json()) as BoardReport;
-        if (board.run === null) return board;
+        if (board.run === null && !board.targetedRuns.some((run) => run.kind === "source-ingest" || run.kind === "start-up-questions")) return board;
         await new Promise((r) => setTimeout(r, 25));
       }
       throw new Error(`Board ${boardId} did not become idle`);
@@ -459,7 +459,9 @@ describe("security, confinement, and targeted-run concurrency hardening", () => 
     });
     const created = (await createRes.json()) as BoardReport;
     const afterInit = await ctx.waitForIdle(created.id);
-    assert.deepEqual(afterInit.cards.map((c) => c.id), ["card-a", "card-b"]);
+    const ingestCardId = afterInit.cards[0]!.id;
+    assert.match(ingestCardId, /^s-[0-9a-f]{6}-sample$/);
+    assert.deepEqual(afterInit.cards.map((c) => c.id), [ingestCardId, "card-a", "card-b"]);
 
     // Tampering with board-folder card-order.json outside a run must not reorder the board.
     const boardFolder = path.join(ctx.boardsFolder, created.id);
@@ -467,7 +469,7 @@ describe("security, confinement, and targeted-run concurrency hardening", () => 
     const afterTamper = (await (
       await fetch(new URL(`/api/boards/${encodeURIComponent(created.id)}`, ctx.server.url), { headers: ctx.server.authHeaders })
     ).json()) as BoardReport;
-    assert.deepEqual(afterTamper.cards.map((c) => c.id), ["card-a", "card-b"]);
+    assert.deepEqual(afterTamper.cards.map((c) => c.id), [ingestCardId, "card-a", "card-b"]);
 
     // Create two user cards so user-cards.json has a .bak copy, then corrupt user-cards.json and verify recovery!
     const u1 = (await (

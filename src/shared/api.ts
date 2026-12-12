@@ -145,6 +145,8 @@ export interface StartUpQuestionReport {
   about: string;
   /** The user's latest answer, once the user answered. */
   answer?: string;
+  /** With an answer: whether the first analysis run is given it, or it applies from the next run, since it came after that run started. */
+  answerUse?: "first-analysis" | "next-run";
 }
 
 export interface CardView {
@@ -510,6 +512,8 @@ export interface BoardReport {
   promptHistory?: PromptHistoryItem[];
   /** The start-up questions, most important first, while they are shown; omitted when none are. */
   startUpQuestions?: StartUpQuestionReport[];
+  /** When the first analysis run starts by itself, while the start-up window waits for answers; omitted otherwise. */
+  firstAnalysisStartsAt?: string;
 }
 
 /** What the enlarged card shows of its card record. */

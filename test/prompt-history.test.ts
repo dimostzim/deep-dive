@@ -92,7 +92,7 @@ describe("Prompt provenance and history API", () => {
     assert.equal(createResp.status, 201);
     const created = (await createResp.json()) as BoardReport;
 
-    const initialBoard = await waitForBoard(server, created.id, (b) => b.run === null && b.cards.length === 1);
+    const initialBoard = await waitForBoard(server, created.id, (b) => b.run === null && b.cards.some((card) => card.id === "overview"));
     // Omitted when empty so existing board JSON contracts remain unchanged.
     assert.equal("promptHistory" in initialBoard, false);
 
@@ -235,7 +235,7 @@ describe("Prompt provenance and history API", () => {
     });
     assert.equal(createResp.status, 201);
     const created = (await createResp.json()) as BoardReport;
-    await waitForBoard(server, created.id, (b) => b.run === null && b.cards.length === 1);
+    await waitForBoard(server, created.id, (b) => b.run === null && b.cards.some((card) => card.id === "overview"));
 
     // Send prompt #1 through the real API so it produces `early-answer` and records targeted-outcomes.json.
     const firstQuestion = "Prompt number 1";
@@ -350,7 +350,8 @@ describe("Prompt history and enlarged card provenance UI", () => {
     });
     assert.equal(createResp.status, 201);
     const created = (await createResp.json()) as BoardReport;
-    await waitForBoard(server, created.id, (b) => b.run === null && b.cards.length === 2);
+    // The card of the source ingest of growth.csv and the two cards of the first analysis run.
+    await waitForBoard(server, created.id, (b) => b.run === null && b.cards.length === 3);
 
     const pythonUiCheck = `
 import sys
@@ -376,7 +377,7 @@ with sync_playwright() as p:
     page.wait_for_selector('.card[data-card-id="overview"]')
     page.wait_for_function("""() => {
       const frames = [...document.querySelectorAll('.card iframe')];
-      return frames.length === 2 && frames.every((f) => Number(f.getAttribute('height')) !== 240);
+      return frames.length === 3 && frames.every((f) => Number(f.getAttribute('height')) !== 240);
     }""")
 
     # Standalone browser guard on Board: Add data must show inline message without crashing.
@@ -413,7 +414,7 @@ with sync_playwright() as p:
     # Wait for History button and the generated card chip to appear.
     history_btn = page.locator('button[aria-label="Asked questions"]')
     history_btn.wait_for(state="visible")
-    page.wait_for_function("""() => document.querySelectorAll('.card').length === 3""")
+    page.wait_for_function("""() => document.querySelectorAll('.card').length === 4""")
 
     # Verify History trigger is borderless.
     border_width = page.evaluate("""() => getComputedStyle(document.querySelector('button[aria-label="Asked questions"]')).borderTopWidth""")
@@ -423,12 +424,12 @@ with sync_playwright() as p:
     q2 = "What outliers appear in replicate 3?"
     prompt_input.fill(q2)
     prompt_input.press("Enter")
-    page.wait_for_function("""() => document.querySelectorAll('.card').length === 4""")
+    page.wait_for_function("""() => document.querySelectorAll('.card').length === 5""")
 
-    # Track iframe reloads once all 4 cards have finished loading.
+    # Track iframe reloads once all 5 cards have finished loading.
     page.wait_for_function("""() => {
       const frames = [...document.querySelectorAll('.card iframe')];
-      return frames.length === 4 && frames.every((f) => Number(f.getAttribute('height')) !== 240);
+      return frames.length === 5 && frames.every((f) => Number(f.getAttribute('height')) !== 240);
     }""")
     page.evaluate("""() => {
       window.__iframeLoads = [];

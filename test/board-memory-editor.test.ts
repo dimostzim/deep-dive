@@ -154,6 +154,8 @@ with sync_playwright() as p:
     page.locator(".earlier-decisions li", has_text="growth on glucose").wait_for(state="detached")
     page.get_by_role("button", name="Close the interest profile and findings").click()
 
+    # The card's actions show while the pointer is over the card.
+    page.locator('.card[data-card-id="growth"]').hover()
     page.locator('.card[data-card-id="growth"] button[aria-label="Thumbs down"]').click()
     popover = page.locator(".thumbs-down-popover")
     option = popover.get_by_label("Apply across the board")

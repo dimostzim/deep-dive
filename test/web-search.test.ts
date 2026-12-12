@@ -302,6 +302,7 @@ describe("paper-download non-PDF web snapshots and SSRF safety", () => {
         kind: "source-ingest",
         runId: "tr-abc123",
         sourceName: trickySource,
+        isNewBoard: false,
         cardIdPrefix: "s-abc123-",
         outputManifestPath: "work/targeted-runs/tr-abc123/output-cards.json",
       },

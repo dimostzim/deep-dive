@@ -92,8 +92,10 @@ interface QuestionFields {
   preference?: string;
   /** The answer of the option the run recommends. */
   recommendedAnswer: string;
-  /** The ids of the cards the question is about; the card checker asks for at least one. */
+  /** The ids of the cards the question is about; the card checker asks for at least one, or for a source in "sources". */
   restsOn: string[];
+  /** In a start-up question card: the file names of the sources the question is about, which the app writes. */
+  sources?: string[];
 }
 
 /** One answer of a question card that the user can pick. */
@@ -241,7 +243,7 @@ export const KIND_FIELD_CHECKS: {
   },
   insight: { restsOn: NON_EMPTY_TEXT_LIST, reasoning: TEXT },
   direction: { restsOn: NON_EMPTY_TEXT_LIST, conclusion: TEXT_IF_PRESENT, limitation: TEXT_IF_PRESENT, nextTest: TEXT_IF_PRESENT, nextTestSpec: TEXT_IF_PRESENT },
-  question: { question: TEXT, options: QUESTION_OPTIONS, preference: TEXT_IF_PRESENT, recommendedAnswer: TEXT, restsOn: NON_EMPTY_TEXT_LIST },
+  question: { question: TEXT, options: QUESTION_OPTIONS, preference: TEXT_IF_PRESENT, recommendedAnswer: TEXT, restsOn: TEXT_LIST, sources: TEXT_LIST_IF_PRESENT },
   suggestion: { reason: TEXT, link: HTTP_LINK_IF_PRESENT, code: TEXT_IF_PRESENT, packages: TEXT_LIST_IF_PRESENT },
   user: { note: TEXT_IF_PRESENT, imageName: TEXT_IF_PRESENT },
 };

@@ -108,7 +108,7 @@ describe("Jobs dropdown UI", () => {
       uvSetup: { uvFolders: [STAND_IN_UV_FOLDER], dataFolder, uvDownload: pinUvDownload() },
     });
 
-    // Create the board and wait for the initial run to populate all 5 cards.
+    // Create the board and wait for its source ingest card and the 5 cards of its first analysis run.
     const createResp = await fetch(`${server.url}api/boards`, {
       method: "POST",
       headers: server.authHeaders,
@@ -122,7 +122,7 @@ describe("Jobs dropdown UI", () => {
       const current = (
         await (await fetch(`${server.url}api/boards/${encodeURIComponent(created.id)}`, { headers: server.authHeaders })).json()
       ) as BoardReport;
-      if (current.run === null && current.cards.length === 5) break;
+      if (current.run === null && current.cards.length === 6) break;
       await new Promise((resolve) => setTimeout(resolve, 40));
     }
 
@@ -163,7 +163,7 @@ with sync_playwright() as p:
     # Wait until every card iframe has finished its initial load before counting reloads.
     page.wait_for_function("""() => {
       const frames = [...document.querySelectorAll('.card iframe')];
-      return frames.length === 5 && frames.every((f) => Number(f.getAttribute('height')) !== 240);
+      return frames.length === 6 && frames.every((f) => Number(f.getAttribute('height')) !== 240);
     }""")
 
     # 0 processes running and nothing queued -> the Jobs button is there and says just "Jobs"; both sections show their empty state.
