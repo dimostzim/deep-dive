@@ -4,6 +4,8 @@ Give Deep Dive your papers, your data and your question. It reads the papers, ru
 
 It runs on macOS and Linux, through an agent program on your machine (Claude Code, Codex or Antigravity) and the subscription you already have.
 
+![A Deep Dive board with a new analysis, a direction card and a table cropped from a paper](docs/images/board.png)
+
 ## What you get
 
 - **The figures and tables that matter**, cropped from your PDFs, each with its source and page.
