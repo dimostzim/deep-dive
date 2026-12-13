@@ -19,7 +19,6 @@ import type {
   CreateBoardRequest,
   CreateUserCardRequest,
   ExportPinnedRequest,
-  ExportPinnedResponse,
   GitStatus,
   LimitsSnapshotReport,
   MemoryFileRequest,
@@ -121,7 +120,6 @@ export function agentProgramSetupEventsPath(agentProgram: string, operationId: s
 export const readSettings = () => requestJson<Settings>("/api/settings");
 export const writeSettings = (settings: Settings) =>
   requestJson<Settings>("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
-export const listAgentPrograms = () => requestJson<AgentProgramReport[]>("/api/agent-programs");
 export async function listAgentProgramsSnapshot(): Promise<{ revision: number; agentPrograms: AgentProgramReport[] }> {
   const { response, body } = await fetchJsonWithResponse<AgentProgramReport[]>("/api/agent-programs");
   const revisionHeader = Number(response.headers.get("X-Agent-Programs-Revision"));
@@ -181,13 +179,6 @@ export const createUserCard = (boardId: string, request: CreateUserCardRequest) 
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(request),
-  });
-export const exportPinned = (boardId: string, request: ExportPinnedRequest, signal?: AbortSignal) =>
-  requestJson<ExportPinnedResponse>(`${boardPath(boardId)}/export-pinned`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(request),
-    ...(signal === undefined ? {} : { signal }),
   });
 export const startExportPinned = (boardId: string, request: ExportPinnedRequest) =>
   requestJson<StartExportPinnedResponse>(`${boardPath(boardId)}/export-pinned`, {

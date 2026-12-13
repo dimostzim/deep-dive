@@ -140,8 +140,6 @@ export const ANALYSIS_SANDBOX_PROFILE = `${WRITE_SANDBOX_PROFILE}
 (deny network-outbound (remote unix-socket))
 (allow network-outbound (literal "/private/var/run/mDNSResponder"))`;
 
-export type SandboxKind = "write" | "analysis";
-
 export interface SandboxedCommand {
   command: string;
   args: string[];
@@ -221,15 +219,13 @@ function tryExistingRealFile(target: string): string | undefined {
 /**
  * Wraps `command` and `args` in an OS-backed sandbox confining writes to `realBoardFolder`,
  * `realCacheFolder` (when given), and `/dev`: macOS `/usr/bin/sandbox-exec` (always applying the full
- * hardened profile plus default-deny `$HOME` reads with explicit runtime-path allowlists for both
- * `"write"` and `"analysis"` kinds), or Linux `bwrap` (bubblewrap) with read-only root `/`, isolated
+ * hardened profile plus default-deny `$HOME` reads with explicit runtime-path allowlists), or Linux `bwrap` (bubblewrap) with read-only root `/`, isolated
  * `/run`, `/tmp`, and IPC (`--tmpfs /run --tmpfs /tmp --unshare-ipc`), hidden credential folders and files
  * under `$HOME`, writable bind mounts for the board and cache folders, and a dedicated PID namespace
  * (`--unshare-pid --die-with-parent`) so all descendants are reaped on exit, Stop, or shutdown. Refuses
  * with `SandboxUnavailableError` rather than running unsandboxed.
  */
 export function buildSandboxedCommand(
-  _kind: SandboxKind,
   realBoardFolder: string,
   realCacheFolder: string | undefined,
   command: string,
@@ -1223,7 +1219,7 @@ export class BackgroundScriptSupervisor {
         ...(config.uvPath === undefined ? {} : { uvPath: config.uvPath }),
         tmpDir,
       };
-      const cmd = buildSandboxedCommand("write", run.boardFolder, config.packageCacheFolder, pythonCmdPath, scriptArgs, sandboxOpts);
+      const cmd = buildSandboxedCommand(run.boardFolder, config.packageCacheFolder, pythonCmdPath, scriptArgs, sandboxOpts);
       if (run.closed) {
         await respond(1, "The run has already ended.");
         return;
@@ -1562,7 +1558,7 @@ export class BoardPythonManager {
     const linkMode = (await supportsFileCloning(realCacheFolder, pythonFolder)) ? "clone" : "copy";
     const uvEnv = createTrustedUvEnv(realCacheFolder, realPythonsFolder, tmpDir, linkMode);
     const sandboxOpts: BuildSandboxedCommandOptions = { pythonsFolder: realPythonsFolder, uvPath: uv, tmpDir };
-    const cmd = buildSandboxedCommand("write", realBoardFolder, realCacheFolder, uv, ["venv", envDir, "--python", PYTHON_VERSION], sandboxOpts);
+    const cmd = buildSandboxedCommand(realBoardFolder, realCacheFolder, uv, ["venv", envDir, "--python", PYTHON_VERSION], sandboxOpts);
     await runCommandWithAbort(cmd.command, cmd.args, realBoardFolder, signal, { isBubblewrap: cmd.isBubblewrap, env: uvEnv });
     return realBoardFolder;
   }
@@ -1686,7 +1682,7 @@ export async function trimPythonEnvironment(
   };
   const envPython = path.join(envDir, "bin", "python");
   const runUv = (args: string[]) => {
-    const cmd = buildSandboxedCommand("write", realBoardFolder, realCacheFolder, resolvedUv, args, sandboxOpts);
+    const cmd = buildSandboxedCommand(realBoardFolder, realCacheFolder, resolvedUv, args, sandboxOpts);
     return runCommandWithAbort(cmd.command, cmd.args, realBoardFolder, signal, { isBubblewrap: cmd.isBubblewrap, env: uvEnv });
   };
   const versions = listRecordedVersions(records);

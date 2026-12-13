@@ -71,14 +71,6 @@ export function killSnapshot(rootPid: number, snapshot: ProcessTreeSnapshot, inc
   signalSnapshot(rootPid, snapshot, "SIGKILL", includeRootGroup);
 }
 
-/** Kills any leftover descendant processes of `rootPid` (and subgroups they lead) without killing `rootPid` itself. */
-export function killDescendants(name: string, rootPid: number): void {
-  const snapshot = listDescendantSnapshot(name, rootPid);
-  if (snapshot.pids.length > 0 || snapshot.groupLeaders.length > 0) {
-    killSnapshot(rootPid, snapshot, false);
-  }
-}
-
 /**
  * Kills `rootPid`, any already-known descendants/groups from `initialSnapshot`, and any newly discovered
  * descendants or session members, then pauses briefly and runs a post-kill SIGKILL sweep so children launched
@@ -481,11 +473,6 @@ function findMacOsSessionMembers(sessionIds: readonly number[], candidatePids: r
     // Graceful fallback if /usr/bin/ruby is absent or busy; ps-based pgid/ppid walking still runs.
     return [];
   }
-}
-
-/** The process and all its descendants, found through parent process ids. */
-export function listProcessTree(rootPid: number): number[] {
-  return snapshotProcessTree([rootPid]).pids;
 }
 
 /** Parses a text of the agent program as JSON; a text that is not JSON gives undefined. */

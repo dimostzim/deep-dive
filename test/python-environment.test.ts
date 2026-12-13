@@ -75,43 +75,40 @@ describe("analysis sandbox profile and command construction", () => {
     assert.match(ANALYSIS_SANDBOX_PROFILE, /\(deny network-outbound \(remote unix-socket\)\)/);
     assert.match(ANALYSIS_SANDBOX_PROFILE, /\(allow network-outbound \(literal "\/private\/var\/run\/mDNSResponder"\)\)/);
 
-    for (const kind of ["write", "analysis"] as const) {
-      const cmd = buildSandboxedCommand(
-        kind,
-        "/Users/scientist/Deep Dive/b1",
-        "/Users/scientist/Library/Application Support/deep-dive/package-cache",
-        "/Users/scientist/Deep Dive/b1/python/python",
-        ["analysis.py"],
-        {
-          platform: "darwin",
-          homeDir: "/Users/scientist",
-          pythonsFolder: "/Users/scientist/Library/Application Support/deep-dive/python",
-          uvPath: "/Users/scientist/.local/bin/uv",
-          tmpDir: "/Users/scientist/Deep Dive/b1/python/tmp",
-          sshAuthSock: "/tmp/custom-ssh-agent.sock",
-        },
-      );
-      assert.equal(cmd.command, "/usr/bin/sandbox-exec");
-      assert.equal(cmd.isBubblewrap, false);
-      const profile = cmd.args[1]!;
-      assert.match(profile, /\(deny lsopen\)/);
-      assert.match(profile, /\(deny user-preference-write\)/);
-      assert.match(profile, /\(deny file-read\* \(subpath \(param "HOME_DIR"\)\)\)/);
-      assert.match(profile, /\(allow file-read-metadata\)/);
-      assert.ok(cmd.args.includes("HOME_DIR=/Users/scientist"));
-      assert.ok(cmd.args.some((arg) => arg.endsWith("=/Users/scientist/Deep Dive/b1")));
-      assert.ok(cmd.args.some((arg) => arg.endsWith("=/Users/scientist/Library/Application Support/deep-dive/package-cache")));
-      assert.ok(cmd.args.some((arg) => arg.endsWith("=/Users/scientist/Library/Application Support/deep-dive/python")));
-      assert.ok(cmd.args.some((arg) => arg.endsWith("=/Users/scientist/.local/bin")));
-      // Never allowlist $HOME itself.
-      assert.ok(!cmd.args.some((arg) => arg.startsWith("ALLOW_READ_") && arg.endsWith("=/Users/scientist")));
-      assert.ok(cmd.args.some((arg) => arg.endsWith("=/tmp/custom-ssh-agent.sock")));
-      assert.match(profile, /\(deny network-outbound \(literal \(param "SSH_SOCK_0"\)\)\)/);
-      assert.match(profile, /\(deny file-read\* \(literal \(param "SSH_SOCK_0"\)\)\)/);
-    }
+    const cmd = buildSandboxedCommand(
+      "/Users/scientist/Deep Dive/b1",
+      "/Users/scientist/Library/Application Support/deep-dive/package-cache",
+      "/Users/scientist/Deep Dive/b1/python/python",
+      ["analysis.py"],
+      {
+        platform: "darwin",
+        homeDir: "/Users/scientist",
+        pythonsFolder: "/Users/scientist/Library/Application Support/deep-dive/python",
+        uvPath: "/Users/scientist/.local/bin/uv",
+        tmpDir: "/Users/scientist/Deep Dive/b1/python/tmp",
+        sshAuthSock: "/tmp/custom-ssh-agent.sock",
+      },
+    );
+    assert.equal(cmd.command, "/usr/bin/sandbox-exec");
+    assert.equal(cmd.isBubblewrap, false);
+    const profile = cmd.args[1]!;
+    assert.match(profile, /\(deny lsopen\)/);
+    assert.match(profile, /\(deny user-preference-write\)/);
+    assert.match(profile, /\(deny file-read\* \(subpath \(param "HOME_DIR"\)\)\)/);
+    assert.match(profile, /\(allow file-read-metadata\)/);
+    assert.ok(cmd.args.includes("HOME_DIR=/Users/scientist"));
+    assert.ok(cmd.args.some((arg) => arg.endsWith("=/Users/scientist/Deep Dive/b1")));
+    assert.ok(cmd.args.some((arg) => arg.endsWith("=/Users/scientist/Library/Application Support/deep-dive/package-cache")));
+    assert.ok(cmd.args.some((arg) => arg.endsWith("=/Users/scientist/Library/Application Support/deep-dive/python")));
+    assert.ok(cmd.args.some((arg) => arg.endsWith("=/Users/scientist/.local/bin")));
+    // Never allowlist $HOME itself.
+    assert.ok(!cmd.args.some((arg) => arg.startsWith("ALLOW_READ_") && arg.endsWith("=/Users/scientist")));
+    assert.ok(cmd.args.some((arg) => arg.endsWith("=/tmp/custom-ssh-agent.sock")));
+    assert.match(profile, /\(deny network-outbound \(literal \(param "SSH_SOCK_0"\)\)\)/);
+    assert.match(profile, /\(deny file-read\* \(literal \(param "SSH_SOCK_0"\)\)\)/);
 
     // If uv sits directly inside $HOME, allow only that literal file, never $HOME itself.
-    const homeUvCmd = buildSandboxedCommand("write", "/tmp/board", "/tmp/cache", "/Users/scientist/uv", ["--version"], {
+    const homeUvCmd = buildSandboxedCommand("/tmp/board", "/tmp/cache", "/Users/scientist/uv", ["--version"], {
       platform: "darwin",
       homeDir: "/Users/scientist",
       uvPath: "/Users/scientist/uv",
@@ -151,7 +148,7 @@ describe("analysis sandbox profile and command construction", () => {
         writeFile(path.join(fakeHome, ".git-credentials"), "https://u:p@host\n"),
       ]);
 
-      const cmd = buildSandboxedCommand("analysis", board, cache, "/bin/true", [], {
+      const cmd = buildSandboxedCommand(board, cache, "/bin/true", [], {
         platform: "linux",
         bwrapPath: "/usr/bin/bwrap",
         homeDir: fakeHome,
@@ -395,38 +392,35 @@ describe("analysis sandbox profile and command construction", () => {
           "utf8",
         );
 
-        for (const kind of ["write", "analysis"] as const) {
-          const cmd = buildSandboxedCommand(
-            kind,
+        const cmd = buildSandboxedCommand(
+          layout.board,
+          layout.cache,
+          TEST_PYTHON3,
+          [
+            probeScript,
             layout.board,
-            layout.cache,
-            TEST_PYTHON3,
-            [
-              probeScript,
-              layout.board,
-              outsideEscapeFile,
-              fakeHome,
-              JSON.stringify(sensitiveFiles),
-              String(port4),
-              String(port6),
-              outsideSockPath,
-              uvBin,
-            ],
-            {
-              homeDir: fakeHome,
-              pythonsFolder: layout.pythons,
-              uvPath: uvBin,
-              tmpDir,
-              sshAuthSock: null,
-            },
-          );
-          const { stdout } = await execFileAsync(cmd.command, cmd.args, {
-            cwd: layout.board,
-            env: sanitizePythonCommandEnv({ ...process.env, HOME: tmpDir, TMPDIR: tmpDir }),
-            timeout: 15_000,
-          });
-          assert.match(stdout, /ALL_PROBES_OK/, `${layout.label} (${kind})`);
-        }
+            outsideEscapeFile,
+            fakeHome,
+            JSON.stringify(sensitiveFiles),
+            String(port4),
+            String(port6),
+            outsideSockPath,
+            uvBin,
+          ],
+          {
+            homeDir: fakeHome,
+            pythonsFolder: layout.pythons,
+            uvPath: uvBin,
+            tmpDir,
+            sshAuthSock: null,
+          },
+        );
+        const { stdout } = await execFileAsync(cmd.command, cmd.args, {
+          cwd: layout.board,
+          env: sanitizePythonCommandEnv({ ...process.env, HOME: tmpDir, TMPDIR: tmpDir }),
+          timeout: 15_000,
+        });
+        assert.match(stdout, /ALL_PROBES_OK/, layout.label);
       }
 
       assert.equal(loopbackConnections, 0, "sandboxed script must never reach IPv4/IPv6 loopback TCP servers");
@@ -490,7 +484,7 @@ describe("analysis sandbox profile and command construction", () => {
       const boardDir = await realpath(root);
       const cacheDir = path.join(boardDir, "cache");
       await mkdir(cacheDir, { recursive: true });
-      const cmd = buildSandboxedCommand("analysis", boardDir, cacheDir, "/usr/bin/defaults", ["read", "com.apple.finder", "FXRecentFolders"]);
+      const cmd = buildSandboxedCommand(boardDir, cacheDir, "/usr/bin/defaults", ["read", "com.apple.finder", "FXRecentFolders"]);
       const result = await execFileAsync(cmd.command, cmd.args, { cwd: boardDir }).then(
         (out) => ({ ok: true, stdout: out.stdout, stderr: out.stderr }),
         (err: { stdout?: string; stderr?: string }) => ({ ok: false, stdout: String(err.stdout ?? ""), stderr: String(err.stderr ?? "") }),
@@ -933,7 +927,7 @@ describe("background script supervisor", () => {
       const packageCache = await realpath(path.join(board.dataFolder, "package-cache"));
       for (const runFolder of [runFolderA, runFolderB]) await writeFile(path.join(board.boardFolder, runFolder, "hello.py"), 'print("hello", flush=True)\n');
       try {
-        buildSandboxedCommand("write", board.boardFolder, packageCache, "/bin/sh", []);
+        buildSandboxedCommand(board.boardFolder, packageCache, "/bin/sh", []);
       } catch (error) {
         if (!(error instanceof SandboxUnavailableError)) throw error;
         t.skip(`no OS sandbox here: ${error.message}`);
@@ -941,7 +935,7 @@ describe("background script supervisor", () => {
       }
       // Each principal is a shell confined by the OS sandbox to the board and one extra writable folder.
       const confinedTo = (extraWritable: string) => (command: string, args: string[]) =>
-        buildSandboxedCommand("write", board.boardFolder, extraWritable, "/bin/sh", ["-c", 'exec "$0" "$@"', command, ...args]);
+        buildSandboxedCommand(board.boardFolder, extraWritable, "/bin/sh", ["-c", 'exec "$0" "$@"', command, ...args]);
       const launch = (runFolder: string, name: string, extraWritable: string) =>
         runBackgroundCommand(board.boardFolder, [`${runFolder}/logs/${name}.log`, `${runFolder}/hello.py`], confinedTo(extraWritable));
       // A writer of the board alone, such as a run that is not a spec run or a background script.
@@ -971,7 +965,7 @@ describe("background script supervisor", () => {
       await board.register("tr-cccccccccccc", runFolder);
       const packageCache = await realpath(path.join(board.dataFolder, "package-cache"));
       try {
-        buildSandboxedCommand("write", board.boardFolder, packageCache, "/bin/sh", []);
+        buildSandboxedCommand(board.boardFolder, packageCache, "/bin/sh", []);
       } catch (error) {
         if (!(error instanceof SandboxUnavailableError)) throw error;
         t.skip(`no OS sandbox here: ${error.message}`);

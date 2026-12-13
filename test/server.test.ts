@@ -2351,7 +2351,7 @@ describe("server with the fake agent program", () => {
     const closedFolder = await realpath(await mkdtemp(path.join(app.folder, "closed-")));
     const touch = findSystemCommand("touch", ["/usr/bin/touch", "/bin/touch"]) ?? "touch";
     const run = (command: string, args: string[]) => {
-      const sandboxed = buildSandboxedCommand("write", boardFolder, undefined, path.join(boardFolder, "python", command), args, {
+      const sandboxed = buildSandboxedCommand(boardFolder, undefined, path.join(boardFolder, "python", command), args, {
         uvPath: path.join(STAND_IN_UV_FOLDER, "uv"),
       });
       return promisify(execFile)(sandboxed.command, sandboxed.args, {
@@ -2360,7 +2360,7 @@ describe("server with the fake agent program", () => {
       });
     };
     // The sandbox does close these folders.
-    const blockedTouch = buildSandboxedCommand("write", boardFolder, undefined, touch, ["/tmp/deep-dive-closed", `${closedFolder}/x`]);
+    const blockedTouch = buildSandboxedCommand(boardFolder, undefined, touch, ["/tmp/deep-dive-closed", `${closedFolder}/x`]);
     await assert.rejects(promisify(execFile)(blockedTouch.command, blockedTouch.args, { cwd: boardFolder }));
     await run("uv", ["venv"]);
     await run("uv", ["pip", "install", "numpy"]);

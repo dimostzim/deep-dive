@@ -1708,11 +1708,6 @@ export async function readUserCardIds(boardFolder: string, appDataFolder?: strin
   return readUserCards(boardFolder, appDataFolder);
 }
 
-/** Reads the ordered card ids currently listed in `demoted-cards.json` without following symlinks. */
-export async function readDemotedCardIds(boardFolder: string, appDataFolder?: string): Promise<string[]> {
-  return readDemotedCards(boardFolder, appDataFolder);
-}
-
 /**
  * Returns every "thumbs-down" record with a non-empty reason in the board's interaction log in the 0-based
  * slice `[afterLine, upToLine)`.
@@ -2226,11 +2221,6 @@ export class BoardStore {
       }
     }
     throw new BoardNotFound(`No card "${cardId}" is shown on board "${boardId}".`);
-  }
-
-  /** Returns the HTML of a card that is shown, as it is in the board folder. */
-  async readCardHtml(boardId: string, cardId: string): Promise<string> {
-    return (await this.readCardPage(boardId, cardId, undefined)).html;
   }
 
   /** Returns the card record of a card that is shown, as it is in the board folder. */
@@ -6620,7 +6610,7 @@ async function removeByDescriptor(rootFolder: string, segments: readonly string[
   try {
     res = await runWrappedConfinedFsOp(payload, (python, args) =>
       // The sandbox reads the interpreter's whole installation, which holds its standard library beside bin/.
-      buildSandboxedCommand("write", realRoot, realRoot, python, args, { pythonsFolder: path.dirname(path.dirname(python)) }),
+      buildSandboxedCommand(realRoot, realRoot, python, args, { pythonsFolder: path.dirname(path.dirname(python)) }),
     );
   } catch (error) {
     if (!(error instanceof SandboxUnavailableError)) throw error;

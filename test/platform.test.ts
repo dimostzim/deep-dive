@@ -145,14 +145,14 @@ test("defaultUserDataParent and install hints match macOS and Linux conventions"
 });
 
 test("buildSandboxedCommand builds sandbox-exec on macOS, bubblewrap on Linux, and refuses rather than running unsandboxed when bwrap is missing", () => {
-  const macCmd = buildSandboxedCommand("analysis", "/boards/b1", "/data/cache", "/boards/b1/python/python", ["script.py"], { platform: "darwin" });
+  const macCmd = buildSandboxedCommand("/boards/b1", "/data/cache", "/boards/b1/python/python", ["script.py"], { platform: "darwin" });
   assert.equal(macCmd.command, "/usr/bin/sandbox-exec");
   assert.equal(macCmd.isBubblewrap, false);
   assert.ok(macCmd.args.includes("BOARD=/boards/b1"));
   assert.ok(macCmd.args.includes("CACHE=/data/cache"));
   assert.deepEqual(macCmd.args.slice(-2), ["/boards/b1/python/python", "script.py"]);
 
-  const linuxCmd = buildSandboxedCommand("analysis", "/boards/b1", "/data/cache", "/boards/b1/python/python", ["script.py"], {
+  const linuxCmd = buildSandboxedCommand("/boards/b1", "/data/cache", "/boards/b1/python/python", ["script.py"], {
     platform: "linux",
     bwrapPath: "/usr/bin/bwrap",
     homeDir: "/nonexistent/home",
@@ -181,7 +181,7 @@ test("buildSandboxedCommand builds sandbox-exec on macOS, bubblewrap on Linux, a
   ]);
 
   assert.throws(
-    () => buildSandboxedCommand("write", "/boards/b1", "/data/cache", "/boards/b1/python/uv", ["venv"], { platform: "linux", bwrapPath: null }),
+    () => buildSandboxedCommand("/boards/b1", "/data/cache", "/boards/b1/python/uv", ["venv"], { platform: "linux", bwrapPath: null }),
     (error: unknown) => {
       assert.ok(error instanceof SandboxUnavailableError);
       assert.match(error.message, /bubblewrap.*bwrap.*not found/i);
@@ -191,7 +191,7 @@ test("buildSandboxedCommand builds sandbox-exec on macOS, bubblewrap on Linux, a
   );
 
   assert.throws(
-    () => buildSandboxedCommand("write", "/boards/b1", "/data/cache", "/boards/b1/python/uv", ["venv"], { platform: "win32" }),
+    () => buildSandboxedCommand("/boards/b1", "/data/cache", "/boards/b1/python/uv", ["venv"], { platform: "win32" }),
     SandboxUnavailableError,
   );
 });

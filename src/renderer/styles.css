@@ -5413,19 +5413,12 @@ button svg {
   font-size: var(--text-ui);
 }
 
-.export-choose-folder,
-.export-open-folder {
+.export-choose-folder {
   flex: none;
   gap: 5px;
   height: 36px;
   padding: 0 12px;
   font-size: var(--text-ui);
-}
-
-.export-field-hint {
-  color: var(--muted);
-  font-size: var(--text-small);
-  line-height: 1.4;
 }
 
 .export-options {
@@ -5464,114 +5457,11 @@ button svg {
   cursor: pointer;
 }
 
-.export-checkbox-body {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
 .export-checkbox-title {
   color: var(--text);
   font-size: var(--text-ui);
   font-weight: 500;
   line-height: 1.35;
-}
-
-.export-checkbox-desc {
-  color: var(--muted);
-  font-size: var(--text-small);
-  line-height: 1.4;
-}
-
-.export-success {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.export-success-banner {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 11px 12px;
-  background: var(--surface-subtle);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-}
-
-.export-success-icon {
-  flex: none;
-  display: grid;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  border-radius: 999px;
-  background: var(--success-soft);
-  color: var(--success-text);
-}
-
-.export-success-meta {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-  flex: 1;
-}
-
-.export-success-counts {
-  color: var(--text);
-  font-size: var(--text-ui);
-  font-weight: 500;
-}
-
-.export-success-path {
-  display: block;
-  padding: 5px 8px;
-  background: var(--background);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  color: var(--text-secondary);
-  font-size: var(--text-small);
-  line-height: 1.4;
-  word-break: break-all;
-}
-
-.export-status-list {
-  margin: 0;
-  padding: 0 0 0 18px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  font-size: var(--text-ui);
-  color: var(--text-secondary);
-}
-
-.export-status-list code {
-  font-size: var(--text-small);
-  color: var(--text);
-}
-
-.export-warning-box {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 9px 11px;
-  background: var(--error-soft);
-  border: 1px solid var(--error-border);
-  border-radius: var(--radius-md);
-  color: var(--error-text);
-  font-size: var(--text-small);
-  line-height: 1.4;
-}
-
-.export-warning-box svg {
-  flex: none;
-  margin-top: 1px;
-}
-
-.export-warning-box code {
-  font-size: var(--text-small);
 }
 
 /* Spec dialog: a spec of the Jobs queue, rendered or edited */
@@ -5717,12 +5607,6 @@ button svg {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-}
-
-.web-search-hint {
-  margin: 2px 0 0;
-  font-size: var(--text-small);
-  line-height: 1.4;
 }
 
 .web-search-submit {
