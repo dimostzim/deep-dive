@@ -159,7 +159,7 @@ export class CodexConnection implements AgentProgram {
           jsonrpc: "2.0",
           id: 1,
           method: "initialize",
-          params: { clientInfo: { name: "deep-dive", version: "0.1.22" }, capabilities: { experimentalApi: true } },
+          params: { clientInfo: { name: "deep-dive", version: "0.1.25" }, capabilities: { experimentalApi: true } },
         }) + "\n",
       );
       let requestedLimits = false;

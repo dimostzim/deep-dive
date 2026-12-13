@@ -18,7 +18,7 @@ After this first launch, the app opens normally.
 On Linux, install the package with `apt`:
 
 ```
-sudo apt install ./deep-dive_0.1.22_amd64.deb
+sudo apt install ./deep-dive_0.1.25_amd64.deb
 ```
 
 Deep Dive sets up the rest by itself. The PDF tools it uses to read papers (poppler's `pdftoppm`, `pdfinfo` and `pdftotext`) come inside the app on macOS, and `apt` installs them with the package on Linux. On macOS the app copies them at its first start into `~/Library/Application Support/deep-dive/pdf-tools/`, where they take about 70 MB, and runs them from there. Deep Dive reads and writes board folders through Python 3: `/usr/bin/python3` when it works (on macOS it comes with the Command Line Tools), otherwise its own copy, which it installs with uv on first start. Until that copy is installed, which takes about a minute, boards do not open. Deep Dive also downloads uv if it does not find one, and uses it to keep a Python environment inside each board folder. What you must do is install one agent program and sign in to it: the model picker in the app shows each agent program as ready, not installed or not signed in, and has an **Install** or **Sign in** button for the ones that are not ready. Antigravity is signed in from inside Deep Dive, with **Sign in** in the model picker, even if you already use Antigravity in a terminal.
