@@ -1,5 +1,5 @@
 // Tests of the check of the PDF tools in a packaged macOS app, on stand-in apps whose tools are missing or do not run,
-// and of the README's line on the poppler version that the app carries.
+// and of the technical notes' line on the poppler version that the app carries.
 
 import assert from "node:assert/strict";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -122,8 +122,8 @@ test("verifyAppFromDownload passes an app whose window is ready and that quits w
   await verifyAppFromDownload(await writeStandInDownloadApp(root, "works"));
 });
 
-test("the README names the poppler version that the macOS app carries", async () => {
-  const readme = await readFile(path.join(import.meta.dirname, "..", "README.md"), "utf8");
-  assert.ok(readme.includes(`poppler ${POPPLER_PACKAGE.version}`), `README.md should name poppler ${POPPLER_PACKAGE.version}`);
-  assert.ok(readme.includes(`https://poppler.freedesktop.org/poppler-${POPPLER_PACKAGE.version}.tar.xz`));
+test("the technical notes name the poppler version that the macOS app carries", async () => {
+  const notes = await readFile(path.join(import.meta.dirname, "..", "docs", "technical-notes.md"), "utf8");
+  assert.ok(notes.includes(`poppler ${POPPLER_PACKAGE.version}`), `docs/technical-notes.md should name poppler ${POPPLER_PACKAGE.version}`);
+  assert.ok(notes.includes(`https://poppler.freedesktop.org/poppler-${POPPLER_PACKAGE.version}.tar.xz`));
 });
