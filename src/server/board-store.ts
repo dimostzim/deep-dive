@@ -2493,7 +2493,9 @@ export class BoardStore {
    * to the sources as they were when the run started, that passes the check then takes their place; otherwise, when a
    * new card is shown, the original is retired: it leaves the board and joins the removed cards, its files kept for the
    * findings that name it. The original stays on the board when it is pinned or when a card shown or pinned rests on
-   * it. A card the user removed meanwhile is left as it is.
+   * it. A card the user removed meanwhile is left as it is. For Redo these, `redoAnswerLine` is the line of the answer
+   * that its run was started for: the remade card is recorded as made with that answer, and keeps the card's earlier
+   * answers to the other questions, so that it stays listed under each of them until the user chooses.
    */
   async settleRemake(
     boardFolder: string,
@@ -2501,6 +2503,7 @@ export class BoardStore {
     outputCardIds: readonly string[],
     remadeCardFolder: readonly string[],
     sourceVersionsAtStart: SourceVersionsAtRunStart,
+    redoAnswerLine?: number,
   ): Promise<RemakeSettlement> {
     const { cardId } = original;
     const newCardIds = outputCardIds.filter((id) => id !== cardId);
@@ -2519,7 +2522,11 @@ export class BoardStore {
         await this.writeCardReplacement(boardFolder, replacement);
         try {
           await this.writeReplacementCardFiles(boardFolder, cardId, remadeRecordText, remadeHtml);
-          await tieRunCardsToSources(boardFolder, this.appDataFolder, sourceVersionsAtStart, (id) => id === cardId);
+          const answers = Object.assign(emptyIdKeyedObject<number>(), sourceVersionsAtStart.answers);
+          for (const [questionCardId, line] of Object.entries(redoAnswerLine === undefined ? {} : (replacement.sourceDigests?.answers ?? {}))) {
+            if (Object.hasOwn(answers, questionCardId) && answers[questionCardId] !== redoAnswerLine && line < answers[questionCardId]!) answers[questionCardId] = line;
+          }
+          await tieRunCardsToSources(boardFolder, this.appDataFolder, { ...sourceVersionsAtStart, answers }, (id) => id === cardId);
           const isRemadeShown = (await filterShownCardIds(boardFolder, [cardId], this.appDataFolder)).length > 0;
           if (isRemadeShown) settlement = { ...settlement, shownCardIds: [cardId, ...(await filterShownCardIds(boardFolder, newCardIds, this.appDataFolder))] };
           else await this.putBackCardReplacement(boardFolder, replacement);
@@ -2887,9 +2894,9 @@ export class BoardStore {
     let isLeftListedAgain = false;
     await this.recordInOrder(async () => {
       if (!(await isExistingBoardFolder(boardFolder))) return;
-      let sentence = result.leftCount === 0 ? "" : (sentenceText ?? "").replace(/\s+/g, " ").trim();
-      const wordCount = sentence === "" ? 0 : sentence.split(" ").length;
-      if (wordCount > MAX_RUN_SENTENCE_WORDS) {
+      let sentence = result.leftCount === 0 ? "" : makeRedoSentenceSingleLine(sentenceText);
+      if (sentence !== "" && !isRedoSentenceKept(sentence)) {
+        const wordCount = sentence.split(" ").length;
         sentence = "";
         if (runLogFile !== undefined) {
           const reason = `The sentence on why the cards left as they were do not depend on the changed answer was dropped: it has ${wordCount} words, more than ${MAX_RUN_SENTENCE_WORDS}.`;
@@ -5275,6 +5282,17 @@ export interface DroppedNamedCard {
  * replaced by `describeExistingCard`, and on why the cards Redo these left do not depend on the changed answer.
  */
 export const MAX_RUN_SENTENCE_WORDS = 60;
+
+/** The sentence of a run of Redo these on why the cards it left do not depend on the changed answer, with its spaces made single; "" when it wrote none. */
+function makeRedoSentenceSingleLine(sentenceText: string | undefined): string {
+  return (sentenceText ?? "").replace(/\s+/g, " ").trim();
+}
+
+/** Whether the app keeps the sentence of a run of Redo these (see `makeRedoSentenceSingleLine`): it has at most MAX_RUN_SENTENCE_WORDS words. */
+export function isRedoSentenceKept(sentenceText: string | undefined): boolean {
+  const sentence = makeRedoSentenceSingleLine(sentenceText);
+  return sentence !== "" && sentence.split(" ").length <= MAX_RUN_SENTENCE_WORDS;
+}
 
 /** The app's sentence for an existing card that answers a prompt, from its card record. */
 function describeExistingCard(record: Record<string, unknown>): string {

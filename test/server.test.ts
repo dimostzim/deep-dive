@@ -3058,7 +3058,8 @@ describe("server with the fake agent program", () => {
     app.agentProgram.redoOutputCardIds = ["lag-doubling-time"];
     assert.equal((await chooseAboutEarlierAnswerCards(board.id, "redo")).status, 201);
     const misspelled = await app.waitForTargetedRunsEnd(board.id);
-    assert.deepEqual(misspelled.redoResults?.at(-1), { question, listedCount: 2, remadeCards: [], leftCount: 2, isLeftListedAgain: true });
+    // The remade card that the list does not name counts as not put in place, not as left.
+    assert.deepEqual(misspelled.redoResults?.at(-1), { question, listedCount: 2, remadeCards: [], leftCount: 1, isLeftListedAgain: true });
     assert.deepEqual(misspelled.cards.map((card) => card.version), before.cards.map((card) => card.version));
     assert.deepEqual(await readCardsOfEarlierAnswer(board.id), ["lag-doubling-times", "lag-insight"]);
     const logsFolder = path.join(app.boardsFolder, board.id, RUN_LOGS_FOLDER);
@@ -3216,6 +3217,158 @@ describe("server with the fake agent program", () => {
     );
     assert.deepEqual(after.cards.filter((card) => card.restsOnRemade !== undefined).map((card) => card.id), []);
     assert.deepEqual(await readCardsOfEarlierAnswer(board.id), ["lag-doubling-times", "lag-insight"]);
+  });
+
+  // Each case is a test of its own: a board, a run that makes the cards with the first answer, and a run of Redo these.
+  {
+    const toExponential = (card: FakeCard) => ({ ...card, html: card.html.replace("in the lag phase", "in the exponential phase").replaceAll("42 min", "35 min") });
+    const secondInsight: FakeCard = {
+      id: "lag-insight-2",
+      html: LAG_PHASE_CARDS[1]!.html.replace("in the lag phase</h1>", "in the lag phase for every strain</h1>"),
+      record: { ...LAG_PHASE_CARDS[1]!.record!, restsOn: ["lag-insight"] } as CardRecord,
+    };
+    const computedTitle = "Doubling time per strain in the lag phase";
+    const insightTitle = "The computed doubling times agree with Figure 2b in the lag phase";
+    const notNamed = (title: string) => `the remade card "${title}" was not put in place, because the run did not name it in its list of the cards it remade, so the card stays as it was and Asked questions lists it again`;
+    const restsOnHeldBack = (title: string, restedOnTitle: string) =>
+      `the remade card "${title}" was not put in place, because it rests on "${restedOnTitle}", whose remade card was not put in place, so the card stays as it was and Asked questions lists it again`;
+    const leftWithoutReason = (title: string, restedOnTitle: string) =>
+      `the remade card "${title}" was not put in place, because it rests on "${restedOnTitle}", which the run left as it was without a reason the app accepts, so the card stays as it was and Asked questions lists it again`;
+    // By default the run writes a remade card for every listed card and lists the cards it remade.
+    const cases: { name: string; outputCardIds?: string[]; cards: FakeCard[]; remadeCardIds?: string[]; putInPlace: string[]; listedAgain: string[] | undefined; failures: string[] }[] = [
+      // The reviewer's case: both cards remade, the computed card's id misspelled in the list.
+      {
+        name: "Redo with a misspelled computed card",
+        outputCardIds: ["lag-doubling-time", "lag-insight"],
+        cards: LAG_PHASE_CARDS,
+        putInPlace: [],
+        listedAgain: ["lag-doubling-times", "lag-insight"],
+        failures: [notNamed(computedTitle), restsOnHeldBack(insightTitle, computedTitle)],
+      },
+      {
+        name: "Redo with a misspelled insight card",
+        outputCardIds: ["lag-doubling-times", "lag-insigh"],
+        cards: LAG_PHASE_CARDS,
+        putInPlace: ["lag-doubling-times"],
+        listedAgain: ["lag-insight"],
+        failures: [notNamed(insightTitle)],
+      },
+      {
+        name: "Redo with a card named twice",
+        outputCardIds: ["lag-doubling-times", "lag-doubling-times", "lag-insight"],
+        cards: LAG_PHASE_CARDS,
+        putInPlace: ["lag-doubling-times", "lag-insight"],
+        listedAgain: undefined,
+        failures: [],
+      },
+      {
+        name: "Redo with an empty list",
+        outputCardIds: [],
+        cards: LAG_PHASE_CARDS,
+        putInPlace: [],
+        listedAgain: ["lag-doubling-times", "lag-insight"],
+        failures: [notNamed(computedTitle), notNamed(insightTitle)],
+      },
+      // The run remakes only the insight card and gives no sentence on why it left the computed card.
+      {
+        name: "Redo that leaves the computed card without a reason",
+        cards: LAG_PHASE_CARDS,
+        remadeCardIds: ["lag-insight"],
+        putInPlace: [],
+        listedAgain: ["lag-doubling-times", "lag-insight"],
+        failures: [leftWithoutReason(insightTitle, computedTitle)],
+      },
+      {
+        name: "Redo of a chain of three cards",
+        outputCardIds: ["lag-doubling-time", "lag-insight", "lag-insight-2"],
+        cards: [...LAG_PHASE_CARDS, secondInsight],
+        putInPlace: [],
+        listedAgain: ["lag-doubling-times", "lag-insight", "lag-insight-2"],
+        failures: [notNamed(computedTitle), restsOnHeldBack(insightTitle, computedTitle), restsOnHeldBack(`${insightTitle} for every strain`, computedTitle)],
+      },
+    ];
+    for (const { name, outputCardIds, cards, remadeCardIds, putInPlace, listedAgain, failures } of cases) {
+      test(`Redo these puts a remade card in place only when the run's list names it and each listed card it rests on was put in place; the others stay as they were and are listed again: ${name}`, async () => {
+        const board = await createFixedCardsBoard(name);
+        await answerGrowthQuestion(board.id, "Lag phase");
+        app.agentProgram.cards = [...FIXED_CARDS, ...cards];
+        await app.updateBoard(board.id);
+        await answerGrowthQuestion(board.id, "Exponential phase");
+        const cardFilesBefore = new Map(await Promise.all(cards.map(async (card) => [card.id, await readFile(path.join(app.cardsFolder(board.id), `${card.id}.html`), "utf8")] as const)));
+        app.agentProgram.remakeCards = Object.fromEntries(cards.map((card) => [card.id, remadeCardIds === undefined || remadeCardIds.includes(card.id) ? [toExponential(card)] : []]));
+        app.agentProgram.redoOutputCardIds = outputCardIds;
+        assert.equal((await chooseAboutEarlierAnswerCards(board.id, "redo")).status, 201);
+        const after = await app.waitForTargetedRunsEnd(board.id);
+        if (name === "Redo with a misspelled computed card") await app.restart();
+        for (const card of cards) {
+          const html = await readFile(path.join(app.cardsFolder(board.id), `${card.id}.html`), "utf8");
+          if (putInPlace.includes(card.id)) assert.match(html, /in the exponential phase/, `${name}: ${card.id}`);
+          else assert.equal(html, cardFilesBefore.get(card.id), `${name}: ${card.id}`);
+        }
+        assert.deepEqual(after.redoResults?.at(-1)?.remadeCards.map((card) => card.id), putInPlace, name);
+        assert.deepEqual(await readCardsOfEarlierAnswer(board.id), listedAgain, name);
+        const label = `Redo the cards made with the earlier answer to "${after.promptHistory![0]!.text}"`;
+        assert.equal(after.endOfRunMessage, failures.length === 0 ? null : failures.map((failure) => `"${label}" failed: ${failure}.`).join("\n"), name);
+        if (name === "Redo with a misspelled insight card") {
+          // The insight card kept as it was rests on the remade computed card, so it is marked.
+          assert.deepEqual(after.cards.find((card) => card.id === "lag-insight")?.restsOnRemade?.map((card) => card.id), ["lag-doubling-times"]);
+        }
+      });
+    }
+  }
+
+  test("Redo these for one changed answer records only that answer with the remade cards, so they stay listed under each other changed answer, also after a restart", async () => {
+    const strains = questionCard("strains-question");
+    const temperature = questionCard("temperature-question");
+    app.agentProgram.cards = [...FIXED_CARDS, strains];
+    const board = await createFixedCardsBoardWith("Redo for one of several changed answers");
+    const answer = async (questionCardId: string, text: string) => {
+      assert.equal((await app.sendAnswer(board.id, questionCardId, { answer: text })).status, 200);
+      await app.waitForTargetedRunsEnd(board.id);
+    };
+    const listed = async (questionCardId: string) =>
+      (await app.readBoard(board.id)).promptHistory?.find((item) => item.answeredQuestion?.cardId === questionCardId)?.answeredQuestion?.cardsOfEarlierAnswer?.map((card) => card.id);
+    const choose = (questionCardId: string, choice: string) =>
+      app.request(`/api/boards/${encodeURIComponent(board.id)}/cards/${questionCardId}/earlier-answer-cards`, { method: "POST", body: JSON.stringify({ choice }) });
+    await answer("growth-question", "Lag phase");
+    await answer("strains-question", "All strains");
+    app.agentProgram.cards = [...FIXED_CARDS, strains, temperature];
+    await app.updateBoard(board.id);
+    await answer("temperature-question", "30 C");
+    app.agentProgram.cards = [...FIXED_CARDS, strains, temperature, ...LAG_PHASE_CARDS];
+    await app.updateBoard(board.id);
+    await answer("growth-question", "Exponential phase");
+    await answer("strains-question", "Exclude strain C");
+    await answer("temperature-question", "37 C");
+    const both = ["lag-doubling-times", "lag-insight"];
+    for (const questionCardId of ["growth-question", "strains-question", "temperature-question"]) assert.deepEqual(await listed(questionCardId), both, questionCardId);
+
+    // Redo these for the phase remakes both cards; they are still made with the earlier answers about the strains and the temperature.
+    const remake = (card: FakeCard, from: string, to: string) => ({ ...card, html: card.html.replace(from, to) });
+    app.agentProgram.remakeCards = { "lag-doubling-times": [remake(LAG_PHASE_CARDS[0]!, "in the lag phase", "in the exponential phase")], "lag-insight": [remake(LAG_PHASE_CARDS[1]!, "in the lag phase", "in the exponential phase")] };
+    assert.equal((await choose("growth-question", "redo")).status, 201);
+    await app.waitForTargetedRunsEnd(board.id);
+    assert.equal(await listed("growth-question"), undefined);
+    assert.deepEqual(await listed("strains-question"), both);
+    assert.deepEqual(await listed("temperature-question"), both);
+    await app.restart();
+    assert.equal(await listed("growth-question"), undefined);
+    assert.deepEqual(await listed("strains-question"), both);
+    assert.deepEqual(await listed("temperature-question"), both);
+
+    // Redo these for the strains remakes the computed card and leaves the insight card with a sentence the app accepts.
+    app.agentProgram.remakeCards = { "lag-doubling-times": [remake(LAG_PHASE_CARDS[0]!, "in the lag phase", "in the exponential phase without strain C")], "lag-insight": [] };
+    app.agentProgram.redoSentence = "The insight compares the ranking of the strains, which leaving out strain C does not change.";
+    assert.equal((await choose("strains-question", "redo")).status, 201);
+    const afterStrains = await app.waitForTargetedRunsEnd(board.id);
+    assert.deepEqual(afterStrains.redoResults?.at(-1)?.remadeCards.map((card) => card.id), ["lag-doubling-times"]);
+    assert.equal(await listed("growth-question"), undefined);
+    assert.equal(await listed("strains-question"), undefined);
+    assert.deepEqual(await listed("temperature-question"), both);
+
+    // Keep them settles the last question.
+    assert.equal((await choose("temperature-question", "keep")).status, 200);
+    for (const questionCardId of ["growth-question", "strains-question", "temperature-question"]) assert.equal(await listed(questionCardId), undefined, questionCardId);
   });
 
   test("a card remade by Remake marks the insight and direction cards and the findings that rest on it, until a board run checks them or the user remakes them", async () => {
