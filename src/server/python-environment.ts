@@ -160,6 +160,9 @@ export interface BuildSandboxedCommandOptions {
 
 export class SandboxUnavailableError extends Error {}
 
+/** The system refused bubblewrap a user namespace, which the section "Ubuntu 24.04" of README.md lets it make. */
+export class UserNamespaceRefused extends SandboxUnavailableError {}
+
 function tryRealpathSync(target: string): string {
   try {
     return realpathSync(target);
@@ -1858,7 +1861,7 @@ function runCommandWithAbort(
         if (code === 0) return resolve({ stdout, stderr });
         if (options.isBubblewrap && BWRAP_NAMESPACE_ERROR.test(stderr)) {
           return reject(
-            new SandboxUnavailableError(
+            new UserNamespaceRefused(
               `Deep Dive's sandbox (bubblewrap) could not start, because this system does not let it make a user namespace (${extractOneLineError(stderr, "namespace creation failed")}). On Ubuntu 24.04, follow the section "Ubuntu 24.04" of README.md, which lets bwrap make user namespaces.`,
             ),
           );

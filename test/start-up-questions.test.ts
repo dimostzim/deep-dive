@@ -15,7 +15,7 @@ import { promisify } from "node:util";
 import { FakeAgentProgram, type FakeCard } from "../src/agent-programs/fake-agent-program.ts";
 import { FIXED_CARDS, FIXED_START_UP_QUESTIONS } from "../src/agent-programs/fake-cards.ts";
 import { BoardStore, INTERACTION_LOG_FILE, REMOVED_CARDS_FILE } from "../src/server/board-store.ts";
-import { pinUvDownload } from "../src/server/python-environment.ts";
+import { BoardPythonManager, pinUvDownload, UserNamespaceRefused } from "../src/server/python-environment.ts";
 import { RunController } from "../src/server/run-controller.ts";
 import { startServer, type RunningServer } from "../src/server/server.ts";
 import { createStartUpQuestionsInstruction } from "../src/server/run-instruction.ts";
@@ -32,6 +32,8 @@ const DOUBLING_TIMES = FIXED_CARDS.find((card) => card.id === "doubling-times")!
 const LONG_WAIT_MS = 120_000;
 /** Short enough that a test can wait for the wait for answers to end by itself. */
 const SHORT_WAIT_MS = 300;
+/** What the app says when the system refuses its sandbox a user namespace, as Ubuntu 24.04 does before the step of README.md. */
+const UBUNTU_REFUSAL = `Deep Dive's sandbox (bubblewrap) could not start, because this system does not let it make a user namespace (bwrap: setting up uid map: Permission denied). On Ubuntu 24.04, follow the section "Ubuntu 24.04" of README.md, which lets bwrap make user namespaces.`;
 /** What the first analysis run's instruction says once the source ingest of growth.csv has ended. */
 const INGESTED_GROWTH = /were already ingested by parallel per-source workers[^\n]*: "growth\.csv"\./;
 /** What the instruction of the first analysis run asks for, whatever the start-up questions. */
@@ -1455,6 +1457,46 @@ with sync_playwright() as p:
     await request<BoardReport>(`api/boards/${encodeURIComponent(second.id)}/start-up-questions/accept-recommended`, {});
     assert.equal((await readJsonLines(second.id)).length, linesBeforeRepeat);
   });
+
+  for (const { cause, failure, nextStep } of [
+    {
+      cause: "the system refuses the sandbox a user namespace, as Ubuntu 24.04 does before the step of README.md",
+      failure: () => new UserNamespaceRefused(UBUNTU_REFUSAL),
+      nextStep: 'Follow the section "Ubuntu 24.04" of README.md, then click "Update board".',
+    },
+    {
+      cause: "the board's Python environment cannot be made for another reason",
+      failure: () => new Error("Failed to download Python 3.12: no network."),
+      nextStep: 'Fix the cause above, then click "Update board".',
+    },
+  ]) {
+    test(`when ${cause}, no source of a new board is read, the board says what to do next, and Update board afterwards is the first analysis that reads every source`, async (t) => {
+      const failing = t.mock.method(BoardPythonManager.prototype, "ensureEnvironment", async () => {
+        throw failure();
+      });
+      gate.release();
+      await writeTinyPaper(path.join(root, "dropped", "second.pdf"));
+      const created = await createBoard("No environment", ["paper.pdf", "second.pdf", "growth.csv"]);
+      const failed = await waitForBoard(
+        created.id,
+        (board) => board.targetedRuns.length === 0 && board.startUpQuestions === undefined && (board.endOfRunMessage?.includes("Update board") ?? false),
+      );
+      const lines = failed.endOfRunMessage!.split("\n");
+      assert.equal(lines.length, 4, failed.endOfRunMessage!);
+      assert.equal(lines.at(-1), `No source could be read, so the first analysis of the board did not start. ${nextStep}`);
+      assert.equal(lines.some((line) => line.includes("Ubuntu")), failure() instanceof UserNamespaceRefused);
+      assert.deepEqual([failed.run, failed.cards, boardRunInstructions], [null, [], []]);
+
+      failing.mock.restore();
+      await request<BoardReport>(`api/boards/${encodeURIComponent(created.id)}/run`, {}, 201);
+      const done = await waitForBoard(created.id, (board) => board.run === null && board.targetedRuns.length === 0 && boardRunInstructions.length === 1);
+      assert.ok(boardRunInstructions[0]!.includes("This run is the first analysis run of this new board, and no source of the board has been read yet: read every source"));
+      assert.ok(!boardRunInstructions[0]!.includes(FIRST_ANALYSIS_TASK), "the run is not told that source ingests made cards");
+      assert.match(boardRunInstructions[0]!, /every source is new: "growth\.csv", "paper\.pdf", "second\.pdf"\./);
+      assert.ok(done.cards.some((card) => card.id === "doubling-times"));
+      assert.equal(done.endOfRunMessage, null);
+    });
+  }
 });
 
 describe("reading the start-up questions file", () => {

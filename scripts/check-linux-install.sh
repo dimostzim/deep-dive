@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Checks an installed Deep Dive .deb on Ubuntu 24.04 and prints the answers in plain lines.
 # Run it as yourself, not with sudo; it asks for your password once to read the list of loaded AppArmor profiles.
-# It changes nothing on the machine: the app start uses a temporary home folder that the script removes at the end.
+# It changes nothing on the machine: the app start uses a temporary home folder that the script removes at the end,
+# and the fake agent program, so that the app neither asks nor runs the agent programs installed on the machine.
 #
 #   bash scripts/check-linux-install.sh
 #
@@ -23,17 +24,61 @@ if [ ! -x "$APP" ]; then
   exit 1
 fi
 
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/deep-dive-check.XXXXXX")"
+if ! WORK="$(mktemp -d "${TMPDIR:-/tmp}/deep-dive-check.XXXXXX")"; then
+  echo "Could not make a temporary folder in ${TMPDIR:-/tmp}. Set TMPDIR to a folder you can write to and run the script again."
+  exit 1
+fi
+# The process that the app start began: it leads its own process group, which its child processes join.
 APP_PID=""
-cleanup() {
-  if [ -n "$APP_PID" ] && kill -0 "$APP_PID" 2>/dev/null; then
-    kill "$APP_PID" 2>/dev/null
-    sleep 2
-    kill -9 "$APP_PID" 2>/dev/null
+
+# Whether process $1 exists and has not ended (an ended child process stays listed until it is waited for).
+is_running() {
+  local state
+  state="$(sed 's/.*) //' "/proc/$1/stat" 2>/dev/null)" || return 1
+  [ "${state%% *}" != "Z" ]
+}
+
+# The process ids of every process below process $1.
+list_descendants() {
+  local child
+  for child in $(ps -o pid= --ppid "$1"); do
+    echo "$child"
+    list_descendants "$child"
+  done
+}
+
+# Stops the process group of the app start and every process below it, also one that left the group, and waits until they have ended.
+stop_app() {
+  [ -n "$APP_PID" ] || return 0
+  local pids pid alive=""
+  pids="$APP_PID $(list_descendants "$APP_PID")"
+  kill -TERM -- "-$APP_PID" 2>/dev/null
+  # shellcheck disable=SC2086 # one process id per word
+  kill -TERM $pids 2>/dev/null
+  for _ in $(seq 40); do
+    alive=""
+    for pid in $pids; do
+      if is_running "$pid"; then alive="$alive $pid"; fi
+    done
+    [ -z "$alive" ] && break
+    sleep 0.25
+  done
+  if [ -n "$alive" ]; then
+    kill -KILL -- "-$APP_PID" 2>/dev/null
+    # shellcheck disable=SC2086 # one process id per word
+    kill -KILL $alive 2>/dev/null
   fi
+  wait "$APP_PID" 2>/dev/null
+  APP_PID=""
+}
+
+cleanup() {
+  stop_app
   rm -rf "$WORK"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 echo "Deep Dive install check"
 echo "App: $APP"
@@ -60,9 +105,9 @@ else
   echo "The app's AppArmor profile file $PROFILE_FILE is missing."
 fi
 loaded_list="$WORK/profiles"
-if [ -r /sys/kernel/security/apparmor/profiles ]; then
-  cat /sys/kernel/security/apparmor/profiles > "$loaded_list" 2>/dev/null
-else
+# The file shows as readable by everyone, but AppArmor lets only root read it on Ubuntu 24.04.
+cat /sys/kernel/security/apparmor/profiles > "$loaded_list" 2>/dev/null
+if [ ! -s "$loaded_list" ]; then
   echo "Reading the list of loaded AppArmor profiles needs sudo (it only reads):"
   # shellcheck disable=SC2024 # the list is written as yourself into the script's temporary folder
   sudo cat /sys/kernel/security/apparmor/profiles > "$loaded_list" 2>/dev/null
@@ -116,10 +161,11 @@ NODE
     echo "A bwrap started by the app ($BWRAP) runs under the AppArmor label: $(field bwrap)."
     if [ "$(field code)" = "0" ]; then
       echo "That bwrap made its user namespace and ran a command inside it (label inside: $(field inside))."
-      echo "Answer: the app's sandbox works on this system."
+      echo "Answer: bwrap, started by the app, can make a user namespace and run a command in it on this system."
+      echo "This check does not make a board's Python environment, which the app also does inside bwrap."
     else
       echo "That bwrap failed with exit code $(field code): $(field stderr)"
-      echo "Answer: the app's sandbox does not work on this system; see the section \"Ubuntu 24.04\" of README.md."
+      echo "Answer: bwrap, started by the app, could not run a command on this system, so the app cannot make a board's Python environment either; see the section \"Ubuntu 24.04\" of README.md."
     fi
   fi
   if [ "$(field app)" = "unconfined" ]; then
@@ -128,7 +174,8 @@ NODE
 fi
 echo
 
-# 3. The app starts from its install folder, with a temporary home folder so that it writes nothing into yours.
+# 3. The app starts from its install folder, with a temporary home folder so that it writes nothing into yours, with the
+# fake agent program and without the agent programs' own settings, so that it neither asks nor runs an installed agent program.
 sandbox_helper="$(dirname "$APP")/chrome-sandbox"
 if [ -e "$sandbox_helper" ]; then
   echo "The app's chrome-sandbox has mode $(stat -c '%a, owner %U' "$sandbox_helper")."
@@ -136,31 +183,41 @@ if [ -e "$sandbox_helper" ]; then
     4*) echo "It is setuid, which the .deb sets only when user namespaces did not work at install time." ;;
   esac
 fi
+runner=()
+can_start="yes"
 if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
   if command -v xvfb-run > /dev/null; then
     runner=(xvfb-run -a)
     echo "No display is open; the app start uses xvfb-run."
   else
-    runner=()
+    can_start=""
     echo "No display is open and xvfb-run is not installed; run the script in a desktop session to check the app start."
   fi
-else
-  runner=(env)
 fi
-if [ "${#runner[@]}" -gt 0 ]; then
+if [ -n "$can_start" ]; then
   home="$WORK/home"
   mkdir -p "$home"
   log="$WORK/app.log"
   xauthority="${XAUTHORITY:-$HOME/.Xauthority}"
-  HOME="$home" XDG_CONFIG_HOME="$home/.config" XDG_CACHE_HOME="$home/.cache" XDG_DATA_HOME="$home/.local/share" \
+  # The settings that Claude Code, Codex and Antigravity read, such as CODEX_HOME, are left out of the app's environment.
+  agent_settings=()
+  while IFS= read -r name; do
+    case "$name" in
+      ANTHROPIC_* | CLAUDE_* | VERTEX_REGION_* | CLOUD_ML_REGION | CODEX_* | OPENAI_* | AGY_* | ANTIGRAVITY_* | GEMINI_* | GOOGLE_GEMINI_*)
+        agent_settings+=(-u "$name") ;;
+    esac
+  done < <(compgen -e)
+  # setsid makes the app start lead a new process group, so that the clean-up reaches every process it started.
+  setsid env "${agent_settings[@]}" \
+    HOME="$home" XDG_CONFIG_HOME="$home/.config" XDG_CACHE_HOME="$home/.cache" XDG_DATA_HOME="$home/.local/share" \
     XAUTHORITY="$xauthority" \
-    "${runner[@]}" "$APP" --allow-multiple-instances --user-data-dir="$home/user-data" --boards-folder="$home/boards" \
-    --remote-debugging-port=0 > "$log" 2>&1 &
+    "${runner[@]}" "$APP" --fake-agent-program --allow-multiple-instances --user-data-dir="$home/user-data" --boards-folder="$home/boards" \
+    --remote-debugging-port=0 > "$log" 2>&1 < /dev/null &
   APP_PID=$!
   started=""
   for _ in $(seq "$START_SECONDS"); do
     sleep 1
-    kill -0 "$APP_PID" 2>/dev/null || break
+    is_running "$APP_PID" || break
     port_file="$home/user-data/DevToolsActivePort"
     if [ -s "$port_file" ]; then
       port="$(head -n 1 "$port_file")"
@@ -173,7 +230,7 @@ if [ "${#runner[@]}" -gt 0 ]; then
   done
   if [ -n "$started" ]; then
     echo "The app started from $(dirname "$APP") and opened its window (title: $started)."
-  elif kill -0 "$APP_PID" 2>/dev/null; then
+  elif is_running "$APP_PID"; then
     echo "The app is still running after $START_SECONDS s but showed no window. Its last output:"
     tail -n 15 "$log"
   else

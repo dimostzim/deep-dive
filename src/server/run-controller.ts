@@ -124,6 +124,7 @@ import { checkPdfToolsInstalled, installedPdfToolsFolder } from "./pdf-tools.ts"
 import {
   BoardPythonManager,
   PYTHON_VERSION,
+  UserNamespaceRefused,
   type UvSetup,
 } from "./python-environment.ts";
 import {
@@ -347,6 +348,8 @@ interface PendingSourceSynthesis {
   readCount: number;
   errorSentences: string[];
   preserveCardsBeforeRun: boolean;
+  /** Whether a source ingest failed because the system refused the sandbox a user namespace. */
+  isUserNamespaceRefused?: boolean;
 }
 
 const MAX_CONCURRENT_PROMPTS = 16;
@@ -1530,12 +1533,14 @@ export class RunController {
       await this.store.appendEndOfRunMessage(boardFolder, sentence);
       return sentence;
     };
+    let isUserNamespaceRefused = false;
     entry.ended = entry.agentRun
       .then((run) => run?.done)
       .then(
         () => undefined,
         (error: unknown) => {
           if (entry.isStopRequested || this.isClosing) return undefined;
+          isUserNamespaceRefused = error instanceof UserNamespaceRefused;
           if (error instanceof RunCutShort) return makeSentence("The run was cut short", error.message) + startAgainAfterCutShort(spec.kind);
           console.error(`Targeted run "${runId}" (${spec.kind}) on board "${boardId}" failed:`, error);
           return makeSentence("The run failed", error instanceof Error ? error.message : String(error));
@@ -1845,8 +1850,10 @@ export class RunController {
             await recordTargetedFailure(failure);
           } else if (spec.kind === "source-ingest") {
             const sentence = await recordTargetedFailure(failure);
-            if (entry.stopGeneration === this.readStopGeneration(boardId)) {
-              this.pendingSourceSyntheses.get(boardId)?.errorSentences.push(sentence);
+            const pending = entry.stopGeneration === this.readStopGeneration(boardId) ? this.pendingSourceSyntheses.get(boardId) : undefined;
+            if (pending !== undefined) {
+              pending.errorSentences.push(sentence);
+              pending.isUserNamespaceRefused ||= isUserNamespaceRefused;
             }
           } else if (spec.kind === "interest-profile" || spec.kind === "findings-rebuild" || spec.kind === "spec" || spec.kind === "redo-cards") {
             await recordTargetedFailure(failure);
@@ -2305,6 +2312,12 @@ export class RunController {
     }
     // A new board: its first analysis run waits for the start-up questions too, and none starts when no source was read.
     if (pending.readCount <= 0) {
+      if (pending.errorSentences.length > 0) {
+        const nextStep = pending.isUserNamespaceRefused ? 'Follow the section "Ubuntu 24.04" of README.md' : "Fix the cause above";
+        void this.store
+          .appendEndOfRunMessage(pending.boardFolder, `No source could be read, so the first analysis of the board did not start. ${nextStep}, then click "Update board".`)
+          .catch((error: unknown) => console.error(`Saving the end-of-run message of board "${boardId}" failed:`, error));
+      }
       void this.endStartUp(boardId).catch((error: unknown) =>
         console.error(`Making the start-up questions of board "${boardId}" into question cards failed:`, error),
       );

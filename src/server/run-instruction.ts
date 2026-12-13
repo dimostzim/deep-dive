@@ -795,9 +795,13 @@ export function createRunInstruction(
     activeTargetedCardIds.length === 0
       ? ""
       : `\nParallel targeted tasks are currently handling these cards — leave their files untouched and do NOT remake or replace them during this run: ${activeTargetedCardIds.map((id) => JSON.stringify(id)).join(", ")}.`;
+  const firstAnalysisStart =
+    ingestedSources.length === 0 && activeIngestingSources.length === 0
+      ? "and no source of the board has been read yet: read every source and make the cards that need no choice"
+      : "after the source ingests: they made the cards that need no choice";
   const synthesisNote =
     startUpQuestions !== undefined
-      ? `\nThis run is the first analysis run of this new board, after the source ingests: they made the cards that need no choice. Make the first analyses of the sources (computed cards), connect findings across the board's sources and cards with insight cards, and write an updated ${INTEREST_PROFILE_FILE} and ${FINDINGS_FILE} and a clean complete ${CARD_ORDER_FILE}.`
+      ? `\nThis run is the first analysis run of this new board, ${firstAnalysisStart}. Make the first analyses of the sources (computed cards), connect findings across the board's sources and cards with insight cards, and write an updated ${INTEREST_PROFILE_FILE} and ${FINDINGS_FILE} and a clean complete ${CARD_ORDER_FILE}.`
       : synthesisOnly
     ? `\nThis run is a lightweight cross-source synthesis pass following parallel per-source ingestion or a run of a spec. Do NOT re-extract individual figures/tables or re-run individual single-source plots for sources that were already ingested, and do not run the analysis of a spec again; focus on connecting findings across the board's sources and existing cards with cross-source Insight cards, cross-source Suggestion cards if genuinely warranted, an updated ${INTEREST_PROFILE_FILE} and ${FINDINGS_FILE}, and a clean complete ${CARD_ORDER_FILE}.`
     : "";

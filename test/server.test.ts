@@ -100,6 +100,8 @@ const NOT_NEW_CARDS = SHOWN_CARDS.map((c) => ({ ...c, isNew: false }));
 
 /** The id of a card a source ingest made, which every board created with a source has before its first analysis run. */
 const SOURCE_INGEST_CARD_ID = /^s-[0-9a-f]{6}-/;
+/** The line that ends the end-of-run message of a new board when no source could be read for a reason other than the sandbox's user namespace. */
+const NO_SOURCE_READ = 'No source could be read, so the first analysis of the board did not start. Fix the cause above, then click "Update board".';
 
 /** The shown cards of the board without their versions, which are hashes of the card files, and without the cards of source ingests. */
 function cardsOf(board: BoardReport): Omit<CardView, "version">[] {
@@ -2400,7 +2402,7 @@ describe("server with the fake agent program", () => {
     const runCount = countRuns(app.agentProgram);
     const board = await app.createBoardAndRun("No uv");
     assert.ok((board.endOfRunMessage ?? "").startsWith('"Analyzing growth.csv" failed: The run failed: uv was not found, and downloading uv 0.0.0-test from http://127.0.0.1:9/uv.tar.gz failed: '));
-    assert.ok((board.endOfRunMessage ?? "").endsWith(`. ${uvInstallHint()}`));
+    assert.ok((board.endOfRunMessage ?? "").endsWith(`. ${uvInstallHint()}\n${NO_SOURCE_READ}`));
     assert.equal(runCount(), 0);
     assert.deepEqual(board.cards, []);
   });
@@ -2473,7 +2475,7 @@ describe("server with the fake agent program", () => {
       const board = await app.createBoardAndRun("Wrong checksum");
       assert.equal(
         board.endOfRunMessage,
-        `"Analyzing growth.csv" failed: The run failed: uv was not found, and downloading uv 0.0.0-test from ${app.uvDownload.url} failed: the download does not have the expected SHA-256. ${uvInstallHint()}`,
+        `"Analyzing growth.csv" failed: The run failed: uv was not found, and downloading uv 0.0.0-test from ${app.uvDownload.url} failed: the download does not have the expected SHA-256. ${uvInstallHint()}\n${NO_SOURCE_READ}`,
       );
       assert.equal(runCount(), 0);
       await assert.rejects(stat(copyPath()));
@@ -2515,7 +2517,7 @@ describe("server with the fake agent program", () => {
       await mkdir(path.join(app.dataFolder, "uv-0.0.0-test", "uv"), { recursive: true });
       await app.restart();
       const board = await app.createBoardAndRun("Folder in the way");
-      assert.ok((board.endOfRunMessage ?? "").endsWith(`is a folder or a link, so the program cannot be put there. ${uvInstallHint()}`));
+      assert.ok((board.endOfRunMessage ?? "").endsWith(`is a folder or a link, so the program cannot be put there. ${uvInstallHint()}\n${NO_SOURCE_READ}`));
     });
 
     test("a download that gets no answer fails the run at its start after the time limit", async () => {
@@ -4155,7 +4157,7 @@ describe("server with two agent programs to choose from", () => {
     const board = await app.createBoardAndRun("None available");
     assert.deepEqual(board.agentProgramChoice, FIRST_CHOICE);
     await assert.rejects(readChoiceFile(board.id), { code: "ENOENT" });
-    assert.equal(board.endOfRunMessage, '"Analyzing growth.csv" failed: The run failed: fake agent program A is unavailable: not installed.');
+    assert.equal(board.endOfRunMessage, `"Analyzing growth.csv" failed: The run failed: fake agent program A is unavailable: not installed.\n${NO_SOURCE_READ}`);
   });
 
   test("a model without effort levels is chosen without one, and the run is started without one", async () => {
