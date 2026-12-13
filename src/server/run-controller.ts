@@ -66,6 +66,7 @@ import {
   removeEndOfRunMessage,
   removeMemoryCandidateFolder,
   removeNamedCards,
+  removeRedoResults,
   removeNothingQualifiedMessage,
   removeProminentCardsChoice,
   removeUnreadSources,
@@ -133,6 +134,7 @@ import {
   sourceIngestCardIdPrefix,
   specRunCardIdPrefix,
   TARGETED_RUN_OUTPUT_FILE,
+  TARGETED_RUN_REDO_SENTENCE_FILE,
   TARGETED_RUN_UNREAD_SOURCE_FILE,
   TARGETED_RUNS_WORK_FOLDER,
   type FindingsRebuild,
@@ -167,6 +169,8 @@ export type TargetedRunSpec =
       label: string;
       question: string;
       answer: string;
+      /** The number of the line of the log of interactions that holds `answer`: the answer whose choice of Redo these started the run. */
+      answerLineNumber: number;
       targetCardId?: undefined;
       logLineNumber?: undefined;
     }
@@ -796,6 +800,7 @@ export class RunController {
       if (earlierUnreadSentences === undefined) await removeEndOfRunMessage(boardFolder, this.store.appDataFolder);
       await removeNothingQualifiedMessage(boardFolder, this.store.appDataFolder);
       await removeNamedCards(boardFolder, this.store.appDataFolder);
+      await removeRedoResults(boardFolder, this.store.appDataFolder);
       await removeUnreadSources(boardFolder, this.store.appDataFolder);
       // Also removed here, for a run that the app did not see end (unless a prompt run is actively using it).
       if (!this.hasAnyActiveTargetedRunOfKind(boardId, "prompt")) {
@@ -805,7 +810,7 @@ export class RunController {
         ? await readShownCardViews(boardFolder, this.store.appDataFolder)
         : await writeCardsBeforeRun(boardFolder, this.store.appDataFolder);
       boardRun.shownCardVersionsAtStart = new Map(shownCards.map((card) => [card.id, card.version]));
-      boardRun.sourceVersionsAtStart = await readSourceVersionsAtRunStart(boardFolder, this.store.appDataFolder);
+      boardRun.sourceVersionsAtStart = await readSourceVersionsAtRunStart(boardFolder, this.store.appDataFolder, lines);
       boardRun.shownCardRecordsAtStart = new Map(await Promise.all(shownCards.map(async (card) => [card.id, await readCardRecordText(boardFolder, card.id)] as const)));
       await removeProminentCardsChoice(boardFolder, this.store.appDataFolder);
       boardRun.waitingCandidateIds = await this.store.readWaitingCandidates(boardFolder);
@@ -1352,7 +1357,8 @@ export class RunController {
       await this.store.syncMirrorsBeforeRun(boardFolder, { skipCardOrderMirror: this.isRunning(boardId) });
       await this.jobs.refreshAnalysesIndex(boardFolder);
       cardIdsBefore = await listCardFileIds(boardFolder);
-      sourceVersionsAtStart = await readSourceVersionsAtRunStart(boardFolder, this.store.appDataFolder);
+      const { interactionLogLines } = await readBoardAtRunStart(boardFolder, this.store.appDataFolder);
+      sourceVersionsAtStart = await readSourceVersionsAtRunStart(boardFolder, this.store.appDataFolder, interactionLogLines);
       if (spec.kind === "web-search" || spec.kind === "prompt") {
         await removeNothingQualifiedMessage(boardFolder, this.store.appDataFolder);
         await removeNamedCards(boardFolder, this.store.appDataFolder);
@@ -1478,11 +1484,16 @@ export class RunController {
         }
         if (spec.kind === "redo-cards" && (failure !== undefined || entry.isStopRequested) && !this.deletingBoards.has(boardId)) {
           for (const original of redoOriginals) await this.store.restoreRemakeOriginal(boardFolder, original);
+          // The cards are listed again, so that the user can choose again.
+          await this.store.forgetEarlierAnswerChoice(boardFolder, spec.answerLineNumber);
+          if (failure === undefined && !this.isClosing) {
+            await this.store.appendEndOfRunMessage(boardFolder, `"${spec.label}" was stopped, so the cards stay as they were.`);
+          }
         }
         if (failure === undefined && !entry.isStopRequested) {
           if (spec.kind === "findings-rebuild") return;
           if (spec.kind === "redo-cards") {
-            await this.settleRedo(boardFolder, runId, spec.targetCards, redoOriginals, sourceVersionsAtStart!, recordTargetedFailure);
+            await this.settleRedo(boardFolder, runId, spec, redoOriginals, sourceVersionsAtStart!, entry.runLogFile, recordTargetedFailure);
             return;
           }
           if (spec.kind === "interest-profile") {
@@ -1757,31 +1768,45 @@ export class RunController {
 
   /**
    * After a run that redoes the cards made with an earlier answer ended well: puts each card it remade in the place of
-   * its card, as a remake does, and leaves the others as they were before the run. Says so when the run wrote no valid
-   * list of the cards it remade, or when a remade card did not pass the check.
+   * its card, as a remake does, and leaves the others as they were before the run. Records what it did, with the run's
+   * sentence on why the cards it left do not depend on the changed answer, for the user to read; says so instead when
+   * the run wrote no valid list of the cards it remade, and lists the cards again, and says so when a remade card did not
+   * pass the check.
    */
   private async settleRedo(
     boardFolder: string,
     runId: string,
-    targetCards: readonly CardOfEarlierAnswer[],
+    spec: Extract<TargetedRunSpec, { kind: "redo-cards" }>,
     originals: readonly RemakeOriginal[],
     sourceVersionsAtStart: SourceVersionsAtRunStart,
+    runLogFile: string | undefined,
     recordTargetedFailure: (failure: string) => Promise<string>,
   ): Promise<void> {
     const manifest = await readTargetedOutputManifest(boardFolder, `${TARGETED_RUNS_WORK_FOLDER}/${runId}/${TARGETED_RUN_OUTPUT_FILE}`);
     const remadeFolder = [...TARGETED_RUNS_WORK_FOLDER.split("/"), runId, REMADE_CARD_FOLDER];
-    const notRemadeTitles: string[] = [];
+    const remadeCardIds: string[] = [];
+    const notPassedTitles: string[] = [];
+    let leftCount = 0;
     for (const original of originals) {
       if (manifest?.cardIds.includes(original.cardId) !== true) {
         await this.store.restoreRemakeOriginal(boardFolder, original);
+        leftCount++;
         continue;
       }
       const settlement = await this.store.settleRemake(boardFolder, original, [original.cardId], remadeFolder, sourceVersionsAtStart);
-      if (settlement.shownCardIds.length === 0) notRemadeTitles.push(targetCards.find((card) => card.id === original.cardId)?.title ?? original.cardId);
+      if (settlement.shownCardIds.length === 0) notPassedTitles.push(spec.targetCards.find((card) => card.id === original.cardId)?.title ?? original.cardId);
+      else remadeCardIds.push(original.cardId);
     }
-    if (manifest === undefined) await recordTargetedFailure(describeOutputWithoutResult("invalid"));
-    for (const title of notRemadeTitles) await recordTargetedFailure(`the remade card "${title}" did not pass the check, so the card stays as it was`);
+    if (manifest === undefined) {
+      await this.store.forgetEarlierAnswerChoice(boardFolder, spec.answerLineNumber);
+      await recordTargetedFailure(describeOutputWithoutResult("invalid"));
+      return;
+    }
+    const sentenceText = await readConfinedTextFile(boardFolder, [...TARGETED_RUNS_WORK_FOLDER.split("/"), runId, TARGETED_RUN_REDO_SENTENCE_FILE], MAX_TARGETED_MANIFEST_BYTES);
+    await this.store.recordRedoResult(boardFolder, { question: spec.question, listedCount: spec.targetCards.length, remadeCardIds, leftCount }, sentenceText, runLogFile);
+    for (const title of notPassedTitles) await recordTargetedFailure(`the remade card "${title}" did not pass the check, so the card stays as it was`);
   }
+
 
   /**
    * Stops the scripts that the run of a spec started with the board's background command and that still run, gives back

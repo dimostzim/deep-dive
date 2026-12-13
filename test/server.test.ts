@@ -22,7 +22,7 @@ import { CLAUDE_CODE_DEFAULT_CHOICE, ClaudeCodeConnection } from "../src/agent-p
 import { CODEX_DEFAULT_CHOICE, CodexConnection } from "../src/agent-programs/codex.ts";
 import { FakeAgentProgram, type FakeCard, type FakePause } from "../src/agent-programs/fake-agent-program.ts";
 import { FIXED_CARDS } from "../src/agent-programs/fake-cards.ts";
-import { NOTHING_QUALIFIED_FILE, type FailedAnalysis, type UnreadSource, type WithdrawnQuestion } from "../src/server/board-store.ts";
+import { NOTHING_QUALIFIED_FILE, readSourceVersionsAtRunStart, RUN_LOGS_FOLDER, type FailedAnalysis, type UnreadSource, type WithdrawnQuestion } from "../src/server/board-store.ts";
 import { inspectCardHtml } from "../src/server/card-checker.ts";
 import { buildStyledSvg, CARD_STYLE, FIGURE_STYLE_ID, FIGURE_STYLE_LIB_FOLDER, FIGURE_STYLE_MODULE, LEGACY_CARD_STYLES, WONG_PALETTE } from "../src/server/figure-style.ts";
 import { DEFAULT_PAPER_DOWNLOAD, type PaperDownloadOptions } from "../src/server/paper-download.ts";
@@ -2815,6 +2815,18 @@ describe("server with the fake agent program", () => {
     assert.equal(await readCardsOfEarlierAnswer(board.id), undefined);
   });
 
+  test("a run takes the answers from the lines of the log it starts with, so an answer that comes after them is not recorded with its cards", async () => {
+    const { board, lagPhaseLine } = await createBoardWithLagPhaseCards("Answers in the lines a run starts with");
+    const exponentialLine = await answerGrowthQuestion(board.id, "Exponential phase");
+    const readAnswers = async (interactionLogLines: number) => ({
+      ...(await readSourceVersionsAtRunStart(path.join(app.boardsFolder, board.id), app.dataFolder, interactionLogLines)).answers,
+    });
+    // A run that starts with the lines up to the first answer gets that answer, though the changed answer is in the log by then.
+    assert.deepEqual(await readAnswers(exponentialLine - 1), { "growth-question": lagPhaseLine });
+    assert.deepEqual(await readAnswers(lagPhaseLine - 1), {});
+    assert.deepEqual(await readAnswers(exponentialLine), { "growth-question": exponentialLine });
+  });
+
   test("after a changed answer the board lists the computed and insight cards made with the earlier answer, also after a restart, and Keep them closes the list for good", async () => {
     const { board } = await createBoardWithLagPhaseCards("Keep the cards of the earlier answer");
     await answerGrowthQuestion(board.id, "Exponential phase");
@@ -2849,8 +2861,9 @@ describe("server with the fake agent program", () => {
     const before = await app.readBoard(board.id);
     const versionOf = (report: BoardReport, cardId: string) => report.cards.find((card) => card.id === cardId)?.version;
     const remade = { ...LAG_PHASE_CARDS[0]!, html: LAG_PHASE_CARDS[0]!.html.replace("in the lag phase", "in the exponential phase") };
-    // The insight card does not depend on the answer: the run leaves it.
+    // The insight card does not depend on the answer: the run leaves it, and says why.
     app.agentProgram.remakeCards = { "lag-doubling-times": [remade], "lag-insight": [] };
+    app.agentProgram.redoSentence = "The insight compares   the figure with\nthe table, which agree in both phases.";
     const requests = recordRunRequests(app.agentProgram);
     const response = await chooseAboutEarlierAnswerCards(board.id, "redo");
     assert.equal(response.status, 201);
@@ -2864,6 +2877,16 @@ describe("server with the fake agent program", () => {
     assert.notEqual(versionOf(after, "lag-doubling-times"), versionOf(before, "lag-doubling-times"));
     assert.equal(versionOf(after, "lag-insight"), versionOf(before, "lag-insight"));
     assert.equal(after.endOfRunMessage, null);
+    // The user is told which cards were remade and why the others were left.
+    assert.deepEqual(after.redoResults, [
+      {
+        question: before.promptHistory![0]!.text,
+        listedCount: 2,
+        remadeCards: [{ id: "lag-doubling-times", title: "Doubling time per strain in the exponential phase" }],
+        leftCount: 1,
+        sentence: "The insight compares the figure with the table, which agree in both phases.",
+      },
+    ]);
     assert.equal(await readCardsOfEarlierAnswer(board.id), undefined);
     // The remade card was made with the changed answer.
     const { stateId } = JSON.parse(await readFile(path.join(app.boardsFolder, board.id, "board.json"), "utf8")) as { stateId: string };
@@ -2871,6 +2894,63 @@ describe("server with the fake agent program", () => {
       cards: Record<string, { answers?: Record<string, number> }>;
     };
     assert.deepEqual(digests.cards["lag-doubling-times"]?.answers, { "growth-question": exponentialLine });
+    // A board run starts a new end-of-run message.
+    assert.equal((await app.updateBoard(board.id)).redoResults, undefined);
+  });
+
+  test("a Redo these run that remakes no card tells the user so, and a sentence of more than 60 words is dropped and logged", async () => {
+    const { board } = await createBoardWithLagPhaseCards("Redo that remakes nothing");
+    await answerGrowthQuestion(board.id, "Exponential phase");
+    const question = (await app.readBoard(board.id)).promptHistory![0]!.text;
+    app.agentProgram.remakeCards = { "lag-doubling-times": [], "lag-insight": [] };
+    app.agentProgram.redoSentence = Array.from({ length: 61 }, () => "word").join(" ") + ".";
+    assert.equal((await chooseAboutEarlierAnswerCards(board.id, "redo")).status, 201);
+    const after = await app.waitForTargetedRunsEnd(board.id);
+    assert.deepEqual(after.redoResults, [{ question, listedCount: 2, remadeCards: [], leftCount: 2 }]);
+    assert.equal(after.endOfRunMessage, null);
+    assert.equal(await readCardsOfEarlierAnswer(board.id), undefined);
+    const logsFolder = path.join(app.boardsFolder, board.id, RUN_LOGS_FOLDER);
+    const logLines = (await Promise.all((await readdir(logsFolder)).map((name) => readFile(path.join(logsFolder, name), "utf8")))).flatMap((text) => text.split("\n"));
+    assert.deepEqual(
+      logLines.filter((line) => line.includes('"droppedRedoSentence"')).map((line) => (JSON.parse(line) as { droppedRedoSentence: string }).droppedRedoSentence),
+      ["The sentence on why the cards left as they were do not depend on the changed answer was dropped: it has 61 words, more than 60."],
+    );
+  });
+
+  test("a Redo these run that fails or is stopped says so when it ends, leaves the cards as they were and lists them again, so that the user can choose again", async () => {
+    // This test holds the redo run at a pause.
+    await app.stop();
+    const pauses = new Pauses();
+    pauses.letGo();
+    app = await App.start(pauses.pause);
+    const { board } = await createBoardWithLagPhaseCards("Redo that fails or is stopped");
+    await answerGrowthQuestion(board.id, "Exponential phase");
+    const before = await app.readBoard(board.id);
+    const versionsOf = (report: BoardReport) => ["lag-doubling-times", "lag-insight"].map((cardId) => report.cards.find((card) => card.id === cardId)?.version);
+    const label = `Redo the cards made with the earlier answer to "${before.promptHistory![0]!.text}"`;
+
+    const listModels = app.agentProgram.listModels;
+    app.agentProgram.listModels = async () => [];
+    assert.equal((await chooseAboutEarlierAnswerCards(board.id, "redo")).status, 201);
+    const failed = await app.waitForTargetedRunsEnd(board.id);
+    assert.ok((failed.endOfRunMessage ?? "").startsWith(`"${label}" failed: `), failed.endOfRunMessage ?? "");
+    assert.equal(failed.redoResults, undefined);
+    assert.deepEqual(versionsOf(failed), versionsOf(before));
+    assert.deepEqual(await readCardsOfEarlierAnswer(board.id), ["lag-doubling-times", "lag-insight"]);
+
+    app.agentProgram.listModels = listModels;
+    pauses.holdAgain();
+    const started = (await (await chooseAboutEarlierAnswerCards(board.id, "redo")).json()) as BoardReport;
+    await pauses.waitUntilHeld();
+    assert.equal(await readCardsOfEarlierAnswer(board.id), undefined);
+    assert.equal((await app.stopTargetedRun(board.id, started.targetedRuns[0]!.id)).status, 200);
+    pauses.letGo();
+    const stopped = await app.waitForAllRunsEnd(board.id);
+    assert.ok((stopped.endOfRunMessage ?? "").endsWith(`"${label}" was stopped, so the cards stay as they were.`), stopped.endOfRunMessage ?? "");
+    assert.deepEqual(versionsOf(stopped), versionsOf(before));
+    assert.deepEqual(await readCardsOfEarlierAnswer(board.id), ["lag-doubling-times", "lag-insight"]);
+    await app.restart();
+    assert.deepEqual(await readCardsOfEarlierAnswer(board.id), ["lag-doubling-times", "lag-insight"]);
   });
 
   test("a request about a version of a card that is no longer the card on the board is refused, and the same request about the card on the board is not", async () => {

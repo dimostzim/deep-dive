@@ -449,6 +449,20 @@ export interface CardOfEarlierAnswer {
   title?: string;
 }
 
+/** What a run of Redo these did with the cards made with the earlier answer to a question. */
+export interface RedoResult {
+  /** The question whose answer the user changed. */
+  question: string;
+  /** How many cards were made with the earlier answer, the cards the run was given. */
+  listedCount: number;
+  /** The cards the run remade, which follow the changed answer now. */
+  remadeCards: CardOfEarlierAnswer[];
+  /** How many cards the run left as they were, because their results do not depend on the changed answer. */
+  leftCount: number;
+  /** The run's sentence on why their results do not depend on the changed answer; omitted when the run gave none, or one too long. */
+  sentence?: string;
+}
+
 /** What the user chose about the cards made with the earlier answer: remake those that depend on the answer, or keep them. */
 export type EarlierAnswerChoice = "redo" | "keep";
 
@@ -577,6 +591,8 @@ export interface BoardReport {
   nothingQualifiedMessage: string | null;
   /** The shown cards that prompts named as answers since the last board run, web search or prompt started; omitted when there are none. */
   namedCards?: NamedCard[];
+  /** What the runs of Redo these did, since the last board run started; omitted when there were none. */
+  redoResults?: RedoResult[];
   /**
    * The cards that are shown: the pinned cards, most recently pinned first, then the regular cards in the card order,
    * then the cards set aside. A regular card with `moreResults` is shown under More results, below the board, and a card

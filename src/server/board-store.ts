@@ -30,6 +30,7 @@ import {
   type PromptHistoryItem,
   type QuestionCardInfo,
   type QueuedJobReport,
+  type RedoResult,
   type RunReport,
   type SuggestionCardInfo,
   type TargetedRunReport,
@@ -157,6 +158,8 @@ export const NOTHING_QUALIFIED_FILE = "nothing-qualified.txt";
  * {"prompt", "cardId", "sentence"}; missing when there were none.
  */
 export const NAMED_CARDS_FILE = "named-cards.json";
+/** App-owned: what the runs of Redo these did since the last board run started, as a JSON list of StoredRedoResult. */
+const REDO_RESULTS_FILE = "redo-results.json";
 /**
  * How many lines the log of interactions had, and which sources the board had, when the last run that
  * finished, neither stopped nor failed, took the board, as {"interactionLogLines": 12, "sources": ["paper.pdf"]};
@@ -644,6 +647,36 @@ export async function removeNothingQualifiedMessage(boardFolder: string, appData
 
 export async function removeNamedCards(boardFolder: string, appDataFolder?: string): Promise<void> {
   await removeBoardMetadataFile(boardFolder, NAMED_CARDS_FILE, appDataFolder);
+}
+
+export async function removeRedoResults(boardFolder: string, appDataFolder?: string): Promise<void> {
+  await removeBoardMetadataFile(boardFolder, REDO_RESULTS_FILE, appDataFolder);
+}
+
+/** A RedoResult as REDO_RESULTS_FILE holds it: the remade cards by card id, whose titles the board reads when it is shown. */
+type StoredRedoResult = Omit<RedoResult, "remadeCards"> & { remadeCardIds: string[] };
+
+/** Reads what the runs of Redo these did; a file that is not such a list holds none. */
+async function readRedoResults(boardFolder: string): Promise<StoredRedoResult[]> {
+  const text = await readConfinedTextFile(boardFolder, [REDO_RESULTS_FILE], MAX_METADATA_BYTES);
+  const parsed = text === undefined ? undefined : parseJson(text);
+  const isCount = (value: unknown) => Number.isInteger(value) && (value as number) >= 0;
+  const isStoredRedoResult = (value: unknown): value is StoredRedoResult =>
+    isJsonObject(value) &&
+    typeof value.question === "string" &&
+    isCount(value.listedCount) &&
+    Array.isArray(value.remadeCardIds) &&
+    value.remadeCardIds.every((cardId) => typeof cardId === "string") &&
+    isCount(value.leftCount) &&
+    (value.sentence === undefined || typeof value.sentence === "string");
+  if (!Array.isArray(parsed) || !parsed.every(isStoredRedoResult)) return [];
+  return parsed.map(({ question, listedCount, remadeCardIds, leftCount, sentence }) => ({
+    question,
+    listedCount,
+    remadeCardIds,
+    leftCount,
+    ...(sentence === undefined ? {} : { sentence }),
+  }));
 }
 
 /** Reads the cards that prompts named as answers; a file that is not such a list holds none. */
@@ -2056,6 +2089,12 @@ export class BoardStore {
     const namedCards = (await readNamedCards(boardFolder))
       .filter(({ cardId }) => shownCardIds.has(cardId))
       .map((namedCard): NamedCard => ({ ...namedCard, ...(titles.has(namedCard.cardId) ? { title: titles.get(namedCard.cardId)! } : {}) }));
+    const redoResults = (await readRedoResults(boardFolder)).map(
+      ({ remadeCardIds, ...result }): RedoResult => ({
+        ...result,
+        remadeCards: remadeCardIds.map((cardId) => ({ id: cardId, ...(titles.has(cardId) ? { title: titles.get(cardId)! } : {}) })),
+      }),
+    );
     const activeProcesses = [...buildActiveProcesses(run, targetedRuns, cards, titles), ...exportProcesses];
     // A run keeps a stated finding word for word, so only the user can let one go whose cards all lost their source.
     const statedFindingsWithSourceChangedCards = parseMemoryFile("findings", findings)
@@ -2078,6 +2117,7 @@ export class BoardStore {
       endOfRunMessage,
       nothingQualifiedMessage,
       ...(namedCards.length === 0 ? {} : { namedCards }),
+      ...(redoResults.length === 0 ? {} : { redoResults }),
       cards,
       ...(hiddenPinnedCards.length === 0 ? {} : { hiddenPinnedCards }),
       ...(statedFindingsWithSourceChangedCards.length === 0 ? {} : { statedFindingsWithSourceChangedCards }),
@@ -2533,9 +2573,48 @@ export class BoardStore {
     await this.boardFolder(boardId);
     await this.recordInOrder(async () => {
       const boardFolder = await this.boardFolder(boardId);
-      const text = JSON.stringify([...(await readEarlierAnswerChoices(boardFolder, this.appDataFolder)), answerLineNumber]) + "\n";
-      if (this.appDataFolder === undefined) await writeConfinedFile(boardFolder, [], EARLIER_ANSWER_CHOICES_FILE, text);
-      else await writeAppStatePrivateOnly(boardFolder, EARLIER_ANSWER_CHOICES_FILE, text, this.appDataFolder);
+      await this.writeEarlierAnswerChoices(boardFolder, [...(await readEarlierAnswerChoices(boardFolder, this.appDataFolder)), answerLineNumber]);
+    });
+  }
+
+  /** Takes back the choice of Redo these about the answer on line `answerLineNumber`, after a run of Redo these that did not end well, so that the cards are listed again. */
+  async forgetEarlierAnswerChoice(boardFolder: string, answerLineNumber: number): Promise<void> {
+    await this.recordInOrder(async () => {
+      const choices = await readEarlierAnswerChoices(boardFolder, this.appDataFolder);
+      if (choices.delete(answerLineNumber)) await this.writeEarlierAnswerChoices(boardFolder, [...choices]);
+    });
+  }
+
+  private async writeEarlierAnswerChoices(boardFolder: string, answerLineNumbers: readonly number[]): Promise<void> {
+    const text = JSON.stringify(answerLineNumbers) + "\n";
+    if (this.appDataFolder === undefined) await writeConfinedFile(boardFolder, [], EARLIER_ANSWER_CHOICES_FILE, text);
+    else await writeAppStatePrivateOnly(boardFolder, EARLIER_ANSWER_CHOICES_FILE, text, this.appDataFolder);
+  }
+
+  /**
+   * Adds what a run of Redo these did to REDO_RESULTS_FILE, with `sentenceText`, the run's sentence on why the cards it
+   * left do not depend on the changed answer, when it left some. A sentence of more than MAX_RUN_SENTENCE_WORDS words is
+   * dropped, with the reason appended to the run's log `runLogFile`, and the user reads only the app's own sentence.
+   */
+  async recordRedoResult(
+    boardFolder: string,
+    result: Omit<StoredRedoResult, "sentence">,
+    sentenceText: string | undefined,
+    runLogFile: string | undefined,
+  ): Promise<void> {
+    await this.recordInOrder(async () => {
+      if (!(await isExistingBoardFolder(boardFolder))) return;
+      let sentence = result.leftCount === 0 ? "" : (sentenceText ?? "").replace(/\s+/g, " ").trim();
+      const wordCount = sentence === "" ? 0 : sentence.split(" ").length;
+      if (wordCount > MAX_RUN_SENTENCE_WORDS) {
+        sentence = "";
+        if (runLogFile !== undefined) {
+          const reason = `The sentence on why the cards left as they were do not depend on the changed answer was dropped: it has ${wordCount} words, more than ${MAX_RUN_SENTENCE_WORDS}.`;
+          await appendConfinedLine(path.dirname(runLogFile), path.basename(runLogFile), JSON.stringify({ droppedRedoSentence: reason }) + "\n");
+        }
+      }
+      const stored: StoredRedoResult = { ...result, ...(sentence === "" ? {} : { sentence }) };
+      await writeMessageFile(boardFolder, REDO_RESULTS_FILE, JSON.stringify([...(await readRedoResults(boardFolder)), stored], null, 2), this.appDataFolder);
     });
   }
 
@@ -3176,7 +3255,7 @@ export class BoardStore {
    * Set aside, and must have been there before the run started, `cardIdsBefore`; a name that fails is dropped, with the
    * reason appended to the run's log `runLogFile`. The app itself names, with a sentence of its own (see
    * `describeExistingCard`), each card of `repeatedCardIds`, the existing cards that the run's refused crops repeat, and
-   * each card whose name the run gave a sentence of more than MAX_NAMED_CARD_SENTENCE_WORDS words. A named card under
+   * each card whose name the run gave a sentence of more than MAX_RUN_SENTENCE_WORDS words. A named card under
    * More results or Set aside moves onto the board, as "Show on board" and "Bring back" move it, without an entry in
    * the log of interactions. The named cards are added to NAMED_CARDS_FILE, and their ids returned.
    */
@@ -3221,8 +3300,8 @@ export class BoardStore {
         }
         const sentence = name.sentence.replace(/\s+/g, " ").trim();
         const wordCount = sentence.split(" ").length;
-        if (wordCount > MAX_NAMED_CARD_SENTENCE_WORDS) {
-          await dropName(`The sentence for the named card ${JSON.stringify(cardId)} was dropped: it has ${wordCount} words, more than ${MAX_NAMED_CARD_SENTENCE_WORDS}. The card is listed with a sentence of the app.`);
+        if (wordCount > MAX_RUN_SENTENCE_WORDS) {
+          await dropName(`The sentence for the named card ${JSON.stringify(cardId)} was dropped: it has ${wordCount} words, more than ${MAX_RUN_SENTENCE_WORDS}. The card is listed with a sentence of the app.`);
           cardIdsNamedByApp.push(cardId);
           continue;
         }
@@ -4204,13 +4283,21 @@ export interface SourceVersionsAtRunStart {
   answers: Readonly<Record<string, number>>;
 }
 
-/** Checks the board's cards and returns its sources, cards and answers as they are now, when a run starts. */
-export async function readSourceVersionsAtRunStart(boardFolder: string, appDataFolder: string | undefined): Promise<SourceVersionsAtRunStart> {
+/**
+ * Checks the board's cards and returns its sources and cards as they are now, when a run starts, with the answers in
+ * the first `interactionLogLines` lines of the log of interactions, the lines that the run starts with.
+ */
+export async function readSourceVersionsAtRunStart(
+  boardFolder: string,
+  appDataFolder: string | undefined,
+  interactionLogLines: number,
+): Promise<SourceVersionsAtRunStart> {
   const { context } = await checkBoardCards(boardFolder, appDataFolder);
   const cardVersions = new Map(
     context.cardIds.map((cardId) => [cardId, (context.newCardSourceDigests.get(cardId) ?? context.cardSourceDigests[cardId])?.version]),
   );
-  const { latestAnswers } = await scanInteractionLogFile(await resolveInteractionLogPath(boardFolder, appDataFolder), boardFolder, false);
+  const logPath = await resolveInteractionLogPath(boardFolder, appDataFolder);
+  const { latestAnswers } = await scanInteractionLogFile(logPath, boardFolder, false, interactionLogLines);
   const answers = Object.assign(emptyIdKeyedObject<number>(), Object.fromEntries([...latestAnswers].map(([cardId, answer]) => [cardId, answer.lineNumber])));
   return { sourceDigests: context.sourceDigests, cardVersions, answers };
 }
@@ -4600,8 +4687,11 @@ export interface DroppedNamedCard {
   droppedNamedCard: string;
 }
 
-/** The most words of the sentence a run gives for a card it names as an answer; a longer one is replaced by `describeExistingCard`. */
-const MAX_NAMED_CARD_SENTENCE_WORDS = 60;
+/**
+ * The most words of a sentence a run gives for the user to read: for a card it names as an answer, where a longer one is
+ * replaced by `describeExistingCard`, and on why the cards Redo these left do not depend on the changed answer.
+ */
+const MAX_RUN_SENTENCE_WORDS = 60;
 
 /** The app's sentence for an existing card that answers a prompt, from its card record. */
 function describeExistingCard(record: Record<string, unknown>): string {
@@ -6116,6 +6206,7 @@ async function scanInteractionLogFile(
   filePath: string | undefined,
   boardFolder: string,
   logsUnreadableLines = true,
+  maxLines = Infinity,
 ): Promise<ScannedInteractionLog> {
   const pinnedCardIds: string[] = [];
   const thumbsUpCardIds = new Set<string>();
@@ -6143,6 +6234,7 @@ async function scanInteractionLogFile(
     const rl = createInterface({ input: stream, crlfDelay: Infinity });
     for await (const rawLine of rl) {
       if (rawLine === "") continue;
+      if (lineCount === maxLines) break;
       lineCount++;
       const interaction = parseJson(rawLine);
       if (!isJsonObject(interaction) || typeof interaction.action !== "string") {

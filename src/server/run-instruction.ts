@@ -87,6 +87,8 @@ export const TARGETED_RUNS_WORK_FOLDER = `${WORK_FOLDER}/targeted-runs`;
 export const TARGETED_RUN_OUTPUT_FILE = "output-cards.json";
 /** Per-run subfolder where a `remake-card` run writes the card it remade in its place; the app installs it once the run ended well. */
 export const REMADE_CARD_FOLDER = "remade-card";
+/** Per-run file where a `redo-cards` run writes, in one sentence, why the cards it left as they were do not depend on the changed answer. */
+export const TARGETED_RUN_REDO_SENTENCE_FILE = "redo-sentence.txt";
 /** Optional per-run unread source report written by a `source-ingest` worker when its assigned file cannot be read. */
 export const TARGETED_RUN_UNREAD_SOURCE_FILE = "unread-source.json";
 /** Opening line identifying a targeted subagent run instruction. */
@@ -624,6 +626,7 @@ function describeTargetedTask(options: TargetedRunInstructionOptions): string {
       `- Read ${INTEREST_PROFILE_FILE}, and for each of these cards its card file and card record in ${CARDS_FOLDER}/ and the sources it was made from in ${SOURCES_FOLDER}/.`,
       `- Remake in its place each of these cards whose result depends on the answer, so that it follows the answer as it is now: write the remade card file and its full card record as ${remadeCardFolder}/<card id>.html and ${remadeCardFolder}/<card id>.json, under the card's own id. Leave each card whose result does not depend on the answer as it is.`,
       `- Write the ids of the cards you remade as a JSON array to ${options.outputManifestPath}; write \`[]\` when you remade none.`,
+      `- When you leave one or more of these cards as they are, write to ${TARGETED_RUNS_WORK_FOLDER}/${options.runId}/${TARGETED_RUN_REDO_SENTENCE_FILE} one sentence of at most 25 words that says why their results do not depend on the changed answer. The app shows it to the user when the run ends.`,
       `- Never change or remove the files of these cards in ${CARDS_FOLDER}/: once the run has ended, the app checks each remade card and puts it in the place of its card.`,
     ].join("\n");
   }

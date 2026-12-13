@@ -1,6 +1,6 @@
 import { RefreshCw } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import type { BoardReport } from "../shared/api.ts";
+import type { BoardReport, RedoResult } from "../shared/api.ts";
 import { remakeCard, sendCardAction, startRun } from "./api.ts";
 import { MessageButton } from "./MessageButton.tsx";
 
@@ -8,9 +8,25 @@ import { MessageButton } from "./MessageButton.tsx";
 const REMAKE_HIDDEN_CARD_FEEDBACK = "Make this card again from its sources as they are now.";
 
 /**
+ * What a run of Redo these did, in two parts around the titles of the cards it remade, if any: how many of the cards
+ * made with the earlier answer it remade, and how many it left as they were because they do not depend on the changed
+ * answer, with the run's sentence on why.
+ */
+function describeRedoResult({ question, listedCount, remadeCards, leftCount, sentence }: RedoResult): { before: string; after: string } {
+  const before = `Redo these remade ${remadeCards.length} of ${listedCount} ${listedCount === 1 ? "card" : "cards"} made with the earlier answer to ${JSON.stringify(question)}${remadeCards.length === 0 ? "." : ": "}`;
+  const left =
+    leftCount === 0
+      ? ""
+      : leftCount === 1
+        ? " It left 1 card as it was: its result does not depend on the changed answer."
+        : ` It left ${leftCount} cards as they were: their results do not depend on the changed answer.`;
+  return { before, after: `${remadeCards.length === 0 ? "" : "."}${left}${sentence === undefined ? "" : ` ${sentence}`}` };
+}
+
+/**
  * Why a pinned card is not shown, with buttons to remake or unpin it. When idle: what the last run reported at its end,
- * which runs ended without anything new that qualified, the cards that prompts named as answers, each opening the card
- * with `onOpenCard`, and "Update board".
+ * which runs ended without anything new that qualified, the cards that prompts named as answers and what the runs of
+ * Redo these did, each card opening with `onOpenCard`, and "Update board".
  * During a run: the Jobs dropdown is the single top-bar indicator, so RunBar shows only any start error.
  */
 export function RunBar({ board, onOpenCard }: { board: BoardReport; onOpenCard: (cardId: string) => void }) {
@@ -42,6 +58,12 @@ export function RunBar({ board, onOpenCard }: { board: BoardReport; onOpenCard: 
     .join("\n");
   const namedCardsMessage = board.namedCards
     ?.map(({ prompt, cardId, title, sentence }) => `Prompt ${JSON.stringify(prompt)} is answered by ${JSON.stringify(title ?? cardId)}: ${sentence}`)
+    .join("\n");
+  const redoResultsMessage = board.redoResults
+    ?.map((result) => {
+      const { before, after } = describeRedoResult(result);
+      return before + result.remadeCards.map(({ id, title }) => JSON.stringify(title ?? id)).join(", ") + after;
+    })
     .join("\n");
 
   return (
@@ -90,6 +112,31 @@ export function RunBar({ board, onOpenCard }: { board: BoardReport; onOpenCard: 
                       {title ?? cardId}
                     </button>
                     : {sentence}
+                  </>
+                );
+              }}
+            />
+          )}
+          {redoResultsMessage !== undefined && (
+            <MessageButton
+              key={redoResultsMessage}
+              message={redoResultsMessage}
+              isProblem={false}
+              renderLine={(index) => {
+                const result = board.redoResults![index]!;
+                const { before, after } = describeRedoResult(result);
+                return (
+                  <>
+                    {before}
+                    {result.remadeCards.map(({ id, title }, cardIndex) => (
+                      <span key={id}>
+                        {cardIndex > 0 && ", "}
+                        <button className="run-message-card-link" onClick={() => onOpenCard(id)}>
+                          {title ?? id}
+                        </button>
+                      </span>
+                    ))}
+                    {after}
                   </>
                 );
               }}

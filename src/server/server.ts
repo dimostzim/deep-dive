@@ -622,6 +622,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
               label: `Redo the cards made with the earlier answer to "${waiting.question}"`,
               question: waiting.question,
               answer: waiting.answer,
+              answerLineNumber: waiting.lineNumber,
             },
             { expectedStopGeneration: stopGen },
           );

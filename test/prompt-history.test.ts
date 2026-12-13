@@ -751,7 +751,7 @@ with sync_playwright() as p:
     assert.deepEqual(answers, ["Lag phase", "Neither: the stationary phase"]);
   });
 
-  test("after a changed answer the asked questions list the cards made with the earlier answer, whose titles open the card, and Keep them closes the list, in dark and light mode at 1440px and 800px", async (t) => {
+  test("after a changed answer the asked questions list the cards made with the earlier answer, whose titles open the card, and Keep them closes the list, in dark and light mode at 1440px and 800px; the end-of-run message of Redo these names the remade card, whose title opens it", async (t) => {
     const hasDistRenderer = await stat(path.join(DIST_RENDERER_FOLDER, "index.html"))
       .then((info) => info.isFile())
       .catch(() => false);
@@ -859,5 +859,41 @@ with sync_playwright() as p:
     const after = await waitForBoard(server, created.id, isIdle);
     assert.equal(after.promptHistory?.find((item) => item.answeredQuestion?.cardId === "growth-question")?.answeredQuestion?.cardsOfEarlierAnswer, undefined);
     assert.deepEqual(after.targetedRuns, []);
+
+    // The answer changed once more lists the card again; Redo these remakes it, and the end-of-run message names it.
+    await post(`${boardPath}/cards/growth-question/answer`, { answer: "Lag phase" });
+    await waitForBoard(server, created.id, isIdle);
+    fakeAgent.remakeCards = { "lag-doubling-times": [makeGrowthCard("lag-doubling-times", "Doubling time remade")] };
+    const pythonRedoCheck = `
+import sys
+from playwright.sync_api import sync_playwright
+
+errors = []
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True)
+    page = browser.new_page(viewport={"width": 1440, "height": 900})
+    page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    page.goto(sys.argv[1], wait_until="networkidle")
+    page.get_by_role("button", name="Earlier Answer Board", exact=True).click()
+    page.locator('.card[data-card-id="lag-doubling-times"]').wait_for()
+    page.locator('button[aria-label="Asked questions"]').click()
+    cards = page.locator('.prompt-history-popover .prompt-history-row[data-prompt-id="question:growth-question"] .earlier-answer-cards')
+    cards.locator("button", has_text="Redo these").click()
+    cards.wait_for(state="detached")
+    page.keyboard.press("Escape")
+    message = page.locator("button.run-message", has_text="Redo these remade")
+    message.wait_for(timeout=20000)
+    text = message.inner_text().strip()
+    assert text.startswith('Redo these remade 1 of 1 card made with the earlier answer to "') and text.endswith(': "Doubling time remade".'), text
+    message.click()
+    link = page.locator(".run-message-panel .run-message-card-link")
+    assert link.inner_text().strip() == "Doubling time remade"
+    link.click()
+    page.locator('.card[data-card-id="lag-doubling-times"] .card-panel.enlarged').wait_for()
+    assert errors == [], errors
+    browser.close()
+`;
+    await execFileAsync("python3", ["-c", pythonRedoCheck, server.launchUrl], { timeout: 40_000 });
   });
 });
