@@ -925,10 +925,14 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
 
     // A board run that checks the direction card and the second finding takes off their marks; the others stay.
     const told = await readRemadeCardMarks(boardFolder, dataFolder);
-    const versions = new Map((await waitForRunEnd(server, boardId)).cards.map((card) => [card.id, card.version]));
+    const cardRecords = new Map(
+      await Promise.all(
+        (await waitForRunEnd(server, boardId)).cards.map(async (card) => [card.id, await readFile(path.join(boardFolder, "cards", `${card.id}.json`), "utf8")] as const),
+      ),
+    );
     await mkdir(path.join(boardFolder, "run-logs"), { recursive: true });
     await writeFile(path.join(boardFolder, "run-logs", "check.jsonl"), `${JSON.stringify({ checkedCard: "growth-direction" })}\n${JSON.stringify({ checkedFinding: findings[1] })}\n`);
-    await store.takeOffCheckedRemadeCardMarks(boardFolder, told, versions, "run-logs/check.jsonl");
+    await store.takeOffCheckedRemadeCardMarks(boardFolder, told, cardRecords, "run-logs/check.jsonl");
     const checked = await exportReport("Checked");
     assert.ok(checked.includes("### Strain A lags early.\n\n*See Figure 1 above.*\n\n"), checked);
     assert.ok(checked.includes("### Growth rates hold across datasets\n\nBoth datasets give the slope of Figure 1a."), checked);

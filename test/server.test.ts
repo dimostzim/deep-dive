@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import fsPromises, { appendFile, chmod, copyFile, cp, link, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer, request as httpRequest, type Server } from "node:http";
 import { Socket, type AddressInfo } from "node:net";
@@ -3038,7 +3038,7 @@ describe("server with the fake agent program", () => {
     await waitForFiles(cardFiles, cardFilesBefore);
   });
 
-  test("a Redo these run that remakes no card tells the user so, and a sentence of more than 60 words is dropped and logged", async () => {
+  test("a Redo these run that remakes no card without a sentence the app keeps, or whose list names a card it was not given, lists the cards again; a sentence of more than 60 words is dropped and logged", async () => {
     const { board } = await createBoardWithLagPhaseCards("Redo that remakes nothing");
     await answerGrowthQuestion(board.id, "Exponential phase");
     const question = (await app.readBoard(board.id)).promptHistory![0]!.text;
@@ -3046,9 +3046,19 @@ describe("server with the fake agent program", () => {
     app.agentProgram.redoSentence = Array.from({ length: 61 }, () => "word").join(" ") + ".";
     assert.equal((await chooseAboutEarlierAnswerCards(board.id, "redo")).status, 201);
     const after = await app.waitForTargetedRunsEnd(board.id);
-    assert.deepEqual(after.redoResults, [{ question, listedCount: 2, remadeCards: [], leftCount: 2 }]);
+    assert.deepEqual(after.redoResults, [{ question, listedCount: 2, remadeCards: [], leftCount: 2, isLeftListedAgain: true }]);
     assert.equal(after.endOfRunMessage, null);
-    assert.equal(await readCardsOfEarlierAnswer(board.id), undefined);
+    assert.deepEqual(await readCardsOfEarlierAnswer(board.id), ["lag-doubling-times", "lag-insight"]);
+    // A run that remade a card but misspelled its id in its list: the card stays as it was, and both are listed again.
+    const before = await app.readBoard(board.id);
+    app.agentProgram.remakeCards = { "lag-doubling-times": [{ ...LAG_PHASE_CARDS[0]!, html: LAG_PHASE_CARDS[0]!.html.replaceAll("42 min", "35 min") }], "lag-insight": [] };
+    app.agentProgram.redoSentence = "The insight compares the figure with the table, which agree in both phases.";
+    app.agentProgram.redoOutputCardIds = ["lag-doubling-time"];
+    assert.equal((await chooseAboutEarlierAnswerCards(board.id, "redo")).status, 201);
+    const misspelled = await app.waitForTargetedRunsEnd(board.id);
+    assert.deepEqual(misspelled.redoResults?.at(-1), { question, listedCount: 2, remadeCards: [], leftCount: 2, isLeftListedAgain: true });
+    assert.deepEqual(misspelled.cards.map((card) => card.version), before.cards.map((card) => card.version));
+    assert.deepEqual(await readCardsOfEarlierAnswer(board.id), ["lag-doubling-times", "lag-insight"]);
     const logsFolder = path.join(app.boardsFolder, board.id, RUN_LOGS_FOLDER);
     const logLines = (await Promise.all((await readdir(logsFolder)).map((name) => readFile(path.join(logsFolder, name), "utf8")))).flatMap((text) => text.split("\n"));
     assert.deepEqual(
@@ -3129,6 +3139,51 @@ describe("server with the fake agent program", () => {
     assert.deepEqual(await readCardsOfEarlierAnswer(board.id), ["lag-late"]);
   });
 
+  test("while Redo these for an answer is going, a choice about a card a run made later with the earlier answer is refused, and the list shows that the redo is going", async () => {
+    // This test holds a board run at a pause, and the run of Redo these until it is let go.
+    await app.stop();
+    const pauses = new Pauses();
+    pauses.letGo();
+    app = await App.start(pauses.pause);
+    const { board } = await createBoardWithLagPhaseCards("A late card during Redo these");
+    app.agentProgram.cards = [...FIXED_CARDS, ...LAG_PHASE_CARDS, makeGrowthCard("lag-late", "Lag phase of the late run")];
+    pauses.holdAgain();
+    assert.equal((await app.startRun(board.id)).status, 201);
+    await pauses.waitUntilHeld();
+    assert.equal((await app.sendAnswer(board.id, "growth-question", { answer: "Exponential phase" })).status, 200);
+    let letRedoEnd = () => {};
+    const redoHeld = new Promise<void>((resolve) => (letRedoEnd = resolve));
+    const startRun = app.agentProgram.startRun.bind(app.agentProgram);
+    app.agentProgram.startRun = (request, reportProgress) => {
+      const run = startRun(request, reportProgress);
+      return request.instruction.includes("These cards were made with the earlier answer") ? { ...run, done: redoHeld.then(() => run.done) } : run;
+    };
+    app.agentProgram.remakeCards = { "lag-doubling-times": [], "lag-insight": [] };
+    app.agentProgram.redoSentence = "The insight compares the figure with the table, which agree in both phases.";
+    // The held run ends also when an assertion fails, so that the app can stop.
+    try {
+      assert.equal((await chooseAboutEarlierAnswerCards(board.id, "redo")).status, 201);
+      pauses.letGo();
+      const late = await app.waitForRunEnd(board.id);
+      assert.deepEqual(late.promptHistory![0]!.answeredQuestion!.cardsOfEarlierAnswer?.map((card) => card.id), ["lag-late"]);
+      assert.equal(late.promptHistory![0]!.answeredQuestion!.isRedoGoing, true);
+      for (const choice of ["keep", "redo"]) {
+        const refused = await chooseAboutEarlierAnswerCards(board.id, choice);
+        assert.equal(refused.status, 409);
+        assert.deepEqual(await refused.json(), { error: "Redo these is still going for this answer. Choose about these cards when it ends." });
+      }
+    } finally {
+      pauses.letGo();
+      letRedoEnd();
+      app.agentProgram.startRun = startRun;
+    }
+    const ended = await app.waitForTargetedRunsEnd(board.id);
+    assert.equal(ended.promptHistory![0]!.answeredQuestion!.isRedoGoing, undefined);
+    assert.deepEqual(await readCardsOfEarlierAnswer(board.id), ["lag-late"]);
+    assert.equal((await chooseAboutEarlierAnswerCards(board.id, "keep")).status, 200);
+    assert.equal(await readCardsOfEarlierAnswer(board.id), undefined);
+  });
+
   test("Redo these that remakes the insight card with the computed card it rests on leaves no card marked", async () => {
     const { board } = await createBoardWithLagPhaseCards("Redo both cards");
     await answerGrowthQuestion(board.id, "Exponential phase");
@@ -3140,10 +3195,34 @@ describe("server with the fake agent program", () => {
     assert.deepEqual(after.cards.filter((card) => card.restsOnRemade !== undefined).map((card) => card.id), []);
   });
 
+  test("Redo these does not put in place a remade insight card that rests on a computed card whose remade card did not pass the check, and lists both again", async () => {
+    const { board } = await createBoardWithLagPhaseCards("Redo with a failed computed card");
+    await answerGrowthQuestion(board.id, "Exponential phase");
+    const before = await app.readBoard(board.id);
+    const toExponential = (card: FakeCard) => ({ ...card, html: card.html.replace("in the lag phase", "in the exponential phase").replaceAll("42 min", "35 min") });
+    // The remade computed card has no code, so it does not pass the check; the remade insight card would.
+    const failing = toExponential(LAG_PHASE_CARDS[0]!);
+    app.agentProgram.remakeCards = { "lag-doubling-times": [{ ...failing, record: { ...failing.record!, code: "" } as CardRecord }], "lag-insight": [toExponential(LAG_PHASE_CARDS[1]!)] };
+    assert.equal((await chooseAboutEarlierAnswerCards(board.id, "redo")).status, 201);
+    const after = await app.waitForTargetedRunsEnd(board.id);
+    assert.deepEqual(after.cards.map((card) => card.version), before.cards.map((card) => card.version));
+    assert.deepEqual(after.redoResults?.map((result) => result.remadeCards), [[]]);
+    assert.match(after.endOfRunMessage ?? "", /"Doubling time per strain in the lag phase" did not pass the check, so the card stays as it was and Asked questions lists it again/);
+    assert.match(
+      after.endOfRunMessage ?? "",
+      /"The computed doubling times agree with Figure 2b in the lag phase" was not put in place, because it rests on "Doubling time per strain in the lag phase", whose remade card was not put in place/,
+    );
+    assert.deepEqual(after.cards.filter((card) => card.restsOnRemade !== undefined).map((card) => card.id), []);
+    assert.deepEqual(await readCardsOfEarlierAnswer(board.id), ["lag-doubling-times", "lag-insight"]);
+  });
+
   test("a card remade by Remake marks the insight and direction cards and the findings that rest on it, until a board run checks them or the user remakes them", async () => {
     const board = await createFixedCardsBoard("Cards that rest on a remade card");
-    const findings = parseMemoryFile("findings", board.findings).lines.filter((line) => line.cardIds.includes("doubling-times")).map((line) => line.text);
-    assert.ok(findings.length > 0, board.findings);
+    // A finding is marked when it names the remade card, or the insight card that rests on it.
+    const findings = parseMemoryFile("findings", board.findings)
+      .lines.filter((line) => line.cardIds.includes("doubling-times") || line.cardIds.includes("doubling-matches-figure"))
+      .map((line) => line.text);
+    assert.ok(findings.some((finding) => !finding.includes("doubling-times")), board.findings);
     const fixed = FIXED_CARDS.find((card) => card.id === "doubling-times")!;
     app.agentProgram.remakeCards = { "doubling-times": [{ ...fixed, html: fixed.html.replaceAll("42 min", "35 min") }] };
     assert.equal((await app.sendRemakeCard(board.id, "doubling-times", { feedback: "Use the exponential phase." })).status, 201);
@@ -3159,8 +3238,21 @@ describe("server with the fake agent program", () => {
     const requests = recordRunRequests(app.agentProgram);
     const unchecked = await app.updateBoard(board.id);
     assert.ok(requests[0]!.instruction.includes(`- The card "doubling-matches-figure" rests on "doubling-times", remade on ${today}.`), requests[0]!.instruction);
-    assert.ok(requests[0]!.instruction.includes(`- The finding ${JSON.stringify(findings[0])} names "doubling-times", remade on ${today}.`));
+    for (const finding of findings) assert.ok(requests[0]!.instruction.includes(`- The finding ${JSON.stringify(finding)} rests on "doubling-times", remade on ${today}.`));
     assert.deepEqual(Object.keys(marksOf(unchecked)), ["doubling-matches-figure", "growth-direction"]);
+    assert.ok(requests[0]!.instruction.includes("(an earlier insight card, a pinned direction card, a finding that names a pinned card) is not rewritten and keeps its mark."));
+    // A board run that changes only the width of the insight card, in its card file, leaves its mark.
+    const startRun = app.agentProgram.startRun.bind(app.agentProgram);
+    app.agentProgram.startRun = (request, reportProgress) => {
+      const run = startRun(request, reportProgress);
+      const cardFile = path.join(app.cardsFolder(board.id), "doubling-matches-figure.html");
+      const widen = () => writeFileSync(cardFile, readFileSync(cardFile, "utf8").replace(/<meta name="card-width" content="\d">/, '<meta name="card-width" content="3">'));
+      return { ...run, done: run.done.then((result) => (widen(), result)) };
+    };
+    const widened = await app.updateBoard(board.id);
+    app.agentProgram.startRun = startRun;
+    assert.notEqual(widened.cards.find((card) => card.id === "doubling-matches-figure")?.version, unchecked.cards.find((card) => card.id === "doubling-matches-figure")?.version);
+    assert.deepEqual(Object.keys(marksOf(widened)), ["doubling-matches-figure", "growth-direction"]);
     // A board run that says a card or finding still holds takes off its mark.
     app.agentProgram.checkedRemadeCardMarks = [{ checkedCard: "growth-direction" }, ...findings.map((finding) => ({ checkedFinding: finding }))];
     const checked = await app.updateBoard(board.id);

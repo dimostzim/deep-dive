@@ -506,6 +506,7 @@ function AnsweredQuestionRow({
       {answeredQuestion.cardsOfEarlierAnswer !== undefined && (
         <CardsOfEarlierAnswer
           cards={answeredQuestion.cardsOfEarlierAnswer}
+          isRedoGoing={answeredQuestion.isRedoGoing === true}
           onChoose={(choice) => onChooseAboutEarlierAnswerCards(answeredQuestion.cardId, choice)}
           onOpenCard={onOpenCard}
         />
@@ -521,13 +522,18 @@ function AnsweredQuestionRow({
   );
 }
 
-/** The cards made with the earlier answer to a question whose answer the user changed, each opening its card, with Redo these and Keep them. */
+/**
+ * The cards made with the earlier answer to a question whose answer the user changed, each opening its card, with Redo
+ * these and Keep them; while a run of Redo these for the answer is going, without them.
+ */
 function CardsOfEarlierAnswer({
   cards,
+  isRedoGoing,
   onChoose,
   onOpenCard,
 }: {
   cards: readonly CardOfEarlierAnswer[];
+  isRedoGoing: boolean;
   onChoose: (choice: EarlierAnswerChoice) => Promise<void>;
   onOpenCard: (cardId: string) => void;
 }) {
@@ -560,14 +566,18 @@ function CardsOfEarlierAnswer({
         ))}
       </ul>
       {error !== undefined && <p className="error">{error}</p>}
-      <div className="earlier-answer-cards-actions">
-        <button type="button" className="earlier-answer-cards-action" disabled={isChoosing} onClick={() => void choose("redo")}>
-          Redo these
-        </button>
-        <button type="button" className="earlier-answer-cards-action" disabled={isChoosing} onClick={() => void choose("keep")}>
-          Keep them
-        </button>
-      </div>
+      {isRedoGoing ? (
+        <p className="earlier-answer-cards-count">Redo these is still going for this answer. Choose about these cards when it ends.</p>
+      ) : (
+        <div className="earlier-answer-cards-actions">
+          <button type="button" className="earlier-answer-cards-action" disabled={isChoosing} onClick={() => void choose("redo")}>
+            Redo these
+          </button>
+          <button type="button" className="earlier-answer-cards-action" disabled={isChoosing} onClick={() => void choose("keep")}>
+            Keep them
+          </button>
+        </div>
+      )}
     </div>
   );
 }

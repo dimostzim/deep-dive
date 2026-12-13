@@ -949,7 +949,7 @@ export class RunController {
           await this.withdrawQuestionCards(boardId, boardFolder, boardRun.runLogFile);
         }
         if (isSuccessfulCompletion && boardRun.runLogFile !== undefined && boardRun.remadeCardMarksAtStart !== undefined) {
-          await this.store.takeOffCheckedRemadeCardMarks(boardFolder, boardRun.remadeCardMarksAtStart, boardRun.shownCardVersionsAtStart!, boardRun.runLogFile);
+          await this.store.takeOffCheckedRemadeCardMarks(boardFolder, boardRun.remadeCardMarksAtStart, boardRun.shownCardRecordsAtStart!, boardRun.runLogFile);
         }
         if (!this.deletingBoards.has(boardId)) await this.takeOffRefusedQuestionCards(boardId, boardFolder);
         // A summary counts as recorded when the findings note names its run; else the next run is given it once more.
@@ -1895,10 +1895,11 @@ export class RunController {
 
   /**
    * After a run that redoes the cards made with an earlier answer ended well: puts each card it remade in the place of
-   * its card, as a remake does, and leaves the others as they were before the run. Records what it did, with the run's
-   * sentence on why the cards it left do not depend on the changed answer, for the user to read; says so instead when
-   * the run wrote no valid list of the cards it remade, and lists the cards again, and says so when a remade card did not
-   * pass the check.
+   * its card, as a remake does, and leaves the others as they were before the run. A listed card comes after the listed
+   * cards it rests on, and is not put in place when one of them did not pass the check. Records what it did, with the
+   * run's sentence on why the cards it left do not depend on the changed answer, for the user to read; says so instead
+   * when the run wrote no valid list of the cards it remade, and lists the cards again. Lists again the cards not put in
+   * place, saying why, and the cards left without a sentence it keeps or after a list that named a card it was not given.
    */
   private async settleRedo(
     boardFolder: string,
@@ -1911,18 +1912,32 @@ export class RunController {
   ): Promise<void> {
     const manifest = await readTargetedOutputManifest(boardFolder, `${TARGETED_RUNS_WORK_FOLDER}/${runId}/${TARGETED_RUN_OUTPUT_FILE}`);
     const remadeFolder = [...TARGETED_RUNS_WORK_FOLDER.split("/"), runId, REMADE_CARD_FOLDER];
+    const titleOf = (cardId: string) => spec.targetCards.find((card) => card.id === cardId)?.title ?? cardId;
     const remadeCardIds: string[] = [];
-    const notPassedTitles: string[] = [];
-    let leftCount = 0;
-    for (const original of originals) {
+    const notPutInPlaceCardIds: string[] = [];
+    const leftCardIds: string[] = [];
+    const failures: string[] = [];
+    // The listed cards a card rests on are listed cards that rest on fewer of them, so they come first.
+    const restedOnCount = (original: RemakeOriginal) => spec.restsOn[original.cardId]?.length ?? 0;
+    for (const original of [...originals].sort((a, b) => restedOnCount(a) - restedOnCount(b))) {
       if (manifest?.cardIds.includes(original.cardId) !== true) {
         await this.store.restoreRemakeOriginal(boardFolder, original);
-        leftCount++;
+        leftCardIds.push(original.cardId);
+        continue;
+      }
+      const failedRestedOn = spec.restsOn[original.cardId]?.find((cardId) => notPutInPlaceCardIds.includes(cardId));
+      if (failedRestedOn !== undefined) {
+        await this.store.restoreRemakeOriginal(boardFolder, original);
+        notPutInPlaceCardIds.push(original.cardId);
+        failures.push(`the remade card "${titleOf(original.cardId)}" was not put in place, because it rests on "${titleOf(failedRestedOn)}", whose remade card was not put in place, so the card stays as it was and Asked questions lists it again`);
         continue;
       }
       const settlement = await this.store.settleRemake(boardFolder, original, [original.cardId], remadeFolder, sourceVersionsAtStart);
-      if (settlement.shownCardIds.length === 0) notPassedTitles.push(spec.targetCards.find((card) => card.id === original.cardId)?.title ?? original.cardId);
-      else remadeCardIds.push(original.cardId);
+      if (settlement.shownCardIds.length > 0) remadeCardIds.push(original.cardId);
+      else {
+        notPutInPlaceCardIds.push(original.cardId);
+        failures.push(`the remade card "${titleOf(original.cardId)}" did not pass the check, so the card stays as it was and Asked questions lists it again`);
+      }
     }
     if (manifest === undefined) {
       await this.store.endEarlierAnswerRedo(boardFolder, spec.answerLineNumber, false);
@@ -1930,10 +1945,12 @@ export class RunController {
       return;
     }
     await this.store.markCardsRestingOnRemade(boardFolder, remadeCardIds);
-    await this.store.endEarlierAnswerRedo(boardFolder, spec.answerLineNumber, true);
     const sentenceText = await readConfinedTextFile(boardFolder, [...TARGETED_RUNS_WORK_FOLDER.split("/"), runId, TARGETED_RUN_REDO_SENTENCE_FILE], MAX_TARGETED_MANIFEST_BYTES);
-    await this.store.recordRedoResult(boardFolder, { question: spec.question, listedCount: spec.targetCards.length, remadeCardIds, leftCount }, sentenceText, runLogFile);
-    for (const title of notPassedTitles) await recordTargetedFailure(`the remade card "${title}" did not pass the check, so the card stays as it was`);
+    const hasUnknownCardIds = manifest.hasUnknownCardIds || manifest.cardIds.some((cardId) => !spec.targetCards.some((card) => card.id === cardId));
+    const result = { question: spec.question, listedCount: spec.targetCards.length, remadeCardIds, leftCount: leftCardIds.length };
+    const isLeftListedAgain = await this.store.recordRedoResult(boardFolder, result, sentenceText, runLogFile, hasUnknownCardIds);
+    await this.store.endEarlierAnswerRedo(boardFolder, spec.answerLineNumber, true, [...notPutInPlaceCardIds, ...(isLeftListedAgain ? leftCardIds : [])]);
+    for (const failure of failures) await recordTargetedFailure(failure);
   }
 
 
@@ -3442,8 +3459,11 @@ function splitConfinedRelativePath(relativePath: string, expectedPrefixSegments:
   return segments;
 }
 
-/** Reads the run's list of the cards it made: the ids it names of cards on disk, and whether it is an empty list; undefined when the run wrote no valid list. */
-async function readTargetedOutputManifest(boardFolder: string, manifestRelativePath: string): Promise<{ cardIds: string[]; isEmpty: boolean } | undefined> {
+/** Reads the run's list of the cards it made: the ids it names of cards on disk, whether it is an empty list, and whether it names another id, such as a misspelled one; undefined when the run wrote no valid list. */
+async function readTargetedOutputManifest(
+  boardFolder: string,
+  manifestRelativePath: string,
+): Promise<{ cardIds: string[]; isEmpty: boolean; hasUnknownCardIds: boolean } | undefined> {
   const segments = splitConfinedRelativePath(manifestRelativePath, [WORK_FOLDER, "targeted-runs"]);
   if (segments === undefined) return undefined;
   const text = await readConfinedTextFile(boardFolder, segments, MAX_TARGETED_MANIFEST_BYTES);
@@ -3456,7 +3476,7 @@ async function readTargetedOutputManifest(boardFolder: string, manifestRelativeP
       if (!isValidCardId(cardId) || unique.includes(cardId)) continue;
       if (await isCardPresentOnDisk(boardFolder, cardId)) unique.push(cardId);
     }
-    return { cardIds: unique, isEmpty: parsed.length === 0 };
+    return { cardIds: unique, isEmpty: parsed.length === 0, hasUnknownCardIds: parsed.some((cardId) => !unique.includes(cardId)) };
   } catch {
     return undefined;
   }

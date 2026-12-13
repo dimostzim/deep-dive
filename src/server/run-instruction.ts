@@ -1030,8 +1030,9 @@ function describeRemadeCardMarks(marks: RemadeCardMarks, runLogFile: string): st
     "",
     "These cards and findings rest on cards that the user had remade since they were written. Check each against the remade cards:",
     ...marks.cards.map(({ cardId, restsOnRemade }) => `- The card "${cardId}" rests on ${describeRemade(restsOnRemade)}.`),
-    ...marks.findings.map(({ finding, restsOnRemade }) => `- The finding ${JSON.stringify(finding)} names ${describeRemade(restsOnRemade)}.`),
+    ...marks.findings.map(({ finding, restsOnRemade }) => `- The finding ${JSON.stringify(finding)} rests on ${describeRemade(restsOnRemade)}.`),
     `Rewrite a card or finding that no longer follows from the remade cards, keeping a finding's card ids. For one that still holds, write one line to ${runLogFile}: {"checkedCard": "<card id>"} for a card, {"checkedFinding": "<the finding word for word>"} for a finding.`,
+    `A marked card or finding that the rules above keep as it is (an earlier insight card, a pinned direction card, a finding that names a pinned card) is not rewritten and keeps its mark. When one of them no longer follows from the remade cards: for a pinned direction card, write the corrected direction as a new direction card; for a finding, put ${DISPUTED_MARK} after its dash and add the result as a finding of its own.`,
   ].join("\n");
 }
 

@@ -141,6 +141,8 @@ export class FakeAgentProgram implements AgentProgram {
   remakeCards: Record<string, FakeCard[]> = {};
   /** The sentence a `redo-cards` run writes on why it left cards as they were, when it left some; undefined writes none. */
   redoSentence: string | undefined;
+  /** The card ids a `redo-cards` run lists as remade instead of the ids of the cards it remade, such as a misspelled id; undefined lists those. */
+  redoOutputCardIds: string[] | undefined;
   /** The sentence a `remake-card` run writes on why it remade no card; undefined writes none. */
   remakeReason: string | undefined;
   /** Optional cards written when a targeted `web-search` run executes; when undefined, synthesizes a paper PDF + online web resource pair. */
@@ -191,7 +193,7 @@ export class FakeAgentProgram implements AgentProgram {
    * card id. A stop ends the run at once, also during a pause.
    */
   startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
-    const { cards, unreadSources, cardsBroughtBack, failedAnalyses, remakeCards, redoSentence, remakeReason, webSearchCards, promptCards, sourceIngestCards, specs, specRunWork, prominentCards } = this;
+    const { cards, unreadSources, cardsBroughtBack, failedAnalyses, remakeCards, redoSentence, redoOutputCardIds, remakeReason, webSearchCards, promptCards, sourceIngestCards, specs, specRunWork, prominentCards } = this;
     const explicitOrder = this.cardOrder;
     let stopped = false;
     let endPause = () => {};
@@ -229,6 +231,7 @@ export class FakeAgentProgram implements AgentProgram {
           agentProgram: this.name,
           remakeCards,
           redoSentence,
+          redoOutputCardIds,
           remakeReason,
           webSearchCards,
           promptCards,
@@ -412,6 +415,7 @@ async function runFakeTargetedTask(options: {
   agentProgram: string;
   remakeCards: Record<string, FakeCard[]>;
   redoSentence: string | undefined;
+  redoOutputCardIds: string[] | undefined;
   remakeReason: string | undefined;
   webSearchCards: FakeCard[] | undefined;
   promptCards: FakeCard[] | undefined;
@@ -428,6 +432,7 @@ async function runFakeTargetedTask(options: {
     agentProgram,
     remakeCards,
     redoSentence,
+    redoOutputCardIds,
     remakeReason,
     webSearchCards,
     promptCards,
@@ -529,7 +534,7 @@ async function runFakeTargetedTask(options: {
     if (redoSentence !== undefined && remadeIds.length < task.targetCardIds.length) {
       await writeConfinedFile(request.boardFolder, [WORK_FOLDER, "targeted-runs", task.runId], TARGETED_RUN_REDO_SENTENCE_FILE, redoSentence + "\n");
     }
-    await writeManifest(remadeIds);
+    await writeManifest(redoOutputCardIds ?? remadeIds);
     return;
   }
 

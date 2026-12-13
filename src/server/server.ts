@@ -664,10 +664,13 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
         const boardFolder = await store.boardFolder(boardId);
         const cardIds = waiting.cards.map((card) => card.id);
+        const refuseWhileRedoGoing = (isRecorded: boolean) => {
+          if (!isRecorded) throw new RequestError(409, "Redo these is still going for this answer. Choose about these cards when it ends.");
+        };
         if (choice === "redo") {
           const label = `Redo the cards made with the earlier answer to "${waiting.question}"`;
           // Recorded before the run starts, so that its end, however soon, finds it; taken back when the run does not start.
-          await store.recordEarlierAnswerChoice(boardFolder, waiting.lineNumber, cardIds, label);
+          refuseWhileRedoGoing(await store.recordEarlierAnswerChoice(boardFolder, waiting.lineNumber, cardIds, label));
           try {
             await runs.startTargetedRun(
               boardId,
@@ -688,7 +691,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
             throw error;
           }
         } else {
-          await store.recordEarlierAnswerChoice(boardFolder, waiting.lineNumber, cardIds);
+          refuseWhileRedoGoing(await store.recordEarlierAnswerChoice(boardFolder, waiting.lineNumber, cardIds));
         }
         runs.events.emit(BOARD_CHANGED, boardId);
         return sendJson(response, await readBoard(boardId), choice === "redo" ? 201 : 200);

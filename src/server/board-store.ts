@@ -717,14 +717,16 @@ async function readRedoResults(boardFolder: string): Promise<StoredRedoResult[]>
     Array.isArray(value.remadeCardIds) &&
     value.remadeCardIds.every((cardId) => typeof cardId === "string") &&
     isCount(value.leftCount) &&
-    (value.sentence === undefined || typeof value.sentence === "string");
+    (value.sentence === undefined || typeof value.sentence === "string") &&
+    (value.isLeftListedAgain === undefined || value.isLeftListedAgain === true);
   if (!Array.isArray(parsed) || !parsed.every(isStoredRedoResult)) return [];
-  return parsed.map(({ question, listedCount, remadeCardIds, leftCount, sentence }) => ({
+  return parsed.map(({ question, listedCount, remadeCardIds, leftCount, sentence, isLeftListedAgain }) => ({
     question,
     listedCount,
     remadeCardIds,
     leftCount,
     ...(sentence === undefined ? {} : { sentence }),
+    ...(isLeftListedAgain === true ? { isLeftListedAgain } : {}),
   }));
 }
 
@@ -1653,7 +1655,7 @@ function buildPromptHistory(
           ...(namedCardsByLine.has(prompt.lineNumber) ? { namedCards: namedCardsByLine.get(prompt.lineNumber) } : {}),
         },
       })),
-    ...answeredQuestions.map(({ lineNumber, time, cardId, questionText, answer, question, cardsOfEarlierAnswer }) => ({
+    ...answeredQuestions.map(({ lineNumber, time, cardId, questionText, answer, question, cardsOfEarlierAnswer, isRedoGoing }) => ({
       lineNumber,
       item: {
         id: `question:${cardId}`,
@@ -1665,6 +1667,7 @@ function buildPromptHistory(
           answer,
           ...(question === undefined ? {} : { question }),
           ...(cardsOfEarlierAnswer === undefined ? {} : { cardsOfEarlierAnswer }),
+          ...(isRedoGoing ? { isRedoGoing } : {}),
         },
       },
     })),
@@ -2728,24 +2731,33 @@ export class BoardStore {
   /**
    * Records that the user chose Redo these or Keep them about the cards `cardIds` made with the answer before the one on
    * line `answerLineNumber`. For Redo these, `redoLabel` names its run until the run ends (see `endEarlierAnswerRedo`).
+   * Returns false, and records nothing, while a run of Redo these for that answer is going.
    */
-  async recordEarlierAnswerChoice(boardFolder: string, answerLineNumber: number, cardIds: readonly string[], redoLabel?: string): Promise<void> {
+  async recordEarlierAnswerChoice(boardFolder: string, answerLineNumber: number, cardIds: readonly string[], redoLabel?: string): Promise<boolean> {
+    let isRecorded = false;
     await this.recordInOrder(async () => {
+      const choices = await readEarlierAnswerChoices(boardFolder, this.appDataFolder);
+      // While a run of Redo these for the answer is going, its end decides which cards are listed again.
+      if (choices.some((choice) => choice.answerLine === answerLineNumber && choice.redoLabel !== undefined)) return;
       const choice: EarlierAnswerChoiceRecord = { answerLine: answerLineNumber, cardIds: [...cardIds], ...(redoLabel === undefined ? {} : { redoLabel }) };
-      await this.writeEarlierAnswerChoices(boardFolder, [...(await readEarlierAnswerChoices(boardFolder, this.appDataFolder)), choice]);
+      await this.writeEarlierAnswerChoices(boardFolder, [...choices, choice]);
+      isRecorded = true;
     });
+    return isRecorded;
   }
 
   /**
    * Ends the choice of Redo these about the answer on line `answerLineNumber` when its run ended: a run that ended well
-   * leaves the choice recorded; after a run that did not, the choice is taken back, so that the cards are listed again.
+   * leaves the choice recorded, except for the cards `cardIdsToListAgain`; after a run that did not, the choice is taken
+   * back. The cards the choice is no longer about are listed again.
    */
-  async endEarlierAnswerRedo(boardFolder: string, answerLineNumber: number, hasEndedWell: boolean): Promise<void> {
+  async endEarlierAnswerRedo(boardFolder: string, answerLineNumber: number, hasEndedWell: boolean, cardIdsToListAgain: readonly string[] = []): Promise<void> {
     await this.recordInOrder(async () => {
       const choices = await readEarlierAnswerChoices(boardFolder, this.appDataFolder);
       const index = choices.findIndex((choice) => choice.answerLine === answerLineNumber && choice.redoLabel !== undefined);
       if (index === -1) return;
-      if (hasEndedWell) choices[index] = { answerLine: choices[index]!.answerLine, cardIds: choices[index]!.cardIds };
+      const cardIds = choices[index]!.cardIds.filter((cardId) => !cardIdsToListAgain.includes(cardId));
+      if (hasEndedWell && cardIds.length > 0) choices[index] = { answerLine: choices[index]!.answerLine, cardIds };
       else choices.splice(index, 1);
       await this.writeEarlierAnswerChoices(boardFolder, choices);
     });
@@ -2776,7 +2788,7 @@ export class BoardStore {
   /**
    * After Remake or Redo these put the remade cards `remadeCardIds` in place of their cards: marks each shown insight
    * and direction card that rests on one of them, directly or through other cards, and each finding that names one of
-   * them, with the day. A remade card loses its own marks.
+   * them or a card that rests on one of them, with the day. A remade card loses its own marks.
    */
   async markCardsRestingOnRemade(boardFolder: string, remadeCardIds: readonly string[]): Promise<void> {
     if (remadeCardIds.length === 0) return;
@@ -2797,8 +2809,8 @@ export class BoardStore {
         if (restedOnRemade.length > 0) marks.cards[cardId] = addMarks(marks.cards[cardId], restedOnRemade);
       }
       for (const line of parseMemoryFile("findings", (await readAcceptedMemorySnapshot(boardFolder, this.appDataFolder)).findings).lines) {
-        const namedRemade = line.cardIds.filter((id) => remade.has(id));
-        if (namedRemade.length > 0) marks.findings[line.text] = addMarks(marks.findings[line.text], namedRemade);
+        const restedOnRemade = (await listCardsRestedOn(boardFolder, line.cardIds, new Set(context.cardIds))).filter((id) => remade.has(id));
+        if (restedOnRemade.length > 0) marks.findings[line.text] = addMarks(marks.findings[line.text], restedOnRemade);
       }
       await this.writeStoredRemadeCardMarks(boardFolder, marks);
     });
@@ -2806,13 +2818,15 @@ export class BoardStore {
 
   /**
    * After a board run that ended well and was told the marks `told` (see `readRemadeCardMarks`): takes off the marks of
-   * each card the run rewrote, its version now differing from `cardVersionsAtStart`, or checked, and of each finding
-   * the run changed or checked, as its log `runLogFile` says with {"checkedCard": <card id>} or {"checkedFinding": <finding>}.
+   * each card the run checked, or rewrote: the card is shown and its card record says something other than in
+   * `cardRecordsAtStart`, not counting who made it and when (a new width changes only the card file). Takes off the
+   * marks of each finding the run changed or checked. The run's log `runLogFile` says what it checked, with
+   * {"checkedCard": <card id>} or {"checkedFinding": <finding>}.
    */
   async takeOffCheckedRemadeCardMarks(
     boardFolder: string,
     told: RemadeCardMarks,
-    cardVersionsAtStart: ReadonlyMap<string, string>,
+    cardRecordsAtStart: ReadonlyMap<string, string | undefined>,
     runLogFile: string,
   ): Promise<void> {
     if (told.cards.length === 0 && told.findings.length === 0) return;
@@ -2820,13 +2834,24 @@ export class BoardStore {
       if (!(await isExistingBoardFolder(boardFolder))) return;
       const checkedCards = new Set(await readRunLogStrings(boardFolder, runLogFile, "checkedCard"));
       const checkedFindings = new Set((await readRunLogStrings(boardFolder, runLogFile, "checkedFinding")).map((text) => text.replace(/\s+/g, " ").trim()));
-      const versions = new Map((await readShownCardViews(boardFolder, this.appDataFolder)).map((card) => [card.id, card.version]));
+      const shownCardIds = new Set((await readShownCardViews(boardFolder, this.appDataFolder)).map((card) => card.id));
+      const sayingOf = (recordText: string | undefined) => {
+        const record = recordText === undefined ? undefined : parseJson(recordText);
+        if (!isJsonObject(record)) return undefined;
+        const { agentProgram: _agentProgram, model: _model, date: _date, ...saying } = record;
+        return JSON.stringify(saying);
+      };
+      const isRewritten = async (cardId: string) => {
+        if (!shownCardIds.has(cardId) || !CARD_ID_PATTERN.test(cardId)) return false;
+        const recordText = await readConfinedTextFile(boardFolder, [CARDS_FOLDER, cardId + CARD_RECORD_EXTENSION], MAX_CARD_RECORD_BYTES);
+        return sayingOf(recordText) !== sayingOf(cardRecordsAtStart.get(cardId));
+      };
       const findings = new Set(parseMemoryFile("findings", (await readAcceptedMemorySnapshot(boardFolder, this.appDataFolder)).findings).lines.map((line) => line.text));
       const marks = await readStoredRemadeCardMarks(boardFolder, this.appDataFolder);
       const takeOff = (records: RemadeCardRecord[] | undefined, toldRemade: readonly RemadeCard[]) =>
         (records ?? []).filter((record) => !toldRemade.some((remade) => remade.id === record.cardId && remade.date === record.date));
       for (const { cardId, restsOnRemade } of told.cards) {
-        if (!checkedCards.has(cardId) && versions.get(cardId) === cardVersionsAtStart.get(cardId)) continue;
+        if (!checkedCards.has(cardId) && !(await isRewritten(cardId))) continue;
         marks.cards[cardId] = takeOff(marks.cards[cardId], restsOnRemade);
         if (marks.cards[cardId].length === 0) delete marks.cards[cardId];
       }
@@ -2849,13 +2874,17 @@ export class BoardStore {
    * Adds what a run of Redo these did to REDO_RESULTS_FILE, with `sentenceText`, the run's sentence on why the cards it
    * left do not depend on the changed answer, when it left some. A sentence of more than MAX_RUN_SENTENCE_WORDS words is
    * dropped, with the reason appended to the run's log `runLogFile`, and the user reads only the app's own sentence.
+   * Returns true when the cards left are listed again: the run gave no sentence that is kept, or its list named a card
+   * it was not given (`hasUnknownCardIds`), so the app cannot tell that they do not depend on the changed answer.
    */
   async recordRedoResult(
     boardFolder: string,
-    result: Omit<StoredRedoResult, "sentence">,
+    result: Omit<StoredRedoResult, "sentence" | "isLeftListedAgain">,
     sentenceText: string | undefined,
     runLogFile: string | undefined,
-  ): Promise<void> {
+    hasUnknownCardIds: boolean,
+  ): Promise<boolean> {
+    let isLeftListedAgain = false;
     await this.recordInOrder(async () => {
       if (!(await isExistingBoardFolder(boardFolder))) return;
       let sentence = result.leftCount === 0 ? "" : (sentenceText ?? "").replace(/\s+/g, " ").trim();
@@ -2867,9 +2896,11 @@ export class BoardStore {
           await appendConfinedLine(path.dirname(runLogFile), path.basename(runLogFile), JSON.stringify({ droppedRedoSentence: reason }) + "\n");
         }
       }
-      const stored: StoredRedoResult = { ...result, ...(sentence === "" ? {} : { sentence }) };
+      isLeftListedAgain = result.leftCount > 0 && (sentence === "" || hasUnknownCardIds);
+      const stored: StoredRedoResult = { ...result, ...(isLeftListedAgain ? { isLeftListedAgain } : sentence === "" ? {} : { sentence }) };
       await writeMessageFile(boardFolder, REDO_RESULTS_FILE, JSON.stringify([...(await readRedoResults(boardFolder)), stored], null, 2), this.appDataFolder);
     });
+    return isLeftListedAgain;
   }
 
   /**
@@ -4151,14 +4182,10 @@ async function readShownCards(
   const shownEntries = checkedEntries.filter(({ cardId }) => !waitingQuestionCardIds.has(cardId));
   const shownCardIds = new Set(shownEntries.map((entry) => entry.cardId));
   const targetedOutcomes = scanned.recentPrompts.length > 0 ? await readTargetedOutcomes(boardFolder, appDataFolder) : undefined;
-  const cardsOfEarlierAnswers = findCardsOfEarlierAnswers(
-    shownEntries,
-    demotedSet,
-    context,
-    scanned.latestAnswers,
-    await readEarlierAnswerChoices(boardFolder, appDataFolder),
-  );
-  const answeredQuestions = await readAnsweredQuestions(boardFolder, scanned.latestAnswers, cardsOfEarlierAnswers);
+  const earlierAnswerChoices = await readEarlierAnswerChoices(boardFolder, appDataFolder);
+  const cardsOfEarlierAnswers = findCardsOfEarlierAnswers(shownEntries, demotedSet, context, scanned.latestAnswers, earlierAnswerChoices);
+  const redoGoingLines = new Set(earlierAnswerChoices.flatMap((choice) => (choice.redoLabel === undefined ? [] : [choice.answerLine])));
+  const answeredQuestions = await readAnsweredQuestions(boardFolder, scanned.latestAnswers, cardsOfEarlierAnswers, redoGoingLines);
   const suggestionSources = await readSuggestionSources(boardFolder, appDataFolder);
   const hasStaleSuggestionSources =
     hasVerifiedSourcesDir &&
@@ -4387,6 +4414,7 @@ interface AnsweredQuestionRecord extends ScannedAnswerRecord {
   cardId: string;
   question: QuestionCardInfo | undefined;
   cardsOfEarlierAnswer: CardOfEarlierAnswer[] | undefined;
+  isRedoGoing: boolean;
 }
 
 /** Reads the options of the answered question cards from their card records, which stay in the cards folder. */
@@ -4394,13 +4422,20 @@ async function readAnsweredQuestions(
   boardFolder: string,
   latestAnswers: ReadonlyMap<string, ScannedAnswerRecord>,
   cardsOfEarlierAnswers: ReadonlyMap<string, CardOfEarlierAnswer[]>,
+  redoGoingLines: ReadonlySet<number>,
 ): Promise<AnsweredQuestionRecord[]> {
   const newestAnswers = [...latestAnswers].sort(([, a], [, b]) => b.lineNumber - a.lineNumber).slice(0, MAX_PROMPT_HISTORY_ITEMS);
   return Promise.all(
     newestAnswers.map(async ([cardId, answer]) => {
       const recordText = await readConfinedTextFile(boardFolder, [CARDS_FOLDER, cardId + CARD_RECORD_EXTENSION], MAX_CARD_RECORD_BYTES);
       const record = recordText === undefined ? undefined : parseJson(recordText);
-      return { ...answer, cardId, question: isJsonObject(record) ? readQuestionCardInfo(record) : undefined, cardsOfEarlierAnswer: cardsOfEarlierAnswers.get(cardId) };
+      return {
+        ...answer,
+        cardId,
+        question: isJsonObject(record) ? readQuestionCardInfo(record) : undefined,
+        cardsOfEarlierAnswer: cardsOfEarlierAnswers.get(cardId),
+        isRedoGoing: redoGoingLines.has(answer.lineNumber),
+      };
     }),
   );
 }

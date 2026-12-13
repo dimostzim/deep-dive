@@ -468,6 +468,8 @@ export interface AnsweredQuestion {
    * made when it was given the earlier answer, until the user chooses Redo these or Keep them.
    */
   cardsOfEarlierAnswer?: CardOfEarlierAnswer[];
+  /** True while a run of Redo these for the latest answer is going: the user chooses about the cards listed when it ends. */
+  isRedoGoing?: boolean;
 }
 
 /** A card made with an earlier answer to a question card. */
@@ -489,6 +491,11 @@ export interface RedoResult {
   leftCount: number;
   /** The run's sentence on why their results do not depend on the changed answer; omitted when the run gave none, or one too long. */
   sentence?: string;
+  /**
+   * True when the app cannot tell that the cards left do not depend on the changed answer, because the run gave no
+   * sentence it accepts or its list named a card it was not given: those cards are listed again.
+   */
+  isLeftListedAgain?: boolean;
 }
 
 /** What the user chose about the cards made with the earlier answer: remake those that depend on the answer, or keep them. */

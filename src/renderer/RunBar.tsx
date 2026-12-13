@@ -15,14 +15,18 @@ function makeSingleSpaced(text: string): string {
 /**
  * What a run of Redo these did, in two parts around the titles of the cards it remade, if any: how many of the cards
  * made with the earlier answer it remade, and how many it left as they were because they do not depend on the changed
- * answer, with the run's sentence on why.
+ * answer, with the run's sentence on why, or that they are listed again when the app cannot tell.
  */
-function describeRedoResult({ question, listedCount, remadeCards, leftCount, sentence }: RedoResult): { before: string; after: string } {
+function describeRedoResult({ question, listedCount, remadeCards, leftCount, sentence, isLeftListedAgain }: RedoResult): { before: string; after: string } {
   const before = `Redo these remade ${remadeCards.length} of ${listedCount} ${listedCount === 1 ? "card" : "cards"} made with the earlier answer to ${JSON.stringify(makeSingleSpaced(question))}${remadeCards.length === 0 ? "." : ": "}`;
   const left =
     leftCount === 0
       ? ""
-      : leftCount === 1
+      : isLeftListedAgain === true
+        ? leftCount === 1
+          ? " It left 1 card as it was without a reason the app accepts that its result does not depend on the changed answer, so Asked questions lists it again."
+          : ` It left ${leftCount} cards as they were without a reason the app accepts that their results do not depend on the changed answer, so Asked questions lists them again.`
+        : leftCount === 1
         ? " It left 1 card as it was: its result does not depend on the changed answer."
         : ` It left ${leftCount} cards as they were: their results do not depend on the changed answer.`;
   return { before, after: `${remadeCards.length === 0 ? "" : "."}${left}${sentence === undefined ? "" : ` ${makeSingleSpaced(sentence)}`}` };
