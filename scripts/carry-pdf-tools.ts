@@ -22,7 +22,7 @@ interface CondaPackage {
   sha256: string;
 }
 
-/** The poppler package, whose version the README and the app's SOURCES.txt name. */
+/** The poppler package, whose version docs/technical-notes.md and the app's SOURCES.txt name. */
 export const POPPLER_PACKAGE: CondaPackage = { name: "poppler", version: "26.12.0", build: "h7828424_2", sha256: "4a2b1ceb9ab571a9971dba910c3b9db68c292602ca1ef2d83064b6528cbeca74" };
 
 /** Every package that holds one of the PDF tools or a library that they load, with its digest in conda-forge's index. */
