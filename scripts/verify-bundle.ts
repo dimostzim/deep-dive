@@ -175,8 +175,11 @@ export async function verifyDistBundle(distFolder: string = path.resolve("dist")
     readFile(path.join(distFolder, "renderer", "app.css"), "utf8"),
     readFile(path.join(distFolder, "renderer", "app.js"), "utf8"),
   ]);
-  if (!/url\(["']?\/assets\/glow-[\w-]+\.png["']?\)/.test(appCss)) {
-    throw new Error("The top bar is missing its Glow banner in app.css.");
+  for (const banner of ["daylight", "midnight"]) {
+    const bannerUrl = new RegExp(String.raw`url\(["']?/assets/${banner}-[\w-]+\.svg["']?\)`);
+    if (!bannerUrl.test(appCss)) {
+      throw new Error(`The top bar is missing its ${banner} banner in app.css.`);
+    }
   }
   for (const match of appCss.matchAll(/url\(["']?\/assets\/([^"')]+)["']?\)/g)) {
     const referenced = match[1];

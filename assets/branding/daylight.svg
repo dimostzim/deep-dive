@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 289 46" preserveAspectRatio="none">
+  <defs>
+    <linearGradient id="reef">
+      <stop stop-color="#017ee7"/>
+      <stop offset=".32" stop-color="#05c6dd"/>
+      <stop offset=".56" stop-color="#039dc1"/>
+      <stop offset=".8" stop-color="#063ece"/>
+    </linearGradient>
+    <linearGradient id="trench">
+      <stop stop-color="#012f9f"/>
+      <stop offset=".45" stop-color="#017ee7"/>
+      <stop offset=".78" stop-color="#063ece"/>
+    </linearGradient>
+  </defs>
+  <path fill="#ffffff" d="M0 0H289V46H0Z"/>
+  <path fill="url(#reef)" opacity=".24" d="M0 0H30C94 61 147 49 243 0H289V46H0Z"/>
+  <path fill="url(#reef)" opacity=".52" d="M0 0C48 4 82 44 154 41S214 4 289 3V46H0Z"/>
+  <path fill="url(#trench)" opacity=".78" d="M0 9C64 60 136 12 249 46H0Z"/>
+  <path fill="url(#reef)" d="M0 46C52 -6 106 75 225 22Q259 5 289 0V46Z"/>
+  <path fill="url(#trench)" d="M0 29C74 8 103 77 259 15L289 46H0Z"/>
+  <path fill="#95f6e5" opacity=".72" d="M0 27C65 13 83 63 200 34C80 67 61 14 0 29Z"/>
+</svg>
