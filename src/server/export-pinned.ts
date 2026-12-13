@@ -33,6 +33,7 @@ import {
   readCheckedCards,
   readConfinedFileResult,
   readLastFinishedRun,
+  readRemadeCardMarks,
   readSourceVersionsAtRunStart,
   readTargetedOutcomes,
   SOURCES_FOLDER,
@@ -344,6 +345,8 @@ interface ReportFinding {
   partHeading: string;
   /** The finding without its marks and card ids. */
   text: string;
+  /** The finding as the findings note holds it, with its card ids. */
+  noteText: string;
   /** The pinned cards it names, in its order; a direction card among them is shown under Conclusion and next steps. */
   cards: PreparedPinnedCard[];
   /** The cards it names that are not in the export. */
@@ -364,6 +367,8 @@ interface FindingsReport {
   directionCards: PreparedPinnedCard[];
   /** True when the board has a current direction card and the export does not hold it. */
   isCurrentDirectionLeftOut: boolean;
+  /** By pinned card: the line that says which remade cards it rests on, for a card the board marks so. */
+  remadeLines: Map<PreparedPinnedCard, string>;
   openQuestions: string[];
   /** Findings of the note that are not in the report. */
   notIncluded: MemoryLine[];
@@ -488,8 +493,9 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
       boardReport.cards.some((card) => card.direction?.isCurrent === true) && !preparedCards.some((card) => isDirectionCard(card) && !isEarlierDirection(card));
     const findingsReport = planFindingsReport(findings, interestProfile, preparedCards, isCurrentDirectionLeftOut);
     const includedFindings = [...findingsReport.results, ...findingsReport.negativeResults];
-    const changesSinceFindings = await readChangesSinceFindings(boardFolder, appDataFolder, [...new Set(includedFindings.flatMap((finding) => finding.unpinnedCardIds))]);
-    for (const finding of includedFindings) finding.changesSinceFinding = finding.unpinnedCardIds.flatMap((cardId) => changesSinceFindings.get(cardId) ?? []);
+    const changes = await readChangesSinceFindings(boardFolder, appDataFolder, includedFindings);
+    for (const finding of includedFindings) finding.changesSinceFinding = changes.findings.get(finding) ?? [];
+    for (const card of preparedCards) if (changes.cards.has(card.view.id)) findingsReport.remadeLines.set(card, changes.cards.get(card.view.id)!);
     const suggestionLinks = new Map(
       boardReport.cards.flatMap((card) => (card.suggestion?.addedSources ?? []).map((name) => [name.normalize("NFC"), card.suggestion!.link] as const)),
     );
@@ -521,6 +527,7 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
           ...(isDirectionCard(card) && card.view.direction !== undefined
             ? { direction: { isCurrent: card.view.direction.isCurrent, made: card.view.direction.date } }
             : {}),
+          ...(findingsReport.remadeLines.has(card) ? { restsOnRemade: findingsReport.remadeLines.get(card)! } : {}),
         }));
         const parts = listReportParts(findingsReport, exportedSources);
         const instruction = createExportReportInstruction({
@@ -2166,22 +2173,30 @@ function isEarlierDirection(card: PreparedPinnedCard): boolean {
 }
 
 /**
- * What changed, since the findings note was written, in each of the given cards, which included findings name and the
- * export does not hold, one sentence each by card id: a source the card was made from that was replaced or removed, and
- * a Remake of the card that finished after the last board run whose findings note the board kept.
+ * What changed since each of the included `findings` was written, one sentence each, and the line for each pinned card
+ * that rests on a remade card, by card id.
  *
- * This reads what the board store keeps today: the source versions of each card and the outcomes of Remake. When the
- * board store marks the cards and findings that rest on a remade result, those marks are read here.
+ * A finding gets: for each card it names outside the export, a source the card was made from that was replaced or
+ * removed, and a Remake of the card that finished after the last board run whose findings note the board kept; and
+ * each remade card that the board marks the finding with (see `readRemadeCardMarks`), set by Remake and Redo these,
+ * whether that card is in the export or not. A card that both name is said once, with the day of the mark.
  */
-async function readChangesSinceFindings(boardFolder: string, appDataFolder: string, cardIds: readonly string[]): Promise<Map<string, string[]>> {
-  if (cardIds.length === 0) return new Map();
-  const checkedCards = await readCheckedCards(boardFolder, appDataFolder, cardIds);
-  const { sourceDigests } = await readSourceVersionsAtRunStart(boardFolder, appDataFolder, 0);
-  const remakes = (await readTargetedOutcomes(boardFolder, appDataFolder)).remakes;
-  const lastFinishedRun = await readLastFinishedRun(boardFolder, appDataFolder);
-  const findingsLines = lastFinishedRun === undefined ? 0 : (lastFinishedRun.findingsLines ?? lastFinishedRun.interactionLogLines);
-  return new Map(
-    cardIds.map((cardId) => {
+async function readChangesSinceFindings(
+  boardFolder: string,
+  appDataFolder: string,
+  findings: readonly ReportFinding[],
+): Promise<{ findings: Map<ReportFinding, string[]>; cards: Map<string, string> }> {
+  const marks = await readRemadeCardMarks(boardFolder, appDataFolder);
+  const markedFindings = new Map(marks.findings.map(({ finding, restsOnRemade }) => [finding, restsOnRemade]));
+  const cardIds = [...new Set(findings.flatMap((finding) => finding.unpinnedCardIds))];
+  const cardChanges = new Map<string, { sourceChanges: string[]; remadeSentence?: string }>();
+  if (cardIds.length > 0) {
+    const checkedCards = await readCheckedCards(boardFolder, appDataFolder, cardIds);
+    const { sourceDigests } = await readSourceVersionsAtRunStart(boardFolder, appDataFolder, 0);
+    const remakes = (await readTargetedOutcomes(boardFolder, appDataFolder)).remakes;
+    const lastFinishedRun = await readLastFinishedRun(boardFolder, appDataFolder);
+    const findingsLines = lastFinishedRun === undefined ? 0 : (lastFinishedRun.findingsLines ?? lastFinishedRun.interactionLogLines);
+    for (const cardId of cardIds) {
       const checked = checkedCards.get(cardId);
       const title = `"${checked?.title ?? cardId}"`;
       const sourceChanges = Object.entries(checked?.madeFrom?.sources ?? {}).flatMap(([name, digest]) => {
@@ -2191,9 +2206,33 @@ async function readChangesSinceFindings(boardFolder: string, appDataFolder: stri
       });
       const remake = remakes[cardId];
       const isRemade = remake !== undefined && remake.outputCardIds.length > 0 && remake.lineNumber > findingsLines;
-      return [cardId, [...sourceChanges, ...(isRemade ? [`Since this finding was written, ${title} was remade.`] : [])]];
-    }),
-  );
+      cardChanges.set(cardId, { sourceChanges, ...(isRemade ? { remadeSentence: `Since this finding was written, ${title} was remade.` } : {}) });
+    }
+  }
+  return {
+    findings: new Map(
+      findings.map((finding) => {
+        const marked = markedFindings.get(finding.noteText) ?? [];
+        const ownChanges = finding.unpinnedCardIds.flatMap((cardId) => {
+          const changes = cardChanges.get(cardId);
+          if (changes === undefined) return [];
+          const isMarked = marked.some((remade) => remade.id === cardId);
+          return [...changes.sourceChanges, ...(changes.remadeSentence === undefined || isMarked ? [] : [changes.remadeSentence])];
+        });
+        const markedChanges = marked.map((remade) => `Since this finding was written, "${remade.title ?? remade.id}" was remade on ${remade.date}.`);
+        return [finding, [...ownChanges, ...markedChanges]];
+      }),
+    ),
+    // The same words as the window's line on a marked card.
+    cards: new Map(
+      marks.cards.map(({ cardId, restsOnRemade }) => [
+        cardId,
+        `${restsOnRemade
+          .map((remade, index) => `${index === 0 ? "Rests on" : "It also rests on"} ${remade.title ?? remade.id}, which was remade on ${remade.date}`)
+          .join(". ")}; it has not been checked again since.`,
+      ]),
+    ),
+  };
 }
 
 /**
@@ -2219,6 +2258,8 @@ function pushFindingsReport(
     const figureNumber = figureNumbers.get(card);
     const title = escapeMarkdownInline(card.title);
     lines.push(figureNumber === undefined ? `${headingMark} ${title}` : `${headingMark} Figure ${figureNumber}. ${title}`, "");
+    const remadeLine = report.remadeLines.get(card);
+    if (remadeLine !== undefined) lines.push(`*${escapeMarkdownInline(remadeLine)}*`, "");
     pushCardBody(lines, card);
   };
   const nameShownCard = (card: PreparedPinnedCard) => {
@@ -2405,6 +2446,7 @@ function planFindingsReport(
         return {
           partHeading: `${partName} ${index + 1}`,
           text: line.textWithoutCards,
+          noteText: line.text,
           cards: cardIds.flatMap((cardId) => cardsById.get(cardId) ?? []),
           unpinnedCardIds: cardIds.filter((cardId) => !cardsById.has(cardId)),
           changesSinceFinding: [],
@@ -2435,6 +2477,7 @@ function planFindingsReport(
     otherCards,
     directionCards,
     isCurrentDirectionLeftOut,
+    remadeLines: new Map(),
     openQuestions: profile.filter((line) => line.section === "Open questions").map((line) => line.textWithoutCards),
     notIncluded: findings.filter((line) => !isIncluded(line)),
     cardsInOrder,
