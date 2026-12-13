@@ -31,11 +31,10 @@ import {
   listConfinedDirectoryEntries,
   readAcceptedMemorySnapshot,
   readCheckedCards,
+  listCardsRestedOn,
   readConfinedFileResult,
-  readLastFinishedRun,
   readRemadeCardMarks,
   readSourceVersionsAtRunStart,
-  readTargetedOutcomes,
   SOURCES_FOLDER,
   verifyConfinedPath,
 } from "./board-store.ts";
@@ -369,6 +368,8 @@ interface FindingsReport {
   isCurrentDirectionLeftOut: boolean;
   /** By pinned card: the line that says which remade cards it rests on, for a card the board marks so. */
   remadeLines: Map<PreparedPinnedCard, string>;
+  /** By pinned card: a line for each disputed finding of the findings note that names it. */
+  disputedLines: Map<PreparedPinnedCard, string[]>;
   openQuestions: string[];
   /** Findings of the note that are not in the report. */
   notIncluded: MemoryLine[];
@@ -528,6 +529,7 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
             ? { direction: { isCurrent: card.view.direction.isCurrent, made: card.view.direction.date } }
             : {}),
           ...(findingsReport.remadeLines.has(card) ? { restsOnRemade: findingsReport.remadeLines.get(card)! } : {}),
+          ...(findingsReport.disputedLines.has(card) ? { disputedFindings: findingsReport.disputedLines.get(card)! } : {}),
         }));
         const parts = listReportParts(findingsReport, exportedSources);
         const instruction = createExportReportInstruction({
@@ -2176,10 +2178,10 @@ function isEarlierDirection(card: PreparedPinnedCard): boolean {
  * What changed since each of the included `findings` was written, one sentence each, and the line for each pinned card
  * that rests on a remade card, by card id.
  *
- * A finding gets: for each card it names outside the export, a source the card was made from that was replaced or
- * removed, and a Remake of the card that finished after the last board run whose findings note the board kept; and
- * each remade card that the board marks the finding with (see `readRemadeCardMarks`), set by Remake and Redo these,
- * whether that card is in the export or not. A card that both name is said once, with the day of the mark.
+ * A finding gets: for each card it names outside the export, a source replaced or removed of that card or of a card it
+ * rests on, directly or through other cards, and why that card is not shown when it is not; and each remade card that
+ * the board marks the finding with (see `readRemadeCardMarks`), set when Remake or Redo these put a remade card in place,
+ * whether that card is in the export or not.
  */
 async function readChangesSinceFindings(
   boardFolder: string,
@@ -2189,38 +2191,36 @@ async function readChangesSinceFindings(
   const marks = await readRemadeCardMarks(boardFolder, appDataFolder);
   const markedFindings = new Map(marks.findings.map(({ finding, restsOnRemade }) => [finding, restsOnRemade]));
   const cardIds = [...new Set(findings.flatMap((finding) => finding.unpinnedCardIds))];
-  const cardChanges = new Map<string, { sourceChanges: string[]; remadeSentence?: string }>();
+  const cardChanges = new Map<string, string[]>();
   if (cardIds.length > 0) {
-    const checkedCards = await readCheckedCards(boardFolder, appDataFolder, cardIds);
-    const { sourceDigests } = await readSourceVersionsAtRunStart(boardFolder, appDataFolder, 0);
-    const remakes = (await readTargetedOutcomes(boardFolder, appDataFolder)).remakes;
-    const lastFinishedRun = await readLastFinishedRun(boardFolder, appDataFolder);
-    const findingsLines = lastFinishedRun === undefined ? 0 : (lastFinishedRun.findingsLines ?? lastFinishedRun.interactionLogLines);
-    for (const cardId of cardIds) {
-      const checked = checkedCards.get(cardId);
-      const title = `"${checked?.title ?? cardId}"`;
-      const sourceChanges = Object.entries(checked?.madeFrom?.sources ?? {}).flatMap(([name, digest]) => {
+    const { sourceDigests, cardVersions } = await readSourceVersionsAtRunStart(boardFolder, appDataFolder, 0);
+    const cardFileIds = new Set(cardVersions.keys());
+    const restedOn = new Map<string, string[]>();
+    for (const cardId of cardIds) restedOn.set(cardId, (await listCardsRestedOn(boardFolder, [cardId], cardFileIds)).filter((id) => id !== cardId));
+    const checkedCards = await readCheckedCards(boardFolder, appDataFolder, [...new Set([...cardIds, ...[...restedOn.values()].flat()])]);
+    const titleOf = (cardId: string) => `"${checkedCards.get(cardId)?.title ?? cardId}"`;
+    const describeSourceChanges = (cardId: string, namedCardId: string) =>
+      Object.entries(checkedCards.get(cardId)?.madeFrom?.sources ?? {}).flatMap(([name, digest]) => {
         const current = sourceDigests.get(name);
         if (current === digest || (current === undefined && digest === null)) return [];
-        return [`Since this finding was written, the source "${name}" of ${title} was ${current === undefined ? "removed" : "replaced"}.`];
+        const owner = cardId === namedCardId ? titleOf(cardId) : `${titleOf(cardId)}, which ${titleOf(namedCardId)} rests on,`;
+        return [`Since this finding was written, the source "${name}" of ${owner} was ${current === undefined ? "removed" : "replaced"}.`];
       });
-      const remake = remakes[cardId];
-      const isRemade = remake !== undefined && remake.outputCardIds.length > 0 && remake.lineNumber > findingsLines;
-      cardChanges.set(cardId, { sourceChanges, ...(isRemade ? { remadeSentence: `Since this finding was written, ${title} was remade.` } : {}) });
+    for (const cardId of cardIds) {
+      const checked = checkedCards.get(cardId);
+      cardChanges.set(cardId, [
+        ...(checked !== undefined && "problem" in checked && cardFileIds.has(cardId) ? [`${titleOf(cardId)} is not shown on the board: ${checked.problem}.`] : []),
+        ...[cardId, ...restedOn.get(cardId)!].flatMap((id) => describeSourceChanges(id, cardId)),
+      ]);
     }
   }
   return {
     findings: new Map(
       findings.map((finding) => {
         const marked = markedFindings.get(finding.noteText) ?? [];
-        const ownChanges = finding.unpinnedCardIds.flatMap((cardId) => {
-          const changes = cardChanges.get(cardId);
-          if (changes === undefined) return [];
-          const isMarked = marked.some((remade) => remade.id === cardId);
-          return [...changes.sourceChanges, ...(changes.remadeSentence === undefined || isMarked ? [] : [changes.remadeSentence])];
-        });
+        const sourceChanges = [...new Set(finding.unpinnedCardIds.flatMap((cardId) => cardChanges.get(cardId) ?? []))];
         const markedChanges = marked.map((remade) => `Since this finding was written, "${remade.title ?? remade.id}" was remade on ${remade.date}.`);
-        return [finding, [...ownChanges, ...markedChanges]];
+        return [finding, [...sourceChanges, ...markedChanges]];
       }),
     ),
     // The same words as the window's line on a marked card.
@@ -2260,6 +2260,7 @@ function pushFindingsReport(
     lines.push(figureNumber === undefined ? `${headingMark} ${title}` : `${headingMark} Figure ${figureNumber}. ${title}`, "");
     const remadeLine = report.remadeLines.get(card);
     if (remadeLine !== undefined) lines.push(`*${escapeMarkdownInline(remadeLine)}*`, "");
+    for (const disputedLine of report.disputedLines.get(card) ?? []) lines.push(`*${escapeMarkdownInline(disputedLine)}*`, "");
     pushCardBody(lines, card);
   };
   const nameShownCard = (card: PreparedPinnedCard) => {
@@ -2478,6 +2479,15 @@ function planFindingsReport(
     directionCards,
     isCurrentDirectionLeftOut,
     remadeLines: new Map(),
+    // A dispute is about the interpretation, so the card stays in the report, with the disputed finding beside it.
+    disputedLines: new Map(
+      cards.flatMap((card) => {
+        const disputed = findings.filter((line) => line.isDisputed && line.cardIds.includes(card.view.id));
+        return disputed.length === 0
+          ? []
+          : [[card, disputed.map((line) => `A finding that names this card is disputed: ${line.textWithoutCards.replace(/[.!?]?$/, (end) => end || ".")}`)] as const];
+      }),
+    ),
     openQuestions: profile.filter((line) => line.section === "Open questions").map((line) => line.textWithoutCards),
     notIncluded: findings.filter((line) => !isIncluded(line)),
     cardsInOrder,

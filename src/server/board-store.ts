@@ -4794,7 +4794,7 @@ async function readShownOrHiddenPinnedCard(
  * The given card files and every card file they rest on, directly or through other cards, by their card records,
  * including the cards that the options of a question card rest on.
  */
-async function listCardsRestedOn(boardFolder: string, cardIds: readonly string[], cardFileIds: ReadonlySet<string>): Promise<string[]> {
+export async function listCardsRestedOn(boardFolder: string, cardIds: readonly string[], cardFileIds: ReadonlySet<string>): Promise<string[]> {
   const found = new Set<string>();
   const unread = [...cardIds];
   while (unread.length > 0) {

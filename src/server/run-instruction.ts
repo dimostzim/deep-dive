@@ -436,6 +436,8 @@ export interface ExportCardBrief {
   direction?: { isCurrent: boolean; made: string };
   /** Only on a card that rests on a card remade since it was made, and not checked again since: the line that says so. */
   restsOnRemade?: string;
+  /** Only on a card that a disputed finding of the findings note names: a line for each such finding. */
+  disputedFindings?: string[];
 }
 
 /** Headings of the parts of the agent's text that are not about one finding. */
@@ -506,6 +508,7 @@ The app builds the exported REPORT.md as a short paper from the board's findings
 - A part with a \`finding\`: write up that finding from its \`cards\`. When it has \`cardsNotInExport\`, the finding also rests on that many cards that are not in this export, so do not write as if its \`cards\` alone show it. When it has \`changesSinceFinding\`, those cards changed after the finding was written: do not write the finding as settled, and say that it needs checking again because of these changes.
 - A pinned card with \`direction\` is a direction card. \`isCurrent\` true marks the board's current direction; false marks an earlier direction, which a newer direction card replaced: never write an earlier direction as the conclusion of the report.${options.isCurrentDirectionLeftOut ? " The board's current direction is not in this export, so write no conclusion as the board's direction." : ""}
 - A pinned card with \`restsOnRemade\` rests on a card that was remade after it was made, and it has not been checked again since: do not write what it shows as settled, and say that it needs checking again.
+- A pinned card with \`disputedFindings\` is named by a finding that is disputed: do not write the card's claim as settled.
 - \`## ${EXPORT_DISCUSSION_PART}\`: what the results mean together. State no limitation beyond those that the pinned cards and the findings in \`parts\` hold. The app adds the limitation of each pinned current direction card after your text, and its conclusion and next step under Conclusion and next steps, so do not repeat them.
 
 # Rules

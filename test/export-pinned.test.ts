@@ -102,6 +102,10 @@ const UNPINNED_SCRIPT = `from pathlib import Path
 print(Path("sources/unpinned-only.csv").read_text(encoding="utf-8"))
 `;
 
+// Why the board does not show "computed-b" once its source "extra.csv" is replaced, and "insight-b", which rests on it.
+const EXTRA_CSV_CHANGED = 'its source "extra.csv" is not the version the card was made from';
+const INSIGHT_B_NOT_SHOWN = "its card record rests on cards that are not on the board: computed-b";
+
 // The spec run script that the card record of "computed-a" lists is not in the board folder.
 const COMPUTED_A_INCOMPLETE =
   'The export cannot run the scripts of the analysis plan that made card "computed-a": the script "work/analyses/j-abc123-growth/runs/tr-abc123def456/scripts/fit.py" is not in the board folder.';
@@ -757,11 +761,12 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     assert.ok(!reportWithCurrent.includes("current direction is not in this report"));
   });
 
-  test("says under a finding which of the cards it names outside the export had a source replaced or were remade since the finding was written", async () => {
+  test("says under a finding which of the cards it names outside the export had a source replaced, and adds nothing for a Remake whose replacement was refused", async () => {
     const boardFolder = path.join(boardsFolder, boardId);
     await setAcceptedMemory(boardFolder, "findings", "## Established\n- Strains A and B agree across datasets. (cards: computed-a, computed-b, insight-link)\n");
     await pinCard(server, boardId, "computed-a");
-    // The source of the unpinned "computed-b" is replaced, and the unpinned "insight-link" is remade, after the findings note was written.
+    // The source of the unpinned "computed-b" is replaced after the findings note was written. A Remake of the unpinned
+    // "insight-link" whose replacement failed the check keeps the card in its saved outcome, and the card stays as it was.
     await writeFile(path.join(boardFolder, SOURCES_FOLDER, "extra.csv"), "strain,od600\nA,0.41\nB,0.93\n");
     const store = new BoardStore(boardsFolder, { agentProgram: FAKE_AGENT_PROGRAM_NAME, model: FAKE_MODEL.name, effort: "none" }, dataFolder);
     await store.recordTargetedRemakeOutcome(boardFolder, "insight-link", { lineNumber: 1000, outputCardIds: ["insight-link"] });
@@ -782,7 +787,7 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     const report = await readFile(exported.reportPath, "utf8");
     assert.ok(
       report.includes(
-          '### Strains A and B agree across datasets.\n\n*Also rests on 2 cards not in this export. Since this finding was written, the source "extra.csv" of "Computed validation B" was replaced. Since this finding was written, "Growth rates align across datasets" was remade. The finding has not been checked again since.*',
+          `### Strains A and B agree across datasets.\n\n*Also rests on 2 cards not in this export. "Computed validation B" is not shown on the board: ${EXTRA_CSV_CHANGED}. Since this finding was written, the source "extra.csv" of "Computed validation B" was replaced. The finding has not been checked again since.*`,
       ),
       report,
     );
@@ -793,8 +798,8 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
       cards: ["computed-a"],
       cardsNotInExport: 2,
       changesSinceFinding: [
+        `"Computed validation B" is not shown on the board: ${EXTRA_CSV_CHANGED}.`,
         'Since this finding was written, the source "extra.csv" of "Computed validation B" was replaced.',
-        'Since this finding was written, "Growth rates align across datasets" was remade.',
       ],
     });
     assert.match(instruction, /When it has `changesSinceFinding`, those cards changed after the finding was written: do not write the finding as settled/);
@@ -812,6 +817,61 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     const unchangedReport = await readFile(unchanged.reportPath, "utf8");
     assert.ok(unchangedReport.includes("*Also rests on 1 card not in this export.*"), unchangedReport);
     assert.ok(!unchangedReport.includes("Since this finding was written"));
+  });
+
+  test("says under a finding when a card it names outside the export rests on a card whose source was replaced, and why that card is not shown", async () => {
+    const boardFolder = path.join(boardsFolder, boardId);
+    // An unpinned insight card whose own record names no source rests on "computed-b".
+    await writeFile(path.join(boardFolder, CARDS_FOLDER, "insight-b.html"), cardHtml(2, "Strain B follows strain A", makeComputedSvg("Insight B"), "Both strains share one slope."));
+    await writeFile(
+      path.join(boardFolder, CARDS_FOLDER, "insight-b.json"),
+      JSON.stringify({ kind: "insight", agentProgram: FAKE_AGENT_PROGRAM_NAME, model: FAKE_MODEL.name, date: "2026-12-10", restsOn: ["computed-b"], reasoning: "The slopes match.", followUpQuestion: "Does strain C follow?" }),
+    );
+    assert.ok((await waitForRunEnd(server, boardId)).cards.some((card) => card.id === "insight-b"));
+    await setAcceptedMemory(boardFolder, "findings", "## Established\n- Strains A and B agree. (cards: computed-a, insight-b)\n");
+    await pinCard(server, boardId, "computed-a");
+    await writeFile(path.join(boardFolder, SOURCES_FOLDER, "extra.csv"), "strain,od600\nA,0.41\nB,0.93\n");
+    const exported = await exportPinnedCards({
+      boardId,
+      boardFolder,
+      boardsFolder,
+      boardReport: await waitForRunEnd(server, boardId),
+      appDataFolder: dataFolder,
+      request: { destinationFolder: exportDest, title: "One Card Away", initGit: false },
+    });
+    const report = await readFile(exported.reportPath, "utf8");
+    assert.ok(
+      report.includes(
+        `### Strains A and B agree.\n\n*Also rests on 1 card not in this export. "Strain B follows strain A" is not shown on the board: ${INSIGHT_B_NOT_SHOWN}. Since this finding was written, the source "extra.csv" of "Computed validation B", which "Strain B follows strain A" rests on, was replaced. The finding has not been checked again since.*`,
+      ),
+      report,
+    );
+  });
+
+  test("prints beside a pinned card each disputed finding that names it, and tells the writer", async () => {
+    const boardFolder = path.join(boardsFolder, boardId);
+    await setAcceptedMemory(boardFolder, "findings", "## Established\n- [disputed] Strain A grows fastest. (cards: computed-a)\n");
+    await pinCard(server, boardId, "computed-a");
+    let instruction = "";
+    const exported = await exportPinnedCards({
+      boardId,
+      boardFolder,
+      boardsFolder,
+      boardReport: await waitForRunEnd(server, boardId),
+      appDataFolder: dataFolder,
+      request: { destinationFolder: exportDest, title: "Disputed", initGit: false, synthesizeReport: true },
+      synthesizeNarrative: async (text) => {
+        instruction = text;
+        return { ok: true, markdown: "" };
+      },
+    });
+    const report = await readFile(exported.reportPath, "utf8");
+    const disputed = "A finding that names this card is disputed: Strain A grows fastest.";
+    assert.ok(report.includes(`## Results\n\n#### Figure 1. Computed growth rate A\n\n*${disputed}*\n\n`), report);
+    assert.ok(report.includes("- Strain A grows fastest. *(disputed)*"));
+    const briefs = (JSON.parse(/```json\n([\s\S]*?)\n```/.exec(instruction)![1]!) as { pinnedCards: { id: string; disputedFindings?: string[] }[] }).pinnedCards;
+    assert.deepEqual(briefs.find((brief) => brief.id === "computed-a")?.disputedFindings, [disputed]);
+    assert.match(instruction, /A pinned card with `disputedFindings` is named by a finding that is disputed: do not write the card's claim as settled\./);
   });
 
   test("says under a marked finding and beside a marked pinned card which remade cards they rest on, once each, until a board run checks them", async () => {
