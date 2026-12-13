@@ -22,7 +22,7 @@ You steer with thumbs, pins and prompts, and Deep Dive asks you when a choice de
 1. Download the `.dmg` (macOS 13 or later, Apple Silicon) or the `.deb` (Ubuntu or Debian, amd64) from [Releases](https://github.com/dimostzim/deep-dive/releases).
 2. Install it:
    - **macOS:** drag **Deep Dive** into **Applications**. The first launch is refused, because the app is not notarized by Apple: open **System Settings**, **Privacy & Security**, and click **Open Anyway** (on macOS 13 and 14, Control-click the app and choose **Open**).
-   - **Linux:** `sudo apt install ./deep-dive_0.1.26_amd64.deb`
+   - **Linux:** `sudo apt install ./deep-dive_0.1.27_amd64.deb`
 3. Install one agent program and sign in. The model picker in the app has an **Install** or **Sign in** button for each one that is not ready.
 
 ### Ubuntu 24.04
