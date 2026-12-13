@@ -18,6 +18,9 @@ export const CARRIED_PDF_TOOLS_FOLDER = "pdf-tools";
 export const INSTALLED_PDF_TOOLS_FOLDER = "pdf-tools";
 
 const INSTALLING_PREFIX = ".installing-";
+/** The name of an installed copy: the first 16 hex digits of the digest of the carried files. */
+const DIGEST_LENGTH = 16;
+const INSTALLED_COPY_NAME = new RegExp(`^[0-9a-f]{${DIGEST_LENGTH}}$`);
 /** An unfinished install older than this was left by an app that stopped; a newer one may belong to another running copy of the app. */
 const STALE_INSTALL_MS = 10 * 60_000;
 
@@ -49,7 +52,7 @@ export async function installCarriedPdfTools(resourcesFolder: string, dataFolder
   try {
     const files = await readCarriedFiles(path.join(resourcesFolder, CARRIED_PDF_TOOLS_FOLDER));
     const folder = path.join(parentFolder, digestCarriedFiles(files));
-    if (!(await isCompleteCopy(folder, files))) await writeCopy(parentFolder, folder, files);
+    if (!(await isIntactCopy(folder, files))) await writeCopy(parentFolder, folder, files);
     await removeOtherCopies(parentFolder, folder);
     const binFolder = path.join(folder, "bin");
     const others = (process.env.PATH ?? "").split(path.delimiter).filter((entry) => entry !== "" && entry !== binFolder);
@@ -91,13 +94,16 @@ function digestCarriedFiles(files: CarriedFile[]): string {
     digest.update(`${file.relativePath}\0${file.mode.toString(8)}\0${file.bytes.length}\0`);
     digest.update(file.bytes);
   }
-  return digest.digest("hex").slice(0, 16);
+  return digest.digest("hex").slice(0, DIGEST_LENGTH);
 }
 
-async function isCompleteCopy(folder: string, files: CarriedFile[]): Promise<boolean> {
+/** Whether every carried file is in the copy with its mode and the same bytes; reading them adds about 15 ms at start. */
+async function isIntactCopy(folder: string, files: CarriedFile[]): Promise<boolean> {
   for (const file of files) {
-    const info = await lstat(path.join(folder, file.relativePath)).catch(() => undefined);
+    const installed = path.join(folder, file.relativePath);
+    const info = await lstat(installed).catch(() => undefined);
     if (info === undefined || !info.isFile() || info.size !== file.bytes.length || (info.mode & 0o777) !== file.mode) return false;
+    if (!(await readFile(installed)).equals(file.bytes)) return false;
   }
   return true;
 }
@@ -118,21 +124,28 @@ async function writeCopy(parentFolder: string, folder: string, files: CarriedFil
       await rename(workFolder, folder);
     } catch (error) {
       // Another copy of the app may have put a complete copy in place first.
-      if (!(await isCompleteCopy(folder, files))) throw error;
+      if (!(await isIntactCopy(folder, files))) throw error;
     }
   } finally {
     await rm(workFolder, { recursive: true, force: true });
   }
 }
 
-/** Removes the copies of earlier versions of the tools, and unfinished installs that a stopped app left. */
+/**
+ * Removes the copies of earlier versions of the tools, and unfinished installs that a stopped app left: only folders
+ * named as the app names them, and only when the PDF tools folder is a folder, not a link. Anything else is kept.
+ */
 async function removeOtherCopies(parentFolder: string, folder: string): Promise<void> {
+  const parent = await lstat(parentFolder).catch(() => undefined);
+  if (parent === undefined || !parent.isDirectory()) return;
   for (const entry of await readdir(parentFolder, { withFileTypes: true })) {
     const entryPath = path.join(parentFolder, entry.name);
-    if (entryPath === folder) continue;
+    if (entryPath === folder || !entry.isDirectory()) continue;
     if (entry.name.startsWith(INSTALLING_PREFIX)) {
       const info = await lstat(entryPath).catch(() => undefined);
       if (info === undefined || Date.now() - info.mtimeMs < STALE_INSTALL_MS) continue;
+    } else if (!INSTALLED_COPY_NAME.test(entry.name)) {
+      continue;
     }
     await rm(entryPath, { recursive: true, force: true });
   }

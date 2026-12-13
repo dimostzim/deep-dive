@@ -2,12 +2,12 @@
 // app with a bare PATH and draws text whose font the PDF does not embed, and every carried program and library
 // runs on the oldest macOS version that the app supports; and a copy of the app marked as a browser download and
 // started from a read-only disk image installs its PDF tools into its data folder without the mark, runs them from
-// there, and quits on a signal.
+// there, and quits with code 0 on a signal.
 // Usage: node scripts/verify-packaged-app.ts "/path/to/Deep Dive.app"
 
 import { type ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { access, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -42,8 +42,8 @@ export async function verifyCarriedPdfTools(appPath: string): Promise<void> {
 
 /**
  * Throws unless a copy of the app, with its files marked as a browser download marks them and started from a
- * read-only disk image, installs its PDF tools into its data folder with no installed file marked, the installed
- * tools run, and the app quits soon after SIGTERM. macOS starts a marked app only after the user allows it
+ * read-only disk image, shows its window without exiting first, installs its PDF tools into its data folder with no
+ * installed file marked, the installed tools run, and the app quits with code 0 soon after SIGTERM. macOS starts a marked app only after the user allows it
  * (Open Anyway), which a check cannot do; so the programs that start the app, in Contents/MacOS and
  * Contents/Frameworks, are left unmarked, as the user's approval would let them run. Every other file, the carried
  * PDF tools among them, keeps the mark.
@@ -71,19 +71,28 @@ export async function verifyAppFromDownload(appPath: string): Promise<void> {
     if (!isQuarantined(carriedPdfinfo)) throw new Error(`the disk image lost the quarantine mark of ${carriedPdfinfo}, so the check would show nothing.`);
 
     const executable = execFileSync("/usr/bin/plutil", ["-extract", "CFBundleExecutable", "raw", path.join(mountedApp, "Contents", "Info.plist")], { encoding: "utf8" }).trim();
+    // The DevTools list on a port of the system's choosing shows when the window has loaded the app's page.
     const started = spawn(path.join(mountedApp, "Contents", "MacOS", executable), [
       `--user-data-dir=${dataFolder}`,
       `--boards-folder=${boardsFolder}`,
       "--fake-agent-program",
       "--allow-multiple-instances",
-    ], { stdio: "ignore" });
+      "--remote-debugging-port=0",
+    ], { stdio: ["ignore", "ignore", "pipe"] });
     app = started;
-    const exited = once(started, "exit");
-    // The app installs its PDF tools before it makes the boards folder and opens its window.
+    const exited = once(started, "exit") as Promise<[number | null, NodeJS.Signals | null]>;
+    let devToolsPort: string | undefined;
+    let stderr = "";
+    started.stderr.setEncoding("utf8");
+    started.stderr.on("data", (chunk: string) => {
+      stderr = (stderr + chunk).slice(-4096);
+      devToolsPort ??= /DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//.exec(stderr)?.[1];
+    });
+    // The app installs its PDF tools, makes the boards folder and starts its server before its window loads the page.
     const startDeadline = Date.now() + APP_START_TIMEOUT_MS;
-    while (!(await access(boardsFolder).then(() => true, () => false))) {
-      if (started.exitCode !== null || started.signalCode !== null) throw new Error(`${appPath} exited before it opened its window.`);
-      if (Date.now() > startDeadline) throw new Error(`${appPath} did not open its window within ${APP_START_TIMEOUT_MS / 1000} s.`);
+    while (!(devToolsPort !== undefined && (await showsAppPage(devToolsPort)))) {
+      if (hasExited(started)) throw new Error(`${appPath} ${describeExit(started)} before its window was ready.`);
+      if (Date.now() > startDeadline) throw new Error(`${appPath} did not show its window within ${APP_START_TIMEOUT_MS / 1000} s.`);
       await sleep(200);
     }
 
@@ -96,10 +105,11 @@ export async function verifyAppFromDownload(appPath: string): Promise<void> {
     if (marked.length > 0) throw new Error(`${marked.length} of the ${files.length} installed PDF tool files carry the quarantine mark, such as ${marked[0]}.`);
     await checkPdfToolsRun(path.join(installedFolder, "bin"), `installed by ${appPath} in ${installedFolder}`);
 
-    await sleep(3_000);
+    if (hasExited(started)) throw new Error(`${appPath} ${describeExit(started)} while its PDF tools were checked, before it was asked to quit.`);
     started.kill("SIGTERM");
     const quit = await Promise.race([exited.then(() => true), sleep(APP_QUIT_TIMEOUT_MS).then(() => false)]);
     if (!quit) throw new Error(`${appPath} was still running ${APP_QUIT_TIMEOUT_MS / 1000} s after it was asked to quit.`);
+    if (started.exitCode !== 0) throw new Error(`${appPath} did not quit cleanly when asked: it ${describeExit(started)}.`);
   } finally {
     if (app !== undefined && app.exitCode === null && app.signalCode === null) {
       const exited = once(app, "exit");
@@ -108,6 +118,25 @@ export async function verifyAppFromDownload(appPath: string): Promise<void> {
     }
     if (isMounted) execFileSync("/usr/bin/hdiutil", ["detach", "-quiet", "-force", mountFolder]);
     await rm(workFolder, { recursive: true, force: true });
+  }
+}
+
+function hasExited(child: ChildProcess): boolean {
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
+function describeExit(child: ChildProcess): string {
+  return child.signalCode !== null ? `was ended by ${child.signalCode}` : `exited with code ${child.exitCode}`;
+}
+
+/** Whether the DevTools list on `port` holds a page of the app's server, which the window loads once the app is ready. */
+async function showsAppPage(port: string): Promise<boolean> {
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/json/list`);
+    const targets = (await response.json()) as { type?: string; url?: string }[];
+    return targets.some((target) => target.type === "page" && target.url?.startsWith("http://127.0.0.1:") === true);
+  } catch {
+    return false;
   }
 }
 

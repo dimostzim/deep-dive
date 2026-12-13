@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -120,6 +120,67 @@ test("the carried PDF tools are installed into the data folder without the quara
     const newFolder = await installCarriedPdfTools(resourcesFolder, dataFolder);
     assert.ok(newFolder !== undefined && newFolder !== folder);
     assert.deepEqual((await readdir(installedParent)).sort(), [".installing-running", path.basename(newFolder)].sort());
+  });
+});
+
+test("the clean-up removes only the copies and unfinished installs the app made, and keeps anything else in the PDF tools folder", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-pdf-tools-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const resourcesFolder = path.join(root, "Resources");
+  const dataFolder = path.join(root, "data");
+  await writeCarriedTools(resourcesFolder);
+  const installedParent = path.join(dataFolder, INSTALLED_PDF_TOOLS_FOLDER);
+  // Made by the app: an earlier version's copy and an install that a stopped app left.
+  await mkdir(path.join(installedParent, "0123456789abcdef", "bin"), { recursive: true });
+  await mkdir(path.join(installedParent, ".installing-stopped"), { recursive: true });
+  await utimes(path.join(installedParent, ".installing-stopped"), new Date(0), new Date(0));
+  // Not made by the app: a folder of saved diagnostic files, a file, and a link named like a copy.
+  await mkdir(path.join(installedParent, "diagnostics"), { recursive: true });
+  await writeFile(path.join(installedParent, "diagnostics", "pdfinfo-output.txt"), "kept");
+  await writeFile(path.join(installedParent, "notes.txt"), "kept");
+  const linkedFolder = path.join(root, "linked");
+  await mkdir(linkedFolder);
+  await symlink(linkedFolder, path.join(installedParent, "fedcba9876543210"));
+
+  await withPath([], async () => {
+    const folder = await installCarriedPdfTools(resourcesFolder, dataFolder);
+    assert.ok(folder !== undefined);
+    assert.deepEqual((await readdir(installedParent)).sort(), [path.basename(folder), "diagnostics", "fedcba9876543210", "notes.txt"].sort());
+    assert.equal(await readFile(path.join(installedParent, "diagnostics", "pdfinfo-output.txt"), "utf8"), "kept");
+  });
+});
+
+test("when the PDF tools folder is a link, the clean-up removes nothing behind it", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-pdf-tools-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const resourcesFolder = path.join(root, "Resources");
+  const dataFolder = path.join(root, "data");
+  await writeCarriedTools(resourcesFolder);
+  const elsewhere = path.join(root, "elsewhere");
+  await mkdir(path.join(elsewhere, "0123456789abcdef"), { recursive: true });
+  await mkdir(dataFolder);
+  await symlink(elsewhere, path.join(dataFolder, INSTALLED_PDF_TOOLS_FOLDER));
+  await withPath([], async () => {
+    await installCarriedPdfTools(resourcesFolder, dataFolder);
+    assert.ok((await readdir(elsewhere)).includes("0123456789abcdef"));
+  });
+});
+
+test("a copy whose bytes were damaged, at the same length, is written again from the carried files", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-pdf-tools-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const resourcesFolder = path.join(root, "Resources");
+  const dataFolder = path.join(root, "data");
+  const carriedFolder = await writeCarriedTools(resourcesFolder);
+  await withPath([], async () => {
+    const folder = await installCarriedPdfTools(resourcesFolder, dataFolder);
+    assert.ok(folder !== undefined);
+    const library = path.join(folder, "lib", "libstandin.dylib");
+    await chmod(library, 0o644);
+    await writeFile(library, "LIBRARY BYTES");
+    assert.equal((await readFile(library)).length, (await readFile(path.join(carriedFolder, "lib", "libstandin.dylib"))).length);
+    assert.equal(await installCarriedPdfTools(resourcesFolder, dataFolder), folder);
+    assert.equal(await readFile(library, "utf8"), "library bytes");
   });
 });
 
