@@ -29,11 +29,13 @@ import { countProcessesRunning, waitUntilGone } from "./stand-in-helpers.ts";
 
 const execFileAsync = promisify(execFile);
 const STAND_IN_UV_FOLDER = fileURLToPath(new URL("stand-in-uv", import.meta.url));
-/** System/Homebrew Python outside $HOME on macOS so sandboxed tests do not depend on a Python installed under $HOME. */
-const TEST_PYTHON3 =
-  process.platform === "darwin"
-    ? (["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"].find((candidate) => existsSync(candidate)) ?? "python3")
-    : "python3";
+/**
+ * Homebrew's or the system's Python, outside $HOME, so sandboxed tests do not depend on a Python installed under
+ * $HOME; an absolute path, so a link to it from a board's python/env is never relative.
+ */
+const TEST_PYTHON3_CANDIDATES =
+  process.platform === "darwin" ? ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"] : ["/usr/bin/python3", "/usr/local/bin/python3"];
+const TEST_PYTHON3 = TEST_PYTHON3_CANDIDATES.find((candidate) => existsSync(candidate)) ?? "python3";
 
 async function makeStandInRealPythonUv(rootDir: string): Promise<string> {
   const uvFolder = await mkdtemp(path.join(rootDir, "stand-in-real-uv-"));

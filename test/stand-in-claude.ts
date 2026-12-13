@@ -175,6 +175,18 @@ if (args[0] === "auth" && args[1] === "status") {
         print({ type: "assistant", message: { content: [{ type: "text", text: "Working on board." }] } });
         setTimeout(() => result(false, "Done."), 250);
         break;
+      case "finish-when-released":
+        // Reports progress and finishes cleanly once the test writes stand-in-release.txt into the board folder.
+        init(true);
+        print({ type: "assistant", message: { content: [{ type: "text", text: "Working on board." }] } });
+        {
+          const waitForRelease = setInterval(() => {
+            if (!existsSync("stand-in-release.txt")) return;
+            clearInterval(waitForRelease);
+            result(false, "Done.");
+          }, 20);
+        }
+        break;
       case "sandbox-unavailable":
         print({
           type: "result",

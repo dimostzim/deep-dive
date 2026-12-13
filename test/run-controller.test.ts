@@ -295,7 +295,7 @@ test("run instructions guide tool-name-free subagent fan-out across board update
 
 test("every run that can make a computed card leaves the board's own figure style module out of packageVersions", () => {
   const packageVersionsRule =
-    /"packageVersions": \{"python": "<the version that `python\/python --version` reports>", "<package>": "<version>"\}: python always, also when the code imports no installed package, and every installed package the code imported, with the name and version that `python\/uv pip list` reports; leave out Python's standard library and the board's built-in figure_style module/;
+    /"packageVersions": \{"python": "<only the version number that `python\/python --version` reports, such as 3\.12\.13>", "<package>": "<version>"\}: python always, also when the code imports no installed package, and every installed package the code imported, with the name and version that `python\/uv pip list` reports; leave out Python's standard library and the board's built-in figure_style module/;
   const date = new Date(2026, 11, 11);
   const outputManifestPath = "work/targeted-runs/tr-1/output-cards.json";
   const targetedOptions: TargetedRunInstructionOptions[] = [
@@ -360,6 +360,22 @@ test("only a prompt run is told to name an existing card that answers a part of 
   const remakeInstruction = createTargetedRunInstruction("Codex", "gpt-6.2-sol", date, "run-logs/run.jsonl", { kind: "remake-card", runId: "tr-1", targetCardId: "doubling", feedback: "Shorter", outputManifestPath });
   assert.doesNotMatch(remakeInstruction, /namedCards/);
   assert.doesNotMatch(createRunInstruction("Codex", "gpt-6.2-sol", date, { interactionLogLines: 0, sources: [] }, undefined, "run-logs/run.jsonl"), /namedCards/);
+});
+
+test("every targeted run may create the board's Python environment when it does not exist yet, and change it through the board's uv command", () => {
+  const date = new Date(2026, 11, 12);
+  const outputManifestPath = "work/targeted-runs/tr-1/output-cards.json";
+  const targetedOptions: TargetedRunInstructionOptions[] = [
+    { kind: "prompt", runId: "tr-1", promptText: "compare the strains", outputManifestPath },
+    { kind: "source-ingest", runId: "tr-1", sourceName: "growth.csv", isNewBoard: true, cardIdPrefix: "growth-", outputManifestPath },
+    { kind: "remake-card", runId: "tr-1", targetCardId: "doubling", feedback: "Shorter", outputManifestPath },
+    { kind: "spec", runId: "tr-1", specId: "spec-1", specFile: "specs/spec-1.md", runFolder: "spec-runs/tr-1", estimateOutOfDate: false, cardIdPrefix: "s-", outputManifestPath },
+  ];
+  for (const options of targetedOptions) {
+    const instruction = createTargetedRunInstruction("Codex", "gpt-6.2-sol", date, "run-logs/run.jsonl", options);
+    assert.match(instruction, /- Modify ONLY [^\n]*the board's Python environment python\/env\/ through python\/uv,/, options.kind);
+    assert.match(instruction, /`python\/uv venv` creates the board's Python environment, python\/env\/, when it does not exist yet/, options.kind);
+  }
 });
 
 test("every run that writes card records names a file in the sources folder by its file name alone, and a source ingest gives that name", () => {

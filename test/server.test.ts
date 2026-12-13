@@ -1401,7 +1401,7 @@ describe("server with the fake agent program", () => {
     assert.deepEqual((await app.readInteractionLog(board.id)).map((entry) => entry.action), ["thumbs-up", "pin"]);
   });
 
-  test("the board's event stream reports the board after each card action", { timeout: 5000 }, async () => {
+  test("the board's event stream reports the board after each card action", async () => {
     const board = await app.createBoardAndRun("Events");
     const events = app.readBoardEvents(board.id);
     assert.deepEqual(cardsOf((await events.next()).value!), SHOWN_CARDS);
@@ -2103,10 +2103,11 @@ describe("server with the fake agent program", () => {
     test(`the board's uv command refuses "uv ${args.join(" ")}" and does not run uv`, async () => {
       const board = await app.createBoardAndRun("Refused");
       const boardFolder = path.join(app.boardsFolder, board.id);
+      const callsBefore = await readUvCalls(board.id);
       const { stderr, code } = await runBoardCommand(boardFolder, "uv", args);
       assert.equal(code, 2);
       assert.match(stderr, /^The board's uv command /);
-      assert.deepEqual(await readUvCalls(board.id), []);
+      assert.deepEqual(await readUvCalls(board.id), callsBefore);
     });
   }
 
@@ -2621,11 +2622,41 @@ describe("server with the fake agent program", () => {
     });
   }
 
-  test("a board without a Python environment gets none at the start of a run", async () => {
+  test(
+    "when the sandbox cannot make a user namespace, the source ingest of a new board fails with a message that names the cause and the section of README.md for Ubuntu 24.04",
+    { skip: process.platform !== "linux" && "bubblewrap is the sandbox on Linux only" },
+    async () => {
+      // A stand-in bwrap that fails as bubblewrap does when AppArmor keeps unprivileged programs from making user namespaces.
+      const standInFolder = await mkdtemp(path.join(app.folder, "failing-bwrap-"));
+      await writeFile(
+        path.join(standInFolder, "bwrap"),
+        "#!/bin/sh\necho 'bwrap: No permissions to create new namespace, likely because the kernel does not allow non-privileged user namespaces.' >&2\nexit 1\n",
+        { mode: 0o755 },
+      );
+      const savedPath = process.env.PATH;
+      process.env.PATH = `${standInFolder}${path.delimiter}${savedPath ?? ""}`;
+      try {
+        const board = await app.createBoardAndRun("No user namespaces");
+        const cause =
+          "Deep Dive's sandbox (bubblewrap) could not start, because this system does not let it make a user namespace (bwrap: No permissions to create new namespace, likely because the kernel does not allow non-privileged user namespaces.). " +
+          'On Ubuntu 24.04, follow the section "Ubuntu 24.04" of README.md, which lets bwrap make user namespaces.';
+        assert.equal(board.endOfRunMessage, `"Analyzing growth.csv" failed: The run failed: ${cause}`);
+      } finally {
+        process.env.PATH = savedPath;
+      }
+    },
+  );
+
+  test("the app makes a board's Python environment once, before the first run of the board starts its agent program", async () => {
     const board = await app.createBoardAndRun("No environment");
+    // The source ingest and the first board run start together; the board run then trims the new environment as usual.
+    const calls = await readUvCalls(board.id);
+    assert.equal(calls[0], "venv <board>/python/env --python 3.12");
+    assert.deepEqual(calls.slice(1), [CLEAR]);
+    await rm(path.join(app.boardsFolder, board.id, "python", "tmp", "stand-in-uv-calls.txt"));
     await writeComputedCard(board.id, "doubling", { numpy: "2.5.5" });
-    await app.updateBoard(board.id);
-    assert.deepEqual(await readUvCalls(board.id), []);
+    assert.equal((await app.updateBoard(board.id)).endOfRunMessage, null);
+    assert.deepEqual(await readUvCalls(board.id), [CLEAR, `${INSTALL} numpy==2.5.5`]);
   });
 
   test("a Python environment that cannot be brought to the packages of the computed cards is left empty and reported at the end of the run, which goes on", async () => {

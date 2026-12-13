@@ -363,9 +363,15 @@ function readSourceFileName(name: string): string {
   return fileName === "" || fileName.includes("/") ? name : fileName;
 }
 
+/** Reads the number out of a Python version written as `python --version` prints it, such as "Python 3.12.13". */
+function readPythonVersion(version: string): string {
+  return /^\s*python\s+(\d+(?:\.\d+)*)\s*$/i.exec(version)?.[1] ?? version;
+}
+
 /**
  * Returns the fields of a card record that have their type; an agent program may leave a field out or write it wrongly.
- * A file in the sources folder is named by its file name, and package versions that name no python hold the board's Python.
+ * A file in the sources folder is named by its file name, package versions that name no python hold the board's Python, and a
+ * Python version written as `python --version` prints it, such as "Python 3.12.13", is read as its number.
  */
 export function readCardRecordFields(record: Record<string, unknown>): CardRecordFields {
   const fields = Object.entries(FIELD_CHECKS).filter(
@@ -378,6 +384,10 @@ export function readCardRecordFields(record: Record<string, unknown>): CardRecor
   if (read.originalFigure !== undefined) read.originalFigure = { ...read.originalFigure, source: readSourceFileName(read.originalFigure.source) };
   if (read.packageVersions !== undefined && !Object.keys(read.packageVersions).some((name) => name.trim().toLowerCase() === "python")) {
     read.packageVersions = { python: PYTHON_VERSION, ...read.packageVersions };
+  } else if (read.packageVersions !== undefined) {
+    read.packageVersions = Object.fromEntries(
+      Object.entries(read.packageVersions).map(([name, version]) => [name, name.trim().toLowerCase() === "python" ? readPythonVersion(version) : version]),
+    );
   }
   return read;
 }

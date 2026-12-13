@@ -719,4 +719,96 @@ print("PYTHON_INSTALL_FAILED_OK")
     });
     assert.match(stdout, /PYTHON_INSTALL_FAILED_OK/);
   });
+
+  test("after an install succeeds, the pane keeps saying it checks the provider, and its badge that it installs it, until its new status is read, never offering to install it again in between", async (t) => {
+    if (!(await canRunChromium(t))) return;
+    const commandPath = path.join(root, "stand-in-cli");
+    await writeFile(commandPath, "#!/bin/sh\n", { mode: 0o755 });
+    const antigravity = new ScriptedProvider({
+      name: "Antigravity",
+      command: commandPath,
+      models: [{ name: "gemini-4-neon", displayName: "Gemini 4 Neon", efforts: ["low", "medium", "high"] }],
+      defaultChoice: { model: "gemini-4-neon", effort: "medium" },
+      unavailableReason: "not installed: agy was not found",
+      unavailableKind: "not-installed",
+    });
+    // Once installed, the check that ends the install answers at once, and every later status check waits for the page,
+    // as Antigravity's own check takes seconds.
+    const releaseStatusFile = path.join(root, "release-status");
+    let isInstalled = false;
+    let checksSinceInstall = 0;
+    let hasTestEnded = false;
+    t.after(() => {
+      hasTestEnded = true;
+    });
+    const listModels = antigravity.listModels.bind(antigravity);
+    antigravity.listModels = async () => {
+      if (isInstalled && ++checksSinceInstall > 1) {
+        while (!hasTestEnded && !existsSync(releaseStatusFile)) await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      return listModels();
+    };
+    antigravity.setup = {
+      manualInstallCommand: "npm install -g agy",
+      manualSignInCommand: "agy login",
+      startInstall(callbacks) {
+        queueMicrotask(() => callbacks.onUpdate({ phase: "running", message: "Installing Antigravity CLI…" }));
+        const done = new Promise<void>((resolve) =>
+          setTimeout(() => {
+            isInstalled = true;
+            antigravity.unavailableReason = "not signed in: run agy login";
+            antigravity.unavailableKind = "not-signed-in";
+            resolve();
+          }, 300),
+        );
+        return { done, async cancel() {} };
+      },
+      startSignIn() {
+        return { done: Promise.resolve(), async cancel() {} };
+      },
+    };
+    server = await startServer({
+      boardsFolder,
+      settingsFile,
+      rendererFolder: DIST_RENDERER_FOLDER,
+      agentPrograms: [antigravity],
+      cardCheckIntervalMs: 25,
+      openSourcePage: async () => {},
+      openExternalLink: async () => {},
+      openSignInLink: async () => {},
+      uvSetup: { uvFolders: [STAND_IN_UV_FOLDER], dataFolder, uvDownload: pinUvDownload() },
+    });
+
+    const pythonUiCheck = `
+import sys, time
+from playwright.sync_api import sync_playwright
+
+launch_url, release_status_file = sys.argv[1:3]
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True)
+    page = browser.new_page(viewport={"width": 1440, "height": 900})
+    page.goto(launch_url, wait_until="domcontentloaded")
+    button = page.locator(".new-board-footer .picker-button")
+    button.wait_for()
+    button.click()
+    pane = page.locator(".new-board-footer .picker-pane:not([hidden])")
+    pane.get_by_role("button", name="Install").click()
+    pane.get_by_text("Checking Antigravity…").wait_for()
+    # While the new status is read, the pane goes on saying that it checks Antigravity.
+    deadline = time.time() + 2
+    while time.time() < deadline:
+        text = pane.inner_text()
+        assert "Checking Antigravity…" in text, text
+        assert pane.get_by_role("button", name="Install").count() == 0, text
+        # The pane's badge says what the rail says: the install is still going on.
+        badge = pane.locator(".picker-pane-header .picker-badge").inner_text()
+        assert badge == "Installing…", badge
+        time.sleep(0.05)
+    open(release_status_file, "w").close()
+    pane.get_by_role("button", name="Sign in").wait_for()
+    assert "Not signed in" in pane.inner_text(), pane.inner_text()
+    browser.close()
+`;
+    await execFileAsync("python3", ["-c", pythonUiCheck, server.launchUrl, releaseStatusFile], { timeout: 60_000 });
+  });
 });

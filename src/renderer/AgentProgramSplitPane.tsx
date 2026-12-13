@@ -53,6 +53,11 @@ export interface AgentProgramSplitPaneProps {
   activePaneRef?: RefObject<HTMLElement | null>;
 }
 
+/** What the rail and the pane's badge say while an install or a sign-in runs, including the check that ends it. */
+function describeRunningSetup(action: AgentProgramSetupAction): string {
+  return action === "install" ? "Installing…" : "Signing in…";
+}
+
 export function AgentProgramSplitPane({
   reports,
   choice,
@@ -280,9 +285,7 @@ export function AgentProgramSplitPane({
           const isFocused = report.name === effectiveFocusedName;
           const isActiveChoice = choice !== undefined && report.name === choice.agentProgram;
           const railStatusText = isRunningHere
-            ? setup.action === "install"
-              ? "Installing…"
-              : "Signing in…"
+            ? describeRunningSetup(setup.action)
             : status.kind === "ready" && isActiveChoice
               ? "Active"
               : status.label;
@@ -374,7 +377,11 @@ export function AgentProgramSplitPane({
                 <ProviderLogo name={report.name} size={18} />
                 <span>{report.name}</span>
               </h3>
-              <span className={`picker-badge picker-badge--${status.kind}`}>{status.label}</span>
+              {isRunningHere ? (
+                <span className="picker-badge picker-badge--setting-up">{describeRunningSetup(setup.action)}</span>
+              ) : (
+                <span className={`picker-badge picker-badge--${status.kind}`}>{status.label}</span>
+              )}
             </header>
             <div className="picker-pane-body">
               {report.unavailableReason !== null ? (

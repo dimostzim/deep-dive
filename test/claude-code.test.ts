@@ -312,6 +312,19 @@ test("a run of Claude Code that is set to use Amazon Bedrock gets the app's AWS 
   assertEnvironmentNames((await readCall()).environmentNames, ["CLAUDE_CODE_USE_BEDROCK", "AWS_REGION", "AWS_PROFILE"], []);
 });
 
+test("a run with an extra writable folder lets Claude Code's own file tools write there, as its shell may", async () => {
+  const extraFolder = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-staging-")));
+  try {
+    await startRun("finish", { extraWritableFolders: [extraFolder] }).done;
+    const { args } = await readCall();
+    const settings = JSON.parse(args[args.indexOf("--settings") + 1]!);
+    assert.ok(settings.sandbox.filesystem.allowWrite.includes(extraFolder));
+    assert.deepEqual(settings.permissions.allow, [`Edit(/${extraFolder}/**)`]);
+  } finally {
+    await rm(extraFolder, { recursive: true, force: true });
+  }
+});
+
 test("a spare Claude Code session pre-started after a run with an extra writable folder does not get that folder, and a run with another one takes no spare", async () => {
   const firstFolder = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-candidates-a-")));
   const secondFolder = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-candidates-b-")));

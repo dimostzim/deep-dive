@@ -4037,6 +4037,11 @@ button svg {
   color: var(--muted);
 }
 
+.picker-badge--setting-up {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
 .picker-badge--unavailable {
   background: var(--error-soft);
   color: var(--error-text);

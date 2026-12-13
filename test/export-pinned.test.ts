@@ -1304,6 +1304,25 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     assert.match(await readFile(path.join(exported.exportFolder, "scripts", "computed-b.py"), "utf8"), /^# Input files: sources\/extra\.csv$/m);
   });
 
+  test("exports a computed card whose card record gives Python's version as python --version prints it, with that version pinned", async () => {
+    const recordFile = path.join(boardsFolder, boardId, CARDS_FOLDER, "computed-b.json");
+    await writeFile(recordFile, JSON.stringify({ ...JSON.parse(await readFile(recordFile, "utf8")), packageVersions: { python: "Python 3.12.13", numpy: "2.2.0" } }));
+    await pinCard(server, boardId, "computed-b");
+
+    const res = await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}/export-pinned`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ destinationFolder: exportDest, title: "Python As Printed", initGit: false }),
+    });
+    assert.equal(res.status, 201, await res.clone().text());
+    const exported = (await res.json()) as ExportPinnedResponse;
+    assert.deepEqual(exported.skippedPackages, []);
+    const manifest = JSON.parse(await readFile(path.join(exported.exportFolder, "manifest.json"), "utf8")) as { pythonVersions: Record<string, string> };
+    assert.deepEqual(manifest.pythonVersions, { "computed-b": "3.12.13" });
+    assert.match(await readFile(path.join(exported.exportFolder, "pyproject.toml"), "utf8"), /requires-python = ">=3\.12"/);
+    assert.match(await readFile(path.join(exported.exportFolder, "requirements.txt"), "utf8"), /^numpy==2\.2\.0$/m);
+  });
+
   test("exports a computed card whose card record names no package with the board's Python", async () => {
     const recordFile = path.join(boardsFolder, boardId, CARDS_FOLDER, "computed-b.json");
     await writeFile(recordFile, JSON.stringify({ ...JSON.parse(await readFile(recordFile, "utf8")), packageVersions: {} }));

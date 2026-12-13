@@ -7,7 +7,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { createAppAgentPrograms } from "../agent-programs/app-agent-program.ts";
 import { installCarriedPdfTools } from "../server/pdf-tools.ts";
-import { initializeDesktopPath } from "../server/platform.ts";
+import { initializeDesktopPath, useProxyFromEnvironment } from "../server/platform.ts";
 import { listUvFolders, pinUvDownload } from "../server/python-environment.ts";
 import { ReleaseChecker } from "../server/release-checker.ts";
 import { SESSION_COOKIE_NAME, startServer } from "../server/server.ts";
@@ -93,6 +93,7 @@ async function openWindow(): Promise<void> {
   session.defaultSession.setDevicePermissionHandler(() => false);
   // An app started from Finder or a Linux desktop launcher gets a minimal PATH; augment it from the login shell and platform install folders.
   await initializeDesktopPath();
+  useProxyFromEnvironment();
   const dataFolder = app.getPath("userData");
   // The packaged app for Apple Silicon carries the PDF tools and runs them from its data folder; the Intel build, which
   // is not released, finds them on the PATH.

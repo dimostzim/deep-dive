@@ -2,6 +2,8 @@
 
 import assert from "node:assert/strict";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer as createHttpServer } from "node:http";
+import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -11,10 +13,67 @@ import {
   mergeProgramPath,
   popplerInstallHint,
   readLoginShellPath,
+  useProxyFromEnvironment,
   uvInstallHint,
 } from "../src/server/platform.ts";
 import { buildSandboxedCommand, pinUvDownload, SandboxUnavailableError } from "../src/server/python-environment.ts";
 import { waitUntilGone } from "./stand-in-helpers.ts";
+
+test("the app's own downloads, such as uv's, go through the proxy that the proxy settings of its environment name", async () => {
+  const requests: string[] = [];
+  const proxy = createServer((socket: Socket) => {
+    socket.once("data", (data) => {
+      requests.push(data.toString().split("\r\n")[0]!);
+      socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+    });
+  });
+  await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+  const { port } = proxy.address() as { port: number };
+  const restore = useProxyFromEnvironment({ https_proxy: `http://127.0.0.1:${port}` });
+  try {
+    await fetch("https://deep-dive-proxy-check.invalid/uv.tar.gz").catch(() => undefined);
+  } finally {
+    restore();
+    proxy.close();
+  }
+  assert.deepEqual(requests, ["CONNECT deep-dive-proxy-check.invalid:443 HTTP/1.1"]);
+});
+
+for (const noProxy of [undefined, "example.org"]) {
+  test(`a request of the app to a loopback address never goes through the proxy, with NO_PROXY ${noProxy ?? "unset"}`, async () => {
+    const proxyRequests: string[] = [];
+    const proxy = createServer((socket: Socket) => {
+      socket.once("data", (data) => {
+        proxyRequests.push(data.toString().split("\r\n")[0]!);
+        socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+      });
+    });
+    const local = createHttpServer((_request, response) => response.end("local"));
+    await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+    await new Promise<void>((resolve) => local.listen(0, "::", resolve));
+    const proxyUrl = `http://127.0.0.1:${(proxy.address() as { port: number }).port}`;
+    const port = (local.address() as { port: number }).port;
+    const restore = useProxyFromEnvironment({
+      HTTP_PROXY: proxyUrl,
+      HTTPS_PROXY: proxyUrl,
+      http_proxy: proxyUrl,
+      https_proxy: proxyUrl,
+      ...(noProxy === undefined ? {} : { NO_PROXY: noProxy, no_proxy: noProxy }),
+    });
+    const answers: string[] = [];
+    try {
+      for (const host of ["127.0.0.1", "localhost", "[::1]"]) {
+        answers.push(await fetch(`http://${host}:${port}/`).then((response) => response.text(), (error: Error) => `failed: ${error.message}`));
+      }
+    } finally {
+      restore();
+      proxy.close();
+      local.close();
+    }
+    assert.deepEqual(answers, ["local", "local", "local"]);
+    assert.deepEqual(proxyRequests, []);
+  });
+}
 
 test("pinUvDownload returns official pinned archives and SHA-256 checksums for macOS and Linux architectures", () => {
   const cases: [NodeJS.Platform, NodeJS.Architecture, string, string][] = [

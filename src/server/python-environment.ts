@@ -1535,6 +1535,36 @@ export class BoardPythonManager {
   }
 
   /**
+   * Creates the board's Python environment, `python/env`, when it does not exist yet, with the app's trusted `uv`
+   * inside the OS-backed sandbox and under the per-board environment lock, so that runs started together never
+   * make it at the same time and no run needs `uv venv` itself.
+   */
+  async ensureEnvironment(boardFolder: string, uv: string, signal: AbortSignal): Promise<void> {
+    await this.withKeyedLock(this.boardEnvLocks, boardFolder, signal, () => this.createEnvironmentIfMissing(boardFolder, uv, signal));
+  }
+
+  /** Makes `python/env` when it has no pyvenv.cfg; the caller holds the per-board environment lock. Returns the real board folder. */
+  private async createEnvironmentIfMissing(boardFolder: string, uv: string, signal: AbortSignal): Promise<string> {
+    const realBoardFolder = await realpath(boardFolder);
+    const envDir = path.join(realBoardFolder, PYTHON_ENVIRONMENT);
+    const envStats = await lstat(envDir).catch(() => undefined);
+    if (envStats?.isSymbolicLink()) {
+      throw new Error(`${PYTHON_ENVIRONMENT} is a link, which could lead to another folder.`);
+    }
+    if ((await lstat(path.join(envDir, "pyvenv.cfg")).catch(() => undefined)) !== undefined) return realBoardFolder;
+    const realCacheFolder = await realpath(this.packageCacheFolder);
+    const realPythonsFolder = await realpath(this.pythonsFolder).catch(() => this.pythonsFolder);
+    const pythonFolder = await ensureConfinedFolder(realBoardFolder, [PYTHON_FOLDER]);
+    const tmpDir = await ensureConfinedFolder(realBoardFolder, [PYTHON_FOLDER, "tmp"]);
+    const linkMode = (await supportsFileCloning(realCacheFolder, pythonFolder)) ? "clone" : "copy";
+    const uvEnv = createTrustedUvEnv(realCacheFolder, realPythonsFolder, tmpDir, linkMode);
+    const sandboxOpts: BuildSandboxedCommandOptions = { pythonsFolder: realPythonsFolder, uvPath: uv, tmpDir };
+    const cmd = buildSandboxedCommand("write", realBoardFolder, realCacheFolder, uv, ["venv", envDir, "--python", PYTHON_VERSION], sandboxOpts);
+    await runCommandWithAbort(cmd.command, cmd.args, realBoardFolder, signal, { isBubblewrap: cmd.isBubblewrap, env: uvEnv });
+    return realBoardFolder;
+  }
+
+  /**
    * Prepares the board's Python environment for a run of a spec: ensures uv, Python 3.12, the board's commands and
    * `python/env` (creating it if missing) by invoking the app's trusted `uv` binary directly inside the hardened
    * OS-backed sandbox. Acquires and returns an idempotent lease release function while still holding the per-board
@@ -1547,27 +1577,9 @@ export class BoardPythonManager {
     await this.ensurePython(uv, signal);
     if (signal.aborted) throw abortError(signal);
     await this.writeCommands(boardFolder, uv, signal);
-    return this.withKeyedLock(this.boardEnvLocks, boardFolder, signal, async () => {
-      const realBoardFolder = await realpath(boardFolder);
-      const realCacheFolder = await realpath(this.packageCacheFolder);
-      const realPythonsFolder = await realpath(this.pythonsFolder).catch(() => this.pythonsFolder);
-      const envDir = path.join(realBoardFolder, PYTHON_ENVIRONMENT);
-      const envStats = await lstat(envDir).catch(() => undefined);
-      if (envStats?.isSymbolicLink()) {
-        throw new Error(`${PYTHON_ENVIRONMENT} is a link, which could lead to another folder.`);
-      }
-      const pythonFolder = await ensureConfinedFolder(realBoardFolder, [PYTHON_FOLDER]);
-      const tmpDir = await ensureConfinedFolder(realBoardFolder, [PYTHON_FOLDER, "tmp"]);
-      const linkMode = (await supportsFileCloning(realCacheFolder, pythonFolder)) ? "clone" : "copy";
-      const uvEnv = createTrustedUvEnv(realCacheFolder, realPythonsFolder, tmpDir, linkMode);
-      const sandboxOpts: BuildSandboxedCommandOptions = { pythonsFolder: realPythonsFolder, uvPath: uv, tmpDir };
-      const hasEnv = (await lstat(path.join(envDir, "pyvenv.cfg")).catch(() => undefined)) !== undefined;
-      if (!hasEnv) {
-        const cmd = buildSandboxedCommand("write", realBoardFolder, realCacheFolder, uv, ["venv", envDir, "--python", PYTHON_VERSION], sandboxOpts);
-        await runCommandWithAbort(cmd.command, cmd.args, realBoardFolder, signal, { isBubblewrap: cmd.isBubblewrap, env: uvEnv });
-      }
-      return this.acquireAnalysisEnvLease(realBoardFolder);
-    });
+    return this.withKeyedLock(this.boardEnvLocks, boardFolder, signal, async () =>
+      this.acquireAnalysisEnvLease(await this.createEnvironmentIfMissing(boardFolder, uv, signal)),
+    );
   }
 
   private async acquireAnalysisEnvLease(realBoardFolder: string): Promise<() => Promise<void>> {
@@ -1847,7 +1859,7 @@ function runCommandWithAbort(
         if (options.isBubblewrap && BWRAP_NAMESPACE_ERROR.test(stderr)) {
           return reject(
             new SandboxUnavailableError(
-              `The Linux write sandbox (bubblewrap) could not create a sandbox namespace (${extractOneLineError(stderr, "namespace creation failed")}). On Ubuntu 24.04 with AppArmor user-namespace restrictions, add /etc/apparmor.d/bwrap granting userns to /usr/bin/bwrap and load it with \`sudo apparmor_parser -r /etc/apparmor.d/bwrap\` (see README.md).`,
+              `Deep Dive's sandbox (bubblewrap) could not start, because this system does not let it make a user namespace (${extractOneLineError(stderr, "namespace creation failed")}). On Ubuntu 24.04, follow the section "Ubuntu 24.04" of README.md, which lets bwrap make user namespaces.`,
             ),
           );
         }

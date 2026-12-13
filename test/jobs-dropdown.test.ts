@@ -383,7 +383,8 @@ with sync_playwright() as p:
       },
       { id: "j-ui0001-medium-model", text: "# Strain by medium model\n\n## Estimate\nabout 1-2 h\n" },
       // 0.002 min is 120 ms, so its run asks after 360 ms.
-      { id: "j-ui0001-slow", text: "# Slow permutation test\n\n## Estimate\nabout 0.001-0.002 min\n" },
+      // Asked about at 3 times 1.2 s; after Keep going, as long again, which leaves the page time to see the question go and come back.
+      { id: "j-ui0001-slow", text: "# Slow permutation test\n\n## Estimate\nabout 0.01-0.02 min\n" },
     ];
     fakeAgent.specRunWork["j-ui0001-lag-phase"] = {
       outputs: [{ file: "summary.csv", text: "strain,lag_h\nA,1.5\n", description: "The fitted lag phase." }],

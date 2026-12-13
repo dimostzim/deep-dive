@@ -75,7 +75,9 @@ function createSettings(packageCacheFolder: string, extraWritableFolders: readon
       network: { allowedDomains: ["*"] },
       filesystem: { allowWrite: [packageCacheFolder, ...extraWritableFolders], denyWrite: closed },
     },
-    permissions: { deny: closed.map((folder) => `Edit(/${folder}/**)`) },
+    // --permission-mode acceptEdits accepts the file tools' edits only inside the working folder: an extra writable
+    // folder, such as the staging folder of the board's memory, would be refused to them while the shell may write there.
+    permissions: { allow: extraWritableFolders.map((folder) => `Edit(/${folder}/**)`), deny: closed.map((folder) => `Edit(/${folder}/**)`) },
     // The built-in plugin that loads AGENTS.md loads no project instruction file. With --safe-mode no
     // AGENTS.md, CLAUDE.md or .claude/ file of the board folder was loaded even without this (tested with
     // Claude Code 2.1.331); this keeps it so should the built-in plugin's default change.

@@ -247,6 +247,9 @@ export class CodexConnection implements AgentProgram {
         "--strict-config",
         "--enable", "multi_agent_v2",
         "--config", "project_doc_max_bytes=0",
+        // The list of the user's own skills, in ~/.codex/skills, is not given to the model: a run reads them as
+        // instructions otherwise. Codex still gives it the user's ~/.codex/AGENTS.md, which no setting leaves out.
+        "--config", "skills.include_instructions=false",
         "--cd", boardFolder,
         "--model", request.model,
         ...(request.effort === undefined ? [] : ["--config", `model_reasoning_effort="${request.effort}"`]),

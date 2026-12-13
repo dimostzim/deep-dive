@@ -2,6 +2,7 @@
 
 import { spawn } from "node:child_process";
 import { accessSync, constants, existsSync, readdirSync, statSync } from "node:fs";
+import { setGlobalProxyFromEnv } from "node:http";
 import { homedir } from "node:os";
 import path from "node:path";
 import { killGroup, signalProcess } from "../agent-programs/agent-process.ts";
@@ -94,6 +95,19 @@ export function mergeProgramPath(
 export async function initializeDesktopPath(): Promise<void> {
   const loginFolders = await readLoginShellPath();
   process.env.PATH = mergeProgramPath(process.env, loginFolders).PATH;
+}
+
+/** Addresses of this machine, which a request of the app reaches directly whatever NO_PROXY holds. */
+const LOOPBACK_HOSTS = ["localhost", "127.0.0.1", "::1", "[::1]"];
+
+/**
+ * Makes the app's own downloads (uv, the check for a newer release) go through the proxy that HTTPS_PROXY,
+ * HTTP_PROXY and NO_PROXY name, as the agent programs and uv already do; Node's fetch ignores them otherwise.
+ * Requests to this machine never go through the proxy. Returns a function that undoes this.
+ */
+export function useProxyFromEnvironment(env: NodeJS.ProcessEnv = process.env): () => void {
+  const noProxy = [env.NO_PROXY ?? env.no_proxy ?? "", ...LOOPBACK_HOSTS].filter((entry) => entry !== "").join(",");
+  return setGlobalProxyFromEnv({ ...env, NO_PROXY: noProxy, no_proxy: noProxy });
 }
 
 /**

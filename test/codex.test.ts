@@ -151,6 +151,7 @@ test("a run starts codex exec with --ignore-user-config --ignore-rules and stric
   assert.deepEqual(valuesOf("--sandbox"), ["workspace-write"]);
   assert.deepEqual(valuesOf("--config"), [
     "project_doc_max_bytes=0",
+    "skills.include_instructions=false",
     'model_reasoning_effort="medium"',
     `sandbox_workspace_write.writable_roots=["${packageCacheFolder.replaceAll('"', '\\"')}"]`,
     'approval_policy="never"',
@@ -162,6 +163,12 @@ test("a run starts codex exec with --ignore-user-config --ignore-rules and stric
   const runLog = await readFile(path.join(boardFolder, "run.jsonl"), "utf8");
   assert.match(runLog, /"type":"turn.completed"/);
   assert.match(runLog, /a line that is not JSON/);
+});
+
+test("a run leaves the list of the user's own Codex skills out of what the model is given", async () => {
+  await startRun("finish").done;
+  const { args } = await readCall();
+  assert.ok(args.some((arg, index) => args[index - 1] === "--config" && arg === "skills.include_instructions=false"));
 });
 
 test("Codex parses collab_tool_call subagent item events accurately by tool", async () => {

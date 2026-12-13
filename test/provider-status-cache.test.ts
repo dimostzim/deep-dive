@@ -612,19 +612,23 @@ test("mid-run choice change finishes active run without pre-warming obsolete spa
     const boardFolder = path.join(boardsFolder, board.id);
     const initialSpares = (await readFile(path.join(boardFolder, "stand-in-spares.jsonl"), "utf8")).trim().split("\n").filter(Boolean).length;
 
-    // 1. Mid-run choice change: run `delayed-finish` on Claude, switch to Codex while it runs -> active Claude run finishes cleanly with NO obsolete Claude spare pre-warmed!
-    await writeFile(path.join(boardFolder, "stand-in-scenario.txt"), "delayed-finish");
+    // 1. Mid-run choice change: run on Claude, switch to Codex while it runs -> active Claude run finishes cleanly with NO obsolete Claude spare pre-warmed!
+    // The run finishes only after the switch has returned: a run that finished first would rightly pre-warm a spare of the old choice.
+    await writeFile(path.join(boardFolder, "stand-in-scenario.txt"), "finish-when-released");
     await api<BoardReport>(`/api/boards/${encodeURIComponent(board.id)}/run`, { method: "POST" });
     // Wait until Claude actually starts its turn before switching choice mid-run.
-    for (let i = 0; i < 100; i++) {
+    let isWorking = false;
+    for (let i = 0; i < 400 && !isWorking; i++) {
       const b = await api<BoardReport>(`/api/boards/${encodeURIComponent(board.id)}`);
-      if (b.run?.progress === "Working on board.") break;
-      await new Promise((resolve) => setTimeout(resolve, 15));
+      isWorking = b.run?.progress === "Working on board.";
+      if (!isWorking) await new Promise((resolve) => setTimeout(resolve, 15));
     }
+    assert.equal(isWorking, true, "the Claude run must be working before the choice changes");
     await api<BoardReport>(`/api/boards/${encodeURIComponent(board.id)}/agent-program-choice`, {
       method: "PUT",
       body: JSON.stringify({ agentProgram: "Codex", model: "gpt-stand-in", effort: "medium" }),
     });
+    await writeFile(path.join(boardFolder, "stand-in-release.txt"), "");
     const afterMidRunSwitch = await waitForIdle(board.id);
     assert.equal(afterMidRunSwitch.endOfRunMessage, null);
     await new Promise((resolve) => setTimeout(resolve, 150));

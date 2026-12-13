@@ -133,5 +133,11 @@ if [ "$1" = venv ]; then
   for argument in "$@"; do case "$argument" in */env) environment=$argument ;; esac; done
   rm -rf "$environment" && mkdir -p "$environment/bin" || exit 1
   printf 'version_info = 3.12.13\n' > "$environment/pyvenv.cfg"
-  cp "$(dirname "$0")/stand-in-python" "$environment/bin/python"
+  python_source="$(dirname "$0")/stand-in-python"
+  if [ -f "$python_source" ]; then
+    cp "$python_source" "$environment/bin/python"
+  else
+    # A copy of the stand-in uv that the app downloaded has no stand-in Python beside it.
+    printf '#!/bin/sh\nprintf "%%s\\n" "$@"\n' > "$environment/bin/python" && chmod +x "$environment/bin/python"
+  fi
 fi

@@ -65,9 +65,10 @@ export function useAgentProgramSetup({ subscribeEvents }: UseAgentProgramSetupOp
     setListingError(undefined);
   }, []);
 
-  const readReports = useCallback(() => {
+  /** Asks for the reports again; settles once this listing is shown, has failed, or a newer one took its place. */
+  const listReports = useCallback((): Promise<void> => {
     const listing = ++newestListingRef.current;
-    listAgentProgramsSnapshot().then(
+    return listAgentProgramsSnapshot().then(
       ({ revision, agentPrograms }) => {
         if (listing !== newestListingRef.current) return;
         applySnapshot(agentPrograms, revision);
@@ -77,6 +78,28 @@ export function useAgentProgramSetup({ subscribeEvents }: UseAgentProgramSetupOp
       },
     );
   }, [applySnapshot]);
+
+  const readReports = useCallback(() => {
+    void listReports();
+  }, [listReports]);
+
+  /**
+   * After a setup succeeded, its last report, such as "Checking Antigravity…", stays shown until the reports are read
+   * again, so that the pane never shows the state from before the setup, such as "Not installed", in between.
+   */
+  const finishSucceededSetup = useCallback(
+    (agentProgram: string, operationId: string) => {
+      void listReports().then(() =>
+        setSetups((current) => {
+          if (current[agentProgram]?.operationId !== operationId) return current;
+          const next = { ...current };
+          delete next[agentProgram];
+          return next;
+        }),
+      );
+    },
+    [listReports],
+  );
 
   // Initial snapshot load on mount when not immediately subscribing to SSE (SSE effect fetches right after opening the stream).
   const initialSubscribeEventsRef = useRef(subscribeEvents);
@@ -210,14 +233,7 @@ export function useAgentProgramSetup({ subscribeEvents }: UseAgentProgramSetupOp
       setSetups((current) => ({ ...current, [agentProgram]: initial }));
       if (!isActiveSetupPhase(initial.phase)) {
         activeOpsRef.current.delete(agentProgram);
-        if (initial.phase === "succeeded") {
-          setSetups((current) => {
-            const next = { ...current };
-            delete next[agentProgram];
-            return next;
-          });
-          readReports();
-        }
+        if (initial.phase === "succeeded") finishSucceededSetup(agentProgram, initial.operationId);
         return;
       }
 
@@ -226,19 +242,13 @@ export function useAgentProgramSetup({ subscribeEvents }: UseAgentProgramSetupOp
       stream.onmessage = (event) => {
         const update = JSON.parse(event.data) as AgentProgramSetupReport;
         if (!isCurrentAttempt(agentProgram, session, attempt, update.operationId)) return;
-        setSetups((current) => {
-          if (update.phase === "succeeded") {
-            const next = { ...current };
-            delete next[agentProgram];
-            return next;
-          }
-          return { ...current, [agentProgram]: update };
-        });
+        // A success keeps the last active report shown until the reports are read again.
+        if (update.phase !== "succeeded") setSetups((current) => ({ ...current, [agentProgram]: update }));
         if (!isActiveSetupPhase(update.phase)) {
           closeStream(agentProgram);
           activeOpsRef.current.delete(agentProgram);
           clearCodeState(agentProgram);
-          if (update.phase === "succeeded") readReports();
+          if (update.phase === "succeeded") finishSucceededSetup(agentProgram, update.operationId);
         }
       };
       stream.onerror = () => {
@@ -252,12 +262,7 @@ export function useAgentProgramSetup({ subscribeEvents }: UseAgentProgramSetupOp
             if (latest.phase === "succeeded") {
               activeOpsRef.current.delete(agentProgram);
               clearCodeState(agentProgram);
-              setSetups((current) => {
-                const next = { ...current };
-                delete next[agentProgram];
-                return next;
-              });
-              readReports();
+              finishSucceededSetup(agentProgram, latest.operationId);
               return;
             }
             if (latest.phase === "failed") {
@@ -307,7 +312,7 @@ export function useAgentProgramSetup({ subscribeEvents }: UseAgentProgramSetupOp
         })();
       };
     },
-    [clearCodeState, closeStream, isCurrentAttempt, readReports],
+    [clearCodeState, closeStream, finishSucceededSetup, isCurrentAttempt],
   );
 
   const cancelSetup = useCallback(

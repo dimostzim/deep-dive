@@ -2969,6 +2969,14 @@ export class RunController {
     const runLogRelativePath = path.relative(boardFolder, runLogFile);
     entry.runLogFile = runLogFile;
     if (entry.isStopRequested) return undefined;
+    try {
+      // The app makes the board's Python environment before the agent program starts, so runs started together never make it at once.
+      await this.python.ensureEnvironment(boardFolder, uv, entry.stopping.signal);
+    } catch (error) {
+      if (entry.isStopRequested) return undefined;
+      throw error;
+    }
+    if (entry.isStopRequested) return undefined;
     await Promise.allSettled(
       this.agentPrograms
         .filter((candidate) => candidate !== agentProgram)
@@ -3097,7 +3105,7 @@ export class RunController {
   }
 
   /**
-   * Writes the board's commands and brings the board's Python environment to the packages of its
+   * Writes the board's commands, makes the board's Python environment when it does not exist yet, and brings it to the packages of its
    * computed cards (skipped while any targeted run, such as a spec run, is active on the board so
    * `python/env` is never destroyed under a working process). A failure of the trim does not stop the
    * run: it becomes a sentence of the run's end-of-run message, and the agent program installs what it
@@ -3109,6 +3117,14 @@ export class RunController {
     } catch (error) {
       if (boardRun.isStopRequested) return;
       throw error;
+    }
+    try {
+      await this.python.ensureEnvironment(boardFolder, uv, boardRun.stopping.signal);
+    } catch (error) {
+      if (boardRun.isStopRequested) return;
+      console.error(`Making the Python environment of "${boardFolder}" failed:`, error);
+      boardRun.environmentSentence = makeSentence("The board's Python environment could not be made", (error as Error).message);
+      return;
     }
     try {
       await this.python.trimForRun(

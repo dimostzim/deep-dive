@@ -507,6 +507,11 @@ describe("card-checker hardening for user cards and computed/agent cards", () =>
     assert.deepEqual(readCardRecordFields(record).packageVersions, { python: PYTHON_VERSION });
     assert.deepEqual(readCardRecordFields({ ...record, packageVersions: { numpy: "2.1.3" } }).packageVersions, { python: PYTHON_VERSION, numpy: "2.1.3" });
     assert.deepEqual(readCardRecordFields({ ...record, packageVersions: { Python: "3.12.7" } }).packageVersions, { Python: "3.12.7" });
+    // A record may give Python's version as `python --version` prints it; the app reads the number out of it.
+    assert.deepEqual(readCardRecordFields({ ...record, packageVersions: { python: "Python 3.12.13", numpy: "2.1.3" } }).packageVersions, { python: "3.12.13", numpy: "2.1.3" });
+    assert.deepEqual(readCardRecordFields({ ...record, packageVersions: { Python: " python 3.12 " } }).packageVersions, { Python: "3.12" });
+    assert.deepEqual(readCardRecordFields({ ...record, packageVersions: { python: "Python 3.12 and more" } }).packageVersions, { python: "Python 3.12 and more" });
+    assert.deepEqual(readCardRecordFields({ ...record, packageVersions: { numpy: "Python 2.1.3" } }).packageVersions, { python: PYTHON_VERSION, numpy: "Python 2.1.3" });
   });
 
   test("accepts a text-only direction card resting on at least two independent cards on the board, with its conclusion, limitation and next test, and rejects unsafe HTML, no text, a missing part and too few cards", async () => {
