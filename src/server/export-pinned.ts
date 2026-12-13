@@ -32,6 +32,9 @@ import {
   readAcceptedMemorySnapshot,
   readCheckedCards,
   readConfinedFileResult,
+  readLastFinishedRun,
+  readSourceVersionsAtRunStart,
+  readTargetedOutcomes,
   SOURCES_FOLDER,
   verifyConfinedPath,
 } from "./board-store.ts";
@@ -343,8 +346,10 @@ interface ReportFinding {
   text: string;
   /** The pinned cards it names, in its order; a direction card among them is shown under Conclusion and next steps. */
   cards: PreparedPinnedCard[];
-  /** How many of the cards it names are not pinned. */
-  unpinnedCardCount: number;
+  /** The cards it names that are not in the export. */
+  unpinnedCardIds: string[];
+  /** What changed in those cards since the finding was written, one sentence each. */
+  changesSinceFinding: string[];
 }
 
 /** What goes into each section of the report that comes from the board's memory and its pinned cards. */
@@ -357,6 +362,8 @@ interface FindingsReport {
   otherCards: PreparedPinnedCard[];
   /** Every pinned direction card, in board order. */
   directionCards: PreparedPinnedCard[];
+  /** True when the board has a current direction card and the export does not hold it. */
+  isCurrentDirectionLeftOut: boolean;
   openQuestions: string[];
   /** Findings of the note that are not in the report. */
   notIncluded: MemoryLine[];
@@ -477,7 +484,12 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
     const computedCards = preparedCards.filter((card) => card.scriptPath !== undefined || card.specScripts !== undefined);
     // The scripts run_all.py runs, by their paths in the export: each card's own, in board order, a spec run script once.
     const runAllScripts = [...new Set(computedCards.flatMap((card) => card.specScripts ?? [card.scriptPath!]))];
-    const findingsReport = planFindingsReport(findings, interestProfile, preparedCards);
+    const isCurrentDirectionLeftOut =
+      boardReport.cards.some((card) => card.direction?.isCurrent === true) && !preparedCards.some((card) => isDirectionCard(card) && !isEarlierDirection(card));
+    const findingsReport = planFindingsReport(findings, interestProfile, preparedCards, isCurrentDirectionLeftOut);
+    const includedFindings = [...findingsReport.results, ...findingsReport.negativeResults];
+    const changesSinceFindings = await readChangesSinceFindings(boardFolder, appDataFolder, [...new Set(includedFindings.flatMap((finding) => finding.unpinnedCardIds))]);
+    for (const finding of includedFindings) finding.changesSinceFinding = finding.unpinnedCardIds.flatMap((cardId) => changesSinceFindings.get(cardId) ?? []);
     const suggestionLinks = new Map(
       boardReport.cards.flatMap((card) => (card.suggestion?.addedSources ?? []).map((name) => [name.normalize("NFC"), card.suggestion!.link] as const)),
     );
@@ -506,6 +518,9 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
           ...(card.fields.caption === undefined ? {} : { caption: card.fields.caption }),
           ...(card.fields.reasoning === undefined ? {} : { reasoning: card.fields.reasoning }),
           ...(findingsReport.figureNumbers.has(card) ? { figureNumber: findingsReport.figureNumbers.get(card)! } : {}),
+          ...(isDirectionCard(card) && card.view.direction !== undefined
+            ? { direction: { isCurrent: card.view.direction.isCurrent, made: card.view.direction.date } }
+            : {}),
         }));
         const parts = listReportParts(findingsReport, exportedSources);
         const instruction = createExportReportInstruction({
@@ -515,6 +530,7 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
           interestProfile,
           pinnedCards: briefs,
           parts,
+          isCurrentDirectionLeftOut,
         });
         try {
           const result = await synthesizeNarrative(
@@ -2144,6 +2160,42 @@ function isDirectionCard(card: PreparedPinnedCard): boolean {
   return card.fields.kind === "direction";
 }
 
+/** Whether a card is an earlier direction card: one that a newer direction card replaced, as the window labels it. */
+function isEarlierDirection(card: PreparedPinnedCard): boolean {
+  return isDirectionCard(card) && card.view.direction?.isCurrent === false;
+}
+
+/**
+ * What changed, since the findings note was written, in each of the given cards, which included findings name and the
+ * export does not hold, one sentence each by card id: a source the card was made from that was replaced or removed, and
+ * a Remake of the card that finished after the last board run whose findings note the board kept.
+ *
+ * This reads what the board store keeps today: the source versions of each card and the outcomes of Remake. When the
+ * board store marks the cards and findings that rest on a remade result, those marks are read here.
+ */
+async function readChangesSinceFindings(boardFolder: string, appDataFolder: string, cardIds: readonly string[]): Promise<Map<string, string[]>> {
+  if (cardIds.length === 0) return new Map();
+  const checkedCards = await readCheckedCards(boardFolder, appDataFolder, cardIds);
+  const { sourceDigests } = await readSourceVersionsAtRunStart(boardFolder, appDataFolder, 0);
+  const remakes = (await readTargetedOutcomes(boardFolder, appDataFolder)).remakes;
+  const lastFinishedRun = await readLastFinishedRun(boardFolder, appDataFolder);
+  const findingsLines = lastFinishedRun === undefined ? 0 : (lastFinishedRun.findingsLines ?? lastFinishedRun.interactionLogLines);
+  return new Map(
+    cardIds.map((cardId) => {
+      const checked = checkedCards.get(cardId);
+      const title = `"${checked?.title ?? cardId}"`;
+      const sourceChanges = Object.entries(checked?.madeFrom?.sources ?? {}).flatMap(([name, digest]) => {
+        const current = sourceDigests.get(name);
+        if (current === digest || (current === undefined && digest === null)) return [];
+        return [`Since this finding was written, the source "${name}" of ${title} was ${current === undefined ? "removed" : "replaced"}.`];
+      });
+      const remake = remakes[cardId];
+      const isRemade = remake !== undefined && remake.outputCardIds.length > 0 && remake.lineNumber > findingsLines;
+      return [cardId, [...sourceChanges, ...(isRemade ? [`Since this finding was written, ${title} was remade.`] : [])]];
+    }),
+  );
+}
+
 /**
  * The sections of the report from the summary to the conclusion, as in a short paper: the agent's text of each part
  * under its heading, the findings with their pinned cards as figures, and the direction cards and the open questions,
@@ -2180,9 +2232,11 @@ function pushFindingsReport(
     const notes = [
       ...(shownCardNames.length === 0 ? [] : [`See ${shownCardNames.join(", ")} above.`]),
       ...(directionCardNames.length === 0 ? [] : [`See ${directionCardNames.join(", ")} under Conclusion and next steps.`]),
-      ...(finding.unpinnedCardCount === 0
+      ...(finding.unpinnedCardIds.length === 0
         ? []
-        : [`Also rests on ${finding.unpinnedCardCount} ${finding.unpinnedCardCount === 1 ? "card" : "cards"} not in this export.`]),
+        : [`Also rests on ${finding.unpinnedCardIds.length} ${finding.unpinnedCardIds.length === 1 ? "card" : "cards"} not in this export.`]),
+      ...finding.changesSinceFinding.map(escapeMarkdownInline),
+      ...(finding.changesSinceFinding.length === 0 ? [] : ["The finding has not been checked again since."]),
     ];
     if (notes.length > 0) lines.push(`*${notes.join(" ")}*`, "");
     pushPart(finding.partHeading);
@@ -2210,15 +2264,18 @@ function pushFindingsReport(
     lines.push("## Negative results", "");
     report.negativeResults.forEach(pushFinding);
   }
-  const limitations = report.directionCards.flatMap((card) => card.fields.limitation ?? []);
+  const limitations = report.directionCards.filter((card) => !isEarlierDirection(card)).flatMap((card) => card.fields.limitation ?? []);
   if (narrativeParts.has(EXPORT_DISCUSSION_PART) || limitations.length > 0) {
     lines.push(`## ${EXPORT_DISCUSSION_PART}`, "");
     pushPart(EXPORT_DISCUSSION_PART);
     if (limitations.length > 0) lines.push("**Limitations**", "", ...limitations.flatMap((limitation) => [escapeMarkdownBlock(limitation), ""]));
   }
-  if (report.directionCards.length > 0 || report.openQuestions.length > 0) {
+  if (report.directionCards.length > 0 || report.openQuestions.length > 0 || report.isCurrentDirectionLeftOut) {
     lines.push("## Conclusion and next steps", "");
-    report.directionCards.forEach((card) => pushCard(card, "###"));
+    if (report.isCurrentDirectionLeftOut) lines.push("The board's current direction is not in this report.", "");
+    // The current direction first, then the earlier ones, each marked as earlier with its date and its own limitation.
+    report.directionCards.filter((card) => !isEarlierDirection(card)).forEach((card) => pushCard(card, "###"));
+    report.directionCards.filter(isEarlierDirection).forEach((card) => pushCard(card, "###"));
     if (report.openQuestions.length > 0) {
       lines.push("**Open questions**", "", ...report.openQuestions.map((question) => `- ${escapeMarkdownInline(question)}`), "");
     }
@@ -2273,9 +2330,13 @@ function pushCardBody(lines: string[], card: PreparedPinnedCard): void {
   for (const omitted of card.omittedFigures) {
     lines.push(`> *Figure omitted during export for safety: ${escapeMarkdownInline(omitted.reason)}*`, "");
   }
-  const { conclusion, nextTest } = card.fields;
+  const { conclusion, limitation, nextTest } = card.fields;
+  const isEarlier = isEarlierDirection(card);
+  if (isEarlier) lines.push(`*Earlier direction, made ${escapeMarkdownInline(card.view.direction!.date)}.*`, "");
   if (isDirectionCard(card) && conclusion !== undefined && nextTest !== undefined) {
-    lines.push(escapeMarkdownBlock(conclusion), "", `**Next step:** ${escapeMarkdownInline(nextTest)}`, "");
+    lines.push(escapeMarkdownBlock(conclusion), "");
+    if (isEarlier && limitation !== undefined) lines.push(`**Limitation:** ${escapeMarkdownInline(limitation)}`, "");
+    lines.push(`**Next step:** ${escapeMarkdownInline(nextTest)}`, "");
     return;
   }
   if (card.summary !== "") {
@@ -2323,7 +2384,12 @@ function describeCardMethods(card: PreparedPinnedCard): string[] {
  * cards that no finding names, other than direction cards, go under Results in board order. The question is the Goal
  * of the interest profile, or, when it has none, its lines outside the sections, as the interest line a board starts with.
  */
-function planFindingsReport(findingsText: string, interestProfileText: string, cards: readonly PreparedPinnedCard[]): FindingsReport {
+function planFindingsReport(
+  findingsText: string,
+  interestProfileText: string,
+  cards: readonly PreparedPinnedCard[],
+  isCurrentDirectionLeftOut: boolean,
+): FindingsReport {
   const findings = parseMemoryFile("findings", findingsText).lines;
   const cardsById = new Map(cards.map((card) => [card.view.id, card]));
   const isIncluded = (line: MemoryLine) =>
@@ -2340,7 +2406,8 @@ function planFindingsReport(findingsText: string, interestProfileText: string, c
           partHeading: `${partName} ${index + 1}`,
           text: line.textWithoutCards,
           cards: cardIds.flatMap((cardId) => cardsById.get(cardId) ?? []),
-          unpinnedCardCount: cardIds.filter((cardId) => !cardsById.has(cardId)).length,
+          unpinnedCardIds: cardIds.filter((cardId) => !cardsById.has(cardId)),
+          changesSinceFinding: [],
         };
       });
   const results = planFindings("Established", "Result");
@@ -2367,6 +2434,7 @@ function planFindingsReport(findingsText: string, interestProfileText: string, c
     negativeResults,
     otherCards,
     directionCards,
+    isCurrentDirectionLeftOut,
     openQuestions: profile.filter((line) => line.section === "Open questions").map((line) => line.textWithoutCards),
     notIncluded: findings.filter((line) => !isIncluded(line)),
     cardsInOrder,
@@ -2382,6 +2450,8 @@ function listReportParts(report: FindingsReport, sourceNames: readonly string[])
     heading: finding.partHeading,
     finding: finding.text,
     cards: finding.cards.map((card) => card.view.id),
+    ...(finding.unpinnedCardIds.length === 0 ? {} : { cardsNotInExport: finding.unpinnedCardIds.length }),
+    ...(finding.changesSinceFinding.length === 0 ? {} : { changesSinceFinding: finding.changesSinceFinding }),
   });
   return [
     { heading: EXPORT_SUMMARY_PART },

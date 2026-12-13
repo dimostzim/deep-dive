@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { FakeAgentProgram, FAKE_AGENT_PROGRAM_NAME, FAKE_MODEL, type FakeCard } from "../src/agent-programs/fake-agent-program.ts";
 import {
+  BoardStore,
   CARD_ORDER_FILE,
   CARDS_BEFORE_EVIDENCE_RULES_FILE,
   CARDS_FOLDER,
@@ -462,10 +463,12 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     // A figure shows its picture, its text and, for an extracted card, its source; how it was made goes to the methods.
     assert.ok(report.includes("#### Figure 4. Figure 1a: optical density crop\n\n![Figure 1a: optical density crop](figures/extracted-fig.png)\n\nCropped from the main paper.\n\n- **Source:** Figure 1a on page 1 of `sources/paper.pdf`\n- **Source caption:** Figure 1. Growth kinetics."));
     assert.ok(!report.includes("Card ID:") && !report.includes("Follow-up question") && !report.includes("**Packages:**"));
-    // A section with nothing to say is left out: no summary or discussion without the writer, no negative result, no direction card or open question.
-    for (const heading of ["## Summary", "## Negative results", "## Discussion", "## Conclusion and next steps"]) {
+    // A section with nothing to say is left out: no summary or discussion without the writer, no negative result.
+    for (const heading of ["## Summary", "## Negative results", "## Discussion"]) {
       assert.ok(!report.includes(heading), `${heading} must be left out`);
     }
+    // The board's current direction card is not pinned, and the report says so.
+    assert.ok(report.includes("## Conclusion and next steps\n\nThe board's current direction is not in this report.\n\n## Methods and reproducibility"), report);
 
     // manifest.json is complete and valid.
     const manifest = JSON.parse(await readFile(exported.manifestPath, "utf8")) as {
@@ -628,7 +631,7 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     assert.match(runResult.stdout, /No computed card scripts to run\./);
   });
 
-  test("puts the limitation of each pinned direction card under Discussion and its conclusion and next test under Conclusion and next steps, word for word, and an earlier direction card as its titled paragraph", async () => {
+  test("puts each pinned direction card under Conclusion and next steps word for word, the current one first, and a direction card made before its card record held its parts as its titled paragraph", async () => {
     const boardFolder = path.join(boardsFolder, boardId);
     // A direction card made before its card record held its parts stays shown on a board that had it then.
     await writeFile(
@@ -654,11 +657,11 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     assert.deepEqual(exported.warnings, []);
     assert.equal(exported.figuresCount, 0);
     const report = await readFile(exported.reportPath, "utf8");
-    // A direction card is text: a titled paragraph without a figure number, and no figure in the methods.
+    // A direction card is text: a titled paragraph without a figure number, and no figure in the methods. The direction
+    // card written last is the board's current direction, so "growth-direction" is an earlier one, with its own limitation.
     assertInOrder(report, [
-      "## Discussion\n\n**Limitations**\n\nBoth datasets come from strains A and B.\n\n## Conclusion and next steps",
-      "### Growth rates hold across datasets\n\nBoth datasets give the slope of Figure 1a.\n\n**Next step:** Test strain C.\n\n",
-      "### Strain B slows late\n\nStrain B slows after 10 h in both datasets.\n\n## Methods and reproducibility",
+      "## Conclusion and next steps\n\n### Strain B slows late\n\nStrain B slows after 10 h in both datasets.\n\n",
+      "### Growth rates hold across datasets\n\n*Earlier direction, made 2026-12-10.*\n\nBoth datasets give the slope of Figure 1a.\n\n**Limitation:** Both datasets come from strains A and B.\n\n**Next step:** Test strain C.\n\n## Methods and reproducibility",
       "| — | `growth-direction` | direction |",
       "| — | `earlier-direction` | direction |",
       "- `growth-direction`: **Rests on:** `extracted-fig`, `computed-a`, `insight-link`",
@@ -680,6 +683,134 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     const reportWithoutLimitation = await readFile(withoutLimitation.reportPath, "utf8");
     assert.ok(reportWithoutLimitation.includes("## Conclusion and next steps\n\n### Strain B slows late"));
     assert.ok(!reportWithoutLimitation.includes("## Discussion") && !reportWithoutLimitation.includes("**Limitations**"));
+  });
+
+  test("marks a pinned earlier direction card as earlier, with its date and its own limitation, and says when the board's current direction is not in the report", async () => {
+    const boardFolder = path.join(boardsFolder, boardId);
+    // A newer direction card becomes the board's current direction, so "growth-direction" is now an earlier one.
+    await writeFile(
+      path.join(boardFolder, CARDS_FOLDER, "later-direction.html"),
+      `<!doctype html><html><head><meta charset="utf-8"><meta name="card-width" content="2"><style>${CARD_STYLE}</style></head><body><h1>Strain C breaks the pattern</h1></body></html>\n`,
+    );
+    await writeFile(
+      path.join(boardFolder, CARDS_FOLDER, "later-direction.json"),
+      JSON.stringify({
+        kind: "direction",
+        agentProgram: FAKE_AGENT_PROGRAM_NAME,
+        model: FAKE_MODEL.name,
+        date: "2026-12-11",
+        restsOn: ["extracted-fig", "computed-a", "insight-link"],
+        conclusion: "The slope does not hold for strain C.",
+        limitation: "Strain C has one replicate.",
+        nextTest: "Repeat strain C.",
+        followUpQuestion: "Why does strain C differ?",
+      }),
+    );
+    const board = await waitForRunEnd(server, boardId);
+    assert.deepEqual(
+      board.cards.filter((card) => card.direction !== undefined).map((card) => [card.id, card.direction!.isCurrent]),
+      [["growth-direction", false], ["later-direction", true]].filter(([cardId]) => board.cards.some((card) => card.id === cardId)),
+    );
+    await pinCard(server, boardId, "growth-direction");
+
+    let instruction = "";
+    const exported = await exportPinnedCards({
+      boardId,
+      boardFolder,
+      boardsFolder,
+      boardReport: await waitForRunEnd(server, boardId),
+      appDataFolder: dataFolder,
+      request: { destinationFolder: exportDest, title: "Earlier Direction", initGit: false, synthesizeReport: true },
+      synthesizeNarrative: async (text) => {
+        instruction = text;
+        return { ok: true, markdown: "## Summary\n\nThe slope holds for strains A and B.\n" };
+      },
+    });
+    const report = await readFile(exported.reportPath, "utf8");
+    assert.ok(
+      report.includes(
+        "## Conclusion and next steps\n\nThe board's current direction is not in this report.\n\n### Growth rates hold across datasets\n\n*Earlier direction, made 2026-12-10.*\n\nBoth datasets give the slope of Figure 1a.\n\n**Limitation:** Both datasets come from strains A and B.\n\n**Next step:** Test strain C.\n\n",
+      ),
+      report,
+    );
+    assert.ok(!report.includes("## Discussion") && !report.includes("**Limitations**"), "an earlier direction's limitation stays with it");
+    assert.ok(!report.includes("The slope does not hold for strain C."), "the unpinned current direction is not printed");
+    const briefs = (JSON.parse(/```json\n([\s\S]*?)\n```/.exec(instruction)![1]!) as { pinnedCards: { id: string; direction?: unknown }[] }).pinnedCards;
+    assert.deepEqual(briefs.find((brief) => brief.id === "growth-direction")?.direction, { isCurrent: false, made: "2026-12-10" });
+    assert.match(instruction, /never write an earlier direction as the conclusion of the report\. The board's current direction is not in this export, so write no conclusion as the board's direction\./);
+
+    // With the current direction pinned too, it comes first with its limitation under Discussion, and the earlier one after it.
+    await pinCard(server, boardId, "later-direction");
+    const withCurrent = await exportPinnedCards({
+      boardId,
+      boardFolder,
+      boardsFolder,
+      boardReport: await waitForRunEnd(server, boardId),
+      appDataFolder: dataFolder,
+      request: { destinationFolder: exportDest, title: "Both Directions", initGit: false },
+    });
+    const reportWithCurrent = await readFile(withCurrent.reportPath, "utf8");
+    assertInOrder(reportWithCurrent, [
+      "## Discussion\n\n**Limitations**\n\nStrain C has one replicate.\n\n## Conclusion and next steps\n\n### Strain C breaks the pattern\n\nThe slope does not hold for strain C.\n\n**Next step:** Repeat strain C.\n\n### Growth rates hold across datasets\n\n*Earlier direction, made 2026-12-10.*",
+    ]);
+    assert.ok(!reportWithCurrent.includes("current direction is not in this report"));
+  });
+
+  test("says under a finding which of the cards it names outside the export had a source replaced or were remade since the finding was written", async () => {
+    const boardFolder = path.join(boardsFolder, boardId);
+    await setAcceptedMemory(boardFolder, "findings", "## Established\n- Strains A and B agree across datasets. (cards: computed-a, computed-b, insight-link)\n");
+    await pinCard(server, boardId, "computed-a");
+    // The source of the unpinned "computed-b" is replaced, and the unpinned "insight-link" is remade, after the findings note was written.
+    await writeFile(path.join(boardFolder, SOURCES_FOLDER, "extra.csv"), "strain,od600\nA,0.41\nB,0.93\n");
+    const store = new BoardStore(boardsFolder, { agentProgram: FAKE_AGENT_PROGRAM_NAME, model: FAKE_MODEL.name, effort: "none" }, dataFolder);
+    await store.recordTargetedRemakeOutcome(boardFolder, "insight-link", { lineNumber: 1000, outputCardIds: ["insight-link"] });
+
+    let instruction = "";
+    const exported = await exportPinnedCards({
+      boardId,
+      boardFolder,
+      boardsFolder,
+      boardReport: await waitForRunEnd(server, boardId),
+      appDataFolder: dataFolder,
+      request: { destinationFolder: exportDest, title: "Changed Cards", initGit: false, synthesizeReport: true },
+      synthesizeNarrative: async (text) => {
+        instruction = text;
+        return { ok: true, markdown: "" };
+      },
+    });
+    const report = await readFile(exported.reportPath, "utf8");
+    assert.ok(
+      report.includes(
+          '### Strains A and B agree across datasets.\n\n*Also rests on 2 cards not in this export. Since this finding was written, the source "extra.csv" of "Computed validation B" was replaced. Since this finding was written, "Growth rates align across datasets" was remade. The finding has not been checked again since.*',
+      ),
+      report,
+    );
+    const parts = (JSON.parse(/```json\n([\s\S]*?)\n```/.exec(instruction)![1]!) as { parts: { heading: string }[] }).parts;
+    assert.deepEqual(parts.find((part) => part.heading === "Result 1"), {
+      heading: "Result 1",
+      finding: "Strains A and B agree across datasets.",
+      cards: ["computed-a"],
+      cardsNotInExport: 2,
+      changesSinceFinding: [
+        'Since this finding was written, the source "extra.csv" of "Computed validation B" was replaced.',
+        'Since this finding was written, "Growth rates align across datasets" was remade.',
+      ],
+    });
+    assert.match(instruction, /When it has `changesSinceFinding`, those cards changed after the finding was written: do not write the finding as settled/);
+
+    // A card outside the export that did not change adds nothing.
+    await setAcceptedMemory(boardFolder, "findings", "## Established\n- Strain A matches the paper. (cards: computed-a, extracted-fig)\n");
+    const unchanged = await exportPinnedCards({
+      boardId,
+      boardFolder,
+      boardsFolder,
+      boardReport: await waitForRunEnd(server, boardId),
+      appDataFolder: dataFolder,
+      request: { destinationFolder: exportDest, title: "Unchanged Cards", initGit: false },
+    });
+    const unchangedReport = await readFile(unchanged.reportPath, "utf8");
+    assert.ok(unchangedReport.includes("*Also rests on 1 card not in this export.*"), unchangedReport);
+    assert.ok(!unchangedReport.includes("Since this finding was written"));
   });
 
   test("builds REPORT.md as a short paper from the findings note: its sections in order, findings that name a pinned card with their cards as figures, the other findings by title", async () => {
@@ -2563,6 +2694,7 @@ assert not page_errors, f"Page errors: {page_errors}"
         },
       ],
       parts: [{ heading: "Summary" }, { heading: "Introduction", sources: ["sources/growth.csv"] }, { heading: "Discussion" }],
+      isCurrentDirectionLeftOut: false,
     });
 
     const boardFolder = path.join(boardsFolder, boardId);

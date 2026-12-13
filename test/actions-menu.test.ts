@@ -236,6 +236,8 @@ with sync_playwright() as p:
     assert box["x"] >= 11 and box["x"] + box["width"] <= 800 - 11 and box["y"] + box["height"] <= 720 - 11
     page.get_by_role("menuitem", name="Export pinned (1)").click()
     page.wait_for_selector(".export-modal")
+    # Before the export, one sentence says what else the report holds besides the pinned cards.
+    assert page.locator("#export-report-scope").inner_text() == "Besides the pinned cards, REPORT.md lists the board's other findings under \\"Not included in this report\\" and the open questions of the interest profile, so read it before you share it."
     # Without git, Initialize git repository is unticked and disabled, with one line that says why.
     page.wait_for_selector("#export-git-missing")
     git_box = page.get_by_role("checkbox", name="Initialize git repository")

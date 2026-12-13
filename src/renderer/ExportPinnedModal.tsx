@@ -293,6 +293,12 @@ export function ExportPinnedModal({
             </label>
           </div>
 
+          <p id="export-report-scope" className="export-report-scope muted">
+            {
+              'Besides the pinned cards, REPORT.md lists the board\'s other findings under "Not included in this report" and the open questions of the interest profile, so read it before you share it.'
+            }
+          </p>
+
           {error !== undefined && (
             <p className="error add-card-error" role="alert">
               {error}

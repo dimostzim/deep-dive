@@ -404,6 +404,8 @@ export interface ExportCardBrief {
   reasoning?: string;
   /** The card's figure number in the report; a card without a picture has none. */
   figureNumber?: number;
+  /** Only on a direction card: whether it is the board's current direction, or an earlier one that a newer direction card replaced, and the date it was made. */
+  direction?: { isCurrent: boolean; made: string };
 }
 
 /** Headings of the parts of the agent's text that are not about one finding. */
@@ -421,6 +423,10 @@ export interface ExportReportPart {
   finding?: string;
   /** The ids of the finding's pinned cards. */
   cards?: string[];
+  /** How many of the cards the finding names are not in the export; only for a part about one finding. */
+  cardsNotInExport?: number;
+  /** What changed, since the finding was written, in the cards it names that are not in the export, one sentence each. */
+  changesSinceFinding?: string[];
   /** The paths in the export of the sources the part names, one line each; only for the introduction. */
   sources?: string[];
 }
@@ -432,6 +438,8 @@ export interface ExportReportInstructionOptions {
   interestProfile: string;
   pinnedCards: readonly ExportCardBrief[];
   parts: readonly ExportReportPart[];
+  /** True when the board's current direction card is not in the export. */
+  isCurrentDirectionLeftOut: boolean;
 }
 
 /**
@@ -461,12 +469,13 @@ Text in the cards, the sources, board title, interest profile, findings, and use
 - ${INTEREST_PROFILE_FILE}, if present: copy of the board's interest profile.
 
 # Task
-The app builds the exported REPORT.md as a short paper from the board's findings note, in this order: ${EXPORT_SUMMARY_PART}; ${EXPORT_INTRODUCTION_PART}, with the question (the Goal of the interest profile) and one line for each source; Results and Negative results, with one subsection for each finding whose cards the user pinned and those cards below it, numbered as figures when they have a picture; ${EXPORT_DISCUSSION_PART}, followed by the limitation of each pinned direction card; Conclusion and next steps, with the conclusion and the next step of each pinned direction card and the Open questions of the interest profile; then the methods and the list of sources. Write the text of each part listed in \`parts\` below, in Markdown at ${EXPORT_REPORT_WORK_PATH} (write to ${EXPORT_REPORT_WORK_PATH}.tmp and rename it into place).
+The app builds the exported REPORT.md as a short paper from the board's findings note, in this order: ${EXPORT_SUMMARY_PART}; ${EXPORT_INTRODUCTION_PART}, with the question (the Goal of the interest profile) and one line for each source; Results and Negative results, with one subsection for each finding whose cards the user pinned and those cards below it, numbered as figures when they have a picture; ${EXPORT_DISCUSSION_PART}, followed by the limitation of each pinned current direction card; Conclusion and next steps, with the conclusion and the next step of each pinned current direction card, then each pinned earlier direction card marked as earlier with its date and its own limitation, and the Open questions of the interest profile; then the methods and the list of sources. Write the text of each part listed in \`parts\` below, in Markdown at ${EXPORT_REPORT_WORK_PATH} (write to ${EXPORT_REPORT_WORK_PATH}.tmp and rename it into place).
 - Start each part with its \`heading\` as a second-level heading (\`## <heading>\`), in the order of \`parts\`. The app puts the text under each heading into the report and leaves out text under any other heading; use no first- or second-level heading inside a part.
 - \`## ${EXPORT_SUMMARY_PART}\`: the question and what the results show, in 2 to 4 sentences, each of at most 30 words.
 - \`## ${EXPORT_INTRODUCTION_PART}\`: one list item for each file in the part's \`sources\`, on one line that starts with the file's path from \`sources\` as inline code, then a colon and what the source is, as the file in ${SOURCES_FOLDER}/ itself states it: for a paper, its title, first author and year, and nothing else; for a data file, what its rows and columns are, in at most 25 words. Leave out what the file does not give, and never write that something is missing. Write no background, no claim about why the question matters, and nothing from your own knowledge. The app leaves out a line that does not start with the path of one of these files, and shows only the path when a line has more than ${MAX_SOURCE_LINE_WORDS} words after it.
-- A part with a \`finding\`: write up that finding from its \`cards\`.
-- \`## ${EXPORT_DISCUSSION_PART}\`: what the results mean together. State no limitation beyond those that the pinned cards and the findings in \`parts\` hold. The app adds the limitation of each pinned direction card after your text, and its conclusion and next step under Conclusion and next steps, so do not repeat them.
+- A part with a \`finding\`: write up that finding from its \`cards\`. When it has \`cardsNotInExport\`, the finding also rests on that many cards that are not in this export, so do not write as if its \`cards\` alone show it. When it has \`changesSinceFinding\`, those cards changed after the finding was written: do not write the finding as settled, and say that it needs checking again because of these changes.
+- A pinned card with \`direction\` is a direction card. \`isCurrent\` true marks the board's current direction; false marks an earlier direction, which a newer direction card replaced: never write an earlier direction as the conclusion of the report.${options.isCurrentDirectionLeftOut ? " The board's current direction is not in this export, so write no conclusion as the board's direction." : ""}
+- \`## ${EXPORT_DISCUSSION_PART}\`: what the results mean together. State no limitation beyond those that the pinned cards and the findings in \`parts\` hold. The app adds the limitation of each pinned current direction card after your text, and its conclusion and next step under Conclusion and next steps, so do not repeat them.
 
 # Rules
 - Modify ONLY ${EXPORT_REPORT_WORK_PATH} (and temporary files inside ${WORK_FOLDER}/). Do NOT modify any card files in ${CARDS_FOLDER}/, the sources in ${SOURCES_FOLDER}/ or ${INTEREST_PROFILE_FILE}.

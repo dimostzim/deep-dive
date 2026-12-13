@@ -732,7 +732,7 @@ test("run instructions define the direction card, allow insight cards a few sent
   assert.doesNotMatch(remakeInstruction, /remove cards\/growth-direction\.html and/);
   assert.match(boardInstruction, /Only the app's own run for that request remakes the card, so do not remake, rewrite or split the card for the line, and leave the files of the card "cardId" as they are\./);
 
-  const exportInstruction = createExportReportInstruction({ reportTitle: "Report", boardName: "Board", notes: "", interestProfile: "", pinnedCards: [], parts: [] });
+  const exportInstruction = createExportReportInstruction({ reportTitle: "Report", boardName: "Board", notes: "", interestProfile: "", pinnedCards: [], parts: [], isCurrentDirectionLeftOut: false });
   assert.match(exportInstruction, shortTextRule);
 });
 
@@ -2115,7 +2115,7 @@ test("an export report writer whose sources cannot be copied still runs, with no
       workspaceSources = await readdir(path.join(request.boardFolder, "sources"));
       return "## Summary\n\nStrain A grows fastest.\n";
     };
-    const instruction = createExportReportInstruction({ reportTitle: "Report", boardName: "Board", notes: "", interestProfile: "", pinnedCards: [], parts: [] });
+    const instruction = createExportReportInstruction({ reportTitle: "Report", boardName: "Board", notes: "", interestProfile: "", pinnedCards: [], parts: [], isCurrentDirectionLeftOut: false });
     const result = await runs.runExportReportSynthesis("board", boardFolder, [], "", [readable, path.join(boardFolder, "sources", "b-missing.csv")], instruction);
     assert.equal(result.ok, true);
     assert.ok(result.ok);

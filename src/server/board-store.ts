@@ -4298,9 +4298,10 @@ function findSourceChangedCards(checks: ReadonlyMap<string, CardCheck>): Set<str
 
 /**
  * A card as the card check sees it now: shown, with the hash of its card file, or not shown, with why. `madeFrom` holds
- * the hash of its card record and the digest of each source it was made from, once the check has recorded them.
+ * the hash of its card record and the digest of each source it was made from, once the check has recorded them; `title` is
+ * the title its card file shows, when it has one.
  */
-export type CheckedCard = { htmlSha256: string; madeFrom: CardSourceDigests } | { problem: string; madeFrom?: CardSourceDigests };
+export type CheckedCard = ({ htmlSha256: string; madeFrom: CardSourceDigests } | { problem: string; madeFrom?: CardSourceDigests }) & { title?: string };
 
 /** Checks the given cards and returns how the check sees each of them. */
 export async function readCheckedCards(boardFolder: string, appDataFolder: string, cardIds: readonly string[]): Promise<Map<string, CheckedCard>> {
@@ -4309,9 +4310,10 @@ export async function readCheckedCards(boardFolder: string, appDataFolder: strin
     cardIds.map((cardId): [string, CheckedCard] => {
       const madeFrom = context.newCardSourceDigests.get(cardId) ?? context.cardSourceDigests[cardId];
       const card = shownCards.get(cardId);
-      if (card !== undefined) return [cardId, { htmlSha256: card.htmlSha256, madeFrom: madeFrom! }];
-      const problem = notShownCards.get(cardId)?.problem ?? "it is not on the board";
-      return [cardId, { problem, ...(madeFrom === undefined ? {} : { madeFrom }) }];
+      if (card !== undefined) return [cardId, { htmlSha256: card.htmlSha256, madeFrom: madeFrom!, ...(card.title === undefined ? {} : { title: card.title }) }];
+      const notShown = notShownCards.get(cardId);
+      const problem = notShown?.problem ?? "it is not on the board";
+      return [cardId, { problem, ...(madeFrom === undefined ? {} : { madeFrom }), ...(notShown?.title === undefined ? {} : { title: notShown.title }) }];
     }),
   );
 }
