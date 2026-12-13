@@ -78,23 +78,22 @@ export function RunBar({ board, onOpenCard }: { board: BoardReport; onOpenCard: 
         <MessageButton
           key={hiddenPinnedMessage}
           message={hiddenPinnedMessage}
-          lineButtons={(index) => {
-            const cardId = board.hiddenPinnedCards![index]!.id;
-            return (
-              <>
-                <button
-                  className="run-message-line-button"
-                  onClick={() => send((boardId) => remakeCard(boardId, cardId, { feedback: REMAKE_HIDDEN_CARD_FEEDBACK }))}
-                  disabled={isSending}
-                >
-                  Remake
-                </button>
-                <button className="run-message-line-button" onClick={() => send((boardId) => sendCardAction(boardId, cardId, "unpin"))} disabled={isSending}>
-                  Unpin
-                </button>
-              </>
-            );
-          }}
+          // One row per card, so that a line break in a reason, such as in a source's name, never makes a row of its own.
+          rows={board.hiddenPinnedCards!.map(({ id: cardId, title, reason }) => (
+            <>
+              Pinned card {JSON.stringify(title ?? cardId)} is not shown: {reason}.
+              <button
+                className="run-message-line-button"
+                onClick={() => send((boardId) => remakeCard(boardId, cardId, { feedback: REMAKE_HIDDEN_CARD_FEEDBACK }))}
+                disabled={isSending}
+              >
+                Remake
+              </button>
+              <button className="run-message-line-button" onClick={() => send((boardId) => sendCardAction(boardId, cardId, "unpin"))} disabled={isSending}>
+                Unpin
+              </button>
+            </>
+          ))}
         />
       )}
       {board.run === null && (

@@ -107,9 +107,11 @@ const MEMORY_EDIT_ACTIONS = { "interest-profile": "edit-interest-profile", findi
 export const INTERACTION_LOG_FILE = "interaction-log.jsonl";
 export const REMOVED_CARDS_FILE = "removed-cards.json";
 /**
- * App-private: the card id prefixes of the runs of analysis plans whose cards are not shown, as a JSON list. A run's
- * prefix is added when it starts and taken out only when it reports that it succeeded, so the cards of a run that
- * failed, was stopped or never reported how it ended stay off the board, out of More results and out of the export.
+ * App-private: the cards of runs of analysis plans that are not shown, as {"prefixes": [...], "cardIds": [...]}; an
+ * older board's JSON list holds prefixes only. A run's card id prefix is added when it starts and taken out only when
+ * it reports that it succeeded, so the cards of a run that failed, was stopped or never reported how it ended stay off
+ * the board, out of More results and out of the export. A run that did not succeed adds by id the new cards it wrote
+ * under other ids, and a board folder brought into the app adds those of the failed and stopped runs it carries.
  */
 const WITHHELD_ANALYSIS_CARDS_FILE = "withheld-analysis-cards.json";
 /** App-private: the kind of each removed card, by card id, as its card record gave it when the card was removed. */
@@ -224,6 +226,10 @@ export const RUN_LOGS_FOLDER = "run-logs";
 export const WORK_FOLDER = "work";
 /** Working folder of the analyses: one subfolder per spec with its runs, and the analyses index; earlier versions kept the outputs of an analysis suggestion card in a subfolder named after its card id. */
 export const ANALYSES_WORK_FOLDER = `${WORK_FOLDER}/analyses`;
+/** In the folder of an analysis plan under ANALYSES_WORK_FOLDER: one folder per run of it. */
+export const SPEC_RUNS_FOLDER_NAME = "runs";
+/** In a run folder: a copy of the app's private record of the run, written when the run ends. */
+export const SPEC_RUN_MANIFEST_FILE = "manifest.json";
 /** Folder of the specs that wait in the Jobs queue, one `<spec-id>.md` file per spec. */
 export const JOBS_WORK_FOLDER = `${WORK_FOLDER}/jobs`;
 const CARD_FILE_EXTENSION = ".html";
@@ -2542,6 +2548,7 @@ export class BoardStore {
   /** The two writes that put a remade card in the place of a card, or the card back: its card record, then its card file. */
   async writeReplacementCardFiles(boardFolder: string, cardId: string, recordText: string, html: string): Promise<void> {
     await writeCardFiles(boardFolder, cardId, recordText, html);
+    await keepEarlierDirectionEarlier(boardFolder, cardId, recordText, this.appDataFolder);
   }
 
   /**
@@ -3445,20 +3452,32 @@ export class BoardStore {
    * checker, to the candidates waiting for the choice of the next board run. Called when a source ingest or a run of a
    * spec ends.
    */
-  /** Keeps the cards whose ids start with `cardIdPrefix`, those of a run of an analysis plan that starts, off the board until `showAnalysisCards`. */
-  withholdAnalysisCards(boardFolder: string, cardIdPrefix: string): Promise<void> {
+  /**
+   * Keeps the cards whose ids start with `cardIdPrefix`, those of a run of an analysis plan that starts, off the board
+   * until `showAnalysisCards`, and the cards `cardIds` for good.
+   */
+  withholdAnalysisCards(boardFolder: string, cardIdPrefix: string, cardIds: readonly string[] = []): Promise<void> {
     return this.recordInOrder(async () => {
-      const prefixes = await readWithheldAnalysisCardPrefixes(boardFolder, this.appDataFolder);
-      if (!prefixes.includes(cardIdPrefix)) await writeWithheldAnalysisCardPrefixes(boardFolder, [...prefixes, cardIdPrefix], this.appDataFolder);
+      const withheld = await readWithheldAnalysisCards(boardFolder, this.appDataFolder);
+      const next = { prefixes: [...new Set([...withheld.prefixes, cardIdPrefix])], cardIds: [...new Set([...withheld.cardIds, ...cardIds])] };
+      if (JSON.stringify(next) !== JSON.stringify(withheld)) await writeWithheldAnalysisCards(boardFolder, next, this.appDataFolder);
     });
   }
 
   /** Lets the cards of a run of an analysis plan that reported success be shown. */
   showAnalysisCards(boardFolder: string, cardIdPrefix: string): Promise<void> {
     return this.recordInOrder(async () => {
-      const prefixes = await readWithheldAnalysisCardPrefixes(boardFolder, this.appDataFolder);
-      if (prefixes.includes(cardIdPrefix)) await writeWithheldAnalysisCardPrefixes(boardFolder, prefixes.filter((prefix) => prefix !== cardIdPrefix), this.appDataFolder);
+      const withheld = await readWithheldAnalysisCards(boardFolder, this.appDataFolder);
+      if (withheld.prefixes.includes(cardIdPrefix)) {
+        await writeWithheldAnalysisCards(boardFolder, { ...withheld, prefixes: withheld.prefixes.filter((prefix) => prefix !== cardIdPrefix) }, this.appDataFolder);
+      }
     });
+  }
+
+  /** The cards that a run put in the card order or among the candidates, which a run that did not succeed does not withhold. */
+  async readReportedCardIds(boardFolder: string): Promise<Set<string>> {
+    const { waiting, notChosen } = await readCandidateCards(boardFolder, this.appDataFolder);
+    return new Set([...((await readCardOrder(boardFolder, this.appDataFolder)) ?? []), ...waiting, ...notChosen]);
   }
 
   addWaitingCandidates(boardFolder: string, cardIds: readonly string[]): Promise<void> {
@@ -4245,7 +4264,10 @@ async function keepCurrentDirectionCard(
   return queueBoardWork(boardFolder, appDataFolder, DIRECTION_CARDS_FILE, async () => {
     const before = await readDirectionCards(boardFolder, appDataFolder);
     const newestFirst = (list: typeof directions) => list.toSorted((a, b) => b.date.localeCompare(a.date));
-    const accepted = before === undefined ? [] : directions.filter(({ cardId, version }) => before.versions[cardId] !== version);
+    // A card being replaced in place, by Remake or Redo these, does not become current; see keepEarlierDirectionEarlier.
+    const replacedCardId = before === undefined ? undefined : await readReplacedCardId(boardFolder, appDataFolder);
+    const accepted =
+      before === undefined ? [] : directions.filter(({ cardId, version }) => before.versions[cardId] !== version && (cardId !== replacedCardId || before.current === cardId));
     const current =
       before === undefined
         ? (directions.find(({ cardId }) => !pinnedCardIds.has(cardId)) ?? newestFirst(directions)[0])?.cardId ?? null
@@ -4258,6 +4280,32 @@ async function keepCurrentDirectionCard(
     else await writeAppStatePrivateOnly(boardFolder, DIRECTION_CARDS_FILE, text, appDataFolder);
     return current ?? undefined;
   });
+}
+
+/**
+ * After the card record of an earlier direction card was replaced in place, by Remake or Redo these or by putting the
+ * card back, records its new version, so that the new card record does not make it the current direction. Until then
+ * the record of the replacement going keeps it from becoming current.
+ */
+async function keepEarlierDirectionEarlier(boardFolder: string, cardId: string, recordText: string, appDataFolder: string | undefined): Promise<void> {
+  const record = parseJson(recordText);
+  if (!isJsonObject(record) || record.kind !== "direction") return;
+  await queueBoardWork(boardFolder, appDataFolder, DIRECTION_CARDS_FILE, async () => {
+    const recorded = await readDirectionCards(boardFolder, appDataFolder);
+    if (recorded === undefined || recorded.current === cardId || recorded.versions[cardId] === undefined) return;
+    const version = hashCardRecord(record);
+    if (recorded.versions[cardId] === version) return;
+    const text = JSON.stringify({ current: recorded.current, versions: { ...recorded.versions, [cardId]: version } } satisfies DirectionCards, null, 2) + "\n";
+    if (appDataFolder === undefined) await writeConfinedFile(boardFolder, [], DIRECTION_CARDS_FILE, text);
+    else await writeAppStatePrivateOnly(boardFolder, DIRECTION_CARDS_FILE, text, appDataFolder);
+  });
+}
+
+/** The card whose card replacement is going, by Remake or Redo these; undefined when none is. */
+async function readReplacedCardId(boardFolder: string, appDataFolder: string | undefined): Promise<string | undefined> {
+  const text = await readAppStateText(boardFolder, CARD_REPLACEMENT_FILE, 2 * (MAX_CARD_HTML_BYTES + MAX_CARD_RECORD_BYTES), appDataFolder);
+  const replacement = text === undefined ? undefined : parseJson(text);
+  return isJsonObject(replacement) && typeof replacement.cardId === "string" ? replacement.cardId : undefined;
 }
 
 async function readDirectionCards(boardFolder: string, appDataFolder: string | undefined): Promise<DirectionCards | undefined> {
@@ -4621,10 +4669,10 @@ async function readCardContextWithHashes(
 async function checkBoardCards(boardFolder: string, appDataFolder?: string, onlyCardIds?: readonly string[]): Promise<BoardCardChecks> {
   const { context, userCardHashes, hasVerifiedSourcesDir } = await readCardContextWithHashes(boardFolder, appDataFolder);
   const removedCardIds = await readRemovedCards(boardFolder, appDataFolder);
-  const withheldPrefixes = await readWithheldAnalysisCardPrefixes(boardFolder, appDataFolder);
+  const withheld = await readWithheldAnalysisCards(boardFolder, appDataFolder);
   const checks = new Map<string, CardCheck>();
   const cardIds = onlyCardIds === undefined ? context.cardIds : await listCardsRestedOn(boardFolder, onlyCardIds, new Set(context.cardIds));
-  let unchecked = cardIds.filter((cardId) => !removedCardIds.includes(cardId) && !withheldPrefixes.some((prefix) => cardId.startsWith(prefix)));
+  let unchecked = cardIds.filter((cardId) => !removedCardIds.includes(cardId) && !withheld.cardIds.includes(cardId) && !withheld.prefixes.some((prefix) => cardId.startsWith(prefix)));
   while (unchecked.length > 0) {
     const shownBefore = context.shownCardRecords.size;
     for (const cardId of unchecked) {
@@ -5011,20 +5059,56 @@ async function readRemovedCards(boardFolder: string, appDataFolder?: string): Pr
   return removed;
 }
 
-/** The card id prefixes of the runs of analysis plans whose cards are not shown; see WITHHELD_ANALYSIS_CARDS_FILE. */
-async function readWithheldAnalysisCardPrefixes(boardFolder: string, appDataFolder?: string): Promise<string[]> {
-  const text = await readAppStateText(boardFolder, WITHHELD_ANALYSIS_CARDS_FILE, MAX_METADATA_BYTES, appDataFolder);
-  const prefixes = text === undefined ? undefined : parseJson(text);
-  if (prefixes === undefined) return [];
-  if (!Array.isArray(prefixes) || !prefixes.every((prefix) => typeof prefix === "string" && prefix !== "")) {
-    console.warn(`The ${WITHHELD_ANALYSIS_CARDS_FILE} in "${boardFolder}" is not a JSON list of card id prefixes; ignoring malformed data.`);
-    return [];
-  }
-  return prefixes;
+/** The cards of runs of analysis plans that are not shown; see WITHHELD_ANALYSIS_CARDS_FILE. */
+interface WithheldAnalysisCards {
+  prefixes: string[];
+  cardIds: string[];
 }
 
-async function writeWithheldAnalysisCardPrefixes(boardFolder: string, prefixes: readonly string[], appDataFolder?: string): Promise<void> {
-  const text = JSON.stringify(prefixes, null, 2) + "\n";
+async function readWithheldAnalysisCards(boardFolder: string, appDataFolder?: string): Promise<WithheldAnalysisCards> {
+  const text = await readAppStateText(boardFolder, WITHHELD_ANALYSIS_CARDS_FILE, MAX_METADATA_BYTES, appDataFolder);
+  const parsed = text === undefined ? undefined : parseJson(text);
+  if (parsed === undefined) return { prefixes: [], cardIds: [] };
+  const isTextList = (list: unknown): list is string[] => Array.isArray(list) && list.every((item) => typeof item === "string" && item !== "");
+  if (isTextList(parsed)) return { prefixes: parsed, cardIds: [] };
+  if (isJsonObject(parsed) && isTextList(parsed.prefixes) && isTextList(parsed.cardIds)) return { prefixes: parsed.prefixes, cardIds: parsed.cardIds };
+  console.warn(`The ${WITHHELD_ANALYSIS_CARDS_FILE} in "${boardFolder}" is not a record of withheld cards; ignoring malformed data.`);
+  return { prefixes: [], cardIds: [] };
+}
+
+/**
+ * The cards of the runs of analysis plans that failed or were stopped, from the copies of their records that the board
+ * folder carries: each run's card id prefix and the cards its record names. At most MAX_RUN_RECORDS_EXAMINED folders.
+ */
+async function findUnsuccessfulAnalysisCards(boardFolder: string): Promise<WithheldAnalysisCards> {
+  const withheld: WithheldAnalysisCards = { prefixes: [], cardIds: [] };
+  const analysesSegments = ANALYSES_WORK_FOLDER.split("/");
+  let entriesLeft = MAX_RUN_RECORDS_EXAMINED;
+  for (const specEntry of (await listConfinedDirectoryEntries(boardFolder, analysesSegments)) ?? []) {
+    if (specEntry.kind !== "dir") continue;
+    const runsSegments = [...analysesSegments, specEntry.name, SPEC_RUNS_FOLDER_NAME];
+    for (const runEntry of (await listConfinedDirectoryEntries(boardFolder, runsSegments)) ?? []) {
+      if (entriesLeft-- <= 0) return withheld;
+      if (runEntry.kind !== "dir") continue;
+      const record = parseJson((await readConfinedTextFile(boardFolder, [...runsSegments, runEntry.name, SPEC_RUN_MANIFEST_FILE], MAX_METADATA_BYTES)) ?? "");
+      if (!isJsonObject(record) || (record.outcome !== "failed" && record.outcome !== "stopped") || record.runId !== runEntry.name) continue;
+      withheld.prefixes.push(specRunCardIdPrefix(runEntry.name));
+      if (Array.isArray(record.cardIds)) withheld.cardIds.push(...record.cardIds.filter((cardId): cardId is string => typeof cardId === "string" && isValidCardId(cardId)));
+    }
+  }
+  return withheld;
+}
+
+/** Run-scoped card-ID prefix (`r-<6hex>-`) of the cards a run of a spec makes, so that a rerun never overwrites the cards of an earlier run. */
+export function specRunCardIdPrefix(runId: string): string {
+  return `r-${runId.replace(/^tr-/, "").slice(0, 6)}-`;
+}
+
+/** The import of a board folder reads the records of at most this many runs of analysis plans. */
+const MAX_RUN_RECORDS_EXAMINED = 1000;
+
+async function writeWithheldAnalysisCards(boardFolder: string, withheld: WithheldAnalysisCards, appDataFolder?: string): Promise<void> {
+  const text = JSON.stringify(withheld, null, 2) + "\n";
   if (appDataFolder === undefined) await writeConfinedFile(boardFolder, [], WITHHELD_ANALYSIS_CARDS_FILE, text);
   else await writeAppStatePrivateOnly(boardFolder, WITHHELD_ANALYSIS_CARDS_FILE, text, appDataFolder);
 }
@@ -5715,6 +5799,10 @@ export async function ensureAppBoardStateInitialized(boardFolder: string, appDat
     await ensureFile(CARD_ORDER_FILE, "[]\n", true);
     await ensureFile(TARGETED_OUTCOMES_FILE, JSON.stringify(emptyTargetedOutcomes(), null, 2) + "\n", true);
     await ensureFile(LAST_FINISHED_RUN_FILE, "null\n", true);
+    // A board folder brought into the app keeps off the board the cards of the failed and stopped runs of analysis plans it carries.
+    if ((await readConfinedTextFile(stateDir, [WITHHELD_ANALYSIS_CARDS_FILE], MAX_METADATA_BYTES)) === undefined) {
+      await writePrivateStateFile(stateDir, WITHHELD_ANALYSIS_CARDS_FILE, JSON.stringify(await findUnsuccessfulAnalysisCards(boardFolder), null, 2) + "\n", true);
+    }
     const legacyChoice = await readConfinedTextFile(boardFolder, [AGENT_PROGRAM_CHOICE_FILE], MAX_SMALL_METADATA_BYTES);
     if (legacyChoice !== undefined) {
       const privChoice = await readConfinedTextFile(stateDir, [AGENT_PROGRAM_CHOICE_FILE], MAX_SMALL_METADATA_BYTES);

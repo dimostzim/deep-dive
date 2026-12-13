@@ -2146,7 +2146,33 @@ with sync_playwright() as p:
     browser.close()
 assert not page_errors, f"Page errors: {page_errors}"
 `;
+    // A source name with a line break leaves one row with its own buttons per hidden pinned card.
+    const hidden = (await (await apiFetch(`${server.url}api/boards/${encodeURIComponent(boardId)}`)).json()) as BoardReport;
+    const withLineBreak = { ...hidden, hiddenPinnedCards: hidden.hiddenPinnedCards!.map((card) => ({ ...card, reason: card.reason.replace("growth.csv", "growth\nrun.csv") })) };
+    const lineBreakCheck = `
+import json, sys
+from playwright.sync_api import sync_playwright
+
+launch_url, report = sys.argv[1], sys.argv[2]
+page_errors = []
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True)
+    page = browser.new_page(viewport={"width": 1360, "height": 860})
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+    page.route("**/events", lambda route: route.fulfill(status=200, headers={"Content-Type": "text/event-stream"}, body="retry: 600000\\ndata: " + report + "\\n\\n"))
+    page.goto(launch_url, wait_until="networkidle")
+    page.get_by_role("button", name="Bacterial Growth Study", exact=True).click()
+    page.locator(".top-bar .run-message", has_text="Pinned card").click()
+    rows = page.locator(".run-message-panel p")
+    rows.first.wait_for()
+    assert rows.count() == 1, rows.all_inner_texts()
+    assert 'its source "growth' in rows.first.inner_text() and 'run.csv" is not the version' in rows.first.inner_text(), rows.first.inner_text()
+    assert rows.first.get_by_role("button", name="Remake").count() == 1 and rows.first.get_by_role("button", name="Unpin").count() == 1
+    browser.close()
+assert not page_errors, f"Page errors: {page_errors}"
+`;
     try {
+      await execFileAsync("python3", ["-c", lineBreakCheck, uiServer.launchUrl, JSON.stringify(withLineBreak)], { timeout: 25_000 });
       await execFileAsync("python3", ["-c", pythonUiCheck, uiServer.launchUrl], { timeout: 25_000 });
     } finally {
       await uiServer.close();

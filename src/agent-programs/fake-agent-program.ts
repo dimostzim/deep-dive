@@ -97,6 +97,8 @@ export interface FakeSpecRunWork {
   outputs: { file: string; text: string; description?: string }[];
   cards: FakeCard[];
   summary?: string;
+  /** Writes the cards under their own ids, without the run's card id prefix. */
+  ignoresCardIdPrefix?: boolean;
   /** The outcome the run reports in its outputs file, "done" when not given; null writes no outputs file. */
   reportedOutcome?: "done" | "failed" | null;
   /**
@@ -635,7 +637,7 @@ async function runFakeTargetedTask(options: {
     }
     const writtenIds: string[] = [];
     for (const card of work.cards) {
-      const cardId = task.cardIdPrefix + card.id;
+      const cardId = work.ignoresCardIdPrefix === true ? card.id : task.cardIdPrefix + card.id;
       reportProgress(`Writing card ${cardId}`);
       await writeConfinedFile(request.boardFolder, [CARDS_FOLDER], `${cardId}.html`, card.html);
       if (card.record !== undefined) {

@@ -33,6 +33,7 @@ import {
   type RemadeCardMarks,
   type StatedLineProposalRecords,
   type WithdrawnQuestion,
+  specRunCardIdPrefix,
 } from "./board-store.ts";
 import {
   ANALYSES_INDEX_FILE,
@@ -355,10 +356,7 @@ export function sourceIngestCardIdPrefix(runId: string): string {
   return `s-${runId.replace(/^tr-/, "").slice(0, 6)}-`;
 }
 
-/** Run-scoped card-ID prefix (`r-<6hex>-`) of the cards a run of a spec makes, so that a rerun never overwrites the cards of an earlier run. */
-export function specRunCardIdPrefix(runId: string): string {
-  return `r-${runId.replace(/^tr-/, "").slice(0, 6)}-`;
-}
+export { specRunCardIdPrefix };
 
 /** Run-scoped card-ID prefix (`p-<6hex>-`) of the cards a prompt run makes, so that parallel prompt runs never overwrite each other's card files. */
 export function promptCardIdPrefix(runId: string): string {
@@ -1048,7 +1046,7 @@ function describeSpecRunsWithoutCards(specRuns: readonly SpecRunWithoutCards[]):
   return [
     firstTime.length === 0
       ? ""
-      : `\n- These runs of specs made no card: ${nameRuns(firstTime)}. Read the "summary" of each in ${ANALYSES_INDEX_FILE} and record what it found: a negative result naming the cards it bears on, or a dead end. A technical failure, such as a script error, records nothing.`,
+      : `\n- These runs of specs made no card: ${nameRuns(firstTime)}. Read the "summary" of each in ${ANALYSES_INDEX_FILE} and record what it found: a negative result naming the cards it bears on, or a dead end, with the run's id, such as "${firstTime[0]!.runId}", in the text of the finding, not in its list of cards. A technical failure, such as a script error, records nothing.`,
     again.length === 0
       ? ""
       : `\n- These runs of specs made no card, and the last board run did not record what they found: ${nameRuns(again)}. Read the "summary" of each in ${ANALYSES_INDEX_FILE}. Record its negative result as a finding in the findings note, or, if it is not one, say in one sentence in your final message why it is not.`,

@@ -8,6 +8,8 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import {
   ANALYSES_WORK_FOLDER,
+  SPEC_RUN_MANIFEST_FILE,
+  SPEC_RUNS_FOLDER_NAME,
   BoardNotFound,
   ensureAppBoardStateInitialized,
   ensureConfinedFolder,
@@ -83,8 +85,7 @@ export const SPEC_RUN_OUTPUTS_FILE = "outputs.json";
 /** The outcomes an agent can report in the outputs file of a run of a spec. */
 const REPORTED_SPEC_RUN_OUTCOMES = ["done", "failed"] as const;
 type ReportedSpecRunOutcome = (typeof REPORTED_SPEC_RUN_OUTCOMES)[number];
-/** In a run folder: a copy of the app's private record of the run, written when the run ends. */
-export const SPEC_RUN_MANIFEST_FILE = "manifest.json";
+export { SPEC_RUN_MANIFEST_FILE };
 /** In a run folder: every script that ran. */
 export const SPEC_RUN_SCRIPTS_FOLDER = "scripts";
 /** In a run folder: the files the scripts saved. */
@@ -103,7 +104,6 @@ const MIN_TITLE_CHARACTERS_KEPT = 100;
 /** The analyses index lists the last run of every spec, and other runs only while it stays under this size. */
 const MAX_ANALYSES_INDEX_BYTES = 8 * 1024 * 1024;
 const SPEC_RUN_RECORD_EXTENSION = ".json";
-const SPEC_RUNS_FOLDER_NAME = "runs";
 
 export class SpecIsRunning extends Error {}
 
@@ -505,16 +505,15 @@ export class JobStore {
 
   /**
    * Settles the summaries a board run that ended by itself was given. One counts as recorded when the accepted findings
-   * note `findings.text` names its run or its spec, or changed in the run (`findings.isChanged`), and otherwise once a
-   * board run was given it a second time; until then the next board run is given it once more.
+   * note `findingsText` names its run id, and otherwise once a board run was given it a second time; until then the next
+   * board run is given it once more.
    */
-  async settleSummaries(boardFolder: string, runs: readonly SpecRunWithoutCards[], findings: { text: string; isChanged: boolean }): Promise<void> {
+  async settleSummaries(boardFolder: string, runs: readonly SpecRunWithoutCards[], findingsText: string): Promise<void> {
     if (runs.length === 0 || this.boards.appDataFolder === undefined) return;
     await this.recordInOrder(async () => {
       const recorded = await this.listRecordedSummariesOnce(boardFolder);
       const givenOnce = (await this.readRunIdList(boardFolder, SUMMARIES_GIVEN_ONCE_FILE)) ?? new Set<string>();
-      const isRecorded = ({ specId, runId }: SpecRunWithoutCards) =>
-        findings.isChanged || findings.text.includes(runId) || findings.text.includes(specId) || givenOnce.has(runId);
+      const isRecorded = ({ runId }: SpecRunWithoutCards) => findingsText.includes(runId) || givenOnce.has(runId);
       const nowRecorded = runs.filter(isRecorded).map(({ runId }) => runId);
       const givenNow = runs.filter((run) => !isRecorded(run)).map(({ runId }) => runId);
       if (nowRecorded.length > 0) await this.writeRecordedSummaries(boardFolder, [...recorded, ...nowRecorded]);

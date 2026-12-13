@@ -952,11 +952,9 @@ export class RunController {
           await this.store.takeOffCheckedRemadeCardMarks(boardFolder, boardRun.remadeCardMarksAtStart, boardRun.shownCardVersionsAtStart!, boardRun.runLogFile);
         }
         if (!this.deletingBoards.has(boardId)) await this.takeOffRefusedQuestionCards(boardId, boardFolder);
-        // A summary counts as recorded when the findings note changed in this run or names its run; else the next run is given it once more.
+        // A summary counts as recorded when the findings note names its run; else the next run is given it once more.
         if (isSuccessfulCompletion && choice !== null && !shouldLearnAgain(rejectedRewrites.findings) && boardRun.specRunsWithoutCards.length > 0) {
-          const findingsText = await readAcceptedMemoryFile(boardFolder, "findings", this.store.appDataFolder);
-          const findingsAtStart = boardRun.memoryAtStart?.find((snapshot) => snapshot.kind === "findings")?.text;
-          await this.jobs.settleSummaries(boardFolder, boardRun.specRunsWithoutCards, { text: findingsText, isChanged: findingsAtStart !== undefined && findingsText !== findingsAtStart });
+          await this.jobs.settleSummaries(boardFolder, boardRun.specRunsWithoutCards, await readAcceptedMemoryFile(boardFolder, "findings", this.store.appDataFolder));
         }
         const unreadSources = await readUnreadSources(boardFolder);
         const ownUnreadSentences = unreadSources.map(({ source, reason }) => makeSentence(`"${source}" could not be read`, reason));
@@ -1863,7 +1861,7 @@ export class RunController {
       .finally(async () => {
         // A board run that goes on may yet withdraw a question card to make room for its own; it takes them off as it ends.
         if (!this.isRunning(boardId) && !this.deletingBoards.has(boardId)) await this.takeOffRefusedQuestionCards(boardId, boardFolder);
-        if (spec.kind === "spec") await this.endSpecRun(boardId, boardFolder, entry, spec, specRunFailure, specRunCardIds, specRunReason);
+        if (spec.kind === "spec") await this.endSpecRun(boardId, boardFolder, entry, spec, specRunFailure, specRunCardIds, specRunReason, cardIdsBefore);
         await removeConfinedTree(boardFolder, [WORK_FOLDER, "targeted-runs", runId], this.store.appDataFolder).catch(() => {});
         // Started before this run leaves the list, so that the board never shows a moment with neither of them.
         this.endingRuns.add(entry);
@@ -1953,6 +1951,7 @@ export class RunController {
     failure: string | undefined,
     cardIds: string[],
     reason: string | undefined,
+    cardIdsBefore: ReadonlySet<string>,
   ): Promise<void> {
     clearTimeout(entry.overtimeTimer);
     await this.python.stopBackgroundRun(boardFolder, entry.report.id).catch((error: unknown) =>
@@ -1963,8 +1962,10 @@ export class RunController {
     const outcome = entry.isStopRequested || this.isClosing ? "stopped" : failure !== undefined ? "failed" : "done";
     // The cards of a run that did not succeed stay off the board; Jobs counts the cards it made.
     const cardIdPrefix = specRunCardIdPrefix(entry.report.id);
-    if (outcome !== "done") await this.store.withholdAnalysisCards(boardFolder, cardIdPrefix);
-    const madeCardIds = outcome === "done" ? cardIds : [...(await listCardFileIds(boardFolder))].filter((cardId) => cardId.startsWith(cardIdPrefix)).sort();
+    const otherCardIds = outcome === "done" ? [] : await this.findNewCardsOfNoOtherRun(boardId, boardFolder, entry.report.id, cardIdsBefore);
+    if (outcome !== "done") await this.store.withholdAnalysisCards(boardFolder, cardIdPrefix, otherCardIds);
+    const madeCardIds =
+      outcome === "done" ? cardIds : [...[...(await listCardFileIds(boardFolder))].filter((cardId) => cardId.startsWith(cardIdPrefix)), ...otherCardIds].sort();
     const isRecorded = await spec
       .recordEnd({
         runId: entry.report.id,
@@ -1992,6 +1993,20 @@ export class RunController {
     // Its cards stay New through the synthesis run, which a Stop all during the recording cancels.
     const isStoppedSince = entry.isStopRequested || entry.stopGeneration !== this.readStopGeneration(boardId) || this.isClosing;
     if (!isStoppedSince) this.requestSynthesisRun(boardId, { boardFolder, succeededCount: 0, readCount: 0, errorSentences: [], preserveCardsBeforeRun: true });
+  }
+
+  /**
+   * The cards new since `cardIdsBefore`, when the run `runId` of an analysis plan started, under ids without a run's
+   * prefix, that no other run reported, in the card order, among the candidates or claimed. While another run goes,
+   * which may be making them, none.
+   */
+  private async findNewCardsOfNoOtherRun(boardId: string, boardFolder: string, runId: string, cardIdsBefore: ReadonlySet<string>): Promise<string[]> {
+    if (this.isRunning(boardId) || [...(this.targetedRuns.get(boardId)?.keys() ?? [])].some((otherRunId) => otherRunId !== runId)) return [];
+    const reported = await this.store.readReportedCardIds(boardFolder);
+    const claims = this.claimedTargetedCardIds.get(boardId);
+    return [...(await listCardFileIds(boardFolder))].filter(
+      (cardId) => !cardIdsBefore.has(cardId) && !/^[rs]-[0-9a-f]{6}-/.test(cardId) && !reported.has(cardId) && (claims?.get(cardId) ?? runId) === runId,
+    );
   }
 
   /** Updates the card order for cards made outside a board run; a board run going on the board replays the update when it ends. */
