@@ -49,7 +49,6 @@ import {
   readLastFinishedRun,
   readRemakeRequests,
   readRemovedCardIds,
-  isRedoSentenceKept,
   MAX_RUN_SENTENCE_WORDS,
   readMemoryFile,
   readAgentProgramChoice,
@@ -928,9 +927,9 @@ export class RunController {
           await this.withdrawQuestionCards(boardId, boardFolder, boardRun.runLogFile);
         }
         if (!this.deletingBoards.has(boardId)) await this.takeOffRefusedQuestionCards(boardId, boardFolder);
-        // A summary counts as recorded when the findings note names its run; else the next run is given it once more.
-        if (isSuccessfulCompletion && choice !== null && !shouldLearnAgain(rejectedRewrites.findings) && boardRun.specRunsWithoutCards.length > 0) {
-          await this.jobs.settleSummaries(boardFolder, boardRun.specRunsWithoutCards, await readAcceptedMemoryFile(boardFolder, "findings", this.store.appDataFolder));
+        // A summary given to a run that ended well is not given again, whatever the run wrote; else the next run is given it.
+        if (isSuccessfulCompletion && choice !== null && !shouldLearnAgain(rejectedRewrites.findings)) {
+          await this.jobs.recordSummaries(boardFolder, boardRun.specRunsWithoutCards);
         }
         const unreadSources = await readUnreadSources(boardFolder);
         const ownUnreadSentences = unreadSources.map(({ source, reason }) => makeSentence(`"${source}" could not be read`, reason));
@@ -1677,7 +1676,7 @@ export class RunController {
               !(await readRemovedCardIds(boardFolder, this.store.appDataFolder)).includes(spec.targetCardId);
             await this.store.recordTargetedRemakeOutcome(boardFolder, spec.targetCardId, {
               lineNumber: spec.logLineNumber,
-              outputCardIds: mergedOutputIds.length > 0 ? mergedOutputIds : isLeftWithoutCard ? [] : [spec.targetCardId],
+              outputCardIds: mergedOutputIds,
             });
             if (mergedOutputIds.length === 0 && reportedOutputIds.length > 0) {
               await recordTargetedFailure("No remade card passed the check, so the card stays as it was");
@@ -1858,12 +1857,12 @@ export class RunController {
    * After a run that redoes the cards made with an earlier answer ended well: puts each card it remade in the place of
    * its card, as a remake does, and leaves the others as they were before the run. A card counts as remade when the
    * run's list names it; a remade card that the list does not name is not put in place. A listed card comes after the
-   * listed cards it rests on, and is put in place only when each of them was put in place or left with a reason the app
-   * accepts: a sentence it keeps, and a list that names no card the run was not given. The remade card keeps the card's
-   * earlier answers to the other questions. Records what it did, with the run's sentence on why the cards it left do
-   * not depend on the changed answer, for the user to read; says so instead when the run wrote no valid list of the
-   * cards it remade, and lists the cards again. Lists again the cards not put in place, saying why, and the cards left
-   * without a reason the app accepts.
+   * listed cards it rests on, and is put in place only when each of them was put in place or left as it was by the
+   * run's choice: a card that the list does not name and for which the run wrote no remade file, after a list that names
+   * no card the run was not given. The remade card keeps the card's earlier answers to the other questions. Records what
+   * it did, with the run's sentence on why the cards it left do not depend on the changed answer, for the user to read;
+   * says so instead when the run wrote no valid list of the cards it remade, and lists the cards again. Lists again the
+   * cards not put in place, saying why, and the cards left after a list that named a card the run was not given.
    */
   private async settleRedo(
     boardFolder: string,
@@ -1879,7 +1878,7 @@ export class RunController {
     const titleOf = (cardId: string) => spec.targetCards.find((card) => card.id === cardId)?.title ?? cardId;
     const sentenceText = await readConfinedTextFile(boardFolder, [...TARGETED_RUNS_WORK_FOLDER.split("/"), runId, TARGETED_RUN_REDO_SENTENCE_FILE], MAX_TARGETED_MANIFEST_BYTES);
     const hasUnknownCardIds = manifest !== undefined && (manifest.hasUnknownCardIds || manifest.cardIds.some((cardId) => !spec.targetCards.some((card) => card.id === cardId)));
-    const isLeftAccepted = !hasUnknownCardIds && isRedoSentenceKept(sentenceText);
+    const isLeftAccepted = !hasUnknownCardIds;
     const hasRemadeFile = async (cardId: string) =>
       (await Promise.all([".html", ".json"].map((extension) => statConfinedPath(boardFolder, [...remadeFolder, cardId + extension])))).some((stat) => stat !== undefined);
     const remadeCardIds: string[] = [];
@@ -1998,7 +1997,7 @@ export class RunController {
     const reported = await this.store.readReportedCardIds(boardFolder);
     const claims = this.claimedTargetedCardIds.get(boardId);
     return [...(await listCardFileIds(boardFolder))].filter(
-      (cardId) => !cardIdsBefore.has(cardId) && !/^[rs]-[0-9a-f]{6}-/.test(cardId) && !reported.has(cardId) && (claims?.get(cardId) ?? runId) === runId,
+      (cardId) => !cardIdsBefore.has(cardId) && !/^[prs]-[0-9a-f]{6}-/.test(cardId) && !reported.has(cardId) && (claims?.get(cardId) ?? runId) === runId,
     );
   }
 

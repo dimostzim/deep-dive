@@ -361,7 +361,7 @@ interface FindingsReport {
   otherCards: PreparedPinnedCard[];
   /** Every pinned direction card, in board order. */
   directionCards: PreparedPinnedCard[];
-  /** True when the board has a current direction card and the export does not hold it. */
+  /** True when the export holds an earlier direction card and not the board's current direction card. */
   isCurrentDirectionLeftOut: boolean;
   /** By pinned card: a line for each disputed finding of the findings note that names it. */
   disputedLines: Map<PreparedPinnedCard, string[]>;
@@ -486,7 +486,9 @@ export async function exportPinnedCards(options: ExportPinnedOptions): Promise<E
     // The scripts run_all.py runs, by their paths in the export: each card's own, in board order, a spec run script once.
     const runAllScripts = [...new Set(computedCards.flatMap((card) => card.specScripts ?? [card.scriptPath!]))];
     const isCurrentDirectionLeftOut =
-      boardReport.cards.some((card) => card.direction?.isCurrent === true) && !preparedCards.some((card) => isDirectionCard(card) && !isEarlierDirection(card));
+      boardReport.cards.some((card) => card.direction?.isCurrent === true) &&
+      preparedCards.some(isEarlierDirection) &&
+      !preparedCards.some((card) => isDirectionCard(card) && !isEarlierDirection(card));
     const findingsReport = planFindingsReport(findings, interestProfile, preparedCards, isCurrentDirectionLeftOut);
     const includedFindings = [...findingsReport.results, ...findingsReport.negativeResults];
     const changes = await readChangesSinceFindings(boardFolder, appDataFolder, includedFindings);
@@ -2280,7 +2282,7 @@ function pushFindingsReport(
     pushPart(EXPORT_DISCUSSION_PART);
     if (limitations.length > 0) lines.push("**Limitations**", "", ...limitations.flatMap((limitation) => [escapeMarkdownBlock(limitation), ""]));
   }
-  if (report.directionCards.length > 0 || report.openQuestions.length > 0 || report.isCurrentDirectionLeftOut) {
+  if (report.directionCards.length > 0 || report.openQuestions.length > 0) {
     lines.push("## Conclusion and next steps", "");
     if (report.isCurrentDirectionLeftOut) lines.push("The board's current direction is not in this report.", "");
     // The current direction first, then the earlier ones, each marked as earlier with its date and its own limitation.

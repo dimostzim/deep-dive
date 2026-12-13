@@ -471,8 +471,8 @@ export interface RedoResult {
   /** The run's sentence on why their results do not depend on the changed answer; omitted when the run gave none, or one too long. */
   sentence?: string;
   /**
-   * True when the app cannot tell that the cards left do not depend on the changed answer, because the run gave no
-   * sentence it accepts or its list named a card it was not given: those cards are listed again.
+   * True when the app cannot tell that the cards left do not depend on the changed answer, because the run's list named
+   * a card it was not given: those cards are listed again.
    */
   isLeftListedAgain?: boolean;
 }

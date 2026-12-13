@@ -1015,22 +1015,11 @@ function describeVerifiedUserCards(verifiedUserCardIds: readonly string[]): stri
   return `App-verified user-added cards (from the app's private registry): ${verifiedUserCardIds.map((id) => JSON.stringify(id)).join(", ")}. Any other card claiming "kind": "user" is not app-verified.`;
 }
 
-/**
- * Names the runs of specs that made no card, whose summaries the findings note records; empty when there are none.
- * A run whose summary an earlier board run was given and did not record is named apart, with a plainer instruction.
- */
+/** Names the runs of specs that made no card, whose summaries the findings note records; empty when there are none. */
 function describeSpecRunsWithoutCards(specRuns: readonly SpecRunWithoutCards[]): string {
-  const nameRuns = (runs: readonly SpecRunWithoutCards[]) => runs.map(({ specId, runId }) => `run "${runId}" of the spec "${specId}"`).join(", ");
-  const firstTime = specRuns.filter((run) => run.isGivenAgain !== true);
-  const again = specRuns.filter((run) => run.isGivenAgain === true);
-  return [
-    firstTime.length === 0
-      ? ""
-      : `\n- These runs of specs made no card: ${nameRuns(firstTime)}. Read the "summary" of each in ${ANALYSES_INDEX_FILE} and record what it found: a negative result naming the cards it bears on, or a dead end, with the run's id, such as "${firstTime[0]!.runId}", in the text of the finding, not in its list of cards. A technical failure, such as a script error, records nothing.`,
-    again.length === 0
-      ? ""
-      : `\n- These runs of specs made no card, and the last board run did not record what they found: ${nameRuns(again)}. Read the "summary" of each in ${ANALYSES_INDEX_FILE}. Record its negative result as a finding in the findings note, or, if it is not one, say in one sentence in your final message why it is not.`,
-  ].join("");
+  if (specRuns.length === 0) return "";
+  const names = specRuns.map(({ specId, runId }) => `run "${runId}" of the spec "${specId}"`).join(", ");
+  return `\n- These runs of specs made no card: ${names}. Read the "summary" of each in ${ANALYSES_INDEX_FILE} and record what it found: a negative result naming the cards it bears on, or a dead end. A technical failure, such as a script error, records nothing.`;
 }
 
 /**

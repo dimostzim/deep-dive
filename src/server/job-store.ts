@@ -45,19 +45,12 @@ export const JOBS_STATE_FILE = "jobs-state.json";
 export interface SpecRunWithoutCards {
   specId: string;
   runId: string;
-  /** A board run was given its summary once and left the findings note as it was. */
-  isGivenAgain?: true;
 }
 /**
- * App-private: the ids of the runs of specs that ended by themselves with no card and whose summary a board run
- * recorded in the findings note, as a JSON list; a board without it counts the runs ended before it as recorded.
+ * App-private: the ids of the runs of specs that ended by themselves with no card and whose summary was given to a
+ * board run that ended well, as a JSON list; a board without it counts the runs ended before it as recorded.
  */
 const RECORDED_SUMMARIES_FILE = "recorded-spec-run-summaries.json";
-/**
- * App-private: the ids of the runs of specs whose summary a board run was given once and did not record, as a JSON
- * list; the next board run is given it once more, after which it counts as recorded.
- */
-const SUMMARIES_GIVEN_ONCE_FILE = "spec-run-summaries-given-once.json";
 /** Largest spec file the app reads or writes. */
 export const MAX_SPEC_BYTES = 256 * 1024;
 const MAX_JOBS_STATE_BYTES = 2 * 1024 * 1024;
@@ -489,38 +482,23 @@ export class JobStore {
   }
 
   /**
-   * The runs of specs that ended by themselves with no card and whose summary no board run recorded in the findings
-   * note yet, oldest first, from the private records of the runs, each marked when a board run was given it once already.
+   * The runs of specs that ended by themselves with no card and whose summary was not yet given to a board run that
+   * ended well, oldest first, from the private records of the runs.
    */
   async readUnrecordedSummaries(boardFolder: string): Promise<SpecRunWithoutCards[]> {
     if (this.boards.appDataFolder === undefined) return [];
     return this.recordInOrder(async () => {
       const recorded = await this.listRecordedSummariesOnce(boardFolder);
-      const givenOnce = await this.readRunIdList(boardFolder, SUMMARIES_GIVEN_ONCE_FILE);
-      return (await this.readRunsWithoutCards(boardFolder))
-        .filter(({ runId }) => !recorded.has(runId))
-        .map((run) => (givenOnce?.has(run.runId) === true ? { ...run, isGivenAgain: true } : run));
+      return (await this.readRunsWithoutCards(boardFolder)).filter(({ runId }) => !recorded.has(runId));
     });
   }
 
-  /**
-   * Settles the summaries a board run that ended by itself was given. One counts as recorded when the accepted findings
-   * note `findingsText` names its run id, and otherwise once a board run was given it a second time; until then the next
-   * board run is given it once more.
-   */
-  async settleSummaries(boardFolder: string, runs: readonly SpecRunWithoutCards[], findingsText: string): Promise<void> {
+  /** Records that the summaries of these runs of specs were given to a board run that ended well; none is given again. */
+  async recordSummaries(boardFolder: string, runs: readonly SpecRunWithoutCards[]): Promise<void> {
     if (runs.length === 0 || this.boards.appDataFolder === undefined) return;
     await this.recordInOrder(async () => {
       const recorded = await this.listRecordedSummariesOnce(boardFolder);
-      const givenOnce = (await this.readRunIdList(boardFolder, SUMMARIES_GIVEN_ONCE_FILE)) ?? new Set<string>();
-      const isRecorded = ({ runId }: SpecRunWithoutCards) => findingsText.includes(runId) || givenOnce.has(runId);
-      const nowRecorded = runs.filter(isRecorded).map(({ runId }) => runId);
-      const givenNow = runs.filter((run) => !isRecorded(run)).map(({ runId }) => runId);
-      if (nowRecorded.length > 0) await this.writeRecordedSummaries(boardFolder, [...recorded, ...nowRecorded]);
-      const nextGivenOnce = [...givenOnce, ...givenNow].filter((runId) => !nowRecorded.includes(runId));
-      if (JSON.stringify(nextGivenOnce) !== JSON.stringify([...givenOnce])) {
-        await writeAppStatePrivateOnly(boardFolder, SUMMARIES_GIVEN_ONCE_FILE, JSON.stringify([...new Set(nextGivenOnce)], null, 2) + "\n", this.appDataFolder);
-      }
+      await this.writeRecordedSummaries(boardFolder, [...recorded, ...runs.map(({ runId }) => runId)]);
     });
   }
 
@@ -544,17 +522,13 @@ export class JobStore {
     return new Set(runIds);
   }
 
+  /** The run ids the list of recorded summaries holds; undefined when it is missing or not a JSON list. */
   private async readRecordedSummaries(boardFolder: string): Promise<Set<string> | undefined> {
-    return this.readRunIdList(boardFolder, RECORDED_SUMMARIES_FILE);
-  }
-
-  /** The run ids an app-private list holds; undefined when it is missing or not a JSON list. */
-  private async readRunIdList(boardFolder: string, fileName: string): Promise<Set<string> | undefined> {
-    const text = await readAppStateText(boardFolder, fileName, MAX_JOBS_STATE_BYTES, this.appDataFolder);
+    const text = await readAppStateText(boardFolder, RECORDED_SUMMARIES_FILE, MAX_JOBS_STATE_BYTES, this.appDataFolder);
     if (text === undefined) return undefined;
     const runIds = parseJsonList(text);
     if (runIds === undefined) {
-      console.warn(`The ${fileName} of "${boardFolder}" is not a JSON list; it is made again.`);
+      console.warn(`The ${RECORDED_SUMMARIES_FILE} of "${boardFolder}" is not a JSON list; it is made again.`);
       return undefined;
     }
     return new Set(runIds.filter((runId): runId is string => typeof runId === "string"));

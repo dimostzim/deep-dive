@@ -2778,8 +2778,8 @@ export class BoardStore {
    * Adds what a run of Redo these did to REDO_RESULTS_FILE, with `sentenceText`, the run's sentence on why the cards it
    * left do not depend on the changed answer, when it left some. A sentence of more than MAX_RUN_SENTENCE_WORDS words is
    * dropped, with the reason appended to the run's log `runLogFile`, and the user reads only the app's own sentence.
-   * Returns true when the cards left are listed again: the run gave no sentence that is kept, or its list named a card
-   * it was not given (`hasUnknownCardIds`), so the app cannot tell that they do not depend on the changed answer.
+   * Returns true when the cards left are listed again: the run's list named a card it was not given (`hasUnknownCardIds`),
+   * so the app cannot tell that they do not depend on the changed answer.
    */
   async recordRedoResult(
     boardFolder: string,
@@ -2800,7 +2800,7 @@ export class BoardStore {
           await appendConfinedLine(path.dirname(runLogFile), path.basename(runLogFile), JSON.stringify({ droppedRedoSentence: reason }) + "\n");
         }
       }
-      isLeftListedAgain = result.leftCount > 0 && (sentence === "" || hasUnknownCardIds);
+      isLeftListedAgain = result.leftCount > 0 && hasUnknownCardIds;
       const stored: StoredRedoResult = { ...result, ...(isLeftListedAgain ? { isLeftListedAgain } : sentence === "" ? {} : { sentence }) };
       await writeMessageFile(boardFolder, REDO_RESULTS_FILE, JSON.stringify([...(await readRedoResults(boardFolder)), stored], null, 2), this.appDataFolder);
     });
@@ -5090,7 +5090,7 @@ function makeRedoSentenceSingleLine(sentenceText: string | undefined): string {
 }
 
 /** Whether the app keeps the sentence of a run of Redo these (see `makeRedoSentenceSingleLine`): it has at most MAX_RUN_SENTENCE_WORDS words. */
-export function isRedoSentenceKept(sentenceText: string | undefined): boolean {
+function isRedoSentenceKept(sentenceText: string | undefined): boolean {
   const sentence = makeRedoSentenceSingleLine(sentenceText);
   return sentence !== "" && sentence.split(" ").length <= MAX_RUN_SENTENCE_WORDS;
 }

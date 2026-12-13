@@ -467,12 +467,12 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     // A figure shows its picture, its text and, for an extracted card, its source; how it was made goes to the methods.
     assert.ok(report.includes("#### Figure 4. Figure 1a: optical density crop\n\n![Figure 1a: optical density crop](figures/extracted-fig.png)\n\nCropped from the main paper.\n\n- **Source:** Figure 1a on page 1 of `sources/paper.pdf`\n- **Source caption:** Figure 1. Growth kinetics."));
     assert.ok(!report.includes("Card ID:") && !report.includes("Follow-up question") && !report.includes("**Packages:**"));
-    // A section with nothing to say is left out: no summary or discussion without the writer, no negative result.
-    for (const heading of ["## Summary", "## Negative results", "## Discussion"]) {
+    // A section with nothing to say is left out: no summary or discussion without the writer, no negative result, and
+    // no conclusion when no direction card is pinned and the interest profile has no open question.
+    for (const heading of ["## Summary", "## Negative results", "## Discussion", "## Conclusion and next steps"]) {
       assert.ok(!report.includes(heading), `${heading} must be left out`);
     }
-    // The board's current direction card is not pinned, and the report says so.
-    assert.ok(report.includes("## Conclusion and next steps\n\nThe board's current direction is not in this report.\n\n## Methods and reproducibility"), report);
+    assert.ok(!report.includes("current direction is not in this report"), report);
 
     // manifest.json is complete and valid.
     const manifest = JSON.parse(await readFile(exported.manifestPath, "utf8")) as {
@@ -689,7 +689,7 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     assert.ok(!reportWithoutLimitation.includes("## Discussion") && !reportWithoutLimitation.includes("**Limitations**"));
   });
 
-  test("marks a pinned earlier direction card as earlier, with its date and its own limitation, and says when the board's current direction is not in the report", async () => {
+  test("marks a pinned earlier direction card as earlier, with its date and its own limitation, and says when the board's current direction is not in the report only when an earlier direction is pinned", async () => {
     const boardFolder = path.join(boardsFolder, boardId);
     // A newer direction card becomes the board's current direction, so "growth-direction" is now an earlier one.
     await writeFile(
@@ -715,9 +715,26 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
       board.cards.filter((card) => card.direction !== undefined).map((card) => [card.id, card.direction!.isCurrent]),
       [["growth-direction", false], ["later-direction", true]].filter(([cardId]) => board.cards.some((card) => card.id === cardId)),
     );
+    // With no direction card pinned, neither the report nor the writer's instruction speaks of the current direction.
+    await pinCard(server, boardId, "computed-a");
+    let instruction = "";
+    const withoutDirection = await exportPinnedCards({
+      boardId,
+      boardFolder,
+      boardsFolder,
+      boardReport: await waitForRunEnd(server, boardId),
+      appDataFolder: dataFolder,
+      request: { destinationFolder: exportDest, title: "No Direction", initGit: false, synthesizeReport: true },
+      synthesizeNarrative: async (text) => {
+        instruction = text;
+        return { ok: true, markdown: "## Summary\n\nThe slope holds for strains A and B.\n" };
+      },
+    });
+    const reportWithoutDirection = await readFile(withoutDirection.reportPath, "utf8");
+    assert.ok(!reportWithoutDirection.includes("## Conclusion and next steps") && !reportWithoutDirection.includes("current direction"), reportWithoutDirection);
+    assert.doesNotMatch(instruction, /current direction is not in this export/);
     await pinCard(server, boardId, "growth-direction");
 
-    let instruction = "";
     const exported = await exportPinnedCards({
       boardId,
       boardFolder,
