@@ -1,27 +1,27 @@
 # Deep Dive
 
-Deep Dive is a desktop app for working through a research question with your own papers and data. It reads them, runs new analyses on the data, and shows each result as a card on a board, with the source it came from.
+Give Deep Dive your papers, your data and your question. It reads the papers, runs new analyses on the data, and lays the results out on one board, each with its source or its code.
 
-It runs on macOS and Linux and works through an agent program installed on your machine (Claude Code, Codex or Antigravity), with the subscription you already have.
+It runs on macOS and Linux, through an agent program on your machine (Claude Code, Codex or Antigravity) and the subscription you already have.
 
-## What it does
+## What you get
 
-- **Reads your sources.** It crops the figures, tables and passages of your PDFs that bear on your question.
-- **Runs new analyses** on your data files, and keeps the code behind each result.
-- **Proposes directions.** It states what the results show, what could change this, and what to test next.
-- **Searches the web** for more papers and data, and adds the ones you accept to the board.
-- **Asks you** when a choice depends on your preference.
-- **Remembers.** Each board keeps a short interest profile and a findings note, which the runs read and you can edit.
-- **Follows your feedback.** Thumbs, pins, prompts and remakes shape the next runs.
-- **Exports** the results you pinned as a report with the analysis code.
+- **The figures and tables that matter**, cropped from your PDFs, each with its source and page.
+- **New analyses of your data**, each with the Python code that made it.
+- **Where the work stands:** what the results show, what could change this, and what to test next.
+- **More papers and data from the web**, each proposed with a reason, which you add with **Add as source**.
+- **A board that remembers:** an interest profile and a findings note, which you can read and edit.
+- **A report** of the results you pinned, with the analysis code.
+
+You steer with thumbs, pins and prompts, and Deep Dive asks you when a choice depends on your preference.
 
 ## Install
 
 1. Download the `.dmg` (macOS 13 or later, Apple Silicon) or the `.deb` (Ubuntu or Debian, amd64) from [Releases](https://github.com/dimostzim/deep-dive/releases).
 2. Install it:
-   - **macOS:** drag **Deep Dive** into **Applications**. The first launch is refused, because the app is not notarized by Apple. Open **System Settings**, go to **Privacy & Security** and click **Open Anyway**. On macOS 13 and 14, Control-click the app and choose **Open** instead.
-   - **Linux:** `sudo apt install ./deep-dive_0.1.26_amd64.deb`.
-3. Install one agent program and sign in to it. The model picker in the app has an **Install** or **Sign in** button for each agent program that is not ready.
+   - **macOS:** drag **Deep Dive** into **Applications**. The first launch is refused, because the app is not notarized by Apple: open **System Settings**, **Privacy & Security**, and click **Open Anyway** (on macOS 13 and 14, Control-click the app and choose **Open**).
+   - **Linux:** `sudo apt install ./deep-dive_0.1.26_amd64.deb`
+3. Install one agent program and sign in. The model picker in the app has an **Install** or **Sign in** button for each one that is not ready.
 
 ### Ubuntu 24.04
 
@@ -29,6 +29,6 @@ The installed app needs no extra step on Ubuntu 24.04 or 26.04. If the app says 
 
 ## More
 
-The terms used on the board are defined in [GLOSSARY.md](GLOSSARY.md). Settings, the Antigravity sign-in, development and packaging are described in [docs/technical-notes.md](docs/technical-notes.md).
+The terms used on the board are defined in [GLOSSARY.md](GLOSSARY.md). Settings, development and packaging are described in [docs/technical-notes.md](docs/technical-notes.md).
 
 Deep Dive is under the MIT licence ([LICENSE](LICENSE)). The macOS app carries the PDF tools of poppler, which are under the GNU General Public License.
