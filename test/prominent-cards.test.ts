@@ -76,6 +76,20 @@ class ChoosingAgent extends FakeAgentProgram {
     return { held: heldPromise, release };
   }
 
+  /** Holds the run that comes next to a pause, such as a prompt before it writes its cards, until `release` is called. */
+  holdAtNextPause(): { held: Promise<void>; release: () => void } {
+    let held!: () => void;
+    let release!: () => void;
+    const heldPromise = new Promise<void>((resolve) => (held = resolve));
+    const releasePromise = new Promise<void>((resolve) => (release = resolve));
+    this.pauses.next = async () => {
+      this.pauses.next = async () => {};
+      held();
+      await releasePromise;
+    };
+    return { held: heldPromise, release };
+  }
+
   /** Holds the next board run once it has started, until `release` is called. */
   holdBoardRun(): { started: Promise<void>; release: () => void } {
     let started!: () => void;
@@ -450,6 +464,37 @@ describe("the choice of prominent cards", () => {
     assert.deepEqual(await readRefusedChoices(boardId), []);
   });
 
+  test("a board run that ends while a prompt has written its card but not reported it neither counts the card as its own nor puts it under More results", async () => {
+    const { boardId, release } = await createBoardWithHeldFirstAnalysis();
+    agent.prominentCards = { prominent: [] };
+    release();
+    await waitForBoard(server!, boardId, isIdle);
+
+    const boardRun = agent.holdBoardRun();
+    await startBoardRun(boardId);
+    await boardRun.started;
+    // The prompt's card carries the prefix of the prompt's run, which is known once the prompt has started.
+    const promptCards: FakeCard[] = [];
+    agent.promptCards = promptCards;
+    agent.prominentCards = { prominent: [] };
+    const beforeWriting = agent.holdAtNextPause();
+    await sendPrompt(boardId, "Show Figure 7 of paper A");
+    await beforeWriting.held;
+    const runId = (await readBoardReport(boardId)).targetedRuns[0]!.id;
+    const cardId = `p-${runId.replace(/^tr-/, "").slice(0, 6)}-figure-7`;
+    promptCards.push(makeExtractedCard(cardId, "paper-a.pdf", "Figure 7"));
+    const prompt = agent.holdAfterWriting(path.join(boardsFolder, boardId, "cards", `${cardId}.json`));
+    beforeWriting.release();
+    await prompt.held;
+
+    boardRun.release();
+    const afterBoardRun = await waitForBoard(server!, boardId, (next) => next.run === null && next.cards.some((card) => card.id === cardId));
+    assert.equal(afterBoardRun.cards.find((card) => card.id === cardId)!.moreResults, undefined, "the board run leaves the prompt's card where it is");
+    assert.match(afterBoardRun.nothingQualifiedMessage ?? "", /Update board/, "the board run made nothing of its own");
+    prompt.release();
+    await waitForBoard(server!, boardId, isIdle);
+  });
+
   test("a card the user moved onto the board stays there when a later prompt names it among its cards and chooses none", async () => {
     const { boardId, release } = await createBoardWithHeldFirstAnalysis();
     agent.prominentCards = { prominent: [] };
@@ -542,6 +587,22 @@ describe("the choice of prominent cards", () => {
     assert.equal(afterSecond.nothingQualifiedMessage, null);
     assert.equal(afterSecond.endOfRunMessage, null);
     assert.deepEqual(afterSecond.namedCards, [{ prompt: "Show the curve of paper C", cardId: chosen, title: title(chosen!), sentence: "It shows the curve of paper C." }]);
+    // The prompt history keeps the cards each prompt named, apart from the cards it made, after the message is replaced.
+    assert.deepEqual(
+      afterSecond.promptHistory?.map(({ text, outputCardIds, namedCards }) => ({ text, outputCardIds, namedCards })),
+      [
+        { text: "Show the curve of paper C", outputCardIds: [], namedCards: [{ cardId: chosen, sentence: "It shows the curve of paper C." }] },
+        {
+          text: prompt,
+          outputCardIds: ["p-new"],
+          namedCards: [
+            { cardId: waiting, sentence: "It shows the growth figure of paper A." },
+            { cardId: setAside, sentence: "It shows the table of paper B." },
+            { cardId: pinned, sentence: "It shows the curve of paper C." },
+          ],
+        },
+      ],
+    );
   });
 
   test("a prompt's new extracted card that repeats a crop on the board is refused with the existing card to name instead, while another panel of the same figure and an insight card about existing cards are kept", async () => {
@@ -615,5 +676,48 @@ describe("the choice of prominent cards", () => {
     assert.deepEqual(await readRunLogField(boardId, "droppedNamedCard"), [
       `The sentence for the named card ${JSON.stringify(figureThreeOfPaperB)} was dropped: it has 61 words, more than 60. The card is listed with a sentence of the app.`,
     ]);
+  });
+
+  test("the app's sentence for an existing card whose figure label holds a line break is one line", async () => {
+    const { boardId, release } = await createBoardWithHeldFirstAnalysis();
+    agent.prominentCards = { prominent: [] };
+    release();
+    await waitForBoard(server!, boardId, isIdle);
+    agent.promptCards = [makeExtractedCard("p-two-lines", "paper-a.pdf", "Figure 5\npanel B")];
+    agent.prominentCards = { prominent: ["p-two-lines"] };
+    await sendPrompt(boardId, "Show panel B of Figure 5 of paper A");
+    await waitForBoard(server!, boardId, (next) => isIdle(next) && next.cards.some((card) => card.id === "p-two-lines"));
+
+    agent.promptCards = [makeExtractedCard("p-one-line", "paper-a.pdf", "Figure 5 panel B")];
+    agent.prominentCards = { prominent: [] };
+    await sendPrompt(boardId, "Show Figure 5 panel B");
+    const board = await waitForBoard(server!, boardId, (next) => isIdle(next) && next.namedCards !== undefined);
+    assert.deepEqual(
+      board.namedCards?.map(({ cardId, sentence }) => ({ cardId, sentence })),
+      [{ cardId: "p-two-lines", sentence: "It already shows Figure 5 panel B on page 1 of paper-a.pdf." }],
+    );
+  });
+
+  test("of two new extracted cards of one prompt with the same crop, the second is refused, and a different panel of the same figure is kept", async () => {
+    const { boardId, release } = await createBoardWithHeldFirstAnalysis();
+    agent.prominentCards = { prominent: [] };
+    release();
+    await waitForBoard(server!, boardId, isIdle);
+    agent.promptCards = [
+      makeExtractedCard("p-copy-1", "paper-c.pdf", "Figure 2b"),
+      makeExtractedCard("p-copy-2", "paper-c.pdf", "Fig. 2B"),
+      makeExtractedCard("p-panel-c", "paper-c.pdf", "Figure 2c"),
+    ];
+    agent.prominentCards = { prominent: ["p-copy-1", "p-panel-c"] };
+    await sendPrompt(boardId, "Show panels b and c of Figure 2 of paper C");
+    const board = await waitForBoard(server!, boardId, (next) => isIdle(next) && next.cards.some((card) => card.id === "p-panel-c"));
+    const shown = board.cards.map((card) => card.id);
+    for (const cardId of ["p-copy-1", "p-panel-c"]) assert.ok(onBoard(board).includes(cardId), `${cardId} is on the board`);
+    assert.ok(!shown.includes("p-copy-2"), "the second copy is refused");
+    assert.deepEqual(await readRunLogField(boardId, "refusedCard"), [
+      'The card "p-copy-2" was refused: it shows Fig. 2B on page 1 of "paper-c.pdf", as the card "p-copy-1" of this prompt does.',
+    ]);
+    assert.equal(board.namedCards, undefined, "a card of the same prompt is not listed as an existing card");
+    assert.deepEqual(await readRefusedChoices(boardId), []);
   });
 });

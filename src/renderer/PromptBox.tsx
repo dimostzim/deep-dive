@@ -365,11 +365,13 @@ function PromptHistoryPopover({
               );
             }
             const visibleCardIds = item.outputCardIds.filter((cardId) => shownCardIds.has(cardId));
+            const visibleNamedCards = (item.namedCards ?? []).filter(({ cardId }) => shownCardIds.has(cardId));
+            const hasCards = visibleCardIds.length > 0 || visibleNamedCards.length > 0;
             const timeInfo = formatRelativeTime(item.time, nowMs);
             return (
               <li key={item.id} className="prompt-history-row" data-prompt-id={item.id}>
                 <div className="prompt-history-row-top">
-                  {visibleCardIds.length === 0 ? (
+                  {!hasCards ? (
                     <button
                       type="button"
                       className="prompt-history-text prompt-history-text--button"
@@ -393,14 +395,14 @@ function PromptHistoryPopover({
                     <CornerDownLeft size={13} strokeWidth={1.85} aria-hidden="true" />
                   </button>
                 </div>
-                {(timeInfo !== undefined || visibleCardIds.length > 0) && (
+                {(timeInfo !== undefined || hasCards) && (
                   <div className="prompt-history-meta">
                     {timeInfo !== undefined && (
                       <time className="prompt-history-time" dateTime={item.time} title={timeInfo.full}>
                         {timeInfo.label}
                       </time>
                     )}
-                    {visibleCardIds.length > 0 && (
+                    {hasCards && (
                       <div className="prompt-history-chips">
                         {visibleCardIds.map((cardId) => (
                           <button
@@ -409,6 +411,18 @@ function PromptHistoryPopover({
                             className="prompt-history-chip"
                             data-card-id={cardId}
                             title={`Jump to ${cardId}`}
+                            onClick={() => onJumpToCard(cardId)}
+                          >
+                            {cardId}
+                          </button>
+                        ))}
+                        {visibleNamedCards.map(({ cardId, sentence }) => (
+                          <button
+                            key={cardId}
+                            type="button"
+                            className="prompt-history-chip"
+                            data-card-id={cardId}
+                            title={sentence}
                             onClick={() => onJumpToCard(cardId)}
                           >
                             {cardId}

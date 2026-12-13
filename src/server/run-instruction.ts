@@ -341,6 +341,11 @@ export function specRunCardIdPrefix(runId: string): string {
   return `r-${runId.replace(/^tr-/, "").slice(0, 6)}-`;
 }
 
+/** Run-scoped card-ID prefix (`p-<6hex>-`) of the cards a prompt run makes, so that parallel prompt runs never overwrite each other's card files. */
+export function promptCardIdPrefix(runId: string): string {
+  return `p-${runId.replace(/^tr-/, "").slice(0, 6)}-`;
+}
+
 export type TargetedRunInstructionOptions =
   | {
       kind: "remake-card";
@@ -646,7 +651,7 @@ function describeTargetedTask(options: TargetedRunInstructionOptions): string {
       options.targetCardId !== undefined
         ? `Answer the user's prompt about card "${options.targetCardId}":`
         : `Answer the user's prompt for this board:`;
-    const runPrefix = `p-${options.runId.replace(/^tr-/, "").slice(0, 6)}-`;
+    const runPrefix = promptCardIdPrefix(options.runId);
     return [
       scopeLine,
       `Prompt: ${JSON.stringify(options.promptText)}`,

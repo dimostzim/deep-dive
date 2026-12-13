@@ -132,6 +132,7 @@ import {
   EXPORT_REPORT_WORK_PATH,
   formatSourceIngestLabel,
   REMADE_CARD_FOLDER,
+  promptCardIdPrefix,
   sourceIngestCardIdPrefix,
   specRunCardIdPrefix,
   TARGETED_RUN_OUTPUT_FILE,
@@ -480,6 +481,19 @@ export class RunController {
       if (entry.spec.kind !== "prompt" && listTargetCardIds(entry.spec).includes(cardId)) return true;
     }
     return false;
+  }
+
+  /** The card id prefixes of the prompt runs, source ingests and runs of specs of the board that still work. */
+  private readActiveTargetedCardIdPrefixes(boardId: string): string[] {
+    return [...(this.targetedRuns.get(boardId)?.entries() ?? [])].flatMap(([runId, entry]) =>
+      entry.spec.kind === "prompt"
+        ? [promptCardIdPrefix(runId)]
+        : entry.spec.kind === "source-ingest"
+          ? [sourceIngestCardIdPrefix(runId)]
+          : entry.spec.kind === "spec"
+            ? [specRunCardIdPrefix(runId)]
+            : [],
+    );
   }
 
   hasAnyActiveTargetedRunOfKind(boardId: string, kind: TargetedRunKind): boolean {
@@ -876,11 +890,14 @@ export class RunController {
           }
         }
         let tooLongQuestionCardCount = 0;
+        // A targeted run that still works may have written cards that it has not yet reported; they are not this run's.
+        const activeCardIdPrefixes = this.readActiveTargetedCardIdPrefixes(boardId);
+        const isOfActiveTargetedRun = (cardId: string) => activeCardIdPrefixes.some((prefix) => cardId.startsWith(prefix));
         if (isPrepared && !this.deletingBoards.has(boardId)) {
           // The run made the cards new since it was prepared, other than the cards of targeted runs.
           const atStart = boardRun.sourceVersionsAtStart!;
           const targetedOutputCardIds = new Set(replayUpdates.flatMap((update) => update.outputCardIds));
-          const isMadeByRun = (cardId: string) => !atStart.cardVersions.has(cardId) && !targetedOutputCardIds.has(cardId);
+          const isMadeByRun = (cardId: string) => !atStart.cardVersions.has(cardId) && !targetedOutputCardIds.has(cardId) && !isOfActiveTargetedRun(cardId);
           await tieRunCardsToSources(boardFolder, this.store.appDataFolder, atStart, isMadeByRun);
           tooLongQuestionCardCount = (await readTooLongQuestionCardIds(boardFolder, this.store.appDataFolder, isMadeByRun)).length;
           // The cards made from a source added from a suggestion card are written by the board run, or before it by the source's ingest.
@@ -895,7 +912,7 @@ export class RunController {
           // The run's own cards are those new since it was prepared, other than the cards of targeted runs and the cards brought back for a prompt.
           const ownCardIds = (await readShownCardViews(boardFolder, this.store.appDataFolder))
             .map((card) => card.id)
-            .filter((cardId) => !boardRun.shownCardVersionsAtStart!.has(cardId) && !targetedCardIds.has(cardId));
+            .filter((cardId) => !boardRun.shownCardVersionsAtStart!.has(cardId) && !targetedCardIds.has(cardId) && !isOfActiveTargetedRun(cardId));
           await this.store.applyProminentCardsChoice(boardFolder, [...boardRun.waitingCandidateIds, ...ownCardIds], [PROMINENT_CARDS_FILE], boardRun.runLogFile);
         }
         try {
@@ -946,7 +963,7 @@ export class RunController {
         ].filter((sentence): sentence is string => sentence !== undefined);
         if (sentences.length > 0) await writeEndOfRunMessage(boardFolder, [...new Set(sentences)].join("\n"), this.store.appDataFolder);
         else await removeEndOfRunMessage(boardFolder, this.store.appDataFolder);
-        if (isSuccessfulCompletion && choice !== null && !(await this.hasBoardRunMadeSomethingNew(boardFolder, boardRun, targetedCardIds))) {
+        if (isSuccessfulCompletion && choice !== null && !(await this.hasBoardRunMadeSomethingNew(boardFolder, boardRun, targetedCardIds, isOfActiveTargetedRun))) {
           await this.store.appendNothingQualifiedMessage(boardFolder, makeSentence("Update board", NOTHING_NEW_QUALIFIED));
         }
         // A stopped, failed or cut short run may not have followed what the user did, so the next run takes it as new.
@@ -1640,7 +1657,7 @@ export class RunController {
             return;
           }
           if (spec.kind === "source-ingest" || spec.kind === "spec") await this.store.addWaitingCandidates(boardFolder, mergedOutputIds);
-          let namedCardIds: string[] = [];
+          let namedCards: { cardId: string; sentence: string }[] = [];
           if (spec.kind === "prompt" && entry.runLogFile !== undefined) {
             const choiceSegments = [...TARGETED_RUNS_WORK_FOLDER.split("/"), runId, PROMINENT_CARDS_FILE];
             // A prompt chooses among the new cards it made: a card it names that was on the board before it started is not its own.
@@ -1651,7 +1668,7 @@ export class RunController {
               entry.runLogFile,
               spec.promptText,
             );
-            namedCardIds = await this.store.applyNamedCards(boardFolder, choiceSegments, cardIdsBefore, repeatedCardIds, entry.runLogFile, spec.label);
+            namedCards = await this.store.applyNamedCards(boardFolder, choiceSegments, cardIdsBefore, repeatedCardIds, entry.runLogFile, spec.label);
           }
           if (spec.kind === "remake-card") {
             await this.store.recordTargetedRemakeOutcome(boardFolder, spec.targetCardId, {
@@ -1679,9 +1696,10 @@ export class RunController {
             await this.store.recordTargetedPromptOutcome(boardFolder, runId, {
               lineNumber: spec.logLineNumber,
               outputCardIds: mergedOutputIds,
+              ...(namedCards.length === 0 ? {} : { namedCards }),
             });
             if (
-              namedCardIds.length === 0 &&
+              namedCards.length === 0 &&
               (await filterShownCardIds(boardFolder, mergedOutputIds, this.store.appDataFolder)).length === 0 &&
               (await this.jobs.readSpecIdsStartingWith(boardFolder, specIdPrefix(runId))).length === 0
             ) {
@@ -2331,11 +2349,17 @@ export class RunController {
   /**
    * Says whether a board run that ended well made something new of its own: a shown card that it made or that it chose
    * among as a waiting candidate, an earlier card whose card record it changed, such as a remade card, or a spec. The
-   * cards of targeted runs (`targetedCardIds`) and a card whose width alone changed are not its results.
+   * cards of targeted runs (`targetedCardIds`, and those for which `isOfActiveTargetedRun` holds) and a card whose
+   * width alone changed are not its results.
    */
-  private async hasBoardRunMadeSomethingNew(boardFolder: string, boardRun: BoardRun, targetedCardIds: ReadonlySet<string>): Promise<boolean> {
+  private async hasBoardRunMadeSomethingNew(
+    boardFolder: string,
+    boardRun: BoardRun,
+    targetedCardIds: ReadonlySet<string>,
+    isOfActiveTargetedRun: (cardId: string) => boolean,
+  ): Promise<boolean> {
     for (const card of await readShownCardViews(boardFolder, this.store.appDataFolder)) {
-      if (targetedCardIds.has(card.id)) continue;
+      if (targetedCardIds.has(card.id) || isOfActiveTargetedRun(card.id)) continue;
       const versionAtStart = boardRun.shownCardVersionsAtStart!.get(card.id);
       if (versionAtStart === undefined || boardRun.waitingCandidateIds.includes(card.id)) return true;
       if (versionAtStart !== card.version && (await readCardRecordText(boardFolder, card.id)) !== boardRun.shownCardRecordsAtStart!.get(card.id)) return true;

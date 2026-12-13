@@ -44,10 +44,12 @@ def api(path, body=None, method=None):
     with urllib.request.urlopen(req) as resp:
         return resp.status, json.loads(resp.read().decode() or "null")
 
-def open_board(p, width):
+def open_board(p, width, init_script=None):
     browser = p.chromium.launch(headless=True)
     page = browser.new_page(viewport={"width": width, "height": 900})
     page.on("pageerror", lambda err: page_errors.append(str(err)))
+    if init_script is not None:
+        page.add_init_script(init_script)
     page.goto(launch_url, wait_until="networkidle")
     page.get_by_role("button", name=board_name, exact=True).click()
     page.wait_for_selector(".card[data-card-id]")
@@ -258,8 +260,19 @@ with sync_playwright() as p:
       `
 import time
 held = []
+# Keeps each board report that the live updates bring, before the window takes it.
+record_live_reports = '''
+const BoardEvents = window.EventSource;
+window.liveReports = [];
+window.EventSource = class extends BoardEvents {
+  constructor(...args) {
+    super(...args);
+    this.addEventListener("message", (event) => window.liveReports.push(JSON.parse(event.data)));
+  }
+};
+'''
 with sync_playwright() as p:
-    browser, page = open_board(p, 1440)
+    browser, page = open_board(p, 1440, record_live_reports)
     # The pin is done on the server at once; only its response reaches the window late.
     page.route("**/cards/overview/actions", lambda route: held.append((route, route.fetch())))
     pin = page.locator('.card[data-card-id="overview"] .card-actions button[aria-label="Pin to the top"]')
@@ -271,12 +284,19 @@ with sync_playwright() as p:
     assert held, "the pin request did not reach the server"
     status, unpinned_board = api(f"api/boards/{enc}/cards/overview/actions", {"action": "unpin"})
     assert status == 200 and not unpinned_board["cards"][0]["pinned"], unpinned_board
-    # The live update of the unpin arrives while the response of the pin is held.
-    page.wait_for_timeout(1000)
+    # A live update read after the pin's response and showing the unpin is taken while that response is held, and the window draws it.
+    page.wait_for_function(
+        "(revision) => window.liveReports.some((report) => report.revision > revision && !report.cards[0].pinned)",
+        arg=held[0][1].json()["revision"],
+    )
+    page.evaluate("() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+    unpin = page.locator('.card[data-card-id="overview"] .card-actions button[aria-label="Unpin"]')
+    assert unpin.count() == 1, "until its response, the window shows the pin it asked for"
     route, response = held[0]
     route.fulfill(response=response)
-    page.wait_for_timeout(1000)
-    assert page.locator('.card[data-card-id="overview"] .card-actions button[aria-label="Unpin"]').count() == 0, "the card shows as pinned again"
+    # The window's own pin goes once the response is processed; then the newer live update shows.
+    page.locator('.card[data-card-id="overview"] .card-actions button[aria-label="Pin to the top"]').wait_for(state="attached", timeout=10000)
+    assert unpin.count() == 0, "the card shows as pinned again"
     assert page_errors == [], page_errors
     browser.close()
 `,
@@ -564,6 +584,38 @@ with sync_playwright() as p:
     assert panel.inner_text() == 'Prompt "How did the second strain grow?" is answered by Second growth result: It shows the growth of the second strain.', panel.inner_text()
     panel.get_by_role("button", name="Second growth result", exact=True).click()
     page.wait_for_selector('.card[data-card-id="second"] .card-panel.enlarged')
+    assert page_errors == [], page_errors
+    browser.close()
+`,
+    );
+  });
+
+  test("a named card and a run of Redo these whose saved texts hold line breaks show one row each, their white space made single", async (t) => {
+    const board = await startBoard(t, [makeResultCard("first", "First growth result"), makeResultCard("second", "Second growth result")], "Line breaks");
+    if (board === undefined) return;
+    const boardFolder = path.join(root, "boards", board.id);
+    await writeFile(
+      path.join(boardFolder, "named-cards.json"),
+      JSON.stringify([{ prompt: "Show Figure 1 panel B", cardId: "second", sentence: "It already shows Figure 1\npanel B on page 1 of paper.pdf." }]),
+    );
+    await writeFile(
+      path.join(boardFolder, "redo-results.json"),
+      JSON.stringify([{ question: "Which strain\nfirst?", listedCount: 2, remadeCardIds: ["first"], leftCount: 1, sentence: "Its result\ndoes not depend\n\non the answer." }]),
+    );
+    await runCheck(
+      board,
+      `
+with sync_playwright() as p:
+    browser, page = open_board(p, 1440)
+    messages = page.locator(".run-message.run-message--no-problem")
+    messages.first.wait_for()
+    assert messages.count() == 2, messages.all_inner_texts()
+    messages.nth(0).click()
+    rows = page.locator(".run-message-panel p")
+    assert rows.all_inner_texts() == ['Prompt "Show Figure 1 panel B" is answered by Second growth result: It already shows Figure 1 panel B on page 1 of paper.pdf.'], rows.all_inner_texts()
+    messages.nth(0).click()
+    messages.nth(1).click()
+    assert rows.all_inner_texts() == ['Redo these remade 1 of 2 cards made with the earlier answer to "Which strain first?": First growth result. It left 1 card as it was: its result does not depend on the changed answer. Its result does not depend on the answer.'], rows.all_inner_texts()
     assert page_errors == [], page_errors
     browser.close()
 `,

@@ -7,20 +7,25 @@ import { MessageButton } from "./MessageButton.tsx";
 /** The feedback of a Remake asked for from the notice of pinned cards that are not shown. */
 const REMAKE_HIDDEN_CARD_FEEDBACK = "Make this card again from its sources as they are now.";
 
+/** A text as one line, its white space made single, for a message that shows one row per item. */
+function makeSingleSpaced(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
 /**
  * What a run of Redo these did, in two parts around the titles of the cards it remade, if any: how many of the cards
  * made with the earlier answer it remade, and how many it left as they were because they do not depend on the changed
  * answer, with the run's sentence on why.
  */
 function describeRedoResult({ question, listedCount, remadeCards, leftCount, sentence }: RedoResult): { before: string; after: string } {
-  const before = `Redo these remade ${remadeCards.length} of ${listedCount} ${listedCount === 1 ? "card" : "cards"} made with the earlier answer to ${JSON.stringify(question)}${remadeCards.length === 0 ? "." : ": "}`;
+  const before = `Redo these remade ${remadeCards.length} of ${listedCount} ${listedCount === 1 ? "card" : "cards"} made with the earlier answer to ${JSON.stringify(makeSingleSpaced(question))}${remadeCards.length === 0 ? "." : ": "}`;
   const left =
     leftCount === 0
       ? ""
       : leftCount === 1
         ? " It left 1 card as it was: its result does not depend on the changed answer."
         : ` It left ${leftCount} cards as they were: their results do not depend on the changed answer.`;
-  return { before, after: `${remadeCards.length === 0 ? "" : "."}${left}${sentence === undefined ? "" : ` ${sentence}`}` };
+  return { before, after: `${remadeCards.length === 0 ? "" : "."}${left}${sentence === undefined ? "" : ` ${makeSingleSpaced(sentence)}`}` };
 }
 
 /**
@@ -57,7 +62,7 @@ export function RunBar({ board, onOpenCard }: { board: BoardReport; onOpenCard: 
     ?.map(({ id, title, reason }) => `Pinned card ${JSON.stringify(title ?? id)} is not shown: ${reason}.`)
     .join("\n");
   const namedCardsMessage = board.namedCards
-    ?.map(({ prompt, cardId, title, sentence }) => `Prompt ${JSON.stringify(prompt)} is answered by ${JSON.stringify(title ?? cardId)}: ${sentence}`)
+    ?.map(({ prompt, cardId, title, sentence }) => `Prompt ${JSON.stringify(prompt)} is answered by ${JSON.stringify(title ?? cardId)}: ${makeSingleSpaced(sentence)}`)
     .join("\n");
   const redoResultsMessage = board.redoResults
     ?.map((result) => {
@@ -103,18 +108,15 @@ export function RunBar({ board, onOpenCard }: { board: BoardReport; onOpenCard: 
               key={namedCardsMessage}
               message={namedCardsMessage}
               isProblem={false}
-              renderLine={(index) => {
-                const { prompt, cardId, title, sentence } = board.namedCards![index]!;
-                return (
-                  <>
-                    Prompt {JSON.stringify(prompt)} is answered by{" "}
-                    <button className="run-message-card-link" onClick={() => onOpenCard(cardId)}>
-                      {title ?? cardId}
-                    </button>
-                    : {sentence}
-                  </>
-                );
-              }}
+              rows={board.namedCards!.map(({ prompt, cardId, title, sentence }) => (
+                <>
+                  Prompt {JSON.stringify(prompt)} is answered by{" "}
+                  <button className="run-message-card-link" onClick={() => onOpenCard(cardId)}>
+                    {title ?? cardId}
+                  </button>
+                  : {makeSingleSpaced(sentence)}
+                </>
+              ))}
             />
           )}
           {redoResultsMessage !== undefined && (
@@ -122,8 +124,7 @@ export function RunBar({ board, onOpenCard }: { board: BoardReport; onOpenCard: 
               key={redoResultsMessage}
               message={redoResultsMessage}
               isProblem={false}
-              renderLine={(index) => {
-                const result = board.redoResults![index]!;
+              rows={board.redoResults!.map((result) => {
                 const { before, after } = describeRedoResult(result);
                 return (
                   <>
@@ -139,7 +140,7 @@ export function RunBar({ board, onOpenCard }: { board: BoardReport; onOpenCard: 
                     {after}
                   </>
                 );
-              }}
+              })}
             />
           )}
           <button className="run-button" onClick={() => send(startRun)} disabled={isSending}>

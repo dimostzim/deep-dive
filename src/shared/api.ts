@@ -430,6 +430,8 @@ export interface PromptHistoryItem {
   cardId?: string;
   /** Currently shown card ids produced by this prompt. */
   outputCardIds: string[];
+  /** The currently shown cards that already existed and that the prompt named as answers, each with its sentence; omitted when none. */
+  namedCards?: Pick<NamedCard, "cardId" | "sentence">[];
   /** Present only for an answered question card. */
   answeredQuestion?: AnsweredQuestion;
 }

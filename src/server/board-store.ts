@@ -543,6 +543,8 @@ export interface TargetedWebSearchOutcome {
 export interface TargetedPromptOutcome {
   lineNumber: number;
   outputCardIds: string[];
+  /** The cards that already existed and that the prompt named as answers, kept apart from the cards it made. */
+  namedCards?: Pick<NamedCard, "cardId" | "sentence">[];
 }
 
 /** Outcome recorded when a targeted per-source ingestion worker succeeds for a source file. */
@@ -1600,6 +1602,11 @@ function buildPromptHistory(
       }
     }
   }
+  const namedCardsByLine = new Map<number, Pick<NamedCard, "cardId" | "sentence">[]>();
+  for (const outcome of Object.values(targetedOutcomes?.prompts ?? {})) {
+    const shownNamedCards = (outcome.namedCards ?? []).filter(({ cardId }) => shownCardIds.has(cardId));
+    if (shownNamedCards.length > 0) namedCardsByLine.set(outcome.lineNumber, [...(namedCardsByLine.get(outcome.lineNumber) ?? []), ...shownNamedCards]);
+  }
   const refusedLines = new Set(targetedOutcomes?.refusedLines ?? []);
   const items: { lineNumber: number; item: PromptHistoryItem }[] = [
     ...recentPrompts
@@ -1612,6 +1619,7 @@ function buildPromptHistory(
           time: prompt.time,
           ...(prompt.cardId === undefined ? {} : { cardId: prompt.cardId }),
           outputCardIds: outputsByLine.get(prompt.lineNumber) ?? [],
+          ...(namedCardsByLine.has(prompt.lineNumber) ? { namedCards: namedCardsByLine.get(prompt.lineNumber) } : {}),
         },
       })),
     ...answeredQuestions.map(({ lineNumber, time, cardId, questionText, answer, question, cardsOfEarlierAnswer }) => ({
@@ -3313,12 +3321,20 @@ export class BoardStore {
       for (const cardId of newCardIds) {
         const record = shownCards.get(cardId)?.record;
         const crop = record === undefined ? undefined : nameCrop(record);
-        const existingCardId = crop === undefined ? undefined : existingCardIdsByCrop.get(crop);
-        if (existingCardId === undefined) continue;
+        if (crop === undefined) continue;
+        const existingCardId = existingCardIdsByCrop.get(crop);
+        if (existingCardId === undefined) {
+          // A later copy of this crop in the same prompt repeats this card.
+          existingCardIdsByCrop.set(crop, cardId);
+          continue;
+        }
         refusedCardIds.push(cardId);
-        repeatedCardIds.push(existingCardId);
+        const isOwnCard = newCardIds.includes(existingCardId);
+        if (!isOwnCard) repeatedCardIds.push(existingCardId);
         const { source, page, figure } = readCardRecordFields(record!);
-        const refusal = `The card ${JSON.stringify(cardId)} was refused: it shows ${figure} on page ${page} of ${JSON.stringify(source)}, as the card ${JSON.stringify(existingCardId)} does. Name ${JSON.stringify(existingCardId)} in "namedCards" of ${PROMINENT_CARDS_FILE} instead.`;
+        const refusal = isOwnCard
+          ? `The card ${JSON.stringify(cardId)} was refused: it shows ${figure} on page ${page} of ${JSON.stringify(source)}, as the card ${JSON.stringify(existingCardId)} of this prompt does.`
+          : `The card ${JSON.stringify(cardId)} was refused: it shows ${figure} on page ${page} of ${JSON.stringify(source)}, as the card ${JSON.stringify(existingCardId)} does. Name ${JSON.stringify(existingCardId)} in "namedCards" of ${PROMINENT_CARDS_FILE} instead.`;
         await appendConfinedLine(path.dirname(runLogFile), path.basename(runLogFile), JSON.stringify({ refusedCard: refusal } satisfies RefusedCard) + "\n");
       }
       if (refusedCardIds.length > 0) {
@@ -3336,7 +3352,7 @@ export class BoardStore {
    * `describeExistingCard`), each card of `repeatedCardIds`, the existing cards that the run's refused crops repeat, and
    * each card whose name the run gave a sentence of more than MAX_RUN_SENTENCE_WORDS words. A named card under
    * More results or Set aside moves onto the board, as "Show on board" and "Bring back" move it, without an entry in
-   * the log of interactions. The named cards are added to NAMED_CARDS_FILE, and their ids returned.
+   * the log of interactions. The named cards are added to NAMED_CARDS_FILE, and returned with their sentences.
    */
   async applyNamedCards(
     boardFolder: string,
@@ -3345,8 +3361,9 @@ export class BoardStore {
     repeatedCardIds: readonly string[],
     runLogFile: string,
     prompt: string,
-  ): Promise<string[]> {
+  ): Promise<Pick<NamedCard, "cardId" | "sentence">[]> {
     const namedCardIds: string[] = [];
+    const namedCards: Omit<NamedCard, "title">[] = [];
     await this.recordInOrder(async () => {
       if (!(await isExistingBoardFolder(boardFolder))) return;
       const choiceText = await readConfinedTextFile(boardFolder, choiceSegments, MAX_METADATA_BYTES);
@@ -3358,7 +3375,6 @@ export class BoardStore {
         await dropName(`Every named card was dropped: "namedCards" is not a list of {"cardId", "sentence"}.`);
       }
       const { shownCards } = await checkBoardCards(boardFolder, this.appDataFolder);
-      const namedCards: Omit<NamedCard, "title">[] = [];
       const cardIdsNamedByApp = [...repeatedCardIds];
       for (const name of Array.isArray(runNames) ? (runNames as unknown[]) : []) {
         if (!isJsonObject(name) || typeof name.cardId !== "string" || typeof name.sentence !== "string" || name.sentence.trim() === "") {
@@ -3404,7 +3420,7 @@ export class BoardStore {
       }
       await writeMessageFile(boardFolder, NAMED_CARDS_FILE, JSON.stringify([...(await readNamedCards(boardFolder)), ...namedCards], null, 2), this.appDataFolder);
     });
-    return namedCardIds;
+    return namedCards.map(({ cardId, sentence }) => ({ cardId, sentence }));
   }
 
   /**
@@ -4824,7 +4840,7 @@ const MAX_RUN_SENTENCE_WORDS = 60;
 /** The app's sentence for an existing card that answers a prompt, from its card record. */
 function describeExistingCard(record: Record<string, unknown>): string {
   const { kind, source, page, figure, inputFiles } = readCardRecordFields(record);
-  if (kind === "extracted") return `It already shows ${figure} on page ${page} of ${source}.`;
+  if (kind === "extracted") return `It already shows ${figure!.replace(/\s+/g, " ").trim()} on page ${page} of ${source}.`;
   if (kind === "computed" && inputFiles !== undefined && inputFiles.length > 0) return `It already shows a result computed from ${inputFiles.join(", ")}.`;
   return "It is a card that already exists.";
 }
@@ -4950,7 +4966,18 @@ export async function readTargetedOutcomes(boardFolder: string, appDataFolder?: 
       if (!isValidCardId(runId) || !isJsonObject(raw)) continue;
       if (typeof raw.lineNumber !== "number" || !Number.isInteger(raw.lineNumber) || raw.lineNumber < 1) continue;
       if (!isCardIdList(raw.outputCardIds)) continue;
-      prompts[runId] = { lineNumber: raw.lineNumber, outputCardIds: raw.outputCardIds.filter(isValidCardId) };
+      const namedCards = Array.isArray(raw.namedCards)
+        ? raw.namedCards.flatMap((name) =>
+            isJsonObject(name) && typeof name.cardId === "string" && isValidCardId(name.cardId) && typeof name.sentence === "string"
+              ? [{ cardId: name.cardId, sentence: name.sentence }]
+              : [],
+          )
+        : [];
+      prompts[runId] = {
+        lineNumber: raw.lineNumber,
+        outputCardIds: raw.outputCardIds.filter(isValidCardId),
+        ...(namedCards.length === 0 ? {} : { namedCards }),
+      };
       handledSet.add(raw.lineNumber);
     }
   }
