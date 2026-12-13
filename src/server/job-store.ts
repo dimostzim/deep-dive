@@ -347,6 +347,12 @@ export class JobStore {
     return (await this.readSpecSummaries(boardFolder)).map((spec) => spec.id).filter((id) => id.startsWith(prefix));
   }
 
+  /** Returns, by spec id, when the app first saw each spec of the board, as an ISO date. */
+  async readAddedTimes(boardId: string): Promise<Map<string, string>> {
+    const state = await this.readState(await this.boards.boardFolder(boardId));
+    return new Map([...state].map(([specId, entry]) => [specId, entry.addedAt]));
+  }
+
   /** Returns the text of a spec that is in the queue. */
   async readSpecText(boardId: string, specId: string): Promise<string> {
     const boardFolder = await this.boards.boardFolder(boardId);

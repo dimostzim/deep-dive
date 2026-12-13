@@ -1206,6 +1206,105 @@ button svg {
   font-variant-numeric: tabular-nums;
 }
 
+/* Above the cards: one closed line of plain text that says what changed since the user last left the board, and its groups when opened. */
+.since-last-visit {
+  padding: 12px 24px 0;
+}
+
+.since-last-visit-line {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.since-last-visit-toggle,
+.since-last-visit-dismiss,
+.since-last-visit-link {
+  padding: 0;
+  border: none;
+  background: none;
+  text-align: left;
+}
+
+.since-last-visit-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-ui);
+}
+
+.since-last-visit-toggle:hover,
+.since-last-visit-dismiss:hover {
+  color: var(--text);
+}
+
+.since-last-visit-toggle:hover span,
+.since-last-visit-link:hover .since-last-visit-link-text {
+  text-decoration: underline;
+}
+
+.since-last-visit-toggle svg {
+  transition: transform var(--duration-normal) var(--ease-out);
+}
+
+.since-last-visit-toggle[aria-expanded="true"] svg {
+  transform: rotate(90deg);
+}
+
+.since-last-visit-dismiss {
+  display: inline-flex;
+  flex: none;
+  margin-left: auto;
+  color: var(--muted);
+}
+
+.since-last-visit-groups {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr));
+  gap: 12px 24px;
+  padding: 8px 0 4px 21px;
+}
+
+.since-last-visit-group h3 {
+  margin: 0 0 4px;
+  color: var(--muted);
+  font-size: var(--text-small);
+  font-weight: 500;
+}
+
+.since-last-visit-group ul {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--text-small);
+}
+
+.since-last-visit-link {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  color: var(--text);
+}
+
+.since-last-visit-link-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.since-last-visit-link-note {
+  color: var(--muted);
+}
+
+.since-last-visit-message {
+  color: var(--text-secondary);
+}
+
 /* The initializing screen with the start-up questions: a column above the board, where the first cards appear below it. */
 .start-up-questions {
   display: flex;

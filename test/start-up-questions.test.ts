@@ -20,7 +20,7 @@ import { RunController } from "../src/server/run-controller.ts";
 import { startServer, type RunningServer } from "../src/server/server.ts";
 import { createStartUpQuestionsInstruction } from "../src/server/run-instruction.ts";
 import { makeStartUpQuestionCards, parseStartUpQuestions, type StartUpQuestion } from "../src/server/start-up-questions.ts";
-import type { BoardReport, StartUpQuestionReport } from "../src/shared/api.ts";
+import type { BoardReport, SinceLastVisitReport, StartUpQuestionReport } from "../src/shared/api.ts";
 import type { CardRecord } from "../src/shared/card-record.ts";
 import { writeTinyPaper } from "./tiny-paper.ts";
 
@@ -680,6 +680,33 @@ describe("start-up questions", () => {
     assert.ok(boardRunInstructions[0]!.includes(describeQuestion(SCALE_QUESTION, "start-up-question-1", undefined)));
   });
 
+  test("start-up questions asked after the user left the board are listed since the last visit, also after a restart, and once the user leaves again they are not, also after two restarts", async () => {
+    const questionsGate = makeGate();
+    agentProgram.startUpQuestionsPause = () => questionsGate.pause();
+    const created = await createBoard("Away during start-up", ["growth.csv"]);
+    const boardUrl = `api/boards/${encodeURIComponent(created.id)}`;
+    const leave = async () => assert.equal((await fetch(`${server!.url}${boardUrl}/last-visit`, { method: "POST", headers: server!.authHeaders })).status, 204);
+    const listedStartUpQuestions = async () => {
+      await waitForWait(created.id);
+      const report = await request<SinceLastVisitReport | null>(`${boardUrl}/since-last-visit`);
+      return (report?.choices ?? []).flatMap((choice) => (choice.kind === "start-up-question" ? [choice.cardId] : []));
+    };
+    await leave();
+    gate.release();
+    questionsGate.release();
+    const askedQuestions = (await waitForWait(created.id)).startUpQuestions!.map((question) => question.cardId);
+    assert.ok(askedQuestions.length > 0);
+    assert.deepEqual(await listedStartUpQuestions(), askedQuestions);
+    await restartServer(LONG_WAIT_MS);
+    assert.deepEqual(await listedStartUpQuestions(), askedQuestions);
+
+    await leave();
+    assert.deepEqual(await listedStartUpQuestions(), []);
+    await restartServer(LONG_WAIT_MS);
+    await restartServer(LONG_WAIT_MS);
+    assert.deepEqual(await listedStartUpQuestions(), []);
+  });
+
   test("a start-up questions run that fails does not hold the first analysis run back", async () => {
     const startRun = agentProgram.startRun.bind(agentProgram);
     agentProgram.startRun = (runRequest, reportProgress) => {
@@ -1001,6 +1028,61 @@ with sync_playwright() as p:
     assert.equal(boardRunInstructions.length, 1);
     assert.ok(boardRunInstructions[0]!.includes(describeQuestion(SCALE_QUESTION, "start-up-question-1", "Linear scale")));
     assert.deepEqual(openQuestionCardIds(await request<BoardReport>(`api/boards/${encodeURIComponent(stopped.id)}`)), ["start-up-question-2"]);
+  });
+
+  test("in the window, the line of what changed since the last visit lists start-up questions kept across a restart, and their link brings the start-up questions into view", async (t) => {
+    const hasDistRenderer = await stat(path.join(DIST_RENDERER_FOLDER, "index.html"))
+      .then((info) => info.isFile())
+      .catch(() => false);
+    if (!hasDistRenderer) {
+      t.skip("dist/renderer is not built yet; run npm run build first");
+      return;
+    }
+    const hasPlaywright = await execFileAsync("python3", ["-c", "import playwright.sync_api"], { timeout: 10_000 })
+      .then(() => true)
+      .catch(() => false);
+    if (!hasPlaywright) {
+      t.skip("Python Playwright is not installed on this host");
+      return;
+    }
+    const questionsGate = makeGate();
+    agentProgram.startUpQuestionsPause = () => questionsGate.pause();
+    const created = await createBoard("Asked while away", ["growth.csv"]);
+    const lastVisit = await fetch(`${server!.url}api/boards/${encodeURIComponent(created.id)}/last-visit`, { method: "POST", headers: server!.authHeaders });
+    assert.equal(lastVisit.status, 204);
+    gate.release();
+    questionsGate.release();
+    await waitForWait(created.id);
+    await restartServer(LONG_WAIT_MS);
+    const shownQuestions = (await waitForWait(created.id)).startUpQuestions!;
+    assert.ok(shownQuestions.length > 1);
+
+    const pythonUiCheck = `
+import sys
+from playwright.sync_api import sync_playwright
+
+errors = []
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True)
+    page = browser.new_page(viewport={"width": 800, "height": 500})
+    page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    page.goto(sys.argv[1], wait_until="networkidle")
+    page.get_by_role("button", name="Asked while away", exact=True).click()
+    page.locator(".start-up-questions-wait").wait_for()
+    line = page.locator(".since-last-visit")
+    toggle = line.locator(".since-last-visit-toggle")
+    assert f"{sys.argv[2]} questions waiting" in toggle.inner_text(), toggle.inner_text()
+    toggle.click()
+    panel = page.locator(".start-up-questions")
+    is_in_view = "el => { const box = el.getBoundingClientRect(); return box.top >= 0 && box.top < window.innerHeight; }"
+    assert not panel.evaluate(is_in_view), "the opened line pushes the start-up questions below the window"
+    line.get_by_role("button", name=sys.argv[3]).click()
+    page.wait_for_function("el => { const box = el.getBoundingClientRect(); return box.top >= 0 && box.top < window.innerHeight; }", arg=panel.element_handle())
+    assert errors == [], errors
+    browser.close()
+`;
+    await execFileAsync("python3", ["-c", pythonUiCheck, server!.launchUrl, String(shownQuestions.length), shownQuestions.at(-1)!.question.text], { timeout: 40_000 });
   });
 
   test("retrying an accept of the recommended answers that failed after its first answer takes every answered question card off the board", async () => {

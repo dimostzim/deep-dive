@@ -28,6 +28,7 @@ import type {
   RemakeCardRequest,
   SendToEndRequest,
   Settings,
+  SinceLastVisitReport,
   SpecTextReport,
   StartExportPinnedResponse,
   ThumbsDownRequest,
@@ -249,6 +250,8 @@ export const writeMemoryFile = (boardId: string, kind: MemoryFileKind, edit: Mem
 export const keepStatedLine = (boardId: string, proposalId: string) =>
   requestJson<BoardReport>(`${boardPath(boardId)}/stated-line-proposals/${encodeURIComponent(proposalId)}/keep`, { method: "POST" });
 export const rebuildFindings = (boardId: string) => requestJson<BoardReport>(`${boardPath(boardId)}/findings/rebuild`, { method: "POST" });
+export const readSinceLastVisit = (boardId: string) => requestJson<SinceLastVisitReport | null>(`${boardPath(boardId)}/since-last-visit`);
+export const recordLastVisit = (boardId: string) => requestJson<void>(`${boardPath(boardId)}/last-visit`, { method: "POST" });
 export const readMemoryVersions = (boardId: string, kind: MemoryFileKind) =>
   requestJson<MemoryVersionsReport>(`${boardPath(boardId)}/${kind}/versions`);
 export const writeAgentProgramChoice = (boardId: string, choice: AgentProgramChoice) =>

@@ -2,6 +2,7 @@ import { CornerDownLeft, CornerDownRight, FileText, History, Pencil } from "luci
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { AnsweredQuestion, BoardReport, CardOfEarlierAnswer, EarlierAnswerChoice, PromptHistoryItem } from "../shared/api.ts";
+import type { MemoryFileKind } from "../shared/board-memory.ts";
 import { BoardAgentProgramPicker } from "./AgentProgramPicker.tsx";
 import { answerQuestion, chooseAboutEarlierAnswerCards } from "./api.ts";
 import { BoardMemory } from "./BoardMemory.tsx";
@@ -43,12 +44,15 @@ export function PromptBox({
   onSendPrompt,
   onFocusCard,
   onOpenCard,
+  memoryRequest,
 }: {
   board: BoardReport;
   onBoardSaved: (board: BoardReport) => void;
   onSendPrompt: (text: string) => Promise<unknown>;
   onFocusCard: (cardId: string) => void;
   onOpenCard: (cardId: string) => void;
+  /** Opens the interest profile and findings at this file each time it is a new request. */
+  memoryRequest?: { kind: MemoryFileKind };
 }) {
   const [error, setError] = useState<string>();
   const [isProfileOpen, setIsProfileOpen] = useState(false);
@@ -71,6 +75,12 @@ export function PromptBox({
   useEffect(() => {
     if (!hasHistory && isHistoryOpen) setIsHistoryOpen(false);
   }, [hasHistory, isHistoryOpen]);
+
+  useEffect(() => {
+    if (memoryRequest === undefined) return;
+    setIsHistoryOpen(false);
+    setIsProfileOpen(true);
+  }, [memoryRequest]);
 
   const closeHistory = useCallback((returnFocus: boolean) => {
     setIsHistoryOpen(false);
@@ -133,7 +143,7 @@ export function PromptBox({
   return (
     <div className="prompt-dock">
       {/* Kept in the page while closed, so that an unsaved edit survives closing it. */}
-      <BoardMemory board={board} hidden={!isProfileOpen} onClose={closeProfile} onBoardSaved={onBoardSaved} />
+      <BoardMemory board={board} hidden={!isProfileOpen} kindRequest={memoryRequest} onClose={closeProfile} onBoardSaved={onBoardSaved} />
       {error !== undefined && <p className="error">{error}</p>}
       <div className="prompt-row">
         <BoardAgentProgramPicker board={board} onBoardSaved={onBoardSaved} />

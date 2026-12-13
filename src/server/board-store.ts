@@ -142,6 +142,8 @@ export const CARDS_BEFORE_SHORT_QUESTION_RULES_FILE = "cards-before-short-questi
  * its card record}}; the current one is the one whose card record the board showed last.
  */
 const DIRECTION_CARDS_FILE = "direction-cards.json";
+/** App-private: when the user last left the board or dismissed what changed since the last visit, as {"time": "<ISO date>"}; missing until then. */
+const LAST_VISIT_FILE = "last-visit.json";
 /** App-private: the start-up question cards the app wrote; see CardContext.startUpQuestionCards. */
 export const START_UP_QUESTION_CARDS_FILE = "start-up-question-cards.json";
 /** The cards shown when the last run started; the cards shown now that it does not list are New. */
@@ -345,6 +347,8 @@ export interface StartUpWait {
   /** What the source ingests could not read, which the first analysis run reports. */
   errorSentences: string[];
   preserveCardsBeforeRun: boolean;
+  /** When the questions were asked, in milliseconds since 1970; missing in a record written before the app kept it. */
+  askedAt?: number;
 }
 
 /** What the board held when a run took it, kept for the next run once the run has finished. */
@@ -2778,7 +2782,8 @@ export class BoardStore {
       !isAgentProgramChoice(wait.choice) ||
       !Array.isArray(wait.errorSentences) ||
       !wait.errorSentences.every((sentence) => typeof sentence === "string") ||
-      typeof wait.preserveCardsBeforeRun !== "boolean"
+      typeof wait.preserveCardsBeforeRun !== "boolean" ||
+      (wait.askedAt !== undefined && typeof wait.askedAt !== "number")
     ) {
       console.warn(`The ${START_UP_WAIT_FILE} of "${boardFolder}" is not a record of start-up questions; it counts as missing.`);
       return undefined;
@@ -2866,6 +2871,47 @@ export class BoardStore {
   /** The versions of the interest profile or the findings note that the app accepted, oldest first. */
   async listMemoryVersions(boardId: string, kind: MemoryFileKind): Promise<MemoryVersion[]> {
     return readMemoryVersions(await this.boardFolder(boardId), kind, this.appDataFolder);
+  }
+
+  /** Returns when the user last left the board, as an ISO date; undefined until the user first leaves it. */
+  async readLastVisit(boardId: string): Promise<string | undefined> {
+    const text = await readAppStateText(await this.boardFolder(boardId), LAST_VISIT_FILE, MAX_SMALL_METADATA_BYTES, this.appDataFolder);
+    const parsed = text === undefined ? undefined : parseJson(text);
+    return isJsonObject(parsed) && typeof parsed.time === "string" && !Number.isNaN(Date.parse(parsed.time)) ? parsed.time : undefined;
+  }
+
+  /** Records now as when the user last left the board. */
+  async recordLastVisit(boardId: string): Promise<void> {
+    const boardFolder = await this.boardFolder(boardId);
+    const text = JSON.stringify({ time: new Date().toISOString() }) + "\n";
+    if (this.appDataFolder === undefined) await writeConfinedFile(boardFolder, [], LAST_VISIT_FILE, text);
+    else await writeAppStatePrivateOnly(boardFolder, LAST_VISIT_FILE, text, this.appDataFolder);
+  }
+
+  /**
+   * Returns, by card id, the kind of each of the cards and when its card record was last written, in milliseconds since
+   * 1970: a run writes it when it makes the card, remakes it or rewrites a direction card. A card whose card record
+   * cannot be read is left out.
+   */
+  async readCardRecordTimes(boardId: string, cardIds: readonly string[]): Promise<Map<string, { kind: CardKind; writtenAt: number }>> {
+    const boardFolder = await this.boardFolder(boardId);
+    const entries = await Promise.all(
+      cardIds.map(async (cardId) => {
+        const verifiedPath = await verifyConfinedPath(boardFolder, `${CARDS_FOLDER}/${cardId}${CARD_RECORD_EXTENSION}`, [CARDS_FOLDER]);
+        const info = verifiedPath === undefined ? undefined : await lstat(verifiedPath).catch(() => undefined);
+        const recordText = info === undefined ? undefined : await readCardRecordText(boardFolder, cardId);
+        const record = recordText === undefined ? undefined : parseJson(recordText);
+        const kind = isJsonObject(record) ? readCardRecordFields(record).kind : undefined;
+        return kind === undefined ? [] : [[cardId, { kind, writtenAt: info!.mtimeMs }] as const];
+      }),
+    );
+    return new Map(entries.flat());
+  }
+
+  /** Returns when the end-of-run message was last written, in milliseconds since 1970; undefined when there is none. */
+  async readEndOfRunMessageTime(boardId: string): Promise<number | undefined> {
+    const verifiedPath = await verifyConfinedPath(await this.boardFolder(boardId), END_OF_RUN_MESSAGE_FILE);
+    return verifiedPath === undefined ? undefined : (await lstat(verifiedPath).catch(() => undefined))?.mtimeMs;
   }
 
   /**

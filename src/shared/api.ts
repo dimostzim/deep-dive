@@ -2,7 +2,7 @@
 
 import type { AgentModel, ModelChoice } from "../agent-programs/agent-program.ts";
 import type { ClosedOpenQuestion, MemoryFileKind, StatedLineProposal } from "./board-memory.ts";
-import type { QuestionOption } from "./card-record.ts";
+import type { CardKind, QuestionOption } from "./card-record.ts";
 
 export type Theme = "dark" | "light";
 
@@ -614,6 +614,30 @@ export interface BoardReport {
   /** When the first analysis run starts by itself, while the start-up window waits for answers; omitted otherwise. */
   firstAnalysisStartsAt?: string;
 }
+
+/**
+ * What changed on a board since the user last left it, from the records the board keeps, as the line above the cards
+ * lists it. Each list holds what is still so now, such as a new card that is still shown.
+ */
+export interface SinceLastVisitReport {
+  /** The new cards shown on the board or waiting under More results, other than direction and question cards, in the order shown. */
+  newCards: { cardId: string; title?: string; kind: CardKind; isInMoreResults: boolean }[];
+  /** The findings of the findings note, without the cards they name, that a run added, reworded, marked disputed or dropped into the findings archive. */
+  findings: { text: string; change: "added" | "reworded" | "disputed" | "archived" }[];
+  /** The current direction card, when a run made or rewrote it with another conclusion; absent otherwise. */
+  direction?: { cardId: string; title?: string; conclusion?: string };
+  /** The choices that came and wait for the user. */
+  choices: SinceLastVisitChoice[];
+  /** The sentences of the end-of-run message, when it was written since; each says why a run failed or what it could not read. */
+  failedRuns: string[];
+}
+
+/** A choice that waits for the user, with what opens the place where it is made. */
+export type SinceLastVisitChoice =
+  | { kind: "start-up-question"; cardId: string; question: string }
+  | { kind: "question-card"; cardId: string; question: string }
+  | { kind: "stated-line-proposal"; proposalId: string; statedLine: string }
+  | { kind: "spec"; specId: string; title: string };
 
 /** What the enlarged card shows of its card record. */
 export interface CardRecordReport {

@@ -56,11 +56,14 @@ const MARK_PATTERN = new RegExp(`(${[STATED_MARK, DISPUTED_MARK].map((mark) => m
 export function BoardMemory({
   board,
   hidden,
+  kindRequest,
   onClose,
   onBoardSaved,
 }: {
   board: BoardReport;
   hidden: boolean;
+  /** Shows this file, out of its history, each time it is a new request. */
+  kindRequest?: { kind: MemoryFileKind };
   onClose: (returnFocus?: boolean) => void;
   onBoardSaved: (board: BoardReport) => void;
 }) {
@@ -95,6 +98,13 @@ export function BoardMemory({
   const [droppedWithSourceChangedCards, setDroppedWithSourceChangedCards] = useState(0);
   // A one-click change of the interest profile applies to the text the server reports, so it waits for an unsaved edit.
   const isOneClickChangeBlocked = isSaveBlocked || isSaving || edits["interest-profile"] !== undefined;
+
+  useEffect(() => {
+    if (kindRequest === undefined) return;
+    setKind(kindRequest.kind);
+    setIsHistoryOpen(false);
+    setError(undefined);
+  }, [kindRequest]);
 
   useEffect(() => {
     if (hidden) return;

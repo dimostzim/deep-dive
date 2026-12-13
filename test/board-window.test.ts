@@ -570,6 +570,80 @@ with sync_playwright() as p:
     );
   });
 
+  test("a board opened again shows one closed line of what runs did while the user was away, ten items per group, links to their places, and no line once dismissed", async (t) => {
+    const board = await startBoard(t, [makeResultCard("overview", "Growth overview")], "Away board");
+    if (board === undefined) return;
+    fakeAgent.cards = Array.from({ length: 12 }, (_, index) => makeResultCard(`away-${index + 1}`, `Result ${index + 1} made while away`));
+    fakeAgent.specs = [{ id: "away-spec", text: "# Fit the lag phase\n\n## Estimate\nabout 10-30 min\n" }];
+    fakeAgent.unreadSources = [{ source: "growth.csv", reason: "the table is cut short" }];
+    const { stateId } = JSON.parse(await readFile(path.join(root, "boards", board.id, "board.json"), "utf8")) as { stateId: string };
+    await runCheck(
+      board,
+      `
+import os, time
+last_visit_path = ${JSON.stringify(path.join(root, "data", "board-state", "STATE_ID", "last-visit.json"))}.replace("STATE_ID", ${JSON.stringify(stateId)})
+
+def wait_until(condition, message):
+    deadline = time.time() + 20
+    while not condition():
+        assert time.time() < deadline, message
+        time.sleep(0.05)
+
+with sync_playwright() as p:
+    browser, page = open_board(p, 1280)
+    assert page.locator(".since-last-visit").count() == 0, "no line at the first opening of a new board"
+    page.get_by_role("button", name="Back to the boards").click()
+    wait_until(lambda: os.path.exists(last_visit_path), "leaving the board records when")
+
+    status, _ = api(f"api/boards/{enc}/run", method="POST")
+    assert status == 201, status
+    wait_until(lambda: (lambda b: b["run"] is None and not b["targetedRuns"])(api(f"api/boards/{enc}")[1]), "the run while away ended")
+
+    page.get_by_role("button", name=board_name, exact=True).click()
+    line = page.locator(".since-last-visit")
+    line.wait_for()
+    toggle = line.locator(".since-last-visit-toggle")
+    assert toggle.inner_text() == "Since your last visit: 12 new cards, 12 findings changed, 1 analysis plan waiting, 1 run failed", toggle.inner_text()
+    assert toggle.get_attribute("aria-expanded") == "false"
+    toggle.click()
+    def group(name):
+        return line.get_by_role("region", name=name, exact=True)
+    for name in ["New cards", "Findings"]:
+        assert group(name).locator(".since-last-visit-link").count() == 10, name
+        assert group(name).locator("li.muted").inner_text() == "2 more", name
+    assert "Computed card" in group("New cards").inner_text(), group("New cards").inner_text()
+    assert group("Runs that failed").inner_text().endswith('"growth.csv" could not be read: the table is cut short.'), group("Runs that failed").inner_text()
+
+    # A new card opens enlarged, a finding opens the Findings tab of the board memory, and a spec opens the spec.
+    group("New cards").locator(".since-last-visit-link").first.click()
+    page.wait_for_selector('.card[data-card-id="away-1"] .card-panel.enlarged')
+    page.keyboard.press("Escape")
+    page.wait_for_selector(".card-panel.enlarged", state="detached")
+    group("Findings").locator(".since-last-visit-link").first.click()
+    memory = page.locator(".board-memory")
+    memory.wait_for(state="visible")
+    assert memory.get_by_role("tab", name="Findings").get_attribute("aria-selected") == "true"
+    memory.get_by_role("button", name="Close the interest profile and findings").click()
+    memory.wait_for(state="hidden")
+    group("Choices waiting").get_by_role("button", name="Fit the lag phase").click()
+    page.wait_for_selector(".spec-modal")
+    page.get_by_role("button", name="Close the spec").click()
+    page.wait_for_selector(".spec-modal", state="detached")
+
+    # Dismissed, the line goes, and the board opened again with nothing changed has none.
+    line.get_by_role("button", name="Dismiss what changed since your last visit").click()
+    line.wait_for(state="detached")
+    page.get_by_role("button", name="Back to the boards").click()
+    page.get_by_role("button", name=board_name, exact=True).click()
+    page.wait_for_selector(".card[data-card-id]")
+    page.wait_for_load_state("networkidle")
+    assert page.locator(".since-last-visit").count() == 0, "nothing changed since the last visit"
+    assert page_errors == [], page_errors
+    browser.close()
+`,
+    );
+  });
+
   test("a direction card links to the results for and against its conclusion, on the board and enlarged, and opens one under More results or Set aside from its band", async (t) => {
     const directionCard = (id: string, title: string, fields: Record<string, unknown>): FakeCard => ({
       id,
@@ -900,6 +974,54 @@ with sync_playwright() as p:
     refused_panel.get_by_role("button", name="Run analysis").click()
     refused_panel.locator(".enlarged-card-error", has_text="already running").wait_for()
     os.remove(hold_file)
+    assert page_errors == [], page_errors
+    browser.close()
+`,
+    );
+  });
+
+  test("the links for the direction, a question card and a proposal to change a stated line open the card and the Interest profile tab", async (t) => {
+    const board = await startBoard(t, [makeResultCard("overview", "Growth overview")], "Links board");
+    if (board === undefined) return;
+    await runCheck(
+      board,
+      `
+report = {
+    "newCards": [],
+    "findings": [],
+    "direction": {"cardId": "overview", "title": "Growth overview", "conclusion": "Growth depends on the medium"},
+    "choices": [
+        {"kind": "question-card", "cardId": "overview", "question": "Which strain first?"},
+        {"kind": "stated-line-proposal", "proposalId": "p1", "statedLine": "Look at strain A"},
+    ],
+    "failedRuns": [],
+}
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True)
+    page = browser.new_page(viewport={"width": 800, "height": 900})
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+    page.route("**/since-last-visit", lambda route: route.fulfill(status=200, content_type="application/json", body=json.dumps(report)))
+    page.goto(launch_url, wait_until="networkidle")
+    page.get_by_role("button", name=board_name, exact=True).click()
+    page.wait_for_selector('.card[data-card-id="overview"]')
+    line = page.locator(".since-last-visit")
+    toggle = line.locator(".since-last-visit-toggle")
+    assert toggle.inner_text() == "Since your last visit: the direction changed, 1 question waiting, 1 proposed change waiting", toggle.inner_text()
+    toggle.click()
+    for name in ["Growth depends on the medium", "Which strain first?"]:
+        line.get_by_role("button", name=name).click()
+        page.wait_for_selector('.card[data-card-id="overview"] .card-panel.enlarged')
+        page.keyboard.press("Escape")
+        page.wait_for_selector(".card-panel.enlarged", state="detached")
+    # The memory was left on its Findings tab, and the proposal opens it on the Interest profile tab.
+    page.locator(".profile-button").click()
+    memory = page.locator(".board-memory")
+    memory.get_by_role("tab", name="Findings").click()
+    memory.get_by_role("button", name="Close the interest profile and findings").click()
+    memory.wait_for(state="hidden")
+    line.get_by_role("button", name="Look at strain A").click()
+    memory.wait_for(state="visible")
+    assert memory.get_by_role("tab", name="Interest profile").get_attribute("aria-selected") == "true"
     assert page_errors == [], page_errors
     browser.close()
 `,

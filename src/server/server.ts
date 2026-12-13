@@ -37,6 +37,7 @@ import {
   type PromptRequest,
   type QueuedJobReport,
   type RemakeCardRequest,
+  type SinceLastVisitReport,
   type StartAgentProgramSetupRequest,
   type StartExportPinnedResponse,
   type SpecTextReport,
@@ -58,6 +59,7 @@ import {
 import { checkSomePinnedCardIsShown, ExportAbortedError, exportPinnedCards, InvalidExportRequest, validateExportDestinationFolder } from "./export-pinned.ts";
 import { findWorkingGit, type GitLookup } from "./git-program.ts";
 import { SpecIsRunning } from "./job-store.ts";
+import { describeChangesSince } from "./since-last-visit.ts";
 import { writeLineOfOrigin } from "./line-of-origin.ts";
 import { ProviderLimitsCache, type ProviderLimitsCacheOptions } from "./limits-cache.ts";
 import { DEFAULT_PAPER_DOWNLOAD, downloadSuggestedPaper, type PaperDownloadOptions } from "./paper-download.ts";
@@ -340,6 +342,41 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       ...(firstAnalysisStartsAt === undefined ? {} : { firstAnalysisStartsAt }),
     };
   };
+
+  /** The records of the user leaving a board that are being written, which a read of what changed and closing the server wait for. */
+  const lastVisitWrites = new Set<Promise<void>>();
+
+  /** Records now as when the user last left the board, unless the board is being deleted or is gone. */
+  function recordLeaving(boardId: string): Promise<void> {
+    const writing = trackBoardOperation(boardId, () => store.recordLastVisit(boardId)).catch((error: unknown) => {
+      if (!(error instanceof BoardNotFound) && !(error instanceof RequestError)) console.error(`Recording that the user left board "${boardId}" failed:`, error);
+    });
+    lastVisitWrites.add(writing);
+    void writing.finally(() => lastVisitWrites.delete(writing));
+    return writing;
+  }
+
+  /** What changed on the board since the user last left it; null when nothing did, or the user never left it. */
+  async function readSinceLastVisit(boardId: string): Promise<SinceLastVisitReport | null> {
+    await Promise.all(lastVisitWrites);
+    const lastVisit = await store.readLastVisit(boardId);
+    if (lastVisit === undefined) return null;
+    const board = await readBoard(boardId);
+    const [cardRecords, findingsVersions, specAddedTimes, endOfRunMessageWrittenAt] = await Promise.all([
+      store.readCardRecordTimes(boardId, board.cards.map((card) => card.id)),
+      store.listMemoryVersions(boardId, "findings"),
+      jobs.readAddedTimes(boardId),
+      store.readEndOfRunMessageTime(boardId),
+    ]);
+    return describeChangesSince(lastVisit, {
+      board,
+      cardRecords,
+      findingsVersions,
+      specAddedTimes,
+      endOfRunMessageWrittenAt,
+      startUpQuestionsAskedAt: runs.readStartUpQuestionsAskedAt(boardId),
+    });
+  }
 
   /** The runs of specs going on the board, by spec id. */
   function readSpecRuns(boardId: string): Map<string, QueuedJobReport["run"]> {
@@ -1131,8 +1168,16 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         return sendJson(response, await readBoard(boardId), 201);
       });
     }
+    // Dismissing what changed since the last visit makes now the time of the last visit.
+    if (method === "POST" && parts.length === 4 && item === "last-visit") {
+      await trackBoardOperation(boardId, () => store.recordLastVisit(boardId));
+      response.writeHead(204, API_HEADERS);
+      response.end();
+      return;
+    }
     if (method !== "GET") throw new RequestError(404, "Not found.");
     if (parts.length === 3) return sendJson(response, await readBoard(boardId));
+    if (parts.length === 4 && item === "since-last-visit") return sendJson(response, await trackBoardRead(boardId, () => readSinceLastVisit(boardId)));
     if (parts.length === 4 && item === "events") return sendBoardEvents(request, response, boardId);
     if (parts.length === 5 && (item === "interest-profile" || item === "findings") && cardId === "versions") {
       const report: MemoryVersionsReport = { versions: await store.listMemoryVersions(boardId, item) };
@@ -1181,8 +1226,12 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         const remaining = (boardEventListeners.get(boardId) ?? 1) - 1;
         if (remaining <= 0) {
           boardEventListeners.delete(boardId);
-          // Leaving the board (Back, switching boards, or closing the window) retires idle hot spares without interrupting active runs.
-          if (!closingController.signal.aborted) void runs.retireBoardSpares(trackedBoardFolder);
+          // Leaving the board (Back, switching boards, or closing the window) retires idle hot spares without interrupting
+          // active runs, and ends the user's visit.
+          if (!closingController.signal.aborted) {
+            void runs.retireBoardSpares(trackedBoardFolder);
+            void recordLeaving(boardId);
+          }
         } else {
           boardEventListeners.set(boardId, remaining);
         }
@@ -1315,6 +1364,8 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     // A second close, as from a signal during the first, waits for the first.
     close: () => {
       closing ??= (async () => {
+        // Closing the app leaves the boards that are open.
+        await Promise.all([...boardEventListeners.keys()].map(recordLeaving));
         closingController.abort();
         statusCache.close();
         limitsCache.close();
@@ -1324,7 +1375,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
           server.close((error) => (error ? reject(error) : resolve()));
           server.closeAllConnections();
         });
-        await Promise.allSettled(inFlightSseReads);
+        await Promise.allSettled([...inFlightSseReads, ...lastVisitWrites]);
         await releaseFilesystemWorker();
       })();
       return closing;

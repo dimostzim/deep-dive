@@ -1,7 +1,8 @@
 import { AlertTriangle, Check, FileUp, FolderOpen, Loader2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import { createPortal } from "react-dom";
-import { CARD_DRAG_MESSAGE, WAITING_JOB_STATES, type BoardReport, type CardAction, type CardView, type Theme } from "../shared/api.ts";
+import { CARD_DRAG_MESSAGE, WAITING_JOB_STATES, type BoardReport, type CardAction, type CardView, type SinceLastVisitReport, type Theme } from "../shared/api.ts";
+import type { MemoryFileKind } from "../shared/board-memory.ts";
 import { ActionsMenu } from "./ActionsMenu.tsx";
 import { AddCardModal } from "./AddCardModal.tsx";
 import {
@@ -9,6 +10,8 @@ import {
   boardPath,
   dismissLastExport,
   readBoard,
+  readSinceLastVisit,
+  recordLastVisit,
   remakeCard,
   runSpec,
   sendCardAction,
@@ -43,6 +46,7 @@ import {
 } from "./optimistic-board.ts";
 import { PromptBox } from "./PromptBox.tsx";
 import { ElapsedTime, RunBar } from "./RunBar.tsx";
+import { SinceLastVisit } from "./SinceLastVisit.tsx";
 import { SpecModal } from "./SpecModal.tsx";
 import { StartUpQuestions } from "./StartUpQuestions.tsx";
 import { ThumbsDownPopover } from "./ThumbsDownPopover.tsx";
@@ -121,6 +125,10 @@ export function BoardView({
   const [isSetAsideOpen, setIsSetAsideOpen] = useState(false);
   // The cards to scroll to once More results or Set aside has opened for them.
   const pendingScrollCardIdsRef = useRef<string[] | undefined>(undefined);
+  // What changed since the user last left the board, as it was when the board opened, until the user dismisses it.
+  const [sinceLastVisit, setSinceLastVisit] = useState<SinceLastVisitReport | null>(null);
+  // The file of the board's memory that a link asked to show; a new request opens it again.
+  const [memoryRequest, setMemoryRequest] = useState<{ kind: MemoryFileKind }>();
 
   const board = useMemo(
     () => applyOptimisticBoardState(serverBoard, pendingCardActions, pendingPrompts),
@@ -158,6 +166,25 @@ export function BoardView({
   }, [boardId]);
 
   useEffect(() => () => window.clearTimeout(highlightTimerRef.current), []);
+
+  useEffect(() => {
+    let isCurrent = true;
+    setSinceLastVisit(null);
+    readSinceLastVisit(boardId).then(
+      (report) => {
+        if (isCurrent) setSinceLastVisit(report);
+      },
+      (error: Error) => console.error(`Reading what changed on board "${boardId}" since the last visit failed:`, error.message),
+    );
+    return () => {
+      isCurrent = false;
+    };
+  }, [boardId]);
+
+  const dismissSinceLastVisit = useCallback(() => {
+    setSinceLastVisit(null);
+    recordLastVisit(boardId).catch((error: Error) => console.error(`Recording the visit of board "${boardId}" failed:`, error.message));
+  }, [boardId]);
 
   useEffect(() => {
     // When the failing card is enlarged, its error stays visible in the modal until closed or retried.
@@ -737,6 +764,16 @@ export function BoardView({
         </div>
       </div>
     )}
+    {sinceLastVisit !== null && (
+      <SinceLastVisit
+        report={sinceLastVisit}
+        onOpenCard={handleEnlarge}
+        onOpenMemory={(kind) => setMemoryRequest({ kind })}
+        onOpenSpec={handleEditSpec}
+        onOpenStartUpQuestions={() => document.querySelector(".start-up-questions")?.scrollIntoView({ behavior: "smooth", block: "start" })}
+        onDismiss={dismissSinceLastVisit}
+      />
+    )}
     <div
       ref={boardElement}
       className={areFramesLettingDragsThrough ? "board frames-let-drags-through" : "board"}
@@ -995,6 +1032,7 @@ export function BoardView({
             onSendPrompt={handleSendPrompt}
             onFocusCard={scrollToCard}
             onOpenCard={handleEnlarge}
+            memoryRequest={memoryRequest}
           />
         </div>
       )}

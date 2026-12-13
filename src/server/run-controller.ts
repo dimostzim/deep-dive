@@ -342,6 +342,8 @@ interface StartUpQuestions {
   boardFolder: string;
   /** Undefined while the start-up questions run is going. */
   questions: StartUpQuestion[] | undefined;
+  /** When the start-up questions run wrote them, in ms since the epoch; undefined until then. */
+  askedAt: number | undefined;
   /** The agent program, model and effort level of the start-up questions run, which the question cards name. */
   choice: AgentProgramChoice | undefined;
   /** What the first analysis run starts with, from the end of the source ingests until it starts; undefined otherwise. */
@@ -1104,6 +1106,7 @@ export class RunController {
     this.startUpQuestions.set(boardId, {
       boardFolder,
       questions: undefined,
+      askedAt: undefined,
       choice: undefined,
       firstAnalysis: undefined,
       answersDueAt: undefined,
@@ -1183,6 +1186,7 @@ export class RunController {
     this.startUpQuestions.set(boardId, {
       boardFolder,
       questions: wait.questions,
+      askedAt: wait.askedAt,
       choice: wait.choice,
       firstAnalysis: { boardFolder, succeededCount: 0, readCount: 0, errorSentences: wait.errorSentences, preserveCardsBeforeRun: wait.preserveCardsBeforeRun },
       answersDueAt: Date.now() + this.firstAnalysisWaitMs,
@@ -1197,6 +1201,11 @@ export class RunController {
   /** The start-up questions of the board while they are shown, most important first; empty when none are. */
   readStartUpQuestions(boardId: string): StartUpQuestion[] {
     return this.startUpQuestions.get(boardId)?.questions ?? [];
+  }
+
+  /** When the start-up questions shown on the board were asked, in ms since the epoch; undefined while none are shown. */
+  readStartUpQuestionsAskedAt(boardId: string): number | undefined {
+    return this.startUpQuestions.get(boardId)?.askedAt;
   }
 
   /** When the first analysis run starts by itself, while the start-up window waits for answers; undefined otherwise. */
@@ -1877,6 +1886,7 @@ export class RunController {
     const state = this.startUpQuestions.get(boardId);
     if (state === undefined) return;
     state.questions = choice === null ? [] : questions;
+    state.askedAt = Date.now();
     state.choice = choice ?? undefined;
     state.answersDueAt = Date.now() + this.firstAnalysisWaitMs;
     if (state.isStartUpOver) await this.makeStartUpQuestionsIntoCards(boardId, state);
@@ -1904,12 +1914,13 @@ export class RunController {
       return;
     }
     if (state.wait === undefined) {
-      const { questions, choice, firstAnalysis } = state;
+      const { questions, choice, firstAnalysis, askedAt } = state;
       await this.store.writeStartUpWait(state.boardFolder, {
         questions,
         choice: choice!,
         errorSentences: firstAnalysis.errorSentences,
         preserveCardsBeforeRun: firstAnalysis.preserveCardsBeforeRun,
+        askedAt,
       });
       // The questions may have been made into question cards while the record was written.
       if (this.startUpQuestions.get(boardId) !== state || state.isStartUpOver) {
