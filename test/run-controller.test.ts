@@ -1234,8 +1234,8 @@ test("a board run keeps an open question until a line of the findings note as th
     );
     assert.deepEqual(await readLastFinishedRun(boardFolder, dataFolder), { interactionLogLines: 1, sources: ["input.csv"], interestProfileLines: 0, findingsLines: 0 });
 
-    // The next run learns from the thumbs down again for both files; its rewrites are accepted, and the version of the
-    // interest profile keeps the finding that answered the question.
+    // The next run learns from the thumbs down again for both files. It marks the finding disputed, which is accepted,
+    // but a disputed finding does not answer the open question.
     const disputed = findings.replace("- Strain C grows slowest holds.", "- [disputed] Strain C grows slowest holds.");
     agentProgram.findings = disputed;
     agentProgram.closedQuestions = [{ question: "Does strain C grow slowest?", finding: "Strain C grows slowest holds." }];
@@ -1245,10 +1245,22 @@ test("a board run keeps an open question until a line of the findings note as th
       /No line of the log is new: its 1 line was there when the last finished run started\. The interest profile learns from line 1 of the log, including the lines that targeted runs handled\. The findings note learns from line 1 of the log\./,
     );
     assert.equal(await readBoardFile("findings.md"), disputed);
+    assert.equal(await readBoardFile("interest-profile.md"), profileWithQuestion);
+    assert.equal(
+      (await store.readBoard(boardId, null)).rejectedRewrites?.["interest-profile"],
+      `the finding that answers the open question "Does strain C grow slowest?" is disputed: "Strain C grows slowest holds. (cards: slow-strain)".`,
+    );
+
+    // A finding that is not disputed answers it, and the version of the interest profile keeps that finding.
+    const answered = disputed.replace("## Negative results", "- Strain C grows slowest on glucose. (cards: slow-strain)\n\n## Negative results");
+    agentProgram.findings = answered;
+    agentProgram.closedQuestions = [{ question: "Does strain C grow slowest?", finding: "Strain C grows slowest on glucose." }];
+    await runToEnd();
+    assert.equal(await readBoardFile("findings.md"), answered);
     assert.equal(await readBoardFile("interest-profile.md"), profileWithoutQuestion);
     assert.equal((await store.readBoard(boardId, null)).rejectedRewrites, undefined);
     assert.deepEqual((await store.listMemoryVersions(boardId, "interest-profile")).at(-1)!.closedOpenQuestions, [
-      { question: "Does strain C grow slowest?", finding: "Strain C grows slowest holds. (cards: slow-strain)" },
+      { question: "Does strain C grow slowest?", finding: "Strain C grows slowest on glucose. (cards: slow-strain)" },
     ]);
     assert.deepEqual(await readLastFinishedRun(boardFolder, dataFolder), { interactionLogLines: 1, sources: ["input.csv"] });
 

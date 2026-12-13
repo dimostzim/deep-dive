@@ -358,6 +358,59 @@ describe("filesystem worker", () => {
     assert.equal(existsSync(pathPythonMarker), false, "a python3 found on the PATH was run");
   });
 
+  for (const pythonState of ["ready", "still being installed"]) {
+    test(`with Python ${pythonState}, a board folder renamed to start with a dot is left out of the board list and named there, and the board beside it opens`, async () => {
+      const root = await makeRoot();
+      const boardsFolder = path.join(root, "boards");
+      const dataFolder = path.join(root, "data");
+      const boardFile = JSON.stringify({ name: "Study", createdAt: new Date().toISOString() });
+      await Promise.all([mkdir(path.join(boardsFolder, "Study"), { recursive: true }), mkdir(path.join(boardsFolder, ".Study"), { recursive: true }), mkdir(dataFolder)]);
+      await Promise.all([writeFile(path.join(boardsFolder, "Study", "board.json"), boardFile), writeFile(path.join(boardsFolder, ".Study", "board.json"), boardFile)]);
+      const gate = path.join(root, "install-may-finish");
+      // As above: a uv that, once the gate file exists, installs a Python 3.12 that hands over to the system Python.
+      await writeProgram(
+        path.join(root, "uv-bin", "uv"),
+        [
+          'if [ "$1" = --version ]; then echo "uv 0.11.16"; exit 0; fi',
+          'if [ "$1" != python ] || [ "$2" != install ]; then exit 3; fi',
+          `while [ ! -e '${gate}' ]; do sleep 0.05; done`,
+          'mkdir -p "$UV_PYTHON_INSTALL_DIR/cpython-3.12.99-test-none/bin"',
+          `printf '#!/bin/sh\\nexec ${SYSTEM_PYTHON} "$@"\\n' > "$UV_PYTHON_INSTALL_DIR/cpython-3.12.99-test-none/bin/python3.12"`,
+          'chmod 755 "$UV_PYTHON_INSTALL_DIR/cpython-3.12.99-test-none/bin/python3.12"',
+        ].join("\n"),
+      );
+      const server = await startServer({
+        boardsFolder,
+        settingsFile: path.join(dataFolder, "settings.json"),
+        rendererFolder: RENDERER_FOLDER,
+        agentPrograms: [new FakeAgentProgram([])],
+        cardCheckIntervalMs: 25,
+        openSourcePage: async () => {},
+        openExternalLink: async () => {},
+        openSignInLink: async () => {},
+        uvSetup: { uvFolders: [path.join(root, "uv-bin")], dataFolder, uvDownload: pinUvDownload() },
+        systemPython: pythonState === "ready" ? SYSTEM_PYTHON : path.join(root, "no-such-folder", "python3"),
+      });
+      cleanups.push(() => server.close());
+      const get = (urlPath: string) => fetch(`${server.url}${urlPath}`, { headers: server.authHeaders });
+
+      await writeFile(gate, "");
+      const deadline = Date.now() + 10_000;
+      let listed = await get("api/boards");
+      while (listed.status === 503 && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        listed = await get("api/boards");
+      }
+      assert.equal(listed.status, 200, await listed.clone().text());
+      assert.deepEqual(await listed.json(), [{ id: "Study", name: "Study" }]);
+      const skipped = await get("api/skipped-board-folders");
+      assert.equal(skipped.status, 200);
+      assert.deepEqual(await skipped.json(), [path.join(boardsFolder, ".Study")]);
+      assert.equal((await get("api/boards/Study")).status, 200);
+      assert.equal((await get("api/boards/.Study")).status, 404);
+    });
+  }
+
   test("top-level await of server.close() settles after using both filesystem worker lanes and exits with code 0", async () => {
     const root = await makeRoot();
     const boardsFolder = path.join(root, "boards");

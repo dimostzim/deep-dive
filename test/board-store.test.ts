@@ -1,7 +1,8 @@
 // Tests of the check of a run's files, which tells the server when to report the board again during a run.
 
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -55,49 +56,137 @@ test("the user's statements are counted with the question cards the user answere
   assert.deepEqual(await readUserStatements(boardFolder, 11, lines.length), { statements: 3, answeredQuestionIds: new Set() });
 });
 
-for (const installationOfB of ["this", "another"] as const) {
-  for (const openingOrder of [["B", "A"], ["A", "B"], ["B deleted unopened", "A"]] as const) {
-    test(`after board folder A is renamed and board B from ${installationOfB} installation takes A's old name, each board keeps its own private records (${openingOrder.join(" then ")})`, async (t) => {
-      const root = await mkdtemp(path.join(tmpdir(), "deep-dive-board-rename-"));
-      t.after(() => rm(root, { recursive: true, force: true }));
-      const boardsFolder = path.join(root, "boards");
-      const appDataFolder = path.join(root, "data");
-      const otherBoardsFolder = path.join(root, "other-boards");
-      const otherAppDataFolder = path.join(root, "other-data");
-      const sourceFile = path.join(root, "notes.txt");
-      await Promise.all([mkdir(boardsFolder), mkdir(appDataFolder), mkdir(otherBoardsFolder), mkdir(otherAppDataFolder), writeFile(sourceFile, "hello\n")]);
-      const store = new BoardStore(boardsFolder, { agentProgram: "fake", model: "m" }, appDataFolder);
-      const storeOfB =
-        installationOfB === "this" ? store : new BoardStore(otherBoardsFolder, { agentProgram: "fake", model: "m" }, otherAppDataFolder);
-      const a = await store.createBoard({ name: "Board A", sourcePaths: [sourceFile], interestLine: "Study A" });
-      const b = await storeOfB.createBoard({ name: "Board B", sourcePaths: [sourceFile], interestLine: "Study B" });
-      await store.writeMemoryFile(a.id, "interest-profile", { text: "Study A\nAlso A\n" });
-      const profileA = (await store.readBoard(a.id, null)).interestProfile;
-      const profileB = (await storeOfB.readBoard(b.id, null)).interestProfile;
-      assert.match(profileA, /Study A/);
-      assert.match(profileB, /Study B/);
+/** Where a board in the rename tests comes from: made in this installation, imported from another, or imported from an older installation whose board.json names no records. */
+const ORIGINS = ["this", "another", "an older"] as const;
+type Origin = (typeof ORIGINS)[number];
 
-      await rename(path.join(boardsFolder, a.id), path.join(boardsFolder, "Board A moved"));
-      await rename(path.join(storeOfB === store ? boardsFolder : otherBoardsFolder, b.id), path.join(boardsFolder, a.id));
-      const folderOf = { A: "Board A moved", B: a.id };
-      if (openingOrder[0] === "B deleted unopened") {
-        await store.deleteBoard(folderOf.B);
-        assert.equal((await store.readBoard(folderOf.A, null)).interestProfile, profileA);
+/** Two installations of the app, this one and another, with a text file to make boards from. */
+async function makeInstallations(root: string) {
+  const boardsFolder = path.join(root, "boards");
+  const otherBoardsFolder = path.join(root, "other-boards");
+  const sourceFile = path.join(root, "notes.txt");
+  await Promise.all([mkdir(boardsFolder), mkdir(path.join(root, "data")), mkdir(otherBoardsFolder), mkdir(path.join(root, "other-data")), writeFile(sourceFile, "hello\n")]);
+  const store = new BoardStore(boardsFolder, { agentProgram: "fake", model: "m" }, path.join(root, "data"));
+  const otherStore = new BoardStore(otherBoardsFolder, { agentProgram: "fake", model: "m" }, path.join(root, "other-data"));
+  /** Makes a board with this interest line where `origin` says, and returns its folder and its interest profile there. */
+  const makeBoard = async (origin: Origin, name: string, interestLine: string) => {
+    const madeBy = origin === "this" ? store : otherStore;
+    const board = await madeBy.createBoard({ name, sourcePaths: [sourceFile], interestLine });
+    const folder = path.join(origin === "this" ? boardsFolder : otherBoardsFolder, board.id);
+    const profile = (await madeBy.readBoard(board.id, null)).interestProfile;
+    if (origin === "an older") {
+      const { stateId: _, ...withoutStateId } = JSON.parse(await readFile(path.join(folder, BOARD_FILE), "utf8")) as Record<string, unknown>;
+      await writeFile(path.join(folder, BOARD_FILE), JSON.stringify(withoutStateId));
+    }
+    return { id: board.id, folder, profile };
+  };
+  /** Makes board A where `origin` says, moves it into this installation's boards folder, opens it there and changes its interest profile. */
+  const makeOpenedBoardA = async (origin: Origin) => {
+    const a = await makeBoard(origin, "Board A", "Study A");
+    if (origin !== "this") await rename(a.folder, path.join(boardsFolder, a.id));
+    await store.writeMemoryFile(a.id, "interest-profile", { text: "Study A\nAlso A\n" });
+    const profileA = (await store.readBoard(a.id, null)).interestProfile;
+    assert.match(profileA, /Study A/);
+    return { id: a.id, profileA };
+  };
+  return { boardsFolder, store, makeBoard, makeOpenedBoardA };
+}
+
+for (const originOfA of ORIGINS) {
+  for (const originOfB of ORIGINS) {
+    for (const openingOrder of [["B", "A"], ["A", "B"], ["B deleted unopened", "A"]] as const) {
+      test(`after board folder A from ${originOfA} installation is renamed and board B from ${originOfB} installation takes A's old name, each board keeps its own private records (${openingOrder.join(" then ")})`, async (t) => {
+        const root = await mkdtemp(path.join(tmpdir(), "deep-dive-board-rename-"));
+        t.after(() => rm(root, { recursive: true, force: true }));
+        const { boardsFolder, store, makeBoard, makeOpenedBoardA } = await makeInstallations(root);
+        const a = await makeOpenedBoardA(originOfA);
+        const b = await makeBoard(originOfB, "Board B", "Study B");
+        assert.match(b.profile, /Study B/);
+
+        await rename(path.join(boardsFolder, a.id), path.join(boardsFolder, "Board A moved"));
+        await rename(b.folder, path.join(boardsFolder, a.id));
+        const folderOf = { A: "Board A moved", B: a.id };
+        if (openingOrder[0] === "B deleted unopened") {
+          await store.deleteBoard(folderOf.B);
+          assert.equal((await store.readBoard(folderOf.A, null)).interestProfile, a.profileA);
+          assert.equal((await store.listMemoryVersions(folderOf.A, "interest-profile")).length, 2);
+          return;
+        }
+        const profiles = new Map<string, string>();
+        for (const board of openingOrder) profiles.set(board, (await store.readBoard(folderOf[board], null)).interestProfile);
+        assert.equal(profiles.get("A"), a.profileA);
+        assert.equal(profiles.get("B"), b.profile);
+
+        await store.writeMemoryFile(folderOf.B, "interest-profile", { text: `${b.profile}\nOnly B\n` });
+        assert.doesNotMatch((await store.readBoard(folderOf.A, null)).interestProfile, /Only B/);
+        assert.match((await store.readBoard(folderOf.B, null)).interestProfile, /Only B/);
         assert.equal((await store.listMemoryVersions(folderOf.A, "interest-profile")).length, 2);
-        return;
-      }
-      const profiles = new Map<string, string>();
-      for (const board of openingOrder) profiles.set(board, (await store.readBoard(folderOf[board], null)).interestProfile);
-      assert.equal(profiles.get("A"), profileA);
-      assert.equal(profiles.get("B"), profileB);
-
-      await store.writeMemoryFile(folderOf.B, "interest-profile", { text: `${profileB}\nOnly B\n` });
-      assert.doesNotMatch((await store.readBoard(folderOf.A, null)).interestProfile, /Only B/);
-      assert.match((await store.readBoard(folderOf.B, null)).interestProfile, /Only B/);
-      assert.equal((await store.listMemoryVersions(folderOf.A, "interest-profile")).length, 2);
-    });
+      });
+    }
   }
 }
+
+for (const originOfA of ORIGINS) {
+  for (const originOfB of ORIGINS) {
+    for (const isBOpened of [true, false]) {
+      test(`after board folder A from ${originOfA} installation is moved outside the boards folder and board B from ${originOfB} installation is put at its old name and deleted${isBOpened ? " after it was opened" : " unopened"}, A keeps its private records once it is moved back`, async (t) => {
+        const root = await mkdtemp(path.join(tmpdir(), "deep-dive-board-move-out-"));
+        t.after(() => rm(root, { recursive: true, force: true }));
+        const { boardsFolder, store, makeBoard, makeOpenedBoardA } = await makeInstallations(root);
+        const a = await makeOpenedBoardA(originOfA);
+        const b = await makeBoard(originOfB, "Board B", "Study B");
+
+        await rename(path.join(boardsFolder, a.id), path.join(root, "Board A outside"));
+        await rename(b.folder, path.join(boardsFolder, a.id));
+        if (isBOpened) assert.equal((await store.readBoard(a.id, null)).interestProfile, b.profile);
+        await store.deleteBoard(a.id);
+        await rename(path.join(root, "Board A outside"), path.join(boardsFolder, "Board A back"));
+        assert.equal((await store.readBoard("Board A back", null)).interestProfile, a.profileA);
+        assert.equal((await store.listMemoryVersions("Board A back", "interest-profile")).length, 2);
+      });
+    }
+  }
+}
+
+test("records that an earlier version kept under the hash of a board folder's path go to an older board at that path only while no folder holds them, and never to a board imported there later", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-board-legacy-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { boardsFolder, store, makeBoard, makeOpenedBoardA } = await makeInstallations(root);
+  const stateRoot = path.join(root, "data", "board-state");
+  /** Gives board A's records the name an earlier version gave them, the hash of the folder's path, as that version left them. */
+  const keepUnderPathHash = async (folderName: string, isRecorded: boolean) => {
+    const boardFile = JSON.parse(await readFile(path.join(boardsFolder, folderName, BOARD_FILE), "utf8")) as { name: string; createdAt: string; stateId: string };
+    const realBoard = await realpath(path.join(boardsFolder, folderName));
+    const pathHash = createHash("sha256").update(realBoard).digest("hex").slice(0, 32);
+    await rename(path.join(stateRoot, boardFile.stateId), path.join(stateRoot, pathHash));
+    const index = JSON.parse(await readFile(path.join(stateRoot, "folder-index.json"), "utf8")) as Record<string, string>;
+    for (const [key, id] of Object.entries(index)) if (id === boardFile.stateId) index[key] = isRecorded ? pathHash : "";
+    await writeFile(path.join(stateRoot, "folder-index.json"), JSON.stringify(Object.fromEntries(Object.entries(index).filter(([, id]) => id !== ""))));
+    await writeFile(path.join(boardsFolder, folderName, BOARD_FILE), JSON.stringify(isRecorded ? { ...boardFile, stateId: pathHash } : { name: boardFile.name, createdAt: boardFile.createdAt }));
+  };
+
+  // Version 0.1.1: neither board.json nor the folder index names the records.
+  const older = await makeOpenedBoardA("this");
+  await keepUnderPathHash(older.id, false);
+  assert.equal((await store.readBoard(older.id, null)).interestProfile, older.profileA);
+  assert.equal((await store.listMemoryVersions(older.id, "interest-profile")).length, 2);
+
+  // A board that an earlier version imported got the hash of its path; renamed, it keeps those records, and a board
+  // imported later at its old path gets records of its own.
+  await store.deleteBoard(older.id);
+  const imported = await makeOpenedBoardA("another");
+  await keepUnderPathHash(imported.id, true);
+  await rename(path.join(boardsFolder, imported.id), path.join(boardsFolder, "Board A moved"));
+  assert.equal((await store.readBoard("Board A moved", null)).interestProfile, imported.profileA);
+  for (const origin of ["another", "an older"] as const) {
+    const later = await makeBoard(origin, `Board ${origin}`, "Study B");
+    await rename(later.folder, path.join(boardsFolder, imported.id));
+    assert.equal((await store.readBoard(imported.id, null)).interestProfile, later.profile);
+    await store.deleteBoard(imported.id);
+  }
+  assert.equal((await store.readBoard("Board A moved", null)).interestProfile, imported.profileA);
+  assert.equal((await store.listMemoryVersions("Board A moved", "interest-profile")).length, 2);
+});
 
 test("a board folder whose folder number and board.json lead to the records of two different boards is not opened, and nothing is copied or changed", async (t) => {
   const root = await mkdtemp(path.join(tmpdir(), "deep-dive-board-conflict-"));

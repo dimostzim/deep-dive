@@ -1768,10 +1768,15 @@ export class BoardStore {
   async removeUnfinishedSourceCopies(): Promise<void> {
     for (const folderName of await this.listBoardFolders()) {
       const boardFolder = path.join(this.boardsFolder, folderName);
-      for (const name of await readdir(boardFolder)) {
-        if (name.startsWith(SOURCES_BEING_COPIED_PREFIX)) {
-          await removeConfinedTree(boardFolder, [name], this.appDataFolder);
+      // One board whose folder cannot be read or cleaned must not keep the others, or the app, from opening.
+      try {
+        for (const name of await readdir(boardFolder)) {
+          if (name.startsWith(SOURCES_BEING_COPIED_PREFIX)) {
+            await removeConfinedTree(boardFolder, [name], this.appDataFolder);
+          }
         }
+      } catch (error) {
+        console.error(`The half copied sources of the board folder "${folderName}" could not be removed:`, error);
       }
     }
     if (this.appDataFolder !== undefined) {
@@ -1999,8 +2004,7 @@ export class BoardStore {
 
   /** Returns the folder of an existing board, refusing any id that is not a real board folder in the boards folder. */
   async boardFolder(boardId: string): Promise<string> {
-    const isFolderName = boardId !== "" && !boardId.startsWith(".") && !/[/\\]/.test(boardId) && !boardId.includes("\0");
-    if (!isFolderName) throw new BoardNotFound(`No board "${boardId}".`);
+    if (!isBoardFolderName(boardId)) throw new BoardNotFound(`No board "${boardId}".`);
     const boardFolder = path.join(this.boardsFolder, boardId);
     const realBoardsFolder = await realpath(this.boardsFolder).catch(() => undefined);
     const realBoard = await resolveRealDirectory(boardFolder);
@@ -2028,7 +2032,7 @@ export class BoardStore {
       const realBoard = await requireRealDirectory(boardFolder);
       const inodeKey = await boardFolderInodeKey(realBoard);
       const stateDir =
-        this.appDataFolder === undefined ? undefined : await appBoardStateFolder(boardFolder, this.appDataFolder);
+        this.appDataFolder === undefined ? undefined : await findAppBoardStateFolder(boardFolder, this.appDataFolder);
       if (this.appDataFolder !== undefined && stateDir !== undefined) {
         const pendingMigration = boardStateMigrationLocks.get(`${this.appDataFolder}::${stateDir}`);
         if (pendingMigration !== undefined) await pendingMigration.catch(() => {});
@@ -3531,8 +3535,17 @@ export class BoardStore {
     return recorded;
   }
 
-  /** Lists the names of the folders in the boards folder that hold a board file. */
+  /** Lists the names of the folders in the boards folder that hold a board file and that the app opens. */
   private async listBoardFolders(): Promise<string[]> {
+    return (await this.listFoldersWithBoardFile()).filter(isBoardFolderName);
+  }
+
+  /** Lists the folders in the boards folder that hold a board file but that the app does not open, such as one whose name starts with a dot. */
+  async listSkippedBoardFolders(): Promise<string[]> {
+    return (await this.listFoldersWithBoardFile()).filter((folderName) => !isBoardFolderName(folderName)).map((folderName) => path.join(this.boardsFolder, folderName));
+  }
+
+  private async listFoldersWithBoardFile(): Promise<string[]> {
     const folderNames: string[] = [];
     for (const entry of await readdir(this.boardsFolder, { withFileTypes: true })) {
       if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
@@ -5073,7 +5086,7 @@ async function removeAppBoardState(
 ): Promise<void> {
   const stateRoot = path.join(appDataFolder, APP_STATE_FOLDER);
   const index = await readFolderStateIndex(appDataFolder);
-  // Only the records `appBoardStateFolder` found for this folder: an index entry of the same path or folder number can belong to another board.
+  // Only the records `findAppBoardStateFolder` found for this folder: an index entry of the same path or folder number can belong to another board.
   const stateIdsToRemove = new Set<string>();
   if (stateDir !== undefined) {
     const candidateId = path.basename(stateDir);
@@ -5093,8 +5106,9 @@ async function removeAppBoardState(
   for (const [key, value] of Object.entries(index)) {
     if (!stateIdsToRemove.has(value)) continue;
     if (key.startsWith("inode:")) {
-      delete index[key];
-      indexChanged = true;
+      // Kept for another folder number, they may be the records of a board that was moved, so they are kept.
+      sharedStateIds.add(value);
+      console.warn(`The private records ${value} of the deleted board folder "${realBoard}" are kept, since they may belong to another board folder.`);
       continue;
     }
     const stillExists = await lstat(key).then((s) => !s.isSymbolicLink() && s.isDirectory(), () => false);
@@ -5166,7 +5180,26 @@ async function recordBoardStateId(
   if (changed) await writeFolderStateIndex(appDataFolder, index).catch(() => {});
 }
 
+/** Per board folder, the last finding of its private records or giving it fresh ones, so that a board gets one identifier. */
+const boardStateAssignments = new Map<string, Promise<unknown>>();
+
+/** The folder of the board's private records; a board with none here yet, such as one imported from another installation, gets fresh ones. */
 async function appBoardStateFolder(boardFolder: string, appDataFolder: string): Promise<string> {
+  const realBoard = await requireRealDirectory(boardFolder);
+  const key = `${appDataFolder}\0${realBoard}`;
+  const assignment = (boardStateAssignments.get(key) ?? Promise.resolve()).then(
+    async () => (await findAppBoardStateFolder(boardFolder, appDataFolder)) ?? (await registerBoardStateId(boardFolder, randomBytes(16).toString("hex"), appDataFolder)),
+  );
+  const tail = assignment.catch(() => {});
+  boardStateAssignments.set(key, tail);
+  void tail.then(() => {
+    if (boardStateAssignments.get(key) === tail) boardStateAssignments.delete(key);
+  });
+  return await assignment;
+}
+
+/** The folder of the board's private records that this installation keeps; undefined when it keeps none for the board. */
+async function findAppBoardStateFolder(boardFolder: string, appDataFolder: string): Promise<string | undefined> {
   const realBoard = await requireRealDirectory(boardFolder);
   const index = await readFolderStateIndex(appDataFolder);
   const inodeKey = await boardFolderInodeKey(realBoard);
@@ -5175,8 +5208,11 @@ async function appBoardStateFolder(boardFolder: string, appDataFolder: string): 
   const byPath = await existingStateId(appDataFolder, index[realBoard]);
   const byFile = await existingStateId(appDataFolder, board?.stateId);
   // The folder's (dev, ino) is checked first: another board can have taken the folder's earlier name. The earlier name
-  // alone is not trusted when board.json names a different board, which may come from another installation.
-  const byPathOfThisBoard = board?.stateId === undefined || board.stateId === byPath ? byPath : undefined;
+  // alone is not trusted when board.json names a different board, which may come from another installation, nor, for
+  // an older board.json that names none, when the records were kept for another folder number.
+  const isKeptForOtherFolder = (stateId: string) => Object.entries(index).some(([key, id]) => id === stateId && key.startsWith("inode:") && key !== inodeKey);
+  const byPathOfThisBoard =
+    byPath !== undefined && (board?.stateId === byPath || (board?.stateId === undefined && !isKeptForOtherFolder(byPath))) ? byPath : undefined;
   const recordedId = byInode ?? byPathOfThisBoard;
   if (recordedId !== undefined) {
     if (byFile !== undefined && byFile !== recordedId) {
@@ -5206,9 +5242,13 @@ async function appBoardStateFolder(boardFolder: string, appDataFolder: string): 
       return path.join(appDataFolder, APP_STATE_FOLDER, byFile);
     }
   }
-  // Fall back to legacy v0.1.1 realpath-hashed directory key if present or for one-time migration.
+  // Version 0.1.1 kept a board's records under a hash of its folder's path, before the folder index and board.json
+  // named them: they are the records of an older board.json that names none, unless the index keeps them for a folder.
   const legacyKey = createHash("sha256").update(realBoard).digest("hex").slice(0, 32);
-  return path.join(appDataFolder, APP_STATE_FOLDER, legacyKey);
+  if (board?.stateId === undefined && (await existingStateId(appDataFolder, legacyKey)) !== undefined && !Object.values(index).includes(legacyKey)) {
+    return path.join(appDataFolder, APP_STATE_FOLDER, legacyKey);
+  }
+  return undefined;
 }
 
 async function isAppStateInitialized(stateDir: string): Promise<boolean> {
@@ -5482,6 +5522,11 @@ async function writeAppUserCardHashes(
   appDataFolder: string,
 ): Promise<void> {
   await writeAppStatePrivateOnly(boardFolder, USER_CARDS_FILE, JSON.stringify(hashes, null, 2) + "\n", appDataFolder, true);
+}
+
+/** Whether a folder in the boards folder can be a board, whose id is its name: the app opens none whose name starts with a dot or holds a slash, a backslash or a NUL. */
+function isBoardFolderName(name: string): boolean {
+  return name !== "" && !name.startsWith(".") && !/[/\\]/.test(name) && !name.includes("\0");
 }
 
 function isValidSourceFileName(name: string): boolean {

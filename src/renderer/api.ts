@@ -150,6 +150,7 @@ export const cancelAgentProgramSetup = (agentProgram: string, operationId: strin
     { method: "DELETE", keepalive: true },
   );
 export const listBoards = () => requestJson<BoardSummary[]>("/api/boards");
+export const listSkippedBoardFolders = () => requestJson<string[]>("/api/skipped-board-folders");
 export const readGitStatus = () => requestJson<GitStatus>("/api/git");
 export const createBoard = (request: CreateBoardRequest) =>
   requestJson<BoardReport>("/api/boards", { method: "POST", body: JSON.stringify(request) });

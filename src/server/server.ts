@@ -220,8 +220,12 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     await whenFilesystemWorkerReady();
     await store.removeUnfinishedSourceCopies();
     for (const { id: boardId } of await store.listBoards()) {
-      const boardFolder = await store.boardFolder(boardId);
-      // One board whose records cannot be read must not keep the others from opening.
+      // One board whose records cannot be read must not keep the others, or the app, from opening.
+      const boardFolder = await store.boardFolder(boardId).catch((error: unknown) => {
+        console.error(`The board "${boardId}" could not be opened to finish what the app left unfinished on it:`, error);
+        return undefined;
+      });
+      if (boardFolder === undefined) continue;
       await runs.endRemakesLeftUnhandled(boardId, boardFolder).catch((error: unknown) =>
         console.error(`Ending the Remake requests that the app left unhandled on board "${boardId}" failed:`, error),
       );
@@ -553,6 +557,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       await boardsReady;
     }
     if (url.pathname === "/api/boards" && method === "GET") return sendJson(response, await store.listBoards());
+    if (url.pathname === "/api/skipped-board-folders" && method === "GET") return sendJson(response, await store.listSkippedBoardFolders());
     if (url.pathname === "/api/boards" && method === "POST") {
       const createRequest = parseCreateBoardRequest(await readJsonBody(request), options.agentPrograms);
       const { id: boardId, sourceNames } = await store.createBoard(createRequest);

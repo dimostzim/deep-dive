@@ -247,7 +247,7 @@ function describeStatedLineProposals(candidatePath: string, { open, kept }: Stat
  */
 function describeClosedOpenQuestions(candidatePath: string): string {
   const closedPath = path.join(path.dirname(candidatePath), CLOSED_OPEN_QUESTIONS_FILE);
-  return `\nAn inferred open question leaves ${OPEN_QUESTIONS} only when a line of the findings note answers it, when the user puts it out of scope, or when you reword it; until then keep it word for word, also when the profile is full. Record each one you take out in ${closedPath}, a JSON list of {"question": "<the open question word for word>", "finding": "<the line of the findings note that answers it, word for word>"}, with "outOfScope": "<what the user said that put it out of scope, in one sentence>" or "rewordedAs": "<the open question that replaces it>" in place of "finding" in the other two cases. Moving a question to ${OUT_OF_SCOPE} needs no record.`;
+  return `\nAn inferred open question leaves ${OPEN_QUESTIONS} only when a line of the findings note answers it, when the user puts it out of scope, or when you reword it; until then keep it word for word, also when the profile is full. Record each one you take out in ${closedPath}, a JSON list of {"question": "<the open question word for word>", "finding": "<the line of the findings note that answers it, word for word>"}, with "outOfScope": "<what the user said that put it out of scope, in one sentence>" or "rewordedAs": "<the open question that replaces it>" in place of "finding" in the other two cases. A finding marked ${DISPUTED_MARK} answers no open question.`;
 }
 
 /** Where a run that rewrites a file of the board's memory reads it and writes its rewrite: the same rule in every such run. */

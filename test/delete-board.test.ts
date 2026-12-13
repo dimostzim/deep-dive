@@ -491,4 +491,61 @@ with sync_playwright() as p:
     assert.equal(okDelete.status, 204);
     assert.equal(existsSync(path.join(boardsFolder, created.id)), false);
   });
+
+  test("a board folder renamed to start with a dot is named under the boards, with how to rename it, and the board beside it opens", async (t) => {
+    const hasDistRenderer = await stat(path.join(DIST_RENDERER_FOLDER, "index.html"))
+      .then((info) => info.isFile())
+      .catch(() => false);
+    if (!hasDistRenderer) {
+      t.skip("dist/renderer is not built yet; run npm run build first");
+      return;
+    }
+    const hasPlaywright = await execFileAsync("python3", ["-c", "import playwright.sync_api"], { timeout: 10_000 })
+      .then(() => true)
+      .catch(() => false);
+    if (!hasPlaywright) {
+      t.skip("Python Playwright is not installed on this host");
+      return;
+    }
+    const boardFile = JSON.stringify({ name: "Study", createdAt: new Date().toISOString() });
+    for (const folderName of ["Study", ".Study"]) {
+      await mkdir(path.join(boardsFolder, folderName));
+      await writeFile(path.join(boardsFolder, folderName, "board.json"), boardFile);
+    }
+    server = await startServer({
+      boardsFolder,
+      settingsFile: path.join(dataFolder, "settings.json"),
+      rendererFolder: DIST_RENDERER_FOLDER,
+      agentPrograms: [new FakeAgentProgram([])],
+      cardCheckIntervalMs: 25,
+      openSourcePage: async () => {},
+      openExternalLink: async () => {},
+      openSignInLink: async () => {},
+      uvSetup: { uvFolders: [STAND_IN_UV_FOLDER], dataFolder, uvDownload: pinUvDownload() },
+    });
+
+    const pythonUiCheck = `
+import sys
+from playwright.sync_api import sync_playwright
+
+launch_url, hidden_folder = sys.argv[1], sys.argv[2]
+errors = []
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True)
+    page = browser.new_page(viewport={"width": 800, "height": 900})
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    page.goto(launch_url, wait_until="networkidle")
+    note = page.locator(".skipped-board-folder")
+    note.wait_for()
+    assert " ".join(note.inner_text().split()) == f'The folder "{hidden_folder}" holds a board that is not listed, because Deep Dive does not open a board whose folder name starts with a dot or holds a backslash. Rename the folder so that its name does neither, and the board is listed the next time this list opens.', note.inner_text()
+    assert page.locator(".board-row").count() == 1
+    page.get_by_role("button", name="Study", exact=True).click()
+    page.locator(".board-title, .top-bar").first.wait_for()
+    page.wait_for_load_state("networkidle")
+    assert page.get_by_role("button", name="Back to the boards").count() == 1
+    assert errors == [], errors
+    browser.close()
+`;
+    await execFileAsync("python3", ["-c", pythonUiCheck, server.launchUrl, path.join(boardsFolder, ".Study")], { timeout: 40_000 });
+  });
 });

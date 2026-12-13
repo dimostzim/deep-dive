@@ -238,9 +238,10 @@ test("an inferred open question leaves the interest profile only for a line of t
   // Taken out with no entry: an unchanged, missing or unrelated rewrite of the findings note records no answer.
   assertRejected(() => close(undefined), /the open question "Is the lag phase longer in strain C\?" was taken out, but closed-open-questions\.json does not say which finding answers it/);
   assertRejected(() => close([{ question, finding: "The lag phase is longer in strain C." }]), /the finding that answers the open question "Is the lag phase longer in strain C\?" is not a line of the findings note/);
-  // A finding of the note, new or kept, with or without its cards.
-  assert.deepEqual(close([{ question, finding: "The lag phase explains it." }]), [{ question, finding: "The lag phase explains it. (cards: lag-times)" }]);
+  // A finding of the note that is not disputed, new or kept, with or without its cards.
+  assert.deepEqual(close([{ question, finding: "Strain C doubles 1.4 times slower than strain A." }]), [{ question, finding: "Strain C doubles 1.4 times slower than strain A. (cards: growth-rates, fig-2a)" }]);
   assert.deepEqual(close([{ question, finding: "No difference in final density. (cards: final-od)" }]), [{ question, finding: "No difference in final density. (cards: final-od)" }]);
+  assertRejected(() => close([{ question, finding: "The lag phase explains it." }]), /the finding that answers the open question "Is the lag phase longer in strain C\?" is disputed: "The lag phase explains it\. \(cards: lag-times\)"/);
   assertRejected(() => close([{ question, outOfScope: "The user stopped the lag work." }]), /was put out of scope, but the user made no new statement/);
   assert.deepEqual(close([{ question, outOfScope: "The user stopped the lag work." }], withoutQuestion, ONE_STATEMENT.userStatements), [{ question, outOfScope: "The user stopped the lag work." }]);
   const reworded = withoutQuestion.replace("## Out of scope", "- Is the lag phase of strain C longer at 30 degrees?\n\n## Out of scope");
@@ -248,8 +249,12 @@ test("an inferred open question leaves the interest profile only for a line of t
   assertRejected(() => close([{ question, rewordedAs: "Is the lag phase of strain C longer at 30 degrees?" }]), /which is not an open question of the rewrite/);
   assertRejected(() => close([{ question }]), /has no "finding", "outOfScope" or "rewordedAs"/);
   assertRejected(() => close(null), /closed-open-questions\.json is not a JSON list/);
-  // Moved to another section, kept, or a stated question: nothing to record.
-  assert.deepEqual(close(undefined, withoutQuestion.replace("## Out of scope\n", `## Out of scope\n- ${question}\n`)), []);
+  // Moved word for word to Out of scope, it is taken out of the open questions, which needs the user's statement.
+  const movedOutOfScope = withoutQuestion.replace("## Out of scope\n", `## Out of scope\n- ${question}\n`);
+  assertRejected(() => close(undefined, movedOutOfScope), /the open question "Is the lag phase longer in strain C\?" was taken out, but closed-open-questions\.json does not say/);
+  assertRejected(() => close([{ question, outOfScope: "The user stopped the lag work." }], movedOutOfScope), /was put out of scope, but the user made no new statement/);
+  assert.deepEqual(close([{ question, outOfScope: "The user stopped the lag work." }], movedOutOfScope, ONE_STATEMENT.userStatements), [{ question, outOfScope: "The user stopped the lag work." }]);
+  // Kept, or a stated question: nothing to record.
   assert.deepEqual(close(undefined, PROFILE.replace("- Log scale for optical density.\n", "")), []);
   assert.deepEqual(close(undefined, PROFILE.replace("- [stated] Does strain C grow slower on glucose?\n", "")), []);
 });

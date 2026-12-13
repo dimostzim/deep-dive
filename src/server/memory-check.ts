@@ -114,8 +114,8 @@ export function validateMemoryRewrite({ kind, previousText, newText, userStateme
  * `previousText`, read from the run's list `closedQuestions` (undefined when the run wrote none); throws
  * MemoryRewriteRejected when one has no entry, or its entry does not hold: a line of the findings note as the app keeps
  * it, `findingsText`, answers it, or the user put it out of scope in a statement, or another open question of the
- * rewrite replaces it. Moving the question to another section, such as Out of scope, is not taking it out; a stated
- * open question is left to `validateStatedLines`.
+ * rewrite replaces it. Moving the question to another section, such as Out of scope, also takes it out; a stated open
+ * question is left to `validateStatedLines`.
  */
 export function readClosedOpenQuestions(
   previousText: string,
@@ -126,10 +126,10 @@ export function readClosedOpenQuestions(
 ): ClosedOpenQuestion[] {
   if (closedQuestions !== undefined && !Array.isArray(closedQuestions)) throw new MemoryRewriteRejected(`${CLOSED_OPEN_QUESTIONS_FILE} is not a JSON list.`);
   const newLines = parseMemoryFile("interest-profile", newText).lines;
-  const texts = new Set(newLines.map((line) => line.text));
+  const openQuestionTexts = new Set(newLines.filter((line) => line.section === OPEN_QUESTIONS).map((line) => line.text));
   const findingLines = parseMemoryFile("findings", findingsText).lines;
   return parseMemoryFile("interest-profile", previousText)
-    .lines.filter((line) => line.section === OPEN_QUESTIONS && !line.isStated && !texts.has(line.text))
+    .lines.filter((line) => line.section === OPEN_QUESTIONS && !line.isStated && !openQuestionTexts.has(line.text))
     .map(({ text: question }) => {
       const entry: unknown = (closedQuestions ?? []).find((candidate: unknown) => isObject(candidate) && candidate.question === question);
       if (!isObject(entry)) {
@@ -142,6 +142,7 @@ export function readClosedOpenQuestions(
         const findingText = finding.replace(/\s+/g, " ").trim();
         const findingLine = findingLines.find((line) => line.text === findingText || line.textWithoutCards.trim() === findingText);
         if (findingLine === undefined) throw new MemoryRewriteRejected(`the finding that answers the open question ${quote(question)} is not a line of the findings note: ${quote(finding)}.`);
+        if (findingLine.isDisputed) throw new MemoryRewriteRejected(`the finding that answers the open question ${quote(question)} is disputed: ${quote(findingLine.text)}.`);
         return { question, finding: findingLine.text };
       }
       if (typeof outOfScope === "string") {

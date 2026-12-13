@@ -2,7 +2,7 @@ import { ChevronRight, FileUp, LayoutGrid, Loader2, Trash2, Upload, X } from "lu
 import { useEffect, useRef, useState, type DragEvent, type FormEvent } from "react";
 import type { AgentProgramChoice, BoardSummary } from "../shared/api.ts";
 import { AgentProgramPicker } from "./AgentProgramPicker.tsx";
-import { ApiError, createBoard, deleteBoard, listBoards, readSettings } from "./api.ts";
+import { ApiError, createBoard, deleteBoard, listBoards, listSkippedBoardFolders, readSettings } from "./api.ts";
 import { readDroppedFiles } from "./dropped-files.ts";
 import { findChoiceProblem, resolveInitialHomeChoice } from "./picker-state.ts";
 import { useAgentProgramSetup } from "./useAgentProgramSetup.ts";
@@ -29,6 +29,7 @@ export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void })
   const [boardError, setBoardError] = useState<string>();
   /** The message of a wait on the Python install, shown as a notice instead of an error, for the list and for Create board. */
   const [boardWait, setBoardWait] = useState<string>();
+  const [skippedBoardFolders, setSkippedBoardFolders] = useState<string[]>([]);
   const [createWait, setCreateWait] = useState<string>();
   const [isCreating, setIsCreating] = useState(false);
   const [savedChoice, setSavedChoice] = useState<AgentProgramChoice>();
@@ -61,6 +62,7 @@ export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void })
           setBoardWait(undefined);
           setCreateWait(undefined);
           setBoards(loaded);
+          listSkippedBoardFolders().then(setSkippedBoardFolders, (skippedError: Error) => setBoardError(skippedError.message));
         },
         (loadError: Error) => {
           if (isPythonInstallWait(loadError)) {
@@ -324,6 +326,12 @@ export function BoardList({ onOpen }: { onOpen: (board: BoardSummary) => void })
         </p>
       )}
       {boardWait !== undefined && <PythonInstallNotice className="board-list-notice" message={boardWait} />}
+      {skippedBoardFolders.map((folder) => (
+        <p key={folder} className="muted board-list-notice skipped-board-folder">
+          The folder "{folder}" holds a board that is not listed, because Deep Dive does not open a board whose folder name starts with a dot or holds a backslash.
+          Rename the folder so that its name does neither, and the board is listed the next time this list opens.
+        </p>
+      ))}
 
       <form className="new-board" onSubmit={submit}>
         <h2>New board</h2>
