@@ -58,7 +58,6 @@ import {
   readCardRecordText,
   readShownCardRecords,
   readShownCardViews,
-  readRemadeCardMarks,
   readSourceVersionsAtRunStart,
   readStatedLineProposalRecords,
   readTargetedOutcomes,
@@ -82,7 +81,6 @@ import {
   type PinnedAndThumbsUpCardIds,
   type RejectedRewrite,
   type RemakeOriginal,
-  type RemadeCardMarks,
   type SourceVersionsAtRunStart,
   type TargetedCardOrderUpdate,
   tieRunCardsToSources,
@@ -290,8 +288,6 @@ interface BoardRun {
   shownCardVersionsAtStart?: ReadonlyMap<string, string>;
   /** The sources and the cards when the run was prepared; undefined until then. */
   sourceVersionsAtStart?: SourceVersionsAtRunStart;
-  /** The cards and findings marked as resting on a remade card when the run was prepared, which the run is asked to check; undefined until then. */
-  remadeCardMarksAtStart?: RemadeCardMarks;
   /** The card record of each card shown when the run was prepared, by card id; undefined until then. */
   shownCardRecordsAtStart?: ReadonlyMap<string, string | undefined>;
   /** The candidates that earlier runs made and that this run chooses among, with the cards it makes; taken when the run is prepared. */
@@ -839,7 +835,6 @@ export class RunController {
         ? await readShownCardViews(boardFolder, this.store.appDataFolder)
         : await writeCardsBeforeRun(boardFolder, this.store.appDataFolder);
       boardRun.shownCardVersionsAtStart = new Map(shownCards.map((card) => [card.id, card.version]));
-      boardRun.remadeCardMarksAtStart = await readRemadeCardMarks(boardFolder, this.store.appDataFolder);
       boardRun.sourceVersionsAtStart = await readSourceVersionsAtRunStart(boardFolder, this.store.appDataFolder, lines);
       boardRun.shownCardRecordsAtStart = new Map(await Promise.all(shownCards.map(async (card) => [card.id, await readCardRecordText(boardFolder, card.id)] as const)));
       await removeProminentCardsChoice(boardFolder, this.store.appDataFolder);
@@ -931,9 +926,6 @@ export class RunController {
         // A run may withdraw a question that its findings note or interest profile settles, so only when both were accepted.
         if (isSuccessfulCompletion && boardRun.runLogFile !== undefined && Object.values(rejectedRewrites).every((rejected) => rejected === undefined)) {
           await this.withdrawQuestionCards(boardId, boardFolder, boardRun.runLogFile);
-        }
-        if (isSuccessfulCompletion && boardRun.runLogFile !== undefined && boardRun.remadeCardMarksAtStart !== undefined) {
-          await this.store.takeOffCheckedRemadeCardMarks(boardFolder, boardRun.remadeCardMarksAtStart, boardRun.shownCardRecordsAtStart!, boardRun.runLogFile);
         }
         if (!this.deletingBoards.has(boardId)) await this.takeOffRefusedQuestionCards(boardId, boardFolder);
         // A summary counts as recorded when the findings note names its run; else the next run is given it once more.
@@ -1640,7 +1632,6 @@ export class RunController {
                   sourceVersionsAtStart!,
                 );
           const mergedOutputIds = remakeSettlement?.shownCardIds ?? reportedOutputIds;
-          if (spec.kind === "remake-card" && mergedOutputIds.includes(spec.targetCardId)) await this.store.markCardsRestingOnRemade(boardFolder, [spec.targetCardId]);
           specRunCardIds = mergedOutputIds;
           const targetRemoved =
             remakeSettlement?.isOriginalRetired === true ||
@@ -1932,7 +1923,6 @@ export class RunController {
       await recordTargetedFailure(describeOutputWithoutResult("invalid"));
       return;
     }
-    await this.store.markCardsRestingOnRemade(boardFolder, remadeCardIds);
     const result = { question: spec.question, listedCount: spec.targetCards.length, remadeCardIds, leftCount: leftCardIds.length };
     const isLeftListedAgain = await this.store.recordRedoResult(boardFolder, result, sentenceText, runLogFile, hasUnknownCardIds);
     await this.store.endEarlierAnswerRedo(boardFolder, spec.answerLineNumber, true, [...notPutInPlaceCardIds, ...(isLeftListedAgain ? leftCardIds : [])]);
@@ -2875,7 +2865,6 @@ export class RunController {
       await readStatedLineProposalRecords(boardFolder, this.store.appDataFolder),
       boardRun.waitingCandidateIds,
       sourceChangedCardIds,
-      boardRun.remadeCardMarksAtStart,
     );
     const { packageCacheFolder, pythonsFolder } = this;
     return agentProgram.startRun(

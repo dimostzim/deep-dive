@@ -128,8 +128,6 @@ export class FakeAgentProgram implements AgentProgram {
   failedAnalyses: FailedAnalysis[] = [];
   /** The question cards the next board run or interest profile update withdraws in the run's log as settled. */
   withdrawnQuestions: WithdrawnQuestion[] = [];
-  /** The lines {"checkedCard": <card id>} or {"checkedFinding": <finding>} that each board run writes in its log, for the cards and findings that still hold. */
-  checkedRemadeCardMarks: ({ checkedCard: string } | { checkedFinding: string })[] = [];
   /** The specs the next board run writes in the jobs folder; one whose file exists is left as it is. */
   specs: FakeSpec[] = [];
   /** The choice of prominent cards, as JSON, that each board run and prompt run writes after its cards; undefined writes none. */
@@ -253,7 +251,6 @@ export class FakeAgentProgram implements AgentProgram {
       );
       for (const withdrawnQuestion of this.withdrawnQuestions) await appendFile(request.runLogFile, JSON.stringify(withdrawnQuestion) + "\n");
       if (request.instruction.startsWith(INTEREST_PROFILE_UPDATE_INSTRUCTION_HEADER)) return;
-      for (const checked of this.checkedRemadeCardMarks) await appendFile(request.runLogFile, JSON.stringify(checked) + "\n");
       if (unreadSources.length > 0) {
         await writeFile(path.join(request.boardFolder, UNREAD_SOURCES_FILE), JSON.stringify(unreadSources, null, 2) + "\n");
       }

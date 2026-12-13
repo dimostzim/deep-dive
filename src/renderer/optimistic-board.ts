@@ -192,8 +192,7 @@ export function areCardViewsEqual(a: CardView, b: CardView): boolean {
       // A question's options, a direction's parts and a card's sources under More results are small; their JSON compares them whole.
       JSON.stringify(a.question) === JSON.stringify(b.question) &&
       JSON.stringify(a.direction) === JSON.stringify(b.direction) &&
-      JSON.stringify(a.moreResults) === JSON.stringify(b.moreResults) &&
-      JSON.stringify(a.restsOnRemade) === JSON.stringify(b.restsOnRemade))
+      JSON.stringify(a.moreResults) === JSON.stringify(b.moreResults))
   );
 }
 

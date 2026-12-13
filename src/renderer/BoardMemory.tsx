@@ -59,7 +59,6 @@ export function BoardMemory({
   kindRequest,
   onClose,
   onBoardSaved,
-  onOpenCard,
 }: {
   board: BoardReport;
   hidden: boolean;
@@ -67,7 +66,6 @@ export function BoardMemory({
   kindRequest?: { kind: MemoryFileKind };
   onClose: (returnFocus?: boolean) => void;
   onBoardSaved: (board: BoardReport) => void;
-  onOpenCard: (cardId: string) => void;
 }) {
   const [kind, setKind] = useState<MemoryFileKind>("interest-profile");
   const [edits, setEdits] = useState<Partial<Record<MemoryFileKind, MemoryEdit>>>({});
@@ -392,25 +390,6 @@ export function BoardMemory({
                 : "Findings you wrote rest only on cards made from a source that was removed or replaced by another version. Runs keep them as you wrote them, so edit or remove those that no longer hold: "}
               {board.statedFindingsWithSourceChangedCards.map((text) => `"${text}"`).join(", ")}.
             </p>
-          )}
-          {kind === "findings" && board.findingsOnRemadeCards !== undefined && (
-            <ul className="findings-on-remade-cards" aria-label="Findings that name remade cards">
-              {board.findingsOnRemadeCards.map(({ finding, restsOnRemade }) => (
-                <li key={finding} className="muted">
-                  <span className="findings-on-remade-cards-finding">{finding}</span>
-                  {restsOnRemade.map((remade, index) => (
-                    <span key={remade.id}>
-                      {index === 0 ? " Rests on " : " It also rests on "}
-                      <button type="button" className="remade-mark-link" onClick={() => onOpenCard(remade.id)}>
-                        {remade.title ?? remade.id}
-                      </button>
-                      , which was remade on {new Date(`${remade.date}T00:00:00`).toLocaleDateString()}.
-                    </span>
-                  ))}{" "}
-                  The next board run checks it.
-                </li>
-              ))}
-            </ul>
           )}
           {rejectedReason !== undefined && <p className="muted">The last rewrite by a run was not accepted: {rejectedReason}</p>}
           {isChangeReverted && <p className="muted">A run that may not change this file changed it; the last accepted version was written back.</p>}

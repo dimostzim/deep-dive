@@ -20,7 +20,6 @@ import {
   ensureAppBoardStateInitialized,
   FINDINGS_FILE,
   INTEREST_PROFILE_FILE,
-  readRemadeCardMarks,
   recordMemoryVersion,
   SOURCES_FOLDER,
   WORK_FOLDER,
@@ -872,72 +871,6 @@ describe("POST /api/boards/:boardId/export-pinned", () => {
     const briefs = (JSON.parse(/```json\n([\s\S]*?)\n```/.exec(instruction)![1]!) as { pinnedCards: { id: string; disputedFindings?: string[] }[] }).pinnedCards;
     assert.deepEqual(briefs.find((brief) => brief.id === "computed-a")?.disputedFindings, [disputed]);
     assert.match(instruction, /A pinned card with `disputedFindings` is named by a finding that is disputed: do not write the card's claim as settled\./);
-  });
-
-  test("says under a marked finding and beside a marked pinned card which remade cards they rest on, once each, until a board run checks them", async () => {
-    const boardFolder = path.join(boardsFolder, boardId);
-    const findings = [
-      "Strain A grows fastest. (cards: computed-a, computed-b)",
-      "Strain A lags early. (cards: computed-a)",
-      "Both datasets give one slope. (cards: insight-link)",
-    ];
-    await setAcceptedMemory(boardFolder, "findings", `## Established\n${findings.map((finding) => `- ${finding}\n`).join("")}`);
-    for (const cardId of ["computed-a", "insight-link", "growth-direction"]) await pinCard(server, boardId, cardId);
-    // Remake and Redo these mark what rests on the cards they remade: here the pinned "computed-a" and the unpinned
-    // "computed-b", which also has a Remake that finished after the findings note was written.
-    const store = new BoardStore(boardsFolder, { agentProgram: FAKE_AGENT_PROGRAM_NAME, model: FAKE_MODEL.name, effort: "none" }, dataFolder);
-    await store.recordTargetedRemakeOutcome(boardFolder, "computed-b", { lineNumber: 1000, outputCardIds: ["computed-b"] });
-    await store.markCardsRestingOnRemade(boardFolder, ["computed-a", "computed-b"]);
-    const today = new Date().toISOString().slice(0, 10);
-    const restsOnA = `Rests on Computed growth rate A, which was remade on ${today}; it has not been checked again since.`;
-
-    let instruction = "";
-    const exportReport = async (title: string) => {
-      const exported = await exportPinnedCards({
-        boardId,
-        boardFolder,
-        boardsFolder,
-        boardReport: await waitForRunEnd(server, boardId),
-        appDataFolder: dataFolder,
-        request: { destinationFolder: exportDest, title, initGit: false, synthesizeReport: true },
-        synthesizeNarrative: async (text) => {
-          instruction = text;
-          return { ok: true, markdown: "" };
-        },
-      });
-      return readFile(exported.reportPath, "utf8");
-    };
-    const report = await exportReport("Marked");
-    assertInOrder(report, [
-      // The pinned remade card does not keep the note off its finding, and the unpinned one is named once, with its day.
-      `### Strain A grows fastest.\n\n*Also rests on 1 card not in this export. Since this finding was written, "Computed growth rate A" was remade on ${today}. Since this finding was written, "Computed validation B" was remade on ${today}. The finding has not been checked again since.*`,
-      `### Strain A lags early.\n\n*See Figure 1 above. Since this finding was written, "Computed growth rate A" was remade on ${today}. The finding has not been checked again since.*`,
-      `Growth rates align across datasets\n\n*${restsOnA}*`,
-      `### Growth rates hold across datasets\n\n*${restsOnA}*\n\nBoth datasets give the slope of Figure 1a.`,
-    ]);
-    assert.equal(report.split("Computed validation B").length, 2, "a card that the mark and the Remake both name is said once");
-    const briefs = (JSON.parse(/```json\n([\s\S]*?)\n```/.exec(instruction)![1]!) as { pinnedCards: { id: string; restsOnRemade?: string }[] }).pinnedCards;
-    assert.deepEqual(
-      briefs.map((brief) => [brief.id, brief.restsOnRemade]).sort(),
-      [["computed-a", undefined], ["growth-direction", restsOnA], ["insight-link", restsOnA]],
-    );
-    assert.match(instruction, /A pinned card with `restsOnRemade` rests on a card that was remade after it was made, and it has not been checked again since: do not write what it shows as settled/);
-
-    // A board run that checks the direction card and the second finding takes off their marks; the others stay.
-    const told = await readRemadeCardMarks(boardFolder, dataFolder);
-    const cardRecords = new Map(
-      await Promise.all(
-        (await waitForRunEnd(server, boardId)).cards.map(async (card) => [card.id, await readFile(path.join(boardFolder, "cards", `${card.id}.json`), "utf8")] as const),
-      ),
-    );
-    await mkdir(path.join(boardFolder, "run-logs"), { recursive: true });
-    await writeFile(path.join(boardFolder, "run-logs", "check.jsonl"), `${JSON.stringify({ checkedCard: "growth-direction" })}\n${JSON.stringify({ checkedFinding: findings[1] })}\n`);
-    await store.takeOffCheckedRemadeCardMarks(boardFolder, told, cardRecords, "run-logs/check.jsonl");
-    const checked = await exportReport("Checked");
-    assert.ok(checked.includes("### Strain A lags early.\n\n*See Figure 1 above.*\n\n"), checked);
-    assert.ok(checked.includes("### Growth rates hold across datasets\n\nBoth datasets give the slope of Figure 1a."), checked);
-    assert.ok(checked.includes(`Growth rates align across datasets\n\n*${restsOnA}*`));
-    assert.ok(checked.includes(`"Computed validation B" was remade on ${today}.`));
   });
 
   test("builds REPORT.md as a short paper from the findings note: its sections in order, findings that name a pinned card with their cards as figures, the other findings by title", async () => {
