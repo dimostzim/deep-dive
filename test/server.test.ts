@@ -2642,7 +2642,10 @@ describe("server with the fake agent program", () => {
         const cause =
           "Deep Dive's sandbox (bubblewrap) could not start, because this system does not let it make a user namespace (bwrap: No permissions to create new namespace, likely because the kernel does not allow non-privileged user namespaces.). " +
           'On Ubuntu 24.04, follow the section "Ubuntu 24.04" of README.md, which lets bwrap make user namespaces.';
-        assert.equal(board.endOfRunMessage, `"Analyzing growth.csv" failed: The run failed: ${cause}`);
+        assert.equal(
+          board.endOfRunMessage,
+          `"Analyzing growth.csv" failed: The run failed: ${cause}\nNo source could be read, so the first analysis of the board did not start. Follow the section "Ubuntu 24.04" of README.md, then click "Update board".`,
+        );
       } finally {
         process.env.PATH = savedPath;
       }
