@@ -1199,7 +1199,7 @@ export class RunController {
         if (error instanceof BoardNotFound) continue;
         throw error;
       }
-      sentences.push(makeSentence(`Remaking "${title ?? cardId}" did not finish`, "Remake on the card starts it again"));
+      sentences.push(makeSentence(`${startRemakeSentence(title ?? cardId)} did not finish`, "Remake on the card starts it again"));
     }
     return sentences;
   }
@@ -1479,7 +1479,7 @@ export class RunController {
     const recordTargetedFailure = async (failure: string): Promise<string> => {
       const sentence =
         spec.kind === "remake-card"
-          ? makeSentence(`Remaking "${spec.label}" failed`, failure)
+          ? makeSentence(`${startRemakeSentence(spec.label)} failed`, failure)
           : spec.kind === "redo-cards" || spec.kind === "web-search" || spec.kind === "source-ingest" || spec.kind === "interest-profile" || spec.kind === "findings-rebuild" || spec.kind === "spec" || spec.kind === "start-up-questions"
             ? makeSentence(`"${spec.label}" failed`, failure)
             : makeSentence(`Prompt "${spec.label}" failed`, failure);
@@ -1678,20 +1678,28 @@ export class RunController {
               lineNumber: spec.logLineNumber,
               outputCardIds: mergedOutputIds,
             });
+            if (mergedOutputIds.length > 0) {
+              // The sentences of earlier remakes of the card, such as one that failed, no longer hold.
+              const start = startRemakeSentence(spec.label);
+              const boardRun = this.runs.get(boardId);
+              if (boardRun !== undefined) boardRun.concurrentTargetedFailures = boardRun.concurrentTargetedFailures.filter((sentence) => !sentence.startsWith(start));
+              await this.store.removeEndOfRunSentences(boardFolder, start);
+            }
             if (mergedOutputIds.length === 0 && reportedOutputIds.length > 0) {
-              await recordTargetedFailure("No remade card passed the check, so the card stays as it was");
+              const problems = [...new Set(remakeSettlement?.checkProblems)].join("; ");
+              await recordTargetedFailure(`No remade card passed the check${problems === "" ? "" : ` (${problems})`}, so the card stays as it was`);
             }
             if (isLeftWithoutCard) {
               const reason = await readNoRemakeReason(boardFolder, runId);
               const sentence =
                 reason === undefined
-                  ? makeSentence(`Remaking "${spec.label}" did not finish`, "Remake on the card starts it again")
-                  : makeSentence(`Remaking "${spec.label}" left the card as it was`, reason);
+                  ? makeSentence(`${startRemakeSentence(spec.label)} did not finish`, "Remake on the card starts it again")
+                  : makeSentence(`${startRemakeSentence(spec.label)} left the card as it was`, reason);
               this.runs.get(boardId)?.concurrentTargetedFailures.push(sentence);
               await this.store.appendEndOfRunMessage(boardFolder, sentence);
             }
             if (remakeSettlement?.isOriginalRestedOn === true) {
-              const sentence = makeSentence(`Remaking "${spec.label}"`, "the original stays, because other cards rest on it");
+              const sentence = makeSentence(startRemakeSentence(spec.label), "the original stays, because other cards rest on it");
               this.runs.get(boardId)?.concurrentTargetedFailures.push(sentence);
               await this.store.appendEndOfRunMessage(boardFolder, sentence);
             }
@@ -3513,6 +3521,11 @@ function startAgainAfterCutShort(kind: TargetedRunSpec["kind"] | "board"): strin
     default:
       return "";
   }
+}
+
+/** The start of every end-of-run sentence about the remake of the card with this title. */
+function startRemakeSentence(title: string): string {
+  return `Remaking "${title}"`;
 }
 
 function makeSentence(start: string, reason: string): string {

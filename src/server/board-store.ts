@@ -593,6 +593,8 @@ interface CardReplacement extends RemakeOriginal {
 export interface RemakeSettlement {
   /** The cards the run reported that are shown, the original first when it was remade in its place. */
   shownCardIds: string[];
+  /** Why the card check does not show each card the run reported that is not shown; none when the user removed the original during the run. */
+  checkProblems: string[];
   /** The original left the board for the new cards and joined the removed cards. */
   isOriginalRetired: boolean;
   /** The original stays beside the new cards because a card shown or pinned rests on it. */
@@ -670,6 +672,17 @@ export async function appendEndOfRunMessage(boardFolder: string, sentence: strin
 
 export async function removeEndOfRunMessage(boardFolder: string, appDataFolder?: string): Promise<void> {
   await removeBoardMetadataFile(boardFolder, END_OF_RUN_MESSAGE_FILE, appDataFolder);
+}
+
+/** Takes out of the end-of-run message every sentence that begins with `start`, and the message with its last sentence. */
+export async function removeEndOfRunSentences(boardFolder: string, start: string, appDataFolder?: string): Promise<void> {
+  const message = (await readConfinedTextFile(boardFolder, [END_OF_RUN_MESSAGE_FILE], MAX_METADATA_BYTES))?.trimEnd();
+  if (message === undefined || message === "") return;
+  const sentences = message.split("\n");
+  const kept = sentences.filter((sentence) => !sentence.startsWith(start));
+  if (kept.length === sentences.length) return;
+  if (kept.length === 0) await removeEndOfRunMessage(boardFolder, appDataFolder);
+  else await writeEndOfRunMessage(boardFolder, kept.join("\n"), appDataFolder);
 }
 
 export async function appendNothingQualifiedMessage(boardFolder: string, sentence: string, appDataFolder?: string): Promise<void> {
@@ -1557,6 +1570,11 @@ export function watchRunFiles(boardFolder: string, intervalMs: number, onChange:
 /** Returns the card records of the cards shown on the board. */
 export async function readShownCardRecords(boardFolder: string, appDataFolder?: string): Promise<Record<string, unknown>[]> {
   return [...(await checkBoardCards(boardFolder, appDataFolder)).shownCards.values()].map((card) => card.record);
+}
+
+/** Why the card check does not show each of `cardIds` that it does not show. */
+function listCheckProblems(checks: BoardCardChecks, cardIds: readonly string[]): string[] {
+  return cardIds.flatMap((cardId) => checks.notShownCards.get(cardId)?.problem ?? []);
 }
 
 /** Returns the cards among `cardIds` that are shown: their files pass the card checker and the user has not removed them. */
@@ -2489,7 +2507,7 @@ export class BoardStore {
   ): Promise<RemakeSettlement> {
     const { cardId } = original;
     const newCardIds = outputCardIds.filter((id) => id !== cardId);
-    let settlement: RemakeSettlement = { shownCardIds: [], isOriginalRetired: false, isOriginalRestedOn: false };
+    let settlement: RemakeSettlement = { shownCardIds: [], checkProblems: [], isOriginalRetired: false, isOriginalRestedOn: false };
     await this.recordInOrder(async () => {
       if ((await readRemovedCards(boardFolder, this.appDataFolder)).includes(cardId)) {
         settlement = { ...settlement, shownCardIds: await filterShownCardIds(boardFolder, newCardIds, this.appDataFolder) };
@@ -2509,9 +2527,14 @@ export class BoardStore {
             if (Object.hasOwn(answers, questionCardId) && answers[questionCardId] !== redoAnswerLine && line < answers[questionCardId]!) answers[questionCardId] = line;
           }
           await tieRunCardsToSources(boardFolder, this.appDataFolder, { ...sourceVersionsAtStart, answers }, (id) => id === cardId);
-          const isRemadeShown = (await filterShownCardIds(boardFolder, [cardId], this.appDataFolder)).length > 0;
-          if (isRemadeShown) settlement = { ...settlement, shownCardIds: [cardId, ...(await filterShownCardIds(boardFolder, newCardIds, this.appDataFolder))] };
-          else await this.putBackCardReplacement(boardFolder, replacement);
+          const remadeCheck = await checkBoardCards(boardFolder, this.appDataFolder, [cardId]);
+          const isRemadeShown = remadeCheck.shownCards.has(cardId);
+          if (isRemadeShown) {
+            settlement = { ...settlement, shownCardIds: [cardId, ...(await filterShownCardIds(boardFolder, newCardIds, this.appDataFolder))] };
+          } else {
+            settlement = { ...settlement, checkProblems: listCheckProblems(remadeCheck, [cardId]) };
+            await this.putBackCardReplacement(boardFolder, replacement);
+          }
           await this.writeCardReplacement(boardFolder, null);
           if (isRemadeShown) return;
         } catch (error) {
@@ -2521,9 +2544,10 @@ export class BoardStore {
           throw error;
         }
       }
-      const { context, removedCardIds, shownCards } = await checkBoardCards(boardFolder, this.appDataFolder);
+      const newCardsCheck = await checkBoardCards(boardFolder, this.appDataFolder);
+      const { context, removedCardIds, shownCards } = newCardsCheck;
       const shownCardIds = newCardIds.filter((id) => shownCards.has(id));
-      settlement = { ...settlement, shownCardIds };
+      settlement = { ...settlement, shownCardIds, checkProblems: [...settlement.checkProblems, ...listCheckProblems(newCardsCheck, newCardIds)] };
       const { pinnedCardIds } = await readInteractionDerivedState(boardFolder, this.appDataFolder);
       if (shownCardIds.length === 0 || pinnedCardIds.includes(cardId)) return;
       const retainedCardIds = [...new Set([...shownCards.keys(), ...pinnedCardIds])].filter((id) => id !== cardId && !removedCardIds.includes(id));
@@ -3734,6 +3758,14 @@ export class BoardStore {
     return this.recordInOrder(async () => {
       if (!(await isExistingBoardFolder(boardFolder))) return;
       await appendEndOfRunMessage(boardFolder, sentence, this.appDataFolder);
+    });
+  }
+
+  /** Takes the sentences that begin with `start` out of `end-of-run-message.txt` under the store lock, as `appendEndOfRunMessage` adds one. */
+  removeEndOfRunSentences(boardFolder: string, start: string): Promise<void> {
+    return this.recordInOrder(async () => {
+      if (!(await isExistingBoardFolder(boardFolder))) return;
+      await removeEndOfRunSentences(boardFolder, start, this.appDataFolder);
     });
   }
 

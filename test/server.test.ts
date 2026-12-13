@@ -5578,7 +5578,7 @@ describe("thumbs-down feedback popover API (remove, send to end, remake)", () =>
     assert.equal(afterSplit.endOfRunMessage, null);
   });
 
-  test("a remake whose remade card does not pass the check leaves the original as it was, pinned or not, says so, and saves no card as its result", async () => {
+  test("a remake whose remade card does not pass the check leaves the original as it was, pinned or not, says why, and saves no card as its result, and a later remake that passes takes the sentence away", async () => {
     const board = await app.createBoardAndRun("Remake failing check");
     await app.actOnCard(board.id, "figure", "pin");
     const versions = new Map(board.cards.map((c) => [c.id, c.version]));
@@ -5593,10 +5593,17 @@ describe("thumbs-down feedback popover API (remove, send to end, remake)", () =>
     assert.equal(after.cards.find((c) => c.id === "figure")?.pinned, true);
     assert.equal(after.cards.find((c) => c.id === "plain")?.version, versions.get("plain"));
     assert.equal(after.cards.some((c) => c.id === "plain-v2"), false);
-    assert.match(after.endOfRunMessage ?? "", /Remaking "figure" failed: No remade card passed the check, so the card stays as it was\./);
-    assert.match(after.endOfRunMessage ?? "", /Remaking "plain" failed: No remade card passed the check, so the card stays as it was\./);
+    const failedSentence = (title: string) => `Remaking "${title}" failed: No remade card passed the check (it asks for width "7", not 1, 2, 3 or 4), so the card stays as it was.`;
+    assert.deepEqual(after.endOfRunMessage?.split("\n").sort(), [failedSentence("figure"), failedSentence("plain")]);
     const { remakes } = await readTargetedOutcomes(path.join(app.boardsFolder, board.id), app.dataFolder);
     assert.deepEqual([remakes.figure?.outputCardIds, remakes.plain?.outputCardIds], [[], []]);
+
+    // A later remake of the same card that passes the check takes the sentence of the failed one away, and no other.
+    app.agentProgram.remakeCards = {};
+    assert.equal((await app.sendRemakeCard(board.id, "figure", { feedback: "Fix readability" })).status, 201);
+    const afterRemade = await app.waitForAllRunsEnd(board.id);
+    assert.notEqual(afterRemade.cards.find((c) => c.id === "figure")?.version, versions.get("figure"));
+    assert.equal(afterRemade.endOfRunMessage, failedSentence("plain"));
   });
 
   test("a remake keeps the original while a card shown or pinned rests on it, and otherwise retires it into the removed cards with its files kept", async () => {

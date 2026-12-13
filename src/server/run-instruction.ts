@@ -59,6 +59,7 @@ import {
   type StatedLineProposal,
 } from "../shared/board-memory.ts";
 import {
+  AXIS_LABEL_PX,
   CARD_FIGURE_WIDTHS,
   CARD_STYLE,
   FIGURE_STYLE_MODULE,
@@ -68,6 +69,7 @@ import {
   MIN_FIGURE_HEIGHT,
   MIN_TEXT_PX,
   PANEL_LABEL_PX,
+  TICK_LABEL_PX,
 } from "./figure-style.ts";
 import { BACKGROUND_COMMAND, FIGURE_STYLE_PATH, PYTHON_COMMAND, PYTHON_ENVIRONMENT, PYTHON_FOLDER, UV_COMMAND } from "./python-environment.ts";
 import { MAX_START_UP_QUESTIONS, START_UP_QUESTION_CARD_ID_PREFIX, type AnsweredStartUpQuestion } from "./start-up-questions.ts";
@@ -926,7 +928,7 @@ ${describeSpecs(specIdPrefix(runLogFile))}
 Every computed card figure follows these rules (already encoded in \`${FIGURE_STYLE_MODULE}\`; do not restate the CSS or palette in every script):
 - Layout: size each computed figure to match its card width (not fixed 89 mm / 183 mm print widths) so text always renders at a consistent, readable on-screen size across card widths 1 to 4: \`fig = ${FIGURE_STYLE_MODULE}.Figure(card_width=1..4, height=..., aria_label="...")\`. Standard canvas widths are 1 -> ${CARD_FIGURE_WIDTHS[1]}, 2 -> ${CARD_FIGURE_WIDTHS[2]}, 3 -> ${CARD_FIGURE_WIDTHS[3]}, 4 -> ${CARD_FIGURE_WIDTHS[4]} SVG user units (where 1 unit is ~1 display pixel; optional \`width=...\` may vary within ±20% of the card width's standard width). Height is between ${MIN_FIGURE_HEIGHT} and ${MAX_FIGURE_HEIGHT} and at most ${MAX_FIGURE_ASPECT_RATIO}x the width.
 - Background: drawn on a light (#ffffff) background in both light and dark mode, as crops in extracted cards are. Extracted cards are never restyled.
-- Text: Arial or Helvetica sans-serif, ${MIN_TEXT_PX} to ${MAX_TEXT_PX} px (\`fig.text(..., size_px=...)\`, \`fig.axes(...)\`); panel labels ${PANEL_LABEL_PX} px bold upright lowercase a, b, c (\`fig.panel_label("a", x, y)\`). All figure text is black (#000000, contrast > 4.5:1): never use coloured text; use keys (\`fig.legend(...)\`) instead.
+- Text: Arial or Helvetica sans-serif, ${MIN_TEXT_PX} to ${MAX_TEXT_PX} px (\`fig.text(..., size_px=...)\`, \`fig.axes(...)\`); panel labels ${PANEL_LABEL_PX} px bold upright lowercase a, b, c (\`fig.panel_label("a", x, y)\`). The tick labels (${TICK_LABEL_PX} px) and axis labels (${AXIS_LABEL_PX} px) of \`fig.axes(...)\` and the panel labels take their size from the figure's stylesheet, which is the same in every figure: the card checker shows no figure with another stylesheet, whichever way it was changed, so these sizes cannot differ for one card. All figure text is black (#000000, contrast > 4.5:1): never use coloured text; use keys (\`fig.legend(...)\`) instead.
 - Colours: use only the Wong (2011) palette from \`${FIGURE_STYLE_MODULE}.PALETTE\` or \`${FIGURE_STYLE_MODULE}.colour(i)\` (black #000000, orange #e69f00, sky blue #56b4e9, bluish green #009e73, yellow #f0e442, blue #0072b2, vermillion #d55e00, reddish purple #cc79a7) plus #ffffff for the background or hollow marks. No red and green combinations and no rainbow or multi-hue scales. For neutral or secondary marks, use black (\`${FIGURE_STYLE_MODULE}.NEUTRAL_COLOUR\`) with opacity (such as \`${FIGURE_STYLE_MODULE}.NEUTRAL_OPACITY\`), never grey hex codes. For continuous scales (heatmaps, densities), use one Wong hue with \`fill_opacity\` via \`${FIGURE_STYLE_MODULE}.continuous_fill(value, vmin, vmax, hue=...)\`.
 - Cleanliness: no background gridlines, drop shadows, filters, patterns, embedded HTML or decorative elements; separate groups with solid colours.
 - Marks, axes and images: draw axis lines and tick marks with \`fig.axes(left, top, right, bottom, x_ticks, y_ticks, x_label, y_label)\` and put units in parentheses in axis labels (e.g. "Time (h)"). Draw data marks with \`fig.bar(...)\`, \`fig.point(...)\`, \`fig.line(...)\` and \`fig.error_bar(...)\` (each checks colours and escapes \`tip=\` into \`data-tip\`), or \`fig.add(...)\` for custom SVG (write characters such as ° and µ directly as UTF-8, not as HTML entities such as &deg;, because SVG is validated as XML). Put scale bars on images with \`fig.scale_bar(x, y, length, label)\`, never magnification factors.
