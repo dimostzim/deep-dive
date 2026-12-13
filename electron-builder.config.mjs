@@ -100,7 +100,8 @@ export function createElectronBuilderConfig(env = process.env) {
       ],
       // Debian 13 / Ubuntu 24.04 use 64-bit time_t package names; keep old names as fallbacks.
       // poppler-utils provides pdftoppm and pdfinfo required for reading and cropping PDF sources; python3 provides
-      // /usr/bin/python3, which runs the app's filesystem worker.
+      // /usr/bin/python3, which runs the app's filesystem worker. bubblewrap and socat make the sandbox of the app and
+      // of Claude Code, which the app never works without.
       depends: [
         "libgtk-3-0t64 | libgtk-3-0",
         "libnotify4",
@@ -115,11 +116,11 @@ export function createElectronBuilderConfig(env = process.env) {
         "libgbm1",
         "poppler-utils",
         "python3",
+        "bubblewrap",
+        "socat",
       ],
       recommends: [
         "curl",
-        "bubblewrap",
-        "socat",
       ],
     },
   };
