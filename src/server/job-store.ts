@@ -42,12 +42,19 @@ export const JOBS_STATE_FILE = "jobs-state.json";
 export interface SpecRunWithoutCards {
   specId: string;
   runId: string;
+  /** A board run was given its summary once and left the findings note as it was. */
+  isGivenAgain?: true;
 }
 /**
  * App-private: the ids of the runs of specs that ended by themselves with no card and whose summary a board run
  * recorded in the findings note, as a JSON list; a board without it counts the runs ended before it as recorded.
  */
 const RECORDED_SUMMARIES_FILE = "recorded-spec-run-summaries.json";
+/**
+ * App-private: the ids of the runs of specs whose summary a board run was given once and did not record, as a JSON
+ * list; the next board run is given it once more, after which it counts as recorded.
+ */
+const SUMMARIES_GIVEN_ONCE_FILE = "spec-run-summaries-given-once.json";
 /** Largest spec file the app reads or writes. */
 export const MAX_SPEC_BYTES = 256 * 1024;
 const MAX_JOBS_STATE_BYTES = 2 * 1024 * 1024;
@@ -118,8 +125,10 @@ export interface SpecRunEnding {
   outcome: SpecRunOutcome;
   agentProgram: string | null;
   model: string | null;
-  /** The cards the run made. */
+  /** The cards the run made: those shown when it succeeded, else all it wrote, which are not shown. */
   cardIds: string[];
+  /** Why a failed run failed. */
+  reason?: string;
 }
 
 /** The app's record of one ended run of a spec, written in its run folder; all paths are board-relative. */
@@ -136,6 +145,8 @@ interface SpecRunManifest {
   scripts: string[];
   outputs: { file: string; description: string | null; scripts: string[] }[];
   cardIds: string[];
+  /** Why a failed run failed. */
+  reason?: string;
   /** How many paths of the run's files the manifest leaves out to stay under its size limit. */
   filesLeftOut?: number;
 }
@@ -440,6 +451,10 @@ export class JobStore {
       const boardFolder = await this.boards.boardFolder(boardId);
       const key = runningSpecKey(boardFolder, specId);
       if (!this.runningSpecs.has(key)) return;
+      // A board from before the list of recorded summaries gets it now, so that it never holds the run ending here.
+      await this.listRecordedSummariesOnce(boardFolder).catch((error: unknown) =>
+        console.warn(`Making the list of recorded summaries of "${boardFolder}" failed:`, error),
+      );
       let manifest: SpecRunManifest;
       try {
         manifest = fitManifestInSize(await buildSpecRunManifest(boardFolder, specId, started, ending));
@@ -466,40 +481,72 @@ export class JobStore {
 
   /**
    * The runs of specs that ended by themselves with no card and whose summary no board run recorded in the findings
-   * note yet, oldest first, from the private records of the runs. On a board that recorded none yet, the runs that
-   * ended before count as recorded.
+   * note yet, oldest first, from the private records of the runs, each marked when a board run was given it once already.
    */
   async readUnrecordedSummaries(boardFolder: string): Promise<SpecRunWithoutCards[]> {
     if (this.boards.appDataFolder === undefined) return [];
     return this.recordInOrder(async () => {
-      const runs = (await this.readRunRecords(boardFolder))
-        .filter((record) => record.outcome === "done" && record.cardIds.length === 0)
-        .reverse()
-        .map(({ specId, runId }) => ({ specId, runId }));
-      const recorded = await this.readRecordedSummaries(boardFolder);
-      if (recorded === undefined) {
-        await this.writeRecordedSummaries(boardFolder, runs.map(({ runId }) => runId));
-        return [];
-      }
-      return runs.filter(({ runId }) => !recorded.has(runId));
+      const recorded = await this.listRecordedSummariesOnce(boardFolder);
+      const givenOnce = await this.readRunIdList(boardFolder, SUMMARIES_GIVEN_ONCE_FILE);
+      return (await this.readRunsWithoutCards(boardFolder))
+        .filter(({ runId }) => !recorded.has(runId))
+        .map((run) => (givenOnce?.has(run.runId) === true ? { ...run, isGivenAgain: true } : run));
     });
   }
 
-  /** Records that a board run recorded the summaries of these runs of specs in the findings note. */
-  async recordSummaries(boardFolder: string, runs: readonly SpecRunWithoutCards[]): Promise<void> {
+  /**
+   * Settles the summaries a board run that ended by itself was given. One counts as recorded when the accepted findings
+   * note `findings.text` names its run or its spec, or changed in the run (`findings.isChanged`), and otherwise once a
+   * board run was given it a second time; until then the next board run is given it once more.
+   */
+  async settleSummaries(boardFolder: string, runs: readonly SpecRunWithoutCards[], findings: { text: string; isChanged: boolean }): Promise<void> {
     if (runs.length === 0 || this.boards.appDataFolder === undefined) return;
     await this.recordInOrder(async () => {
-      const recorded = (await this.readRecordedSummaries(boardFolder)) ?? new Set();
-      await this.writeRecordedSummaries(boardFolder, [...recorded, ...runs.map(({ runId }) => runId)]);
+      const recorded = await this.listRecordedSummariesOnce(boardFolder);
+      const givenOnce = (await this.readRunIdList(boardFolder, SUMMARIES_GIVEN_ONCE_FILE)) ?? new Set<string>();
+      const isRecorded = ({ specId, runId }: SpecRunWithoutCards) =>
+        findings.isChanged || findings.text.includes(runId) || findings.text.includes(specId) || givenOnce.has(runId);
+      const nowRecorded = runs.filter(isRecorded).map(({ runId }) => runId);
+      const givenNow = runs.filter((run) => !isRecorded(run)).map(({ runId }) => runId);
+      if (nowRecorded.length > 0) await this.writeRecordedSummaries(boardFolder, [...recorded, ...nowRecorded]);
+      const nextGivenOnce = [...givenOnce, ...givenNow].filter((runId) => !nowRecorded.includes(runId));
+      if (JSON.stringify(nextGivenOnce) !== JSON.stringify([...givenOnce])) {
+        await writeAppStatePrivateOnly(boardFolder, SUMMARIES_GIVEN_ONCE_FILE, JSON.stringify([...new Set(nextGivenOnce)], null, 2) + "\n", this.appDataFolder);
+      }
     });
+  }
+
+  /** The runs of specs that ended by themselves with no card, oldest first. */
+  private async readRunsWithoutCards(boardFolder: string): Promise<SpecRunWithoutCards[]> {
+    return (await this.readRunRecords(boardFolder))
+      .filter((record) => record.outcome === "done" && record.cardIds.length === 0)
+      .reverse()
+      .map(({ specId, runId }) => ({ specId, runId }));
+  }
+
+  /**
+   * The runs whose summary counts as recorded. A board from before this list gets it from the runs that ended before,
+   * once: a run that ends later is never in it unless a board run recorded its summary.
+   */
+  private async listRecordedSummariesOnce(boardFolder: string): Promise<Set<string>> {
+    const recorded = await this.readRecordedSummaries(boardFolder);
+    if (recorded !== undefined) return recorded;
+    const runIds = (await this.readRunsWithoutCards(boardFolder)).map(({ runId }) => runId);
+    await this.writeRecordedSummaries(boardFolder, runIds);
+    return new Set(runIds);
   }
 
   private async readRecordedSummaries(boardFolder: string): Promise<Set<string> | undefined> {
-    const text = await readAppStateText(boardFolder, RECORDED_SUMMARIES_FILE, MAX_JOBS_STATE_BYTES, this.appDataFolder);
+    return this.readRunIdList(boardFolder, RECORDED_SUMMARIES_FILE);
+  }
+
+  /** The run ids an app-private list holds; undefined when it is missing or not a JSON list. */
+  private async readRunIdList(boardFolder: string, fileName: string): Promise<Set<string> | undefined> {
+    const text = await readAppStateText(boardFolder, fileName, MAX_JOBS_STATE_BYTES, this.appDataFolder);
     if (text === undefined) return undefined;
     const runIds = parseJsonList(text);
     if (runIds === undefined) {
-      console.warn(`The ${RECORDED_SUMMARIES_FILE} of "${boardFolder}" is not a JSON list; the runs ended before count as recorded.`);
+      console.warn(`The ${fileName} of "${boardFolder}" is not a JSON list; it is made again.`);
       return undefined;
     }
     return new Set(runIds.filter((runId): runId is string => typeof runId === "string"));
@@ -904,6 +951,7 @@ async function buildSpecRunManifest(boardFolder: string, specId: string, started
     scripts,
     outputs,
     cardIds: ending.cardIds,
+    ...(ending.reason === undefined ? {} : { reason: ending.reason }),
   };
 }
 
@@ -947,7 +995,7 @@ function lastRunsBySpecFromManifests(manifests: readonly SpecRunManifest[]): Map
   const lastRuns = new Map<string, SpecRunReport>();
   for (const manifest of manifests) {
     if (lastRuns.has(manifest.specId)) continue;
-    lastRuns.set(manifest.specId, { runId: manifest.runId, outcome: manifest.outcome, cardIds: manifest.cardIds });
+    lastRuns.set(manifest.specId, { runId: manifest.runId, outcome: manifest.outcome, cardIds: manifest.cardIds, reason: manifest.reason ?? null });
   }
   return lastRuns;
 }
@@ -979,6 +1027,7 @@ function parseSpecRunManifest(raw: unknown): SpecRunManifest | undefined {
     isTextList(manifest.scripts) &&
     isOutputList &&
     isTextList(manifest.cardIds) &&
+    (manifest.reason === undefined || isText(manifest.reason)) &&
     (manifest.filesLeftOut === undefined || (Number.isInteger(manifest.filesLeftOut) && (manifest.filesLeftOut as number) > 0));
   return isValid ? (manifest as unknown as SpecRunManifest) : undefined;
 }

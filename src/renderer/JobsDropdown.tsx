@@ -339,6 +339,7 @@ export function JobsDropdown({
     const isRunning = job.state === "running";
     const isFinished = FINISHED_JOB_STATES.includes(job.state);
     const cardsToShow = isFinished ? (job.lastRun?.cardIds.filter((cardId) => shownCardIds.has(cardId)) ?? []) : [];
+    const unsuccessfulEnd = describeUnsuccessfulEnd(job);
     return (
       <li key={job.id} className="queued-job-row" data-job-id={job.id}>
         <div className="queued-job-main">
@@ -415,6 +416,7 @@ export function JobsDropdown({
             </>
           )}
         </div>
+        {unsuccessfulEnd !== undefined && <p className="queued-job-reason">{unsuccessfulEnd}</p>}
         {job.run?.overtimeSince !== undefined && (
           <div className="queued-job-overtime" role="alert">
             <span className="queued-job-overtime-text">Taking much longer than estimated. Keep going?</span>
@@ -612,6 +614,31 @@ function formatTriggerLabel(runningCount: number, waitingCount: number, queuedCo
     overtimeCount > 0 ? `${overtimeCount} over time` : undefined,
   ].filter((part) => part !== undefined);
   return parts.length === 0 ? "Jobs" : parts.join(" · ");
+}
+
+/**
+ * For an analysis whose last run failed, or was stopped after it made cards: why it failed, how many cards it made,
+ * which are not shown, and that Run again tries once more. Undefined when there is nothing to say.
+ */
+function describeUnsuccessfulEnd(job: QueuedJobReport): string | undefined {
+  const lastRun = job.lastRun;
+  // A run cut off when the app quit has no record of its own, so the last record is of an earlier run.
+  if ((job.state !== "failed" && job.state !== "stopped") || lastRun === null || lastRun.outcome !== job.state) return undefined;
+  const cardCount = lastRun.cardIds.length;
+  const reason = job.state === "failed" && lastRun.reason !== null ? toSentence(lastRun.reason) : undefined;
+  if (reason === undefined && cardCount === 0) return undefined;
+  const made =
+    cardCount === 0
+      ? undefined
+      : `It made ${cardCount === 1 ? "1 card" : `${cardCount} cards`} before it ${job.state === "failed" ? "failed" : "was stopped"}, which ${cardCount === 1 ? "is" : "are"} not shown.`;
+  return [reason, made, "Run again to try once more."].filter((part) => part !== undefined).join(" ");
+}
+
+/** The text with a capital first letter and a full stop at its end. */
+function toSentence(text: string): string {
+  const trimmed = text.trim();
+  const capitalized = trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
+  return /[.!?]$/.test(capitalized) ? capitalized : `${capitalized}.`;
 }
 
 /** How the last run of a finished spec ended, such as "Done · 2 cards", "Done · no new cards", "Failed" or "Stopped". */

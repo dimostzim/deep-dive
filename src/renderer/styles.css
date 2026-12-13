@@ -2946,6 +2946,17 @@ button svg {
   min-width: 0;
 }
 
+/* Why the last run of an analysis failed, and the cards it made that are not shown. */
+.queued-job-reason {
+  flex: 1 0 100%;
+  min-width: 0;
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-small);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
 .queued-job-overtime {
   display: flex;
   flex-wrap: wrap;

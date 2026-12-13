@@ -104,6 +104,12 @@ export const MEMORY_FILES: Record<MemoryFileKind, string> = { "interest-profile"
 const MEMORY_EDIT_ACTIONS = { "interest-profile": "edit-interest-profile", findings: "edit-findings" } as const satisfies Record<MemoryFileKind, string>;
 export const INTERACTION_LOG_FILE = "interaction-log.jsonl";
 export const REMOVED_CARDS_FILE = "removed-cards.json";
+/**
+ * App-private: the card id prefixes of the runs of analysis plans whose cards are not shown, as a JSON list. A run's
+ * prefix is added when it starts and taken out only when it reports that it succeeded, so the cards of a run that
+ * failed, was stopped or never reported how it ended stay off the board, out of More results and out of the export.
+ */
+const WITHHELD_ANALYSIS_CARDS_FILE = "withheld-analysis-cards.json";
 /** App-private: the kind of each removed card, by card id, as its card record gave it when the card was removed. */
 const REMOVED_CARD_KINDS_FILE = "removed-card-kinds.json";
 /** The ids of custom panels added directly by the user; written only by the server. */
@@ -3211,6 +3217,22 @@ export class BoardStore {
    * checker, to the candidates waiting for the choice of the next board run. Called when a source ingest or a run of a
    * spec ends.
    */
+  /** Keeps the cards whose ids start with `cardIdPrefix`, those of a run of an analysis plan that starts, off the board until `showAnalysisCards`. */
+  withholdAnalysisCards(boardFolder: string, cardIdPrefix: string): Promise<void> {
+    return this.recordInOrder(async () => {
+      const prefixes = await readWithheldAnalysisCardPrefixes(boardFolder, this.appDataFolder);
+      if (!prefixes.includes(cardIdPrefix)) await writeWithheldAnalysisCardPrefixes(boardFolder, [...prefixes, cardIdPrefix], this.appDataFolder);
+    });
+  }
+
+  /** Lets the cards of a run of an analysis plan that reported success be shown. */
+  showAnalysisCards(boardFolder: string, cardIdPrefix: string): Promise<void> {
+    return this.recordInOrder(async () => {
+      const prefixes = await readWithheldAnalysisCardPrefixes(boardFolder, this.appDataFolder);
+      if (prefixes.includes(cardIdPrefix)) await writeWithheldAnalysisCardPrefixes(boardFolder, prefixes.filter((prefix) => prefix !== cardIdPrefix), this.appDataFolder);
+    });
+  }
+
   addWaitingCandidates(boardFolder: string, cardIds: readonly string[]): Promise<void> {
     return this.recordInOrder(async () => {
       if (!(await isExistingBoardFolder(boardFolder))) return;
@@ -4263,9 +4285,10 @@ async function readCardContextWithHashes(
 async function checkBoardCards(boardFolder: string, appDataFolder?: string, onlyCardIds?: readonly string[]): Promise<BoardCardChecks> {
   const { context, userCardHashes, hasVerifiedSourcesDir } = await readCardContextWithHashes(boardFolder, appDataFolder);
   const removedCardIds = await readRemovedCards(boardFolder, appDataFolder);
+  const withheldPrefixes = await readWithheldAnalysisCardPrefixes(boardFolder, appDataFolder);
   const checks = new Map<string, CardCheck>();
   const cardIds = onlyCardIds === undefined ? context.cardIds : await listCardsRestedOn(boardFolder, onlyCardIds, new Set(context.cardIds));
-  let unchecked = cardIds.filter((cardId) => !removedCardIds.includes(cardId));
+  let unchecked = cardIds.filter((cardId) => !removedCardIds.includes(cardId) && !withheldPrefixes.some((prefix) => cardId.startsWith(prefix)));
   while (unchecked.length > 0) {
     const shownBefore = context.shownCardRecords.size;
     for (const cardId of unchecked) {
@@ -4650,6 +4673,24 @@ async function readRemovedCards(boardFolder: string, appDataFolder?: string): Pr
     return [];
   }
   return removed;
+}
+
+/** The card id prefixes of the runs of analysis plans whose cards are not shown; see WITHHELD_ANALYSIS_CARDS_FILE. */
+async function readWithheldAnalysisCardPrefixes(boardFolder: string, appDataFolder?: string): Promise<string[]> {
+  const text = await readAppStateText(boardFolder, WITHHELD_ANALYSIS_CARDS_FILE, MAX_METADATA_BYTES, appDataFolder);
+  const prefixes = text === undefined ? undefined : parseJson(text);
+  if (prefixes === undefined) return [];
+  if (!Array.isArray(prefixes) || !prefixes.every((prefix) => typeof prefix === "string" && prefix !== "")) {
+    console.warn(`The ${WITHHELD_ANALYSIS_CARDS_FILE} in "${boardFolder}" is not a JSON list of card id prefixes; ignoring malformed data.`);
+    return [];
+  }
+  return prefixes;
+}
+
+async function writeWithheldAnalysisCardPrefixes(boardFolder: string, prefixes: readonly string[], appDataFolder?: string): Promise<void> {
+  const text = JSON.stringify(prefixes, null, 2) + "\n";
+  if (appDataFolder === undefined) await writeConfinedFile(boardFolder, [], WITHHELD_ANALYSIS_CARDS_FILE, text);
+  else await writeAppStatePrivateOnly(boardFolder, WITHHELD_ANALYSIS_CARDS_FILE, text, appDataFolder);
 }
 
 /** Writes the list of removed cards, and keeps the kind of each card it adds, so that the kind outlives the card's files. */

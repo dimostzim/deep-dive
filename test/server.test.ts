@@ -22,7 +22,7 @@ import { CLAUDE_CODE_DEFAULT_CHOICE, ClaudeCodeConnection } from "../src/agent-p
 import { CODEX_DEFAULT_CHOICE, CodexConnection } from "../src/agent-programs/codex.ts";
 import { FakeAgentProgram, type FakeCard, type FakePause } from "../src/agent-programs/fake-agent-program.ts";
 import { FIXED_CARDS } from "../src/agent-programs/fake-cards.ts";
-import { NOTHING_QUALIFIED_FILE, readSourceVersionsAtRunStart, RUN_LOGS_FOLDER, type FailedAnalysis, type UnreadSource, type WithdrawnQuestion } from "../src/server/board-store.ts";
+import { ensureAppBoardStateInitialized, NOTHING_QUALIFIED_FILE, readSourceVersionsAtRunStart, RUN_LOGS_FOLDER, type FailedAnalysis, type UnreadSource, type WithdrawnQuestion } from "../src/server/board-store.ts";
 import { inspectCardHtml } from "../src/server/card-checker.ts";
 import { buildStyledSvg, CARD_STYLE, FIGURE_STYLE_ID, FIGURE_STYLE_LIB_FOLDER, FIGURE_STYLE_MODULE, LEGACY_CARD_STYLES, WONG_PALETTE } from "../src/server/figure-style.ts";
 import { DEFAULT_PAPER_DOWNLOAD, type PaperDownloadOptions } from "../src/server/paper-download.ts";
@@ -6430,7 +6430,7 @@ describe("analysis specs in the Jobs queue", () => {
     assert.equal(firstJob.run, null);
     const runFolder = `work/analyses/${SPEC_ID}/runs/${firstRunId}`;
     const cardPrefix = `r-${firstRunId.replace(/^tr-/, "").slice(0, 6)}-`;
-    assert.deepEqual(firstJob.lastRun, { runId: firstRunId, outcome: "done", cardIds: [`${cardPrefix}lag-ci`] });
+    assert.deepEqual(firstJob.lastRun, { runId: firstRunId, outcome: "done", cardIds: [`${cardPrefix}lag-ci`], reason: null });
     // The run folder holds the spec as it was run, the scripts, the outputs, the agent's outputs file and the app's manifest.
     assert.deepEqual((await readdir(path.join(boardFolder, runFolder), { recursive: true })).sort(), [
       "logs",
@@ -6563,7 +6563,9 @@ describe("analysis specs in the Jobs queue", () => {
     failsBoardRuns = false;
     await app.updateBoard(board.id);
     assert.ok(namesRun(boardInstructions.at(-1), runId), boardInstructions.at(-1));
-    // Recorded, it is not named again.
+    // That run left the findings note as it was, so the next one is given the summary once more; after that it counts as recorded.
+    await app.updateBoard(board.id);
+    assert.ok(boardInstructions.at(-1)!.includes(`the last board run did not record what they found: run "${runId}" of the spec "${SPEC_ID}".`), boardInstructions.at(-1));
     await app.updateBoard(board.id);
     assert.doesNotMatch(boardInstructions.at(-1)!, /These runs of specs made no card/);
 
@@ -6581,6 +6583,39 @@ describe("analysis specs in the Jobs queue", () => {
     const sameName = await app.createBoardAndRun("Summaries");
     assert.equal(sameName.id, board.id);
     assert.doesNotMatch(boardInstructions.at(-1)!, /These runs of specs made no card/);
+  });
+
+  test("a negative result that the board run after it leaves out of the findings note is given to the next board run once more, also after a restart, and then counts as recorded; on a board without the list of recorded summaries, one that ends later is not counted as recorded", async () => {
+    app.agentProgram.specs = [{ id: SPEC_ID, text: SPEC_TEXT }];
+    const board = await app.createBoardAndRun("Negative results");
+    const boardInstructions: string[] = [];
+    const startRun = app.agentProgram.startRun.bind(app.agentProgram);
+    app.agentProgram.startRun = (request, reportProgress) => {
+      if (request.instruction.startsWith("You are filling a board")) boardInstructions.push(request.instruction);
+      return startRun(request, reportProgress);
+    };
+    // A board from before the list of recorded summaries.
+    const stateFolder = await ensureAppBoardStateInitialized(path.join(app.boardsFolder, board.id), app.dataFolder);
+    for (const file of ["recorded-spec-run-summaries.json", "recorded-spec-run-summaries.json.bak"]) await rm(path.join(stateFolder, file), { force: true });
+    const negativeResult = "Nothing separates the lag phases of the strains.";
+    app.agentProgram.specRunWork[SPEC_ID] = { outputs: [], cards: [], summary: negativeResult };
+    const started = (await (await specRequest(board.id, SPEC_ID, "/run", { method: "POST" })).json()) as BoardReport;
+    const runId = started.queuedJobs.find((job) => job.id === SPEC_ID)!.run!.id;
+    const afterSynthesis = await app.waitForAllRunsEnd(board.id);
+    const firstTime = `These runs of specs made no card: run "${runId}" of the spec "${SPEC_ID}".`;
+    const again = `These runs of specs made no card, and the last board run did not record what they found: run "${runId}" of the spec "${SPEC_ID}".`;
+
+    // The synthesis run is given the summary and leaves the findings note as it was.
+    assert.ok(boardInstructions.at(-1)!.includes(firstTime), boardInstructions.at(-1));
+    assert.equal(afterSynthesis.findings, board.findings);
+    await app.restart();
+    await app.updateBoard(board.id);
+    assert.ok(boardInstructions.at(-1)!.includes(again), boardInstructions.at(-1));
+    assert.ok(!boardInstructions.at(-1)!.includes(firstTime), boardInstructions.at(-1));
+    // After the second board run it counts as recorded; Jobs still has its summary.
+    await app.updateBoard(board.id);
+    assert.doesNotMatch(boardInstructions.at(-1)!, /These runs of specs made no card/);
+    assert.equal((await readAnalysesIndex(board.id)).runs.find((run) => run.runId === runId)?.summary, negativeResult);
   });
 
   test("a run of a spec that finishes with cards while a board run is going queues a synthesis run behind it", async () => {
@@ -7086,7 +7121,7 @@ describe("analysis specs in the Jobs queue", () => {
     assert.match(synthesisRuns[0]!, new RegExp(`These runs of specs made no card: run "[^"]+" of the spec "${SPEC_ID}"\\.`));
   });
 
-  test("a run of a spec that reports a failure or no outcome is failed in Jobs with no synthesis run, and only its cards that are shown are counted; one with no shown card reaches the findings note", async () => {
+  test("a run of a spec that reports a failure or no outcome is failed in Jobs with its reason and the cards it made, which stay off the board, More results and the export, also after a restart; with no synthesis run, and only the shown cards of a run that succeeded are counted; one with no shown card reaches the findings note", async () => {
     const specs = { failed: "spec-reported-failed", silent: "spec-no-report", hidden: "spec-hidden-card", shown: "spec-shown-card" };
     app.agentProgram.specs = Object.values(specs).map((id) => ({ id, text: SPEC_TEXT.replace("# Bootstrap the lag phase", `# ${id}`) }));
     const shownCard = card("lag", '<meta name="card-width" content="1">');
@@ -7110,12 +7145,68 @@ describe("analysis specs in the Jobs queue", () => {
     assert.match(failed.endOfRunMessage ?? "", /"spec-reported-failed" failed: The fit did not converge\./);
     const silent = await runSpec(specs.silent);
     assert.deepEqual([silent.state, silent.outcome], ["failed", "failed"]);
+    // The card each failed run made is kept in its file, counted in Jobs with the reason, and shown nowhere, also after a restart.
+    const boardPath = `/api/boards/${encodeURIComponent(board.id)}`;
+    const checkFailedRuns = async () => {
+      const report = await app.json<BoardReport>(boardPath);
+      const lastRuns = [specs.failed, specs.silent].map((specId) => report.queuedJobs.find((job) => job.id === specId)!.lastRun!);
+      assert.deepEqual(
+        lastRuns.map((run) => [run.outcome, run.cardIds.map((id) => id.replace(/^r-[0-9a-f]{6}-/, "")), run.reason]),
+        [
+          ["failed", ["lag"], "The fit did not converge."],
+          ["failed", ["lag"], "the agent program did not report how the analysis ended"],
+        ],
+      );
+      const failedCardIds = lastRuns.flatMap((run) => run.cardIds);
+      for (const cardId of failedCardIds) assert.ok(existsSync(path.join(app.boardsFolder, board.id, "cards", `${cardId}.html`)), cardId);
+      assert.deepEqual(report.cards.filter((shown) => failedCardIds.includes(shown.id)), [], "no card of a failed run is on the board or under More results");
+      assert.notEqual((await app.sendCardAction(board.id, failedCardIds[0]!, "pin")).status, 200, "a card of a failed run cannot be pinned");
+      return failedCardIds;
+    };
+    await checkFailedRuns();
+    await app.restart();
+    const failedCardIds = await checkFailedRuns();
+    await app.actOnCard(board.id, board.cards[0]!.id, "pin");
+    await mkdir(path.join(app.folder, "export"));
+    const exportResponse = await app.request(`${boardPath}/export-pinned`, { method: "POST", body: JSON.stringify({ destinationFolder: path.join(app.folder, "export"), initGit: false }) });
+    assert.equal(exportResponse.status, 201, await exportResponse.clone().text());
+    const { exportFolder } = (await exportResponse.json()) as { exportFolder: string };
+    const exported = await readdir(exportFolder, { recursive: true });
+    const exportedText = (await Promise.all(exported.map((file) => readFile(path.join(exportFolder, file), "utf8").catch(() => "")))).join("\n");
+    for (const cardId of failedCardIds) {
+      assert.ok(!exported.some((file) => file.includes(cardId)) && !exportedText.includes(cardId), `the export holds nothing of ${cardId}`);
+    }
     assert.equal(instructions.filter(isSynthesisRun).length, 0, "no synthesis run follows a failed run");
     assert.deepEqual(await runSpec(specs.hidden).then(({ state, cardIds }) => [state, cardIds]), ["done", []]);
     const namesRunWithoutCards = (instruction: string) => new RegExp(`These runs of specs made no card: run "[^"]+" of the spec "${specs.hidden}"\\.`).test(instruction);
     assert.deepEqual(instructions.filter(isSynthesisRun).map(namesRunWithoutCards), [true]);
     assert.deepEqual(await runSpec(specs.shown).then(({ state, cardIds }) => [state, cardIds]), ["done", ["lag"]]);
     assert.deepEqual(instructions.filter(isSynthesisRun).map(namesRunWithoutCards), [true, false]);
+  });
+
+  test("a card that a run of a spec made is not shown while the run goes, nor after the app closed before the run reported how it ended, and Jobs counts it", async () => {
+    await app.stop();
+    const pauses = new Pauses();
+    app = await App.start(pauses.pause);
+    app.agentProgram.specs = [{ id: SPEC_ID, text: SPEC_TEXT }];
+    pauses.letGo();
+    const board = await app.createBoardAndRun("Analysis cut off board");
+    app.agentProgram.specRunWork[SPEC_ID] = { outputs: [], cards: [card("lag", '<meta name="card-width" content="1">')] };
+    pauses.holdAgain();
+    const started = (await (await specRequest(board.id, SPEC_ID, "/run", { method: "POST" })).json()) as BoardReport;
+    const cardId = `${started.queuedJobs.find((job) => job.id === SPEC_ID)!.run!.id.replace(/^tr-/, "r-").slice(0, 8)}-lag`;
+    // Held after the run wrote its card.
+    await pauses.goOn();
+    assert.ok(existsSync(path.join(app.boardsFolder, board.id, "cards", `${cardId}.html`)));
+    const boardPath = `/api/boards/${encodeURIComponent(board.id)}`;
+    assert.equal((await app.json<BoardReport>(boardPath)).cards.some((shown) => shown.id === cardId), false, "not shown while the run goes");
+
+    await app.restart();
+    pauses.letGo();
+    const report = await app.json<BoardReport>(boardPath);
+    assert.equal(report.cards.some((shown) => shown.id === cardId), false, "not shown after the restart");
+    const job = report.queuedJobs.find((item) => item.id === SPEC_ID)!;
+    assert.deepEqual([job.state, job.lastRun?.outcome, job.lastRun?.cardIds], ["stopped", "stopped", [cardId]]);
   });
 
   test("a run of a spec whose cards could not be checked is failed in Jobs, and one whose private record could not be saved starts no synthesis run until the next board run", async (t) => {

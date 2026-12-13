@@ -350,8 +350,13 @@ export type SpecRunOutcome = Extract<JobState, "done" | "failed" | "stopped">;
 export interface SpecRunReport {
   runId: string;
   outcome: SpecRunOutcome;
-  /** The cards the run made, which may have been removed since. */
+  /**
+   * The cards the run made, which may have been removed since. Of a run that failed or was stopped, these are the cards
+   * it made before it ended, which are not shown.
+   */
   cardIds: string[];
+  /** Why a run that failed failed; null when the app does not know. */
+  reason: string | null;
 }
 
 /** The text of a spec, as Markdown. */

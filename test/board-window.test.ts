@@ -807,7 +807,7 @@ with sync_playwright() as p:
         specRunWork: {
           "j-ui0002-lag-phase": { outputs: [{ file: "lag.csv", text: "strain,lag_h\nA,1.5\n" }], cards: [makeGrowthCard("lag-ci", "Bootstrap lag intervals", 1, "print(5)")] },
           "j-ui0002-empty": { outputs: [], cards: [], summary: "No fourth strain is in the data." },
-          "j-ui0002-failed": { outputs: [], cards: [], reportedOutcome: "failed" },
+          "j-ui0002-failed": { outputs: [], cards: [makeGrowthCard("model-fit", "Growth model fit", 1, "print(7)")], summary: "The fit did not converge.", reportedOutcome: "failed" },
         },
         // Every board run chooses no candidate, so the card that the run of the analysis plan makes goes under More results.
         prominentCards: { prominent: [] },
@@ -945,7 +945,13 @@ with sync_playwright() as p:
     wait_for_actions("direction-empty", ["Analysis finished"])
     open_jobs_from("direction-empty", "Analysis finished")
     wait_for_actions("direction-failed", ["Analysis failed"])
-    open_jobs_from("direction-failed", "Analysis failed")
+    # Jobs says why the analysis failed and that the card it made is not shown; the card is not on the board.
+    card("direction-failed").get_by_role("button", name="Analysis failed").click()
+    reason = page.locator('.jobs-popover .queued-job-row[data-job-id="j-ui0002-failed"] .queued-job-reason')
+    assert reason.inner_text() == "The fit did not converge. It made 1 card before it failed, which is not shown. Run again to try once more.", reason.inner_text()
+    assert page.locator('.card[data-card-id$="-model-fit"]').count() == 0
+    page.keyboard.press("Escape")
+    page.locator(".jobs-popover").wait_for(state="detached")
 
     # Dismissed in Jobs, the analysis leaves the card.
     status, _ = api(f"api/boards/{enc}/jobs/j-ui0002-medium/dismiss", {})

@@ -922,9 +922,11 @@ export class RunController {
           await this.withdrawQuestionCards(boardId, boardFolder, boardRun.runLogFile);
         }
         if (!this.deletingBoards.has(boardId)) await this.takeOffRefusedQuestionCards(boardId, boardFolder);
-        // The next run records in the findings note the summaries that this one did not.
-        if (isSuccessfulCompletion && choice !== null && !shouldLearnAgain(rejectedRewrites.findings)) {
-          await this.jobs.recordSummaries(boardFolder, boardRun.specRunsWithoutCards);
+        // A summary counts as recorded when the findings note changed in this run or names its run; else the next run is given it once more.
+        if (isSuccessfulCompletion && choice !== null && !shouldLearnAgain(rejectedRewrites.findings) && boardRun.specRunsWithoutCards.length > 0) {
+          const findingsText = await readAcceptedMemoryFile(boardFolder, "findings", this.store.appDataFolder);
+          const findingsAtStart = boardRun.memoryAtStart?.find((snapshot) => snapshot.kind === "findings")?.text;
+          await this.jobs.settleSummaries(boardFolder, boardRun.specRunsWithoutCards, { text: findingsText, isChanged: findingsAtStart !== undefined && findingsText !== findingsAtStart });
         }
         const unreadSources = await readUnreadSources(boardFolder);
         const ownUnreadSentences = unreadSources.map(({ source, reason }) => makeSentence(`"${source}" could not be read`, reason));
@@ -1397,6 +1399,8 @@ export class RunController {
     /** For a run that redoes the cards made with an earlier answer: the cards it may remake, as they were before it. */
     let redoOriginals: RemakeOriginal[] = [];
     const prepared = (async () => {
+      // The cards of a run of an analysis plan stay off the board until it reports that it succeeded.
+      if (spec.kind === "spec") await this.store.withholdAnalysisCards(boardFolder, specRunCardIdPrefix(runId));
       await this.store.syncMirrorsBeforeRun(boardFolder, { skipCardOrderMirror: this.isRunning(boardId) });
       await this.jobs.refreshAnalysesIndex(boardFolder);
       cardIdsBefore = await listCardFileIds(boardFolder);
@@ -1456,6 +1460,8 @@ export class RunController {
     // Kept for the end of a run of a spec, which is recorded however the run ended; failed until the run reported success and its cards were checked.
     let specRunFailure: string | undefined = SPEC_RUN_END_UNCHECKED;
     let specRunCardIds: string[] = [];
+    /** Why the run of a spec failed, as the end-of-run message gives it after the spec's name. */
+    let specRunReason: string | undefined;
     const unreadSourceRelativePath = `${TARGETED_RUNS_WORK_FOLDER}/${runId}/${TARGETED_RUN_UNREAD_SOURCE_FILE}`;
     const recordTargetedFailure = async (failure: string): Promise<string> => {
       const sentence =
@@ -1464,6 +1470,7 @@ export class RunController {
           : spec.kind === "redo-cards" || spec.kind === "web-search" || spec.kind === "source-ingest" || spec.kind === "interest-profile" || spec.kind === "findings-rebuild" || spec.kind === "spec" || spec.kind === "start-up-questions"
             ? makeSentence(`"${spec.label}" failed`, failure)
             : makeSentence(`Prompt "${spec.label}" failed`, failure);
+      if (spec.kind === "spec") specRunReason = failure;
       this.runs.get(boardId)?.concurrentTargetedFailures.push(sentence);
       await this.store.appendEndOfRunMessage(boardFolder, sentence);
       return sentence;
@@ -1555,6 +1562,10 @@ export class RunController {
           }
           const unreadReport =
             spec.kind === "source-ingest" ? await readTargetedUnreadSource(boardFolder, unreadSourceRelativePath) : undefined;
+          const reportedSpecRunEnd = spec.kind === "spec" ? await readReportedSpecRunEnd(boardFolder, spec.runFolder) : undefined;
+          if (spec.kind === "spec" && reportedSpecRunEnd?.outcome === "done" && !this.isClosing) {
+            await this.store.showAnalysisCards(boardFolder, specRunCardIdPrefix(runId));
+          }
           const { cardIds: claimedOutputCardIds, list: outputList } = await resolveTargetedOutputCardIds(
             boardFolder,
             manifestRelativePath,
@@ -1678,7 +1689,7 @@ export class RunController {
               else await recordTargetedFailure(describeOutputWithoutResult(outputList));
             }
           } else if (spec.kind === "spec") {
-            const reportedEnd = await readReportedSpecRunEnd(boardFolder, spec.runFolder);
+            const reportedEnd = reportedSpecRunEnd;
             if (reportedEnd?.outcome !== "done") {
               specRunFailure = await recordTargetedFailure(reportedEnd === undefined ? "the agent program did not report how the analysis ended" : (reportedEnd.summary ?? "the agent program reported that the analysis failed"));
             } else if (mergedOutputIds.length === 0 && reportedEnd.summary === null) {
@@ -1778,7 +1789,7 @@ export class RunController {
       .finally(async () => {
         // A board run that goes on may yet withdraw a question card to make room for its own; it takes them off as it ends.
         if (!this.isRunning(boardId) && !this.deletingBoards.has(boardId)) await this.takeOffRefusedQuestionCards(boardId, boardFolder);
-        if (spec.kind === "spec") await this.endSpecRun(boardId, boardFolder, entry, spec, specRunFailure, specRunCardIds);
+        if (spec.kind === "spec") await this.endSpecRun(boardId, boardFolder, entry, spec, specRunFailure, specRunCardIds, specRunReason);
         await removeConfinedTree(boardFolder, [WORK_FOLDER, "targeted-runs", runId], this.store.appDataFolder).catch(() => {});
         // Started before this run leaves the list, so that the board never shows a moment with neither of them.
         this.endingRuns.add(entry);
@@ -1865,6 +1876,7 @@ export class RunController {
     spec: Extract<TargetedRunSpec, { kind: "spec" }>,
     failure: string | undefined,
     cardIds: string[],
+    reason: string | undefined,
   ): Promise<void> {
     clearTimeout(entry.overtimeTimer);
     await this.python.stopBackgroundRun(boardFolder, entry.report.id).catch((error: unknown) =>
@@ -1873,6 +1885,10 @@ export class RunController {
     await entry.releaseEnvLease?.();
     if (this.deletingBoards.has(boardId)) return;
     const outcome = entry.isStopRequested || this.isClosing ? "stopped" : failure !== undefined ? "failed" : "done";
+    // The cards of a run that did not succeed stay off the board; Jobs counts the cards it made.
+    const cardIdPrefix = specRunCardIdPrefix(entry.report.id);
+    if (outcome !== "done") await this.store.withholdAnalysisCards(boardFolder, cardIdPrefix);
+    const madeCardIds = outcome === "done" ? cardIds : [...(await listCardFileIds(boardFolder))].filter((cardId) => cardId.startsWith(cardIdPrefix)).sort();
     const isRecorded = await spec
       .recordEnd({
         runId: entry.report.id,
@@ -1880,7 +1896,8 @@ export class RunController {
         outcome,
         agentProgram: entry.report.agentProgramChoice?.agentProgram ?? null,
         model: entry.report.agentProgramChoice?.model ?? null,
-        cardIds,
+        cardIds: madeCardIds,
+        ...(outcome === "failed" && reason !== undefined ? { reason } : {}),
       })
       .then(
         () => true,
