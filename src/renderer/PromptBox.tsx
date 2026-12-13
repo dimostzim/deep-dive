@@ -143,7 +143,17 @@ export function PromptBox({
   return (
     <div className="prompt-dock">
       {/* Kept in the page while closed, so that an unsaved edit survives closing it. */}
-      <BoardMemory board={board} hidden={!isProfileOpen} kindRequest={memoryRequest} onClose={closeProfile} onBoardSaved={onBoardSaved} />
+      <BoardMemory
+        board={board}
+        hidden={!isProfileOpen}
+        kindRequest={memoryRequest}
+        onClose={closeProfile}
+        onBoardSaved={onBoardSaved}
+        onOpenCard={(cardId) => {
+          closeProfile();
+          onOpenCard(cardId);
+        }}
+      />
       {error !== undefined && <p className="error">{error}</p>}
       <div className="prompt-row">
         <BoardAgentProgramPicker board={board} onBoardSaved={onBoardSaved} />

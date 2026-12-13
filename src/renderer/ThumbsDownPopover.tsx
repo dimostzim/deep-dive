@@ -13,6 +13,8 @@ export interface ThumbsDownPopoverProps {
   /** Left out for a panel the user added, which is never remade: the popover then offers no Remake. */
   onRemake?: (cardId: string, feedback: string, acrossBoard: boolean) => Promise<void>;
   onClose: (returnFocus: boolean) => void;
+  /** The mode the popover opens in, with its text filled in; it opens to remove the card when left out. */
+  initial?: { mode: ThumbsDownMode; note: string };
 }
 
 interface ModeConfig {
@@ -74,12 +76,13 @@ const FOCUSABLE_SELECTOR =
  * with viewport-clamped fixed positioning so card/modal `overflow: hidden` never clips it and
  * card iframes never reload.
  */
-export function ThumbsDownPopover({ cardId, anchor, onRemove, onSendToEnd, onRemake, onClose }: ThumbsDownPopoverProps) {
-  const [mode, setMode] = useState<ThumbsDownMode>("remove");
+export function ThumbsDownPopover({ cardId, anchor, onRemove, onSendToEnd, onRemake, onClose, initial }: ThumbsDownPopoverProps) {
+  const [mode, setMode] = useState<ThumbsDownMode>(initial?.mode ?? "remove");
   const [notes, setNotes] = useState<Record<ThumbsDownMode, string>>({
     remove: "",
     "send-to-end": "",
     remake: "",
+    ...(initial === undefined ? {} : { [initial.mode]: initial.note }),
   });
   const [isAcrossBoard, setIsAcrossBoard] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);

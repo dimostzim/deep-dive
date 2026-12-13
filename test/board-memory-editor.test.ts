@@ -9,10 +9,12 @@ import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { FakeAgentProgram, type FakeCard } from "../src/agent-programs/fake-agent-program.ts";
+import { FIXED_CARDS } from "../src/agent-programs/fake-cards.ts";
 import { pinUvDownload } from "../src/server/python-environment.ts";
 import { startServer } from "../src/server/server.ts";
 import type { BoardReport } from "../src/shared/api.ts";
 import { makeGrowthCard } from "./growth-card.ts";
+import { writeTinyPaper } from "./tiny-paper.ts";
 
 const execFileAsync = promisify(execFile);
 const DIST_RENDERER_FOLDER = fileURLToPath(new URL("../dist/renderer", import.meta.url));
@@ -40,11 +42,12 @@ async function startBoard(t: TestContext, name: string, cards: FakeCard[] = []) 
   await Promise.all([mkdir(boardsFolder, { recursive: true }), mkdir(dataFolder, { recursive: true })]);
   const sourceCsv = path.join(root, "growth.csv");
   await writeFile(sourceCsv, "strain,od\nA,0.5\n");
+  const fakeAgent = new FakeAgentProgram(cards);
   const server = await startServer({
     boardsFolder,
     settingsFile: path.join(dataFolder, "settings.json"),
     rendererFolder: DIST_RENDERER_FOLDER,
-    agentPrograms: [new FakeAgentProgram(cards)],
+    agentPrograms: [fakeAgent],
     cardCheckIntervalMs: 20,
     openSourcePage: async () => {},
     openExternalLink: async () => {},
@@ -67,7 +70,7 @@ async function startBoard(t: TestContext, name: string, cards: FakeCard[] = []) 
     }
   };
   await waitForBoard();
-  return { server, boardsFolder, board: created, boardPath, request, waitForBoard };
+  return { server, fakeAgent, boardsFolder, board: created, boardPath, request, waitForBoard };
 }
 
 test("typing while an edit of the interest profile is being saved cannot take off the stated mark the server added", async (t) => {
@@ -319,4 +322,65 @@ with sync_playwright() as p:
     browser.close()
 `;
   await execFileAsync("python3", ["-c", pythonUiCheck, server.launchUrl], { timeout: 25_000 });
+});
+
+test("a card and a finding that rest on a remade card carry a line that names it, opens it, and offers Remake with a note to check the card against it", async (t) => {
+  const started = await startBoard(t, "Remade Card Board", FIXED_CARDS);
+  if (started === undefined) return;
+  const { server, fakeAgent, boardsFolder, board, boardPath, request, waitForBoard } = started;
+  const paper = path.join(boardsFolder, "..", "paper.pdf");
+  await writeTinyPaper(paper);
+  await request(`${boardPath}/sources`, { method: "POST", body: JSON.stringify({ sourcePaths: [paper] }) });
+  await waitForBoard((current) => current.cards.some((card) => card.id === "doubling-matches-figure"));
+  const fixed = FIXED_CARDS.find((card) => card.id === "doubling-times")!;
+  fakeAgent.remakeCards = { "doubling-times": [{ ...fixed, html: fixed.html.replaceAll("42 min", "35 min") }] };
+  await request(`${boardPath}/cards/doubling-times/remake`, { method: "POST", body: JSON.stringify({ feedback: "Use the exponential phase." }) });
+  const remade = await waitForBoard((current) => current.findingsOnRemadeCards !== undefined);
+  const title = remade.cards.find((card) => card.id === "doubling-times")!.title!;
+
+  const pythonUiCheck = `
+import json, sys
+from playwright.sync_api import sync_playwright
+
+title = sys.argv[2]
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True)
+    page = browser.new_page(viewport={"width": 1440, "height": 900})
+    errors = []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    page.goto(sys.argv[1], wait_until="networkidle")
+    page.get_by_role("button", name="Remade Card Board", exact=True).click()
+    mark = page.locator('.card[data-card-id="doubling-matches-figure"] .remade-mark')
+    mark.wait_for()
+    assert mark.text_content().startswith("Rests on " + title + ", which was remade on "), mark.text_content()
+    assert page.locator('.card[data-card-id="growth-direction"] .remade-mark').count() == 1
+    assert page.locator('.card[data-card-id="doubling-times"] .remade-mark').count() == 0
+    # The link opens the remade card.
+    mark.locator(".remade-mark-link").click()
+    page.wait_for_selector('.card[data-card-id="doubling-times"] .card-panel.enlarged')
+    page.keyboard.press("Escape")
+    page.wait_for_selector(".card-panel.enlarged", state="detached")
+    # Remake opens the Remake form with a note that asks to check the card against the remade card.
+    mark.locator(".remade-mark-remake").click()
+    popover = page.locator(".thumbs-down-popover")
+    assert popover.get_by_role("radio", name="Remake").is_checked()
+    note = popover.locator('textarea[aria-label="Feedback for remaking this card"]').input_value()
+    assert note == "Check this card against the remade " + json.dumps(title) + ", and make it follow it.", note
+    page.keyboard.press("Escape")
+    popover.wait_for(state="detached")
+    # The findings tab carries the same line under each finding that names the remade card.
+    page.locator('button.profile-button[aria-label^="Interest profile and findings"]').click()
+    page.get_by_role("tab", name="Findings").click()
+    finding = page.locator(".findings-on-remade-cards li").first
+    finding.wait_for()
+    assert "Rests on " + title + ", which was remade on " in finding.inner_text(), finding.inner_text()
+    assert "The next board run checks it." in finding.inner_text(), finding.inner_text()
+    finding.get_by_role("button", name=title).click()
+    page.wait_for_selector('.card[data-card-id="doubling-times"] .card-panel.enlarged')
+    assert errors == [], errors
+    browser.close()
+`;
+  await execFileAsync("python3", ["-c", pythonUiCheck, server.launchUrl, title], { timeout: 25_000 });
+  // The user's findings note is not changed by the marks.
+  assert.equal(await readFile(path.join(boardsFolder, board.id, "findings.md"), "utf8"), remade.findings);
 });

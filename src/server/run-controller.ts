@@ -55,6 +55,7 @@ import {
   readCardRecordText,
   readShownCardRecords,
   readShownCardViews,
+  readRemadeCardMarks,
   readSourceVersionsAtRunStart,
   readStatedLineProposalRecords,
   readTargetedOutcomes,
@@ -78,6 +79,7 @@ import {
   type PinnedAndThumbsUpCardIds,
   type RejectedRewrite,
   type RemakeOriginal,
+  type RemadeCardMarks,
   type SourceVersionsAtRunStart,
   type TargetedCardOrderUpdate,
   readTooLongQuestionCardIds,
@@ -174,6 +176,8 @@ export type TargetedRunSpec =
       answer: string;
       /** The number of the line of the log of interactions that holds `answer`: the answer whose choice of Redo these started the run. */
       answerLineNumber: number;
+      /** For each of `targetCards` that rests on others of them, directly or through other cards: those cards. */
+      restsOn: Record<string, string[]>;
       targetCardId?: undefined;
       logLineNumber?: undefined;
     }
@@ -290,6 +294,8 @@ interface BoardRun {
   shownCardVersionsAtStart?: ReadonlyMap<string, string>;
   /** The sources and the cards when the run was prepared; undefined until then. */
   sourceVersionsAtStart?: SourceVersionsAtRunStart;
+  /** The cards and findings marked as resting on a remade card when the run was prepared, which the run is asked to check; undefined until then. */
+  remadeCardMarksAtStart?: RemadeCardMarks;
   /** The card record of each card shown when the run was prepared, by card id; undefined until then. */
   shownCardRecordsAtStart?: ReadonlyMap<string, string | undefined>;
   /** The candidates that earlier runs made and that this run chooses among, with the cards it makes; taken when the run is prepared. */
@@ -844,6 +850,7 @@ export class RunController {
         ? await readShownCardViews(boardFolder, this.store.appDataFolder)
         : await writeCardsBeforeRun(boardFolder, this.store.appDataFolder);
       boardRun.shownCardVersionsAtStart = new Map(shownCards.map((card) => [card.id, card.version]));
+      boardRun.remadeCardMarksAtStart = await readRemadeCardMarks(boardFolder, this.store.appDataFolder);
       boardRun.sourceVersionsAtStart = await readSourceVersionsAtRunStart(boardFolder, this.store.appDataFolder, lines);
       boardRun.shownCardRecordsAtStart = new Map(await Promise.all(shownCards.map(async (card) => [card.id, await readCardRecordText(boardFolder, card.id)] as const)));
       await removeProminentCardsChoice(boardFolder, this.store.appDataFolder);
@@ -937,6 +944,9 @@ export class RunController {
         // A run may withdraw a question that its findings note or interest profile settles, so only when both were accepted.
         if (isSuccessfulCompletion && boardRun.runLogFile !== undefined && Object.values(rejectedRewrites).every((rejected) => rejected === undefined)) {
           await this.withdrawQuestionCards(boardId, boardFolder, boardRun.runLogFile);
+        }
+        if (isSuccessfulCompletion && boardRun.runLogFile !== undefined && boardRun.remadeCardMarksAtStart !== undefined) {
+          await this.store.takeOffCheckedRemadeCardMarks(boardFolder, boardRun.remadeCardMarksAtStart, boardRun.shownCardVersionsAtStart!, boardRun.runLogFile);
         }
         if (!this.deletingBoards.has(boardId)) await this.takeOffRefusedQuestionCards(boardId, boardFolder);
         // A summary counts as recorded when the findings note changed in this run or names its run; else the next run is given it once more.
@@ -1170,10 +1180,14 @@ export class RunController {
 
   /**
    * After the app started, before any run on the board: ends the Remake requests that an earlier app left unhandled,
-   * because it closed or ended during their runs (see `endUnhandledRemakeRequests`), in the end-of-run message.
+   * because it closed or ended during their runs (see `endUnhandledRemakeRequests`), and the runs of Redo these it did
+   * not see end, which leave the cards as they were and list them again, in the end-of-run message.
    */
   async endRemakesLeftUnhandled(boardId: string, boardFolder: string): Promise<void> {
     const sentences = await this.endUnhandledRemakeRequests(boardId, boardFolder, await readLastFinishedRun(boardFolder, this.store.appDataFolder), undefined);
+    for (const label of await this.store.endRedosLeftUnfinished(boardFolder)) {
+      sentences.push(makeSentence(`"${label}" did not finish, so the cards stay as they were`, "Asked questions lists them again"));
+    }
     for (const sentence of sentences) await this.store.appendEndOfRunMessage(boardFolder, sentence);
   }
 
@@ -1552,10 +1566,10 @@ export class RunController {
         }
         if (spec.kind === "redo-cards" && (failure !== undefined || entry.isStopRequested) && !this.deletingBoards.has(boardId)) {
           for (const original of redoOriginals) await this.store.restoreRemakeOriginal(boardFolder, original);
-          // The cards are listed again, so that the user can choose again.
-          await this.store.forgetEarlierAnswerChoice(boardFolder, spec.answerLineNumber);
-          if (failure === undefined && !this.isClosing) {
-            await this.store.appendEndOfRunMessage(boardFolder, `"${spec.label}" was stopped, so the cards stay as they were.`);
+          // The cards are listed again, so that the user can choose again; a closing app leaves that to its next start.
+          if (!this.isClosing) {
+            await this.store.endEarlierAnswerRedo(boardFolder, spec.answerLineNumber, false);
+            if (failure === undefined) await this.store.appendEndOfRunMessage(boardFolder, `"${spec.label}" was stopped, so the cards stay as they were.`);
           }
         }
         if (failure === undefined && !entry.isStopRequested) {
@@ -1634,6 +1648,7 @@ export class RunController {
                   sourceVersionsAtStart!,
                 );
           const mergedOutputIds = remakeSettlement?.shownCardIds ?? reportedOutputIds;
+          if (spec.kind === "remake-card" && mergedOutputIds.includes(spec.targetCardId)) await this.store.markCardsRestingOnRemade(boardFolder, [spec.targetCardId]);
           specRunCardIds = mergedOutputIds;
           const targetRemoved =
             remakeSettlement?.isOriginalRetired === true ||
@@ -1871,10 +1886,12 @@ export class RunController {
       else remadeCardIds.push(original.cardId);
     }
     if (manifest === undefined) {
-      await this.store.forgetEarlierAnswerChoice(boardFolder, spec.answerLineNumber);
+      await this.store.endEarlierAnswerRedo(boardFolder, spec.answerLineNumber, false);
       await recordTargetedFailure(describeOutputWithoutResult("invalid"));
       return;
     }
+    await this.store.markCardsRestingOnRemade(boardFolder, remadeCardIds);
+    await this.store.endEarlierAnswerRedo(boardFolder, spec.answerLineNumber, true);
     const sentenceText = await readConfinedTextFile(boardFolder, [...TARGETED_RUNS_WORK_FOLDER.split("/"), runId, TARGETED_RUN_REDO_SENTENCE_FILE], MAX_TARGETED_MANIFEST_BYTES);
     await this.store.recordRedoResult(boardFolder, { question: spec.question, listedCount: spec.targetCards.length, remadeCardIds, leftCount }, sentenceText, runLogFile);
     for (const title of notPassedTitles) await recordTargetedFailure(`the remade card "${title}" did not pass the check, so the card stays as it was`);
@@ -2824,6 +2841,7 @@ export class RunController {
       await readStatedLineProposalRecords(boardFolder, this.store.appDataFolder),
       boardRun.waitingCandidateIds,
       sourceChangedCardIds,
+      boardRun.remadeCardMarksAtStart,
     );
     const { packageCacheFolder, pythonsFolder } = this;
     return agentProgram.startRun(
@@ -2934,6 +2952,7 @@ export class RunController {
                 targetCardIds: entry.spec.targetCards.map((card) => card.id),
                 question: entry.spec.question,
                 answer: entry.spec.answer,
+                restsOn: entry.spec.restsOn,
                 outputManifestPath,
               }
           : entry.spec.kind === "prompt"

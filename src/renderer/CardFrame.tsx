@@ -17,6 +17,7 @@ import { DirectionParts, type NextTestSpecView } from "./DirectionParts.tsx";
 import { areCardPlacementsEqual, areCardViewsEqual } from "./optimistic-board.ts";
 import { QuestionAnswers } from "./QuestionAnswers.tsx";
 import { SuggestionBar } from "./SuggestionBar.tsx";
+import type { ThumbsDownPopoverProps } from "./ThumbsDownPopover.tsx";
 
 // The board grid has rows of this height; a card spans as many as its content needs.
 export const GRID_ROW_HEIGHT = 8;
@@ -60,7 +61,7 @@ interface CardFrameProps {
   actionError?: string;
   onBoardHeightChange: (cardId: string, contentHeight: number, footerHeight: number) => void;
   onCardAction: (cardId: string, action: CardAction) => void;
-  onOpenThumbsDown: (cardId: string, anchor: HTMLButtonElement) => void;
+  onOpenThumbsDown: (cardId: string, anchor: HTMLButtonElement, initial?: ThumbsDownPopoverProps["initial"]) => void;
   onEnlarge: (cardId: string) => void;
   onClose: () => void;
   onShowAgain: (cardId: string) => void;
@@ -272,9 +273,42 @@ function CardFrameInner({
           </p>
         )}
         <div ref={bodyScroll} className="card-body-scroll">
-          {(card.isNew || card.isRemaking) && (
+          {(card.isNew || card.isRemaking || card.restsOnRemade !== undefined) && (
             <div className="new-strip" style={{ height: NEW_STRIP_HEIGHT }}>
               {card.isNew && <span className="new-label">New</span>}
+              {card.restsOnRemade !== undefined && !card.isRemaking && (
+                <span className="remade-mark">
+                  <span
+                    className="remade-mark-text"
+                    title={card.restsOnRemade
+                      .map((remade, index) => `${index === 0 ? "Rests on" : "It also rests on"} ${remade.title ?? remade.id}, which was remade on ${new Date(`${remade.date}T00:00:00`).toLocaleDateString()}.`)
+                      .join(" ")}
+                  >
+                    {card.restsOnRemade.map((remade, index) => (
+                      <span key={remade.id} className="remade-mark-entry">
+                        <span className="remade-mark-start">{index === 0 ? "Rests on " : " It also rests on "}</span>
+                        <button type="button" className="remade-mark-link" onClick={() => onOpenCard(remade.id)}>
+                          {remade.title ?? remade.id}
+                        </button>
+                        <span className="remade-mark-end">, which was remade on {new Date(`${remade.date}T00:00:00`).toLocaleDateString()}.</span>
+                      </span>
+                    ))}
+                  </span>
+                  <button
+                    type="button"
+                    className="remade-mark-remake"
+                    disabled={isChanged}
+                    onClick={(event) =>
+                      onOpenThumbsDown(card.id, event.currentTarget, {
+                        mode: "remake",
+                        note: `Check this card against the remade ${card.restsOnRemade!.map((remade) => JSON.stringify(remade.title ?? remade.id)).join(" and ")}, and make it follow ${card.restsOnRemade!.length === 1 ? "it" : "them"}.`,
+                      })
+                    }
+                  >
+                    Remake
+                  </button>
+                </span>
+              )}
               {card.isRemaking && (
                 <span className="remaking-label" role="status">
                   <span className="run-dot" aria-hidden="true" />

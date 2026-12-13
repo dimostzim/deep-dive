@@ -657,22 +657,34 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         const waiting = await store.readCardsOfEarlierAnswer(boardId, cardId);
         if (waiting === undefined) throw new RequestError(404, `No cards made with an earlier answer to "${cardId}" wait for a choice on board "${boardId}".`);
         if (deleteSignal.aborted) throw new RequestError(409, `Board "${boardId}" is being deleted.`);
+        const boardFolder = await store.boardFolder(boardId);
+        const cardIds = waiting.cards.map((card) => card.id);
         if (choice === "redo") {
-          await runs.startTargetedRun(
-            boardId,
-            await store.boardFolder(boardId),
-            {
-              kind: "redo-cards",
-              targetCards: waiting.cards,
-              label: `Redo the cards made with the earlier answer to "${waiting.question}"`,
-              question: waiting.question,
-              answer: waiting.answer,
-              answerLineNumber: waiting.lineNumber,
-            },
-            { expectedStopGeneration: stopGen },
-          );
+          const label = `Redo the cards made with the earlier answer to "${waiting.question}"`;
+          // Recorded before the run starts, so that its end, however soon, finds it; taken back when the run does not start.
+          await store.recordEarlierAnswerChoice(boardFolder, waiting.lineNumber, cardIds, label);
+          try {
+            await runs.startTargetedRun(
+              boardId,
+              boardFolder,
+              {
+                kind: "redo-cards",
+                targetCards: waiting.cards,
+                restsOn: waiting.restsOn,
+                label,
+                question: waiting.question,
+                answer: waiting.answer,
+                answerLineNumber: waiting.lineNumber,
+              },
+              { expectedStopGeneration: stopGen },
+            );
+          } catch (error) {
+            await store.endEarlierAnswerRedo(boardFolder, waiting.lineNumber, false);
+            throw error;
+          }
+        } else {
+          await store.recordEarlierAnswerChoice(boardFolder, waiting.lineNumber, cardIds);
         }
-        await store.recordEarlierAnswerChoice(boardId, waiting.lineNumber);
         runs.events.emit(BOARD_CHANGED, boardId);
         return sendJson(response, await readBoard(boardId), choice === "redo" ? 201 : 200);
       });

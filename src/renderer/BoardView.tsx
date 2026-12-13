@@ -49,7 +49,7 @@ import { ElapsedTime, RunBar } from "./RunBar.tsx";
 import { SinceLastVisit } from "./SinceLastVisit.tsx";
 import { SpecModal } from "./SpecModal.tsx";
 import { StartUpQuestions } from "./StartUpQuestions.tsx";
-import { ThumbsDownPopover } from "./ThumbsDownPopover.tsx";
+import { ThumbsDownPopover, type ThumbsDownPopoverProps } from "./ThumbsDownPopover.tsx";
 import { WebSearchModal } from "./WebSearchModal.tsx";
 
 // A card on the board that takes the keyboard focus this many times within this time is no longer shown:
@@ -113,7 +113,7 @@ export function BoardView({
   isWebSearchOpenRef.current = isWebSearchOpen;
   // The dialogs opened from the Actions menu give the focus back to its button when they close.
   const actionsButtonRef = useRef<HTMLButtonElement>(null);
-  const [thumbsDownTarget, setThumbsDownTarget] = useState<{ cardId: string; anchor: HTMLButtonElement }>();
+  const [thumbsDownTarget, setThumbsDownTarget] = useState<{ cardId: string; anchor: HTMLButtonElement; initial?: ThumbsDownPopoverProps["initial"] }>();
   // The cards that kept taking the keyboard focus, while the board is open; their frames are removed from the page.
   const [stoppedCardIds, setStoppedCardIds] = useState<ReadonlySet<string>>(new Set());
   const [columns, setColumns] = useState<BoardColumns>(() => countBoardColumns(window.innerWidth));
@@ -274,8 +274,8 @@ export function BoardView({
     [boardId, dispatchOptimisticCardAction],
   );
 
-  const handleOpenThumbsDown = useCallback((cardId: string, anchor: HTMLButtonElement) => {
-    setThumbsDownTarget((current) => (current?.cardId === cardId ? undefined : { cardId, anchor }));
+  const handleOpenThumbsDown = useCallback((cardId: string, anchor: HTMLButtonElement, initial?: ThumbsDownPopoverProps["initial"]) => {
+    setThumbsDownTarget((current) => (current?.cardId === cardId ? undefined : { cardId, anchor, ...(initial === undefined ? {} : { initial }) }));
   }, []);
 
   const handleCloseThumbsDown = useCallback((returnFocus: boolean) => {
@@ -637,7 +637,7 @@ export function BoardView({
         rows: calculateCardRows(
           measured?.content ?? DEFAULT_CARD_HEIGHT,
           measured?.footer ?? 0,
-          card.isNew || Boolean(card.isRemaking),
+          card.isNew || Boolean(card.isRemaking) || card.restsOnRemade !== undefined,
           stoppedCardIds.has(card.id),
         ),
       };
@@ -874,6 +874,7 @@ export function BoardView({
           onSendToEnd={handleSendCardToEnd}
           onRemake={thumbsDownTargetCard?.isUserCard ? undefined : handleRemakeCard}
           onClose={handleCloseThumbsDown}
+          {...(thumbsDownTarget.initial === undefined ? {} : { initial: thumbsDownTarget.initial })}
         />
       )}
       {isDragOver && (

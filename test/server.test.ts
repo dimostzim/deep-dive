@@ -2860,8 +2860,9 @@ describe("server with the fake agent program", () => {
     const exponentialLine = await answerGrowthQuestion(board.id, "Exponential phase");
     const before = await app.readBoard(board.id);
     const versionOf = (report: BoardReport, cardId: string) => report.cards.find((card) => card.id === cardId)?.version;
-    const remade = { ...LAG_PHASE_CARDS[0]!, html: LAG_PHASE_CARDS[0]!.html.replace("in the lag phase", "in the exponential phase") };
-    // The insight card does not depend on the answer: the run leaves it, and says why.
+    // The doubling times differ between the two phases.
+    const remade = { ...LAG_PHASE_CARDS[0]!, html: LAG_PHASE_CARDS[0]!.html.replace("in the lag phase", "in the exponential phase").replaceAll("42 min", "35 min") };
+    // The run leaves the insight card that rests on the computed card, and says why.
     app.agentProgram.remakeCards = { "lag-doubling-times": [remade], "lag-insight": [] };
     app.agentProgram.redoSentence = "The insight compares   the figure with\nthe table, which agree in both phases.";
     const requests = recordRunRequests(app.agentProgram);
@@ -2873,9 +2874,15 @@ describe("server with the fake agent program", () => {
     const after = await app.waitForTargetedRunsEnd(board.id);
     assert.equal(requests.length, 1);
     assert.match(requests[0]!.instruction, /The answer now is "Exponential phase"\. These cards were made with the earlier answer: "lag-doubling-times", "lag-insight"\./);
+    assert.ok(requests[0]!.instruction.includes('- "lag-insight" rests on "lag-doubling-times", so it depends on that card: when you remake one of them, remake "lag-insight" too'));
     assert.match(await readFile(path.join(app.cardsFolder(board.id), "lag-doubling-times.html"), "utf8"), /in the exponential phase/);
     assert.notEqual(versionOf(after, "lag-doubling-times"), versionOf(before, "lag-doubling-times"));
     assert.equal(versionOf(after, "lag-insight"), versionOf(before, "lag-insight"));
+    // The insight card left as it was is marked as resting on the remade card; the remade card is not.
+    const today = new Date().toISOString().slice(0, 10);
+    const remadeCard = { id: "lag-doubling-times", title: "Doubling time per strain in the exponential phase", date: today };
+    assert.deepEqual(after.cards.find((card) => card.id === "lag-insight")?.restsOnRemade, [remadeCard]);
+    assert.deepEqual(after.cards.filter((card) => card.restsOnRemade !== undefined).map((card) => card.id), ["lag-insight"]);
     assert.equal(after.endOfRunMessage, null);
     // The user is told which cards were remade and why the others were left.
     assert.deepEqual(after.redoResults, [
@@ -2951,6 +2958,88 @@ describe("server with the fake agent program", () => {
     assert.deepEqual(await readCardsOfEarlierAnswer(board.id), ["lag-doubling-times", "lag-insight"]);
     await app.restart();
     assert.deepEqual(await readCardsOfEarlierAnswer(board.id), ["lag-doubling-times", "lag-insight"]);
+
+    // An app that closes or ends during the run: when it starts again, the run is handled as one that failed.
+    pauses.holdAgain();
+    assert.equal((await chooseAboutEarlierAnswerCards(board.id, "redo")).status, 201);
+    await pauses.waitUntilHeld();
+    assert.equal(await readCardsOfEarlierAnswer(board.id), undefined);
+    await app.restart();
+    pauses.letGo();
+    const restarted = await app.readBoard(board.id);
+    assert.ok(
+      (restarted.endOfRunMessage ?? "").endsWith(`"${label}" did not finish, so the cards stay as they were: Asked questions lists them again.`),
+      restarted.endOfRunMessage ?? "",
+    );
+    assert.deepEqual(versionsOf(restarted), versionsOf(before));
+    assert.deepEqual(await readCardsOfEarlierAnswer(board.id), ["lag-doubling-times", "lag-insight"]);
+  });
+
+  test("a card that a run made with the earlier answer after the user chose about the others is listed again", async () => {
+    // This test holds a board run at a pause.
+    await app.stop();
+    const pauses = new Pauses();
+    pauses.letGo();
+    app = await App.start(pauses.pause);
+    const { board } = await createBoardWithLagPhaseCards("A late card of the earlier answer");
+    // A board run that started with the first answer makes one more card, and ends after the user chose Keep them.
+    app.agentProgram.cards = [...FIXED_CARDS, ...LAG_PHASE_CARDS, makeGrowthCard("lag-late", "Lag phase of the late run")];
+    pauses.holdAgain();
+    assert.equal((await app.startRun(board.id)).status, 201);
+    await pauses.waitUntilHeld();
+    assert.equal((await app.sendAnswer(board.id, "growth-question", { answer: "Exponential phase" })).status, 200);
+    assert.deepEqual(await readCardsOfEarlierAnswer(board.id), ["lag-doubling-times", "lag-insight"]);
+    assert.equal((await chooseAboutEarlierAnswerCards(board.id, "keep")).status, 200);
+    assert.equal(await readCardsOfEarlierAnswer(board.id), undefined);
+    pauses.letGo();
+    await app.waitForAllRunsEnd(board.id);
+    assert.deepEqual(await readCardsOfEarlierAnswer(board.id), ["lag-late"]);
+  });
+
+  test("Redo these that remakes the insight card with the computed card it rests on leaves no card marked", async () => {
+    const { board } = await createBoardWithLagPhaseCards("Redo both cards");
+    await answerGrowthQuestion(board.id, "Exponential phase");
+    const toExponential = (card: FakeCard) => ({ ...card, html: card.html.replace("in the lag phase", "in the exponential phase").replaceAll("42 min", "35 min") });
+    app.agentProgram.remakeCards = { "lag-doubling-times": [toExponential(LAG_PHASE_CARDS[0]!)], "lag-insight": [toExponential(LAG_PHASE_CARDS[1]!)] };
+    assert.equal((await chooseAboutEarlierAnswerCards(board.id, "redo")).status, 201);
+    const after = await app.waitForTargetedRunsEnd(board.id);
+    assert.deepEqual(after.redoResults?.map((result) => result.remadeCards.map((card) => card.id)), [["lag-doubling-times", "lag-insight"]]);
+    assert.deepEqual(after.cards.filter((card) => card.restsOnRemade !== undefined).map((card) => card.id), []);
+  });
+
+  test("a card remade by Remake marks the insight and direction cards and the findings that rest on it, until a board run checks them or the user remakes them", async () => {
+    const board = await createFixedCardsBoard("Cards that rest on a remade card");
+    const findings = parseMemoryFile("findings", board.findings).lines.filter((line) => line.cardIds.includes("doubling-times")).map((line) => line.text);
+    assert.ok(findings.length > 0, board.findings);
+    const fixed = FIXED_CARDS.find((card) => card.id === "doubling-times")!;
+    app.agentProgram.remakeCards = { "doubling-times": [{ ...fixed, html: fixed.html.replaceAll("42 min", "35 min") }] };
+    assert.equal((await app.sendRemakeCard(board.id, "doubling-times", { feedback: "Use the exponential phase." })).status, 201);
+    const remade = await app.waitForTargetedRunsEnd(board.id);
+    const today = new Date().toISOString().slice(0, 10);
+    const remadeCard = { id: "doubling-times", title: remade.cards.find((card) => card.id === "doubling-times")!.title!, date: today };
+    const marksOf = (report: BoardReport) => Object.fromEntries(report.cards.filter((card) => card.restsOnRemade !== undefined).map((card) => [card.id, card.restsOnRemade]));
+    // The insight card rests on it, and the direction card directly and through the insight card; the question card is not marked.
+    assert.deepEqual(marksOf(remade), { "doubling-matches-figure": [remadeCard], "growth-direction": [remadeCard] });
+    assert.deepEqual(remade.findingsOnRemadeCards, findings.map((finding) => ({ finding, restsOnRemade: [remadeCard] })));
+
+    // The next board run is asked to check each; one that checks nothing leaves the marks.
+    const requests = recordRunRequests(app.agentProgram);
+    const unchecked = await app.updateBoard(board.id);
+    assert.ok(requests[0]!.instruction.includes(`- The card "doubling-matches-figure" rests on "doubling-times", remade on ${today}.`), requests[0]!.instruction);
+    assert.ok(requests[0]!.instruction.includes(`- The finding ${JSON.stringify(findings[0])} names "doubling-times", remade on ${today}.`));
+    assert.deepEqual(Object.keys(marksOf(unchecked)), ["doubling-matches-figure", "growth-direction"]);
+    // A board run that says a card or finding still holds takes off its mark.
+    app.agentProgram.checkedRemadeCardMarks = [{ checkedCard: "growth-direction" }, ...findings.map((finding) => ({ checkedFinding: finding }))];
+    const checked = await app.updateBoard(board.id);
+    assert.deepEqual(Object.keys(marksOf(checked)), ["doubling-matches-figure"]);
+    assert.equal(checked.findingsOnRemadeCards, undefined);
+    // The user remakes the insight card: it loses its mark, and the direction card that rests on it is marked.
+    app.agentProgram.checkedRemadeCardMarks = [];
+    app.agentProgram.remakeCards = { "doubling-matches-figure": [FIXED_CARDS.find((card) => card.id === "doubling-matches-figure")!] };
+    assert.equal((await app.sendRemakeCard(board.id, "doubling-matches-figure", { feedback: "Check it against the doubling times." })).status, 201);
+    const remadeInsight = await app.waitForTargetedRunsEnd(board.id);
+    assert.deepEqual(Object.keys(marksOf(remadeInsight)), ["growth-direction"]);
+    assert.deepEqual(remadeInsight.cards.find((card) => card.id === "growth-direction")?.restsOnRemade?.map((card) => card.id), ["doubling-matches-figure"]);
   });
 
   test("a request about a version of a card that is no longer the card on the board is refused, and the same request about the card on the board is not", async () => {

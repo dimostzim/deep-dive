@@ -194,6 +194,27 @@ export interface CardView {
   direction?: DirectionCardInfo;
   /** Present only for a card that a run's choice did not make prominent, which the board shows under More results. */
   moreResults?: MoreResultsInfo;
+  /**
+   * For an insight or direction card: the cards it rests on, directly or through other cards, that Remake or Redo these
+   * remade since, until a board run rewrites or checks it, or the user remakes it.
+   */
+  restsOnRemade?: RemadeCard[];
+}
+
+/** A card that Remake or Redo these remade after a card or finding that rests on it was written. */
+export interface RemadeCard {
+  id: string;
+  /** The title the card file shows, when it has one. */
+  title?: string;
+  /** The day it was remade, as YYYY-MM-DD. */
+  date: string;
+}
+
+/** A finding of the findings note that names a card remade since, until a board run keeps or changes it with the card named. */
+export interface FindingOnRemadeCards {
+  /** The finding as the findings note holds it. */
+  finding: string;
+  restsOnRemade: RemadeCard[];
 }
 
 /** What the window shows below a card under More results: the file names of the sources it was made from. */
@@ -614,6 +635,8 @@ export interface BoardReport {
    * when there are none.
    */
   statedFindingsWithSourceChangedCards?: string[];
+  /** The findings that name a card remade since they were written; omitted when there are none. */
+  findingsOnRemadeCards?: FindingOnRemadeCards[];
   /** Asked questions on this board, newest first (capped at 100), omitted when empty. */
   promptHistory?: PromptHistoryItem[];
   /** The start-up questions, most important first, while they are shown; omitted when none are. */

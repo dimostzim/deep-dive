@@ -16,6 +16,7 @@ import {
   type BoardSummary,
   type CardAction,
   type CardOfEarlierAnswer,
+  type FindingOnRemadeCards,
   type CardView,
   type CardWidth,
   type CreateBoardRequest,
@@ -31,6 +32,7 @@ import {
   type QuestionCardInfo,
   type QueuedJobReport,
   type RedoResult,
+  type RemadeCard,
   type RunReport,
   type SuggestionCardInfo,
   type TargetedRunReport,
@@ -197,10 +199,16 @@ const FIRST_ANALYSIS_RUN_FILE = "first-analysis-run.json";
  */
 const START_UP_WAIT_FILE = "start-up-wait.json";
 /**
- * In a board's app-private state: the changed answers for which the user chose Redo these or Keep them about the cards
- * made with the earlier answer, as a JSON list of the numbers of the lines of the log of interactions that hold them.
+ * In a board's app-private state: the user's choices of Redo these or Keep them about the cards made with the earlier
+ * answer, as a JSON list of EarlierAnswerChoiceRecord.
  */
 const EARLIER_ANSWER_CHOICES_FILE = "earlier-answer-choices.json";
+/**
+ * In a board's app-private state: the shown insight and direction cards, and the findings, that rest on a card that
+ * Remake or Redo these remade since they were written, as {"cards": {<card id>: [RemadeCardRecord]}, "findings":
+ * {<finding>: [RemadeCardRecord]}}.
+ */
+const REMADE_CARD_MARKS_FILE = "remade-card-marks.json";
 /** The agent program, model and effort level that the user chose in the picker; missing until the user chooses. */
 export const AGENT_PROGRAM_CHOICE_FILE = "agent-program-choice.json";
 /** One file per run, holding what the agent program printed during the run. */
@@ -2117,6 +2125,9 @@ export class BoardStore {
     const namedCards = (await readNamedCards(boardFolder))
       .filter(({ cardId }) => shownCardIds.has(cardId))
       .map((namedCard): NamedCard => ({ ...namedCard, ...(titles.has(namedCard.cardId) ? { title: titles.get(namedCard.cardId)! } : {}) }));
+    const remadeCardMarks = await readRemadeCardMarks(boardFolder, this.appDataFolder);
+    const restsOnRemade = new Map(remadeCardMarks.cards.map((marked) => [marked.cardId, marked.restsOnRemade]));
+    const shownCardsWithMarks = restsOnRemade.size === 0 ? cards : cards.map((card) => (restsOnRemade.has(card.id) ? { ...card, restsOnRemade: restsOnRemade.get(card.id)! } : card));
     const redoResults = (await readRedoResults(boardFolder)).map(
       ({ remadeCardIds, ...result }): RedoResult => ({
         ...result,
@@ -2146,9 +2157,10 @@ export class BoardStore {
       nothingQualifiedMessage,
       ...(namedCards.length === 0 ? {} : { namedCards }),
       ...(redoResults.length === 0 ? {} : { redoResults }),
-      cards,
+      cards: shownCardsWithMarks,
       ...(hiddenPinnedCards.length === 0 ? {} : { hiddenPinnedCards }),
       ...(statedFindingsWithSourceChangedCards.length === 0 ? {} : { statedFindingsWithSourceChangedCards }),
+      ...(remadeCardMarks.findings.length === 0 ? {} : { findingsOnRemadeCards: remadeCardMarks.findings }),
       ...(promptHistory.length === 0 ? {} : { promptHistory }),
     };
   }
@@ -2579,12 +2591,13 @@ export class BoardStore {
 
   /**
    * The latest answer to the question card `questionCardId`, with its question and the number of its line in the log of
-   * interactions, and the cards made with the earlier answer that wait for the user's choice; undefined when none wait.
+   * interactions, and the cards made with the earlier answer that wait for the user's choice, with, for each that rests
+   * on others of them, those cards; undefined when none wait.
    */
   async readCardsOfEarlierAnswer(
     boardId: string,
     questionCardId: string,
-  ): Promise<{ lineNumber: number; question: string; answer: string; cards: CardOfEarlierAnswer[] } | undefined> {
+  ): Promise<{ lineNumber: number; question: string; answer: string; cards: CardOfEarlierAnswer[]; restsOn: Record<string, string[]> } | undefined> {
     const boardFolder = await this.boardFolder(boardId);
     const { context, shownCards } = await checkBoardCards(boardFolder, this.appDataFolder);
     const { pinnedCardIds } = await readInteractionDerivedState(boardFolder, this.appDataFolder);
@@ -2593,30 +2606,135 @@ export class BoardStore {
     const entries = [...shownCards].map(([cardId, card]) => ({ cardId, card }));
     const cards = findCardsOfEarlierAnswers(entries, setAsideCardIds, context, latestAnswers, await readEarlierAnswerChoices(boardFolder, this.appDataFolder)).get(questionCardId);
     const latest = latestAnswers.get(questionCardId);
-    return cards === undefined || latest === undefined ? undefined : { lineNumber: latest.lineNumber, question: latest.questionText, answer: latest.answer, cards };
+    if (cards === undefined || latest === undefined) return undefined;
+    // A listed card that rests on another listed card depends on it, directly or through other cards.
+    const listedCardIds = new Set(cards.map((card) => card.id));
+    const restsOn: Record<string, string[]> = emptyIdKeyedObject<string[]>();
+    for (const card of cards) {
+      const restedOn = (await listCardsRestedOn(boardFolder, [card.id], new Set(context.cardIds))).filter((cardId) => cardId !== card.id && listedCardIds.has(cardId));
+      if (restedOn.length > 0) restsOn[card.id] = restedOn;
+    }
+    return { lineNumber: latest.lineNumber, question: latest.questionText, answer: latest.answer, cards, restsOn };
   }
 
-  /** Records that the user chose Redo these or Keep them about the cards made with the answer before the one on line `answerLineNumber`. */
-  async recordEarlierAnswerChoice(boardId: string, answerLineNumber: number): Promise<void> {
-    await this.boardFolder(boardId);
+  /**
+   * Records that the user chose Redo these or Keep them about the cards `cardIds` made with the answer before the one on
+   * line `answerLineNumber`. For Redo these, `redoLabel` names its run until the run ends (see `endEarlierAnswerRedo`).
+   */
+  async recordEarlierAnswerChoice(boardFolder: string, answerLineNumber: number, cardIds: readonly string[], redoLabel?: string): Promise<void> {
     await this.recordInOrder(async () => {
-      const boardFolder = await this.boardFolder(boardId);
-      await this.writeEarlierAnswerChoices(boardFolder, [...(await readEarlierAnswerChoices(boardFolder, this.appDataFolder)), answerLineNumber]);
+      const choice: EarlierAnswerChoiceRecord = { answerLine: answerLineNumber, cardIds: [...cardIds], ...(redoLabel === undefined ? {} : { redoLabel }) };
+      await this.writeEarlierAnswerChoices(boardFolder, [...(await readEarlierAnswerChoices(boardFolder, this.appDataFolder)), choice]);
     });
   }
 
-  /** Takes back the choice of Redo these about the answer on line `answerLineNumber`, after a run of Redo these that did not end well, so that the cards are listed again. */
-  async forgetEarlierAnswerChoice(boardFolder: string, answerLineNumber: number): Promise<void> {
+  /**
+   * Ends the choice of Redo these about the answer on line `answerLineNumber` when its run ended: a run that ended well
+   * leaves the choice recorded; after a run that did not, the choice is taken back, so that the cards are listed again.
+   */
+  async endEarlierAnswerRedo(boardFolder: string, answerLineNumber: number, hasEndedWell: boolean): Promise<void> {
     await this.recordInOrder(async () => {
       const choices = await readEarlierAnswerChoices(boardFolder, this.appDataFolder);
-      if (choices.delete(answerLineNumber)) await this.writeEarlierAnswerChoices(boardFolder, [...choices]);
+      const index = choices.findIndex((choice) => choice.answerLine === answerLineNumber && choice.redoLabel !== undefined);
+      if (index === -1) return;
+      if (hasEndedWell) choices[index] = { answerLine: choices[index]!.answerLine, cardIds: choices[index]!.cardIds };
+      else choices.splice(index, 1);
+      await this.writeEarlierAnswerChoices(boardFolder, choices);
     });
   }
 
-  private async writeEarlierAnswerChoices(boardFolder: string, answerLineNumbers: readonly number[]): Promise<void> {
-    const text = JSON.stringify(answerLineNumbers) + "\n";
+  /**
+   * After the app started, before any run: takes back each choice of Redo these whose run an earlier app did not see
+   * end, because it closed or was ended during the run, as after a run that failed. Returns the labels of those runs.
+   */
+  async endRedosLeftUnfinished(boardFolder: string): Promise<string[]> {
+    const labels: string[] = [];
+    await this.recordInOrder(async () => {
+      const choices = await readEarlierAnswerChoices(boardFolder, this.appDataFolder);
+      const kept = choices.filter((choice) => choice.redoLabel === undefined);
+      if (kept.length === choices.length) return;
+      labels.push(...choices.flatMap((choice) => (choice.redoLabel === undefined ? [] : [choice.redoLabel])));
+      await this.writeEarlierAnswerChoices(boardFolder, kept);
+    });
+    return labels;
+  }
+
+  private async writeEarlierAnswerChoices(boardFolder: string, choices: readonly EarlierAnswerChoiceRecord[]): Promise<void> {
+    const text = JSON.stringify(choices) + "\n";
     if (this.appDataFolder === undefined) await writeConfinedFile(boardFolder, [], EARLIER_ANSWER_CHOICES_FILE, text);
     else await writeAppStatePrivateOnly(boardFolder, EARLIER_ANSWER_CHOICES_FILE, text, this.appDataFolder);
+  }
+
+  /**
+   * After Remake or Redo these put the remade cards `remadeCardIds` in place of their cards: marks each shown insight
+   * and direction card that rests on one of them, directly or through other cards, and each finding that names one of
+   * them, with the day. A remade card loses its own marks.
+   */
+  async markCardsRestingOnRemade(boardFolder: string, remadeCardIds: readonly string[]): Promise<void> {
+    if (remadeCardIds.length === 0) return;
+    await this.recordInOrder(async () => {
+      if (!(await isExistingBoardFolder(boardFolder))) return;
+      const { context, shownCards } = await checkBoardCards(boardFolder, this.appDataFolder);
+      const marks = await readStoredRemadeCardMarks(boardFolder, this.appDataFolder);
+      const remade = new Set(remadeCardIds);
+      const date = new Date().toISOString().slice(0, 10);
+      const addMarks = (records: RemadeCardRecord[] | undefined, cardIds: readonly string[]) => [
+        ...(records ?? []).filter((record) => !cardIds.includes(record.cardId)),
+        ...cardIds.map((cardId) => ({ cardId, date })),
+      ];
+      for (const cardId of remadeCardIds) delete marks.cards[cardId];
+      for (const [cardId, card] of shownCards) {
+        if (remade.has(cardId) || (card.record.kind !== "insight" && card.record.kind !== "direction")) continue;
+        const restedOnRemade = (await listCardsRestedOn(boardFolder, [cardId], new Set(context.cardIds))).filter((id) => remade.has(id));
+        if (restedOnRemade.length > 0) marks.cards[cardId] = addMarks(marks.cards[cardId], restedOnRemade);
+      }
+      for (const line of parseMemoryFile("findings", (await readAcceptedMemorySnapshot(boardFolder, this.appDataFolder)).findings).lines) {
+        const namedRemade = line.cardIds.filter((id) => remade.has(id));
+        if (namedRemade.length > 0) marks.findings[line.text] = addMarks(marks.findings[line.text], namedRemade);
+      }
+      await this.writeStoredRemadeCardMarks(boardFolder, marks);
+    });
+  }
+
+  /**
+   * After a board run that ended well and was told the marks `told` (see `readRemadeCardMarks`): takes off the marks of
+   * each card the run rewrote, its version now differing from `cardVersionsAtStart`, or checked, and of each finding
+   * the run changed or checked, as its log `runLogFile` says with {"checkedCard": <card id>} or {"checkedFinding": <finding>}.
+   */
+  async takeOffCheckedRemadeCardMarks(
+    boardFolder: string,
+    told: RemadeCardMarks,
+    cardVersionsAtStart: ReadonlyMap<string, string>,
+    runLogFile: string,
+  ): Promise<void> {
+    if (told.cards.length === 0 && told.findings.length === 0) return;
+    await this.recordInOrder(async () => {
+      if (!(await isExistingBoardFolder(boardFolder))) return;
+      const checkedCards = new Set(await readRunLogStrings(boardFolder, runLogFile, "checkedCard"));
+      const checkedFindings = new Set((await readRunLogStrings(boardFolder, runLogFile, "checkedFinding")).map((text) => text.replace(/\s+/g, " ").trim()));
+      const versions = new Map((await readShownCardViews(boardFolder, this.appDataFolder)).map((card) => [card.id, card.version]));
+      const findings = new Set(parseMemoryFile("findings", (await readAcceptedMemorySnapshot(boardFolder, this.appDataFolder)).findings).lines.map((line) => line.text));
+      const marks = await readStoredRemadeCardMarks(boardFolder, this.appDataFolder);
+      const takeOff = (records: RemadeCardRecord[] | undefined, toldRemade: readonly RemadeCard[]) =>
+        (records ?? []).filter((record) => !toldRemade.some((remade) => remade.id === record.cardId && remade.date === record.date));
+      for (const { cardId, restsOnRemade } of told.cards) {
+        if (!checkedCards.has(cardId) && versions.get(cardId) === cardVersionsAtStart.get(cardId)) continue;
+        marks.cards[cardId] = takeOff(marks.cards[cardId], restsOnRemade);
+        if (marks.cards[cardId].length === 0) delete marks.cards[cardId];
+      }
+      for (const { finding, restsOnRemade } of told.findings) {
+        if (!checkedFindings.has(finding) && findings.has(finding)) continue;
+        marks.findings[finding] = takeOff(marks.findings[finding], restsOnRemade);
+        if (marks.findings[finding].length === 0) delete marks.findings[finding];
+      }
+      await this.writeStoredRemadeCardMarks(boardFolder, marks);
+    });
+  }
+
+  private async writeStoredRemadeCardMarks(boardFolder: string, marks: StoredRemadeCardMarks): Promise<void> {
+    const text = JSON.stringify(marks, null, 2) + "\n";
+    if (this.appDataFolder === undefined) await writeConfinedFile(boardFolder, [], REMADE_CARD_MARKS_FILE, text);
+    else await writeAppStatePrivateOnly(boardFolder, REMADE_CARD_MARKS_FILE, text, this.appDataFolder);
   }
 
   /**
@@ -4143,7 +4261,7 @@ function findCardsOfEarlierAnswers(
   setAsideCardIds: ReadonlySet<string>,
   context: BoardCardContext,
   latestAnswers: ReadonlyMap<string, ScannedAnswerRecord>,
-  chosenAnswerLines: ReadonlySet<number>,
+  choices: readonly EarlierAnswerChoiceRecord[],
 ): Map<string, CardOfEarlierAnswer[]> {
   const cardsByQuestion = new Map<string, CardOfEarlierAnswer[]>();
   for (const { cardId, card } of entries) {
@@ -4151,7 +4269,9 @@ function findCardsOfEarlierAnswers(
     const answers = (context.newCardSourceDigests.get(cardId) ?? context.cardSourceDigests[cardId])?.answers ?? {};
     for (const [questionCardId, lineNumber] of Object.entries(answers)) {
       const latest = latestAnswers.get(questionCardId);
-      if (latest === undefined || lineNumber >= latest.lineNumber || chosenAnswerLines.has(latest.lineNumber)) continue;
+      if (latest === undefined || lineNumber >= latest.lineNumber) continue;
+      // A choice is about the cards it was made about: a card that a run made with the earlier answer after it is listed again.
+      if (choices.some((choice) => choice.answerLine === latest.lineNumber && choice.cardIds.includes(cardId))) continue;
       const cards = cardsByQuestion.get(questionCardId) ?? [];
       cards.push({ id: cardId, ...(card.title === undefined ? {} : { title: card.title }) });
       cardsByQuestion.set(questionCardId, cards);
@@ -4160,11 +4280,105 @@ function findCardsOfEarlierAnswers(
   return cardsByQuestion;
 }
 
-/** The changed answers for which the user chose Redo these or Keep them, by the numbers of their lines in the log of interactions. */
-async function readEarlierAnswerChoices(boardFolder: string, appDataFolder: string | undefined): Promise<Set<number>> {
+/** The user's choice of Redo these or Keep them about some of the cards made with the answer before the one on line "answerLine". */
+interface EarlierAnswerChoiceRecord {
+  answerLine: number;
+  /** The cards listed when the user chose. */
+  cardIds: string[];
+  /** For Redo these, the label of its run, until the run ended well. */
+  redoLabel?: string;
+}
+
+/** The user's choices of Redo these or Keep them; an entry that is not such a choice is left out. */
+async function readEarlierAnswerChoices(boardFolder: string, appDataFolder: string | undefined): Promise<EarlierAnswerChoiceRecord[]> {
   const text = await readAppStateText(boardFolder, EARLIER_ANSWER_CHOICES_FILE, MAX_SMALL_METADATA_BYTES, appDataFolder);
   const parsed = text === undefined ? undefined : parseJson(text);
-  return new Set(Array.isArray(parsed) ? parsed.filter((line): line is number => Number.isInteger(line) && line >= 1) : []);
+  return (Array.isArray(parsed) ? parsed : []).flatMap((choice): EarlierAnswerChoiceRecord[] =>
+    isJsonObject(choice) &&
+    Number.isInteger(choice.answerLine) &&
+    (choice.answerLine as number) >= 1 &&
+    Array.isArray(choice.cardIds) &&
+    choice.cardIds.every((cardId) => typeof cardId === "string") &&
+    (choice.redoLabel === undefined || typeof choice.redoLabel === "string")
+      ? [{ answerLine: choice.answerLine as number, cardIds: choice.cardIds as string[], ...(choice.redoLabel === undefined ? {} : { redoLabel: choice.redoLabel as string }) }]
+      : [],
+  );
+}
+
+/** A card that Remake or Redo these remade, by its card id, and the day, as REMADE_CARD_MARKS_FILE holds it. */
+interface RemadeCardRecord {
+  cardId: string;
+  date: string;
+}
+
+interface StoredRemadeCardMarks {
+  cards: Record<string, RemadeCardRecord[]>;
+  findings: Record<string, RemadeCardRecord[]>;
+}
+
+/** Reads REMADE_CARD_MARKS_FILE; an entry that is not a list of remade cards is left out. */
+async function readStoredRemadeCardMarks(boardFolder: string, appDataFolder: string | undefined): Promise<StoredRemadeCardMarks> {
+  const text = await readAppStateText(boardFolder, REMADE_CARD_MARKS_FILE, MAX_METADATA_BYTES, appDataFolder);
+  const parsed = text === undefined ? undefined : parseJson(text);
+  const readRecords = (value: unknown): Record<string, RemadeCardRecord[]> => {
+    const records = emptyIdKeyedObject<RemadeCardRecord[]>();
+    if (!isJsonObject(value)) return records;
+    for (const [key, list] of Object.entries(value)) {
+      const remade = Array.isArray(list)
+        ? list.flatMap((record): RemadeCardRecord[] =>
+            isJsonObject(record) && typeof record.cardId === "string" && typeof record.date === "string" ? [{ cardId: record.cardId, date: record.date }] : [],
+          )
+        : [];
+      if (remade.length > 0) records[key] = remade;
+    }
+    return records;
+  };
+  return { cards: readRecords(isJsonObject(parsed) ? parsed.cards : undefined), findings: readRecords(isJsonObject(parsed) ? parsed.findings : undefined) };
+}
+
+/** The shown cards and the findings of the findings note that rest on a card remade since they were written: what `readRemadeCardMarks` returns. */
+export interface RemadeCardMarks {
+  cards: { cardId: string; restsOnRemade: RemadeCard[] }[];
+  findings: FindingOnRemadeCards[];
+}
+
+/**
+ * Which shown cards, and which findings of the findings note, rest on a card that Remake or Redo these remade since
+ * they were written, each with the remade cards, their titles and the day: what the window marks, what the next board
+ * run is asked to check, and what an export can say.
+ */
+export async function readRemadeCardMarks(boardFolder: string, appDataFolder: string | undefined): Promise<RemadeCardMarks> {
+  const marks = await readStoredRemadeCardMarks(boardFolder, appDataFolder);
+  if (Object.keys(marks.cards).length === 0 && Object.keys(marks.findings).length === 0) return { cards: [], findings: [] };
+  const shownCards = await readShownCardViews(boardFolder, appDataFolder);
+  const titles = new Map(shownCards.flatMap((card) => (card.title === undefined ? [] : [[card.id, card.title] as const])));
+  const toRemadeCards = (records: readonly RemadeCardRecord[]): RemadeCard[] =>
+    records.map(({ cardId, date }) => ({ id: cardId, ...(titles.has(cardId) ? { title: titles.get(cardId)! } : {}), date }));
+  const findings = parseMemoryFile("findings", (await readAcceptedMemorySnapshot(boardFolder, appDataFolder)).findings).lines.map((line) => line.text);
+  return {
+    cards: shownCards.flatMap((card) => (Object.hasOwn(marks.cards, card.id) ? [{ cardId: card.id, restsOnRemade: toRemadeCards(marks.cards[card.id]!) }] : [])),
+    findings: [...new Set(findings)].flatMap((finding) => (Object.hasOwn(marks.findings, finding) ? [{ finding, restsOnRemade: toRemadeCards(marks.findings[finding]!) }] : [])),
+  };
+}
+
+/** The strings that a run wrote to its log `runLogFile` as lines {<field>: <string>}. */
+async function readRunLogStrings(boardFolder: string, runLogFile: string, field: string): Promise<string[]> {
+  const logPath = await verifyConfinedPath(boardFolder, `${RUN_LOGS_FOLDER}/${path.basename(runLogFile)}`, [RUN_LOGS_FOLDER]);
+  if (logPath === undefined) return [];
+  const strings: string[] = [];
+  const handle = await open(logPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    if (!(await handle.stat()).isFile()) return [];
+    // The agent program's own output fills the run's log too, so it is read a line at a time.
+    for await (const line of handle.readLines({ encoding: "utf8", autoClose: false })) {
+      if (!line.includes(`"${field}"`)) continue;
+      const parsed = parseJson(line);
+      if (isJsonObject(parsed) && typeof parsed[field] === "string") strings.push(parsed[field]);
+    }
+  } finally {
+    await handle.close();
+  }
+  return strings;
 }
 
 export function buildActiveProcesses(

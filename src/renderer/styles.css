@@ -1939,6 +1939,85 @@ button svg {
   line-height: 18px;
 }
 
+/* One muted line on an insight or direction card that rests on a card remade since. */
+.remade-mark {
+  display: flex;
+  flex: 1 1 auto;
+  gap: 4px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: var(--text-small);
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+/* The card's actions show over the right end of the strip, so a strip with the mark keeps that room free. */
+.new-strip:has(.remade-mark) {
+  padding-right: 100px;
+}
+
+/* On a narrow card the end of the line shortens first, then the title, so that the link and Remake stay. */
+.remade-mark-text,
+.remade-mark-entry {
+  display: flex;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.remade-mark-start {
+  flex: none;
+  white-space: pre;
+}
+
+.remade-mark-end {
+  flex: 0 1000 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.remade-mark-link,
+.remade-mark-remake {
+  padding: 0;
+  border: none;
+  background: none;
+  font: inherit;
+  cursor: pointer;
+}
+
+.remade-mark-link {
+  min-width: 3em;
+  overflow: hidden;
+  color: inherit;
+  text-decoration: underline;
+  text-overflow: ellipsis;
+}
+
+.remade-mark-remake {
+  flex: none;
+  color: var(--accent-text);
+  font-weight: 500;
+}
+
+.remade-mark-remake:disabled {
+  color: var(--muted);
+  cursor: default;
+}
+
+.findings-on-remade-cards {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.findings-on-remade-cards-finding {
+  color: var(--text);
+}
+
 .remaking-label {
   display: inline-flex;
   align-items: center;
