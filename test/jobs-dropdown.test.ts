@@ -171,8 +171,8 @@ with sync_playwright() as p:
     assert page.locator(".jobs-trigger.is-active").count() == 0
     page.locator(".jobs-trigger").click()
     page.wait_for_selector(".jobs-popover")
-    assert page.locator('.jobs-section[aria-label="Queued"] .jobs-empty').inner_text() == "Nothing queued"
-    assert page.locator('.jobs-section[aria-label="Running"] .jobs-empty').inner_text() == "Nothing running"
+    assert page.locator('.jobs-section[aria-label="Queued"] .jobs-list').count() == 0
+    assert page.locator('.jobs-section[aria-label="Running"] .jobs-list').count() == 0
     page.keyboard.press("Escape")
     page.wait_for_selector(".jobs-popover", state="detached")
     assert page.evaluate("() => document.documentElement.dataset.theme") == "dark"
@@ -317,7 +317,7 @@ with sync_playwright() as p:
     stop_all_btn.focus()
     page.keyboard.press("Enter")
     page.wait_for_selector(".jobs-trigger.is-active", state="detached")
-    assert page.locator('.jobs-section[aria-label="Running"] .jobs-empty').inner_text() == "Nothing running"
+    assert page.locator('.jobs-section[aria-label="Running"] .jobs-list').count() == 0
     assert page.evaluate("() => document.activeElement?.classList.contains('jobs-popover')"), "Stop all must keep focus inside the open popover instead of BODY"
     assert page.locator(".jobs-trigger").inner_text().strip() == "Jobs"
     page.keyboard.press("Escape")

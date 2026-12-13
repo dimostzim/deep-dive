@@ -786,7 +786,6 @@ export function BoardView({
               <Loader2 size={18} strokeWidth={1.85} className="spin board-initializing-spinner" aria-hidden="true" />
               <h2 className="board-initializing-title">Initializing board…</h2>
             </div>
-            <p className="board-initializing-subtitle">Reading your sources and building the first cards.</p>
             {activeStartedAt !== undefined && <ElapsedTime since={activeStartedAt} className="board-initializing-elapsed" />}
           </div>
         ) : (

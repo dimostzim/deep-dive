@@ -93,8 +93,7 @@ export function StartUpQuestions({
         {startedAt !== undefined && <ElapsedTime since={startedAt} className="board-initializing-elapsed" />}
       </div>
       <p className="board-initializing-subtitle">
-        While your sources are read, a few questions about what you want from them. The first analysis uses the answers given before it
-        starts.
+        A few questions while your sources are read.
       </p>
       <ol className="start-up-question-list">
         {questions.map(({ cardId, question, answer: givenAnswer, isDeclined, answerUse }) => (

@@ -582,7 +582,6 @@ with sync_playwright() as p:
 
     init_text = page.locator(".board-initializing").inner_text()
     assert "Initializing board…" in init_text
-    assert "Reading your sources and building the first cards." in init_text
     assert raw_cmd not in init_text
     elapsed = page.locator(".board-initializing-elapsed").inner_text().strip()
     assert re.match(r"^\\d+:\\d{2}(:\\d{2})?$", elapsed), f"Unexpected init timer: {elapsed}"
@@ -599,7 +598,7 @@ with sync_playwright() as p:
     page.locator(".process-stop-button").click()
     page.wait_for_selector(".board-empty")
     page.wait_for_selector(".jobs-trigger.is-active", state="detached")
-    assert page.locator('.jobs-section[aria-label="Running"] .jobs-empty').inner_text() == "Nothing running"
+    assert page.locator('.jobs-section[aria-label="Running"] .jobs-list').count() == 0
     page.keyboard.press("Escape")
     page.wait_for_selector(".jobs-popover", state="detached")
     empty_text = page.locator(".board-empty").inner_text()

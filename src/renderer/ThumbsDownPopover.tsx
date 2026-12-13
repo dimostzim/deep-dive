@@ -18,7 +18,6 @@ export interface ThumbsDownPopoverProps {
 interface ModeConfig {
   id: ThumbsDownMode;
   label: string;
-  hint: string;
   chips: readonly string[];
   placeholder: string;
   textareaLabel: string;
@@ -31,7 +30,6 @@ const MODES: readonly ModeConfig[] = [
   {
     id: "remove",
     label: "Remove",
-    hint: "Drop card",
     chips: ["Not relevant", "Duplicate"],
     placeholder: "Why remove? (optional)",
     textareaLabel: "Optional reason for removing this card",
@@ -42,7 +40,6 @@ const MODES: readonly ModeConfig[] = [
   {
     id: "send-to-end",
     label: "Set aside",
-    hint: "Move below",
     chips: ["Background context", "Low priority"],
     placeholder: "Note (optional)",
     textareaLabel: "Optional note for setting this card aside",
@@ -53,7 +50,6 @@ const MODES: readonly ModeConfig[] = [
   {
     id: "remake",
     label: "Remake",
-    hint: "Revise",
     chips: ["Split crammed panels", "Fix crop", "Clearer plot"],
     placeholder: "How should this card be remade?",
     textareaLabel: "Feedback for remaking this card",
@@ -330,11 +326,8 @@ export function ThumbsDownPopover({ cardId, anchor, onRemove, onSendToEnd, onRem
                 onClick={() => selectMode(option.id)}
                 onKeyDown={(event) => handleModeKeyDown(event, index)}
               >
-                <span className="thumbs-down-mode-top">
-                  <Icon size={13} strokeWidth={1.85} aria-hidden="true" />
-                  <span className="thumbs-down-mode-label">{option.label}</span>
-                </span>
-                <span className="thumbs-down-mode-hint">{option.hint}</span>
+                <Icon size={13} strokeWidth={1.85} aria-hidden="true" />
+                <span className="thumbs-down-mode-label">{option.label}</span>
               </button>
             );
           })}
@@ -393,9 +386,6 @@ export function ThumbsDownPopover({ cardId, anchor, onRemove, onSendToEnd, onRem
               />
               Apply across the board
             </label>
-            <button type="button" className="thumbs-down-cancel" disabled={isSubmitting} onClick={() => onClose(true)}>
-              Cancel
-            </button>
             <button
               key={mode}
               type="submit"

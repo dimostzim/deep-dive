@@ -479,11 +479,7 @@ export function JobsDropdown({
                     {queuedError}
                   </p>
                 )}
-                {queuedSpecs.length === 0 ? (
-                  <p className="jobs-empty">Nothing queued</p>
-                ) : (
-                  <ul className="jobs-list">{queuedSpecs.map(renderSpecRow)}</ul>
-                )}
+                {queuedSpecs.length > 0 && <ul className="jobs-list">{queuedSpecs.map(renderSpecRow)}</ul>}
               </section>
 
               <section className="jobs-section" aria-label="Running">
@@ -510,9 +506,7 @@ export function JobsDropdown({
                   </p>
                 )}
 
-                {runningSpecs.length + otherProcesses.length === 0 ? (
-                  <p className="jobs-empty">Nothing running</p>
-                ) : (
+                {runningSpecs.length + otherProcesses.length > 0 && (
                   <ul className="jobs-list">
                     {runningSpecs.map(renderSpecRow)}
                     {otherProcesses.map((process, rowIndex) => {
@@ -582,11 +576,7 @@ export function JobsDropdown({
                     <span className="jobs-count">{finishedSpecs.length}</span>
                   </div>
                 </div>
-                {finishedSpecs.length === 0 ? (
-                  <p className="jobs-empty">Nothing finished</p>
-                ) : (
-                  <ul className="jobs-list">{finishedSpecs.map(renderSpecRow)}</ul>
-                )}
+                {finishedSpecs.length > 0 && <ul className="jobs-list">{finishedSpecs.map(renderSpecRow)}</ul>}
               </section>
             </div>
           </>,

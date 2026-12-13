@@ -241,7 +241,6 @@ export function AddCardModal({
                 setTitle(event.target.value);
                 if (error !== undefined) setError(undefined);
               }}
-              placeholder="Panel title"
               disabled={isSubmitting}
               required
             />

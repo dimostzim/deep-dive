@@ -2817,13 +2817,6 @@ button svg {
   overflow-wrap: anywhere;
 }
 
-.jobs-empty {
-  margin: 0;
-  padding: 4px 12px 12px;
-  color: var(--muted);
-  font-size: var(--text-small);
-}
-
 .jobs-list {
   list-style: none;
   margin: 0;
@@ -4764,15 +4757,17 @@ button svg {
 
 .thumbs-down-mode {
   display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 3px;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
   padding: 8px 9px;
   background: var(--surface-subtle);
   border: none;
   border-radius: var(--radius-md);
   color: var(--text-secondary);
-  text-align: left;
+  font-size: var(--text-ui);
+  font-weight: 600;
+  line-height: 1.25;
 }
 
 .thumbs-down-mode:hover {
@@ -4787,34 +4782,16 @@ button svg {
 
 .thumbs-down-mode--remove.active {
   background: var(--error-soft);
-}
-
-.thumbs-down-mode-top {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: var(--text-ui);
-  font-weight: 600;
-  line-height: 1.25;
-}
-
-.thumbs-down-mode--remove.active .thumbs-down-mode-top {
   color: var(--error-text);
 }
 
-.thumbs-down-mode--send-to-end.active .thumbs-down-mode-top,
-.thumbs-down-mode--remake.active .thumbs-down-mode-top {
+.thumbs-down-mode--send-to-end.active,
+.thumbs-down-mode--remake.active {
   color: var(--accent-text);
 }
 
 .thumbs-down-mode-label {
   white-space: nowrap;
-}
-
-.thumbs-down-mode-hint {
-  color: var(--muted);
-  font-size: var(--text-small);
-  line-height: 1.3;
 }
 
 .thumbs-down-form {
@@ -4884,7 +4861,6 @@ button svg {
 .thumbs-down-textarea:disabled,
 .thumbs-down-mode:disabled,
 .thumbs-down-chip:disabled,
-.thumbs-down-cancel:disabled,
 .thumbs-down-close:disabled {
   opacity: 0.55;
   cursor: default;
@@ -4930,29 +4906,6 @@ button svg {
 .thumbs-down-across-board:has(input:disabled) {
   opacity: 0.55;
   cursor: default;
-}
-
-.thumbs-down-cancel {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  height: 30px;
-  padding: 0 11px;
-  background: var(--surface-subtle);
-  border: none;
-  border-radius: var(--radius-sm);
-  color: var(--text-secondary);
-  font-size: var(--text-ui);
-  font-weight: 500;
-}
-
-.thumbs-down-cancel:hover {
-  background: var(--surface-hover);
-  color: var(--text);
-}
-
-.thumbs-down-cancel:active {
-  background: var(--surface-active);
 }
 
 .thumbs-down-submit {

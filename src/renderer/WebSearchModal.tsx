@@ -136,7 +136,6 @@ export function WebSearchModal({
                 setQuery(event.target.value);
                 if (error !== undefined) setError(undefined);
               }}
-              placeholder="Topic or query (optional)"
               maxLength={500}
               disabled={isSubmitting}
             />

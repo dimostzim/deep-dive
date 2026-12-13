@@ -24,16 +24,14 @@ interface MemoryEdit {
   draft: string;
 }
 
-const TABS: { kind: MemoryFileKind; label: string; placeholder: string }[] = [
+const TABS: { kind: MemoryFileKind; label: string }[] = [
   {
     kind: "interest-profile",
     label: "Interest profile",
-    placeholder: "Nothing yet. A run writes here where the research should go, and you can write here yourself.",
   },
   {
     kind: "findings",
     label: "Findings",
-    placeholder: "Nothing yet. A run writes here what the board has established, with the cards behind each finding.",
   },
 ];
 
@@ -332,7 +330,7 @@ export function BoardMemory({
                 if (highlightsRef.current !== null) highlightsRef.current.scrollTop = event.currentTarget.scrollTop;
               }}
               readOnly={isSaving}
-              placeholder={tab.placeholder}
+              placeholder="Nothing yet."
               aria-label={`${tab.label} text`}
               spellCheck={false}
             />
