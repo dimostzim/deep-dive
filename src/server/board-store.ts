@@ -36,6 +36,7 @@ import {
   type TargetedRunReport,
 } from "../shared/api.ts";
 import {
+  findLongQuestionProblem,
   findSourcePage,
   isCardKind,
   isPdfFileName,
@@ -349,6 +350,11 @@ export interface StartUpWait {
   preserveCardsBeforeRun: boolean;
   /** When the questions were asked, in milliseconds since 1970; missing in a record written before the app kept it. */
   askedAt?: number;
+  /**
+   * How many questions the app refused as too long and did not get again within the limits, counting those of a second
+   * try of the start-up questions run that was going; missing in a record written before the app kept it, or when none.
+   */
+  leftOutQuestionCount?: number;
 }
 
 /** What the board held when a run took it, kept for the next run once the run has finished. */
@@ -2787,7 +2793,8 @@ export class BoardStore {
       !Array.isArray(wait.errorSentences) ||
       !wait.errorSentences.every((sentence) => typeof sentence === "string") ||
       typeof wait.preserveCardsBeforeRun !== "boolean" ||
-      (wait.askedAt !== undefined && typeof wait.askedAt !== "number")
+      (wait.askedAt !== undefined && typeof wait.askedAt !== "number") ||
+      (wait.leftOutQuestionCount !== undefined && !(Number.isInteger(wait.leftOutQuestionCount) && (wait.leftOutQuestionCount as number) >= 0))
     ) {
       console.warn(`The ${START_UP_WAIT_FILE} of "${boardFolder}" is not a record of start-up questions; it counts as missing.`);
       return undefined;
@@ -4393,6 +4400,25 @@ export async function tieRunCardsToSources(
     }
     if (isChanged) await writeSourceDigests(boardFolder, digests, appDataFolder);
   });
+}
+
+/**
+ * The question cards among those that `isMadeByRun` picks that the card checker does not show because a text of them is
+ * too long to answer quickly (see `findLongQuestionProblem`).
+ */
+export async function readTooLongQuestionCardIds(boardFolder: string, appDataFolder: string | undefined, isMadeByRun: (cardId: string) => boolean): Promise<string[]> {
+  const { notShownCards } = await checkBoardCards(boardFolder, appDataFolder);
+  const cardIds: string[] = [];
+  for (const [cardId, { problem }] of notShownCards) {
+    if (!isMadeByRun(cardId)) continue;
+    const record = parseJson((await readCardRecordText(boardFolder, cardId)) ?? "");
+    if (!isJsonObject(record)) continue;
+    const { kind, question, options, why } = readCardRecordFields(record);
+    if (kind !== "question" || question === undefined || options === undefined) continue;
+    const longQuestionProblem = findLongQuestionProblem({ question, options, why });
+    if (longQuestionProblem !== undefined && problem.endsWith(longQuestionProblem)) cardIds.push(cardId);
+  }
+  return cardIds;
 }
 
 /** Returns a card that is shown; undefined for a card that is not. */

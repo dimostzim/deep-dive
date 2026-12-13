@@ -64,6 +64,7 @@ import {
   FINDINGS_REBUILD_START,
   formatSourceIngestLabel,
   INTEREST_PROFILE_UPDATE_INSTRUCTION_HEADER,
+  START_UP_QUESTIONS_AGAIN_HEADING,
   START_UP_QUESTIONS_INSTRUCTION_HEADER,
   REMADE_CARD_FOLDER,
   TARGETED_RUN_INSTRUCTION_HEADER,
@@ -147,6 +148,10 @@ export class FakeAgentProgram implements AgentProgram {
   startUpQuestions: StartUpQuestion[] = [];
   /** Waited for by the start-up questions run before it writes its questions. */
   startUpQuestionsPause: FakePause = async () => {};
+  /** The questions the second try of the start-up questions run writes again, asked to by the app. */
+  startUpQuestionsAgain: StartUpQuestion[] = [];
+  /** Waited for by the second try of the start-up questions run, in place of `startUpQuestionsPause`. */
+  startUpQuestionsAgainPause: FakePause = async () => {};
   readonly pause: FakePause;
 
   /** `name`: another name lets a test have two agent programs. */
@@ -203,10 +208,12 @@ export class FakeAgentProgram implements AgentProgram {
       if (request.instruction.startsWith(START_UP_QUESTIONS_INSTRUCTION_HEADER)) {
         // Written after its own pause, so that a test that holds the source ingests at a pause sees the questions.
         reportProgress("Reading the first page of each source");
-        await Promise.race([this.startUpQuestionsPause(), stopping]);
+        const isSecondTry = request.instruction.includes(`# ${START_UP_QUESTIONS_AGAIN_HEADING}\n`);
+        await Promise.race([isSecondTry ? this.startUpQuestionsAgainPause() : this.startUpQuestionsPause(), stopping]);
         const outputPath = new RegExp(`(\\S+/${START_UP_QUESTIONS_FILE.replaceAll(".", "\\.")}),`).exec(request.instruction)?.[1];
         if (outputPath === undefined || stopped) return;
-        await writeConfinedFile(request.boardFolder, path.dirname(outputPath).split("/"), path.basename(outputPath), JSON.stringify(this.startUpQuestions, null, 2) + "\n");
+        const questions = isSecondTry ? this.startUpQuestionsAgain : this.startUpQuestions;
+        await writeConfinedFile(request.boardFolder, path.dirname(outputPath).split("/"), path.basename(outputPath), JSON.stringify(questions, null, 2) + "\n");
         return;
       }
       if (request.instruction.startsWith(TARGETED_RUN_INSTRUCTION_HEADER)) {

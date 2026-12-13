@@ -80,6 +80,7 @@ import {
   type RemakeOriginal,
   type SourceVersionsAtRunStart,
   type TargetedCardOrderUpdate,
+  readTooLongQuestionCardIds,
   tieRunCardsToSources,
   watchRunFiles,
   WORK_FOLDER,
@@ -142,10 +143,11 @@ import {
 } from "./run-instruction.ts";
 import {
   nameStartUpQuestionCard,
-  parseStartUpQuestions,
+  readStartUpQuestionsText,
   START_UP_QUESTIONS_FILE,
   type AnsweredStartUpQuestion,
   type StartUpQuestion,
+  type TooLongStartUpQuestion,
 } from "./start-up-questions.ts";
 
 export const BOARD_CHANGED = "board-changed";
@@ -196,7 +198,14 @@ export type TargetedRunSpec =
       logLineNumber?: undefined;
     }
   | { kind: "findings-rebuild"; label: string; targetCardId?: undefined; logLineNumber?: undefined }
-  | { kind: "start-up-questions"; label: string; targetCardId?: undefined; logLineNumber?: undefined }
+  | {
+      kind: "start-up-questions";
+      label: string;
+      /** In the second try: the questions of the first try that the app refused as too long, which it writes again. */
+      tooLongQuestions?: TooLongStartUpQuestion[];
+      targetCardId?: undefined;
+      logLineNumber?: undefined;
+    }
   | {
       kind: "spec";
       specId: string;
@@ -336,7 +345,10 @@ const MAX_CONCURRENT_PROMPTS = 16;
  * The start-up questions of a new board, from the start of the start-up questions run until they are made into
  * question cards. The first analysis run starts once the source ingests and the start-up questions run have ended, at
  * once when no question is open or the wait for answers is over, else when it is over. The questions become question
- * cards once the first analysis run has ended or will not start, or once they are written, if that is later.
+ * cards once the first analysis run has ended or will not start, or once they are written, if that is later. When the app
+ * refuses questions of the start-up questions run as too long, the run starts once more, the second try, to write them
+ * again within the limits, unless the first analysis run has started; the first analysis run waits for it within the wait
+ * for answers, and does not wait for it once that is over.
  */
 interface StartUpQuestions {
   boardFolder: string;
@@ -358,6 +370,12 @@ interface StartUpQuestions {
   isStartUpOver: boolean;
   /** Set once they are being made into question cards. */
   isBeingMadeIntoCards: boolean;
+  /** While the second try of the start-up questions run is going: its run id, and the questions it writes again. */
+  secondTry: { runId: string; tooLong: TooLongStartUpQuestion[] } | undefined;
+  /** How many questions the app refused as too long and did not get again within the limits, which the window says. */
+  leftOutCount: number;
+  /** Set when the second try ended after the wait was recorded, whose record then lacks the questions it wrote. */
+  isWaitRecordOutdated: boolean;
 }
 
 interface ActiveExportJob {
@@ -857,11 +875,14 @@ export class RunController {
             await this.store.updateCardOrderForTargetedRun(boardFolder, targetedUpdate);
           }
         }
+        let tooLongQuestionCardCount = 0;
         if (isPrepared && !this.deletingBoards.has(boardId)) {
           // The run made the cards new since it was prepared, other than the cards of targeted runs.
           const atStart = boardRun.sourceVersionsAtStart!;
           const targetedOutputCardIds = new Set(replayUpdates.flatMap((update) => update.outputCardIds));
-          await tieRunCardsToSources(boardFolder, this.store.appDataFolder, atStart, (cardId) => !atStart.cardVersions.has(cardId) && !targetedOutputCardIds.has(cardId));
+          const isMadeByRun = (cardId: string) => !atStart.cardVersions.has(cardId) && !targetedOutputCardIds.has(cardId);
+          await tieRunCardsToSources(boardFolder, this.store.appDataFolder, atStart, isMadeByRun);
+          tooLongQuestionCardCount = (await readTooLongQuestionCardIds(boardFolder, this.store.appDataFolder, isMadeByRun)).length;
           // The cards made from a source added from a suggestion card are written by the board run, or before it by the source's ingest.
           await this.store.retireFulfilledSuggestionCards(boardFolder);
         }
@@ -919,6 +940,7 @@ export class RunController {
           failure,
           boardRun.environmentSentence,
           ...unreadSentences,
+          describeTooLongQuestionCards(tooLongQuestionCardCount),
         ].filter((sentence): sentence is string => sentence !== undefined);
         if (sentences.length > 0) await writeEndOfRunMessage(boardFolder, [...new Set(sentences)].join("\n"), this.store.appDataFolder);
         else await removeEndOfRunMessage(boardFolder, this.store.appDataFolder);
@@ -1114,6 +1136,9 @@ export class RunController {
       isFirstAnalysisStarted: false,
       isStartUpOver: false,
       isBeingMadeIntoCards: false,
+      secondTry: undefined,
+      leftOutCount: 0,
+      isWaitRecordOutdated: false,
     });
     const launched = this.launchTargetedRun(
       boardId,
@@ -1194,6 +1219,10 @@ export class RunController {
       isFirstAnalysisStarted: false,
       isStartUpOver: false,
       isBeingMadeIntoCards: false,
+      // A second try that was going when the earlier app closed does not start again: its questions are left out.
+      secondTry: undefined,
+      leftOutCount: wait.leftOutQuestionCount ?? 0,
+      isWaitRecordOutdated: false,
     });
     await this.startFirstAnalysisWhenDue(boardId);
   }
@@ -1201,6 +1230,11 @@ export class RunController {
   /** The start-up questions of the board while they are shown, most important first; empty when none are. */
   readStartUpQuestions(boardId: string): StartUpQuestion[] {
     return this.startUpQuestions.get(boardId)?.questions ?? [];
+  }
+
+  /** How many start-up questions the app refused as too long and left out, while the start-up questions are shown; 0 otherwise. */
+  readLeftOutStartUpQuestionCount(boardId: string): number {
+    return this.startUpQuestions.get(boardId)?.leftOutCount ?? 0;
   }
 
   /** When the start-up questions shown on the board were asked, in ms since the epoch; undefined while none are shown. */
@@ -1483,8 +1517,9 @@ export class RunController {
           if (failure !== undefined && !entry.isStopRequested && !this.isClosing && !this.deletingBoards.has(boardId)) {
             console.warn(`Start-up questions run on board "${boardId}" failed: ${failure}`);
           }
-          const questions = failure === undefined && !entry.isStopRequested ? await readStartUpQuestionsFile(boardFolder, runId, this.store.appDataFolder) : [];
-          await this.receiveStartUpQuestions(boardId, questions, choice);
+          const written = failure === undefined && !entry.isStopRequested ? await readStartUpQuestionsFile(boardFolder, runId, this.store.appDataFolder) : { questions: [], tooLong: [] };
+          if (spec.tooLongQuestions === undefined) await this.receiveStartUpQuestions(boardId, written, choice);
+          else await this.receiveStartUpQuestionsAgain(boardId, runId, written.questions, choice);
           return;
         }
         if (remakeOriginal !== undefined && (failure !== undefined || entry.isStopRequested) && !this.deletingBoards.has(boardId)) {
@@ -1880,17 +1915,63 @@ export class RunController {
 
   /**
    * Keeps the questions the start-up questions run wrote, and makes them into question cards at once when the start-up is
-   * over. With no question, the first analysis run starts at once once the source ingests have ended.
+   * over. With no question, the first analysis run starts at once once the source ingests have ended. The questions the
+   * app refused as too long are written again by a second try, while the start-up is not over, else left out.
    */
-  private async receiveStartUpQuestions(boardId: string, questions: StartUpQuestion[], choice: AgentProgramChoice | null): Promise<void> {
+  private async receiveStartUpQuestions(
+    boardId: string,
+    { questions, tooLong }: { questions: StartUpQuestion[]; tooLong: TooLongStartUpQuestion[] },
+    choice: AgentProgramChoice | null,
+  ): Promise<void> {
     const state = this.startUpQuestions.get(boardId);
     if (state === undefined) return;
     state.questions = choice === null ? [] : questions;
     state.askedAt = Date.now();
     state.choice = choice ?? undefined;
     state.answersDueAt = Date.now() + this.firstAnalysisWaitMs;
+    if (choice !== null && tooLong.length > 0) {
+      if (state.isStartUpOver || state.isFirstAnalysisStarted || this.isClosing || this.deletingBoards.has(boardId)) state.leftOutCount += tooLong.length;
+      else {
+        // Set before the first analysis run can start, which waits for it.
+        const launched = this.launchTargetedRun(
+          boardId,
+          state.boardFolder,
+          { kind: "start-up-questions", label: "Shortening questions about your sources", tooLongQuestions: tooLong },
+          { stopGeneration: this.readStopGeneration(boardId), emitOnStart: true },
+        );
+        state.secondTry = { runId: launched.report.id, tooLong };
+        void launched.prepared.catch(() => {});
+      }
+    }
     if (state.isStartUpOver) await this.makeStartUpQuestionsIntoCards(boardId, state);
     else await this.startFirstAnalysisWhenDue(boardId);
+  }
+
+  /**
+   * Adds the questions that the second try of the start-up questions run `runId` wrote again within the limits after
+   * the others, and counts the rest as left out; does nothing once the first analysis run has started, which left out
+   * all of them. The wait for answers goes on as it was.
+   */
+  private async receiveStartUpQuestionsAgain(boardId: string, runId: string, questions: StartUpQuestion[], choice: AgentProgramChoice | null): Promise<void> {
+    const state = this.startUpQuestions.get(boardId);
+    if (state?.secondTry?.runId !== runId || state.questions === undefined || this.isClosing) return;
+    const { tooLong } = state.secondTry;
+    const writtenAgain = choice === null ? [] : questions.slice(0, tooLong.length);
+    state.secondTry = undefined;
+    state.questions = [...state.questions, ...writtenAgain];
+    state.leftOutCount += tooLong.length - writtenAgain.length;
+    state.isWaitRecordOutdated = state.wait !== undefined;
+    this.events.emit(BOARD_CHANGED, boardId);
+    await this.startFirstAnalysisWhenDue(boardId);
+  }
+
+  /** Stops the second try of the start-up questions run, if one is going, and counts its questions as left out. */
+  private endSecondTry(boardId: string, state: StartUpQuestions): void {
+    if (state.secondTry === undefined) return;
+    state.leftOutCount += state.secondTry.tooLong.length;
+    const entry = this.targetedRuns.get(boardId)?.get(state.secondTry.runId);
+    state.secondTry = undefined;
+    if (entry !== undefined) void stopActiveTargetedRun(entry).catch((error: unknown) => console.error(`Stopping the second try of the start-up questions on board "${boardId}" failed:`, error));
   }
 
   /**
@@ -1901,7 +1982,7 @@ export class RunController {
     const state = this.startUpQuestions.get(boardId);
     if (state?.firstAnalysis === undefined || state.questions === undefined || state.answersDueAt === undefined) return;
     // Started before anything is awaited, so that the board never shows a moment with no run between the source ingests and it.
-    if (state.questions.length === 0) {
+    if (state.questions.length === 0 && state.secondTry === undefined) {
       this.startFirstAnalysis(boardId);
       return;
     }
@@ -1909,18 +1990,23 @@ export class RunController {
     // The wait may have ended, or Stop all been pressed, while the answers were read.
     if (state.firstAnalysis === undefined) return;
     const waitLeftMs = state.answersDueAt - Date.now();
-    if (waitLeftMs <= 0 || state.questions.every((_, index) => answers.has(nameStartUpQuestionCard(index)))) {
+    if (waitLeftMs <= 0 || (state.secondTry === undefined && state.questions.every((_, index) => answers.has(nameStartUpQuestionCard(index))))) {
       this.startFirstAnalysis(boardId);
       return;
     }
-    if (state.wait === undefined) {
+    // With no question to keep, while the second try is going, there is nothing to record.
+    if ((state.wait === undefined || state.isWaitRecordOutdated) && state.questions.length > 0) {
+      state.isWaitRecordOutdated = false;
       const { questions, choice, firstAnalysis, askedAt } = state;
+      const leftOutQuestionCount = state.leftOutCount + (state.secondTry?.tooLong.length ?? 0);
       await this.store.writeStartUpWait(state.boardFolder, {
         questions,
         choice: choice!,
         errorSentences: firstAnalysis.errorSentences,
         preserveCardsBeforeRun: firstAnalysis.preserveCardsBeforeRun,
         askedAt,
+        // After a restart, the questions of a second try that is going are left out.
+        ...(leftOutQuestionCount === 0 ? {} : { leftOutQuestionCount }),
       });
       // The questions may have been made into question cards while the record was written.
       if (this.startUpQuestions.get(boardId) !== state || state.isStartUpOver) {
@@ -1945,6 +2031,7 @@ export class RunController {
     state.wait = undefined;
     state.firstAnalysis = undefined;
     state.isFirstAnalysisStarted = true;
+    this.endSecondTry(boardId, state);
     this.requestSynthesisRun(boardId, firstAnalysis, true);
     this.events.emit(BOARD_CHANGED, boardId);
   }
@@ -1977,6 +2064,7 @@ export class RunController {
     clearTimeout(state.wait?.timer);
     state.wait = undefined;
     state.firstAnalysis = undefined;
+    this.endSecondTry(boardId, state);
     if (state.questions !== undefined) await this.makeStartUpQuestionsIntoCards(boardId, state);
   }
 
@@ -2769,7 +2857,7 @@ export class RunController {
     if (entry.isStopRequested || this.isClosing) return undefined;
     let instruction: string;
     if (entry.spec.kind === "start-up-questions") {
-      instruction = createStartUpQuestionsInstruction(`${TARGETED_RUNS_WORK_FOLDER}/${entry.report.id}/${START_UP_QUESTIONS_FILE}`);
+      instruction = createStartUpQuestionsInstruction(`${TARGETED_RUNS_WORK_FOLDER}/${entry.report.id}/${START_UP_QUESTIONS_FILE}`, entry.spec.tooLongQuestions);
     } else if (entry.spec.kind === "interest-profile") {
       instruction = createInterestProfileUpdateInstruction(
         entry.spec.learnedLines,
@@ -3207,14 +3295,18 @@ async function readTargetedOutputManifest(boardFolder: string, manifestRelativeP
   }
 }
 
-/** Reads the questions the start-up questions run `runId` wrote; none when it wrote no file. */
-async function readStartUpQuestionsFile(boardFolder: string, runId: string, appDataFolder: string | undefined): Promise<StartUpQuestion[]> {
+/** Reads the questions the start-up questions run `runId` wrote, and those the app refused as too long; none when it wrote no file. */
+async function readStartUpQuestionsFile(
+  boardFolder: string,
+  runId: string,
+  appDataFolder: string | undefined,
+): Promise<{ questions: StartUpQuestion[]; tooLong: TooLongStartUpQuestion[] }> {
   const text = await readConfinedTextFile(boardFolder, [WORK_FOLDER, "targeted-runs", runId, START_UP_QUESTIONS_FILE], MAX_TARGETED_MANIFEST_BYTES);
   if (text === undefined) {
     console.warn(`Board folder "${boardFolder}": the start-up questions run wrote no ${START_UP_QUESTIONS_FILE}.`);
-    return [];
+    return { questions: [], tooLong: [] };
   }
-  return parseStartUpQuestions(text, (await readBoardAtRunStart(boardFolder, appDataFolder)).sources);
+  return readStartUpQuestionsText(text, (await readBoardAtRunStart(boardFolder, appDataFolder)).sources);
 }
 
 async function readTargetedUnreadSource(
@@ -3296,6 +3388,14 @@ const NOTHING_NEW_QUALIFIED = "nothing new qualified";
 
 /** Why a run of a spec failed when the app did not finish checking how it ended. */
 const SPEC_RUN_END_UNCHECKED = "the app could not check how the analysis ended";
+
+/** The sentence of the end-of-run message about the question cards of a board run that were not shown as too long; undefined for none. */
+function describeTooLongQuestionCards(count: number): string | undefined {
+  if (count === 0) return undefined;
+  return count === 1
+    ? "1 question card of this run was not shown because it was too long to answer quickly; later runs use their own judgment for it."
+    : `${count} question cards of this run were not shown because they were too long to answer quickly; later runs use their own judgment for them.`;
+}
 
 function makeSentence(start: string, reason: string): string {
   const oneLineReason = reason.replace(/\s+/g, " ").trim();
