@@ -782,205 +782,25 @@ describe("start-up questions", () => {
     assert.ok(!done.cards.some((card) => card.id.startsWith("start-up-question-")));
   });
 
-  /** The growth question with a question of 13 words, one more than the limit. */
-  const TOO_LONG_SCALE_QUESTION: StartUpQuestion = { ...SCALE_QUESTION, question: "Should growth from growth.csv be drawn on a log or a linear scale?" };
-
-  /** Records the instructions of the start-up questions runs, in the order they started, into the returned list. */
-  function recordStartUpQuestionsInstructions(): string[] {
-    const instructions: string[] = [];
-    const startRun = agentProgram.startRun.bind(agentProgram);
-    agentProgram.startRun = (runRequest, reportProgress) => {
-      if (runRequest.instruction.startsWith("You are asking the user a few questions")) instructions.push(runRequest.instruction);
-      return startRun(runRequest, reportProgress);
-    };
-    return instructions;
-  }
-
-  /** Waits until the first analysis run has ended and the start-up is over, also on a board whose every question was left out. */
-  function waitForFirstAnalysisEnd(boardId: string): Promise<BoardReport> {
-    return waitForBoard(
-      boardId,
-      (board) => board.run === null && board.targetedRuns.length === 0 && board.startUpQuestions === undefined && board.leftOutStartUpQuestionCount === undefined && board.cards.some((card) => card.id === "doubling-times"),
-    );
-  }
-
-  test("a start-up question refused as too long is written again within the limits by one second try, which the first analysis run waits for; the question that passed is not asked again", async (t) => {
+  test("start-up questions that are too long are refused: the window shows the others, or none, and the first analysis run starts once the source is read", async (t) => {
     const warnings: string[] = [];
     t.mock.method(console, "warn", (message: unknown) => warnings.push(String(message)));
-    const instructions = recordStartUpQuestionsInstructions();
-    const secondTryGate = makeGate();
-    agentProgram.startUpQuestions = [TOO_LONG_SCALE_QUESTION, COMPARISON_QUESTION];
-    agentProgram.startUpQuestionsAgain = [SCALE_QUESTION];
-    agentProgram.startUpQuestionsAgainPause = () => secondTryGate.pause();
-    const created = await createBoard("One question too long", ["growth.csv"]);
-    // The question that passed is shown while the second try is going.
-    const first = await waitForBoard(created.id, (board) => board.startUpQuestions !== undefined);
-    assert.deepEqual(first.startUpQuestions, [reportQuestion(COMPARISON_QUESTION, "start-up-question-1")]);
-    assert.equal(first.leftOutStartUpQuestionCount, undefined);
-    assert.ok(warnings.includes("A start-up question was left out: it has a question of 13 words, more than 12."), warnings.join("\n"));
-    const comparisonAnswer = COMPARISON_QUESTION.options[0]!.answer;
-    await answer(created.id, "start-up-question-1", comparisonAnswer);
-
-    // Every shown question is answered, but the first analysis run waits for the second try within the wait.
-    gate.release();
-    await waitForWait(created.id);
-    await settle();
-    assert.equal(boardRunInstructions.length, 0);
-    assert.equal(instructions.length, 2);
-    assert.ok(instructions[1]!.includes("\n# Questions to write again\n"), instructions[1]);
-    assert.ok(instructions[1]!.includes(`- ${JSON.stringify(TOO_LONG_SCALE_QUESTION)}: it has a question of 13 words, more than 12.`), instructions[1]);
-    assert.ok(!instructions[1]!.includes(COMPARISON_QUESTION.question), "the question that passed is not asked again");
-    assert.ok(!instructions[0]!.includes("# Questions to write again"));
-
-    secondTryGate.release();
-    const asked = await waitForQuestions(created.id);
-    assert.deepEqual(asked.startUpQuestions, [
-      { ...reportQuestion(COMPARISON_QUESTION, "start-up-question-1"), answer: comparisonAnswer, answerUse: "saved" },
-      reportQuestion(SCALE_QUESTION, "start-up-question-2"),
-    ]);
-    assert.equal(asked.leftOutStartUpQuestionCount, undefined);
-    await answer(created.id, "start-up-question-2", "Linear scale");
-    await waitForStartUpEnd(created.id);
-    assert.equal(instructions.length, 2, "one second try only");
-    assert.equal(boardRunInstructions.length, 1);
-    assert.ok(boardRunInstructions[0]!.includes(describeQuestion(COMPARISON_QUESTION, "start-up-question-1", comparisonAnswer)));
-    assert.ok(boardRunInstructions[0]!.includes(describeQuestion(SCALE_QUESTION, "start-up-question-2", "Linear scale")));
-  });
-
-  test("a start-up question still too long after the second try is left out, and the board says how many, also when it leaves out every question; the first analysis run starts once the source is read", async () => {
-    const instructions = recordStartUpQuestionsInstructions();
-    agentProgram.startUpQuestions = [TOO_LONG_SCALE_QUESTION, COMPARISON_QUESTION];
-    agentProgram.startUpQuestionsAgain = [TOO_LONG_SCALE_QUESTION];
-    const kept = await createBoard("One question too long twice", ["growth.csv"]);
-    const keptAsked = await waitForBoard(kept.id, (board) => board.leftOutStartUpQuestionCount !== undefined);
+    const tooLong = { ...SCALE_QUESTION, question: "Should growth from growth.csv be drawn on a log or a linear scale?" };
+    agentProgram.startUpQuestions = [tooLong, COMPARISON_QUESTION];
+    const kept = await createBoard("One question too long", ["growth.csv"]);
+    const keptAsked = await waitForBoard(kept.id, (board) => board.startUpQuestions !== undefined);
     assert.deepEqual(keptAsked.startUpQuestions, [reportQuestion(COMPARISON_QUESTION, "start-up-question-1")]);
-    assert.equal(keptAsked.leftOutStartUpQuestionCount, 1);
-    assert.equal(instructions.length, 2);
+    assert.ok(warnings.includes("A start-up question was left out: it has a question of 13 words, more than 12."), warnings.join("\n"));
 
-    agentProgram.startUpQuestions = [TOO_LONG_SCALE_QUESTION];
-    agentProgram.startUpQuestionsAgain = [];
+    agentProgram.startUpQuestions = [tooLong];
     const refused = await createBoard("Every question too long", ["growth.csv"]);
-    const refusedAsked = await waitForBoard(refused.id, (board) => board.leftOutStartUpQuestionCount !== undefined);
+    const refusedAsked = await waitForBoard(refused.id, (board) => !board.targetedRuns.some((run) => run.kind === "start-up-questions"));
     assert.equal(refusedAsked.startUpQuestions, undefined);
-    assert.equal(refusedAsked.leftOutStartUpQuestionCount, 1);
-    assert.equal(instructions.length, 4);
-    // The first analysis run is held at its end, and the board says so while it goes on.
-    const firstAnalysisGate = makeGate();
-    const startRun = agentProgram.startRun.bind(agentProgram);
-    agentProgram.startRun = (runRequest, reportProgress) => {
-      const run = startRun(runRequest, reportProgress);
-      return runRequest.instruction.startsWith("You are filling a board of cards") ? { ...run, done: firstAnalysisGate.pause().then(() => run.done) } : run;
-    };
     gate.release();
-    const analysing = await waitForBoard(refused.id, (board) => board.run !== null);
-    assert.equal(analysing.leftOutStartUpQuestionCount, 1);
-    firstAnalysisGate.release();
-    const done = await waitForFirstAnalysisEnd(refused.id);
+    const done = await waitForStartUpEnd(refused.id);
     assert.ok(boardRunInstructions.some((instruction) => instruction.includes(FIRST_ANALYSIS_TASK) && !instruction.includes("start-up questions:")));
+    assert.ok(done.cards.some((card) => card.id === "doubling-times"), "the first analysis run ran");
     assert.ok(!done.cards.some((card) => card.id.startsWith("start-up-question-")));
-  });
-
-  test("once the first analysis run has started, by Start now or at the end of the wait, a second try that is going is stopped and its question left out", async () => {
-    const instructions = recordStartUpQuestionsInstructions();
-    let secondTryGate = makeGate();
-    agentProgram.startUpQuestions = [TOO_LONG_SCALE_QUESTION, COMPARISON_QUESTION];
-    agentProgram.startUpQuestionsAgain = [SCALE_QUESTION];
-    agentProgram.startUpQuestionsAgainPause = () => secondTryGate.pause();
-    gate.release();
-    const created = await createBoard("Start now during the second try", ["growth.csv"]);
-    const waiting = await waitForWait(created.id);
-    assert.deepEqual(waiting.startUpQuestions, [reportQuestion(COMPARISON_QUESTION, "start-up-question-1")]);
-    assert.ok(waiting.targetedRuns.some((run) => run.kind === "start-up-questions"), "the second try is going");
-    const started = await startFirstAnalysis(created.id);
-    assert.equal(started.leftOutStartUpQuestionCount, 1);
-    secondTryGate.release();
-    const done = await waitForStartUpEnd(created.id);
-    assert.equal(instructions.length, 2);
-    assert.equal(boardRunInstructions.length, 1);
-    assert.ok(boardRunInstructions[0]!.includes(describeQuestion(COMPARISON_QUESTION, "start-up-question-1", undefined)));
-    assert.ok(!boardRunInstructions[0]!.includes(SCALE_QUESTION.question));
-    assert.deepEqual(openQuestionCardIds(done), ["start-up-question-1"]);
-
-    await restartServer(SHORT_WAIT_MS);
-    secondTryGate = makeGate();
-    const timedOut = await createBoard("Wait over during the second try", ["growth.csv"]);
-    await waitForBoard(timedOut.id, () => boardRunInstructions.length === 2);
-    const timedOutDone = await waitForStartUpEnd(timedOut.id);
-    assert.equal(instructions.length, 4);
-    assert.ok(boardRunInstructions[1]!.includes(describeQuestion(COMPARISON_QUESTION, "start-up-question-1", undefined)));
-    assert.ok(!boardRunInstructions[1]!.includes(SCALE_QUESTION.question));
-    assert.deepEqual(openQuestionCardIds(timedOutDone), ["start-up-question-1"]);
-  });
-
-  test("an app restarted between the two tries shows the question that passed and says the other was left out, and starts no second try again; one restarted after the second try shows the question it wrote", async () => {
-    const secondTryGates = [makeGate(), makeGate()];
-    let secondTries = 0;
-    agentProgram.startUpQuestions = [TOO_LONG_SCALE_QUESTION, COMPARISON_QUESTION];
-    agentProgram.startUpQuestionsAgain = [SCALE_QUESTION];
-    agentProgram.startUpQuestionsAgainPause = () => secondTryGates[secondTries++]!.pause();
-    gate.release();
-    // The second try ends after the wait was recorded.
-    const after = await createBoard("Restart after the second try", ["growth.csv"]);
-    await waitForWait(after.id);
-    secondTryGates[0]!.release();
-    await waitForBoard(after.id, (board) => board.startUpQuestions?.length === 2);
-    // The second try is going when the app closes.
-    const between = await createBoard("Restart between the tries", ["growth.csv"]);
-    await waitForWait(between.id);
-    assert.ok((await request<BoardReport>(`api/boards/${encodeURIComponent(between.id)}`)).targetedRuns.some((run) => run.kind === "start-up-questions"));
-
-    const instructions = recordStartUpQuestionsInstructions();
-    await restartServer(LONG_WAIT_MS);
-    const restartedBetween = await request<BoardReport>(`api/boards/${encodeURIComponent(between.id)}`);
-    assert.deepEqual(restartedBetween.startUpQuestions, [reportQuestion(COMPARISON_QUESTION, "start-up-question-1")]);
-    assert.equal(restartedBetween.leftOutStartUpQuestionCount, 1);
-    assert.notEqual(restartedBetween.firstAnalysisStartsAt, undefined);
-    const restartedAfter = await request<BoardReport>(`api/boards/${encodeURIComponent(after.id)}`);
-    assert.deepEqual(restartedAfter.startUpQuestions, [reportQuestion(COMPARISON_QUESTION, "start-up-question-1"), reportQuestion(SCALE_QUESTION, "start-up-question-2")]);
-    assert.equal(restartedAfter.leftOutStartUpQuestionCount, undefined);
-    secondTryGates[1]!.release();
-    await settle();
-    assert.deepEqual([instructions.length, boardRunInstructions.length], [0, 0]);
-
-    await answer(between.id, "start-up-question-1", COMPARISON_QUESTION.options[0]!.answer);
-    await waitForStartUpEnd(between.id);
-    assert.equal(boardRunInstructions.length, 1);
-    assert.ok(!boardRunInstructions[0]!.includes(SCALE_QUESTION.question));
-    assert.equal(instructions.length, 0);
-  });
-
-  test("an app closed while the source is read keeps the start-up questions saved when they appeared, with the questions of a second try that ended and the count of those of one that was going: after the restart they are question cards, and no second try starts again", async () => {
-    const secondTryGates = [makeGate(), makeGate()];
-    let secondTries = 0;
-    agentProgram.startUpQuestions = [TOO_LONG_SCALE_QUESTION, COMPARISON_QUESTION];
-    agentProgram.startUpQuestionsAgain = [SCALE_QUESTION];
-    agentProgram.startUpQuestionsAgainPause = () => secondTryGates[secondTries++]!.pause();
-    const readSavedQuestions = async (boardId: string) => {
-      const { stateId } = JSON.parse(await readFile(path.join(root, "boards", boardId, "board.json"), "utf8")) as { stateId: string };
-      return JSON.parse(await readFile(path.join(root, "data", "board-state", stateId, "start-up-wait.json"), "utf8")) as { questions: StartUpQuestion[]; leftOutQuestionCount?: number };
-    };
-    // The second try ends while the source is read.
-    const after = await createBoard("Close after the second try, while the source is read", ["growth.csv"]);
-    await waitForBoard(after.id, (board) => board.startUpQuestions !== undefined);
-    secondTryGates[0]!.release();
-    await waitForBoard(after.id, (board) => board.startUpQuestions?.length === 2);
-    // The second try is going when the app closes.
-    const between = await createBoard("Close during the second try, while the source is read", ["growth.csv"]);
-    await waitForBoard(between.id, (board) => board.startUpQuestions !== undefined && board.targetedRuns.some((run) => run.kind === "start-up-questions"));
-    assert.deepEqual((await readSavedQuestions(after.id)).questions.map((question) => question.question), [COMPARISON_QUESTION.question, SCALE_QUESTION.question]);
-    assert.equal((await readSavedQuestions(after.id)).leftOutQuestionCount, undefined);
-    assert.deepEqual((await readSavedQuestions(between.id)).questions.map((question) => question.question), [COMPARISON_QUESTION.question]);
-    assert.equal((await readSavedQuestions(between.id)).leftOutQuestionCount, 1);
-
-    const instructions = recordStartUpQuestionsInstructions();
-    await restartServer(LONG_WAIT_MS);
-    const restartedAfter = await waitForBoard(after.id, (board) => openQuestionCardIds(board).length > 0);
-    assert.deepEqual(openQuestionCardIds(restartedAfter), ["start-up-question-1", "start-up-question-2"]);
-    const restartedBetween = await waitForBoard(between.id, (board) => openQuestionCardIds(board).length > 0);
-    assert.deepEqual(openQuestionCardIds(restartedBetween), ["start-up-question-1"]);
-    secondTryGates[1]!.release();
-    await settle();
-    assert.deepEqual([instructions.length, boardRunInstructions.length], [0, 0]);
   });
 
   test("answering a waiting start-up question after initialization keeps it off the board, and a start-up questions run cannot rewrite the interest profile", async () => {
@@ -1174,88 +994,6 @@ with sync_playwright() as p:
       ["start-up-question-1", "Exponential phase"],
       ["start-up-question-3", "Recreate the figures"],
     ]);
-  });
-
-  test("in the window, the start-up screen says in one muted line how many questions were left out as too long, under the questions, or alone when every question was left out", async (t) => {
-    const hasDistRenderer = await stat(path.join(DIST_RENDERER_FOLDER, "index.html"))
-      .then((info) => info.isFile())
-      .catch(() => false);
-    if (!hasDistRenderer) {
-      t.skip("dist/renderer is not built yet; run npm run build first");
-      return;
-    }
-    const hasPlaywright = await execFileAsync("python3", ["-c", "import playwright.sync_api"], { timeout: 10_000 })
-      .then(() => true)
-      .catch(() => false);
-    if (!hasPlaywright) {
-      t.skip("Python Playwright is not installed on this host");
-      return;
-    }
-    const twice = { ...TOO_LONG_SCALE_QUESTION, question: "Should the growth in growth.csv be drawn on a log or a linear scale?" };
-    agentProgram.startUpQuestions = [TOO_LONG_SCALE_QUESTION, twice, COMPARISON_QUESTION];
-    agentProgram.startUpQuestionsAgain = [TOO_LONG_SCALE_QUESTION];
-    const some = await createBoard("Some left out", ["growth.csv"]);
-    await waitForBoard(some.id, (board) => board.leftOutStartUpQuestionCount === 2);
-    agentProgram.startUpQuestions = [TOO_LONG_SCALE_QUESTION];
-    agentProgram.startUpQuestionsAgain = [];
-    const every = await createBoard("Every one left out", ["growth.csv"]);
-    await waitForBoard(every.id, (board) => board.leftOutStartUpQuestionCount === 1);
-
-    const pythonUiCheck = `
-import sys
-from playwright.sync_api import sync_playwright
-
-errors = []
-with sync_playwright() as p:
-    browser = p.chromium.launch(headless=True)
-    page = browser.new_page(viewport={"width": 1280, "height": 900})
-    page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
-    page.on("pageerror", lambda err: errors.append(str(err)))
-    page.goto(sys.argv[1], wait_until="networkidle")
-
-    def open_board(name):
-        page.goto(sys.argv[1], wait_until="networkidle")
-        page.get_by_role("button", name=name, exact=True).click()
-        panel = page.locator(".start-up-questions")
-        panel.wait_for()
-        return panel
-
-    for theme in ["dark", "light"]:
-        panel = open_board("Some left out")
-        if page.evaluate("() => document.documentElement.dataset.theme") != theme:
-            page.locator(".theme-toggle").click()
-            page.wait_for_function(f"() => document.documentElement.dataset.theme === '{theme}'")
-        line = panel.locator(".start-up-questions-left-out")
-        assert line.inner_text().strip() == "2 questions were left out because they were too long to answer quickly; the first analysis uses its own judgment for them.", line.inner_text()
-        assert panel.locator(".start-up-question").count() == 1
-        # The line comes under the questions, in the muted colour of the note, with no button.
-        assert page.evaluate("""() => {
-            const list = document.querySelector('.start-up-question-list');
-            const line = document.querySelector('.start-up-questions-left-out');
-            return list.compareDocumentPosition(line) === Node.DOCUMENT_POSITION_FOLLOWING;
-        }""")
-        colors = page.evaluate("""() => [document.querySelector('.start-up-questions-left-out'), document.querySelector('.start-up-questions-note')].map((element) => getComputedStyle(element).color)""")
-        assert colors[0] == colors[1], colors
-        assert line.locator("button").count() == 0
-
-        panel = open_board("Every one left out")
-        assert panel.locator("h2").inner_text().strip() == "Initializing board…"
-        assert panel.locator(".board-initializing-subtitle").inner_text().strip() == "Reading your sources and building the first cards."
-        assert panel.locator(".start-up-questions-left-out").inner_text().strip() == "1 question was left out because it was too long to answer quickly; the first analysis uses its own judgment for it."
-        assert panel.locator(".start-up-question").count() == 0
-        assert panel.locator(".start-up-questions-accept, .start-up-questions-note").count() == 0
-        # The start-up screen stands in place of the plain initializing screen, not beside it.
-        assert page.locator(".board-initializing").count() == 0
-        assert page.get_by_text("Initializing board…").count() == 1
-        if sys.argv[2] != "":
-            page.screenshot(path=sys.argv[2] + f"/left-out-every-{theme}.png")
-            open_board("Some left out")
-            page.screenshot(path=sys.argv[2] + f"/left-out-some-{theme}.png")
-    assert errors == [], errors
-    browser.close()
-`;
-    // Screenshots only when asked for, into the folder that DEEP_DIVE_SCREENSHOTS names.
-    await execFileAsync("python3", ["-c", pythonUiCheck, server!.launchUrl, process.env.DEEP_DIVE_SCREENSHOTS ?? ""], { timeout: 60_000 });
   });
 
   test("in the window, an answer or a decline is saved for the first analysis, the waiting first analysis run has a Stop control in Jobs, which cancels it, and Update board during the wait starts it once", async (t) => {

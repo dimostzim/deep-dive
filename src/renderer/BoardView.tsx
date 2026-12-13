@@ -723,17 +723,15 @@ export function BoardView({
   const activeStartedAt =
     board?.run?.startedAt ?? board?.activeProcesses.find((process) => process.startedAt !== undefined)?.startedAt;
   const startUpQuestions = board?.startUpQuestions ?? [];
-  const leftOutStartUpQuestionCount = board?.leftOutStartUpQuestionCount ?? 0;
 
   return (
     <>
-    {(startUpQuestions.length > 0 || leftOutStartUpQuestionCount > 0) && (
+    {startUpQuestions.length > 0 && (
       <StartUpQuestions
         boardId={boardId}
         questions={startUpQuestions}
         firstAnalysisStartsAt={board?.firstAnalysisStartsAt}
         startedAt={activeStartedAt}
-        leftOutCount={leftOutStartUpQuestionCount}
         onBoardUpdated={adoptBoard}
       />
     )}
@@ -781,7 +779,7 @@ export function BoardView({
       className={areFramesLettingDragsThrough ? "board frames-let-drags-through" : "board"}
       style={orderedCards.length > 0 ? { gridAutoRows: GRID_ROW_HEIGHT, columnGap: GRID_GAP } : { columnGap: GRID_GAP }}
     >
-      {board !== undefined && orderedCards.length === 0 && startUpQuestions.length === 0 && leftOutStartUpQuestionCount === 0 && (
+      {board !== undefined && orderedCards.length === 0 && startUpQuestions.length === 0 && (
         hasActiveProcesses ? (
           <div className="board-initializing" role="status" aria-live="polite">
             <div className="board-initializing-header">

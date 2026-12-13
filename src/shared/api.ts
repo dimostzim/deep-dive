@@ -650,11 +650,6 @@ export interface BoardReport {
   startUpQuestions?: StartUpQuestionReport[];
   /** When the first analysis run starts by itself, while the start-up window waits for answers; omitted otherwise. */
   firstAnalysisStartsAt?: string;
-  /**
-   * Until the start-up questions become question cards: how many questions the app refused as too long to answer
-   * quickly and left out, after the second try of the start-up questions run or without one; omitted when none.
-   */
-  leftOutStartUpQuestionCount?: number;
 }
 
 /**

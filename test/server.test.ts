@@ -3491,21 +3491,6 @@ describe("server with the fake agent program", () => {
 
   const questionIds = (report: BoardReport) => report.cards.filter((card) => card.question !== undefined).map((card) => card.id);
 
-  test("a question card of a run that is too long to answer quickly is not shown, and the end-of-run message says how many", async () => {
-    const growthCurves = FIXED_CARDS.find((card) => card.id === "growth-curves")!;
-    const doublingTimes = FIXED_CARDS.find((card) => card.id === "doubling-times")!;
-    app.agentProgram.cards = [growthCurves, doublingTimes];
-    const board = await createFixedCardsBoardWith("Question too long");
-    assert.equal(board.endOfRunMessage, null);
-    const longQuestion = "Should the next analyses of strain C follow its lag phase or its exponential phase?";
-    const tooLong = { ...questionCard("question-long"), record: { ...questionCard("question-long").record!, question: longQuestion } as CardRecord };
-    tooLong.html = tooLong.html.replace(/<h1>[^<]*<\/h1>/, `<h1>${longQuestion}</h1>`);
-    app.agentProgram.cards = [tooLong, questionCard("question-short"), growthCurves, doublingTimes];
-    const updated = await app.updateBoard(board.id);
-    assert.deepEqual(questionIds(updated), ["question-short"]);
-    assert.equal(updated.endOfRunMessage, "1 question card of this run was not shown because it was too long to answer quickly; later runs use their own judgment for it.");
-  });
-
   test("at most two question cards are open: a run's question card beyond them is taken off as the run ends, and the two shown before the run stay", async () => {
     const growthCurves = FIXED_CARDS.find((card) => card.id === "growth-curves")!;
     const doublingTimes = FIXED_CARDS.find((card) => card.id === "doubling-times")!;

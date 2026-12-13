@@ -75,14 +75,6 @@ export function reportStartUpQuestions(
   });
 }
 
-/** A question of the start-up questions run that the app refused because a text of it is too long to answer quickly. */
-export interface TooLongStartUpQuestion {
-  /** The question as the run wrote it. */
-  written: unknown;
-  /** Why the app refused it, as `findLongQuestionProblem` says. */
-  problem: string;
-}
-
 /**
  * Reads the questions from the text of the start-up questions file: a JSON array of questions. A question that is not
  * in the form the run instruction asks for, is too long, or names no source of the board, is left out, with a warning,
@@ -91,57 +83,46 @@ export interface TooLongStartUpQuestion {
  * once its sources are read.
  */
 export function parseStartUpQuestions(text: string, sourceNames: readonly string[]): StartUpQuestion[] {
-  return readStartUpQuestionsText(text, sourceNames).questions;
-}
-
-/**
- * As `parseStartUpQuestions`, and also returns the questions left out because a text of them is too long to answer
- * quickly, with why, which the start-up questions run is asked to write again within the limits.
- */
-export function readStartUpQuestionsText(text: string, sourceNames: readonly string[]): { questions: StartUpQuestion[]; tooLong: TooLongStartUpQuestion[] } {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch (error) {
     console.warn(`The start-up questions are not JSON: ${(error as Error).message}`);
-    return { questions: [], tooLong: [] };
+    return [];
   }
   if (!Array.isArray(parsed)) {
     console.warn("The start-up questions are not a JSON array.");
-    return { questions: [], tooLong: [] };
+    return [];
   }
   if (parsed.length > MAX_START_UP_QUESTIONS) console.warn(`The start-up questions after the first ${MAX_START_UP_QUESTIONS} were left out.`);
   const questions: StartUpQuestion[] = [];
-  const tooLong: TooLongStartUpQuestion[] = [];
   for (const item of parsed.slice(0, MAX_START_UP_QUESTIONS)) {
     const problem = findStartUpQuestionProblem(item, sourceNames);
     if (problem !== undefined) {
-      console.warn(`A start-up question was left out: it ${problem.text}.`);
-      if (problem.isTooLong) tooLong.push({ written: item, problem: problem.text });
+      console.warn(`A start-up question was left out: it ${problem}.`);
       continue;
     }
     const { question, why, sources, options, recommendedAnswer } = item as StartUpQuestion;
     questions.push({ question, why, sources, options, recommendedAnswer });
   }
-  return { questions, tooLong };
+  return questions;
 }
 
-function findStartUpQuestionProblem(item: unknown, sourceNames: readonly string[]): { text: string; isTooLong: boolean } | undefined {
-  const problem = (text: string) => ({ text, isTooLong: false });
-  if (typeof item !== "object" || item === null || Array.isArray(item)) return problem("is not a JSON object");
+function findStartUpQuestionProblem(item: unknown, sourceNames: readonly string[]): string | undefined {
+  if (typeof item !== "object" || item === null || Array.isArray(item)) return "is not a JSON object";
   const fields = item as Record<string, unknown>;
   // The fields a question card's record shares with a start-up question are checked as the card checker checks them.
   const { question: text, options, recommendedAnswer } = KIND_FIELD_CHECKS.question;
   for (const [field, check] of Object.entries({ question: text, why: text, options, recommendedAnswer })) {
-    if (!check.hasType(fields[field])) return problem(`needs ${field} as a ${check.type}`);
+    if (!check.hasType(fields[field])) return `needs ${field} as a ${check.type}`;
   }
   const longQuestionProblem = findLongQuestionProblem({ question: fields.question as string, options: fields.options as QuestionOption[], why: fields.why });
-  if (longQuestionProblem !== undefined) return { text: longQuestionProblem, isTooLong: true };
+  if (longQuestionProblem !== undefined) return longQuestionProblem;
   const answers = (fields.options as QuestionOption[]).map((option) => option.answer);
-  if (!answers.includes(fields.recommendedAnswer as string)) return problem(`recommends ${JSON.stringify(fields.recommendedAnswer)}, which is not the answer of one of its options`);
+  if (!answers.includes(fields.recommendedAnswer as string)) return `recommends ${JSON.stringify(fields.recommendedAnswer)}, which is not the answer of one of its options`;
   const sources = fields.sources;
   if (!Array.isArray(sources) || sources.length === 0 || !sources.every((source) => sourceNames.includes(source))) {
-    return problem(`needs sources as a non-empty list of the board's sources, one of: ${sourceNames.join(", ")}`);
+    return `needs sources as a non-empty list of the board's sources, one of: ${sourceNames.join(", ")}`;
   }
   return undefined;
 }

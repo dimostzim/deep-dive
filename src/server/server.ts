@@ -339,9 +339,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         await jobs.readJobs(boardId, readSpecRuns(boardId)),
       )),
     };
-    const leftOutStartUpQuestionCount = runs.readLeftOutStartUpQuestionCount(boardId);
-    const leftOut = leftOutStartUpQuestionCount === 0 ? {} : { leftOutStartUpQuestionCount };
-    if (startUpQuestions.length === 0) return { ...board, ...leftOut };
+    if (startUpQuestions.length === 0) return board;
     const boardFolder = await store.boardFolder(boardId);
     const [answers, firstAnalysisRun] = await Promise.all([store.readStartUpAnswers(boardFolder), store.readFirstAnalysisRun(boardFolder)]);
     return {
@@ -349,7 +347,6 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       activeProcesses: [...runs.readFirstAnalysisWaitProcesses(boardId), ...board.activeProcesses],
       startUpQuestions: reportStartUpQuestions(startUpQuestions, answers, firstAnalysisRun?.startUpAnswersLines),
       ...(firstAnalysisStartsAt === undefined ? {} : { firstAnalysisStartsAt }),
-      ...leftOut,
     };
   };
 
