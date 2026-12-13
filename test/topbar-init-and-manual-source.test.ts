@@ -450,7 +450,7 @@ describe("Ticket 32 headless Chromium UI: clean top bar, initial board state, ma
     await rm(root, { recursive: true, force: true });
   });
 
-  test("top bar hides raw commands while dropdown keeps them, 0-card init state renders cleanly, and paper suggestion manual-add + Remove source persist across board reopen", async (t) => {
+  test("top bar hides raw commands while dropdown keeps them, 0-card init state renders cleanly, and paper suggestion manual-add + Remove source persist across board reopen", { timeout: 120_000 }, async (t) => {
     const hasDistRenderer = await stat(path.join(DIST_RENDERER_FOLDER, "index.html"))
       .then((info) => info.isFile())
       .catch(() => false);
@@ -752,7 +752,8 @@ with sync_playwright() as p:
     await execFileAsync(
       "python3",
       ["-c", pythonUiCheck, server.launchUrl, controlOrigin, manualPdfPath, rawShellCommand, path.join(boardsFolder, created.id, "sources")],
-      { timeout: 30_000 },
+      // On a slow Linux machine the script takes more than 30 s since the app makes the board's Python environment before the first run.
+      { timeout: 90_000 },
     );
 
     const remainingSources = (await readdir(path.join(boardsFolder, created.id, "sources"))).sort();
