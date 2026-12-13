@@ -319,12 +319,21 @@ test("a step that Antigravity refuses ends only that turn: the run is told to wr
   assert.ok(progress.includes("Refused: writing /etc/deep-dive-outside.txt; the run goes on"), progress.join("\n"));
 });
 
-test("a run whose steps Antigravity keeps refusing is cut short after the replies, with the reason, and what it wrote is kept", async () => {
+test("the reply to a refused step names every folder the run may write: the board folder and the folders its instruction names", async () => {
+  const candidateFolder = path.join(dataFolder, "memory-staging", "run-a");
+  await mkdir(candidateFolder, { recursive: true });
+  await startRun("denied-then-finish", { extraWritableFolders: [candidateFolder] }).done;
+  const reply = (await readTurns())[1]!.instruction;
+  assert.equal(reply, refusedStepReply(boardFolder, [candidateFolder]));
+  assert.ok(reply.includes(boardFolder) && reply.includes(candidateFolder), reply);
+});
+
+test("a run whose steps Antigravity keeps refusing is cut short at the refused step after the replies, with the reason alone, and what it wrote stays", async () => {
   await assert.rejects(startRun("cut-short").done, (error: unknown) => {
     assert.ok(error instanceof RunCutShort);
     assert.equal(
       error.message,
-      `Antigravity ended the run at a step that needed your approval, which a run cannot give (writing /etc/deep-dive-outside.txt), after it was told ${MAX_REFUSED_STEP_REPLIES} times that a run writes only inside the board folder. What the run wrote before is kept, and "Update board" starts the run again.`,
+      `Antigravity ended the run at a step that needed your approval, which a run cannot give (writing /etc/deep-dive-outside.txt), after it was told ${MAX_REFUSED_STEP_REPLIES} times where a run may write.`,
     );
     return true;
   });
@@ -337,7 +346,7 @@ test("a run cut short after an unrelated tool error names the denied action rath
     assert.ok(error instanceof RunCutShort);
     assert.equal(
       error.message,
-      `Antigravity ended the run at a step that needed your approval, which a run cannot give (Edit), after it was told ${MAX_REFUSED_STEP_REPLIES} times that a run writes only inside the board folder. What the run wrote before is kept, and "Update board" starts the run again.`,
+      `Antigravity ended the run at a step that needed your approval, which a run cannot give (Edit), after it was told ${MAX_REFUSED_STEP_REPLIES} times where a run may write.`,
     );
     return true;
   });

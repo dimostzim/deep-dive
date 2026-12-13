@@ -226,6 +226,9 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         return undefined;
       });
       if (boardFolder === undefined) continue;
+      await store.putBackUnfinishedCardReplacement(boardFolder).catch((error: unknown) =>
+        console.error(`Putting back the card whose replacement the app left unfinished on board "${boardId}" failed:`, error),
+      );
       await runs.endRemakesLeftUnhandled(boardId, boardFolder).catch((error: unknown) =>
         console.error(`Ending the Remake requests that the app left unhandled on board "${boardId}" failed:`, error),
       );

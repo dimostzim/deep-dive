@@ -69,6 +69,7 @@ import {
   REMADE_CARD_FOLDER,
   TARGETED_RUN_INSTRUCTION_HEADER,
   TARGETED_RUN_OUTPUT_FILE,
+  TARGETED_RUN_NO_REMAKE_REASON_FILE,
   TARGETED_RUN_REDO_SENTENCE_FILE,
   TARGETED_RUN_UNREAD_SOURCE_FILE,
   type ExportReportInstructionOptions,
@@ -138,6 +139,8 @@ export class FakeAgentProgram implements AgentProgram {
   remakeCards: Record<string, FakeCard[]> = {};
   /** The sentence a `redo-cards` run writes on why it left cards as they were, when it left some; undefined writes none. */
   redoSentence: string | undefined;
+  /** The sentence a `remake-card` run writes on why it remade no card; undefined writes none. */
+  remakeReason: string | undefined;
   /** Optional cards written when a targeted `web-search` run executes; when undefined, synthesizes a paper PDF + online web resource pair. */
   webSearchCards: FakeCard[] | undefined;
   /** Optional cards written when a targeted `prompt` run executes; when undefined, synthesizes a focused response card. */
@@ -186,7 +189,7 @@ export class FakeAgentProgram implements AgentProgram {
    * card id. A stop ends the run at once, also during a pause.
    */
   startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
-    const { cards, unreadSources, cardsBroughtBack, failedAnalyses, remakeCards, redoSentence, webSearchCards, promptCards, sourceIngestCards, specs, specRunWork, prominentCards } = this;
+    const { cards, unreadSources, cardsBroughtBack, failedAnalyses, remakeCards, redoSentence, remakeReason, webSearchCards, promptCards, sourceIngestCards, specs, specRunWork, prominentCards } = this;
     const explicitOrder = this.cardOrder;
     let stopped = false;
     let endPause = () => {};
@@ -224,6 +227,7 @@ export class FakeAgentProgram implements AgentProgram {
           agentProgram: this.name,
           remakeCards,
           redoSentence,
+          remakeReason,
           webSearchCards,
           promptCards,
           sourceIngestCards,
@@ -406,6 +410,7 @@ async function runFakeTargetedTask(options: {
   agentProgram: string;
   remakeCards: Record<string, FakeCard[]>;
   redoSentence: string | undefined;
+  remakeReason: string | undefined;
   webSearchCards: FakeCard[] | undefined;
   promptCards: FakeCard[] | undefined;
   sourceIngestCards: Record<string, FakeCard[] | null>;
@@ -421,6 +426,7 @@ async function runFakeTargetedTask(options: {
     agentProgram,
     remakeCards,
     redoSentence,
+    remakeReason,
     webSearchCards,
     promptCards,
     sourceIngestCards,
@@ -475,6 +481,9 @@ async function runFakeTargetedTask(options: {
           request.model,
         );
     if (replacementList.length === 0) {
+      if (remakeReason !== undefined) {
+        await writeConfinedFile(request.boardFolder, [WORK_FOLDER, "targeted-runs", task.runId], TARGETED_RUN_NO_REMAKE_REASON_FILE, remakeReason + "\n");
+      }
       await writeManifest([]);
       return;
     }

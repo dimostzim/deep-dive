@@ -48,6 +48,8 @@ import {
   recordStatedLineProposals,
   readLastFinishedRun,
   readRemakeRequests,
+  readRemovedCardIds,
+  MAX_RUN_SENTENCE_WORDS,
   readMemoryFile,
   readAgentProgramChoice,
   readConfinedFileResult,
@@ -138,6 +140,7 @@ import {
   sourceIngestCardIdPrefix,
   specRunCardIdPrefix,
   TARGETED_RUN_OUTPUT_FILE,
+  TARGETED_RUN_NO_REMAKE_REASON_FILE,
   TARGETED_RUN_REDO_SENTENCE_FILE,
   TARGETED_RUN_UNREAD_SOURCE_FILE,
   TARGETED_RUNS_WORK_FOLDER,
@@ -870,7 +873,7 @@ export class RunController {
       .then(
         () => undefined,
         (error: unknown) => {
-          if (error instanceof RunCutShort) return makeSentence("The run was cut short", error.message);
+          if (error instanceof RunCutShort) return makeSentence("The run was cut short", error.message) + startAgainAfterCutShort("board");
           console.error(`The run on board "${boardId}" failed:`, error);
           return makeSentence("The run failed", error instanceof Error ? error.message : String(error));
         },
@@ -1233,20 +1236,43 @@ export class RunController {
   }
 
   /**
-   * After the app started, before any run on the board: shows again the start-up questions that the window of a new
-   * board waited on when an earlier app closed or ended, with the answers and declines in the log of interactions, and
-   * waits for answers again from now, unless the first analysis run took the board. No start-up questions run starts.
+   * After the app started, before any run on the board: keeps the start-up questions of a new board that an earlier app
+   * showed when it closed or ended. When its window waited for answers and no first analysis run took the board, they
+   * are shown again, with the answers and declines in the log of interactions, and the wait for answers starts again
+   * from now. Otherwise, when the source ingests had not ended or the first analysis run had started, they become
+   * question cards, and no first analysis run starts. No start-up questions run starts.
    */
   async resumeStartUpWait(boardId: string, boardFolder: string): Promise<void> {
     const wait = await this.store.readStartUpWait(boardFolder);
     if (wait === undefined) return;
-    if ((await readLastFinishedRun(boardFolder, this.store.appDataFolder)) !== undefined || (await this.store.readFirstAnalysisRun(boardFolder)) !== undefined) return;
+    const { errorSentences, preserveCardsBeforeRun } = wait;
+    const isFirstAnalysisTaken =
+      (await readLastFinishedRun(boardFolder, this.store.appDataFolder)) !== undefined || (await this.store.readFirstAnalysisRun(boardFolder)) !== undefined;
+    if (isFirstAnalysisTaken || errorSentences === undefined || preserveCardsBeforeRun === undefined) {
+      await this.makeStartUpQuestionsIntoCards(boardId, {
+        boardFolder,
+        questions: wait.questions,
+        askedAt: wait.askedAt,
+        choice: wait.choice,
+        firstAnalysis: undefined,
+        answersDueAt: undefined,
+        wait: undefined,
+        isFirstAnalysisStarted: isFirstAnalysisTaken,
+        isStartUpOver: true,
+        isBeingMadeIntoCards: false,
+        // A second try that was going when the earlier app closed does not start again.
+        secondTry: undefined,
+        leftOutCount: wait.leftOutQuestionCount ?? 0,
+        isWaitRecordOutdated: false,
+      });
+      return;
+    }
     this.startUpQuestions.set(boardId, {
       boardFolder,
       questions: wait.questions,
       askedAt: wait.askedAt,
       choice: wait.choice,
-      firstAnalysis: { boardFolder, succeededCount: 0, readCount: 0, errorSentences: wait.errorSentences, preserveCardsBeforeRun: wait.preserveCardsBeforeRun },
+      firstAnalysis: { boardFolder, succeededCount: 0, readCount: 0, errorSentences, preserveCardsBeforeRun },
       answersDueAt: Date.now() + this.firstAnalysisWaitMs,
       wait: undefined,
       isFirstAnalysisStarted: false,
@@ -1512,7 +1538,7 @@ export class RunController {
         () => undefined,
         (error: unknown) => {
           if (entry.isStopRequested || this.isClosing) return undefined;
-          if (error instanceof RunCutShort) return makeSentence("The run was cut short", error.message);
+          if (error instanceof RunCutShort) return makeSentence("The run was cut short", error.message) + startAgainAfterCutShort(spec.kind);
           console.error(`Targeted run "${runId}" (${spec.kind}) on board "${boardId}" failed:`, error);
           return makeSentence("The run failed", error instanceof Error ? error.message : String(error));
         },
@@ -1686,12 +1712,27 @@ export class RunController {
             namedCards = await this.store.applyNamedCards(boardFolder, choiceSegments, cardIdsBefore, repeatedCardIds, entry.runLogFile, spec.label);
           }
           if (spec.kind === "remake-card") {
+            // A remake that named no card while the card is still on the board did not do what was asked, unless it said why.
+            const isLeftWithoutCard =
+              remakeSettlement !== undefined &&
+              reportedOutputIds.length === 0 &&
+              mergedOutputIds.length === 0 &&
+              !(await readRemovedCardIds(boardFolder, this.store.appDataFolder)).includes(spec.targetCardId);
             await this.store.recordTargetedRemakeOutcome(boardFolder, spec.targetCardId, {
               lineNumber: spec.logLineNumber,
-              outputCardIds: mergedOutputIds.length > 0 ? mergedOutputIds : [spec.targetCardId],
+              outputCardIds: mergedOutputIds.length > 0 ? mergedOutputIds : isLeftWithoutCard ? [] : [spec.targetCardId],
             });
             if (mergedOutputIds.length === 0 && reportedOutputIds.length > 0) {
               await recordTargetedFailure("No remade card passed the check, so the card stays as it was");
+            }
+            if (isLeftWithoutCard) {
+              const reason = await readNoRemakeReason(boardFolder, runId);
+              const sentence =
+                reason === undefined
+                  ? makeSentence(`Remaking "${spec.label}" did not finish`, "Remake on the card starts it again")
+                  : makeSentence(`Remaking "${spec.label}" left the card as it was`, reason);
+              this.runs.get(boardId)?.concurrentTargetedFailures.push(sentence);
+              await this.store.appendEndOfRunMessage(boardFolder, sentence);
             }
             if (remakeSettlement?.isOriginalRestedOn === true) {
               const sentence = makeSentence(`Remaking "${spec.label}"`, "the original stays, because other cards rest on it");
@@ -1995,8 +2036,31 @@ export class RunController {
         void launched.prepared.catch(() => {});
       }
     }
+    if (state.questions.length > 0 && state.choice !== undefined) {
+      // Saved as soon as they appear, so that an app that closes before the wait for answers keeps them (see `resumeStartUpWait`).
+      await this.saveStartUpQuestions(state);
+      // They may have been made into question cards while the record was written.
+      if (this.startUpQuestions.get(boardId) !== state) {
+        await this.store.writeStartUpWait(state.boardFolder, null);
+        return;
+      }
+    }
     if (state.isStartUpOver) await this.makeStartUpQuestionsIntoCards(boardId, state);
     else await this.startFirstAnalysisWhenDue(boardId);
+  }
+
+  /**
+   * Saves the start-up questions `state` shows before the window waits for answers, with how many are left out,
+   * counting those of a second try that is going, so that an app that closes before the wait keeps them.
+   */
+  private async saveStartUpQuestions(state: StartUpQuestions): Promise<void> {
+    const leftOutQuestionCount = state.leftOutCount + (state.secondTry?.tooLong.length ?? 0);
+    await this.store.writeStartUpWait(state.boardFolder, {
+      questions: state.questions!,
+      choice: state.choice!,
+      askedAt: state.askedAt,
+      ...(leftOutQuestionCount === 0 ? {} : { leftOutQuestionCount }),
+    });
   }
 
   /**
@@ -2014,6 +2078,14 @@ export class RunController {
     state.leftOutCount += tooLong.length - writtenAgain.length;
     state.isWaitRecordOutdated = state.wait !== undefined;
     this.events.emit(BOARD_CHANGED, boardId);
+    // Before the wait for answers, the saved questions gain those written again.
+    if (state.wait === undefined && state.questions.length > 0 && state.choice !== undefined) {
+      await this.saveStartUpQuestions(state);
+      if (this.startUpQuestions.get(boardId) !== state) {
+        await this.store.writeStartUpWait(state.boardFolder, null);
+        return;
+      }
+    }
     await this.startFirstAnalysisWhenDue(boardId);
   }
 
@@ -3446,6 +3518,16 @@ async function findTargetedOutputCardIdsWithoutList(
 /** What the nothing-qualified message says of a run that ended well without a new card or spec, after the run's name. */
 const NOTHING_NEW_QUALIFIED = "nothing new qualified";
 
+/**
+ * The sentence in which the remake run `runId` said why it remade no card, with its spaces made single; undefined when
+ * it wrote none, or one of more than MAX_RUN_SENTENCE_WORDS words.
+ */
+async function readNoRemakeReason(boardFolder: string, runId: string): Promise<string | undefined> {
+  const text = await readConfinedTextFile(boardFolder, [...TARGETED_RUNS_WORK_FOLDER.split("/"), runId, TARGETED_RUN_NO_REMAKE_REASON_FILE], MAX_TARGETED_MANIFEST_BYTES);
+  const reason = (text ?? "").replace(/\s+/g, " ").trim();
+  return reason === "" || reason.split(" ").length > MAX_RUN_SENTENCE_WORDS ? undefined : reason;
+}
+
 /** Why a run of a spec failed when the app did not finish checking how it ended. */
 const SPEC_RUN_END_UNCHECKED = "the app could not check how the analysis ended";
 
@@ -3455,6 +3537,25 @@ function describeTooLongQuestionCards(count: number): string | undefined {
   return count === 1
     ? "1 question card of this run was not shown because it was too long to answer quickly; later runs use their own judgment for it."
     : `${count} question cards of this run were not shown because they were too long to answer quickly; later runs use their own judgment for them.`;
+}
+
+/**
+ * What the user does to start a run of the kind `kind` again after it was cut short, as a sentence that follows the
+ * reason; empty for a kind that no single action of the user starts again.
+ */
+function startAgainAfterCutShort(kind: TargetedRunSpec["kind"] | "board"): string {
+  switch (kind) {
+    case "board":
+      return ' "Update board" starts the run again.';
+    case "remake-card":
+      return " Remake on the card starts it again.";
+    case "redo-cards":
+      return ' "Redo these" starts it again.';
+    case "spec":
+      return ' "Run again" in Jobs starts the analysis plan again.';
+    default:
+      return "";
+  }
 }
 
 function makeSentence(start: string, reason: string): string {

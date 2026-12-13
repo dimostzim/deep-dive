@@ -58,7 +58,7 @@ Thumbs up, thumbs down, pins and prompts shape the next runs. After you change t
 
 Boards are kept in `~/Deep Dive`. App settings are in `settings.json` in `~/Library/Application Support/deep-dive/` on macOS and `~/.config/deep-dive/` on Linux. An agent program installed in an unusual place can be named there by absolute path, for example `{"agentProgramCommands": {"Antigravity": "/Users/me/bin/agy"}}`.
 
-Deep Dive uses your existing Claude Code and Codex sign-ins. For Antigravity, select **Sign in** in Deep Dive even if you already use Antigravity in a terminal. Antigravity keeps its sign-in and conversation files in the `antigravity` folder beside Deep Dive’s `settings.json`. Boards share this sign-in across restarts. If a step needs your approval, which a run cannot give, Antigravity refuses that step, tells the run that it may write only inside the board folder, and lets the run go on. After three refused steps, the run ends; the work already done is kept, and **Update board** starts the run again.
+Deep Dive uses your existing Claude Code and Codex sign-ins. For Antigravity, select **Sign in** in Deep Dive even if you already use Antigravity in a terminal. Antigravity keeps its sign-in and conversation files in the `antigravity` folder beside Deep Dive’s `settings.json`. Boards share this sign-in across restarts. If a step needs your approval, which a run cannot give, Antigravity refuses that step, tells the run where it may write, and lets the run go on. After three such replies, the run ends at the next refused step, and Deep Dive says what starts it again: **Update board** for a board run, **Remake** on the card for a remake.
 
 ## Development
 

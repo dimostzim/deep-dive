@@ -400,7 +400,10 @@ export class AntigravityConnection implements AgentProgram {
         },
         redactOutput: createOutputFilter(),
         parseStderrLine,
-        parseLine: createLineParser(initial.boardFolder),
+        parseLine: createLineParser(
+          initial.boardFolder,
+          (request.extraWritableFolders ?? []).map((folder) => (existsSync(folder) ? realpathSync(folder) : folder)),
+        ),
         onProgress: (message) => reportProgress(removeLinkQueries(message)),
         onFinishedCleanly,
         onDone,
@@ -421,9 +424,16 @@ export class AntigravityConnection implements AgentProgram {
   }
 }
 
-/** The message with which a run is told, in a turn of its own, that a step was refused and that it may write only inside the board folder `boardFolder`. */
-export function refusedStepReply(boardFolder: string): string {
-  return `That step was refused: it needed approval, which a run cannot give. A run may write only inside the board folder, ${boardFolder}, which is your working folder, so name every file you write by a path inside it. Go on with your task from where you stopped.`;
+/**
+ * The message with which a run is told, in a turn of its own, that a step was refused and that it may write only
+ * inside the board folder `boardFolder` and the folders `otherWritableFolders` that its instruction names.
+ */
+export function refusedStepReply(boardFolder: string, otherWritableFolders: readonly string[] = []): string {
+  const places =
+    otherWritableFolders.length === 0
+      ? `only inside the board folder, ${boardFolder}, which is your working folder, so name every file you write by a path inside it`
+      : `only inside the board folder, ${boardFolder}, which is your working folder, and inside ${otherWritableFolders.join(" and ")}, which your instruction names, so name every file you write by a path inside one of them`;
+  return `That step was refused: it needed approval, which a run cannot give. A run may write ${places}. Go on with your task from where you stopped.`;
 }
 
 // agy usage reads HOME even when GEMINI_HOME is set. CLI 1.5 uses the shared OS
@@ -571,7 +581,7 @@ function formatUserMessage(text: string): string {
  * turn at the first step that would need approval and denies it; the run is then told so in a turn of its own and goes
  * on in the same conversation, up to MAX_REFUSED_STEP_REPLIES times, and is cut short at the next refused step.
  */
-function createLineParser(boardFolder: string): LineParser {
+function createLineParser(boardFolder: string, otherWritableFolders: readonly string[]): LineParser {
   let isModeConfirmed = false;
   const reportedToolSteps = new Set<string>();
   // What the last tool step that ended in an error did, with its tool name: it names the step at which a run is cut short when it matches a denied action.
@@ -637,10 +647,10 @@ function createLineParser(boardFolder: string): LineParser {
           replyCount++;
           return [
             { kind: "progress", message: `Refused: ${stepDescription}; the run goes on` },
-            { kind: "reply", line: formatUserMessage(refusedStepReply(boardFolder)) },
+            { kind: "reply", line: formatUserMessage(refusedStepReply(boardFolder, otherWritableFolders)) },
           ];
         }
-        const reason = `${ANTIGRAVITY_NAME} ended the run at a step that needed your approval, which a run cannot give (${stepDescription}), after it was told ${MAX_REFUSED_STEP_REPLIES} times that a run writes only inside the board folder. What the run wrote before is kept, and "Update board" starts the run again.`;
+        const reason = `${ANTIGRAVITY_NAME} ended the run at a step that needed your approval, which a run cannot give (${stepDescription}), after it was told ${MAX_REFUSED_STEP_REPLIES} times where a run may write.`;
         return [{ kind: "end", outcome: "cut short", reason }];
       }
       default:

@@ -665,6 +665,39 @@ describe("start-up questions", () => {
     assert.deepEqual([startUpQuestionsRuns, boardRunInstructions.length], [0, 1]);
   });
 
+  test("an app closed while the start-up questions are shown and the source is still read keeps them: after the restart they are question cards, the answered one settled, and no first analysis run starts", async () => {
+    const created = await createBoard("Close while the source is read", ["growth.csv"]);
+    await waitForQuestions(created.id);
+    await answer(created.id, "start-up-question-1", SCALE_QUESTION.options[0]!.answer);
+    await restartServer(LONG_WAIT_MS);
+
+    const restarted = await waitForBoard(created.id, (board) => openQuestionCardIds(board).length > 0);
+    assert.deepEqual([restarted.startUpQuestions, restarted.firstAnalysisStartsAt], [undefined, undefined]);
+    assert.deepEqual(openQuestionCardIds(restarted), ["start-up-question-2"]);
+    assert.ok((await readRemovedCards(created.id)).includes("start-up-question-1"));
+    await settle();
+    assert.equal(boardRunInstructions.length, 0);
+    await restartServer(LONG_WAIT_MS);
+    await settle();
+    assert.deepEqual(openQuestionCardIds(await request<BoardReport>(`api/boards/${encodeURIComponent(created.id)}`)), ["start-up-question-2"]);
+  });
+
+  test("an app closed during a first analysis run started before any answer keeps the start-up questions: after the restart they are question cards, and no second first analysis run starts", async () => {
+    gate.release();
+    const created = await createBoard("Close during the first analysis", ["growth.csv"]);
+    await waitForWait(created.id);
+    gate = makeGate();
+    await startFirstAnalysis(created.id);
+    await waitForBoard(created.id, (board) => board.run !== null && boardRunInstructions.length === 1);
+    await restartServer(LONG_WAIT_MS);
+
+    const restarted = await waitForBoard(created.id, (board) => openQuestionCardIds(board).length > 0);
+    assert.deepEqual([restarted.startUpQuestions, restarted.firstAnalysisStartsAt], [undefined, undefined]);
+    assert.deepEqual(openQuestionCardIds(restarted), ["start-up-question-1", "start-up-question-2"]);
+    await settle();
+    assert.equal(boardRunInstructions.length, 1);
+  });
+
   test("an app restarted during the wait starts the first analysis run once on Update board", async () => {
     gate.release();
     const created = await createBoard("Update board after restart", ["growth.csv"]);
@@ -912,6 +945,40 @@ describe("start-up questions", () => {
     assert.equal(boardRunInstructions.length, 1);
     assert.ok(!boardRunInstructions[0]!.includes(SCALE_QUESTION.question));
     assert.equal(instructions.length, 0);
+  });
+
+  test("an app closed while the source is read keeps the start-up questions saved when they appeared, with the questions of a second try that ended and the count of those of one that was going: after the restart they are question cards, and no second try starts again", async () => {
+    const secondTryGates = [makeGate(), makeGate()];
+    let secondTries = 0;
+    agentProgram.startUpQuestions = [TOO_LONG_SCALE_QUESTION, COMPARISON_QUESTION];
+    agentProgram.startUpQuestionsAgain = [SCALE_QUESTION];
+    agentProgram.startUpQuestionsAgainPause = () => secondTryGates[secondTries++]!.pause();
+    const readSavedQuestions = async (boardId: string) => {
+      const { stateId } = JSON.parse(await readFile(path.join(root, "boards", boardId, "board.json"), "utf8")) as { stateId: string };
+      return JSON.parse(await readFile(path.join(root, "data", "board-state", stateId, "start-up-wait.json"), "utf8")) as { questions: StartUpQuestion[]; leftOutQuestionCount?: number };
+    };
+    // The second try ends while the source is read.
+    const after = await createBoard("Close after the second try, while the source is read", ["growth.csv"]);
+    await waitForBoard(after.id, (board) => board.startUpQuestions !== undefined);
+    secondTryGates[0]!.release();
+    await waitForBoard(after.id, (board) => board.startUpQuestions?.length === 2);
+    // The second try is going when the app closes.
+    const between = await createBoard("Close during the second try, while the source is read", ["growth.csv"]);
+    await waitForBoard(between.id, (board) => board.startUpQuestions !== undefined && board.targetedRuns.some((run) => run.kind === "start-up-questions"));
+    assert.deepEqual((await readSavedQuestions(after.id)).questions.map((question) => question.question), [COMPARISON_QUESTION.question, SCALE_QUESTION.question]);
+    assert.equal((await readSavedQuestions(after.id)).leftOutQuestionCount, undefined);
+    assert.deepEqual((await readSavedQuestions(between.id)).questions.map((question) => question.question), [COMPARISON_QUESTION.question]);
+    assert.equal((await readSavedQuestions(between.id)).leftOutQuestionCount, 1);
+
+    const instructions = recordStartUpQuestionsInstructions();
+    await restartServer(LONG_WAIT_MS);
+    const restartedAfter = await waitForBoard(after.id, (board) => openQuestionCardIds(board).length > 0);
+    assert.deepEqual(openQuestionCardIds(restartedAfter), ["start-up-question-1", "start-up-question-2"]);
+    const restartedBetween = await waitForBoard(between.id, (board) => openQuestionCardIds(board).length > 0);
+    assert.deepEqual(openQuestionCardIds(restartedBetween), ["start-up-question-1"]);
+    secondTryGates[1]!.release();
+    await settle();
+    assert.deepEqual([instructions.length, boardRunInstructions.length], [0, 0]);
   });
 
   test("answering a waiting start-up question after initialization keeps it off the board, and a start-up questions run cannot rewrite the interest profile", async () => {

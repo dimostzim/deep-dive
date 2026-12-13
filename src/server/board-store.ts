@@ -194,10 +194,17 @@ const SOURCES_BEING_COPIED_PREFIX = ".sources-being-copied-";
  */
 const FIRST_ANALYSIS_RUN_FILE = "first-analysis-run.json";
 /**
- * In a board's app-private state: the start-up questions of a new board while its window waits for answers, with
- * what its first analysis run starts with, so that the wait goes on after the app starts again; null once it is over.
+ * In a board's app-private state: the start-up questions of a new board from when they appear until they are made into
+ * question cards, and, while its window waits for answers, what its first analysis run starts with, so that the wait
+ * goes on, or the questions become question cards, after the app starts again; null once they are question cards.
  */
 const START_UP_WAIT_FILE = "start-up-wait.json";
+/**
+ * In a board's app-private state: while the app puts a remade card in the place of its card, after Remake or Redo
+ * these, the card file, card record and source versions of the card before, so that a replacement the app did not
+ * finish is put back; null once the replacement is checked and recorded, or put back.
+ */
+const CARD_REPLACEMENT_FILE = "card-replacement.json";
 /**
  * In a board's app-private state: the user's choices of Redo these or Keep them about the cards made with the earlier
  * answer, as a JSON list of EarlierAnswerChoiceRecord.
@@ -354,14 +361,18 @@ export interface FirstAnalysisRun {
   startUpAnswersLines: number;
 }
 
-/** What the app records while the window of a new board waits for answers to its start-up questions (see START_UP_WAIT_FILE). */
+/**
+ * What the app records from when the start-up questions of a new board appear until they are made into question cards
+ * (see START_UP_WAIT_FILE).
+ */
 export interface StartUpWait {
   questions: StartUpQuestion[];
   /** The agent program, model and effort level of the start-up questions run, which the question cards name. */
   choice: AgentProgramChoice;
-  /** What the source ingests could not read, which the first analysis run reports. */
-  errorSentences: string[];
-  preserveCardsBeforeRun: boolean;
+  /** What the source ingests could not read, which the first analysis run reports; missing until the source ingests have ended and the window waits for answers. */
+  errorSentences?: string[];
+  /** Missing, as `errorSentences` is, until the window waits for answers. */
+  preserveCardsBeforeRun?: boolean;
   /** When the questions were asked, in milliseconds since 1970; missing in a record written before the app kept it. */
   askedAt?: number;
   /**
@@ -578,6 +589,12 @@ export interface RemakeOriginal {
   cardId: string;
   html: string;
   recordText: string;
+}
+
+/** The card that a card replacement puts a remade card in the place of, as CARD_REPLACEMENT_FILE keeps it. */
+interface CardReplacement extends RemakeOriginal {
+  /** The card's sources as SOURCE_DIGESTS_FILE held them before the replacement; null when it held none. */
+  sourceDigests: CardSourceDigests | null;
 }
 
 /** What the app kept after a remake. */
@@ -2099,6 +2116,7 @@ export class BoardStore {
     if (this.appDataFolder !== undefined) {
       await ensureAppBoardStateInitialized(boardFolder, this.appDataFolder);
     }
+    await this.putBackUnfinishedCardReplacement(boardFolder);
     const board = await readBoardFile(boardFolder);
     if (board === undefined) throw new BoardNotFound(`The ${BOARD_FILE} of board "${boardId}" cannot be read.`);
     const { interestProfile, findings } = await readAcceptedMemorySnapshot(boardFolder, this.appDataFolder);
@@ -2476,13 +2494,23 @@ export class BoardStore {
       const remadeRecordText = await readConfinedTextFile(boardFolder, [...remadeCardFolder, cardId + CARD_RECORD_EXTENSION], MAX_CARD_RECORD_BYTES);
       const remadeHtml = await readConfinedTextFile(boardFolder, [...remadeCardFolder, cardId + CARD_FILE_EXTENSION], MAX_CARD_HTML_BYTES);
       if (remadeRecordText !== undefined && remadeHtml !== undefined) {
-        await writeCardFiles(boardFolder, cardId, remadeRecordText, remadeHtml);
-        await tieRunCardsToSources(boardFolder, this.appDataFolder, sourceVersionsAtStart, (id) => id === cardId);
-        if ((await filterShownCardIds(boardFolder, [cardId], this.appDataFolder)).length > 0) {
-          settlement = { ...settlement, shownCardIds: [cardId, ...(await filterShownCardIds(boardFolder, newCardIds, this.appDataFolder))] };
-          return;
+        // Kept until the remade card is checked and recorded, so that a replacement left half done is put back.
+        const replacement: CardReplacement = { ...original, sourceDigests: (await readSourceDigests(boardFolder, this.appDataFolder)).cards[cardId] ?? null };
+        await this.writeCardReplacement(boardFolder, replacement);
+        try {
+          await this.writeReplacementCardFiles(boardFolder, cardId, remadeRecordText, remadeHtml);
+          await tieRunCardsToSources(boardFolder, this.appDataFolder, sourceVersionsAtStart, (id) => id === cardId);
+          const isRemadeShown = (await filterShownCardIds(boardFolder, [cardId], this.appDataFolder)).length > 0;
+          if (isRemadeShown) settlement = { ...settlement, shownCardIds: [cardId, ...(await filterShownCardIds(boardFolder, newCardIds, this.appDataFolder))] };
+          else await this.putBackCardReplacement(boardFolder, replacement);
+          await this.writeCardReplacement(boardFolder, null);
+          if (isRemadeShown) return;
+        } catch (error) {
+          await this.putBackCardReplacement(boardFolder, replacement)
+            .then(() => this.writeCardReplacement(boardFolder, null))
+            .catch((putBackError: unknown) => console.error(`Putting the card "${cardId}" back in "${boardFolder}" failed; the next read of the board puts it back:`, putBackError));
+          throw error;
         }
-        await writeBackRemakeOriginal(boardFolder, original);
       }
       const { context, removedCardIds, shownCards } = await checkBoardCards(boardFolder, this.appDataFolder);
       const shownCardIds = newCardIds.filter((id) => shownCards.has(id));
@@ -2498,6 +2526,68 @@ export class BoardStore {
       settlement = { ...settlement, isOriginalRetired: true };
     });
     return settlement;
+  }
+
+  /** The two writes that put a remade card in the place of a card, or the card back: its card record, then its card file. */
+  async writeReplacementCardFiles(boardFolder: string, cardId: string, recordText: string, html: string): Promise<void> {
+    await writeCardFiles(boardFolder, cardId, recordText, html);
+  }
+
+  /**
+   * Puts back the card of a card replacement that the app did not finish, after Remake or Redo these, as it was with
+   * its source versions: before the board is read, and so shown or exported, and when the app starts.
+   */
+  async putBackUnfinishedCardReplacement(boardFolder: string): Promise<void> {
+    if ((await this.readCardReplacement(boardFolder)) === undefined) return;
+    // In order after the change going, which may be the replacement itself.
+    await this.recordInOrder(async () => {
+      if (!(await isExistingBoardFolder(boardFolder))) return;
+      const replacement = await this.readCardReplacement(boardFolder);
+      if (replacement === undefined) return;
+      await this.putBackCardReplacement(boardFolder, replacement);
+      await this.writeCardReplacement(boardFolder, null);
+    });
+  }
+
+  /** Records the card that a card replacement puts a remade card in the place of, or, with null, that none is going. */
+  private async writeCardReplacement(boardFolder: string, replacement: CardReplacement | null): Promise<void> {
+    const text = JSON.stringify(replacement) + "\n";
+    if (this.appDataFolder === undefined) await writeConfinedFile(boardFolder, [], CARD_REPLACEMENT_FILE, text);
+    else await writeAppStatePrivateOnly(boardFolder, CARD_REPLACEMENT_FILE, text, this.appDataFolder, false);
+  }
+
+  /** What `writeCardReplacement` recorded last; undefined when no card replacement is going or left. */
+  private async readCardReplacement(boardFolder: string): Promise<CardReplacement | undefined> {
+    const text = await readAppStateText(boardFolder, CARD_REPLACEMENT_FILE, 2 * (MAX_CARD_HTML_BYTES + MAX_CARD_RECORD_BYTES), this.appDataFolder);
+    const replacement = text === undefined ? null : parseJson(text);
+    if (replacement === null) return undefined;
+    if (
+      !isJsonObject(replacement) ||
+      typeof replacement.cardId !== "string" ||
+      !CARD_ID_PATTERN.test(replacement.cardId) ||
+      typeof replacement.html !== "string" ||
+      typeof replacement.recordText !== "string" ||
+      (replacement.sourceDigests !== null && !isJsonObject(replacement.sourceDigests))
+    ) {
+      console.warn(`The ${CARD_REPLACEMENT_FILE} of "${boardFolder}" is not a record of a card replacement; it counts as missing.`);
+      return undefined;
+    }
+    return replacement as unknown as CardReplacement;
+  }
+
+  /** Puts the card of `replacement` back as it was before the replacement: its card file and card record, and its source versions. */
+  private async putBackCardReplacement(boardFolder: string, replacement: CardReplacement): Promise<void> {
+    const { cardId, recordText, html, sourceDigests } = replacement;
+    const recordNow = await readConfinedTextFile(boardFolder, [CARDS_FOLDER, cardId + CARD_RECORD_EXTENSION], MAX_CARD_RECORD_BYTES);
+    const htmlNow = await readConfinedTextFile(boardFolder, [CARDS_FOLDER, cardId + CARD_FILE_EXTENSION], MAX_CARD_HTML_BYTES);
+    if (recordNow !== recordText || htmlNow !== html) await this.writeReplacementCardFiles(boardFolder, cardId, recordText, html);
+    await queueBoardWork(boardFolder, this.appDataFolder, "source-digests", async () => {
+      const digests = await readSourceDigests(boardFolder, this.appDataFolder);
+      if (JSON.stringify(digests.cards[cardId] ?? null) === JSON.stringify(sourceDigests)) return;
+      if (sourceDigests === null) delete digests.cards[cardId];
+      else digests.cards[cardId] = sourceDigests;
+      await writeSourceDigests(boardFolder, digests, this.appDataFolder);
+    });
   }
 
   /** After a remake of `original.cardId` failed or was stopped: puts the original's files back as they were before the run, unless the user removed the card meanwhile. */
@@ -2848,11 +2938,13 @@ export class BoardStore {
     await this.recordInOrder(async () => {
       if (!(await isExistingBoardFolder(boardFolder))) return;
       const removedCardIds = await readRemovedCards(boardFolder, this.appDataFolder);
-      const cards = makeStartUpQuestionCards(questions, new Set((await this.readStartUpAnswers(boardFolder)).keys()), choice, new Date());
+      const earlierHashes = await readStartUpQuestionCardHashes(boardFolder, this.appDataFolder);
+      // A card written before, by an app that closed before it recorded so, is left as it is.
+      const cards = makeStartUpQuestionCards(questions, new Set((await this.readStartUpAnswers(boardFolder)).keys()), choice, new Date()).filter((card) => !earlierHashes.has(card.id));
       const settledCardIds = cards.filter((card) => card.isSettled).map((card) => card.id);
       if (settledCardIds.length > 0) await writeRemovedCards(boardFolder, [...new Set([...removedCardIds, ...settledCardIds])], this.appDataFolder);
       // Recorded before the cards are written, so that no read sees a start-up question card the app does not know.
-      const hashes = Object.assign(emptyIdKeyedObject<string>(), Object.fromEntries(await readStartUpQuestionCardHashes(boardFolder, this.appDataFolder)));
+      const hashes = Object.assign(emptyIdKeyedObject<string>(), Object.fromEntries(earlierHashes));
       for (const card of cards) hashes[card.id] = hashCardRecord({ ...card.record });
       const hashesText = JSON.stringify(hashes, null, 2) + "\n";
       if (this.appDataFolder === undefined) await writeConfinedFile(boardFolder, [], START_UP_QUESTION_CARDS_FILE, hashesText);
@@ -2922,9 +3014,8 @@ export class BoardStore {
       !Array.isArray(wait.questions) ||
       !wait.questions.every(isJsonObject) ||
       !isAgentProgramChoice(wait.choice) ||
-      !Array.isArray(wait.errorSentences) ||
-      !wait.errorSentences.every((sentence) => typeof sentence === "string") ||
-      typeof wait.preserveCardsBeforeRun !== "boolean" ||
+      (wait.errorSentences !== undefined && (!Array.isArray(wait.errorSentences) || !wait.errorSentences.every((sentence) => typeof sentence === "string"))) ||
+      (wait.preserveCardsBeforeRun !== undefined && typeof wait.preserveCardsBeforeRun !== "boolean") ||
       (wait.askedAt !== undefined && typeof wait.askedAt !== "number") ||
       (wait.leftOutQuestionCount !== undefined && !(Number.isInteger(wait.leftOutQuestionCount) && (wait.leftOutQuestionCount as number) >= 0))
     ) {
@@ -5049,7 +5140,7 @@ export interface DroppedNamedCard {
  * The most words of a sentence a run gives for the user to read: for a card it names as an answer, where a longer one is
  * replaced by `describeExistingCard`, and on why the cards Redo these left do not depend on the changed answer.
  */
-const MAX_RUN_SENTENCE_WORDS = 60;
+export const MAX_RUN_SENTENCE_WORDS = 60;
 
 /** The app's sentence for an existing card that answers a prompt, from its card record. */
 function describeExistingCard(record: Record<string, unknown>): string {

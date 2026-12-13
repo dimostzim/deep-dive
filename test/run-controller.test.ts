@@ -310,6 +310,45 @@ test("every run that can make a computed card leaves the board's own figure styl
   assert.match(createRunInstruction("Codex", "gpt-6.2-sol", date, { interactionLogLines: 0, sources: [] }, undefined, "run-logs/run.jsonl"), packageVersionsRule);
 });
 
+test("every place the instruction of a run tells it to write a card is one that run may write: a remake and a redo these never write the files of a card on the board, and a remade direction card gets the board run's supports and against rules", () => {
+  const date = new Date(2026, 11, 13);
+  const outputManifestPath = "work/targeted-runs/tr-1/output-cards.json";
+  const remadeCardFolder = "work/targeted-runs/tr-1/remade-card/";
+  // A clause that tells the run to write, and every path in the cards folder it names.
+  const writeClause = /\bwrite\b|\bWrite\b|Modify ONLY|The card file is/;
+  const liveCardPaths = (instruction: string) =>
+    instruction
+      .split(/\n|[;,] /)
+      .filter((clause) => writeClause.test(clause))
+      .flatMap((clause) => [...clause.matchAll(/(?<![\w/-])cards\/[^\s"`),:;]*/g)].map((match) => match[0].replace(/\.$/, "")));
+  const runs: { options: TargetedRunInstructionOptions; allowedLivePaths: string[] }[] = [
+    { options: { kind: "remake-card", runId: "tr-1", targetCardId: "doubling", feedback: "Shorter", outputManifestPath }, allowedLivePaths: ["cards/<new-card-id>.html", "cards/<new-card-id>.json"] },
+    { options: { kind: "redo-cards", runId: "tr-1", targetCardIds: ["doubling"], question: "Which phase?", answer: "Lag phase", restsOn: {}, outputManifestPath }, allowedLivePaths: [] },
+  ];
+  for (const { options, allowedLivePaths } of runs) {
+    const instruction = createTargetedRunInstruction("Codex", "gpt-6.2-sol", date, "run-logs/run.jsonl", options);
+    assert.deepEqual(liveCardPaths(instruction).filter((cardPath) => !allowedLivePaths.includes(cardPath)), [], options.kind);
+    assert.ok(instruction.includes(`The card file is ${remadeCardFolder}<card-id>.html`), options.kind);
+    assert.ok(instruction.includes(`write_card_html("${remadeCardFolder}<card-id>.html"`), options.kind);
+  }
+  // The runs that make new cards in the cards folder are still told to write there.
+  for (const options of [
+    { kind: "prompt", runId: "tr-1", promptText: "compare the strains", outputManifestPath },
+    { kind: "source-ingest", runId: "tr-1", sourceName: "growth.csv", isNewBoard: false, cardIdPrefix: "growth-", outputManifestPath },
+  ] satisfies TargetedRunInstructionOptions[]) {
+    assert.ok(liveCardPaths(createTargetedRunInstruction("Codex", "gpt-6.2-sol", date, "run-logs/run.jsonl", options)).includes("cards/<card-id>.html"), options.kind);
+  }
+  const boardInstruction = createRunInstruction("Codex", "gpt-6.2-sol", date, { interactionLogLines: 0, sources: [] }, undefined, "run-logs/run.jsonl");
+  const resultLinkRules = [
+    /"supports": the card id of the result that most strongly supports the conclusion/,
+    /"against", only when a result speaks against the conclusion: the card id of the strongest such result, or of the one the limitation is about; never invent one/,
+    /"supports" and "against" each name an extracted, computed or user card that "restsOn" leads to, directly or through insight or direction cards, and the app shows its title below the card as a link to it/,
+  ];
+  for (const instruction of [boardInstruction, ...runs.map(({ options }) => createTargetedRunInstruction("Codex", "gpt-6.2-sol", date, "run-logs/run.jsonl", options))]) {
+    for (const rule of resultLinkRules) assert.match(instruction, rule);
+  }
+});
+
 test("only a prompt run is told to name an existing card that answers a part of the prompt instead of making it again", () => {
   const date = new Date(2026, 11, 12);
   const outputManifestPath = "work/targeted-runs/tr-1/output-cards.json";
@@ -721,10 +760,7 @@ test('run instructions define the direction card, allow insight cards a few sent
     outputManifestPath: "work/targeted-runs/tr-remake01/output-cards.json",
   });
   assert.match(remakeInstruction, /A direction card has no picture: its <body> holds the direction in one line in <h1>, and nothing else/);
-  assert.match(
-    remakeInstruction,
-    /- direction: "restsOn" \(list of existing card ids that lead to at least two independent results: [^)]+\), "conclusion" \([^)]+\), "limitation" \([^)]+\), "nextTest" \([^)]+\), each in one or two sentences, optional "nextTestSpec" \(the spec id of an existing spec that carries out the next test\)/,
-  );
+  assert.match(remakeInstruction, /- direction, whose "restsOn" leads to at least two independent results \([^\n]+\):\n  - "restsOn": [^\n]+\n  - "conclusion": [^\n]+\n  - "limitation": [^\n]+\n  - "nextTest": [^\n]+\n  - "nextTestSpec", [^\n]+\n  - "supports": [^\n]+\n  - "against", [^\n]+/);
   assert.match(remakeInstruction, shortTextRule);
   assert.match(remakeInstruction, specNameRule);
   assert.match(

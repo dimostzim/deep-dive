@@ -15,7 +15,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, mock, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { AgentProgramUnavailable, type AgentModel, type AgentProgram, type RunRequest } from "../src/agent-programs/agent-program.ts";
+import { AgentProgramUnavailable, RunCutShort, type AgentModel, type AgentProgram, type RunRequest } from "../src/agent-programs/agent-program.ts";
 import { readProcessList } from "../src/agent-programs/agent-process.ts";
 import { ANTIGRAVITY_DEFAULT_CHOICE, AntigravityConnection } from "../src/agent-programs/antigravity.ts";
 import { CLAUDE_CODE_DEFAULT_CHOICE, ClaudeCodeConnection } from "../src/agent-programs/claude-code.ts";
@@ -107,6 +107,47 @@ function cardsOf(board: BoardReport): Omit<CardView, "version">[] {
 }
 
 /** The ids of the shown cards of the board, without the cards of source ingests. */
+/**
+ * Fails the writes with which the app puts a card in place of another as a disk that fills up does: the first call
+ * writes the card record and fails at the card file, and the later calls fail at once, up to `failingCount` calls, or
+ * every call while `failingCount` is undefined. Returns the mock, which counts the calls.
+ */
+async function failCardReplacementWrites(cardsFolder: string, failingCount?: number) {
+  const { BoardStore } = await import("../src/server/board-store.ts");
+  const write = BoardStore.prototype.writeReplacementCardFiles;
+  let calls = 0;
+  return mock.method(BoardStore.prototype, "writeReplacementCardFiles", async function (this: InstanceType<typeof BoardStore>, boardFolder: string, cardId: string, recordText: string, html: string) {
+    calls++;
+    if (failingCount !== undefined && calls > failingCount) return write.call(this, boardFolder, cardId, recordText, html);
+    if (calls === 1) await writeFile(path.join(cardsFolder, `${cardId}.json`), recordText);
+    throw new Error("The disk is full.");
+  });
+}
+
+/** Waits, without reading the board through the app, until no card replacement of the board is going and its targeted runs' folders are gone. */
+async function waitForCardReplacementLeft(app: App, boardId: string): Promise<void> {
+  const { stateId } = JSON.parse(await readFile(path.join(app.boardsFolder, boardId, "board.json"), "utf8")) as { stateId: string };
+  const recoveryFile = path.join(app.dataFolder, "board-state", stateId, "card-replacement.json");
+  const runsFolder = path.join(app.boardsFolder, boardId, "work", "targeted-runs");
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    const recovery = await readFile(recoveryFile, "utf8").catch(() => "null");
+    if (recovery.trim() !== "null" && (await readdir(runsFolder).catch(() => [])).length === 0) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error("No card replacement was left unfinished.");
+}
+
+/** Waits, without reading the board through the app, until the files `files` hold `contents` again. */
+async function waitForFiles(files: string[], contents: string[]): Promise<void> {
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    if ((await Promise.all(files.map((file) => readFile(file, "utf8")))).every((text, index) => text === contents[index])) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.deepEqual(await Promise.all(files.map((file) => readFile(file, "utf8"))), contents);
+}
+
 function cardIdsOf(board: BoardReport): string[] {
   return board.cards.filter((c) => !SOURCE_INGEST_CARD_ID.test(c.id)).map((c) => c.id);
 }
@@ -2905,6 +2946,43 @@ describe("server with the fake agent program", () => {
     assert.equal((await app.updateBoard(board.id)).redoResults, undefined);
   });
 
+  test("a Redo these run whose replacement fails at its second write is put back by the next board read when putting it back at once fails too, and by the app's start after a restart between the writes", async () => {
+    const { board } = await createBoardWithLagPhaseCards("Redo on a full disk");
+    await answerGrowthQuestion(board.id, "Exponential phase");
+    const remade = {
+      ...LAG_PHASE_CARDS[0]!,
+      html: LAG_PHASE_CARDS[0]!.html.replace("in the lag phase", "in the exponential phase"),
+      record: { ...LAG_PHASE_CARDS[0]!.record!, followUpQuestion: "Is the doubling time shorter at 30 C?" },
+    };
+    app.agentProgram.remakeCards = { "lag-doubling-times": [remade], "lag-insight": [] };
+    const cardFiles = ["lag-doubling-times.html", "lag-doubling-times.json"].map((name) => path.join(app.cardsFolder(board.id), name));
+    const cardFilesBefore = await Promise.all(cardFiles.map((file) => readFile(file, "utf8")));
+
+    const twice = await failCardReplacementWrites(app.cardsFolder(board.id), 2);
+    try {
+      assert.equal((await chooseAboutEarlierAnswerCards(board.id, "redo")).status, 201);
+      await waitForCardReplacementLeft(app, board.id);
+      assert.notEqual(await readFile(cardFiles[1]!, "utf8"), cardFilesBefore[1]);
+      await app.readBoard(board.id);
+      assert.equal(twice.mock.callCount(), 3);
+      assert.deepEqual(await Promise.all(cardFiles.map((file) => readFile(file, "utf8"))), cardFilesBefore);
+    } finally {
+      twice.mock.restore();
+    }
+
+    await answerGrowthQuestion(board.id, "Neither: the stationary phase");
+    const always = await failCardReplacementWrites(app.cardsFolder(board.id));
+    try {
+      assert.equal((await chooseAboutEarlierAnswerCards(board.id, "redo")).status, 201);
+      await waitForCardReplacementLeft(app, board.id);
+    } finally {
+      always.mock.restore();
+    }
+    assert.notEqual(await readFile(cardFiles[1]!, "utf8"), cardFilesBefore[1]);
+    await app.restart();
+    await waitForFiles(cardFiles, cardFilesBefore);
+  });
+
   test("a Redo these run that remakes no card tells the user so, and a sentence of more than 60 words is dropped and logged", async () => {
     const { board } = await createBoardWithLagPhaseCards("Redo that remakes nothing");
     await answerGrowthQuestion(board.id, "Exponential phase");
@@ -4230,7 +4308,7 @@ const standIns: { create: () => AgentProgram; runEnds: [string, string | null][]
     runEnds: [
       [
         "cut-short",
-        'The run was cut short: Antigravity ended the run at a step that needed your approval, which a run cannot give (writing /etc/deep-dive-outside.txt), after it was told 3 times that a run writes only inside the board folder. What the run wrote before is kept, and "Update board" starts the run again.',
+        'The run was cut short: Antigravity ended the run at a step that needed your approval, which a run cannot give (writing /etc/deep-dive-outside.txt), after it was told 3 times where a run may write. "Update board" starts the run again.',
       ],
       ["denied-then-finish", null],
       [
@@ -5369,6 +5447,99 @@ describe("thumbs-down feedback popover API (remove, send to end, remake)", () =>
     assert.equal(afterRun.endOfRunMessage, 'Remaking "figure" did not finish: Remake on the card starts it again.');
     assert.deepEqual(await Promise.all(figureFiles.map((file) => readFile(file, "utf8"))), figureFilesBefore);
     assert.equal((await app.updateBoard(board.id)).endOfRunMessage, null);
+  });
+
+  test("a remake whose replacement fails at its second write is put back by the next board read when putting it back at once fails too, and by the app's start after a restart between the writes", async () => {
+    const board = await app.createBoardAndRun("Remake on a full disk");
+    // A remade card whose card record differs from the original's.
+    app.agentProgram.remakeCards = { figure: [{ ...card("figure", "<meta content='2' name=card-width>"), record: { ...RECORD, followUpQuestion: "Is the lag longer at 30 C?" } }] };
+    const figureFiles = ["figure.html", "figure.json"].map((name) => path.join(app.cardsFolder(board.id), name));
+    const figureFilesBefore = await Promise.all(figureFiles.map((file) => readFile(file, "utf8")));
+
+    // The replacement and putting it back at once both fail; the next board read puts the original back.
+    const twice = await failCardReplacementWrites(app.cardsFolder(board.id), 2);
+    try {
+      assert.equal((await app.sendRemakeCard(board.id, "figure", { feedback: "Bigger labels" })).status, 201);
+      await waitForCardReplacementLeft(app, board.id);
+      assert.notEqual(await readFile(figureFiles[1]!, "utf8"), figureFilesBefore[1]);
+      const read = await app.readBoard(board.id);
+      assert.equal(twice.mock.callCount(), 3);
+      assert.equal(read.cards.find((card) => card.id === "figure")?.version, board.cards.find((card) => card.id === "figure")?.version);
+      assert.deepEqual(await Promise.all(figureFiles.map((file) => readFile(file, "utf8"))), figureFilesBefore);
+    } finally {
+      twice.mock.restore();
+    }
+
+    // The app closes between the writes: its next start puts the original back.
+    const always = await failCardReplacementWrites(app.cardsFolder(board.id));
+    try {
+      assert.equal((await app.sendRemakeCard(board.id, "figure", { feedback: "Bigger labels" })).status, 201);
+      await waitForCardReplacementLeft(app, board.id);
+    } finally {
+      always.mock.restore();
+    }
+    assert.notEqual(await readFile(figureFiles[1]!, "utf8"), figureFilesBefore[1]);
+    await app.restart();
+    await waitForFiles(figureFiles, figureFilesBefore);
+  });
+
+  test("a remake that ends with no remade card and no reason says that it did not finish, also without an output list, one that gives a reason shows it, and the card stays as it was", async () => {
+    const board = await app.createBoardAndRun("Remake that remakes nothing");
+    const figureFiles = ["figure.html", "figure.json"].map((name) => path.join(app.cardsFolder(board.id), name));
+    const figureFilesBefore = await Promise.all(figureFiles.map((file) => readFile(file, "utf8")));
+    const didNotFinish = 'Remaking "figure" did not finish: Remake on the card starts it again.';
+    app.agentProgram.remakeCards = { figure: [] };
+
+    assert.equal((await app.sendRemakeCard(board.id, "figure", { feedback: "Bigger labels" })).status, 201);
+    const afterEmptyList = (await app.waitForAllRunsEnd(board.id)).endOfRunMessage ?? "";
+    assert.ok(afterEmptyList.endsWith(didNotFinish), afterEmptyList);
+    assert.deepEqual(await Promise.all(figureFiles.map((file) => readFile(file, "utf8"))), figureFilesBefore);
+
+    // A run that writes no output list at all.
+    const startRun = app.agentProgram.startRun.bind(app.agentProgram);
+    const withoutList = mock.method(app.agentProgram, "startRun", (request: RunRequest, reportProgress: (message: string) => void) => {
+      const run = startRun(request, reportProgress);
+      const runsFolder = path.join(request.boardFolder, "work", "targeted-runs");
+      const removeLists = async () => {
+        for (const runId of await readdir(runsFolder).catch(() => [])) await rm(path.join(runsFolder, runId, "output-cards.json"), { force: true });
+      };
+      return { ...run, done: run.done.then(removeLists) };
+    });
+    try {
+      assert.equal((await app.sendRemakeCard(board.id, "figure", { feedback: "Bigger labels" })).status, 201);
+      const afterNoList = (await app.waitForAllRunsEnd(board.id)).endOfRunMessage ?? "";
+      assert.ok(afterNoList.endsWith(didNotFinish), afterNoList);
+    } finally {
+      withoutList.mock.restore();
+    }
+
+    app.agentProgram.remakeReason = "The labels are already   as large as\nthe card allows.";
+    assert.equal((await app.sendRemakeCard(board.id, "figure", { feedback: "Bigger labels" })).status, 201);
+    const afterReason = (await app.waitForAllRunsEnd(board.id)).endOfRunMessage ?? "";
+    assert.ok(afterReason.endsWith('Remaking "figure" left the card as it was: The labels are already as large as the card allows.'), afterReason);
+    assert.deepEqual(await Promise.all(figureFiles.map((file) => readFile(file, "utf8"))), figureFilesBefore);
+  });
+
+  test("a run cut short names what starts it again for its kind and promises no kept work: Update board for a board run, Remake on the card for a remake", async () => {
+    const board = await app.createBoardAndRun("Cut short");
+    const figureFiles = ["figure.html", "figure.json"].map((name) => path.join(app.cardsFolder(board.id), name));
+    const figureFilesBefore = await Promise.all(figureFiles.map((file) => readFile(file, "utf8")));
+    const reason = "Antigravity ended the run at a step that needed your approval.";
+    const startRun = app.agentProgram.startRun.bind(app.agentProgram);
+    const cuttingShort = mock.method(app.agentProgram, "startRun", (request: RunRequest, reportProgress: (message: string) => void) => {
+      const run = startRun(request, reportProgress);
+      return { ...run, done: run.done.then(() => Promise.reject(new RunCutShort(reason))) };
+    });
+    try {
+      assert.equal((await app.updateBoard(board.id)).endOfRunMessage, `The run was cut short: ${reason} "Update board" starts the run again.`);
+      assert.equal((await app.sendRemakeCard(board.id, "figure", { feedback: "Bigger labels" })).status, 201);
+      const afterRemake = (await app.waitForAllRunsEnd(board.id)).endOfRunMessage ?? "";
+      assert.ok(afterRemake.endsWith(`\nRemaking "figure" failed: The run was cut short: ${reason} Remake on the card starts it again.`), afterRemake);
+      assert.doesNotMatch(afterRemake, /kept/);
+      assert.deepEqual(await Promise.all(figureFiles.map((file) => readFile(file, "utf8"))), figureFilesBefore);
+    } finally {
+      cuttingShort.mock.restore();
+    }
   });
 });
 

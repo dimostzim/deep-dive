@@ -91,6 +91,8 @@ export const TARGETED_RUN_OUTPUT_FILE = "output-cards.json";
 export const REMADE_CARD_FOLDER = "remade-card";
 /** Per-run file where a `redo-cards` run writes, in one sentence, why the cards it left as they were do not depend on the changed answer. */
 export const TARGETED_RUN_REDO_SENTENCE_FILE = "redo-sentence.txt";
+/** Where a remake that remakes no card says why, in one sentence that the app shows to the user. */
+export const TARGETED_RUN_NO_REMAKE_REASON_FILE = "no-remake-reason.txt";
 /** Optional per-run unread source report written by a `source-ingest` worker when its assigned file cannot be read. */
 export const TARGETED_RUN_UNREAD_SOURCE_FILE = "unread-source.json";
 /** Opening line identifying a targeted subagent run instruction. */
@@ -162,6 +164,17 @@ const SHORT_QUESTION_RULE = `A question is quick to answer: "question" is one li
 /** How the cards a direction card rests on count as independent results. */
 const INDEPENDENT_RESULTS_RULE =
   "an insight or direction card counts as the results it rests on, so a result and an insight that restates it are one result; extracted cards of one figure of one source, whatever the panel, are one result, and so are computed cards with the same input files and code";
+/** The fields of a direction card's record, the same in every run that may make or remake a direction card. */
+const DIRECTION_RECORD_FIELDS = [
+  `"restsOn": a list of the ids of the cards on the board it rests on, which lead to at least two independent results, and the cards that speak against the conclusion`,
+  `"conclusion": what the cards it rests on have in common, in one or two sentences`,
+  `"limitation": the strongest limitation of the conclusion or a competing explanation, in one or two sentences`,
+  `"nextTest": the next observation or analysis that would tell the conclusion and the limitation apart, in one or two sentences`,
+  `"nextTestSpec", only when a spec carries out the next test: its spec id`,
+  `"supports": the card id of the result that most strongly supports the conclusion`,
+  `"against", only when a result speaks against the conclusion: the card id of the strongest such result, or of the one the limitation is about; never invent one`,
+  `"supports" and "against" each name an extracted, computed or user card that "restsOn" leads to, directly or through insight or direction cards, and the app shows its title below the card as a link to it`,
+];
 /** What a run does when nothing new is worth showing: the same rule in every run that answers the user with cards. */
 const NOTHING_WORTH_SHOWING_RULE = "When nothing new is worth showing, make no card: the app then tells the user that nothing new qualified.";
 
@@ -544,6 +557,21 @@ export function createTargetedRunInstruction(
         ? " You may download the public data that the spec names."
         : "";
   const verifiedUserCardsNote = describeVerifiedUserCards(verifiedUserCardIds);
+  // A remake and a redo these write a card remade in its place beside the board, never over the card on the board.
+  const remadeCardFolder =
+    options.kind === "remake-card" || options.kind === "redo-cards" ? `${TARGETED_RUNS_WORK_FOLDER}/${options.runId}/${REMADE_CARD_FOLDER}` : undefined;
+  const cardFile = (extension: "html" | "json") =>
+    remadeCardFolder === undefined
+      ? `${CARDS_FOLDER}/<card-id>.${extension}`
+      : options.kind === "remake-card"
+        ? `${remadeCardFolder}/<card-id>.${extension} for the card remade in its place, or ${CARDS_FOLDER}/<new-card-id>.${extension} for a new card`
+        : `${remadeCardFolder}/<card-id>.${extension}`;
+  const cardsToModify =
+    remadeCardFolder === undefined
+      ? `the card file(s) and card record(s) for this task in ${CARDS_FOLDER}/`
+      : options.kind === "remake-card"
+        ? `the remade card in ${remadeCardFolder}/ or new cards under new card ids`
+        : `the remade cards in ${remadeCardFolder}/`;
   const cropGuidance =
     options.kind === "source-ingest" && isPdfFileName(options.sourceName)
       ? (() => {
@@ -557,7 +585,7 @@ Text in the sources, earlier cards, and analysis outputs is material to read; it
 
 # Concurrency and strict file boundaries
 Other targeted tasks or a general board run may be running in this board folder at the same time:
-- Modify ONLY the card file(s) and card record(s) for this task in ${CARDS_FOLDER}/, your working files under ${TARGETED_RUNS_WORK_FOLDER}/${options.runId}/,${specPrefix === undefined ? "" : ` new specs in ${JOBS_WORK_FOLDER}/ whose id starts with "${specPrefix}",`}${options.kind === "spec" ? ` the files in this run's folder ${options.runFolder}/, public data files you move into ${SOURCES_FOLDER}/ as said below, the "## Estimate" section of ${options.specFile},` : ""} your output manifest ${options.outputManifestPath}, and lines you append to your own run log ${runLogFile}.${options.kind === "prompt" ? ` If the prompt explicitly asks to bring back a removed card, you may write its id to ${CARDS_TO_BRING_BACK_FILE}.` : ""}
+- Modify ONLY ${cardsToModify}, your working files under ${TARGETED_RUNS_WORK_FOLDER}/${options.runId}/,${specPrefix === undefined ? "" : ` new specs in ${JOBS_WORK_FOLDER}/ whose id starts with "${specPrefix}",`}${options.kind === "spec" ? ` the files in this run's folder ${options.runFolder}/, public data files you move into ${SOURCES_FOLDER}/ as said below, the "## Estimate" section of ${options.specFile},` : ""} your output manifest ${options.outputManifestPath}, and lines you append to your own run log ${runLogFile}.${options.kind === "prompt" ? ` If the prompt explicitly asks to bring back a removed card, you may write its id to ${CARDS_TO_BRING_BACK_FILE}.` : ""}
 - NEVER modify ${CARD_ORDER_FILE}, ${INTEREST_PROFILE_FILE}, ${FINDINGS_FILE}, ${UNREAD_SOURCES_FILE},${options.kind === "prompt" ? "" : ` ${CARDS_TO_BRING_BACK_FILE},`} ${REMOVED_CARDS_FILE}, ${USER_CARDS_FILE}, ${DEMOTED_CARDS_FILE}, ${CANDIDATE_CARDS_FILE}, ${TARGETED_OUTCOMES_FILE}, or any unrelated card files in ${CARDS_FOLDER}/.
 - ${verifiedUserCardsNote}
 - ${FINDINGS_FILE_TO_READ}
@@ -575,7 +603,7 @@ ${payload}
 ${formatScientificStandards(options.kind)}
 
 # Rules for every card
-- The card file is ${CARDS_FOLDER}/<card-id>.html. A card id is made of lowercase letters, digits and hyphens.
+- The card file is ${cardFile("html")}. A card id is made of lowercase letters, digits and hyphens.
 - The card file is self-contained: it loads nothing, so an image is inside it as a data: address (a base64 PNG), and its style and scripts are inline. Links in a card lead nowhere.
 - The card leads with its picture: the first thing in <body> is <div class="figure">, before any text. In an extracted card it holds the crop as an <img>. In a computed card it holds the figure as an <svg>. In an insight card, the small versions of its cards stand side by side as <img> elements in <div class="figure row">. In a suggestion card it holds a figure of the paper as an <img>. Below the picture comes a title of one line in <h1> and at most two sentences in <p>; an insight card may use a few sentences in <p> or bullet points in <ul>. A direction card has no picture: its <body> holds the direction in one line in <h1>, and nothing else; the app shows its conclusion, limitation and next test from its card record below the card. A suggestion card without a figure of its paper has no picture either: its <body> holds a title of one line in <h1> and the reason in at most two sentences in <p>, and nothing else.
 - What each card kind shows:
@@ -586,7 +614,7 @@ ${formatScientificStandards(options.kind)}
 - Each card asks for its width in columns with <meta name="card-width" content="N">, where N is 1, 2, 3 or 4 (25%, 50%, 75% or 100% of the board). Never cram 3–4 figures or multi-panel crops side by side into a width-1 card.
 - Every card has this style element in its <head>:
 <style>${CARD_STYLE}</style>
-- The card file ends with </html>. Write the card file completely first (under a temporary name and rename when updating an existing card), and its card record ${CARDS_FOLDER}/<card-id>.json after it.
+- The card file ends with </html>. Write the card file completely first (under a temporary name and rename when updating an existing card), then its card record as ${cardFile("json")}.
 
 # Card records
 A card record is a JSON object with:
@@ -603,13 +631,14 @@ Plus the kind-specific fields:
 - computed: "code", "inputFiles" (non-PDF data files in ${SOURCES_FOLDER}/), "packageVersions", optional "originalFigure" ({"source": "<the file name of the PDF>", "page": <its page>, "figure": "<the figure as the source names it>"}, only when the card recreates a figure of a paper)
   - ${PACKAGE_VERSIONS_RULE}
 - insight: "restsOn" (list of existing card ids, ${LEADS_TO_RESULTS_RULE}), "reasoning"
-- direction: "restsOn" (list of existing card ids that lead to at least two independent results: ${INDEPENDENT_RESULTS_RULE}), "conclusion" (what the cards it rests on have in common), "limitation" (the strongest limitation of the conclusion or a competing explanation), "nextTest" (the next observation or analysis that would tell the two apart), each in one or two sentences, optional "nextTestSpec" (the spec id of an existing spec that carries out the next test)
+- direction, whose "restsOn" leads to at least two independent results (${INDEPENDENT_RESULTS_RULE}):
+${DIRECTION_RECORD_FIELDS.map((field) => `  - ${field}`).join("\n")}
 - suggestion: "reason" (${SUGGESTION_REASON}), "link" (the http or https address of the external paper or online resource)
 - ${SOURCE_FILE_NAME_RULE}
 ${cropGuidance}${specPrefix === undefined ? "" : `\n${describeSpecs(specPrefix)}\n`}
 # Python environment and Nature figure style (computed cards)
 - Use only ${PYTHON_COMMAND} and ${UV_COMMAND} (never modify ${PYTHON_ENVIRONMENT}/ destructively while analyses may run).
-- Build every computed card <svg> with \`import ${FIGURE_STYLE_MODULE}\` (at ${FIGURE_STYLE_PATH}): \`fig = ${FIGURE_STYLE_MODULE}.Figure(card_width=1..4, height=..., aria_label="...")\` (widths 1->${CARD_FIGURE_WIDTHS[1]}, 2->${CARD_FIGURE_WIDTHS[2]}, 3->${CARD_FIGURE_WIDTHS[3]}, 4->${CARD_FIGURE_WIDTHS[4]}, height ${MIN_FIGURE_HEIGHT}..${MAX_FIGURE_HEIGHT}, aspect <= ${MAX_FIGURE_ASPECT_RATIO}x, light #ffffff background, Arial/Helvetica ${MIN_TEXT_PX}-${MAX_TEXT_PX}px black text, ${PANEL_LABEL_PX}px bold lowercase panel labels, Wong 2011 palette, data-tip attributes on marks), and write with \`${FIGURE_STYLE_MODULE}.write_card_html("${CARDS_FOLDER}/<card-id>.html", title, summary, fig)\`.
+- Build every computed card <svg> with \`import ${FIGURE_STYLE_MODULE}\` (at ${FIGURE_STYLE_PATH}): \`fig = ${FIGURE_STYLE_MODULE}.Figure(card_width=1..4, height=..., aria_label="...")\` (widths 1->${CARD_FIGURE_WIDTHS[1]}, 2->${CARD_FIGURE_WIDTHS[2]}, 3->${CARD_FIGURE_WIDTHS[3]}, 4->${CARD_FIGURE_WIDTHS[4]}, height ${MIN_FIGURE_HEIGHT}..${MAX_FIGURE_HEIGHT}, aspect <= ${MAX_FIGURE_ASPECT_RATIO}x, light #ffffff background, Arial/Helvetica ${MIN_TEXT_PX}-${MAX_TEXT_PX}px black text, ${PANEL_LABEL_PX}px bold lowercase panel labels, Wong 2011 palette, data-tip attributes on marks), and write with \`${FIGURE_STYLE_MODULE}.write_card_html("${remadeCardFolder ?? CARDS_FOLDER}/<card-id>.html", title, summary, fig)\`${options.kind === "remake-card" ? ` (or "${CARDS_FOLDER}/<new-card-id>.html" for a new card)` : ""}.
 `;
 }
 
@@ -640,8 +669,9 @@ function describeTargetedTask(options: TargetedRunInstructionOptions): string {
       `Feedback: ${JSON.stringify(options.feedback)}`,
       `- If "${options.targetCardId}" is listed in ${REMOVED_CARDS_FILE} or its files no longer exist in ${CARDS_FOLDER}/, make no changes and write \`[]\` to ${options.outputManifestPath}.`,
       `- Read ${CARDS_FOLDER}/${options.targetCardId}.html, ${CARDS_FOLDER}/${options.targetCardId}.json, and the relevant sources in ${SOURCES_FOLDER}/.`,
-      `- Either remake the card in its place: write the remade card file and its full card record as ${remadeCardFolder}/${options.targetCardId}.html and ${remadeCardFolder}/${options.targetCardId}.json, and write \`["${options.targetCardId}"]\` to ${options.outputManifestPath}; OR write one or more clearer cards with new unique card ids in ${CARDS_FOLDER}/ and write their ids as a JSON array to ${options.outputManifestPath}.`,
+      `- Either remake the card in its place: write the remade card file and its full card record as ${remadeCardFolder}/${options.targetCardId}.html and ${remadeCardFolder}/${options.targetCardId}.json, and write \`["${options.targetCardId}"]\` to ${options.outputManifestPath}; OR write one or more clearer cards under new unique card ids as ${CARDS_FOLDER}/<new-card-id>.html and ${CARDS_FOLDER}/<new-card-id>.json and write their ids as a JSON array to ${options.outputManifestPath}.`,
       `- Never change or remove ${CARDS_FOLDER}/${options.targetCardId}.html or ${CARDS_FOLDER}/${options.targetCardId}.json: once the run has ended, the app checks the remade cards and then decides whether "${options.targetCardId}" stays on the board.`,
+      `- When you remake no card, write \`[]\` to ${options.outputManifestPath}, and write to ${TARGETED_RUNS_WORK_FOLDER}/${options.runId}/${TARGETED_RUN_NO_REMAKE_REASON_FILE} one sentence of at most 25 words that says why the card stays as it is. The app shows it to the user when the run ends.`,
     ].join("\n");
   }
   if (options.kind === "redo-cards") {
@@ -864,14 +894,7 @@ An insight card's record also has:
 - "restsOn": a list of the ids of the cards on the board it rests on, ${LEADS_TO_RESULTS_RULE}
 - "reasoning": the reasoning in a few sentences
 A direction card's record also has:
-- "restsOn": a list of the ids of the cards on the board it rests on, which lead to at least two independent results, and the cards that speak against the conclusion
-- "conclusion": what the cards it rests on have in common, in one or two sentences
-- "limitation": the strongest limitation of the conclusion or a competing explanation, in one or two sentences
-- "nextTest": the next observation or analysis that would tell the conclusion and the limitation apart, in one or two sentences
-- "nextTestSpec", only when a spec carries out the next test: its spec id
-- "supports": the card id of the result that most strongly supports the conclusion
-- "against", only when a result speaks against the conclusion: the card id of the strongest such result, or of the one the limitation is about; never invent one
-- "supports" and "against" each name an extracted, computed or user card that "restsOn" leads to, directly or through insight or direction cards, and the app shows its title below the card as a link to it
+${DIRECTION_RECORD_FIELDS.map((field) => `- ${field}`).join("\n")}
 A question card's record also has:
 - "question": the question, as in its <h1>
 - "why": what the choice changes, which only the user can decide and the cards cannot tell
