@@ -657,14 +657,28 @@ export interface BoardReport {
 export interface SinceLastVisitReport {
   /** The new cards shown on the board or waiting under More results, other than direction and question cards, in the order shown. */
   newCards: { cardId: string; title?: string; kind: CardKind; isInMoreResults: boolean }[];
-  /** The findings of the findings note, without the cards they name, that a run added, reworded, marked disputed or dropped into the findings archive. */
-  findings: { text: string; change: "added" | "reworded" | "disputed" | "archived" }[];
+  /**
+   * The findings of the findings note, without the cards they name, that a run added, reworded, marked disputed or
+   * dropped into the findings archive, each with whether it is marked disputed now, or was when it was archived.
+   */
+  findings: { text: string; change: "added" | "reworded" | "disputed" | "archived"; isDisputed: boolean }[];
   /** The current direction card, when a run made or rewrote it with another conclusion; absent otherwise. */
   direction?: { cardId: string; title?: string; conclusion?: string };
   /** The choices that came and wait for the user. */
   choices: SinceLastVisitChoice[];
-  /** The sentences of the end-of-run message, when it was written since; each says why a run failed or what it could not read. */
-  failedRuns: string[];
+  /** The runs of analysis plans whose saved outcome is failed, ended since. */
+  failedRuns: FailedSpecRun[];
+  /** The sentences of the end-of-run message, when it was written since, such as why a run failed or what it could not read. */
+  messages: string[];
+}
+
+/** A run of an analysis plan that failed, as its saved record keeps it. */
+export interface FailedSpecRun {
+  specId: string;
+  title: string;
+  /** When the run ended, as an ISO date. */
+  endedAt: string;
+  reason: string | null;
 }
 
 /** A choice that waits for the user, with what opens the place where it is made. */

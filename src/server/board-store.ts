@@ -1825,10 +1825,21 @@ export class BoardStore {
       }
     }
     if (this.appDataFolder !== undefined) {
-      for (const folder of [APP_STAGING_FOLDER, "export-synthesis", "export-staging"]) {
+      // Only the app's own temporary entries are removed, and only from a real folder: a link there may lead to the user's files.
+      const temporaryNamePrefixes: Record<string, string> = {
+        [APP_STAGING_FOLDER]: SOURCES_BEING_COPIED_PREFIX,
+        "export-synthesis": "export-synthesis-",
+        "export-staging": "export-",
+      };
+      for (const [folder, prefix] of Object.entries(temporaryNamePrefixes)) {
         const dir = path.join(this.appDataFolder, folder);
+        const folderStats = await lstat(dir).catch(() => undefined);
+        if (folderStats === undefined || folderStats.isSymbolicLink() || !folderStats.isDirectory()) continue;
         for (const name of await readdir(dir).catch(() => [])) {
-          await rm(path.join(dir, name), { recursive: true, force: true }).catch(() => {});
+          if (!name.startsWith(prefix)) continue;
+          await removeConfinedTree(this.appDataFolder, [folder, name], this.appDataFolder).catch((error: unknown) =>
+            console.error(`A temporary folder of the app, "${folder}/${name}", could not be removed:`, error),
+          );
         }
       }
       // The runs' folders for their rewrites of the board's memory, left by an app that ended during a run; runs could write in them.
@@ -3842,6 +3853,10 @@ async function createStagingFolder(boardFolder: string, appDataFolder?: string):
   if (appDataFolder !== undefined) {
     const stagingRoot = path.join(appDataFolder, APP_STAGING_FOLDER);
     await mkdir(stagingRoot, { recursive: true, mode: 0o700 });
+    const rootStats = await lstat(stagingRoot);
+    if (rootStats.isSymbolicLink() || !rootStats.isDirectory()) {
+      throw new NotARealFolder(`"${stagingRoot}" is not a real folder, so it is not used.`);
+    }
     return await mkdtemp(path.join(stagingRoot, SOURCES_BEING_COPIED_PREFIX));
   }
   return await mkdtemp(path.join(boardFolder, SOURCES_BEING_COPIED_PREFIX));
@@ -5618,6 +5633,16 @@ async function findAppBoardStateFolder(boardFolder: string, appDataFolder: strin
       throw new BoardRecordsConflict(
         `Deep Dive did not open the folder "${path.basename(realBoard)}" because it matches the records of two different boards. Nothing was changed.`,
       );
+    }
+    // Found by the earlier name alone, the folder may be a copy that took the name: when a board folder beside it has the
+    // folder number kept for these records, that folder is the original and keeps them, and the copy gets fresh ones.
+    const otherFolderNumbers = Object.entries(index).filter(([key, id]) => id === recordedId && key.startsWith("inode:") && key !== inodeKey);
+    if (byInode === undefined && otherFolderNumbers.length > 0) {
+      for (const entry of await readdir(path.dirname(realBoard), { withFileTypes: true })) {
+        if (!entry.isDirectory() || entry.isSymbolicLink() || entry.name === path.basename(realBoard)) continue;
+        const folderNumber = await boardFolderInodeKey(path.join(path.dirname(realBoard), entry.name));
+        if (otherFolderNumbers.some(([key]) => key === folderNumber)) return undefined;
+      }
     }
     await recordBoardStateId(appDataFolder, index, realBoard, inodeKey, recordedId);
     return path.join(appDataFolder, APP_STATE_FOLDER, recordedId);

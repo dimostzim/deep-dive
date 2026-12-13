@@ -54,6 +54,7 @@ function makeRecords(board: BoardReport, cardTimes: Record<string, { kind: CardK
     cardRecords: new Map(Object.entries(cardTimes)),
     findingsVersions: [],
     specAddedTimes: new Map(),
+    failedSpecRuns: [],
     endOfRunMessageWrittenAt: undefined,
     startUpQuestionsAskedAt: undefined,
     ...fields,
@@ -111,27 +112,35 @@ describe("what changed since the last visit, from the board's records", () => {
       "- The lag phase is short for every strain (cards: lag)",
       "- Strain C stops growing at high density (cards: density)",
       "- Strain D is unchanged by the drug (cards: drug)",
+      "- Strain E grows at 42 degrees (cards: heat)",
+      "- [disputed] Strain F needs no iron (cards: iron)",
     ].join("\n");
+    // Added, then marked disputed by a later run while the user was away; reworded and disputed; archived while disputed.
     const now = [
       "## Established",
       "- Strain A grows faster than strain B in rich medium and minimal medium (cards: growth)",
       "- [disputed] The lag phase is short for every strain (cards: lag)",
       "- Strain C stops growing at high density (cards: density)",
       "- Glucose limits the final density (cards: glucose)",
+      "- [disputed] All strains respond to the drug (cards: respond)",
+      "- [disputed] Strain E grows at 42 degrees and at 45 degrees (cards: heat)",
     ].join("\n");
     const versions = [makeVersion(1, BEFORE - 1000, ""), makeVersion(2, BEFORE, atVisit), makeVersion(3, AFTER, now)];
     assert.deepEqual(describeChangesSince(LAST_VISIT, makeRecords(makeBoard({ findings: now }), {}, { findingsVersions: versions }))?.findings, [
-      { text: "Strain A grows faster than strain B in rich medium and minimal medium", change: "reworded" },
-      { text: "The lag phase is short for every strain", change: "disputed" },
-      { text: "Glucose limits the final density", change: "added" },
-      { text: "Strain D is unchanged by the drug", change: "archived" },
+      { text: "Strain A grows faster than strain B in rich medium and minimal medium", change: "reworded", isDisputed: false },
+      { text: "The lag phase is short for every strain", change: "disputed", isDisputed: true },
+      { text: "Glucose limits the final density", change: "added", isDisputed: false },
+      { text: "All strains respond to the drug", change: "added", isDisputed: true },
+      { text: "Strain E grows at 42 degrees and at 45 degrees", change: "reworded", isDisputed: true },
+      { text: "Strain D is unchanged by the drug", change: "archived", isDisputed: false },
+      { text: "Strain F needs no iron", change: "archived", isDisputed: true },
     ]);
   });
 
   test("a findings note whose first version came after the last visit lists every finding as added", () => {
     const now = "## Established\n- Strain A grows faster (cards: growth)\n";
     const report = describeChangesSince(LAST_VISIT, makeRecords(makeBoard({ findings: now }), {}, { findingsVersions: [makeVersion(1, AFTER, now)] }));
-    assert.deepEqual(report?.findings, [{ text: "Strain A grows faster", change: "added" }]);
+    assert.deepEqual(report?.findings, [{ text: "Strain A grows faster", change: "added", isDisputed: false }]);
   });
 
   test("the current direction card is listed when a run wrote it with a conclusion that no earlier direction card shown states", () => {
@@ -182,10 +191,22 @@ describe("what changed since the last visit, from the board's records", () => {
     ]);
   });
 
-  test("the sentences of an end-of-run message written after the last visit are listed as runs that failed", () => {
-    const board = makeBoard({ endOfRunMessage: 'The run failed: the agent program quit.\n"Fit the lag phase" failed: no data.' });
-    const report = describeChangesSince(LAST_VISIT, makeRecords(board, {}, { endOfRunMessageWrittenAt: AFTER }));
-    assert.deepEqual(report?.failedRuns, ["The run failed: the agent program quit.", '"Fit the lag phase" failed: no data.']);
+  test("the sentences of an end-of-run message written after the last visit are messages, and a run counts as failed only when its saved outcome is failed", () => {
+    // A board run that succeeded with a warning leaves one message and no failed run.
+    const warning = "1 question card was not shown: it was longer than the app allows.";
+    const warned = describeChangesSince(LAST_VISIT, makeRecords(makeBoard({ endOfRunMessage: warning }), {}, { endOfRunMessageWrittenAt: AFTER }));
+    assert.deepEqual([warned?.failedRuns, warned?.messages], [[], [warning]]);
+    // One run of an analysis plan failed while the board run left two messages; a failure before the visit is not listed.
+    const failedRun = { specId: "lag", title: "Fit the lag phase", endedAt: isoTime(AFTER), reason: "no data" };
+    const report = describeChangesSince(
+      LAST_VISIT,
+      makeRecords(makeBoard({ endOfRunMessage: 'The run failed: the agent program quit.\n"growth.csv" could not be read: the table is cut short.' }), {}, {
+        endOfRunMessageWrittenAt: AFTER,
+        failedSpecRuns: [failedRun, { ...failedRun, specId: "earlier", endedAt: isoTime(BEFORE) }],
+      }),
+    );
+    assert.deepEqual(report?.failedRuns, [failedRun]);
+    assert.deepEqual(report?.messages, ["The run failed: the agent program quit.", '"growth.csv" could not be read: the table is cut short.']);
   });
 });
 
@@ -308,7 +329,7 @@ describe("the time of the last visit on the server", () => {
     assert.deepEqual(report?.findings.map((finding) => finding.change), ["added"]);
     assert.match(report!.findings[0]!.text, /Result made while away/);
     assert.deepEqual(report?.choices, [{ kind: "spec", specId: "away-spec", title: "Fit the lag phase" }]);
-    assert.deepEqual(report?.failedRuns, ['"growth.csv" could not be read: the table is cut short.']);
+    assert.deepEqual([report?.failedRuns, report?.messages], [[], ['"growth.csv" could not be read: the table is cut short.']]);
     // What happens while the board is open does not change what its opening showed, and opening it again shows the same until the user leaves.
     assert.deepEqual(await readSinceLastVisit(board.id), report);
 

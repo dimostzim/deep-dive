@@ -2729,6 +2729,10 @@ export class RunController {
       // Keep the ephemeral synthesis workspace in app-private userData outside the live agent-writable board folder.
       const synthesisParent = path.join(this.uvSetup.dataFolder, "export-synthesis");
       await mkdir(synthesisParent, { recursive: true, mode: 0o700 });
+      const synthesisParentStats = await lstat(synthesisParent);
+      if (synthesisParentStats.isSymbolicLink() || !synthesisParentStats.isDirectory()) {
+        throw new ExportSynthesisSecurityError(`"${synthesisParent}" is not a real folder, so the export's text was not written. Remove it and export again.`);
+      }
       const realSynthesisParent = await realpath(synthesisParent);
       const workspace = await createEphemeralSynthesisWorkspace(realSynthesisParent, pinnedCards, interestProfile, sourcePaths);
       ephemeralFolder = workspace.folder;

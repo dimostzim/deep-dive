@@ -45,6 +45,7 @@ function summarizeSinceLastVisit(report: SinceLastVisitReport): string {
     report.direction !== undefined && "the direction changed",
     ...countChoices(report.choices),
     report.failedRuns.length > 0 && count(report.failedRuns.length, "run failed", "runs failed"),
+    report.messages.length > 0 && count(report.messages.length, "message", "messages"),
   ]
     .filter((part) => part !== false)
     .join(", ");
@@ -103,7 +104,12 @@ export function SinceLastVisit({
           <Group
             heading="Findings"
             items={report.findings.map((finding, index) => (
-              <Link key={index} text={finding.text} note={FINDING_CHANGE_NAMES[finding.change]} onClick={() => onOpenMemory("findings")} />
+              <Link
+                key={index}
+                text={finding.text}
+                note={`${FINDING_CHANGE_NAMES[finding.change]}${finding.isDisputed && finding.change !== "disputed" ? ", disputed" : ""}`}
+                onClick={() => onOpenMemory("findings")}
+              />
             ))}
           />
           {report.direction !== undefined && (
@@ -132,7 +138,15 @@ export function SinceLastVisit({
           />
           <Group
             heading="Runs that failed"
-            items={report.failedRuns.map((sentence, index) => (
+            items={report.failedRuns.map((run, index) => (
+              <li key={index} className="since-last-visit-message">
+                The run of the analysis plan "{run.title}" failed{run.reason === null ? "." : `: ${run.reason}`}
+              </li>
+            ))}
+          />
+          <Group
+            heading="Messages"
+            items={report.messages.map((sentence, index) => (
               <li key={index} className="since-last-visit-message">
                 {sentence}
               </li>

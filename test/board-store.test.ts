@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -148,6 +148,21 @@ for (const originOfA of ORIGINS) {
   }
 }
 
+test("after board folder Study is renamed Original and a copy of it with its board.json takes the name Study, opening the copy first gives it records of its own", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-board-copy-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { boardsFolder, store, makeOpenedBoardA } = await makeInstallations(root);
+  const original = await makeOpenedBoardA("this");
+  await rename(path.join(boardsFolder, original.id), path.join(boardsFolder, "Original"));
+  await cp(path.join(boardsFolder, "Original"), path.join(boardsFolder, original.id), { recursive: true });
+
+  assert.equal((await store.readBoard(original.id, null)).interestProfile, original.profileA);
+  assert.equal((await store.readBoard("Original", null)).interestProfile, original.profileA);
+  await store.writeMemoryFile(original.id, "interest-profile", { text: `${original.profileA}Only the copy\n` });
+  assert.doesNotMatch((await store.readBoard("Original", null)).interestProfile, /Only the copy/);
+  assert.equal((await store.listMemoryVersions("Original", "interest-profile")).length, 2);
+});
+
 test("records that an earlier version kept under the hash of a board folder's path go to an older board at that path only while no folder holds them, and never to a board imported there later", async (t) => {
   const root = await mkdtemp(path.join(tmpdir(), "deep-dive-board-legacy-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -186,6 +201,27 @@ test("records that an earlier version kept under the hash of a board folder's pa
   }
   assert.equal((await store.readBoard("Board A moved", null)).interestProfile, imported.profileA);
   assert.equal((await store.listMemoryVersions("Board A moved", "interest-profile")).length, 2);
+});
+
+test("at start, the app's staging folder that is a link to a folder elsewhere keeps that folder's files, and only the app's own temporary entries are removed from a real export folder", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-staging-link-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const boardsFolder = path.join(root, "boards");
+  const appDataFolder = path.join(root, "data");
+  const elsewhere = path.join(root, "elsewhere");
+  await Promise.all([mkdir(boardsFolder), mkdir(path.join(appDataFolder, "export-staging"), { recursive: true }), mkdir(elsewhere)]);
+  await writeFile(path.join(elsewhere, "thesis.docx"), "chapter 1\n");
+  await mkdir(path.join(elsewhere, ".sources-being-copied-AbC123"));
+  await symlink(elsewhere, path.join(appDataFolder, "staging"));
+  await mkdir(path.join(appDataFolder, "export-staging", "export-AbC123"));
+  await writeFile(path.join(appDataFolder, "export-staging", "notes.txt"), "mine\n");
+  const store = new BoardStore(boardsFolder, { agentProgram: "fake", model: "m" }, appDataFolder);
+
+  await store.removeUnfinishedSourceCopies();
+
+  assert.deepEqual((await readdir(elsewhere)).sort(), [".sources-being-copied-AbC123", "thesis.docx"]);
+  assert.equal(await readFile(path.join(elsewhere, "thesis.docx"), "utf8"), "chapter 1\n");
+  assert.deepEqual(await readdir(path.join(appDataFolder, "export-staging")), ["notes.txt"]);
 });
 
 test("a board folder whose folder number and board.json lead to the records of two different boards is not opened, and nothing is copied or changed", async (t) => {

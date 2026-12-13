@@ -30,6 +30,7 @@ import {
 import {
   JOB_STATES,
   type EstimateRange,
+  type FailedSpecRun,
   type JobState,
   type QueuedJobReport,
   type SpecRunOutcome,
@@ -362,6 +363,14 @@ export class JobStore {
   async readAddedTimes(boardId: string): Promise<Map<string, string>> {
     const state = await this.readState(await this.boards.boardFolder(boardId));
     return new Map([...state].map(([specId, entry]) => [specId, entry.addedAt]));
+  }
+
+  /** Returns the runs of specs of the board whose saved outcome is failed. */
+  async readFailedRuns(boardId: string): Promise<FailedSpecRun[]> {
+    const records = await this.readRunRecords(await this.boards.boardFolder(boardId));
+    return records
+      .filter((record) => record.outcome === "failed")
+      .map((record) => ({ specId: record.specId, title: record.title, endedAt: record.endedAt, reason: record.reason ?? null }));
   }
 
   /** Returns the text of a spec that is in the queue. */

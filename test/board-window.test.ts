@@ -655,7 +655,7 @@ with sync_playwright() as p:
     line = page.locator(".since-last-visit")
     line.wait_for()
     toggle = line.locator(".since-last-visit-toggle")
-    assert toggle.inner_text() == "Since your last visit: 12 new cards, 12 findings changed, 1 analysis plan waiting, 1 run failed", toggle.inner_text()
+    assert toggle.inner_text() == "Since your last visit: 12 new cards, 12 findings changed, 1 analysis plan waiting, 1 message", toggle.inner_text()
     assert toggle.get_attribute("aria-expanded") == "false"
     toggle.click()
     def group(name):
@@ -664,7 +664,7 @@ with sync_playwright() as p:
         assert group(name).locator(".since-last-visit-link").count() == 10, name
         assert group(name).locator("li.muted").inner_text() == "2 more", name
     assert "Computed card" in group("New cards").inner_text(), group("New cards").inner_text()
-    assert group("Runs that failed").inner_text().endswith('"growth.csv" could not be read: the table is cut short.'), group("Runs that failed").inner_text()
+    assert group("Messages").inner_text().endswith('"growth.csv" could not be read: the table is cut short.'), group("Messages").inner_text()
 
     # A new card opens enlarged, a finding opens the Findings tab of the board memory, and an analysis plan opens its dialog.
     group("New cards").locator(".since-last-visit-link").first.click()
@@ -1056,6 +1056,7 @@ report = {
         {"kind": "stated-line-proposal", "proposalId": "p1", "statedLine": "Look at strain A"},
     ],
     "failedRuns": [],
+    "messages": [],
 }
 with sync_playwright() as p:
     browser = p.chromium.launch(headless=True)

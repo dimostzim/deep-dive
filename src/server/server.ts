@@ -372,10 +372,11 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     const lastVisit = await store.readLastVisit(boardId);
     if (lastVisit === undefined) return null;
     const board = await readBoard(boardId);
-    const [cardRecords, findingsVersions, specAddedTimes, endOfRunMessageWrittenAt] = await Promise.all([
+    const [cardRecords, findingsVersions, specAddedTimes, failedSpecRuns, endOfRunMessageWrittenAt] = await Promise.all([
       store.readCardRecordTimes(boardId, board.cards.map((card) => card.id)),
       store.listMemoryVersions(boardId, "findings"),
       jobs.readAddedTimes(boardId),
+      jobs.readFailedRuns(boardId),
       store.readEndOfRunMessageTime(boardId),
     ]);
     return describeChangesSince(lastVisit, {
@@ -383,6 +384,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       cardRecords,
       findingsVersions,
       specAddedTimes,
+      failedSpecRuns,
       endOfRunMessageWrittenAt,
       startUpQuestionsAskedAt: runs.readStartUpQuestionsAskedAt(boardId),
     });

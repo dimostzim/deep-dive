@@ -1,6 +1,6 @@
 // What changed on a board since the user last left it, derived from the records the board keeps.
 
-import type { BoardReport, MemoryVersion, SinceLastVisitChoice, SinceLastVisitReport } from "../shared/api.ts";
+import type { BoardReport, FailedSpecRun, MemoryVersion, SinceLastVisitChoice, SinceLastVisitReport } from "../shared/api.ts";
 import { matchFindings, parseMemoryFile } from "../shared/board-memory.ts";
 import type { CardKind } from "../shared/card-record.ts";
 
@@ -13,6 +13,8 @@ export interface BoardRecordsSince {
   findingsVersions: readonly MemoryVersion[];
   /** By spec id, when the app first saw each spec, as an ISO date. */
   specAddedTimes: ReadonlyMap<string, string>;
+  /** The runs of specs whose saved outcome is failed. */
+  failedSpecRuns: readonly FailedSpecRun[];
   /** When the end-of-run message was last written, in milliseconds since 1970; undefined when there is none. */
   endOfRunMessageWrittenAt: number | undefined;
   /** When the start-up questions were asked, in milliseconds since 1970; undefined while none are shown. */
@@ -36,10 +38,12 @@ export function describeChangesSince(lastVisit: string, records: BoardRecordsSin
     findings: describeFindingChanges(records.findingsVersions, since),
     ...(direction === undefined ? {} : { direction }),
     choices: describeNewChoices(records, since, isWrittenSince),
-    failedRuns:
+    failedRuns: records.failedSpecRuns.filter((run) => Date.parse(run.endedAt) > since),
+    messages:
       board.endOfRunMessage !== null && (records.endOfRunMessageWrittenAt ?? 0) > since ? board.endOfRunMessage.split("\n").filter((line) => line.trim() !== "") : [],
   };
-  const isUnchanged = direction === undefined && [report.newCards, report.findings, report.choices, report.failedRuns].every((list) => list.length === 0);
+  const isUnchanged =
+    direction === undefined && [report.newCards, report.findings, report.choices, report.failedRuns, report.messages].every((list) => list.length === 0);
   return isUnchanged ? null : report;
 }
 
@@ -57,12 +61,15 @@ function describeFindingChanges(versions: readonly MemoryVersion[], since: numbe
   const matches = matchFindings(previousLines, lines, new Set([...previousLines, ...lines].flatMap((line) => line.cardIds)));
   const changes = lines.flatMap((line): SinceLastVisitReport["findings"] => {
     const held = matches.filter((match) => match.matchedLine === line).map((match) => match.previousLine);
-    if (held.length === 0) return [{ text: line.textWithoutCards, change: "added" }];
-    if (held.some((previous) => previous.text !== line.text)) return [{ text: line.textWithoutCards, change: "reworded" }];
-    if (line.isDisputed && held.every((previous) => !previous.isDisputed)) return [{ text: line.textWithoutCards, change: "disputed" }];
+    const { textWithoutCards: text, isDisputed } = line;
+    if (held.length === 0) return [{ text, change: "added", isDisputed }];
+    if (held.some((previous) => previous.text !== line.text)) return [{ text, change: "reworded", isDisputed }];
+    if (isDisputed && held.every((previous) => !previous.isDisputed)) return [{ text, change: "disputed", isDisputed }];
     return [];
   });
-  const archived = matches.filter((match) => match.matchedLine === undefined).map((match) => ({ text: match.previousLine.textWithoutCards, change: "archived" as const }));
+  const archived = matches
+    .filter((match) => match.matchedLine === undefined)
+    .map(({ previousLine }) => ({ text: previousLine.textWithoutCards, change: "archived" as const, isDisputed: previousLine.isDisputed }));
   return [...changes, ...archived];
 }
 
