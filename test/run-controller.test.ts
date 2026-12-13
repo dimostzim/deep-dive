@@ -674,8 +674,9 @@ test("run instructions define the question card, its record and its cap, say wha
   assert.match(updateInstruction, /Change no other file of the board folder, except the lines you append to the run's log\./);
 });
 
-test("run instructions define the direction card, allow insight cards a few sentences or bullet points, ask for short insightful text everywhere, and move superseded cards to the bottom", () => {
+test('run instructions define the direction card, allow insight cards a few sentences or bullet points, ask for short insightful text and the name "analysis plan" everywhere, and move superseded cards to the bottom', () => {
   const shortTextRule = /Short, insightful text: .*write no filler, and never restate in words what a figure already shows/;
+  const specNameRule = /Name a spec \(a plan for a long analysis\) "analysis plan" in every text the user reads, such as a card, a spec, the findings note, the interest profile or a report\./;
   const boardInstruction = createRunInstruction("Codex", "gpt-6.2-sol", new Date(2026, 11, 10), { interactionLogLines: 0, sources: [] }, undefined, "run-logs/run.jsonl");
   assert.match(boardInstruction, /Make cards of these six kinds only/);
   assert.match(
@@ -706,6 +707,7 @@ test("run instructions define the direction card, allow insight cards a few sent
   assert.match(boardInstruction, /Insight card: what follows from the cards it rests on, in a few sentences or bullet points/);
   assert.doesNotMatch(boardInstruction, /Insight card:[^\n]*at most two sentences/);
   assert.match(boardInstruction, shortTextRule);
+  assert.match(boardInstruction, specNameRule);
   assert.match(
     boardInstruction,
     /A card that a newer card shows better or supersedes goes to the bottom of the card order, which keeps it out of Set aside; never delete it, and never move a pinned card or a user card for this reason\./,
@@ -724,6 +726,7 @@ test("run instructions define the direction card, allow insight cards a few sent
     /- direction: "restsOn" \(list of existing card ids that lead to at least two independent results: [^)]+\), "conclusion" \([^)]+\), "limitation" \([^)]+\), "nextTest" \([^)]+\), each in one or two sentences, optional "nextTestSpec" \(the spec id of an existing spec that carries out the next test\)/,
   );
   assert.match(remakeInstruction, shortTextRule);
+  assert.match(remakeInstruction, specNameRule);
   assert.match(
     remakeInstruction,
     /- Never change or remove cards\/growth-direction\.html or cards\/growth-direction\.json: once the run has ended, the app checks the remade cards and then decides whether "growth-direction" stays on the board\./,
@@ -734,6 +737,9 @@ test("run instructions define the direction card, allow insight cards a few sent
 
   const exportInstruction = createExportReportInstruction({ reportTitle: "Report", boardName: "Board", notes: "", interestProfile: "", pinnedCards: [], parts: [], isCurrentDirectionLeftOut: false });
   assert.match(exportInstruction, shortTextRule);
+  assert.match(exportInstruction, specNameRule);
+  assert.match(createInterestProfileUpdateInstruction(0, 2, RUN_LOG_FILE), specNameRule);
+  assert.match(createFindingsRebuildInstruction({ pinnedCardIds: [], thumbsUpCardIds: [] }, []), specNameRule);
 });
 
 test("every instruction that makes cards asks for a follow-up question only when the card raises one, gives each card kind the same job and caption rule, draws no picture in place of a paper's figure, and lets a search or a prompt make no card", () => {

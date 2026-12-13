@@ -50,7 +50,7 @@ Each run shows at most three new results on the board, those that answer an open
 
 When you open a board again and runs changed it since you left, one closed line above the cards says what changed: new cards, changed findings, choices that wait for you and runs that failed. Opened, it lists them, each a link to its place.
 
-A long analysis is not run during a run: it waits as a spec, a short plain-language plan, in the Jobs list, where you can view, edit or dismiss it.
+A long analysis is not run during a run: it waits in the Jobs list as an analysis plan, written in plain language, which you can view, edit, run or dismiss.
 
 Thumbs up, thumbs down, pins and prompts shape the next runs. After you change the answer to a question, **Asked questions** lists the computed and insight cards that were made with the earlier answer: **Redo these** remakes, in one run, those whose result depends on the answer, and **Keep them** leaves them as they are. Pinned cards can be exported as a git repository with the analysis code and a report, `REPORT.md`, built like a short paper from the findings note: Summary, Introduction, Results, Negative results, Discussion, Conclusion and next steps, Methods and reproducibility, and Sources, each left out when it has nothing to say. The Limitations paragraph of the Discussion and the conclusions and next steps are the pinned direction cards' own words. Terms are defined in [GLOSSARY.md](GLOSSARY.md).
 

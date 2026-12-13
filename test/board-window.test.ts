@@ -666,7 +666,7 @@ with sync_playwright() as p:
     assert "Computed card" in group("New cards").inner_text(), group("New cards").inner_text()
     assert group("Runs that failed").inner_text().endswith('"growth.csv" could not be read: the table is cut short.'), group("Runs that failed").inner_text()
 
-    # A new card opens enlarged, a finding opens the Findings tab of the board memory, and a spec opens the spec.
+    # A new card opens enlarged, a finding opens the Findings tab of the board memory, and an analysis plan opens its dialog.
     group("New cards").locator(".since-last-visit-link").first.click()
     page.wait_for_selector('.card[data-card-id="away-1"] .card-panel.enlarged')
     page.keyboard.press("Escape")
@@ -679,7 +679,7 @@ with sync_playwright() as p:
     memory.wait_for(state="hidden")
     group("Choices waiting").get_by_role("button", name="Fit the lag phase").click()
     page.wait_for_selector(".spec-modal")
-    page.get_by_role("button", name="Close the spec").click()
+    page.get_by_role("button", name="Close the analysis plan").click()
     page.wait_for_selector(".spec-modal", state="detached")
 
     # Dismissed, the line goes, and the board opened again with nothing changed has none.
@@ -932,6 +932,9 @@ with sync_playwright() as p:
     run_card.locator(".direction-parts dt").first.click()
     panel = page.locator('.card[data-card-id="direction-run"] .card-panel.enlarged')
     panel.wait_for()
+    # The card record names the analysis plan of the next test with the app's word.
+    panel.locator(".line-of-origin").click()
+    assert "Analysis plan of the next test" in panel.locator(".card-record dt").all_inner_texts(), panel.locator(".card-record dt").all_inner_texts()
     with open(record_file) as file:
         record = json.load(file)
     record["conclusion"] = "Strain C grows slowest in both experiments."
@@ -1025,12 +1028,12 @@ with sync_playwright() as p:
     status, _ = api(f"api/boards/{enc}/jobs/j-ui0002-refused/run", {})
     assert status == 201, status
     refused.get_by_role("button", name="Run analysis").click()
-    page.locator(".run-message", has_text="already running").wait_for()
+    page.locator(".run-message", has_text='The analysis plan "j-ui0002-refused" is already running.').wait_for()
     refused.locator(".direction-parts dt").first.click()
     refused_panel = refused.locator(".card-panel.enlarged")
     refused_panel.wait_for()
     refused_panel.get_by_role("button", name="Run analysis").click()
-    refused_panel.locator(".enlarged-card-error", has_text="already running").wait_for()
+    refused_panel.locator(".enlarged-card-error", has_text='The analysis plan "j-ui0002-refused" is already running.').wait_for()
     os.remove(hold_file)
     assert page_errors == [], page_errors
     browser.close()

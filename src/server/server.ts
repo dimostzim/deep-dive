@@ -1159,7 +1159,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     // Keep going: the run of the spec that went on 3 times as long as its estimate goes on as long again.
     if (parts.length === 6 && item === "jobs" && cardId !== undefined && cardItem === "keep-going" && method === "POST") {
       await store.boardFolder(boardId);
-      if (!runs.keepSpecRunGoing(boardId, cardId)) throw new RequestError(404, `No run of the spec "${cardId}" is waiting for an answer.`);
+      if (!runs.keepSpecRunGoing(boardId, cardId)) throw new RequestError(404, `No run of the analysis plan "${cardId}" is waiting for an answer.`);
       return sendJson(response, await readBoard(boardId));
     }
     // A run may read the interest profile or the findings note at its start and rewrite it at its end, which would lose an edit saved in between.
@@ -1687,7 +1687,7 @@ function parseExportPinnedRequest(body: unknown): ExportPinnedRequest {
 
 function parseWriteSpecRequest(body: unknown): WriteSpecRequest {
   const text = (body as Partial<WriteSpecRequest> | null)?.text;
-  if (typeof text !== "string") throw new RequestError(400, "A spec needs text.");
+  if (typeof text !== "string") throw new RequestError(400, "An analysis plan needs text.");
   return { text };
 }
 

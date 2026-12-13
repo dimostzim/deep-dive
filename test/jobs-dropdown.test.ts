@@ -438,10 +438,12 @@ with sync_playwright() as p:
     assert row.locator(".queued-job-estimate").inner_text() == "est. 10-30 min"
     assert row.locator(".queued-job-view, .queued-job-edit, .queued-job-outputs-toggle, .job-state").count() == 0
 
-    # Clicking the spec title button opens the spec to read, with raw HTML shown as text.
+    # Clicking the spec title button opens the spec to read, with raw HTML shown as text, under the name the user reads.
     row.locator(".queued-job-title").click()
     page.wait_for_selector(".jobs-popover", state="detached")
     page.wait_for_selector(".spec-markdown")
+    assert page.locator(".spec-modal-title").inner_text().strip() == "Analysis plan"
+    assert page.get_by_role("button", name="Close the analysis plan").count() == 1
     assert page.locator(".spec-markdown h3").inner_text() == "Bootstrap the lag phase"
     assert page.locator(".spec-markdown h4").all_inner_texts()[0].lower() == "question"
     assert page.locator(".spec-markdown ol li").count() == 2
@@ -450,7 +452,7 @@ with sync_playwright() as p:
 
     # Edit inside the modal saves the text; the row never shows "out of date".
     page.locator(".spec-modal-edit").click()
-    editor = page.locator(".spec-editor")
+    editor = page.get_by_role("textbox", name="Analysis plan text")
     editor.fill(editor.input_value().replace("about 10-30 min", "about 2-3 h"))
     page.get_by_role("button", name="Save").click()
     page.wait_for_selector(".spec-markdown")
@@ -460,6 +462,7 @@ with sync_playwright() as p:
     trigger.click()
     page.wait_for_selector(".jobs-popover")
     assert row.locator(".queued-job-estimate").inner_text() == "est. 2-3 h"
+    assert row.locator(".queued-job-estimate").get_attribute("title") == "Estimated before the analysis plan was edited"
     assert "out of date" not in page.locator(".jobs-popover").inner_text().lower()
 
     # Run carries out the spec; once done it moves to Finished with "Done · 1 card", Show cards, Run again, and Remove.
@@ -493,6 +496,7 @@ with sync_playwright() as p:
     slow_running.locator(".queued-job-title").click()
     page.wait_for_selector(".spec-markdown")
     assert page.locator(".spec-modal-edit").is_disabled()
+    assert page.locator(".spec-modal-edit").get_attribute("title") == "A running analysis plan cannot be edited"
     page.keyboard.press("Escape")
     page.wait_for_selector(".spec-modal", state="detached")
     trigger.click()

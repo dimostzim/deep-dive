@@ -372,11 +372,11 @@ export class JobStore {
 
   /** Replaces the text of a spec that is in the queue, marking it edited and its estimate out of date, and logs the edit. */
   async writeSpecText(boardId: string, specId: string, text: string): Promise<void> {
-    if (Buffer.byteLength(text) > MAX_SPEC_BYTES) throw new InvalidBoardRequest(`A spec can hold at most ${MAX_SPEC_BYTES / 1024} KiB.`);
+    if (Buffer.byteLength(text) > MAX_SPEC_BYTES) throw new InvalidBoardRequest(`An analysis plan can hold at most ${MAX_SPEC_BYTES / 1024} KiB.`);
     await this.recordInOrder(async () => {
       const boardFolder = await this.boards.boardFolder(boardId);
       const { entry } = await this.readQueuedSpec(boardFolder, specId);
-      if (entry.state === "running") throw new SpecIsRunning(`The spec "${specId}" is running, so it cannot be edited.`);
+      if (entry.state === "running") throw new SpecIsRunning(`The analysis plan "${specId}" is running, so it cannot be edited.`);
       await writeConfinedFile(boardFolder, JOBS_WORK_FOLDER.split("/"), specId + SPEC_FILE_EXTENSION, text);
       const state = await this.readState(boardFolder);
       state.set(specId, { ...entry, state: "edited", estimateOutOfDate: true });
@@ -390,7 +390,7 @@ export class JobStore {
     await this.recordInOrder(async () => {
       const boardFolder = await this.boards.boardFolder(boardId);
       const { entry } = await this.readQueuedSpec(boardFolder, specId);
-      if (entry.state === "running") throw new SpecIsRunning(`The spec "${specId}" is running, so it cannot be dismissed.`);
+      if (entry.state === "running") throw new SpecIsRunning(`The analysis plan "${specId}" is running, so it cannot be dismissed.`);
       const state = await this.readState(boardFolder);
       state.set(specId, { ...entry, state: "dismissed" });
       await this.writeState(boardFolder, state);
@@ -406,7 +406,7 @@ export class JobStore {
     return this.recordInOrder(async () => {
       const boardFolder = await this.boards.boardFolder(boardId);
       const { text, entry } = await this.readQueuedSpec(boardFolder, specId);
-      if (entry.state === "running") throw new SpecIsRunning(`The spec "${specId}" is already running.`);
+      if (entry.state === "running") throw new SpecIsRunning(`The analysis plan "${specId}" is already running.`);
       const runFolder = specRunFolder(specId, runId);
       await writeConfinedFile(boardFolder, runFolder.split("/"), SPEC_RUN_SPEC_FILE, text);
       for (const folder of [SPEC_RUN_SCRIPTS_FOLDER, SPEC_RUN_RESULTS_FOLDER, SPEC_RUN_LOGS_FOLDER]) {
@@ -635,7 +635,7 @@ export class JobStore {
   }
 
   private async readQueuedSpec(boardFolder: string, specId: string): Promise<{ text: string; entry: JobStateEntry }> {
-    const notFound = new BoardNotFound(`No spec "${specId}" is in the queue.`);
+    const notFound = new BoardNotFound(`No analysis plan "${specId}" is in the queue.`);
     if (!isValidSpecId(specId)) throw notFound;
     const text = await readConfinedTextFile(boardFolder, [...JOBS_WORK_FOLDER.split("/"), specId + SPEC_FILE_EXTENSION], MAX_SPEC_BYTES);
     const state = await this.readState(boardFolder);
@@ -885,7 +885,7 @@ function fitManifestInSize(manifest: SpecRunManifest): SpecRunManifest {
     title: manifest.title.slice(0, Math.max(kept, MIN_TITLE_CHARACTERS_KEPT)),
     summary: kept === 0 ? null : summary.slice(0, kept),
   }));
-  if (!fits(shorterText)) throw new Error(`The record of the run "${manifest.runId}" of the spec "${manifest.specId}" does not fit in ${MAX_SPEC_RUN_MANIFEST_BYTES} bytes.`);
+  if (!fits(shorterText)) throw new Error(`The record of the run "${manifest.runId}" of the analysis plan "${manifest.specId}" does not fit in ${MAX_SPEC_RUN_MANIFEST_BYTES} bytes.`);
   return shorterText;
 }
 

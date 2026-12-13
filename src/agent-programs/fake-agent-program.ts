@@ -341,7 +341,7 @@ export class FakeAgentProgram implements AgentProgram {
       for (const spec of specs) {
         const specFileName = spec.id + SPEC_FILE_EXTENSION;
         if ((await verifyConfinedPath(request.boardFolder, `${JOBS_WORK_FOLDER}/${specFileName}`)) !== undefined) continue;
-        reportProgress(`Writing spec ${spec.id}`);
+        reportProgress(`Writing analysis plan ${spec.id}`);
         await writeConfinedFile(request.boardFolder, JOBS_WORK_FOLDER.split("/"), specFileName, spec.text);
         if (!(await pauseUntilStopped())) return;
       }
@@ -600,7 +600,7 @@ async function runFakeTargetedTask(options: {
       cards: [],
       summary: "The fake agent program saved one table.",
     };
-    reportProgress(`Carrying out spec ${task.specId}`);
+    reportProgress(`Carrying out analysis plan ${task.specId}`);
     const runSegments = task.runFolder.split("/");
     if (task.estimateOutOfDate) {
       const specText = await readFile(path.join(request.boardFolder, task.specFile), "utf8");

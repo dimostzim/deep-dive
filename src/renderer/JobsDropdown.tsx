@@ -359,7 +359,7 @@ export function JobsDropdown({
           ) : (
             job.estimate !== null && (
               <span className="queued-job-meta">
-                <span className="queued-job-estimate" title={job.estimateOutOfDate ? "Estimated before the spec was edited" : undefined}>
+                <span className="queued-job-estimate" title={job.estimateOutOfDate ? "Estimated before the analysis plan was edited" : undefined}>
                   {formatEstimate(job.estimate)}
                 </span>
               </span>

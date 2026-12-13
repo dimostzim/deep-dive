@@ -41,12 +41,12 @@ What is kept about where a card came from and how it was made.
 _Avoid_: Provenance, metadata, trace, details
 
 **Job**:
-One item of the Jobs list of a board: a run, an export, or a spec.
+One item of the Jobs list of a board: a run, an export, or an analysis plan.
 _Avoid_: Task, queue item
 
-**Spec**:
-A short plain-language plan for a long analysis, written by a run for an agent to carry out and readable by the user, that waits in the Jobs queue until the user runs or dismisses it.
-_Avoid_: Analysis suggestion, plan, proposal
+**Analysis plan**:
+A short plain-language plan for a long analysis, written by a run for an agent to carry out and readable by the user, that waits in the Jobs queue until the user runs or dismisses it. The code and the board folder call it `spec`.
+_Avoid_: Spec (in texts the user reads), analysis suggestion, plan, proposal
 
 **Agent program**:
 A program installed on the user's machine that, given an instruction, reads files, runs code and writes files by itself.

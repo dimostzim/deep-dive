@@ -116,9 +116,9 @@ export function SpecModal({
         <header className="add-card-header">
           <h2 className="spec-modal-title">
             <FileText size={15} strokeWidth={1.85} aria-hidden="true" />
-            <span>Spec</span>
+            <span>Analysis plan</span>
           </h2>
-          <button type="button" className="add-card-close" onClick={onClose} aria-label="Close the spec" title="Close">
+          <button type="button" className="add-card-close" onClick={onClose} aria-label="Close the analysis plan" title="Close">
             <X size={15} strokeWidth={1.85} aria-hidden="true" />
           </button>
         </header>
@@ -127,7 +127,7 @@ export function SpecModal({
           error === undefined && (
             <p className="muted spec-modal-loading">
               <Loader2 size={13} strokeWidth={2} className="spin" aria-hidden="true" />
-              <span>Loading the spec…</span>
+              <span>Loading the analysis plan…</span>
             </p>
           )
         ) : mode === "view" ? (
@@ -138,7 +138,7 @@ export function SpecModal({
             className="spec-editor"
             value={draft}
             onChange={(event) => setDraft(event.target.value)}
-            aria-label="Spec text"
+            aria-label="Analysis plan text"
             spellCheck={false}
             disabled={isSaving}
           />
@@ -158,7 +158,7 @@ export function SpecModal({
                 type="button"
                 className="secondary spec-modal-edit"
                 disabled={job.state === "running"}
-                title={job.state === "running" ? "A running spec cannot be edited" : undefined}
+                title={job.state === "running" ? "A running analysis plan cannot be edited" : undefined}
                 onClick={() => setMode("edit")}
               >
                 <Pencil size={13} strokeWidth={1.9} aria-hidden="true" />

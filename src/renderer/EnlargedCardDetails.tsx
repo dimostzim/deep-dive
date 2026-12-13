@@ -28,7 +28,7 @@ const FIELD_LABELS: Record<CardRecordField, string> = {
   nextTest: "What to do next",
   supports: "Supports",
   against: "Against",
-  nextTestSpec: "Spec of the next test",
+  nextTestSpec: "Analysis plan of the next test",
   sources: "Sources",
   question: "Question",
   options: "Options",
