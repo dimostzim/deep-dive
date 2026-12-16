@@ -1,0 +1,1303 @@
+// Parameterized Python check runner and zero-LLM parameter rerunner for Deep Dive v2.
+// Without options.commandWrapper, isolation is workspace-level (a temporary directory containing
+// only declared inputs plus a minimal environment), intended for trusted scripts. Callers executing
+// untrusted scripts should supply options.commandWrapper (e.g. buildSandboxedCommand) to enforce
+// OS-level process sandboxing.
+
+import { spawn } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import {
+  copyFile,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { renderDraftMarkdown } from "./draft-renderer.ts";
+import { evaluateProject } from "./evaluator.ts";
+import {
+  assertSafeRelativePath,
+  assertValidId,
+  extractCsvDataUnit,
+  readCheckParams,
+  readOnDiskCheckHashes,
+  readProject,
+  resolveSafeProjectPath,
+  sha256File,
+  sha256Text,
+  withCheckLock,
+  withProjectLock,
+  writeCheckParams,
+  writeProject,
+} from "./store.ts";
+import { computeBriefingDiff } from "./tracked-changes.ts";
+import type {
+  BriefingDiff,
+  Check,
+  CheckResultPayload,
+  CheckRunRecord,
+  CheckVerdict,
+  DataUnit,
+  DraftProject,
+  EvaluatedProject,
+  KeyedTable,
+} from "./types.ts";
+
+const DEFAULT_PYTHON_COMMAND = "python3";
+const DEFAULT_TIMEOUT_MS = 30_000;
+const VERSION_TIMEOUT_MS = 10_000;
+const MAX_EXEC_BUFFER_BYTES = 10 * 1024 * 1024;
+const MAX_OUTPUT_TAIL_CHARS = 4_000;
+
+const CHECKS_DIR = "checks";
+const SOURCES_DIR = "sources";
+const DRAFT_MD_FILE = "DRAFT.md";
+const DEFAULT_SCRIPT_FILE = "script.py";
+const DEFAULT_PARAMS_FILE = "params.json";
+const DEFAULT_OUT_DIR = "out";
+const RESULT_FILE = "result.json";
+
+const VALID_RESULT_VERDICTS: ReadonlySet<string> = new Set<Exclude<CheckVerdict, "stale">>([
+  "supports",
+  "contradicts",
+  "fragile",
+  "inconclusive",
+  "failed",
+]);
+
+export class CheckAbortedError extends Error {
+  readonly executedCheckCount?: number;
+  readonly addedCheckIds?: string[];
+
+  constructor(message: string, details?: { executedCheckCount?: number; addedCheckIds?: string[] }) {
+    super(message);
+    this.name = "CheckAbortedError";
+    if (details?.executedCheckCount !== undefined) {
+      this.executedCheckCount = details.executedCheckCount;
+    }
+    if (details?.addedCheckIds !== undefined) {
+      this.addedCheckIds = details.addedCheckIds;
+    }
+  }
+}
+
+export type CheckCommandWrapper = (
+  cmd: string,
+  args: string[],
+  cwd: string,
+) => { command: string; args: string[] };
+
+export interface RunDataCheckOptions {
+  pythonCommand?: string;
+  timeoutMs?: number;
+  commandWrapper?: CheckCommandWrapper;
+  signal?: AbortSignal;
+  deadlineMs?: number;
+}
+
+export interface StagedDataCheckExecutionResult {
+  updatedCheck: Check;
+  scriptText: string;
+  paramsText: string;
+  outputFiles: Array<{ relPath: string; bytes: Buffer }>;
+}
+
+export interface RunDataCheckResult {
+  project: DraftProject;
+  check: Check;
+  evaluated: EvaluatedProject;
+}
+
+export interface UpdateCheckParamsAndRerunResult {
+  before: EvaluatedProject;
+  after: EvaluatedProject;
+  diff: BriefingDiff;
+  check: Check;
+}
+
+interface ExecResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  aborted: boolean;
+  signal?: string;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isErrnoWithCode(error: unknown, code: string): boolean {
+  return typeof error === "object" && error !== null && "code" in error && (error as { code?: unknown }).code === code;
+}
+
+function trimTail(text: string): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= MAX_OUTPUT_TAIL_CHARS) {
+    return trimmed;
+  }
+  return trimmed.slice(trimmed.length - MAX_OUTPUT_TAIL_CHARS);
+}
+
+async function writeTextAtomic(filePath: string, content: string): Promise<void> {
+  const dir = path.dirname(filePath);
+  await mkdir(dir, { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    await writeFile(tmpPath, content, "utf8");
+    await rename(tmpPath, filePath);
+  } catch (err) {
+    await rm(tmpPath, { force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+function resolveCheckScopedRelPath(
+  checkId: string,
+  provided: string | undefined,
+  defaultLeaf: string,
+  label: string,
+): string {
+  const prefix = `${CHECKS_DIR}/${checkId}/`;
+  const candidate = provided ?? `${prefix}${defaultLeaf}`;
+  const safeRel = assertSafeRelativePath(candidate, label);
+  if (!safeRel.startsWith(prefix)) {
+    throw new Error(`Invalid ${label}: "${safeRel}" must reside under "${prefix}"`);
+  }
+  return safeRel;
+}
+
+async function resolveSafeRegularProjectFile(
+  projectDir: string,
+  relPath: string,
+  label: string,
+): Promise<string> {
+  const fullPath = await resolveSafeProjectPath(projectDir, relPath, label);
+  const info = await stat(fullPath);
+  if (!info.isFile()) {
+    throw new Error(`Invalid ${label}: "${relPath}" is not a regular file`);
+  }
+  return fullPath;
+}
+
+async function resolveSafeSourceFile(
+  projectDir: string,
+  sourceRel: string,
+  label: string,
+): Promise<string> {
+  const safeRel = assertSafeRelativePath(sourceRel, label);
+  const fullPath = await resolveSafeProjectPath(projectDir, `${SOURCES_DIR}/${safeRel}`, label);
+  const sourcesRootReal = await realpath(path.join(projectDir, SOURCES_DIR));
+  const targetReal = await realpath(fullPath);
+  if (targetReal !== sourcesRootReal && !targetReal.startsWith(sourcesRootReal + path.sep)) {
+    throw new Error(`Invalid ${label}: "${sourceRel}" escapes ${SOURCES_DIR}/ directory`);
+  }
+  const info = await stat(targetReal);
+  if (!info.isFile()) {
+    throw new Error(`Invalid ${label}: "${sourceRel}" is not a regular file`);
+  }
+  return targetReal;
+}
+
+function buildMinimalEnv(tempWorkspace: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    HOME: tempWorkspace,
+    TMPDIR: tempWorkspace,
+    TEMP: tempWorkspace,
+    TMP: tempWorkspace,
+    PYTHONNOUSERSITE: "1",
+    PYTHONDONTWRITEBYTECODE: "1",
+    PYTHONUNBUFFERED: "1",
+    LC_ALL: "C.UTF-8",
+    LANG: "C.UTF-8",
+  };
+  if (process.env.PATH !== undefined) {
+    env.PATH = process.env.PATH;
+  }
+  if (process.env.SYSTEMROOT !== undefined) {
+    env.SYSTEMROOT = process.env.SYSTEMROOT;
+  }
+  return env;
+}
+
+function killChildProcessTree(pid: number | undefined, fallbackKill: () => void): void {
+  if (pid !== undefined && process.platform !== "win32") {
+    try {
+      process.kill(-pid, "SIGKILL");
+      return;
+    } catch {
+      // Process group may already have exited or not be a group leader; fall back to direct kill.
+    }
+  }
+  try {
+    fallbackKill();
+  } catch {
+    // Already exited.
+  }
+}
+
+function execProcess(
+  command: string,
+  args: readonly string[],
+  options: { cwd?: string; timeoutMs: number; env: NodeJS.ProcessEnv; signal?: AbortSignal },
+): Promise<ExecResult> {
+  if (options.signal?.aborted) {
+    return Promise.resolve({
+      exitCode: 130,
+      stdout: "",
+      stderr: "Aborted before execution",
+      timedOut: false,
+      aborted: true,
+    });
+  }
+
+  return new Promise((resolve, reject) => {
+    const detached = process.platform !== "win32";
+    const child = spawn(command, [...args], {
+      cwd: options.cwd,
+      env: options.env,
+      detached,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let timedOut = false;
+    let aborted = false;
+    let bufferExceeded = false;
+    let settled = false;
+
+    const killTree = () => killChildProcessTree(child.pid, () => child.kill("SIGKILL"));
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (options.signal) {
+        options.signal.removeEventListener("abort", onAbort);
+      }
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      aborted = true;
+      killTree();
+    };
+
+    if (options.signal) {
+      options.signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      timedOut = true;
+      killTree();
+    }, Math.max(1, Math.ceil(options.timeoutMs)));
+    timer.unref?.();
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > MAX_EXEC_BUFFER_BYTES) {
+        bufferExceeded = true;
+        killTree();
+        return;
+      }
+      stdoutChunks.push(chunk);
+    });
+
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderrBytes += chunk.length;
+      if (stderrBytes > MAX_EXEC_BUFFER_BYTES) {
+        bufferExceeded = true;
+        killTree();
+        return;
+      }
+      stderrChunks.push(chunk);
+    });
+
+    child.on("error", (err: NodeJS.ErrnoException) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (err.code === "ENOENT" || err.code === "EACCES") {
+        reject(new Error(`Failed to execute "${command}": ${err.message}`));
+        return;
+      }
+      resolve({
+        exitCode: 1,
+        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+        stderr: err.message,
+        timedOut,
+        aborted,
+      });
+    });
+
+    child.on("close", (code, sig) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+      let stderr = Buffer.concat(stderrChunks).toString("utf8");
+      if (bufferExceeded) {
+        stderr = `${stderr}\nProcess output exceeded maximum buffer size (${MAX_EXEC_BUFFER_BYTES} bytes)`.trim();
+      }
+      const exitCode =
+        typeof code === "number" && Number.isInteger(code)
+          ? code
+          : aborted
+            ? 130
+            : timedOut
+              ? 124
+              : 1;
+      resolve({
+        exitCode,
+        stdout,
+        stderr,
+        timedOut,
+        aborted,
+        ...(typeof sig === "string" ? { signal: sig } : {}),
+      });
+    });
+  });
+}
+
+async function detectPythonVersion(
+  pythonCommand: string,
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<string> {
+  const result = await execProcess(pythonCommand, ["--version"], {
+    timeoutMs: Math.min(timeoutMs, VERSION_TIMEOUT_MS),
+    env,
+    ...(signal !== undefined ? { signal } : {}),
+  });
+  if (result.aborted || signal?.aborted) {
+    throw new CheckAbortedError("Check aborted during Python version detection");
+  }
+  if (result.exitCode !== 0) {
+    throw new Error(`Failed to detect Python version using "${pythonCommand} --version": ${trimTail(result.stderr)}`);
+  }
+  const combined = (result.stdout || result.stderr).trim();
+  if (combined.length === 0) {
+    throw new Error(`"${pythonCommand} --version" produced empty output`);
+  }
+  return combined;
+}
+
+/**
+ * Verifies every segment under baseDir is a real file/directory (no symlinks) and returns the final file path.
+ */
+async function resolveNonSymlinkFileInside(baseDir: string, relPath: string, label: string): Promise<string> {
+  const safeRel = assertSafeRelativePath(relPath, label);
+  const baseReal = await realpath(baseDir);
+  const segments = safeRel.split("/");
+  let current = baseReal;
+
+  for (let i = 0; i < segments.length; i += 1) {
+    const segment = segments[i]!;
+    const next = path.resolve(current, segment);
+    if (next !== baseReal && !next.startsWith(baseReal + path.sep)) {
+      throw new Error(`${label} "${relPath}" escapes output directory`);
+    }
+    const info = await lstat(next);
+    if (info.isSymbolicLink()) {
+      throw new Error(`${label} "${relPath}" must not contain symlinks`);
+    }
+    if (i < segments.length - 1) {
+      if (!info.isDirectory()) {
+        throw new Error(`${label} "${relPath}" parent is not a directory`);
+      }
+    } else if (!info.isFile()) {
+      throw new Error(`${label} "${relPath}" is not a regular file`);
+    }
+    current = next;
+  }
+
+  return current;
+}
+
+function validateResultTable(raw: unknown): KeyedTable {
+  if (!isPlainObject(raw)) {
+    throw new Error("result.table must be an object");
+  }
+  if (typeof raw.keyColumn !== "string" || raw.keyColumn.trim().length === 0) {
+    throw new Error("result.table.keyColumn must be a non-empty string");
+  }
+  const keyColumn = raw.keyColumn;
+  if (!Array.isArray(raw.columns) || raw.columns.length === 0) {
+    throw new Error("result.table.columns must be a non-empty array of strings");
+  }
+  const columns: string[] = [];
+  const seenColumns = new Set<string>();
+  for (const col of raw.columns) {
+    if (typeof col !== "string" || col.trim().length === 0) {
+      throw new Error("result.table.columns entries must be non-empty strings");
+    }
+    if (seenColumns.has(col)) {
+      throw new Error(`result.table.columns contains duplicate column "${col}"`);
+    }
+    seenColumns.add(col);
+    columns.push(col);
+  }
+  if (!seenColumns.has(keyColumn)) {
+    throw new Error(`result.table.keyColumn "${keyColumn}" must appear in result.table.columns`);
+  }
+  if (!Array.isArray(raw.rows)) {
+    throw new Error("result.table.rows must be an array");
+  }
+
+  const seenRowKeys = new Set<string>();
+  const rows: Record<string, string | number | boolean | null>[] = [];
+  for (let i = 0; i < raw.rows.length; i += 1) {
+    const rawRow = raw.rows[i];
+    if (!isPlainObject(rawRow)) {
+      throw new Error(`result.table.rows[${i}] must be an object`);
+    }
+    if (!Object.hasOwn(rawRow, keyColumn)) {
+      throw new Error(`result.table.rows[${i}] is missing keyColumn "${keyColumn}"`);
+    }
+    const rawKey = rawRow[keyColumn];
+    if (rawKey === null || rawKey === undefined) {
+      throw new Error(`result.table.rows[${i}].${keyColumn} must not be null or undefined`);
+    }
+    if (typeof rawKey === "number" && !Number.isFinite(rawKey)) {
+      throw new Error(`result.table.rows[${i}].${keyColumn} must be a finite number`);
+    }
+    if (typeof rawKey !== "string" && typeof rawKey !== "number" && typeof rawKey !== "boolean") {
+      throw new Error(`result.table.rows[${i}].${keyColumn} must be a scalar key`);
+    }
+    const keyStr = String(rawKey);
+    if (seenRowKeys.has(keyStr)) {
+      throw new Error(`result.table contains duplicate key "${keyStr}" in keyColumn "${keyColumn}"`);
+    }
+    seenRowKeys.add(keyStr);
+
+    const validatedRow: Record<string, string | number | boolean | null> = {};
+    for (const [col, cell] of Object.entries(rawRow)) {
+      if (cell === null) {
+        validatedRow[col] = null;
+      } else if (typeof cell === "number") {
+        if (!Number.isFinite(cell)) {
+          throw new Error(`result.table.rows[${i}].${col} must be a finite number`);
+        }
+        validatedRow[col] = cell;
+      } else if (typeof cell === "string" || typeof cell === "boolean") {
+        validatedRow[col] = cell;
+      } else {
+        throw new Error(`result.table.rows[${i}].${col} must be a string, finite number, boolean, or null`);
+      }
+    }
+    rows.push(validatedRow);
+  }
+
+  return { keyColumn, columns, rows };
+}
+
+async function validateFreshResultFile(
+  tempOutDir: string,
+): Promise<
+  | { ok: true; payload: CheckResultPayload; resultFullPath: string; figureFullPath?: string }
+  | { ok: false; reason: string }
+> {
+  let resultFullPath: string;
+  try {
+    resultFullPath = await resolveNonSymlinkFileInside(tempOutDir, RESULT_FILE, "out/result.json");
+  } catch (err) {
+    if (isErrnoWithCode(err, "ENOENT")) {
+      return { ok: false, reason: "Script exited without creating out/result.json" };
+    }
+    return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+  }
+
+  let parsed: unknown;
+  try {
+    const rawText = await readFile(resultFullPath, "utf8");
+    parsed = JSON.parse(rawText);
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `out/result.json is not valid JSON: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  if (!isPlainObject(parsed)) {
+    return { ok: false, reason: "out/result.json must contain a JSON object" };
+  }
+  if (typeof parsed.verdict !== "string" || !VALID_RESULT_VERDICTS.has(parsed.verdict)) {
+    return { ok: false, reason: `Invalid result.verdict "${String(parsed.verdict)}"` };
+  }
+  if (typeof parsed.summary !== "string" || parsed.summary.trim().length === 0) {
+    return { ok: false, reason: "result.summary must be a non-empty string" };
+  }
+  if (!isPlainObject(parsed.metrics)) {
+    return { ok: false, reason: "result.metrics must be an object" };
+  }
+
+  const metrics: Record<string, number | string | boolean> = {};
+  for (const [key, val] of Object.entries(parsed.metrics)) {
+    if (typeof val === "number") {
+      if (!Number.isFinite(val)) {
+        return { ok: false, reason: `result.metrics["${key}"] must be a finite number (got ${String(val)})` };
+      }
+      metrics[key] = val;
+    } else if (typeof val === "string" || typeof val === "boolean") {
+      metrics[key] = val;
+    } else {
+      return { ok: false, reason: `result.metrics["${key}"] must be a finite number, string, or boolean` };
+    }
+  }
+
+  let table: KeyedTable | undefined;
+  if (parsed.table !== undefined) {
+    try {
+      table = validateResultTable(parsed.table);
+    } catch (err) {
+      return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  let figurePath: string | undefined;
+  let figureFullPath: string | undefined;
+  if (parsed.figurePath !== undefined) {
+    try {
+      figurePath = assertSafeRelativePath(parsed.figurePath, "result.figurePath");
+      figureFullPath = await resolveNonSymlinkFileInside(tempOutDir, figurePath, "result.figurePath");
+    } catch (err) {
+      return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  let details: Record<string, unknown> | undefined;
+  if (parsed.details !== undefined) {
+    if (!isPlainObject(parsed.details)) {
+      return { ok: false, reason: "result.details must be an object" };
+    }
+    details = parsed.details;
+  }
+
+  const payload: CheckResultPayload = {
+    verdict: parsed.verdict as Exclude<CheckVerdict, "stale">,
+    summary: parsed.summary,
+    metrics,
+    ...(table !== undefined ? { table } : {}),
+    ...(figurePath !== undefined ? { figurePath } : {}),
+    ...(details !== undefined ? { details } : {}),
+  };
+
+  return {
+    ok: true,
+    payload,
+    resultFullPath,
+    ...(figureFullPath !== undefined ? { figureFullPath } : {}),
+  };
+}
+
+/**
+ * Replaces outFull with a freshly populated staging directory via sibling rename swap so
+ * partial writes or stale files from prior runs can never remain visible.
+ */
+async function replaceOutDirAtomically(
+  outFull: string,
+  filesToCopy: ReadonlyArray<{ relPath: string; sourcePath: string }>,
+): Promise<void> {
+  const parentDir = path.dirname(outFull);
+  await mkdir(parentDir, { recursive: true });
+
+  const suffix = `${process.pid}.${randomBytes(6).toString("hex")}`;
+  const stagingDir = path.join(parentDir, `.out.staging.${suffix}`);
+  const backupDir = path.join(parentDir, `.out.prev.${suffix}`);
+
+  await mkdir(stagingDir, { recursive: true });
+  let movedExisting = false;
+  try {
+    for (const file of filesToCopy) {
+      const destPath = path.join(stagingDir, ...file.relPath.split("/"));
+      await mkdir(path.dirname(destPath), { recursive: true });
+      await copyFile(file.sourcePath, destPath);
+    }
+
+    try {
+      await rename(outFull, backupDir);
+      movedExisting = true;
+    } catch (err) {
+      if (!isErrnoWithCode(err, "ENOENT")) {
+        throw err;
+      }
+    }
+
+    await rename(stagingDir, outFull);
+    if (movedExisting) {
+      await rm(backupDir, { recursive: true, force: true });
+    }
+  } catch (err) {
+    if (movedExisting) {
+      await rename(backupDir, outFull).catch(() => {});
+    }
+    await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+export async function publishStagedOutputDir(
+  outFull: string,
+  filesToWrite: ReadonlyArray<{ relPath: string; bytes: Buffer }>,
+): Promise<void> {
+  const parentDir = path.dirname(outFull);
+  await mkdir(parentDir, { recursive: true });
+
+  const suffix = `${process.pid}.${randomBytes(6).toString("hex")}`;
+  const stagingDir = path.join(parentDir, `.out.staging.${suffix}`);
+  const backupDir = path.join(parentDir, `.out.prev.${suffix}`);
+
+  await mkdir(stagingDir, { recursive: true });
+  let movedExisting = false;
+  try {
+    for (const file of filesToWrite) {
+      const destPath = path.join(stagingDir, ...file.relPath.split("/"));
+      await mkdir(path.dirname(destPath), { recursive: true });
+      await writeFile(destPath, file.bytes);
+    }
+
+    try {
+      await rename(outFull, backupDir);
+      movedExisting = true;
+    } catch (err) {
+      if (!isErrnoWithCode(err, "ENOENT")) {
+        throw err;
+      }
+    }
+
+    await rename(stagingDir, outFull);
+    if (movedExisting) {
+      await rm(backupDir, { recursive: true, force: true });
+    }
+  } catch (err) {
+    if (movedExisting) {
+      await rename(backupDir, outFull).catch(() => {});
+    }
+    await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+function resolveEffectiveTimeout(
+  timeoutMs: number,
+  options?: Pick<RunDataCheckOptions, "signal" | "deadlineMs">,
+): { effectiveTimeoutMs: number; boundedByDeadline: boolean } {
+  if (options?.signal?.aborted) {
+    throw new CheckAbortedError("Check execution aborted before start");
+  }
+  if (options?.deadlineMs !== undefined) {
+    const remainingMs = options.deadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      throw new CheckAbortedError("Check execution deadline reached before start");
+    }
+    if (remainingMs < timeoutMs) {
+      return { effectiveTimeoutMs: remainingMs, boundedByDeadline: true };
+    }
+  }
+  return { effectiveTimeoutMs: timeoutMs, boundedByDeadline: false };
+}
+
+async function refreshDataUnitOnInputChange(
+  check: Check,
+  verifiedInputs: ReadonlyMap<string, string>,
+  inputHashes: Readonly<Record<string, string>>,
+  sortedUniqueInputHashes: string[],
+): Promise<DataUnit> {
+  const prevDataUnitHashes = Array.from(new Set(check.dataUnit.inputHashes)).sort();
+  const dataUnitHashesChanged =
+    prevDataUnitHashes.length !== sortedUniqueInputHashes.length ||
+    prevDataUnitHashes.some((h, i) => h !== sortedUniqueInputHashes[i]);
+
+  let lastRunHashesChanged = false;
+  if (check.lastRun) {
+    const prevMap = check.lastRun.inputHashes;
+    const prevKeys = Object.keys(prevMap).sort();
+    const curKeys = Object.keys(inputHashes).sort();
+    lastRunHashesChanged =
+      prevKeys.length !== curKeys.length ||
+      curKeys.some((k, i) => k !== prevKeys[i] || prevMap[k] !== inputHashes[k]);
+  }
+
+  if (!dataUnitHashesChanged && !lastRunHashesChanged) {
+    return {
+      ...check.dataUnit,
+      inputHashes: sortedUniqueInputHashes,
+    };
+  }
+
+  if (check.declaredInputs.length === 1 && verifiedInputs.size === 1) {
+    const [singleRel, singleFull] = Array.from(verifiedInputs.entries())[0]!;
+    if (singleRel.toLowerCase().endsWith(".csv")) {
+      try {
+        return await extractCsvDataUnit(singleFull, {
+          ...(check.dataUnit.unitColumn !== undefined ? { unitColumn: check.dataUnit.unitColumn } : {}),
+          ...(check.dataUnit.unitKind !== undefined ? { unitKind: check.dataUnit.unitKind } : {}),
+          ...(check.dataUnit.studyId !== undefined ? { studyId: check.dataUnit.studyId } : {}),
+          cohortIds: check.dataUnit.cohortIds,
+          derivedFromHashes: check.dataUnit.derivedFromHashes,
+        });
+      } catch {
+        // If unitColumn disappeared in the updated CSV, still refresh row fingerprints without stale unitIds.
+        if (check.dataUnit.unitColumn !== undefined) {
+          try {
+            return await extractCsvDataUnit(singleFull, {
+              ...(check.dataUnit.unitKind !== undefined ? { unitKind: check.dataUnit.unitKind } : {}),
+              ...(check.dataUnit.studyId !== undefined ? { studyId: check.dataUnit.studyId } : {}),
+              cohortIds: check.dataUnit.cohortIds,
+              derivedFromHashes: check.dataUnit.derivedFromHashes,
+            });
+          } catch {
+            // Fall through to clearing stale provenance below.
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    ...check.dataUnit,
+    unitIds: [],
+    inputHashes: sortedUniqueInputHashes,
+    rowFingerprintCounts: {},
+  };
+}
+
+/**
+ * Executes a proposed data check inside an isolated temporary workspace WITHOUT mutating
+ * projectDir (no checks/<id>/ directory or project.json changes are written until the caller
+ * explicitly commits the completed execution result). Throws SandboxUnavailableError or
+ * CheckAbortedError cleanly if setup/sandbox fails or cancellation/deadline occurs.
+ */
+export async function executeStagedDataCheck(
+  projectDir: string,
+  check: Check,
+  files: { script: string; params: Record<string, unknown> },
+  options?: RunDataCheckOptions,
+): Promise<StagedDataCheckExecutionResult> {
+  const safeCheckId = assertValidId(check.id, "check.id");
+  if (check.kind !== "data") {
+    throw new Error(`Check "${safeCheckId}" has kind "${check.kind}"; only "data" checks can be executed`);
+  }
+  const pythonCommand = options?.pythonCommand ?? DEFAULT_PYTHON_COMMAND;
+  if (typeof pythonCommand !== "string" || pythonCommand.trim().length === 0) {
+    throw new Error("pythonCommand must be a non-empty string");
+  }
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new Error(`timeoutMs must be a positive finite number (got ${String(timeoutMs)})`);
+  }
+  if (!isPlainObject(files.params)) {
+    throw new Error(`Check "${safeCheckId}" params must be a plain object`);
+  }
+
+  const { effectiveTimeoutMs, boundedByDeadline } = resolveEffectiveTimeout(timeoutMs, options);
+
+  const scriptRel = resolveCheckScopedRelPath(safeCheckId, check.scriptPath, DEFAULT_SCRIPT_FILE, "scriptPath");
+  const paramsRel = resolveCheckScopedRelPath(safeCheckId, check.paramsPath, DEFAULT_PARAMS_FILE, "paramsPath");
+  const outRel = resolveCheckScopedRelPath(safeCheckId, check.outDir, DEFAULT_OUT_DIR, "outDir");
+
+  const verifiedInputs = new Map<string, string>();
+  for (const inputRel of check.declaredInputs) {
+    const safeInput = assertSafeRelativePath(inputRel, `check("${safeCheckId}").declaredInputs entry`);
+    if (verifiedInputs.has(safeInput)) continue;
+    const sourceFull = await resolveSafeSourceFile(
+      projectDir,
+      safeInput,
+      `check("${safeCheckId}").declaredInput("${safeInput}")`,
+    );
+    verifiedInputs.set(safeInput, sourceFull);
+  }
+
+  const paramsText = `${JSON.stringify(files.params, null, 2)}\n`;
+  const scriptHash = sha256Text(files.script);
+  const paramsHash = sha256Text(paramsText);
+  const inputHashes: Record<string, string> = {};
+  for (const [safeInput, sourceFull] of verifiedInputs) {
+    inputHashes[safeInput] = await sha256File(sourceFull);
+  }
+  const sortedUniqueInputHashes = Array.from(new Set(Object.values(inputHashes))).sort();
+  const refreshedDataUnit = await refreshDataUnitOnInputChange(
+    check,
+    verifiedInputs,
+    inputHashes,
+    sortedUniqueInputHashes,
+  );
+
+  const tempWorkspace = await mkdtemp(path.join(tmpdir(), `deep-dive-check-${safeCheckId}-`));
+  try {
+    const { effectiveTimeoutMs: runTimeoutBeforeDetect } = resolveEffectiveTimeout(timeoutMs, options);
+    const minimalEnv = buildMinimalEnv(tempWorkspace);
+    const pythonVersion = await detectPythonVersion(
+      pythonCommand,
+      minimalEnv,
+      runTimeoutBeforeDetect,
+      options?.signal,
+    );
+
+    const tempSourcesDir = path.join(tempWorkspace, SOURCES_DIR);
+    const tempOutDir = path.join(tempWorkspace, DEFAULT_OUT_DIR);
+    await Promise.all([mkdir(tempSourcesDir, { recursive: true }), mkdir(tempOutDir, { recursive: true })]);
+
+    for (const [safeInput, sourceFull] of verifiedInputs) {
+      const destInput = path.join(tempSourcesDir, ...safeInput.split("/"));
+      await mkdir(path.dirname(destInput), { recursive: true });
+      await copyFile(sourceFull, destInput);
+    }
+    await Promise.all([
+      writeFile(path.join(tempWorkspace, DEFAULT_SCRIPT_FILE), files.script, "utf8"),
+      writeFile(path.join(tempWorkspace, DEFAULT_PARAMS_FILE), paramsText, "utf8"),
+    ]);
+
+    const { effectiveTimeoutMs: execTimeoutMs, boundedByDeadline: execBoundedByDeadline } = resolveEffectiveTimeout(
+      timeoutMs,
+      options,
+    );
+    const scriptArgs = [DEFAULT_SCRIPT_FILE, "--params", DEFAULT_PARAMS_FILE, "--out", DEFAULT_OUT_DIR];
+    const wrapped = options?.commandWrapper
+      ? options.commandWrapper(pythonCommand, [...scriptArgs], tempWorkspace)
+      : { command: pythonCommand, args: scriptArgs };
+    if (typeof wrapped.command !== "string" || wrapped.command.trim().length === 0 || !Array.isArray(wrapped.args)) {
+      throw new Error("commandWrapper must return { command: non-empty string, args: string[] }");
+    }
+
+    const startedAt = performance.now();
+    const execResult = await execProcess(wrapped.command, wrapped.args, {
+      cwd: tempWorkspace,
+      timeoutMs: execTimeoutMs,
+      env: minimalEnv,
+      ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+    });
+    const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
+    const ranAt = new Date().toISOString();
+
+    if (execResult.aborted || options?.signal?.aborted || ((boundedByDeadline || execBoundedByDeadline) && execResult.timedOut)) {
+      throw new CheckAbortedError(`Check "${safeCheckId}" execution aborted`);
+    }
+
+    const stdoutTail = trimTail(execResult.stdout);
+    let failureReason: string | undefined;
+    let validatedResult:
+      | { payload: CheckResultPayload; resultFullPath: string; figureFullPath?: string }
+      | undefined;
+
+    if (execResult.timedOut) {
+      failureReason = `Execution timed out after ${Math.round(effectiveTimeoutMs)} ms`;
+    } else if (execResult.exitCode !== 0) {
+      failureReason = `Process exited with code ${execResult.exitCode}`;
+    } else {
+      const validation = await validateFreshResultFile(tempOutDir);
+      if (validation.ok) {
+        validatedResult = validation;
+      } else {
+        failureReason = validation.reason;
+      }
+    }
+
+    if (failureReason !== undefined || !validatedResult) {
+      const stderrParts = [trimTail(execResult.stderr), failureReason ?? "Check execution failed"].filter(
+        (part) => part.length > 0,
+      );
+      const stderrTail = trimTail(stderrParts.join("\n"));
+
+      const lastRun: CheckRunRecord = {
+        command: wrapped.command,
+        args: wrapped.args,
+        pythonVersion,
+        scriptHash,
+        paramsHash,
+        inputHashes,
+        resultHash: "",
+        exitCode: execResult.exitCode,
+        durationMs,
+        ranAt,
+        ...(stdoutTail.length > 0 ? { stdoutTail } : {}),
+        ...(stderrTail.length > 0 ? { stderrTail } : {}),
+      };
+
+      const { result: _clearedResult, ...checkWithoutResult } = check;
+      const updatedCheck: Check = {
+        ...checkWithoutResult,
+        verdict: "failed",
+        summary: `Check failed: ${failureReason ?? "Execution failed"}`,
+        scriptPath: scriptRel,
+        paramsPath: paramsRel,
+        outDir: outRel,
+        dataUnit: refreshedDataUnit,
+        lastRun,
+      };
+      return {
+        updatedCheck,
+        scriptText: files.script,
+        paramsText,
+        outputFiles: [],
+      };
+    }
+
+    const resultBytes = await readFile(validatedResult.resultFullPath);
+    const resultHash = createHash("sha256").update(resultBytes).digest("hex");
+    const outputFiles: Array<{ relPath: string; bytes: Buffer }> = [{ relPath: RESULT_FILE, bytes: resultBytes }];
+    if (validatedResult.payload.figurePath !== undefined && validatedResult.figureFullPath !== undefined) {
+      const figureBytes = await readFile(validatedResult.figureFullPath);
+      outputFiles.push({ relPath: validatedResult.payload.figurePath, bytes: figureBytes });
+    }
+
+    const stderrTail = trimTail(execResult.stderr);
+    const lastRun: CheckRunRecord = {
+      command: wrapped.command,
+      args: wrapped.args,
+      pythonVersion,
+      scriptHash,
+      paramsHash,
+      inputHashes,
+      resultHash,
+      exitCode: 0,
+      durationMs,
+      ranAt,
+      ...(stdoutTail.length > 0 ? { stdoutTail } : {}),
+      ...(stderrTail.length > 0 ? { stderrTail } : {}),
+    };
+
+    const updatedCheck: Check = {
+      ...check,
+      verdict: validatedResult.payload.verdict,
+      summary: validatedResult.payload.summary,
+      scriptPath: scriptRel,
+      paramsPath: paramsRel,
+      outDir: outRel,
+      result: validatedResult.payload,
+      dataUnit: refreshedDataUnit,
+      lastRun,
+    };
+
+    return {
+      updatedCheck,
+      scriptText: files.script,
+      paramsText,
+      outputFiles,
+    };
+  } finally {
+    await rm(tempWorkspace, { recursive: true, force: true });
+  }
+}
+
+export async function runDataCheck(
+  projectDir: string,
+  checkId: string,
+  options?: RunDataCheckOptions,
+): Promise<RunDataCheckResult> {
+  const safeCheckId = assertValidId(checkId, "checkId");
+  const pythonCommand = options?.pythonCommand ?? DEFAULT_PYTHON_COMMAND;
+  if (typeof pythonCommand !== "string" || pythonCommand.trim().length === 0) {
+    throw new Error("pythonCommand must be a non-empty string");
+  }
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new Error(`timeoutMs must be a positive finite number (got ${String(timeoutMs)})`);
+  }
+
+  resolveEffectiveTimeout(timeoutMs, options);
+
+  const project = await readProject(projectDir);
+  const check = project.checks[safeCheckId];
+  if (!check) {
+    throw new Error(`Check "${safeCheckId}" not found in project "${project.id}"`);
+  }
+  if (check.kind !== "data") {
+    throw new Error(`Check "${safeCheckId}" has kind "${check.kind}"; only "data" checks can be executed`);
+  }
+
+  const scriptRel = resolveCheckScopedRelPath(safeCheckId, check.scriptPath, DEFAULT_SCRIPT_FILE, "scriptPath");
+  const paramsRel = resolveCheckScopedRelPath(safeCheckId, check.paramsPath, DEFAULT_PARAMS_FILE, "paramsPath");
+  const outRel = resolveCheckScopedRelPath(safeCheckId, check.outDir, DEFAULT_OUT_DIR, "outDir");
+
+  const [scriptFull, paramsFull, outFull] = await Promise.all([
+    resolveSafeRegularProjectFile(projectDir, scriptRel, `check("${safeCheckId}").scriptPath`),
+    resolveSafeRegularProjectFile(projectDir, paramsRel, `check("${safeCheckId}").paramsPath`),
+    resolveSafeProjectPath(projectDir, outRel, `check("${safeCheckId}").outDir`),
+  ]);
+
+  // Verify every declared input exists safely under sources/ before hashing or copying.
+  const verifiedInputs = new Map<string, string>();
+  for (const inputRel of check.declaredInputs) {
+    const safeInput = assertSafeRelativePath(inputRel, `check("${safeCheckId}").declaredInputs entry`);
+    if (verifiedInputs.has(safeInput)) continue;
+    const sourceFull = await resolveSafeSourceFile(
+      projectDir,
+      safeInput,
+      `check("${safeCheckId}").declaredInput("${safeInput}")`,
+    );
+    verifiedInputs.set(safeInput, sourceFull);
+  }
+
+  const [scriptHash, paramsHash] = await Promise.all([sha256File(scriptFull), sha256File(paramsFull)]);
+  const inputHashes: Record<string, string> = {};
+  for (const [safeInput, sourceFull] of verifiedInputs) {
+    inputHashes[safeInput] = await sha256File(sourceFull);
+  }
+  const sortedUniqueInputHashes = Array.from(new Set(Object.values(inputHashes))).sort();
+  const refreshedDataUnit = await refreshDataUnitOnInputChange(
+    check,
+    verifiedInputs,
+    inputHashes,
+    sortedUniqueInputHashes,
+  );
+
+  const tempWorkspace = await mkdtemp(path.join(tmpdir(), `deep-dive-check-${safeCheckId}-`));
+  try {
+    const { effectiveTimeoutMs: detectTimeout } = resolveEffectiveTimeout(timeoutMs, options);
+    const minimalEnv = buildMinimalEnv(tempWorkspace);
+    const pythonVersion = await detectPythonVersion(pythonCommand, minimalEnv, detectTimeout, options?.signal);
+
+    const tempSourcesDir = path.join(tempWorkspace, SOURCES_DIR);
+    const tempOutDir = path.join(tempWorkspace, DEFAULT_OUT_DIR);
+    await Promise.all([mkdir(tempSourcesDir, { recursive: true }), mkdir(tempOutDir, { recursive: true })]);
+
+    // Copy ONLY declared inputs, script.py, and params.json; undeclared project files are absent.
+    for (const [safeInput, sourceFull] of verifiedInputs) {
+      const destInput = path.join(tempSourcesDir, ...safeInput.split("/"));
+      await mkdir(path.dirname(destInput), { recursive: true });
+      await copyFile(sourceFull, destInput);
+    }
+    await Promise.all([
+      copyFile(scriptFull, path.join(tempWorkspace, DEFAULT_SCRIPT_FILE)),
+      copyFile(paramsFull, path.join(tempWorkspace, DEFAULT_PARAMS_FILE)),
+    ]);
+
+    const { effectiveTimeoutMs: execTimeoutMs, boundedByDeadline } = resolveEffectiveTimeout(timeoutMs, options);
+    const scriptArgs = [DEFAULT_SCRIPT_FILE, "--params", DEFAULT_PARAMS_FILE, "--out", DEFAULT_OUT_DIR];
+    const wrapped = options?.commandWrapper
+      ? options.commandWrapper(pythonCommand, [...scriptArgs], tempWorkspace)
+      : { command: pythonCommand, args: scriptArgs };
+    if (typeof wrapped.command !== "string" || wrapped.command.trim().length === 0 || !Array.isArray(wrapped.args)) {
+      throw new Error("commandWrapper must return { command: non-empty string, args: string[] }");
+    }
+
+    const startedAt = performance.now();
+    const execResult = await execProcess(wrapped.command, wrapped.args, {
+      cwd: tempWorkspace,
+      timeoutMs: execTimeoutMs,
+      env: minimalEnv,
+      ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+    });
+    const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
+    const ranAt = new Date().toISOString();
+
+    if (execResult.aborted || options?.signal?.aborted || (boundedByDeadline && execResult.timedOut)) {
+      throw new CheckAbortedError(`Check "${safeCheckId}" execution aborted`);
+    }
+
+    const stdoutTail = trimTail(execResult.stdout);
+    let failureReason: string | undefined;
+    let validatedResult:
+      | { payload: CheckResultPayload; resultFullPath: string; figureFullPath?: string }
+      | undefined;
+
+    if (execResult.timedOut) {
+      failureReason = `Execution timed out after ${Math.round(execTimeoutMs)} ms`;
+    } else if (execResult.exitCode !== 0) {
+      failureReason = `Process exited with code ${execResult.exitCode}`;
+    } else {
+      const validation = await validateFreshResultFile(tempOutDir);
+      if (validation.ok) {
+        validatedResult = validation;
+      } else {
+        failureReason = validation.reason;
+      }
+    }
+
+    return await withProjectLock(projectDir, async () => {
+      if (options?.signal?.aborted) {
+        throw new CheckAbortedError(`Check "${safeCheckId}" execution aborted before publication`);
+      }
+
+      const latestProject = await readProject(projectDir);
+      const latestCheck = latestProject.checks[safeCheckId];
+      if (!latestCheck) {
+        throw new Error(`Check "${safeCheckId}" was removed from project "${latestProject.id}" during execution`);
+      }
+
+      // Verify on-disk params.json still matches the exact paramsHash that was executed.
+      const currentParamsHash = await sha256File(paramsFull).catch(() => undefined);
+      if (currentParamsHash !== paramsHash) {
+        throw new Error(`Check "${safeCheckId}" params.json changed during execution; aborting stale publication`);
+      }
+
+      let updatedCheck: Check;
+      if (failureReason !== undefined || !validatedResult) {
+        // Clear out/ so stale result.json from a previous run can never be mistaken for fresh output.
+        await replaceOutDirAtomically(outFull, []);
+
+        const stderrParts = [trimTail(execResult.stderr), failureReason ?? "Check execution failed"].filter(
+          (part) => part.length > 0,
+        );
+        const stderrTail = trimTail(stderrParts.join("\n"));
+
+        const lastRun: CheckRunRecord = {
+          command: wrapped.command,
+          args: wrapped.args,
+          pythonVersion,
+          scriptHash,
+          paramsHash,
+          inputHashes,
+          resultHash: "",
+          exitCode: execResult.exitCode,
+          durationMs,
+          ranAt,
+          ...(stdoutTail.length > 0 ? { stdoutTail } : {}),
+          ...(stderrTail.length > 0 ? { stderrTail } : {}),
+        };
+
+        const { result: _clearedResult, ...checkWithoutResult } = latestCheck;
+        updatedCheck = {
+          ...checkWithoutResult,
+          verdict: "failed",
+          summary: `Check failed: ${failureReason ?? "Execution failed"}`,
+          scriptPath: scriptRel,
+          paramsPath: paramsRel,
+          outDir: outRel,
+          dataUnit: refreshedDataUnit,
+          lastRun,
+        };
+      } else {
+        const filesToPublish: Array<{ relPath: string; sourcePath: string }> = [
+          { relPath: RESULT_FILE, sourcePath: validatedResult.resultFullPath },
+        ];
+        if (validatedResult.payload.figurePath !== undefined && validatedResult.figureFullPath !== undefined) {
+          filesToPublish.push({
+            relPath: validatedResult.payload.figurePath,
+            sourcePath: validatedResult.figureFullPath,
+          });
+        }
+
+        await replaceOutDirAtomically(outFull, filesToPublish);
+        const publishedResultPath = path.join(outFull, RESULT_FILE);
+        const resultHash = await sha256File(publishedResultPath);
+        const stderrTail = trimTail(execResult.stderr);
+
+        const lastRun: CheckRunRecord = {
+          command: wrapped.command,
+          args: wrapped.args,
+          pythonVersion,
+          scriptHash,
+          paramsHash,
+          inputHashes,
+          resultHash,
+          exitCode: 0,
+          durationMs,
+          ranAt,
+          ...(stdoutTail.length > 0 ? { stdoutTail } : {}),
+          ...(stderrTail.length > 0 ? { stderrTail } : {}),
+        };
+
+        updatedCheck = {
+          ...latestCheck,
+          verdict: validatedResult.payload.verdict,
+          summary: validatedResult.payload.summary,
+          scriptPath: scriptRel,
+          paramsPath: paramsRel,
+          outDir: outRel,
+          result: validatedResult.payload,
+          dataUnit: refreshedDataUnit,
+          lastRun,
+        };
+      }
+
+      const updatedProject: DraftProject = {
+        ...latestProject,
+        checks: {
+          ...latestProject.checks,
+          [safeCheckId]: updatedCheck,
+        },
+        updatedAt: ranAt,
+      };
+
+      await writeProject(projectDir, updatedProject);
+      const onDiskHashes = await readOnDiskCheckHashes(projectDir, updatedProject);
+      const evaluated = evaluateProject(updatedProject, onDiskHashes, ranAt);
+      const draftPath = await resolveSafeProjectPath(projectDir, DRAFT_MD_FILE, DRAFT_MD_FILE);
+      await writeTextAtomic(draftPath, renderDraftMarkdown(evaluated));
+
+      return { project: updatedProject, check: updatedCheck, evaluated };
+    });
+  } finally {
+    await rm(tempWorkspace, { recursive: true, force: true });
+  }
+}
+
+export async function updateCheckParamsAndRerun(
+  projectDir: string,
+  checkId: string,
+  paramsPatch: Record<string, unknown>,
+  options?: RunDataCheckOptions,
+): Promise<UpdateCheckParamsAndRerunResult> {
+  const safeCheckId = assertValidId(checkId, "checkId");
+  if (!isPlainObject(paramsPatch)) {
+    throw new Error("paramsPatch must be a plain object");
+  }
+
+  return withCheckLock(projectDir, safeCheckId, async () => {
+    const projectBefore = await readProject(projectDir);
+    const targetCheck = projectBefore.checks[safeCheckId];
+    if (!targetCheck) {
+      throw new Error(`Check "${safeCheckId}" not found in project "${projectBefore.id}"`);
+    }
+    if (targetCheck.kind !== "data") {
+      throw new Error(`Check "${safeCheckId}" has kind "${targetCheck.kind}"; only "data" checks have params.json`);
+    }
+
+    const defaultParamsRel = `${CHECKS_DIR}/${safeCheckId}/${DEFAULT_PARAMS_FILE}`;
+    if (targetCheck.paramsPath !== undefined && targetCheck.paramsPath !== defaultParamsRel) {
+      throw new Error(
+        `Check "${safeCheckId}" uses non-standard paramsPath "${targetCheck.paramsPath}" (expected "${defaultParamsRel}")`,
+      );
+    }
+
+    const beforeHashes = await readOnDiskCheckHashes(projectDir, projectBefore);
+    const before = evaluateProject(projectBefore, beforeHashes);
+
+    const paramsFull = await resolveSafeRegularProjectFile(
+      projectDir,
+      defaultParamsRel,
+      `check("${safeCheckId}").paramsPath`,
+    );
+    const previousParamsText = await readFile(paramsFull, "utf8");
+    const currentParams = await readCheckParams(projectDir, safeCheckId);
+    const mergedParams: Record<string, unknown> = {
+      ...currentParams,
+      ...paramsPatch,
+    };
+    await writeCheckParams(projectDir, safeCheckId, mergedParams);
+
+    let runResult: RunDataCheckResult;
+    try {
+      runResult = await runDataCheck(projectDir, safeCheckId, options);
+    } catch (err) {
+      // Restore original params.json atomically if setup/validation threw before a run outcome was persisted
+      // (without resurrecting a deleted project folder).
+      const paramsParentExists = await stat(path.dirname(paramsFull)).then(
+        (s) => s.isDirectory(),
+        () => false,
+      );
+      if (paramsParentExists) {
+        await writeTextAtomic(paramsFull, previousParamsText).catch(() => {});
+      }
+      throw err;
+    }
+
+    const { check, evaluated: after } = runResult;
+    const diff = computeBriefingDiff(before, after);
+
+    return { before, after, diff, check };
+  });
+}

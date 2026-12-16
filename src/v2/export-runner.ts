@@ -1,0 +1,1385 @@
+// Reproducible bundle exporter and standalone zero-dependency run_all.py generator for Deep Dive v2.
+
+import { chmod, copyFile, lstat, mkdir, readdir, realpath, stat, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { renderDraftMarkdown } from "./draft-renderer.ts";
+import { evaluateProject } from "./evaluator.ts";
+import {
+  assertSafeRelativePath,
+  readOnDiskCheckHashes,
+  readProject,
+  resolveSafeProjectPath,
+  sha256File,
+} from "./store.ts";
+
+const DEFAULT_TOLERANCE = 1e-6;
+const PROJECT_FILE = "project.json";
+const CLAIMS_FILE = "claims.json";
+const DRAFT_MD_FILE = "DRAFT.md";
+const SOURCES_DIR = "sources";
+const CHECKS_DIR = "checks";
+const EXPECTED_DIR = "expected";
+const MANIFEST_FILE = "manifest.json";
+const CHECK_FILE = "check.json";
+const DEFAULT_SCRIPT_FILE = "script.py";
+const DEFAULT_PARAMS_FILE = "params.json";
+const DEFAULT_OUT_DIR = "out";
+const RESULT_FILE = "result.json";
+const RUN_ALL_FILE = "run_all.py";
+
+export interface ExportBundleOptions {
+  tolerance?: number;
+}
+
+export interface ExportBundleResult {
+  destDir: string;
+  runAllPath: string;
+  exportedSources: string[];
+  exportedChecks: string[];
+}
+
+function isErrnoWithCode(error: unknown, code: string): boolean {
+  return typeof error === "object" && error !== null && "code" in error && (error as { code?: unknown }).code === code;
+}
+
+function resolveCheckScopedRelPath(
+  checkId: string,
+  provided: string | undefined,
+  defaultLeaf: string,
+  label: string,
+): string {
+  const prefix = `${CHECKS_DIR}/${checkId}/`;
+  const candidate = provided ?? `${prefix}${defaultLeaf}`;
+  const safeRel = assertSafeRelativePath(candidate, label);
+  if (!safeRel.startsWith(prefix)) {
+    throw new Error(`Invalid ${label}: "${safeRel}" must reside under "${prefix}"`);
+  }
+  return safeRel;
+}
+
+async function resolveSafeSourceFile(
+  projectDir: string,
+  sourceRel: string,
+  label: string,
+): Promise<string> {
+  const safeRel = assertSafeRelativePath(sourceRel, label);
+  const fullPath = await resolveSafeProjectPath(projectDir, `${SOURCES_DIR}/${safeRel}`, label);
+  const sourcesRootReal = await realpath(path.join(projectDir, SOURCES_DIR));
+  const targetReal = await realpath(fullPath);
+  if (targetReal !== sourcesRootReal && !targetReal.startsWith(sourcesRootReal + path.sep)) {
+    throw new Error(`Invalid ${label}: "${sourceRel}" escapes ${SOURCES_DIR}/ directory`);
+  }
+  const info = await stat(targetReal);
+  if (!info.isFile()) {
+    throw new Error(`Invalid ${label}: "${sourceRel}" is not a regular file`);
+  }
+  return targetReal;
+}
+
+async function resolveNearestExistingRealpath(targetPath: string): Promise<string> {
+  const resolved = path.resolve(targetPath);
+  const tail: string[] = [];
+  let current = resolved;
+
+  while (true) {
+    try {
+      const realCurrent = await realpath(current);
+      return tail.length > 0 ? path.join(realCurrent, ...tail.reverse()) : realCurrent;
+    } catch (err) {
+      if (!isErrnoWithCode(err, "ENOENT")) {
+        throw err;
+      }
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return resolved;
+      }
+      tail.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+async function validateDestinationDir(projectDir: string, destDir: string): Promise<string> {
+  if (typeof destDir !== "string" || destDir.trim().length === 0) {
+    throw new Error("destDir must be a non-empty path");
+  }
+  const projectReal = await realpath(projectDir);
+  const destReal = await resolveNearestExistingRealpath(destDir);
+  if (destReal === projectReal || destReal.startsWith(projectReal + path.sep)) {
+    throw new Error(`Export destination "${destDir}" must not equal or reside inside projectDir "${projectDir}"`);
+  }
+
+  try {
+    const info = await lstat(destDir);
+    if (!info.isDirectory()) {
+      throw new Error(`Export destination "${destDir}" already exists and is not a directory`);
+    }
+    const existingEntries = await readdir(destDir);
+    if (existingEntries.length > 0) {
+      throw new Error(`Export destination "${destDir}" already exists and is not empty`);
+    }
+  } catch (err) {
+    if (!isErrnoWithCode(err, "ENOENT")) {
+      throw err;
+    }
+  }
+
+  return path.resolve(destDir);
+}
+
+/**
+ * Walks projectDir/sources/ safely (skipping symlinks escaping sources/) and returns relative paths
+ * for regular files whose SHA-256 matches targetHashes.
+ */
+async function findSourcesMatchingHashes(
+  projectDir: string,
+  targetHashes: ReadonlySet<string>,
+  alreadySelected: ReadonlySet<string>,
+): Promise<string[]> {
+  if (targetHashes.size === 0) {
+    return [];
+  }
+
+  const sourcesDir = path.join(projectDir, SOURCES_DIR);
+  let sourcesRootReal: string;
+  try {
+    sourcesRootReal = await realpath(sourcesDir);
+  } catch (err) {
+    if (isErrnoWithCode(err, "ENOENT")) {
+      return [];
+    }
+    throw err;
+  }
+
+  const matched: string[] = [];
+
+  async function walk(currentDir: string, relPrefix: string): Promise<void> {
+    const entries = await readdir(currentDir);
+    for (const entry of entries.sort()) {
+      const fullPath = path.join(currentDir, entry);
+      const relPath = relPrefix.length > 0 ? `${relPrefix}/${entry}` : entry;
+      const entryStat = await lstat(fullPath);
+
+      if (entryStat.isSymbolicLink()) {
+        let targetReal: string;
+        try {
+          targetReal = await realpath(fullPath);
+        } catch {
+          continue;
+        }
+        if (targetReal !== sourcesRootReal && !targetReal.startsWith(sourcesRootReal + path.sep)) {
+          continue;
+        }
+        const targetInfo = await stat(targetReal);
+        if (targetInfo.isFile() && !alreadySelected.has(relPath)) {
+          const hash = await sha256File(targetReal);
+          if (targetHashes.has(hash)) {
+            matched.push(relPath);
+          }
+        }
+        continue;
+      }
+
+      if (entryStat.isDirectory()) {
+        await walk(fullPath, relPath);
+      } else if (entryStat.isFile() && !alreadySelected.has(relPath)) {
+        const hash = await sha256File(fullPath);
+        if (targetHashes.has(hash)) {
+          matched.push(relPath);
+        }
+      }
+    }
+  }
+
+  await walk(sourcesRootReal, "");
+  return matched;
+}
+
+async function copyFileIntoDest(sourcePath: string, destRoot: string, relPath: string): Promise<void> {
+  const safeRel = assertSafeRelativePath(relPath, "export destination relative path");
+  const targetPath = path.join(destRoot, ...safeRel.split("/"));
+  await mkdir(path.dirname(targetPath), { recursive: true });
+  await copyFile(sourcePath, targetPath);
+}
+
+function buildRunAllPython(defaultTolerance: number): string {
+  const toleranceLiteral = JSON.stringify(defaultTolerance);
+  return `#!/usr/bin/env python3
+"""Standalone reproducible verification runner for a Deep Dive v2 bundle."""
+
+from __future__ import annotations
+
+import argparse
+from decimal import Decimal, ROUND_HALF_UP, localcontext
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from typing import Any
+
+DEFAULT_TOLERANCE = ${toleranceLiteral}
+VALID_RESULT_VERDICTS = frozenset({"supports", "contradicts", "fragile", "inconclusive", "failed"})
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+TABLE_EXPR_RE = re.compile(r"^table\\[([^\\]]+)\\]\\.([A-Za-z0-9_.-]+)(?::(.*))?$")
+METRIC_EXPR_RE = re.compile(r"^([A-Za-z0-9_.-]+)(?::(.*))?$")
+PRECISION_RE = re.compile(r"^\\.([0-6])f$")
+DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+
+
+def _assert_safe_rel_path(rel_path: Any, label: str) -> str:
+    if not isinstance(rel_path, str) or len(rel_path) == 0:
+        raise ValueError(f"{label} must be a non-empty relative path")
+    if "\\x00" in rel_path:
+        raise ValueError(f"{label} contains NUL byte")
+    if "\\\\" in rel_path:
+        raise ValueError(f"{label} must not contain backslashes: {rel_path!r}")
+    if rel_path.startswith("/") or DRIVE_PREFIX_RE.match(rel_path):
+        raise ValueError(f"{label} must be relative: {rel_path!r}")
+    for seg in rel_path.split("/"):
+        if seg in ("", ".", ".."):
+            raise ValueError(f"{label} contains unsafe segment {seg!r}: {rel_path!r}")
+    return rel_path
+
+
+def _resolve_inside(root: Path, rel_path: str, label: str, *, allow_symlinks: bool = False) -> Path:
+    safe_rel = _assert_safe_rel_path(rel_path, label)
+    root_real = root.resolve()
+    current = root_real
+    for seg in safe_rel.split("/"):
+        candidate = current / seg
+        if candidate.is_symlink() and not allow_symlinks:
+            raise ValueError(f"{label} must not contain symlinks: {rel_path!r}")
+        resolved = candidate.resolve()
+        if resolved != root_real and root_real not in resolved.parents:
+            raise ValueError(f"{label} escapes root directory: {rel_path!r}")
+        current = resolved
+    return current
+
+
+def _sha256_file(file_path: Path) -> str:
+    digest = hashlib.sha256()
+    with file_path.open("rb") as handle:
+        while True:
+            chunk = handle.read(65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _is_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _serialize_scalar(val: Any) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, str):
+        return val
+    if _is_number(val):
+        val_f = float(val)
+        if not math.isfinite(val_f):
+            raise ValueError(f"Cannot serialize non-finite number: {val!r}")
+        if val_f == 0.0:
+            return "0"
+        if isinstance(val, int) and abs(val) < 10**21:
+            return str(val)
+        sign = "-" if val_f < 0.0 else ""
+        with localcontext() as ctx:
+            ctx.prec = 60
+            dec = Decimal(str(abs(val_f))).normalize()
+            tup = dec.as_tuple()
+            digits = "".join(str(d) for d in tup.digits)
+            k = len(digits)
+            n = k + int(tup.exponent)
+            if k <= n <= 21:
+                return sign + digits + ("0" * (n - k))
+            if 0 < n <= 21:
+                return f"{sign}{digits[:n]}.{digits[n:]}"
+            if -6 < n <= 0:
+                return f"{sign}0.{'0' * (-n)}{digits}"
+            mantissa = digits if k == 1 else f"{digits[0]}.{digits[1:]}"
+            exp_val = n - 1
+            exp_sign = "+" if exp_val >= 0 else "-"
+            return f"{sign}{mantissa}e{exp_sign}{abs(exp_val)}"
+    raise ValueError(f"Unsupported scalar value: {val!r}")
+
+
+def _validate_result_payload(payload: Any, out_dir: Path) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise ValueError("out/result.json must be a JSON object")
+    verdict = payload.get("verdict")
+    if not isinstance(verdict, str) or verdict not in VALID_RESULT_VERDICTS:
+        raise ValueError(f"Invalid result.verdict: {verdict!r}")
+    summary = payload.get("summary")
+    if not isinstance(summary, str) or len(summary.strip()) == 0:
+        raise ValueError("result.summary must be a non-empty string")
+    metrics = payload.get("metrics")
+    if not isinstance(metrics, dict):
+        raise ValueError("result.metrics must be an object")
+    for key, val in metrics.items():
+        if isinstance(val, bool) or isinstance(val, str):
+            continue
+        if _is_number(val):
+            if not math.isfinite(float(val)):
+                raise ValueError(f"result.metrics[{key!r}] must be finite (got {val!r})")
+            continue
+        raise ValueError(f"result.metrics[{key!r}] has unsupported type {type(val).__name__}")
+
+    if "table" in payload and payload["table"] is not None:
+        table = payload["table"]
+        if not isinstance(table, dict):
+            raise ValueError("result.table must be an object")
+        key_col = table.get("keyColumn")
+        columns = table.get("columns")
+        rows = table.get("rows")
+        if not isinstance(key_col, str) or len(key_col.strip()) == 0:
+            raise ValueError("result.table.keyColumn must be a non-empty string")
+        if not isinstance(columns, list) or len(columns) == 0 or not all(isinstance(c, str) and c.strip() for c in columns):
+            raise ValueError("result.table.columns must be a non-empty list of strings")
+        if len(set(columns)) != len(columns):
+            raise ValueError("result.table.columns contains duplicate column names")
+        if key_col not in columns:
+            raise ValueError(f"result.table.keyColumn {key_col!r} not in columns")
+        if not isinstance(rows, list):
+            raise ValueError("result.table.rows must be a list")
+        seen_keys: set[str] = set()
+        for idx, row in enumerate(rows):
+            if not isinstance(row, dict):
+                raise ValueError(f"result.table.rows[{idx}] must be an object")
+            if key_col not in row or row[key_col] is None:
+                raise ValueError(f"result.table.rows[{idx}] missing keyColumn {key_col!r}")
+            raw_key = row[key_col]
+            if _is_number(raw_key) and not math.isfinite(float(raw_key)):
+                raise ValueError(f"result.table.rows[{idx}][{key_col!r}] must be finite")
+            if not isinstance(raw_key, (str, int, float, bool)):
+                raise ValueError(f"result.table.rows[{idx}][{key_col!r}] must be scalar")
+            key_str = _serialize_scalar(raw_key)
+            if key_str in seen_keys:
+                raise ValueError(f"Duplicate table row key {key_str!r} in column {key_col!r}")
+            seen_keys.add(key_str)
+            for col, cell in row.items():
+                if cell is None or isinstance(cell, (str, bool)):
+                    continue
+                if _is_number(cell):
+                    if not math.isfinite(float(cell)):
+                        raise ValueError(f"result.table.rows[{idx}][{col!r}] must be finite")
+                    continue
+                raise ValueError(f"result.table.rows[{idx}][{col!r}] has unsupported type {type(cell).__name__}")
+
+    if "figurePath" in payload and payload["figurePath"] is not None:
+        fig_rel = _assert_safe_rel_path(payload["figurePath"], "result.figurePath")
+        fig_path = _resolve_inside(out_dir, fig_rel, "result.figurePath", allow_symlinks=False)
+        if not fig_path.is_file():
+            raise ValueError(f"result.figurePath does not exist: {fig_rel!r}")
+
+    if "details" in payload and payload["details"] is not None:
+        if not isinstance(payload["details"], dict):
+            raise ValueError("result.details must be an object")
+
+    return payload
+
+
+def _compare_scalar(actual: Any, expected: Any, tolerance: float, label: str) -> str | None:
+    if actual is None and expected is None:
+        return None
+    if isinstance(actual, bool) or isinstance(expected, bool):
+        if isinstance(actual, bool) and isinstance(expected, bool) and actual == expected:
+            return None
+        return f"{label}: expected {expected!r}, got {actual!r}"
+    if _is_number(actual) and _is_number(expected):
+        a_f = float(actual)
+        e_f = float(expected)
+        if not (math.isfinite(a_f) and math.isfinite(e_f)):
+            return f"{label}: non-finite number (expected {expected!r}, got {actual!r})"
+        if abs(a_f - e_f) <= tolerance:
+            return None
+        return f"{label}: expected {e_f!r}, got {a_f!r} (diff {abs(a_f - e_f):.3e} > tol {tolerance:.3e})"
+    if isinstance(actual, str) and isinstance(expected, str):
+        if actual == expected:
+            return None
+        return f"{label}: expected {expected!r}, got {actual!r}"
+    return f"{label}: type/value mismatch (expected {expected!r}, got {actual!r})"
+
+
+def _compare_json_values(actual: Any, expected: Any, tolerance: float, label: str) -> list[str]:
+    if isinstance(actual, dict) and isinstance(expected, dict):
+        mismatches: list[str] = []
+        a_keys = set(actual.keys())
+        e_keys = set(expected.keys())
+        if a_keys != e_keys:
+            missing = sorted(e_keys - a_keys)
+            extra = sorted(a_keys - e_keys)
+            mismatches.append(f"{label}: object keys differ (missing={missing}, extra={extra})")
+        for key in sorted(a_keys & e_keys):
+            mismatches.extend(_compare_json_values(actual[key], expected[key], tolerance, f"{label}[{key!r}]"))
+        return mismatches
+    if isinstance(actual, list) and isinstance(expected, list):
+        mismatches = []
+        if len(actual) != len(expected):
+            mismatches.append(f"{label}: list length mismatch (expected {len(expected)}, got {len(actual)})")
+        for idx in range(min(len(actual), len(expected))):
+            mismatches.extend(_compare_json_values(actual[idx], expected[idx], tolerance, f"{label}[{idx}]"))
+        return mismatches
+    err = _compare_scalar(actual, expected, tolerance, label)
+    return [err] if err else []
+
+
+def _compare_results(check_id: str, actual: dict[str, Any], expected: dict[str, Any], tolerance: float) -> list[str]:
+    mismatches: list[str] = []
+    if actual.get("verdict") != expected.get("verdict"):
+        mismatches.append(
+            f"{check_id}: verdict mismatch (expected {expected.get('verdict')!r}, got {actual.get('verdict')!r})"
+        )
+
+    actual_metrics = actual.get("metrics") or {}
+    expected_metrics = expected.get("metrics") or {}
+    actual_keys = set(actual_metrics.keys())
+    expected_keys = set(expected_metrics.keys())
+    if actual_keys != expected_keys:
+        missing = sorted(expected_keys - actual_keys)
+        extra = sorted(actual_keys - expected_keys)
+        mismatches.append(f"{check_id}: metric keys differ (missing={missing}, extra={extra})")
+    for key in sorted(actual_keys & expected_keys):
+        err = _compare_scalar(actual_metrics[key], expected_metrics[key], tolerance, f"{check_id}.metrics[{key!r}]")
+        if err:
+            mismatches.append(err)
+
+    actual_table = actual.get("table")
+    expected_table = expected.get("table")
+    if (actual_table is None) != (expected_table is None):
+        mismatches.append(f"{check_id}: table presence mismatch")
+    elif actual_table is not None and expected_table is not None:
+        if actual_table.get("keyColumn") != expected_table.get("keyColumn"):
+            mismatches.append(
+                f"{check_id}: table keyColumn mismatch (expected {expected_table.get('keyColumn')!r}, got {actual_table.get('keyColumn')!r})"
+            )
+        if actual_table.get("columns") != expected_table.get("columns"):
+            mismatches.append(
+                f"{check_id}: table columns mismatch (expected {expected_table.get('columns')!r}, got {actual_table.get('columns')!r})"
+            )
+        else:
+            key_col = expected_table["keyColumn"]
+            if len(actual_table["rows"]) != len(expected_table["rows"]):
+                mismatches.append(
+                    f"{check_id}: table row count mismatch (expected {len(expected_table['rows'])}, got {len(actual_table['rows'])})"
+                )
+            expected_rows = {_serialize_scalar(r[key_col]): r for r in expected_table["rows"]}
+            actual_rows = {_serialize_scalar(r[key_col]): r for r in actual_table["rows"]}
+            if set(actual_rows.keys()) != set(expected_rows.keys()):
+                missing_rows = sorted(set(expected_rows.keys()) - set(actual_rows.keys()))
+                extra_rows = sorted(set(actual_rows.keys()) - set(expected_rows.keys()))
+                mismatches.append(f"{check_id}: table row keys differ (missing={missing_rows}, extra={extra_rows})")
+            for row_key in sorted(set(actual_rows.keys()) & set(expected_rows.keys())):
+                a_row = actual_rows[row_key]
+                e_row = expected_rows[row_key]
+                a_fields = set(a_row.keys())
+                e_fields = set(e_row.keys())
+                if a_fields != e_fields:
+                    missing_fields = sorted(e_fields - a_fields)
+                    extra_fields = sorted(a_fields - e_fields)
+                    mismatches.append(
+                        f"{check_id}.table[{row_key!r}]: row fields differ (missing={missing_fields}, extra={extra_fields})"
+                    )
+                for field in sorted(a_fields & e_fields):
+                    err = _compare_scalar(
+                        a_row[field],
+                        e_row[field],
+                        tolerance,
+                        f"{check_id}.table[{row_key!r}].{field}",
+                    )
+                    if err:
+                        mismatches.append(err)
+
+    actual_details = actual.get("details")
+    expected_details = expected.get("details")
+    if (actual_details is None) != (expected_details is None):
+        mismatches.append(f"{check_id}: details presence mismatch")
+    elif actual_details is not None and expected_details is not None:
+        mismatches.extend(_compare_json_values(actual_details, expected_details, tolerance, f"{check_id}.details"))
+
+    return mismatches
+
+
+def _format_half_away_from_zero(value: int | float, precision: int) -> str:
+    val_f = float(value)
+    if not math.isfinite(val_f):
+        raise ValueError(f"Cannot format non-finite number: {value!r}")
+    if val_f == 0.0:
+        return "0" if precision == 0 else "0." + "0" * precision
+    exp_mag = abs(int(math.floor(math.log10(abs(val_f)))))
+    with localcontext() as ctx:
+        ctx.prec = max(60, exp_mag + precision + 20)
+        dec = Decimal(str(val_f))
+        quant = Decimal("1") if precision == 0 else Decimal("1." + "0" * precision)
+        rounded = dec.quantize(quant, rounding=ROUND_HALF_UP)
+        if rounded == 0:
+            return "0" if precision == 0 else "0." + "0" * precision
+        return f"{rounded:.{precision}f}"
+
+
+def _verify_claim_live_values(
+    claims: list[dict[str, Any]],
+    reproduced_results: dict[str, dict[str, Any]],
+    manifest_claims_by_id: dict[str, dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    resolved: list[dict[str, Any]] = []
+    errors: list[str] = []
+
+    for claim in claims:
+        claim_id = claim.get("id", "<unknown>")
+        text = claim.get("text", "")
+        linked_ids = {link.get("checkId") for link in claim.get("evidence", []) if isinstance(link, dict)}
+        rendered_parts: list[str] = []
+        claim_bindings: list[dict[str, str]] = []
+        claim_had_error = False
+
+        pos = 0
+        while pos < len(text):
+            open_idx = text.find("{{", pos)
+            if open_idx == -1:
+                rendered_parts.append(text[pos:])
+                break
+            rendered_parts.append(text[pos:open_idx])
+            close_idx = text.find("}}", open_idx + 2)
+            next_open = text.find("{{", open_idx + 2)
+            if close_idx == -1:
+                errors.append(f"claim {claim_id}: unclosed live value placeholder {text[open_idx:]!r}")
+                claim_had_error = True
+                break
+            if next_open != -1 and next_open < close_idx:
+                errors.append(f"claim {claim_id}: nested/unclosed placeholder {text[open_idx:next_open]!r}")
+                claim_had_error = True
+                pos = next_open
+                continue
+
+            raw = text[open_idx : close_idx + 2]
+            body = text[open_idx + 2 : close_idx]
+            pos = close_idx + 2
+
+            if len(body) == 0 or "\\n" in body or "\\r" in body or body != body.strip():
+                errors.append(f"claim {claim_id}: malformed placeholder {raw!r}")
+                claim_had_error = True
+                continue
+            colon_idx = body.find(":")
+            if colon_idx == -1:
+                errors.append(f"claim {claim_id}: missing ':' in placeholder {raw!r}")
+                claim_had_error = True
+                continue
+
+            check_id = body[:colon_idx]
+            expr = body[colon_idx + 1 :]
+            if not ID_RE.match(check_id):
+                errors.append(f"claim {claim_id}: invalid checkId in {raw!r}")
+                claim_had_error = True
+                continue
+            if check_id not in linked_ids:
+                errors.append(f"claim {claim_id}: unlinked checkId {check_id!r} in {raw!r}")
+                claim_had_error = True
+                continue
+
+            result = reproduced_results.get(check_id)
+            if result is None or result.get("verdict") == "failed":
+                errors.append(f"claim {claim_id}: check {check_id!r} has no valid reproduced result for {raw!r}")
+                claim_had_error = True
+                continue
+
+            precision: int | None = None
+            raw_val: Any = None
+            key_label = ""
+
+            if expr.startswith("table["):
+                match = TABLE_EXPR_RE.match(expr)
+                if not match:
+                    errors.append(f"claim {claim_id}: invalid table reference {raw!r}")
+                    claim_had_error = True
+                    continue
+                row_key, col, fmt_spec = match.group(1), match.group(2), match.group(3)
+                if not row_key.strip():
+                    errors.append(f"claim {claim_id}: empty table row key in {raw!r}")
+                    claim_had_error = True
+                    continue
+                if fmt_spec is not None:
+                    p_match = PRECISION_RE.match(fmt_spec)
+                    if not p_match:
+                        errors.append(f"claim {claim_id}: invalid format specifier {fmt_spec!r} in {raw!r}")
+                        claim_had_error = True
+                        continue
+                    precision = int(p_match.group(1))
+                table = result.get("table")
+                if not isinstance(table, dict):
+                    errors.append(f"claim {claim_id}: check {check_id!r} has no table for {raw!r}")
+                    claim_had_error = True
+                    continue
+                key_col = table.get("keyColumn")
+                cols = table.get("columns", [])
+                if key_col not in cols or col not in cols:
+                    errors.append(f"claim {claim_id}: column {col!r} not in table for {raw!r}")
+                    claim_had_error = True
+                    continue
+                matched_row = None
+                seen_keys: set[str] = set()
+                duplicate_key = False
+                for row in table.get("rows", []):
+                    k = row.get(key_col)
+                    if k is None:
+                        duplicate_key = True
+                        break
+                    k_str = _serialize_scalar(k)
+                    if k_str in seen_keys:
+                        duplicate_key = True
+                        break
+                    seen_keys.add(k_str)
+                    if k_str == row_key:
+                        matched_row = row
+                if duplicate_key or matched_row is None or matched_row.get(col) is None:
+                    errors.append(f"claim {claim_id}: table lookup failed for {raw!r}")
+                    claim_had_error = True
+                    continue
+                raw_val = matched_row[col]
+                key_label = f"table[{row_key}].{col}"
+            else:
+                match = METRIC_EXPR_RE.match(expr)
+                if not match:
+                    errors.append(f"claim {claim_id}: invalid metric reference {raw!r}")
+                    claim_had_error = True
+                    continue
+                metric_key, fmt_spec = match.group(1), match.group(2)
+                if fmt_spec is not None:
+                    p_match = PRECISION_RE.match(fmt_spec)
+                    if not p_match:
+                        errors.append(f"claim {claim_id}: invalid format specifier {fmt_spec!r} in {raw!r}")
+                        claim_had_error = True
+                        continue
+                    precision = int(p_match.group(1))
+                metrics = result.get("metrics", {})
+                if metric_key not in metrics:
+                    errors.append(f"claim {claim_id}: missing metric {metric_key!r} for {raw!r}")
+                    claim_had_error = True
+                    continue
+                raw_val = metrics[metric_key]
+                key_label = metric_key
+
+            if _is_number(raw_val):
+                if not math.isfinite(float(raw_val)):
+                    errors.append(f"claim {claim_id}: non-finite value for {raw!r}")
+                    claim_had_error = True
+                    continue
+                formatted = (
+                    _format_half_away_from_zero(raw_val, precision)
+                    if precision is not None
+                    else _serialize_scalar(raw_val)
+                )
+            else:
+                if precision is not None:
+                    errors.append(f"claim {claim_id}: numeric format specifier used on non-numeric value for {raw!r}")
+                    claim_had_error = True
+                    continue
+                formatted = _serialize_scalar(raw_val)
+
+            rendered_parts.append(formatted)
+            binding_entry = {
+                "raw": raw,
+                "checkId": check_id,
+                "key": key_label,
+                "formatted": formatted,
+            }
+            claim_bindings.append(binding_entry)
+            resolved.append(
+                {
+                    "claimId": claim_id,
+                    **binding_entry,
+                }
+            )
+
+        expected_claim = manifest_claims_by_id.get(claim_id)
+        if expected_claim is None:
+            errors.append(f"claim {claim_id}: missing from expected/manifest.json")
+        elif not claim_had_error:
+            rendered_text = "".join(rendered_parts)
+            expected_rendered = expected_claim.get("renderedText")
+            if rendered_text != expected_rendered:
+                errors.append(
+                    f"claim {claim_id}: rendered text mismatch (expected {expected_rendered!r}, got {rendered_text!r})"
+                )
+            expected_bindings = expected_claim.get("bindings", [])
+            if claim_bindings != expected_bindings:
+                errors.append(
+                    f"claim {claim_id}: resolved bindings mismatch (expected {expected_bindings!r}, got {claim_bindings!r})"
+                )
+
+    return resolved, errors
+
+
+def _publish_check_output(out_dest: Path, tmp_out: Path, actual_payload: dict[str, Any]) -> None:
+    if out_dest.exists():
+        shutil.rmtree(out_dest)
+    out_dest.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(tmp_out / "result.json", out_dest / "result.json")
+    fig_rel = actual_payload.get("figurePath")
+    if isinstance(fig_rel, str):
+        fig_src = _resolve_inside(tmp_out, fig_rel, "figurePath")
+        fig_dst = out_dest / Path(*fig_rel.split("/"))
+        fig_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(fig_src, fig_dst)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Verify and reproduce all checks in a Deep Dive v2 bundle.")
+    parser.add_argument(
+        "--tolerance",
+        type=float,
+        default=DEFAULT_TOLERANCE,
+        help="Absolute numeric tolerance for metric and table verification.",
+    )
+    args = parser.parse_args()
+    if not math.isfinite(args.tolerance) or args.tolerance < 0:
+        sys.stderr.write(f"ERROR: --tolerance must be a finite non-negative number (got {args.tolerance!r})\\n")
+        return 1
+
+    bundle_dir = Path(__file__).resolve().parent
+    sources_dir = bundle_dir / "sources"
+    checks_dir = bundle_dir / "checks"
+    expected_dir = bundle_dir / "expected"
+
+    errors: list[str] = []
+    verified_sources: dict[str, str] = {}
+    verified_checks: list[dict[str, Any]] = []
+    reproduced_results: dict[str, dict[str, Any]] = {}
+
+    try:
+        json.loads((bundle_dir / "project.json").read_text(encoding="utf-8"))
+        claims_doc = json.loads((bundle_dir / "claims.json").read_text(encoding="utf-8"))
+        claims = claims_doc.get("claims", [])
+        if not isinstance(claims, list):
+            raise ValueError("claims.json 'claims' must be a list")
+        manifest_path = expected_dir / "manifest.json"
+        if not manifest_path.is_file() or manifest_path.is_symlink():
+            raise ValueError("Missing expected/manifest.json")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            raise ValueError("expected/manifest.json must contain a JSON object")
+        manifest_sources = manifest.get("exportedSources")
+        manifest_checks = manifest.get("checks")
+        manifest_claims = manifest.get("claims")
+        if not isinstance(manifest_sources, dict) or not isinstance(manifest_checks, list) or not isinstance(manifest_claims, list):
+            raise ValueError("expected/manifest.json missing exportedSources, checks, or claims")
+    except Exception as exc:
+        report = {"ok": False, "tolerance": args.tolerance, "errors": [f"Failed to load bundle metadata: {exc}"]}
+        print(json.dumps(report, indent=2))
+        sys.stderr.write(f"ERROR: Failed to load bundle metadata: {exc}\\n")
+        return 1
+
+    # Step 1a: Verify EVERY exported source file in expected/manifest.json (including upstream lineage sources).
+    for src_rel in sorted(manifest_sources.keys()):
+        expected_hash = manifest_sources[src_rel]
+        if not isinstance(expected_hash, str) or not expected_hash:
+            errors.append(f"manifest.exportedSources[{src_rel!r}]: invalid expected hash")
+            continue
+        try:
+            src_path = _resolve_inside(sources_dir, src_rel, f"manifest.source({src_rel})")
+        except Exception as exc:
+            errors.append(f"manifest: invalid source path {src_rel!r}: {exc}")
+            continue
+        if not src_path.is_file():
+            errors.append(f"manifest: missing exported source file sources/{src_rel}")
+            continue
+        actual_hash = _sha256_file(src_path)
+        if actual_hash != expected_hash:
+            errors.append(
+                f"manifest: SHA-256 mismatch for sources/{src_rel} (expected {expected_hash}, got {actual_hash})"
+            )
+            continue
+        verified_sources[src_rel] = actual_hash
+
+    # Step 1b: Validate complete check and claim inventory against expected/manifest.json.
+    manifest_checks_by_id: dict[str, dict[str, Any]] = {}
+    for entry in manifest_checks:
+        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
+            errors.append(f"manifest: invalid check entry {entry!r}")
+            continue
+        cid = entry["id"]
+        if not ID_RE.match(cid):
+            errors.append(f"manifest: invalid check id {cid!r}")
+            continue
+        if cid in manifest_checks_by_id:
+            errors.append(f"manifest: duplicate check id {cid!r}")
+            continue
+        kind = entry.get("kind")
+        if kind not in ("data", "passage"):
+            errors.append(f"manifest: unsupported check kind {kind!r} for {cid!r}")
+            continue
+        manifest_checks_by_id[cid] = entry
+
+    manifest_claims_by_id: dict[str, dict[str, Any]] = {}
+    for entry in manifest_claims:
+        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
+            errors.append(f"manifest: invalid claim entry {entry!r}")
+            continue
+        manifest_claims_by_id[entry["id"]] = entry
+
+    claim_ids_in_doc = {c.get("id") for c in claims if isinstance(c, dict) and isinstance(c.get("id"), str)}
+    if claim_ids_in_doc != set(manifest_claims_by_id.keys()):
+        missing_c = sorted(set(manifest_claims_by_id.keys()) - claim_ids_in_doc)
+        extra_c = sorted(claim_ids_in_doc - set(manifest_claims_by_id.keys()))
+        errors.append(f"claims.json inventory mismatch against manifest (missing={missing_c}, extra={extra_c})")
+
+    for claim in claims:
+        claim_id = claim.get("id", "<unknown>")
+        for link in claim.get("evidence", []):
+            if not isinstance(link, dict) or not isinstance(link.get("checkId"), str):
+                errors.append(f"claim {claim_id}: malformed evidence link {link!r}")
+                continue
+            ref_cid = link["checkId"]
+            if ref_cid not in manifest_checks_by_id:
+                errors.append(f"claim {claim_id}: evidence checkId {ref_cid!r} missing from expected/manifest.json")
+
+    checks_by_id: dict[str, dict[str, Any]] = {}
+    if not checks_dir.is_dir():
+        errors.append("Missing checks/ directory in bundle")
+    else:
+        discovered_dirs = sorted((p for p in checks_dir.iterdir() if p.is_dir()), key=lambda p: p.name)
+        discovered_names = {p.name for p in discovered_dirs}
+        missing_checks = sorted(set(manifest_checks_by_id.keys()) - discovered_names)
+        extra_checks = sorted(discovered_names - set(manifest_checks_by_id.keys()))
+        if missing_checks:
+            errors.append(f"Missing expected check directories in checks/: {missing_checks}")
+        if extra_checks:
+            errors.append(f"Unexpected check directories not listed in manifest: {extra_checks}")
+
+        for entry in discovered_dirs:
+            check_json = entry / "check.json"
+            if not check_json.is_file() or check_json.is_symlink():
+                errors.append(f"Check directory {entry.name!r} is missing check.json")
+                continue
+            try:
+                check = json.loads(check_json.read_text(encoding="utf-8"))
+            except Exception as exc:
+                errors.append(f"Check {entry.name!r}: invalid check.json: {exc}")
+                continue
+            if check.get("id") != entry.name:
+                errors.append(f"Check directory {entry.name!r} does not match check.id {check.get('id')!r}")
+                continue
+            checks_by_id[entry.name] = check
+
+    # Step 1c: Verify every check's declared inputs, script.py, params.json, and passage source hashes.
+    ordered_checks: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+    for cid in sorted(manifest_checks_by_id.keys()):
+        manifest_entry = manifest_checks_by_id[cid]
+        check = checks_by_id.get(cid)
+        if check is None:
+            continue
+        kind = check.get("kind")
+        if kind != manifest_entry["kind"]:
+            errors.append(f"{cid}: kind mismatch (manifest={manifest_entry['kind']!r}, check.json={kind!r})")
+            continue
+        if kind == "data":
+            last_run = check.get("lastRun")
+            if not isinstance(last_run, dict) or not isinstance(last_run.get("inputHashes"), dict):
+                errors.append(f"{cid}: missing lastRun.inputHashes")
+                continue
+            recorded_hashes: dict[str, str] = last_run["inputHashes"]
+            required_inputs = set(check.get("declaredInputs", [])) | set(recorded_hashes.keys())
+            for src_rel in sorted(required_inputs):
+                if src_rel not in recorded_hashes:
+                    errors.append(f"{cid}: declared input {src_rel!r} missing from lastRun.inputHashes")
+                    continue
+                try:
+                    src_path = _resolve_inside(sources_dir, src_rel, f"{cid}.source({src_rel})")
+                except Exception as exc:
+                    errors.append(f"{cid}: invalid source path {src_rel!r}: {exc}")
+                    continue
+                if not src_path.is_file():
+                    errors.append(f"{cid}: missing source file sources/{src_rel}")
+                    continue
+                actual_hash = _sha256_file(src_path)
+                expected_hash = recorded_hashes[src_rel]
+                if actual_hash != expected_hash:
+                    errors.append(
+                        f"{cid}: SHA-256 mismatch for sources/{src_rel} (expected {expected_hash}, got {actual_hash})"
+                    )
+                    continue
+                verified_sources[src_rel] = actual_hash
+
+            check_prefix = f"checks/{cid}/"
+            script_rel = check.get("scriptPath") or f"{check_prefix}script.py"
+            params_rel = check.get("paramsPath") or f"{check_prefix}params.json"
+            out_rel = check.get("outDir") or f"{check_prefix}out"
+            try:
+                for field_name, rel_val in (
+                    ("scriptPath", script_rel),
+                    ("paramsPath", params_rel),
+                    ("outDir", out_rel),
+                ):
+                    safe_val = _assert_safe_rel_path(rel_val, f"{cid}.{field_name}")
+                    if not safe_val.startswith(check_prefix):
+                        raise ValueError(f"{field_name} must reside under {check_prefix!r} (got {safe_val!r})")
+                script_src = _resolve_inside(bundle_dir, script_rel, f"{cid}.scriptPath")
+                params_src = _resolve_inside(bundle_dir, params_rel, f"{cid}.paramsPath")
+            except Exception as exc:
+                errors.append(f"{cid}: unsafe check path: {exc}")
+                continue
+            if not script_src.is_file():
+                errors.append(f"{cid}: missing script file {script_rel}")
+                continue
+            if not params_src.is_file():
+                errors.append(f"{cid}: missing params file {params_rel}")
+                continue
+            actual_script_hash = _sha256_file(script_src)
+            expected_script_hash = manifest_entry.get("scriptHash")
+            if actual_script_hash != expected_script_hash:
+                errors.append(
+                    f"{cid}: SHA-256 mismatch for {script_rel} (expected {expected_script_hash}, got {actual_script_hash})"
+                )
+            elif last_run.get("scriptHash") != actual_script_hash:
+                errors.append(
+                    f"{cid}: {script_rel} hash does not match check.json lastRun.scriptHash"
+                )
+            actual_params_hash = _sha256_file(params_src)
+            expected_params_hash = manifest_entry.get("paramsHash")
+            if actual_params_hash != expected_params_hash:
+                errors.append(
+                    f"{cid}: SHA-256 mismatch for {params_rel} (expected {expected_params_hash}, got {actual_params_hash})"
+                )
+            elif last_run.get("paramsHash") != actual_params_hash:
+                errors.append(
+                    f"{cid}: {params_rel} hash does not match check.json lastRun.paramsHash"
+                )
+            ordered_checks.append((cid, check, manifest_entry))
+        elif kind == "passage":
+            passage = check.get("passage")
+            if not isinstance(passage, dict):
+                errors.append(f"{cid}: passage check missing passage metadata")
+                continue
+            src_rel = passage.get("sourceFile")
+            expected_hash = passage.get("sourceHash")
+            try:
+                src_path = _resolve_inside(sources_dir, src_rel, f"{cid}.passage.sourceFile")
+            except Exception as exc:
+                errors.append(f"{cid}: invalid passage sourceFile {src_rel!r}: {exc}")
+                continue
+            if not src_path.is_file():
+                errors.append(f"{cid}: missing passage source sources/{src_rel}")
+                continue
+            actual_hash = _sha256_file(src_path)
+            if actual_hash != expected_hash:
+                errors.append(
+                    f"{cid}: SHA-256 mismatch for passage sources/{src_rel} (expected {expected_hash}, got {actual_hash})"
+                )
+                continue
+            if check.get("verdict") != manifest_entry.get("verdict"):
+                errors.append(
+                    f"{cid}: passage verdict mismatch (expected {manifest_entry.get('verdict')!r}, got {check.get('verdict')!r})"
+                )
+                continue
+            verified_sources[src_rel] = actual_hash
+            verified_checks.append({"checkId": cid, "kind": "passage", "verdict": check.get("verdict")})
+        else:
+            errors.append(f"{cid}: unsupported check kind {kind!r}")
+
+    if errors:
+        report = {
+            "ok": False,
+            "tolerance": args.tolerance,
+            "verifiedSources": sorted(verified_sources.keys()),
+            "verifiedChecks": verified_checks,
+            "resolvedLiveValues": [],
+            "errors": errors,
+        }
+        print(json.dumps(report, indent=2))
+        for err in errors:
+            sys.stderr.write(f"ERROR: {err}\\n")
+        return 1
+
+    # Step 2, 3, 4 & 5: Execute each data check in a clean temp workspace, verify results AND claim rendering
+    # completely BEFORE publishing any outputs into checks/<id>/out/.
+    staged_to_publish: list[tuple[str, Path, Path, dict[str, Any], str]] = []
+    resolved_live_values: list[dict[str, Any]] = []
+
+    with tempfile.TemporaryDirectory(prefix="deep-dive-replay-") as staging_root_name:
+        staging_root = Path(staging_root_name)
+
+        for cid, check, manifest_entry in ordered_checks:
+            check_prefix = f"checks/{cid}/"
+            script_rel = check.get("scriptPath") or f"{check_prefix}script.py"
+            params_rel = check.get("paramsPath") or f"{check_prefix}params.json"
+            out_rel = check.get("outDir") or f"{check_prefix}out"
+
+            try:
+                script_src = _resolve_inside(bundle_dir, script_rel, f"{cid}.scriptPath")
+                params_src = _resolve_inside(bundle_dir, params_rel, f"{cid}.paramsPath")
+                out_dest = _resolve_inside(bundle_dir, out_rel, f"{cid}.outDir")
+                expected_result_path = _resolve_inside(expected_dir, f"{cid}/result.json", f"{cid}.expected")
+            except Exception as exc:
+                errors.append(f"{cid}: unsafe check path: {exc}")
+                continue
+
+            if not expected_result_path.is_file():
+                errors.append(f"{cid}: missing expected/{cid}/result.json")
+                continue
+
+            tmp_dir = staging_root / cid
+            tmp_sources = tmp_dir / "sources"
+            tmp_out = tmp_dir / "out"
+            tmp_sources.mkdir(parents=True, exist_ok=True)
+            tmp_out.mkdir(parents=True, exist_ok=True)
+
+            for inp in check.get("declaredInputs", []):
+                src_path = _resolve_inside(sources_dir, inp, f"{cid}.declaredInput")
+                dst_path = tmp_sources / Path(*inp.split("/"))
+                dst_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_path, dst_path)
+
+            shutil.copy2(script_src, tmp_dir / "script.py")
+            shutil.copy2(params_src, tmp_dir / "params.json")
+
+            minimal_env = {
+                "HOME": str(tmp_dir),
+                "TMPDIR": str(tmp_dir),
+                "TEMP": str(tmp_dir),
+                "TMP": str(tmp_dir),
+                "PYTHONNOUSERSITE": "1",
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PYTHONUNBUFFERED": "1",
+                "LC_ALL": "C.UTF-8",
+                "LANG": "C.UTF-8",
+            }
+            if "PATH" in os.environ:
+                minimal_env["PATH"] = os.environ["PATH"]
+            if "SYSTEMROOT" in os.environ:
+                minimal_env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+
+            proc = subprocess.run(
+                [sys.executable, "script.py", "--params", "params.json", "--out", "out"],
+                cwd=str(tmp_dir),
+                env=minimal_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                stderr_tail = proc.stderr.strip()[-1000:]
+                errors.append(f"{cid}: script exited with code {proc.returncode}: {stderr_tail}")
+                continue
+
+            result_path = tmp_out / "result.json"
+            if not result_path.is_file() or result_path.is_symlink():
+                errors.append(f"{cid}: script exited 0 without creating out/result.json")
+                continue
+
+            try:
+                actual_payload = _validate_result_payload(
+                    json.loads(result_path.read_text(encoding="utf-8")),
+                    tmp_out,
+                )
+            except Exception as exc:
+                errors.append(f"{cid}: invalid out/result.json: {exc}")
+                continue
+
+            expected_payload = json.loads(expected_result_path.read_text(encoding="utf-8"))
+            mismatches = _compare_results(cid, actual_payload, expected_payload, args.tolerance)
+            if actual_payload.get("verdict") != manifest_entry.get("verdict"):
+                mismatches.append(
+                    f"{cid}: manifest verdict mismatch (expected {manifest_entry.get('verdict')!r}, got {actual_payload.get('verdict')!r})"
+                )
+            if mismatches:
+                errors.extend(mismatches)
+                continue
+
+            reproduced_results[cid] = actual_payload
+            result_hash = _sha256_file(result_path)
+            staged_to_publish.append((cid, out_dest, tmp_out, actual_payload, result_hash))
+
+        # Step 4: Re-resolve every {{checkId:...}} live value reference and verify exact renderedText parity.
+        if not errors:
+            resolved_live_values, live_errors = _verify_claim_live_values(
+                claims,
+                reproduced_results,
+                manifest_claims_by_id,
+            )
+            errors.extend(live_errors)
+
+        # Step 5: Only publish outputs into checks/<id>/out/ AFTER all verification checks succeed.
+        if not errors:
+            for cid, out_dest, tmp_out, actual_payload, result_hash in staged_to_publish:
+                _publish_check_output(out_dest, tmp_out, actual_payload)
+                verified_checks.append(
+                    {
+                        "checkId": cid,
+                        "kind": "data",
+                        "verdict": actual_payload["verdict"],
+                        "resultHash": result_hash,
+                    }
+                )
+
+    report = {
+        "ok": len(errors) == 0,
+        "tolerance": args.tolerance,
+        "verifiedSources": sorted(verified_sources.keys()),
+        "verifiedChecks": verified_checks,
+        "resolvedLiveValues": resolved_live_values,
+        "errors": errors,
+    }
+    print(json.dumps(report, indent=2))
+    if errors:
+        for err in errors:
+            sys.stderr.write(f"ERROR: {err}\\n")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+`;
+}
+
+export async function exportReproducibleBundle(
+  projectDir: string,
+  destDir: string,
+  options?: ExportBundleOptions,
+): Promise<ExportBundleResult> {
+  const tolerance = options?.tolerance ?? DEFAULT_TOLERANCE;
+  if (typeof tolerance !== "number" || !Number.isFinite(tolerance) || tolerance < 0) {
+    throw new Error(`tolerance must be a finite non-negative number (got ${String(tolerance)})`);
+  }
+
+  const resolvedDestDir = await validateDestinationDir(projectDir, destDir);
+
+  const project = await readProject(projectDir);
+  const onDiskHashes = await readOnDiskCheckHashes(projectDir, project);
+  const evaluated = evaluateProject(project, onDiskHashes);
+
+  const exportedChecks = Object.keys(project.checks).sort();
+  const dataCheckCopySpecs: Array<{
+    checkId: string;
+    checkJsonFull: string;
+    scriptRel: string;
+    scriptFull: string;
+    paramsRel: string;
+    paramsFull: string;
+    outRel: string;
+    resultFull: string;
+  }> = [];
+  const passageCheckCopySpecs: Array<{
+    checkId: string;
+    checkJsonFull: string;
+    cropRel?: string;
+    cropFull?: string;
+  }> = [];
+
+  const requiredSources = new Set<string>();
+  const lineageHashes = new Set<string>();
+
+  for (const checkId of exportedChecks) {
+    const check = project.checks[checkId]!;
+    const freshness = evaluated.checkFreshness[checkId];
+    if (freshness?.isStale) {
+      throw new Error(`Cannot export bundle: check "${checkId}" is stale (${freshness.reasons.join("; ")})`);
+    }
+
+    for (const input of check.declaredInputs) {
+      requiredSources.add(assertSafeRelativePath(input, `check("${checkId}").declaredInputs entry`));
+    }
+    for (const hash of check.dataUnit.derivedFromHashes) {
+      if (hash.trim().length > 0) lineageHashes.add(hash.trim());
+    }
+    for (const hash of check.dataUnit.inputHashes) {
+      if (hash.trim().length > 0) lineageHashes.add(hash.trim());
+    }
+
+    const checkJsonFull = await resolveSafeProjectPath(
+      projectDir,
+      `${CHECKS_DIR}/${checkId}/${CHECK_FILE}`,
+      `checks/${checkId}/${CHECK_FILE}`,
+    );
+
+    if (check.kind === "data") {
+      if (!check.lastRun) {
+        throw new Error(`Cannot export bundle: data check "${checkId}" has no lastRun record`);
+      }
+      if (check.verdict === "failed" || check.lastRun.exitCode !== 0) {
+        throw new Error(`Cannot export bundle: data check "${checkId}" is in failed state`);
+      }
+      for (const recordedSrc of Object.keys(check.lastRun.inputHashes)) {
+        requiredSources.add(assertSafeRelativePath(recordedSrc, `check("${checkId}").lastRun.inputHashes key`));
+      }
+
+      const scriptRel = resolveCheckScopedRelPath(checkId, check.scriptPath, DEFAULT_SCRIPT_FILE, "scriptPath");
+      const paramsRel = resolveCheckScopedRelPath(checkId, check.paramsPath, DEFAULT_PARAMS_FILE, "paramsPath");
+      const outRel = resolveCheckScopedRelPath(checkId, check.outDir, DEFAULT_OUT_DIR, "outDir");
+
+      const [scriptFull, paramsFull, resultFull] = await Promise.all([
+        resolveSafeProjectPath(projectDir, scriptRel, `check("${checkId}").scriptPath`),
+        resolveSafeProjectPath(projectDir, paramsRel, `check("${checkId}").paramsPath`),
+        resolveSafeProjectPath(projectDir, `${outRel}/${RESULT_FILE}`, `check("${checkId}").resultPath`),
+      ]);
+      for (const [label, full] of [
+        ["scriptPath", scriptFull],
+        ["paramsPath", paramsFull],
+        ["out/result.json", resultFull],
+      ] as const) {
+        const info = await stat(full);
+        if (!info.isFile()) {
+          throw new Error(`Cannot export bundle: check "${checkId}" ${label} is not a regular file`);
+        }
+      }
+
+      dataCheckCopySpecs.push({
+        checkId,
+        checkJsonFull,
+        scriptRel,
+        scriptFull,
+        paramsRel,
+        paramsFull,
+        outRel,
+        resultFull,
+      });
+    } else {
+      if (!check.passage) {
+        throw new Error(`Cannot export bundle: passage check "${checkId}" is missing passage evidence`);
+      }
+      requiredSources.add(assertSafeRelativePath(check.passage.sourceFile, `check("${checkId}").passage.sourceFile`));
+      let cropRel: string | undefined;
+      let cropFull: string | undefined;
+      if (check.passage.cropPath !== undefined) {
+        cropRel = assertSafeRelativePath(check.passage.cropPath, `check("${checkId}").passage.cropPath`);
+        const candidate = await resolveSafeProjectPath(projectDir, cropRel, `check("${checkId}").passage.cropPath`);
+        try {
+          const info = await stat(candidate);
+          if (info.isFile()) {
+            cropFull = candidate;
+          }
+        } catch (err) {
+          if (!isErrnoWithCode(err, "ENOENT")) throw err;
+        }
+      }
+      passageCheckCopySpecs.push({
+        checkId,
+        checkJsonFull,
+        ...(cropRel !== undefined && cropFull !== undefined ? { cropRel, cropFull } : {}),
+      });
+    }
+  }
+
+  // Include any parent sources in sources/ whose SHA-256 appears in derivedFromHashes or inputHashes.
+  const lineageMatchedSources = await findSourcesMatchingHashes(projectDir, lineageHashes, requiredSources);
+  for (const matched of lineageMatchedSources) {
+    requiredSources.add(matched);
+  }
+
+  const exportedSources = Array.from(requiredSources).sort();
+  const resolvedSourcePaths = new Map<string, string>();
+  const exportedSourceHashes: Record<string, string> = {};
+  for (const sourceRel of exportedSources) {
+    const sourceFull = await resolveSafeSourceFile(projectDir, sourceRel, `source("${sourceRel}")`);
+    resolvedSourcePaths.set(sourceRel, sourceFull);
+    exportedSourceHashes[sourceRel] = await sha256File(sourceFull);
+  }
+
+  const dataSpecsById = new Map(dataCheckCopySpecs.map((spec) => [spec.checkId, spec]));
+  const manifestChecks: Array<
+    | { id: string; kind: "data"; verdict: string; scriptHash: string; paramsHash: string }
+    | { id: string; kind: "passage"; verdict: string }
+  > = [];
+  for (const checkId of exportedChecks) {
+    const check = project.checks[checkId]!;
+    if (check.kind === "data") {
+      const spec = dataSpecsById.get(checkId)!;
+      const [scriptHash, paramsHash] = await Promise.all([sha256File(spec.scriptFull), sha256File(spec.paramsFull)]);
+      manifestChecks.push({
+        id: checkId,
+        kind: "data",
+        verdict: check.verdict,
+        scriptHash,
+        paramsHash,
+      });
+    } else {
+      manifestChecks.push({
+        id: checkId,
+        kind: "passage",
+        verdict: check.verdict,
+      });
+    }
+  }
+
+  const manifestClaims = evaluated.claims.map((evalClaim) => ({
+    id: evalClaim.claim.id,
+    primaryStatus: evalClaim.primaryStatus,
+    predicates: evalClaim.predicates,
+    renderedText: evalClaim.renderedText,
+    bindings: evalClaim.bindings.map((b) => ({
+      raw: b.raw,
+      checkId: b.checkId,
+      key: b.key,
+      formatted: b.formatted,
+    })),
+  }));
+
+  const manifestPayload = {
+    schemaVersion: project.schemaVersion,
+    exportedSources: exportedSourceHashes,
+    checks: manifestChecks,
+    claims: manifestClaims,
+  };
+
+  const [projectJsonFull, claimsJsonFull] = await Promise.all([
+    resolveSafeProjectPath(projectDir, PROJECT_FILE, PROJECT_FILE),
+    resolveSafeProjectPath(projectDir, CLAIMS_FILE, CLAIMS_FILE),
+  ]);
+
+  await mkdir(resolvedDestDir, { recursive: true });
+  await Promise.all([
+    mkdir(path.join(resolvedDestDir, SOURCES_DIR), { recursive: true }),
+    mkdir(path.join(resolvedDestDir, CHECKS_DIR), { recursive: true }),
+    mkdir(path.join(resolvedDestDir, EXPECTED_DIR), { recursive: true }),
+  ]);
+
+  await Promise.all([
+    copyFileIntoDest(projectJsonFull, resolvedDestDir, PROJECT_FILE),
+    copyFileIntoDest(claimsJsonFull, resolvedDestDir, CLAIMS_FILE),
+    writeFile(path.join(resolvedDestDir, DRAFT_MD_FILE), renderDraftMarkdown(evaluated), "utf8"),
+    writeFile(
+      path.join(resolvedDestDir, EXPECTED_DIR, MANIFEST_FILE),
+      `${JSON.stringify(manifestPayload, null, 2)}\n`,
+      "utf8",
+    ),
+  ]);
+
+  for (const sourceRel of exportedSources) {
+    const sourceFull = resolvedSourcePaths.get(sourceRel)!;
+    await copyFileIntoDest(sourceFull, resolvedDestDir, `${SOURCES_DIR}/${sourceRel}`);
+  }
+
+  for (const spec of dataCheckCopySpecs) {
+    await copyFileIntoDest(spec.checkJsonFull, resolvedDestDir, `${CHECKS_DIR}/${spec.checkId}/${CHECK_FILE}`);
+    await copyFileIntoDest(spec.scriptFull, resolvedDestDir, spec.scriptRel);
+    await copyFileIntoDest(spec.paramsFull, resolvedDestDir, spec.paramsRel);
+    // Intentionally leave checks/<id>/out/ empty so run_all.py proves clean regeneration from scratch.
+    await mkdir(path.join(resolvedDestDir, ...spec.outRel.split("/")), { recursive: true });
+    await copyFileIntoDest(spec.resultFull, resolvedDestDir, `${EXPECTED_DIR}/${spec.checkId}/${RESULT_FILE}`);
+  }
+
+  for (const spec of passageCheckCopySpecs) {
+    await copyFileIntoDest(spec.checkJsonFull, resolvedDestDir, `${CHECKS_DIR}/${spec.checkId}/${CHECK_FILE}`);
+    if (spec.cropRel !== undefined && spec.cropFull !== undefined) {
+      await copyFileIntoDest(spec.cropFull, resolvedDestDir, spec.cropRel);
+    }
+  }
+
+  const runAllPath = path.join(resolvedDestDir, RUN_ALL_FILE);
+  await writeFile(runAllPath, buildRunAllPython(tolerance), "utf8");
+  await chmod(runAllPath, 0o755);
+
+  return {
+    destDir: resolvedDestDir,
+    runAllPath,
+    exportedSources,
+    exportedChecks,
+  };
+}

@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import type { Theme } from "../shared/api.ts";
 import { App } from "./App.tsx";
 import "./styles.css";
+import "./v2/v2.css";
 
 // A file dropped outside a drop zone would otherwise replace the app with the file.
 for (const eventName of ["dragover", "drop"]) {

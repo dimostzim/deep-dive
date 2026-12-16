@@ -1,0 +1,77 @@
+# Deep Dive v2 publication-grade Matplotlib stylesheet
+# Colorblind-safe Wong (2011) palette (Nature Methods 8:441), clean axes, 300 dpi export.
+
+# Color cycle: Wong (2011) palette
+axes.prop_cycle: cycler('color', ['0072B2', 'E69F00', '009E73', 'D55E00', '56B4E9', 'CC79A7', '000000', 'F0E442'])
+
+# Backgrounds
+figure.facecolor: white
+figure.edgecolor: white
+axes.facecolor: white
+savefig.facecolor: white
+savefig.edgecolor: white
+
+# Typography (clean sans-serif, 10-12 pt readable labels)
+font.family: sans-serif
+font.sans-serif: Arial, Helvetica, DejaVu Sans, Liberation Sans, sans-serif
+font.size: 11
+axes.titlesize: 12
+axes.titleweight: semibold
+axes.titlepad: 10
+axes.labelsize: 11
+axes.labelpad: 6
+axes.labelcolor: 0.12
+text.color: 0.12
+xtick.labelsize: 10
+ytick.labelsize: 10
+legend.fontsize: 10
+legend.title_fontsize: 10
+
+# Spines and axes (minimal ink, no top/right box)
+axes.spines.top: False
+axes.spines.right: False
+axes.spines.left: True
+axes.spines.bottom: True
+axes.edgecolor: 0.15
+axes.linewidth: 0.9
+
+# No chartjunk gridlines by default
+axes.grid: False
+
+# Subtle outward ticks
+xtick.direction: out
+ytick.direction: out
+xtick.major.size: 4.0
+ytick.major.size: 4.0
+xtick.minor.size: 2.0
+ytick.minor.size: 2.0
+xtick.major.width: 0.9
+ytick.major.width: 0.9
+xtick.minor.width: 0.6
+ytick.minor.width: 0.6
+xtick.color: 0.15
+ytick.color: 0.15
+xtick.major.pad: 4
+ytick.major.pad: 4
+
+# Legend
+legend.frameon: False
+legend.borderaxespad: 0.5
+legend.handlelength: 1.8
+
+# Lines, markers, and error bars
+lines.linewidth: 1.8
+lines.markersize: 5.5
+patch.linewidth: 0.8
+errorbar.capsize: 3.0
+
+# Figure sizing and export (300 dpi, editable vector text)
+figure.dpi: 150
+figure.autolayout: False
+figure.constrained_layout.use: True
+savefig.dpi: 300
+savefig.bbox: tight
+savefig.pad_inches: 0.08
+svg.fonttype: none
+pdf.fonttype: 42
+ps.fonttype: 42

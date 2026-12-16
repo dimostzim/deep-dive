@@ -3789,7 +3789,12 @@ export class BoardStore {
     const folderNames: string[] = [];
     for (const entry of await readdir(this.boardsFolder, { withFileTypes: true })) {
       if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
-      const boardFile = await readConfinedTextFile(path.join(this.boardsFolder, entry.name), [BOARD_FILE], MAX_SMALL_METADATA_BYTES);
+      const folder = path.join(this.boardsFolder, entry.name);
+      // Skip Deep Dive v2 project folders (contain project.json and lack v1 board.json).
+      const hasV2ProjectFile = await lstat(path.join(folder, "project.json")).then((s) => s.isFile(), () => false);
+      const hasV1BoardFile = await lstat(path.join(folder, BOARD_FILE)).then((s) => s.isFile(), () => false);
+      if (hasV2ProjectFile && !hasV1BoardFile) continue;
+      const boardFile = await readConfinedTextFile(folder, [BOARD_FILE], MAX_SMALL_METADATA_BYTES);
       if (boardFile !== undefined) folderNames.push(entry.name);
     }
     return folderNames;
