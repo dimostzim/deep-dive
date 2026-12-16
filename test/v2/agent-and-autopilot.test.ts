@@ -2626,3 +2626,119 @@ test("Fault 3: Autopilot runs intake once on a fresh project and stops cleanly w
     await cleanup();
   }
 });
+
+test("Live-run regressions: auto-creates cache dirs/log, forwards targetLinks to new add-claims, and tolerates blank CSV unitColumn cells", async () => {
+  const { projectDir, cleanup } = await createTempProject({ claims: [], withPrimaryCheck: false });
+  const missingParent = await mkdtemp(path.join(tmpdir(), "deep-dive-v2-missing-"));
+  const missingCacheDir = path.join(missingParent, "nested-cache");
+  const missingPythonsDir = path.join(missingParent, "nested-pythons");
+
+  try {
+    // Write a real-world CSV with a blank cell in the proposed unitColumn.
+    const messyCsv = [
+      "sample_id,condition,value",
+      "s1,treated,10.5",
+      ",vehicle,2.0",
+      "s3,treated,11.2",
+      "s4,vehicle,1.8",
+    ].join("\n") + "\n";
+    await writeFile(path.join(projectDir, "sources", "messy.csv"), messyCsv, "utf8");
+
+    let observedRunLogExists = false;
+    let observedCacheExists = false;
+    let observedPythonsExists = false;
+
+    const provider = createFakeAgentProgram("Codex", "gpt-6.2-sol", async (req) => {
+      observedRunLogExists = await stat(req.runLogFile).then(
+        (s) => s.isFile(),
+        () => false,
+      );
+      observedCacheExists = await stat(req.packageCacheFolder).then(
+        (s) => s.isDirectory(),
+        () => false,
+      );
+      observedPythonsExists = await stat(req.pythonsFolder).then(
+        (s) => s.isDirectory(),
+        () => false,
+      );
+
+      const stagingDir = extractStagingDir(req);
+      await writeFile(path.join(stagingDir, "scripts", "chk-live-intake.py"), CLEAN_CHECK_SCRIPT, "utf8");
+      await writeFile(
+        path.join(stagingDir, "proposal.json"),
+        JSON.stringify({
+          checks: [
+            {
+              id: "chk-live-intake",
+              kind: "data",
+              title: "Discriminating intake check",
+              role: "primary",
+              targetLinks: [
+                { claimId: "hyp-consistent", role: "primary", direction: "opposite" },
+                { claimId: "hyp-variable", role: "primary", direction: "same" },
+              ],
+              declaredInputs: ["messy.csv"],
+              unitColumn: "sample_id",
+              unitKind: "global",
+              scriptFile: "scripts/chk-live-intake.py",
+              params: { input_file: "messy.csv", min_diff: 5.0 },
+            },
+          ],
+          changes: [
+            {
+              kind: "add-claim",
+              claimId: "hyp-consistent",
+              proposedText: "Consistent effect ({{chk-live-intake:mean_diff:.2f}}).",
+              reason: "Rival A",
+            },
+            {
+              kind: "add-claim",
+              claimId: "hyp-variable",
+              proposedText: "Variable effect ({{chk-live-intake:mean_diff:.2f}}).",
+              reason: "Rival B",
+            },
+          ],
+        }),
+        "utf8",
+      );
+    });
+
+    const runner = new V2AgentRunner({
+      agentPrograms: [provider.program],
+      packageCacheFolder: missingCacheDir,
+      pythonsFolder: missingPythonsDir,
+      uvPath: "/usr/bin/env",
+      sandboxMode: "workspace-only",
+    });
+
+    const launched = await runner.startIntakeRun("proj-live-reg", projectDir);
+    const outcome = await launched.done;
+    assert.equal(outcome.error, undefined);
+    assert.equal(observedRunLogExists, true, "runLogFile must be created before startRun");
+    assert.equal(observedCacheExists, true, "packageCacheFolder must be created before startRun");
+    assert.equal(observedPythonsExists, true, "pythonsFolder must be created before startRun");
+
+    const saved = await readProject(projectDir);
+    const check = saved.checks["chk-live-intake"];
+    assert.ok(check);
+    assert.equal(check.verdict, "supports");
+    // Blank cell in unitColumn falls back conservatively (no unitIds, hashes preserved).
+    assert.deepEqual(check.dataUnit.unitIds, []);
+    assert.equal(check.dataUnit.inputHashes.length, 1);
+
+    // targetLinks pointing to newly proposed add-claims were forwarded into proposedEvidence with directions preserved.
+    const hypConsistent = saved.trackedChanges.find((c) => c.claimId === "hyp-consistent");
+    const hypVariable = saved.trackedChanges.find((c) => c.claimId === "hyp-variable");
+    assert.deepEqual(hypConsistent?.proposedEvidence, [
+      { checkId: "chk-live-intake", role: "primary", direction: "opposite" },
+    ]);
+    assert.deepEqual(hypVariable?.proposedEvidence, [
+      { checkId: "chk-live-intake", role: "primary", direction: "same" },
+    ]);
+
+    await runner.close();
+  } finally {
+    await rm(missingParent, { recursive: true, force: true });
+    await cleanup();
+  }
+});

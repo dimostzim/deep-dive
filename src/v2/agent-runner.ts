@@ -5,11 +5,12 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { RunCutShort, type AgentProgram, type AgentRun, type RunRequest } from "../agent-programs/agent-program.ts";
+import { registerVerifiedRunLog } from "../agent-programs/warm-session.ts";
 import type { AgentProgramChoice } from "../shared/api.ts";
 import { createBreakItPrompt, createIntakePrompt, selectAdversarialProvider } from "./agent-prompts.ts";
 import type {
@@ -851,6 +852,15 @@ async function validateProposalDocument(
   }
 
   const existingClaimIds = new Set(project.claims.map((c) => c.id));
+  const proposedAddClaimIds = new Set<string>();
+  for (const raw of rawChanges) {
+    if (isPlainObject(raw) && raw.kind === "add-claim" && typeof raw.claimId === "string") {
+      if (authorizedClaimIds === undefined || authorizedClaimIds.has(raw.claimId)) {
+        proposedAddClaimIds.add(raw.claimId);
+      }
+    }
+  }
+  const pendingEvidenceForNewClaims = new Map<string, ClaimEvidenceLink[]>();
   const seenNewCheckIds = new Set<string>();
   const validatedChecks: ValidatedCheckSpec[] = [];
 
@@ -898,7 +908,9 @@ async function validateProposalDocument(
           throw new Error(`proposal.checks[${i}].targetLinks[${k}] must be an object`);
         }
         const claimId = assertValidId(entry.claimId, `proposal.checks[${i}].targetLinks[${k}].claimId`);
-        if (!existingClaimIds.has(claimId)) {
+        const isExisting = existingClaimIds.has(claimId);
+        const isNewProposal = !isExisting && proposedAddClaimIds.has(claimId);
+        if (!isExisting && !isNewProposal) {
           throw new Error(`proposal.checks[${i}] references non-existent targetLinks[${k}].claimId "${claimId}"`);
         }
         if (authorizedClaimIds !== undefined && !authorizedClaimIds.has(claimId)) {
@@ -927,16 +939,28 @@ async function validateProposalDocument(
           linkRole = entry.role as CheckRole;
         }
 
-        links.push({
-          claimId,
-          role: linkRole,
-          ...(linkDirection !== undefined ? { direction: linkDirection } : {}),
-        });
+        if (isExisting) {
+          links.push({
+            claimId,
+            role: linkRole,
+            ...(linkDirection !== undefined ? { direction: linkDirection } : {}),
+          });
+        } else {
+          const list = pendingEvidenceForNewClaims.get(claimId) ?? [];
+          list.push({
+            checkId: id,
+            role: linkRole,
+            ...(linkDirection !== undefined ? { direction: linkDirection } : {}),
+          });
+          pendingEvidenceForNewClaims.set(claimId, list);
+        }
       }
     } else {
       for (const claimId of targetClaimIds) {
         assertValidId(claimId, `proposal.checks[${i}].targetClaimIds entry`);
-        if (!existingClaimIds.has(claimId)) {
+        const isExisting = existingClaimIds.has(claimId);
+        const isNewProposal = !isExisting && proposedAddClaimIds.has(claimId);
+        if (!isExisting && !isNewProposal) {
           throw new Error(`proposal.checks[${i}] references non-existent targetClaimId "${claimId}"`);
         }
         if (authorizedClaimIds !== undefined && !authorizedClaimIds.has(claimId)) {
@@ -946,11 +970,21 @@ async function validateProposalDocument(
           throw new Error(`proposal.checks[${i}] contains duplicate targetClaimId "${claimId}"`);
         }
         seenTargets.add(claimId);
-        links.push({
-          claimId,
-          role,
-          ...(direction !== undefined ? { direction: direction as EvidenceDirection } : {}),
-        });
+        if (isExisting) {
+          links.push({
+            claimId,
+            role,
+            ...(direction !== undefined ? { direction: direction as EvidenceDirection } : {}),
+          });
+        } else {
+          const list = pendingEvidenceForNewClaims.get(claimId) ?? [];
+          list.push({
+            checkId: id,
+            role,
+            ...(direction !== undefined ? { direction: direction as EvidenceDirection } : {}),
+          });
+          pendingEvidenceForNewClaims.set(claimId, list);
+        }
       }
     }
 
@@ -1119,6 +1153,21 @@ async function validateProposalDocument(
       });
     }
 
+    if (raw.kind === "add-claim") {
+      const forwardedLinks = pendingEvidenceForNewClaims.get(claimId);
+      if (forwardedLinks && forwardedLinks.length > 0) {
+        const merged = [...(proposedEvidence ?? [])];
+        const existingCheckIds = new Set(merged.map((l) => l.checkId));
+        for (const extra of forwardedLinks) {
+          if (!existingCheckIds.has(extra.checkId)) {
+            merged.push(extra);
+            existingCheckIds.add(extra.checkId);
+          }
+        }
+        proposedEvidence = merged;
+      }
+    }
+
     validatedChanges.push({
       ...(id !== undefined ? { id } : {}),
       kind: raw.kind as TrackedChangeKind,
@@ -1150,13 +1199,26 @@ async function buildDataUnitForInputs(
 ): Promise<DataUnit> {
   if (declaredInputs.length === 1 && declaredInputs[0]!.toLowerCase().endsWith(".csv")) {
     const csvFull = await verifySourceRegularFile(projectDir, declaredInputs[0]!, "declaredInputs[0]");
-    return extractCsvDataUnit(csvFull, {
-      ...(options.unitColumn !== undefined ? { unitColumn: options.unitColumn } : {}),
-      ...(options.unitKind !== undefined ? { unitKind: options.unitKind } : {}),
-      ...(options.studyId !== undefined ? { studyId: options.studyId } : {}),
-      cohortIds: [...options.cohortIds],
-      derivedFromHashes: [...options.derivedFromHashes],
-    });
+    try {
+      return await extractCsvDataUnit(csvFull, {
+        ...(options.unitColumn !== undefined ? { unitColumn: options.unitColumn } : {}),
+        ...(options.unitKind !== undefined ? { unitKind: options.unitKind } : {}),
+        ...(options.studyId !== undefined ? { studyId: options.studyId } : {}),
+        cohortIds: [...options.cohortIds],
+        derivedFromHashes: [...options.derivedFromHashes],
+      });
+    } catch (err) {
+      // Real-world unfiltered CSVs can contain blank cells in a proposed unit column;
+      // drop unitIds rather than failing intake so independence remains conservatively unknown.
+      if (options.unitColumn !== undefined && err instanceof Error && err.message.includes("blank identifier")) {
+        return extractCsvDataUnit(csvFull, {
+          ...(options.studyId !== undefined ? { studyId: options.studyId } : {}),
+          cohortIds: [...options.cohortIds],
+          derivedFromHashes: [...options.derivedFromHashes],
+        });
+      }
+      throw err;
+    }
   }
 
   const inputHashes: string[] = [];
@@ -2165,6 +2227,22 @@ export class V2AgentRunner extends EventEmitter {
     try {
       await populateDisposableWorkspace(params.projectDir, disposableWorkDir);
       await mkdir(path.join(disposableStagingDir, SCRIPTS_SUBDIR), { recursive: true });
+      await mkdir(this.packageCacheFolder, { recursive: true });
+      await mkdir(this.pythonsFolder, { recursive: true });
+      const logHandle = await open(runLogFile, "wx", 0o600);
+      try {
+        const logStats = await logHandle.stat();
+        const realStagingDir = await realpath(disposableStagingDir);
+        const realLogPath = await realpath(runLogFile);
+        registerVerifiedRunLog(runLogFile, {
+          realPath: realLogPath,
+          realDir: realStagingDir,
+          dev: logStats.dev,
+          ino: logStats.ino,
+        });
+      } finally {
+        await logHandle.close();
+      }
 
       if (params.signal?.aborted || (params.deadlineMs !== undefined && Date.now() >= params.deadlineMs)) {
         throw new CheckAbortedError("Agent run aborted during workspace setup");
