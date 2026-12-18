@@ -27,6 +27,13 @@ import type {
   EvaluatedClaim,
   EvaluatedProject,
 } from "../../v2/types.ts";
+import {
+  formatClaimStatusLabel,
+  formatClaimWhySentence,
+  formatPrimaryStatusLabel,
+  getEffectiveNeedsData,
+  resolveClaimStatusTone,
+} from "../../v2/draft-renderer.ts";
 import { openV2SourcePage, readV2CheckDetail, updateV2CheckParams } from "./v2-api.ts";
 
 export type EvidenceDrawerTab = "evidence" | "params" | "code";
@@ -575,6 +582,27 @@ export function EvidenceDrawer({
 
         {activeTab === "evidence" && (
           <div className="v2-drawer-section-stack">
+            {evaluatedClaim !== undefined && (
+              <section className="v2-drawer-block" aria-label="Claim summary">
+                <div className="v2-drawer-block-head">
+                  <span className={`v2-status-pill v2-status-pill--${resolveClaimStatusTone(evaluatedClaim, evaluated.project.checks)} v2-status-pill--xs`}>
+                    {formatClaimStatusLabel(evaluatedClaim, evaluated.project.checks)}
+                  </span>
+                  <span className="v2-drawer-block-hint">
+                    K = {evaluatedClaim.predicates.K} independent
+                  </span>
+                </div>
+                <p className="v2-evidence-summary">
+                  {formatClaimWhySentence(evaluatedClaim, evaluated.project.checks)}
+                </p>
+                {getEffectiveNeedsData(evaluatedClaim, evaluated.project.checks) !== undefined && (
+                  <p className="v2-drawer-block-hint">
+                    <strong>Needs data:</strong> {getEffectiveNeedsData(evaluatedClaim, evaluated.project.checks)}
+                  </p>
+                )}
+              </section>
+            )}
+
             {linkedChecks.length === 0 ? (
               <div className="v2-empty-box v2-empty-box--compact">
                 <p className="v2-empty-title">No checks linked to this claim yet</p>
@@ -873,7 +901,8 @@ export function EvidenceDrawer({
                         <div key={i} className="v2-rerun-diff-row">
                           <code>{tr.claimId}</code>
                           <span>
-                            {tr.beforeStatus ?? "—"} → {tr.afterStatus ?? "—"}
+                            {tr.beforeStatus !== undefined ? formatPrimaryStatusLabel(tr.beforeStatus) : "—"} →{" "}
+                            {tr.afterStatus !== undefined ? formatPrimaryStatusLabel(tr.afterStatus) : "—"}
                           </span>
                         </div>
                       ))}

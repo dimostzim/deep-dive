@@ -3,13 +3,15 @@
 
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { AgentProgram, AgentRun, RunRequest } from "../../src/agent-programs/agent-program.ts";
+import { findSystemCommand } from "../../src/server/platform.ts";
 import { pinUvDownload } from "../../src/server/python-environment.ts";
 import { startServer, type RunningServer } from "../../src/server/server.ts";
 import type {
@@ -17,8 +19,10 @@ import type {
   V2ExportResponse,
   V2ProjectStateResponse,
   V2ProjectSummary,
+  V2UndoFullAutoResponse,
   V2UpdateParamsResponse,
 } from "../../src/v2/api-types.ts";
+import { resolveRequirementsLockPath } from "../../src/v2/python-env.ts";
 import { runSandboxedDataCheck } from "../../src/v2/sandbox-runner.ts";
 import {
   extractCsvDataUnit,
@@ -27,7 +31,7 @@ import {
   writeProject,
 } from "../../src/v2/store.ts";
 import { proposeChange } from "../../src/v2/tracked-changes.ts";
-import type { Check } from "../../src/v2/types.ts";
+import type { Check, ProjectGuidanceItem } from "../../src/v2/types.ts";
 
 const execFileAsync = promisify(execFile);
 const STAND_IN_UV_FOLDER = fileURLToPath(new URL("../stand-in-uv", import.meta.url));
@@ -145,6 +149,45 @@ function extractStagingDir(request: RunRequest): string {
   return stagingDir;
 }
 
+/**
+ * Seeds a ready v2 Python environment marker under `<dataFolder>/python/v2-env-<lockHash>`
+ * pointing at local `python3` so `server.ts`'s `resolvePythonEnv` hits `ensureV2PythonEnv`'s
+ * `.ready` fast path without downloading packages during offline unit tests.
+ */
+async function seedReadyV2PythonEnvForTest(dataFolder: string): Promise<void> {
+  const lockPath = await resolveRequirementsLockPath();
+  assert.ok(lockPath, "Expected requirements.lock.txt to resolve");
+  const lockContent = await readFile(lockPath, "utf8");
+  const envLockHash = createHash("sha256").update(lockContent, "utf8").digest("hex").slice(0, 16);
+  const realPython = findSystemCommand("python3", []);
+  assert.ok(realPython, "Expected python3 on PATH for v2 tests");
+
+  const pythonsDir = path.join(dataFolder, "python");
+  const baseBinDir = path.join(pythonsDir, "cpython-3.12.99", "bin");
+  const envDir = path.join(pythonsDir, `v2-env-${envLockHash}`);
+  const envBinDir = path.join(envDir, "bin");
+  const mplCacheDir = path.join(envDir, "mpl-cache");
+
+  await Promise.all([
+    mkdir(baseBinDir, { recursive: true }),
+    mkdir(envBinDir, { recursive: true }),
+    mkdir(mplCacheDir, { recursive: true }),
+  ]);
+
+  const basePythonStub = path.join(baseBinDir, "python3.12");
+  await writeFile(basePythonStub, `#!/bin/sh\nexec "${realPython}" "$@"\n`, "utf8");
+  await chmod(basePythonStub, 0o755);
+
+  const envPythonLink = path.join(envBinDir, "python");
+  await rm(envPythonLink, { force: true });
+  await symlink(realPython, envPythonLink);
+  await writeFile(
+    path.join(envDir, ".ready"),
+    `${JSON.stringify({ envLockHash, seededForTest: true }, null, 2)}\n`,
+    "utf8",
+  );
+}
+
 describe("Deep Dive v2 server API", () => {
   let root: string;
   let boardsFolder: string;
@@ -161,6 +204,7 @@ describe("Deep Dive v2 server API", () => {
     dataFolder = path.join(root, "data");
     rendererFolder = path.join(root, "renderer");
     await Promise.all([mkdir(boardsFolder), mkdir(dataFolder), mkdir(rendererFolder)]);
+    await seedReadyV2PythonEnvForTest(dataFolder);
     await writeFile(
       path.join(rendererFolder, "index.html"),
       '<!doctype html><html data-theme="{{theme}}"><head></head><body>ok</body></html>\n',
@@ -879,5 +923,357 @@ out_dir.mkdir(parents=True, exist_ok=True)
     assert.equal(recreated.body.lastBriefing, undefined, "Recreated project must not inherit deleted project's lastBriefing");
     assert.equal(recreated.body.lastError, undefined, "Recreated project must not inherit deleted project's lastError");
     assert.equal(recreated.body.autopilot.runsCompleted, 0);
+  });
+
+  test("Round 2 endpoints: reject-with-reason, confirm-claim, hand-edit confirms & blocks retired, rivals, quick-confound, guidance, persisted briefing across restarts, and Full Auto undo", async () => {
+    assert.ok(server);
+
+    const assayCsvPath = path.join(root, "assay.csv");
+    await writeFile(assayCsvPath, ASSAY_CSV, "utf8");
+
+    const created = await apiJson<V2ProjectStateResponse>("/api/v2/projects", {
+      method: "POST",
+      body: {
+        title: "Round 2 Endpoints Study",
+        question: "Does treatment raise assay signal across sites?",
+        sourcePaths: [assayCsvPath],
+        startIntake: false,
+      },
+    });
+    assert.equal(created.status, 201);
+    const projectId = created.body.evaluated.project.id;
+    const projectDir = path.join(boardsFolder, projectId);
+
+    // CSV columns must be populated on V2SourceInfo for quick-confound UI chips.
+    assert.deepEqual(created.body.sources[0]?.columns, ["sample_id", "site", "condition", "value"]);
+
+    // Seed an unreviewed claim (simulating Full Auto acceptance), a retired claim, and a primary check with design.
+    const dataUnit = await extractCsvDataUnit(path.join(projectDir, "sources", "assay.csv"), {
+      unitColumn: "sample_id",
+      unitKind: "global",
+      cohortIds: ["assay-1"],
+    });
+    const now = new Date().toISOString();
+    const primaryCheck: Check = {
+      id: "chk-assay",
+      kind: "data",
+      title: "Assay treated vs vehicle mean difference",
+      role: "primary",
+      verdict: "inconclusive",
+      summary: "Pending execution",
+      dataUnit,
+      declaredInputs: ["assay.csv"],
+      scriptPath: "checks/chk-assay/script.py",
+      paramsPath: "checks/chk-assay/params.json",
+      outDir: "checks/chk-assay/out",
+      design: {
+        input_csv: "assay.csv",
+        value_column: "value",
+        comparison: {
+          kind: "two-group",
+          condition_column: "condition",
+          group_a: "treated",
+          group_b: "vehicle",
+        },
+        unit_column: "sample_id",
+        group_columns: ["site"],
+      },
+      authoredBy: { actor: "agent", agentProgram: "Claude", model: "claude-sonnet-4-6" },
+      createdAt: now,
+    };
+    await writeCheckFiles(projectDir, primaryCheck, {
+      script: SCALABLE_SVG_SCRIPT,
+      params: { input_file: "assay.csv", scale: 1.0, min_diff: 5.0 },
+    });
+
+    let seeded = await readProject(projectDir);
+    seeded = {
+      ...seeded,
+      checks: { ...seeded.checks, "chk-assay": primaryCheck },
+      claims: [
+        {
+          id: "claim-unrev-1",
+          text: "Treatment increases assay value by {{chk-assay:mean_diff:.2f}}.",
+          evidence: [{ checkId: "chk-assay", role: "primary" }],
+          reviewState: "unreviewed",
+          authoredBy: { actor: "agent", agentProgram: "Claude", model: "claude-sonnet-4-6" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "claim-unrev-2",
+          text: "Secondary auto-accepted claim to confirm via hand edit.",
+          evidence: [],
+          reviewState: "unreviewed",
+          authoredBy: { actor: "agent", agentProgram: "Claude", model: "claude-sonnet-4-6" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "claim-retired-1",
+          text: "Ruled-out historical claim.",
+          evidence: [],
+          retiredAt: now,
+          retiredReason: "Contradicted by follow-up assay.",
+          authoredBy: { actor: "agent", agentProgram: "Claude", model: "claude-sonnet-4-6" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      updatedAt: now,
+    };
+    seeded = proposeChange(
+      seeded,
+      {
+        id: "chg-reason-test",
+        kind: "reword-claim",
+        claimId: "claim-unrev-1",
+        proposedText: "Overly broad claim text.",
+        reason: "Test rejection note persistence.",
+      },
+      "agent",
+    );
+    await writeProject(projectDir, seeded);
+    await runSandboxedDataCheck(projectDir, "chk-assay", { sandboxMode: "os" });
+
+    // Trap #4: GET /api/v2/projects summary MUST exclude retired claims from claimCount and statusCounts!
+    const summaryList = await apiJson<V2ProjectSummary[]>("/api/v2/projects");
+    assert.equal(summaryList.status, 200);
+    const projSummary = summaryList.body.find((p) => p.id === projectId);
+    assert.ok(projSummary);
+    assert.equal(projSummary.claimCount, 2, "Retired claim must not count in V2ProjectSummary.claimCount");
+    const totalCounted = Object.values(projSummary.statusCounts).reduce((a, b) => a + b, 0);
+    assert.equal(totalCounted, 2, "Retired claim must not count in V2ProjectSummary.statusCounts");
+
+    // Reject with reason > 500 chars fails with 400; valid reason persists resolutionNote.
+    const tooLongReject = await apiJson<{ error: string }>(
+      `/api/v2/projects/${projectId}/changes/chg-reason-test/reject`,
+      { method: "POST", body: { reason: "x".repeat(501) } },
+    );
+    assert.equal(tooLongReject.status, 400);
+
+    const okReject = await apiJson<V2ProjectStateResponse>(
+      `/api/v2/projects/${projectId}/changes/chg-reason-test/reject`,
+      { method: "POST", body: { reason: "Confounded by site batching" } },
+    );
+    assert.equal(okReject.status, 200);
+    const rejectedChange = okReject.body.evaluated.project.trackedChanges.find((c) => c.id === "chg-reason-test");
+    assert.equal(rejectedChange?.status, "rejected");
+    assert.equal(rejectedChange?.resolutionNote, "Confounded by site batching");
+
+    // Confirm unreviewed claim via POST .../confirm; retired claim rejected with 409.
+    const confirmRetired = await apiJson<{ error: string }>(
+      `/api/v2/projects/${projectId}/claims/claim-retired-1/confirm`,
+      { method: "POST" },
+    );
+    assert.equal(confirmRetired.status, 409);
+
+    const confirmedResp = await apiJson<{ state: V2ProjectStateResponse }>(
+      `/api/v2/projects/${projectId}/claims/claim-unrev-1/confirm`,
+      { method: "POST" },
+    );
+    assert.equal(confirmedResp.status, 200);
+    assert.equal(
+      confirmedResp.body.state.evaluated.claims.find((c) => c.claim.id === "claim-unrev-1")?.claim.reviewState,
+      undefined,
+    );
+
+    // Trap #4: PATCH retired claim returns 409; PATCH unreviewed claim clears reviewState!
+    const editRetired = await apiJson<{ error: string }>(
+      `/api/v2/projects/${projectId}/claims/claim-retired-1`,
+      { method: "PATCH", body: { text: "Attempt to edit retired claim." } },
+    );
+    assert.equal(editRetired.status, 409);
+
+    const editUnrev = await apiJson<V2ProjectStateResponse>(
+      `/api/v2/projects/${projectId}/claims/claim-unrev-2`,
+      { method: "PATCH", body: { text: "Scientist-edited confirmed wording." } },
+    );
+    assert.equal(editUnrev.status, 200);
+    const editedClaim2 = editUnrev.body.evaluated.claims.find((c) => c.claim.id === "claim-unrev-2")?.claim;
+    assert.equal(editedClaim2?.reviewState, undefined, "Hand-editing an unreviewed claim must clear reviewState");
+    assert.equal(editedClaim2?.authoredBy.actor, "scientist");
+
+    // Guidance CRUD + validation.
+    const badGuidance = await apiJson<{ error: string }>(`/api/v2/projects/${projectId}/guidance`, {
+      method: "POST",
+      body: { text: "   " },
+    });
+    assert.equal(badGuidance.status, 400);
+
+    const addedGuidance = await apiJson<{ state: V2ProjectStateResponse; guidanceItem: ProjectGuidanceItem }>(
+      `/api/v2/projects/${projectId}/guidance`,
+      {
+        method: "POST",
+        body: { text: "Check site-level batch confounding", claimId: "claim-unrev-1" },
+      },
+    );
+    assert.equal(addedGuidance.status, 201);
+    assert.equal(addedGuidance.body.guidanceItem.text, "Check site-level batch confounding");
+    assert.equal(addedGuidance.body.guidanceItem.claimId, "claim-unrev-1");
+    assert.equal(addedGuidance.body.state.guidance?.length, 1);
+
+    const deletedGuidance = await apiJson<{ state: V2ProjectStateResponse }>(
+      `/api/v2/projects/${projectId}/guidance/${addedGuidance.body.guidanceItem.id}`,
+      { method: "DELETE" },
+    );
+    assert.equal(deletedGuidance.status, 200);
+    assert.equal(deletedGuidance.body.state.guidance?.length, 0);
+
+    // Guidance targeting a retired claim MUST return 409.
+    const retiredGuidance = await apiJson<{ error: string }>(`/api/v2/projects/${projectId}/guidance`, {
+      method: "POST",
+      body: { text: "Focus on retired claim", claimId: "claim-retired-1" },
+    });
+    assert.equal(retiredGuidance.status, 409);
+
+    // Quick confound on a claim WITHOUT a linked two-group design MUST return 400 (never invent a comparison!).
+    const noDesignResp = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/claims`, {
+      method: "POST",
+      body: { text: "Claim without any linked two-group check design." },
+    });
+    assert.equal(noDesignResp.status, 201);
+    const noDesignId = noDesignResp.body.evaluated.claims.find(
+      (c) => c.claim.text === "Claim without any linked two-group check design.",
+    )!.claim.id;
+    const noDesignConfound = await apiJson<{ error: string }>(
+      `/api/v2/projects/${projectId}/claims/${noDesignId}/quick-confound`,
+      { method: "POST", body: { column: "site" } },
+    );
+    assert.equal(noDesignConfound.status, 400);
+
+    // Quick confound endpoint: 400 on nonexistent column, 409 on retired claim, 200 on real CSV column `site`.
+    const badConfoundCol = await apiJson<{ error: string }>(
+      `/api/v2/projects/${projectId}/claims/claim-unrev-1/quick-confound`,
+      { method: "POST", body: { column: "nonexistent_col" } },
+    );
+    assert.equal(badConfoundCol.status, 400);
+
+    const retiredConfound = await apiJson<{ error: string }>(
+      `/api/v2/projects/${projectId}/claims/claim-retired-1/quick-confound`,
+      { method: "POST", body: { column: "site" } },
+    );
+    assert.equal(retiredConfound.status, 409);
+
+    const okConfound = await apiJson<{ state: V2ProjectStateResponse; check: Check }>(
+      `/api/v2/projects/${projectId}/claims/claim-unrev-1/quick-confound`,
+      { method: "POST", body: { column: "site" } },
+    );
+    assert.equal(okConfound.status, 200);
+    assert.equal(okConfound.body.check.role, "break-it");
+    assert.equal(okConfound.body.check.verdict, "supports");
+
+    // Rivals endpoint: 409 on retired claim, 202 on live claim.
+    const retiredRivals = await apiJson<{ error: string }>(
+      `/api/v2/projects/${projectId}/claims/claim-retired-1/rivals`,
+      { method: "POST", body: {} },
+    );
+    assert.equal(retiredRivals.status, 409);
+
+    const okRivals = await apiJson<{ run: { kind: string }; state: V2ProjectStateResponse }>(
+      `/api/v2/projects/${projectId}/claims/claim-unrev-1/rivals`,
+      { method: "POST", body: {} },
+    );
+    assert.equal(okRivals.status, 202);
+    assert.equal(okRivals.body.run.kind, "rivals");
+    for (let i = 0; i < 40; i += 1) {
+      const polled = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`);
+      if (polled.body.activeRuns.length === 0) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+
+    // Snapshot & Full Auto run -> persists briefing.json -> survives server restart & param rerun -> Undo restores byte-for-byte!
+    const claimsBeforeFullAuto = await readFile(path.join(projectDir, "claims.json"), "utf8");
+    const fullAutoStart = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/autopilot/start`, {
+      method: "POST",
+      body: {
+        mode: "full-auto",
+        scope: "break-it",
+        maxDurationMs: 15_000,
+        maxRuns: 3,
+        stopWhen: "budget",
+      },
+    });
+    assert.equal(fullAutoStart.status, 202);
+
+    let afterFullAuto = fullAutoStart.body;
+    for (let i = 0; i < 300 && afterFullAuto.autopilot.isRunning; i += 1) {
+      await new Promise((r) => setTimeout(r, 50));
+      afterFullAuto = (await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`)).body;
+    }
+    assert.equal(afterFullAuto.autopilot.isRunning, false);
+    assert.equal(afterFullAuto.undoAvailable, true);
+    assert.ok(afterFullAuto.persistedBriefing !== undefined, "Expected persistedBriefing after Full Auto");
+    const savedAnswer = afterFullAuto.persistedBriefing!.oneSentenceAnswer;
+
+    // Close and restart the server -> persisted briefing.json & undoAvailable survive restart!
+    await server.close();
+    server = await startServer({
+      boardsFolder,
+      settingsFile: path.join(dataFolder, "settings.json"),
+      rendererFolder,
+      agentPrograms: [
+        createMockProposalAgent("Claude", "claude-sonnet-4-6", async () => {}),
+        createMockProposalAgent("Codex", "gpt-5.4", async () => {}),
+      ],
+      cardCheckIntervalMs: 50,
+      openSourcePage: async () => {},
+      openExternalLink: async () => {},
+      openSignInLink: async () => {},
+      uvSetup: { uvFolders: [STAND_IN_UV_FOLDER], dataFolder, uvDownload: pinUvDownload() },
+    });
+
+    const afterRestart = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`);
+    assert.equal(afterRestart.status, 200);
+    assert.equal(afterRestart.body.persistedBriefing?.oneSentenceAnswer, savedAnswer);
+    assert.equal(afterRestart.body.undoAvailable, true);
+
+    // One-click Undo restores claims.json byte-for-byte and removes checks created during Full Auto!
+    const undoResp = await apiJson<V2UndoFullAutoResponse>(`/api/v2/projects/${projectId}/undo-full-auto`, {
+      method: "POST",
+    });
+    assert.equal(undoResp.status, 200);
+    assert.ok(undoResp.body.restoredChecksRemoved.length > 0, "Expected checks created during Full Auto to be removed");
+    assert.equal(undoResp.body.state.undoAvailable, false);
+    const claimsAfterUndo = await readFile(path.join(projectDir, "claims.json"), "utf8");
+    assert.equal(claimsAfterUndo, claimsBeforeFullAuto, "claims.json must be restored byte-for-byte on undo");
+
+    // Second undo returns 404 since the snapshot was consumed.
+    const secondUndo = await apiJson<{ error: string }>(`/api/v2/projects/${projectId}/undo-full-auto`, {
+      method: "POST",
+    });
+    assert.equal(secondUndo.status, 404);
+
+    // Run Full Auto again, then perform a parameter rerun: briefing.json survives, while undoAvailable turns false so Undo never wipes later scientist work!
+    const secondFullAuto = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/autopilot/start`, {
+      method: "POST",
+      body: {
+        mode: "full-auto",
+        scope: "break-it",
+        maxDurationMs: 15_000,
+        maxRuns: 3,
+        stopWhen: "budget",
+      },
+    });
+    assert.equal(secondFullAuto.status, 202);
+    let afterSecondAuto = secondFullAuto.body;
+    for (let i = 0; i < 300 && afterSecondAuto.autopilot.isRunning; i += 1) {
+      await new Promise((r) => setTimeout(r, 50));
+      afterSecondAuto = (await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`)).body;
+    }
+    assert.equal(afterSecondAuto.undoAvailable, true);
+    const savedAnswer2 = afterSecondAuto.persistedBriefing!.oneSentenceAnswer;
+
+    const paramRerun = await apiJson<V2UpdateParamsResponse>(
+      `/api/v2/projects/${projectId}/checks/chk-assay/params`,
+      { method: "PATCH", body: { paramsPatch: { scale: 1.5 } } },
+    );
+    assert.equal(paramRerun.status, 200);
+    assert.equal(paramRerun.body.state.persistedBriefing?.oneSentenceAnswer, savedAnswer2);
+    assert.equal(
+      paramRerun.body.state.undoAvailable,
+      false,
+      "Later parameter edit must disable Full Auto undo so scientist work cannot be lost",
+    );
   });
 });

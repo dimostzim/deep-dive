@@ -1,10 +1,11 @@
-// Living Results Draft renderer (Markdown + self-contained XSS-safe HTML) for Deep Dive v2.
+// Living Results Draft renderer (Markdown + self-contained XSS-safe HTML)
+// and shared plain-language translation helpers for Deep Dive v2.
 
-import { Buffer } from "node:buffer";
 import type {
   AuthorStamp,
   Check,
   CheckFreshness,
+  CheckRole,
   ClaimPrimaryStatus,
   EvaluatedClaim,
   EvaluatedProject,
@@ -25,7 +26,348 @@ const STATUS_LABELS: Record<ClaimPrimaryStatus, string> = {
   untested: "UNTESTED",
 };
 
+const PLAIN_PRIMARY_STATUS_LABELS: Record<ClaimPrimaryStatus, string> = {
+  contradicted: "Ruled out",
+  stale: "Needs rerun",
+  fragile: "Fragile",
+  replicated: "Replicated",
+  observed: "Observed",
+  untested: "Untested",
+};
+
+const EVIDENCE_ROLE_LABELS: Record<CheckRole, string> = {
+  primary: "Support",
+  replication: "Replication",
+  control: "Control",
+  "break-it": "Stress test",
+  context: "Paper excerpt",
+};
+
+const STOP_REASON_LABELS: Record<string, string> = {
+  completed: "Completed all planned checks.",
+  "awaiting-user-review": "Paused for your review of proposed changes.",
+  "not-separable": "Remaining explanations cannot be separated with the current files.",
+  "one-supported-survivor": "Stopped early because one finding held up while rivals were ruled out.",
+  "data-insufficient": "Stopped because deciding further requires additional data.",
+  "none-survived": "All tested explanations were ruled out by the available evidence.",
+  "run-budget-reached": "Reached the maximum number of runs for this session.",
+  "time-budget-reached": "Reached the time limit for this session.",
+  "provider-quota-exhausted": "Stopped because the model usage limit was reached.",
+  "stopped-by-user": "Stopped at your request.",
+  "teardown-failed": "Stopped because a previous run could not be closed cleanly.",
+  "no-further-actions": "Completed all planned checks.",
+  // Legacy / alias stop reason keys kept for backward compatibility
+  "max-runs": "Reached the maximum number of runs for this session.",
+  deadline: "Reached the time limit for this session.",
+  "quota-exhausted": "Stopped because the model usage limit was reached.",
+  "manual-stop": "Stopped at your request.",
+  "consecutive-errors": "Stopped after repeated run errors.",
+  separated: "Stopped because competing explanations separated.",
+  stabilized: "Stopped because claim statuses stabilized.",
+};
+
 const SAFE_IMAGE_DATA_URI = /^data:image\/(?:png|jpeg|webp|svg\+xml);base64,[A-Za-z0-9+/=\s]+$/;
+
+// Isomorphic UTF-8 to base64 encoding (safe in both Node 22+ and Chrome 130+ browser bundles).
+function encodeUtf8Base64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+function ensureSentence(text: string): string {
+  const trimmed = text.replace(/\s+/g, " ").trim();
+  if (trimmed === "") return "";
+  return /[.!?]$/.test(trimmed) ? trimmed : `${trimmed}.`;
+}
+
+function trimTrailingPeriod(text: string): string {
+  return text.replace(/\s+/g, " ").trim().replace(/\.+$/, "");
+}
+
+function conciseClause(text: string, maxLen = 140): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (clean.length <= maxLen) return trimTrailingPeriod(clean);
+  return `${clean.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+export function stripClaimProsePrefix(text: string): string {
+  return text.replace(/^\s*candidate\s+hypothesis\s*[.:]\s*/i, "");
+}
+
+export function truncatePlainText(text: string, maxLen = 72): string {
+  const clean = stripClaimProsePrefix(text).replace(/\s+/g, " ").trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+export function formatPrimaryStatusLabel(status: ClaimPrimaryStatus): string {
+  return PLAIN_PRIMARY_STATUS_LABELS[status];
+}
+
+export function formatEvidenceRoleLabel(role: CheckRole): string {
+  return EVIDENCE_ROLE_LABELS[role];
+}
+
+export function formatBreakItLine(summary: string): string {
+  const cleaned = summary
+    .replace(/\s+/g, " ")
+    .replace(/^\s*break-?it\s*[:\-–—]\s*/i, "")
+    .trim();
+  return ensureSentence(cleaned);
+}
+
+export function getEffectiveNeedsData(
+  evaluated: EvaluatedClaim,
+  checks?: Readonly<Record<string, Check>>,
+): string | undefined {
+  const direct = evaluated.claim.needsData?.trim();
+  if (direct !== undefined && direct !== "") return direct;
+  if (checks === undefined) return undefined;
+  for (const link of evaluated.claim.evidence) {
+    if (!Object.hasOwn(checks, link.checkId)) continue;
+    const candidate = checks[link.checkId]?.result?.needsData?.trim();
+    if (candidate !== undefined && candidate !== "") return candidate;
+  }
+  return undefined;
+}
+
+export function resolveClaimStatusTone(
+  evaluated: EvaluatedClaim,
+  checks?: Readonly<Record<string, Check>>,
+): ClaimPrimaryStatus | "needs-data" {
+  if (evaluated.claim.retiredAt !== undefined || evaluated.primaryStatus === "contradicted") {
+    return "contradicted";
+  }
+  if (evaluated.primaryStatus === "untested" && getEffectiveNeedsData(evaluated, checks) !== undefined) {
+    return "needs-data";
+  }
+  return evaluated.primaryStatus;
+}
+
+export function formatClaimStatusLabel(
+  evaluated: EvaluatedClaim,
+  checks?: Readonly<Record<string, Check>>,
+): string {
+  const tone = resolveClaimStatusTone(evaluated, checks);
+  if (tone === "needs-data") {
+    return "Needs data";
+  }
+  return PLAIN_PRIMARY_STATUS_LABELS[tone];
+}
+
+export function formatClaimWhySentence(
+  evaluated: EvaluatedClaim,
+  checks?: Readonly<Record<string, Check>>,
+): string {
+  const firstContradictingSummary = (() => {
+    if (checks === undefined) return undefined;
+    for (const checkId of evaluated.contradictingCheckIds) {
+      if (!Object.hasOwn(checks, checkId)) continue;
+      const summary = checks[checkId]?.summary.trim();
+      if (summary !== undefined && summary !== "") return summary;
+    }
+    return undefined;
+  })();
+
+  if (evaluated.claim.retiredAt !== undefined) {
+    const retiredReason = evaluated.claim.retiredReason?.trim();
+    if (retiredReason !== undefined && retiredReason !== "") {
+      return `Ruled out: ${ensureSentence(retiredReason)}`;
+    }
+    if (firstContradictingSummary !== undefined) {
+      return `Ruled out by evidence: ${conciseClause(firstContradictingSummary)}.`;
+    }
+    return "Ruled out during analysis.";
+  }
+
+  const effectiveNeedsData = getEffectiveNeedsData(evaluated, checks);
+
+  switch (evaluated.primaryStatus) {
+    case "contradicted": {
+      if (firstContradictingSummary !== undefined) {
+        return `Ruled out by evidence: ${conciseClause(firstContradictingSummary)}.`;
+      }
+      return "Ruled out by evidence.";
+    }
+    case "replicated":
+      return "Repeated in independent data and survived attempts to break it.";
+    case "fragile": {
+      const firstBreakIt = evaluated.breakItSummaries[0];
+      if (firstBreakIt !== undefined && firstBreakIt.trim() !== "") {
+        return `Depends on an analysis choice: ${conciseClause(formatBreakItLine(firstBreakIt))}.`;
+      }
+      return "Depends on an analysis choice.";
+    }
+    case "stale":
+      return "Inputs or code changed since this check last ran; needs rerun.";
+    case "observed":
+      if (evaluated.predicates.K >= 2) {
+        return "Seen across independent datasets, but not yet stress-tested.";
+      }
+      return "Seen in one dataset; not yet repeated in independent data.";
+    case "untested":
+      if (effectiveNeedsData !== undefined) {
+        return `Cannot be decided with these files; needs: ${trimTrailingPeriod(effectiveNeedsData)}.`;
+      }
+      if (evaluated.claim.refinedFrom !== undefined) {
+        return "Narrowed follow-up; needs independent data before it counts as supported.";
+      }
+      return "Proposed claim; not yet tested against the data.";
+  }
+}
+
+export function formatStopReasonPlain(stopReason: string | undefined): string | undefined {
+  if (stopReason === undefined) return undefined;
+  const trimmed = stopReason.trim();
+  if (trimmed === "") return undefined;
+  const normalized = trimmed.toLowerCase();
+  if (Object.hasOwn(STOP_REASON_LABELS, normalized)) {
+    return STOP_REASON_LABELS[normalized];
+  }
+  if (normalized.startsWith("error:")) {
+    return "Stopped because an analysis step encountered an error.";
+  }
+  if (/^[a-z0-9]+(?:-[a-z0-9]+)+$/i.test(trimmed)) {
+    const words = trimmed.replaceAll("-", " ").toLowerCase();
+    return ensureSentence(words.charAt(0).toUpperCase() + words.slice(1));
+  }
+  return ensureSentence(trimmed);
+}
+
+export function formatStaleReasonsPlain(
+  reasons: readonly string[],
+  checks?: Readonly<Record<string, Check>>,
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+
+  for (const raw of reasons) {
+    const trimmed = raw.trim();
+    if (trimmed === "") continue;
+    let checkTitle: string | undefined;
+    const prefixMatch = /^([A-Za-z0-9][A-Za-z0-9._-]{0,63}):\s*(.*)$/.exec(trimmed);
+    const body = prefixMatch !== null ? prefixMatch[2]!.trim() : trimmed;
+    if (prefixMatch !== null && checks !== undefined && Object.hasOwn(checks, prefixMatch[1]!)) {
+      const t = checks[prefixMatch[1]!]?.title.trim();
+      if (t !== undefined && t !== "") checkTitle = t;
+    }
+
+    const lower = body.toLowerCase();
+    let sentence: string;
+    if (lower.includes("broken live value")) {
+      sentence = "A number shown in this finding needs a fresh check run.";
+    } else if (lower.includes("does not exist")) {
+      sentence = "A linked check is missing; inspect evidence to repair it.";
+    } else if (lower.includes("scripthash") || lower.includes("script hash") || lower.includes("script file")) {
+      sentence = checkTitle
+        ? `"${checkTitle}" script changed since its last run — rerun to update.`
+        : "An analysis script changed since its last run — rerun to update.";
+    } else if (lower.includes("paramshash") || lower.includes("params hash") || lower.includes("params")) {
+      sentence = checkTitle
+        ? `"${checkTitle}" settings changed since its last run — rerun to update.`
+        : "Analysis settings changed since the last run — rerun to update.";
+    } else if (lower.includes("source") || lower.includes("input")) {
+      sentence = checkTitle
+        ? `Input files for "${checkTitle}" changed — rerun to update.`
+        : "Input files changed since the last run — rerun to update.";
+    } else if (lower.includes("result")) {
+      sentence = checkTitle
+        ? `Saved output for "${checkTitle}" is out of date — rerun to update.`
+        : "Saved check output is out of date — rerun to update.";
+    } else {
+      sentence = checkTitle
+        ? `"${checkTitle}" needs to be rerun.`
+        : "Linked evidence needs to be rerun.";
+    }
+
+    if (!seen.has(sentence)) {
+      seen.add(sentence);
+      out.push(sentence);
+    }
+  }
+
+  return out;
+}
+
+export function formatActiveRunLabelPlain(
+  run: { kind: string; claimId?: string },
+  claims?: readonly EvaluatedClaim[],
+): string {
+  const target =
+    run.claimId !== undefined && claims !== undefined
+      ? claims.find((item) => item.claim.id === run.claimId)
+      : undefined;
+  const snippet = target !== undefined ? truncatePlainText(target.renderedText, 44) : undefined;
+
+  switch (run.kind) {
+    case "intake":
+      return "Analyzing uploaded files";
+    case "break-it":
+      return snippet !== undefined ? `Stress-testing: ${snippet}` : "Stress-testing finding";
+    case "rivals":
+      return snippet !== undefined ? `Exploring rivals for: ${snippet}` : "Exploring alternative explanations";
+    case "literature":
+      return snippet !== undefined ? `Checking literature for: ${snippet}` : "Checking literature";
+    case "ask":
+    default:
+      return snippet !== undefined ? `Testing: ${snippet}` : "Running follow-up analysis";
+  }
+}
+
+export function formatAutopilotStepPlain(
+  currentStep: string | undefined,
+  claims?: readonly EvaluatedClaim[],
+): string | undefined {
+  if (currentStep === undefined) return undefined;
+  const trimmed = currentStep.trim();
+  if (trimmed === "") return undefined;
+
+  const findSnippet = (claimId: string | undefined): string | undefined => {
+    if (claimId === undefined || claims === undefined) return undefined;
+    const found = claims.find((item) => item.claim.id === claimId);
+    return found !== undefined ? truncatePlainText(found.renderedText, 48) : undefined;
+  };
+
+  const lower = trimmed.toLowerCase();
+  if (lower.includes("intake")) {
+    return "Reading uploaded files and drafting initial findings…";
+  }
+  if (lower.includes("deterministic break-it")) {
+    const idMatch = /\bon\s+([A-Za-z0-9._-]+)\s*$/i.exec(trimmed);
+    const kindMatch = /\(([^)]+)\)/.exec(trimmed);
+    const kindNice = kindMatch !== null ? kindMatch[1]!.replaceAll("-", " ") : "stress test";
+    const snippet = findSnippet(idMatch?.[1]);
+    return snippet !== undefined
+      ? `Running ${kindNice} on: ${snippet}`
+      : `Running ${kindNice} stress test…`;
+  }
+  if (lower.startsWith("break-it")) {
+    const idMatch = /\bon\s+([A-Za-z0-9._-]+)\s*$/i.exec(trimmed);
+    const snippet = findSnippet(idMatch?.[1]);
+    return snippet !== undefined ? `Stress-testing: ${snippet}` : "Stress-testing finding…";
+  }
+  if (lower.includes("rival")) {
+    const idMatch = /\b(?:for|on)\s+([A-Za-z0-9._-]+)\s*$/i.exec(trimmed);
+    const snippet = findSnippet(idMatch?.[1]);
+    return snippet !== undefined
+      ? `Generating alternative explanations for: ${snippet}`
+      : "Generating alternative explanations…";
+  }
+  if (lower.includes("discriminating")) {
+    return "Running discriminating test between competing explanations…";
+  }
+  if (lower.includes("literature")) {
+    const idMatch = /\bon\s+([A-Za-z0-9._-]+)\s*$/i.exec(trimmed);
+    const snippet = findSnippet(idMatch?.[1]);
+    return snippet !== undefined ? `Checking literature for: ${snippet}` : "Checking literature…";
+  }
+  return "Running automated analysis step…";
+}
 
 export function escapeHtml(value: string): string {
   return value
@@ -88,6 +430,9 @@ function collectOrthogonalWarnings(claim: EvaluatedClaim): OrthogonalWarning[] {
   if (claim.hasUnknownIndependence) {
     warnings.push({ label: "independence unknown", tone: "warn" });
   }
+  if ((claim.refinedSupportBlockedCheckIds?.length ?? 0) > 0) {
+    warnings.push({ label: "needs disjoint data", tone: "warn" });
+  }
   if (claim.controlPassed === true) {
     warnings.push({ label: "control passed", tone: "ok" });
   } else if (claim.controlPassed === false) {
@@ -95,6 +440,12 @@ function collectOrthogonalWarnings(claim: EvaluatedClaim): OrthogonalWarning[] {
   }
   if (claim.isCompeting) {
     warnings.push({ label: "competing", tone: "neutral" });
+  }
+  if (claim.claim.reviewState === "unreviewed") {
+    warnings.push({ label: "unreviewed", tone: "warn" });
+  }
+  if (claim.claim.needsData !== undefined && claim.claim.needsData.trim() !== "") {
+    warnings.push({ label: "needs data", tone: "warn" });
   }
   return warnings;
 }
@@ -147,22 +498,49 @@ function toSafeImageDataUri(rawFigure: string | undefined): string | null {
     return trimmed.replace(/\s+/g, "");
   }
   if (/^(?:<\?xml[^>]*>\s*)?<svg[\s>]/i.test(trimmed)) {
-    const encoded = Buffer.from(trimmed, "utf8").toString("base64");
+    const encoded = encodeUtf8Base64(trimmed);
     return `data:image/svg+xml;base64,${encoded}`;
   }
   return null;
 }
 
-function renderClaimMarkdownBlock(evaluated: EvaluatedClaim, headingPrefix: string): string[] {
+function renderClaimMarkdownBlock(
+  evaluated: EvaluatedClaim,
+  checks: Readonly<Record<string, Check>>,
+  headingPrefix: string,
+): string[] {
   const lines: string[] = [];
   const statusTag = STATUS_LABELS[evaluated.primaryStatus];
   const warnings = collectOrthogonalWarnings(evaluated).map((w) => w.label);
   const badgeParts = [`[${statusTag}]`, `K=${evaluated.predicates.K}`, ...warnings.map((w) => `[${w}]`)];
   lines.push(`${headingPrefix} ${sanitizeMarkdownInline(evaluated.claim.id)} — ${badgeParts.join(" ")}`);
   lines.push("");
-  lines.push(sanitizeMarkdownInline(evaluated.renderedText));
+  lines.push(sanitizeMarkdownInline(stripClaimProsePrefix(evaluated.renderedText)));
   lines.push("");
 
+  const plainStatus = formatClaimStatusLabel(evaluated, checks);
+  const whySentence = formatClaimWhySentence(evaluated, checks);
+  lines.push(`- **Summary status:** ${sanitizeMarkdownInline(plainStatus)} — ${sanitizeMarkdownInline(whySentence)}`);
+
+  if (evaluated.claim.reviewState === "unreviewed") {
+    lines.push("- **Review state:** Unreviewed (auto-accepted; awaiting scientist confirmation)");
+  }
+  const effectiveNeedsData = getEffectiveNeedsData(evaluated, checks);
+  if (effectiveNeedsData !== undefined) {
+    lines.push(`- **Needs data:** ${sanitizeMarkdownInline(effectiveNeedsData)}`);
+  }
+  if (evaluated.claim.retiredAt !== undefined) {
+    const retiredReason = evaluated.claim.retiredReason?.trim();
+    lines.push(
+      `- **Ruled out:** ${sanitizeMarkdownInline(retiredReason && retiredReason !== "" ? retiredReason : "Retired during analysis.")}`,
+    );
+  }
+  if (evaluated.claim.explainsClaimId !== undefined) {
+    lines.push(`- **Explains:** ${formatMarkdownCodeSpan(evaluated.claim.explainsClaimId)}`);
+  }
+  if (evaluated.claim.mechanismColumn !== undefined) {
+    lines.push(`- **Mechanism column:** ${formatMarkdownCodeSpan(evaluated.claim.mechanismColumn)}`);
+  }
   if (evaluated.brokenValueRefs.length > 0) {
     lines.push(
       `- **Broken live values:** ${evaluated.brokenValueRefs.map((ref) => formatMarkdownCodeSpan(`[MISSING: ${ref}]`)).join(", ")}`,
@@ -176,10 +554,22 @@ function renderClaimMarkdownBlock(evaluated: EvaluatedClaim, headingPrefix: stri
       lines.push(`- **Break-It:** ${sanitizeMarkdownInline(summary)}`);
     }
   }
+  if (evaluated.claim.refinedFrom !== undefined) {
+    lines.push(`- **Refined from:** ${formatMarkdownCodeSpan(evaluated.claim.refinedFrom)}`);
+  }
+  if ((evaluated.refinedSupportBlockedCheckIds?.length ?? 0) > 0) {
+    lines.push(
+      `- **Refined support requires disjoint data:** ${evaluated.refinedSupportBlockedCheckIds!.map(formatMarkdownCodeSpan).join(", ")} overlap parent claim evidence`,
+    );
+  }
   if (evaluated.claim.evidence.length > 0) {
     const links = evaluated.claim.evidence.map((link) => {
       const dir = link.direction === "opposite" ? ", opposite" : "";
-      return `${formatMarkdownCodeSpan(link.checkId)} (${sanitizeMarkdownInline(link.role)}${dir})`;
+      const pred =
+        link.predicts !== undefined
+          ? `, predicts ${sanitizeMarkdownInline(link.predicts.metric)} in [${link.predicts.low ?? "-Inf"}, ${link.predicts.high ?? "+Inf"}]`
+          : "";
+      return `${formatMarkdownCodeSpan(link.checkId)} (${sanitizeMarkdownInline(link.role)}${dir}${pred})`;
     });
     lines.push(`- **Linked checks:** ${links.join(", ")}`);
   }
@@ -187,7 +577,7 @@ function renderClaimMarkdownBlock(evaluated: EvaluatedClaim, headingPrefix: stri
   return lines;
 }
 
-function renderPendingChangeMarkdown(change: TrackedChange, claimsById: ReadonlyMap<string, EvaluatedClaim>): string {
+function renderTrackedChangeMarkdown(change: TrackedChange, claimsById: ReadonlyMap<string, EvaluatedClaim>): string {
   const existing = claimsById.get(change.claimId);
   const parts: string[] = [
     `- **${formatMarkdownCodeSpan(change.id)} (${sanitizeMarkdownInline(change.kind)})** on ${formatMarkdownCodeSpan(change.claimId)} by ${sanitizeMarkdownInline(formatAuthor(change.authoredBy))} — ${sanitizeMarkdownInline(change.reason)}`,
@@ -223,17 +613,29 @@ function renderPendingChangeMarkdown(change: TrackedChange, claimsById: Readonly
       );
       break;
   }
+  if (change.status === "rejected") {
+    const note = change.resolutionNote?.trim();
+    if (note !== undefined && note !== "") {
+      parts.push(`  - Scientist rejection note: ${sanitizeMarkdownInline(note)}`);
+    } else {
+      parts.push("  - Rejected by scientist (do not re-propose without new evidence).");
+    }
+  }
   return parts.join("\n");
 }
 
 export function renderDraftMarkdown(evaluated: EvaluatedProject): string {
   const { project, claims, checkFreshness, pendingChanges, evaluatedAt } = evaluated;
+  const activeClaims = claims.filter((item) => item.claim.retiredAt === undefined);
+  const retiredClaims = claims.filter((item) => item.claim.retiredAt !== undefined);
+  const rejectedChanges = project.trackedChanges.filter((change) => change.status === "rejected");
+  const guidanceItems = project.guidance ?? [];
   const lines: string[] = [];
 
   lines.push(`# ${sanitizeMarkdownInline(project.title)}`);
   lines.push("");
   lines.push(
-    `_Evaluated: ${sanitizeMarkdownInline(evaluatedAt)} | Claims: ${claims.length} | Checks: ${Object.keys(project.checks).length} | Pending changes: ${pendingChanges.length}_`,
+    `_Evaluated: ${sanitizeMarkdownInline(evaluatedAt)} | Claims: ${activeClaims.length}${retiredClaims.length > 0 ? ` (${retiredClaims.length} ruled out)` : ""} | Checks: ${Object.keys(project.checks).length} | Pending changes: ${pendingChanges.length}_`,
   );
   lines.push("");
 
@@ -241,6 +643,16 @@ export function renderDraftMarkdown(evaluated: EvaluatedProject): string {
   lines.push("");
   lines.push(sanitizeMarkdownInline(project.question));
   lines.push("");
+
+  if (guidanceItems.length > 0) {
+    lines.push("## Scientist Guidance");
+    lines.push("");
+    for (const item of guidanceItems) {
+      const claimTag = item.claimId !== undefined ? ` (claim ${formatMarkdownCodeSpan(item.claimId)})` : "";
+      lines.push(`- ${sanitizeMarkdownInline(item.text)}${claimTag}`);
+    }
+    lines.push("");
+  }
 
   if (project.scopeNotes.trim().length > 0) {
     lines.push("## Scope Notes");
@@ -251,30 +663,48 @@ export function renderDraftMarkdown(evaluated: EvaluatedProject): string {
 
   lines.push("## Claims");
   lines.push("");
-  if (claims.length === 0) {
+  if (activeClaims.length === 0) {
     lines.push("_No claims recorded yet._");
     lines.push("");
   } else {
-    const sections = groupClaimsForDisplay(claims);
+    const sections = groupClaimsForDisplay(activeClaims);
     for (const section of sections) {
       if (section.kind === "competing-group") {
         lines.push(`### Competing Claims (${formatMarkdownCodeSpan(section.groupId)})`);
         lines.push("");
         for (const member of section.claims) {
-          lines.push(...renderClaimMarkdownBlock(member, "####"));
+          lines.push(...renderClaimMarkdownBlock(member, project.checks, "####"));
         }
       } else {
-        lines.push(...renderClaimMarkdownBlock(section.claim, "###"));
+        lines.push(...renderClaimMarkdownBlock(section.claim, project.checks, "###"));
       }
     }
   }
 
+  if (retiredClaims.length > 0) {
+    lines.push("## Ruled Out");
+    lines.push("");
+    for (const retired of retiredClaims) {
+      lines.push(...renderClaimMarkdownBlock(retired, project.checks, "###"));
+    }
+  }
+
+  const claimsById = new Map(claims.map((c) => [c.claim.id, c]));
+
   if (pendingChanges.length > 0) {
-    const claimsById = new Map(claims.map((c) => [c.claim.id, c]));
     lines.push("## Pending Tracked Changes");
     lines.push("");
     for (const change of pendingChanges) {
-      lines.push(renderPendingChangeMarkdown(change, claimsById));
+      lines.push(renderTrackedChangeMarkdown(change, claimsById));
+    }
+    lines.push("");
+  }
+
+  if (rejectedChanges.length > 0) {
+    lines.push("## Rejected Tracked Changes");
+    lines.push("");
+    for (const change of rejectedChanges) {
+      lines.push(renderTrackedChangeMarkdown(change, claimsById));
     }
     lines.push("");
   }
@@ -330,6 +760,11 @@ function renderCheckDrawerItemHtml(
           .join("")}</div>`
       : "";
 
+  const needsDataHtml =
+    check.result?.needsData !== undefined && check.result.needsData.trim() !== ""
+      ? `<div class="inline-alert alert-warn">Needs data: ${escapeHtml(check.result.needsData.trim())}</div>`
+      : "";
+
   const provenanceParts: string[] = [];
   if (check.dataUnit.cohortIds.length > 0) {
     provenanceParts.push(`cohorts: ${check.dataUnit.cohortIds.join(", ")}`);
@@ -369,6 +804,7 @@ function renderCheckDrawerItemHtml(
     </div>
     <p class="check-summary">${escapeHtml(check.summary)}</p>
     ${staleHtml}
+    ${needsDataHtml}
     ${passageHtml}
     ${metricsHtml}
     ${provenanceHtml}
@@ -386,6 +822,8 @@ function renderClaimCardHtml(
   const status = evaluated.primaryStatus;
   const statusLabel = STATUS_LABELS[status];
   const warnings = collectOrthogonalWarnings(evaluated);
+  const whySentence = formatClaimWhySentence(evaluated, checks);
+  const effectiveNeedsData = getEffectiveNeedsData(evaluated, checks);
 
   const warningPillsHtml = warnings
     .map((w) => `<span class="pill pill-tone-${w.tone}">${escapeHtml(w.label)}</span>`)
@@ -394,8 +832,13 @@ function renderClaimCardHtml(
   const breakItHtml =
     evaluated.breakItSummaries.length > 0
       ? `<ul class="margin-notes">${evaluated.breakItSummaries
-          .map((line) => `<li><strong>Break-It:</strong> ${escapeHtml(line)}</li>`)
+          .map((line) => `<li><strong>Stress test:</strong> ${escapeHtml(formatBreakItLine(line))}</li>`)
           .join("")}</ul>`
+      : "";
+
+  const needsDataHtml =
+    effectiveNeedsData !== undefined
+      ? `<div class="inline-alert alert-warn"><strong>Needs data:</strong> ${escapeHtml(effectiveNeedsData)}</div>`
       : "";
 
   const brokenHtml =
@@ -442,7 +885,9 @@ function renderClaimCardHtml(
         <span class="claim-id">${escapeHtml(evaluated.claim.id)}</span>
         <span class="claim-author">authored by ${escapeHtml(formatAuthor(evaluated.claim.authoredBy))}</span>
       </div>
-      <p class="claim-prose">${escapeHtml(evaluated.renderedText)}</p>
+      <p class="claim-prose">${escapeHtml(stripClaimProsePrefix(evaluated.renderedText))}</p>
+      <p class="claim-why">${escapeHtml(whySentence)}</p>
+      ${needsDataHtml}
       ${brokenHtml}
       ${staleHtml}
       <details class="evidence-drawer">
@@ -465,6 +910,55 @@ function renderClaimCardHtml(
   </article>`;
 }
 
+function renderChangeDiffLinesHtml(
+  change: TrackedChange,
+  existing: EvaluatedClaim | undefined,
+): string {
+  const diffLines: string[] = [];
+  switch (change.kind) {
+    case "add-claim":
+      if (change.proposedText !== undefined) {
+        diffLines.push(
+          `<div class="diff-line diff-add"><span class="diff-sign">+</span>${escapeHtml(change.proposedText)}</div>`,
+        );
+      }
+      break;
+    case "reword-claim":
+      if (existing) {
+        diffLines.push(
+          `<div class="diff-line diff-del"><span class="diff-sign">-</span>${escapeHtml(existing.renderedText)}</div>`,
+        );
+      }
+      if (change.proposedText !== undefined) {
+        diffLines.push(
+          `<div class="diff-line diff-add"><span class="diff-sign">+</span>${escapeHtml(change.proposedText)}</div>`,
+        );
+      }
+      break;
+    case "retire-claim":
+      if (existing) {
+        diffLines.push(
+          `<div class="diff-line diff-del"><span class="diff-sign">-</span>${escapeHtml(existing.renderedText)}</div>`,
+        );
+      }
+      diffLines.push(
+        `<div class="diff-line diff-del"><span class="diff-sign">-</span>Retire claim <code>${escapeHtml(change.claimId)}</code></div>`,
+      );
+      break;
+    case "remove-evidence":
+      diffLines.push(
+        `<div class="diff-line diff-del"><span class="diff-sign">-</span>Remove evidence check <code>${escapeHtml(change.targetCheckId ?? "")}</code> from claim <code>${escapeHtml(change.claimId)}</code></div>`,
+      );
+      break;
+    case "reclassify-evidence":
+      diffLines.push(
+        `<div class="diff-line diff-add"><span class="diff-sign">+</span>Reclassify check <code>${escapeHtml(change.targetCheckId ?? "")}</code> on claim <code>${escapeHtml(change.claimId)}</code> to role <code>${escapeHtml(change.proposedRole ?? "")}</code></div>`,
+      );
+      break;
+  }
+  return diffLines.join("\n");
+}
+
 function renderPendingChangesHtml(
   pendingChanges: readonly TrackedChange[],
   claimsById: ReadonlyMap<string, EvaluatedClaim>,
@@ -473,40 +967,6 @@ function renderPendingChangesHtml(
   const items = pendingChanges
     .map((change) => {
       const existing = claimsById.get(change.claimId);
-      const diffLines: string[] = [];
-      switch (change.kind) {
-        case "add-claim":
-          if (change.proposedText !== undefined) {
-            diffLines.push(`<div class="diff-line diff-add"><span class="diff-sign">+</span>${escapeHtml(change.proposedText)}</div>`);
-          }
-          break;
-        case "reword-claim":
-          if (existing) {
-            diffLines.push(`<div class="diff-line diff-del"><span class="diff-sign">-</span>${escapeHtml(existing.renderedText)}</div>`);
-          }
-          if (change.proposedText !== undefined) {
-            diffLines.push(`<div class="diff-line diff-add"><span class="diff-sign">+</span>${escapeHtml(change.proposedText)}</div>`);
-          }
-          break;
-        case "retire-claim":
-          if (existing) {
-            diffLines.push(`<div class="diff-line diff-del"><span class="diff-sign">-</span>${escapeHtml(existing.renderedText)}</div>`);
-          }
-          diffLines.push(
-            `<div class="diff-line diff-del"><span class="diff-sign">-</span>Retire claim <code>${escapeHtml(change.claimId)}</code></div>`,
-          );
-          break;
-        case "remove-evidence":
-          diffLines.push(
-            `<div class="diff-line diff-del"><span class="diff-sign">-</span>Remove evidence check <code>${escapeHtml(change.targetCheckId ?? "")}</code> from claim <code>${escapeHtml(change.claimId)}</code></div>`,
-          );
-          break;
-        case "reclassify-evidence":
-          diffLines.push(
-            `<div class="diff-line diff-add"><span class="diff-sign">+</span>Reclassify check <code>${escapeHtml(change.targetCheckId ?? "")}</code> on claim <code>${escapeHtml(change.claimId)}</code> to role <code>${escapeHtml(change.proposedRole ?? "")}</code></div>`,
-          );
-          break;
-      }
       return `<div class="change-card">
         <div class="change-head">
           <span class="pill pill-warn">${escapeHtml(change.kind)}</span>
@@ -514,7 +974,7 @@ function renderPendingChangesHtml(
           <span class="change-meta">proposed by ${escapeHtml(formatAuthor(change.authoredBy))}</span>
         </div>
         <div class="change-reason">${escapeHtml(change.reason)}</div>
-        ${diffLines.join("\n")}
+        ${renderChangeDiffLinesHtml(change, existing)}
       </div>`;
     })
     .join("");
@@ -523,6 +983,38 @@ function renderPendingChangesHtml(
     <div class="pending-banner-title">Pending Tracked Changes (${pendingChanges.length})</div>
     ${items}
   </section>`;
+}
+
+function renderRejectedChangesHtml(
+  rejectedChanges: readonly TrackedChange[],
+  claimsById: ReadonlyMap<string, EvaluatedClaim>,
+): string {
+  if (rejectedChanges.length === 0) return "";
+  const items = rejectedChanges
+    .map((change) => {
+      const existing = claimsById.get(change.claimId);
+      const note = change.resolutionNote?.trim();
+      const noteHtml =
+        note !== undefined && note !== ""
+          ? `<div class="change-reason"><strong>Rejected note:</strong> ${escapeHtml(note)}</div>`
+          : "";
+      return `<div class="change-card">
+        <div class="change-head">
+          <span class="pill pill-tone-danger">rejected</span>
+          <span class="pill pill-neutral">${escapeHtml(change.kind)}</span>
+          <strong>${escapeHtml(change.claimId)}</strong>
+        </div>
+        <div class="change-reason">${escapeHtml(change.reason)}</div>
+        ${noteHtml}
+        ${renderChangeDiffLinesHtml(change, existing)}
+      </div>`;
+    })
+    .join("");
+
+  return `<details class="rejected-section">
+    <summary>Rejected Tracked Changes (${rejectedChanges.length})</summary>
+    <div class="rejected-list">${items}</div>
+  </details>`;
 }
 
 function renderFiguresGalleryHtml(
@@ -544,7 +1036,7 @@ function renderFiguresGalleryHtml(
         <figcaption class="gallery-caption">
           <div class="gallery-head">
             <span class="check-id">${escapeHtml(check.id)}</span>
-            <span class="pill pill-neutral">${escapeHtml(check.role)}</span>
+            <span class="pill pill-neutral">${escapeHtml(formatEvidenceRoleLabel(check.role))}</span>
             <span class="pill pill-verdict-${escapeHtml(check.verdict)}">${escapeHtml(check.verdict)}</span>
           </div>
           <div class="gallery-title">${escapeHtml(check.title)}</div>
@@ -561,6 +1053,11 @@ export function renderDraftHtml(
   options?: RenderDraftHtmlOptions,
 ): string {
   const { project, claims, checkFreshness, pendingChanges, evaluatedAt } = evaluated;
+  const activeClaims = claims.filter((item) => item.claim.retiredAt === undefined);
+  const retiredClaims = claims.filter((item) => item.claim.retiredAt !== undefined);
+  const rejectedChanges = project.trackedChanges.filter((change) => change.status === "rejected");
+  const guidanceItems = project.guidance ?? [];
+
   const figureUris = new Map<string, string>();
   if (options?.embeddedFigures) {
     for (const [checkId, raw] of Object.entries(options.embeddedFigures)) {
@@ -573,11 +1070,11 @@ export function renderDraftHtml(
 
   const allChecks = Object.values(project.checks).sort((a, b) => a.id.localeCompare(b.id));
   const claimsById = new Map(claims.map((c) => [c.claim.id, c]));
-  const sections = groupClaimsForDisplay(claims);
+  const sections = groupClaimsForDisplay(activeClaims);
 
   const claimsHtml =
     sections.length === 0
-      ? `<p class="empty-state">No claims recorded yet.</p>`
+      ? `<p class="empty-state">No active claims recorded yet.</p>`
       : sections
           .map((section) => {
             if (section.kind === "competing-group") {
@@ -585,7 +1082,7 @@ export function renderDraftHtml(
                 .map((member) => renderClaimCardHtml(member, project.checks, checkFreshness, figureUris))
                 .join("");
               return `<section class="competing-group" data-competing-group="${escapeHtml(section.groupId)}">
-                <div class="competing-header">Competing Explanations · <code>${escapeHtml(section.groupId)}</code></div>
+                <div class="competing-header">Competing Explanations</div>
                 <div class="competing-grid">${membersHtml}</div>
               </section>`;
             }
@@ -593,12 +1090,30 @@ export function renderDraftHtml(
           })
           .join("");
 
+  const ruledOutHtml =
+    retiredClaims.length > 0
+      ? `<details class="ruled-out-section" open>
+          <summary>Ruled out (${retiredClaims.length})</summary>
+          <div class="ruled-out-list">${retiredClaims
+            .map((member) => renderClaimCardHtml(member, project.checks, checkFreshness, figureUris))
+            .join("")}</div>
+        </details>`
+      : "";
+
+  const guidanceHtml =
+    guidanceItems.length > 0
+      ? `<div class="guidance-box"><strong>Guidance:</strong><ul class="guidance-list">${guidanceItems
+          .map((item) => `<li>${escapeHtml(item.text)}</li>`)
+          .join("")}</ul></div>`
+      : "";
+
   const scopeHtml =
     project.scopeNotes.trim().length > 0
       ? `<div class="scope-box"><strong>Scope:</strong> ${escapeHtml(project.scopeNotes.trim())}</div>`
       : "";
 
   const pendingHtml = renderPendingChangesHtml(pendingChanges, claimsById);
+  const rejectedHtml = renderRejectedChangesHtml(rejectedChanges, claimsById);
   const galleryHtml = renderFiguresGalleryHtml(allChecks, figureUris);
   const figureCount = allChecks.filter((c) => figureUris.has(c.id) || Boolean(c.result?.figurePath)).length;
 
@@ -664,10 +1179,14 @@ export function renderDraftHtml(
     border-radius: 4px;
     font-size: 15px;
   }
-  .scope-box {
+  .scope-box, .guidance-box {
     margin: 8px 0 0;
     font-size: 13.5px;
     color: var(--muted);
+  }
+  .guidance-list {
+    margin: 4px 0 0;
+    padding-left: 18px;
   }
   /* JS-free accessible tab toggle */
   .tab-radio {
@@ -704,7 +1223,7 @@ export function renderDraftHtml(
     border: 1px solid #F3D9A4;
     border-radius: 8px;
     padding: 14px 18px;
-    margin-bottom: 24px;
+    margin-top: 24px;
   }
   .pending-banner-title {
     font-size: 13px;
@@ -713,6 +1232,19 @@ export function renderDraftHtml(
     letter-spacing: 0.04em;
     color: #9A5B00;
     margin-bottom: 10px;
+  }
+  .ruled-out-section, .rejected-section {
+    margin-top: 22px;
+    padding: 12px 16px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: #F9FAFB;
+  }
+  .ruled-out-section summary, .rejected-section summary {
+    cursor: pointer;
+    font-weight: 600;
+    font-size: 13.5px;
+    color: var(--muted);
   }
   .change-card {
     background: #FFFFFF;
@@ -791,10 +1323,15 @@ export function renderDraftHtml(
   }
   .claim-author { font-size: 12px; color: var(--muted); }
   .claim-prose {
-    margin: 0 0 10px;
+    margin: 0 0 6px;
     font-family: Georgia, "Times New Roman", serif;
     font-size: 17px;
     line-height: 1.6;
+  }
+  .claim-why {
+    margin: 0 0 10px;
+    font-size: 13px;
+    color: var(--muted);
   }
   .claim-margin {
     border-left: 2px solid var(--border);
@@ -982,8 +1519,9 @@ export function renderDraftHtml(
   <main class="sheet">
     <header class="doc-head">
       <h1>${escapeHtml(project.title)}</h1>
-      <div class="doc-meta">Evaluated ${escapeHtml(evaluatedAt)} &middot; ${claims.length} claim${claims.length === 1 ? "" : "s"} &middot; ${allChecks.length} check${allChecks.length === 1 ? "" : "s"} &middot; ${pendingChanges.length} pending change${pendingChanges.length === 1 ? "" : "s"}</div>
+      <div class="doc-meta">Evaluated ${escapeHtml(evaluatedAt)} &middot; ${activeClaims.length} claim${activeClaims.length === 1 ? "" : "s"}${retiredClaims.length > 0 ? ` &middot; ${retiredClaims.length} ruled out` : ""} &middot; ${allChecks.length} check${allChecks.length === 1 ? "" : "s"} &middot; ${pendingChanges.length} pending change${pendingChanges.length === 1 ? "" : "s"}</div>
       <div class="question-box"><strong>Question:</strong> ${escapeHtml(project.question)}</div>
+      ${guidanceHtml}
       ${scopeHtml}
     </header>
 
@@ -995,8 +1533,10 @@ export function renderDraftHtml(
     </nav>
 
     <section class="tab-panel" id="panel-draft">
-      ${pendingHtml}
       ${claimsHtml}
+      ${ruledOutHtml}
+      ${pendingHtml}
+      ${rejectedHtml}
     </section>
 
     <section class="tab-panel" id="panel-figures">

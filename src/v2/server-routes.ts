@@ -11,7 +11,7 @@ import type { AgentProgram } from "../agent-programs/agent-program.ts";
 import { isAgentProgramChoice } from "../server/board-store.ts";
 import { InvalidExportRequest, validateExportDestinationFolder } from "../server/export-pinned.ts";
 import type { AgentProgramChoice } from "../shared/api.ts";
-import { inspectSourcesQuick, V2AgentRunner, type V2LaunchedRun } from "./agent-runner.ts";
+import { inspectSourcesQuick, V2AgentRunner, type V2LaunchedRun, type V2PythonEnvResolver } from "./agent-runner.ts";
 import type {
   V2AddClaimRequest,
   V2AskRequest,
@@ -26,14 +26,20 @@ import type {
   V2ExportRequest,
   V2ExportResponse,
   V2FigureItem,
+  V2GuidanceRequest,
   V2OpenSourceRequest,
   V2ProjectStateResponse,
   V2ProjectSummary,
+  V2QuickConfoundRequest,
+  V2RejectChangeRequest,
+  V2UndoFullAutoResponse,
   V2UpdateMetaRequest,
   V2UpdateParamsRequest,
   V2UpdateParamsResponse,
 } from "./api-types.ts";
 import { V2AutopilotController, type AutopilotLimitsCache } from "./autopilot.ts";
+import { buildPersistedBriefing, readPersistedBriefing, writePersistedBriefing } from "./briefing.ts";
+import { parseCsvRecords, profileCsvFile } from "./csv-profile.ts";
 import { renderDraftMarkdown } from "./draft-renderer.ts";
 import { evaluateProject } from "./evaluator.ts";
 import { exportReproducibleBundle } from "./export-runner.ts";
@@ -42,6 +48,7 @@ import {
   updateCheckParamsAndRerunSandboxed,
   type V2SandboxMode,
 } from "./sandbox-runner.ts";
+import { getLatestUndoableSnapshot, SnapshotStaleError, undoFullAutoSnapshot } from "./snapshot.ts";
 import {
   assertSafeRelativePath,
   assertValidId,
@@ -57,13 +64,14 @@ import {
   withProjectLock,
   writeProject,
 } from "./store.ts";
-import { acceptChange, rejectChange } from "./tracked-changes.ts";
+import { acceptChange, confirmClaim, rejectChange } from "./tracked-changes.ts";
 import type {
   BriefingDiff,
   Check,
   Claim,
   ClaimPrimaryStatus,
   DraftProject,
+  ProjectGuidanceItem,
 } from "./types.ts";
 
 const API_HEADERS: Record<string, string> = {
@@ -80,6 +88,7 @@ const CHECKS_DIR = "checks";
 const DEFAULT_SCRIPT_FILE = "script.py";
 const DEFAULT_OUT_DIR = "out";
 const WORK_CHOICE_REL = "work/v2-agent-choice.json";
+const MAX_NOTE_LENGTH = 500;
 
 const FIGURE_CONTENT_TYPES: Record<string, string> = {
   ".svg": "image/svg+xml",
@@ -97,6 +106,8 @@ export interface V2ServerRouterOptions {
   uvPath: string;
   pdfToolsFolder?: string;
   pythonCommand?: string;
+  resolvePythonEnv?: V2PythonEnvResolver;
+  requireFigure?: boolean;
   sandboxMode?: V2SandboxMode;
   limitsCache?: AutopilotLimitsCache;
   openSourcePage(filePath: string, page: number): Promise<void>;
@@ -487,6 +498,8 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
     uvPath: options.uvPath,
     ...(options.pdfToolsFolder !== undefined ? { pdfToolsFolder: options.pdfToolsFolder } : {}),
     ...(options.pythonCommand !== undefined ? { pythonCommand: options.pythonCommand } : {}),
+    ...(options.resolvePythonEnv !== undefined ? { resolvePythonEnv: options.resolvePythonEnv } : {}),
+    ...(options.requireFigure !== undefined ? { requireFigure: options.requireFigure } : {}),
     ...(options.sandboxMode !== undefined ? { sandboxMode: options.sandboxMode } : {}),
   });
 
@@ -557,19 +570,38 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
     emitChanged(projectId);
   });
 
-  function attachRunOutcomeHandler(projectId: string, launched: V2LaunchedRun): void {
-    void launched.done.then((outcome) => {
-      if (deletingProjects.has(projectId)) return;
-      if (outcome.ingestion !== undefined) {
-        lastBriefingByProject.set(projectId, outcome.ingestion.diff);
-      }
-      if (outcome.error !== undefined) {
-        lastErrorByProject.set(projectId, outcome.error);
-      } else if (!outcome.stopped) {
-        lastErrorByProject.delete(projectId);
-      }
-      emitChanged(projectId);
-    });
+  function attachRunOutcomeHandler(projectId: string, projectDir: string, launched: V2LaunchedRun): void {
+    void launched.done
+      .then(async (outcome) => {
+        if (deletingProjects.has(projectId)) return;
+        if (outcome.ingestion !== undefined) {
+          lastBriefingByProject.set(projectId, outcome.ingestion.diff);
+          const latestUndo = await getLatestUndoableSnapshot(projectDir).catch(() => undefined);
+          const persisted = buildPersistedBriefing(
+            outcome.ingestion.before,
+            outcome.ingestion.after,
+            outcome.ingestion.diff,
+            {
+              runId: outcome.runId,
+              mode: "single-run",
+              runLabel: launched.report.label,
+              runsCompleted: Math.max(1, outcome.ingestion.executedCheckCount),
+              undoAvailable: Boolean(latestUndo),
+              ...(latestUndo !== undefined ? { snapshotId: latestUndo.snapshotId } : {}),
+            },
+          );
+          await writePersistedBriefing(projectDir, persisted).catch(() => {});
+        }
+        if (outcome.error !== undefined) {
+          lastErrorByProject.set(projectId, outcome.error);
+        } else if (!outcome.stopped) {
+          lastErrorByProject.delete(projectId);
+        }
+        emitChanged(projectId);
+      })
+      .catch((error) => {
+        console.error(`Unhandled error processing v2 run outcome for project "${projectId}":`, error);
+      });
   }
 
   async function resolveBoardsReal(): Promise<string> {
@@ -642,17 +674,25 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
       // Capture revision BEFORE reading disk so a slow read can never stamp a newer revision onto stale data.
       const rev = getProjectRevision(projectId);
       const project = await readProject(projectDir);
-      const [onDiskHashes, sources, savedChoice, figures] = await Promise.all([
+      const [onDiskHashes, sources, savedChoice, figures, rawPersistedBriefing, latestUndo] = await Promise.all([
         readOnDiskCheckHashes(projectDir, project),
         inspectSourcesQuick(projectDir),
         resolveProjectChoice(projectId, projectDir),
         collectFigures(projectId, projectDir, project),
+        readPersistedBriefing(projectDir),
+        getLatestUndoableSnapshot(projectDir),
       ]);
       const evaluated = evaluateProject(project, onDiskHashes);
       const draftMarkdown = renderDraftMarkdown(evaluated);
       const activeRuns = agentRunner.listActiveRuns(projectId);
       const autopilotStatus = autopilot.readStatus(projectId);
-      const lastBriefing = lastBriefingByProject.get(projectId) ?? autopilotStatus.lastBriefing;
+      const undoAvailable = Boolean(latestUndo);
+      const persistedBriefing =
+        rawPersistedBriefing !== undefined
+          ? { ...rawPersistedBriefing, undoAvailable }
+          : undefined;
+      const lastBriefing =
+        lastBriefingByProject.get(projectId) ?? autopilotStatus.lastBriefing ?? persistedBriefing?.diff;
       const lastError = lastErrorByProject.get(projectId);
 
       if (getProjectRevision(projectId) !== rev && attempt < maxAttempts) {
@@ -668,6 +708,9 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         activeRuns,
         autopilot: autopilotStatus,
         ...(lastBriefing !== undefined ? { lastBriefing } : {}),
+        ...(persistedBriefing !== undefined ? { persistedBriefing } : {}),
+        undoAvailable,
+        guidance: project.guidance ?? [],
         ...(lastError !== undefined ? { lastError } : {}),
         ...(savedChoice !== undefined ? { agentProgramChoice: savedChoice } : {}),
       };
@@ -703,8 +746,9 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
           inspectSourcesQuick(projectDir),
         ]);
         const evaluated = evaluateProject(project, onDiskHashes);
+        const liveClaims = evaluated.claims.filter((c) => c.claim.retiredAt === undefined);
         const statusCounts = makeEmptyStatusCounts();
-        for (const claim of evaluated.claims) {
+        for (const claim of liveClaims) {
           statusCounts[claim.primaryStatus] = (statusCounts[claim.primaryStatus] ?? 0) + 1;
         }
         const hasActiveRun =
@@ -713,7 +757,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
           id: project.id,
           title: project.title,
           question: project.question,
-          claimCount: evaluated.claims.length,
+          claimCount: liveClaims.length,
           statusCounts,
           pendingChangeCount: evaluated.pendingChanges.length,
           sourceCount: sources.length,
@@ -793,7 +837,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
       }
       if (req.startIntake !== false && copied.length > 0) {
         const launched = await agentRunner.startIntakeRun(id, projectDir, choice);
-        attachRunOutcomeHandler(id, launched);
+        attachRunOutcomeHandler(id, projectDir, launched);
       }
     } catch (err) {
       await rm(projectDir, { recursive: true, force: true }).catch(() => {});
@@ -989,7 +1033,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
 
       lastErrorByProject.delete(projectId);
       const launched = await agentRunner.startIntakeRun(projectId, projectDir, choice);
-      attachRunOutcomeHandler(projectId, launched);
+      attachRunOutcomeHandler(projectId, projectDir, launched);
       emitChanged(projectId);
       sendJson(response, await buildProjectState(projectId, projectDir), 202);
     });
@@ -1108,13 +1152,17 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         if (!existing) {
           throw new V2HttpError(404, `Claim "${claimId}" not found.`);
         }
+        if (existing.retiredAt !== undefined) {
+          throw new V2HttpError(409, `Cannot edit retired claim "${claimId}".`);
+        }
 
         const nextCompetingGroupId = parsedCompetingGroup.provided
           ? parsedCompetingGroup.value
           : existing.competingGroupId;
 
         const now = new Date().toISOString();
-        const { competingGroupId: _droppedGroup, ...existingBase } = existing;
+        // Hand-editing a claim confirms it as scientist-owned so Full Auto will never overwrite or retire it.
+        const { competingGroupId: _droppedGroup, reviewState: _clearedReview, ...existingBase } = existing;
         const editedClaim: Claim = {
           ...existingBase,
           text: trimmedText,
@@ -1254,11 +1302,19 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         throw new V2HttpError(404, `Check "${checkId}" not found.`);
       }
 
+      const resolvedEnv =
+        options.pythonCommand === undefined && options.resolvePythonEnv !== undefined
+          ? await options.resolvePythonEnv()
+          : undefined;
+      const effectivePythonCommand = options.pythonCommand ?? resolvedEnv?.pythonPath;
+
       const rerun = await updateCheckParamsAndRerunSandboxed(projectDir, checkId, req.paramsPatch, {
         pythonsFolder: options.pythonsFolder,
         uvPath: options.uvPath,
         sandboxMode: options.sandboxMode ?? "os",
-        ...(options.pythonCommand !== undefined ? { pythonCommand: options.pythonCommand } : {}),
+        ...(effectivePythonCommand !== undefined ? { pythonCommand: effectivePythonCommand } : {}),
+        ...(resolvedEnv?.envLockHash !== undefined ? { envLockHash: resolvedEnv.envLockHash } : {}),
+        ...(resolvedEnv?.mplCacheDir !== undefined ? { mplCacheDir: resolvedEnv.mplCacheDir } : {}),
       });
 
       lastBriefingByProject.set(projectId, rerun.diff);
@@ -1279,6 +1335,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
     projectId: string,
     changeId: string,
     action: "accept" | "reject",
+    request: IncomingMessage,
     response: ServerResponse,
   ): Promise<void> {
     if (!isValidId(changeId)) {
@@ -1286,6 +1343,27 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
     }
     await trackProjectOp(projectId, async () => {
       const projectDir = await resolveProjectDir(projectId);
+      let resolutionNote: string | undefined;
+      if (action === "reject") {
+        const body = await readOptionalJsonBody(request);
+        if (!isPlainObject(body)) {
+          throw new V2HttpError(400, "Reject request body must be a JSON object.");
+        }
+        const req = body as Partial<V2RejectChangeRequest>;
+        if (req.reason !== undefined) {
+          if (typeof req.reason !== "string") {
+            throw new V2HttpError(400, "Rejection reason must be a string.");
+          }
+          const trimmedReason = req.reason.trim();
+          if (trimmedReason.length > MAX_NOTE_LENGTH) {
+            throw new V2HttpError(400, `Rejection reason must be at most ${MAX_NOTE_LENGTH} characters.`);
+          }
+          if (trimmedReason.length > 0) {
+            resolutionNote = trimmedReason;
+          }
+        }
+      }
+
       await withProjectLock(projectDir, async () => {
         if (deletingProjects.has(projectId)) {
           throw new V2HttpError(409, `Project "${projectId}" is being deleted.`);
@@ -1302,7 +1380,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         const nextProject =
           action === "accept"
             ? acceptChange(project, changeId, "scientist")
-            : rejectChange(project, changeId, "scientist");
+            : rejectChange(project, changeId, "scientist", undefined, resolutionNote);
 
         await writeProject(projectDir, nextProject);
         await writeDraftMarkdownFile(projectDir, nextProject);
@@ -1311,6 +1389,384 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
 
       emitChanged(projectId, { bump: false });
       sendJson(response, await buildProjectState(projectId, projectDir));
+    });
+  }
+
+  async function handleConfirmClaim(
+    projectId: string,
+    claimId: string,
+    response: ServerResponse,
+  ): Promise<void> {
+    if (!isValidId(claimId)) {
+      throw new V2HttpError(400, `Invalid claim ID "${claimId}".`);
+    }
+    await trackProjectOp(projectId, async () => {
+      const projectDir = await resolveProjectDir(projectId);
+      await withProjectLock(projectDir, async () => {
+        if (deletingProjects.has(projectId)) {
+          throw new V2HttpError(409, `Project "${projectId}" is being deleted.`);
+        }
+        const project = await readProject(projectDir);
+        const target = project.claims.find((c) => c.id === claimId);
+        if (!target) {
+          throw new V2HttpError(404, `Claim "${claimId}" not found.`);
+        }
+        if (target.retiredAt !== undefined) {
+          throw new V2HttpError(409, `Cannot confirm retired claim "${claimId}".`);
+        }
+        const nextProject = confirmClaim(project, claimId, "scientist");
+        await writeProject(projectDir, nextProject);
+        await writeDraftMarkdownFile(projectDir, nextProject);
+        bumpProjectRevision(projectId);
+      });
+
+      emitChanged(projectId, { bump: false });
+      const state = await buildProjectState(projectId, projectDir);
+      sendJson(response, { state });
+    });
+  }
+
+  async function handleStartRivals(
+    projectId: string,
+    claimId: string,
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
+    if (!isValidId(claimId)) {
+      throw new V2HttpError(400, `Invalid claim ID "${claimId}".`);
+    }
+    await trackProjectOp(projectId, async () => {
+      const projectDir = await resolveProjectDir(projectId);
+      const body = await readOptionalJsonBody(request);
+      if (!isPlainObject(body)) {
+        throw new V2HttpError(400, "Rivals request body must be a JSON object.");
+      }
+      const project = await readProject(projectDir);
+      const target = project.claims.find((c) => c.id === claimId);
+      if (!target) {
+        throw new V2HttpError(404, `Claim "${claimId}" not found.`);
+      }
+      if (target.retiredAt !== undefined) {
+        throw new V2HttpError(409, `Cannot generate rival explanations for retired claim "${claimId}".`);
+      }
+
+      const choice =
+        body.choice !== undefined
+          ? validateAgentProgramChoice(body.choice, options.agentPrograms)
+          : await resolveProjectChoice(projectId, projectDir);
+
+      lastErrorByProject.delete(projectId);
+      const launched = await agentRunner.startRivalsRun(projectId, projectDir, claimId, choice);
+      attachRunOutcomeHandler(projectId, projectDir, launched);
+      emitChanged(projectId);
+      const state = await buildProjectState(projectId, projectDir);
+      sendJson(response, { run: launched.report, state }, 202);
+    });
+  }
+
+  async function handleQuickConfound(
+    projectId: string,
+    claimId: string,
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
+    if (!isValidId(claimId)) {
+      throw new V2HttpError(400, `Invalid claim ID "${claimId}".`);
+    }
+    await trackProjectOp(projectId, async () => {
+      const projectDir = await resolveProjectDir(projectId);
+      const body = await readJsonBody(request);
+      if (!isPlainObject(body)) {
+        throw new V2HttpError(400, "Quick confound check requires a JSON object.");
+      }
+      const req = body as Partial<V2QuickConfoundRequest>;
+      if (typeof req.column !== "string" || req.column.trim() === "") {
+        throw new V2HttpError(400, "Confound column must be a non-empty string.");
+      }
+      const column = req.column.trim();
+
+      const project = await readProject(projectDir);
+      const claim = project.claims.find((c) => c.id === claimId);
+      if (!claim) {
+        throw new V2HttpError(404, `Claim "${claimId}" not found.`);
+      }
+      if (claim.retiredAt !== undefined) {
+        throw new V2HttpError(409, `Cannot run confound check on retired claim "${claimId}".`);
+      }
+
+      // Locate primary/replication check with design first, then any linked data CSV, then first project CSV.
+      const linkedChecks = claim.evidence
+        .map((link) => ({
+          link,
+          check: Object.hasOwn(project.checks, link.checkId) ? project.checks[link.checkId] : undefined,
+        }))
+        .filter((item): item is { link: Claim["evidence"][number]; check: Check } => item.check !== undefined);
+
+      const primaryWithTwoGroupDesign =
+        linkedChecks.find(
+          (item) =>
+            (item.link.role === "primary" || item.link.role === "replication") &&
+            item.check.kind === "data" &&
+            item.check.design?.comparison.kind === "two-group",
+        )?.check ??
+        linkedChecks.find(
+          (item) => item.check.kind === "data" && item.check.design?.comparison.kind === "two-group",
+        )?.check;
+
+      const design = primaryWithTwoGroupDesign?.design;
+      if (!design || design.comparison.kind !== "two-group") {
+        throw new V2HttpError(
+          400,
+          "Cannot run a quick confound check because this finding has no linked two-group comparison design.",
+        );
+      }
+
+      const safeSourceRel = assertSafeRelativePath(design.input_csv, "sourceFile");
+      const csvFullPath = await resolveStrictFileInside(
+        await resolveSafeProjectPath(projectDir, SOURCES_DIR, SOURCES_DIR),
+        safeSourceRel,
+        "sourceFile",
+      );
+      const profile = await profileCsvFile(csvFullPath, safeSourceRel);
+      const colProfile = profile.columns.find((c) => c.name === column);
+      if (!colProfile) {
+        throw new V2HttpError(400, `Column "${column}" was not found in CSV "${safeSourceRel}".`);
+      }
+      if (colProfile.distinctCount < 2) {
+        throw new V2HttpError(400, `Column "${column}" must have at least 2 distinct values to test for confounding.`);
+      }
+
+      const conditionColumn = design.comparison.condition_column;
+      const valueColumn = design.value_column;
+      const groupA = design.comparison.group_a;
+      const groupB = design.comparison.group_b;
+
+      if (column === valueColumn) {
+        throw new V2HttpError(400, `Cannot stratify by outcome column "${column}".`);
+      }
+      if (column === conditionColumn) {
+        throw new V2HttpError(400, `Cannot stratify by condition column "${column}".`);
+      }
+
+      // Check how many strata contain both groupA and groupB to choose subgroup-reversal vs leave-one-group-out.
+      let strataWithBothGroups = 0;
+      let rawCsv: string;
+      try {
+        rawCsv = await readFile(csvFullPath, "utf8");
+      } catch (readErr) {
+        throw new V2HttpError(
+          400,
+          `Could not read CSV "${safeSourceRel}" for confound check: ${readErr instanceof Error ? readErr.message : String(readErr)}`,
+        );
+      }
+      const records = parseCsvRecords(rawCsv);
+      const headers = (records[0] ?? []).map((h) => h.trim());
+      const stratIdx = headers.indexOf(column);
+      const condIdx = headers.indexOf(conditionColumn);
+      if (stratIdx === -1 || condIdx === -1) {
+        throw new V2HttpError(
+          400,
+          `CSV "${safeSourceRel}" is missing required column "${stratIdx === -1 ? column : conditionColumn}".`,
+        );
+      }
+      const condsByStratum = new Map<string, Set<string>>();
+      for (let i = 1; i < records.length; i += 1) {
+        const row = records[i]!;
+        const strat = (row[stratIdx] ?? "").trim();
+        const cond = (row[condIdx] ?? "").trim();
+        if (!strat || (cond !== groupA && cond !== groupB)) continue;
+        let set = condsByStratum.get(strat);
+        if (!set) {
+          set = new Set();
+          condsByStratum.set(strat, set);
+        }
+        set.add(cond);
+      }
+      for (const set of condsByStratum.values()) {
+        if (set.has(groupA) && set.has(groupB)) {
+          strataWithBothGroups += 1;
+        }
+      }
+
+      const breakItRequest: V2BreakItRequest =
+        strataWithBothGroups >= 2
+          ? {
+              mode: "deterministic",
+              deterministicKind: "subgroup-reversal",
+              sourceFile: safeSourceRel,
+              params: {
+                input_csv: safeSourceRel,
+                condition_column: conditionColumn,
+                value_column: valueColumn,
+                stratum_column: column,
+                group_a: groupA,
+                group_b: groupB,
+                reversal_verdict: "fragile",
+              },
+            }
+          : {
+              mode: "deterministic",
+              deterministicKind: "leave-one-group-out",
+              sourceFile: safeSourceRel,
+              params: {
+                input_csv: safeSourceRel,
+                group_column: column,
+                condition_column: conditionColumn,
+                value_column: valueColumn,
+                group_a: groupA,
+                group_b: groupB,
+              },
+            };
+
+      const result = await agentRunner.runDeterministicBreakIt(projectDir, claimId, breakItRequest, {
+        actor: "scientist",
+      });
+      lastBriefingByProject.set(projectId, result.diff);
+      lastErrorByProject.delete(projectId);
+      emitChanged(projectId);
+      const state = await buildProjectState(projectId, projectDir);
+      sendJson(response, { state, check: result.check });
+    });
+  }
+
+  async function handleAddGuidance(
+    projectId: string,
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
+    await trackProjectOp(projectId, async () => {
+      const projectDir = await resolveProjectDir(projectId);
+      const body = await readJsonBody(request);
+      if (!isPlainObject(body)) {
+        throw new V2HttpError(400, "Adding guidance requires a JSON object.");
+      }
+      const req = body as Partial<V2GuidanceRequest>;
+      if (typeof req.text !== "string" || req.text.trim() === "") {
+        throw new V2HttpError(400, "Guidance text must be a non-empty string.");
+      }
+      const trimmedText = req.text.trim();
+      if (trimmedText.length > MAX_NOTE_LENGTH) {
+        throw new V2HttpError(400, `Guidance text must be at most ${MAX_NOTE_LENGTH} characters.`);
+      }
+      let claimId: string | undefined;
+      if (req.claimId !== undefined) {
+        if (typeof req.claimId !== "string" || !isValidId(req.claimId)) {
+          throw new V2HttpError(400, `Invalid claimId "${String(req.claimId)}".`);
+        }
+        claimId = req.claimId;
+      }
+
+      let guidanceItem!: ProjectGuidanceItem;
+      await withProjectLock(projectDir, async () => {
+        if (deletingProjects.has(projectId)) {
+          throw new V2HttpError(409, `Project "${projectId}" is being deleted.`);
+        }
+        const project = await readProject(projectDir);
+        if ((project.guidance ?? []).length >= 50) {
+          throw new V2HttpError(400, "Project guidance list is limited to 50 notes; remove older notes first.");
+        }
+        if (claimId !== undefined) {
+          const targetClaim = project.claims.find((c) => c.id === claimId);
+          if (!targetClaim) {
+            throw new V2HttpError(404, `Claim "${claimId}" not found.`);
+          }
+          if (targetClaim.retiredAt !== undefined) {
+            throw new V2HttpError(409, `Cannot attach guidance to retired claim "${claimId}".`);
+          }
+        }
+        const now = new Date().toISOString();
+        const existingIds = new Set((project.guidance ?? []).map((g) => g.id));
+        let guidanceId = assertValidId(`guid-${randomBytes(4).toString("hex")}`, "guidanceId");
+        while (existingIds.has(guidanceId)) {
+          guidanceId = assertValidId(`guid-${randomBytes(4).toString("hex")}`, "guidanceId");
+        }
+        guidanceItem = {
+          id: guidanceId,
+          text: trimmedText,
+          ...(claimId !== undefined ? { claimId } : {}),
+          createdAt: now,
+        };
+        const updatedProject: DraftProject = {
+          ...project,
+          guidance: [...(project.guidance ?? []), guidanceItem],
+          updatedAt: now,
+        };
+        await writeProject(projectDir, updatedProject);
+        await writeDraftMarkdownFile(projectDir, updatedProject);
+        bumpProjectRevision(projectId);
+      });
+
+      emitChanged(projectId, { bump: false });
+      const state = await buildProjectState(projectId, projectDir);
+      sendJson(response, { state, guidanceItem }, 201);
+    });
+  }
+
+  async function handleDeleteGuidance(
+    projectId: string,
+    guidanceId: string,
+    response: ServerResponse,
+  ): Promise<void> {
+    if (!isValidId(guidanceId)) {
+      throw new V2HttpError(400, `Invalid guidance ID "${guidanceId}".`);
+    }
+    await trackProjectOp(projectId, async () => {
+      const projectDir = await resolveProjectDir(projectId);
+      await withProjectLock(projectDir, async () => {
+        if (deletingProjects.has(projectId)) {
+          throw new V2HttpError(409, `Project "${projectId}" is being deleted.`);
+        }
+        const project = await readProject(projectDir);
+        const currentGuidance = project.guidance ?? [];
+        if (!currentGuidance.some((g) => g.id === guidanceId)) {
+          throw new V2HttpError(404, `Guidance item "${guidanceId}" not found.`);
+        }
+        const remaining = currentGuidance.filter((g) => g.id !== guidanceId);
+        const now = new Date().toISOString();
+        const { guidance: _dropped, ...baseProject } = project;
+        const updatedProject: DraftProject = {
+          ...baseProject,
+          ...(remaining.length > 0 ? { guidance: remaining } : {}),
+          updatedAt: now,
+        };
+        await writeProject(projectDir, updatedProject);
+        await writeDraftMarkdownFile(projectDir, updatedProject);
+        bumpProjectRevision(projectId);
+      });
+
+      emitChanged(projectId, { bump: false });
+      const state = await buildProjectState(projectId, projectDir);
+      sendJson(response, { state });
+    });
+  }
+
+  async function handleUndoFullAuto(
+    projectId: string,
+    response: ServerResponse,
+  ): Promise<void> {
+    await trackProjectOp(projectId, async () => {
+      const projectDir = await resolveProjectDir(projectId);
+      if (agentRunner.listActiveRuns(projectId).length > 0 || autopilot.readStatus(projectId).isRunning) {
+        throw new V2HttpError(409, "Cannot undo Full Auto while an analysis run or autopilot session is active.");
+      }
+
+      const latest = await getLatestUndoableSnapshot(projectDir);
+      if (!latest) {
+        throw new V2HttpError(404, "No undoable Full Auto snapshot is available for this project.");
+      }
+
+      const { restoredChecksRemoved } = await undoFullAutoSnapshot(projectDir, latest.snapshotId);
+      lastBriefingByProject.delete(projectId);
+      lastErrorByProject.delete(projectId);
+      autopilot.clearProject(projectId);
+      emitChanged(projectId);
+
+      const state = await buildProjectState(projectId, projectDir);
+      const payload: V2UndoFullAutoResponse = {
+        state,
+        restoredChecksRemoved,
+      };
+      sendJson(response, payload);
     });
   }
 
@@ -1346,7 +1802,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         ...(req.kind !== undefined ? { kind: req.kind } : {}),
         ...(choice !== undefined ? { choice } : {}),
       });
-      attachRunOutcomeHandler(projectId, launched);
+      attachRunOutcomeHandler(projectId, projectDir, launched);
       emitChanged(projectId);
       sendJson(response, await buildProjectState(projectId, projectDir), 202);
     });
@@ -1373,8 +1829,12 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
       }
 
       const project = await readProject(projectDir);
-      if (!project.claims.some((c) => c.id === claimId)) {
+      const targetClaim = project.claims.find((c) => c.id === claimId);
+      if (!targetClaim) {
         throw new V2HttpError(404, `Claim "${claimId}" not found.`);
+      }
+      if (targetClaim.retiredAt !== undefined) {
+        throw new V2HttpError(409, `Cannot run Break-It on retired claim "${claimId}".`);
       }
 
       if (mode === "deterministic") {
@@ -1408,7 +1868,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         body.choice !== undefined ? validateAgentProgramChoice(body.choice, options.agentPrograms) : undefined;
       lastErrorByProject.delete(projectId);
       const launched = await agentRunner.startBreakItRun(projectId, projectDir, claimId, choice);
-      attachRunOutcomeHandler(projectId, launched);
+      attachRunOutcomeHandler(projectId, projectDir, launched);
       emitChanged(projectId);
       sendJson(response, await buildProjectState(projectId, projectDir), 202);
     });
@@ -1450,11 +1910,16 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
           ? validateAgentProgramChoice(body.choice, options.agentPrograms)
           : await resolveProjectChoice(projectId, projectDir);
 
+      if (body.mode !== undefined && body.mode !== "guided" && body.mode !== "full-auto") {
+        throw new V2HttpError(400, 'Autopilot mode must be "guided" or "full-auto".');
+      }
+
       const config: V2AutopilotConfig = {
         scope: body.scope as V2AutopilotScope,
         maxDurationMs: body.maxDurationMs as number,
         maxRuns: body.maxRuns as number,
         stopWhen: body.stopWhen as V2AutopilotStopWhen,
+        ...(body.mode !== undefined ? { mode: body.mode } : {}),
         ...(choice !== undefined ? { choice } : {}),
         ...(typeof body.crossProviderBreakIt === "boolean"
           ? { crossProviderBreakIt: body.crossProviderBreakIt }
@@ -1609,6 +2074,8 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         runAllPath: exported.runAllPath,
         exportedSources: exported.exportedSources,
         exportedChecks: exported.exportedChecks,
+        ...(exported.skippedChecks.length > 0 ? { skippedChecks: exported.skippedChecks } : {}),
+        ...(exported.warnings.length > 0 ? { warnings: exported.warnings } : {}),
       };
       sendJson(response, payload, 201);
     });
@@ -1731,12 +2198,19 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
     if (error instanceof SandboxUnavailableError) {
       return { status: 503, message: error.message };
     }
+    if (error instanceof SnapshotStaleError) {
+      return { status: 409, message: error.message };
+    }
     if (error instanceof Error) {
       const msg = error.message;
       if (/not found/i.test(msg)) {
         return { status: 404, message: msg };
       }
-      if (/already exists|already running|already accepted|already rejected/i.test(msg)) {
+      if (
+        /already exists|already running|already accepted|already rejected|already been undone|already explains|cannot generate rivals|retired/i.test(
+          msg,
+        )
+      ) {
         return { status: 409, message: msg };
       }
       if (
@@ -1827,6 +2301,54 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         return true;
       }
 
+      if (
+        parts.length === 7 &&
+        section === "claims" &&
+        parts[5] !== undefined &&
+        parts[6] === "confirm" &&
+        method === "POST"
+      ) {
+        await handleConfirmClaim(projectId, parts[5], response);
+        return true;
+      }
+
+      if (
+        parts.length === 7 &&
+        section === "claims" &&
+        parts[5] !== undefined &&
+        parts[6] === "rivals" &&
+        method === "POST"
+      ) {
+        await handleStartRivals(projectId, parts[5], request, response);
+        return true;
+      }
+
+      if (
+        parts.length === 7 &&
+        section === "claims" &&
+        parts[5] !== undefined &&
+        parts[6] === "quick-confound" &&
+        method === "POST"
+      ) {
+        await handleQuickConfound(projectId, parts[5], request, response);
+        return true;
+      }
+
+      if (parts.length === 5 && section === "guidance" && method === "POST") {
+        await handleAddGuidance(projectId, request, response);
+        return true;
+      }
+
+      if (parts.length === 6 && section === "guidance" && parts[5] !== undefined && method === "DELETE") {
+        await handleDeleteGuidance(projectId, parts[5], response);
+        return true;
+      }
+
+      if (parts.length === 5 && section === "undo-full-auto" && method === "POST") {
+        await handleUndoFullAuto(projectId, response);
+        return true;
+      }
+
       if (parts.length === 6 && section === "checks" && parts[5] !== undefined && method === "GET") {
         await handleReadCheckDetail(projectId, parts[5], response);
         return true;
@@ -1861,7 +2383,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         (parts[6] === "accept" || parts[6] === "reject") &&
         method === "POST"
       ) {
-        await handleResolveChange(projectId, parts[5], parts[6], response);
+        await handleResolveChange(projectId, parts[5], parts[6], request, response);
         return true;
       }
 

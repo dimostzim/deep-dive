@@ -1,6 +1,7 @@
 // Atomic folder-backed persistence, strict validation, hashing, and CSV DataUnit extraction for Deep Dive v2.
 
 import { createHash, randomBytes } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { lstat, mkdir, readdir, readFile, readlink, realpath, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type {
@@ -20,6 +21,7 @@ import type {
   KeyedTable,
   OnDiskCheckHashes,
   PassageEvidence,
+  ProjectGuidanceItem,
   TrackedChange,
   TrackedChangeKind,
   TrackedChangeStatus,
@@ -43,6 +45,7 @@ const VALID_CHANGE_KINDS: ReadonlySet<string> = new Set<TrackedChangeKind>([
   "reclassify-evidence",
 ]);
 const VALID_CHANGE_STATUSES: ReadonlySet<string> = new Set<TrackedChangeStatus>(["pending", "accepted", "rejected"]);
+const VALID_RESOLVED_BY: ReadonlySet<string> = new Set(["scientist", "full-auto"]);
 
 const PROJECT_FILE = "project.json";
 const CLAIMS_FILE = "claims.json";
@@ -64,13 +67,13 @@ export class ProjectNotFoundError extends Error {
 const projectLockQueues = new Map<string, Promise<void>>();
 const checkLockQueues = new Map<string, Promise<void>>();
 
-async function normalizeLockDir(projectDir: string): Promise<string> {
+function normalizeLockDirSync(projectDir: string): string {
   const resolved = path.resolve(projectDir);
   try {
-    return await realpath(resolved);
+    return realpathSync(resolved);
   } catch {
     try {
-      const realParent = await realpath(path.dirname(resolved));
+      const realParent = realpathSync(path.dirname(resolved));
       return path.join(realParent, path.basename(resolved));
     } catch {
       return resolved;
@@ -103,13 +106,13 @@ async function withKeyedLock<T>(
 }
 
 export async function withProjectLock<T>(projectDir: string, fn: () => Promise<T>): Promise<T> {
-  const key = await normalizeLockDir(projectDir);
+  const key = normalizeLockDirSync(projectDir);
   return withKeyedLock(projectLockQueues, key, fn);
 }
 
 export async function withCheckLock<T>(projectDir: string, checkId: string, fn: () => Promise<T>): Promise<T> {
   const safeCheckId = assertValidId(checkId, "checkId");
-  const normalizedDir = await normalizeLockDir(projectDir);
+  const normalizedDir = normalizeLockDirSync(projectDir);
   return withKeyedLock(checkLockQueues, `${normalizedDir}::${safeCheckId}`, fn);
 }
 
@@ -130,6 +133,7 @@ export interface CreateProjectInit {
   claims?: Claim[];
   checks?: Record<string, Check>;
   trackedChanges?: TrackedChange[];
+  guidance?: ProjectGuidanceItem[];
   createdAt?: string;
   updatedAt?: string;
 }
@@ -146,6 +150,7 @@ interface StoredProjectMetadata {
   question: string;
   scopeNotes: string;
   requireBreakItForReplication: boolean;
+  guidance?: ProjectGuidanceItem[];
   createdAt: string;
   updatedAt: string;
 }
@@ -559,6 +564,172 @@ function validateKeyedTable(table: unknown, label: string): void {
   }
 }
 
+export function validateMetricIntervals(raw: unknown, label: string): Record<string, { low: number; high: number }> {
+  if (!isPlainObject(raw)) {
+    throw new Error(`${label} must be an object`);
+  }
+  const out: Record<string, { low: number; high: number }> = {};
+  for (const [metric, entry] of Object.entries(raw)) {
+    if (metric.trim().length === 0) {
+      throw new Error(`${label} contains an empty metric key`);
+    }
+    if (!isPlainObject(entry)) {
+      throw new Error(`${label}["${metric}"] must be an object with finite low and high bounds`);
+    }
+    if (typeof entry.low !== "number" || !Number.isFinite(entry.low)) {
+      throw new Error(`${label}["${metric}"].low must be a finite number`);
+    }
+    if (typeof entry.high !== "number" || !Number.isFinite(entry.high)) {
+      throw new Error(`${label}["${metric}"].high must be a finite number`);
+    }
+    if (entry.low > entry.high) {
+      throw new Error(`${label}["${metric}"].low (${entry.low}) must be <= high (${entry.high})`);
+    }
+    out[metric] = { low: entry.low, high: entry.high };
+  }
+  return out;
+}
+
+export function validateMetricPrediction(
+  raw: unknown,
+  label: string,
+): { metric: string; low: number | null; high: number | null } {
+  if (!isPlainObject(raw)) {
+    throw new Error(`${label} must be an object`);
+  }
+  const metric = assertNonEmptyString(raw.metric, `${label}.metric`);
+  const rawLow = raw.low === undefined ? null : raw.low;
+  const rawHigh = raw.high === undefined ? null : raw.high;
+  if (rawLow !== null && (typeof rawLow !== "number" || !Number.isFinite(rawLow))) {
+    throw new Error(`${label}.low must be a finite number or null`);
+  }
+  if (rawHigh !== null && (typeof rawHigh !== "number" || !Number.isFinite(rawHigh))) {
+    throw new Error(`${label}.high must be a finite number or null`);
+  }
+  if (rawLow === null && rawHigh === null) {
+    throw new Error(`${label} must specify at least one finite bound (low or high)`);
+  }
+  if (rawLow !== null && rawHigh !== null && rawLow > rawHigh) {
+    throw new Error(`${label}.low (${rawLow}) must be <= high (${rawHigh})`);
+  }
+  return { metric, low: rawLow, high: rawHigh };
+}
+
+/**
+ * Normalizes a raw check result payload using the exact canonical field whitelist and lenient
+ * optional-field handling (dropping non-object `details`, `null` optional fields, and extra
+ * non-schema metadata keys) so check execution and on-disk staleness checks stay 100% consistent.
+ */
+export function normalizeCheckResultPayload(raw: unknown): {
+  payload: unknown;
+  droppedDetailsWarning?: string;
+} {
+  if (!isPlainObject(raw)) {
+    return { payload: raw };
+  }
+  const normalized: Record<string, unknown> = {};
+  if (raw.verdict !== undefined) normalized.verdict = raw.verdict;
+  if (raw.summary !== undefined) normalized.summary = raw.summary;
+  if (raw.metrics !== undefined) normalized.metrics = raw.metrics;
+
+  if (raw.intervals !== undefined && raw.intervals !== null) {
+    if (isPlainObject(raw.intervals)) {
+      const cleanedIntervals: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(raw.intervals)) {
+        if (isPlainObject(v) && Object.hasOwn(v, "low") && Object.hasOwn(v, "high")) {
+          cleanedIntervals[k] = { low: v.low, high: v.high };
+        } else {
+          cleanedIntervals[k] = v;
+        }
+      }
+      normalized.intervals = cleanedIntervals;
+    } else {
+      normalized.intervals = raw.intervals;
+    }
+  }
+
+  if (raw.table !== undefined && raw.table !== null) {
+    if (isPlainObject(raw.table)) {
+      const cleanedTable: Record<string, unknown> = {};
+      if (raw.table.keyColumn !== undefined) cleanedTable.keyColumn = raw.table.keyColumn;
+      if (raw.table.columns !== undefined) cleanedTable.columns = raw.table.columns;
+      if (raw.table.rows !== undefined) cleanedTable.rows = raw.table.rows;
+      normalized.table = cleanedTable;
+    } else {
+      normalized.table = raw.table;
+    }
+  }
+
+  if (raw.figurePath !== undefined && raw.figurePath !== null) {
+    normalized.figurePath = raw.figurePath;
+  }
+  if (raw.needsData !== undefined && raw.needsData !== null) {
+    normalized.needsData = raw.needsData;
+  }
+
+  let droppedDetailsWarning: string | undefined;
+  if (raw.details !== undefined) {
+    if (isPlainObject(raw.details)) {
+      normalized.details = raw.details;
+    } else {
+      const actualType = Array.isArray(raw.details) ? "array" : raw.details === null ? "null" : typeof raw.details;
+      droppedDetailsWarning = `Dropped non-object result.details (${actualType})`;
+    }
+  }
+
+  return {
+    payload: normalized,
+    ...(droppedDetailsWarning !== undefined ? { droppedDetailsWarning } : {}),
+  };
+}
+
+function validateCheckDesign(design: unknown, label: string): void {
+  if (!isPlainObject(design)) {
+    throw new Error(`${label} must be an object`);
+  }
+  assertSafeRelativePath(design.input_csv, `${label}.input_csv`);
+  assertNonEmptyString(design.value_column, `${label}.value_column`);
+  if (!isPlainObject(design.comparison)) {
+    throw new Error(`${label}.comparison must be an object`);
+  }
+  const comp = design.comparison;
+  if (comp.kind === "two-group") {
+    assertNonEmptyString(comp.condition_column, `${label}.comparison.condition_column`);
+    const groupA = assertNonEmptyString(comp.group_a, `${label}.comparison.group_a`);
+    const groupB = assertNonEmptyString(comp.group_b, `${label}.comparison.group_b`);
+    if (groupA === groupB) {
+      throw new Error(`${label}.comparison.group_a and group_b must differ (got "${groupA}")`);
+    }
+    if (comp.control_label !== undefined) {
+      assertNonEmptyString(comp.control_label, `${label}.comparison.control_label`);
+    }
+  } else if (comp.kind === "threshold") {
+    assertNonEmptyString(comp.threshold_column, `${label}.comparison.threshold_column`);
+    if (typeof comp.cutoff !== "number" || !Number.isFinite(comp.cutoff)) {
+      throw new Error(`${label}.comparison.cutoff must be a finite number`);
+    }
+  } else {
+    throw new Error(`Invalid ${label}.comparison.kind: "${String(comp.kind)}"`);
+  }
+  if (design.unit_column !== undefined) {
+    assertNonEmptyString(design.unit_column, `${label}.unit_column`);
+  }
+  if (design.group_columns !== undefined) {
+    const cols = assertStringArray(design.group_columns, `${label}.group_columns`);
+    if (cols.length > 3) {
+      throw new Error(`${label}.group_columns must contain at most 3 columns (got ${cols.length})`);
+    }
+    const seenCols = new Set<string>();
+    for (let i = 0; i < cols.length; i += 1) {
+      const col = assertNonEmptyString(cols[i], `${label}.group_columns[${i}]`);
+      if (seenCols.has(col)) {
+        throw new Error(`${label}.group_columns contains duplicate column "${col}"`);
+      }
+      seenCols.add(col);
+    }
+  }
+}
+
 function validateCheckResultPayload(result: unknown, label: string): void {
   if (!isPlainObject(result)) {
     throw new Error(`${label} must be an object`);
@@ -581,11 +752,17 @@ function validateCheckResultPayload(result: unknown, label: string): void {
       throw new Error(`${label}.metrics["${key}"] must be a finite number, string, or boolean`);
     }
   }
+  if (result.intervals !== undefined) {
+    validateMetricIntervals(result.intervals, `${label}.intervals`);
+  }
   if (result.table !== undefined) {
     validateKeyedTable(result.table, `${label}.table`);
   }
   if (result.figurePath !== undefined) {
     assertSafeRelativePath(result.figurePath, `${label}.figurePath`);
+  }
+  if (result.needsData !== undefined) {
+    assertNonEmptyString(result.needsData, `${label}.needsData`);
   }
   if (result.details !== undefined && !isPlainObject(result.details)) {
     throw new Error(`${label}.details must be an object`);
@@ -624,6 +801,9 @@ function validateCheckRunRecord(lastRun: unknown, label: string): void {
   if (typeof lastRun.resultHash !== "string") {
     throw new Error(`${label}.resultHash must be a string`);
   }
+  if (lastRun.envLockHash !== undefined) {
+    assertNonEmptyString(lastRun.envLockHash, `${label}.envLockHash`);
+  }
   if (!isPlainObject(lastRun.inputHashes)) {
     throw new Error(`${label}.inputHashes must be an object`);
   }
@@ -660,6 +840,12 @@ function validateEvidenceLinks(links: unknown, label: string): void {
     }
     if (link.direction !== undefined && (typeof link.direction !== "string" || !VALID_DIRECTIONS.has(link.direction))) {
       throw new Error(`Invalid ${label}[${i}].direction: "${String(link.direction)}"`);
+    }
+    if (link.predicts !== undefined) {
+      validateMetricPrediction(link.predicts, `${label}[${i}].predicts`);
+      if (link.direction === "opposite") {
+        throw new Error(`${label}[${i}] cannot specify both predicts and direction="opposite"`);
+      }
     }
   }
 }
@@ -699,6 +885,17 @@ export function validateCheck(check: Check): void {
   if (check.outDir !== undefined) {
     assertSafeRelativePath(check.outDir, `check("${check.id}").outDir`);
   }
+  if (check.design !== undefined) {
+    if (check.kind !== "data") {
+      throw new Error(`check("${check.id}").design is only allowed on data checks`);
+    }
+    validateCheckDesign(check.design, `check("${check.id}").design`);
+    if (!declaredInputs.includes(check.design.input_csv)) {
+      throw new Error(
+        `check("${check.id}").design.input_csv ("${check.design.input_csv}") must appear in declaredInputs`,
+      );
+    }
+  }
   if (check.result !== undefined) {
     validateCheckResultPayload(check.result, `check("${check.id}").result`);
   }
@@ -721,6 +918,45 @@ export function validateClaim(claim: Claim): void {
   validateEvidenceLinks(claim.evidence, `claim("${claim.id}").evidence`);
   if (claim.competingGroupId !== undefined) {
     assertValidId(claim.competingGroupId, `claim("${claim.id}").competingGroupId`);
+  }
+  if (claim.refinedFrom !== undefined) {
+    const parentId = assertValidId(claim.refinedFrom, `claim("${claim.id}").refinedFrom`);
+    if (parentId === claim.id) {
+      throw new Error(`claim("${claim.id}").refinedFrom cannot reference itself`);
+    }
+  }
+  if (claim.refinedFromCheckIds !== undefined) {
+    const checkIds = assertStringArray(claim.refinedFromCheckIds, `claim("${claim.id}").refinedFromCheckIds`);
+    for (const cid of checkIds) {
+      assertValidId(cid, `claim("${claim.id}").refinedFromCheckIds entry`);
+    }
+  }
+  if (claim.explainsClaimId !== undefined) {
+    const explainedId = assertValidId(claim.explainsClaimId, `claim("${claim.id}").explainsClaimId`);
+    if (explainedId === claim.id) {
+      throw new Error(`claim("${claim.id}").explainsClaimId cannot reference itself`);
+    }
+  }
+  if (claim.mechanismColumn !== undefined) {
+    assertNonEmptyString(claim.mechanismColumn, `claim("${claim.id}").mechanismColumn`);
+  }
+  if (claim.needsData !== undefined) {
+    assertNonEmptyString(claim.needsData, `claim("${claim.id}").needsData`);
+  }
+  if (claim.mechanismColumn !== undefined && claim.needsData !== undefined) {
+    throw new Error(`claim("${claim.id}") cannot specify both mechanismColumn and needsData`);
+  }
+  if (claim.retiredAt !== undefined) {
+    assertNonEmptyString(claim.retiredAt, `claim("${claim.id}").retiredAt`);
+  }
+  if (claim.retiredReason !== undefined) {
+    assertNonEmptyString(claim.retiredReason, `claim("${claim.id}").retiredReason`);
+  }
+  if ((claim.retiredAt !== undefined) !== (claim.retiredReason !== undefined)) {
+    throw new Error(`claim("${claim.id}") must specify both retiredAt and retiredReason together`);
+  }
+  if (claim.reviewState !== undefined && claim.reviewState !== "unreviewed") {
+    throw new Error(`Invalid claim("${claim.id}").reviewState: "${String(claim.reviewState)}"`);
   }
   validateAuthorStamp(claim.authoredBy, `claim("${claim.id}").authoredBy`);
   assertNonEmptyString(claim.createdAt, `claim("${claim.id}").createdAt`);
@@ -745,6 +981,27 @@ function validateTrackedChange(change: TrackedChange, label: string): void {
   if (change.proposedCompetingGroupId !== undefined) {
     assertValidId(change.proposedCompetingGroupId, `${label}.proposedCompetingGroupId`);
   }
+  if (change.proposedRefinedFrom !== undefined) {
+    const parentId = assertValidId(change.proposedRefinedFrom, `${label}.proposedRefinedFrom`);
+    if (parentId === change.claimId) {
+      throw new Error(`${label}.proposedRefinedFrom cannot equal claimId "${change.claimId}"`);
+    }
+  }
+  if (change.proposedExplainsClaimId !== undefined) {
+    const explainedId = assertValidId(change.proposedExplainsClaimId, `${label}.proposedExplainsClaimId`);
+    if (explainedId === change.claimId) {
+      throw new Error(`${label}.proposedExplainsClaimId cannot equal claimId "${change.claimId}"`);
+    }
+  }
+  if (change.proposedMechanismColumn !== undefined) {
+    assertNonEmptyString(change.proposedMechanismColumn, `${label}.proposedMechanismColumn`);
+  }
+  if (change.proposedNeedsData !== undefined) {
+    assertNonEmptyString(change.proposedNeedsData, `${label}.proposedNeedsData`);
+  }
+  if (change.proposedMechanismColumn !== undefined && change.proposedNeedsData !== undefined) {
+    throw new Error(`${label} cannot specify both proposedMechanismColumn and proposedNeedsData`);
+  }
   if (change.targetCheckId !== undefined) {
     assertValidId(change.targetCheckId, `${label}.targetCheckId`);
   }
@@ -765,18 +1022,45 @@ function validateTrackedChange(change: TrackedChange, label: string): void {
       assertNonEmptyString(change.proposedText, `${label}.proposedText`);
       break;
     case "reword-claim":
-      forbid(["proposedEvidence", "targetCheckId", "proposedRole"]);
+      forbid(["proposedEvidence", "proposedRefinedFrom", "targetCheckId", "proposedRole"]);
       assertNonEmptyString(change.proposedText, `${label}.proposedText`);
       break;
     case "retire-claim":
-      forbid(["proposedText", "proposedEvidence", "proposedCompetingGroupId", "targetCheckId", "proposedRole"]);
+      forbid([
+        "proposedText",
+        "proposedEvidence",
+        "proposedCompetingGroupId",
+        "proposedRefinedFrom",
+        "proposedExplainsClaimId",
+        "proposedMechanismColumn",
+        "proposedNeedsData",
+        "targetCheckId",
+        "proposedRole",
+      ]);
       break;
     case "remove-evidence":
-      forbid(["proposedText", "proposedEvidence", "proposedCompetingGroupId", "proposedRole"]);
+      forbid([
+        "proposedText",
+        "proposedEvidence",
+        "proposedCompetingGroupId",
+        "proposedRefinedFrom",
+        "proposedExplainsClaimId",
+        "proposedMechanismColumn",
+        "proposedNeedsData",
+        "proposedRole",
+      ]);
       assertValidId(change.targetCheckId, `${label}.targetCheckId`);
       break;
     case "reclassify-evidence":
-      forbid(["proposedText", "proposedEvidence", "proposedCompetingGroupId"]);
+      forbid([
+        "proposedText",
+        "proposedEvidence",
+        "proposedCompetingGroupId",
+        "proposedRefinedFrom",
+        "proposedExplainsClaimId",
+        "proposedMechanismColumn",
+        "proposedNeedsData",
+      ]);
       assertValidId(change.targetCheckId, `${label}.targetCheckId`);
       if (change.proposedRole === undefined) {
         throw new Error(`${label}.proposedRole is required for reclassify-evidence`);
@@ -792,6 +1076,43 @@ function validateTrackedChange(change: TrackedChange, label: string): void {
   assertNonEmptyString(change.createdAt, `${label}.createdAt`);
   if (change.resolvedAt !== undefined) {
     assertNonEmptyString(change.resolvedAt, `${label}.resolvedAt`);
+  }
+  if (change.resolutionNote !== undefined) {
+    assertNonEmptyString(change.resolutionNote, `${label}.resolutionNote`);
+    if (change.status === "pending") {
+      throw new Error(`${label}.resolutionNote is not allowed on pending changes`);
+    }
+  }
+  if (change.resolvedBy !== undefined) {
+    if (typeof change.resolvedBy !== "string" || !VALID_RESOLVED_BY.has(change.resolvedBy)) {
+      throw new Error(`Invalid ${label}.resolvedBy: "${String(change.resolvedBy)}"`);
+    }
+    if (change.status === "pending") {
+      throw new Error(`${label}.resolvedBy is not allowed on pending changes`);
+    }
+  }
+}
+
+function validateGuidanceItems(guidance: unknown, label: string): void {
+  if (!Array.isArray(guidance)) {
+    throw new Error(`${label} must be an array`);
+  }
+  const seenIds = new Set<string>();
+  for (let i = 0; i < guidance.length; i += 1) {
+    const item = guidance[i];
+    if (!isPlainObject(item)) {
+      throw new Error(`${label}[${i}] must be an object`);
+    }
+    const id = assertValidId(item.id, `${label}[${i}].id`);
+    if (seenIds.has(id)) {
+      throw new Error(`Duplicate guidance ID "${id}" in ${label}`);
+    }
+    seenIds.add(id);
+    assertNonEmptyString(item.text, `${label}[${i}].text`);
+    if (item.claimId !== undefined) {
+      assertValidId(item.claimId, `${label}[${i}].claimId`);
+    }
+    assertNonEmptyString(item.createdAt, `${label}[${i}].createdAt`);
   }
 }
 
@@ -818,12 +1139,30 @@ export function validateProject(project: DraftProject): void {
     throw new Error("project.claims must be an array");
   }
   const seenClaimIds = new Set<string>();
+  const claimsById = new Map<string, Claim>();
   for (const claim of project.claims) {
     validateClaim(claim);
     if (seenClaimIds.has(claim.id)) {
       throw new Error(`Duplicate claim ID "${claim.id}" in project.claims`);
     }
     seenClaimIds.add(claim.id);
+    claimsById.set(claim.id, claim);
+  }
+  for (const claim of project.claims) {
+    if (claim.explainsClaimId !== undefined) {
+      if (!claimsById.has(claim.explainsClaimId)) {
+        throw new Error(`claim("${claim.id}").explainsClaimId references non-existent claim "${claim.explainsClaimId}"`);
+      }
+      const visited = new Set<string>([claim.id]);
+      let cursor: string | undefined = claim.explainsClaimId;
+      while (cursor !== undefined) {
+        if (visited.has(cursor)) {
+          throw new Error(`claim("${claim.id}").explainsClaimId forms a cycle through "${cursor}"`);
+        }
+        visited.add(cursor);
+        cursor = claimsById.get(cursor)?.explainsClaimId;
+      }
+    }
   }
 
   if (!isPlainObject(project.checks)) {
@@ -851,6 +1190,16 @@ export function validateProject(project: DraftProject): void {
       throw new Error(`Duplicate tracked change ID "${change.id}"`);
     }
     seenChangeIds.add(change.id);
+  }
+
+  if (project.guidance !== undefined) {
+    validateGuidanceItems(project.guidance, "project.guidance");
+    for (let i = 0; i < project.guidance.length; i += 1) {
+      const item = project.guidance[i]!;
+      if (item.claimId !== undefined && !claimsById.has(item.claimId)) {
+        throw new Error(`project.guidance[${i}].claimId references non-existent claim "${item.claimId}"`);
+      }
+    }
   }
 }
 
@@ -882,6 +1231,7 @@ async function writeProjectFiles(projectDir: string, project: DraftProject): Pro
     question: project.question,
     scopeNotes: project.scopeNotes,
     requireBreakItForReplication: project.requireBreakItForReplication,
+    ...(project.guidance !== undefined ? { guidance: project.guidance } : {}),
     createdAt: project.createdAt,
     updatedAt: project.updatedAt,
   };
@@ -919,6 +1269,7 @@ export async function createProjectFolder(projectDir: string, init: CreateProjec
     claims: init.claims ?? [],
     checks: init.checks ?? {},
     trackedChanges: init.trackedChanges ?? [],
+    ...(init.guidance !== undefined ? { guidance: init.guidance } : {}),
     createdAt: now,
     updatedAt: init.updatedAt ?? now,
   };
@@ -1006,6 +1357,7 @@ export async function readProject(projectDir: string): Promise<DraftProject> {
     claims: claimsParsed.claims,
     checks,
     trackedChanges: claimsParsed.trackedChanges,
+    ...(meta.guidance !== undefined ? { guidance: meta.guidance } : {}),
     createdAt: meta.createdAt,
     updatedAt: meta.updatedAt,
   };
@@ -1193,7 +1545,9 @@ export async function readOnDiskCheckHashes(
         if (check.result !== undefined) {
           try {
             const parsedOnDisk: unknown = JSON.parse(resultFile.text);
-            resultMatchesCached = deepCanonicalJsonEqual(parsedOnDisk, check.result);
+            const normalizedOnDisk = normalizeCheckResultPayload(parsedOnDisk).payload;
+            const normalizedCached = normalizeCheckResultPayload(check.result).payload;
+            resultMatchesCached = deepCanonicalJsonEqual(normalizedOnDisk, normalizedCached);
           } catch {
             resultMatchesCached = false;
           }

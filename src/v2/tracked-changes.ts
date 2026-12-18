@@ -1,6 +1,7 @@
 // Trust-asymmetric tracked changes, append-only agent evidence, and briefing diff computation.
 
-import { assertValidId, validateCheck, validateClaim } from "./store.ts";
+import { evaluateProject } from "./evaluator.ts";
+import { assertValidId, validateCheck, validateClaim, validateMetricPrediction } from "./store.ts";
 import type {
   ActorKind,
   BriefingDiff,
@@ -12,6 +13,7 @@ import type {
   DraftProject,
   EvaluatedProject,
   EvidenceDirection,
+  MetricPrediction,
   TrackedChange,
   TrackedChangeKind,
 } from "./types.ts";
@@ -31,6 +33,7 @@ export interface AppendCheckLink {
   claimId: string;
   role?: CheckRole;
   direction?: EvidenceDirection;
+  predicts?: MetricPrediction;
 }
 
 export interface ProposeChangeInput {
@@ -40,6 +43,10 @@ export interface ProposeChangeInput {
   proposedText?: string;
   proposedEvidence?: ClaimEvidenceLink[];
   proposedCompetingGroupId?: string;
+  proposedRefinedFrom?: string;
+  proposedExplainsClaimId?: string;
+  proposedMechanismColumn?: string;
+  proposedNeedsData?: string;
   targetCheckId?: string;
   proposedRole?: CheckRole;
   reason: string;
@@ -111,6 +118,9 @@ export function appendAgentCheck(
     if (!targetClaim) {
       throw new Error(`Cannot link check "${stampedCheck.id}" to non-existent claim "${link.claimId}"`);
     }
+    if (targetClaim.retiredAt !== undefined) {
+      throw new Error(`Cannot link check "${stampedCheck.id}" to retired claim "${link.claimId}"`);
+    }
     if (targetClaim.evidence.some((existing) => existing.checkId === stampedCheck.id)) {
       throw new Error(`Claim "${link.claimId}" already links check "${stampedCheck.id}"`);
     }
@@ -124,10 +134,18 @@ export function appendAgentCheck(
     if (link.direction !== undefined && !VALID_DIRECTIONS.has(link.direction)) {
       throw new Error(`Invalid link direction "${String(link.direction)}"`);
     }
+    let validatedPredicts: MetricPrediction | undefined;
+    if (link.predicts !== undefined) {
+      validatedPredicts = validateMetricPrediction(link.predicts, `link("${link.claimId}").predicts`);
+      if (link.direction === "opposite") {
+        throw new Error(`Link for claim "${link.claimId}" cannot specify both predicts and direction="opposite"`);
+      }
+    }
     linksByClaimId.set(link.claimId, {
       checkId: stampedCheck.id,
       role,
       ...(link.direction !== undefined ? { direction: link.direction } : {}),
+      ...(validatedPredicts !== undefined ? { predicts: validatedPredicts } : {}),
     });
   }
 
@@ -178,6 +196,25 @@ export function proposeChange(
 
   const existingClaim = project.claims.find((c) => c.id === proposal.claimId);
 
+  const validateCausalFields = (): void => {
+    if (proposal.proposedExplainsClaimId !== undefined) {
+      const explainedId = assertValidId(proposal.proposedExplainsClaimId, "proposal.proposedExplainsClaimId");
+      if (explainedId === proposal.claimId) {
+        throw new Error(`${proposal.kind} proposal proposedExplainsClaimId cannot equal claimId "${proposal.claimId}"`);
+      }
+    }
+    if (proposal.proposedMechanismColumn !== undefined) {
+      if (typeof proposal.proposedMechanismColumn !== "string" || proposal.proposedMechanismColumn.trim().length === 0) {
+        throw new Error(`${proposal.kind} proposal proposedMechanismColumn must be a non-empty string`);
+      }
+    }
+    if (proposal.proposedNeedsData !== undefined) {
+      if (typeof proposal.proposedNeedsData !== "string" || proposal.proposedNeedsData.trim().length === 0) {
+        throw new Error(`${proposal.kind} proposal proposedNeedsData must be a non-empty string`);
+      }
+    }
+  };
+
   if (proposal.kind === "add-claim") {
     assertForbiddenProposalFields(proposal, ["targetCheckId", "proposedRole"]);
     if (existingClaim) {
@@ -188,6 +225,25 @@ export function proposeChange(
     }
     if (proposal.proposedCompetingGroupId !== undefined) {
       assertValidId(proposal.proposedCompetingGroupId, "proposal.proposedCompetingGroupId");
+    }
+    validateCausalFields();
+    if (proposal.proposedRefinedFrom !== undefined) {
+      const parentId = assertValidId(proposal.proposedRefinedFrom, "proposal.proposedRefinedFrom");
+      if (parentId === proposal.claimId) {
+        throw new Error(`add-claim proposal proposedRefinedFrom cannot equal claimId "${proposal.claimId}"`);
+      }
+      const parentClaim = project.claims.find((c) => c.id === parentId);
+      if (!parentClaim) {
+        throw new Error(`add-claim proposal proposedRefinedFrom references non-existent claim "${parentId}"`);
+      }
+      if (parentClaim.refinedFrom !== undefined) {
+        const evaluatedParent = evaluateProject(project).claims.find((c) => c.claim.id === parentId);
+        if (!evaluatedParent || !evaluatedParent.predicates.S) {
+          throw new Error(
+            `Cannot refine claim "${parentId}" again until it has disjoint supporting data`,
+          );
+        }
+      }
     }
     if (proposal.proposedEvidence !== undefined) {
       const seen = new Set<string>();
@@ -203,33 +259,54 @@ export function proposeChange(
         if (link.direction !== undefined && !VALID_DIRECTIONS.has(link.direction)) {
           throw new Error(`Invalid direction "${String(link.direction)}" in proposedEvidence`);
         }
+        if (link.predicts !== undefined) {
+          validateMetricPrediction(link.predicts, `proposedEvidence("${link.checkId}").predicts`);
+          if (link.direction === "opposite") {
+            throw new Error(`proposedEvidence("${link.checkId}") cannot specify both predicts and direction="opposite"`);
+          }
+        }
       }
     }
   } else {
     if (!existingClaim) {
       throw new Error(`Cannot propose ${proposal.kind} for non-existent claim "${proposal.claimId}"`);
     }
+    if (existingClaim.retiredAt !== undefined) {
+      throw new Error(`Cannot propose ${proposal.kind}: claim "${proposal.claimId}" is already retired`);
+    }
     if (proposal.kind === "reword-claim") {
-      assertForbiddenProposalFields(proposal, ["proposedEvidence", "targetCheckId", "proposedRole"]);
+      assertForbiddenProposalFields(proposal, ["proposedEvidence", "proposedRefinedFrom", "targetCheckId", "proposedRole"]);
       if (typeof proposal.proposedText !== "string" || proposal.proposedText.trim().length === 0) {
         throw new Error("reword-claim proposal requires non-empty proposedText");
       }
       if (proposal.proposedCompetingGroupId !== undefined) {
         assertValidId(proposal.proposedCompetingGroupId, "proposal.proposedCompetingGroupId");
       }
+      validateCausalFields();
     } else if (proposal.kind === "retire-claim") {
       assertForbiddenProposalFields(proposal, [
         "proposedText",
         "proposedEvidence",
         "proposedCompetingGroupId",
+        "proposedRefinedFrom",
+        "proposedExplainsClaimId",
+        "proposedMechanismColumn",
+        "proposedNeedsData",
         "targetCheckId",
         "proposedRole",
       ]);
+      if (existingClaim.retiredAt !== undefined) {
+        throw new Error(`Cannot propose retire-claim: claim "${proposal.claimId}" is already retired`);
+      }
     } else if (proposal.kind === "remove-evidence") {
       assertForbiddenProposalFields(proposal, [
         "proposedText",
         "proposedEvidence",
         "proposedCompetingGroupId",
+        "proposedRefinedFrom",
+        "proposedExplainsClaimId",
+        "proposedMechanismColumn",
+        "proposedNeedsData",
         "proposedRole",
       ]);
       const targetCheckId = assertValidId(proposal.targetCheckId, "proposal.targetCheckId");
@@ -237,7 +314,15 @@ export function proposeChange(
         throw new Error(`Claim "${existingClaim.id}" has no linked check "${targetCheckId}" to remove`);
       }
     } else if (proposal.kind === "reclassify-evidence") {
-      assertForbiddenProposalFields(proposal, ["proposedText", "proposedEvidence", "proposedCompetingGroupId"]);
+      assertForbiddenProposalFields(proposal, [
+        "proposedText",
+        "proposedEvidence",
+        "proposedCompetingGroupId",
+        "proposedRefinedFrom",
+        "proposedExplainsClaimId",
+        "proposedMechanismColumn",
+        "proposedNeedsData",
+      ]);
       const targetCheckId = assertValidId(proposal.targetCheckId, "proposal.targetCheckId");
       if (!existingClaim.evidence.some((e) => e.checkId === targetCheckId)) {
         throw new Error(`Claim "${existingClaim.id}" has no linked check "${targetCheckId}" to reclassify`);
@@ -256,6 +341,10 @@ export function proposeChange(
     ...(proposal.proposedText !== undefined ? { proposedText: proposal.proposedText } : {}),
     ...(proposal.proposedEvidence !== undefined ? { proposedEvidence: structuredClone(proposal.proposedEvidence) } : {}),
     ...(proposal.proposedCompetingGroupId !== undefined ? { proposedCompetingGroupId: proposal.proposedCompetingGroupId } : {}),
+    ...(proposal.proposedRefinedFrom !== undefined ? { proposedRefinedFrom: proposal.proposedRefinedFrom } : {}),
+    ...(proposal.proposedExplainsClaimId !== undefined ? { proposedExplainsClaimId: proposal.proposedExplainsClaimId } : {}),
+    ...(proposal.proposedMechanismColumn !== undefined ? { proposedMechanismColumn: proposal.proposedMechanismColumn.trim() } : {}),
+    ...(proposal.proposedNeedsData !== undefined ? { proposedNeedsData: proposal.proposedNeedsData.trim() } : {}),
     ...(proposal.targetCheckId !== undefined ? { targetCheckId: proposal.targetCheckId } : {}),
     ...(proposal.proposedRole !== undefined ? { proposedRole: proposal.proposedRole } : {}),
     reason: proposal.reason,
@@ -275,24 +364,44 @@ export function proposeChange(
   };
 }
 
-export function acceptChange(
-  project: DraftProject,
-  changeId: string,
-  actor: ActorKind,
-  nowIso?: string,
-): DraftProject {
-  assertScientistActor(actor, "accept a tracked change");
-
-  const changeIndex = project.trackedChanges.findIndex((c) => c.id === changeId);
-  if (changeIndex === -1) {
-    throw new Error(`Tracked change "${changeId}" not found`);
-  }
-  const change = project.trackedChanges[changeIndex]!;
+/**
+ * Pure Full-Auto trust boundary: allows auto-accepting new claims (as unreviewed),
+ * rewording active unreviewed claims, and retiring active unreviewed contradicted claims.
+ * Never mutates scientist-confirmed claims and never removes or reclassifies evidence.
+ */
+export function isFullAutoAcceptable(change: TrackedChange, evaluated: EvaluatedProject): boolean {
   if (change.status !== "pending") {
-    throw new Error(`Tracked change "${changeId}" is already ${change.status}`);
+    return false;
   }
+  switch (change.kind) {
+    case "add-claim":
+      return !evaluated.claims.some((c) => c.claim.id === change.claimId);
+    case "reword-claim": {
+      const target = evaluated.claims.find((c) => c.claim.id === change.claimId);
+      return target !== undefined && target.claim.retiredAt === undefined && target.claim.reviewState === "unreviewed";
+    }
+    case "retire-claim": {
+      const target = evaluated.claims.find((c) => c.claim.id === change.claimId);
+      return (
+        target !== undefined &&
+        target.claim.retiredAt === undefined &&
+        target.claim.reviewState === "unreviewed" &&
+        target.predicates.D === true
+      );
+    }
+    case "remove-evidence":
+    case "reclassify-evidence":
+      return false;
+  }
+}
 
-  const now = nowIso ?? new Date().toISOString();
+function applyAcceptedChange(
+  project: DraftProject,
+  changeIndex: number,
+  now: string,
+  options: { resolvedBy: "scientist" | "full-auto"; markAddedClaimUnreviewed: boolean },
+): DraftProject {
+  const change = project.trackedChanges[changeIndex]!;
   let nextClaims: Claim[];
 
   switch (change.kind) {
@@ -306,8 +415,13 @@ export function acceptChange(
       const newClaim: Claim = {
         id: change.claimId,
         text: change.proposedText,
-        evidence: change.proposedEvidence ? change.proposedEvidence.map((e) => ({ ...e })) : [],
+        evidence: change.proposedEvidence ? structuredClone(change.proposedEvidence) : [],
         ...(change.proposedCompetingGroupId !== undefined ? { competingGroupId: change.proposedCompetingGroupId } : {}),
+        ...(change.proposedRefinedFrom !== undefined ? { refinedFrom: change.proposedRefinedFrom } : {}),
+        ...(change.proposedExplainsClaimId !== undefined ? { explainsClaimId: change.proposedExplainsClaimId } : {}),
+        ...(change.proposedMechanismColumn !== undefined ? { mechanismColumn: change.proposedMechanismColumn } : {}),
+        ...(change.proposedNeedsData !== undefined ? { needsData: change.proposedNeedsData } : {}),
+        ...(options.markAddedClaimUnreviewed ? { reviewState: "unreviewed" as const } : {}),
         authoredBy: { ...change.authoredBy },
         createdAt: now,
         updatedAt: now,
@@ -325,26 +439,71 @@ export function acceptChange(
       if (targetIdx === -1) {
         throw new Error(`Cannot accept reword-claim: claim "${change.claimId}" does not exist`);
       }
-      nextClaims = project.claims.map((claim, idx) =>
-        idx === targetIdx
-          ? {
-              ...claim,
-              text: change.proposedText!,
-              ...(change.proposedCompetingGroupId !== undefined
-                ? { competingGroupId: change.proposedCompetingGroupId }
-                : {}),
-              updatedAt: now,
-            }
-          : claim,
-      );
+      const currentClaim = project.claims[targetIdx]!;
+      if (currentClaim.retiredAt !== undefined) {
+        throw new Error(`Cannot accept reword-claim: claim "${change.claimId}" is retired`);
+      }
+      const { reviewState: _clearedReview, needsData: currentNeedsData, mechanismColumn: currentMechanismColumn, ...baseClaim } = currentClaim;
+      const nextMechanismColumn =
+        change.proposedMechanismColumn !== undefined
+          ? change.proposedMechanismColumn
+          : change.proposedNeedsData !== undefined
+            ? undefined
+            : currentMechanismColumn;
+      const nextNeedsData =
+        change.proposedNeedsData !== undefined
+          ? change.proposedNeedsData
+          : change.proposedMechanismColumn !== undefined
+            ? undefined
+            : currentNeedsData;
+      const updatedClaim: Claim = {
+        ...baseClaim,
+        ...(options.resolvedBy === "full-auto" && currentClaim.reviewState !== undefined
+          ? { reviewState: currentClaim.reviewState }
+          : {}),
+        text: change.proposedText,
+        ...(change.proposedCompetingGroupId !== undefined
+          ? { competingGroupId: change.proposedCompetingGroupId }
+          : {}),
+        ...(change.proposedExplainsClaimId !== undefined
+          ? { explainsClaimId: change.proposedExplainsClaimId }
+          : {}),
+        ...(nextMechanismColumn !== undefined ? { mechanismColumn: nextMechanismColumn } : {}),
+        ...(nextNeedsData !== undefined ? { needsData: nextNeedsData } : {}),
+        updatedAt: now,
+      };
+      validateClaim(updatedClaim);
+      nextClaims = project.claims.map((claim, idx) => (idx === targetIdx ? updatedClaim : claim));
       break;
     }
 
     case "retire-claim": {
-      if (!project.claims.some((c) => c.id === change.claimId)) {
+      const retiredClaim = project.claims.find((c) => c.id === change.claimId);
+      if (!retiredClaim) {
         throw new Error(`Cannot accept retire-claim: claim "${change.claimId}" does not exist`);
       }
-      nextClaims = project.claims.filter((c) => c.id !== change.claimId);
+      if (retiredClaim.retiredAt !== undefined) {
+        throw new Error(`Cannot accept retire-claim: claim "${change.claimId}" is already retired`);
+      }
+      const retiredEvidenceIds = [
+        ...retiredClaim.evidence.filter((e) => e.role !== "context").map((e) => e.checkId),
+        ...(retiredClaim.refinedFromCheckIds ?? []),
+      ];
+      nextClaims = project.claims.map((c) => {
+        if (c.id === retiredClaim.id) {
+          return {
+            ...c,
+            retiredAt: now,
+            retiredReason: change.reason,
+            updatedAt: now,
+          };
+        }
+        if (c.refinedFrom !== retiredClaim.id || retiredEvidenceIds.length === 0) {
+          return c;
+        }
+        const preserved = Array.from(new Set([...(c.refinedFromCheckIds ?? []), ...retiredEvidenceIds]));
+        return { ...c, refinedFromCheckIds: preserved, updatedAt: now };
+      });
       break;
     }
 
@@ -356,6 +515,9 @@ export function acceptChange(
       const targetClaim = project.claims.find((c) => c.id === change.claimId);
       if (!targetClaim) {
         throw new Error(`Cannot accept remove-evidence: claim "${change.claimId}" does not exist`);
+      }
+      if (targetClaim.retiredAt !== undefined) {
+        throw new Error(`Cannot accept remove-evidence: claim "${change.claimId}" is retired`);
       }
       if (!targetClaim.evidence.some((e) => e.checkId === targetCheckId)) {
         throw new Error(`Cannot accept remove-evidence: check "${targetCheckId}" is not linked to claim "${change.claimId}"`);
@@ -382,6 +544,9 @@ export function acceptChange(
       if (!targetClaim) {
         throw new Error(`Cannot accept reclassify-evidence: claim "${change.claimId}" does not exist`);
       }
+      if (targetClaim.retiredAt !== undefined) {
+        throw new Error(`Cannot accept reclassify-evidence: claim "${change.claimId}" is retired`);
+      }
       if (!targetClaim.evidence.some((e) => e.checkId === targetCheckId)) {
         throw new Error(
           `Cannot accept reclassify-evidence: check "${targetCheckId}" is not linked to claim "${change.claimId}"`,
@@ -402,10 +567,10 @@ export function acceptChange(
 
   const nextTrackedChanges = project.trackedChanges.map((item, idx) => {
     if (idx === changeIndex) {
-      return { ...item, status: "accepted" as const, resolvedAt: now };
+      return { ...item, status: "accepted" as const, resolvedAt: now, resolvedBy: options.resolvedBy };
     }
     if (change.kind === "retire-claim" && item.status === "pending" && item.claimId === change.claimId) {
-      return { ...item, status: "rejected" as const, resolvedAt: now };
+      return { ...item, status: "rejected" as const, resolvedAt: now, resolvedBy: options.resolvedBy };
     }
     return item;
   });
@@ -418,11 +583,64 @@ export function acceptChange(
   };
 }
 
+export function acceptChange(
+  project: DraftProject,
+  changeId: string,
+  actor: ActorKind,
+  nowIso?: string,
+): DraftProject {
+  assertScientistActor(actor, "accept a tracked change");
+
+  const changeIndex = project.trackedChanges.findIndex((c) => c.id === changeId);
+  if (changeIndex === -1) {
+    throw new Error(`Tracked change "${changeId}" not found`);
+  }
+  const change = project.trackedChanges[changeIndex]!;
+  if (change.status !== "pending") {
+    throw new Error(`Tracked change "${changeId}" is already ${change.status}`);
+  }
+
+  const now = nowIso ?? new Date().toISOString();
+  return applyAcceptedChange(project, changeIndex, now, {
+    resolvedBy: "scientist",
+    markAddedClaimUnreviewed: false,
+  });
+}
+
+export function acceptChangeForFullAuto(
+  project: DraftProject,
+  changeId: string,
+  evaluated: EvaluatedProject,
+  nowIso?: string,
+): DraftProject {
+  if (evaluated.project !== project) {
+    throw new Error("acceptChangeForFullAuto requires an EvaluatedProject computed from the current project");
+  }
+  const changeIndex = project.trackedChanges.findIndex((c) => c.id === changeId);
+  if (changeIndex === -1) {
+    throw new Error(`Tracked change "${changeId}" not found`);
+  }
+  const change = project.trackedChanges[changeIndex]!;
+  if (change.status !== "pending") {
+    throw new Error(`Tracked change "${changeId}" is already ${change.status}`);
+  }
+  if (!isFullAutoAcceptable(change, evaluated)) {
+    throw new Error(`Full-Auto policy forbids accepting ${change.kind} change "${changeId}" on claim "${change.claimId}"`);
+  }
+
+  const now = nowIso ?? new Date().toISOString();
+  return applyAcceptedChange(project, changeIndex, now, {
+    resolvedBy: "full-auto",
+    markAddedClaimUnreviewed: true,
+  });
+}
+
 export function rejectChange(
   project: DraftProject,
   changeId: string,
   actor: ActorKind,
   nowIso?: string,
+  resolutionNote?: string,
 ): DraftProject {
   assertScientistActor(actor, "reject a tracked change");
 
@@ -436,13 +654,51 @@ export function rejectChange(
   }
 
   const now = nowIso ?? new Date().toISOString();
+  const trimmedNote = typeof resolutionNote === "string" ? resolutionNote.trim() : "";
   const nextTrackedChanges = project.trackedChanges.map((item, idx) =>
-    idx === changeIndex ? { ...item, status: "rejected" as const, resolvedAt: now } : item,
+    idx === changeIndex
+      ? {
+          ...item,
+          status: "rejected" as const,
+          resolvedAt: now,
+          resolvedBy: "scientist" as const,
+          ...(trimmedNote.length > 0 ? { resolutionNote: trimmedNote } : {}),
+        }
+      : item,
   );
 
   return {
     ...project,
     trackedChanges: nextTrackedChanges,
+    updatedAt: now,
+  };
+}
+
+export function confirmClaim(
+  project: DraftProject,
+  claimId: string,
+  actor: ActorKind,
+  nowIso?: string,
+): DraftProject {
+  assertScientistActor(actor, "confirm a claim");
+  const targetClaim = project.claims.find((c) => c.id === claimId);
+  if (!targetClaim) {
+    throw new Error(`Claim "${claimId}" not found`);
+  }
+  if (targetClaim.retiredAt !== undefined) {
+    throw new Error(`Cannot confirm retired claim "${claimId}"`);
+  }
+  if (targetClaim.reviewState === undefined) {
+    return project;
+  }
+  const now = nowIso ?? new Date().toISOString();
+  return {
+    ...project,
+    claims: project.claims.map((claim) => {
+      if (claim.id !== claimId) return claim;
+      const { reviewState: _cleared, ...rest } = claim;
+      return { ...rest, updatedAt: now };
+    }),
     updatedAt: now,
   };
 }
@@ -458,6 +714,9 @@ export function detachEvidence(
   const targetClaim = project.claims.find((c) => c.id === claimId);
   if (!targetClaim) {
     throw new Error(`Claim "${claimId}" not found`);
+  }
+  if (targetClaim.retiredAt !== undefined) {
+    throw new Error(`Cannot detach evidence from retired claim "${claimId}"`);
   }
   if (!targetClaim.evidence.some((e) => e.checkId === checkId)) {
     throw new Error(`Check "${checkId}" is not linked to claim "${claimId}"`);
@@ -490,6 +749,9 @@ export function reclassifyEvidence(
   const targetClaim = project.claims.find((c) => c.id === claimId);
   if (!targetClaim) {
     throw new Error(`Claim "${claimId}" not found`);
+  }
+  if (targetClaim.retiredAt !== undefined) {
+    throw new Error(`Cannot reclassify evidence on retired claim "${claimId}"`);
   }
   if (!targetClaim.evidence.some((e) => e.checkId === checkId)) {
     throw new Error(`Check "${checkId}" is not linked to claim "${claimId}"`);
@@ -524,15 +786,32 @@ export function computeBriefingDiff(
     const id = afterClaim.claim.id;
     const beforeClaim = beforeClaims.get(id);
     if (!beforeClaim) {
+      if (afterClaim.claim.retiredAt !== undefined) {
+        statusTransitions.push({
+          claimId: id,
+          afterStatus: afterClaim.primaryStatus,
+          afterK: afterClaim.predicates.K,
+          summary: `Claim "${id}" added and retired (${afterClaim.primaryStatus}, K=${afterClaim.predicates.K})`,
+        });
+      } else {
+        statusTransitions.push({
+          claimId: id,
+          afterStatus: afterClaim.primaryStatus,
+          afterK: afterClaim.predicates.K,
+          summary: `Claim "${id}" added (${afterClaim.primaryStatus}, K=${afterClaim.predicates.K})`,
+        });
+      }
+    } else if (beforeClaim.claim.retiredAt === undefined && afterClaim.claim.retiredAt !== undefined) {
       statusTransitions.push({
         claimId: id,
-        afterStatus: afterClaim.primaryStatus,
-        afterK: afterClaim.predicates.K,
-        summary: `Claim "${id}" added (${afterClaim.primaryStatus}, K=${afterClaim.predicates.K})`,
+        beforeStatus: beforeClaim.primaryStatus,
+        beforeK: beforeClaim.predicates.K,
+        summary: `Claim "${id}" retired (was ${beforeClaim.primaryStatus}, K=${beforeClaim.predicates.K})`,
       });
     } else if (
-      beforeClaim.primaryStatus !== afterClaim.primaryStatus ||
-      beforeClaim.predicates.K !== afterClaim.predicates.K
+      afterClaim.claim.retiredAt === undefined &&
+      (beforeClaim.primaryStatus !== afterClaim.primaryStatus ||
+        beforeClaim.predicates.K !== afterClaim.predicates.K)
     ) {
       statusTransitions.push({
         claimId: id,

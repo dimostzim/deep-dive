@@ -66,18 +66,40 @@ function isStrictlyInside(child: string, parent: string): boolean {
 }
 
 /**
- * When Python is installed inside a user-home environment (e.g. ~/miniconda3/bin/python3 or ~/.pyenv/...),
- * allow read-only access to that Python prefix so stdlib imports succeed while keeping the rest of $HOME denied.
+ * When Python (or a virtualenv symlink targeting it) lives inside a user-home environment
+ * (e.g. ~/miniconda3/bin/python3, ~/.local/share/uv/python/cpython-3.12.../bin/python3.12,
+ * or <home>/.../v2-env-<hash>/bin/python), collect the unique Python prefix(es) strictly under
+ * $HOME so stdlib and site-packages imports succeed while keeping the rest of $HOME denied.
  */
-function inferPythonPrefixUnderHome(resolvedCommand: string, homeDir: string): string | undefined {
-  if (!path.isAbsolute(resolvedCommand)) return undefined;
+function inferPythonPrefixesUnderHome(resolvedCommand: string, homeDir: string): string[] {
+  if (!path.isAbsolute(resolvedCommand)) return [];
   const realHome = existsSync(homeDir) ? tryRealpathSync(homeDir) : path.resolve(homeDir);
-  const realCmd = existsSync(resolvedCommand) ? tryRealpathSync(resolvedCommand) : path.resolve(resolvedCommand);
-  const binDir = path.dirname(realCmd);
-  if (path.basename(binDir) !== "bin") return undefined;
-  const prefix = path.dirname(binDir);
-  if (prefix === "/" || prefix === realHome || prefix === path.resolve(homeDir)) return undefined;
-  return isStrictlyInside(prefix, realHome) ? prefix : undefined;
+  const resolvedHome = path.resolve(homeDir);
+  const candidates = new Set<string>([path.resolve(resolvedCommand)]);
+  if (existsSync(resolvedCommand)) {
+    candidates.add(tryRealpathSync(resolvedCommand));
+  }
+
+  const prefixes = new Set<string>();
+  for (const cmdPath of candidates) {
+    const binDir = path.dirname(cmdPath);
+    if (path.basename(binDir) !== "bin") continue;
+    const prefix = path.dirname(binDir);
+    if (prefix === "/" || prefix === realHome || prefix === resolvedHome) continue;
+    if (isStrictlyInside(prefix, realHome) || isStrictlyInside(prefix, resolvedHome)) {
+      prefixes.add(prefix);
+    }
+  }
+  return [...prefixes];
+}
+
+function hasRoBind(args: readonly string[], target: string): boolean {
+  for (let i = 0; i + 2 < args.length; i += 1) {
+    if (args[i] === "--ro-bind" && args[i + 1] === target && args[i + 2] === target) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -92,14 +114,12 @@ export function createOsSandboxedCommandWrapper(options: OsSandboxWrapperOptions
     const realCwd = existsSync(cwd) ? tryRealpathSync(cwd) : path.resolve(cwd);
     const resolvedCmd = path.isAbsolute(cmd) ? cmd : (findSystemCommand(cmd, []) ?? cmd);
     const homeDir = options.homeDir ?? homedir();
-    const inferredPrefix = inferPythonPrefixUnderHome(resolvedCmd, homeDir);
-    const explicitPythons = options.pythonsFolder;
-    const pythonsFolder =
-      explicitPythons !== undefined &&
-      path.isAbsolute(resolvedCmd) &&
-      isSameOrInside(tryRealpathSync(resolvedCmd), tryRealpathSync(explicitPythons))
-        ? explicitPythons
-        : (inferredPrefix ?? explicitPythons);
+    const inferredPrefixes = inferPythonPrefixesUnderHome(resolvedCmd, homeDir);
+    const explicitPythons =
+      options.pythonsFolder !== undefined && options.pythonsFolder.trim().length > 0
+        ? options.pythonsFolder
+        : undefined;
+    const pythonsFolder = explicitPythons ?? inferredPrefixes[0];
 
     const sandboxed = buildSandboxedCommand(realCwd, undefined, resolvedCmd, [...args], {
       ...(pythonsFolder !== undefined ? { pythonsFolder } : {}),
@@ -111,7 +131,33 @@ export function createOsSandboxedCommandWrapper(options: OsSandboxWrapperOptions
     });
 
     const hardenedArgs = [...sandboxed.args];
+    const targetPlatform = options.platform ?? process.platform;
     if (sandboxed.isBubblewrap) {
+      // Ensure pythonsFolder (covering v2-env-<hash> and cpython-3.12*) is explicitly ro-bound in bwrap
+      // (skip non-existent paths on live Linux hosts so bwrap does not fail on a missing mount target).
+      if (explicitPythons !== undefined && (targetPlatform !== process.platform || existsSync(explicitPythons))) {
+        const roCandidates = new Set<string>([path.resolve(explicitPythons)]);
+        if (existsSync(explicitPythons)) {
+          roCandidates.add(tryRealpathSync(explicitPythons));
+        }
+        const extraRoArgs: string[] = [];
+        for (const candidate of roCandidates) {
+          if (candidate === "/" || isSameOrInside(candidate, realCwd) || isSameOrInside(realCwd, candidate)) {
+            continue;
+          }
+          if (!hasRoBind(hardenedArgs, candidate)) {
+            extraRoArgs.push("--ro-bind", candidate, candidate);
+          }
+        }
+        if (extraRoArgs.length > 0) {
+          const bindIdx = hardenedArgs.indexOf("--bind");
+          if (bindIdx !== -1) {
+            hardenedArgs.splice(bindIdx, 0, ...extraRoArgs);
+          } else {
+            hardenedArgs.unshift(...extraRoArgs);
+          }
+        }
+      }
       // Data checks are offline deterministic analyses: isolate network namespace completely on Linux.
       if (!hardenedArgs.includes("--unshare-net")) {
         const pidIdx = hardenedArgs.indexOf("--unshare-pid");
@@ -122,8 +168,33 @@ export function createOsSandboxedCommandWrapper(options: OsSandboxWrapperOptions
         }
       }
     } else if (sandboxed.command === "/usr/bin/sandbox-exec" && hardenedArgs[0] === "-p" && typeof hardenedArgs[1] === "string") {
+      // If the venv lives in pythonsFolder while its base Python lives elsewhere under $HOME (or vice versa),
+      // grant read-only access to every required Python prefix under $HOME.
+      const coveredRoots = new Set<string>();
+      if (pythonsFolder !== undefined) {
+        coveredRoots.add(path.resolve(pythonsFolder));
+        if (existsSync(pythonsFolder)) {
+          coveredRoots.add(tryRealpathSync(pythonsFolder));
+        }
+      }
+      let extraIndex = 0;
+      const extraParams: string[] = [];
+      for (const prefix of inferredPrefixes) {
+        const alreadyCovered = [...coveredRoots].some((root) => isSameOrInside(prefix, root));
+        if (alreadyCovered) continue;
+        const paramName = `V2_PYTHON_READ_${extraIndex++}`;
+        extraParams.push("-D", `${paramName}=${prefix}`);
+        hardenedArgs[1] = `${hardenedArgs[1]}\n(allow file-read* (subpath (param "${paramName}")))`;
+      }
+      if (extraParams.length > 0) {
+        hardenedArgs.splice(2, 0, ...extraParams);
+      }
       // Seatbelt applies last-matching rule; appending (deny network*) blocks all outbound/inbound network.
       hardenedArgs[1] = `${hardenedArgs[1]}\n(deny network*)`;
+    } else {
+      throw new SandboxUnavailableError(
+        `Unexpected sandbox command shape "${sandboxed.command}"; refusing to run check without network isolation.`,
+      );
     }
 
     return {
@@ -155,6 +226,9 @@ function resolveSandboxedCheckOptions(options: RunSandboxedDataCheckOptions = {}
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     ...(options.signal !== undefined ? { signal: options.signal } : {}),
     ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
+    ...(options.envLockHash !== undefined ? { envLockHash: options.envLockHash } : {}),
+    ...(options.mplCacheDir !== undefined ? { mplCacheDir: options.mplCacheDir } : {}),
+    ...(options.requireFigure !== undefined ? { requireFigure: options.requireFigure } : {}),
     ...(commandWrapper !== undefined ? { commandWrapper } : {}),
   };
 }

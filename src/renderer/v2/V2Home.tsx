@@ -1,9 +1,7 @@
 import {
-  ChevronDown,
   ChevronRight,
   FileText,
   FileUp,
-  FolderKanban,
   GitCompareArrows,
   Loader2,
   Sparkles,
@@ -12,11 +10,11 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useRef, useState, type DragEvent, type FormEvent } from "react";
-import type { AgentProgramChoice, BoardSummary } from "../../shared/api.ts";
+import type { AgentProgramChoice } from "../../shared/api.ts";
 import type { V2ProjectSummary } from "../../v2/api-types.ts";
 import type { ClaimPrimaryStatus } from "../../v2/types.ts";
 import { AgentProgramPicker } from "../AgentProgramPicker.tsx";
-import { listBoards, readSettings } from "../api.ts";
+import { readSettings } from "../api.ts";
 import { readDroppedFiles } from "../dropped-files.ts";
 import { findChoiceProblem, resolveInitialHomeChoice } from "../picker-state.ts";
 import { useAgentProgramSetup } from "../useAgentProgramSetup.ts";
@@ -24,7 +22,6 @@ import { createV2Project, deleteV2Project, listV2Projects } from "./v2-api.ts";
 
 export interface V2HomeProps {
   onOpenProject: (project: { id: string; title: string }) => void;
-  onOpenV1Board?: (board: BoardSummary) => void;
 }
 
 const ORDERED_STATUSES: Array<{ key: ClaimPrimaryStatus; label: string }> = [
@@ -54,7 +51,7 @@ function formatRelativeTime(isoDate: string): string {
   return new Date(parsed).toLocaleDateString();
 }
 
-export function V2Home({ onOpenProject, onOpenV1Board }: V2HomeProps) {
+export function V2Home({ onOpenProject }: V2HomeProps) {
   const [projects, setProjects] = useState<V2ProjectSummary[]>();
   const [listError, setListError] = useState<string>();
 
@@ -75,9 +72,6 @@ export function V2Home({ onOpenProject, onOpenV1Board }: V2HomeProps) {
 
   const [confirmingDeleteId, setConfirmingDeleteId] = useState<string>();
   const [deletingIds, setDeletingIds] = useState<ReadonlySet<string>>(() => new Set());
-
-  const [legacyBoards, setLegacyBoards] = useState<BoardSummary[]>([]);
-  const [isLegacyOpen, setIsLegacyOpen] = useState(false);
 
   const setup = useAgentProgramSetup({ subscribeEvents: true });
 
@@ -110,15 +104,6 @@ export function V2Home({ onOpenProject, onOpenV1Board }: V2HomeProps) {
       },
       () => {
         if (isActive) setSettingsLoaded(true);
-      },
-    );
-
-    listBoards().then(
-      (boards) => {
-        if (isActive) setLegacyBoards(boards);
-      },
-      () => {
-        // Legacy v1 boards are optional; stay quiet if unavailable.
       },
     );
 
@@ -466,43 +451,6 @@ export function V2Home({ onOpenProject, onOpenV1Board }: V2HomeProps) {
           </div>
         )}
       </section>
-
-      {legacyBoards.length > 0 && (
-        <section className="v2-legacy-section" aria-label="Legacy v1 boards">
-          <button
-            type="button"
-            className="v2-legacy-toggle"
-            aria-expanded={isLegacyOpen}
-            onClick={() => setIsLegacyOpen((open) => !open)}
-          >
-            {isLegacyOpen ? (
-              <ChevronDown size={15} strokeWidth={2} aria-hidden="true" />
-            ) : (
-              <ChevronRight size={15} strokeWidth={2} aria-hidden="true" />
-            )}
-            <FolderKanban size={14} strokeWidth={1.9} aria-hidden="true" />
-            <span>Legacy v1 boards</span>
-            <span className="v2-count-pill">{legacyBoards.length}</span>
-          </button>
-
-          {isLegacyOpen && (
-            <div className="v2-legacy-list">
-              {legacyBoards.map((board) => (
-                <button
-                  key={board.id}
-                  type="button"
-                  className="v2-legacy-row"
-                  onClick={() => onOpenV1Board?.(board)}
-                >
-                  <span className="v2-legacy-row-name">{board.name}</span>
-                  <span className="v2-legacy-row-meta">v1 board</span>
-                  <ChevronRight size={14} strokeWidth={1.8} className="v2-muted-icon" aria-hidden="true" />
-                </button>
-              ))}
-            </div>
-          )}
-        </section>
-      )}
     </div>
   );
 }

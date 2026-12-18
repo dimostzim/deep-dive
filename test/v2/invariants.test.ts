@@ -5,7 +5,14 @@ import path from "node:path";
 import { test } from "node:test";
 import { createBreakItPrompt } from "../../src/v2/agent-prompts.ts";
 import { renderDraftHtml, renderDraftMarkdown } from "../../src/v2/draft-renderer.ts";
-import { computePrimaryStatus, effectiveVerdict, evaluateCheckFreshness, evaluateProject } from "../../src/v2/evaluator.ts";
+import {
+  computePrimaryStatus,
+  effectiveVerdict,
+  evaluateCheckFreshness,
+  evaluateProject,
+  gradeIntervalPrediction,
+  predictionsOverlap,
+} from "../../src/v2/evaluator.ts";
 import { classifyDataRelation, computeMaxDisjointClique } from "../../src/v2/independence.ts";
 import { formatHalfAwayFromZero, parseValueRefs, resolveClaimText, stringifyTableKey } from "../../src/v2/live-values.ts";
 import {
@@ -913,9 +920,13 @@ test("Counterexample 19: append-only agent checks, actor enforcement, all 5 chan
     { id: "chg-ret-2", kind: "retire-claim", claimId: "clm-2", reason: "Retire rival confirmed" },
     "agent",
   );
-  const pRetAcc = acceptChange(pRetProp2, "chg-ret-2", "scientist");
-  assert.equal(pRetAcc.claims.length, 1);
+  const pRetAcc = acceptChange(pRetProp2, "chg-ret-2", "scientist", "2026-12-15T02:30:00Z");
+  assert.equal(pRetAcc.claims.length, 2);
   assert.equal(pRetAcc.claims[0]?.id, "clm-1");
+  assert.equal(pRetAcc.claims[0]?.retiredAt, undefined);
+  assert.equal(pRetAcc.claims[1]?.id, "clm-2");
+  assert.equal(pRetAcc.claims[1]?.retiredAt, "2026-12-15T02:30:00Z");
+  assert.equal(pRetAcc.claims[1]?.retiredReason, "Retire rival confirmed");
 
   // Direct scientist detachEvidence & reclassifyEvidence work.
   const pReclassDirect = reclassifyEvidence(pRetAcc, "clm-1", "chk-1", "replication", "scientist");
@@ -1333,4 +1344,181 @@ test("audit regressions: Markdown prose/heading/HTML escaping, all TrackedChange
   assert.match(prompt, /"direction": "opposite"/);
   assert.match(prompt, /"verdict": "supports"/);
   assert.match(prompt, /"effectiveVerdict": "contradicts"/);
+});
+
+test("Fable upgrades: predicts interval grading prevents self-grading and refinedFrom blocks HARKing until disjoint data arrives", () => {
+  // 1. Direct interval prediction grading (inside -> supports, outside -> contradicts, straddling -> inconclusive).
+  const predPos = { metric: "within_site_diff", low: 0, high: null };
+  const predNeg = { metric: "within_site_diff", low: null, high: 0 };
+  assert.equal(gradeIntervalPrediction({ low: 0.2, high: 1.5 }, predPos), "supports");
+  assert.equal(gradeIntervalPrediction({ low: -1.5, high: -0.2 }, predPos), "contradicts");
+  assert.equal(gradeIntervalPrediction({ low: -0.2, high: 0.5 }, predPos), "inconclusive");
+  assert.equal(gradeIntervalPrediction({ low: -0.5, high: 0.0 }, predPos), "inconclusive");
+  assert.equal(gradeIntervalPrediction({ low: 0.0, high: 0.5 }, predPos), "supports");
+
+  // Clean boundary partition (-Inf, 0] vs [0, +Inf) does not overlap, while interior overlap and point overlap do.
+  assert.equal(predictionsOverlap(predNeg, predPos), false);
+  assert.equal(
+    predictionsOverlap(
+      { metric: "within_site_diff", low: -1, high: 2 },
+      { metric: "within_site_diff", low: 1, high: 5 },
+    ),
+    true,
+  );
+  assert.equal(
+    predictionsOverlap(
+      { metric: "within_site_diff", low: 0, high: 0 },
+      { metric: "within_site_diff", low: 0, high: null },
+    ),
+    true,
+  );
+  assert.equal(
+    predictionsOverlap(
+      { metric: "metric_a", low: 0, high: 10 },
+      { metric: "metric_b", low: 0, high: 10 },
+    ),
+    false,
+  );
+
+  // Script self-reporting verdict="supports" is overridden to "contradicts" when CI is outside predicted range,
+  // and missing intervals[metric] forces "inconclusive" (cannot bypass grading).
+  const chkWithCi = makeDataCheck("chk-ci", {
+    verdict: "supports",
+    result: {
+      verdict: "supports",
+      summary: "CI is negative",
+      metrics: { within_site_diff: -0.8 },
+      intervals: { within_site_diff: { low: -1.2, high: -0.4 } },
+    },
+  });
+  assert.equal(effectiveVerdict(chkWithCi, { checkId: "chk-ci", role: "primary", predicts: predPos }), "contradicts");
+  assert.equal(effectiveVerdict(chkWithCi, { checkId: "chk-ci", role: "primary", predicts: predNeg }), "supports");
+  assert.equal(
+    effectiveVerdict(chkWithCi, {
+      checkId: "chk-ci",
+      role: "primary",
+      predicts: { metric: "missing_metric", low: 0, high: null },
+    }),
+    "inconclusive",
+  );
+
+  // Passage check keeps its own verdict.
+  const chkPassage: Check = {
+    id: "chk-pass",
+    kind: "passage",
+    title: "Paper quote",
+    role: "primary",
+    verdict: "supports",
+    summary: "Quote supports",
+    dataUnit: makeDataUnit({ inputHashes: ["hp"], cohortIds: ["cohort-p"] }),
+    declaredInputs: ["paper.pdf"],
+    passage: { sourceFile: "paper.pdf", sourceHash: "hp", page: 1, quote: "Exact quote." },
+    authoredBy: { actor: "agent" },
+    createdAt: "2026-12-16T00:00:00Z",
+  };
+  assert.equal(effectiveVerdict(chkPassage, { checkId: "chk-pass", role: "primary", predicts: predPos }), "supports");
+
+  // 2. Anti-HARKing refinedFrom guard:
+  const chkCohortA = makeDataCheck("chk-cohort-a", {
+    dataUnit: makeDataUnit({ inputHashes: ["ha"], unitKind: "global", unitIds: ["s1", "s2", "s3"] }),
+  });
+  const chkCohortASubset = makeDataCheck("chk-cohort-a-sub", {
+    dataUnit: makeDataUnit({ inputHashes: ["ha-sub"], unitKind: "global", unitIds: ["s1", "s2"] }),
+  });
+  const chkCohortB = makeDataCheck("chk-cohort-b", {
+    dataUnit: makeDataUnit({ inputHashes: ["hb"], unitKind: "global", unitIds: ["s10", "s11", "s12"] }),
+  });
+
+  const parentClaim: Claim = {
+    id: "h1",
+    text: "Effect holds everywhere.",
+    evidence: [{ checkId: "chk-cohort-a", role: "primary" }],
+    authoredBy: { actor: "scientist" },
+    createdAt: "2026-12-16T00:00:00Z",
+    updatedAt: "2026-12-16T00:00:00Z",
+  };
+
+  let proj = makeProject([parentClaim], [chkCohortA, chkCohortASubset, chkCohortB]);
+  proj = proposeChange(
+    proj,
+    {
+      id: "chg-refine-h1b",
+      kind: "add-claim",
+      claimId: "h1b",
+      proposedText: "Effect holds on surviving sites s1 and s2.",
+      proposedEvidence: [{ checkId: "chk-cohort-a-sub", role: "primary" }],
+      proposedRefinedFrom: "h1",
+      reason: "Narrowed after s3 failed leave-one-site-out",
+    },
+    "agent",
+  );
+  proj = acceptChange(proj, "chg-refine-h1b", "scientist");
+
+  // Re-testing H1b on overlapping subset of H1's data MUST stay untested (S=false, K=0)!
+  const evalBeforeNewData = evaluateProject(proj);
+  const evalH1b = evalBeforeNewData.claims.find((c) => c.claim.id === "h1b")!;
+  assert.equal(evalH1b.primaryStatus, "untested");
+  assert.equal(evalH1b.predicates.S, false);
+  assert.equal(evalH1b.predicates.K, 0);
+  assert.deepEqual(evalH1b.refinedSupportBlockedCheckIds, ["chk-cohort-a-sub"]);
+  assert.match(renderDraftMarkdown(evalBeforeNewData), /needs disjoint data/);
+
+  // Cannot refine H1b again before disjoint data arrives!
+  assert.throws(
+    () =>
+      proposeChange(
+        proj,
+        {
+          id: "chg-refine-h1c",
+          kind: "add-claim",
+          claimId: "h1c",
+          proposedText: "Even narrower claim.",
+          proposedRefinedFrom: "h1b",
+          reason: "Try chaining refinements without new data",
+        },
+        "agent",
+      ),
+    /Cannot refine claim "h1b" again until it has disjoint supporting data/i,
+  );
+
+  // Retiring H1 preserves H1's evidence check IDs on H1b so H1b STILL stays untested on old data!
+  let projRetired = proposeChange(
+    proj,
+    { id: "chg-ret-h1", kind: "retire-claim", claimId: "h1", reason: "Broken parent retired" },
+    "agent",
+  );
+  projRetired = acceptChange(projRetired, "chg-ret-h1", "scientist");
+  const evalAfterRetire = evaluateProject(projRetired);
+  const evalH1bRetired = evalAfterRetire.claims.find((c) => c.claim.id === "h1b")!;
+  assert.equal(evalH1bRetired.primaryStatus, "untested");
+  assert.deepEqual(evalH1bRetired.refinedSupportBlockedCheckIds, ["chk-cohort-a-sub"]);
+
+  // Once genuinely disjoint cohort B supports H1b, H1b transitions to observed (S=true, K=1)
+  // and can now be refined further if needed.
+  const projWithDisjoint: DraftProject = {
+    ...proj,
+    claims: proj.claims.map((c) =>
+      c.id === "h1b" ? { ...c, evidence: [...c.evidence, { checkId: "chk-cohort-b", role: "replication" }] } : c,
+    ),
+  };
+  const evalAfterDisjoint = evaluateProject(projWithDisjoint);
+  const evalH1bDisjoint = evalAfterDisjoint.claims.find((c) => c.claim.id === "h1b")!;
+  assert.equal(evalH1bDisjoint.primaryStatus, "observed");
+  assert.equal(evalH1bDisjoint.predicates.S, true);
+  assert.equal(evalH1bDisjoint.predicates.K, 1);
+  assert.deepEqual(evalH1bDisjoint.supportingCheckIds, ["chk-cohort-b"]);
+
+  const projH1c = proposeChange(
+    projWithDisjoint,
+    {
+      id: "chg-refine-h1c-ok",
+      kind: "add-claim",
+      claimId: "h1c",
+      proposedText: "Sub-refinement after disjoint validation.",
+      proposedRefinedFrom: "h1b",
+      reason: "Allowed once h1b has disjoint support",
+    },
+    "agent",
+  );
+  assert.equal(projH1c.trackedChanges.at(-1)?.proposedRefinedFrom, "h1b");
 });

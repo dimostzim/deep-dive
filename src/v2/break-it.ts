@@ -258,6 +258,10 @@ export function buildNegativeControlParams(params: NegativeControlParams): Negat
 }
 
 export function buildSubgroupReversalParams(params: SubgroupReversalParams): SubgroupReversalParams {
+  const reversalVerdict = params.reversal_verdict ?? "contradicts";
+  if (reversalVerdict !== "contradicts" && reversalVerdict !== "fragile") {
+    throw new Error('Break-It parameter "reversal_verdict" must be "contradicts" or "fragile".');
+  }
   const built: SubgroupReversalParams = {
     input_csv: assertNonEmptyString(params.input_csv, "input_csv"),
     condition_column: assertNonEmptyString(params.condition_column, "condition_column"),
@@ -265,7 +269,7 @@ export function buildSubgroupReversalParams(params: SubgroupReversalParams): Sub
     stratum_column: assertNonEmptyString(params.stratum_column, "stratum_column"),
     group_a: assertNonEmptyString(params.group_a, "group_a"),
     group_b: assertNonEmptyString(params.group_b, "group_b"),
-    reversal_verdict: params.reversal_verdict ?? "contradicts",
+    reversal_verdict: reversalVerdict,
   };
   if (params.min_opposing_fraction !== undefined) {
     assertFiniteNumber(params.min_opposing_fraction, "min_opposing_fraction");

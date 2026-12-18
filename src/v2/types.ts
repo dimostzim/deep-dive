@@ -63,15 +63,56 @@ export interface KeyedTable {
   rows: Record<string, string | number | boolean | null>[];
 }
 
+export interface MetricInterval {
+  low: number;
+  high: number;
+}
+
+export interface MetricPrediction {
+  /** Metric key reported in check.result.metrics and check.result.intervals. */
+  metric: string;
+  /** Inclusive lower bound of the predicted range, or null for -Infinity. */
+  low: number | null;
+  /** Inclusive upper bound of the predicted range, or null for +Infinity. */
+  high: number | null;
+}
+
+export type CheckDesignComparison =
+  | {
+      kind: "two-group";
+      condition_column: string;
+      group_a: string;
+      group_b: string;
+      control_label?: string;
+    }
+  | {
+      kind: "threshold";
+      threshold_column: string;
+      cutoff: number;
+    };
+
+export interface CheckDesign {
+  input_csv: string;
+  value_column: string;
+  comparison: CheckDesignComparison;
+  unit_column?: string;
+  /** Up to 3 grouping columns (e.g. site, batch, plate) used for leave-one-group-out and subgroup checks. */
+  group_columns?: string[];
+}
+
 export interface CheckResultPayload {
   verdict: Exclude<CheckVerdict, "stale">;
   summary: string;
   /** Finite numeric or scalar metrics addressable via {{checkId:key}} in claims. */
   metrics: Record<string, number | string | boolean>;
+  /** Optional confidence intervals keyed by metric name for mechanical prediction grading. */
+  intervals?: Record<string, MetricInterval>;
   /** Optional structured table addressable via {{checkId:table[rowKey].column}}. */
   table?: KeyedTable;
   /** Relative path inside the check's out/ folder to an optional generated figure (.svg or .png). */
   figurePath?: string;
+  /** Optional plain-language description of missing measurement when data cannot decide. */
+  needsData?: string;
   /** Optional structured details from break-it or statistical tests. */
   details?: Record<string, unknown>;
 }
@@ -85,6 +126,8 @@ export interface CheckRunRecord {
   /** Map of source filename (relative to sources/) -> SHA-256 hash verified at execution time. */
   inputHashes: Record<string, string>;
   resultHash: string;
+  /** Optional hash of the locked Python environment used to execute this check. */
+  envLockHash?: string;
   exitCode: number;
   durationMs: number;
   ranAt: string;
@@ -120,6 +163,8 @@ export interface Check {
   paramsPath?: string;
   /** Relative path to out/ (data checks only), e.g. "checks/<id>/out". */
   outDir?: string;
+  /** Optional structured experimental design metadata enabling automated break-it checks. */
+  design?: CheckDesign;
   result?: CheckResultPayload;
   passage?: PassageEvidence;
   lastRun?: CheckRunRecord;
@@ -132,6 +177,8 @@ export interface ClaimEvidenceLink {
   role: CheckRole;
   /** "opposite" flips supports <-> contradicts for a shared check evaluated against competing claims. */
   direction?: EvidenceDirection;
+  /** Optional numeric range prediction graded mechanically against check.result.intervals[metric]. */
+  predicts?: MetricPrediction;
 }
 
 export interface Claim {
@@ -141,6 +188,22 @@ export interface Claim {
   evidence: ClaimEvidenceLink[];
   /** Optional shared identifier grouping rival explanations during early exploration. */
   competingGroupId?: string;
+  /** Optional parent claim ID when this claim narrows/refines an earlier claim; support requires disjoint data. */
+  refinedFrom?: string;
+  /** Preserved parent evidence check IDs when the refinedFrom parent claim is retired, keeping the anti-HARKing guard active. */
+  refinedFromCheckIds?: string[];
+  /** Optional parent claim ID when this claim proposes a causal explanation for an existing claim. */
+  explainsClaimId?: string;
+  /** Optional CSV column through which this explanation states the effect arises. */
+  mechanismColumn?: string;
+  /** Optional plain-language description of missing measurement needed to test this claim. */
+  needsData?: string;
+  /** ISO timestamp when this claim was non-destructively retired. */
+  retiredAt?: string;
+  /** Plain-language reason recorded when this claim was retired. */
+  retiredReason?: string;
+  /** When "unreviewed", claim was auto-accepted in Full-Auto mode and awaits scientist confirmation. */
+  reviewState?: "unreviewed";
   authoredBy: AuthorStamp;
   createdAt: string;
   updatedAt: string;
@@ -156,6 +219,10 @@ export interface TrackedChange {
   proposedText?: string;
   proposedEvidence?: ClaimEvidenceLink[];
   proposedCompetingGroupId?: string;
+  proposedRefinedFrom?: string;
+  proposedExplainsClaimId?: string;
+  proposedMechanismColumn?: string;
+  proposedNeedsData?: string;
   targetCheckId?: string;
   proposedRole?: CheckRole;
   reason: string;
@@ -163,6 +230,17 @@ export interface TrackedChange {
   authoredBy: AuthorStamp;
   createdAt: string;
   resolvedAt?: string;
+  /** Optional scientist note explaining why a tracked change was rejected. */
+  resolutionNote?: string;
+  /** Whether the change was resolved by the scientist directly or by Full-Auto policy. */
+  resolvedBy?: "scientist" | "full-auto";
+}
+
+export interface ProjectGuidanceItem {
+  id: string;
+  text: string;
+  claimId?: string;
+  createdAt: string;
 }
 
 export interface DraftProject {
@@ -176,6 +254,8 @@ export interface DraftProject {
   claims: Claim[];
   checks: Record<string, Check>;
   trackedChanges: TrackedChange[];
+  /** Optional scientist guidance notes steering agent runs. */
+  guidance?: ProjectGuidanceItem[];
   createdAt: string;
   updatedAt: string;
 }
@@ -223,6 +303,8 @@ export interface EvaluatedClaim {
   isCompeting: boolean;
   supportingCheckIds: string[];
   contradictingCheckIds: string[];
+  /** Supporting check IDs blocked from counting toward S/K because they are not disjoint from refinedFrom parent evidence. */
+  refinedSupportBlockedCheckIds?: string[];
   breakItSummaries: string[];
   staleReasons: string[];
   pairwiseRelations: Array<{ a: string; b: string; relation: DataRelation }>;
@@ -252,6 +334,22 @@ export interface BriefingDiff {
   newPendingChangeIds: string[];
   elapsedMs?: number;
   stopReason?: string;
+}
+
+export interface PersistedBriefing {
+  runId?: string;
+  mode: "guided" | "full-auto" | "single-run";
+  generatedAt: string;
+  stopReason?: string;
+  oneSentenceAnswer: string;
+  whatHeld: Array<{ claimId: string; summary: string; figureCheckId?: string }>;
+  whatRuledOut: Array<{ claimId: string; summary: string; reason: string }>;
+  whatCannotBeDecided: Array<{ claimId: string; summary: string; needsData?: string }>;
+  decisionsForUser: Array<{ changeId: string; kind: TrackedChangeKind; summary: string; reason: string }>;
+  runLogSummary: string;
+  diff: BriefingDiff;
+  undoAvailable?: boolean;
+  snapshotId?: string;
 }
 
 export interface OnDiskCheckHashes {

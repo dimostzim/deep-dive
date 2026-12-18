@@ -2,8 +2,11 @@
 
 import { chmod, copyFile, lstat, mkdir, readdir, realpath, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { PLOT_STYLE_FILE, resolvePlotStylePath } from "./check-runner.ts";
 import { renderDraftMarkdown } from "./draft-renderer.ts";
 import { evaluateProject } from "./evaluator.ts";
+import { parseValueRefs } from "./live-values.ts";
+import { REQUIREMENTS_LOCK_FILE, resolveRequirementsLockPath } from "./python-env.ts";
 import {
   assertSafeRelativePath,
   readOnDiskCheckHashes,
@@ -31,11 +34,18 @@ export interface ExportBundleOptions {
   tolerance?: number;
 }
 
+export interface SkippedExportCheck {
+  checkId: string;
+  reason: string;
+}
+
 export interface ExportBundleResult {
   destDir: string;
   runAllPath: string;
   exportedSources: string[];
   exportedChecks: string[];
+  skippedChecks: SkippedExportCheck[];
+  warnings: string[];
 }
 
 function isErrnoWithCode(error: unknown, code: string): boolean {
@@ -332,6 +342,24 @@ def _validate_result_payload(payload: Any, out_dir: Path) -> dict[str, Any]:
             continue
         raise ValueError(f"result.metrics[{key!r}] has unsupported type {type(val).__name__}")
 
+    if "intervals" in payload and payload["intervals"] is not None:
+        intervals = payload["intervals"]
+        if not isinstance(intervals, dict):
+            raise ValueError("result.intervals must be an object")
+        for key, entry in intervals.items():
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError("result.intervals contains an empty metric key")
+            if not isinstance(entry, dict):
+                raise ValueError(f"result.intervals[{key!r}] must be an object")
+            lo = entry.get("low")
+            hi = entry.get("high")
+            if not (_is_number(lo) and math.isfinite(float(lo))):
+                raise ValueError(f"result.intervals[{key!r}].low must be a finite number")
+            if not (_is_number(hi) and math.isfinite(float(hi))):
+                raise ValueError(f"result.intervals[{key!r}].high must be a finite number")
+            if float(lo) > float(hi):
+                raise ValueError(f"result.intervals[{key!r}].low ({lo}) must be <= high ({hi})")
+
     if "table" in payload and payload["table"] is not None:
         table = payload["table"]
         if not isinstance(table, dict):
@@ -379,9 +407,15 @@ def _validate_result_payload(payload: Any, out_dir: Path) -> dict[str, Any]:
         if not fig_path.is_file():
             raise ValueError(f"result.figurePath does not exist: {fig_rel!r}")
 
-    if "details" in payload and payload["details"] is not None:
-        if not isinstance(payload["details"], dict):
-            raise ValueError("result.details must be an object")
+    if "needsData" in payload and payload["needsData"] is not None:
+        if not isinstance(payload["needsData"], str) or len(payload["needsData"].strip()) == 0:
+            raise ValueError("result.needsData must be a non-empty string")
+
+    if "details" in payload and not isinstance(payload["details"], dict):
+        actual_type = "null" if payload["details"] is None else ("array" if isinstance(payload["details"], list) else type(payload["details"]).__name__)
+        sys.stderr.write(f"WARNING: Dropped non-object result.details ({actual_type})\\n")
+        payload = dict(payload)
+        payload.pop("details", None)
 
     return payload
 
@@ -451,6 +485,28 @@ def _compare_results(check_id: str, actual: dict[str, Any], expected: dict[str, 
         if err:
             mismatches.append(err)
 
+    actual_intervals = actual.get("intervals")
+    expected_intervals = expected.get("intervals")
+    if (actual_intervals is None) != (expected_intervals is None):
+        mismatches.append(f"{check_id}: intervals presence mismatch")
+    elif actual_intervals is not None and expected_intervals is not None:
+        a_iv_keys = set(actual_intervals.keys())
+        e_iv_keys = set(expected_intervals.keys())
+        if a_iv_keys != e_iv_keys:
+            missing = sorted(e_iv_keys - a_iv_keys)
+            extra = sorted(a_iv_keys - e_iv_keys)
+            mismatches.append(f"{check_id}: interval keys differ (missing={missing}, extra={extra})")
+        for key in sorted(a_iv_keys & e_iv_keys):
+            for bound in ("low", "high"):
+                err = _compare_scalar(
+                    actual_intervals[key].get(bound),
+                    expected_intervals[key].get(bound),
+                    tolerance,
+                    f"{check_id}.intervals[{key!r}].{bound}",
+                )
+                if err:
+                    mismatches.append(err)
+
     actual_table = actual.get("table")
     expected_table = expected.get("table")
     if (actual_table is None) != (expected_table is None):
@@ -497,6 +553,13 @@ def _compare_results(check_id: str, actual: dict[str, Any], expected: dict[str, 
                     if err:
                         mismatches.append(err)
 
+    actual_needs_data = actual.get("needsData")
+    expected_needs_data = expected.get("needsData")
+    if actual_needs_data != expected_needs_data:
+        mismatches.append(
+            f"{check_id}: needsData mismatch (expected {expected_needs_data!r}, got {actual_needs_data!r})"
+        )
+
     actual_details = actual.get("details")
     expected_details = expected.get("details")
     if (actual_details is None) != (expected_details is None):
@@ -528,6 +591,7 @@ def _verify_claim_live_values(
     claims: list[dict[str, Any]],
     reproduced_results: dict[str, dict[str, Any]],
     manifest_claims_by_id: dict[str, dict[str, Any]],
+    skipped_failed_ids: set[str],
 ) -> tuple[list[dict[str, Any]], list[str]]:
     resolved: list[dict[str, Any]] = []
     errors: list[str] = []
@@ -535,10 +599,12 @@ def _verify_claim_live_values(
     for claim in claims:
         claim_id = claim.get("id", "<unknown>")
         text = claim.get("text", "")
+        is_retired = isinstance(claim.get("retiredAt"), str) and len(claim["retiredAt"].strip()) > 0
         linked_ids = {link.get("checkId") for link in claim.get("evidence", []) if isinstance(link, dict)}
         rendered_parts: list[str] = []
         claim_bindings: list[dict[str, str]] = []
         claim_had_error = False
+        retired_skipped_ref = False
 
         pos = 0
         while pos < len(text):
@@ -586,6 +652,9 @@ def _verify_claim_live_values(
 
             result = reproduced_results.get(check_id)
             if result is None or result.get("verdict") == "failed":
+                if is_retired and check_id in skipped_failed_ids:
+                    retired_skipped_ref = True
+                    continue
                 errors.append(f"claim {claim_id}: check {check_id!r} has no valid reproduced result for {raw!r}")
                 claim_had_error = True
                 continue
@@ -701,7 +770,7 @@ def _verify_claim_live_values(
         expected_claim = manifest_claims_by_id.get(claim_id)
         if expected_claim is None:
             errors.append(f"claim {claim_id}: missing from expected/manifest.json")
-        elif not claim_had_error:
+        elif not claim_had_error and not retired_skipped_ref:
             rendered_text = "".join(rendered_parts)
             expected_rendered = expected_claim.get("renderedText")
             if rendered_text != expected_rendered:
@@ -768,13 +837,36 @@ def main() -> int:
         manifest_sources = manifest.get("exportedSources")
         manifest_checks = manifest.get("checks")
         manifest_claims = manifest.get("claims")
+        manifest_skipped_raw = manifest.get("skippedFailedChecks", [])
         if not isinstance(manifest_sources, dict) or not isinstance(manifest_checks, list) or not isinstance(manifest_claims, list):
             raise ValueError("expected/manifest.json missing exportedSources, checks, or claims")
+        if not isinstance(manifest_skipped_raw, list):
+            raise ValueError("expected/manifest.json skippedFailedChecks must be a list")
+        skipped_failed_ids: set[str] = set()
+        for entry in manifest_skipped_raw:
+            if not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or not ID_RE.match(entry["id"]):
+                raise ValueError(f"expected/manifest.json contains invalid skippedFailedChecks entry: {entry!r}")
+            skipped_failed_ids.add(entry["id"])
     except Exception as exc:
         report = {"ok": False, "tolerance": args.tolerance, "errors": [f"Failed to load bundle metadata: {exc}"]}
         print(json.dumps(report, indent=2))
         sys.stderr.write(f"ERROR: Failed to load bundle metadata: {exc}\\n")
         return 1
+
+    expected_lock_hash = manifest.get("requirementsLockHash")
+    if expected_lock_hash is not None:
+        if not isinstance(expected_lock_hash, str) or not expected_lock_hash.strip():
+            errors.append("manifest: invalid requirementsLockHash")
+        else:
+            lock_path = bundle_dir / "${REQUIREMENTS_LOCK_FILE}"
+            if not lock_path.is_file() or lock_path.is_symlink():
+                errors.append("manifest: missing ${REQUIREMENTS_LOCK_FILE}")
+            else:
+                actual_lock_hash = _sha256_file(lock_path)
+                if actual_lock_hash != expected_lock_hash:
+                    errors.append(
+                        f"manifest: SHA-256 mismatch for ${REQUIREMENTS_LOCK_FILE} (expected {expected_lock_hash}, got {actual_lock_hash})"
+                    )
 
     # Step 1a: Verify EVERY exported source file in expected/manifest.json (including upstream lineage sources).
     for src_rel in sorted(manifest_sources.keys()):
@@ -837,7 +929,7 @@ def main() -> int:
                 errors.append(f"claim {claim_id}: malformed evidence link {link!r}")
                 continue
             ref_cid = link["checkId"]
-            if ref_cid not in manifest_checks_by_id:
+            if ref_cid not in manifest_checks_by_id and ref_cid not in skipped_failed_ids:
                 errors.append(f"claim {claim_id}: evidence checkId {ref_cid!r} missing from expected/manifest.json")
 
     checks_by_id: dict[str, dict[str, Any]] = {}
@@ -1038,12 +1130,19 @@ def main() -> int:
 
             shutil.copy2(script_src, tmp_dir / "script.py")
             shutil.copy2(params_src, tmp_dir / "params.json")
+            plot_style_src = bundle_dir / "${PLOT_STYLE_FILE}"
+            if plot_style_src.is_file() and not plot_style_src.is_symlink():
+                shutil.copy2(plot_style_src, tmp_dir / "${PLOT_STYLE_FILE}")
 
+            mpl_config_dir = tmp_dir / ".mplconfig"
+            mpl_config_dir.mkdir(parents=True, exist_ok=True)
             minimal_env = {
                 "HOME": str(tmp_dir),
                 "TMPDIR": str(tmp_dir),
                 "TEMP": str(tmp_dir),
                 "TMP": str(tmp_dir),
+                "MPLBACKEND": "Agg",
+                "MPLCONFIGDIR": str(mpl_config_dir),
                 "PYTHONNOUSERSITE": "1",
                 "PYTHONDONTWRITEBYTECODE": "1",
                 "PYTHONUNBUFFERED": "1",
@@ -1083,6 +1182,9 @@ def main() -> int:
                 continue
 
             expected_payload = json.loads(expected_result_path.read_text(encoding="utf-8"))
+            if isinstance(expected_payload, dict) and "details" in expected_payload and not isinstance(expected_payload["details"], dict):
+                expected_payload = dict(expected_payload)
+                expected_payload.pop("details", None)
             mismatches = _compare_results(cid, actual_payload, expected_payload, args.tolerance)
             if actual_payload.get("verdict") != manifest_entry.get("verdict"):
                 mismatches.append(
@@ -1102,6 +1204,7 @@ def main() -> int:
                 claims,
                 reproduced_results,
                 manifest_claims_by_id,
+                skipped_failed_ids,
             )
             errors.extend(live_errors)
 
@@ -1123,6 +1226,7 @@ def main() -> int:
         "tolerance": args.tolerance,
         "verifiedSources": sorted(verified_sources.keys()),
         "verifiedChecks": verified_checks,
+        "skippedFailedChecks": manifest_skipped_raw,
         "resolvedLiveValues": resolved_live_values,
         "errors": errors,
     }
@@ -1155,7 +1259,23 @@ export async function exportReproducibleBundle(
   const onDiskHashes = await readOnDiskCheckHashes(projectDir, project);
   const evaluated = evaluateProject(project, onDiskHashes);
 
-  const exportedChecks = Object.keys(project.checks).sort();
+  const allCheckIds = Object.keys(project.checks).sort();
+  const requiredCheckIds = new Set<string>();
+  for (const claim of project.claims) {
+    if (claim.retiredAt !== undefined) continue;
+    for (const ref of parseValueRefs(claim.text).refs) {
+      requiredCheckIds.add(ref.checkId);
+    }
+    for (const link of claim.evidence) {
+      if (link.role === "primary" || link.role === "replication" || link.role === "control") {
+        requiredCheckIds.add(link.checkId);
+      }
+    }
+  }
+
+  const exportedChecks: string[] = [];
+  const skippedChecks: SkippedExportCheck[] = [];
+  const warnings: string[] = [];
   const dataCheckCopySpecs: Array<{
     checkId: string;
     checkJsonFull: string;
@@ -1176,13 +1296,30 @@ export async function exportReproducibleBundle(
   const requiredSources = new Set<string>();
   const lineageHashes = new Set<string>();
 
-  for (const checkId of exportedChecks) {
+  for (const checkId of allCheckIds) {
     const check = project.checks[checkId]!;
     const freshness = evaluated.checkFreshness[checkId];
     if (freshness?.isStale) {
       throw new Error(`Cannot export bundle: check "${checkId}" is stale (${freshness.reasons.join("; ")})`);
     }
 
+    if (check.kind === "data") {
+      const isFailed = check.verdict === "failed" || !check.lastRun || check.lastRun.exitCode !== 0;
+      if (isFailed) {
+        if (requiredCheckIds.has(checkId)) {
+          if (!check.lastRun) {
+            throw new Error(`Cannot export bundle: data check "${checkId}" has no lastRun record`);
+          }
+          throw new Error(`Cannot export bundle: data check "${checkId}" is in failed state`);
+        }
+        const reason = check.summary.trim().length > 0 ? check.summary.trim() : "Data check is in failed state";
+        skippedChecks.push({ checkId, reason });
+        warnings.push(`Skipped failed non-supporting check "${checkId}": ${reason}`);
+        continue;
+      }
+    }
+
+    exportedChecks.push(checkId);
     for (const input of check.declaredInputs) {
       requiredSources.add(assertSafeRelativePath(input, `check("${checkId}").declaredInputs entry`));
     }
@@ -1202,9 +1339,6 @@ export async function exportReproducibleBundle(
     if (check.kind === "data") {
       if (!check.lastRun) {
         throw new Error(`Cannot export bundle: data check "${checkId}" has no lastRun record`);
-      }
-      if (check.verdict === "failed" || check.lastRun.exitCode !== 0) {
-        throw new Error(`Cannot export bundle: data check "${checkId}" is in failed state`);
       }
       for (const recordedSrc of Object.keys(check.lastRun.inputHashes)) {
         requiredSources.add(assertSafeRelativePath(recordedSrc, `check("${checkId}").lastRun.inputHashes key`));
@@ -1321,17 +1455,25 @@ export async function exportReproducibleBundle(
     })),
   }));
 
+  const [projectJsonFull, claimsJsonFull, plotStylePath, requirementsLockPath] = await Promise.all([
+    resolveSafeProjectPath(projectDir, PROJECT_FILE, PROJECT_FILE),
+    resolveSafeProjectPath(projectDir, CLAIMS_FILE, CLAIMS_FILE),
+    resolvePlotStylePath(),
+    resolveRequirementsLockPath(),
+  ]);
+  const requirementsLockHash =
+    requirementsLockPath !== undefined ? await sha256File(requirementsLockPath) : undefined;
+
   const manifestPayload = {
     schemaVersion: project.schemaVersion,
     exportedSources: exportedSourceHashes,
     checks: manifestChecks,
+    ...(skippedChecks.length > 0
+      ? { skippedFailedChecks: skippedChecks.map((s) => ({ id: s.checkId, reason: s.reason })) }
+      : {}),
+    ...(requirementsLockHash !== undefined ? { requirementsLockHash } : {}),
     claims: manifestClaims,
   };
-
-  const [projectJsonFull, claimsJsonFull] = await Promise.all([
-    resolveSafeProjectPath(projectDir, PROJECT_FILE, PROJECT_FILE),
-    resolveSafeProjectPath(projectDir, CLAIMS_FILE, CLAIMS_FILE),
-  ]);
 
   await mkdir(resolvedDestDir, { recursive: true });
   await Promise.all([
@@ -1349,6 +1491,10 @@ export async function exportReproducibleBundle(
       `${JSON.stringify(manifestPayload, null, 2)}\n`,
       "utf8",
     ),
+    ...(plotStylePath !== undefined ? [copyFileIntoDest(plotStylePath, resolvedDestDir, PLOT_STYLE_FILE)] : []),
+    ...(requirementsLockPath !== undefined
+      ? [copyFileIntoDest(requirementsLockPath, resolvedDestDir, REQUIREMENTS_LOCK_FILE)]
+      : []),
   ]);
 
   for (const sourceRel of exportedSources) {
@@ -1381,5 +1527,7 @@ export async function exportReproducibleBundle(
     runAllPath,
     exportedSources,
     exportedChecks,
+    skippedChecks,
+    warnings,
   };
 }

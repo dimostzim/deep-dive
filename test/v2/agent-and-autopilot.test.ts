@@ -2742,3 +2742,149 @@ test("Live-run regressions: auto-creates cache dirs/log, forwards targetLinks to
     await cleanup();
   }
 });
+
+test("Fable upgrades in agent-runner: rejects overlapping discriminating predicts before execution, grades non-overlapping rivals mechanically, and prompts for figures + details object", async () => {
+  const rivalA: Claim = {
+    id: "claim-pos",
+    text: "Effect is positive.",
+    competingGroupId: "grp-sign",
+    evidence: [],
+    authoredBy: { actor: "scientist" },
+    createdAt: "2026-12-16T00:00:00.000Z",
+    updatedAt: "2026-12-16T00:00:00.000Z",
+  };
+  const rivalB: Claim = {
+    id: "claim-neg",
+    text: "Effect is non-positive.",
+    competingGroupId: "grp-sign",
+    evidence: [],
+    authoredBy: { actor: "scientist" },
+    createdAt: "2026-12-16T00:00:00.000Z",
+    updatedAt: "2026-12-16T00:00:00.000Z",
+  };
+  const { projectDir, cleanup } = await createTempProject({ claims: [rivalA, rivalB], withPrimaryCheck: false });
+  const cacheDir = await mkdtemp(path.join(tmpdir(), "deep-dive-v2-fable-"));
+
+  try {
+    const markerFile = path.join(cacheDir, "should-not-run.txt");
+    const canaryScript = `import argparse
+from pathlib import Path
+parser = argparse.ArgumentParser()
+parser.add_argument("--params", required=True)
+parser.add_argument("--out", required=True)
+parser.parse_args()
+Path(${JSON.stringify(markerFile)}).write_text("RAN", encoding="utf-8")
+`;
+    const ciScript = `import argparse, json
+from pathlib import Path
+parser = argparse.ArgumentParser()
+parser.add_argument("--params", required=True)
+parser.add_argument("--out", required=True)
+args = parser.parse_args()
+out_dir = Path(args.out)
+out_dir.mkdir(parents=True, exist_ok=True)
+(out_dir / "figure.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'></svg>", encoding="utf-8")
+payload = {
+    "verdict": "inconclusive",
+    "summary": "CI lies strictly above 0",
+    "metrics": {"within_site_diff": 1.4},
+    "intervals": {"within_site_diff": {"low": 0.6, "high": 2.2}},
+    "figurePath": "figure.svg",
+    "details": {"n_sites": 12},
+}
+(out_dir / "result.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+`;
+
+    // 1. Overlapping predicted ranges across rival claims MUST be rejected BEFORE running the script.
+    const overlapRunId = "run-overlap";
+    const overlapStaging = path.join(projectDir, "work", "v2-runs", overlapRunId);
+    await mkdir(path.join(overlapStaging, "scripts"), { recursive: true });
+    await writeFile(path.join(overlapStaging, "scripts", "chk-overlap.py"), canaryScript, "utf8");
+    await writeFile(
+      path.join(overlapStaging, "proposal.json"),
+      JSON.stringify({
+        checks: [
+          {
+            id: "chk-overlap",
+            kind: "data",
+            title: "Overlapping predictions",
+            role: "primary",
+            targetLinks: [
+              { claimId: "claim-pos", predicts: { metric: "within_site_diff", low: -0.5, high: 3.0 } },
+              { claimId: "claim-neg", predicts: { metric: "within_site_diff", low: -3.0, high: 0.5 } },
+            ],
+            declaredInputs: ["assay.csv"],
+            scriptFile: "scripts/chk-overlap.py",
+            params: {},
+          },
+        ],
+      }),
+      "utf8",
+    );
+    await assert.rejects(
+      () => ingestAgentProposal(projectDir, overlapRunId, { actor: "agent" }, { sandboxMode: "workspace-only" }),
+      /overlapping predicted ranges on metric "within_site_diff"/i,
+    );
+    const ranCanary = await stat(markerFile).then(
+      () => true,
+      () => false,
+    );
+    assert.equal(ranCanary, false, "Script must NOT run when discriminating predictions overlap");
+
+    // 2. Non-overlapping predictions run via V2AgentRunner, prompt instructs details object + figure.svg,
+    // and evaluator grades claim-pos -> observed (supports) vs claim-neg -> contradicted despite script verdict="inconclusive"!
+    let capturedInstruction = "";
+    const provider = createFakeAgentProgram("Codex", "gpt-6.2-sol", async (req) => {
+      capturedInstruction = req.instruction;
+      const stagingDir = extractStagingDir(req);
+      await writeFile(path.join(stagingDir, "scripts", "chk-ci-disc.py"), ciScript, "utf8");
+      await writeFile(
+        path.join(stagingDir, "proposal.json"),
+        JSON.stringify({
+          checks: [
+            {
+              id: "chk-ci-disc",
+              kind: "data",
+              title: "Interval-graded discriminating check",
+              role: "primary",
+              targetLinks: [
+                { claimId: "claim-pos", predicts: { metric: "within_site_diff", low: 0, high: null } },
+                { claimId: "claim-neg", predicts: { metric: "within_site_diff", low: null, high: 0 } },
+              ],
+              declaredInputs: ["assay.csv"],
+              scriptFile: "scripts/chk-ci-disc.py",
+              params: {},
+            },
+          ],
+        }),
+        "utf8",
+      );
+    });
+
+    const runner = new V2AgentRunner({
+      agentPrograms: [provider.program],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "/usr/bin/env",
+      sandboxMode: "workspace-only",
+    });
+
+    const launched = await runner.startAskRun("proj-fable", projectDir, "Test both rivals with intervals");
+    const outcome = await launched.done;
+    assert.equal(outcome.error, undefined);
+    assert.match(capturedInstruction, /result\.details` MUST be a JSON object/i);
+    assert.match(capturedInstruction, /figure\.svg/i);
+    assert.match(capturedInstruction, /deep_dive_plot_style\.mplstyle/i);
+    assert.match(capturedInstruction, /proposedRefinedFrom/i);
+
+    const evalPos = outcome.ingestion?.after.claims.find((c) => c.claim.id === "claim-pos");
+    const evalNeg = outcome.ingestion?.after.claims.find((c) => c.claim.id === "claim-neg");
+    assert.equal(evalPos?.primaryStatus, "observed");
+    assert.equal(evalNeg?.primaryStatus, "contradicted");
+
+    await runner.close();
+  } finally {
+    await rm(cacheDir, { recursive: true, force: true });
+    await cleanup();
+  }
+});

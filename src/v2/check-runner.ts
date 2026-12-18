@@ -11,6 +11,7 @@ import {
   lstat,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   realpath,
   rename,
@@ -26,12 +27,14 @@ import {
   assertSafeRelativePath,
   assertValidId,
   extractCsvDataUnit,
+  normalizeCheckResultPayload,
   readCheckParams,
   readOnDiskCheckHashes,
   readProject,
   resolveSafeProjectPath,
   sha256File,
   sha256Text,
+  validateMetricIntervals,
   withCheckLock,
   withProjectLock,
   writeCheckParams,
@@ -48,10 +51,12 @@ import type {
   DraftProject,
   EvaluatedProject,
   KeyedTable,
+  MetricInterval,
 } from "./types.ts";
 
 const DEFAULT_PYTHON_COMMAND = "python3";
-const DEFAULT_TIMEOUT_MS = 30_000;
+export const DEFAULT_AGENT_CHECK_TIMEOUT_MS = 300_000;
+export const DEFAULT_DETERMINISTIC_CHECK_TIMEOUT_MS = 120_000;
 const VERSION_TIMEOUT_MS = 10_000;
 const MAX_EXEC_BUFFER_BYTES = 10 * 1024 * 1024;
 const MAX_OUTPUT_TAIL_CHARS = 4_000;
@@ -63,6 +68,27 @@ const DEFAULT_SCRIPT_FILE = "script.py";
 const DEFAULT_PARAMS_FILE = "params.json";
 const DEFAULT_OUT_DIR = "out";
 const RESULT_FILE = "result.json";
+export const PLOT_STYLE_FILE = "deep_dive_plot_style.mplstyle";
+
+export async function resolvePlotStylePath(): Promise<string | undefined> {
+  const candidates: string[] = [];
+  if (typeof __dirname === "string" && __dirname.length > 0) {
+    candidates.push(path.join(__dirname, PLOT_STYLE_FILE));
+    candidates.push(path.resolve(__dirname, "..", "assets", "v2", PLOT_STYLE_FILE));
+  }
+  candidates.push(path.resolve(process.cwd(), "assets", "v2", PLOT_STYLE_FILE));
+  candidates.push(path.resolve(process.cwd(), "dist", PLOT_STYLE_FILE));
+
+  for (const candidate of candidates) {
+    try {
+      const info = await stat(candidate);
+      if (info.isFile()) return candidate;
+    } catch {
+      // Try next candidate.
+    }
+  }
+  return undefined;
+}
 
 const VALID_RESULT_VERDICTS: ReadonlySet<string> = new Set<Exclude<CheckVerdict, "stale">>([
   "supports",
@@ -100,6 +126,9 @@ export interface RunDataCheckOptions {
   commandWrapper?: CheckCommandWrapper;
   signal?: AbortSignal;
   deadlineMs?: number;
+  envLockHash?: string;
+  mplCacheDir?: string;
+  requireFigure?: boolean;
 }
 
 export interface StagedDataCheckExecutionResult {
@@ -207,12 +236,17 @@ async function resolveSafeSourceFile(
   return targetReal;
 }
 
+const MPL_CONFIG_DIR_NAME = ".mplconfig";
+const FIGURE_REQUIRED_ROLES: ReadonlySet<Check["role"]> = new Set(["primary", "replication", "break-it"]);
+
 function buildMinimalEnv(tempWorkspace: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     HOME: tempWorkspace,
     TMPDIR: tempWorkspace,
     TEMP: tempWorkspace,
     TMP: tempWorkspace,
+    MPLBACKEND: "Agg",
+    MPLCONFIGDIR: path.join(tempWorkspace, MPL_CONFIG_DIR_NAME),
     PYTHONNOUSERSITE: "1",
     PYTHONDONTWRITEBYTECODE: "1",
     PYTHONUNBUFFERED: "1",
@@ -226,6 +260,25 @@ function buildMinimalEnv(tempWorkspace: string): NodeJS.ProcessEnv {
     env.SYSTEMROOT = process.env.SYSTEMROOT;
   }
   return env;
+}
+
+async function prepareMplConfigDir(tempWorkspace: string, mplCacheDir?: string): Promise<void> {
+  const mplConfigDir = path.join(tempWorkspace, MPL_CONFIG_DIR_NAME);
+  await mkdir(mplConfigDir, { recursive: true });
+  if (mplCacheDir === undefined || mplCacheDir.trim().length === 0) {
+    return;
+  }
+  const entries = await readdir(mplCacheDir, { withFileTypes: true }).catch(() => undefined);
+  if (!entries) {
+    return;
+  }
+  await Promise.all(
+    entries
+      .filter((entry) => entry.isFile() && /^fontlist.*\.json$/i.test(entry.name))
+      .map((entry) =>
+        copyFile(path.join(mplCacheDir, entry.name), path.join(mplConfigDir, entry.name)).catch(() => {}),
+      ),
+  );
 }
 
 function killChildProcessTree(pid: number | undefined, fallbackKill: () => void): void {
@@ -505,7 +558,13 @@ function validateResultTable(raw: unknown): KeyedTable {
 async function validateFreshResultFile(
   tempOutDir: string,
 ): Promise<
-  | { ok: true; payload: CheckResultPayload; resultFullPath: string; figureFullPath?: string }
+  | {
+      ok: true;
+      payload: CheckResultPayload;
+      resultFullPath: string;
+      figureFullPath?: string;
+      droppedDetailsWarning?: string;
+    }
   | { ok: false; reason: string }
 > {
   let resultFullPath: string;
@@ -529,21 +588,22 @@ async function validateFreshResultFile(
     };
   }
 
-  if (!isPlainObject(parsed)) {
+  const { payload: normalizedRaw, droppedDetailsWarning } = normalizeCheckResultPayload(parsed);
+  if (!isPlainObject(normalizedRaw)) {
     return { ok: false, reason: "out/result.json must contain a JSON object" };
   }
-  if (typeof parsed.verdict !== "string" || !VALID_RESULT_VERDICTS.has(parsed.verdict)) {
-    return { ok: false, reason: `Invalid result.verdict "${String(parsed.verdict)}"` };
+  if (typeof normalizedRaw.verdict !== "string" || !VALID_RESULT_VERDICTS.has(normalizedRaw.verdict)) {
+    return { ok: false, reason: `Invalid result.verdict "${String(normalizedRaw.verdict)}"` };
   }
-  if (typeof parsed.summary !== "string" || parsed.summary.trim().length === 0) {
+  if (typeof normalizedRaw.summary !== "string" || normalizedRaw.summary.trim().length === 0) {
     return { ok: false, reason: "result.summary must be a non-empty string" };
   }
-  if (!isPlainObject(parsed.metrics)) {
+  if (!isPlainObject(normalizedRaw.metrics)) {
     return { ok: false, reason: "result.metrics must be an object" };
   }
 
   const metrics: Record<string, number | string | boolean> = {};
-  for (const [key, val] of Object.entries(parsed.metrics)) {
+  for (const [key, val] of Object.entries(normalizedRaw.metrics)) {
     if (typeof val === "number") {
       if (!Number.isFinite(val)) {
         return { ok: false, reason: `result.metrics["${key}"] must be a finite number (got ${String(val)})` };
@@ -556,10 +616,19 @@ async function validateFreshResultFile(
     }
   }
 
-  let table: KeyedTable | undefined;
-  if (parsed.table !== undefined) {
+  let intervals: Record<string, MetricInterval> | undefined;
+  if (normalizedRaw.intervals !== undefined) {
     try {
-      table = validateResultTable(parsed.table);
+      intervals = validateMetricIntervals(normalizedRaw.intervals, "result.intervals");
+    } catch (err) {
+      return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  let table: KeyedTable | undefined;
+  if (normalizedRaw.table !== undefined) {
+    try {
+      table = validateResultTable(normalizedRaw.table);
     } catch (err) {
       return { ok: false, reason: err instanceof Error ? err.message : String(err) };
     }
@@ -567,29 +636,33 @@ async function validateFreshResultFile(
 
   let figurePath: string | undefined;
   let figureFullPath: string | undefined;
-  if (parsed.figurePath !== undefined) {
+  if (normalizedRaw.figurePath !== undefined) {
     try {
-      figurePath = assertSafeRelativePath(parsed.figurePath, "result.figurePath");
+      figurePath = assertSafeRelativePath(normalizedRaw.figurePath, "result.figurePath");
       figureFullPath = await resolveNonSymlinkFileInside(tempOutDir, figurePath, "result.figurePath");
     } catch (err) {
       return { ok: false, reason: err instanceof Error ? err.message : String(err) };
     }
   }
 
-  let details: Record<string, unknown> | undefined;
-  if (parsed.details !== undefined) {
-    if (!isPlainObject(parsed.details)) {
-      return { ok: false, reason: "result.details must be an object" };
+  let needsData: string | undefined;
+  if (normalizedRaw.needsData !== undefined) {
+    if (typeof normalizedRaw.needsData !== "string" || normalizedRaw.needsData.trim().length === 0) {
+      return { ok: false, reason: "result.needsData must be a non-empty string" };
     }
-    details = parsed.details;
+    needsData = normalizedRaw.needsData;
   }
 
+  const details = isPlainObject(normalizedRaw.details) ? normalizedRaw.details : undefined;
+
   const payload: CheckResultPayload = {
-    verdict: parsed.verdict as Exclude<CheckVerdict, "stale">,
-    summary: parsed.summary,
+    verdict: normalizedRaw.verdict as Exclude<CheckVerdict, "stale">,
+    summary: normalizedRaw.summary,
     metrics,
+    ...(intervals !== undefined ? { intervals } : {}),
     ...(table !== undefined ? { table } : {}),
     ...(figurePath !== undefined ? { figurePath } : {}),
+    ...(needsData !== undefined ? { needsData } : {}),
     ...(details !== undefined ? { details } : {}),
   };
 
@@ -598,6 +671,7 @@ async function validateFreshResultFile(
     payload,
     resultFullPath,
     ...(figureFullPath !== undefined ? { figureFullPath } : {}),
+    ...(droppedDetailsWarning !== undefined ? { droppedDetailsWarning } : {}),
   };
 }
 
@@ -793,9 +867,13 @@ export async function executeStagedDataCheck(
   if (typeof pythonCommand !== "string" || pythonCommand.trim().length === 0) {
     throw new Error("pythonCommand must be a non-empty string");
   }
-  const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_DETERMINISTIC_CHECK_TIMEOUT_MS;
   if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     throw new Error(`timeoutMs must be a positive finite number (got ${String(timeoutMs)})`);
+  }
+  const envLockHash = options?.envLockHash;
+  if (envLockHash !== undefined && (typeof envLockHash !== "string" || envLockHash.trim().length === 0)) {
+    throw new Error("envLockHash must be a non-empty string");
   }
   if (!isPlainObject(files.params)) {
     throw new Error(`Check "${safeCheckId}" params must be a plain object`);
@@ -847,16 +925,24 @@ export async function executeStagedDataCheck(
 
     const tempSourcesDir = path.join(tempWorkspace, SOURCES_DIR);
     const tempOutDir = path.join(tempWorkspace, DEFAULT_OUT_DIR);
-    await Promise.all([mkdir(tempSourcesDir, { recursive: true }), mkdir(tempOutDir, { recursive: true })]);
+    await Promise.all([
+      mkdir(tempSourcesDir, { recursive: true }),
+      mkdir(tempOutDir, { recursive: true }),
+      prepareMplConfigDir(tempWorkspace, options?.mplCacheDir),
+    ]);
 
     for (const [safeInput, sourceFull] of verifiedInputs) {
       const destInput = path.join(tempSourcesDir, ...safeInput.split("/"));
       await mkdir(path.dirname(destInput), { recursive: true });
       await copyFile(sourceFull, destInput);
     }
+    const plotStylePath = await resolvePlotStylePath();
     await Promise.all([
       writeFile(path.join(tempWorkspace, DEFAULT_SCRIPT_FILE), files.script, "utf8"),
       writeFile(path.join(tempWorkspace, DEFAULT_PARAMS_FILE), paramsText, "utf8"),
+      ...(plotStylePath !== undefined
+        ? [copyFile(plotStylePath, path.join(tempWorkspace, PLOT_STYLE_FILE))]
+        : []),
     ]);
 
     const { effectiveTimeoutMs: execTimeoutMs, boundedByDeadline: execBoundedByDeadline } = resolveEffectiveTimeout(
@@ -888,7 +974,12 @@ export async function executeStagedDataCheck(
     const stdoutTail = trimTail(execResult.stdout);
     let failureReason: string | undefined;
     let validatedResult:
-      | { payload: CheckResultPayload; resultFullPath: string; figureFullPath?: string }
+      | {
+          payload: CheckResultPayload;
+          resultFullPath: string;
+          figureFullPath?: string;
+          droppedDetailsWarning?: string;
+        }
       | undefined;
 
     if (execResult.timedOut) {
@@ -897,10 +988,16 @@ export async function executeStagedDataCheck(
       failureReason = `Process exited with code ${execResult.exitCode}`;
     } else {
       const validation = await validateFreshResultFile(tempOutDir);
-      if (validation.ok) {
-        validatedResult = validation;
-      } else {
+      if (!validation.ok) {
         failureReason = validation.reason;
+      } else if (
+        options?.requireFigure === true &&
+        FIGURE_REQUIRED_ROLES.has(check.role) &&
+        (validation.payload.figurePath === undefined || !/\.(?:svg|png)$/i.test(validation.payload.figurePath))
+      ) {
+        failureReason = `Data check (${check.role}) must produce a figure (out/figure.svg or out/figure.png) and set figurePath in out/result.json`;
+      } else {
+        validatedResult = validation;
       }
     }
 
@@ -918,6 +1015,7 @@ export async function executeStagedDataCheck(
         paramsHash,
         inputHashes,
         resultHash: "",
+        ...(envLockHash !== undefined ? { envLockHash } : {}),
         exitCode: execResult.exitCode,
         durationMs,
         ranAt,
@@ -952,6 +1050,14 @@ export async function executeStagedDataCheck(
       outputFiles.push({ relPath: validatedResult.payload.figurePath, bytes: figureBytes });
     }
 
+    const finalStdoutTail = trimTail(
+      [
+        stdoutTail,
+        validatedResult.droppedDetailsWarning !== undefined ? `Warning: ${validatedResult.droppedDetailsWarning}` : "",
+      ]
+        .filter((part) => part.length > 0)
+        .join("\n"),
+    );
     const stderrTail = trimTail(execResult.stderr);
     const lastRun: CheckRunRecord = {
       command: wrapped.command,
@@ -961,10 +1067,11 @@ export async function executeStagedDataCheck(
       paramsHash,
       inputHashes,
       resultHash,
+      ...(envLockHash !== undefined ? { envLockHash } : {}),
       exitCode: 0,
       durationMs,
       ranAt,
-      ...(stdoutTail.length > 0 ? { stdoutTail } : {}),
+      ...(finalStdoutTail.length > 0 ? { stdoutTail: finalStdoutTail } : {}),
       ...(stderrTail.length > 0 ? { stderrTail } : {}),
     };
 
@@ -1001,9 +1108,13 @@ export async function runDataCheck(
   if (typeof pythonCommand !== "string" || pythonCommand.trim().length === 0) {
     throw new Error("pythonCommand must be a non-empty string");
   }
-  const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_DETERMINISTIC_CHECK_TIMEOUT_MS;
   if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     throw new Error(`timeoutMs must be a positive finite number (got ${String(timeoutMs)})`);
+  }
+  const envLockHash = options?.envLockHash;
+  if (envLockHash !== undefined && (typeof envLockHash !== "string" || envLockHash.trim().length === 0)) {
+    throw new Error("envLockHash must be a non-empty string");
   }
 
   resolveEffectiveTimeout(timeoutMs, options);
@@ -1061,7 +1172,11 @@ export async function runDataCheck(
 
     const tempSourcesDir = path.join(tempWorkspace, SOURCES_DIR);
     const tempOutDir = path.join(tempWorkspace, DEFAULT_OUT_DIR);
-    await Promise.all([mkdir(tempSourcesDir, { recursive: true }), mkdir(tempOutDir, { recursive: true })]);
+    await Promise.all([
+      mkdir(tempSourcesDir, { recursive: true }),
+      mkdir(tempOutDir, { recursive: true }),
+      prepareMplConfigDir(tempWorkspace, options?.mplCacheDir),
+    ]);
 
     // Copy ONLY declared inputs, script.py, and params.json; undeclared project files are absent.
     for (const [safeInput, sourceFull] of verifiedInputs) {
@@ -1069,9 +1184,13 @@ export async function runDataCheck(
       await mkdir(path.dirname(destInput), { recursive: true });
       await copyFile(sourceFull, destInput);
     }
+    const plotStylePath = await resolvePlotStylePath();
     await Promise.all([
       copyFile(scriptFull, path.join(tempWorkspace, DEFAULT_SCRIPT_FILE)),
       copyFile(paramsFull, path.join(tempWorkspace, DEFAULT_PARAMS_FILE)),
+      ...(plotStylePath !== undefined
+        ? [copyFile(plotStylePath, path.join(tempWorkspace, PLOT_STYLE_FILE))]
+        : []),
     ]);
 
     const { effectiveTimeoutMs: execTimeoutMs, boundedByDeadline } = resolveEffectiveTimeout(timeoutMs, options);
@@ -1100,7 +1219,12 @@ export async function runDataCheck(
     const stdoutTail = trimTail(execResult.stdout);
     let failureReason: string | undefined;
     let validatedResult:
-      | { payload: CheckResultPayload; resultFullPath: string; figureFullPath?: string }
+      | {
+          payload: CheckResultPayload;
+          resultFullPath: string;
+          figureFullPath?: string;
+          droppedDetailsWarning?: string;
+        }
       | undefined;
 
     if (execResult.timedOut) {
@@ -1151,6 +1275,7 @@ export async function runDataCheck(
           paramsHash,
           inputHashes,
           resultHash: "",
+          ...(envLockHash !== undefined ? { envLockHash } : {}),
           exitCode: execResult.exitCode,
           durationMs,
           ranAt,
@@ -1183,6 +1308,14 @@ export async function runDataCheck(
         await replaceOutDirAtomically(outFull, filesToPublish);
         const publishedResultPath = path.join(outFull, RESULT_FILE);
         const resultHash = await sha256File(publishedResultPath);
+        const finalStdoutTail = trimTail(
+          [
+            stdoutTail,
+            validatedResult.droppedDetailsWarning !== undefined ? `Warning: ${validatedResult.droppedDetailsWarning}` : "",
+          ]
+            .filter((part) => part.length > 0)
+            .join("\n"),
+        );
         const stderrTail = trimTail(execResult.stderr);
 
         const lastRun: CheckRunRecord = {
@@ -1193,10 +1326,11 @@ export async function runDataCheck(
           paramsHash,
           inputHashes,
           resultHash,
+          ...(envLockHash !== undefined ? { envLockHash } : {}),
           exitCode: 0,
           durationMs,
           ranAt,
-          ...(stdoutTail.length > 0 ? { stdoutTail } : {}),
+          ...(finalStdoutTail.length > 0 ? { stdoutTail: finalStdoutTail } : {}),
           ...(stderrTail.length > 0 ? { stderrTail } : {}),
         };
 

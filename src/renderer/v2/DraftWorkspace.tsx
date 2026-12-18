@@ -22,6 +22,7 @@ import type {
   V2ExportResponse,
   V2ProjectStateResponse,
 } from "../../v2/api-types.ts";
+import { formatActiveRunLabelPlain, stripClaimProsePrefix } from "../../v2/draft-renderer.ts";
 import { AgentProgramPicker } from "../AgentProgramPicker.tsx";
 import { readDroppedFiles } from "../dropped-files.ts";
 import { resolveInitialHomeChoice } from "../picker-state.ts";
@@ -34,19 +35,25 @@ import { FiguresGallery } from "./FiguresGallery.tsx";
 import {
   acceptV2Change,
   addV2Claim,
+  addV2Guidance,
   addV2Sources,
   askV2Project,
+  confirmV2Claim,
+  deleteV2Guidance,
   editV2Claim,
   exportV2Project,
   openV2SourcePage,
   readV2Project,
   rejectV2Change,
+  runV2QuickConfound,
   startV2Autopilot,
   startV2Intake,
   stopV2Autopilot,
   stopV2Run,
   subscribeV2ProjectEvents,
   triggerV2BreakIt,
+  triggerV2Rivals,
+  undoV2FullAuto,
   updateV2Meta,
 } from "./v2-api.ts";
 
@@ -78,6 +85,12 @@ function formatRemainingShort(deadlineAt: string | undefined, nowMs: number): st
   return `${mins}:${String(secs).padStart(2, "0")}`;
 }
 
+function truncateAskLabel(text: string, maxLen = 48): string {
+  const clean = stripClaimProsePrefix(text).replace(/\s+/g, " ").trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
 export function DraftWorkspace({
   projectId,
   runBarSlot,
@@ -87,11 +100,14 @@ export function DraftWorkspace({
   const [state, setState] = useState<V2ProjectStateResponse>();
   const [loadError, setLoadError] = useState<string>();
   const [actionError, setActionError] = useState<string>();
+  const [statusToast, setStatusToast] = useState<string>();
   const [isReconnecting, setIsReconnecting] = useState(false);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("draft");
   const [drawerTarget, setDrawerTarget] = useState<DrawerTarget>();
+  const [focusedAskClaimId, setFocusedAskClaimId] = useState<string>();
   const [isAutopilotOpen, setIsAutopilotOpen] = useState(false);
   const [isAutopilotBusy, setIsAutopilotBusy] = useState(false);
+  const [isUndoingFullAuto, setIsUndoingFullAuto] = useState(false);
   const [isAddClaimOpen, setIsAddClaimOpen] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
@@ -109,6 +125,7 @@ export function DraftWorkspace({
   const setup = useAgentProgramSetup({ subscribeEvents: pickerOpen });
   const revisionRef = useRef(-1);
   const dragDepthRef = useRef(0);
+  const askInputRef = useRef<HTMLInputElement>(null);
 
   const adoptState = useCallback(
     (next: V2ProjectStateResponse) => {
@@ -128,7 +145,9 @@ export function DraftWorkspace({
     setState(undefined);
     setLoadError(undefined);
     setActionError(undefined);
+    setStatusToast(undefined);
     setDrawerTarget(undefined);
+    setFocusedAskClaimId(undefined);
     setDismissedBriefingKey(undefined);
 
     let isActive = true;
@@ -198,6 +217,22 @@ export function DraftWorkspace({
     if (state?.agentProgramChoice !== undefined) return state.agentProgramChoice;
     return resolveInitialHomeChoice(setup.reports, undefined);
   }, [localChoice, state?.agentProgramChoice, setup.reports]);
+
+  const activeAskClaimId = focusedAskClaimId ?? drawerTarget?.claimId;
+  const activeAskClaim = useMemo(() => {
+    if (activeAskClaimId === undefined || state === undefined) return undefined;
+    const found = state.evaluated.claims.find((item) => item.claim.id === activeAskClaimId);
+    if (found === undefined || found.claim.retiredAt !== undefined) return undefined;
+    return found;
+  }, [activeAskClaimId, state]);
+
+  useEffect(() => {
+    if (focusedAskClaimId === undefined || state === undefined) return;
+    const found = state.evaluated.claims.find((item) => item.claim.id === focusedAskClaimId);
+    if (found === undefined || found.claim.retiredAt !== undefined) {
+      setFocusedAskClaimId(undefined);
+    }
+  }, [focusedAskClaimId, state]);
 
   async function handleChooseAgentProgram(nextChoice: AgentProgramChoice) {
     setLocalChoice(nextChoice);
@@ -308,20 +343,77 @@ export function DraftWorkspace({
     adoptState(updated);
   }
 
-  async function handleAddClaim(text: string, competingGroupId?: string) {
-    const updated = await addV2Claim(projectId, {
-      text,
-      ...(competingGroupId !== undefined ? { competingGroupId } : {}),
-    });
+  async function handleAddClaim(text: string) {
+    const updated = await addV2Claim(projectId, { text });
     adoptState(updated);
   }
 
-  async function handleEditClaim(claimId: string, text: string, competingGroupId?: string | null) {
-    const updated = await editV2Claim(projectId, claimId, {
-      text,
-      ...(competingGroupId !== undefined ? { competingGroupId } : {}),
-    });
+  async function handleEditClaim(claimId: string, text: string) {
+    const updated = await editV2Claim(projectId, claimId, { text });
     adoptState(updated);
+  }
+
+  async function handleConfirmClaim(claimId: string) {
+    setActionError(undefined);
+    try {
+      const updated = await confirmV2Claim(projectId, claimId);
+      adoptState(updated);
+    } catch (err) {
+      setActionError((err as Error).message);
+    }
+  }
+
+  async function handleAddRival(claimId: string) {
+    setActionError(undefined);
+    try {
+      const updated = await triggerV2Rivals(projectId, claimId, effectiveChoice);
+      adoptState(updated);
+    } catch (err) {
+      setActionError((err as Error).message);
+    }
+  }
+
+  async function handleQuickConfound(claimId: string, column: string) {
+    setActionError(undefined);
+    try {
+      const updated = await runV2QuickConfound(projectId, claimId, column);
+      adoptState(updated);
+      setStatusToast(`Checked confounding by "${column}".`);
+    } catch (err) {
+      setActionError((err as Error).message);
+    }
+  }
+
+  function handleFocusAskClaim(claimId: string) {
+    setFocusedAskClaimId(claimId);
+    setActiveTab("draft");
+    requestAnimationFrame(() => {
+      askInputRef.current?.focus();
+    });
+  }
+
+  async function handleAddGuidance(text: string, claimId?: string) {
+    setActionError(undefined);
+    try {
+      const updated = await addV2Guidance(projectId, {
+        text,
+        ...(claimId !== undefined ? { claimId } : {}),
+      });
+      adoptState(updated);
+    } catch (err) {
+      setActionError((err as Error).message);
+      throw err;
+    }
+  }
+
+  async function handleDeleteGuidance(guidanceId: string) {
+    setActionError(undefined);
+    try {
+      const updated = await deleteV2Guidance(projectId, guidanceId);
+      adoptState(updated);
+    } catch (err) {
+      setActionError((err as Error).message);
+    }
   }
 
   async function handleAcceptChange(changeId: string) {
@@ -334,10 +426,10 @@ export function DraftWorkspace({
     }
   }
 
-  async function handleRejectChange(changeId: string) {
+  async function handleRejectChange(changeId: string, reason?: string) {
     setActionError(undefined);
     try {
-      const updated = await rejectV2Change(projectId, changeId);
+      const updated = await rejectV2Change(projectId, changeId, reason);
       adoptState(updated);
     } catch (err) {
       setActionError((err as Error).message);
@@ -395,6 +487,26 @@ export function DraftWorkspace({
     }
   }
 
+  async function handleUndoFullAuto() {
+    if (isUndoingFullAuto) return;
+    setIsUndoingFullAuto(true);
+    setActionError(undefined);
+    try {
+      const result = await undoV2FullAuto(projectId);
+      adoptState(result.state);
+      const removedCount = result.restoredChecksRemoved.length;
+      setStatusToast(
+        removedCount > 0
+          ? `Undid Full Auto run and removed ${removedCount} generated ${removedCount === 1 ? "check" : "checks"}.`
+          : "Undid Full Auto run and restored the previous draft.",
+      );
+    } catch (err) {
+      setActionError((err as Error).message);
+    } finally {
+      setIsUndoingFullAuto(false);
+    }
+  }
+
   async function handleSubmitAsk(event: FormEvent) {
     event.preventDefault();
     const prompt = askPrompt.trim();
@@ -405,7 +517,7 @@ export function DraftWorkspace({
       const updated = await askV2Project(projectId, {
         prompt,
         kind: askKind,
-        ...(drawerTarget?.claimId !== undefined ? { claimId: drawerTarget.claimId } : {}),
+        ...(activeAskClaim !== undefined ? { claimId: activeAskClaim.claim.id } : {}),
         ...(effectiveChoice !== undefined ? { choice: effectiveChoice } : {}),
       });
       adoptState(updated);
@@ -428,30 +540,57 @@ export function DraftWorkspace({
 
   function scrollToClaim(claimId: string) {
     setActiveTab("draft");
-    setDrawerTarget({ claimId, tab: "evidence" });
     requestAnimationFrame(() => {
       document.getElementById(`v2-claim-${claimId}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
     });
   }
 
-  const activeBriefing = state?.lastBriefing ?? state?.autopilot.lastBriefing;
-  const briefingKey = useMemo(() => {
-    if (!hasBriefingContent(activeBriefing)) return undefined;
-    return JSON.stringify({
-      t: activeBriefing.statusTransitions.map((x) => `${x.claimId}:${x.afterStatus ?? ""}`),
-      c: activeBriefing.addedCheckIds,
-      b: activeBriefing.newBreakItSummaries.map((x) => x.checkId),
-      p: activeBriefing.newPendingChangeIds,
-      s: activeBriefing.stopReason ?? "",
-      e: activeBriefing.elapsedMs ?? "",
+  function scrollToDecisions() {
+    setActiveTab("draft");
+    requestAnimationFrame(() => {
+      document.getElementById("v2-pending-decisions")?.scrollIntoView({ behavior: "smooth", block: "start" });
     });
-  }, [activeBriefing]);
+  }
+
+  const persistedBriefing = state?.persistedBriefing;
+  const fallbackBriefing = state?.lastBriefing ?? state?.autopilot.lastBriefing;
+  const undoAvailable = state?.undoAvailable ?? persistedBriefing?.undoAvailable ?? false;
+
+  const briefingKey = useMemo(() => {
+    if (persistedBriefing !== undefined) {
+      return `persisted:${persistedBriefing.generatedAt}:${persistedBriefing.runId ?? ""}:${persistedBriefing.oneSentenceAnswer}:${undoAvailable ? "undo" : ""}`;
+    }
+    if (!hasBriefingContent(undefined, fallbackBriefing, undoAvailable)) return undefined;
+    return JSON.stringify({
+      t: fallbackBriefing?.statusTransitions.map((x) => `${x.claimId}:${x.afterStatus ?? ""}`) ?? [],
+      c: fallbackBriefing?.addedCheckIds ?? [],
+      b: fallbackBriefing?.newBreakItSummaries.map((x) => x.checkId) ?? [],
+      p: fallbackBriefing?.newPendingChangeIds ?? [],
+      s: fallbackBriefing?.stopReason ?? "",
+      e: fallbackBriefing?.elapsedMs ?? "",
+      u: undoAvailable,
+    });
+  }, [persistedBriefing, fallbackBriefing, undoAvailable]);
 
   const showBriefing =
-    hasBriefingContent(activeBriefing) && briefingKey !== undefined && dismissedBriefingKey !== briefingKey;
+    hasBriefingContent(persistedBriefing, fallbackBriefing, undoAvailable) &&
+    briefingKey !== undefined &&
+    dismissedBriefingKey !== briefingKey;
 
   const primaryActiveRun = state?.activeRuns[0];
+  const primaryActiveRunLabel = useMemo(
+    () => (primaryActiveRun !== undefined ? formatActiveRunLabelPlain(primaryActiveRun, state?.evaluated.claims) : undefined),
+    [primaryActiveRun, state?.evaluated.claims],
+  );
+  const pendingChangeIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const change of state?.evaluated.pendingChanges ?? []) {
+      ids.add(change.id);
+    }
+    return ids;
+  }, [state?.evaluated.pendingChanges]);
   const autopilotRemaining = formatRemainingShort(state?.autopilot.deadlineAt, nowMs);
+  const guidanceItems = state?.guidance ?? state?.evaluated.project.guidance ?? [];
 
   const topBarControls =
     state !== undefined && runBarSlot !== null
@@ -481,10 +620,10 @@ export function DraftWorkspace({
               </button>
             </div>
 
-            {primaryActiveRun !== undefined && (
-              <div className="v2-active-run-pill" title={primaryActiveRun.progress || primaryActiveRun.label}>
+            {primaryActiveRun !== undefined && primaryActiveRunLabel !== undefined && (
+              <div className="v2-active-run-pill" title={primaryActiveRun.progress || primaryActiveRunLabel}>
                 <Loader2 size={13} className="v2-spin" aria-hidden="true" />
-                <span className="v2-active-run-label">{primaryActiveRun.label}</span>
+                <span className="v2-active-run-label">{primaryActiveRunLabel}</span>
                 <button
                   type="button"
                   className="v2-active-run-stop"
@@ -513,7 +652,7 @@ export function DraftWorkspace({
                 {state.autopilot.isRunning ? (
                   <>
                     <span className="v2-pulse-dot" aria-hidden="true" />
-                    <span>Autopilot</span>
+                    <span>{state.autopilot.mode === "full-auto" ? "Full Auto" : "Autopilot"}</span>
                     {autopilotRemaining !== undefined && (
                       <span className="v2-topbar-countdown">{autopilotRemaining}</span>
                     )}
@@ -629,11 +768,26 @@ export function DraftWorkspace({
             </div>
           )}
 
-          {showBriefing && activeBriefing !== undefined && (
+          {showBriefing && (
             <BriefingBanner
-              briefing={activeBriefing}
+              persistedBriefing={persistedBriefing}
+              fallbackBriefing={fallbackBriefing}
+              claims={state.evaluated.claims}
+              pendingChangeIds={pendingChangeIds}
+              undoAvailable={undoAvailable}
+              undoDisabled={state.activeRuns.length > 0 || state.autopilot.isRunning}
+              isUndoing={isUndoingFullAuto}
+              onUndoFullAuto={handleUndoFullAuto}
               onDismiss={() => setDismissedBriefingKey(briefingKey)}
               onSelectClaim={scrollToClaim}
+              onInspectFigure={(checkId, claimId) =>
+                setDrawerTarget({
+                  checkId,
+                  ...(claimId !== undefined ? { claimId } : {}),
+                  tab: "evidence",
+                })
+              }
+              onScrollToDecisions={scrollToDecisions}
             />
           )}
 
@@ -642,6 +796,7 @@ export function DraftWorkspace({
               evaluated={state.evaluated}
               sources={state.sources}
               figures={state.figures}
+              guidance={guidanceItems}
               activeRuns={state.activeRuns}
               selectedClaimId={drawerTarget?.claimId}
               isAddClaimOpen={isAddClaimOpen}
@@ -651,6 +806,12 @@ export function DraftWorkspace({
               onStartIntake={handleStartIntake}
               onAddClaim={handleAddClaim}
               onEditClaim={handleEditClaim}
+              onConfirmClaim={handleConfirmClaim}
+              onAddRival={handleAddRival}
+              onQuickConfound={handleQuickConfound}
+              onFocusAskClaim={handleFocusAskClaim}
+              onAddGuidance={handleAddGuidance}
+              onDeleteGuidance={handleDeleteGuidance}
               onAcceptChange={handleAcceptChange}
               onRejectChange={handleRejectChange}
               onInspectClaim={(claimId, checkId) =>
@@ -719,14 +880,19 @@ export function DraftWorkspace({
               </button>
             </div>
 
-            {drawerTarget?.claimId !== undefined && (
-              <span className="v2-ask-context-chip">
-                Focused on <code>{drawerTarget.claimId}</code>
+            {activeAskClaim !== undefined && (
+              <span className="v2-ask-context-chip" title={stripClaimProsePrefix(activeAskClaim.renderedText)}>
+                <span>Asking about: {truncateAskLabel(activeAskClaim.renderedText)}</span>
                 <button
                   type="button"
                   className="v2-chip-clear"
-                  onClick={() => setDrawerTarget(undefined)}
-                  aria-label="Clear focused claim"
+                  onClick={() => {
+                    setFocusedAskClaimId(undefined);
+                    if (focusedAskClaimId === undefined && drawerTarget !== undefined) {
+                      setDrawerTarget(undefined);
+                    }
+                  }}
+                  aria-label="Clear focused finding"
                 >
                   <X size={11} strokeWidth={2.2} aria-hidden="true" />
                 </button>
@@ -743,7 +909,7 @@ export function DraftWorkspace({
                 }}
               >
                 <Plus size={12} strokeWidth={2.2} aria-hidden="true" />
-                Add manual claim
+                Add manual finding
               </button>
               <div className="v2-picker-wrap">
                 <AgentProgramPicker
@@ -760,14 +926,17 @@ export function DraftWorkspace({
 
           <div className="v2-ask-input-row">
             <input
+              ref={askInputRef}
               type="text"
               className="v2-ask-input"
               value={askPrompt}
               onChange={(event) => setAskPrompt(event.target.value)}
               placeholder={
                 askKind === "literature"
-                  ? "Search papers or compare claims against published studies…"
-                  : "Ask a question, test a hypothesis, or request a new check…"
+                  ? "Search papers or compare findings against published studies…"
+                  : activeAskClaim !== undefined
+                    ? "Ask a follow-up question or request a check on this finding…"
+                    : "Ask a question, test a hypothesis, or request a new check…"
               }
               aria-label={askKind === "literature" ? "Find literature prompt" : "Ask prompt"}
             />
@@ -796,6 +965,23 @@ export function DraftWorkspace({
         </div>
       )}
 
+      {statusToast !== undefined && (
+        <div className="v2-status-toast" role="status">
+          <span className="v2-export-toast-icon" aria-hidden="true">
+            <Check size={14} strokeWidth={2.3} />
+          </span>
+          <span className="v2-status-toast-text">{statusToast}</span>
+          <button
+            type="button"
+            className="v2-icon-btn"
+            onClick={() => setStatusToast(undefined)}
+            aria-label="Dismiss notice"
+          >
+            <X size={14} strokeWidth={2} aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
       {exportToast !== undefined && (
         <div className="v2-export-toast" role="status">
           <span className="v2-export-toast-icon" aria-hidden="true">
@@ -804,10 +990,18 @@ export function DraftWorkspace({
           <div className="v2-export-toast-body">
             <span className="v2-export-toast-title">
               Exported {exportToast.exportedChecks.length} checks &amp; {exportToast.exportedSources.length} sources
+              {exportToast.skippedChecks !== undefined && exportToast.skippedChecks.length > 0
+                ? ` (${exportToast.skippedChecks.length} failed non-supporting skipped)`
+                : ""}
             </span>
             <code className="v2-export-toast-path" title={exportToast.exportFolder}>
               {exportToast.exportFolder}
             </code>
+            {exportToast.warnings !== undefined && exportToast.warnings.length > 0 && (
+              <span className="v2-export-toast-warning" title={exportToast.warnings.join("\n")}>
+                {exportToast.warnings.join(" · ")}
+              </span>
+            )}
           </div>
           {typeof window.deepDive?.openExportFolder === "function" && (
             <button

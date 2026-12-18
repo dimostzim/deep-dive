@@ -8,7 +8,11 @@ import type {
   CheckRole,
   ClaimPrimaryStatus,
   EvaluatedProject,
+  PersistedBriefing,
+  ProjectGuidanceItem,
 } from "./types.ts";
+
+export type { PersistedBriefing };
 
 export interface V2ProjectSummary {
   id: string;
@@ -28,6 +32,7 @@ export interface V2SourceInfo {
   kind: "pdf" | "csv" | "other";
   sha256?: string;
   summary?: string;
+  columns?: string[];
 }
 
 export interface V2FigureItem {
@@ -41,7 +46,7 @@ export interface V2FigureItem {
   page?: number;
 }
 
-export type V2RunKind = "intake" | "ask" | "break-it" | "literature";
+export type V2RunKind = "intake" | "ask" | "break-it" | "literature" | "rivals";
 
 export interface V2ActiveRunReport {
   id: string;
@@ -62,6 +67,7 @@ export interface V2AutopilotConfig {
   maxDurationMs: number;
   maxRuns: number;
   stopWhen: V2AutopilotStopWhen;
+  mode?: "guided" | "full-auto";
   choice?: AgentProgramChoice;
   crossProviderBreakIt?: boolean;
 }
@@ -70,6 +76,7 @@ export interface V2AutopilotStatus {
   isRunning: boolean;
   runId?: string;
   scope?: V2AutopilotScope;
+  mode?: "guided" | "full-auto";
   startedAt?: string;
   deadlineAt?: string;
   runsCompleted: number;
@@ -88,6 +95,9 @@ export interface V2ProjectStateResponse {
   activeRuns: V2ActiveRunReport[];
   autopilot: V2AutopilotStatus;
   lastBriefing?: BriefingDiff;
+  persistedBriefing?: PersistedBriefing;
+  undoAvailable?: boolean;
+  guidance?: ProjectGuidanceItem[];
   lastError?: string;
   agentProgramChoice?: AgentProgramChoice;
 }
@@ -180,9 +190,29 @@ export interface V2ExportResponse {
   runAllPath: string;
   exportedSources: string[];
   exportedChecks: string[];
+  skippedChecks?: Array<{ checkId: string; reason: string }>;
+  warnings?: string[];
 }
 
 export interface V2EvidenceActionRequest {
   checkId: string;
   role?: CheckRole;
+}
+
+export interface V2RejectChangeRequest {
+  reason?: string;
+}
+
+export interface V2GuidanceRequest {
+  text: string;
+  claimId?: string;
+}
+
+export interface V2QuickConfoundRequest {
+  column: string;
+}
+
+export interface V2UndoFullAutoResponse {
+  state: V2ProjectStateResponse;
+  restoredChecksRemoved: string[];
 }

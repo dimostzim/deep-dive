@@ -1,6 +1,7 @@
 import { Columns2, ExternalLink, FileSpreadsheet, FileText, Microscope, Search, X } from "lucide-react";
 import { useMemo, useState } from "react";
 import type { V2FigureItem } from "../../v2/api-types.ts";
+import { stripClaimProsePrefix } from "../../v2/draft-renderer.ts";
 import type { EvaluatedClaim } from "../../v2/types.ts";
 
 export interface FiguresGalleryProps {
@@ -13,9 +14,9 @@ export interface FiguresGalleryProps {
 type KindFilter = "all" | "data" | "passage";
 
 function truncateLabel(text: string, maxLen = 52): string {
-  const clean = text.replace(/\s+/g, " ").trim();
+  const clean = stripClaimProsePrefix(text).replace(/\s+/g, " ").trim();
   if (clean.length <= maxLen) return clean;
-  return `${clean.slice(0, maxLen - 1)}…`;
+  return `${clean.slice(0, maxLen - 1).trimEnd()}…`;
 }
 
 export function FiguresGallery({
@@ -43,18 +44,21 @@ export function FiguresGallery({
       if (kindFilter !== "all" && fig.kind !== kindFilter) return false;
       if (claimFilter !== "all" && !fig.claimIds.includes(claimFilter)) return false;
       if (q === "") return true;
+      const claimTexts = fig.claimIds
+        .map((id) => claimById.get(id)?.renderedText ?? "")
+        .filter((text) => text !== "");
       const haystack = [
         fig.checkId,
         fig.checkTitle,
         fig.caption ?? "",
         ...fig.sourceFiles,
-        ...fig.claimIds,
+        ...claimTexts,
       ]
         .join(" ")
         .toLowerCase();
       return haystack.includes(q);
     });
-  }, [figures, kindFilter, claimFilter, searchQuery]);
+  }, [figures, kindFilter, claimFilter, searchQuery, claimById]);
 
   const compareFigures = useMemo(
     () =>
@@ -86,7 +90,7 @@ export function FiguresGallery({
             className="v2-search-input"
             value={searchQuery}
             onChange={(event) => setSearchQuery(event.target.value)}
-            placeholder="Filter figures by title, caption, source, or claim…"
+            placeholder="Filter figures by title, caption, source, or finding…"
             aria-label="Filter figures"
           />
         </div>
@@ -114,12 +118,12 @@ export function FiguresGallery({
           className="v2-select v2-select--compact"
           value={claimFilter}
           onChange={(event) => setClaimFilter(event.target.value)}
-          aria-label="Filter by claim"
+          aria-label="Filter by finding"
         >
-          <option value="all">All claims</option>
+          <option value="all">All findings</option>
           {claims.map((item) => (
             <option key={item.claim.id} value={item.claim.id}>
-              {item.claim.id}: {truncateLabel(item.renderedText, 40)}
+              {truncateLabel(item.renderedText, 48)}
             </option>
           ))}
         </select>
@@ -197,7 +201,7 @@ export function FiguresGallery({
           <p className="v2-empty-subtitle">
             {figures.length === 0
               ? "Plots from data checks and cropped figures from papers will appear here automatically."
-              : "Try clearing the search query or switching back to All claims."}
+              : "Try clearing the search query or switching back to All findings."}
           </p>
         </div>
       ) : (
@@ -248,18 +252,22 @@ export function FiguresGallery({
                     <div className="v2-figure-tags">
                       {fig.claimIds.map((claimId) => {
                         const linkedClaim = claimById.get(claimId);
+                        const label =
+                          linkedClaim !== undefined
+                            ? truncateLabel(linkedClaim.renderedText, 40)
+                            : "Linked finding";
                         return (
                           <button
                             key={claimId}
                             type="button"
                             className="v2-claim-tag"
-                            title={linkedClaim?.renderedText ?? claimId}
+                            title={linkedClaim !== undefined ? stripClaimProsePrefix(linkedClaim.renderedText) : undefined}
                             onClick={() => onInspectCheck(fig.checkId, claimId)}
                           >
-                            {claimId}
                             {linkedClaim !== undefined && (
                               <span className={`v2-dot v2-dot--${linkedClaim.primaryStatus}`} aria-hidden="true" />
                             )}
+                            <span>{label}</span>
                           </button>
                         );
                       })}

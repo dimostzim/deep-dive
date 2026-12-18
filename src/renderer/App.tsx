@@ -2,21 +2,13 @@ import { ArrowUpCircle, Moon, Sun } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { AppUpdateReport, Theme } from "../shared/api.ts";
 import { openAppUpdateRelease, readAppUpdate, writeSettings } from "./api.ts";
-import { BoardList } from "./BoardList.tsx";
-import { BoardView } from "./BoardView.tsx";
 import { LimitsPopover } from "./LimitsPopover.tsx";
 import { DraftWorkspace } from "./v2/DraftWorkspace.tsx";
 import { V2Home } from "./v2/V2Home.tsx";
 
 type ActiveView =
   | { kind: "home" }
-  | { kind: "v2"; project: { id: string; title: string } }
-  | { kind: "v1"; board: { id: string; name: string } };
-
-function isLegacyV1HomeMode(): boolean {
-  if (typeof window === "undefined") return false;
-  return new URLSearchParams(window.location.search).get("mode") === "v1";
-}
+  | { kind: "v2"; project: { id: string; title: string } };
 
 export function App({ initialTheme }: { initialTheme: Theme }) {
   const [theme, setTheme] = useState(initialTheme);
@@ -24,16 +16,14 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
   const [appUpdate, setAppUpdate] = useState<AppUpdateReport>();
   const [isOpeningUpdate, setIsOpeningUpdate] = useState(false);
   const [updateError, setUpdateError] = useState<string>();
-  // The open workspace (v2 draft or legacy v1 board) puts its controls in this top-bar slot.
+  // The open workspace puts its controls in this top-bar slot.
   const [runBarSlot, setRunBarSlot] = useState<HTMLDivElement | null>(null);
   const themeToggleSeqRef = useRef(0);
   const lastSavedThemeRef = useRef<Theme>(initialTheme);
   const lastSavedSeqRef = useRef(0);
-  const legacyV1Home = isLegacyV1HomeMode();
 
   const isHome = view.kind === "home";
-  const activeTitle =
-    view.kind === "v2" ? view.project.title : view.kind === "v1" ? view.board.name : undefined;
+  const activeTitle = view.kind === "v2" ? view.project.title : undefined;
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -109,8 +99,8 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
               type="button"
               className="brand-mark brand-button"
               onClick={handleBackHome}
-              aria-label={view.kind === "v2" ? "Back to research drafts" : "Back to the boards"}
-              title={view.kind === "v2" ? "Back to research drafts" : "Back to the boards"}
+              aria-label="Back to research drafts"
+              title="Back to research drafts"
             >
               Deep Dive
             </button>
@@ -147,15 +137,8 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
       </header>
       <main>
         {view.kind === "home" ? (
-          legacyV1Home ? (
-            <BoardList onOpen={(board) => setView({ kind: "v1", board })} />
-          ) : (
-            <V2Home
-              onOpenProject={(project) => setView({ kind: "v2", project })}
-              onOpenV1Board={(board) => setView({ kind: "v1", board })}
-            />
-          )
-        ) : view.kind === "v2" ? (
+          <V2Home onOpenProject={(project) => setView({ kind: "v2", project })} />
+        ) : (
           <DraftWorkspace
             key={view.project.id}
             projectId={view.project.id}
@@ -163,13 +146,6 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
             runBarSlot={runBarSlot}
             onBack={handleBackHome}
             onTitleChange={handleV2TitleChange}
-          />
-        ) : (
-          <BoardView
-            boardId={view.board.id}
-            theme={theme}
-            runBarSlot={runBarSlot}
-            onBack={handleBackHome}
           />
         )}
       </main>

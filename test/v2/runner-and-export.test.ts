@@ -5,9 +5,16 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
-import { runDataCheck, updateCheckParamsAndRerun } from "../../src/v2/check-runner.ts";
-import { evaluateProject } from "../../src/v2/evaluator.ts";
+import {
+  DEFAULT_AGENT_CHECK_TIMEOUT_MS,
+  DEFAULT_DETERMINISTIC_CHECK_TIMEOUT_MS,
+  executeStagedDataCheck,
+  runDataCheck,
+  updateCheckParamsAndRerun,
+} from "../../src/v2/check-runner.ts";
+import { evaluateCheckFreshness, evaluateProject } from "../../src/v2/evaluator.ts";
 import { exportReproducibleBundle } from "../../src/v2/export-runner.ts";
+import { REQUIREMENTS_LOCK_FILE, resolveRequirementsLockPath } from "../../src/v2/python-env.ts";
 import {
   createProjectFolder,
   readCheckParams,
@@ -15,6 +22,7 @@ import {
   readProject,
   sha256File,
   writeCheckFiles,
+  writeProject,
 } from "../../src/v2/store.ts";
 import type { Check, Claim } from "../../src/v2/types.ts";
 
@@ -913,5 +921,345 @@ payload = {
       rm(projectDir, { recursive: true, force: true }),
       rm(exportDir, { recursive: true, force: true }),
     ]);
+  }
+});
+
+test("Export skips failed non-supporting checks with warnings, provides plot style in workspace, and verifies result.intervals", async () => {
+  const projectDir = await mkdtemp(path.join(tmpdir(), "deep-dive-v2-export-skip-"));
+  const exportDir = path.join(tmpdir(), `deep-dive-v2-export-skip-out-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  const exportDirBlocked = path.join(
+    tmpdir(),
+    `deep-dive-v2-export-blocked-out-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+  );
+  const now = "2026-12-16T18:00:00.000Z";
+
+  try {
+    await mkdir(path.join(projectDir, "sources"), { recursive: true });
+    const csvPath = path.join(projectDir, "sources/input.csv");
+    await writeFile(csvPath, "id,val\n1,10\n2,20\n", "utf8");
+    const dataHash = await sha256File(csvPath);
+
+    const goodScript = `import argparse, json
+from pathlib import Path
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--params", required=True)
+parser.add_argument("--out", required=True)
+args = parser.parse_args()
+out_dir = Path(args.out)
+out_dir.mkdir(parents=True, exist_ok=True)
+style_exists = Path("deep_dive_plot_style.mplstyle").is_file()
+(out_dir / "figure.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'></svg>\\n", encoding="utf-8")
+payload = {
+    "verdict": "supports",
+    "summary": "Primary check with intervals and figure",
+    "metrics": {"effect": 1.5, "style_present": style_exists},
+    "intervals": {"effect": {"low": 0.9, "high": 2.1}},
+    "figurePath": "figure.svg",
+}
+(out_dir / "result.json").write_text(json.dumps(payload, indent=2) + "\\n", encoding="utf-8")
+`;
+    const failingBreakItScript = `import argparse, sys
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--params", required=True)
+parser.add_argument("--out", required=True)
+parser.parse_args()
+sys.stderr.write("Intentional break-it runtime failure\\n")
+sys.exit(1)
+`;
+
+    const primaryCheck: Check = {
+      id: "chk-primary-iv",
+      kind: "data",
+      title: "Primary with intervals",
+      role: "primary",
+      verdict: "inconclusive",
+      summary: "Not run",
+      dataUnit: { unitIds: [], inputHashes: [dataHash], derivedFromHashes: [], cohortIds: [], rowFingerprintCounts: {} },
+      declaredInputs: ["input.csv"],
+      scriptPath: "checks/chk-primary-iv/script.py",
+      paramsPath: "checks/chk-primary-iv/params.json",
+      outDir: "checks/chk-primary-iv/out",
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+    };
+    const failedBreakIt: Check = {
+      id: "chk-breakit-bad",
+      kind: "data",
+      title: "Failed break-it",
+      role: "break-it",
+      verdict: "inconclusive",
+      summary: "Not run",
+      dataUnit: { unitIds: [], inputHashes: [dataHash], derivedFromHashes: [], cohortIds: [], rowFingerprintCounts: {} },
+      declaredInputs: ["input.csv"],
+      scriptPath: "checks/chk-breakit-bad/script.py",
+      paramsPath: "checks/chk-breakit-bad/params.json",
+      outDir: "checks/chk-breakit-bad/out",
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    };
+    const claim: Claim = {
+      id: "clm-iv",
+      text: "Effect is {{chk-primary-iv:effect:.1f}}.",
+      evidence: [
+        { checkId: "chk-primary-iv", role: "primary", predicts: { metric: "effect", low: 0, high: null } },
+        { checkId: "chk-breakit-bad", role: "break-it" },
+      ],
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    await createProjectFolder(projectDir, {
+      id: "proj-skip",
+      title: "Skip Failed Break-It Project",
+      question: "Does export skip unreferenced failed break-it checks?",
+      claims: [claim],
+      checks: { "chk-primary-iv": primaryCheck, "chk-breakit-bad": failedBreakIt },
+      createdAt: now,
+      updatedAt: now,
+    });
+    await writeCheckFiles(projectDir, primaryCheck, { script: goodScript, params: {} });
+    await writeCheckFiles(projectDir, failedBreakIt, { script: failingBreakItScript, params: {} });
+
+    const ranPrimary = await runDataCheck(projectDir, "chk-primary-iv");
+    assert.equal(ranPrimary.check.verdict, "supports");
+    assert.equal(ranPrimary.check.result?.metrics.style_present, true);
+    assert.deepEqual(ranPrimary.check.result?.intervals, { effect: { low: 0.9, high: 2.1 } });
+
+    const ranFailed = await runDataCheck(projectDir, "chk-breakit-bad");
+    assert.equal(ranFailed.check.verdict, "failed");
+
+    // 1. Exporting succeeds by skipping the failed non-supporting break-it check with a clear warning,
+    // and copies requirements.lock.txt into the bundle.
+    const exported = await exportReproducibleBundle(projectDir, exportDir);
+    assert.deepEqual(exported.exportedChecks, ["chk-primary-iv"]);
+    assert.equal(exported.skippedChecks.length, 1);
+    assert.equal(exported.skippedChecks[0]?.checkId, "chk-breakit-bad");
+    assert.equal(exported.warnings.length, 1);
+    assert.match(exported.warnings[0]!, /Skipped failed non-supporting check "chk-breakit-bad"/);
+
+    const lockSrc = await resolveRequirementsLockPath();
+    assert.ok(lockSrc, "Expected repository requirements.lock.txt to resolve");
+    const exportedLock = await readFile(path.join(exportDir, REQUIREMENTS_LOCK_FILE), "utf8");
+    assert.equal(exportedLock, await readFile(lockSrc, "utf8"));
+
+    // 2. Standalone run_all.py passes cleanly (copies deep_dive_plot_style.mplstyle, verifies intervals, reports skippedFailedChecks).
+    const replay = await runPythonScript(exported.runAllPath);
+    assert.equal(replay.exitCode, 0, `run_all.py failed:\nstdout=${replay.stdout}\nstderr=${replay.stderr}`);
+    const parsedReport = JSON.parse(replay.stdout) as {
+      ok: boolean;
+      skippedFailedChecks: Array<{ id: string }>;
+    };
+    assert.equal(parsedReport.ok, true);
+    assert.equal(parsedReport.skippedFailedChecks.length, 1);
+    assert.equal(parsedReport.skippedFailedChecks[0]?.id, "chk-breakit-bad");
+
+    // 2b. Tampering requirements.lock.txt in the exported bundle is caught by run_all.py.
+    const exportedLockPath = path.join(exportDir, REQUIREMENTS_LOCK_FILE);
+    await writeFile(exportedLockPath, `${exportedLock}# tampered\n`, "utf8");
+    const tamperedLockRun = await runPythonScript(exported.runAllPath);
+    assert.notEqual(tamperedLockRun.exitCode, 0);
+    assert.match(tamperedLockRun.stdout, /requirements\.lock\.txt/);
+    await writeFile(exportedLockPath, exportedLock, "utf8");
+
+    // 2c. A retired claim referencing a failed-skipped check does not block export and run_all.py still passes.
+    const projWithRetired = await readProject(projectDir);
+    projWithRetired.claims.push({
+      id: "clm-retired",
+      text: "Retired hypothesis with {{chk-breakit-bad:val}}.",
+      evidence: [{ checkId: "chk-breakit-bad", role: "primary" }],
+      retiredAt: now,
+      retiredReason: "Superseded after failed break-it check.",
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+      updatedAt: now,
+    });
+    await writeProject(projectDir, projWithRetired);
+    const retiredExportDir = path.join(tmpdir(), `deep-dive-v2-retired-out-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+    try {
+      const exportedWithRetired = await exportReproducibleBundle(projectDir, retiredExportDir);
+      const retiredReplay = await runPythonScript(exportedWithRetired.runAllPath);
+      assert.equal(retiredReplay.exitCode, 0, `run_all.py failed with retired claim:\nstdout=${retiredReplay.stdout}\nstderr=${retiredReplay.stderr}`);
+    } finally {
+      await rm(retiredExportDir, { recursive: true, force: true });
+    }
+
+    // 3. When a failed check IS linked as a primary check on an active claim, export MUST still refuse loudly.
+    const proj = await readProject(projectDir);
+    proj.claims[0]!.evidence = [{ checkId: "chk-breakit-bad", role: "primary" }];
+    await writeProject(projectDir, proj);
+    await assert.rejects(
+      () => exportReproducibleBundle(projectDir, exportDirBlocked),
+      /Cannot export bundle: data check "chk-breakit-bad" is in failed state/,
+    );
+  } finally {
+    await Promise.all([
+      rm(projectDir, { recursive: true, force: true }),
+      rm(exportDir, { recursive: true, force: true }),
+      rm(exportDirBlocked, { recursive: true, force: true }),
+    ]);
+  }
+});
+
+test("T2: list-valued details is dropped with warning while keeping verdict valid and isStale === false", async () => {
+  const listDetailsScript = `import argparse, json
+from pathlib import Path
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--params", required=True)
+parser.add_argument("--out", required=True)
+args = parser.parse_args()
+out_dir = Path(args.out)
+out_dir.mkdir(parents=True, exist_ok=True)
+payload = {
+    "verdict": "supports",
+    "summary": "Valid result with list-valued details.",
+    "metrics": {"wt_rise_pct": 19.0},
+    "table": {
+        "keyColumn": "strain",
+        "columns": ["strain", "delta_pct"],
+        "rows": [{"strain": "wild-type", "delta_pct": 19.0}],
+    },
+    "details": ["drop-me-item-1", "drop-me-item-2"],
+}
+(out_dir / "result.json").write_text(json.dumps(payload, indent=2) + "\\n", encoding="utf-8")
+`;
+  const { projectDir, cleanup } = await createSampleWorkspace({ script: listDetailsScript });
+  const exportDir = path.join(tmpdir(), `deep-dive-v2-lenient-details-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  try {
+    const ran = await runDataCheck(projectDir, "chk-primary", { envLockHash: "abcdef0123456789" });
+    assert.equal(ran.check.verdict, "supports");
+    assert.equal(ran.check.result?.details, undefined);
+    assert.equal(ran.check.lastRun?.envLockHash, "abcdef0123456789");
+    assert.match(ran.check.lastRun?.stdoutTail ?? "", /Dropped non-object result\.details \(array\)/);
+
+    const onDiskHashes = await readOnDiskCheckHashes(projectDir, ran.project);
+    const freshness = evaluateCheckFreshness(ran.check, onDiskHashes["chk-primary"]);
+    assert.equal(freshness.isStale, false, `Unexpected stale reasons: ${freshness.reasons.join("; ")}`);
+    assert.equal(ran.evaluated.checkFreshness["chk-primary"]?.isStale, false);
+
+    // Exported bundle run_all.py must also handle lenient details normalization cleanly.
+    const exported = await exportReproducibleBundle(projectDir, exportDir);
+    const replay = await runPythonScript(exported.runAllPath);
+    assert.equal(replay.exitCode, 0, `run_all.py failed:\nstdout=${replay.stdout}\nstderr=${replay.stderr}`);
+    assert.match(replay.stderr, /Dropped non-object result\.details/);
+  } finally {
+    await Promise.all([cleanup(), rm(exportDir, { recursive: true, force: true })]);
+  }
+});
+
+test("T2: result.needsData is validated, copied to CheckResultPayload, and keeps isStale === false", async () => {
+  const needsDataScript = `import argparse, json
+from pathlib import Path
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--params", required=True)
+parser.add_argument("--out", required=True)
+args = parser.parse_args()
+out_dir = Path(args.out)
+out_dir.mkdir(parents=True, exist_ok=True)
+payload = {
+    "verdict": "inconclusive",
+    "summary": "Data cannot separate mechanisms yet.",
+    "metrics": {"wt_rise_pct": 19.0},
+    "table": {
+        "keyColumn": "strain",
+        "columns": ["strain", "delta_pct"],
+        "rows": [{"strain": "wild-type", "delta_pct": 19.0}],
+    },
+    "needsData": "Need paired replicate cohort from an independent laboratory.",
+}
+(out_dir / "result.json").write_text(json.dumps(payload, indent=2) + "\\n", encoding="utf-8")
+`;
+  const { projectDir, cleanup } = await createSampleWorkspace({ script: needsDataScript });
+  const exportDir = path.join(tmpdir(), `deep-dive-v2-needs-data-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  try {
+    const ran = await runDataCheck(projectDir, "chk-primary");
+    assert.equal(ran.check.verdict, "inconclusive");
+    assert.equal(ran.check.result?.needsData, "Need paired replicate cohort from an independent laboratory.");
+
+    const onDiskHashes = await readOnDiskCheckHashes(projectDir, ran.project);
+    const freshness = evaluateCheckFreshness(ran.check, onDiskHashes["chk-primary"]);
+    assert.equal(freshness.isStale, false, `Unexpected stale reasons: ${freshness.reasons.join("; ")}`);
+
+    const exported = await exportReproducibleBundle(projectDir, exportDir);
+    const replay = await runPythonScript(exported.runAllPath);
+    assert.equal(replay.exitCode, 0, `run_all.py failed:\nstdout=${replay.stdout}\nstderr=${replay.stderr}`);
+  } finally {
+    await Promise.all([cleanup(), rm(exportDir, { recursive: true, force: true })]);
+  }
+});
+
+test("T2: requireFigure enforces figures on staged primary/replication/break-it checks while runDataCheck stays exempt", async () => {
+  assert.equal(DEFAULT_AGENT_CHECK_TIMEOUT_MS, 300_000);
+  assert.equal(DEFAULT_DETERMINISTIC_CHECK_TIMEOUT_MS, 120_000);
+
+  const noFigureScript = `import argparse, json
+from pathlib import Path
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--params", required=True)
+parser.add_argument("--out", required=True)
+args = parser.parse_args()
+out_dir = Path(args.out)
+out_dir.mkdir(parents=True, exist_ok=True)
+(out_dir / "result.json").write_text(json.dumps({
+    "verdict": "supports",
+    "summary": "Computed without figure.",
+    "metrics": {"wt_rise_pct": 19.0},
+    "table": {
+        "keyColumn": "strain",
+        "columns": ["strain", "delta_pct"],
+        "rows": [{"strain": "wild-type", "delta_pct": 19.0}],
+    },
+}), encoding="utf-8")
+`;
+  const { projectDir, cleanup } = await createSampleWorkspace({ script: noFigureScript });
+  try {
+    const project = await readProject(projectDir);
+    const primaryCheck = project.checks["chk-primary"]!;
+
+    // Staged primary check without figure fails with exact reason when requireFigure === true.
+    const stagedMissingFig = await executeStagedDataCheck(
+      projectDir,
+      primaryCheck,
+      { script: noFigureScript, params: {} },
+      { requireFigure: true },
+    );
+    assert.equal(stagedMissingFig.updatedCheck.verdict, "failed");
+    assert.equal(stagedMissingFig.updatedCheck.result, undefined);
+    assert.equal(
+      stagedMissingFig.updatedCheck.summary,
+      "Check failed: Data check (primary) must produce a figure (out/figure.svg or out/figure.png) and set figurePath in out/result.json",
+    );
+
+    // Control check is exempt from requireFigure even on staged execution.
+    const controlCheck: Check = { ...primaryCheck, role: "control" };
+    const stagedControl = await executeStagedDataCheck(
+      projectDir,
+      controlCheck,
+      { script: noFigureScript, params: {} },
+      { requireFigure: true },
+    );
+    assert.equal(stagedControl.updatedCheck.verdict, "supports");
+
+    // Staged primary check WITH figure passes when requireFigure === true.
+    const stagedWithFig = await executeStagedDataCheck(
+      projectDir,
+      primaryCheck,
+      { script: GROWTH_CHECK_SCRIPT, params: { input_file: "growth-rates.csv", min_rise_pct: 10 } },
+      { requireFigure: true },
+    );
+    assert.equal(stagedWithFig.updatedCheck.verdict, "supports");
+    assert.equal(stagedWithFig.updatedCheck.result?.figurePath, "plot.svg");
+
+    // Deterministic reruns via runDataCheck remain exempt even if requireFigure is passed.
+    const rerunExempt = await runDataCheck(projectDir, "chk-primary", { requireFigure: true });
+    assert.equal(rerunExempt.check.verdict, "supports");
+    assert.equal(rerunExempt.check.result?.figurePath, undefined);
+  } finally {
+    await cleanup();
   }
 });

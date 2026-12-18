@@ -3,16 +3,19 @@
 
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { AgentProgram, AgentRun } from "../../src/agent-programs/agent-program.ts";
+import { findSystemCommand } from "../../src/server/platform.ts";
 import { pinUvDownload } from "../../src/server/python-environment.ts";
 import { startServer, type RunningServer } from "../../src/server/server.ts";
 import { runDeterministicBreakIt } from "../../src/v2/agent-runner.ts";
+import { resolveRequirementsLockPath } from "../../src/v2/python-env.ts";
 import { runSandboxedDataCheck } from "../../src/v2/sandbox-runner.ts";
 import {
   createProjectFolder,
@@ -22,7 +25,7 @@ import {
   writeProject,
 } from "../../src/v2/store.ts";
 import { proposeChange } from "../../src/v2/tracked-changes.ts";
-import type { Check, Claim } from "../../src/v2/types.ts";
+import type { Check, Claim, PersistedBriefing } from "../../src/v2/types.ts";
 
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
@@ -192,39 +195,175 @@ with sync_playwright() as p:
     page.get_by_role("heading", name="Living Results Drafts").wait_for()
     page.locator(".v2-project-row-main", has_text=project_title).click()
 
-    # Wait for Living Results Draft to render claims, live values, Break-It margin note, and pending change.
+    # Wait for Living Results Draft to render claims, live values, Break-It note, ruled-out section, and pending decisions.
     page.locator("#v2-claim-claim-1").wait_for()
     page.locator("#v2-claim-claim-2").wait_for()
-    assert page.locator("#v2-claim-claim-1").inner_text().find("42.5") != -1, "Expected initial live value 42.5"
-    assert page.locator("#v2-claim-claim-2 .v2-margin-notes").is_visible(), "Expected Break-It margin note on claim-2"
-    assert page.get_by_role("button", name="Accept").is_visible(), "Expected Accept button on pending tracked change"
+    page.locator("#v2-claim-claim-needs").wait_for()
+    page.locator("#v2-claim-claim-retired").wait_for()
+    page.locator("#v2-pending-decisions").wait_for()
 
-    # Competing-claim headers must immediately display status and K cluster badges at top-right.
-    claim1_header = page.locator("#v2-claim-claim-1 .v2-claim-eyebrow").inner_text()
-    claim2_header = page.locator("#v2-claim-claim-2 .v2-claim-eyebrow").inner_text()
-    assert "OBSERVED" in claim1_header, f"Expected OBSERVED badge in claim-1 header, got: {claim1_header!r}"
-    assert "K = 1" in claim1_header, f"Expected K = 1 badge in claim-1 header, got: {claim1_header!r}"
-    assert "FRAGILE" in claim2_header, f"Expected FRAGILE badge in claim-2 header, got: {claim2_header!r}"
-    assert "K = 1" in claim2_header, f"Expected K = 1 badge in claim-2 header, got: {claim2_header!r}"
+    # 1b. Plain-language & zero-jargon assertions across default draft reading view & briefing banner.
+    draft_text = page.locator(".v2-workspace-main").inner_text()
+    for forbidden in [
+        "K = 1",
+        "K = 0",
+        "K = 2",
+        "K=1",
+        "K=0",
+        "K=2",
+        "claim-1",
+        "claim-2",
+        "claim-needs",
+        "claim-retired",
+        "tr9-mechanism",
+        "not-separable",
+        "awaiting-user-review",
+        "Candidate hypothesis.",
+    ]:
+        assert forbidden not in draft_text, f"Unexpected internal jargon {forbidden!r} in default view"
 
-    # Wait for inline SVG figure inside draft to finish loading.
+    # Plain-language status labels and "why" lines present.
+    claim1_text = page.locator("#v2-claim-claim-1").inner_text()
+    claim2_text = page.locator("#v2-claim-claim-2").inner_text()
+    claim_needs_text = page.locator("#v2-claim-claim-needs").inner_text()
+    assert "42.5" in claim1_text, "Expected initial live value 42.5"
+    assert "OBSERVED" in claim1_text.upper(), f"Expected Observed badge on claim-1: {claim1_text!r}"
+    assert "Unreviewed" in claim1_text, f"Expected Unreviewed badge on claim-1: {claim1_text!r}"
+    assert "Seen in one dataset" in claim1_text, f"Expected plain why sentence on claim-1: {claim1_text!r}"
+    assert "FRAGILE" in claim2_text.upper(), f"Expected Fragile badge on claim-2: {claim2_text!r}"
+    assert page.locator("#v2-claim-claim-2 .v2-margin-notes").is_visible(), "Expected stress-test note on claim-2"
+    assert "Needs data" in claim_needs_text, f"Expected Needs data badge on claim-needs: {claim_needs_text!r}"
+    assert "24h and 48h time-course" in claim_needs_text, "Expected needsData callout on claim-needs"
+    assert "Delayed toxicity drives late-stage drop." in claim_needs_text, "Expected stripped prose on claim-needs"
+
+    # Background paper passage is collapsed by default under "Background from papers (1)".
+    bg_papers = page.locator("#v2-claim-claim-2 details.v2-background-papers")
+    assert bg_papers.is_visible(), "Expected Background from papers disclosure on claim-2"
+    assert "Background from papers (1)" in bg_papers.inner_text()
+    assert bg_papers.get_attribute("open") is None, "Expected Background from papers to be collapsed by default"
+
+    # Ruled out section is visible below active findings with retired reason.
+    ruled_out = page.locator("details.v2-ruled-out-section")
+    assert ruled_out.is_visible(), "Expected Ruled out section"
+    assert "Ruled out (1)" in ruled_out.inner_text()
+    assert "Heat-inactivated control showed no baseline fluorescence shift." in ruled_out.inner_text()
+
+    # Active findings MUST appear above pending decisions!
+    claim1_box = page.locator("#v2-claim-claim-1").bounding_box()
+    pending_box = page.locator("#v2-pending-decisions").bounding_box()
+    assert claim1_box is not None and pending_box is not None
+    assert claim1_box["y"] < pending_box["y"], (
+        f"Expected active findings (y={claim1_box['y']}) above pending decisions (y={pending_box['y']})"
+    )
+
+    # Pending decisions capped at 3 by default with Show 1 more expand toggle.
+    assert page.locator("#v2-pending-decisions .v2-change-card").count() == 3, "Expected 3 visible pending changes by default"
+    page.get_by_role("button", name="Show 1 more").click()
+    assert page.locator("#v2-pending-decisions .v2-change-card").count() == 4, "Expected 4 visible pending changes after expand"
+
+    # Persisted briefing banner renders plain-language answer & stop reason (if loaded from briefing.json).
+    briefing_el = page.locator(".v2-briefing")
+    if briefing_el.count() > 0:
+        briefing_text = briefing_el.inner_text()
+        assert "TR9 raised fluorescence in Assay 1" in briefing_text
+        assert "Remaining explanations cannot be separated" in briefing_text
+
+    # Wait for inline SVG figure inside draft to finish loading, scroll to top, and capture 1280px light screenshot.
     page.wait_for_function(
         "() => Array.from(document.querySelectorAll('.v2-claim-figure img')).every((img) => img.complete && img.naturalWidth > 0)"
     )
+    page.locator(".v2-workspace-main").evaluate("el => { el.scrollTop = 0; }")
     page.screenshot(path=os.path.join(screenshots_dir, "draft-light-1280.png"), full_page=False)
 
-    # 2. Click a live-bound value in claim-1 -> opens Evidence Drawer on Data & Params tab.
+    # 2. Confirm unreviewed claim-1 via 1-click Confirm button.
+    page.locator("#v2-claim-claim-1").get_by_role("button", name="Confirm").click()
+    page.wait_for_function(
+        "() => !document.querySelector('#v2-claim-claim-1')?.textContent?.includes('Unreviewed')",
+        timeout=10000,
+    )
+
+    # 3. Guidance list: add a steering note and delete it.
+    guidance_input = page.get_by_label("Add guidance note")
+    guidance_input.fill("Ignore mouse replicates")
+    page.get_by_role("button", name="Add note").click()
+    page.locator(".v2-guidance-chip", has_text="Ignore mouse replicates").wait_for(timeout=10000)
+    page.get_by_role("button", name="Remove guidance: Ignore mouse replicates").click()
+    page.locator(".v2-guidance-chip", has_text="Ignore mouse replicates").wait_for(state="detached", timeout=10000)
+
+    # 4. Reject-with-reason quick chips on a pending change.
+    last_change_card = page.locator("#v2-pending-decisions .v2-change-card").last
+    last_change_card.get_by_role("button", name="Reject").click()
+    reject_tray = last_change_card.locator(".v2-reject-tray")
+    reject_tray.wait_for()
+    for chip_label in ["Wrong", "Already known", "Confounded", "Not interesting"]:
+        assert reject_tray.get_by_role("button", name=chip_label).is_visible()
+    reject_tray.get_by_role("button", name="Confounded").click()
+    page.wait_for_function(
+        "() => document.querySelectorAll('#v2-pending-decisions .v2-change-card').length === 3",
+        timeout=10000,
+    )
+
+    # 5. Per-claim "Confounded by..." CSV column chip picker on claim-2.
+    claim2_card = page.locator("#v2-claim-claim-2")
+    claim2_card.get_by_role("button", name="Confounded by…").click()
+    confound_picker = claim2_card.locator(".v2-confound-picker")
+    confound_picker.wait_for()
+    assert confound_picker.get_by_role("button", name="site").is_visible()
+    confound_picker.get_by_role("button", name="site").click()
+    toast = page.locator(".v2-status-toast", has_text='Checked confounding by "site"')
+    toast.wait_for(timeout=15000)
+    # Visual layout check: toast must NOT overlap the bottom Ask bar!
+    toast_box = toast.bounding_box()
+    ask_bar_box = page.locator(".v2-ask-bar-wrap").bounding_box()
+    assert toast_box is not None and ask_bar_box is not None
+    assert toast_box["y"] + toast_box["height"] <= ask_bar_box["y"] + 2, (
+        f"Status toast overlaps Ask bar: toast bottom={toast_box['y'] + toast_box['height']}, ask top={ask_bar_box['y']}"
+    )
+
+    # 6. Per-claim "Ask about this" focuses bottom Ask bar without opening EvidenceDrawer,
+    #    and inspecting a Ruled-out (retired) claim must NOT set Ask target to the retired claim.
+    page.locator("#v2-claim-claim-retired").get_by_role("button", name="Inspect").click()
+    page.get_by_role("complementary", name="Evidence and parameters inspector").wait_for()
+    assert page.locator(".v2-ask-context-chip").count() == 0, "Retired claim must not become active Ask target"
+    page.get_by_role("button", name="Close inspector").click()
+
+    page.locator("#v2-claim-claim-1").get_by_role("button", name="Ask about this").click()
+    ask_chip = page.locator(".v2-ask-context-chip")
+    ask_chip.wait_for()
+    assert "Asking about:" in ask_chip.inner_text()
+    assert "claim-1" not in ask_chip.inner_text()
+    assert page.locator(".v2-drawer").count() == 0, "Ask about this must not force EvidenceDrawer open"
+    page.get_by_role("button", name="Clear focused finding").click()
+    ask_chip.wait_for(state="detached")
+
+    # 7. Simplified Autopilot popover: Guided vs Full Auto toggle + time budget + collapsed Advanced.
+    page.get_by_role("button", name="Autopilot").click()
+    autopilot_dialog = page.get_by_role("dialog", name="Autopilot")
+    autopilot_dialog.wait_for()
+    assert autopilot_dialog.get_by_role("button", name="Guided", exact=True).is_visible()
+    assert autopilot_dialog.get_by_role("button", name="Full Auto", exact=True).is_visible()
+    for budget in ["5 min", "15 min", "30 min", "1 hr"]:
+        assert autopilot_dialog.get_by_role("button", name=budget, exact=True).is_visible()
+    advanced_details = autopilot_dialog.locator("details.v2-autopilot-advanced")
+    assert advanced_details.is_visible()
+    assert advanced_details.get_attribute("open") is None, "Advanced Autopilot options must be collapsed by default"
+    page.get_by_role("button", name="Close Autopilot menu").click()
+    autopilot_dialog.wait_for(state="detached")
+
+    # 8. Click a live-bound value in claim-1 -> opens Evidence Drawer on Data & Params tab.
     page.locator("#v2-claim-claim-1 button", has_text="42.5").first.click()
     drawer = page.get_by_role("complementary", name="Evidence and parameters inspector")
     drawer.wait_for()
     page.locator("#v2-param-scale").wait_for()
+    # Technical claim ID remains accessible inside the Evidence Drawer behind a click.
+    assert "claim-1" in drawer.inner_text()
     page.screenshot(path=os.path.join(screenshots_dir, "draft-drawer-1280.png"), full_page=False)
 
-    # 2b. Must-Fix #15 Repro A: unsubmitted parameter edit must survive an incoming SSE update.
+    # 8b. Unsubmitted parameter edit must survive an incoming SSE update.
     page.locator("#v2-param-scale").fill("3.75")
     assert page.locator("#v2-param-scale").input_value() == "3.75"
-    # Accept the pending tracked change while the drawer is open to trigger a real SSE revision broadcast.
-    page.get_by_role("button", name="Accept").click()
+    # Accept the first pending tracked change while the drawer is open to trigger a real SSE revision broadcast.
+    page.locator("#v2-pending-decisions .v2-change-card").first.get_by_role("button", name="Accept").click()
     page.locator("#v2-claim-claim-3").wait_for(timeout=10000)
     assert "Heat-inactivated TR9 shows no fluorescence rise" in page.locator("#v2-claim-claim-3").inner_text()
     page.wait_for_timeout(200)
@@ -232,7 +371,7 @@ with sync_playwright() as p:
         f"Expected unsubmitted scale edit '3.75' to survive SSE update, got {page.locator('#v2-param-scale').input_value()!r}"
     )
 
-    # 3. Edit scale parameter to 2 and click Re-run now (no AI); verify live draft updates without reload!
+    # 9. Edit scale parameter to 2 and click Re-run now (no AI); verify live draft updates without reload!
     page.locator("#v2-param-scale").fill("2")
     page.get_by_role("button", name="Re-run now (no AI)").click()
     page.get_by_text("Re-run complete — draft updated live").wait_for(timeout=15000)
@@ -246,11 +385,12 @@ with sync_playwright() as p:
     page.get_by_role("button", name="Close inspector").click()
     drawer.wait_for(state="detached")
 
-    # 4. Switch to Figures tab and verify exclusive active styling + rendered figure images.
+    # 10. Switch to Figures tab and verify exclusive active styling, no raw claim IDs, + rendered figure images.
     draft_tab = page.get_by_role("tab", name="Draft")
     figures_tab = page.get_by_role("tab", name="Figures")
     figures_tab.click()
     page.locator(".v2-figures-view").wait_for()
+    assert "claim-1" not in page.locator(".v2-figures-view").inner_text(), "No raw claim IDs in Figures view"
     assert figures_tab.get_attribute("aria-selected") == "true", "Expected Figures tab aria-selected=true"
     assert draft_tab.get_attribute("aria-selected") == "false", "Expected Draft tab aria-selected=false"
     assert "v2-segmented-btn--active" in (figures_tab.get_attribute("class") or ""), "Expected active class on Figures tab"
@@ -281,13 +421,13 @@ with sync_playwright() as p:
     assert draft_tab.get_attribute("aria-selected") == "true", "Expected Draft tab aria-selected=true after switching back"
     assert figures_tab.get_attribute("aria-selected") == "false", "Expected Figures tab aria-selected=false after switching back"
 
-    # 5. Toggle dark theme and capture 1280x800 dark screenshot after theme transitions settle.
+    # 11. Toggle dark theme and capture 1280x800 dark screenshot after theme transitions settle.
     page.get_by_role("button", name="Switch to dark mode").click()
     page.wait_for_function("() => document.documentElement.dataset.theme === 'dark'")
     page.wait_for_timeout(350)
     page.screenshot(path=os.path.join(screenshots_dir, "draft-dark-1280.png"), full_page=False)
 
-    # 6. Resize to narrow 800x700 viewport, verify no horizontal overflow, capture screenshot.
+    # 12. Resize to narrow 800x700 viewport, verify no horizontal overflow, capture screenshot.
     page.set_viewport_size({"width": 800, "height": 700})
     page.wait_for_timeout(150)
     overflow = page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")
@@ -315,7 +455,7 @@ describe("Deep Dive v2 Living Results Draft UI (headless Chromium)", () => {
     await rm(root, { recursive: true, force: true });
   });
 
-  test("renders Living Results Draft in light/dark themes at 1280px & 800px, reruns params live, accepts tracked change, and renders figures", async (t: TestContext) => {
+  test("renders plain-language Living Results Draft, guidance, reject-with-reason, quick-confound, Full Auto popover, and light/dark 1280px & 800px views", async (t: TestContext) => {
     const hasDistRenderer = await stat(path.join(DIST_RENDERER_FOLDER, "index.html")).then(
       (info) => info.isFile(),
       () => false,
@@ -340,8 +480,27 @@ describe("Deep Dive v2 Living Results Draft UI (headless Chromium)", () => {
     const dataFolder = path.join(root, "data");
     await Promise.all([mkdir(boardsFolder), mkdir(dataFolder)]);
     await writeFile(path.join(dataFolder, "settings.json"), JSON.stringify({ theme: "light" }, null, 2), "utf8");
+    const lockPath = await resolveRequirementsLockPath();
+    assert.ok(lockPath, "Expected requirements.lock.txt to resolve");
+    const lockContent = await readFile(lockPath, "utf8");
+    const envLockHash = createHash("sha256").update(lockContent, "utf8").digest("hex").slice(0, 16);
+    const realPython = findSystemCommand("python3", []);
+    assert.ok(realPython, "Expected python3 on PATH");
+    const pythonsDir = path.join(dataFolder, "python");
+    const baseBinDir = path.join(pythonsDir, "cpython-3.12.99", "bin");
+    const envDir = path.join(pythonsDir, `v2-env-${envLockHash}`);
+    await Promise.all([
+      mkdir(baseBinDir, { recursive: true }),
+      mkdir(path.join(envDir, "bin"), { recursive: true }),
+      mkdir(path.join(envDir, "mpl-cache"), { recursive: true }),
+    ]);
+    const basePythonStub = path.join(baseBinDir, "python3.12");
+    await writeFile(basePythonStub, `#!/bin/sh\nexec "${realPython}" "$@"\n`, "utf8");
+    await chmod(basePythonStub, 0o755);
+    await rm(path.join(envDir, "bin", "python"), { force: true });
+    await symlink(realPython, path.join(envDir, "bin", "python"));
+    await writeFile(path.join(envDir, ".ready"), `${JSON.stringify({ envLockHash, seededForTest: true })}\n`, "utf8");
 
-    // Populate a rich v2 project inside boardsFolder.
     const projectId = "tr9-viability";
     const projectTitle = "TR9 Fluorescence & Cell Viability";
     const projectDir = path.join(boardsFolder, projectId);
@@ -351,7 +510,7 @@ describe("Deep Dive v2 Living Results Draft UI (headless Chromium)", () => {
       id: projectId,
       title: projectTitle,
       question: "Does TR9 drive a genuine post-stress fluorescence rise across independent assays?",
-      scopeNotes: "Exclude mouse replicates; require leave-one-site-out robustness before replication.",
+      scopeNotes: "",
       createdAt: now,
       updatedAt: now,
     });
@@ -384,6 +543,17 @@ describe("Deep Dive v2 Living Results Draft UI (headless Chromium)", () => {
       scriptPath: "checks/chk-wt-rise/script.py",
       paramsPath: "checks/chk-wt-rise/params.json",
       outDir: "checks/chk-wt-rise/out",
+      design: {
+        input_csv: "lab1_assay.csv",
+        value_column: "fluorescence",
+        comparison: {
+          kind: "two-group",
+          condition_column: "condition",
+          group_a: "treated",
+          group_b: "vehicle",
+        },
+        unit_column: "sample_id",
+      },
       authoredBy: { actor: "agent", agentProgram: "Claude", model: "claude-sonnet-4-6" },
       createdAt: now,
     };
@@ -400,6 +570,43 @@ describe("Deep Dive v2 Living Results Draft UI (headless Chromium)", () => {
       scriptPath: "checks/chk-site-effect/script.py",
       paramsPath: "checks/chk-site-effect/params.json",
       outDir: "checks/chk-site-effect/out",
+      design: {
+        input_csv: "lab2_sites.csv",
+        value_column: "value",
+        comparison: {
+          kind: "two-group",
+          condition_column: "condition",
+          group_a: "treated",
+          group_b: "vehicle",
+        },
+        unit_column: "sample_id",
+        group_columns: ["site"],
+      },
+      authoredBy: { actor: "agent", agentProgram: "Claude", model: "claude-sonnet-4-6" },
+      createdAt: now,
+    };
+
+    const chkPaperBackground: Check = {
+      id: "chk-paper-bg",
+      kind: "passage",
+      title: "Prior study site-variation note",
+      role: "context",
+      verdict: "inconclusive",
+      summary: "Notes that multi-site assays can show site-specific drift.",
+      dataUnit: {
+        unitIds: [],
+        inputHashes: ["hash-paper-1"],
+        derivedFromHashes: [],
+        cohortIds: [],
+        rowFingerprintCounts: {},
+      },
+      declaredInputs: [],
+      passage: {
+        sourceFile: "tr9_prior_study.pdf",
+        sourceHash: "hash-paper-1",
+        page: 3,
+        quote: "Site-level variance accounted for a large fraction of baseline spread.",
+      },
       authoredBy: { actor: "agent", agentProgram: "Claude", model: "claude-sonnet-4-6" },
       createdAt: now,
     };
@@ -419,6 +626,7 @@ describe("Deep Dive v2 Living Results Draft UI (headless Chromium)", () => {
         text: "TR9 increases WT fluorescence by {{chk-wt-rise:wt_rise_pct:.1f}}% ({{chk-wt-rise:scale:.1f}}x scale, n={{chk-wt-rise:n_samples}}) relative to vehicle in Assay 1.",
         evidence: [{ checkId: "chk-wt-rise", role: "primary" }],
         competingGroupId: "tr9-mechanism",
+        reviewState: "unreviewed",
         authoredBy: { actor: "scientist" },
         createdAt: now,
         updatedAt: now,
@@ -426,8 +634,30 @@ describe("Deep Dive v2 Living Results Draft UI (headless Chromium)", () => {
       {
         id: "claim-2",
         text: "Pooled 3-site viability shift averages +{{chk-site-effect:pooled_diff:.2f}} units across Sites A–C.",
-        evidence: [{ checkId: "chk-site-effect", role: "primary" }],
+        evidence: [
+          { checkId: "chk-site-effect", role: "primary" },
+          { checkId: "chk-paper-bg", role: "context" },
+        ],
         competingGroupId: "tr9-mechanism",
+        authoredBy: { actor: "agent", agentProgram: "Claude", model: "claude-sonnet-4-6" },
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: "claim-needs",
+        text: "Candidate hypothesis. Delayed toxicity drives late-stage drop.",
+        evidence: [],
+        needsData: "24h and 48h time-course viability measurements",
+        authoredBy: { actor: "agent", agentProgram: "Codex", model: "gpt-5.4" },
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: "claim-retired",
+        text: "Dye auto-fluorescence accounts for the entire untreated baseline shift.",
+        evidence: [],
+        retiredAt: now,
+        retiredReason: "Heat-inactivated control showed no baseline fluorescence shift.",
         authoredBy: { actor: "agent", agentProgram: "Claude", model: "claude-sonnet-4-6" },
         createdAt: now,
         updatedAt: now,
@@ -441,6 +671,7 @@ describe("Deep Dive v2 Living Results Draft UI (headless Chromium)", () => {
       checks: {
         "chk-wt-rise": chkWtRise,
         "chk-site-effect": chkSiteEffect,
+        "chk-paper-bg": chkPaperBackground,
       },
     };
     project = proposeChange(
@@ -450,7 +681,49 @@ describe("Deep Dive v2 Living Results Draft UI (headless Chromium)", () => {
         kind: "add-claim",
         claimId: "claim-3",
         proposedText: "Heat-inactivated TR9 shows no fluorescence rise (negative control).",
-        reason: "Recommended negative control claim to rule out dye auto-fluorescence.",
+        reason: "Recommended negative control finding to rule out dye auto-fluorescence.",
+        agentProgram: "Codex",
+        model: "gpt-5.4",
+      },
+      "agent",
+      now,
+    );
+    project = proposeChange(
+      project,
+      {
+        id: "chg-add-dose",
+        kind: "add-claim",
+        claimId: "claim-4",
+        proposedText: "TR9 fluorescence response increases monotonically with concentration.",
+        reason: "Dose-response hypothesis for follow-up.",
+        agentProgram: "Codex",
+        model: "gpt-5.4",
+      },
+      "agent",
+      now,
+    );
+    project = proposeChange(
+      project,
+      {
+        id: "chg-add-temp",
+        kind: "add-claim",
+        claimId: "claim-5",
+        proposedText: "Ambient temperature fluctuations explain site-level differences.",
+        reason: "Environmental alternative hypothesis.",
+        agentProgram: "Codex",
+        model: "gpt-5.4",
+      },
+      "agent",
+      now,
+    );
+    project = proposeChange(
+      project,
+      {
+        id: "chg-add-batch",
+        kind: "add-claim",
+        claimId: "claim-6",
+        proposedText: "Plate batch order explains Site C elevation.",
+        reason: "Potential technical confound to check.",
         agentProgram: "Codex",
         model: "gpt-5.4",
       },
@@ -458,6 +731,52 @@ describe("Deep Dive v2 Living Results Draft UI (headless Chromium)", () => {
       now,
     );
     await writeProject(projectDir, project);
+
+    const seededBriefing: PersistedBriefing = {
+      mode: "full-auto",
+      generatedAt: now,
+      stopReason: "not-separable",
+      oneSentenceAnswer: "TR9 raised fluorescence in Assay 1, while the 3-site viability effect depends on Site C alone.",
+      whatHeld: [
+        {
+          claimId: "claim-1",
+          summary: "TR9 raised WT fluorescence in Assay 1.",
+          figureCheckId: "chk-wt-rise",
+        },
+      ],
+      whatRuledOut: [
+        {
+          claimId: "claim-retired",
+          summary: "Dye auto-fluorescence accounts for the entire untreated baseline shift.",
+          reason: "Heat-inactivated control showed no baseline fluorescence shift.",
+        },
+      ],
+      whatCannotBeDecided: [
+        {
+          claimId: "claim-needs",
+          summary: "Delayed toxicity drives late-stage drop.",
+          needsData: "24h and 48h time-course viability measurements",
+        },
+      ],
+      decisionsForUser: [
+        {
+          changeId: "chg-add-control",
+          kind: "add-claim",
+          summary: "Heat-inactivated TR9 shows no fluorescence rise (negative control).",
+          reason: "Recommended negative control finding.",
+        },
+      ],
+      runLogSummary: "Ran 2 primary checks and 1 leave-one-site-out stress test.",
+      diff: {
+        statusTransitions: [],
+        addedCheckIds: ["chk-wt-rise", "chk-site-effect"],
+        newBreakItSummaries: [],
+        newPendingChangeIds: ["chg-add-control"],
+        elapsedMs: 12_400,
+        stopReason: "not-separable",
+      },
+    };
+    await writeFile(path.join(projectDir, "briefing.json"), JSON.stringify(seededBriefing, null, 2), "utf8");
 
     // Run both data checks + deterministic Break-It inside the real OS sandbox.
     await runSandboxedDataCheck(projectDir, "chk-wt-rise", { sandboxMode: "os" });

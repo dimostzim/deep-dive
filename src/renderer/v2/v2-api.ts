@@ -11,9 +11,13 @@ import type {
   V2EditClaimRequest,
   V2ExportRequest,
   V2ExportResponse,
+  V2GuidanceRequest,
   V2OpenSourceRequest,
   V2ProjectStateResponse,
   V2ProjectSummary,
+  V2QuickConfoundRequest,
+  V2RejectChangeRequest,
+  V2UndoFullAutoResponse,
   V2UpdateMetaRequest,
   V2UpdateParamsRequest,
   V2UpdateParamsResponse,
@@ -92,6 +96,15 @@ async function requestV2Json<T>(urlPath: string, init: RequestInit = {}): Promis
   return body as T;
 }
 
+function unwrapProjectState(
+  payload: V2ProjectStateResponse | { state: V2ProjectStateResponse },
+): V2ProjectStateResponse {
+  if ("state" in payload && typeof payload.state === "object" && payload.state !== null) {
+    return payload.state;
+  }
+  return payload as V2ProjectStateResponse;
+}
+
 export function v2ProjectPath(id: string): string {
   return `/api/v2/projects/${encodeURIComponent(id)}`;
 }
@@ -141,6 +154,79 @@ export const editV2Claim = (id: string, claimId: string, req: V2EditClaimRequest
     body: JSON.stringify(req),
   });
 
+export const confirmV2Claim = async (id: string, claimId: string): Promise<V2ProjectStateResponse> => {
+  const payload = await requestV2Json<V2ProjectStateResponse | { state: V2ProjectStateResponse }>(
+    `${v2ProjectPath(id)}/claims/${encodeURIComponent(claimId)}/confirm`,
+    {
+      method: "POST",
+      body: JSON.stringify({}),
+    },
+  );
+  return unwrapProjectState(payload);
+};
+
+export const triggerV2Rivals = async (
+  id: string,
+  claimId: string,
+  choice?: AgentProgramChoice,
+): Promise<V2ProjectStateResponse> => {
+  const payload = await requestV2Json<V2ProjectStateResponse | { state: V2ProjectStateResponse }>(
+    `${v2ProjectPath(id)}/claims/${encodeURIComponent(claimId)}/rivals`,
+    {
+      method: "POST",
+      body: JSON.stringify(choice !== undefined ? { choice } : {}),
+    },
+  );
+  return unwrapProjectState(payload);
+};
+
+export const runV2QuickConfound = async (
+  id: string,
+  claimId: string,
+  column: string,
+): Promise<V2ProjectStateResponse> => {
+  const body: V2QuickConfoundRequest = { column };
+  const payload = await requestV2Json<V2ProjectStateResponse | { state: V2ProjectStateResponse }>(
+    `${v2ProjectPath(id)}/claims/${encodeURIComponent(claimId)}/quick-confound`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
+  return unwrapProjectState(payload);
+};
+
+export const addV2Guidance = async (
+  id: string,
+  req: V2GuidanceRequest,
+): Promise<V2ProjectStateResponse> => {
+  const payload = await requestV2Json<V2ProjectStateResponse | { state: V2ProjectStateResponse }>(
+    `${v2ProjectPath(id)}/guidance`,
+    {
+      method: "POST",
+      body: JSON.stringify(req),
+    },
+  );
+  return unwrapProjectState(payload);
+};
+
+export const deleteV2Guidance = async (
+  id: string,
+  guidanceId: string,
+): Promise<V2ProjectStateResponse> => {
+  const payload = await requestV2Json<V2ProjectStateResponse | { state: V2ProjectStateResponse }>(
+    `${v2ProjectPath(id)}/guidance/${encodeURIComponent(guidanceId)}`,
+    { method: "DELETE" },
+  );
+  return unwrapProjectState(payload);
+};
+
+export const undoV2FullAuto = (id: string): Promise<V2UndoFullAutoResponse> =>
+  requestV2Json<V2UndoFullAutoResponse>(`${v2ProjectPath(id)}/undo-full-auto`, {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+
 export const updateV2CheckParams = (
   id: string,
   checkId: string,
@@ -159,17 +245,30 @@ export const updateV2CheckParams = (
 export const readV2CheckDetail = (id: string, checkId: string): Promise<V2CheckDetailResponse> =>
   requestV2Json<V2CheckDetailResponse>(`${v2ProjectPath(id)}/checks/${encodeURIComponent(checkId)}`);
 
-export const acceptV2Change = (id: string, changeId: string): Promise<V2ProjectStateResponse> =>
-  requestV2Json<V2ProjectStateResponse>(
+export const acceptV2Change = async (id: string, changeId: string): Promise<V2ProjectStateResponse> => {
+  const payload = await requestV2Json<V2ProjectStateResponse | { state: V2ProjectStateResponse }>(
     `${v2ProjectPath(id)}/changes/${encodeURIComponent(changeId)}/accept`,
     { method: "POST" },
   );
+  return unwrapProjectState(payload);
+};
 
-export const rejectV2Change = (id: string, changeId: string): Promise<V2ProjectStateResponse> =>
-  requestV2Json<V2ProjectStateResponse>(
+export const rejectV2Change = async (
+  id: string,
+  changeId: string,
+  reason?: string,
+): Promise<V2ProjectStateResponse> => {
+  const trimmed = reason?.trim();
+  const body: V2RejectChangeRequest = trimmed !== undefined && trimmed !== "" ? { reason: trimmed } : {};
+  const payload = await requestV2Json<V2ProjectStateResponse | { state: V2ProjectStateResponse }>(
     `${v2ProjectPath(id)}/changes/${encodeURIComponent(changeId)}/reject`,
-    { method: "POST" },
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
   );
+  return unwrapProjectState(payload);
+};
 
 export const askV2Project = (id: string, req: V2AskRequest): Promise<V2ProjectStateResponse> =>
   requestV2Json<V2ProjectStateResponse>(`${v2ProjectPath(id)}/ask`, {

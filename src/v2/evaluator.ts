@@ -1,6 +1,6 @@
 // Deterministic six-predicate evaluator, freshness checker, and status lattice for Deep Dive v2.
 
-import { computeMaxDisjointClique } from "./independence.ts";
+import { classifyDataRelation, computeMaxDisjointClique } from "./independence.ts";
 import { parseValueRefs, resolveClaimText } from "./live-values.ts";
 import type {
   Check,
@@ -13,6 +13,8 @@ import type {
   DraftProject,
   EvaluatedClaim,
   EvaluatedProject,
+  MetricInterval,
+  MetricPrediction,
   OnDiskCheckHashes,
 } from "./types.ts";
 
@@ -151,12 +153,128 @@ export function evaluateCheckFreshness(check: Check, onDisk?: OnDiskCheckHashes)
   };
 }
 
+export function gradeIntervalPrediction(
+  interval: MetricInterval,
+  prediction: MetricPrediction,
+): "supports" | "contradicts" | "inconclusive" {
+  const predLow = prediction.low ?? -Infinity;
+  const predHigh = prediction.high ?? Infinity;
+  if (interval.low >= predLow && interval.high <= predHigh) {
+    return "supports";
+  }
+  if (interval.high < predLow || interval.low > predHigh) {
+    return "contradicts";
+  }
+  return "inconclusive";
+}
+
+/**
+ * Returns true if two predictions on the same metric overlap (either share an open interval,
+ * or one is a point interval contained within the other). Ranges that meet only at a shared
+ * boundary point (e.g. (-Inf, 0] and [0, +Inf)) cleanly partition the metric and do not overlap.
+ */
+export function predictionsOverlap(a: MetricPrediction, b: MetricPrediction): boolean {
+  if (a.metric !== b.metric) {
+    return false;
+  }
+  const aLow = a.low ?? -Infinity;
+  const aHigh = a.high ?? Infinity;
+  const bLow = b.low ?? -Infinity;
+  const bHigh = b.high ?? Infinity;
+  const overlapLow = Math.max(aLow, bLow);
+  const overlapHigh = Math.min(aHigh, bHigh);
+  if (overlapLow < overlapHigh) {
+    return true;
+  }
+  if (overlapLow === overlapHigh) {
+    return aLow === aHigh || bLow === bHigh;
+  }
+  return false;
+}
+
 export function effectiveVerdict(check: Check, link: ClaimEvidenceLink): CheckVerdict {
+  if (check.kind === "data" && link.predicts !== undefined) {
+    if (check.verdict === "failed" || check.verdict === "stale") {
+      return check.verdict;
+    }
+    const intervals = check.result?.intervals;
+    const interval =
+      intervals !== undefined && Object.hasOwn(intervals, link.predicts.metric)
+        ? intervals[link.predicts.metric]
+        : undefined;
+    if (!interval) {
+      return "inconclusive";
+    }
+    return gradeIntervalPrediction(interval, link.predicts);
+  }
   if (link.direction === "opposite") {
     if (check.verdict === "supports") return "contradicts";
     if (check.verdict === "contradicts") return "supports";
   }
   return check.verdict;
+}
+
+function collectRefinedAncestorEvidenceIds(claim: Claim, project: DraftProject): string[] {
+  if (claim.refinedFrom === undefined && (claim.refinedFromCheckIds === undefined || claim.refinedFromCheckIds.length === 0)) {
+    return [];
+  }
+  const claimsById = new Map(project.claims.map((c) => [c.id, c]));
+  const ancestorCheckIds = new Set<string>(claim.refinedFromCheckIds ?? []);
+  const visited = new Set<string>([claim.id]);
+  let cursor = claim.refinedFrom;
+
+  while (cursor !== undefined && !visited.has(cursor)) {
+    visited.add(cursor);
+    const parent = claimsById.get(cursor);
+    if (!parent) {
+      break;
+    }
+    for (const link of parent.evidence) {
+      if (link.role !== "context") {
+        ancestorCheckIds.add(link.checkId);
+      }
+    }
+    for (const savedId of parent.refinedFromCheckIds ?? []) {
+      ancestorCheckIds.add(savedId);
+    }
+    cursor = parent.refinedFrom;
+  }
+
+  return Array.from(ancestorCheckIds);
+}
+
+function isDisjointFromAllAncestors(
+  candidate: Check,
+  ancestorCheckIds: readonly string[],
+  checks: Readonly<Record<string, Check>>,
+): boolean {
+  for (const parentCheckId of ancestorCheckIds) {
+    const parentCheck = Object.hasOwn(checks, parentCheckId) ? checks[parentCheckId] : undefined;
+    if (!parentCheck) {
+      // Missing parent check cannot be proven disjoint; conservatively block HARKed support.
+      return false;
+    }
+    const rel = classifyDataRelation(
+      candidate.dataUnit,
+      parentCheck.dataUnit,
+      {
+        kind: candidate.kind,
+        ...(candidate.passage !== undefined
+          ? { passageSourceHash: candidate.passage.sourceHash, passagePage: candidate.passage.page }
+          : {}),
+      },
+      {
+        kind: parentCheck.kind,
+        ...(parentCheck.passage !== undefined
+          ? { passageSourceHash: parentCheck.passage.sourceHash, passagePage: parentCheck.passage.page }
+          : {}),
+      },
+    );
+    if (rel.relation !== "disjoint") {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function computePrimaryStatus(predicates: ClaimPredicates): ClaimPrimaryStatus {
@@ -180,8 +298,10 @@ function evaluateSingleClaim(
 
   const supportingChecks: Check[] = [];
   const contradictingCheckIds: string[] = [];
+  const refinedSupportBlockedCheckIds: string[] = [];
   const breakItSummaries: string[] = [];
   const staleReasons: string[] = [];
+  const refinedAncestorCheckIds = collectRefinedAncestorEvidenceIds(claim, project);
 
   for (const broken of brokenRefs) {
     staleReasons.push(`Broken live value reference: ${broken}`);
@@ -232,7 +352,14 @@ function evaluateSingleClaim(
 
     if (link.role === "primary" || link.role === "replication") {
       if (isValid && verdict === "supports") {
-        supportingChecks.push(check);
+        if (
+          refinedAncestorCheckIds.length > 0 &&
+          !isDisjointFromAllAncestors(check, refinedAncestorCheckIds, project.checks)
+        ) {
+          refinedSupportBlockedCheckIds.push(check.id);
+        } else {
+          supportingChecks.push(check);
+        }
       } else if (isValid && verdict === "contradicts") {
         hasDirectContradiction = true;
         contradictingCheckIds.push(check.id);
@@ -292,6 +419,7 @@ function evaluateSingleClaim(
     isCompeting: false,
     supportingCheckIds: supportingChecks.map((c) => c.id),
     contradictingCheckIds,
+    ...(refinedSupportBlockedCheckIds.length > 0 ? { refinedSupportBlockedCheckIds } : {}),
     breakItSummaries,
     staleReasons,
     pairwiseRelations: clique.pairwise,
@@ -324,11 +452,11 @@ export function evaluateProject(
     evaluateSingleClaim(claim, project, checkFreshness, staleCheckIds),
   );
 
-  // Competing status is evaluated directly from !predicates.D, never primaryStatus.
+  // Competing status is evaluated directly from !predicates.D on active (non-retired) claims, never primaryStatus.
   const aliveCountsByGroup = new Map<string, number>();
   for (const evaluated of evaluatedClaims) {
     const groupId = evaluated.claim.competingGroupId;
-    if (groupId !== undefined && !evaluated.predicates.D) {
+    if (groupId !== undefined && evaluated.claim.retiredAt === undefined && !evaluated.predicates.D) {
       aliveCountsByGroup.set(groupId, (aliveCountsByGroup.get(groupId) ?? 0) + 1);
     }
   }
@@ -336,7 +464,10 @@ export function evaluateProject(
   const claimsWithCompeting = evaluatedClaims.map((evaluated) => {
     const groupId = evaluated.claim.competingGroupId;
     const isCompeting =
-      groupId !== undefined && !evaluated.predicates.D && (aliveCountsByGroup.get(groupId) ?? 0) >= 2;
+      groupId !== undefined &&
+      evaluated.claim.retiredAt === undefined &&
+      !evaluated.predicates.D &&
+      (aliveCountsByGroup.get(groupId) ?? 0) >= 2;
     return { ...evaluated, isCompeting };
   });
 

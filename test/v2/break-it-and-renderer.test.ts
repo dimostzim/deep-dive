@@ -24,7 +24,18 @@ import {
   createNegativeControlScript,
   createSubgroupReversalScript,
 } from "../../src/v2/break-it.ts";
-import { escapeHtml, renderDraftHtml, renderDraftMarkdown } from "../../src/v2/draft-renderer.ts";
+import {
+  escapeHtml,
+  formatActiveRunLabelPlain,
+  formatAutopilotStepPlain,
+  formatClaimStatusLabel,
+  formatClaimWhySentence,
+  formatStaleReasonsPlain,
+  formatStopReasonPlain,
+  renderDraftHtml,
+  renderDraftMarkdown,
+  resolveClaimStatusTone,
+} from "../../src/v2/draft-renderer.ts";
 import {
   V2_SCHEMA_VERSION,
   type Check,
@@ -1283,5 +1294,80 @@ describe("Living Results Draft renderer (Markdown & HTML)", () => {
     assert.match(html, /id="tab-figures"/);
     assert.match(html, /Figures Gallery \(2\)/);
     assert.match(html, /id="panel-figures"/);
+  });
+
+  test("T5 Fable review regressions: real stop reasons, observed K>=2 sentence, contradicted beats needsData, and plain stale/run/step labels", () => {
+    // 1. Real autopilot stop reason slugs + error redaction (never leak raw IDs)
+    assert.equal(formatStopReasonPlain("run-budget-reached"), "Reached the maximum number of runs for this session.");
+    assert.equal(formatStopReasonPlain("time-budget-reached"), "Reached the time limit for this session.");
+    assert.equal(formatStopReasonPlain("provider-quota-exhausted"), "Stopped because the model usage limit was reached.");
+    assert.equal(formatStopReasonPlain("stopped-by-user"), "Stopped at your request.");
+    assert.equal(formatStopReasonPlain("teardown-failed"), "Stopped because a previous run could not be closed cleanly.");
+    assert.equal(formatStopReasonPlain("completed"), "Completed all planned checks.");
+    const redactedErr = formatStopReasonPlain("error: Claim claim-1 failed check chk-42");
+    assert.ok(redactedErr !== undefined && !redactedErr.includes("claim-1") && !redactedErr.includes("chk-42"));
+
+    // 2. Observed with K>=2 vs K=1
+    const baseEval = createFixtureEvaluatedProject();
+    const obsK1: EvaluatedClaim = {
+      ...baseEval.claims[0]!,
+      primaryStatus: "observed",
+      predicates: { ...baseEval.claims[0]!.predicates, S: true, K: 1, D: false, F: false, T: false, R: false },
+    };
+    const obsK2: EvaluatedClaim = {
+      ...obsK1,
+      predicates: { ...obsK1.predicates, K: 2 },
+    };
+    assert.match(formatClaimWhySentence(obsK1), /Seen in one dataset/);
+    assert.match(formatClaimWhySentence(obsK2), /independent datasets, but not yet stress-tested/);
+
+    // 3. Contradicted beats needsData (and retired beats primaryStatus)
+    const contradictedWithNeeds: EvaluatedClaim = {
+      ...obsK1,
+      primaryStatus: "contradicted",
+      claim: { ...obsK1.claim, needsData: "24h time-course" },
+    };
+    assert.equal(formatClaimStatusLabel(contradictedWithNeeds), "Ruled out");
+    assert.equal(resolveClaimStatusTone(contradictedWithNeeds), "contradicted");
+    assert.match(formatClaimWhySentence(contradictedWithNeeds), /Ruled out by evidence/);
+
+    const untestedWithNeeds: EvaluatedClaim = {
+      ...obsK1,
+      primaryStatus: "untested",
+      claim: { ...obsK1.claim, needsData: "24h time-course" },
+    };
+    assert.equal(formatClaimStatusLabel(untestedWithNeeds), "Needs data");
+    assert.equal(resolveClaimStatusTone(untestedWithNeeds), "needs-data");
+    assert.match(formatClaimWhySentence(untestedWithNeeds), /needs: 24h time-course/);
+
+    // 4. Stale reasons never leak raw check IDs, hash keys, or {{...}} syntax
+    const plainStale = formatStaleReasonsPlain(
+      [
+        "chk-primary: Check script hash does not match lastRun.scriptHash",
+        'Linked primary check "chk-99" does not exist',
+        "Broken live value reference: {{chk-primary:wt_rise_pct}}",
+      ],
+      baseEval.project.checks,
+    );
+    assert.equal(plainStale.length, 3);
+    for (const line of plainStale) {
+      assert.equal(line.includes("chk-primary"), false);
+      assert.equal(line.includes("chk-99"), false);
+      assert.equal(line.includes("scriptHash"), false);
+      assert.equal(line.includes("{{"), false);
+    }
+
+    // 5. Active run and autopilot step labels never leak raw claim/group IDs
+    const runLabel = formatActiveRunLabelPlain(
+      { kind: "rivals", claimId: baseEval.claims[0]!.claim.id },
+      baseEval.claims,
+    );
+    assert.equal(runLabel.includes(baseEval.claims[0]!.claim.id), false);
+    assert.match(runLabel, /^Exploring rivals for:/);
+
+    const step1 = formatAutopilotStepPlain("Break-It on claim-1", baseEval.claims);
+    assert.ok(step1 !== undefined && !step1.includes("claim-1"));
+    const step2 = formatAutopilotStepPlain("Discriminating check for competing group mech-group", baseEval.claims);
+    assert.ok(step2 !== undefined && !step2.includes("mech-group"));
   });
 });
