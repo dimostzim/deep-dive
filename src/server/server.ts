@@ -71,11 +71,14 @@ import {
   type AgentProgramSnapshot,
 } from "./provider-status-cache.ts";
 import { BOARD_CHANGED, BoardBeingDeleted, RunAlreadyGoing, RunController, TargetedRunAlreadyGoing } from "./run-controller.ts";
-import { BoardPythonManager, type UvSetup } from "./python-environment.ts";
+import { BoardPythonManager, findUv, nameUvCopyFolder, type UvSetup } from "./python-environment.ts";
 import { InvalidSettings, SettingsStore } from "./settings-store.ts";
 import { findStartUpQuestion, reportStartUpQuestions } from "./start-up-questions.ts";
 import { isTerminalSetupPhase, SETUP_CHANGED, SetupBadRequest, SetupConflict, SetupController, SetupNotFound } from "./setup-controller.ts";
 import { InvalidUserCardRequest, MAX_USER_CARD_BODY_BYTES } from "./user-card.ts";
+import { findSystemCommand } from "./platform.ts";
+import { ensureV2PythonEnv } from "../v2/python-env.ts";
+import { createV2ServerRouter } from "../v2/server-routes.ts";
 
 export interface ServerOptions {
   boardsFolder: string;
@@ -246,6 +249,43 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
   const setup = new SetupController(options.agentPrograms, options.openSignInLink, options.setupAttachGraceMs);
   const statusCache = new ProviderStatusCache(options.agentPrograms, path.join(options.uvSetup.dataFolder, "provider-status-cache.json"));
   const limitsCache = new ProviderLimitsCache(options.agentPrograms, options.limitsCacheOptions);
+  const resolvedV2UvPath =
+    (await findUv([
+      ...options.uvSetup.uvFolders,
+      ...(options.uvSetup.uvDownload !== undefined
+        ? [path.join(options.uvSetup.dataFolder, nameUvCopyFolder(options.uvSetup.uvDownload))]
+        : []),
+    ])) ??
+    findSystemCommand("uv", options.uvSetup.uvFolders) ??
+    "";
+  const v2Router = createV2ServerRouter({
+    boardsFolder: options.boardsFolder,
+    agentPrograms: options.agentPrograms,
+    packageCacheFolder: python.packageCacheFolder,
+    pythonsFolder: python.pythonsFolder,
+    uvPath: resolvedV2UvPath,
+    resolvePythonEnv: async (signal) => {
+      const effectiveSignal = signal ?? closingController.signal;
+      const uvPath = await python.ensureUv(effectiveSignal);
+      if (uvPath === undefined) {
+        throw new Error("Aborted while resolving uv for Deep Dive v2 Python environment.");
+      }
+      const basePythonPath = await python.installWorkerPython(effectiveSignal);
+      return ensureV2PythonEnv({
+        uvPath,
+        pythonsFolder: python.pythonsFolder,
+        packageCacheFolder: python.packageCacheFolder,
+        basePythonPath,
+        signal: effectiveSignal,
+      });
+    },
+    requireFigure: true,
+    limitsCache,
+    openSourcePage: options.openSourcePage,
+    ...(options.onExportCreated !== undefined ? { onExportCreated: options.onExportCreated } : {}),
+    appDataFolder: options.uvSetup.dataFolder,
+    writeLastAgentProgramChoice: (choice) => settings.writeLastAgentProgramChoice(choice),
+  });
   const releaseChecker: ReleaseCheckerLike = options.releaseChecker ?? new DisabledReleaseChecker("0.0.0");
   const boardEventListeners = new Map<string, number>();
   const inFlightSseReads = new Set<Promise<void>>();
@@ -489,11 +529,18 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       (url.pathname === "/api/agent-programs/events" ||
         (parts.length === 4 && parts[1] === "boards" && parts[3] === "events") ||
         (parts.length === 6 && parts[1] === "agent-programs" && parts[3] === "setup" && parts[5] === "events") ||
-        (parts.length === 5 && parts[1] === "boards" && parts[3] === "cards"));
+        (parts.length === 5 && parts[1] === "boards" && parts[3] === "cards") ||
+        (parts.length === 5 && parts[1] === "v2" && parts[2] === "projects" && parts[4] === "events") ||
+        (parts.length === 7 && parts[1] === "v2" && parts[2] === "projects" && parts[4] === "checks" && parts[6] === "figure"));
     const headerAuthorized = isValidToken(readHeaderToken(request));
     const cookieAuthorized = isBrowserStreamOrFrame && isValidToken(readCookieToken(request));
     if (!headerAuthorized && !cookieAuthorized) {
       throw new RequestError(403, "Requests require the per-launch app token.");
+    }
+
+    if (parts[1] === "v2") {
+      if (await v2Router.handle(request, response, url)) return;
+      throw new RequestError(404, "Not found.");
     }
 
     if (url.pathname === "/api/settings" && method === "GET") {
@@ -1395,7 +1442,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         statusCache.close();
         limitsCache.close();
         releaseChecker.close();
-        await Promise.all([runs.stopRuns(), setup.cancelAll()]);
+        await Promise.all([runs.stopRuns(), setup.cancelAll(), v2Router.close()]);
         await new Promise<void>((resolve, reject) => {
           server.close((error) => (error ? reject(error) : resolve()));
           server.closeAllConnections();

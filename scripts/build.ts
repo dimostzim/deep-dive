@@ -27,4 +27,6 @@ await Promise.all([
 await Promise.all([
   copyFile("src/renderer/index.html", "dist/renderer/index.html"),
   copyFile("assets/packaging/icons/256x256.png", "dist/icon.png"),
+  copyFile("assets/v2/deep_dive_plot_style.mplstyle", "dist/deep_dive_plot_style.mplstyle"),
+  copyFile("assets/v2/requirements.lock.txt", "dist/requirements.lock.txt"),
 ]);

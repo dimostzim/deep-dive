@@ -1,0 +1,1289 @@
+// Comprehensive tests for Deep Dive v2 Full Auto mode, project snapshots & undo,
+// persisted plain-language briefings, deterministic Break-It priority & deduplication,
+// retired-claim filtering, and needsData -> data-insufficient stop classification.
+
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { promisify } from "node:util";
+import type { AgentProgram, AgentRun, RunRequest } from "../../src/agent-programs/agent-program.ts";
+import { V2AgentRunner } from "../../src/v2/agent-runner.ts";
+import {
+  applyFullAutoPolicies,
+  classifyCompetingOutcome,
+  V2AutopilotController,
+} from "../../src/v2/autopilot.ts";
+import {
+  BRIEFING_FILE,
+  buildPersistedBriefing,
+  readPersistedBriefing,
+  writePersistedBriefing,
+} from "../../src/v2/briefing.ts";
+import { evaluateProject } from "../../src/v2/evaluator.ts";
+import { exportReproducibleBundle } from "../../src/v2/export-runner.ts";
+import {
+  createFullAutoSnapshot,
+  finalizeFullAutoSnapshot,
+  getLatestUndoableSnapshot,
+  SnapshotStaleError,
+  undoFullAutoSnapshot,
+} from "../../src/v2/snapshot.ts";
+import {
+  createProjectFolder,
+  readProject,
+  writeProject,
+} from "../../src/v2/store.ts";
+import { computeBriefingDiff, proposeChange } from "../../src/v2/tracked-changes.ts";
+import type { Check, Claim, DraftProject } from "../../src/v2/types.ts";
+
+const execFileAsync = promisify(execFile);
+
+const MULTI_SITE_CSV = [
+  "sample_id,site,batch,condition,value",
+  "S1,SiteA,B1,vehicle,10.0",
+  "S2,SiteA,B1,vehicle,10.2",
+  "S3,SiteA,B1,treated,18.0",
+  "S4,SiteA,B1,treated,18.4",
+  "S5,SiteB,B2,vehicle,9.8",
+  "S6,SiteB,B2,vehicle,10.1",
+  "S7,SiteB,B2,treated,17.9",
+  "S8,SiteB,B2,treated,18.2",
+  "S9,SiteC,B1,vehicle,10.3",
+  "S10,SiteC,B2,vehicle,9.9",
+  "S11,SiteC,B1,treated,18.1",
+  "S12,SiteC,B2,treated,18.5",
+  "",
+].join("\n");
+
+const PRIMARY_WITH_SVG_SCRIPT = `import argparse
+import csv
+import json
+from pathlib import Path
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--params", required=True)
+    parser.add_argument("--out", required=True)
+    args = parser.parse_args()
+    params = json.loads(Path(args.params).read_text(encoding="utf-8"))
+    csv_path = Path("sources") / params["input_csv"]
+    vals = {"vehicle": [], "treated": []}
+    with csv_path.open("r", encoding="utf-8", newline="") as handle:
+        for row in csv.DictReader(handle):
+            vals[row["condition"]].append(float(row["value"]))
+    diff = (sum(vals["treated"]) / len(vals["treated"])) - (sum(vals["vehicle"]) / len(vals["vehicle"]))
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "figure.svg").write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="80"><rect width="200" height="80" fill="#fff"/></svg>\\n',
+        encoding="utf-8",
+    )
+    payload = {
+        "verdict": "supports" if diff > 3.0 else "contradicts",
+        "summary": f"Treated exceeds vehicle by {diff:.2f} units.",
+        "metrics": {"mean_diff": round(diff, 4)},
+        "intervals": {"mean_diff": {"low": round(diff - 0.5, 4), "high": round(diff + 0.5, 4)}},
+        "figurePath": "figure.svg",
+    }
+    (out_dir / "result.json").write_text(json.dumps(payload, indent=2) + "\\n", encoding="utf-8")
+
+if __name__ == "__main__":
+    main()
+`;
+
+const MECHANISM_SIGNATURE_SCRIPT = `import argparse
+import json
+from pathlib import Path
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--params", required=True)
+    parser.add_argument("--out", required=True)
+    args = parser.parse_args()
+    params = json.loads(Path(args.params).read_text(encoding="utf-8"))
+    val = float(params.get("reported_effect", 1.5))
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "figure.svg").write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="80"><rect width="200" height="80" fill="#fff"/></svg>\\n',
+        encoding="utf-8",
+    )
+    payload = {
+        "verdict": "supports",
+        "summary": f"Mechanism signature effect is {val:.2f}.",
+        "metrics": {"mech_effect": val},
+        "intervals": {"mech_effect": {"low": val - 0.1, "high": val + 0.1}},
+        "figurePath": "figure.svg",
+    }
+    (out_dir / "result.json").write_text(json.dumps(payload, indent=2) + "\\n", encoding="utf-8")
+
+if __name__ == "__main__":
+    main()
+`;
+
+const PASSING_AGENT_BREAKIT_SCRIPT = `import argparse
+import json
+from pathlib import Path
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--params", required=True)
+    parser.add_argument("--out", required=True)
+    args = parser.parse_args()
+    _ = json.loads(Path(args.params).read_text(encoding="utf-8"))
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "figure.svg").write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="80"><rect width="200" height="80" fill="#fff"/></svg>\\n',
+        encoding="utf-8",
+    )
+    payload = {
+        "verdict": "supports",
+        "summary": "Independent adversarial model stress test passed.",
+        "metrics": {"robust": True},
+        "figurePath": "figure.svg",
+    }
+    (out_dir / "result.json").write_text(json.dumps(payload, indent=2) + "\\n", encoding="utf-8")
+
+if __name__ == "__main__":
+    main()
+`;
+
+function extractStagingDir(request: RunRequest): string {
+  const staging = request.extraWritableFolders?.[0];
+  assert.ok(staging, "Expected extraWritableFolders[0] staging dir");
+  return staging;
+}
+
+function createScriptedAgent(
+  name: string,
+  model: string,
+  handler: (request: RunRequest, onProgress: (msg: string) => void) => Promise<void>,
+): AgentProgram {
+  return {
+    name,
+    defaultChoice: { model },
+    async listModels() {
+      return [{ name: model, displayName: model, efforts: [] }];
+    },
+    startRun(request: RunRequest, onProgress: (msg: string) => void): AgentRun {
+      const done = handler(request, onProgress);
+      return {
+        done,
+        async stop() {
+          await done.catch(() => {});
+        },
+      };
+    },
+  };
+}
+
+function assertNoJargonInBriefingProse(briefing: ReturnType<typeof buildPersistedBriefing>): void {
+  const proseStrings: string[] = [
+    briefing.oneSentenceAnswer,
+    briefing.runLogSummary,
+    ...briefing.whatHeld.map((h) => h.summary),
+    ...briefing.whatRuledOut.flatMap((r) => [r.summary, r.reason]),
+    ...briefing.whatCannotBeDecided.flatMap((u) => [u.summary, ...(u.needsData ? [u.needsData] : [])]),
+    ...briefing.decisionsForUser.flatMap((d) => [d.summary, d.reason]),
+  ];
+  const forbiddenPatterns: Array<[RegExp, string]> = [
+    [/\bK\s*[:=]\s*\d+/i, "raw K-count notation"],
+    [/\bawaiting-user-review\b/i, "raw stop-reason awaiting-user-review"],
+    [/\bnot-separable\b/i, "raw stop-reason not-separable"],
+    [/\bone-supported-survivor\b/i, "raw stop-reason one-supported-survivor"],
+    [/\bdata-insufficient\b/i, "raw stop-reason data-insufficient"],
+    [/\bnone-survived\b/i, "raw stop-reason none-survived"],
+    [/\brun-budget-reached\b/i, "raw stop-reason run-budget-reached"],
+    [/\btime-budget-reached\b/i, "raw stop-reason time-budget-reached"],
+    [/\bclaim-[a-z0-9-]+\b/i, "raw claim ID"],
+    [/\bchk-[a-z0-9-]+\b/i, "raw check ID"],
+    [/\bbreakit-[a-z0-9-]+\b/i, "raw deterministic break-it ID"],
+    [/\bchg-[a-z0-9-]+\b/i, "raw tracked change ID"],
+  ];
+
+  for (const text of proseStrings) {
+    for (const [pattern, label] of forbiddenPatterns) {
+      assert.doesNotMatch(text, pattern, `Unexpected ${label} in plain-language briefing prose: ${JSON.stringify(text)}`);
+    }
+  }
+}
+
+test("snapshot & undo restores claims.json and project.json byte-for-byte, removes new check dirs, and blocks replay/traversal", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-v2-snap-"));
+  const projectDir = path.join(root, "proj");
+  try {
+    await createProjectFolder(projectDir, {
+      id: "proj-snap",
+      title: "Snapshot Test",
+      question: "Does undo restore exact bytes?",
+      scopeNotes: "",
+    });
+    const claimsBefore = await readFile(path.join(projectDir, "claims.json"), "utf8");
+    const projectBefore = await readFile(path.join(projectDir, "project.json"), "utf8");
+
+    assert.equal(await getLatestUndoableSnapshot(projectDir), undefined);
+
+    const created = await createFullAutoSnapshot(projectDir, "ap-run-1");
+    // Fable Final Review M2: an unfinalized snapshot (e.g. after crash/force-quit) MUST NOT be undoable!
+    assert.equal(await getLatestUndoableSnapshot(projectDir), undefined);
+    await assert.rejects(() => undoFullAutoSnapshot(projectDir, created.snapshotId), SnapshotStaleError);
+
+    // Mutate claims.json, project.json, add a check dir, and write briefing.json.
+    const proj = await readProject(projectDir);
+    const now = new Date().toISOString();
+    await writeProject(projectDir, {
+      ...proj,
+      title: "Mutated Title",
+      claims: [
+        {
+          id: "claim-added",
+          text: "Added during Full Auto.",
+          evidence: [],
+          reviewState: "unreviewed",
+          authoredBy: { actor: "agent", agentProgram: "Claude", model: "claude-sonnet-4-6" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      updatedAt: now,
+    });
+    const addedCheckDir = path.join(projectDir, "checks", "chk-new-1");
+    await mkdir(addedCheckDir, { recursive: true });
+    await writeFile(path.join(addedCheckDir, "check.json"), "{}\n", "utf8");
+    await writeFile(path.join(projectDir, BRIEFING_FILE), '{"mode":"full-auto"}\n', "utf8");
+
+    // Once finalized, snapshot becomes undoable with exact post-session hashes & check list.
+    await finalizeFullAutoSnapshot(projectDir, created.snapshotId);
+    const latest = await getLatestUndoableSnapshot(projectDir);
+    assert.equal(latest?.snapshotId, created.snapshotId);
+    assert.equal(latest?.runId, "ap-run-1");
+
+    // Path traversal snapshotId must be rejected.
+    await assert.rejects(() => undoFullAutoSnapshot(projectDir, "../claims"), /Invalid snapshotId/);
+
+    // Undo restores exact bytes and removes new check dir & briefing.json.
+    const undone = await undoFullAutoSnapshot(projectDir, created.snapshotId);
+    assert.deepEqual(undone.restoredChecksRemoved, ["chk-new-1"]);
+    assert.equal(await readFile(path.join(projectDir, "claims.json"), "utf8"), claimsBefore);
+    assert.equal(await readFile(path.join(projectDir, "project.json"), "utf8"), projectBefore);
+    assert.equal(
+      await stat(addedCheckDir).then(
+        () => true,
+        () => false,
+      ),
+      false,
+    );
+    assert.equal(
+      await stat(path.join(projectDir, BRIEFING_FILE)).then(
+        () => true,
+        () => false,
+      ),
+      false,
+    );
+
+    // Snapshot is now consumed: getLatestUndoableSnapshot returns undefined and second undo fails.
+    assert.equal(await getLatestUndoableSnapshot(projectDir), undefined);
+    await assert.rejects(() => undoFullAutoSnapshot(projectDir, created.snapshotId), /already been undone/i);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("buildPersistedBriefing produces plain scientific prose with zero raw IDs/jargon, caps decisions at 3, excludes redundant retire-claim, and tolerates corrupt briefing.json", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-v2-briefing-"));
+  const projectDir = path.join(root, "proj");
+  try {
+    await createProjectFolder(projectDir, {
+      id: "proj-brief",
+      title: "Briefing Test",
+      question: "What explains the signal?",
+      scopeNotes: "",
+    });
+    const now = "2026-12-18T12:00:00.000Z";
+    const emptyUnit = {
+      unitKind: "global" as const,
+      unitIds: ["S1", "S2"],
+      inputHashes: ["h1"],
+      derivedFromHashes: [],
+      cohortIds: ["c1"],
+      rowFingerprintCounts: {},
+    };
+    const fakeLastRun = {
+      command: "python3",
+      args: ["script.py"],
+      pythonVersion: "Python 3.12.0",
+      scriptHash: "s1",
+      paramsHash: "p1",
+      inputHashes: { "assay.csv": "h1" },
+      resultHash: "r1",
+      exitCode: 0,
+      durationMs: 10,
+      ranAt: now,
+    };
+    const chkSupport: Check = {
+      id: "chk-main-1",
+      kind: "data",
+      title: "Primary assay",
+      role: "primary",
+      verdict: "supports",
+      summary: "Signal rose by 8.0 units in chk-main-1.",
+      dataUnit: emptyUnit,
+      declaredInputs: [],
+      result: {
+        verdict: "supports",
+        summary: "Signal rose by 8.0 units.",
+        metrics: { mean_diff: 8.0 },
+        figurePath: "figure.svg",
+      },
+      lastRun: fakeLastRun,
+      authoredBy: { actor: "agent", agentProgram: "Claude", model: "claude-sonnet-4-6" },
+      createdAt: now,
+    };
+    const chkContra: Check = {
+      id: "chk-contra-1",
+      kind: "data",
+      title: "Contradiction check",
+      role: "primary",
+      verdict: "contradicts",
+      summary: "Contradicts claim-contra (K = 1) due to flat control response.",
+      dataUnit: emptyUnit,
+      declaredInputs: [],
+      result: {
+        verdict: "contradicts",
+        summary: "Control response remained flat, ruling out claim-contra.",
+        metrics: { mean_diff: 0.1 },
+      },
+      lastRun: fakeLastRun,
+      authoredBy: { actor: "agent", agentProgram: "Codex", model: "gpt-5.4" },
+      createdAt: now,
+    };
+
+    const baseProject = await readProject(projectDir);
+    const beforeEval = evaluateProject(baseProject);
+
+    let afterProject: DraftProject = {
+      ...baseProject,
+      checks: { "chk-main-1": chkSupport, "chk-contra-1": chkContra },
+      claims: [
+        {
+          id: "claim-held",
+          text: "Candidate hypothesis. Treated samples show an {{chk-main-1:mean_diff:.1f}}-unit increase.",
+          evidence: [{ checkId: "chk-main-1", role: "primary" as const }],
+          authoredBy: { actor: "agent" as const, agentProgram: "Claude", model: "claude-sonnet-4-6" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "claim-contra",
+          text: "The effect is driven solely by a batch offset.",
+          evidence: [{ checkId: "chk-contra-1", role: "primary" as const }],
+          authoredBy: { actor: "agent" as const, agentProgram: "Claude", model: "claude-sonnet-4-6" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "claim-needs",
+          text: "Direct receptor binding mediates the effect.",
+          evidence: [],
+          needsData: "Requires cell-free receptor binding kinetics.",
+          authoredBy: { actor: "agent" as const, agentProgram: "Claude", model: "claude-sonnet-4-6" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    };
+
+    // Propose 5 pending changes including a redundant retire-claim on already-contradicted claim-contra.
+    afterProject = proposeChange(
+      afterProject,
+      {
+        id: "chg-redundant-retire",
+        kind: "retire-claim",
+        claimId: "claim-contra",
+        reason: "Already contradicted by chk-contra-1.",
+      },
+      "agent",
+      now,
+    );
+    for (let i = 1; i <= 4; i += 1) {
+      afterProject = proposeChange(
+        afterProject,
+        {
+          id: `chg-add-${i}`,
+          kind: "add-claim",
+          claimId: `claim-extra-${i}`,
+          proposedText: `Additional finding number ${i}.`,
+          reason: `Proposed after inspecting claim-held (K = 1, awaiting-user-review).`,
+        },
+        "agent",
+        now,
+      );
+    }
+
+    const afterEval = evaluateProject(afterProject);
+    const diff = computeBriefingDiff(beforeEval, afterEval, {
+      elapsedMs: 12_000,
+      stopReason: "data-insufficient",
+    });
+
+    const briefing = buildPersistedBriefing(beforeEval, afterEval, diff, {
+      runId: "ap-1234",
+      mode: "full-auto",
+      stopReason: "data-insufficient",
+      runsCompleted: 4,
+      elapsedMs: 12_000,
+      undoAvailable: true,
+      snapshotId: "snap-1234",
+    });
+
+    assertNoJargonInBriefingProse(briefing);
+    assert.equal(briefing.whatHeld.length, 1);
+    assert.equal(briefing.whatHeld[0]?.claimId, "claim-held");
+    assert.equal(briefing.whatHeld[0]?.figureCheckId, "chk-main-1");
+    assert.equal(briefing.whatRuledOut.length, 1);
+    assert.equal(briefing.whatRuledOut[0]?.claimId, "claim-contra");
+    assert.equal(briefing.whatCannotBeDecided.length, 1);
+    assert.equal(briefing.whatCannotBeDecided[0]?.claimId, "claim-needs");
+    assert.ok(briefing.whatCannotBeDecided[0]?.needsData?.includes("receptor binding kinetics"));
+
+    // Decisions capped at 3 and redundant retire-claim on contradicted claim excluded!
+    assert.equal(briefing.decisionsForUser.length, 3);
+    assert.equal(
+      briefing.decisionsForUser.some((d) => d.changeId === "chg-redundant-retire"),
+      false,
+      "Redundant retire-claim for an already-contradicted claim must be excluded from decisionsForUser",
+    );
+
+    // Atomic write & roundtrip read.
+    await writePersistedBriefing(projectDir, briefing);
+    const loaded = await readPersistedBriefing(projectDir);
+    assert.deepEqual(loaded, briefing);
+
+    // Corrupt briefing.json never crashes readPersistedBriefing.
+    await writeFile(path.join(projectDir, BRIEFING_FILE), "{not valid json", "utf8");
+    assert.equal(await readPersistedBriefing(projectDir), undefined);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Full Auto runs end-to-end from raw CSV with zero human input: deterministic Break-It before agent Break-It, no duplicate deterministic runs, rivals + needsData -> data-insufficient, and Undo restores byte-for-byte", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-v2-fullauto-"));
+  const projectDir = path.join(root, "proj");
+  const cacheDir = path.join(root, "cache");
+  const pythonsDir = path.join(root, "pythons");
+
+  try {
+    await createProjectFolder(projectDir, {
+      id: "proj-fullauto",
+      title: "Full Auto End-to-End Study",
+      question: "Does treatment raise assay values and what mechanism explains it?",
+      scopeNotes: "",
+    });
+    await writeFile(path.join(projectDir, "sources", "assay.csv"), MULTI_SITE_CSV, "utf8");
+    const claimsBefore = await readFile(path.join(projectDir, "claims.json"), "utf8");
+
+    const eventOrder: string[] = [];
+
+    const mockClaude = createScriptedAgent("Claude", "claude-sonnet-4-6", async (request) => {
+      const staging = extractStagingDir(request);
+      const scriptsDir = path.join(staging, "scripts");
+      await mkdir(scriptsDir, { recursive: true });
+
+      if (request.instruction.includes("initial scientific intake")) {
+        eventOrder.push("agent:intake");
+        await writeFile(path.join(scriptsDir, "chk-obs.py"), PRIMARY_WITH_SVG_SCRIPT, "utf8");
+        const proposal = {
+          checks: [
+            {
+              id: "chk-obs",
+              kind: "data",
+              title: "Primary treated vs vehicle assay",
+              role: "primary",
+              declaredInputs: ["assay.csv"],
+              unitColumn: "sample_id",
+              unitKind: "global",
+              scriptFile: "scripts/chk-obs.py",
+              params: { input_csv: "assay.csv" },
+              design: {
+                input_csv: "assay.csv",
+                value_column: "value",
+                comparison: {
+                  kind: "two-group",
+                  condition_column: "condition",
+                  group_a: "treated",
+                  group_b: "vehicle",
+                },
+                unit_column: "sample_id",
+                group_columns: ["site"],
+              },
+            },
+          ],
+          changes: [
+            {
+              kind: "add-claim",
+              claimId: "claim-obs",
+              proposedText: "Treatment increases assay value by {{chk-obs:mean_diff:.2f}} units.",
+              proposedEvidence: [{ checkId: "chk-obs", role: "primary" }],
+              reason: "Initial primary observation from assay.csv.",
+            },
+          ],
+        };
+        await writeFile(path.join(staging, "proposal.json"), JSON.stringify(proposal, null, 2), "utf8");
+        return;
+      }
+
+      if (request.instruction.includes("distinct causal rival explanations")) {
+        eventOrder.push("agent:rivals");
+        await writeFile(path.join(scriptsDir, "chk-sig-batch.py"), MECHANISM_SIGNATURE_SCRIPT, "utf8");
+        const proposal = {
+          checks: [
+            {
+              id: "chk-sig-batch",
+              kind: "data",
+              title: "Batch mechanism signature check",
+              role: "primary",
+              declaredInputs: ["assay.csv"],
+              unitColumn: "sample_id",
+              unitKind: "global",
+              scriptFile: "scripts/chk-sig-batch.py",
+              params: { input_csv: "assay.csv", column: "batch", reported_effect: 0.05 },
+            },
+          ],
+          changes: [
+            {
+              kind: "add-claim",
+              claimId: "expl-batch",
+              proposedText: "Batch imbalance explains the observed increase.",
+              proposedCompetingGroupId: "grp-mech",
+              proposedExplainsClaimId: "claim-obs",
+              proposedMechanismColumn: "batch",
+              proposedEvidence: [
+                {
+                  checkId: "chk-sig-batch",
+                  role: "primary",
+                  predicts: { metric: "mech_effect", low: 1.0, high: null },
+                },
+              ],
+              reason: "Testable batch confounding hypothesis.",
+            },
+            {
+              kind: "add-claim",
+              claimId: "expl-unmeasured",
+              proposedText: "An unmeasured metabolic pathway explains the observed increase.",
+              proposedCompetingGroupId: "grp-mech",
+              proposedExplainsClaimId: "claim-obs",
+              proposedNeedsData: "Requires metabolomics profiling of treated vs vehicle wells.",
+              reason: "Plausible biological mechanism not measurable in assay.csv.",
+            },
+          ],
+        };
+        await writeFile(path.join(staging, "proposal.json"), JSON.stringify(proposal, null, 2), "utf8");
+        return;
+      }
+
+      eventOrder.push("agent:other");
+      await writeFile(path.join(staging, "proposal.json"), JSON.stringify({ checks: [], changes: [] }), "utf8");
+    });
+
+    const mockCodex = createScriptedAgent("Codex", "gpt-5.4", async (request) => {
+      eventOrder.push("agent:break-it");
+      // Verify deterministic Break-It checks already ran and were attached to claim-obs BEFORE cross-provider agent Break-It!
+      const projectNow = await readProject(projectDir);
+      const claimObs = projectNow.claims.find((c) => c.id === "claim-obs");
+      assert.ok(claimObs, "Expected claim-obs to exist before agent Break-It");
+      const detCheckCount = claimObs.evidence.filter((e) => e.checkId.startsWith("breakit-")).length;
+      assert.ok(
+        detCheckCount >= 4,
+        `Expected deterministic Break-It checks (duplicate-rows, label-permutation, leave-one-group-out, subgroup-reversal) to run BEFORE agent Break-It (found ${detCheckCount})`,
+      );
+
+      const staging = extractStagingDir(request);
+      const scriptsDir = path.join(staging, "scripts");
+      await mkdir(scriptsDir, { recursive: true });
+      await writeFile(path.join(scriptsDir, "chk-agent-bi.py"), PASSING_AGENT_BREAKIT_SCRIPT, "utf8");
+      const proposal = {
+        checks: [
+          {
+            id: "chk-agent-bi",
+            kind: "data",
+            title: "Cross-provider adversarial check",
+            role: "break-it",
+            targetClaimIds: ["claim-obs"],
+            declaredInputs: ["assay.csv"],
+            scriptFile: "scripts/chk-agent-bi.py",
+            params: { input_csv: "assay.csv" },
+          },
+        ],
+        changes: [],
+      };
+      await writeFile(path.join(staging, "proposal.json"), JSON.stringify(proposal, null, 2), "utf8");
+    });
+
+    const runner = new V2AgentRunner({
+      agentPrograms: [mockClaude, mockCodex],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: pythonsDir,
+      uvPath: "uv",
+      sandboxMode: "workspace-only",
+      requireFigure: true,
+    });
+    const autopilot = new V2AutopilotController({ agentRunner: runner });
+
+    await autopilot.start("proj-fullauto", projectDir, {
+      mode: "full-auto",
+      scope: "all",
+      maxDurationMs: 60_000,
+      maxRuns: 12,
+      stopWhen: "separated",
+    });
+    const finalStatus = await autopilot.waitForCompletion("proj-fullauto");
+
+    assert.equal(finalStatus.mode, "full-auto");
+    assert.equal(
+      finalStatus.stopReason,
+      "data-insufficient",
+      `Expected competing group with live needsData explanation to stop with data-insufficient, got ${finalStatus.stopReason}`,
+    );
+    assert.deepEqual(eventOrder.slice(0, 3), ["agent:intake", "agent:break-it", "agent:rivals"]);
+
+    const projectAfter = await readProject(projectDir);
+    const claimObs = projectAfter.claims.find((c) => c.id === "claim-obs");
+    assert.ok(claimObs);
+    assert.equal(claimObs.reviewState, "unreviewed");
+    assert.equal(
+      projectAfter.trackedChanges.find((c) => c.claimId === "claim-obs")?.resolvedBy,
+      "full-auto",
+    );
+
+    const detChecksAfterFirstRun = Object.keys(projectAfter.checks).filter((id) => id.startsWith("breakit-"));
+    assert.equal(detChecksAfterFirstRun.length, 4, "Expected exactly 4 deterministic Break-It checks for 1 group_column + unit_column");
+
+    // Verify persisted briefing was written cleanly with zero raw IDs/jargon.
+    const briefing = await readPersistedBriefing(projectDir);
+    assert.ok(briefing, "Expected briefing.json to be persisted after Full Auto");
+    assert.equal(briefing.mode, "full-auto");
+    assert.equal(briefing.undoAvailable, true);
+    assertNoJargonInBriefingProse(briefing);
+
+    // Running Full Auto a second time MUST NOT duplicate identical (scriptHash, paramsHash) deterministic Break-It checks,
+    // AND starting session #2 consumes session #1's snapshot so undo never cascades across sessions!
+    await autopilot.start("proj-fullauto", projectDir, {
+      mode: "full-auto",
+      scope: "break-it",
+      maxDurationMs: 20_000,
+      maxRuns: 5,
+      stopWhen: "budget",
+    });
+    const secondStatus = await autopilot.waitForCompletion("proj-fullauto");
+    assert.equal(secondStatus.runsCompleted, 0, "Re-running Full Auto break-it must skip already-run identical deterministic & agent Break-It checks");
+    const projectAfterSecond = await readProject(projectDir);
+    const detChecksAfterSecondRun = Object.keys(projectAfterSecond.checks).filter((id) => id.startsWith("breakit-"));
+    assert.equal(detChecksAfterSecondRun.length, 4, "Must never duplicate identical (scriptHash, paramsHash) deterministic Break-It checks");
+
+    // First snapshot is now consumed (no cascade!); undoing latest snapshot undoes session #2 only, leaving session #1's work intact.
+    assert.ok(briefing.snapshotId);
+    await assert.rejects(
+      () => undoFullAutoSnapshot(projectDir, briefing.snapshotId!),
+      /already been undone/,
+    );
+    const latestAfterSecond = await getLatestUndoableSnapshot(projectDir);
+    assert.ok(latestAfterSecond !== undefined && latestAfterSecond.snapshotId !== briefing.snapshotId);
+    await undoFullAutoSnapshot(projectDir, latestAfterSecond.snapshotId);
+    assert.equal(await getLatestUndoableSnapshot(projectDir), undefined, "No older snapshot becomes undoable after undo");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Full Auto policy respects scientist-confirmed claims, forbids remove/reclassify evidence, caps at 6 live claims and 1 refinement level, and classifyCompetingOutcome ignores retired claims", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-v2-policy-"));
+  const projectDir = path.join(root, "proj");
+  try {
+    await createProjectFolder(projectDir, {
+      id: "proj-policy",
+      title: "Policy Boundary Study",
+      question: "Do trust boundaries hold under Full Auto?",
+      scopeNotes: "",
+    });
+    const now = "2026-12-18T12:00:00.000Z";
+    await writeFile(path.join(projectDir, "sources", "paper-a.txt"), "Contradicting passage text.\n", "utf8");
+    await writeFile(path.join(projectDir, "sources", "paper-b.txt"), "Supporting passage text.\n", "utf8");
+    const hashA = await readFile(path.join(projectDir, "sources", "paper-a.txt")).then((b) =>
+      createHash("sha256").update(b).digest("hex"),
+    );
+    const hashB = await readFile(path.join(projectDir, "sources", "paper-b.txt")).then((b) =>
+      createHash("sha256").update(b).digest("hex"),
+    );
+    const emptyUnit = {
+      unitKind: "global" as const,
+      unitIds: ["S1"],
+      inputHashes: [hashA],
+      derivedFromHashes: [],
+      cohortIds: ["c1"],
+      rowFingerprintCounts: {},
+    };
+    const disjointUnit = {
+      unitKind: "global" as const,
+      unitIds: ["S99"],
+      inputHashes: [hashB],
+      derivedFromHashes: [],
+      cohortIds: ["c99"],
+      rowFingerprintCounts: {},
+    };
+    const contraCheck: Check = {
+      id: "chk-contra",
+      kind: "passage",
+      title: "Contradicting check",
+      role: "primary",
+      verdict: "contradicts",
+      summary: "Effect fails to replicate.",
+      dataUnit: emptyUnit,
+      declaredInputs: ["paper-a.txt"],
+      passage: { sourceFile: "paper-a.txt", sourceHash: hashA, page: 1, quote: "Contradicting passage text." },
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    };
+    const supportCheck: Check = {
+      id: "chk-sup",
+      kind: "passage",
+      title: "Supporting check",
+      role: "primary",
+      verdict: "supports",
+      summary: "Effect holds.",
+      dataUnit: disjointUnit,
+      declaredInputs: ["paper-b.txt"],
+      passage: { sourceFile: "paper-b.txt", sourceHash: hashB, page: 1, quote: "Supporting passage text." },
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    };
+
+    const base = await readProject(projectDir);
+    let project: DraftProject = {
+      ...base,
+      checks: { "chk-contra": contraCheck, "chk-sup": supportCheck },
+      claims: [
+        {
+          id: "claim-confirmed",
+          text: "Scientist-confirmed finding.",
+          evidence: [{ checkId: "chk-contra", role: "primary" as const }],
+          // No reviewState => scientist-confirmed!
+          authoredBy: { actor: "scientist" as const },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "claim-unrev-contra",
+          text: "Auto-accepted finding that got contradicted.",
+          evidence: [{ checkId: "chk-contra", role: "primary" as const }],
+          reviewState: "unreviewed" as const,
+          authoredBy: { actor: "agent" as const },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "claim-refined-1",
+          text: "Level-1 refined finding.",
+          evidence: [{ checkId: "chk-sup", role: "primary" as const }],
+          refinedFrom: "claim-confirmed",
+          reviewState: "unreviewed" as const,
+          authoredBy: { actor: "agent" as const },
+          createdAt: now,
+          updatedAt: now,
+        },
+        // Add 3 more live claims (total 6 live once claim-unrev-contra is retired -> 5, so only 1 more add-claim fits!).
+        ...[1, 2, 3].map(
+          (i): Claim => ({
+            id: `claim-live-${i}`,
+            text: `Live finding ${i}.`,
+            evidence: [{ checkId: "chk-sup", role: "primary" }],
+            competingGroupId: i <= 2 ? "grp-live" : undefined,
+            reviewState: "unreviewed",
+            authoredBy: { actor: "agent" },
+            createdAt: now,
+            updatedAt: now,
+          }),
+        ),
+        // Retired claim in grp-live MUST be ignored by classifyCompetingOutcome!
+        {
+          id: "claim-retired-needs",
+          text: "Retired needs-data explanation.",
+          evidence: [],
+          competingGroupId: "grp-live",
+          needsData: "Old missing measurement",
+          retiredAt: now,
+          retiredReason: "Scientist retired this explanation.",
+          authoredBy: { actor: "agent" as const },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    };
+
+    // Propose changes testing every trust boundary:
+    project = proposeChange(
+      project,
+      { id: "chg-reword-confirmed", kind: "reword-claim", claimId: "claim-confirmed", proposedText: "Hacked.", reason: "Must be blocked." },
+      "agent",
+      now,
+    );
+    project = proposeChange(
+      project,
+      { id: "chg-retire-confirmed", kind: "retire-claim", claimId: "claim-confirmed", reason: "Must be blocked even though contradicted." },
+      "agent",
+      now,
+    );
+    project = proposeChange(
+      project,
+      { id: "chg-remove-ev", kind: "remove-evidence", claimId: "claim-unrev-contra", targetCheckId: "chk-contra", reason: "Must be blocked." },
+      "agent",
+      now,
+    );
+    project = proposeChange(
+      project,
+      { id: "chg-reclass-ev", kind: "reclassify-evidence", claimId: "claim-unrev-contra", targetCheckId: "chk-contra", proposedRole: "context", reason: "Must be blocked." },
+      "agent",
+      now,
+    );
+    project = proposeChange(
+      project,
+      { id: "chg-retire-unrev", kind: "retire-claim", claimId: "claim-unrev-contra", reason: "Allowed on unreviewed contradicted claim." },
+      "agent",
+      now,
+    );
+    project = proposeChange(
+      project,
+      {
+        id: "chg-refine-level2",
+        kind: "add-claim",
+        claimId: "claim-refined-2",
+        proposedText: "Second-level refinement.",
+        proposedRefinedFrom: "claim-refined-1",
+        reason: "Must be blocked by max-1 refinement depth.",
+      },
+      "agent",
+      now,
+    );
+    project = proposeChange(
+      project,
+      { id: "chg-add-slot6", kind: "add-claim", claimId: "claim-slot-6", proposedText: "Fills slot 6.", reason: "Allowed up to 6 live claims." },
+      "agent",
+      now,
+    );
+    project = proposeChange(
+      project,
+      { id: "chg-add-slot7", kind: "add-claim", claimId: "claim-slot-7", proposedText: "Exceeds 6 live claims.", reason: "Must remain pending due to 6-claim cap." },
+      "agent",
+      now,
+    );
+
+    await writeProject(projectDir, project);
+    const applied = await applyFullAutoPolicies(projectDir);
+
+    assert.deepEqual(applied.acceptedChangeIds, ["chg-retire-unrev", "chg-add-slot6"]);
+    const updated = await readProject(projectDir);
+
+    // Scientist-confirmed claim was NEVER modified or retired!
+    const confirmed = updated.claims.find((c) => c.id === "claim-confirmed")!;
+    assert.equal(confirmed.text, "Scientist-confirmed finding.");
+    assert.equal(confirmed.retiredAt, undefined);
+
+    // Unreviewed contradicted claim WAS retired non-destructively.
+    assert.ok(updated.claims.find((c) => c.id === "claim-unrev-contra")?.retiredAt !== undefined);
+
+    // Exactly 6 live non-retired claims total; slot 7 and level-2 refinement remain pending.
+    assert.equal(updated.claims.filter((c) => c.retiredAt === undefined).length, 6);
+    assert.equal(updated.trackedChanges.find((c) => c.id === "chg-add-slot7")?.status, "pending");
+    assert.equal(updated.trackedChanges.find((c) => c.id === "chg-refine-level2")?.status, "pending");
+    assert.equal(updated.trackedChanges.find((c) => c.id === "chg-reword-confirmed")?.status, "pending");
+    assert.equal(updated.trackedChanges.find((c) => c.id === "chg-retire-confirmed")?.status, "pending");
+
+    // classifyCompetingOutcome ignores retired needsData claim:
+    // Make claim-live-2 contradicted so grp-live has 1 supported live claim (claim-live-1), 1 contradicted live claim (claim-live-2), and 1 RETIRED needsData claim -> MUST return one-supported-survivor!
+    const withOneLiveSurvivor = {
+      ...updated,
+      claims: updated.claims.map((c) =>
+        c.id === "claim-live-2" ? { ...c, evidence: [{ checkId: "chk-contra", role: "primary" as const }] } : c,
+      ),
+    };
+    const evalRetiredIgnored = evaluateProject(withOneLiveSurvivor);
+    assert.equal(classifyCompetingOutcome(evalRetiredIgnored), "one-supported-survivor");
+
+    // Un-retiring the needsData claim flips classifyCompetingOutcome to data-insufficient!
+    const withLiveNeedsData = {
+      ...withOneLiveSurvivor,
+      claims: withOneLiveSurvivor.claims.map((c) => {
+        if (c.id !== "claim-retired-needs") return c;
+        const { retiredAt: _a, retiredReason: _r, ...liveNeeds } = c;
+        return liveNeeds;
+      }),
+    };
+    assert.equal(classifyCompetingOutcome(evaluateProject(withLiveNeedsData)), "data-insufficient");
+
+    // Fable Note 1: when a contradicted rival is auto-retired leaving 1 live supported survivor in that group,
+    // classifyCompetingOutcome MUST return "one-supported-survivor" (not "no-competing-groups").
+    const withRetiredContradictedRival: DraftProject = {
+      ...withOneLiveSurvivor,
+      claims: withOneLiveSurvivor.claims.map((c) =>
+        c.id === "claim-live-2"
+          ? { ...c, retiredAt: now, retiredReason: "Auto-retired after contradiction" }
+          : c,
+      ),
+    };
+    assert.equal(classifyCompetingOutcome(evaluateProject(withRetiredContradictedRival)), "one-supported-survivor");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("T4 Fable review regressions (M2, M3): finalized undo refuses after later edit, two snapshots never cascade, and briefing preserves hyphenated scientific prose & K = 3 clusters", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-v2-t4-reg-"));
+  const projectDir = path.join(root, "proj");
+  try {
+    await createProjectFolder(projectDir, {
+      id: "proj-t4-reg",
+      title: "T4 Regressions",
+      question: "Does dose-response hold across clusters?",
+      scopeNotes: "",
+    });
+    const now = "2026-12-18T12:00:00.000Z";
+
+    // M3: briefing sanitizer MUST NOT rewrite hyphenated scientific terms ("dose-response", "claim-level")
+    // or scientific notation ("K = 3 clusters"), even when a claim ID is "dose-response".
+    const proj = await readProject(projectDir);
+    const proseProject: DraftProject = {
+      ...proj,
+      claims: [
+        {
+          id: "dose-response",
+          text: "The dose-response relationship is monotonic; k-means with K = 3 clusters separates responders at claim-level resolution.",
+          evidence: [],
+          needsData: "Requires dose-response curves across K = 3 clusters.",
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    };
+    const evalProse = evaluateProject(proseProject);
+    const proseBriefing = buildPersistedBriefing(evalProse, evalProse, computeBriefingDiff(evalProse, evalProse), {
+      mode: "single-run",
+      stopReason: "completed",
+    });
+    assert.equal(proseBriefing.whatCannotBeDecided.length, 1);
+    const summary = proseBriefing.whatCannotBeDecided[0]!.summary;
+    const needs = proseBriefing.whatCannotBeDecided[0]!.needsData!;
+    assert.ok(summary.includes("dose-response"), `Expected "dose-response" preserved in: ${summary}`);
+    assert.ok(summary.includes("K = 3 clusters"), `Expected "K = 3 clusters" preserved in: ${summary}`);
+    assert.ok(summary.includes("claim-level"), `Expected "claim-level" preserved in: ${summary}`);
+    assert.ok(needs.includes("dose-response") && needs.includes("K = 3 clusters"));
+
+    // M2: finalized Full Auto snapshot refuses undo once scientist edits the project afterwards.
+    const snap1 = await createFullAutoSnapshot(projectDir, "run-1");
+    await mkdir(path.join(projectDir, "checks", "chk-session-1"), { recursive: true });
+    await writeFile(path.join(projectDir, "checks", "chk-session-1", "marker.txt"), "s1\n", "utf8");
+    await finalizeFullAutoSnapshot(projectDir, snap1.snapshotId);
+    assert.equal((await getLatestUndoableSnapshot(projectDir))?.snapshotId, snap1.snapshotId);
+
+    // Scientist edits project title after session 1 ended -> undo becomes unavailable and throws SnapshotStaleError!
+    const current = await readProject(projectDir);
+    await writeProject(projectDir, { ...current, title: "Edited by scientist later" });
+    assert.equal(await getLatestUndoableSnapshot(projectDir), undefined);
+    await assert.rejects(
+      () => undoFullAutoSnapshot(projectDir, snap1.snapshotId),
+      SnapshotStaleError,
+    );
+
+    // Two sequential snapshots: creating snap2 consumes snap1; undoing snap2 leaves NO undoable snapshot.
+    const snap2 = await createFullAutoSnapshot(projectDir, "run-2");
+    await finalizeFullAutoSnapshot(projectDir, snap2.snapshotId);
+    await undoFullAutoSnapshot(projectDir, snap2.snapshotId);
+    assert.equal(await getLatestUndoableSnapshot(projectDir), undefined);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("End-to-end miniature Coral Reefs Full Auto: causal rival set, retained ruled-out claim, persisted briefing, clean export run_all.py, and byte-for-byte Undo", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-v2-coral-e2e-"));
+  const projectDir = path.join(root, "coral-project");
+  const exportDir = path.join(root, "coral-export");
+  const cacheDir = path.join(root, "cache");
+  try {
+    await createProjectFolder(projectDir, {
+      id: "coral-reefs-mini",
+      title: "Miniature Coral Reefs Bleaching Study",
+      question: "Does depth buffer coral bleaching across ecoregions, and which mechanism explains the difference?",
+      scopeNotes: "",
+    });
+    const coralCsv = [
+      "site_id,ecoregion,depth_band,irradiance_idx,thermal_stress,bleaching_pct",
+      "R01,RedSea,deep,0.35,1.1,12.1",
+      "R02,RedSea,deep,0.38,1.2,13.4",
+      "R03,RedSea,shallow,0.88,1.0,28.2",
+      "R04,RedSea,shallow,0.92,1.1,30.1",
+      "R05,Caribbean,deep,0.33,2.4,14.2",
+      "R06,Caribbean,deep,0.36,2.5,15.6",
+      "R07,Caribbean,shallow,0.86,2.3,31.3",
+      "R08,Caribbean,shallow,0.91,2.6,33.2",
+      "R09,GreatBarrier,deep,0.34,1.5,11.3",
+      "R10,GreatBarrier,deep,0.37,1.6,12.4",
+      "R11,GreatBarrier,shallow,0.87,1.4,27.1",
+      "R12,GreatBarrier,shallow,0.90,1.5,29.4",
+      "",
+    ].join("\n");
+    await writeFile(path.join(projectDir, "sources", "coral_mini.csv"), coralCsv, "utf8");
+    const claimsBefore = await readFile(path.join(projectDir, "claims.json"), "utf8");
+
+    const coralPrimaryScript = `import argparse, csv, json
+from pathlib import Path
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--params", required=True)
+    p.add_argument("--out", required=True)
+    a = p.parse_args()
+    vals = {"deep": [], "shallow": []}
+    with (Path("sources") / "coral_mini.csv").open("r", encoding="utf-8", newline="") as f:
+        for row in csv.DictReader(f):
+            vals[row["depth_band"]].append(float(row["bleaching_pct"]))
+    diff = round((sum(vals["shallow"])/len(vals["shallow"])) - (sum(vals["deep"])/len(vals["deep"])), 3)
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "coral.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60"><rect width="120" height="60" fill="#fff"/></svg>\\n', encoding="utf-8")
+    (out / "result.json").write_text(json.dumps({"verdict": "supports", "summary": f"Shallow reefs bleached +{diff:.1f}% more than deep reefs.", "metrics": {"diff": diff}, "figurePath": "coral.svg"}) + "\\n", encoding="utf-8")
+if __name__ == "__main__":
+    main()
+`;
+
+    const coralDiscrimScript = `import argparse, csv, json
+from pathlib import Path
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--params", required=True)
+    p.add_argument("--out", required=True)
+    a = p.parse_args()
+    params = json.loads(Path(a.params).read_text(encoding="utf-8"))
+    # Compute shallow-vs-deep bleaching effect stratified across ecoregions using the mechanism column.
+    col = params.get("column", "irradiance_idx")
+    deep_vals, shallow_vals = [], []
+    with (Path("sources") / "coral_mini.csv").open("r", encoding="utf-8", newline="") as f:
+        for row in csv.DictReader(f):
+            _ = float(row[col])
+            (deep_vals if row["depth_band"] == "deep" else shallow_vals).append(float(row["bleaching_pct"]))
+    effect = round((sum(shallow_vals)/len(shallow_vals)) - (sum(deep_vals)/len(deep_vals)), 3)
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "discrim.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60"><rect width="120" height="60" fill="#fff"/></svg>\\n', encoding="utf-8")
+    (out / "result.json").write_text(json.dumps({
+        "verdict": "supports",
+        "summary": f"Depth effect persists across ecoregions ({effect:.1f}%).",
+        "metrics": {"effect": effect},
+        "intervals": {"effect": {"low": round(effect - 1.5, 3), "high": round(effect + 1.5, 3)}},
+        "figurePath": "discrim.svg",
+    }) + "\\n", encoding="utf-8")
+if __name__ == "__main__":
+    main()
+`;
+
+    let biCount = 0;
+    const coralAgent = createScriptedAgent("Claude", "claude-sonnet-4-6", async (req) => {
+      const stagingDir = extractStagingDir(req);
+      const scriptsDir = path.join(stagingDir, "scripts");
+      await mkdir(scriptsDir, { recursive: true });
+      if (req.instruction.includes("initial scientific intake")) {
+        await writeFile(path.join(scriptsDir, "chk-coral-obs.py"), coralPrimaryScript, "utf8");
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            checks: [
+              {
+                id: "chk-coral-obs",
+                kind: "data",
+                title: "Shallow vs deep coral bleaching",
+                role: "primary",
+                declaredInputs: ["coral_mini.csv"],
+                unitColumn: "site_id",
+                unitKind: "global",
+                scriptFile: "scripts/chk-coral-obs.py",
+                params: {},
+                design: {
+                  input_csv: "coral_mini.csv",
+                  value_column: "bleaching_pct",
+                  comparison: {
+                    kind: "two-group",
+                    condition_column: "depth_band",
+                    group_a: "shallow",
+                    group_b: "deep",
+                  },
+                  group_columns: ["ecoregion"],
+                  unit_column: "site_id",
+                },
+              },
+            ],
+            changes: [
+              {
+                kind: "add-claim",
+                claimId: "claim-depth-buffer",
+                proposedText: "Deep reefs bleach {{chk-coral-obs:diff:.1f}} percentage points less than shallow reefs across all three ecoregions.",
+                proposedEvidence: [{ checkId: "chk-coral-obs", role: "primary" }],
+                reason: "Primary depth-band comparison on coral_mini.csv.",
+              },
+            ],
+          }),
+          "utf8",
+        );
+      } else if (req.instruction.includes("distinct causal rival explanations")) {
+        await writeFile(path.join(scriptsDir, "chk-sig-coral.py"), coralDiscrimScript, "utf8");
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            checks: [
+              {
+                id: "chk-sig-coral",
+                kind: "data",
+                title: "Discriminating irradiance vs thermal stress signature check",
+                role: "primary",
+                declaredInputs: ["coral_mini.csv"],
+                unitColumn: "site_id",
+                unitKind: "global",
+                scriptFile: "scripts/chk-sig-coral.py",
+                params: { column: "irradiance_idx", alt_column: "thermal_stress" },
+              },
+            ],
+            changes: [
+              {
+                kind: "add-claim",
+                claimId: "claim-light-attenuation",
+                proposedText: "Depth attenuates irradiance directly across every ecoregion.",
+                proposedCompetingGroupId: "grp-coral-mech",
+                proposedExplainsClaimId: "claim-depth-buffer",
+                proposedMechanismColumn: "irradiance_idx",
+                proposedEvidence: [
+                  {
+                    checkId: "chk-sig-coral",
+                    role: "primary",
+                    predicts: { metric: "effect", low: 10, high: null },
+                  },
+                ],
+                reason: "Direct depth-irradiance hypothesis.",
+              },
+              {
+                kind: "add-claim",
+                claimId: "claim-thermal-confound",
+                proposedText: "Regional thermal stress differences fully account for the depth gradient.",
+                proposedCompetingGroupId: "grp-coral-mech",
+                proposedExplainsClaimId: "claim-depth-buffer",
+                proposedMechanismColumn: "thermal_stress",
+                proposedEvidence: [
+                  {
+                    checkId: "chk-sig-coral",
+                    role: "primary",
+                    predicts: { metric: "effect", low: null, high: 2 },
+                  },
+                ],
+                reason: "Thermal-stress confounding rival.",
+              },
+            ],
+          }),
+          "utf8",
+        );
+      } else if (req.instruction.includes("Break-It")) {
+        biCount += 1;
+        const biCheckId = `chk-coral-bi-${biCount}`;
+        const targetId = req.instruction.includes("claim-light-attenuation")
+          ? "claim-light-attenuation"
+          : "claim-depth-buffer";
+        await writeFile(path.join(scriptsDir, `${biCheckId}.py`), coralPrimaryScript, "utf8");
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            checks: [
+              {
+                id: biCheckId,
+                kind: "data",
+                title: `Adversarial ecoregion check ${biCount}`,
+                role: "break-it",
+                targetClaimIds: [targetId],
+                declaredInputs: ["coral_mini.csv"],
+                unitColumn: "site_id",
+                unitKind: "global",
+                scriptFile: `scripts/${biCheckId}.py`,
+                params: {},
+              },
+            ],
+          }),
+          "utf8",
+        );
+      } else {
+        await writeFile(path.join(stagingDir, "proposal.json"), JSON.stringify({ checks: [], changes: [] }), "utf8");
+      }
+    });
+
+    const runner = new V2AgentRunner({
+      agentPrograms: [coralAgent],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      pythonCommand: "python3",
+      sandboxMode: "workspace-only",
+      requireFigure: true,
+    });
+    const autopilot = new V2AutopilotController({ agentRunner: runner });
+
+    await autopilot.start("coral-reefs-mini", projectDir, {
+      mode: "full-auto",
+      scope: "all",
+      maxDurationMs: 45_000,
+      maxRuns: 12,
+      stopWhen: "separated",
+    });
+    const finalStatus = await autopilot.waitForCompletion("coral-reefs-mini");
+    const projectAfter = await readProject(projectDir);
+    assert.equal(
+      finalStatus.stopReason,
+      "one-supported-survivor",
+      `Got ${finalStatus.stopReason}; runs=${finalStatus.runsCompleted}; claims=${JSON.stringify(projectAfter.claims.map((c) => ({ id: c.id, grp: c.competingGroupId, ev: c.evidence.length })))}; checks=${JSON.stringify(Object.values(projectAfter.checks).map((c) => ({ id: c.id, v: c.verdict, s: c.summary })))}; pending=${JSON.stringify(projectAfter.trackedChanges.map((t) => ({ id: t.id, st: t.status, kind: t.kind, cid: t.claimId })))}`,
+    );
+    // Causal rival set created: surviving explanation + contradicted rival retained in claims.json!
+    const lightClaim = projectAfter.claims.find((c) => c.id === "claim-light-attenuation");
+    const thermalClaim = projectAfter.claims.find((c) => c.id === "claim-thermal-confound");
+    assert.ok(lightClaim, "Expected surviving causal explanation");
+    assert.ok(thermalClaim, "Expected contradicted causal rival retained in claims.json");
+    const evaluatedAfter = evaluateProject(projectAfter);
+    assert.equal(evaluatedAfter.claims.find((c) => c.claim.id === "claim-light-attenuation")?.primaryStatus, "observed");
+    assert.equal(evaluatedAfter.claims.find((c) => c.claim.id === "claim-thermal-confound")?.primaryStatus, "contradicted");
+
+    // Persisted briefing written cleanly.
+    const coralBriefing = await readPersistedBriefing(projectDir);
+    assert.ok(coralBriefing !== undefined);
+    assert.equal(coralBriefing.undoAvailable, true);
+    assert.ok(coralBriefing.whatHeld.length >= 1);
+    assert.ok(coralBriefing.whatRuledOut.some((r) => r.claimId === "claim-thermal-confound"));
+    assertNoJargonInBriefingProse(coralBriefing);
+
+    // Reproducible export bundle runs python3 run_all.py cleanly with exit code 0!
+    const exported = await exportReproducibleBundle(projectDir, exportDir);
+    assert.ok(exported.exportedChecks.length >= 2);
+    const { stdout } = await execFileAsync("python3", [exported.runAllPath], {
+      cwd: exported.destDir,
+      timeout: 30_000,
+    });
+    assert.match(stdout, /PASS|OK|verified/i);
+
+    // One-click Undo restores claims.json byte-for-byte and removes all session-created checks!
+    const latestSnap = await getLatestUndoableSnapshot(projectDir);
+    assert.ok(latestSnap !== undefined);
+    const undoRes = await undoFullAutoSnapshot(projectDir, latestSnap.snapshotId);
+    assert.ok(undoRes.restoredChecksRemoved.includes("chk-coral-obs"));
+    assert.ok(undoRes.restoredChecksRemoved.includes("chk-sig-coral"));
+    assert.equal(await readFile(path.join(projectDir, "claims.json"), "utf8"), claimsBefore);
+    assert.deepEqual(await readdir(path.join(projectDir, "checks")).catch(() => [] as string[]), []);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
