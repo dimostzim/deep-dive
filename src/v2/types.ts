@@ -12,6 +12,41 @@ export interface AuthorStamp {
 
 export type CheckKind = "data" | "passage";
 
+export type CheckOrigin = "local" | "fetched";
+
+export type ClaimRelevanceRole = "direct" | "limitation" | "alternative" | "background";
+
+export type ClaimRetiredKind = "contradicted" | "dismissed" | "source-removed";
+
+export interface FetchedSourceRecord {
+  relPath: string;
+  title: string;
+  requestedUrl: string;
+  finalUrl: string;
+  host: string;
+  retrievedAt: string;
+  sha256: string;
+  sizeBytes: number;
+  kind: "paper" | "table";
+  doi?: string;
+  forClaimId?: string;
+  reason: string;
+  extractedAccessions?: string[];
+  agentProgram?: string;
+  model?: string;
+}
+
+export interface SearchAttemptRecord {
+  id: string;
+  query: string;
+  targetClaimId?: string;
+  kind: "papers" | "data" | "any";
+  attemptedAt: string;
+  foundCount: number;
+  keptCount: number;
+  note?: string;
+}
+
 export type CheckRole = "primary" | "replication" | "control" | "break-it" | "context";
 
 export type CheckVerdict = "supports" | "contradicts" | "fragile" | "inconclusive" | "failed" | "stale";
@@ -157,6 +192,8 @@ export interface Check {
   dataUnit: DataUnit;
   /** Source filenames relative to sources/ declared by this check. */
   declaredInputs: string[];
+  /** Whether this check operates on user-supplied local files or web-fetched sources. */
+  origin?: CheckOrigin;
   /** Relative path to script.py (data checks only), e.g. "checks/<id>/script.py". */
   scriptPath?: string;
   /** Relative path to params.json (data checks only), e.g. "checks/<id>/params.json". */
@@ -198,10 +235,20 @@ export interface Claim {
   mechanismColumn?: string;
   /** Optional plain-language description of missing measurement needed to test this claim. */
   needsData?: string;
+  /** Linked check IDs whose check.result.needsData gap was cleared when this claim's needsData was cleared. */
+  needsDataClearedCheckIds?: string[];
+  /** Per-check snapshot token (`${resultHash}|${trimmedNeedsData}`) recorded when clearing needsData so a rerun raising a new gap surfaces immediately. */
+  needsDataClearedSnapshots?: Record<string, string>;
+  /** How this claim relates to the project question. */
+  relevanceRole?: ClaimRelevanceRole;
+  /** Optional plain-language note explaining how this claim relates to the question. */
+  relevanceNote?: string;
   /** ISO timestamp when this claim was non-destructively retired. */
   retiredAt?: string;
   /** Plain-language reason recorded when this claim was retired. */
   retiredReason?: string;
+  /** Categorizes why this claim was retired (contradicted, dismissed, or source-removed). */
+  retiredKind?: ClaimRetiredKind;
   /** When "unreviewed", claim was auto-accepted in Full-Auto mode and awaits scientist confirmation. */
   reviewState?: "unreviewed";
   authoredBy: AuthorStamp;
@@ -223,6 +270,8 @@ export interface TrackedChange {
   proposedExplainsClaimId?: string;
   proposedMechanismColumn?: string;
   proposedNeedsData?: string;
+  proposedRelevanceRole?: ClaimRelevanceRole;
+  proposedRelevanceNote?: string;
   targetCheckId?: string;
   proposedRole?: CheckRole;
   reason: string;
@@ -243,6 +292,39 @@ export interface ProjectGuidanceItem {
   createdAt: string;
 }
 
+export type DirectionQuestionEffect = "sets-question" | "focus";
+
+export interface DirectionOption {
+  id: string;
+  label: string;
+  recommended?: boolean;
+}
+
+export interface DirectionQuestion {
+  id: string;
+  prompt: string;
+  effect: DirectionQuestionEffect;
+  /** Source filenames or CSV/TSV column names verifying this question is grounded in the actual project files. */
+  groundedIn: string[];
+  options: DirectionOption[];
+}
+
+export interface DirectionAnswer {
+  optionId?: string;
+  otherText?: string;
+}
+
+export type DirectionBriefStatus = "awaiting-user" | "applied" | "skipped";
+
+export interface ProjectDirectionBrief {
+  status: DirectionBriefStatus;
+  questions: DirectionQuestion[];
+  answers?: Record<string, DirectionAnswer>;
+  resolvedBy?: "scientist" | "full-auto";
+  createdAt: string;
+  resolvedAt?: string;
+}
+
 export interface DraftProject {
   schemaVersion: typeof V2_SCHEMA_VERSION;
   id: string;
@@ -256,6 +338,16 @@ export interface DraftProject {
   trackedChanges: TrackedChange[];
   /** Optional scientist guidance notes steering agent runs. */
   guidance?: ProjectGuidanceItem[];
+  /** Short plain-language overview of dropped sources (especially when question is blank). */
+  overviewSummary?: string;
+  /** Up to 3 clickable suggested research questions derived from the dropped sources. */
+  suggestedQuestions?: string[];
+  /** Optional file-grounded direction grill questions and resolution state. */
+  directionBrief?: ProjectDirectionBrief;
+  /** Short plain-language summary answering the project question. */
+  answerSummary?: string;
+  /** Provenance records for web-fetched papers and tables stored under sources/fetched/. */
+  fetchedSources?: FetchedSourceRecord[];
   createdAt: string;
   updatedAt: string;
 }
@@ -303,6 +395,12 @@ export interface EvaluatedClaim {
   isCompeting: boolean;
   supportingCheckIds: string[];
   contradictingCheckIds: string[];
+  /** True when valid linked passage checks include both supporting and contradicting excerpts. */
+  hasPassageDisagreement?: boolean;
+  /** IDs of valid linked passage checks whose effective verdict supports this claim (including context passages). */
+  supportingPassageCheckIds?: string[];
+  /** IDs of valid linked passage checks whose effective verdict contradicts this claim (including context passages). */
+  contradictingPassageCheckIds?: string[];
   /** Supporting check IDs blocked from counting toward S/K because they are not disjoint from refinedFrom parent evidence. */
   refinedSupportBlockedCheckIds?: string[];
   breakItSummaries: string[];

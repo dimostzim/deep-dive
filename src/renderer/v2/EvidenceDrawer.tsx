@@ -2,15 +2,14 @@ import {
   AlertTriangle,
   ArrowRight,
   Check as CheckIcon,
-  Code2,
   Copy,
   Database,
   ExternalLink,
-  FileSearch,
+  FileText,
+  Globe,
   Loader2,
   Play,
   RotateCcw,
-  SlidersHorizontal,
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -18,22 +17,28 @@ import type {
   V2CheckDetailResponse,
   V2FigureItem,
   V2ProjectStateResponse,
+  V2SourceInfo,
   V2UpdateParamsResponse,
 } from "../../v2/api-types.ts";
+import {
+  formatClaimProsePlain,
+  formatClaimWhySentence,
+  formatEvidenceRoleLabel,
+  formatPlainOutcomeLabel,
+  formatPrimaryStatusLabel,
+  formatStaleReasonsPlain,
+  getEffectiveNeedsData,
+  resolvePlainOutcomeTone,
+  resolveTextWithLiveValues,
+} from "../../v2/draft-renderer.ts";
 import type {
   BriefingDiff,
   Check,
   DataRelationKind,
   EvaluatedClaim,
   EvaluatedProject,
+  FetchedSourceRecord,
 } from "../../v2/types.ts";
-import {
-  formatClaimStatusLabel,
-  formatClaimWhySentence,
-  formatPrimaryStatusLabel,
-  getEffectiveNeedsData,
-  resolveClaimStatusTone,
-} from "../../v2/draft-renderer.ts";
 import { openV2SourcePage, readV2CheckDetail, updateV2CheckParams } from "./v2-api.ts";
 
 export type EvidenceDrawerTab = "evidence" | "params" | "code";
@@ -41,6 +46,7 @@ export type EvidenceDrawerTab = "evidence" | "params" | "code";
 export interface EvidenceDrawerProps {
   projectId: string;
   evaluated: EvaluatedProject;
+  sources?: V2SourceInfo[];
   figures: V2FigureItem[];
   claimId?: string;
   initialCheckId?: string;
@@ -195,8 +201,13 @@ function shortHash(hash: string): string {
   return hash.length > 14 ? `${hash.slice(0, 12)}…` : hash;
 }
 
+function isSafeHttpUrl(url: string | undefined): url is string {
+  if (url === undefined) return false;
+  return /^https?:\/\//i.test(url.trim());
+}
+
 const RELATION_LABEL: Record<DataRelationKind, string> = {
-  disjoint: "Disjoint",
+  disjoint: "Independent",
   overlapping: "Overlapping",
   identical: "Identical",
   unknown: "Unknown",
@@ -205,6 +216,7 @@ const RELATION_LABEL: Record<DataRelationKind, string> = {
 export function EvidenceDrawer({
   projectId,
   evaluated,
+  sources,
   figures,
   claimId,
   initialCheckId,
@@ -212,8 +224,8 @@ export function EvidenceDrawer({
   onStateUpdated,
   onClose,
 }: EvidenceDrawerProps) {
-  const [activeTab, setActiveTab] = useState<EvidenceDrawerTab>(initialTab);
   const [selectedCheckId, setSelectedCheckId] = useState<string | undefined>(initialCheckId);
+  const [reproOpen, setReproOpen] = useState<boolean>(initialTab !== "evidence");
   const [detail, setDetail] = useState<V2CheckDetailResponse>();
   const [isLoadingDetail, setIsLoadingDetail] = useState(false);
   const [detailError, setDetailError] = useState<string>();
@@ -230,9 +242,8 @@ export function EvidenceDrawer({
   const rerunSeqRef = useRef(0);
   const activeTargetRef = useRef<{ projectId: string; checkId: string | undefined }>({
     projectId,
-    checkId: selectedCheckId,
+    checkId: undefined,
   });
-  activeTargetRef.current = { projectId, checkId: selectedCheckId };
   const detailRef = useRef<V2CheckDetailResponse | undefined>(detail);
   detailRef.current = detail;
   const syncedRunKeyRef = useRef<string | undefined>(undefined);
@@ -271,8 +282,22 @@ export function EvidenceDrawer({
     return map;
   }, [figures]);
 
+  const fetchedByRelPath = useMemo(() => {
+    const map = new Map<string, FetchedSourceRecord>();
+    for (const rec of evaluated.project.fetchedSources ?? []) {
+      map.set(rec.relPath, rec);
+    }
+    for (const src of sources ?? []) {
+      if (src.fetchedMeta !== undefined) {
+        map.set(src.name, src.fetchedMeta);
+        map.set(src.fetchedMeta.relPath, src.fetchedMeta);
+      }
+    }
+    return map;
+  }, [evaluated.project.fetchedSources, sources]);
+
   useEffect(() => {
-    setActiveTab(initialTab);
+    setReproOpen(initialTab !== "evidence");
   }, [initialTab, claimId, initialCheckId]);
 
   useEffect(() => {
@@ -299,12 +324,33 @@ export function EvidenceDrawer({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [onClose]);
 
-  const selectedCheck = selectedCheckId !== undefined ? evaluated.project.checks[selectedCheckId] : undefined;
+  const effectiveSelectedCheckId = useMemo(() => {
+    if (
+      selectedCheckId !== undefined &&
+      linkedChecks.some((entry) => entry.check.id === selectedCheckId)
+    ) {
+      return selectedCheckId;
+    }
+    if (initialCheckId !== undefined && evaluated.project.checks[initialCheckId] !== undefined) {
+      return initialCheckId;
+    }
+    const firstData = linkedChecks.find((entry) => entry.check.kind === "data");
+    return firstData?.check.id ?? linkedChecks[0]?.check.id;
+  }, [selectedCheckId, initialCheckId, linkedChecks, evaluated.project.checks]);
+
+  const selectedCheck =
+    effectiveSelectedCheckId !== undefined
+      ? evaluated.project.checks[effectiveSelectedCheckId]
+      : undefined;
+  activeTargetRef.current = { projectId, checkId: effectiveSelectedCheckId };
+  const selectedLink = linkedChecks.find((entry) => entry.check.id === effectiveSelectedCheckId)?.link;
   const selectedCheckRunKey = makeCheckRunKey(selectedCheck);
   const activeDraftKey =
-    selectedCheckId !== undefined ? makeCheckDraftKey(projectId, selectedCheckId) : undefined;
+    effectiveSelectedCheckId !== undefined
+      ? makeCheckDraftKey(projectId, effectiveSelectedCheckId)
+      : undefined;
   const activeDetail =
-    detail !== undefined && detail.check.id === selectedCheckId ? detail : undefined;
+    detail !== undefined && detail.check.id === effectiveSelectedCheckId ? detail : undefined;
   const loadedParamDrafts = useMemo(
     () => buildParamDrafts(activeDetail?.params),
     [activeDetail],
@@ -317,10 +363,10 @@ export function EvidenceDrawer({
 
   useEffect(() => {
     setParamValidationError(undefined);
-  }, [projectId, selectedCheckId]);
+  }, [projectId, effectiveSelectedCheckId]);
 
   useEffect(() => {
-    if (selectedCheckId === undefined) {
+    if (effectiveSelectedCheckId === undefined) {
       requestSeqRef.current += 1;
       syncedRunKeyRef.current = undefined;
       setDetail(undefined);
@@ -329,16 +375,16 @@ export function EvidenceDrawer({
       return;
     }
 
-    const fullRunKey = `${projectId}::${selectedCheckId}::${selectedCheckRunKey}`;
+    const fullRunKey = `${projectId}::${effectiveSelectedCheckId}::${selectedCheckRunKey}`;
     if (
       syncedRunKeyRef.current === fullRunKey &&
-      detailRef.current?.check.id === selectedCheckId
+      detailRef.current?.check.id === effectiveSelectedCheckId
     ) {
       return;
     }
 
     const targetProjectId = projectId;
-    const targetCheckId = selectedCheckId;
+    const targetCheckId = effectiveSelectedCheckId;
     const seq = ++requestSeqRef.current;
     let isActive = true;
     setIsLoadingDetail(true);
@@ -373,7 +419,7 @@ export function EvidenceDrawer({
     return () => {
       isActive = false;
     };
-  }, [projectId, selectedCheckId, selectedCheckRunKey]);
+  }, [projectId, effectiveSelectedCheckId, selectedCheckRunKey]);
 
   function updateParamDraftField(key: string, field: ParamFieldDraft) {
     if (activeDraftKey === undefined) return;
@@ -398,14 +444,14 @@ export function EvidenceDrawer({
   }
 
   async function handleRerunParams() {
-    if (selectedCheckId === undefined || activeDraftKey === undefined) return;
+    if (effectiveSelectedCheckId === undefined || activeDraftKey === undefined) return;
     const parsed = parseParamDrafts(paramDrafts);
     if (!parsed.ok) {
       setParamValidationError(parsed.error);
       return;
     }
     const targetProjectId = projectId;
-    const targetCheckId = selectedCheckId;
+    const targetCheckId = effectiveSelectedCheckId;
     const targetDraftKey = activeDraftKey;
     const submittedDrafts = paramDrafts;
     const rerunSeq = ++rerunSeqRef.current;
@@ -493,20 +539,48 @@ export function EvidenceDrawer({
     }
   }
 
+  function findFetchedMetaForCheck(check: Check): FetchedSourceRecord | undefined {
+    if (check.passage !== undefined) {
+      const hit = fetchedByRelPath.get(check.passage.sourceFile);
+      if (hit !== undefined) return hit;
+    }
+    for (const input of check.declaredInputs) {
+      const hit = fetchedByRelPath.get(input);
+      if (hit !== undefined) return hit;
+    }
+    return undefined;
+  }
+
   const paramEntries = Object.entries(paramDrafts);
   const activeResult = activeDetail?.result ?? selectedCheck?.result;
-  const activeFigureUrl = activeDetail?.figureUrl ?? (selectedCheckId !== undefined ? figureByCheckId.get(selectedCheckId)?.figureUrl : undefined);
+  const activeFigureUrl =
+    activeDetail?.figureUrl ??
+    (effectiveSelectedCheckId !== undefined
+      ? figureByCheckId.get(effectiveSelectedCheckId)?.figureUrl
+      : undefined);
   const showDetailSpinner = isLoadingDetail && activeDetail === undefined;
+  const selectedFetchedMeta = selectedCheck !== undefined ? findFetchedMetaForCheck(selectedCheck) : undefined;
+  const selectedIsFetched = selectedCheck?.origin === "fetched" || selectedFetchedMeta !== undefined;
+  const selectedFreshness = selectedCheck !== undefined ? evaluated.checkFreshness[selectedCheck.id] : undefined;
+  const resolveDrawerText = (text: string): string =>
+    resolveTextWithLiveValues(text, evaluated.project.checks, { checkFreshness: evaluated.checkFreshness });
+  const selectedStaleReasonsPlain = useMemo(
+    () =>
+      selectedFreshness?.isStale
+        ? formatStaleReasonsPlain(selectedFreshness.reasons, evaluated.project.checks)
+        : [],
+    [selectedFreshness, evaluated.project.checks],
+  );
 
   return (
-    <aside className="v2-drawer" role="complementary" aria-label="Evidence and parameters inspector">
+    <aside className="v2-drawer" role="complementary" aria-label="Evidence inspector">
       <div className="v2-drawer-header">
         <div className="v2-drawer-heading">
           <span className="v2-drawer-kicker">
-            {evaluatedClaim !== undefined ? `Claim ${evaluatedClaim.claim.id}` : selectedCheck !== undefined ? `Check ${selectedCheck.id}` : "Inspector"}
+            {evaluatedClaim !== undefined ? "Finding evidence" : "Evidence"}
           </span>
           <h2 className="v2-drawer-title">
-            {selectedCheck !== undefined ? selectedCheck.title : evaluatedClaim !== undefined ? "Claim evidence" : "Evidence"}
+            {selectedCheck !== undefined ? resolveDrawerText(selectedCheck.title) : "Evidence"}
           </h2>
         </div>
         <button
@@ -527,7 +601,7 @@ export function EvidenceDrawer({
               key={check.id}
               type="button"
               className={
-                selectedCheckId === check.id
+                effectiveSelectedCheckId === check.id
                   ? "v2-drawer-check-pill v2-drawer-check-pill--active"
                   : "v2-drawer-check-pill"
               }
@@ -537,594 +611,518 @@ export function EvidenceDrawer({
               }}
             >
               <span className={`v2-dot v2-dot--verdict-${check.verdict}`} aria-hidden="true" />
-              <span className="v2-drawer-check-pill-id">{check.id}</span>
-              <span className="v2-drawer-check-pill-role">{link.role}</span>
+              <span className="v2-drawer-check-pill-id">{resolveDrawerText(check.title)}</span>
+              <span className="v2-drawer-check-pill-role">{formatEvidenceRoleLabel(link.role)}</span>
             </button>
           ))}
         </div>
       )}
 
-      <div className="v2-drawer-tabs" role="tablist" aria-label="Inspector sections">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "evidence"}
-          className={activeTab === "evidence" ? "v2-drawer-tab v2-drawer-tab--active" : "v2-drawer-tab"}
-          onClick={() => setActiveTab("evidence")}
-        >
-          <FileSearch size={14} strokeWidth={1.9} aria-hidden="true" />
-          Evidence
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "params"}
-          className={activeTab === "params" ? "v2-drawer-tab v2-drawer-tab--active" : "v2-drawer-tab"}
-          onClick={() => setActiveTab("params")}
-        >
-          <SlidersHorizontal size={14} strokeWidth={1.9} aria-hidden="true" />
-          Data &amp; Params
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "code"}
-          className={activeTab === "code" ? "v2-drawer-tab v2-drawer-tab--active" : "v2-drawer-tab"}
-          onClick={() => setActiveTab("code")}
-        >
-          <Code2 size={14} strokeWidth={1.9} aria-hidden="true" />
-          Code &amp; Provenance
-        </button>
-      </div>
-
       <div className="v2-drawer-body">
         {openPdfError !== undefined && <p className="v2-inline-error">{openPdfError}</p>}
 
-        {activeTab === "evidence" && (
-          <div className="v2-drawer-section-stack">
-            {evaluatedClaim !== undefined && (
-              <section className="v2-drawer-block" aria-label="Claim summary">
-                <div className="v2-drawer-block-head">
-                  <span className={`v2-status-pill v2-status-pill--${resolveClaimStatusTone(evaluatedClaim, evaluated.project.checks)} v2-status-pill--xs`}>
-                    {formatClaimStatusLabel(evaluatedClaim, evaluated.project.checks)}
-                  </span>
-                  <span className="v2-drawer-block-hint">
-                    K = {evaluatedClaim.predicates.K} independent
-                  </span>
-                </div>
-                <p className="v2-evidence-summary">
-                  {formatClaimWhySentence(evaluatedClaim, evaluated.project.checks)}
-                </p>
-                {getEffectiveNeedsData(evaluatedClaim, evaluated.project.checks) !== undefined && (
-                  <p className="v2-drawer-block-hint">
-                    <strong>Needs data:</strong> {getEffectiveNeedsData(evaluatedClaim, evaluated.project.checks)}
-                  </p>
-                )}
-              </section>
-            )}
-
-            {linkedChecks.length === 0 ? (
-              <div className="v2-empty-box v2-empty-box--compact">
-                <p className="v2-empty-title">No checks linked to this claim yet</p>
-                <p className="v2-empty-subtitle">Ask the agent to verify this claim against your data or papers.</p>
+        <div className="v2-drawer-section-stack">
+          {evaluatedClaim !== undefined && (
+            <section className="v2-drawer-block" aria-label="Finding summary">
+              <div className="v2-drawer-block-head">
+                <span
+                  className={`v2-outcome-pill v2-outcome-pill--${resolvePlainOutcomeTone(evaluatedClaim, evaluated.project.checks, evaluated.checkFreshness)} v2-outcome-pill--xs`}
+                >
+                  {formatPlainOutcomeLabel(evaluatedClaim, evaluated.project.checks, evaluated.checkFreshness)}
+                </span>
               </div>
-            ) : (
-              <div className="v2-drawer-checks-list">
-                {linkedChecks.map(({ link, check }) => {
-                  const freshness = evaluated.checkFreshness[check.id];
-                  const figUrl = figureByCheckId.get(check.id)?.figureUrl;
-                  const isSelected = check.id === selectedCheckId;
-                  return (
-                    <article
-                      key={check.id}
-                      className={isSelected ? "v2-evidence-card v2-evidence-card--selected" : "v2-evidence-card"}
-                    >
-                      <div className="v2-evidence-card-head">
-                        <button
-                          type="button"
-                          className="v2-evidence-card-title-btn"
-                          onClick={() => setSelectedCheckId(check.id)}
-                        >
-                          <span className="v2-evidence-card-title">{check.title}</span>
-                          <span className="v2-evidence-card-id">{check.id}</span>
-                        </button>
-                        <span className={`v2-verdict-chip v2-verdict-chip--${check.verdict}`}>{check.verdict}</span>
-                      </div>
-
-                      <div className="v2-evidence-meta-row">
-                        <span className="v2-meta-tag">{link.role}</span>
-                        <span className="v2-meta-tag">{check.kind}</span>
-                        {link.direction === "opposite" && (
-                          <span className="v2-meta-tag v2-meta-tag--warn">opposite direction</span>
-                        )}
-                        {freshness?.isStale && (
-                          <span className="v2-meta-tag v2-meta-tag--warn" title={freshness.reasons.join("; ")}>
-                            <AlertTriangle size={11} strokeWidth={2} aria-hidden="true" />
-                            stale
-                          </span>
-                        )}
-                      </div>
-
-                      <p className="v2-evidence-summary">{check.summary}</p>
-
-                      {freshness?.isStale && freshness.reasons.length > 0 && (
-                        <ul className="v2-stale-reasons">
-                          {freshness.reasons.map((reason, idx) => (
-                            <li key={idx}>{reason}</li>
-                          ))}
-                        </ul>
-                      )}
-
-                      {figUrl !== undefined && (
-                        <div className="v2-figure-surface v2-figure-surface--drawer">
-                          <img src={figUrl} alt={check.title} className="v2-figure-img" />
-                        </div>
-                      )}
-
-                      {check.passage !== undefined && (
-                        <div className="v2-passage-box">
-                          <blockquote className="v2-passage-quote">“{check.passage.quote}”</blockquote>
-                          <div className="v2-passage-footer">
-                            <span className="v2-passage-source" title={check.passage.sourceFile}>
-                              {check.passage.sourceFile} · p.{check.passage.page}
-                              {check.passage.figureOrTable !== undefined ? ` (${check.passage.figureOrTable})` : ""}
-                            </span>
-                            <button
-                              type="button"
-                              className="v2-btn v2-btn--ghost v2-btn--xs"
-                              onClick={() => void handleOpenPdf(check.passage!.sourceFile, check.passage!.page)}
-                            >
-                              <ExternalLink size={12} strokeWidth={2} aria-hidden="true" />
-                              Open PDF at page {check.passage.page}
-                            </button>
-                          </div>
-                        </div>
-                      )}
-
-                      {check.kind === "data" && (
-                        <div className="v2-evidence-card-actions">
-                          <button
-                            type="button"
-                            className="v2-btn v2-btn--ghost v2-btn--xs"
-                            onClick={() => {
-                              setSelectedCheckId(check.id);
-                              setActiveTab("params");
-                            }}
-                          >
-                            <SlidersHorizontal size={12} strokeWidth={2} aria-hidden="true" />
-                            Edit parameters &amp; re-run
-                          </button>
-                          <button
-                            type="button"
-                            className="v2-btn v2-btn--ghost v2-btn--xs"
-                            onClick={() => {
-                              setSelectedCheckId(check.id);
-                              setActiveTab("code");
-                            }}
-                          >
-                            <Code2 size={12} strokeWidth={2} aria-hidden="true" />
-                            Inspect code
-                          </button>
-                        </div>
-                      )}
-                    </article>
-                  );
-                })}
-              </div>
-            )}
-
-            {evaluatedClaim !== undefined && evaluatedClaim.pairwiseRelations.length > 0 && (
-              <section className="v2-drawer-block" aria-label="Independence matrix">
-                <h3 className="v2-drawer-block-title">Independence matrix</h3>
+              <p className="v2-drawer-claim-prose">
+                {formatClaimProsePlain(evaluatedClaim, evaluated.project.checks, evaluated.checkFreshness)}
+              </p>
+              <p className="v2-evidence-summary">
+                {formatClaimWhySentence(evaluatedClaim, evaluated.project.checks, evaluated.checkFreshness)}
+              </p>
+              {getEffectiveNeedsData(evaluatedClaim, evaluated.project.checks) !== undefined && (
                 <p className="v2-drawer-block-hint">
-                  Pairwise dataset overlap between checks backing this claim (K = {evaluatedClaim.predicates.K} independent).
+                  <strong>Needs data:</strong>{" "}
+                  {resolveDrawerText(getEffectiveNeedsData(evaluatedClaim, evaluated.project.checks)!)}
                 </p>
-                <div className="v2-matrix-list">
-                  {evaluatedClaim.pairwiseRelations.map((pair, idx) => (
-                    <div key={`${pair.a}-${pair.b}-${idx}`} className="v2-matrix-row">
-                      <div className="v2-matrix-pair-head">
-                        <span className="v2-matrix-pair-ids">
-                          <code>{pair.a}</code>
-                          <span className="v2-muted-sep">vs</span>
-                          <code>{pair.b}</code>
-                        </span>
-                        <span className={`v2-relation-badge v2-relation-badge--${pair.relation.relation}`}>
-                          {RELATION_LABEL[pair.relation.relation]}
-                        </span>
-                      </div>
-                      <p className="v2-matrix-reason">{pair.relation.reason}</p>
-                      {(pair.relation.rowOverlapRatio !== undefined || pair.relation.sharedRowCount !== undefined) && (
-                        <div className="v2-matrix-stats">
-                          {pair.relation.rowOverlapRatio !== undefined && (
-                            <span>Row overlap: {(pair.relation.rowOverlapRatio * 100).toFixed(1)}%</span>
-                          )}
-                          {pair.relation.sharedRowCount !== undefined && (
-                            <span>Shared rows: {pair.relation.sharedRowCount}</span>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              </section>
-            )}
-          </div>
-        )}
+              )}
+            </section>
+          )}
 
-        {activeTab === "params" && (
-          <div className="v2-drawer-section-stack">
-            {showDetailSpinner ? (
-              <div className="v2-drawer-loading">
-                <Loader2 size={16} className="v2-spin" aria-hidden="true" />
-                <span>Loading check parameters…</span>
-              </div>
-            ) : detailError !== undefined ? (
-              <p className="v2-inline-error">{detailError}</p>
-            ) : selectedCheck === undefined ? (
-              <div className="v2-empty-box v2-empty-box--compact">
-                <p className="v2-empty-title">Select a data check to adjust parameters</p>
-              </div>
-            ) : selectedCheck.kind !== "data" ? (
-              <div className="v2-empty-box v2-empty-box--compact">
-                <p className="v2-empty-title">Passage check — no executable parameters</p>
-                <p className="v2-empty-subtitle">
-                  This evidence comes from a paper passage ({selectedCheck.passage?.sourceFile ?? "source"}). Switch to a
-                  data check above to re-run with new parameters.
-                </p>
-              </div>
-            ) : (
-              <>
-                <section className="v2-drawer-block">
-                  <div className="v2-drawer-block-head">
-                    <h3 className="v2-drawer-block-title">Parameters (params.json)</h3>
-                    <button
-                      type="button"
-                      className="v2-btn v2-btn--ghost v2-btn--xs"
-                      onClick={() => {
-                        if (activeDraftKey !== undefined) {
-                          setDirtyDraftsByKey((current) => {
-                            if (!current.has(activeDraftKey)) return current;
-                            const next = new Map(current);
-                            next.delete(activeDraftKey);
-                            return next;
-                          });
-                        }
-                        setParamValidationError(undefined);
-                      }}
-                      title="Reset parameter edits"
-                    >
-                      <RotateCcw size={12} strokeWidth={2} aria-hidden="true" />
-                      Reset
-                    </button>
-                  </div>
-
-                  {paramEntries.length === 0 ? (
-                    <p className="v2-drawer-block-hint">This check defines no editable parameters in params.json.</p>
-                  ) : (
-                    <div className="v2-params-form">
-                      {paramEntries.map(([key, field]) => (
-                        <div key={key} className="v2-param-row">
-                          <label className="v2-param-label" htmlFor={`v2-param-${key}`}>
-                            <code>{key}</code>
-                          </label>
-                          {field.kind === "boolean" ? (
-                            <label className="v2-toggle">
-                              <input
-                                id={`v2-param-${key}`}
-                                type="checkbox"
-                                checked={Boolean(field.value)}
-                                onChange={(event) =>
-                                  updateParamDraftField(key, {
-                                    kind: "boolean",
-                                    value: event.target.checked,
-                                  })
-                                }
-                              />
-                              <span>{Boolean(field.value) ? "true" : "false"}</span>
-                            </label>
-                          ) : field.kind === "number" ? (
-                            <input
-                              id={`v2-param-${key}`}
-                              type="number"
-                              step="any"
-                              className="v2-input v2-input--mono"
-                              value={String(field.value)}
-                              onChange={(event) =>
-                                updateParamDraftField(key, {
-                                  kind: "number",
-                                  value: event.target.value,
-                                })
-                              }
-                            />
-                          ) : (
-                            <input
-                              id={`v2-param-${key}`}
-                              type="text"
-                              className={field.kind === "json" ? "v2-input v2-input--mono" : "v2-input"}
-                              value={String(field.value)}
-                              onChange={(event) =>
-                                updateParamDraftField(key, {
-                                  kind: field.kind,
-                                  value: event.target.value,
-                                })
-                              }
-                            />
-                          )}
-                        </div>
-                      ))}
-                    </div>
+          {selectedCheck === undefined ? (
+            <div className="v2-empty-box v2-empty-box--compact">
+              <p className="v2-empty-title">No evidence attached yet</p>
+              <p className="v2-empty-subtitle">Run Test or Challenge to evaluate this finding against your files.</p>
+            </div>
+          ) : (
+            <>
+              <section className="v2-drawer-block v2-drawer-lead" aria-label="Primary evidence">
+                <div className="v2-evidence-meta-row">
+                  {selectedLink !== undefined && (
+                    <span className="v2-meta-tag">{formatEvidenceRoleLabel(selectedLink.role)}</span>
                   )}
-
-                  {paramValidationError !== undefined && (
-                    <p className="v2-inline-error">{paramValidationError}</p>
-                  )}
-
-                  <button
-                    type="button"
-                    className="v2-btn v2-btn--primary v2-btn--full"
-                    disabled={isRerunning}
-                    onClick={() => void handleRerunParams()}
-                  >
-                    {isRerunning ? (
-                      <>
-                        <Loader2 size={14} className="v2-spin" aria-hidden="true" />
-                        Re-running check…
-                      </>
+                  <span className={`v2-verdict-chip v2-verdict-chip--${selectedCheck.verdict}`}>
+                    {selectedCheck.verdict}
+                  </span>
+                  {selectedIsFetched ? (
+                    isSafeHttpUrl(selectedFetchedMeta?.finalUrl) ? (
+                      <a
+                        href={selectedFetchedMeta!.finalUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="v2-origin-chip v2-origin-chip--fetched"
+                        title={selectedFetchedMeta!.finalUrl}
+                      >
+                        <Globe size={11} strokeWidth={2} aria-hidden="true" />
+                        <span>Found online</span>
+                        <ExternalLink size={10} strokeWidth={2} aria-hidden="true" />
+                      </a>
                     ) : (
-                      <>
-                        <Play size={13} strokeWidth={2.2} aria-hidden="true" />
-                        Re-run now (no AI)
-                      </>
-                    )}
-                  </button>
-
-                  {rerunFeedback !== undefined && rerunFeedback.checkId === selectedCheckId && (
-                    <div className="v2-rerun-diff" role="status">
-                      <div className="v2-rerun-diff-head">
-                        <CheckIcon size={14} strokeWidth={2.2} aria-hidden="true" />
-                        <span>Re-run complete — draft updated live</span>
-                      </div>
-                      {rerunFeedback.verdictBefore !== undefined &&
-                        rerunFeedback.verdictBefore !== rerunFeedback.verdictAfter && (
-                          <div className="v2-rerun-diff-row">
-                            <span>Verdict:</span>
-                            <span className={`v2-verdict-chip v2-verdict-chip--${rerunFeedback.verdictBefore}`}>
-                              {rerunFeedback.verdictBefore}
-                            </span>
-                            <ArrowRight size={12} aria-hidden="true" />
-                            <span className={`v2-verdict-chip v2-verdict-chip--${rerunFeedback.verdictAfter}`}>
-                              {rerunFeedback.verdictAfter}
-                            </span>
-                          </div>
-                        )}
-                      {rerunFeedback.diff.statusTransitions.map((tr, i) => (
-                        <div key={i} className="v2-rerun-diff-row">
-                          <code>{tr.claimId}</code>
-                          <span>
-                            {tr.beforeStatus !== undefined ? formatPrimaryStatusLabel(tr.beforeStatus) : "—"} →{" "}
-                            {tr.afterStatus !== undefined ? formatPrimaryStatusLabel(tr.afterStatus) : "—"}
-                          </span>
-                        </div>
-                      ))}
-                      {rerunFeedback.metricChanges.length > 0 ? (
-                        <div className="v2-rerun-metric-diffs">
-                          {rerunFeedback.metricChanges.map((change) => (
-                            <div key={change.key} className="v2-rerun-metric-line">
-                              <code>{change.key}</code>
-                              <span className="v2-diff-old">{change.before}</span>
-                              <ArrowRight size={11} aria-hidden="true" />
-                              <span className="v2-diff-new">{change.after}</span>
-                            </div>
-                          ))}
-                        </div>
-                      ) : (
-                        <p className="v2-drawer-block-hint">All scalar metrics remained unchanged.</p>
-                      )}
-                    </div>
+                      <span className="v2-origin-chip v2-origin-chip--fetched">
+                        <Globe size={11} strokeWidth={2} aria-hidden="true" />
+                        Found online
+                      </span>
+                    )
+                  ) : (
+                    <span className="v2-origin-chip v2-origin-chip--local">
+                      <FileText size={11} strokeWidth={2} aria-hidden="true" />
+                      Your file
+                    </span>
                   )}
-                </section>
+                  {selectedFreshness?.isStale && (
+                    <span
+                      className="v2-meta-tag v2-meta-tag--warn"
+                      title={selectedStaleReasonsPlain.join("; ")}
+                    >
+                      <AlertTriangle size={11} strokeWidth={2} aria-hidden="true" />
+                      Needs rerun
+                    </span>
+                  )}
+                </div>
 
                 {activeFigureUrl !== undefined && (
-                  <section className="v2-drawer-block">
-                    <h3 className="v2-drawer-block-title">Output figure</h3>
-                    <div className="v2-figure-surface v2-figure-surface--drawer">
-                      <img src={activeFigureUrl} alt={selectedCheck.title} className="v2-figure-img" />
-                    </div>
-                  </section>
+                  <div className="v2-figure-surface v2-figure-surface--drawer">
+                    <img
+                      src={activeFigureUrl}
+                      alt={resolveDrawerText(selectedCheck.title)}
+                      className="v2-figure-img"
+                    />
+                  </div>
                 )}
 
-                {activeResult !== undefined && Object.keys(activeResult.metrics).length > 0 && (
-                  <section className="v2-drawer-block">
-                    <h3 className="v2-drawer-block-title">Metrics</h3>
-                    <dl className="v2-metrics-grid">
-                      {Object.entries(activeResult.metrics).map(([metricKey, val]) => (
-                        <div key={metricKey} className="v2-metric-item">
-                          <dt>{metricKey}</dt>
-                          <dd>{String(val)}</dd>
-                        </div>
-                      ))}
-                    </dl>
-                  </section>
-                )}
-
-                {activeResult?.table !== undefined && (
-                  <section className="v2-drawer-block">
-                    <div className="v2-drawer-block-head">
-                      <h3 className="v2-drawer-block-title">
-                        <Database size={13} strokeWidth={2} aria-hidden="true" />
-                        Result table
-                      </h3>
-                      <span className="v2-drawer-block-hint">
-                        key: <code>{activeResult.table.keyColumn}</code> · {activeResult.table.rows.length} rows
+                {selectedCheck.passage !== undefined && (
+                  <div className="v2-passage-box">
+                    <blockquote className="v2-passage-quote">“{selectedCheck.passage.quote}”</blockquote>
+                    <div className="v2-passage-footer">
+                      <span className="v2-passage-source" title={selectedCheck.passage.sourceFile}>
+                        {selectedCheck.passage.sourceFile} · p.{selectedCheck.passage.page}
+                        {selectedCheck.passage.figureOrTable !== undefined
+                          ? ` (${selectedCheck.passage.figureOrTable})`
+                          : ""}
                       </span>
-                    </div>
-                    <div className="v2-table-scroll">
-                      <table className="v2-data-table">
-                        <thead>
-                          <tr>
-                            {activeResult.table.columns.map((col) => (
-                              <th key={col}>{col}</th>
-                            ))}
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {activeResult.table.rows.map((row, rowIdx) => (
-                            <tr key={rowIdx}>
-                              {activeResult.table!.columns.map((col) => {
-                                const cell = row[col];
-                                return <td key={col}>{cell === null || cell === undefined ? "—" : String(cell)}</td>;
-                              })}
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </section>
-                )}
-              </>
-            )}
-          </div>
-        )}
-
-        {activeTab === "code" && (
-          <div className="v2-drawer-section-stack">
-            {showDetailSpinner ? (
-              <div className="v2-drawer-loading">
-                <Loader2 size={16} className="v2-spin" aria-hidden="true" />
-                <span>Loading script and provenance…</span>
-              </div>
-            ) : detailError !== undefined ? (
-              <p className="v2-inline-error">{detailError}</p>
-            ) : selectedCheck === undefined ? (
-              <div className="v2-empty-box v2-empty-box--compact">
-                <p className="v2-empty-title">No check selected</p>
-              </div>
-            ) : (
-              <>
-                {activeDetail?.script !== undefined && (
-                  <section className="v2-drawer-block">
-                    <div className="v2-drawer-block-head">
-                      <h3 className="v2-drawer-block-title">{selectedCheck.scriptPath ?? "script.py"}</h3>
                       <button
                         type="button"
                         className="v2-btn v2-btn--ghost v2-btn--xs"
-                        onClick={() => void handleCopyScript()}
+                        onClick={() => void handleOpenPdf(selectedCheck.passage!.sourceFile, selectedCheck.passage!.page)}
                       >
-                        {copiedScript ? <CheckIcon size={12} strokeWidth={2.2} aria-hidden="true" /> : <Copy size={12} strokeWidth={2} aria-hidden="true" />}
-                        {copiedScript ? "Copied" : "Copy"}
+                        <ExternalLink size={12} strokeWidth={2} aria-hidden="true" />
+                        Open PDF p.{selectedCheck.passage.page}
                       </button>
                     </div>
-                    <pre className="v2-code-block">
-                      <code>{activeDetail.script}</code>
-                    </pre>
-                  </section>
+                  </div>
                 )}
 
-                {selectedCheck.lastRun !== undefined && (
-                  <section className="v2-drawer-block">
-                    <h3 className="v2-drawer-block-title">Execution record</h3>
-                    <dl className="v2-kv-list">
-                      <div className="v2-kv-row">
-                        <dt>Command</dt>
-                        <dd>
-                          <code>{[selectedCheck.lastRun.command, ...selectedCheck.lastRun.args].join(" ")}</code>
-                        </dd>
-                      </div>
-                      <div className="v2-kv-row">
-                        <dt>Python</dt>
-                        <dd>{selectedCheck.lastRun.pythonVersion}</dd>
-                      </div>
-                      <div className="v2-kv-row">
-                        <dt>Duration</dt>
-                        <dd>{selectedCheck.lastRun.durationMs} ms</dd>
-                      </div>
-                      <div className="v2-kv-row">
-                        <dt>Exit code</dt>
-                        <dd>{selectedCheck.lastRun.exitCode}</dd>
-                      </div>
-                      <div className="v2-kv-row">
-                        <dt>Ran at</dt>
-                        <dd>{new Date(selectedCheck.lastRun.ranAt).toLocaleString()}</dd>
-                      </div>
-                    </dl>
-                  </section>
-                )}
+                <p className="v2-evidence-summary">{resolveDrawerText(selectedCheck.summary)}</p>
 
-                {selectedCheck.lastRun !== undefined && (
-                  <section className="v2-drawer-block">
-                    <h3 className="v2-drawer-block-title">Cryptographic hashes (SHA-256)</h3>
-                    <dl className="v2-kv-list">
-                      <div className="v2-kv-row">
-                        <dt>scriptHash</dt>
-                        <dd title={selectedCheck.lastRun.scriptHash}>
-                          <code>{shortHash(selectedCheck.lastRun.scriptHash)}</code>
-                        </dd>
+                {selectedStaleReasonsPlain.length > 0 && (
+                  <ul className="v2-stale-reasons">
+                    {selectedStaleReasonsPlain.map((reason, idx) => (
+                      <li key={idx}>{reason}</li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+
+              <details
+                className="v2-repro-details"
+                open={reproOpen}
+                onToggle={(event) => setReproOpen(event.currentTarget.open)}
+              >
+                <summary className="v2-repro-summary">Reproducibility details</summary>
+
+                <div className="v2-repro-body">
+                  {showDetailSpinner && (
+                    <div className="v2-drawer-loading">
+                      <Loader2 size={15} className="v2-spin" aria-hidden="true" />
+                      <span>Loading check details…</span>
+                    </div>
+                  )}
+
+                  {detailError !== undefined && <p className="v2-inline-error">{detailError}</p>}
+
+                  {selectedCheck.kind === "data" && (
+                    <section className="v2-drawer-block">
+                      <div className="v2-drawer-block-head">
+                        <h3 className="v2-drawer-block-title">Parameters (params.json)</h3>
+                        <button
+                          type="button"
+                          className="v2-btn v2-btn--ghost v2-btn--xs"
+                          onClick={() => {
+                            if (activeDraftKey !== undefined) {
+                              setDirtyDraftsByKey((current) => {
+                                if (!current.has(activeDraftKey)) return current;
+                                const next = new Map(current);
+                                next.delete(activeDraftKey);
+                                return next;
+                              });
+                            }
+                            setParamValidationError(undefined);
+                          }}
+                          title="Reset parameter edits"
+                        >
+                          <RotateCcw size={12} strokeWidth={2} aria-hidden="true" />
+                          Reset
+                        </button>
                       </div>
-                      <div className="v2-kv-row">
-                        <dt>paramsHash</dt>
-                        <dd title={selectedCheck.lastRun.paramsHash}>
-                          <code>{shortHash(selectedCheck.lastRun.paramsHash)}</code>
-                        </dd>
+
+                      {paramEntries.length === 0 ? (
+                        <p className="v2-drawer-block-hint">No editable parameters defined in params.json.</p>
+                      ) : (
+                        <div className="v2-params-form">
+                          {paramEntries.map(([key, field]) => (
+                            <div key={key} className="v2-param-row">
+                              <label className="v2-param-label" htmlFor={`v2-param-${key}`}>
+                                <code>{key}</code>
+                              </label>
+                              {field.kind === "boolean" ? (
+                                <label className="v2-toggle">
+                                  <input
+                                    id={`v2-param-${key}`}
+                                    type="checkbox"
+                                    checked={Boolean(field.value)}
+                                    onChange={(event) =>
+                                      updateParamDraftField(key, {
+                                        kind: "boolean",
+                                        value: event.target.checked,
+                                      })
+                                    }
+                                  />
+                                  <span>{Boolean(field.value) ? "true" : "false"}</span>
+                                </label>
+                              ) : field.kind === "number" ? (
+                                <input
+                                  id={`v2-param-${key}`}
+                                  type="number"
+                                  step="any"
+                                  className="v2-input v2-input--mono"
+                                  value={String(field.value)}
+                                  onChange={(event) =>
+                                    updateParamDraftField(key, {
+                                      kind: "number",
+                                      value: event.target.value,
+                                    })
+                                  }
+                                />
+                              ) : (
+                                <input
+                                  id={`v2-param-${key}`}
+                                  type="text"
+                                  className={field.kind === "json" ? "v2-input v2-input--mono" : "v2-input"}
+                                  value={String(field.value)}
+                                  onChange={(event) =>
+                                    updateParamDraftField(key, {
+                                      kind: field.kind,
+                                      value: event.target.value,
+                                    })
+                                  }
+                                />
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {paramValidationError !== undefined && (
+                        <p className="v2-inline-error">{paramValidationError}</p>
+                      )}
+
+                      <button
+                        type="button"
+                        className="v2-btn v2-btn--primary v2-btn--full"
+                        disabled={isRerunning}
+                        onClick={() => void handleRerunParams()}
+                      >
+                        {isRerunning ? (
+                          <>
+                            <Loader2 size={14} className="v2-spin" aria-hidden="true" />
+                            Re-running check…
+                          </>
+                        ) : (
+                          <>
+                            <Play size={13} strokeWidth={2.2} aria-hidden="true" />
+                            Re-run now (no AI)
+                          </>
+                        )}
+                      </button>
+
+                      {rerunFeedback !== undefined && rerunFeedback.checkId === effectiveSelectedCheckId && (
+                        <div className="v2-rerun-diff" role="status">
+                          <div className="v2-rerun-diff-head">
+                            <CheckIcon size={14} strokeWidth={2.2} aria-hidden="true" />
+                            <span>Re-run complete — updated live</span>
+                          </div>
+                          {rerunFeedback.verdictBefore !== undefined &&
+                            rerunFeedback.verdictBefore !== rerunFeedback.verdictAfter && (
+                              <div className="v2-rerun-diff-row">
+                                <span>Verdict:</span>
+                                <span className={`v2-verdict-chip v2-verdict-chip--${rerunFeedback.verdictBefore}`}>
+                                  {rerunFeedback.verdictBefore}
+                                </span>
+                                <ArrowRight size={12} aria-hidden="true" />
+                                <span className={`v2-verdict-chip v2-verdict-chip--${rerunFeedback.verdictAfter}`}>
+                                  {rerunFeedback.verdictAfter}
+                                </span>
+                              </div>
+                            )}
+                          {rerunFeedback.diff.statusTransitions.map((tr, i) => (
+                            <div key={i} className="v2-rerun-diff-row">
+                              <code>{tr.claimId}</code>
+                              <span>
+                                {tr.beforeStatus !== undefined ? formatPrimaryStatusLabel(tr.beforeStatus) : "—"} →{" "}
+                                {tr.afterStatus !== undefined ? formatPrimaryStatusLabel(tr.afterStatus) : "—"}
+                              </span>
+                            </div>
+                          ))}
+                          {rerunFeedback.metricChanges.length > 0 ? (
+                            <div className="v2-rerun-metric-diffs">
+                              {rerunFeedback.metricChanges.map((change) => (
+                                <div key={change.key} className="v2-rerun-metric-line">
+                                  <code>{change.key}</code>
+                                  <span className="v2-diff-old">{change.before}</span>
+                                  <ArrowRight size={11} aria-hidden="true" />
+                                  <span className="v2-diff-new">{change.after}</span>
+                                </div>
+                              ))}
+                            </div>
+                          ) : (
+                            <p className="v2-drawer-block-hint">All scalar metrics remained unchanged.</p>
+                          )}
+                        </div>
+                      )}
+                    </section>
+                  )}
+
+                  {activeResult !== undefined && Object.keys(activeResult.metrics).length > 0 && (
+                    <section className="v2-drawer-block">
+                      <h3 className="v2-drawer-block-title">Metrics</h3>
+                      <dl className="v2-metrics-grid">
+                        {Object.entries(activeResult.metrics).map(([metricKey, val]) => (
+                          <div key={metricKey} className="v2-metric-item">
+                            <dt>{metricKey}</dt>
+                            <dd>{String(val)}</dd>
+                          </div>
+                        ))}
+                      </dl>
+                    </section>
+                  )}
+
+                  {activeResult?.table !== undefined && (
+                    <section className="v2-drawer-block">
+                      <div className="v2-drawer-block-head">
+                        <h3 className="v2-drawer-block-title">
+                          <Database size={13} strokeWidth={2} aria-hidden="true" />
+                          Result table
+                        </h3>
+                        <span className="v2-drawer-block-hint">
+                          key: <code>{activeResult.table.keyColumn}</code> · {activeResult.table.rows.length} rows
+                        </span>
                       </div>
-                      <div className="v2-kv-row">
-                        <dt>resultHash</dt>
-                        <dd title={selectedCheck.lastRun.resultHash}>
-                          <code>{shortHash(selectedCheck.lastRun.resultHash)}</code>
-                        </dd>
+                      <div className="v2-table-scroll">
+                        <table className="v2-data-table">
+                          <thead>
+                            <tr>
+                              {activeResult.table.columns.map((col) => (
+                                <th key={col}>{col}</th>
+                              ))}
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {activeResult.table.rows.map((row, rowIdx) => (
+                              <tr key={rowIdx}>
+                                {activeResult.table!.columns.map((col) => {
+                                  const cell = row[col];
+                                  return <td key={col}>{cell === null || cell === undefined ? "—" : String(cell)}</td>;
+                                })}
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
                       </div>
-                      {Object.entries(selectedCheck.lastRun.inputHashes).map(([fileName, hash]) => (
-                        <div key={fileName} className="v2-kv-row">
-                          <dt title={fileName}>input: {fileName}</dt>
-                          <dd title={hash}>
-                            <code>{shortHash(hash)}</code>
+                    </section>
+                  )}
+
+                  {activeDetail?.script !== undefined && (
+                    <section className="v2-drawer-block">
+                      <div className="v2-drawer-block-head">
+                        <h3 className="v2-drawer-block-title">{selectedCheck.scriptPath ?? "script.py"}</h3>
+                        <button
+                          type="button"
+                          className="v2-btn v2-btn--ghost v2-btn--xs"
+                          onClick={() => void handleCopyScript()}
+                        >
+                          {copiedScript ? (
+                            <CheckIcon size={12} strokeWidth={2.2} aria-hidden="true" />
+                          ) : (
+                            <Copy size={12} strokeWidth={2} aria-hidden="true" />
+                          )}
+                          {copiedScript ? "Copied" : "Copy"}
+                        </button>
+                      </div>
+                      <pre className="v2-code-block">
+                        <code>{activeDetail.script}</code>
+                      </pre>
+                    </section>
+                  )}
+
+                  {selectedCheck.lastRun !== undefined && (
+                    <section className="v2-drawer-block">
+                      <h3 className="v2-drawer-block-title">Execution record</h3>
+                      <dl className="v2-kv-list">
+                        <div className="v2-kv-row">
+                          <dt>Check ID</dt>
+                          <dd><code>{selectedCheck.id}</code></dd>
+                        </div>
+                        {evaluatedClaim !== undefined && (
+                          <div className="v2-kv-row">
+                            <dt>Finding ID</dt>
+                            <dd><code>{evaluatedClaim.claim.id}</code></dd>
+                          </div>
+                        )}
+                        <div className="v2-kv-row">
+                          <dt>Command</dt>
+                          <dd>
+                            <code>{[selectedCheck.lastRun.command, ...selectedCheck.lastRun.args].join(" ")}</code>
                           </dd>
                         </div>
-                      ))}
+                        <div className="v2-kv-row">
+                          <dt>Python</dt>
+                          <dd>{selectedCheck.lastRun.pythonVersion}</dd>
+                        </div>
+                        <div className="v2-kv-row">
+                          <dt>Duration</dt>
+                          <dd>{selectedCheck.lastRun.durationMs} ms</dd>
+                        </div>
+                        <div className="v2-kv-row">
+                          <dt>Exit code</dt>
+                          <dd>{selectedCheck.lastRun.exitCode}</dd>
+                        </div>
+                        <div className="v2-kv-row">
+                          <dt>Ran at</dt>
+                          <dd>{new Date(selectedCheck.lastRun.ranAt).toLocaleString()}</dd>
+                        </div>
+                      </dl>
+                    </section>
+                  )}
+
+                  {selectedCheck.lastRun !== undefined && (
+                    <section className="v2-drawer-block">
+                      <h3 className="v2-drawer-block-title">Cryptographic hashes (SHA-256)</h3>
+                      <dl className="v2-kv-list">
+                        <div className="v2-kv-row">
+                          <dt>scriptHash</dt>
+                          <dd title={selectedCheck.lastRun.scriptHash}>
+                            <code>{shortHash(selectedCheck.lastRun.scriptHash)}</code>
+                          </dd>
+                        </div>
+                        <div className="v2-kv-row">
+                          <dt>paramsHash</dt>
+                          <dd title={selectedCheck.lastRun.paramsHash}>
+                            <code>{shortHash(selectedCheck.lastRun.paramsHash)}</code>
+                          </dd>
+                        </div>
+                        <div className="v2-kv-row">
+                          <dt>resultHash</dt>
+                          <dd title={selectedCheck.lastRun.resultHash}>
+                            <code>{shortHash(selectedCheck.lastRun.resultHash)}</code>
+                          </dd>
+                        </div>
+                        {Object.entries(selectedCheck.lastRun.inputHashes).map(([fileName, hash]) => (
+                          <div key={fileName} className="v2-kv-row">
+                            <dt title={fileName}>input: {fileName}</dt>
+                            <dd title={hash}>
+                              <code>{shortHash(hash)}</code>
+                            </dd>
+                          </div>
+                        ))}
+                      </dl>
+                    </section>
+                  )}
+
+                  <section className="v2-drawer-block">
+                    <h3 className="v2-drawer-block-title">Sampling provenance</h3>
+                    <dl className="v2-kv-list">
+                      <div className="v2-kv-row">
+                        <dt>Inputs</dt>
+                        <dd>{selectedCheck.declaredInputs.join(", ") || "—"}</dd>
+                      </div>
+                      <div className="v2-kv-row">
+                        <dt>Unit kind</dt>
+                        <dd>{selectedCheck.dataUnit.unitKind ?? "unspecified"}</dd>
+                      </div>
+                      {selectedCheck.dataUnit.unitColumn !== undefined && (
+                        <div className="v2-kv-row">
+                          <dt>Unit column</dt>
+                          <dd>
+                            <code>{selectedCheck.dataUnit.unitColumn}</code>
+                          </dd>
+                        </div>
+                      )}
+                      {selectedCheck.dataUnit.studyId !== undefined && (
+                        <div className="v2-kv-row">
+                          <dt>Study ID</dt>
+                          <dd>{selectedCheck.dataUnit.studyId}</dd>
+                        </div>
+                      )}
+                      <div className="v2-kv-row">
+                        <dt>Observed units</dt>
+                        <dd>{selectedCheck.dataUnit.unitIds.length}</dd>
+                      </div>
+                      {selectedCheck.dataUnit.cohortIds.length > 0 && (
+                        <div className="v2-kv-row">
+                          <dt>Cohorts</dt>
+                          <dd>{selectedCheck.dataUnit.cohortIds.join(", ")}</dd>
+                        </div>
+                      )}
                     </dl>
                   </section>
-                )}
 
-                <section className="v2-drawer-block">
-                  <h3 className="v2-drawer-block-title">Sampling provenance</h3>
-                  <dl className="v2-kv-list">
-                    <div className="v2-kv-row">
-                      <dt>Inputs</dt>
-                      <dd>{selectedCheck.declaredInputs.join(", ") || "—"}</dd>
-                    </div>
-                    <div className="v2-kv-row">
-                      <dt>Unit kind</dt>
-                      <dd>{selectedCheck.dataUnit.unitKind ?? "unspecified"}</dd>
-                    </div>
-                    {selectedCheck.dataUnit.unitColumn !== undefined && (
-                      <div className="v2-kv-row">
-                        <dt>Unit column</dt>
-                        <dd>
-                          <code>{selectedCheck.dataUnit.unitColumn}</code>
-                        </dd>
+                  {evaluatedClaim !== undefined && evaluatedClaim.pairwiseRelations.length > 0 && (
+                    <section className="v2-drawer-block" aria-label="Sampling independence matrix">
+                      <h3 className="v2-drawer-block-title">Sampling independence</h3>
+                      <p className="v2-drawer-block-hint">
+                        Pairwise dataset overlap between checks backing this finding (K = {evaluatedClaim.predicates.K} independent).
+                      </p>
+                      <div className="v2-matrix-list">
+                        {evaluatedClaim.pairwiseRelations.map((pair, idx) => (
+                          <div key={`${pair.a}-${pair.b}-${idx}`} className="v2-matrix-row">
+                            <div className="v2-matrix-pair-head">
+                              <span className="v2-matrix-pair-ids">
+                                <code>{pair.a}</code>
+                                <span className="v2-muted-sep">vs</span>
+                                <code>{pair.b}</code>
+                              </span>
+                              <span className={`v2-relation-badge v2-relation-badge--${pair.relation.relation}`}>
+                                {RELATION_LABEL[pair.relation.relation]}
+                              </span>
+                            </div>
+                            <p className="v2-matrix-reason">{pair.relation.reason}</p>
+                          </div>
+                        ))}
                       </div>
-                    )}
-                    {selectedCheck.dataUnit.studyId !== undefined && (
-                      <div className="v2-kv-row">
-                        <dt>Study ID</dt>
-                        <dd>{selectedCheck.dataUnit.studyId}</dd>
-                      </div>
-                    )}
-                    <div className="v2-kv-row">
-                      <dt>Observed units</dt>
-                      <dd>{selectedCheck.dataUnit.unitIds.length}</dd>
-                    </div>
-                    {selectedCheck.dataUnit.cohortIds.length > 0 && (
-                      <div className="v2-kv-row">
-                        <dt>Cohorts</dt>
-                        <dd>{selectedCheck.dataUnit.cohortIds.join(", ")}</dd>
-                      </div>
-                    )}
-                  </dl>
-                </section>
-              </>
-            )}
-          </div>
-        )}
+                    </section>
+                  )}
+                </div>
+              </details>
+            </>
+          )}
+        </div>
       </div>
     </aside>
   );

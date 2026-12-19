@@ -45,6 +45,11 @@ export interface RunRequest {
   extraWritableFolders?: string[];
   /** Run-specific candidate file paths (inside `extraWritableFolders`) where an authorized memory writer submits rewrites. */
   memoryCandidatePaths?: Partial<Record<MemoryFileKind, string>>;
+  /**
+   * Whether built-in web search and web fetch tools are enabled for this run (default `true` when omitted).
+   * Setting `false` disables built-in web tools while leaving local sandboxed tooling intact.
+   */
+  webAccess?: boolean;
 }
 
 export interface AgentRun {

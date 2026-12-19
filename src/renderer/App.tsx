@@ -99,8 +99,8 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
               type="button"
               className="brand-mark brand-button"
               onClick={handleBackHome}
-              aria-label="Back to research drafts"
-              title="Back to research drafts"
+              aria-label="Back to projects"
+              title="Back to projects"
             >
               Deep Dive
             </button>

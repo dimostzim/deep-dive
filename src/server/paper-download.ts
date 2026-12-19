@@ -20,6 +20,8 @@ export interface PaperDownloadOptions {
   timeoutMs: number;
   /** Maximum size of a downloaded PDF in bytes. */
   maxPdfBytes: number;
+  /** Optional byte-limit override for PDF downloads (takes precedence over maxPdfBytes when set). */
+  maxBytes?: number;
   /** Maximum UTF-8 byte size of a saved non-PDF web snapshot (defaults to 512 KiB). */
   maxWebSnapshotBytes?: number;
   /** Permits loopback/private addresses; false by default, enabled only by local test fixtures. */
@@ -29,11 +31,19 @@ export interface PaperDownloadOptions {
 }
 
 export interface PaperDownloadRequestOptions {
-  /** When true, saves a readable non-PDF web page even if paywall/short-page checks would otherwise ask for a file. */
+  /**
+   * Controls non-PDF web snapshot fallback:
+   * - `undefined` (default): follows `citation_pdf_url` first, then auto-saves readable non-paywalled pages.
+   * - `true`: saves a readable non-PDF web page even if paywall/short-page checks would otherwise ask for a file.
+   * - `false`: PDF-only mode; follows `citation_pdf_url` on HTML landing pages and never falls back to a web snapshot.
+   */
   allowWebSnapshot?: boolean;
+  /** Optional per-request PDF byte limit override. */
+  maxBytes?: number;
 }
 
 export const DEFAULT_MAX_WEB_SNAPSHOT_BYTES = 512 * 1024;
+export const DEFAULT_MAX_TABLE_BYTES = 50 * 1024 * 1024;
 const MIN_WEB_SNAPSHOT_BYTES = 64;
 const MIN_TRUNCATED_CONTENT_BYTES = 16;
 
@@ -44,9 +54,54 @@ export const DEFAULT_PAPER_DOWNLOAD: PaperDownloadOptions = {
   allowPrivateAddresses: false,
 };
 
-export type PaperDownloadResult =
-  | { ok: true; fileName: string; bytes: Buffer; sourceKind: DownloadedSourceKind }
-  | { ok: false; reason: string; canSaveWebSnapshot?: boolean };
+export interface PaperDownloadSuccess {
+  ok: true;
+  fileName: string;
+  bytes: Buffer;
+  sourceKind: DownloadedSourceKind;
+  finalUrl: string;
+  bytesDownloaded?: number;
+}
+
+export interface PaperDownloadFailure {
+  ok: false;
+  reason: string;
+  canSaveWebSnapshot?: boolean;
+  bytesDownloaded?: number;
+}
+
+export type PaperDownloadResult = PaperDownloadSuccess | PaperDownloadFailure;
+
+export interface PublicTableDownloadOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  maxBytes?: number;
+  fallbackStem?: string;
+  /** Permits loopback/private addresses; false by default, enabled only by local test fixtures. */
+  allowPrivateAddresses?: boolean;
+  /** Optional DNS lookup override for testing connect-time SSRF checks without external DNS traffic. */
+  lookupHost?: (hostname: string) => Promise<{ address: string }[]>;
+}
+
+export interface PublicTableDownloadSuccess {
+  ok: true;
+  fileName: string;
+  bytes: Buffer;
+  finalUrl: string;
+  format: "csv" | "tsv";
+  contentType?: string;
+  bytesDownloaded?: number;
+}
+
+export interface PublicTableDownloadFailure {
+  ok: false;
+  message: string;
+  unsupportedFormat?: string;
+  finalUrl?: string;
+  bytesDownloaded?: number;
+}
+
+export type PublicTableDownloadResult = PublicTableDownloadSuccess | PublicTableDownloadFailure;
 
 const MAX_REDIRECTS = 5;
 const MAX_HTML_BYTES = 2 * 1024 * 1024;
@@ -69,6 +124,20 @@ const MARKDOWN_MEDIA_TYPES = new Set(["text/markdown", "text/x-markdown"]);
 const PLAIN_TEXT_MEDIA_TYPES = new Set(["text/plain"]);
 /** Exact first 5 bytes of a PDF file (`%PDF-`). Compared byte-for-byte so high bits are never stripped. */
 const PDF_HEADER_BYTES = [0x25, 0x50, 0x44, 0x46, 0x2d] as const;
+const GZIP_HEADER_BYTES = [0x1f, 0x8b] as const;
+const OLE2_HEADER_BYTES = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1] as const;
+const ALLOWED_TABLE_MEDIA_TYPES = new Set([
+  "",
+  "text/csv",
+  "application/csv",
+  "text/tab-separated-values",
+  "text/tsv",
+  "text/plain",
+  "application/octet-stream",
+  "application/vnd.ms-excel",
+]);
+const NO_DOWNLOADABLE_PDF_MESSAGE = "no downloadable PDF was found at the URL";
+const TABLE_ACCEPT_HEADER = "text/csv, text/tab-separated-values, text/plain;q=0.9, */*;q=0.1";
 const REQUEST_HEADERS = {
   Accept: "application/pdf, text/html;q=0.9, text/markdown;q=0.8, text/plain;q=0.7, */*;q=0.1",
   "Accept-Encoding": "gzip, deflate, br",
@@ -141,21 +210,26 @@ export async function downloadSuggestedPaper(
   options: PaperDownloadOptions = DEFAULT_PAPER_DOWNLOAD,
   requestOptions: PaperDownloadRequestOptions = {},
 ): Promise<PaperDownloadResult> {
+  let bytesReceived = 0;
   const initialUrl = parseHttpUrl(link);
-  if (initialUrl === undefined) return { ok: false, reason: "the link is not an http or https address" };
+  if (initialUrl === undefined) {
+    return { ok: false, reason: "the link is not an http or https address", bytesDownloaded: bytesReceived };
+  }
 
   const timeoutSignal = AbortSignal.timeout(options.timeoutMs);
   const combinedSignal = AbortSignal.any([signal, timeoutSignal]);
+  const effectiveMaxPdfBytes = requestOptions.maxBytes ?? options.maxBytes ?? options.maxPdfBytes;
   const maxWebSnapshotBytes = Math.max(MIN_WEB_SNAPSHOT_BYTES, options.maxWebSnapshotBytes ?? DEFAULT_MAX_WEB_SNAPSHOT_BYTES);
-  const allowWebSnapshot = requestOptions.allowWebSnapshot === true;
+  const forceWebSnapshot = requestOptions.allowWebSnapshot === true;
+  const forbidWebSnapshot = requestOptions.allowWebSnapshot === false;
 
   const fetched = await fetchWithRedirects(initialUrl, combinedSignal, signal, timeoutSignal, options);
-  if ("error" in fetched) return { ok: false, reason: fetched.error };
+  if ("error" in fetched) return { ok: false, reason: fetched.error, bytesDownloaded: bytesReceived };
 
   const { response, finalUrl } = fetched;
   if (response.statusCode !== 200) {
     destroyResponse(response);
-    return { ok: false, reason: `the server answered ${response.statusCode ?? "unknown"}` };
+    return { ok: false, reason: `the server answered ${response.statusCode ?? "unknown"}`, bytesDownloaded: bytesReceived };
   }
 
   const mediaType = parseMediaType(readHeader(response.headers, "content-type"));
@@ -163,13 +237,17 @@ export async function downloadSuggestedPaper(
 
   if (HTML_MEDIA_TYPES.has(mediaType)) {
     const htmlBody = await readBoundedStream(response, MAX_HTML_BYTES, true, combinedSignal, signal, timeoutSignal);
-    if ("error" in htmlBody) return { ok: false, reason: htmlBody.error };
+    bytesReceived += htmlBody.bytesReceived;
+    if ("error" in htmlBody) return { ok: false, reason: htmlBody.error, bytesDownloaded: bytesReceived };
     const htmlText = decodeUtf8Prefix(htmlBody.bytes, htmlBody.truncated);
     const document = parse(htmlText);
     const discovered = findCitationPdfUrl(document, finalUrl);
 
-    if (discovered !== undefined && !allowWebSnapshot) {
+    if (discovered !== undefined && !forceWebSnapshot) {
       if (finalUrl.protocol === "https:" && discovered.protocol === "http:") {
+        if (forbidWebSnapshot) {
+          return { ok: false, reason: REDIRECT_DOWNGRADE_MESSAGE, bytesDownloaded: bytesReceived };
+        }
         const fallbackSnapshot = extractHtmlWebSnapshot(
           document,
           finalUrl,
@@ -182,12 +260,20 @@ export async function downloadSuggestedPaper(
           ok: false,
           reason: REDIRECT_DOWNGRADE_MESSAGE,
           ...(fallbackSnapshot.canExplicitSave ? { canSaveWebSnapshot: true } : {}),
+          bytesDownloaded: bytesReceived,
         };
       }
       const pdfFetched = await fetchWithRedirects(discovered, combinedSignal, signal, timeoutSignal, options);
-      if ("error" in pdfFetched) return { ok: false, reason: pdfFetched.error };
+      if ("error" in pdfFetched) return { ok: false, reason: pdfFetched.error, bytesDownloaded: bytesReceived };
       if (pdfFetched.response.statusCode !== 200) {
         destroyResponse(pdfFetched.response);
+        if (forbidWebSnapshot) {
+          return {
+            ok: false,
+            reason: `the PDF link answered ${pdfFetched.response.statusCode ?? "unknown"}`,
+            bytesDownloaded: bytesReceived,
+          };
+        }
         const fallbackSnapshot = extractHtmlWebSnapshot(
           document,
           finalUrl,
@@ -200,17 +286,23 @@ export async function downloadSuggestedPaper(
           ok: false,
           reason: `the PDF link answered ${pdfFetched.response.statusCode ?? "unknown"}`,
           ...(fallbackSnapshot.canExplicitSave ? { canSaveWebSnapshot: true } : {}),
+          bytesDownloaded: bytesReceived,
         };
       }
       return readValidatedPdf(
         pdfFetched.response,
         pdfFetched.finalUrl,
         fallbackStem,
-        options.maxPdfBytes,
+        effectiveMaxPdfBytes,
         combinedSignal,
         signal,
         timeoutSignal,
+        bytesReceived,
       );
+    }
+
+    if (forbidWebSnapshot) {
+      return { ok: false, reason: NO_DOWNLOADABLE_PDF_MESSAGE, bytesDownloaded: bytesReceived };
     }
 
     const extracted = extractHtmlWebSnapshot(
@@ -221,32 +313,46 @@ export async function downloadSuggestedPaper(
       maxWebSnapshotBytes,
       htmlBody.truncated,
     );
-    if (extracted.bytes !== undefined && (extracted.autoSave || (allowWebSnapshot && extracted.canExplicitSave))) {
-      return { ok: true, fileName: extracted.fileName, bytes: extracted.bytes, sourceKind: "web-snapshot" };
+    if (extracted.bytes !== undefined && (extracted.autoSave || (forceWebSnapshot && extracted.canExplicitSave))) {
+      return {
+        ok: true,
+        fileName: extracted.fileName,
+        bytes: extracted.bytes,
+        sourceKind: "web-snapshot",
+        finalUrl: finalUrl.href,
+        bytesDownloaded: bytesReceived,
+      };
     }
     return {
       ok: false,
       reason: "the link is a web page with no open-access PDF link",
       ...(extracted.canExplicitSave ? { canSaveWebSnapshot: true } : {}),
+      bytesDownloaded: bytesReceived,
     };
   }
 
   if (MARKDOWN_MEDIA_TYPES.has(mediaType) || PLAIN_TEXT_MEDIA_TYPES.has(mediaType)) {
     const body = await readBoundedStream(response, MAX_HTML_BYTES, true, combinedSignal, signal, timeoutSignal);
-    if ("error" in body) return { ok: false, reason: body.error };
+    bytesReceived += body.bytesReceived;
+    if ("error" in body) return { ok: false, reason: body.error, bytesDownloaded: bytesReceived };
     if (isPdfBytes(body.bytes)) {
-      if (body.truncated || body.bytes.byteLength > options.maxPdfBytes) {
-        return { ok: false, reason: "the file is too large" };
+      if (body.truncated || body.bytes.byteLength > effectiveMaxPdfBytes) {
+        return { ok: false, reason: "the file is too large", bytesDownloaded: bytesReceived };
       }
       return {
         ok: true,
         fileName: choosePdfFileName(contentDisposition, finalUrl, fallbackStem),
         bytes: body.bytes,
         sourceKind: "pdf",
+        finalUrl: finalUrl.href,
+        bytesDownloaded: bytesReceived,
       };
     }
+    if (forbidWebSnapshot) {
+      return { ok: false, reason: NO_DOWNLOADABLE_PDF_MESSAGE, bytesDownloaded: bytesReceived };
+    }
     if (hasBinaryBytes(body.bytes)) {
-      return { ok: false, reason: "the link did not return a PDF or readable text file" };
+      return { ok: false, reason: "the link did not return a PDF or readable text file", bytesDownloaded: bytesReceived };
     }
     const text = normalizePlainText(decodeUtf8Prefix(body.bytes, body.truncated));
     const isMarkdown = MARKDOWN_MEDIA_TYPES.has(mediaType);
@@ -255,7 +361,7 @@ export async function downloadSuggestedPaper(
     const isPaywalled = isPaywalledContent("", text, false);
     const canExplicitSave = text.length >= MIN_EXPLICIT_SNAPSHOT_CHARS && !isPureGate;
     const canAutoSave = text.length >= minAutoChars && !isPaywalled;
-    if (canAutoSave || (allowWebSnapshot && canExplicitSave)) {
+    if (canAutoSave || (forceWebSnapshot && canExplicitSave)) {
       const title = deriveTitleFromUrl(finalUrl, fallbackStem);
       const snapshot = formatMarkdownSnapshot(title, finalUrl, text, isMarkdown, maxWebSnapshotBytes, body.truncated);
       return {
@@ -263,16 +369,217 @@ export async function downloadSuggestedPaper(
         fileName: chooseWebSnapshotFileName(contentDisposition, finalUrl, undefined, fallbackStem),
         bytes: snapshot,
         sourceKind: "web-snapshot",
+        finalUrl: finalUrl.href,
+        bytesDownloaded: bytesReceived,
       };
     }
     return {
       ok: false,
       reason: "the link did not return a PDF file",
       ...(canExplicitSave ? { canSaveWebSnapshot: true } : {}),
+      bytesDownloaded: bytesReceived,
     };
   }
 
-  return readValidatedPdf(response, finalUrl, fallbackStem, options.maxPdfBytes, combinedSignal, signal, timeoutSignal);
+  return readValidatedPdf(
+    response,
+    finalUrl,
+    fallbackStem,
+    effectiveMaxPdfBytes,
+    combinedSignal,
+    signal,
+    timeoutSignal,
+    bytesReceived,
+  );
+}
+
+/**
+ * Downloads a public UTF-8 CSV or TSV table using the same connect-time IP-pinned SSRF checks,
+ * no-downgrade redirect loop (max 5 hops), cookie-free requests, bounded response size, and
+ * filename sanitization as `downloadSuggestedPaper`.
+ */
+export async function downloadPublicTableFile(
+  url: string,
+  options: PublicTableDownloadOptions = {},
+): Promise<PublicTableDownloadResult> {
+  let bytesReceived = 0;
+  const initialUrl = parseHttpUrl(url);
+  if (initialUrl === undefined) {
+    return { ok: false, message: "the link is not an http or https address", bytesDownloaded: bytesReceived };
+  }
+
+  const timeoutMs = options.timeoutMs ?? DEFAULT_PAPER_DOWNLOAD.timeoutMs;
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_TABLE_BYTES;
+  const callerSignal = options.signal ?? new AbortController().signal;
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const combinedSignal = options.signal !== undefined ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
+  const transportOptions: PaperDownloadOptions = {
+    timeoutMs,
+    maxPdfBytes: maxBytes,
+    allowPrivateAddresses: options.allowPrivateAddresses ?? false,
+    ...(options.lookupHost !== undefined ? { lookupHost: options.lookupHost } : {}),
+  };
+
+  const fetched = await fetchWithRedirects(
+    initialUrl,
+    combinedSignal,
+    callerSignal,
+    timeoutSignal,
+    transportOptions,
+    TABLE_ACCEPT_HEADER,
+  );
+  if ("error" in fetched) return { ok: false, message: fetched.error, bytesDownloaded: bytesReceived };
+
+  const { response, finalUrl } = fetched;
+  if (response.statusCode !== 200) {
+    destroyResponse(response);
+    return {
+      ok: false,
+      message: `the server answered ${response.statusCode ?? "unknown"}`,
+      finalUrl: finalUrl.href,
+      bytesDownloaded: bytesReceived,
+    };
+  }
+
+  const rawContentType = readHeader(response.headers, "content-type");
+  const mediaType = parseMediaType(rawContentType);
+  const contentDisposition = readHeader(response.headers, "content-disposition");
+  const body = await readBoundedStream(response, maxBytes, false, combinedSignal, callerSignal, timeoutSignal);
+  bytesReceived += body.bytesReceived;
+  if ("error" in body) {
+    return { ok: false, message: body.error, finalUrl: finalUrl.href, bytesDownloaded: bytesReceived };
+  }
+
+  const headerFileName = parseContentDispositionFileName(contentDisposition);
+  const urlFileName = finalUrl.pathname.split("/").filter((part) => part !== "").at(-1);
+  const decodedUrlFileName = urlFileName !== undefined ? decodeSafely(urlFileName) : undefined;
+  const hintedName = (headerFileName ?? decodedUrlFileName ?? "").toLowerCase();
+
+  if (isPdfBytes(body.bytes) || mediaType === "application/pdf") {
+    return {
+      ok: false,
+      message: "the link returned a PDF file, not a CSV or TSV table",
+      unsupportedFormat: "pdf",
+      finalUrl: finalUrl.href,
+      bytesDownloaded: bytesReceived,
+    };
+  }
+  if (isGzipBytes(body.bytes) || mediaType === "application/gzip" || mediaType === "application/x-gzip") {
+    return {
+      ok: false,
+      message: "the link returned a gzip-compressed file (.gz), not a plain CSV or TSV table",
+      unsupportedFormat: "gz",
+      finalUrl: finalUrl.href,
+      bytesDownloaded: bytesReceived,
+    };
+  }
+  if (
+    isZipBytes(body.bytes) ||
+    mediaType === "application/zip" ||
+    mediaType === "application/x-zip-compressed" ||
+    mediaType === "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+  ) {
+    const isXlsx =
+      mediaType === "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" || hintedName.endsWith(".xlsx");
+    return {
+      ok: false,
+      message: isXlsx
+        ? "the link returned an Excel workbook (.xlsx), not a plain CSV or TSV table"
+        : "the link returned a ZIP archive (.zip), not a plain CSV or TSV table",
+      unsupportedFormat: isXlsx ? "xlsx" : "zip",
+      finalUrl: finalUrl.href,
+      bytesDownloaded: bytesReceived,
+    };
+  }
+  if (isOle2Bytes(body.bytes)) {
+    return {
+      ok: false,
+      message: "the link returned a legacy Excel file (.xls), not a plain CSV or TSV table",
+      unsupportedFormat: "xls",
+      finalUrl: finalUrl.href,
+      bytesDownloaded: bytesReceived,
+    };
+  }
+  if (hasBinaryBytes(body.bytes)) {
+    return {
+      ok: false,
+      message: "the link returned binary data, not a UTF-8 CSV or TSV table",
+      unsupportedFormat: "binary",
+      finalUrl: finalUrl.href,
+      bytesDownloaded: bytesReceived,
+    };
+  }
+
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(body.bytes);
+  } catch {
+    return {
+      ok: false,
+      message: "the link did not return valid UTF-8 text",
+      unsupportedFormat: "binary",
+      finalUrl: finalUrl.href,
+      bytesDownloaded: bytesReceived,
+    };
+  }
+
+  const trimmed = text.replace(/^\uFEFF/, "").trim();
+  if (trimmed === "") {
+    return {
+      ok: false,
+      message: "the downloaded table file is empty",
+      finalUrl: finalUrl.href,
+      bytesDownloaded: bytesReceived,
+    };
+  }
+  if (HTML_MEDIA_TYPES.has(mediaType) || /^(?:<!doctype\s+html\b|<html\b|<head\b|<body\b)/i.test(trimmed)) {
+    return {
+      ok: false,
+      message: "the link returned an HTML web page instead of a CSV or TSV table",
+      unsupportedFormat: "html",
+      finalUrl: finalUrl.href,
+      bytesDownloaded: bytesReceived,
+    };
+  }
+  if (mediaType === "application/json" || mediaType.endsWith("+json")) {
+    return {
+      ok: false,
+      message: "the link returned JSON instead of a CSV or TSV table",
+      unsupportedFormat: "json",
+      finalUrl: finalUrl.href,
+      bytesDownloaded: bytesReceived,
+    };
+  }
+  if (mediaType === "application/xml" || mediaType === "text/xml" || mediaType.endsWith("+xml")) {
+    return {
+      ok: false,
+      message: "the link returned XML instead of a CSV or TSV table",
+      unsupportedFormat: "xml",
+      finalUrl: finalUrl.href,
+      bytesDownloaded: bytesReceived,
+    };
+  }
+  if (!ALLOWED_TABLE_MEDIA_TYPES.has(mediaType)) {
+    return {
+      ok: false,
+      message: `the link returned unsupported content type (${mediaType}), not a CSV or TSV table`,
+      unsupportedFormat: mediaType,
+      finalUrl: finalUrl.href,
+      bytesDownloaded: bytesReceived,
+    };
+  }
+
+  const format = inferTabularFormat(mediaType, hintedName, trimmed);
+  const fileName = chooseTableFileName(contentDisposition, finalUrl, format, options.fallbackStem ?? "table");
+  return {
+    ok: true,
+    fileName,
+    bytes: body.bytes,
+    finalUrl: finalUrl.href,
+    format,
+    ...(rawContentType !== null && rawContentType.trim() !== "" ? { contentType: rawContentType.trim() } : {}),
+    bytesDownloaded: bytesReceived,
+  };
 }
 
 async function readValidatedPdf(
@@ -283,15 +590,21 @@ async function readValidatedPdf(
   combinedSignal: AbortSignal,
   callerSignal: AbortSignal,
   timeoutSignal: AbortSignal,
+  priorBytesReceived = 0,
 ): Promise<PaperDownloadResult> {
   const body = await readBoundedStream(response, maxPdfBytes, false, combinedSignal, callerSignal, timeoutSignal);
-  if ("error" in body) return { ok: false, reason: body.error };
-  if (!isPdfBytes(body.bytes)) return { ok: false, reason: "the link did not return a PDF file" };
+  const totalBytesReceived = priorBytesReceived + body.bytesReceived;
+  if ("error" in body) return { ok: false, reason: body.error, bytesDownloaded: totalBytesReceived };
+  if (!isPdfBytes(body.bytes)) {
+    return { ok: false, reason: "the link did not return a PDF file", bytesDownloaded: totalBytesReceived };
+  }
   return {
     ok: true,
     fileName: choosePdfFileName(readHeader(response.headers, "content-disposition"), finalUrl, fallbackStem),
     bytes: body.bytes,
     sourceKind: "pdf",
+    finalUrl: finalUrl.href,
+    bytesDownloaded: totalBytesReceived,
   };
 }
 
@@ -301,10 +614,11 @@ async function fetchWithRedirects(
   callerSignal: AbortSignal,
   timeoutSignal: AbortSignal,
   options: PaperDownloadOptions,
+  acceptHeader = REQUEST_HEADERS.Accept,
 ): Promise<{ response: IncomingMessage; finalUrl: URL } | { error: string }> {
   let currentUrl = startUrl;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    const attempt = await requestOnce(currentUrl, signal, callerSignal, timeoutSignal, options);
+    const attempt = await requestOnce(currentUrl, signal, callerSignal, timeoutSignal, options, acceptHeader);
     if ("error" in attempt) return attempt;
     const { response } = attempt;
     const status = response.statusCode ?? 0;
@@ -349,6 +663,7 @@ function requestOnce(
   callerSignal: AbortSignal,
   timeoutSignal: AbortSignal,
   options: PaperDownloadOptions,
+  acceptHeader = REQUEST_HEADERS.Accept,
 ): Promise<{ response: IncomingMessage } | { error: string }> {
   if (signal.aborted) {
     return Promise.resolve({ error: describeFetchError(signal.reason, callerSignal, timeoutSignal) });
@@ -375,7 +690,7 @@ function requestOnce(
     const lookup = createPinnedLookup(signal, options);
     const requestOptions = {
       method: "GET",
-      headers: REQUEST_HEADERS,
+      headers: { ...REQUEST_HEADERS, Accept: acceptHeader },
       signal,
       agent: false as const,
       lookup,
@@ -647,14 +962,17 @@ function readBoundedStream(
   combinedSignal: AbortSignal,
   callerSignal: AbortSignal,
   timeoutSignal: AbortSignal,
-): Promise<{ bytes: Buffer; truncated: boolean } | { error: string }> {
+): Promise<{ bytes: Buffer; truncated: boolean; bytesReceived: number } | { error: string; bytesReceived: number }> {
   if (combinedSignal.aborted) {
     destroyResponse(response);
-    return Promise.resolve({ error: describeFetchError(combinedSignal.reason, callerSignal, timeoutSignal) });
+    return Promise.resolve({
+      error: describeFetchError(combinedSignal.reason, callerSignal, timeoutSignal),
+      bytesReceived: 0,
+    });
   }
 
   const decoded = buildDecodedStream(response);
-  if ("error" in decoded) return Promise.resolve(decoded);
+  if ("error" in decoded) return Promise.resolve({ error: decoded.error, bytesReceived: 0 });
   const { stream, decoders, isEncoded } = decoded;
 
   if (!truncateOnLimit && !isEncoded) {
@@ -663,7 +981,7 @@ function readBoundedStream(
       const parsedLength = Number(contentLength);
       if (Number.isFinite(parsedLength) && parsedLength > maxBytes) {
         destroyResponse(response);
-        return Promise.resolve({ error: "the file is too large" });
+        return Promise.resolve({ error: "the file is too large", bytesReceived: 0 });
       }
     }
   }
@@ -671,17 +989,28 @@ function readBoundedStream(
   return new Promise((resolve) => {
     const chunks: Buffer[] = [];
     let total = 0;
+    let decodedBytesReceived = 0;
+    let wireBytesReceived = 0;
     let settled = false;
+
+    const currentBytesReceived = () => Math.max(decodedBytesReceived, wireBytesReceived);
 
     const destroyAll = () => {
       for (const decoder of decoders) decoder.destroy();
       destroyResponse(response);
     };
 
-    const finish = (result: { bytes: Buffer; truncated: boolean } | { error: string }) => {
+    const onRawData = (rawChunk: Buffer | string) => {
+      wireBytesReceived += typeof rawChunk === "string" ? Buffer.byteLength(rawChunk) : rawChunk.byteLength;
+    };
+
+    const finish = (
+      result: { bytes: Buffer; truncated: boolean; bytesReceived: number } | { error: string; bytesReceived: number },
+    ) => {
       if (settled) return;
       settled = true;
       combinedSignal.removeEventListener("abort", onAbort);
+      if (isEncoded) response.off("data", onRawData);
       stream.off("data", onData);
       stream.off("end", onEnd);
       response.off("close", onResponseClose);
@@ -690,20 +1019,24 @@ function readBoundedStream(
 
     const onAbort = () => {
       destroyAll();
-      finish({ error: describeFetchError(combinedSignal.reason, callerSignal, timeoutSignal) });
+      finish({
+        error: describeFetchError(combinedSignal.reason, callerSignal, timeoutSignal),
+        bytesReceived: currentBytesReceived(),
+      });
     };
 
     const onData = (rawChunk: Buffer | string) => {
       const chunk = typeof rawChunk === "string" ? Buffer.from(rawChunk) : rawChunk;
+      decodedBytesReceived += chunk.byteLength;
       if (total + chunk.byteLength > maxBytes) {
         if (truncateOnLimit) {
           const remaining = maxBytes - total;
           if (remaining > 0) chunks.push(chunk.subarray(0, remaining));
           destroyAll();
-          finish({ bytes: Buffer.concat(chunks, maxBytes), truncated: true });
+          finish({ bytes: Buffer.concat(chunks, maxBytes), truncated: true, bytesReceived: currentBytesReceived() });
         } else {
           destroyAll();
-          finish({ error: "the file is too large" });
+          finish({ error: "the file is too large", bytesReceived: currentBytesReceived() });
         }
         return;
       }
@@ -712,39 +1045,46 @@ function readBoundedStream(
     };
 
     const onEnd = () => {
-      finish({ bytes: Buffer.concat(chunks, total), truncated: false });
+      finish({ bytes: Buffer.concat(chunks, total), truncated: false, bytesReceived: currentBytesReceived() });
     };
 
     const onResponseError = (error: Error) => {
       if (settled) return;
       destroyAll();
-      finish({ error: describeFetchError(error, callerSignal, timeoutSignal) });
+      finish({ error: describeFetchError(error, callerSignal, timeoutSignal), bytesReceived: currentBytesReceived() });
     };
 
     const onStreamError = (error: Error) => {
       if (settled) return;
       destroyAll();
       if (isEncoded && !combinedSignal.aborted) {
-        finish({ error: "the compressed response could not be decoded" });
+        finish({ error: "the compressed response could not be decoded", bytesReceived: currentBytesReceived() });
         return;
       }
-      finish({ error: describeFetchError(error, callerSignal, timeoutSignal) });
+      finish({ error: describeFetchError(error, callerSignal, timeoutSignal), bytesReceived: currentBytesReceived() });
     };
 
     const onResponseClose = () => {
       if (settled) return;
       if (combinedSignal.aborted) {
         destroyAll();
-        finish({ error: describeFetchError(combinedSignal.reason, callerSignal, timeoutSignal) });
+        finish({
+          error: describeFetchError(combinedSignal.reason, callerSignal, timeoutSignal),
+          bytesReceived: currentBytesReceived(),
+        });
       } else if (!response.complete) {
         destroyAll();
-        finish({ error: "the connection closed before the download finished" });
+        finish({
+          error: "the connection closed before the download finished",
+          bytesReceived: currentBytesReceived(),
+        });
       }
     };
 
     combinedSignal.addEventListener("abort", onAbort, { once: true });
     response.on("error", onResponseError);
     response.on("close", onResponseClose);
+    if (isEncoded) response.on("data", onRawData);
     for (const decoder of decoders) {
       if (decoder !== stream) decoder.on("error", onStreamError);
     }
@@ -1157,6 +1497,64 @@ function collectMetaPropertyContents(node: DefaultTreeAdapterTypes.ParentNode, t
 
 function isPdfBytes(bytes: Buffer): boolean {
   return bytes.byteLength >= PDF_HEADER_BYTES.length && PDF_HEADER_BYTES.every((byte, index) => bytes[index] === byte);
+}
+
+function isGzipBytes(bytes: Buffer): boolean {
+  return bytes.byteLength >= GZIP_HEADER_BYTES.length && GZIP_HEADER_BYTES.every((byte, index) => bytes[index] === byte);
+}
+
+function isZipBytes(bytes: Buffer): boolean {
+  return (
+    bytes.byteLength >= 4 &&
+    bytes[0] === 0x50 &&
+    bytes[1] === 0x4b &&
+    (bytes[2] === 0x03 || bytes[2] === 0x05 || bytes[2] === 0x07) &&
+    (bytes[3] === 0x04 || bytes[3] === 0x06 || bytes[3] === 0x08)
+  );
+}
+
+function isOle2Bytes(bytes: Buffer): boolean {
+  return bytes.byteLength >= OLE2_HEADER_BYTES.length && OLE2_HEADER_BYTES.every((byte, index) => bytes[index] === byte);
+}
+
+function inferTabularFormat(mediaType: string, hintedNameLower: string, trimmedText: string): "csv" | "tsv" {
+  if (mediaType === "text/tab-separated-values" || mediaType === "text/tsv") return "tsv";
+  if (mediaType === "text/csv" || mediaType === "application/csv") return "csv";
+  if (hintedNameLower.endsWith(".tsv") || hintedNameLower.endsWith(".tab")) return "tsv";
+  if (hintedNameLower.endsWith(".csv")) return "csv";
+  const firstLine = trimmedText.split(/\r?\n/, 1)[0] ?? "";
+  const tabs = (firstLine.match(/\t/g) ?? []).length;
+  const commas = (firstLine.match(/,/g) ?? []).length;
+  return tabs > 0 && tabs >= commas ? "tsv" : "csv";
+}
+
+function chooseTableFileName(
+  contentDisposition: string | null,
+  finalUrl: URL,
+  format: "csv" | "tsv",
+  fallbackStem: string,
+): string {
+  const fromHeader = parseContentDispositionFileName(contentDisposition);
+  if (fromHeader !== undefined) {
+    const sanitized = sanitizeTableFileName(fromHeader, format);
+    if (sanitized !== undefined) return sanitized;
+  }
+  const lastSegment = finalUrl.pathname.split("/").filter((part) => part !== "").at(-1);
+  if (lastSegment !== undefined) {
+    const decoded = decodeSafely(lastSegment);
+    const sanitized = sanitizeTableFileName(decoded, format);
+    if (sanitized !== undefined) return sanitized;
+  }
+  return sanitizeTableFileName(fallbackStem, format) ?? `table.${format}`;
+}
+
+function sanitizeTableFileName(raw: string, format: "csv" | "tsv"): string | undefined {
+  const base = raw.replace(BIDI_CONTROL_PATTERN, "").replace(/\\/g, "/").split("/").at(-1) ?? "";
+  const withoutExtension = base.replace(/\.(?:csv|tsv|tab|txt)$/i, "");
+  const extension = `.${format}`;
+  const maxStemBytes = MAX_DOWNLOAD_FILE_NAME_BYTES - Buffer.byteLength(extension, "utf8");
+  const stem = sliceUtf8Prefix(Buffer.from(sanitizeStem(withoutExtension), "utf8"), maxStemBytes).replace(/[-.\s]+$/, "");
+  return stem === "" ? undefined : `${stem}${extension}`;
 }
 
 function parseMediaType(contentType: string | null): string {

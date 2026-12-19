@@ -2,7 +2,6 @@ import {
   ChevronRight,
   FileText,
   FileUp,
-  GitCompareArrows,
   Loader2,
   Sparkles,
   Trash2,
@@ -12,7 +11,7 @@ import {
 import { useEffect, useRef, useState, type DragEvent, type FormEvent } from "react";
 import type { AgentProgramChoice } from "../../shared/api.ts";
 import type { V2ProjectSummary } from "../../v2/api-types.ts";
-import type { ClaimPrimaryStatus } from "../../v2/types.ts";
+import { resolveTextWithLiveValues } from "../../v2/draft-renderer.ts";
 import { AgentProgramPicker } from "../AgentProgramPicker.tsx";
 import { readSettings } from "../api.ts";
 import { readDroppedFiles } from "../dropped-files.ts";
@@ -24,13 +23,22 @@ export interface V2HomeProps {
   onOpenProject: (project: { id: string; title: string }) => void;
 }
 
-const ORDERED_STATUSES: Array<{ key: ClaimPrimaryStatus; label: string }> = [
-  { key: "replicated", label: "replicated" },
-  { key: "observed", label: "observed" },
-  { key: "fragile", label: "fragile" },
-  { key: "contradicted", label: "contradicted" },
-  { key: "stale", label: "stale" },
-];
+function summarizeProjectStatuses(statusCounts: V2ProjectSummary["statusCounts"]): Array<{
+  tone: string;
+  count: number;
+  label: string;
+}> {
+  const held = (statusCounts.replicated ?? 0) + (statusCounts.observed ?? 0);
+  const fragile = statusCounts.fragile ?? 0;
+  const ruledOut = statusCounts.contradicted ?? 0;
+  const stale = statusCounts.stale ?? 0;
+  const items: Array<{ tone: string; count: number; label: string }> = [];
+  if (held > 0) items.push({ tone: "held", count: held, label: "held" });
+  if (fragile > 0) items.push({ tone: "fragile", count: fragile, label: "fragile" });
+  if (ruledOut > 0) items.push({ tone: "ruled-out", count: ruledOut, label: "ruled out" });
+  if (stale > 0) items.push({ tone: "stale", count: stale, label: "needs rerun" });
+  return items;
+}
 
 function fileBasename(fullPath: string): string {
   const parts = fullPath.split(/[\\/]/);
@@ -57,7 +65,6 @@ export function V2Home({ onOpenProject }: V2HomeProps) {
 
   const [title, setTitle] = useState("");
   const [question, setQuestion] = useState("");
-  const [scopeNotes, setScopeNotes] = useState("");
   const [sourcePaths, setSourcePaths] = useState<string[]>([]);
   const [isDragOver, setIsDragOver] = useState(false);
   const [formError, setFormError] = useState<string>();
@@ -174,7 +181,6 @@ export function V2Home({ onOpenProject }: V2HomeProps) {
       const created = await createV2Project({
         title: title.trim(),
         ...(question.trim() !== "" ? { question: question.trim() } : {}),
-        ...(scopeNotes.trim() !== "" ? { scopeNotes: scopeNotes.trim() } : {}),
         ...(sourcePaths.length > 0 ? { sourcePaths } : {}),
         ...(selectedChoice !== undefined ? { choice: selectedChoice } : {}),
         startIntake: sourcePaths.length > 0,
@@ -182,7 +188,11 @@ export function V2Home({ onOpenProject }: V2HomeProps) {
       if (!isMountedRef.current) return;
       onOpenProject({
         id: created.evaluated.project.id,
-        title: created.evaluated.project.title,
+        title: resolveTextWithLiveValues(
+          created.evaluated.project.title,
+          created.evaluated.project.checks,
+          { checkFreshness: created.evaluated.checkFreshness },
+        ),
       });
     } catch (err) {
       if (!isMountedRef.current) return;
@@ -217,9 +227,9 @@ export function V2Home({ onOpenProject }: V2HomeProps) {
   return (
     <div className="v2-home">
       <div className="v2-home-intro">
-        <h1 className="v2-home-title">Living Results Drafts</h1>
+        <h1 className="v2-home-title">Projects</h1>
         <p className="v2-home-subtitle">
-          Drop your papers and tables to build a claim-by-claim scientific draft backed by executable Python checks.
+          Drop your papers and data tables to test hypotheses and build reproducible results backed by runnable Python checks.
         </p>
       </div>
 
@@ -238,24 +248,13 @@ export function V2Home({ onOpenProject }: V2HomeProps) {
           </label>
 
           <label className="v2-field">
-            <span className="v2-field-label">Research question (optional)</span>
+            <span className="v2-field-label">Research question (optional — leave blank for suggested questions)</span>
             <input
               type="text"
               className="v2-input"
               value={question}
               onChange={(event) => setQuestion(event.target.value)}
-              placeholder="What are you investigating? Leave blank to explore your files first"
-            />
-          </label>
-
-          <label className="v2-field">
-            <span className="v2-field-label">Scope &amp; preferences (optional)</span>
-            <input
-              type="text"
-              className="v2-input"
-              value={scopeNotes}
-              onChange={(event) => setScopeNotes(event.target.value)}
-              placeholder="Optional preferences, e.g. ignore mouse data"
+              placeholder="Leave blank to get suggested questions from your files"
             />
           </label>
         </div>
@@ -277,8 +276,8 @@ export function V2Home({ onOpenProject }: V2HomeProps) {
                 <Upload size={18} strokeWidth={1.8} className="v2-muted-icon" aria-hidden="true" />
               )}
               <div>
-                <p className="v2-dropzone-title">Drop PDFs or CSV/TSV files here</p>
-                <p className="v2-dropzone-hint">Sources are copied into the draft workspace and verified by hash.</p>
+                <p className="v2-dropzone-title">Drop PDFs, CSV, or TSV files</p>
+                <p className="v2-dropzone-hint">Files are copied into the project folder and verified by hash.</p>
               </div>
             </div>
             <button type="button" className="v2-btn v2-btn--secondary v2-btn--sm" onClick={handleChooseFiles}>
@@ -318,7 +317,7 @@ export function V2Home({ onOpenProject }: V2HomeProps) {
                 hasUserChosenRef.current = true;
                 setSelectedChoice(nextChoice);
               }}
-              problemLead="Cannot start intake"
+              problemLead="Cannot start investigation"
             />
             {sourcePaths.length > 0 && !isChoiceReady && (
               <span className="v2-create-hint">Select a ready model to analyze attached sources.</span>
@@ -341,9 +340,9 @@ export function V2Home({ onOpenProject }: V2HomeProps) {
         </div>
       </form>
 
-      <section className="v2-projects-section" aria-label="Research Drafts">
+      <section className="v2-projects-section" aria-label="Your projects">
         <div className="v2-section-header">
-          <h2 className="v2-section-title">Research Drafts</h2>
+          <h2 className="v2-section-title">Your projects</h2>
           {projects !== undefined && <span className="v2-count-pill">{projects.length}</span>}
         </div>
 
@@ -352,45 +351,41 @@ export function V2Home({ onOpenProject }: V2HomeProps) {
         {projects === undefined ? (
           <div className="v2-drawer-loading">
             <Loader2 size={16} className="v2-spin" aria-hidden="true" />
-            <span>Loading research drafts…</span>
+            <span>Loading projects…</span>
           </div>
         ) : projects.length === 0 ? (
           <div className="v2-empty-box v2-empty-box--compact">
-            <p className="v2-empty-title">No research drafts yet</p>
-            <p className="v2-empty-subtitle">Create your first Living Results Draft above to get started.</p>
+            <p className="v2-empty-title">No projects yet</p>
+            <p className="v2-empty-subtitle">Create your first project above to get started.</p>
           </div>
         ) : (
           <div className="v2-projects-list">
             {projects.map((project) => {
               const isConfirming = confirmingDeleteId === project.id;
               const isDeleting = deletingIds.has(project.id);
-              const nonZeroStatuses = ORDERED_STATUSES.filter((item) => (project.statusCounts[item.key] ?? 0) > 0);
+              const nonZeroStatuses = summarizeProjectStatuses(project.statusCounts);
+              const displayTitle = resolveTextWithLiveValues(project.title, {});
+              const displayQuestion = resolveTextWithLiveValues(project.question, {});
 
               return (
                 <article key={project.id} className="v2-project-row">
                   <button
                     type="button"
                     className="v2-project-row-main"
-                    onClick={() => onOpenProject({ id: project.id, title: project.title })}
+                    onClick={() => onOpenProject({ id: project.id, title: displayTitle })}
                   >
                     <div className="v2-project-row-head">
-                      <span className="v2-project-row-title">{project.title}</span>
+                      <span className="v2-project-row-title">{displayTitle}</span>
                       {project.hasActiveRun && (
                         <span className="v2-running-badge">
                           <Loader2 size={12} className="v2-spin" aria-hidden="true" />
                           Running
                         </span>
                       )}
-                      {project.pendingChangeCount > 0 && (
-                        <span className="v2-pending-badge">
-                          <GitCompareArrows size={11} strokeWidth={2} aria-hidden="true" />
-                          {project.pendingChangeCount} pending
-                        </span>
-                      )}
                     </div>
 
-                    {project.question.trim() !== "" && (
-                      <p className="v2-project-row-question">{project.question}</p>
+                    {displayQuestion.trim() !== "" && (
+                      <p className="v2-project-row-question">{displayQuestion}</p>
                     )}
 
                     <div className="v2-project-row-meta">
@@ -398,14 +393,14 @@ export function V2Home({ onOpenProject }: V2HomeProps) {
                         {project.sourceCount} {project.sourceCount === 1 ? "source" : "sources"}
                       </span>
                       <span className="v2-project-meta-item">
-                        {project.claimCount} {project.claimCount === 1 ? "claim" : "claims"}
+                        {project.claimCount} {project.claimCount === 1 ? "finding" : "findings"}
                       </span>
                       {nonZeroStatuses.map((status) => (
                         <span
-                          key={status.key}
-                          className={`v2-status-pill v2-status-pill--${status.key} v2-status-pill--xs`}
+                          key={status.tone}
+                          className={`v2-outcome-pill v2-outcome-pill--${status.tone} v2-outcome-pill--xs`}
                         >
-                          {project.statusCounts[status.key]} {status.label}
+                          {status.count} {status.label}
                         </span>
                       ))}
                       <span className="v2-project-meta-time">{formatRelativeTime(project.updatedAt)}</span>
@@ -421,7 +416,7 @@ export function V2Home({ onOpenProject }: V2HomeProps) {
                           disabled={isDeleting}
                           onClick={() => void handleConfirmDelete(project.id)}
                         >
-                          {isDeleting ? "Deleting…" : "Confirm"}
+                          {isDeleting ? "Deleting…" : "Delete"}
                         </button>
                         <button
                           type="button"
@@ -438,7 +433,7 @@ export function V2Home({ onOpenProject }: V2HomeProps) {
                         className="v2-icon-btn v2-icon-btn--danger"
                         onClick={() => setConfirmingDeleteId(project.id)}
                         aria-label={`Delete ${project.title}`}
-                        title="Delete draft"
+                        title="Delete project"
                       >
                         <Trash2 size={14} strokeWidth={1.9} aria-hidden="true" />
                       </button>

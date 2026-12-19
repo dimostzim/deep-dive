@@ -12,13 +12,22 @@ import { promisify } from "node:util";
 import { RunCutShort, type AgentProgram, type AgentRun, type RunRequest } from "../agent-programs/agent-program.ts";
 import { registerVerifiedRunLog } from "../agent-programs/warm-session.ts";
 import type { AgentProgramChoice } from "../shared/api.ts";
+import { parseHttpUrl } from "../shared/card-record.ts";
 import {
+  createAskPrompt,
   createBreakItPrompt,
+  createDirectionPrompt,
+  createHypothesisPrompt,
   createIntakePrompt,
+  createPapersComparisonPrompt,
+  createReadNewSourcesPrompt,
   createRivalsPrompt,
+  createSearchAnalysisPrompt,
+  createSearchDiscoveryPrompt,
   extractRejectedChangeNotes,
   selectAdversarialProvider,
-  summarizeCsvProfilesForPrompt,
+  type SearchDiscoveryBrief,
+  type SearchDownloadedSourceInfo,
 } from "./agent-prompts.ts";
 import type {
   V2ActiveRunReport,
@@ -44,22 +53,49 @@ import {
   type SubgroupReversalParams,
 } from "./break-it.ts";
 import { CheckAbortedError, PLOT_STYLE_FILE, publishStagedOutputDir } from "./check-runner.ts";
-import { profileCsvBuffer, profileCsvFile, validateCheckDesignAgainstCsv, type CsvProfile } from "./csv-profile.ts";
+import {
+  isTabularSourceFile,
+  profileCsvBuffer,
+  profileCsvFile,
+  validateCheckDesignAgainstCsv,
+  type CsvProfile,
+} from "./csv-profile.ts";
 import { renderDraftMarkdown } from "./draft-renderer.ts";
 import { evaluateProject, predictionsOverlap } from "./evaluator.ts";
+import { parseValueRefs } from "./live-values.ts";
 import {
   executeSandboxedStagedDataCheck,
   type RunSandboxedDataCheckOptions,
   type V2SandboxMode,
 } from "./sandbox-runner.ts";
 import {
+  normalizeDoi,
+  normalizeSourceUrl,
+  readSearchState,
+  recordSearchAttempt,
+} from "./search-log.ts";
+import {
+  downloadAndStageFetchedSource,
+  FETCHED_SOURCES_SUBDIR,
+  MAX_FETCH_PAPERS_PER_RUN,
+  MAX_FETCH_SESSION_BYTES,
+  MAX_FETCH_SOURCES_PER_PROJECT,
+  MAX_FETCH_TABLES_PER_RUN,
+  promoteFetchedSourceToProject,
+  type DownloadAndStageOptions,
+  type FetchCandidate,
+  type FetchSessionBudget,
+} from "./source-fetch.ts";
+import {
   assertSafeRelativePath,
   assertValidId,
   extractCsvDataUnit,
   hashSourceFile,
+  ProjectNotFoundError,
   readOnDiskCheckHashes,
   readProject,
   resolveSafeProjectPath,
+  updateProjectMeta,
   validateCheck,
   validateMetricPrediction,
   withProjectLock,
@@ -85,18 +121,25 @@ import type {
   CheckVerdict,
   Claim,
   ClaimEvidenceLink,
+  ClaimRelevanceRole,
   DataUnit,
   DataUnitKind,
+  DirectionOption,
+  DirectionQuestion,
+  DirectionQuestionEffect,
   DraftProject,
   EvaluatedProject,
   EvidenceDirection,
+  FetchedSourceRecord,
   MetricPrediction,
+  ProjectDirectionBrief,
   TrackedChangeKind,
 } from "./types.ts";
 
 const WORK_RUNS_REL_DIR = "work/v2-runs";
 const SCRIPTS_SUBDIR = "scripts";
 const PROPOSAL_FILE = "proposal.json";
+const SEARCH_BRIEF_FILE = "search-brief.json";
 const RUN_LOG_FILE = "run.log";
 const SOURCES_DIR = "sources";
 const CHECKS_DIR = "checks";
@@ -107,12 +150,26 @@ const DEFAULT_AGENT_CHECK_TIMEOUT_MS = 300_000;
 const DEFAULT_DETERMINISTIC_BREAK_IT_TIMEOUT_MS = 120_000;
 const MIN_NEEDS_DATA_LENGTH = 10;
 const MAX_NEEDS_DATA_LENGTH = 300;
+const MAX_SUGGESTED_QUESTIONS = 3;
+const MAX_DIRECTION_QUESTIONS = 3;
+const MIN_DIRECTION_OPTIONS = 2;
+const MAX_DIRECTION_OPTIONS = 4;
+const MAX_DIRECTION_PROMPT_LENGTH = 120;
+const MAX_DIRECTION_OPTION_LABEL_LENGTH = 80;
 const execFileAsync = promisify(execFile);
+
+const VALID_DIRECTION_EFFECTS: ReadonlySet<string> = new Set<DirectionQuestionEffect>(["sets-question", "focus"]);
 
 const VALID_CHECK_KINDS: ReadonlySet<string> = new Set<CheckKind>(["data", "passage"]);
 const VALID_CHECK_ROLES: ReadonlySet<string> = new Set<CheckRole>(["primary", "replication", "control", "break-it", "context"]);
 const VALID_DIRECTIONS: ReadonlySet<string> = new Set<EvidenceDirection>(["same", "opposite"]);
 const VALID_UNIT_KINDS: ReadonlySet<string> = new Set<DataUnitKind>(["global", "local"]);
+const VALID_RELEVANCE_ROLES: ReadonlySet<string> = new Set<ClaimRelevanceRole>([
+  "direct",
+  "limitation",
+  "alternative",
+  "background",
+]);
 const VALID_PROPOSED_VERDICTS: ReadonlySet<string> = new Set<Exclude<CheckVerdict, "stale" | "failed">>([
   "supports",
   "contradicts",
@@ -196,19 +253,33 @@ export interface ProposedChangeEntry {
   proposedExplainsClaimId?: string;
   proposedMechanismColumn?: string;
   proposedNeedsData?: string;
+  proposedRelevanceRole?: ClaimRelevanceRole;
+  proposedRelevanceNote?: string;
   targetCheckId?: string;
   proposedRole?: CheckRole;
   reason: string;
 }
 
 export interface AgentProposalDocument {
+  overviewSummary?: string;
+  suggestedQuestions?: string[];
+  answerSummary?: string;
   checks?: ProposedCheckInput[];
   changes?: ProposedChangeEntry[];
+}
+
+export interface StagedFetchedSourceEntry {
+  stagedPath: string;
+  record: FetchedSourceRecord;
 }
 
 export interface IngestAgentProposalOptions {
   /** Override staging directory (used when agent runs inside an isolated disposable workspace outside projectDir). */
   stagingDir?: string;
+  /** Override root directory containing `sources/` during validation and check execution (used by Search Turn B before promotion). */
+  sourcesRootDir?: string;
+  /** Staged fetched sources keyed by relPath (e.g. `fetched/paper.pdf`) eligible for keep-only-if-used promotion. */
+  stagedFetchedSources?: ReadonlyMap<string, StagedFetchedSourceEntry>;
   pythonCommand?: string;
   resolvePythonEnv?: V2PythonEnvResolver;
   requireFigure?: boolean;
@@ -227,6 +298,10 @@ export interface IngestAgentProposalOptions {
   authorizedClaimIds?: ReadonlySet<string>;
   /** Hard cap on how many proposed data checks may execute during this ingestion. */
   maxCheckExecutions?: number;
+  /** Permits Python data checks on papers-only projects or over fetched PDFs when published-value comparison is explicitly requested. */
+  allowPublishedValueDataChecks?: boolean;
+  /** Project question captured when the run launched; skips persisting a stale answerSummary if project.question changed concurrently. */
+  expectedQuestion?: string;
 }
 
 export interface IngestAgentProposalResult {
@@ -237,6 +312,10 @@ export interface IngestAgentProposalResult {
   addedChangeIds: string[];
   executedCheckCount: number;
   rejectedItems: ProposalItemError[];
+  overviewSummary?: string;
+  suggestedQuestions?: string[];
+  answerSummary?: string;
+  keptFetchedFiles?: string[];
 }
 
 export interface DeterministicBreakItOptions extends RunSandboxedDataCheckOptions {
@@ -262,6 +341,8 @@ export interface V2AgentRunnerOptions {
   resolvePythonEnv?: V2PythonEnvResolver;
   requireFigure?: boolean;
   sandboxMode?: V2SandboxMode;
+  /** Parent folder for disposable agent workspaces (must sit outside os.tmpdir() for Antigravity). */
+  scratchRootFolder?: string;
 }
 
 export interface V2RunControlOptions {
@@ -269,6 +350,19 @@ export interface V2RunControlOptions {
   deadlineMs?: number;
   authorizedClaimIds?: ReadonlySet<string>;
   maxCheckExecutions?: number;
+}
+
+export interface V2SearchRunSummary {
+  query: string;
+  targetClaimId?: string;
+  kind: "papers" | "data" | "any";
+  attemptedCount: number;
+  downloadedCount: number;
+  bytesDownloaded: number;
+  keptFetchedFiles: string[];
+  discardedFetchedFiles: string[];
+  unsupportedLinks: Array<{ url: string; title: string; format?: string; reason: string }>;
+  failedDownloads: Array<{ url: string; title: string; reason: string }>;
 }
 
 export interface V2RunOutcome {
@@ -280,6 +374,9 @@ export interface V2RunOutcome {
   stopped: boolean;
   ingestion?: IngestAgentProposalResult;
   executedCheckCount?: number;
+  keptFetchedFiles?: string[];
+  searchSummary?: V2SearchRunSummary;
+  directionBrief?: ProjectDirectionBrief;
   error?: string;
 }
 
@@ -290,16 +387,51 @@ export interface V2LaunchedRun {
   stop(): Promise<void>;
 }
 
+export interface StartDirectionRunOptions extends V2RunControlOptions {
+  choice?: AgentProgramChoice;
+}
+
 export interface StartAskRunOptions extends V2RunControlOptions {
   claimId?: string;
   kind?: "ask" | "literature";
   choice?: AgentProgramChoice;
+  isHypothesis?: boolean;
+  /** Permits Python data checks on papers-only projects when published-value comparison is explicitly requested. */
+  allowPublishedValueDataChecks?: boolean;
 }
 
 export interface StartLiteratureRunOptions extends V2RunControlOptions {
   claimId?: string;
   prompt?: string;
   choice?: AgentProgramChoice;
+}
+
+export interface StartReadNewSourcesRunOptions extends V2RunControlOptions {
+  choice?: AgentProgramChoice;
+}
+
+export interface StartPapersComparisonRunOptions extends V2RunControlOptions {
+  choice?: AgentProgramChoice;
+}
+
+export interface V2SearchSessionBudget extends FetchSessionBudget {}
+
+export interface StartSearchRunOptions extends V2RunControlOptions {
+  query?: string;
+  claimId?: string;
+  kind?: "papers" | "data" | "any";
+  choice?: AgentProgramChoice;
+  maxPapers?: number;
+  maxTables?: number;
+  maxSessionBytes?: number;
+  /** Live mutable outer-session download budget shared across multiple search runs. */
+  sessionBudget?: V2SearchSessionBudget;
+  /** Permits loopback/private addresses; false by default, enabled only by local test fixtures. */
+  allowPrivateAddresses?: boolean;
+  /** Optional DNS lookup override for local SSRF tests without external DNS traffic. */
+  lookupHost?: (hostname: string) => Promise<{ address: string }[]>;
+  downloadPaperFn?: DownloadAndStageOptions["downloadPaperFn"];
+  downloadTableFn?: DownloadAndStageOptions["downloadTableFn"];
 }
 
 export interface StartBreakItRunOptions extends V2RunControlOptions {
@@ -311,7 +443,7 @@ interface TrackedActiveRun {
   projectId: string;
   runId: string;
   report: V2ActiveRunReport;
-  agentRun: AgentRun;
+  agentRun: AgentRun | undefined;
   stopped: boolean;
   done: Promise<V2RunOutcome>;
   stop(): Promise<void>;
@@ -385,25 +517,126 @@ async function regenerateDraftMarkdown(projectDir: string, project: DraftProject
   return evaluated;
 }
 
+async function resolveValidatedSourcesDir(projectDir: string): Promise<string | undefined> {
+  const projectReal = await realpath(projectDir);
+  const sourcesDir = path.join(projectReal, SOURCES_DIR);
+  let sourcesInfo;
+  try {
+    sourcesInfo = await lstat(sourcesDir);
+  } catch (err) {
+    if (isErrnoWithCode(err, "ENOENT")) {
+      return undefined;
+    }
+    throw err;
+  }
+  if (sourcesInfo.isSymbolicLink() || !sourcesInfo.isDirectory()) {
+    throw new Error(`Invalid ${SOURCES_DIR}/ directory: must be a real directory (not a symlink)`);
+  }
+  const sourcesReal = await realpath(sourcesDir);
+  if (sourcesReal !== sourcesDir && !sourcesReal.startsWith(projectReal + path.sep)) {
+    throw new Error(`Invalid ${SOURCES_DIR}/ directory: escapes project root`);
+  }
+  return sourcesReal;
+}
+
+async function walkSafeSourcesDir(sourcesReal: string): Promise<Array<{ relPath: string; fullPath: string }>> {
+  const rootInfo = await lstat(sourcesReal);
+  if (rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) {
+    throw new Error(`Invalid ${SOURCES_DIR}/ directory: must be a real directory (not a symlink)`);
+  }
+  const visitedDirs = new Set<string>([`${rootInfo.dev}:${rootInfo.ino}`]);
+  const collected: Array<{ relPath: string; fullPath: string }> = [];
+
+  const walk = async (dirFull: string, relPrefix: string): Promise<void> => {
+    const entries = await readdir(dirFull);
+    for (const entry of entries.sort()) {
+      if (entry.startsWith(".")) continue;
+      const entryFull = path.join(dirFull, entry);
+      const entryRel = relPrefix.length > 0 ? `${relPrefix}/${entry}` : entry;
+      const info = await lstat(entryFull);
+      if (info.isSymbolicLink()) {
+        // Never follow symlinks inside sources/.
+        continue;
+      }
+      if (info.isDirectory()) {
+        const dirKey = `${info.dev}:${info.ino}`;
+        if (visitedDirs.has(dirKey)) continue;
+        visitedDirs.add(dirKey);
+        await walk(entryFull, entryRel);
+      } else if (info.isFile()) {
+        collected.push({ relPath: entryRel, fullPath: entryFull });
+      }
+    }
+  };
+
+  await walk(sourcesReal, "");
+  return collected;
+}
+
 async function verifySourceRegularFile(projectDir: string, sourceRel: string, label: string): Promise<string> {
   const safeRel = assertSafeRelativePath(sourceRel, label);
-  const fullPath = await resolveSafeProjectPath(projectDir, `${SOURCES_DIR}/${safeRel}`, label);
-  const sourcesRootReal = await realpath(path.join(projectDir, SOURCES_DIR));
-  const targetReal = await realpath(fullPath);
-  if (targetReal !== sourcesRootReal && !targetReal.startsWith(sourcesRootReal + path.sep)) {
-    throw new Error(`Invalid ${label}: "${sourceRel}" escapes ${SOURCES_DIR}/`);
+  const sourcesReal = await resolveValidatedSourcesDir(projectDir);
+  if (sourcesReal === undefined) {
+    throw new Error(`Invalid ${label}: "${sourceRel}" does not exist (${SOURCES_DIR}/ missing)`);
   }
-  const info = await stat(targetReal);
-  if (!info.isFile()) {
-    throw new Error(`Invalid ${label}: "${sourceRel}" is not a regular file`);
+  return resolveNonSymlinkFileInside(sourcesReal, safeRel, label, { requireExactCase: true });
+}
+
+async function verifyStagedSourceDigest(stagedPath: string, expectedSha256: string, relPath: string): Promise<Buffer> {
+  const info = await lstat(stagedPath);
+  if (info.isSymbolicLink() || !info.isFile()) {
+    throw new Error(`Staged fetched source "${relPath}" is not a regular non-symlink file`);
   }
-  return targetReal;
+  const bytes = await readFile(stagedPath);
+  const actualSha256 = createHash("sha256").update(bytes).digest("hex");
+  if (actualSha256 !== expectedSha256) {
+    throw new Error(
+      `Staged fetched source "${relPath}" failed SHA-256 verification (expected ${expectedSha256}, got ${actualSha256})`,
+    );
+  }
+  return bytes;
+}
+
+/**
+ * Constructs a fresh backend-owned immutable root directory containing `sources/` copied strictly
+ * from canonical `<projectDir>/sources` plus SHA-256-verified original `stagedFetchedSources` bytes.
+ */
+async function buildImmutableSourcesRoot(
+  projectDir: string,
+  stagedFetchedSources: ReadonlyMap<string, StagedFetchedSourceEntry>,
+  scratchParent?: string,
+): Promise<string> {
+  const parent = scratchParent ?? tmpdir();
+  if (scratchParent !== undefined) {
+    await mkdir(parent, { recursive: true });
+  }
+  const immutableRoot = await realpath(await mkdtemp(path.join(parent, "deep-dive-v2-verified-sources-")));
+  try {
+    await copySourcesToDisposableWorkspace(projectDir, immutableRoot);
+    const destSourcesDir = path.join(immutableRoot, SOURCES_DIR);
+    for (const [relPath, entry] of stagedFetchedSources) {
+      const safeRel = assertSafeRelativePath(relPath, `stagedFetchedSources("${relPath}")`);
+      const verifiedBytes = await verifyStagedSourceDigest(entry.stagedPath, entry.record.sha256, safeRel);
+      const destFile = path.join(destSourcesDir, ...safeRel.split("/"));
+      await mkdir(path.dirname(destFile), { recursive: true });
+      await writeFile(destFile, verifiedBytes, { flag: "wx" });
+    }
+    return immutableRoot;
+  } catch (err) {
+    await rm(immutableRoot, { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
 }
 
 /**
  * Verifies a staged file under baseDir contains no symlink segments and resolves to a regular file inside baseDir.
  */
-async function resolveNonSymlinkFileInside(baseDir: string, relPath: string, label: string): Promise<string> {
+async function resolveNonSymlinkFileInside(
+  baseDir: string,
+  relPath: string,
+  label: string,
+  options?: { requireExactCase?: boolean },
+): Promise<string> {
   const safeRel = assertSafeRelativePath(relPath, label);
   const baseReal = await realpath(baseDir);
   const segments = safeRel.split("/");
@@ -411,6 +644,21 @@ async function resolveNonSymlinkFileInside(baseDir: string, relPath: string, lab
 
   for (let i = 0; i < segments.length; i += 1) {
     const segment = segments[i]!;
+    if (options?.requireExactCase === true) {
+      const entries = await readdir(current);
+      if (!entries.includes(segment)) {
+        const caseMatch = entries.find((entry) => entry.toLowerCase() === segment.toLowerCase());
+        if (caseMatch !== undefined) {
+          throw new Error(
+            `Invalid ${label}: "${relPath}" must match exact canonical filename casing (expected "${caseMatch}", got "${segment}")`,
+          );
+        }
+        const notFound = Object.assign(new Error(`Invalid ${label}: "${relPath}" does not exist`), {
+          code: "ENOENT",
+        });
+        throw notFound;
+      }
+    }
     const next = path.resolve(current, segment);
     if (next !== baseReal && !next.startsWith(baseReal + path.sep)) {
       throw new Error(`Invalid ${label}: "${relPath}" escapes staging directory`);
@@ -454,6 +702,472 @@ async function resolveStagedScriptPath(stagingDir: string, scriptFile: unknown, 
   return resolveNonSymlinkFileInside(scriptsDirFull, leafRel, `check("${checkId}").scriptFile`);
 }
 
+function isFetchedSourcePath(relPath: string): boolean {
+  const normalized = relPath.toLowerCase();
+  return normalized === FETCHED_SOURCES_SUBDIR || normalized.startsWith(`${FETCHED_SOURCES_SUBDIR}/`);
+}
+
+function findFetchedPdfInput(
+  declaredInputs: readonly string[],
+  project: DraftProject,
+  stagedFetchedSources?: ReadonlyMap<string, StagedFetchedSourceEntry>,
+): string | undefined {
+  for (const inp of declaredInputs) {
+    const normalized = inp.toLowerCase();
+    if (isFetchedSourcePath(inp) && normalized.endsWith(".pdf")) {
+      return inp;
+    }
+    if (stagedFetchedSources !== undefined) {
+      if (stagedFetchedSources.get(inp)?.record.kind === "paper") {
+        return inp;
+      }
+      for (const [relPath, entry] of stagedFetchedSources) {
+        if (entry.record.kind === "paper" && relPath.toLowerCase() === normalized) {
+          return inp;
+        }
+      }
+    }
+    if (project.fetchedSources?.some((rec) => rec.kind === "paper" && rec.relPath.toLowerCase() === normalized)) {
+      return inp;
+    }
+  }
+  return undefined;
+}
+
+function buildDirectionProtocolInstructions(stagingRelDir: string, taskPrompt: string): string {
+  const schemaExample = {
+    overviewSummary: "2 to 3 plain sentences summarizing what the dropped source files actually contain.",
+    directionQuestions: [
+      {
+        id: "q1",
+        prompt: "Concise question (<= 120 chars) whose answer changes which analyses run?",
+        effect: "sets-question | focus",
+        groundedIn: ["exact-source-filename.csv", "exact_column_name"],
+        options: [
+          { id: "opt-1", label: "Recommended concrete option (<= 80 chars)", recommended: true },
+          { id: "opt-2", label: "Alternative concrete option (<= 80 chars)" },
+        ],
+      },
+    ],
+  };
+
+  return [
+    taskPrompt.trim(),
+    "",
+    "Workspace and staging rules (strictly enforced):",
+    "- Read sources/ and DRAFT.md as read-only inputs. Never modify project.json, claims.json, DRAFT.md, checks/, or sources/.",
+    "- Do NOT write Python scripts, do NOT run analyses, and do NOT propose `checks` or `changes` (omit `checks` and `changes` or set them to `[]`).",
+    `- Write ONLY ${stagingRelDir}/${PROPOSAL_FILE} as a single UTF-8 JSON object matching the schema below.`,
+    "- `directionQuestions` must contain 1 to 3 questions; each `prompt` <= 120 chars; each question must have 2 to 4 `options` (each `label` <= 80 chars, unique option IDs, and EXACTLY ONE option with `recommended: true`).",
+    "- Every `groundedIn` array must be non-empty and contain ONLY exact filenames from `sources` or exact column names from `csvProfiles`.",
+    "- Do NOT include `{{...}}` placeholders in `overviewSummary`, `prompt`, or option `label`.",
+    "",
+    "proposal.json schema:",
+    JSON.stringify(schemaExample, null, 2),
+  ].join("\n");
+}
+
+function buildDirectionRepairPrompt(
+  stagingRelDir: string,
+  itemErrors: readonly ProposalItemError[],
+  originalInstruction: string,
+): string {
+  return [
+    "Your previous direction-check proposal had validation errors.",
+    "This repair turn runs in a fresh conversation against the same workspace.",
+    `Fix the issues below and rewrite ${stagingRelDir}/${PROPOSAL_FILE}.`,
+    "Do NOT write Python scripts and do NOT propose `checks` or `changes`.",
+    "",
+    "Validation errors (JSON):",
+    JSON.stringify(itemErrors, null, 2),
+    "",
+    "Original task and protocol instructions:",
+    originalInstruction,
+  ].join("\n");
+}
+
+export interface DirectionProposalValidationResult {
+  overviewSummary?: string;
+  validQuestions: DirectionQuestion[];
+  itemErrors: ProposalItemError[];
+}
+
+function validateDirectionTextRefs(text: string, label: string): string | undefined {
+  const parsedRefs = parseValueRefs(text);
+  if (parsedRefs.malformedRefs.length > 0) {
+    const firstBad = parsedRefs.malformedRefs[0]!;
+    return `${label} contains malformed placeholder "${firstBad.raw}": ${firstBad.reason}`;
+  }
+  if (parsedRefs.refs.length > 0) {
+    const firstRef = parsedRefs.refs[0]!;
+    return `${label} must not contain live value placeholder "${firstRef.raw}"`;
+  }
+  return undefined;
+}
+
+/**
+ * Validates a direction-grill proposal.json against strict anti-filler, length, option,
+ * effect, and exact file/column grounding rules.
+ */
+export function validateDirectionProposalDocument(
+  project: DraftProject,
+  rawDoc: unknown,
+  sources: readonly V2SourceInfo[],
+  csvProfiles: readonly CsvProfile[],
+): DirectionProposalValidationResult {
+  if (!isPlainObject(rawDoc)) {
+    return {
+      validQuestions: [],
+      itemErrors: [{ itemRef: PROPOSAL_FILE, error: "proposal.json must contain a JSON object" }],
+    };
+  }
+
+  const itemErrors: ProposalItemError[] = [];
+  let hasForbiddenPayload = false;
+
+  if (rawDoc.checks !== undefined && (!Array.isArray(rawDoc.checks) || rawDoc.checks.length > 0)) {
+    hasForbiddenPayload = true;
+    itemErrors.push({
+      itemRef: `${PROPOSAL_FILE}.checks`,
+      error: "Direction check proposals must not include checks (omit checks or pass []).",
+    });
+  }
+  if (rawDoc.changes !== undefined && (!Array.isArray(rawDoc.changes) || rawDoc.changes.length > 0)) {
+    hasForbiddenPayload = true;
+    itemErrors.push({
+      itemRef: `${PROPOSAL_FILE}.changes`,
+      error: "Direction check proposals must not include changes (omit changes or pass []).",
+    });
+  }
+
+  let overviewSummary: string | undefined;
+  if (rawDoc.overviewSummary !== undefined && rawDoc.overviewSummary !== null) {
+    if (typeof rawDoc.overviewSummary !== "string") {
+      itemErrors.push({
+        itemRef: `${PROPOSAL_FILE}.overviewSummary`,
+        error: "proposal.json overviewSummary must be a string",
+      });
+    } else {
+      const trimmed = rawDoc.overviewSummary.trim();
+      if (trimmed.length === 0) {
+        itemErrors.push({
+          itemRef: `${PROPOSAL_FILE}.overviewSummary`,
+          error: "Direction check requires a non-empty overviewSummary (2 to 3 plain sentences).",
+        });
+      } else {
+        const refError = validateDirectionTextRefs(trimmed, `${PROPOSAL_FILE}.overviewSummary`);
+        if (refError !== undefined) {
+          itemErrors.push({ itemRef: `${PROPOSAL_FILE}.overviewSummary`, error: refError });
+        } else {
+          overviewSummary = trimmed;
+        }
+      }
+    }
+  } else {
+    itemErrors.push({
+      itemRef: `${PROPOSAL_FILE}.overviewSummary`,
+      error: "Direction check requires a non-empty overviewSummary (2 to 3 plain sentences).",
+    });
+  }
+
+  // Exact case-insensitive grounding lookup built from actual source filenames, basenames, and CSV/TSV columns.
+  const validGroundingSet = new Set<string>();
+  const addGroundingName = (raw: string): void => {
+    const trimmed = raw.trim();
+    if (trimmed.length > 0) {
+      validGroundingSet.add(trimmed.toLowerCase());
+    }
+  };
+  for (const source of sources) {
+    addGroundingName(source.name);
+    addGroundingName(path.posix.basename(source.name.replaceAll("\\", "/")));
+    for (const col of source.columns ?? []) {
+      addGroundingName(col);
+    }
+  }
+  for (const profile of csvProfiles) {
+    addGroundingName(profile.fileName);
+    addGroundingName(path.posix.basename(profile.fileName.replaceAll("\\", "/")));
+    for (const col of profile.columns) {
+      addGroundingName(col.name);
+    }
+  }
+
+  const isBlankQuestion = project.question.trim().length === 0;
+  let validQuestions: DirectionQuestion[] = [];
+
+  if (!Array.isArray(rawDoc.directionQuestions)) {
+    itemErrors.push({
+      itemRef: `${PROPOSAL_FILE}.directionQuestions`,
+      error: "proposal.json directionQuestions must be an array of 1 to 3 questions",
+    });
+  } else {
+    const rawQuestions = rawDoc.directionQuestions as unknown[];
+    if (rawQuestions.length === 0) {
+      itemErrors.push({
+        itemRef: `${PROPOSAL_FILE}.directionQuestions`,
+        error: "directionQuestions must contain at least 1 question",
+      });
+    } else if (rawQuestions.length > MAX_DIRECTION_QUESTIONS) {
+      itemErrors.push({
+        itemRef: `${PROPOSAL_FILE}.directionQuestions`,
+        error: `directionQuestions must contain at most ${MAX_DIRECTION_QUESTIONS} questions (got ${rawQuestions.length})`,
+      });
+    }
+
+    const seenQuestionIds = new Set<string>();
+    const limit = Math.min(rawQuestions.length, MAX_DIRECTION_QUESTIONS);
+    for (let i = 0; i < limit; i += 1) {
+      const rawQ = rawQuestions[i];
+      const qRef = `${PROPOSAL_FILE}.directionQuestions[${i}]`;
+      if (!isPlainObject(rawQ)) {
+        itemErrors.push({ itemRef: qRef, error: `${qRef} must be an object` });
+        continue;
+      }
+
+      if (typeof rawQ.id !== "string" || rawQ.id.trim().length === 0) {
+        itemErrors.push({ itemRef: qRef, error: `${qRef}.id must be a non-empty string` });
+        continue;
+      }
+      const qId = rawQ.id.trim();
+      const qIdKey = qId.toLowerCase();
+      if (seenQuestionIds.has(qIdKey)) {
+        itemErrors.push({ itemRef: qRef, error: `Duplicate direction question id "${qId}"` });
+        continue;
+      }
+
+      if (typeof rawQ.prompt !== "string" || rawQ.prompt.trim().length === 0) {
+        itemErrors.push({ itemRef: qRef, error: `${qRef}.prompt must be a non-empty string` });
+        continue;
+      }
+      const prompt = rawQ.prompt.trim();
+      if (prompt.length > MAX_DIRECTION_PROMPT_LENGTH) {
+        itemErrors.push({
+          itemRef: qRef,
+          error: `${qRef}.prompt exceeds ${MAX_DIRECTION_PROMPT_LENGTH} characters (got ${prompt.length})`,
+        });
+        continue;
+      }
+      const promptRefError = validateDirectionTextRefs(prompt, `${qRef}.prompt`);
+      if (promptRefError !== undefined) {
+        itemErrors.push({ itemRef: qRef, error: promptRefError });
+        continue;
+      }
+
+      if (typeof rawQ.effect !== "string" || !VALID_DIRECTION_EFFECTS.has(rawQ.effect)) {
+        itemErrors.push({
+          itemRef: qRef,
+          error: `${qRef}.effect must be "sets-question" or "focus" (got "${String(rawQ.effect)}")`,
+        });
+        continue;
+      }
+      const effect = rawQ.effect as DirectionQuestionEffect;
+      if (!isBlankQuestion && effect === "sets-question") {
+        itemErrors.push({
+          itemRef: qRef,
+          error: `${qRef}.effect "sets-question" is not allowed when the scientist already typed a research question`,
+        });
+        continue;
+      }
+      if (isBlankQuestion && i === 0 && effect !== "sets-question") {
+        itemErrors.push({
+          itemRef: qRef,
+          error: 'When project.question is blank, directionQuestions[0].effect must be "sets-question"',
+        });
+        continue;
+      }
+      if (isBlankQuestion && i > 0 && effect === "sets-question") {
+        itemErrors.push({
+          itemRef: qRef,
+          error: `${qRef}.effect "sets-question" is only allowed on question 1 (directionQuestions[0])`,
+        });
+        continue;
+      }
+
+      if (!Array.isArray(rawQ.groundedIn) || rawQ.groundedIn.length === 0) {
+        itemErrors.push({
+          itemRef: qRef,
+          error: `${qRef}.groundedIn must be a non-empty array of exact source filenames or CSV/TSV column names`,
+        });
+        continue;
+      }
+      const normalizedGrounded: string[] = [];
+      const seenGrounded = new Set<string>();
+      let groundingError: string | undefined;
+      for (let gi = 0; gi < rawQ.groundedIn.length; gi += 1) {
+        const entry = rawQ.groundedIn[gi];
+        if (typeof entry !== "string" || entry.trim().length === 0) {
+          groundingError = `${qRef}.groundedIn[${gi}] must be a non-empty string`;
+          break;
+        }
+        const trimmed = entry.trim();
+        const key = trimmed.toLowerCase();
+        if (!validGroundingSet.has(key)) {
+          groundingError = `${qRef}.groundedIn[${gi}] ("${trimmed}") does not match any source filename or CSV/TSV column in this project`;
+          break;
+        }
+        if (!seenGrounded.has(key)) {
+          seenGrounded.add(key);
+          normalizedGrounded.push(trimmed);
+        }
+      }
+      if (groundingError !== undefined || normalizedGrounded.length === 0) {
+        itemErrors.push({
+          itemRef: qRef,
+          error: groundingError ?? `${qRef}.groundedIn must contain at least one valid source filename or column name`,
+        });
+        continue;
+      }
+
+      if (
+        !Array.isArray(rawQ.options) ||
+        rawQ.options.length < MIN_DIRECTION_OPTIONS ||
+        rawQ.options.length > MAX_DIRECTION_OPTIONS
+      ) {
+        itemErrors.push({
+          itemRef: qRef,
+          error: `${qRef}.options must contain ${MIN_DIRECTION_OPTIONS} to ${MAX_DIRECTION_OPTIONS} choices`,
+        });
+        continue;
+      }
+      const normalizedOptions: DirectionOption[] = [];
+      const seenOptIds = new Set<string>();
+      let recommendedCount = 0;
+      let optionError: string | undefined;
+      for (let oi = 0; oi < rawQ.options.length; oi += 1) {
+        const rawOpt = rawQ.options[oi];
+        const optRef = `${qRef}.options[${oi}]`;
+        if (!isPlainObject(rawOpt)) {
+          optionError = `${optRef} must be an object`;
+          break;
+        }
+        if (typeof rawOpt.id !== "string" || rawOpt.id.trim().length === 0) {
+          optionError = `${optRef}.id must be a non-empty string`;
+          break;
+        }
+        const optId = rawOpt.id.trim();
+        const optIdKey = optId.toLowerCase();
+        if (seenOptIds.has(optIdKey)) {
+          optionError = `Duplicate option id "${optId}" in ${qRef}.options`;
+          break;
+        }
+        seenOptIds.add(optIdKey);
+        if (typeof rawOpt.label !== "string" || rawOpt.label.trim().length === 0) {
+          optionError = `${optRef}.label must be a non-empty string`;
+          break;
+        }
+        const label = rawOpt.label.trim();
+        if (label.length > MAX_DIRECTION_OPTION_LABEL_LENGTH) {
+          optionError = `${optRef}.label exceeds ${MAX_DIRECTION_OPTION_LABEL_LENGTH} characters (got ${label.length})`;
+          break;
+        }
+        const labelRefError = validateDirectionTextRefs(label, `${optRef}.label`);
+        if (labelRefError !== undefined) {
+          optionError = labelRefError;
+          break;
+        }
+        if (rawOpt.recommended !== undefined && typeof rawOpt.recommended !== "boolean") {
+          optionError = `${optRef}.recommended must be a boolean`;
+          break;
+        }
+        const recommended = rawOpt.recommended === true;
+        if (recommended) recommendedCount += 1;
+        normalizedOptions.push({
+          id: optId,
+          label,
+          ...(recommended ? { recommended: true } : {}),
+        });
+      }
+      if (optionError !== undefined) {
+        itemErrors.push({ itemRef: qRef, error: optionError });
+        continue;
+      }
+      if (recommendedCount !== 1) {
+        itemErrors.push({
+          itemRef: qRef,
+          error: `${qRef}.options must have exactly 1 option with recommended: true (got ${recommendedCount})`,
+        });
+        continue;
+      }
+
+      seenQuestionIds.add(qIdKey);
+      validQuestions.push({
+        id: qId,
+        prompt,
+        effect,
+        groundedIn: normalizedGrounded,
+        options: normalizedOptions,
+      });
+    }
+  }
+
+  if (hasForbiddenPayload) {
+    validQuestions = [];
+  }
+
+  if (isBlankQuestion && validQuestions.length > 0 && validQuestions[0]!.effect !== "sets-question") {
+    itemErrors.push({
+      itemRef: `${PROPOSAL_FILE}.directionQuestions[0]`,
+      error: 'Blank-question direction check requires question 1 to have effect "sets-question"',
+    });
+    validQuestions = [];
+  }
+
+  if (validQuestions.length === 0 && itemErrors.length === 0) {
+    itemErrors.push({
+      itemRef: `${PROPOSAL_FILE}.directionQuestions`,
+      error: "directionQuestions must produce at least 1 valid file-grounded question",
+    });
+  }
+
+  return {
+    ...(overviewSummary !== undefined ? { overviewSummary } : {}),
+    validQuestions,
+    itemErrors,
+  };
+}
+
+async function readAndValidateDirectionProposal(
+  projectDir: string,
+  stagingDir: string,
+  sources: readonly V2SourceInfo[],
+  csvProfiles: readonly CsvProfile[],
+): Promise<DirectionProposalValidationResult> {
+  let proposalPath: string;
+  try {
+    proposalPath = await resolveNonSymlinkFileInside(stagingDir, PROPOSAL_FILE, PROPOSAL_FILE);
+  } catch (err) {
+    const message = isErrnoWithCode(err, "ENOENT")
+      ? `Agent run did not produce ${PROPOSAL_FILE}`
+      : err instanceof Error
+        ? err.message
+        : String(err);
+    return {
+      validQuestions: [],
+      itemErrors: [{ itemRef: PROPOSAL_FILE, error: message }],
+    };
+  }
+
+  let parsed: unknown;
+  try {
+    const rawText = await readFile(proposalPath, "utf8");
+    parsed = JSON.parse(rawText);
+  } catch (err) {
+    return {
+      validQuestions: [],
+      itemErrors: [
+        {
+          itemRef: PROPOSAL_FILE,
+          error: `Invalid JSON in ${PROPOSAL_FILE}: ${err instanceof Error ? err.message : String(err)}`,
+        },
+      ],
+    };
+  }
+
+  const project = await readProject(projectDir);
+  return validateDirectionProposalDocument(project, parsed, sources, csvProfiles);
+}
+
 function buildStagingProtocolInstructions(
   stagingRelDir: string,
   taskPrompt: string,
@@ -461,6 +1175,13 @@ function buildStagingProtocolInstructions(
   options?: { pythonPath?: string; requireFigure?: boolean },
 ): string {
   const schemaExample = {
+    overviewSummary: "Optional 2-3 plain sentences summarizing dropped sources (used when question is blank)",
+    suggestedQuestions: [
+      "Optional concrete research question 1",
+      "Optional concrete research question 2",
+      "Optional concrete research question 3",
+    ],
+    answerSummary: "Optional 2-3 plain sentences directly answering the project question plus the main limitation",
     checks: [
       {
         id: "example-check-1",
@@ -511,7 +1232,7 @@ function buildStagingProtocolInstructions(
       {
         kind: "add-claim | reword-claim | retire-claim | remove-evidence | reclassify-evidence",
         claimId: "claim-id",
-        proposedText: "Claim prose with live bindings like {{example-check-1:metric:.1f}}",
+        proposedText: "Claim prose with live bindings like {{example-check-1:mean_diff:+.2f}} or {{example-check-1:n:,.0f}}",
         proposedEvidence: [
           {
             checkId: "example-check-1",
@@ -522,8 +1243,10 @@ function buildStagingProtocolInstructions(
         proposedCompetingGroupId: "optional-group-id",
         proposedRefinedFrom: "optional-parent-claim-id-when-narrowing-a-claim",
         proposedExplainsClaimId: "optional-observation-claim-id-when-proposing-a-causal-explanation",
-        proposedMechanismColumn: "optional-csv-column-name-for-testable-causal-mechanism",
+        proposedMechanismColumn: "optional-csv-or-tsv-column-name-for-testable-causal-mechanism",
         proposedNeedsData: "optional-10-to-300-char-missing-measurement-note-mutually-exclusive-with-mechanismColumn",
+        proposedRelevanceRole: "direct | limitation | alternative | background",
+        proposedRelevanceNote: "Optional 1-line note explaining how this claim relates to the question",
         targetCheckId: "for remove-evidence or reclassify-evidence only",
         proposedRole: "for reclassify-evidence only",
         reason: "Factual justification",
@@ -554,14 +1277,18 @@ function buildStagingProtocolInstructions(
     `  2. Any Python check scripts inside ${stagingRelDir}/${SCRIPTS_SUBDIR}/<check-id>.py (referenced by "scriptFile": "${SCRIPTS_SUBDIR}/<check-id>.py").`,
     pythonEnvLine,
     "- Each Python data check script must accept `--params <path> --out <dir>`, read declared inputs from `sources/<filename>`, and write `<out>/result.json` with `{ verdict, summary, metrics, intervals?, table?, figurePath?, needsData?, details? }`.",
+    "- Optional `result.table` MUST use the canonical keyed-table schema: `{ keyColumn: string, columns: string[], rows: Record<string, string | number | boolean | null>[] }` where `keyColumn` is listed in `columns` and every cell is a string, finite number, boolean, or null.",
     "- Set `result.needsData` (non-empty string) when available data cannot decide the test and describe what measurement is missing.",
     "- `result.details` MUST be a JSON object (`{ ... }`) or omitted — never a list, string, or null.",
     figureRuleLine,
-    "- Whenever a primary data check runs a `two-group` (`{ kind: \"two-group\", condition_column, group_a, group_b, control_label? }`) or `threshold` (`{ kind: \"threshold\", threshold_column, cutoff }`) comparison on a CSV, declare `design` (`input_csv`, `value_column`, `comparison`, optional `unit_column`, optional `group_columns` max 3) matching exact CSV column names and values so deterministic Break-It checks can run automatically.",
+    "- Whenever a primary data check runs a `two-group` (`{ kind: \"two-group\", condition_column, group_a, group_b, control_label? }`) or `threshold` (`{ kind: \"threshold\", threshold_column, cutoff }`) comparison on a CSV or TSV, declare `design` (`input_csv`, `value_column`, `comparison`, optional `unit_column`, optional `group_columns` max 3) matching exact table column names and values so deterministic Break-It checks can run automatically.",
     "- When a check tests a quantitative hypothesis (especially discriminating between rivals), report confidence intervals in `result.intervals` (`{ \"<metric>\": { \"low\": <num>, \"high\": <num> } }`) and declare non-overlapping `predicts: { metric, low, high }` bounds on each claim's `targetLinks` or `proposedEvidence` entry so the app grades the verdict mechanically (inside → supports, outside → contradicts, straddling → inconclusive).",
     "- Python check scripts may implement standard robustness checks: leave-one-group-out, cutoff sweep, duplicate rows, permutation, negative control, and subgroup reversal.",
     '- For a discriminating check between competing claims, use `targetLinks` instead of `targetClaimIds` to specify per-claim `predicts` ranges (preferred) or `direction` (`same` | `opposite`) and optional per-link `role`. Predicted ranges across rival claims on the same metric must not overlap (including against existing claims in the same competing group). Do not set both `targetClaimIds` and `targetLinks` on the same check.',
-    "- For causal rival explanations (`proposedExplainsClaimId`), set a shared `proposedCompetingGroupId` (rival set size >= 2) and specify EITHER a distinct `proposedMechanismColumn` (existing CSV column not in the explained claim's check `design`, paired with a `primary` signature `data` check with `predicts` whose `params` include that column name) OR `proposedNeedsData` (10–300 chars, with no `primary` or `replication` links).",
+    "- For causal rival explanations (`proposedExplainsClaimId`), set a shared `proposedCompetingGroupId` (rival set size >= 2) and specify EITHER a distinct `proposedMechanismColumn` (existing CSV/TSV column not in the explained claim's check `design`, paired with a `primary` signature `data` check with `predicts` whose `params` include that column name) OR `proposedNeedsData` (10–300 chars, with no `primary` or `replication` links).",
+    "- Optional top-level `proposal.json` fields: `overviewSummary` (2–3 plain sentences for blank-question source inspection), `suggestedQuestions` (up to 3 concrete plain-text research questions), and `answerSummary` (2–3 plain sentences directly answering the question plus the main limitation). Omit any field that is not relevant to this run.",
+    "- Optional change fields on `add-claim` and `reword-claim`: `proposedRelevanceRole` (`\"direct\" | \"limitation\" | \"alternative\" | \"background\"`) and `proposedRelevanceNote` (1 concise line).",
+    "- Live value placeholders in `proposedText` use `{{checkId:metric}}`, `{{checkId:metric:format}}`, or `{{checkId:table[rowKey].column:format}}`. Supported format specifiers: fixed-point `:.0f` through `:.6f` (with optional `+` explicit sign and `,` thousands separator), percentage `:%` or `:.0%`–`:.6%` (e.g. `:.1%`, `:+.1%`), integer `:d` (with optional `+` and `,`), general `:g` or `:.1g`–`:.6g`, and string `:s` — e.g. `{{chk-1:mean_diff:+.2f}}`, `{{chk-1:n:,.0f}}`. Every referenced `checkId` must exist in `project.checks` or in this proposal's `checks[]`.",
     "- When proposing a narrowed follow-up claim after an earlier claim broke or proved fragile, set `proposedRefinedFrom` to the parent claim ID (evidence counts as support only when disjoint from the parent claim's data).",
     "- Check IDs and claim IDs must match ^[a-z0-9][a-z0-9-]{0,63}$. Never reuse an existing check ID.",
     "- Never directly edit accepted claim prose; propose claim edits in the `changes` array so the scientist can review them.",
@@ -598,7 +1325,8 @@ function buildRepairPrompt(
   ].join("\n");
 }
 
-function summarizeCsvBuffer(buffer: Buffer): string {
+function summarizeCsvBuffer(buffer: Buffer, delimiter: "," | "\t" = ","): string {
+  const formatLabel = delimiter === "\t" ? "TSV" : "CSV";
   const rawText = buffer.toString("utf8");
   const text = rawText.startsWith("\uFEFF") ? rawText.slice(1) : rawText;
   let colCount = 0;
@@ -627,7 +1355,7 @@ function summarizeCsvBuffer(buffer: Buffer): string {
       rowHasContent = true;
       continue;
     }
-    if (ch === ",") {
+    if (ch === delimiter) {
       currentFields += 1;
       fieldHasContent = false;
       rowHasContent = true;
@@ -651,7 +1379,7 @@ function summarizeCsvBuffer(buffer: Buffer): string {
       rowHasContent = false;
       continue;
     }
-    if (ch !== " " && ch !== "\t") {
+    if (ch !== " " && (delimiter === "\t" || ch !== "\t")) {
       fieldHasContent = true;
       rowHasContent = true;
     }
@@ -666,78 +1394,63 @@ function summarizeCsvBuffer(buffer: Buffer): string {
     }
   }
 
-  return `CSV · ${rowCount} ${rowCount === 1 ? "row" : "rows"} · ${colCount} ${colCount === 1 ? "col" : "cols"}`;
+  return `${formatLabel} · ${rowCount} ${rowCount === 1 ? "row" : "rows"} · ${colCount} ${colCount === 1 ? "col" : "cols"}`;
 }
 
 /**
  * Inspects `sources/` inside `projectDir` quickly, returning metadata, SHA-256 hashes,
- * and concise per-file summaries (e.g. "CSV · 144 rows · 7 cols" or "PDF").
+ * origin (`local` | `fetched`), `fetchedMeta`, and concise per-file summaries
+ * (e.g. "CSV · 144 rows · 7 cols", "TSV · 42 rows · 5 cols", or "PDF").
  */
 export async function inspectSourcesQuick(projectDir: string): Promise<V2SourceInfo[]> {
-  const sourcesDir = path.join(projectDir, SOURCES_DIR);
-  let sourcesReal: string;
-  try {
-    sourcesReal = await realpath(sourcesDir);
-  } catch (err) {
-    if (isErrnoWithCode(err, "ENOENT")) {
-      return [];
-    }
-    throw err;
+  const sourcesReal = await resolveValidatedSourcesDir(projectDir);
+  if (sourcesReal === undefined) {
+    return [];
   }
 
-  const collected: string[] = [];
-  const walk = async (dirFull: string, relPrefix: string): Promise<void> => {
-    const entries = await readdir(dirFull);
-    for (const entry of entries.sort()) {
-      if (entry.startsWith(".")) continue;
-      const entryFull = path.join(dirFull, entry);
-      const entryRel = relPrefix.length > 0 ? `${relPrefix}/${entry}` : entry;
-      const info = await lstat(entryFull);
-      if (info.isSymbolicLink()) {
-        const resolved = await realpath(entryFull).catch(() => undefined);
-        if (!resolved || (resolved !== sourcesReal && !resolved.startsWith(sourcesReal + path.sep))) {
-          continue;
-        }
-        const resolvedStat = await stat(resolved);
-        if (resolvedStat.isDirectory()) {
-          await walk(resolved, entryRel);
-        } else if (resolvedStat.isFile()) {
-          collected.push(entryRel);
-        }
-      } else if (info.isDirectory()) {
-        await walk(entryFull, entryRel);
-      } else if (info.isFile()) {
-        collected.push(entryRel);
-      }
+  const fetchedByRelPath = new Map<string, FetchedSourceRecord>();
+  try {
+    const project = await readProject(projectDir);
+    for (const rec of project.fetchedSources ?? []) {
+      fetchedByRelPath.set(rec.relPath, rec);
     }
-  };
+  } catch (err) {
+    // Allow inspecting a disposable workspace or sources-only folder that has no project.json.
+    if (!(err instanceof ProjectNotFoundError) && !isErrnoWithCode(err, "ENOENT")) {
+      throw err;
+    }
+  }
 
-  await walk(sourcesReal, "");
+  const collected = await walkSafeSourcesDir(sourcesReal);
 
   const results: V2SourceInfo[] = [];
-  for (const relName of collected) {
-    const fullPath = path.join(sourcesReal, ...relName.split("/"));
+  for (const { relPath: relName, fullPath } of collected) {
     const [fileStat, buffer] = await Promise.all([stat(fullPath), readFile(fullPath)]);
     const sha256 = createHash("sha256").update(buffer).digest("hex");
     const ext = path.extname(relName).toLowerCase();
-    const kind: V2SourceInfo["kind"] = ext === ".pdf" ? "pdf" : ext === ".csv" ? "csv" : "other";
+    const kind: V2SourceInfo["kind"] =
+      ext === ".pdf" ? "pdf" : ext === ".csv" ? "csv" : ext === ".tsv" ? "tsv" : "other";
     let summary: string;
     let columns: string[] | undefined;
-    if (kind === "csv") {
+    if (isTabularSourceFile(relName)) {
+      const formatLabel = kind === "tsv" ? "TSV" : "CSV";
+      const delimiter: "," | "\t" = kind === "tsv" ? "\t" : ",";
       try {
-        const profile = profileCsvBuffer(relName, buffer);
+        const profile = profileCsvBuffer(relName, buffer, delimiter);
         columns = profile.columns.map((c) => c.name);
         const colCount = profile.columns.length;
         const rowCount = profile.rowCount;
-        summary = `CSV · ${rowCount} ${rowCount === 1 ? "row" : "rows"} · ${colCount} ${colCount === 1 ? "col" : "cols"}`;
+        summary = `${formatLabel} · ${rowCount} ${rowCount === 1 ? "row" : "rows"} · ${colCount} ${colCount === 1 ? "col" : "cols"}`;
       } catch {
-        summary = summarizeCsvBuffer(buffer);
+        summary = summarizeCsvBuffer(buffer, delimiter);
       }
     } else if (kind === "pdf") {
       summary = "PDF";
     } else {
       summary = ext.length > 1 ? ext.slice(1).toUpperCase() : "File";
     }
+    const fetchedMeta = fetchedByRelPath.get(relName);
+    const origin: "local" | "fetched" = fetchedMeta !== undefined || isFetchedSourcePath(relName) ? "fetched" : "local";
     results.push({
       name: relName,
       sizeBytes: fileStat.size,
@@ -745,25 +1458,27 @@ export async function inspectSourcesQuick(projectDir: string): Promise<V2SourceI
       sha256,
       summary,
       ...(columns !== undefined ? { columns } : {}),
+      origin,
+      ...(fetchedMeta !== undefined ? { fetchedMeta } : {}),
     });
   }
 
   return results;
 }
 
-async function profileProjectCsvSources(projectDir: string): Promise<{
+async function profileProjectCsvSources(sourcesRootDir: string): Promise<{
   profiles: CsvProfile[];
   byName: Map<string, CsvProfile>;
   errorsByName: Map<string, string>;
 }> {
-  const sources = await inspectSourcesQuick(projectDir);
+  const sources = await inspectSourcesQuick(sourcesRootDir);
   const profiles: CsvProfile[] = [];
   const byName = new Map<string, CsvProfile>();
   const errorsByName = new Map<string, string>();
   for (const src of sources) {
-    if (src.kind !== "csv") continue;
+    if (!isTabularSourceFile(src.name)) continue;
     try {
-      const fullPath = await verifySourceRegularFile(projectDir, src.name, `source CSV "${src.name}"`);
+      const fullPath = await verifySourceRegularFile(sourcesRootDir, src.name, `source table "${src.name}"`);
       const profile = await profileCsvFile(fullPath, src.name);
       profiles.push(profile);
       byName.set(src.name, profile);
@@ -819,24 +1534,59 @@ interface ValidatedPassageCheckSpec {
 
 type ValidatedCheckSpec = ValidatedDataCheckSpec | ValidatedPassageCheckSpec;
 
-function normalizePassageText(text: string): string {
+export function normalizePassageText(text: string): string {
   return text
     .normalize("NFKC")
+    .replace(/\u00ad\s*\r?\n\s*/g, "")
+    .replace(/(\p{L})[\u2010\u2011-]\s*\r?\n\s*(\p{L})/gu, "$1$2")
     .replace(/\u00ad/g, "")
     .replace(/[\u2018\u2019]/g, "'")
     .replace(/[\u201c\u201d]/g, '"')
-    .replace(/[\u2013\u2014]/g, "-")
-    .replace(/-\s*\r?\n\s*/g, "")
+    .replace(/[\u2010\u2011\u2013\u2014\u2212]/g, "-")
     .replace(/\s+/g, " ")
     .trim()
     .toLowerCase();
 }
 
-function normalizePassageWords(text: string): string {
+export function normalizePassageWords(text: string): string {
   return normalizePassageText(text)
-    .replace(/[^a-z0-9]+/g, " ")
+    .replace(/\u2264/g, "<=")
+    .replace(/\u2265/g, ">=")
+    .replace(/(?<=[\p{L}])\.|\.(?!\p{N})/gu, " ")
+    .replace(/(?<!\p{N}),|,(?!\p{N})/gu, " ")
+    .replace(/[^\p{L}\p{N}.,+\-\u00b1<>=%]+/gu, " ")
+    .replace(/(<=|>=|[<>=\u00b1])/g, " $1 ")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+const STARTS_WITH_SIGNED_DIGIT = /^[+\-\u00b1]?\d/;
+const ENDS_WITH_DIGIT = /\d$/;
+const NUMERIC_PREFIX_PATTERN = /(?:[\d.]|\d,|\d[eE][+-]?|[+\-\u00b1]\s*)$/;
+const NUMERIC_SUFFIX_PATTERN = /^(?:[\d.]|,\d|[eE][+-]?\d|\s*%)/;
+
+export function includesWithNumericBoundaries(haystack: string, needle: string): boolean {
+  if (needle.length === 0) return false;
+  const checkStart = STARTS_WITH_SIGNED_DIGIT.test(needle);
+  const checkEnd = ENDS_WITH_DIGIT.test(needle);
+
+  let fromIndex = 0;
+  while (fromIndex <= haystack.length - needle.length) {
+    const idx = haystack.indexOf(needle, fromIndex);
+    if (idx === -1) return false;
+
+    const prefix = idx > 0 ? haystack.slice(0, idx) : "";
+    const suffix = idx + needle.length < haystack.length ? haystack.slice(idx + needle.length) : "";
+
+    const startOk = !checkStart || prefix.length === 0 || !NUMERIC_PREFIX_PATTERN.test(prefix);
+    const endOk = !checkEnd || suffix.length === 0 || !NUMERIC_SUFFIX_PATTERN.test(suffix);
+
+    if (startOk && endOk) {
+      return true;
+    }
+    fromIndex = idx + 1;
+  }
+  return false;
 }
 
 function resolvePdfToolBinary(tool: "pdfinfo" | "pdftotext", pdfToolsFolder?: string): string {
@@ -844,6 +1594,27 @@ function resolvePdfToolBinary(tool: "pdfinfo" | "pdftotext", pdfToolsFolder?: st
     return path.join(pdfToolsFolder, "bin", tool);
   }
   return tool;
+}
+
+function parsePdftotextTsvLines(tsvOutput: string): string {
+  const lines: string[] = [];
+  let currentLineWords: string[] = [];
+  for (const rawLine of tsvOutput.split(/\r?\n/)) {
+    if (rawLine.length === 0) continue;
+    const cols = rawLine.split("\t");
+    if (cols[0] === "4") {
+      if (currentLineWords.length > 0) {
+        lines.push(currentLineWords.join(" "));
+        currentLineWords = [];
+      }
+    } else if (cols[0] === "5" && cols.length >= 12) {
+      currentLineWords.push(cols.slice(11).join("\t"));
+    }
+  }
+  if (currentLineWords.length > 0) {
+    lines.push(currentLineWords.join(" "));
+  }
+  return lines.join("\n");
 }
 
 async function verifyPdfPassage(
@@ -884,21 +1655,37 @@ async function verifyPdfPassage(
   }
 
   let pageText: string;
+  const pdftotextBin = resolvePdfToolBinary("pdftotext", options?.pdfToolsFolder);
   try {
+    // Use -tsv to preserve visual reading order without Poppler's default end-of-line hyphen deletion
+    // (which otherwise drops a trailing minus sign before a wrapped number like "-\n5").
     const { stdout } = await execFileAsync(
-      resolvePdfToolBinary("pdftotext", options?.pdfToolsFolder),
-      ["-f", String(page), "-l", String(page), pdfFullPath, "-"],
+      pdftotextBin,
+      ["-tsv", "-f", String(page), "-l", String(page), pdfFullPath, "-"],
       execOpts,
     );
-    pageText = stdout;
-  } catch (err) {
+    pageText = parsePdftotextTsvLines(stdout);
+  } catch (tsvErr) {
     if (options?.signal?.aborted) {
       throw new CheckAbortedError("PDF passage verification aborted");
     }
-    return {
-      verified: false,
-      reason: `pdftotext failed on page ${page}: ${err instanceof Error ? err.message : String(err)}`,
-    };
+    try {
+      const { stdout } = await execFileAsync(
+        pdftotextBin,
+        ["-raw", "-f", String(page), "-l", String(page), pdfFullPath, "-"],
+        execOpts,
+      );
+      pageText = stdout;
+    } catch (err) {
+      if (options?.signal?.aborted) {
+        throw new CheckAbortedError("PDF passage verification aborted");
+      }
+      const errDetail = err instanceof Error ? err.message : String(tsvErr);
+      return {
+        verified: false,
+        reason: `pdftotext failed on page ${page}: ${errDetail}`,
+      };
+    }
   }
 
   const normPage = normalizePassageText(pageText);
@@ -906,13 +1693,13 @@ async function verifyPdfPassage(
   if (normQuote.length === 0) {
     return { verified: false, reason: "passage quote is empty after normalization" };
   }
-  if (normPage.includes(normQuote)) {
+  if (includesWithNumericBoundaries(normPage, normQuote)) {
     return { verified: true };
   }
 
   const wordPage = normalizePassageWords(pageText);
   const wordQuote = normalizePassageWords(quote);
-  if (wordQuote.length >= 8 && wordPage.includes(wordQuote)) {
+  if (wordQuote.length >= 8 && includesWithNumericBoundaries(wordPage, wordQuote)) {
     return { verified: true };
   }
 
@@ -922,43 +1709,15 @@ async function verifyPdfPassage(
 async function copySourcesToDisposableWorkspace(projectDir: string, disposableWorkDir: string): Promise<void> {
   const destSourcesDir = path.join(disposableWorkDir, SOURCES_DIR);
   await mkdir(destSourcesDir, { recursive: true });
-  const srcSourcesDir = path.join(projectDir, SOURCES_DIR);
-  let sourcesReal: string;
-  try {
-    sourcesReal = await realpath(srcSourcesDir);
-  } catch (err) {
-    if (isErrnoWithCode(err, "ENOENT")) return;
-    throw err;
+  const sourcesReal = await resolveValidatedSourcesDir(projectDir);
+  if (sourcesReal === undefined) return;
+
+  const collected = await walkSafeSourcesDir(sourcesReal);
+  for (const { relPath: entryRel, fullPath } of collected) {
+    const destFile = path.join(destSourcesDir, ...entryRel.split("/"));
+    await mkdir(path.dirname(destFile), { recursive: true });
+    await copyFile(fullPath, destFile);
   }
-
-  const walk = async (dirFull: string, relPrefix: string): Promise<void> => {
-    const entries = await readdir(dirFull);
-    for (const entry of entries.sort()) {
-      if (entry.startsWith(".")) continue;
-      const entryFull = path.join(dirFull, entry);
-      const entryRel = relPrefix.length > 0 ? `${relPrefix}/${entry}` : entry;
-      const info = await lstat(entryFull);
-      let resolvedFull = entryFull;
-      let resolvedInfo = info;
-      if (info.isSymbolicLink()) {
-        const resolved = await realpath(entryFull).catch(() => undefined);
-        if (!resolved || (resolved !== sourcesReal && !resolved.startsWith(sourcesReal + path.sep))) {
-          continue;
-        }
-        resolvedFull = resolved;
-        resolvedInfo = await stat(resolved);
-      }
-      if (resolvedInfo.isDirectory()) {
-        await walk(resolvedFull, entryRel);
-      } else if (resolvedInfo.isFile()) {
-        const destFile = path.join(destSourcesDir, ...entryRel.split("/"));
-        await mkdir(path.dirname(destFile), { recursive: true });
-        await copyFile(resolvedFull, destFile);
-      }
-    }
-  };
-
-  await walk(sourcesReal, "");
 }
 
 async function populateDisposableWorkspace(projectDir: string, disposableWorkDir: string): Promise<void> {
@@ -1122,6 +1881,8 @@ function buildProposeChangeInput(
       ? { proposedMechanismColumn: entry.proposedMechanismColumn }
       : {}),
     ...(entry.proposedNeedsData !== undefined ? { proposedNeedsData: entry.proposedNeedsData } : {}),
+    ...(entry.proposedRelevanceRole !== undefined ? { proposedRelevanceRole: entry.proposedRelevanceRole } : {}),
+    ...(entry.proposedRelevanceNote !== undefined ? { proposedRelevanceNote: entry.proposedRelevanceNote } : {}),
     ...(entry.targetCheckId !== undefined ? { targetCheckId: entry.targetCheckId } : {}),
     ...(entry.proposedRole !== undefined ? { proposedRole: entry.proposedRole } : {}),
     reason: entry.reason,
@@ -1134,15 +1895,25 @@ interface ProposalValidationResult {
   validChecks: ValidatedCheckSpec[];
   validChanges: ProposedChangeEntry[];
   itemErrors: ProposalItemError[];
+  overviewSummary?: string;
+  suggestedQuestions?: string[];
+  answerSummary?: string;
+}
+
+interface ValidateProposalOptions {
+  authorizedClaimIds?: ReadonlySet<string>;
+  allowPublishedValueDataChecks?: boolean;
+  stagedFetchedSources?: ReadonlyMap<string, StagedFetchedSourceEntry>;
 }
 
 async function validateProposalDocument(
-  projectDir: string,
+  sourcesRootDir: string,
   stagingDir: string,
   project: DraftProject,
   rawDoc: unknown,
-  authorizedClaimIds?: ReadonlySet<string>,
+  options: ValidateProposalOptions = {},
 ): Promise<ProposalValidationResult> {
+  const { authorizedClaimIds, allowPublishedValueDataChecks = false, stagedFetchedSources } = options;
   if (!isPlainObject(rawDoc)) {
     return {
       validChecks: [],
@@ -1168,7 +1939,11 @@ async function validateProposalDocument(
     };
   }
 
-  const { byName: csvProfilesByName, errorsByName: csvProfileErrors } = await profileProjectCsvSources(projectDir);
+  const { byName: csvProfilesByName, errorsByName: csvProfileErrors } = await profileProjectCsvSources(sourcesRootDir);
+  const hasAnyTabularSource =
+    csvProfilesByName.size > 0 ||
+    csvProfileErrors.size > 0 ||
+    Array.from(stagedFetchedSources?.keys() ?? []).some((rel) => isTabularSourceFile(rel));
   const allCsvHeaders = new Set<string>();
   for (const profile of csvProfilesByName.values()) {
     for (const col of profile.columns) {
@@ -1187,6 +1962,58 @@ async function validateProposalDocument(
   }
 
   const itemErrors: ProposalItemError[] = [];
+
+  let overviewSummary: string | undefined;
+  if (rawDoc.overviewSummary !== undefined && rawDoc.overviewSummary !== null) {
+    if (typeof rawDoc.overviewSummary !== "string") {
+      itemErrors.push({
+        itemRef: `${PROPOSAL_FILE}.overviewSummary`,
+        error: "proposal.json overviewSummary must be a string",
+      });
+    } else {
+      const trimmed = rawDoc.overviewSummary.trim();
+      if (trimmed.length > 0) overviewSummary = trimmed;
+    }
+  }
+
+  let suggestedQuestions: string[] | undefined;
+  if (rawDoc.suggestedQuestions !== undefined && rawDoc.suggestedQuestions !== null) {
+    if (!Array.isArray(rawDoc.suggestedQuestions) || rawDoc.suggestedQuestions.some((q) => typeof q !== "string")) {
+      itemErrors.push({
+        itemRef: `${PROPOSAL_FILE}.suggestedQuestions`,
+        error: "proposal.json suggestedQuestions must be an array of strings",
+      });
+    } else {
+      const seenQ = new Set<string>();
+      const cleaned: string[] = [];
+      for (const rawQ of rawDoc.suggestedQuestions as string[]) {
+        const trimmed = rawQ.trim();
+        if (trimmed.length === 0) continue;
+        const key = trimmed.toLowerCase();
+        if (seenQ.has(key)) continue;
+        seenQ.add(key);
+        cleaned.push(trimmed);
+        if (cleaned.length >= MAX_SUGGESTED_QUESTIONS) break;
+      }
+      if (cleaned.length > 0) {
+        suggestedQuestions = cleaned;
+      }
+    }
+  }
+
+  let answerSummary: string | undefined;
+  if (rawDoc.answerSummary !== undefined && rawDoc.answerSummary !== null) {
+    if (typeof rawDoc.answerSummary !== "string") {
+      itemErrors.push({
+        itemRef: `${PROPOSAL_FILE}.answerSummary`,
+        error: "proposal.json answerSummary must be a string",
+      });
+    } else {
+      const trimmed = rawDoc.answerSummary.trim();
+      if (trimmed.length > 0) answerSummary = trimmed;
+    }
+  }
+
   const seenNewCheckIds = new Set<string>();
   let validChecks: ValidatedCheckSpec[] = [];
 
@@ -1361,7 +2188,7 @@ async function validateProposalDocument(
 
       const declaredInputs = assertOptionalStringArray(raw.declaredInputs, `proposal.checks[${i}].declaredInputs`);
       for (const input of declaredInputs) {
-        await verifySourceRegularFile(projectDir, input, `proposal.checks[${i}].declaredInputs`);
+        await verifySourceRegularFile(sourcesRootDir, input, `proposal.checks[${i}].declaredInputs`);
       }
 
       let unitKind: DataUnitKind | undefined;
@@ -1394,6 +2221,17 @@ async function validateProposalDocument(
       const refutesClaimOnFailure = raw.refutesClaimOnFailure as boolean | undefined;
 
       if (raw.kind === "data") {
+        if (!hasAnyTabularSource && !allowPublishedValueDataChecks) {
+          throw new Error(
+            "Papers-only projects cannot run quantitative Python checks without a CSV/TSV table unless published-value comparison is explicitly requested.",
+          );
+        }
+        const fetchedPdfInput = findFetchedPdfInput(declaredInputs, project, stagedFetchedSources);
+        if (fetchedPdfInput !== undefined && !allowPublishedValueDataChecks) {
+          throw new Error(
+            `Data check "${id}" cannot declare fetched PDF "${fetchedPdfInput}" unless published-value comparison is explicitly requested; cite the paper with a separate verified passage check.`,
+          );
+        }
         if (raw.scriptFile === undefined) {
           throw new Error(`proposal.checks[${i}] ("${id}") of kind "data" requires scriptFile`);
         }
@@ -1408,11 +2246,11 @@ async function validateProposalDocument(
         let unitColumn: string | undefined;
         if (raw.unitColumn !== undefined) {
           unitColumn = assertNonEmptyString(raw.unitColumn, `proposal.checks[${i}].unitColumn`);
-          if (declaredInputs.length === 1 && declaredInputs[0]!.toLowerCase().endsWith(".csv")) {
+          if (declaredInputs.length === 1 && isTabularSourceFile(declaredInputs[0]!)) {
             const csvProf = csvProfilesByName.get(declaredInputs[0]!);
             if (csvProf && !csvProf.columns.some((c) => c.name === unitColumn)) {
               throw new Error(
-                `proposal.checks[${i}].unitColumn ("${unitColumn}") not found in CSV "${declaredInputs[0]}"`,
+                `proposal.checks[${i}].unitColumn ("${unitColumn}") not found in table "${declaredInputs[0]}"`,
               );
             }
           }
@@ -1457,7 +2295,22 @@ async function validateProposalDocument(
           throw new Error(`proposal.checks[${i}] ("${id}") of kind "passage" requires passage object`);
         }
         const sourceFile = assertSafeRelativePath(raw.passage.sourceFile, `proposal.checks[${i}].passage.sourceFile`);
-        await verifySourceRegularFile(projectDir, sourceFile, `proposal.checks[${i}].passage.sourceFile`);
+        if (isTabularSourceFile(sourceFile)) {
+          throw new Error(
+            `proposal.checks[${i}] ("${id}") of kind "passage" cannot cite tabular file "${sourceFile}"; passage checks must cite a PDF or non-tabular text document`,
+          );
+        }
+        await verifySourceRegularFile(sourcesRootDir, sourceFile, `proposal.checks[${i}].passage.sourceFile`);
+        const extraPassageInputs = declaredInputs.filter((inp) => inp !== sourceFile);
+        const passageInvolvesFetched =
+          isFetchedSourcePath(sourceFile) ||
+          (stagedFetchedSources !== undefined && stagedFetchedSources.size > 0) ||
+          extraPassageInputs.some((inp) => isFetchedSourcePath(inp));
+        if (extraPassageInputs.length > 0 && passageInvolvesFetched) {
+          throw new Error(
+            `proposal.checks[${i}] ("${id}") of kind "passage" cannot declare extra inputs (${extraPassageInputs.join(", ")}) beyond passage.sourceFile "${sourceFile}"`,
+          );
+        }
         if (typeof raw.passage.page !== "number" || !Number.isInteger(raw.passage.page) || raw.passage.page < 1) {
           throw new Error(`proposal.checks[${i}].passage.page must be a positive integer`);
         }
@@ -1619,12 +2472,38 @@ async function validateProposalDocument(
         raw.proposedMechanismColumn !== undefined
           ? assertNonEmptyString(raw.proposedMechanismColumn, `proposal.changes[${i}].proposedMechanismColumn`)
           : undefined;
-      const proposedNeedsData =
-        raw.proposedNeedsData !== undefined
-          ? assertNonEmptyString(raw.proposedNeedsData, `proposal.changes[${i}].proposedNeedsData`)
-          : undefined;
+      let proposedNeedsData: string | undefined;
+      if (raw.proposedNeedsData !== undefined) {
+        if (typeof raw.proposedNeedsData !== "string") {
+          throw new Error(`proposal.changes[${i}].proposedNeedsData must be a string`);
+        }
+        if (kind === "reword-claim" && raw.proposedNeedsData === "") {
+          proposedNeedsData = "";
+        } else {
+          proposedNeedsData = assertNonEmptyString(raw.proposedNeedsData, `proposal.changes[${i}].proposedNeedsData`);
+        }
+      }
+      let proposedRelevanceRole: ClaimRelevanceRole | undefined;
+      if (raw.proposedRelevanceRole !== undefined) {
+        if (typeof raw.proposedRelevanceRole !== "string" || !VALID_RELEVANCE_ROLES.has(raw.proposedRelevanceRole)) {
+          throw new Error(
+            `Invalid proposal.changes[${i}].proposedRelevanceRole: "${String(raw.proposedRelevanceRole)}"`,
+          );
+        }
+        proposedRelevanceRole = raw.proposedRelevanceRole as ClaimRelevanceRole;
+      }
+      let proposedRelevanceNote: string | undefined;
+      if (raw.proposedRelevanceNote !== undefined) {
+        if (typeof raw.proposedRelevanceNote !== "string") {
+          throw new Error(`proposal.changes[${i}].proposedRelevanceNote must be a string`);
+        }
+        const trimmedNote = raw.proposedRelevanceNote.trim();
+        if (trimmedNote.length > 0) {
+          proposedRelevanceNote = trimmedNote;
+        }
+      }
 
-      if (proposedMechanismColumn !== undefined && proposedNeedsData !== undefined) {
+      if (proposedMechanismColumn !== undefined && proposedNeedsData !== undefined && proposedNeedsData !== "") {
         throw new Error(
           `proposal.changes[${i}] ("${claimId}") cannot specify both proposedMechanismColumn and proposedNeedsData`,
         );
@@ -1641,6 +2520,8 @@ async function validateProposalDocument(
         ...(proposedExplainsClaimId !== undefined ? { proposedExplainsClaimId } : {}),
         ...(proposedMechanismColumn !== undefined ? { proposedMechanismColumn } : {}),
         ...(proposedNeedsData !== undefined ? { proposedNeedsData } : {}),
+        ...(proposedRelevanceRole !== undefined ? { proposedRelevanceRole } : {}),
+        ...(proposedRelevanceNote !== undefined ? { proposedRelevanceNote } : {}),
         ...(raw.targetCheckId !== undefined ? { targetCheckId: raw.targetCheckId as string } : {}),
         ...(raw.proposedRole !== undefined ? { proposedRole: raw.proposedRole as CheckRole } : {}),
         reason,
@@ -1653,6 +2534,16 @@ async function validateProposalDocument(
         buildProposeChangeInput(dryId, entry, { actor: "agent" }),
         "agent",
       );
+
+      if ((kind === "add-claim" || kind === "reword-claim") && typeof entry.proposedText === "string") {
+        const parsedRefs = parseValueRefs(entry.proposedText);
+        if (parsedRefs.malformedRefs.length > 0) {
+          const firstBad = parsedRefs.malformedRefs[0]!;
+          throw new Error(
+            `Claim "${claimId}" contains malformed live value placeholder "${firstBad.raw}": ${firstBad.reason}`,
+          );
+        }
+      }
 
       if (kind === "add-claim") {
         seenAddClaimIds.add(claimId);
@@ -1713,17 +2604,31 @@ async function validateProposalDocument(
     }
     if (removedAny) continue;
 
-    // 2. Reject add-claims whose explicit proposedEvidence references a check that does not exist (existing or valid new).
+    // 2. Reject add-claims whose explicit proposedEvidence references a check that does not exist (existing or valid new),
+    // and reject add-claim/reword-claim entries whose live value {{...}} refs point to a non-existent or invalid checkId.
     for (const ch of [...validChanges]) {
-      if (ch.kind !== "add-claim" || !ch.proposedEvidence) continue;
-      const missingCheck = ch.proposedEvidence.find(
-        (ev) => !Object.hasOwn(project.checks, ev.checkId) && !validCheckMap.has(ev.checkId),
-      );
-      if (missingCheck) {
-        dropChange(
-          ch,
-          `Claim "${ch.claimId}" references check "${missingCheck.checkId}" which does not exist or failed validation`,
+      if (ch.kind === "add-claim" && ch.proposedEvidence) {
+        const missingCheck = ch.proposedEvidence.find(
+          (ev) => !Object.hasOwn(project.checks, ev.checkId) && !validCheckMap.has(ev.checkId),
         );
+        if (missingCheck) {
+          dropChange(
+            ch,
+            `Claim "${ch.claimId}" references check "${missingCheck.checkId}" which does not exist or failed validation`,
+          );
+          continue;
+        }
+      }
+      if ((ch.kind === "add-claim" || ch.kind === "reword-claim") && ch.proposedText !== undefined) {
+        const missingRef = parseValueRefs(ch.proposedText).refs.find(
+          (ref) => !Object.hasOwn(project.checks, ref.checkId) && !validCheckMap.has(ref.checkId),
+        );
+        if (missingRef) {
+          dropChange(
+            ch,
+            `Claim "${ch.claimId}" binds live value placeholder "${missingRef.raw}" referencing check "${missingRef.checkId}" which does not exist or failed validation`,
+          );
+        }
       }
     }
     if (removedAny) continue;
@@ -1765,18 +2670,21 @@ async function validateProposalDocument(
       } else if (ch.kind === "reword-claim") {
         const prev = effectiveMetaByClaimId.get(ch.claimId);
         if (prev) {
+          const isClearingNeedsData = ch.proposedNeedsData === "";
           const nextMechanism =
             ch.proposedMechanismColumn !== undefined
               ? ch.proposedMechanismColumn
-              : ch.proposedNeedsData !== undefined
+              : ch.proposedNeedsData !== undefined && !isClearingNeedsData
                 ? undefined
                 : prev.mechanismColumn;
           const nextNeedsData =
-            ch.proposedNeedsData !== undefined
-              ? ch.proposedNeedsData
-              : ch.proposedMechanismColumn !== undefined
-                ? undefined
-                : prev.needsData;
+            isClearingNeedsData
+              ? undefined
+              : ch.proposedNeedsData !== undefined
+                ? ch.proposedNeedsData
+                : ch.proposedMechanismColumn !== undefined
+                  ? undefined
+                  : prev.needsData;
           effectiveMetaByClaimId.set(ch.claimId, {
             ...prev,
             ...(ch.proposedCompetingGroupId !== undefined ? { competingGroupId: ch.proposedCompetingGroupId } : {}),
@@ -1828,10 +2736,21 @@ async function validateProposalDocument(
       if (!meta) continue;
 
       if (meta.explainsClaimId === undefined) {
-        if (ch.proposedMechanismColumn !== undefined || ch.proposedNeedsData !== undefined) {
+        if (ch.proposedMechanismColumn !== undefined) {
           dropChange(
             ch,
-            `Claim "${ch.claimId}" sets proposedMechanismColumn or proposedNeedsData without proposedExplainsClaimId`,
+            `Claim "${ch.claimId}" sets proposedMechanismColumn without proposedExplainsClaimId`,
+          );
+          continue;
+        }
+        if (
+          ch.proposedNeedsData !== undefined &&
+          ch.proposedNeedsData !== "" &&
+          (ch.proposedNeedsData.length < MIN_NEEDS_DATA_LENGTH || ch.proposedNeedsData.length > MAX_NEEDS_DATA_LENGTH)
+        ) {
+          dropChange(
+            ch,
+            `Claim "${ch.claimId}" proposedNeedsData must be ${MIN_NEEDS_DATA_LENGTH} to ${MAX_NEEDS_DATA_LENGTH} characters (got ${ch.proposedNeedsData.length})`,
           );
           continue;
         }
@@ -2156,17 +3075,78 @@ async function validateProposalDocument(
     return { ...ch, proposedEvidence: merged };
   });
 
-  return { validChecks, validChanges, itemErrors };
+  // Validate live value {{...}} refs on overviewSummary, answerSummary, and suggestedQuestions
+  // against the surviving check set so preflight repair catches malformed or unknown placeholders.
+  const survivingCheckIds = new Set(validChecks.map((c) => c.id));
+  const validateSummaryValueRefs = (text: string, label: string): string | undefined => {
+    const parsedRefs = parseValueRefs(text);
+    if (parsedRefs.malformedRefs.length > 0) {
+      const firstBad = parsedRefs.malformedRefs[0]!;
+      return `${label} contains malformed live value placeholder "${firstBad.raw}": ${firstBad.reason}`;
+    }
+    const missingRef = parsedRefs.refs.find((ref) => {
+      const existingCheck = Object.hasOwn(project.checks, ref.checkId) ? project.checks[ref.checkId] : undefined;
+      const isKnownValidExisting = existingCheck !== undefined && existingCheck.verdict !== "failed";
+      return !isKnownValidExisting && !survivingCheckIds.has(ref.checkId);
+    });
+    if (missingRef !== undefined) {
+      return `${label} binds live value placeholder "${missingRef.raw}" referencing check "${missingRef.checkId}" which does not exist or failed validation`;
+    }
+    return undefined;
+  };
+
+  if (overviewSummary !== undefined) {
+    const refError = validateSummaryValueRefs(overviewSummary, `${PROPOSAL_FILE}.overviewSummary`);
+    if (refError !== undefined) {
+      itemErrors.push({ itemRef: `${PROPOSAL_FILE}.overviewSummary`, error: refError });
+      overviewSummary = undefined;
+    }
+  }
+  if (answerSummary !== undefined) {
+    const refError = validateSummaryValueRefs(answerSummary, `${PROPOSAL_FILE}.answerSummary`);
+    if (refError !== undefined) {
+      itemErrors.push({ itemRef: `${PROPOSAL_FILE}.answerSummary`, error: refError });
+      answerSummary = undefined;
+    }
+  }
+  if (suggestedQuestions !== undefined) {
+    const validQuestions: string[] = [];
+    for (let qi = 0; qi < suggestedQuestions.length; qi += 1) {
+      const questionText = suggestedQuestions[qi]!;
+      const refError = validateSummaryValueRefs(questionText, `${PROPOSAL_FILE}.suggestedQuestions[${qi}]`);
+      if (refError !== undefined) {
+        itemErrors.push({ itemRef: `${PROPOSAL_FILE}.suggestedQuestions[${qi}]`, error: refError });
+      } else {
+        validQuestions.push(questionText);
+      }
+    }
+    suggestedQuestions = validQuestions.length > 0 ? validQuestions : undefined;
+  }
+
+  return {
+    validChecks,
+    validChanges,
+    itemErrors,
+    ...(overviewSummary !== undefined ? { overviewSummary } : {}),
+    ...(suggestedQuestions !== undefined ? { suggestedQuestions } : {}),
+    ...(answerSummary !== undefined ? { answerSummary } : {}),
+  };
+}
+
+interface PreflightValidateOptions extends ValidateProposalOptions {
+  sourcesRootDir?: string;
+  isBlankQuestionIntake?: boolean;
 }
 
 async function preflightValidateProposal(
   projectDir: string,
   stagingDir: string,
-  authorizedClaimIds?: ReadonlySet<string>,
+  options: PreflightValidateOptions = {},
 ): Promise<{
   itemErrors: ProposalItemError[];
   validCheckIds: string[];
   validChangeClaimIds: string[];
+  hasMetaUpdates: boolean;
 }> {
   let proposalPath: string;
   try {
@@ -2181,6 +3161,7 @@ async function preflightValidateProposal(
       itemErrors: [{ itemRef: PROPOSAL_FILE, error: message }],
       validCheckIds: [],
       validChangeClaimIds: [],
+      hasMetaUpdates: false,
     };
   }
 
@@ -2198,26 +3179,54 @@ async function preflightValidateProposal(
       ],
       validCheckIds: [],
       validChangeClaimIds: [],
+      hasMetaUpdates: false,
     };
   }
 
   const projectBefore = await readProject(projectDir);
-  const { validChecks, validChanges, itemErrors } = await validateProposalDocument(
-    projectDir,
-    stagingDir,
-    projectBefore,
-    parsed,
-    authorizedClaimIds,
-  );
+  const { validChecks, validChanges, itemErrors, overviewSummary, suggestedQuestions, answerSummary } =
+    await validateProposalDocument(
+      options.sourcesRootDir ?? projectDir,
+      stagingDir,
+      projectBefore,
+      parsed,
+      {
+        ...(options.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
+        ...(options.allowPublishedValueDataChecks !== undefined
+          ? { allowPublishedValueDataChecks: options.allowPublishedValueDataChecks }
+          : {}),
+        ...(options.stagedFetchedSources !== undefined ? { stagedFetchedSources: options.stagedFetchedSources } : {}),
+      },
+    );
+  const combinedErrors: ProposalItemError[] = [...itemErrors];
+  if (options.isBlankQuestionIntake === true) {
+    if (overviewSummary === undefined || overviewSummary.trim().length === 0) {
+      combinedErrors.push({
+        itemRef: `${PROPOSAL_FILE}.overviewSummary`,
+        error: "Blank-question intake requires a non-empty overviewSummary (2 to 3 plain sentences summarizing the sources).",
+      });
+    }
+    if (suggestedQuestions === undefined || suggestedQuestions.length < MAX_SUGGESTED_QUESTIONS) {
+      combinedErrors.push({
+        itemRef: `${PROPOSAL_FILE}.suggestedQuestions`,
+        error: `Blank-question intake requires ${MAX_SUGGESTED_QUESTIONS} distinct suggestedQuestions (got ${suggestedQuestions?.length ?? 0}).`,
+      });
+    }
+  }
+  const hasMetaUpdates =
+    overviewSummary !== undefined ||
+    (suggestedQuestions !== undefined && suggestedQuestions.length > 0) ||
+    answerSummary !== undefined;
   return {
-    itemErrors,
+    itemErrors: combinedErrors,
     validCheckIds: validChecks.map((c) => c.id),
     validChangeClaimIds: validChanges.map((c) => c.claimId),
+    hasMetaUpdates,
   };
 }
 
 async function buildDataUnitForInputs(
-  projectDir: string,
+  sourcesRootDir: string,
   declaredInputs: readonly string[],
   options: {
     unitColumn?: string;
@@ -2227,8 +3236,8 @@ async function buildDataUnitForInputs(
     derivedFromHashes: readonly string[];
   },
 ): Promise<DataUnit> {
-  if (declaredInputs.length === 1 && declaredInputs[0]!.toLowerCase().endsWith(".csv")) {
-    const csvFull = await verifySourceRegularFile(projectDir, declaredInputs[0]!, "declaredInputs[0]");
+  if (declaredInputs.length === 1 && isTabularSourceFile(declaredInputs[0]!)) {
+    const csvFull = await verifySourceRegularFile(sourcesRootDir, declaredInputs[0]!, "declaredInputs[0]");
     try {
       return await extractCsvDataUnit(csvFull, {
         ...(options.unitColumn !== undefined ? { unitColumn: options.unitColumn } : {}),
@@ -2238,7 +3247,7 @@ async function buildDataUnitForInputs(
         derivedFromHashes: [...options.derivedFromHashes],
       });
     } catch (err) {
-      // Real-world unfiltered CSVs can contain blank cells in a proposed unit column;
+      // Real-world unfiltered tables can contain blank cells in a proposed unit column;
       // drop unitIds rather than failing intake so independence remains conservatively unknown.
       if (options.unitColumn !== undefined && err instanceof Error && err.message.includes("blank identifier")) {
         return extractCsvDataUnit(csvFull, {
@@ -2253,7 +3262,7 @@ async function buildDataUnitForInputs(
 
   const inputHashes: string[] = [];
   for (const input of declaredInputs) {
-    inputHashes.push(await hashSourceFile(projectDir, input));
+    inputHashes.push(await hashSourceFile(sourcesRootDir, input));
   }
   return {
     ...(options.unitKind !== undefined ? { unitKind: options.unitKind } : {}),
@@ -2267,18 +3276,73 @@ async function buildDataUnitForInputs(
   };
 }
 
+function mergeFetchedRecords(
+  existing: readonly FetchedSourceRecord[] | undefined,
+  additions: readonly FetchedSourceRecord[],
+): FetchedSourceRecord[] {
+  const byPath = new Map<string, FetchedSourceRecord>();
+  for (const item of existing ?? []) {
+    byPath.set(item.relPath, item);
+  }
+  for (const item of additions) {
+    byPath.set(item.relPath, item);
+  }
+  return Array.from(byPath.values());
+}
+
+function remapCheckRelPaths(check: Check, promotedByOriginalRelPath: ReadonlyMap<string, FetchedSourceRecord>): Check {
+  let changed = false;
+  const mapPath = (rel: string): string => {
+    const promoted = promotedByOriginalRelPath.get(rel);
+    if (promoted && promoted.relPath !== rel) {
+      changed = true;
+      return promoted.relPath;
+    }
+    return rel;
+  };
+  const declaredInputs = check.declaredInputs.map(mapPath);
+  const passage =
+    check.passage !== undefined
+      ? { ...check.passage, sourceFile: mapPath(check.passage.sourceFile) }
+      : undefined;
+  const design =
+    check.design !== undefined
+      ? { ...check.design, input_csv: mapPath(check.design.input_csv) }
+      : undefined;
+  let lastRun = check.lastRun;
+  if (lastRun !== undefined) {
+    const remappedHashes: Record<string, string> = {};
+    for (const [k, v] of Object.entries(lastRun.inputHashes)) {
+      remappedHashes[mapPath(k)] = v;
+    }
+    lastRun = { ...lastRun, inputHashes: remappedHashes };
+  }
+  if (!changed) return check;
+  return {
+    ...check,
+    declaredInputs,
+    ...(passage !== undefined ? { passage } : {}),
+    ...(design !== undefined ? { design } : {}),
+    ...(lastRun !== undefined ? { lastRun } : {}),
+  };
+}
+
 /**
  * Deterministically validates and ingests a staged agent `proposal.json` from either
  * `options.stagingDir` (disposable workspace outside projectDir) or `work/v2-runs/<runId>/`:
- * - Validates checks and changes item-by-item (including `design` against profiled CSVs and
+ * - Validates checks and changes item-by-item (including `design` against profiled CSV/TSVs and
  *   causal rival rules 1-9), committing all valid items and reporting rejected items rather than
  *   throwing away valid work unless zero valid items survive alongside errors.
  * - Executes each proposed data check in an isolated staging workspace BEFORE committing it to
  *   `checks/<id>/`, `claims.json`, or `project.json`. If a data check fails execution
- *   (`verdict === "failed"`), it is still committed to `project.checks` for inspection, with
- *   ZERO evidence links attached to any claim.
- * - Verifies cited PDF passages via `pdfinfo`/`pdftotext`, downgrading unverified passages to
- *   `"inconclusive"` with `" (unverified passage)"`, and hashes all `declaredInputs`.
+ *   (`verdict === "failed"`), local-source checks are committed with ZERO evidence links attached,
+ *   while staged-fetched checks are dropped without promoting their fetched source.
+ * - Verifies cited PDF passages via `pdfinfo`/`pdftotext`: rejects unverified passages on fetched
+ *   PDFs outright (never promoting the fetched PDF), and downgrades unverified local user PDF
+ *   passages to `"inconclusive"` with `" (unverified passage)"`.
+ * - Promotes staged fetched sources (`options.stagedFetchedSources`) into `sources/fetched/` and
+ *   `project.fetchedSources[]` ONLY when used by a surviving non-failed data check or verified passage.
+ * - Persists optional top-level `overviewSummary`, `suggestedQuestions`, and `answerSummary`.
  * - Records every proposed claim edit strictly as a pending TrackedChange via `proposeChange`
  *   without ever mutating accepted `project.claims`.
  */
@@ -2308,6 +3372,14 @@ export async function ingestAgentProposal(
     stagingDir = await resolveSafeProjectPath(projectDir, `${WORK_RUNS_REL_DIR}/${safeRunId}`, "stagingDir");
   }
 
+  const stagedFetchedSources = options.stagedFetchedSources;
+  let ownedImmutableSourcesRoot: string | undefined;
+  const sourcesRootDir =
+    stagedFetchedSources !== undefined && stagedFetchedSources.size > 0
+      ? (ownedImmutableSourcesRoot = await buildImmutableSourcesRoot(projectDir, stagedFetchedSources))
+      : (options.sourcesRootDir ?? projectDir);
+
+  try {
   let proposalPath: string;
   try {
     proposalPath = await resolveNonSymlinkFileInside(stagingDir, PROPOSAL_FILE, PROPOSAL_FILE);
@@ -2328,22 +3400,77 @@ export async function ingestAgentProposal(
     );
   }
 
+  const rawChecksCount = isPlainObject(parsed) && Array.isArray(parsed.checks) ? parsed.checks.length : 0;
+
   const projectBefore = await readProject(projectDir);
   const beforeHashes = await readOnDiskCheckHashes(projectDir, projectBefore);
   const before = evaluateProject(projectBefore, beforeHashes);
 
-  const { validChecks, validChanges, itemErrors } = await validateProposalDocument(
-    projectDir,
+  const {
+    validChecks,
+    validChanges,
+    itemErrors,
+    overviewSummary,
+    suggestedQuestions,
+    answerSummary,
+  } = await validateProposalDocument(
+    sourcesRootDir,
     stagingDir,
     projectBefore,
     parsed,
-    options.authorizedClaimIds,
+    {
+      ...(options.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
+      ...(options.allowPublishedValueDataChecks !== undefined
+        ? { allowPublishedValueDataChecks: options.allowPublishedValueDataChecks }
+        : {}),
+      ...(stagedFetchedSources !== undefined ? { stagedFetchedSources } : {}),
+    },
   );
   const rejectedItems: ProposalItemError[] = [...itemErrors];
+  const questionMatchesBefore =
+    options.expectedQuestion === undefined ||
+    projectBefore.question.trim() === options.expectedQuestion.trim();
+  const hasEarlyMetaUpdates =
+    overviewSummary !== undefined ||
+    (suggestedQuestions !== undefined && suggestedQuestions.length > 0) ||
+    (answerSummary !== undefined && questionMatchesBefore && (rawChecksCount === 0 || validChecks.length > 0));
 
-  if (validChecks.length === 0 && validChanges.length === 0 && rejectedItems.length > 0) {
+  if (validChecks.length === 0 && validChanges.length === 0 && !hasEarlyMetaUpdates && rejectedItems.length > 0) {
     throw new Error(rejectedItems.map((item) => `${item.itemRef}: ${item.error}`).join("; "));
   }
+
+  const fetchedMetaByLowerRelPath = new Map<string, FetchedSourceRecord>();
+  for (const existingRec of projectBefore.fetchedSources ?? []) {
+    fetchedMetaByLowerRelPath.set(existingRec.relPath.toLowerCase(), existingRec);
+  }
+  if (stagedFetchedSources !== undefined) {
+    for (const [relPath, entry] of stagedFetchedSources) {
+      fetchedMetaByLowerRelPath.set(relPath.toLowerCase(), entry.record);
+    }
+  }
+
+  const collectFetchedAccessions = (inputs: readonly string[]): { isFetched: boolean; accessions: string[] } => {
+    let isFetched = false;
+    const accessions: string[] = [];
+    const seen = new Set<string>();
+    for (const input of inputs) {
+      const rec = fetchedMetaByLowerRelPath.get(input.toLowerCase());
+      if (rec !== undefined || isFetchedSourcePath(input)) {
+        isFetched = true;
+      }
+      if (rec?.extractedAccessions !== undefined) {
+        for (const acc of rec.extractedAccessions) {
+          const trimmed = acc.trim();
+          // Publication DOIs must never pollute dataset/cohort provenance.
+          if (trimmed.length > 0 && !/^10\.\d{4,9}\//.test(trimmed) && !seen.has(trimmed)) {
+            seen.add(trimmed);
+            accessions.push(trimmed);
+          }
+        }
+      }
+    }
+    return { isFetched, accessions };
+  };
 
   const now = options.nowIso ?? new Date().toISOString();
   const agentStamp: AuthorStamp = {
@@ -2362,6 +3489,7 @@ export async function ingestAgentProposal(
   const preparedPassageSpecs: Array<{
     spec: ValidatedPassageCheckSpec;
     check: Check;
+    verified: boolean;
   }> = [];
 
   let dryRunProject = projectBefore;
@@ -2369,13 +3497,24 @@ export async function ingestAgentProposal(
   for (const spec of validChecks) {
     try {
       if (spec.kind === "data") {
+        const fetchedPdfInput = findFetchedPdfInput(spec.declaredInputs, projectBefore, stagedFetchedSources);
+        if (fetchedPdfInput !== undefined && !options.allowPublishedValueDataChecks) {
+          throw new Error(
+            `Data check "${spec.id}" cannot declare fetched PDF "${fetchedPdfInput}" unless published-value comparison is explicitly requested; cite the paper with a separate verified passage check.`,
+          );
+        }
+        const fetchedInfo = collectFetchedAccessions(spec.declaredInputs);
+        // Never trust agent-supplied cohortIds on fetched checks; use backend-extracted dataset accessions only.
+        const resolvedCohortIds = fetchedInfo.isFetched
+          ? [...fetchedInfo.accessions]
+          : Array.from(new Set(spec.cohortIds.map((c) => c.trim()).filter(Boolean)));
         const [scriptText, dataUnit] = await Promise.all([
           readFile(spec.scriptFullPath, "utf8"),
-          buildDataUnitForInputs(projectDir, spec.declaredInputs, {
+          buildDataUnitForInputs(sourcesRootDir, spec.declaredInputs, {
             ...(spec.unitColumn !== undefined ? { unitColumn: spec.unitColumn } : {}),
             ...(spec.unitKind !== undefined ? { unitKind: spec.unitKind } : {}),
             ...(spec.studyId !== undefined ? { studyId: spec.studyId } : {}),
-            cohortIds: spec.cohortIds,
+            cohortIds: resolvedCohortIds,
             derivedFromHashes: spec.derivedFromHashes,
           }),
         ]);
@@ -2390,6 +3529,7 @@ export async function ingestAgentProposal(
           ...(spec.refutesClaimOnFailure !== undefined ? { refutesClaimOnFailure: spec.refutesClaimOnFailure } : {}),
           dataUnit,
           declaredInputs: [...spec.declaredInputs],
+          ...(fetchedInfo.isFetched ? { origin: "fetched" as const } : {}),
           scriptPath: `${CHECKS_DIR}/${spec.id}/script.py`,
           paramsPath: `${CHECKS_DIR}/${spec.id}/params.json`,
           outDir: `${CHECKS_DIR}/${spec.id}/out`,
@@ -2402,18 +3542,24 @@ export async function ingestAgentProposal(
         preparedDataSpecs.push({ spec, check: dryRunProject.checks[spec.id]!, script: scriptText, params: spec.params });
       } else {
         const inputHashPairs = await Promise.all(
-          spec.declaredInputs.map(async (input) => [input, await hashSourceFile(projectDir, input)] as const),
+          spec.declaredInputs.map(async (input) => [input, await hashSourceFile(sourcesRootDir, input)] as const),
         );
         const sourceHash =
           inputHashPairs.find(([input]) => input === spec.passage.sourceFile)?.[1] ??
-          (await hashSourceFile(projectDir, spec.passage.sourceFile));
+          (await hashSourceFile(sourcesRootDir, spec.passage.sourceFile));
         const allInputHashes = Array.from(new Set([sourceHash, ...inputHashPairs.map(([, h]) => h)])).sort();
+
+        const fetchedInfo = collectFetchedAccessions([spec.passage.sourceFile, ...spec.declaredInputs]);
+        const isFetchedPassage =
+          isFetchedSourcePath(spec.passage.sourceFile) ||
+          fetchedMetaByLowerRelPath.has(spec.passage.sourceFile.toLowerCase());
 
         let verdict = spec.verdict;
         let summary = spec.summary;
+        let verified = true;
         if (spec.passage.sourceFile.toLowerCase().endsWith(".pdf")) {
           const pdfFullPath = await verifySourceRegularFile(
-            projectDir,
+            sourcesRootDir,
             spec.passage.sourceFile,
             `passage("${spec.id}").sourceFile`,
           );
@@ -2422,6 +3568,12 @@ export async function ingestAgentProposal(
             ...(options.signal !== undefined ? { signal: options.signal } : {}),
           });
           if (!verification.verified) {
+            if (isFetchedPassage) {
+              throw new Error(
+                `Unverified passage in fetched PDF "${spec.passage.sourceFile}" (page ${spec.passage.page}): ${verification.reason ?? "quote not found"}`,
+              );
+            }
+            verified = false;
             verdict = "inconclusive";
             if (!summary.endsWith(" (unverified passage)")) {
               summary = `${summary} (unverified passage)`;
@@ -2429,13 +3581,18 @@ export async function ingestAgentProposal(
           }
         }
 
+        // Never trust agent-supplied cohortIds on fetched checks; use backend-extracted dataset accessions only.
+        const resolvedCohortIds = fetchedInfo.isFetched
+          ? [...fetchedInfo.accessions]
+          : Array.from(new Set(spec.cohortIds.map((c) => c.trim()).filter(Boolean)));
+
         const dataUnit: DataUnit = {
           ...(spec.unitKind !== undefined ? { unitKind: spec.unitKind } : {}),
           ...(spec.studyId !== undefined ? { studyId: spec.studyId } : {}),
           unitIds: [],
           inputHashes: allInputHashes,
           derivedFromHashes: Array.from(new Set(spec.derivedFromHashes.map((h) => h.trim()).filter(Boolean))),
-          cohortIds: Array.from(new Set(spec.cohortIds.map((c) => c.trim()).filter(Boolean))),
+          cohortIds: resolvedCohortIds,
           rowFingerprintCounts: {},
         };
 
@@ -2449,6 +3606,7 @@ export async function ingestAgentProposal(
           ...(spec.refutesClaimOnFailure !== undefined ? { refutesClaimOnFailure: spec.refutesClaimOnFailure } : {}),
           dataUnit,
           declaredInputs: [...spec.declaredInputs],
+          ...(fetchedInfo.isFetched ? { origin: "fetched" as const } : {}),
           passage: {
             sourceFile: spec.passage.sourceFile,
             sourceHash,
@@ -2461,7 +3619,7 @@ export async function ingestAgentProposal(
         };
 
         dryRunProject = appendAgentCheck(dryRunProject, check, spec.links, now);
-        preparedPassageSpecs.push({ spec, check: dryRunProject.checks[spec.id]! });
+        preparedPassageSpecs.push({ spec, check: dryRunProject.checks[spec.id]!, verified });
       }
     } catch (err) {
       if (err instanceof CheckAbortedError) {
@@ -2486,6 +3644,12 @@ export async function ingestAgentProposal(
       ) {
         throw new Error(`Claim "${entry.claimId}" references a check that failed preparation`);
       }
+      if (
+        entry.proposedText !== undefined &&
+        parseValueRefs(entry.proposedText).refs.some((ref) => droppedDryCheckIds.has(ref.checkId))
+      ) {
+        throw new Error(`Claim "${entry.claimId}" binds a live value from a check that failed preparation`);
+      }
       const changeId = entry.id ?? makeUniqueChangeId(safeRunId, i, dryExistingChangeIds);
       dryRunProject = proposeChange(
         dryRunProject,
@@ -2503,14 +3667,44 @@ export async function ingestAgentProposal(
     }
   }
 
+  const verifiedPassageCount = preparedPassageSpecs.filter((item) => item.verified).length;
+  const hasPrepMetaUpdates =
+    overviewSummary !== undefined ||
+    (suggestedQuestions !== undefined && suggestedQuestions.length > 0) ||
+    (answerSummary !== undefined &&
+      questionMatchesBefore &&
+      (rawChecksCount === 0 || preparedDataSpecs.length > 0 || verifiedPassageCount > 0));
+
   if (
     preparedDataSpecs.length === 0 &&
     preparedPassageSpecs.length === 0 &&
     preparedChanges.length === 0 &&
+    !hasPrepMetaUpdates &&
     rejectedItems.length > 0
   ) {
     throw new Error(rejectedItems.map((item) => `${item.itemRef}: ${item.error}`).join("; "));
   }
+
+  const promotedByOriginalRelPath = new Map<string, FetchedSourceRecord>();
+  const promoteUsedStagedSources = async (
+    relPaths: readonly string[],
+    expectedKind: "paper" | "table",
+  ): Promise<FetchedSourceRecord[]> => {
+    if (stagedFetchedSources === undefined || stagedFetchedSources.size === 0) return [];
+    const newlyPromoted: FetchedSourceRecord[] = [];
+    for (const relPath of relPaths) {
+      const stagedEntry = stagedFetchedSources.get(relPath);
+      if (!stagedEntry) continue;
+      if (stagedEntry.record.kind !== expectedKind) continue;
+      if (expectedKind === "table" && !isTabularSourceFile(relPath)) continue;
+      if (promotedByOriginalRelPath.has(relPath)) continue;
+      await verifyStagedSourceDigest(stagedEntry.stagedPath, stagedEntry.record.sha256, relPath);
+      const promoted = await promoteFetchedSourceToProject(projectDir, stagedEntry.stagedPath, stagedEntry.record);
+      promotedByOriginalRelPath.set(relPath, promoted);
+      newlyPromoted.push(promoted);
+    }
+    return newlyPromoted;
+  };
 
   let resolvedEnv: V2ResolvedPythonEnv | undefined;
   if (preparedDataSpecs.length > 0 && options.pythonCommand === undefined && options.resolvePythonEnv !== undefined) {
@@ -2522,14 +3716,21 @@ export async function ingestAgentProposal(
   const addedCheckIds: string[] = [];
   const addedChangeIds: string[] = [];
   const failedCheckIds = new Set<string>();
+  const unexecutedDataCheckIds = new Set<string>();
   let executedCheckCount = 0;
+  let succeededDataCheckCount = 0;
   let after: EvaluatedProject | undefined;
 
   // Execute each proposed data check BEFORE committing it to disk/project.json so sandbox
   // failures or aborts never leave unstarted checks or partial evidence links behind.
   for (const item of preparedDataSpecs) {
     if (options.maxCheckExecutions !== undefined && executedCheckCount >= options.maxCheckExecutions) {
-      break;
+      unexecutedDataCheckIds.add(item.spec.id);
+      rejectedItems.push({
+        itemRef: `check:${item.spec.id}`,
+        error: `Data check "${item.spec.id}" did not execute because maxCheckExecutions (${options.maxCheckExecutions}) was reached`,
+      });
+      continue;
     }
     if (options.signal?.aborted || (options.deadlineMs !== undefined && Date.now() >= options.deadlineMs)) {
       throw new CheckAbortedError("Agent proposal ingestion aborted before next data check", {
@@ -2557,7 +3758,7 @@ export async function ingestAgentProposal(
     let execResult;
     try {
       execResult = await executeSandboxedStagedDataCheck(
-        projectDir,
+        sourcesRootDir,
         item.check,
         { script: item.script, params: item.params },
         execOptions,
@@ -2573,8 +3774,21 @@ export async function ingestAgentProposal(
     }
 
     const isFailed = execResult.updatedCheck.verdict === "failed";
+    const usesStagedFetched =
+      stagedFetchedSources !== undefined && item.spec.declaredInputs.some((inp) => stagedFetchedSources.has(inp));
     if (isFailed) {
       failedCheckIds.add(item.spec.id);
+      if (usesStagedFetched) {
+        // Failed checks against staged fetched tables do not promote the fetched file.
+        rejectedItems.push({
+          itemRef: `check:${item.spec.id}`,
+          error: execResult.updatedCheck.summary || "Data check on fetched source failed execution",
+        });
+        executedCheckCount += 1;
+        continue;
+      }
+    } else {
+      succeededDataCheckCount += 1;
     }
     const linksToAttach = isFailed ? [] : item.spec.links;
 
@@ -2585,8 +3799,17 @@ export async function ingestAgentProposal(
           addedCheckIds: [...addedCheckIds],
         });
       }
-      const latestProject = await readProject(projectDir);
-      const nextProject = appendAgentCheck(latestProject, execResult.updatedCheck, linksToAttach, now);
+      const newlyPromoted = !isFailed ? await promoteUsedStagedSources(item.spec.declaredInputs, "table") : [];
+      const finalCheckToCommit = remapCheckRelPaths(execResult.updatedCheck, promotedByOriginalRelPath);
+      let latestProject = await readProject(projectDir);
+      if (newlyPromoted.length > 0) {
+        latestProject = updateProjectMeta(
+          latestProject,
+          { fetchedSources: mergeFetchedRecords(latestProject.fetchedSources, newlyPromoted) },
+          now,
+        );
+      }
+      const nextProject = appendAgentCheck(latestProject, finalCheckToCommit, linksToAttach, now);
       const committedCheck = nextProject.checks[item.spec.id]!;
       const checkDirFull = await resolveSafeProjectPath(projectDir, `${CHECKS_DIR}/${item.spec.id}`, `checkDir(${item.spec.id})`);
       const outFull = await resolveSafeProjectPath(
@@ -2616,8 +3839,91 @@ export async function ingestAgentProposal(
     addedCheckIds.push(item.spec.id);
   }
 
-  // Commit passage checks and tracked changes atomically under the project lock.
-  if (preparedPassageSpecs.length > 0 || preparedChanges.length > 0) {
+  // Exclude any proposed claim whose proposedEvidence or live value bindings depend on a failed or unexecuted check.
+  const unsucceededCheckIds = new Set<string>([...failedCheckIds, ...unexecutedDataCheckIds, ...droppedDryCheckIds]);
+  const excludedAddClaimIds = new Set<string>();
+  let survivingChanges: ProposedChangeEntry[] = [];
+  for (const entry of preparedChanges) {
+    let blockedReason: string | undefined;
+    if (entry.kind === "add-claim") {
+      const badEvidence = entry.proposedEvidence?.find((ev) => unsucceededCheckIds.has(ev.checkId));
+      if (badEvidence) {
+        blockedReason = `Claim "${entry.claimId}" references check "${badEvidence.checkId}" which failed or did not execute`;
+      }
+    }
+    if (blockedReason === undefined && entry.proposedText !== undefined) {
+      const badRef = parseValueRefs(entry.proposedText).refs.find((ref) => unsucceededCheckIds.has(ref.checkId));
+      if (badRef) {
+        blockedReason = `Claim "${entry.claimId}" binds live value from check "${badRef.checkId}" which failed or did not execute`;
+      }
+    }
+    if (blockedReason !== undefined) {
+      if (entry.kind === "add-claim") {
+        excludedAddClaimIds.add(entry.claimId);
+      }
+      rejectedItems.push({
+        itemRef: `change:${entry.claimId}`,
+        error: blockedReason,
+      });
+      continue;
+    }
+    survivingChanges.push(entry);
+  }
+  if (excludedAddClaimIds.size > 0) {
+    survivingChanges = survivingChanges.filter((entry) => {
+      if (
+        (entry.proposedExplainsClaimId !== undefined && excludedAddClaimIds.has(entry.proposedExplainsClaimId)) ||
+        (entry.proposedRefinedFrom !== undefined && excludedAddClaimIds.has(entry.proposedRefinedFrom))
+      ) {
+        rejectedItems.push({
+          itemRef: `change:${entry.claimId}`,
+          error: `Claim "${entry.claimId}" depends on an excluded add-claim whose check failed or did not execute`,
+        });
+        return false;
+      }
+      return true;
+    });
+  }
+
+  const filterSummaryUnsucceededRef = (text: string | undefined, itemRef: string): string | undefined => {
+    if (text === undefined) return undefined;
+    const badRef = parseValueRefs(text).refs.find((ref) => unsucceededCheckIds.has(ref.checkId));
+    if (badRef !== undefined) {
+      rejectedItems.push({
+        itemRef,
+        error: `${itemRef} binds live value from check "${badRef.checkId}" which failed or did not execute`,
+      });
+      return undefined;
+    }
+    return text;
+  };
+  const effectiveOverviewSummary = filterSummaryUnsucceededRef(overviewSummary, `${PROPOSAL_FILE}.overviewSummary`);
+  const effectiveSuggestedQuestions =
+    suggestedQuestions !== undefined
+      ? suggestedQuestions.filter(
+          (q, qi) => filterSummaryUnsucceededRef(q, `${PROPOSAL_FILE}.suggestedQuestions[${qi}]`) !== undefined,
+        )
+      : undefined;
+  const finalSuggestedQuestions =
+    effectiveSuggestedQuestions !== undefined && effectiveSuggestedQuestions.length > 0
+      ? effectiveSuggestedQuestions
+      : undefined;
+
+  const succeededCheckCount = succeededDataCheckCount + verifiedPassageCount;
+  // Do not persist answerSummary when checks were proposed and zero verified/succeeded checks completed,
+  // or when it binds a live value from a check that failed or did not execute.
+  const effectiveAnswerSummary =
+    rawChecksCount > 0 && succeededCheckCount === 0
+      ? undefined
+      : filterSummaryUnsucceededRef(answerSummary, `${PROPOSAL_FILE}.answerSummary`);
+  let persistedAnswerSummary = questionMatchesBefore ? effectiveAnswerSummary : undefined;
+  const hasEffectiveMetaUpdates =
+    effectiveOverviewSummary !== undefined ||
+    (finalSuggestedQuestions !== undefined && finalSuggestedQuestions.length > 0) ||
+    effectiveAnswerSummary !== undefined;
+
+  // Commit passage checks, tracked changes, promoted fetched provenance, and project summary metadata atomically.
+  if (preparedPassageSpecs.length > 0 || survivingChanges.length > 0 || hasEffectiveMetaUpdates) {
     if (options.signal?.aborted) {
       throw new CheckAbortedError("Agent proposal ingestion aborted before committing passages/changes", {
         executedCheckCount,
@@ -2625,17 +3931,56 @@ export async function ingestAgentProposal(
       });
     }
     after = await withProjectLock(projectDir, async () => {
+      const passageSourceFiles = preparedPassageSpecs.map((item) => item.spec.passage.sourceFile);
+      const newlyPromoted = await promoteUsedStagedSources(passageSourceFiles, "paper");
+
       let nextProject = await readProject(projectDir);
+      const questionMatches =
+        options.expectedQuestion === undefined ||
+        nextProject.question.trim() === options.expectedQuestion.trim();
+      const answerSummaryToPersist = questionMatches ? effectiveAnswerSummary : undefined;
+      persistedAnswerSummary = answerSummaryToPersist;
+      const hasLockedMetaUpdates =
+        effectiveOverviewSummary !== undefined ||
+        (finalSuggestedQuestions !== undefined && finalSuggestedQuestions.length > 0) ||
+        answerSummaryToPersist !== undefined;
+
+      if (
+        newlyPromoted.length === 0 &&
+        !hasLockedMetaUpdates &&
+        preparedPassageSpecs.length === 0 &&
+        survivingChanges.length === 0
+      ) {
+        return await regenerateDraftMarkdown(projectDir, nextProject, now);
+      }
+
+      if (newlyPromoted.length > 0 || hasLockedMetaUpdates) {
+        nextProject = updateProjectMeta(
+          nextProject,
+          {
+            ...(effectiveOverviewSummary !== undefined ? { overviewSummary: effectiveOverviewSummary } : {}),
+            ...(finalSuggestedQuestions !== undefined && finalSuggestedQuestions.length > 0
+              ? { suggestedQuestions: finalSuggestedQuestions }
+              : {}),
+            ...(answerSummaryToPersist !== undefined ? { answerSummary: answerSummaryToPersist } : {}),
+            ...(newlyPromoted.length > 0
+              ? { fetchedSources: mergeFetchedRecords(nextProject.fetchedSources, newlyPromoted) }
+              : {}),
+          },
+          now,
+        );
+      }
       for (const item of preparedPassageSpecs) {
-        nextProject = appendAgentCheck(nextProject, item.check, item.spec.links, now);
+        const finalPassageCheck = remapCheckRelPaths(item.check, promotedByOriginalRelPath);
+        nextProject = appendAgentCheck(nextProject, finalPassageCheck, item.spec.links, now);
         addedCheckIds.push(item.spec.id);
       }
       const existingChangeIds = new Set(nextProject.trackedChanges.map((c) => c.id));
-      for (let i = 0; i < preparedChanges.length; i += 1) {
-        const entry = preparedChanges[i]!;
+      for (let i = 0; i < survivingChanges.length; i += 1) {
+        const entry = survivingChanges[i]!;
         const changeId = entry.id ?? makeUniqueChangeId(safeRunId, i, existingChangeIds);
         existingChangeIds.add(changeId);
-        const input = buildProposeChangeInput(changeId, entry, agentStamp, failedCheckIds);
+        const input = buildProposeChangeInput(changeId, entry, agentStamp, unsucceededCheckIds);
         nextProject = proposeChange(nextProject, input, "agent", now);
         addedChangeIds.push(changeId);
       }
@@ -2649,6 +3994,7 @@ export async function ingestAgentProposal(
     after = await regenerateDraftMarkdown(projectDir, latestProject, now);
   }
 
+  const keptFetchedFiles = Array.from(promotedByOriginalRelPath.values()).map((r) => r.relPath);
   const diff = computeBriefingDiff(before, after);
   return {
     before,
@@ -2658,7 +4004,16 @@ export async function ingestAgentProposal(
     addedChangeIds,
     executedCheckCount,
     rejectedItems,
+    ...(effectiveOverviewSummary !== undefined ? { overviewSummary: effectiveOverviewSummary } : {}),
+    ...(finalSuggestedQuestions !== undefined ? { suggestedQuestions: finalSuggestedQuestions } : {}),
+    ...(persistedAnswerSummary !== undefined ? { answerSummary: persistedAnswerSummary } : {}),
+    ...(stagedFetchedSources !== undefined ? { keptFetchedFiles } : {}),
   };
+  } finally {
+    if (ownedImmutableSourcesRoot !== undefined) {
+      await rm(ownedImmutableSourcesRoot, { recursive: true, force: true }).catch(() => {});
+    }
+  }
 }
 
 function normalizeSourceCsvParam(rawPath: unknown, fallbackSourceFile: string | undefined, label: string): {
@@ -2919,6 +4274,326 @@ export async function runDeterministicBreakIt(
   };
 }
 
+async function initVerifiedRunLogFile(stagingDir: string, logFilePath: string): Promise<void> {
+  const logHandle = await open(logFilePath, "wx", 0o600);
+  try {
+    const logStats = await logHandle.stat();
+    const realStagingDir = await realpath(stagingDir);
+    const realLogPath = await realpath(logFilePath);
+    registerVerifiedRunLog(logFilePath, {
+      realPath: realLogPath,
+      realDir: realStagingDir,
+      dev: logStats.dev,
+      ino: logStats.ino,
+    });
+  } finally {
+    await logHandle.close();
+  }
+}
+
+async function validateSearchDiscoveryProposal(stagingDir: string): Promise<{
+  candidates: FetchCandidate[];
+  itemErrors: ProposalItemError[];
+}> {
+  let proposalPath: string;
+  try {
+    proposalPath = await resolveNonSymlinkFileInside(stagingDir, PROPOSAL_FILE, PROPOSAL_FILE);
+  } catch (err) {
+    const message = isErrnoWithCode(err, "ENOENT")
+      ? `Turn A discovery run did not produce ${PROPOSAL_FILE}`
+      : err instanceof Error
+        ? err.message
+        : String(err);
+    return {
+      candidates: [],
+      itemErrors: [{ itemRef: PROPOSAL_FILE, error: message }],
+    };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(await readFile(proposalPath, "utf8"));
+  } catch (err) {
+    return {
+      candidates: [],
+      itemErrors: [
+        {
+          itemRef: PROPOSAL_FILE,
+          error: `Invalid JSON in Turn A ${PROPOSAL_FILE}: ${err instanceof Error ? err.message : String(err)}`,
+        },
+      ],
+    };
+  }
+
+  if (!isPlainObject(parsed)) {
+    return {
+      candidates: [],
+      itemErrors: [{ itemRef: PROPOSAL_FILE, error: "Turn A proposal.json must contain a JSON object" }],
+    };
+  }
+
+  const itemErrors: ProposalItemError[] = [];
+  if (Array.isArray(parsed.checks) && parsed.checks.length > 0) {
+    itemErrors.push({
+      itemRef: `${PROPOSAL_FILE}.checks`,
+      error: "Turn A discovery must return only \"fetch\" candidates and zero checks",
+    });
+  }
+  if (Array.isArray(parsed.changes) && parsed.changes.length > 0) {
+    itemErrors.push({
+      itemRef: `${PROPOSAL_FILE}.changes`,
+      error: "Turn A discovery must return only \"fetch\" candidates and zero changes",
+    });
+  }
+
+  if (!Array.isArray(parsed.fetch)) {
+    itemErrors.push({
+      itemRef: `${PROPOSAL_FILE}.fetch`,
+      error: "Turn A proposal.json must contain a \"fetch\" array",
+    });
+    return { candidates: [], itemErrors };
+  }
+
+  const candidates: FetchCandidate[] = [];
+  const seenIds = new Set<string>();
+  for (let i = 0; i < parsed.fetch.length; i += 1) {
+    const raw = parsed.fetch[i];
+    const itemRef =
+      isPlainObject(raw) && typeof raw.id === "string" && raw.id.trim().length > 0
+        ? `fetch:${raw.id.trim()}`
+        : `fetch[${i}]`;
+    try {
+      if (!isPlainObject(raw)) {
+        throw new Error(`fetch[${i}] must be an object`);
+      }
+      const id = assertNonEmptyString(raw.id, `fetch[${i}].id`);
+      if (seenIds.has(id)) {
+        throw new Error(`Duplicate fetch candidate id "${id}"`);
+      }
+      const urlRaw = assertNonEmptyString(raw.url, `fetch[${i}].url`);
+      if (parseHttpUrl(urlRaw) === undefined) {
+        throw new Error(`fetch[${i}].url ("${urlRaw}") must be a valid http or https URL`);
+      }
+      if (raw.kind !== "paper" && raw.kind !== "table") {
+        throw new Error(`fetch[${i}].kind must be "paper" or "table" (got "${String(raw.kind)}")`);
+      }
+      const title = assertNonEmptyString(raw.title, `fetch[${i}].title`);
+      const reason = assertNonEmptyString(raw.reason, `fetch[${i}].reason`);
+      let doi: string | undefined;
+      if (raw.doi !== undefined && raw.doi !== null) {
+        if (typeof raw.doi !== "string") {
+          throw new Error(`fetch[${i}].doi must be a string`);
+        }
+        if (raw.doi.trim().length > 0) {
+          doi = raw.doi.trim();
+        }
+      }
+      let forClaimId: string | undefined;
+      if (raw.forClaimId !== undefined && raw.forClaimId !== null) {
+        if (typeof raw.forClaimId !== "string") {
+          throw new Error(`fetch[${i}].forClaimId must be a string`);
+        }
+        if (raw.forClaimId.trim().length > 0) {
+          forClaimId = assertValidId(raw.forClaimId.trim(), `fetch[${i}].forClaimId`);
+        }
+      }
+      seenIds.add(id);
+      candidates.push({
+        id,
+        url: urlRaw,
+        kind: raw.kind,
+        title,
+        reason,
+        ...(doi !== undefined ? { doi } : {}),
+        ...(forClaimId !== undefined ? { forClaimId } : {}),
+      });
+    } catch (err) {
+      itemErrors.push({
+        itemRef,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  return { candidates, itemErrors };
+}
+
+function buildSearchDiscoveryRepairPrompt(
+  stagingRelDir: string,
+  itemErrors: readonly ProposalItemError[],
+  validCandidateIds: readonly string[],
+  originalInstruction: string,
+): string {
+  return [
+    "Your previous Turn A discovery proposal had validation errors.",
+    "Fix ONLY the rejected items (or write a valid proposal.json containing ONLY `{ \"fetch\": [...] }` with zero checks/changes) while preserving already-valid candidates.",
+    "",
+    "Validation errors (JSON):",
+    JSON.stringify(itemErrors, null, 2),
+    "",
+    "Already-valid candidate IDs:",
+    JSON.stringify(validCandidateIds),
+    "",
+    `Update ${stagingRelDir}/${PROPOSAL_FILE} so every entry in "fetch" passes validation.`,
+    "",
+    "Original discovery instructions (for reference):",
+    originalInstruction,
+  ].join("\n");
+}
+
+function capAndDedupeFetchCandidates(
+  candidates: readonly FetchCandidate[],
+  limits: {
+    kind: "papers" | "data" | "any";
+    maxPapers: number;
+    maxTables: number;
+    maxTotal: number;
+  },
+): FetchCandidate[] {
+  const out: FetchCandidate[] = [];
+  const seenUrls = new Set<string>();
+  const seenDois = new Set<string>();
+  let paperCount = 0;
+  let tableCount = 0;
+
+  for (const cand of candidates) {
+    if (out.length >= limits.maxTotal) break;
+    if (limits.kind === "papers" && cand.kind !== "paper") continue;
+    if (limits.kind === "data" && cand.kind !== "table") continue;
+    if (cand.kind === "paper" && paperCount >= limits.maxPapers) continue;
+    if (cand.kind === "table" && tableCount >= limits.maxTables) continue;
+
+    const normUrl = normalizeSourceUrl(cand.url) ?? cand.url.trim();
+    const normDoi = normalizeDoi(cand.doi);
+    if (seenUrls.has(normUrl)) continue;
+    if (normDoi !== undefined && seenDois.has(normDoi)) continue;
+
+    seenUrls.add(normUrl);
+    if (normDoi !== undefined) seenDois.add(normDoi);
+    if (cand.kind === "paper") paperCount += 1;
+    else tableCount += 1;
+    out.push(cand);
+  }
+  return out;
+}
+
+function allocateUniqueFetchedRelPath(preferredRelPath: string, usedBaseNames: Set<string>): string {
+  const rawBase = path.posix.basename(preferredRelPath);
+  const ext = path.posix.extname(rawBase);
+  const stem = ext.length > 0 ? rawBase.slice(0, -ext.length) : rawBase;
+  for (let attempt = 1; attempt <= 1000; attempt += 1) {
+    const candidateName = attempt === 1 ? rawBase : `${stem}-${attempt}${ext}`;
+    if (!usedBaseNames.has(candidateName.toLowerCase())) {
+      usedBaseNames.add(candidateName.toLowerCase());
+      return `${FETCHED_SOURCES_SUBDIR}/${candidateName}`;
+    }
+  }
+  throw new Error(`Could not allocate unique fetched source filename for "${rawBase}"`);
+}
+
+interface Turn1ArtifactSnapshot {
+  proposalText: string | undefined;
+  scripts: Map<string, Buffer>;
+}
+
+/**
+ * Snapshots ONLY valid turn-1 `proposal.json` and scripts referenced by valid turn-1 checks
+ * without following any symlinks.
+ */
+async function snapshotTurn1ValidArtifacts(
+  stagingDir: string,
+  validCheckIds: readonly string[],
+): Promise<Turn1ArtifactSnapshot> {
+  const proposalPath = path.join(stagingDir, PROPOSAL_FILE);
+  const scriptsPath = path.join(stagingDir, SCRIPTS_SUBDIR);
+  const proposalInfo = await lstat(proposalPath).catch(() => undefined);
+  const proposalText =
+    proposalInfo && !proposalInfo.isSymbolicLink() && proposalInfo.isFile()
+      ? await readFile(proposalPath, "utf8").catch(() => undefined)
+      : undefined;
+  const scripts = new Map<string, Buffer>();
+  if (proposalText !== undefined && validCheckIds.length > 0) {
+    const validCheckIdSet = new Set(validCheckIds);
+    let parsedTurn1: unknown;
+    try {
+      parsedTurn1 = JSON.parse(proposalText);
+    } catch {
+      parsedTurn1 = undefined;
+    }
+    const rawChecks =
+      typeof parsedTurn1 === "object" &&
+      parsedTurn1 !== null &&
+      Array.isArray((parsedTurn1 as { checks?: unknown }).checks)
+        ? (parsedTurn1 as { checks: unknown[] }).checks
+        : [];
+    const scriptsDirInfo = await lstat(scriptsPath).catch(() => undefined);
+    if (scriptsDirInfo && !scriptsDirInfo.isSymbolicLink() && scriptsDirInfo.isDirectory()) {
+      for (const rawCheck of rawChecks) {
+        if (typeof rawCheck !== "object" || rawCheck === null) continue;
+        const id = (rawCheck as { id?: unknown }).id;
+        const scriptFile = (rawCheck as { scriptFile?: unknown }).scriptFile;
+        if (typeof id !== "string" || !validCheckIdSet.has(id)) continue;
+        if (typeof scriptFile !== "string") continue;
+        let safeRel: string;
+        try {
+          safeRel = assertSafeRelativePath(scriptFile, "scriptFile");
+        } catch {
+          continue;
+        }
+        const prefix = `${SCRIPTS_SUBDIR}/`;
+        if (!safeRel.startsWith(prefix)) continue;
+        const subRel = safeRel.slice(prefix.length);
+        if (subRel.length === 0 || scripts.has(subRel)) continue;
+        const segments = subRel.split("/");
+        let cur = scriptsPath;
+        let safe = true;
+        for (let i = 0; i < segments.length; i += 1) {
+          cur = path.join(cur, segments[i]!);
+          const segInfo = await lstat(cur).catch(() => undefined);
+          if (!segInfo || segInfo.isSymbolicLink()) {
+            safe = false;
+            break;
+          }
+          if (i < segments.length - 1 ? !segInfo.isDirectory() : !segInfo.isFile()) {
+            safe = false;
+            break;
+          }
+        }
+        if (safe) {
+          scripts.set(subRel, await readFile(cur));
+        }
+      }
+    }
+  }
+  return { proposalText, scripts };
+}
+
+/**
+ * Restores a turn-1 snapshot via `rm` + exclusive create (`"wx"`) so a misbehaving repair turn
+ * cannot plant symlinks to write outside `stagingDir`.
+ */
+async function restoreTurn1Snapshot(stagingDir: string, snapshot: Turn1ArtifactSnapshot): Promise<void> {
+  if (snapshot.proposalText === undefined) return;
+  const stagingInfo = await lstat(stagingDir).catch(() => undefined);
+  if (!stagingInfo || stagingInfo.isSymbolicLink() || !stagingInfo.isDirectory()) {
+    throw new Error("Staging directory was tampered with during repair");
+  }
+  const proposalPath = path.join(stagingDir, PROPOSAL_FILE);
+  const scriptsPath = path.join(stagingDir, SCRIPTS_SUBDIR);
+  await rm(proposalPath, { recursive: true, force: true });
+  await rm(scriptsPath, { recursive: true, force: true });
+  await writeFile(proposalPath, snapshot.proposalText, { encoding: "utf8", flag: "wx" });
+  await mkdir(scriptsPath, { recursive: false });
+  for (const [subRel, bytes] of snapshot.scripts) {
+    const targetPath = path.join(scriptsPath, subRel);
+    const parentDir = path.dirname(targetPath);
+    if (parentDir !== scriptsPath) {
+      await mkdir(parentDir, { recursive: true });
+    }
+    await writeFile(targetPath, bytes, { flag: "wx" });
+  }
+}
+
 export class V2AgentRunner extends EventEmitter {
   private readonly agentPrograms: readonly AgentProgram[];
   private readonly packageCacheFolder: string;
@@ -2929,6 +4604,7 @@ export class V2AgentRunner extends EventEmitter {
   private readonly resolvePythonEnv: V2PythonEnvResolver | undefined;
   private readonly requireFigure: boolean;
   private readonly sandboxMode: V2SandboxMode;
+  private readonly scratchRootFolder: string | undefined;
   private readonly activeRuns = new Map<string, Map<string, TrackedActiveRun>>();
   private isClosed = false;
 
@@ -2943,6 +4619,7 @@ export class V2AgentRunner extends EventEmitter {
     this.resolvePythonEnv = options.resolvePythonEnv;
     this.requireFigure = options.requireFigure ?? false;
     this.sandboxMode = options.sandboxMode ?? "os";
+    this.scratchRootFolder = options.scratchRootFolder;
   }
 
   listAgentPrograms(): readonly AgentProgram[] {
@@ -3035,6 +4712,437 @@ export class V2AgentRunner extends EventEmitter {
     };
   }
 
+  async startDirectionRun(
+    projectId: string,
+    projectDir: string,
+    options: StartDirectionRunOptions = {},
+  ): Promise<V2LaunchedRun> {
+    if (this.isClosed) {
+      throw new Error("V2AgentRunner is closed and cannot launch new runs");
+    }
+    if (options.signal?.aborted) {
+      throw new CheckAbortedError("Direction run aborted before launch");
+    }
+    if (options.deadlineMs !== undefined && Date.now() >= options.deadlineMs) {
+      throw new CheckAbortedError("Direction run deadline reached before launch");
+    }
+
+    const project = await readProject(projectDir);
+    const [sources, { profiles: csvProfiles }] = await Promise.all([
+      inspectSourcesQuick(projectDir),
+      profileProjectCsvSources(projectDir),
+    ]);
+    const { program, choice } = this.resolveProgramChoice(options.choice);
+    const taskPrompt = createDirectionPrompt(project, sources, csvProfiles);
+
+    const runId = generateValidId("direction");
+    const stagingRelDir = `${WORK_RUNS_REL_DIR}/${runId}`;
+    const scratchParent = this.scratchRootFolder ?? tmpdir();
+    if (this.scratchRootFolder !== undefined) {
+      await mkdir(scratchParent, { recursive: true });
+    }
+    const disposableWorkDir = await realpath(await mkdtemp(path.join(scratchParent, "deep-dive-v2-direction-")));
+    const disposableStagingDir = path.join(disposableWorkDir, WORK_RUNS_REL_DIR, runId);
+    const runLogFile = path.join(disposableStagingDir, RUN_LOG_FILE);
+
+    let currentAgentRun: AgentRun;
+    const runAbortController = new AbortController();
+
+    const startedAt = new Date().toISOString();
+    const report: V2ActiveRunReport = {
+      id: runId,
+      kind: "direction",
+      label: "Aligning research direction",
+      agentProgram: choice.agentProgram,
+      model: choice.model,
+      startedAt,
+      progress: "Scanning your files to align direction",
+    };
+
+    const initVerifiedLogFile = (logFilePath: string): Promise<void> =>
+      initVerifiedRunLogFile(disposableStagingDir, logFilePath);
+
+    let originalInstruction = "";
+    try {
+      await populateDisposableWorkspace(projectDir, disposableWorkDir);
+      await mkdir(disposableStagingDir, { recursive: true });
+      await mkdir(this.packageCacheFolder, { recursive: true });
+      await mkdir(this.pythonsFolder, { recursive: true });
+      await initVerifiedLogFile(runLogFile);
+
+      if (options.signal?.aborted || (options.deadlineMs !== undefined && Date.now() >= options.deadlineMs)) {
+        throw new CheckAbortedError("Direction run aborted during workspace setup");
+      }
+
+      originalInstruction = buildDirectionProtocolInstructions(stagingRelDir, taskPrompt);
+      const request: RunRequest = {
+        boardFolder: disposableWorkDir,
+        instruction: originalInstruction,
+        model: choice.model,
+        ...(choice.effort !== undefined ? { effort: choice.effort } : {}),
+        runLogFile,
+        packageCacheFolder: this.packageCacheFolder,
+        pythonsFolder: this.pythonsFolder,
+        uvPath: this.uvPath,
+        ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
+        extraWritableFolders: [disposableStagingDir],
+        webAccess: false,
+      };
+
+      currentAgentRun = program.startRun(request, (message: string) => {
+        const trimmed = message.trim();
+        if (trimmed.length === 0) return;
+        report.progress = trimmed;
+        this.emit("changed", projectId);
+      });
+    } catch (err) {
+      await rm(disposableWorkDir, { recursive: true, force: true }).catch(() => {});
+      throw err;
+    }
+
+    let donePromise: Promise<V2RunOutcome> = Promise.resolve({
+      runId,
+      kind: "direction",
+      agentProgram: choice.agentProgram,
+      model: choice.model,
+      stopped: true,
+      executedCheckCount: 0,
+    });
+    const stop = async (): Promise<void> => {
+      tracked.stopped = true;
+      if (!runAbortController.signal.aborted) {
+        runAbortController.abort("run-stopped");
+      }
+      await currentAgentRun.stop();
+      await donePromise.catch(() => {});
+    };
+    const tracked: TrackedActiveRun = {
+      projectId,
+      runId,
+      report,
+      agentRun: currentAgentRun,
+      stopped: false,
+      done: donePromise,
+      stop,
+    };
+
+    const onExternalAbort = () => {
+      tracked.stopped = true;
+      if (!runAbortController.signal.aborted) {
+        runAbortController.abort(options.signal?.reason ?? "aborted");
+      }
+      void currentAgentRun.stop().catch(() => {});
+    };
+    if (options.signal) {
+      if (options.signal.aborted) {
+        onExternalAbort();
+      } else {
+        options.signal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
+
+    const persistDirectionOutcome = async (
+      brief: ProjectDirectionBrief,
+      overviewSummary?: string,
+    ): Promise<void> => {
+      await withProjectLock(projectDir, async () => {
+        const latestProject = await readProject(projectDir);
+        const now = brief.resolvedAt ?? brief.createdAt;
+        const updatedProject = updateProjectMeta(
+          latestProject,
+          {
+            ...(overviewSummary !== undefined ? { overviewSummary } : {}),
+            directionBrief: brief,
+            suggestedQuestions: null,
+          },
+          now,
+        );
+        await writeProject(projectDir, updatedProject);
+        await regenerateDraftMarkdown(projectDir, updatedProject, now);
+      });
+    };
+
+    const done: Promise<V2RunOutcome> = (async (): Promise<V2RunOutcome> => {
+      let runError: string | undefined;
+      let cutShort = false;
+      try {
+        await currentAgentRun.done;
+      } catch (err) {
+        if (err instanceof RunCutShort) {
+          cutShort = true;
+          runError = err.message;
+        } else {
+          runError = err instanceof Error ? err.message : String(err);
+        }
+      }
+
+      if (tracked.stopped || runAbortController.signal.aborted) {
+        return {
+          runId,
+          kind: "direction",
+          agentProgram: choice.agentProgram,
+          model: choice.model,
+          stopped: true,
+          executedCheckCount: 0,
+        };
+      }
+
+      let validation: DirectionProposalValidationResult = {
+        validQuestions: [],
+        itemErrors: [],
+      };
+
+      if (runError === undefined || cutShort) {
+        try {
+          validation = await readAndValidateDirectionProposal(projectDir, disposableStagingDir, sources, csvProfiles);
+
+          const withinDeadline = options.deadlineMs === undefined || Date.now() < options.deadlineMs;
+          if (
+            !cutShort &&
+            validation.itemErrors.length > 0 &&
+            !tracked.stopped &&
+            !runAbortController.signal.aborted &&
+            withinDeadline
+          ) {
+            const turn1Validation = validation;
+            let turn1ProposalRaw: string | undefined;
+            if (turn1Validation.validQuestions.length > 0) {
+              try {
+                const pPath = await resolveNonSymlinkFileInside(disposableStagingDir, PROPOSAL_FILE, PROPOSAL_FILE);
+                turn1ProposalRaw = await readFile(pPath, "utf8");
+              } catch {
+                turn1ProposalRaw = undefined;
+              }
+            }
+
+            report.progress = `Refining ${validation.itemErrors.length} direction question issue(s)`;
+            this.emit("changed", projectId);
+            const repairLogFile = path.join(
+              disposableStagingDir,
+              `run-repair-${randomBytes(4).toString("hex")}.log`,
+            );
+            await initVerifiedLogFile(repairLogFile);
+
+            if (tracked.stopped || runAbortController.signal.aborted) {
+              return {
+                runId,
+                kind: "direction",
+                agentProgram: choice.agentProgram,
+                model: choice.model,
+                stopped: true,
+                executedCheckCount: 0,
+              };
+            }
+
+            if (options.deadlineMs === undefined || Date.now() < options.deadlineMs) {
+              const repairInstruction = buildDirectionRepairPrompt(
+                stagingRelDir,
+                validation.itemErrors,
+                originalInstruction,
+              );
+              const repairRequest: RunRequest = {
+                boardFolder: disposableWorkDir,
+                instruction: repairInstruction,
+                model: choice.model,
+                ...(choice.effort !== undefined ? { effort: choice.effort } : {}),
+                runLogFile: repairLogFile,
+                packageCacheFolder: this.packageCacheFolder,
+                pythonsFolder: this.pythonsFolder,
+                uvPath: this.uvPath,
+                ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
+                extraWritableFolders: [disposableStagingDir],
+                webAccess: false,
+              };
+              const repairRun = program.startRun(repairRequest, (message: string) => {
+                const trimmed = message.trim();
+                if (trimmed.length === 0) return;
+                report.progress = trimmed;
+                this.emit("changed", projectId);
+              });
+              currentAgentRun = repairRun;
+              tracked.agentRun = repairRun;
+              let repairFailed = false;
+              try {
+                await repairRun.done;
+              } catch (err) {
+                repairFailed = true;
+                if (err instanceof RunCutShort) {
+                  cutShort = true;
+                  runError = err.message;
+                } else if (!tracked.stopped && !runAbortController.signal.aborted) {
+                  runError = err instanceof Error ? err.message : String(err);
+                }
+              }
+
+              if (tracked.stopped || runAbortController.signal.aborted) {
+                return {
+                  runId,
+                  kind: "direction",
+                  agentProgram: choice.agentProgram,
+                  model: choice.model,
+                  stopped: true,
+                  executedCheckCount: 0,
+                };
+              }
+
+              const postRepair = await readAndValidateDirectionProposal(
+                projectDir,
+                disposableStagingDir,
+                sources,
+                csvProfiles,
+              ).catch((): DirectionProposalValidationResult => ({ validQuestions: [], itemErrors: [] }));
+
+              if (
+                turn1Validation.validQuestions.length > 0 &&
+                (repairFailed || postRepair.validQuestions.length < turn1Validation.validQuestions.length)
+              ) {
+                if (turn1ProposalRaw !== undefined) {
+                  await writeFile(path.join(disposableStagingDir, PROPOSAL_FILE), turn1ProposalRaw, "utf8").catch(
+                    () => {},
+                  );
+                }
+                validation = turn1Validation;
+                runError = undefined;
+              } else {
+                validation = postRepair;
+                if (postRepair.validQuestions.length > 0 && !repairFailed) {
+                  runError = undefined;
+                }
+              }
+            }
+          }
+        } catch (err) {
+          if (!tracked.stopped && !runAbortController.signal.aborted) {
+            runError = err instanceof Error ? err.message : String(err);
+          }
+        }
+      }
+
+      if (tracked.stopped || runAbortController.signal.aborted) {
+        return {
+          runId,
+          kind: "direction",
+          agentProgram: choice.agentProgram,
+          model: choice.model,
+          stopped: true,
+          executedCheckCount: 0,
+        };
+      }
+
+      const now = new Date().toISOString();
+      if (validation.validQuestions.length >= 1 && (runError === undefined || cutShort)) {
+        const directionBrief: ProjectDirectionBrief = {
+          status: "awaiting-user",
+          questions: validation.validQuestions,
+          createdAt: now,
+        };
+        try {
+          await persistDirectionOutcome(directionBrief, validation.overviewSummary);
+        } catch (err) {
+          if (err instanceof ProjectNotFoundError) {
+            return {
+              runId,
+              kind: "direction",
+              agentProgram: choice.agentProgram,
+              model: choice.model,
+              stopped: true,
+              executedCheckCount: 0,
+            };
+          }
+          return {
+            runId,
+            kind: "direction",
+            agentProgram: choice.agentProgram,
+            model: choice.model,
+            stopped: false,
+            executedCheckCount: 0,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+        return {
+          runId,
+          kind: "direction",
+          agentProgram: choice.agentProgram,
+          model: choice.model,
+          stopped: false,
+          executedCheckCount: 0,
+          directionBrief,
+        };
+      }
+
+      // 0 valid questions after repair OR error: record skipped brief so route cleanly falls back to intake.
+      const skippedBrief: ProjectDirectionBrief = {
+        status: "skipped",
+        questions: [],
+        resolvedBy: "full-auto",
+        createdAt: now,
+        resolvedAt: now,
+      };
+      const effectiveError =
+        runError ??
+        (validation.itemErrors.length > 0
+          ? validation.itemErrors.map((e) => e.error).join("; ")
+          : "Direction check did not produce any valid file-grounded questions.");
+      try {
+        await persistDirectionOutcome(skippedBrief, validation.overviewSummary);
+      } catch (err) {
+        if (!(err instanceof ProjectNotFoundError)) {
+          return {
+            runId,
+            kind: "direction",
+            agentProgram: choice.agentProgram,
+            model: choice.model,
+            stopped: false,
+            executedCheckCount: 0,
+            directionBrief: skippedBrief,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      }
+      return {
+        runId,
+        kind: "direction",
+        agentProgram: choice.agentProgram,
+        model: choice.model,
+        stopped: false,
+        executedCheckCount: 0,
+        directionBrief: skippedBrief,
+        error: effectiveError,
+      };
+    })().finally(async () => {
+      if (options.signal) {
+        options.signal.removeEventListener("abort", onExternalAbort);
+      }
+      await rm(disposableWorkDir, { recursive: true, force: true }).catch(() => {});
+      const projectRuns = this.activeRuns.get(projectId);
+      if (projectRuns?.has(runId)) {
+        projectRuns.delete(runId);
+        if (projectRuns.size === 0) {
+          this.activeRuns.delete(projectId);
+        }
+        this.emit("changed", projectId);
+      }
+    });
+
+    donePromise = done;
+    tracked.done = done;
+
+    let projectMap = this.activeRuns.get(projectId);
+    if (!projectMap) {
+      projectMap = new Map();
+      this.activeRuns.set(projectId, projectMap);
+    }
+    projectMap.set(runId, tracked);
+    this.emit("changed", projectId);
+
+    return {
+      runId,
+      report: { ...report },
+      done,
+      stop,
+    };
+  }
+
   async startIntakeRun(
     projectId: string,
     projectDir: string,
@@ -3055,14 +5163,19 @@ export class V2AgentRunner extends EventEmitter {
       guidance,
       rejectedNotes,
     });
+    const requireFigureForRun = csvProfiles.length > 0 ? this.requireFigure : false;
+    const isBlankQuestionIntake = sources.length > 0 && project.question.trim().length === 0;
 
     return this.launchRun({
       projectId,
       projectDir,
       kind: "intake",
-      label: "Initial source intake",
+      label: project.question.trim().length === 0 ? "Inspect sources" : "Initial source intake",
       program,
       choice,
+      webAccess: false,
+      isBlankQuestionIntake,
+      expectedQuestion: project.question,
       ...(options?.signal !== undefined ? { signal: options.signal } : {}),
       ...(options?.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
       ...(options?.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
@@ -3074,7 +5187,7 @@ export class V2AgentRunner extends EventEmitter {
           sources.length > 0 ? `Source summaries (JSON):\n${JSON.stringify(sources, null, 2)}` : undefined,
           {
             ...(this.pythonCommand !== undefined ? { pythonPath: this.pythonCommand } : {}),
-            requireFigure: this.requireFigure,
+            requireFigure: requireFigureForRun,
           },
         ),
     });
@@ -3099,7 +5212,7 @@ export class V2AgentRunner extends EventEmitter {
     const rejectedNotes = extractRejectedChangeNotes(project.trackedChanges);
     const { program, choice } = this.resolveProgramChoice(options.choice);
 
-    let targetClaimContext: Record<string, unknown> | undefined;
+    let targetClaim = undefined;
     if (options.claimId !== undefined) {
       const safeClaimId = assertValidId(options.claimId, "claimId");
       const found = evaluated.claims.find((c) => c.claim.id === safeClaimId);
@@ -3109,55 +5222,20 @@ export class V2AgentRunner extends EventEmitter {
       if (found.claim.retiredAt !== undefined) {
         throw new Error(`Cannot target retired claim "${safeClaimId}"`);
       }
-      targetClaimContext = {
-        id: found.claim.id,
-        text: found.renderedText,
-        primaryStatus: found.primaryStatus,
-        predicates: found.predicates,
-        isCompeting: found.isCompeting,
-        hasUnknownIndependence: found.hasUnknownIndependence,
-        evidence: found.claim.evidence,
-      };
+      targetClaim = found;
     }
 
-    const contextPayload: Record<string, unknown> = {
-      question: project.question,
-      scopeNotes: project.scopeNotes,
-      sources: sources.map((s) => ({
-        name: s.name,
-        kind: s.kind,
-        summary: s.summary,
-        ...(s.columns !== undefined ? { columns: s.columns } : {}),
-      })),
-      existingClaimIds: project.claims.map((c) => c.id),
-      existingCheckIds: Object.keys(project.checks),
-      ...(targetClaimContext !== undefined ? { targetClaim: targetClaimContext } : {}),
+    const promptContext = {
+      csvProfiles,
+      guidance,
+      rejectedNotes,
+      ...(targetClaim !== undefined ? { targetClaim } : {}),
     };
-    if (csvProfiles.length > 0) {
-      contextPayload.csvProfiles = summarizeCsvProfilesForPrompt(csvProfiles);
-    }
-    if (guidance.length > 0) {
-      contextPayload.guidance = guidance.map((g) => ({
-        id: g.id,
-        text: g.text,
-        ...(g.claimId !== undefined ? { claimId: g.claimId } : {}),
-      }));
-    }
-    if (rejectedNotes.length > 0) {
-      contextPayload.rejectedChangeNotes = rejectedNotes;
-    }
-
-    const taskPrompt = [
-      kind === "literature"
-        ? "You are conducting a focused literature and provenance check for this research project."
-        : "You are answering a scientist's research request by adding reproducible evidence checks or tracked claim proposals.",
-      "",
-      "Scientist request:",
-      trimmedPrompt,
-      "",
-      "Project context (JSON):",
-      JSON.stringify(contextPayload, null, 2),
-    ].join("\n");
+    const taskPrompt =
+      options.isHypothesis === true
+        ? createHypothesisPrompt(trimmedPrompt, project, evaluated, sources, promptContext)
+        : createAskPrompt(trimmedPrompt, kind, project, evaluated, sources, promptContext);
+    const requireFigureForRun = csvProfiles.length > 0 ? this.requireFigure : false;
 
     return this.launchRun({
       projectId,
@@ -3167,14 +5245,19 @@ export class V2AgentRunner extends EventEmitter {
       ...(options.claimId !== undefined ? { claimId: options.claimId } : {}),
       program,
       choice,
+      webAccess: false,
+      expectedQuestion: project.question,
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
       ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
       ...(options.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
       ...(options.maxCheckExecutions !== undefined ? { maxCheckExecutions: options.maxCheckExecutions } : {}),
+      ...(options.allowPublishedValueDataChecks !== undefined
+        ? { allowPublishedValueDataChecks: options.allowPublishedValueDataChecks }
+        : {}),
       buildPrompt: (stagingRelDir) =>
         buildStagingProtocolInstructions(stagingRelDir, taskPrompt, undefined, {
           ...(this.pythonCommand !== undefined ? { pythonPath: this.pythonCommand } : {}),
-          requireFigure: this.requireFigure,
+          requireFigure: requireFigureForRun,
         }),
     });
   }
@@ -3197,6 +5280,104 @@ export class V2AgentRunner extends EventEmitter {
       ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
       ...(options.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
       ...(options.maxCheckExecutions !== undefined ? { maxCheckExecutions: options.maxCheckExecutions } : {}),
+    });
+  }
+
+  async startReadNewSourcesRun(
+    projectId: string,
+    projectDir: string,
+    sourceNames: readonly string[],
+    options: StartReadNewSourcesRunOptions = {},
+  ): Promise<V2LaunchedRun> {
+    if (!Array.isArray(sourceNames) || sourceNames.length === 0) {
+      throw new Error("sourceNames must be a non-empty array of source filenames");
+    }
+    const safeNames: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of sourceNames) {
+      const safe = assertSafeRelativePath(raw, "sourceNames entry");
+      if (seen.has(safe)) continue;
+      await verifySourceRegularFile(projectDir, safe, `new source "${safe}"`);
+      seen.add(safe);
+      safeNames.push(safe);
+    }
+
+    const project = await readProject(projectDir);
+    const onDiskHashes = await readOnDiskCheckHashes(projectDir, project);
+    const evaluated = evaluateProject(project, onDiskHashes);
+    const [sources, { profiles: csvProfiles }] = await Promise.all([
+      inspectSourcesQuick(projectDir),
+      profileProjectCsvSources(projectDir),
+    ]);
+    const guidance = project.guidance ?? [];
+    const rejectedNotes = extractRejectedChangeNotes(project.trackedChanges);
+    const { program, choice } = this.resolveProgramChoice(options.choice);
+
+    const taskPrompt = createReadNewSourcesPrompt(project, evaluated, safeNames, sources, {
+      csvProfiles,
+      guidance,
+      rejectedNotes,
+    });
+    const hasNewTabular = safeNames.some((n) => isTabularSourceFile(n));
+    const requireFigureForRun = hasNewTabular ? this.requireFigure : false;
+
+    return this.launchRun({
+      projectId,
+      projectDir,
+      kind: "ask",
+      label: `Read new source${safeNames.length === 1 ? `: ${safeNames[0]}` : `s (${safeNames.length})`}`,
+      program,
+      choice,
+      webAccess: false,
+      expectedQuestion: project.question,
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+      ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
+      ...(options.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
+      ...(options.maxCheckExecutions !== undefined ? { maxCheckExecutions: options.maxCheckExecutions } : {}),
+      buildPrompt: (stagingRelDir) =>
+        buildStagingProtocolInstructions(stagingRelDir, taskPrompt, undefined, {
+          ...(this.pythonCommand !== undefined ? { pythonPath: this.pythonCommand } : {}),
+          requireFigure: requireFigureForRun,
+        }),
+    });
+  }
+
+  async startPapersComparisonRun(
+    projectId: string,
+    projectDir: string,
+    options: StartPapersComparisonRunOptions = {},
+  ): Promise<V2LaunchedRun> {
+    const project = await readProject(projectDir);
+    const onDiskHashes = await readOnDiskCheckHashes(projectDir, project);
+    const evaluated = evaluateProject(project, onDiskHashes);
+    const sources = await inspectSourcesQuick(projectDir);
+    const guidance = project.guidance ?? [];
+    const rejectedNotes = extractRejectedChangeNotes(project.trackedChanges);
+    const { program, choice } = this.resolveProgramChoice(options.choice);
+
+    const taskPrompt = createPapersComparisonPrompt(project, evaluated, sources, {
+      guidance,
+      rejectedNotes,
+    });
+
+    return this.launchRun({
+      projectId,
+      projectDir,
+      kind: "literature",
+      label: "Cross-paper comparison",
+      program,
+      choice,
+      webAccess: false,
+      expectedQuestion: project.question,
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+      ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
+      ...(options.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
+      ...(options.maxCheckExecutions !== undefined ? { maxCheckExecutions: options.maxCheckExecutions } : {}),
+      buildPrompt: (stagingRelDir) =>
+        buildStagingProtocolInstructions(stagingRelDir, taskPrompt, undefined, {
+          ...(this.pythonCommand !== undefined ? { pythonPath: this.pythonCommand } : {}),
+          requireFigure: false,
+        }),
     });
   }
 
@@ -3228,6 +5409,7 @@ export class V2AgentRunner extends EventEmitter {
       guidance,
       rejectedNotes,
     });
+    const requireFigureForRun = csvProfiles.length > 0 ? this.requireFigure : false;
 
     return this.launchRun({
       projectId,
@@ -3237,6 +5419,8 @@ export class V2AgentRunner extends EventEmitter {
       claimId: safeClaimId,
       program: resolved.program,
       choice: resolved.choice,
+      webAccess: false,
+      expectedQuestion: project.question,
       ...(options?.signal !== undefined ? { signal: options.signal } : {}),
       ...(options?.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
       ...(options?.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
@@ -3244,7 +5428,7 @@ export class V2AgentRunner extends EventEmitter {
       buildPrompt: (stagingRelDir) =>
         buildStagingProtocolInstructions(stagingRelDir, basePrompt, undefined, {
           ...(this.pythonCommand !== undefined ? { pythonPath: this.pythonCommand } : {}),
-          requireFigure: this.requireFigure,
+          requireFigure: requireFigureForRun,
         }),
     });
   }
@@ -3278,6 +5462,7 @@ export class V2AgentRunner extends EventEmitter {
     const rejectedNotes = extractRejectedChangeNotes(project.trackedChanges);
     const { program, choice } = this.resolveProgramChoice(requestedChoice);
     const basePrompt = createRivalsPrompt(target, project, csvProfiles, guidance, rejectedNotes);
+    const requireFigureForRun = csvProfiles.length > 0 ? this.requireFigure : false;
 
     return this.launchRun({
       projectId,
@@ -3287,6 +5472,8 @@ export class V2AgentRunner extends EventEmitter {
       claimId: safeClaimId,
       program,
       choice,
+      webAccess: false,
+      expectedQuestion: project.question,
       ...(options?.signal !== undefined ? { signal: options.signal } : {}),
       ...(options?.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
       ...(options?.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
@@ -3294,9 +5481,1037 @@ export class V2AgentRunner extends EventEmitter {
       buildPrompt: (stagingRelDir) =>
         buildStagingProtocolInstructions(stagingRelDir, basePrompt, undefined, {
           ...(this.pythonCommand !== undefined ? { pythonPath: this.pythonCommand } : {}),
-          requireFigure: this.requireFigure,
+          requireFigure: requireFigureForRun,
         }),
     });
+  }
+
+  /**
+   * Executes a two-turn privacy-isolated web search & fetch run:
+   * - Turn A (Discovery): runs with `webAccess: true` in a no-user-files workspace containing ONLY
+   *   `search-brief.json` (never `sources/` or `DRAFT.md`), returning only `fetch: FetchCandidate[]`.
+   * - Backend Download: validates & stages candidate PDFs/CSV/TSVs into a temp directory under strict
+   *   per-run and per-project caps, SSRF/redirect/blocklist checks, and session byte limits.
+   * - Turn B (Local Analysis): runs with `webAccess: false` in a workspace mounting existing sources
+   *   plus staged fetched files under `sources/fetched/`, promoting a fetched file into
+   *   `<projectDir>/sources/fetched/` and `project.fetchedSources[]` ONLY if used by a surviving
+   *   non-failed data check or verified PDF passage check.
+   */
+  async startSearchRun(
+    projectId: string,
+    projectDir: string,
+    options: StartSearchRunOptions = {},
+  ): Promise<V2LaunchedRun> {
+    if (this.isClosed) {
+      throw new Error("V2AgentRunner is closed and cannot launch new runs");
+    }
+    if (options.signal?.aborted) {
+      throw new CheckAbortedError("Search run aborted before launch");
+    }
+    if (options.deadlineMs !== undefined && Date.now() >= options.deadlineMs) {
+      throw new CheckAbortedError("Search run deadline reached before launch");
+    }
+
+    const project = await readProject(projectDir);
+    const questionAtLaunch = project.question;
+    const onDiskHashes = await readOnDiskCheckHashes(projectDir, project);
+    const evaluated = evaluateProject(project, onDiskHashes);
+
+    let safeClaimId: string | undefined;
+    let targetClaimEval: (typeof evaluated.claims)[number] | undefined;
+    if (options.claimId !== undefined) {
+      safeClaimId = assertValidId(options.claimId, "claimId");
+      targetClaimEval = evaluated.claims.find((c) => c.claim.id === safeClaimId);
+      if (!targetClaimEval) {
+        throw new Error(`Claim "${safeClaimId}" not found in project "${project.id}"`);
+      }
+      if (targetClaimEval.claim.retiredAt !== undefined) {
+        throw new Error(`Cannot search for retired claim "${safeClaimId}"`);
+      }
+    }
+
+    const kind: "papers" | "data" | "any" = options.kind ?? "any";
+    const { program, choice } = this.resolveProgramChoice(options.choice);
+
+    const existingFetchedCount = (project.fetchedSources ?? []).length;
+    const remainingProjectSlots = Math.max(0, MAX_FETCH_SOURCES_PER_PROJECT - existingFetchedCount);
+    const sessionBudget = options.sessionBudget;
+    const budgetRemainingPapers =
+      sessionBudget !== undefined ? Math.max(0, sessionBudget.maxPapers - sessionBudget.downloadedPapers) : undefined;
+    const budgetRemainingTables =
+      sessionBudget !== undefined ? Math.max(0, sessionBudget.maxTables - sessionBudget.downloadedTables) : undefined;
+    const effectiveMaxPapers =
+      kind === "data"
+        ? 0
+        : Math.max(
+            0,
+            Math.min(
+              options.maxPapers ?? MAX_FETCH_PAPERS_PER_RUN,
+              MAX_FETCH_PAPERS_PER_RUN,
+              remainingProjectSlots,
+              ...(budgetRemainingPapers !== undefined ? [budgetRemainingPapers] : []),
+            ),
+          );
+    const effectiveMaxTables =
+      kind === "papers"
+        ? 0
+        : Math.max(
+            0,
+            Math.min(
+              options.maxTables ?? MAX_FETCH_TABLES_PER_RUN,
+              MAX_FETCH_TABLES_PER_RUN,
+              remainingProjectSlots,
+              ...(budgetRemainingTables !== undefined ? [budgetRemainingTables] : []),
+            ),
+          );
+    const maxSessionBytes =
+      sessionBudget !== undefined
+        ? Math.max(0, Math.min(sessionBudget.remainingBytes, options.maxSessionBytes ?? MAX_FETCH_SESSION_BYTES, MAX_FETCH_SESSION_BYTES))
+        : Math.max(1, Math.min(options.maxSessionBytes ?? MAX_FETCH_SESSION_BYTES, MAX_FETCH_SESSION_BYTES));
+
+    const attemptQuery =
+      options.query?.trim() ||
+      targetClaimEval?.claim.needsData?.trim() ||
+      targetClaimEval?.renderedText.trim() ||
+      project.question.trim() ||
+      "web search";
+
+    const runId = generateValidId("search");
+    const startedAt = new Date().toISOString();
+    const report: V2ActiveRunReport = {
+      id: runId,
+      kind: "search",
+      label: options.query?.trim()
+        ? `Search: ${options.query.trim().slice(0, 64)}`
+        : safeClaimId !== undefined
+          ? `Find sources for ${safeClaimId}`
+          : "Search online sources",
+      agentProgram: choice.agentProgram,
+      model: choice.model,
+      ...(safeClaimId !== undefined ? { claimId: safeClaimId } : {}),
+      startedAt,
+      progress: "Preparing web search",
+    };
+
+    const runAbortController = new AbortController();
+    let currentAgentRun: AgentRun | undefined;
+    let donePromise: Promise<V2RunOutcome> = Promise.resolve({
+      runId,
+      kind: "search",
+      agentProgram: choice.agentProgram,
+      model: choice.model,
+      ...(safeClaimId !== undefined ? { claimId: safeClaimId } : {}),
+      stopped: true,
+      executedCheckCount: 0,
+      keptFetchedFiles: [],
+    });
+
+    const stop = async (): Promise<void> => {
+      tracked.stopped = true;
+      if (!runAbortController.signal.aborted) {
+        runAbortController.abort("run-stopped");
+      }
+      if (currentAgentRun !== undefined) {
+        await currentAgentRun.stop();
+      }
+      await donePromise.catch(() => {});
+    };
+
+    const tracked: TrackedActiveRun = {
+      projectId,
+      runId,
+      report,
+      agentRun: currentAgentRun,
+      stopped: false,
+      done: donePromise,
+      stop,
+    };
+
+    const onExternalAbort = () => {
+      tracked.stopped = true;
+      if (!runAbortController.signal.aborted) {
+        runAbortController.abort(options.signal?.reason ?? "aborted");
+      }
+      if (currentAgentRun !== undefined) {
+        void currentAgentRun.stop().catch(() => {});
+      }
+    };
+    if (options.signal) {
+      if (options.signal.aborted) {
+        onExternalAbort();
+      } else {
+        options.signal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
+
+    const author: AuthorStamp = {
+      actor: "agent",
+      agentProgram: choice.agentProgram,
+      model: choice.model,
+    };
+
+    const tempDirsToClean: string[] = [];
+    const makeScratchDir = async (prefix: string): Promise<string> => {
+      const scratchParent = this.scratchRootFolder ?? tmpdir();
+      if (this.scratchRootFolder !== undefined) {
+        await mkdir(scratchParent, { recursive: true });
+      }
+      const dir = await realpath(await mkdtemp(path.join(scratchParent, prefix)));
+      tempDirsToClean.push(dir);
+      return dir;
+    };
+
+    const done: Promise<V2RunOutcome> = (async (): Promise<V2RunOutcome> => {
+      if (tracked.stopped || runAbortController.signal.aborted) {
+        return {
+          runId,
+          kind: "search",
+          agentProgram: choice.agentProgram,
+          model: choice.model,
+          ...(safeClaimId !== undefined ? { claimId: safeClaimId } : {}),
+          stopped: true,
+          executedCheckCount: 0,
+          keptFetchedFiles: [],
+        };
+      }
+      const budgetExhausted =
+        sessionBudget !== undefined &&
+        (sessionBudget.remainingBytes <= 0 || (effectiveMaxPapers === 0 && effectiveMaxTables === 0));
+      if (remainingProjectSlots <= 0 || budgetExhausted) {
+        const searchSummary: V2SearchRunSummary = {
+          query: attemptQuery,
+          ...(safeClaimId !== undefined ? { targetClaimId: safeClaimId } : {}),
+          kind,
+          attemptedCount: 0,
+          downloadedCount: 0,
+          bytesDownloaded: 0,
+          keptFetchedFiles: [],
+          discardedFetchedFiles: [],
+          unsupportedLinks: [],
+          failedDownloads: [],
+        };
+        await recordSearchAttempt(projectDir, {
+          query: attemptQuery,
+          ...(safeClaimId !== undefined ? { targetClaimId: safeClaimId } : {}),
+          kind,
+          foundCount: 0,
+          keptCount: 0,
+          note:
+            remainingProjectSlots <= 0
+              ? `Reached project cap of ${MAX_FETCH_SOURCES_PER_PROJECT} fetched sources`
+              : "Session download budget exhausted",
+        });
+        return {
+          runId,
+          kind: "search",
+          agentProgram: choice.agentProgram,
+          model: choice.model,
+          ...(safeClaimId !== undefined ? { claimId: safeClaimId } : {}),
+          stopped: false,
+          executedCheckCount: 0,
+          keptFetchedFiles: [],
+          searchSummary,
+        };
+      }
+
+      const [searchState, existingSources] = await Promise.all([
+        readSearchState(projectDir),
+        inspectSourcesQuick(projectDir),
+      ]);
+
+      // --- Turn A: Discovery (NO user files, webAccess: true) ---
+      const turnAWorkDir = await makeScratchDir("deep-dive-v2-search-a-");
+      const turnAStagingRelDir = `${WORK_RUNS_REL_DIR}/${runId}-discovery`;
+      const turnAStagingDir = path.join(turnAWorkDir, WORK_RUNS_REL_DIR, `${runId}-discovery`);
+      await mkdir(turnAStagingDir, { recursive: true });
+      await mkdir(this.packageCacheFolder, { recursive: true });
+      await mkdir(this.pythonsFolder, { recursive: true });
+
+      const focusNotes = [
+        ...(project.scopeNotes.trim().length > 0 ? [project.scopeNotes.trim()] : []),
+        ...(project.guidance ?? []).map((g) => g.text),
+      ];
+      const searchBrief: SearchDiscoveryBrief = {
+        question: project.question.trim(),
+        ...(options.query !== undefined && options.query.trim().length > 0 ? { query: options.query.trim() } : {}),
+        kind,
+        ...(targetClaimEval !== undefined
+          ? {
+              targetClaim: {
+                id: targetClaimEval.claim.id,
+                text: targetClaimEval.renderedText,
+                ...(targetClaimEval.claim.needsData !== undefined ? { needsData: targetClaimEval.claim.needsData } : {}),
+                primaryStatus: targetClaimEval.primaryStatus,
+              },
+            }
+          : {}),
+        focusNotes,
+        existingSourceFileNames: existingSources.map((s) => s.name),
+        blockedUrls: [...searchState.blockedUrls],
+        blockedDois: [...searchState.blockedDois],
+        priorAttempts: searchState.attempts.slice(-15),
+        maxPapers: effectiveMaxPapers,
+        maxTables: effectiveMaxTables,
+      };
+      await writeFile(path.join(turnAWorkDir, SEARCH_BRIEF_FILE), `${JSON.stringify(searchBrief, null, 2)}\n`, "utf8");
+
+      const turnALogFile = path.join(turnAStagingDir, RUN_LOG_FILE);
+      await initVerifiedRunLogFile(turnAStagingDir, turnALogFile);
+
+      if (tracked.stopped || runAbortController.signal.aborted || (options.deadlineMs !== undefined && Date.now() >= options.deadlineMs)) {
+        return {
+          runId,
+          kind: "search",
+          agentProgram: choice.agentProgram,
+          model: choice.model,
+          ...(safeClaimId !== undefined ? { claimId: safeClaimId } : {}),
+          stopped: true,
+          executedCheckCount: 0,
+          keptFetchedFiles: [],
+        };
+      }
+
+      const turnAInstruction = createSearchDiscoveryPrompt(searchBrief, turnAStagingRelDir);
+      report.progress = "Searching the web for candidate sources";
+      this.emit("changed", projectId);
+
+      const turnARequest: RunRequest = {
+        boardFolder: turnAWorkDir,
+        instruction: turnAInstruction,
+        model: choice.model,
+        ...(choice.effort !== undefined ? { effort: choice.effort } : {}),
+        runLogFile: turnALogFile,
+        packageCacheFolder: this.packageCacheFolder,
+        pythonsFolder: this.pythonsFolder,
+        uvPath: this.uvPath,
+        ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
+        extraWritableFolders: [turnAStagingDir],
+        webAccess: true,
+      };
+
+      const turnAAgentRun = program.startRun(turnARequest, (message: string) => {
+        const trimmed = message.trim();
+        if (trimmed.length === 0) return;
+        report.progress = trimmed;
+        this.emit("changed", projectId);
+      });
+      currentAgentRun = turnAAgentRun;
+      tracked.agentRun = turnAAgentRun;
+
+      let turnAError: string | undefined;
+      let turnACutShort = false;
+      try {
+        await turnAAgentRun.done;
+      } catch (err) {
+        if (err instanceof RunCutShort) {
+          turnACutShort = true;
+          turnAError = err.message;
+        } else {
+          turnAError = err instanceof Error ? err.message : String(err);
+        }
+      }
+
+      if (tracked.stopped || runAbortController.signal.aborted) {
+        return {
+          runId,
+          kind: "search",
+          agentProgram: choice.agentProgram,
+          model: choice.model,
+          ...(safeClaimId !== undefined ? { claimId: safeClaimId } : {}),
+          stopped: true,
+          executedCheckCount: 0,
+          keptFetchedFiles: [],
+        };
+      }
+
+      if (turnAError !== undefined && !turnACutShort) {
+        return {
+          runId,
+          kind: "search",
+          agentProgram: choice.agentProgram,
+          model: choice.model,
+          ...(safeClaimId !== undefined ? { claimId: safeClaimId } : {}),
+          stopped: false,
+          executedCheckCount: 0,
+          keptFetchedFiles: [],
+          error: turnAError,
+        };
+      }
+
+      let turnAValidation = await validateSearchDiscoveryProposal(turnAStagingDir);
+      const withinTurnADeadline = options.deadlineMs === undefined || Date.now() < options.deadlineMs;
+      if (
+        !turnACutShort &&
+        turnAValidation.itemErrors.length > 0 &&
+        !tracked.stopped &&
+        !runAbortController.signal.aborted &&
+        withinTurnADeadline
+      ) {
+        const turn1ValidCandidates = [...turnAValidation.candidates];
+        report.progress = `Repairing ${turnAValidation.itemErrors.length} search discovery error(s)`;
+        this.emit("changed", projectId);
+        const repairLogFile = path.join(turnAStagingDir, `run-repair-${randomBytes(4).toString("hex")}.log`);
+        await initVerifiedRunLogFile(turnAStagingDir, repairLogFile);
+        const repairInstruction = buildSearchDiscoveryRepairPrompt(
+          turnAStagingRelDir,
+          turnAValidation.itemErrors,
+          turn1ValidCandidates.map((c) => c.id),
+          turnAInstruction,
+        );
+        const repairRequest: RunRequest = {
+          boardFolder: turnAWorkDir,
+          instruction: repairInstruction,
+          model: choice.model,
+          ...(choice.effort !== undefined ? { effort: choice.effort } : {}),
+          runLogFile: repairLogFile,
+          packageCacheFolder: this.packageCacheFolder,
+          pythonsFolder: this.pythonsFolder,
+          uvPath: this.uvPath,
+          ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
+          extraWritableFolders: [turnAStagingDir],
+          webAccess: true,
+        };
+        const repairRun = program.startRun(repairRequest, (message: string) => {
+          const trimmed = message.trim();
+          if (trimmed.length === 0) return;
+          report.progress = trimmed;
+          this.emit("changed", projectId);
+        });
+        currentAgentRun = repairRun;
+        tracked.agentRun = repairRun;
+        let repairFailed = false;
+        try {
+          await repairRun.done;
+        } catch (err) {
+          repairFailed = true;
+          if (!tracked.stopped && !runAbortController.signal.aborted) {
+            turnAError = err instanceof Error ? err.message : String(err);
+          }
+        }
+        if (tracked.stopped || runAbortController.signal.aborted) {
+          return {
+            runId,
+            kind: "search",
+            agentProgram: choice.agentProgram,
+            model: choice.model,
+            ...(safeClaimId !== undefined ? { claimId: safeClaimId } : {}),
+            stopped: true,
+            executedCheckCount: 0,
+            keptFetchedFiles: [],
+          };
+        }
+        const postRepairValidation = await validateSearchDiscoveryProposal(turnAStagingDir);
+        if (!repairFailed && postRepairValidation.candidates.length >= turn1ValidCandidates.length) {
+          turnAValidation = postRepairValidation;
+        } else {
+          turnAValidation = { candidates: turn1ValidCandidates, itemErrors: turnAValidation.itemErrors };
+        }
+      }
+
+      const cappedCandidates = capAndDedupeFetchCandidates(turnAValidation.candidates, {
+        kind,
+        maxPapers: effectiveMaxPapers,
+        maxTables: effectiveMaxTables,
+        maxTotal: remainingProjectSlots,
+      });
+
+      // --- Backend Download & Validation (staged outside projectDir/sources/) ---
+      const downloadStagingDir = await makeScratchDir("deep-dive-v2-downloads-");
+      const existingSourceHashes = new Set<string>(
+        existingSources.map((s) => s.sha256).filter((h): h is string => typeof h === "string" && h.length > 0),
+      );
+      const existingUrls = new Set<string>(
+        (project.fetchedSources ?? []).flatMap((f) => [f.requestedUrl, f.finalUrl]),
+      );
+      const usedFetchedBaseNames = new Set<string>(
+        existingSources
+          .filter((s) => isFetchedSourcePath(s.name))
+          .map((s) => path.posix.basename(s.name).toLowerCase()),
+      );
+
+      const effectiveBudget: FetchSessionBudget = sessionBudget ?? {
+        remainingBytes: maxSessionBytes,
+        downloadedPapers: 0,
+        downloadedTables: 0,
+        maxPapers: effectiveMaxPapers,
+        maxTables: effectiveMaxTables,
+      };
+      let runRemainingBytes = maxSessionBytes;
+      let totalBytesDownloaded = 0;
+      const stagedDownloads: Array<{
+        stagedPath: string;
+        relPath: string;
+        record: FetchedSourceRecord;
+      }> = [];
+      const unsupportedLinks: V2SearchRunSummary["unsupportedLinks"] = [];
+      const failedDownloads: V2SearchRunSummary["failedDownloads"] = [];
+
+      if (cappedCandidates.length > 0) {
+        report.progress = `Downloading ${cappedCandidates.length} candidate source(s)`;
+        this.emit("changed", projectId);
+      }
+
+      for (const candidate of cappedCandidates) {
+        if (tracked.stopped || runAbortController.signal.aborted) {
+          return {
+            runId,
+            kind: "search",
+            agentProgram: choice.agentProgram,
+            model: choice.model,
+            ...(safeClaimId !== undefined ? { claimId: safeClaimId } : {}),
+            stopped: true,
+            executedCheckCount: 0,
+            keptFetchedFiles: [],
+          };
+        }
+        if (options.deadlineMs !== undefined && Date.now() >= options.deadlineMs) {
+          break;
+        }
+        if (effectiveBudget.remainingBytes <= 0 || runRemainingBytes <= 0) {
+          failedDownloads.push({
+            url: candidate.url,
+            title: candidate.title,
+            reason: "Session download byte budget exhausted",
+          });
+          break;
+        }
+        if (candidate.kind === "paper" && effectiveBudget.downloadedPapers >= effectiveBudget.maxPapers) {
+          continue;
+        }
+        if (candidate.kind === "table" && effectiveBudget.downloadedTables >= effectiveBudget.maxTables) {
+          continue;
+        }
+        const effectiveRemainingBytes = Math.min(runRemainingBytes, effectiveBudget.remainingBytes);
+
+        const dlResult = await downloadAndStageFetchedSource(candidate, {
+          stagingDir: downloadStagingDir,
+          existingSourceHashes,
+          existingUrls,
+          searchState,
+          remainingSessionBytes: effectiveRemainingBytes,
+          sessionBudget: effectiveBudget,
+          ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
+          signal: runAbortController.signal,
+          agentProgram: choice.agentProgram,
+          model: choice.model,
+          ...(options.allowPrivateAddresses !== undefined ? { allowPrivateAddresses: options.allowPrivateAddresses } : {}),
+          ...(options.lookupHost !== undefined ? { lookupHost: options.lookupHost } : {}),
+          ...(options.downloadPaperFn !== undefined ? { downloadPaperFn: options.downloadPaperFn } : {}),
+          ...(options.downloadTableFn !== undefined ? { downloadTableFn: options.downloadTableFn } : {}),
+        });
+
+        const dlBytes = dlResult.bytesDownloaded ?? 0;
+        totalBytesDownloaded += dlBytes;
+        runRemainingBytes = Math.max(0, runRemainingBytes - dlBytes);
+
+        if (dlResult.ok) {
+          existingSourceHashes.add(dlResult.record.sha256);
+          existingUrls.add(dlResult.record.requestedUrl);
+          existingUrls.add(dlResult.record.finalUrl);
+          const uniqueRelPath = allocateUniqueFetchedRelPath(dlResult.relPathCandidate, usedFetchedBaseNames);
+          const adjustedRecord: FetchedSourceRecord = {
+            ...dlResult.record,
+            relPath: uniqueRelPath,
+          };
+          stagedDownloads.push({
+            stagedPath: dlResult.stagedPath,
+            relPath: uniqueRelPath,
+            record: adjustedRecord,
+          });
+        } else if (dlResult.unsupportedFormat !== undefined) {
+          unsupportedLinks.push({
+            url: dlResult.finalUrl ?? candidate.url,
+            title: candidate.title,
+            format: dlResult.unsupportedFormat,
+            reason: dlResult.reason,
+          });
+        } else {
+          failedDownloads.push({
+            url: dlResult.finalUrl ?? candidate.url,
+            title: candidate.title,
+            reason: dlResult.reason,
+          });
+        }
+      }
+
+      // If zero files downloaded cleanly, finish gracefully (not an error) and log attempt.
+      if (stagedDownloads.length === 0) {
+        const noteParts: string[] = [];
+        if (cappedCandidates.length === 0) {
+          noteParts.push("No downloadable open-access sources found");
+        } else {
+          noteParts.push(`${cappedCandidates.length} candidate(s) attempted, 0 downloaded`);
+        }
+        if (unsupportedLinks.length > 0) {
+          noteParts.push(
+            `Unsupported format(s): ${unsupportedLinks.map((u) => `${u.format ?? "unknown"} (${u.url})`).join(", ")}`,
+          );
+        }
+        await recordSearchAttempt(projectDir, {
+          query: attemptQuery,
+          ...(safeClaimId !== undefined ? { targetClaimId: safeClaimId } : {}),
+          kind,
+          foundCount: cappedCandidates.length,
+          keptCount: 0,
+          note: noteParts.join("; "),
+        });
+        const searchSummary: V2SearchRunSummary = {
+          query: attemptQuery,
+          ...(safeClaimId !== undefined ? { targetClaimId: safeClaimId } : {}),
+          kind,
+          attemptedCount: cappedCandidates.length,
+          downloadedCount: 0,
+          bytesDownloaded: totalBytesDownloaded,
+          keptFetchedFiles: [],
+          discardedFetchedFiles: [],
+          unsupportedLinks,
+          failedDownloads,
+        };
+        return {
+          runId,
+          kind: "search",
+          agentProgram: choice.agentProgram,
+          model: choice.model,
+          ...(safeClaimId !== undefined ? { claimId: safeClaimId } : {}),
+          stopped: false,
+          executedCheckCount: 0,
+          keptFetchedFiles: [],
+          searchSummary,
+        };
+      }
+
+      // --- Turn B: Local Analysis (webAccess: false, staged files mounted at sources/fetched/) ---
+      const turnBWorkDir = await makeScratchDir("deep-dive-v2-search-b-");
+      const turnBStagingRelDir = `${WORK_RUNS_REL_DIR}/${runId}-analysis`;
+      const turnBStagingDir = path.join(turnBWorkDir, WORK_RUNS_REL_DIR, `${runId}-analysis`);
+      await populateDisposableWorkspace(projectDir, turnBWorkDir);
+      await mkdir(path.join(turnBStagingDir, SCRIPTS_SUBDIR), { recursive: true });
+
+      const stagedFetchedMap = new Map<string, StagedFetchedSourceEntry>();
+      for (const item of stagedDownloads) {
+        const destInWork = path.join(turnBWorkDir, SOURCES_DIR, ...item.relPath.split("/"));
+        await mkdir(path.dirname(destInWork), { recursive: true });
+        await copyFile(item.stagedPath, destInWork);
+        stagedFetchedMap.set(item.relPath, {
+          stagedPath: item.stagedPath,
+          record: item.record,
+        });
+      }
+
+      const [turnBSources, { profiles: turnBCsvProfiles }] = await Promise.all([
+        inspectSourcesQuick(turnBWorkDir),
+        profileProjectCsvSources(turnBWorkDir),
+      ]);
+      const downloadedSourceInfos: SearchDownloadedSourceInfo[] = stagedDownloads.map((item) => ({
+        relPath: item.relPath,
+        kind: item.record.kind,
+        title: item.record.title,
+        finalUrl: item.record.finalUrl,
+        ...(item.record.doi !== undefined ? { doi: item.record.doi } : {}),
+        ...(item.record.forClaimId !== undefined ? { forClaimId: item.record.forClaimId } : {}),
+        reason: item.record.reason,
+        ...(item.record.extractedAccessions !== undefined ? { extractedAccessions: item.record.extractedAccessions } : {}),
+      }));
+
+      const guidance = project.guidance ?? [];
+      const rejectedNotes = extractRejectedChangeNotes(project.trackedChanges);
+      const hasFetchedTables = stagedDownloads.some((item) => item.record.kind === "table");
+      const turnBTaskPrompt = createSearchAnalysisPrompt(
+        project,
+        evaluated,
+        downloadedSourceInfos,
+        turnBSources,
+        {
+          csvProfiles: turnBCsvProfiles,
+          guidance,
+          rejectedNotes,
+          ...(options.query !== undefined ? { query: options.query } : {}),
+          ...(targetClaimEval !== undefined ? { targetClaim: targetClaimEval } : {}),
+        },
+      );
+      const turnBInstruction = buildStagingProtocolInstructions(turnBStagingRelDir, turnBTaskPrompt, undefined, {
+        ...(this.pythonCommand !== undefined ? { pythonPath: this.pythonCommand } : {}),
+        requireFigure: hasFetchedTables ? this.requireFigure : false,
+      });
+
+      const turnBLogFile = path.join(turnBStagingDir, RUN_LOG_FILE);
+      await initVerifiedRunLogFile(turnBStagingDir, turnBLogFile);
+
+      if (tracked.stopped || runAbortController.signal.aborted) {
+        return {
+          runId,
+          kind: "search",
+          agentProgram: choice.agentProgram,
+          model: choice.model,
+          ...(safeClaimId !== undefined ? { claimId: safeClaimId } : {}),
+          stopped: true,
+          executedCheckCount: 0,
+          keptFetchedFiles: [],
+        };
+      }
+
+      report.progress = `Analyzing ${stagedDownloads.length} downloaded source(s) locally`;
+      this.emit("changed", projectId);
+
+      const turnBRequest: RunRequest = {
+        boardFolder: turnBWorkDir,
+        instruction: turnBInstruction,
+        model: choice.model,
+        ...(choice.effort !== undefined ? { effort: choice.effort } : {}),
+        runLogFile: turnBLogFile,
+        packageCacheFolder: this.packageCacheFolder,
+        pythonsFolder: this.pythonsFolder,
+        uvPath: this.uvPath,
+        ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
+        extraWritableFolders: [turnBStagingDir],
+        webAccess: false,
+      };
+      const turnBAgentRun = program.startRun(turnBRequest, (message: string) => {
+        const trimmed = message.trim();
+        if (trimmed.length === 0) return;
+        report.progress = trimmed;
+        this.emit("changed", projectId);
+      });
+      currentAgentRun = turnBAgentRun;
+      tracked.agentRun = turnBAgentRun;
+
+      let turnBError: string | undefined;
+      let turnBCutShort = false;
+      try {
+        await turnBAgentRun.done;
+      } catch (err) {
+        if (err instanceof RunCutShort) {
+          turnBCutShort = true;
+          turnBError = err.message;
+        } else {
+          turnBError = err instanceof Error ? err.message : String(err);
+        }
+      }
+
+      if (tracked.stopped || runAbortController.signal.aborted) {
+        return {
+          runId,
+          kind: "search",
+          agentProgram: choice.agentProgram,
+          model: choice.model,
+          ...(safeClaimId !== undefined ? { claimId: safeClaimId } : {}),
+          stopped: true,
+          executedCheckCount: 0,
+          keptFetchedFiles: [],
+        };
+      }
+
+      if (turnBError !== undefined && !turnBCutShort) {
+        await recordSearchAttempt(projectDir, {
+          query: attemptQuery,
+          ...(safeClaimId !== undefined ? { targetClaimId: safeClaimId } : {}),
+          kind,
+          foundCount: cappedCandidates.length,
+          keptCount: 0,
+          note: `Turn B analysis failed: ${turnBError}`,
+        });
+        const searchSummary: V2SearchRunSummary = {
+          query: attemptQuery,
+          ...(safeClaimId !== undefined ? { targetClaimId: safeClaimId } : {}),
+          kind,
+          attemptedCount: cappedCandidates.length,
+          downloadedCount: stagedDownloads.length,
+          bytesDownloaded: totalBytesDownloaded,
+          keptFetchedFiles: [],
+          discardedFetchedFiles: stagedDownloads.map((d) => d.relPath),
+          unsupportedLinks,
+          failedDownloads,
+        };
+        return {
+          runId,
+          kind: "search",
+          agentProgram: choice.agentProgram,
+          model: choice.model,
+          ...(safeClaimId !== undefined ? { claimId: safeClaimId } : {}),
+          stopped: false,
+          executedCheckCount: 0,
+          keptFetchedFiles: [],
+          searchSummary,
+          error: turnBError,
+        };
+      }
+
+      // Construct a backend-owned immutable sources root from canonical project sources +
+      // SHA-256-verified staged downloads; NEVER use Turn B's writable workspace for validation,
+      // passage verification, or check execution.
+      const immutableSourcesRoot = await buildImmutableSourcesRoot(
+        projectDir,
+        stagedFetchedMap,
+        this.scratchRootFolder,
+      );
+      tempDirsToClean.push(immutableSourcesRoot);
+
+      // Optional Turn B repair turn (webAccess: false) when proposal.json has validation errors.
+      if (!turnBCutShort) {
+        try {
+          const preflight = await preflightValidateProposal(projectDir, turnBStagingDir, {
+            ...(options.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
+            sourcesRootDir: immutableSourcesRoot,
+            stagedFetchedSources: stagedFetchedMap,
+          });
+          const turn1ValidCount =
+            preflight.validCheckIds.length + preflight.validChangeClaimIds.length + (preflight.hasMetaUpdates ? 1 : 0);
+          const withinTurnBDeadline = options.deadlineMs === undefined || Date.now() < options.deadlineMs;
+          if (
+            preflight.itemErrors.length > 0 &&
+            !tracked.stopped &&
+            !runAbortController.signal.aborted &&
+            withinTurnBDeadline
+          ) {
+            const turn1Snapshot =
+              turn1ValidCount > 0
+                ? await snapshotTurn1ValidArtifacts(turnBStagingDir, preflight.validCheckIds)
+                : undefined;
+
+            report.progress = `Repairing ${preflight.itemErrors.length} rejected Turn B item(s)`;
+            this.emit("changed", projectId);
+            const turnBRepairLog = path.join(turnBStagingDir, `run-repair-${randomBytes(4).toString("hex")}.log`);
+            await initVerifiedRunLogFile(turnBStagingDir, turnBRepairLog);
+
+            if (
+              tracked.stopped ||
+              runAbortController.signal.aborted ||
+              (options.deadlineMs !== undefined && Date.now() >= options.deadlineMs)
+            ) {
+              if (tracked.stopped || runAbortController.signal.aborted) {
+                return {
+                  runId,
+                  kind: "search",
+                  agentProgram: choice.agentProgram,
+                  model: choice.model,
+                  ...(safeClaimId !== undefined ? { claimId: safeClaimId } : {}),
+                  stopped: true,
+                  executedCheckCount: 0,
+                  keptFetchedFiles: [],
+                };
+              }
+            } else {
+              const repairInstruction = buildRepairPrompt(
+                turnBStagingRelDir,
+                preflight.itemErrors,
+                preflight.validCheckIds,
+                preflight.validChangeClaimIds,
+                turnBInstruction,
+              );
+              const repairRun = program.startRun(
+                {
+                  boardFolder: turnBWorkDir,
+                  instruction: repairInstruction,
+                  model: choice.model,
+                  ...(choice.effort !== undefined ? { effort: choice.effort } : {}),
+                  runLogFile: turnBRepairLog,
+                  packageCacheFolder: this.packageCacheFolder,
+                  pythonsFolder: this.pythonsFolder,
+                  uvPath: this.uvPath,
+                  ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
+                  extraWritableFolders: [turnBStagingDir],
+                  webAccess: false,
+                },
+                (message: string) => {
+                  const trimmed = message.trim();
+                  if (trimmed.length === 0) return;
+                  report.progress = trimmed;
+                  this.emit("changed", projectId);
+                },
+              );
+              currentAgentRun = repairRun;
+              tracked.agentRun = repairRun;
+              let repairFailed = false;
+              try {
+                await repairRun.done;
+              } catch (err) {
+                repairFailed = true;
+                if (err instanceof RunCutShort) {
+                  turnBCutShort = true;
+                  turnBError = err.message;
+                } else if (!tracked.stopped && !runAbortController.signal.aborted) {
+                  turnBError = err instanceof Error ? err.message : String(err);
+                }
+              }
+              if (tracked.stopped || runAbortController.signal.aborted) {
+                return {
+                  runId,
+                  kind: "search",
+                  agentProgram: choice.agentProgram,
+                  model: choice.model,
+                  ...(safeClaimId !== undefined ? { claimId: safeClaimId } : {}),
+                  stopped: true,
+                  executedCheckCount: 0,
+                  keptFetchedFiles: [],
+                };
+              }
+              if (turn1ValidCount > 0 && turn1Snapshot !== undefined) {
+                const postRepair = await preflightValidateProposal(projectDir, turnBStagingDir, {
+                  ...(options.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
+                  sourcesRootDir: immutableSourcesRoot,
+                  stagedFetchedSources: stagedFetchedMap,
+                }).catch(() => undefined);
+                const postValidCount =
+                  postRepair === undefined
+                    ? 0
+                    : postRepair.validCheckIds.length +
+                      postRepair.validChangeClaimIds.length +
+                      (postRepair.hasMetaUpdates ? 1 : 0);
+                if (repairFailed || postValidCount < turn1ValidCount) {
+                  await restoreTurn1Snapshot(turnBStagingDir, turn1Snapshot);
+                }
+              }
+            }
+          }
+        } catch (err) {
+          if (!tracked.stopped && !runAbortController.signal.aborted) {
+            turnBError = err instanceof Error ? err.message : String(err);
+          }
+        }
+      }
+
+      // Ingest Turn B proposal against immutable backend staged sources (never turnBWorkDir)
+      // with keep-only-if-used promotion into projectDir/sources/fetched/.
+      try {
+        report.progress = "Verifying checks and promoting used sources";
+        this.emit("changed", projectId);
+        const ingestion = await ingestAgentProposal(projectDir, runId, author, {
+          stagingDir: turnBStagingDir,
+          stagedFetchedSources: stagedFetchedMap,
+          pythonsFolder: this.pythonsFolder,
+          uvPath: this.uvPath,
+          sandboxMode: this.sandboxMode,
+          requireFigure: hasFetchedTables ? this.requireFigure : false,
+          ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
+          ...(this.pythonCommand !== undefined ? { pythonCommand: this.pythonCommand } : {}),
+          ...(this.resolvePythonEnv !== undefined ? { resolvePythonEnv: this.resolvePythonEnv } : {}),
+          signal: runAbortController.signal,
+          expectedQuestion: questionAtLaunch,
+          ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
+          ...(options.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
+          ...(options.maxCheckExecutions !== undefined ? { maxCheckExecutions: options.maxCheckExecutions } : {}),
+        });
+
+        const keptFetchedFiles = ingestion.keptFetchedFiles ?? [];
+        const keptSet = new Set(keptFetchedFiles);
+        const discardedFetchedFiles = stagedDownloads.map((d) => d.relPath).filter((p) => !keptSet.has(p));
+        const searchSummary: V2SearchRunSummary = {
+          query: attemptQuery,
+          ...(safeClaimId !== undefined ? { targetClaimId: safeClaimId } : {}),
+          kind,
+          attemptedCount: cappedCandidates.length,
+          downloadedCount: stagedDownloads.length,
+          bytesDownloaded: totalBytesDownloaded,
+          keptFetchedFiles,
+          discardedFetchedFiles,
+          unsupportedLinks,
+          failedDownloads,
+        };
+        await recordSearchAttempt(projectDir, {
+          query: attemptQuery,
+          ...(safeClaimId !== undefined ? { targetClaimId: safeClaimId } : {}),
+          kind,
+          foundCount: cappedCandidates.length,
+          keptCount: keptFetchedFiles.length,
+          ...(unsupportedLinks.length > 0
+            ? { note: `Unsupported format(s): ${unsupportedLinks.map((u) => u.format ?? "unknown").join(", ")}` }
+            : {}),
+        });
+
+        return {
+          runId,
+          kind: "search",
+          agentProgram: choice.agentProgram,
+          model: choice.model,
+          ...(safeClaimId !== undefined ? { claimId: safeClaimId } : {}),
+          stopped: false,
+          ingestion,
+          executedCheckCount: ingestion.executedCheckCount,
+          keptFetchedFiles,
+          searchSummary,
+          ...(turnBError !== undefined ? { error: turnBError } : {}),
+        };
+      } catch (err) {
+        if (err instanceof CheckAbortedError || tracked.stopped || runAbortController.signal.aborted) {
+          return {
+            runId,
+            kind: "search",
+            agentProgram: choice.agentProgram,
+            model: choice.model,
+            ...(safeClaimId !== undefined ? { claimId: safeClaimId } : {}),
+            stopped: true,
+            executedCheckCount: err instanceof CheckAbortedError ? (err.executedCheckCount ?? 0) : 0,
+            keptFetchedFiles: [],
+          };
+        }
+        const errMsg = err instanceof Error ? err.message : String(err);
+        await recordSearchAttempt(projectDir, {
+          query: attemptQuery,
+          ...(safeClaimId !== undefined ? { targetClaimId: safeClaimId } : {}),
+          kind,
+          foundCount: cappedCandidates.length,
+          keptCount: 0,
+          note: errMsg,
+        });
+        const searchSummary: V2SearchRunSummary = {
+          query: attemptQuery,
+          ...(safeClaimId !== undefined ? { targetClaimId: safeClaimId } : {}),
+          kind,
+          attemptedCount: cappedCandidates.length,
+          downloadedCount: stagedDownloads.length,
+          bytesDownloaded: totalBytesDownloaded,
+          keptFetchedFiles: [],
+          discardedFetchedFiles: stagedDownloads.map((d) => d.relPath),
+          unsupportedLinks,
+          failedDownloads,
+        };
+        return {
+          runId,
+          kind: "search",
+          agentProgram: choice.agentProgram,
+          model: choice.model,
+          ...(safeClaimId !== undefined ? { claimId: safeClaimId } : {}),
+          stopped: false,
+          executedCheckCount: 0,
+          keptFetchedFiles: [],
+          searchSummary,
+          error: errMsg,
+        };
+      }
+    })().finally(async () => {
+      if (options.signal) {
+        options.signal.removeEventListener("abort", onExternalAbort);
+      }
+      for (const dir of tempDirsToClean) {
+        await rm(dir, { recursive: true, force: true }).catch(() => {});
+      }
+      const projectRuns = this.activeRuns.get(projectId);
+      if (projectRuns?.has(runId)) {
+        projectRuns.delete(runId);
+        if (projectRuns.size === 0) {
+          this.activeRuns.delete(projectId);
+        }
+        this.emit("changed", projectId);
+      }
+    });
+
+    donePromise = done;
+    tracked.done = done;
+
+    let projectMap = this.activeRuns.get(projectId);
+    if (!projectMap) {
+      projectMap = new Map();
+      this.activeRuns.set(projectId, projectMap);
+    }
+    projectMap.set(runId, tracked);
+    this.emit("changed", projectId);
+
+    return {
+      runId,
+      report: { ...report },
+      done,
+      stop,
+    };
   }
 
   async runDeterministicBreakIt(
@@ -3382,10 +6597,14 @@ export class V2AgentRunner extends EventEmitter {
     claimId?: string;
     program: AgentProgram;
     choice: AgentProgramChoice;
+    webAccess?: boolean;
     signal?: AbortSignal;
     deadlineMs?: number;
     authorizedClaimIds?: ReadonlySet<string>;
     maxCheckExecutions?: number;
+    isBlankQuestionIntake?: boolean;
+    allowPublishedValueDataChecks?: boolean;
+    expectedQuestion?: string;
     buildPrompt: (stagingRelDir: string) => string;
   }): Promise<V2LaunchedRun> {
     if (this.isClosed) {
@@ -3398,11 +6617,18 @@ export class V2AgentRunner extends EventEmitter {
       throw new CheckAbortedError("Agent run deadline reached before launch");
     }
 
+    const questionAtLaunch = params.expectedQuestion ?? (await readProject(params.projectDir)).question;
     const runId = generateValidId(params.kind);
     const stagingRelDir = `${WORK_RUNS_REL_DIR}/${runId}`;
 
-    // Create a disposable workspace OUTSIDE projectDir so the agent has zero write access to canonical project files.
-    const disposableWorkDir = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-v2-agent-")));
+    // Create a disposable workspace OUTSIDE projectDir so the agent has zero write access to canonical project files,
+    // and inside scratchRootFolder (e.g. appDataFolder/v2-agent-workspaces, outside os.tmpdir()) when configured so
+    // Antigravity's temp-folder write deny rule does not reject the staging folder.
+    const scratchParent = this.scratchRootFolder ?? tmpdir();
+    if (this.scratchRootFolder !== undefined) {
+      await mkdir(scratchParent, { recursive: true });
+    }
+    const disposableWorkDir = await realpath(await mkdtemp(path.join(scratchParent, "deep-dive-v2-agent-")));
     const disposableStagingDir = path.join(disposableWorkDir, WORK_RUNS_REL_DIR, runId);
     const runLogFile = path.join(disposableStagingDir, RUN_LOG_FILE);
 
@@ -3421,22 +6647,9 @@ export class V2AgentRunner extends EventEmitter {
       progress: "Starting agent run",
     };
 
-    const initVerifiedLogFile = async (logFilePath: string): Promise<void> => {
-      const logHandle = await open(logFilePath, "wx", 0o600);
-      try {
-        const logStats = await logHandle.stat();
-        const realStagingDir = await realpath(disposableStagingDir);
-        const realLogPath = await realpath(logFilePath);
-        registerVerifiedRunLog(logFilePath, {
-          realPath: realLogPath,
-          realDir: realStagingDir,
-          dev: logStats.dev,
-          ino: logStats.ino,
-        });
-      } finally {
-        await logHandle.close();
-      }
-    };
+    const effectiveWebAccess = params.webAccess ?? false;
+    const initVerifiedLogFile = (logFilePath: string): Promise<void> =>
+      initVerifiedRunLogFile(disposableStagingDir, logFilePath);
 
     let originalInstruction = "";
     try {
@@ -3462,6 +6675,7 @@ export class V2AgentRunner extends EventEmitter {
         uvPath: this.uvPath,
         ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
         extraWritableFolders: [disposableStagingDir],
+        webAccess: effectiveWebAccess,
       };
 
       currentAgentRun = params.program.startRun(request, (message: string) => {
@@ -3475,7 +6689,32 @@ export class V2AgentRunner extends EventEmitter {
       throw err;
     }
 
-    let tracked!: TrackedActiveRun;
+    let donePromise: Promise<V2RunOutcome> = Promise.resolve({
+      runId,
+      kind: params.kind,
+      agentProgram: params.choice.agentProgram,
+      model: params.choice.model,
+      ...(params.claimId !== undefined ? { claimId: params.claimId } : {}),
+      stopped: true,
+      executedCheckCount: 0,
+    });
+    const stop = async (): Promise<void> => {
+      tracked.stopped = true;
+      if (!runAbortController.signal.aborted) {
+        runAbortController.abort("run-stopped");
+      }
+      await currentAgentRun.stop();
+      await donePromise.catch(() => {});
+    };
+    const tracked: TrackedActiveRun = {
+      projectId: params.projectId,
+      runId,
+      report,
+      agentRun: currentAgentRun,
+      stopped: false,
+      done: donePromise,
+      stop,
+    };
 
     const onExternalAbort = () => {
       tracked.stopped = true;
@@ -3540,12 +6779,15 @@ export class V2AgentRunner extends EventEmitter {
       // One automatic repair turn when proposal.json is missing/invalid JSON or any item fails validation.
       if (!cutShort) {
         try {
-          const preflight = await preflightValidateProposal(
-            params.projectDir,
-            disposableStagingDir,
-            params.authorizedClaimIds,
-          );
-          const turn1ValidCount = preflight.validCheckIds.length + preflight.validChangeClaimIds.length;
+          const preflight = await preflightValidateProposal(params.projectDir, disposableStagingDir, {
+            ...(params.authorizedClaimIds !== undefined ? { authorizedClaimIds: params.authorizedClaimIds } : {}),
+            ...(params.isBlankQuestionIntake !== undefined ? { isBlankQuestionIntake: params.isBlankQuestionIntake } : {}),
+            ...(params.allowPublishedValueDataChecks !== undefined
+              ? { allowPublishedValueDataChecks: params.allowPublishedValueDataChecks }
+              : {}),
+          });
+          const turn1ValidCount =
+            preflight.validCheckIds.length + preflight.validChangeClaimIds.length + (preflight.hasMetaUpdates ? 1 : 0);
           const withinDeadline = params.deadlineMs === undefined || Date.now() < params.deadlineMs;
           if (
             preflight.itemErrors.length > 0 &&
@@ -3553,91 +6795,10 @@ export class V2AgentRunner extends EventEmitter {
             !runAbortController.signal.aborted &&
             withinDeadline
           ) {
-            // Snapshot ONLY valid turn-1 proposal.json and scripts referenced by valid turn-1 checks
-            // (never following symlinks, and restoring with rm + exclusive create "wx" so a misbehaving
-            // repair turn cannot plant symlinks to write outside disposableStagingDir).
-            const proposalPath = path.join(disposableStagingDir, PROPOSAL_FILE);
-            const scriptsPath = path.join(disposableStagingDir, SCRIPTS_SUBDIR);
-            const proposalInfo = await lstat(proposalPath).catch(() => undefined);
-            const turn1ProposalText =
-              proposalInfo && !proposalInfo.isSymbolicLink() && proposalInfo.isFile()
-                ? await readFile(proposalPath, "utf8").catch(() => undefined)
+            const turn1Snapshot =
+              turn1ValidCount > 0
+                ? await snapshotTurn1ValidArtifacts(disposableStagingDir, preflight.validCheckIds)
                 : undefined;
-            const turn1Scripts = new Map<string, Buffer>();
-            if (turn1ValidCount > 0 && turn1ProposalText !== undefined) {
-              const validCheckIdSet = new Set(preflight.validCheckIds);
-              let parsedTurn1: unknown;
-              try {
-                parsedTurn1 = JSON.parse(turn1ProposalText);
-              } catch {
-                parsedTurn1 = undefined;
-              }
-              const rawChecks =
-                typeof parsedTurn1 === "object" &&
-                parsedTurn1 !== null &&
-                Array.isArray((parsedTurn1 as { checks?: unknown }).checks)
-                  ? (parsedTurn1 as { checks: unknown[] }).checks
-                  : [];
-              const scriptsDirInfo = await lstat(scriptsPath).catch(() => undefined);
-              if (scriptsDirInfo && !scriptsDirInfo.isSymbolicLink() && scriptsDirInfo.isDirectory()) {
-                for (const rawCheck of rawChecks) {
-                  if (typeof rawCheck !== "object" || rawCheck === null) continue;
-                  const id = (rawCheck as { id?: unknown }).id;
-                  const scriptFile = (rawCheck as { scriptFile?: unknown }).scriptFile;
-                  if (typeof id !== "string" || !validCheckIdSet.has(id)) continue;
-                  if (typeof scriptFile !== "string") continue;
-                  let safeRel: string;
-                  try {
-                    safeRel = assertSafeRelativePath(scriptFile, "scriptFile");
-                  } catch {
-                    continue;
-                  }
-                  const prefix = `${SCRIPTS_SUBDIR}/`;
-                  if (!safeRel.startsWith(prefix)) continue;
-                  const subRel = safeRel.slice(prefix.length);
-                  if (subRel.length === 0 || turn1Scripts.has(subRel)) continue;
-                  // Verify every path segment under scripts/ is non-symlink before reading.
-                  const segments = subRel.split("/");
-                  let cur = scriptsPath;
-                  let safe = true;
-                  for (let i = 0; i < segments.length; i += 1) {
-                    cur = path.join(cur, segments[i]!);
-                    const segInfo = await lstat(cur).catch(() => undefined);
-                    if (!segInfo || segInfo.isSymbolicLink()) {
-                      safe = false;
-                      break;
-                    }
-                    if (i < segments.length - 1 ? !segInfo.isDirectory() : !segInfo.isFile()) {
-                      safe = false;
-                      break;
-                    }
-                  }
-                  if (safe) {
-                    turn1Scripts.set(subRel, await readFile(cur));
-                  }
-                }
-              }
-            }
-            const restoreTurn1Snapshot = async (): Promise<void> => {
-              if (turn1ProposalText === undefined) return;
-              const stagingInfo = await lstat(disposableStagingDir).catch(() => undefined);
-              if (!stagingInfo || stagingInfo.isSymbolicLink() || !stagingInfo.isDirectory()) {
-                throw new Error("Staging directory was tampered with during repair");
-              }
-              // Remove proposal.json and scripts/ without following links before recreating exclusively.
-              await rm(proposalPath, { recursive: true, force: true });
-              await rm(scriptsPath, { recursive: true, force: true });
-              await writeFile(proposalPath, turn1ProposalText, { encoding: "utf8", flag: "wx" });
-              await mkdir(scriptsPath, { recursive: false });
-              for (const [subRel, bytes] of turn1Scripts) {
-                const targetPath = path.join(scriptsPath, subRel);
-                const parentDir = path.dirname(targetPath);
-                if (parentDir !== scriptsPath) {
-                  await mkdir(parentDir, { recursive: true });
-                }
-                await writeFile(targetPath, bytes, { flag: "wx" });
-              }
-            };
 
             report.progress = `Repairing ${preflight.itemErrors.length} rejected proposal item(s)`;
             this.emit("changed", params.projectId);
@@ -3683,6 +6844,7 @@ export class V2AgentRunner extends EventEmitter {
                 uvPath: this.uvPath,
                 ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
                 extraWritableFolders: [disposableStagingDir],
+                webAccess: effectiveWebAccess,
               };
               const repairRun = params.program.startRun(repairRequest, (message: string) => {
                 const trimmed = message.trim();
@@ -3717,18 +6879,22 @@ export class V2AgentRunner extends EventEmitter {
                 };
               }
 
-              if (turn1ValidCount > 0) {
-                const postRepair = await preflightValidateProposal(
-                  params.projectDir,
-                  disposableStagingDir,
-                  params.authorizedClaimIds,
-                ).catch(() => undefined);
+              if (turn1ValidCount > 0 && turn1Snapshot !== undefined) {
+                const postRepair = await preflightValidateProposal(params.projectDir, disposableStagingDir, {
+                  ...(params.authorizedClaimIds !== undefined ? { authorizedClaimIds: params.authorizedClaimIds } : {}),
+                  ...(params.isBlankQuestionIntake !== undefined ? { isBlankQuestionIntake: params.isBlankQuestionIntake } : {}),
+                  ...(params.allowPublishedValueDataChecks !== undefined
+                    ? { allowPublishedValueDataChecks: params.allowPublishedValueDataChecks }
+                    : {}),
+                }).catch(() => undefined);
                 const postValidCount =
                   postRepair === undefined
                     ? 0
-                    : postRepair.validCheckIds.length + postRepair.validChangeClaimIds.length;
+                    : postRepair.validCheckIds.length +
+                      postRepair.validChangeClaimIds.length +
+                      (postRepair.hasMetaUpdates ? 1 : 0);
                 if (repairFailed || postValidCount < turn1ValidCount) {
-                  await restoreTurn1Snapshot();
+                  await restoreTurn1Snapshot(disposableStagingDir, turn1Snapshot);
                 }
               }
             }
@@ -3754,9 +6920,13 @@ export class V2AgentRunner extends EventEmitter {
           ...(this.pythonCommand !== undefined ? { pythonCommand: this.pythonCommand } : {}),
           ...(this.resolvePythonEnv !== undefined ? { resolvePythonEnv: this.resolvePythonEnv } : {}),
           signal: runAbortController.signal,
+          expectedQuestion: questionAtLaunch,
           ...(params.deadlineMs !== undefined ? { deadlineMs: params.deadlineMs } : {}),
           ...(params.authorizedClaimIds !== undefined ? { authorizedClaimIds: params.authorizedClaimIds } : {}),
           ...(params.maxCheckExecutions !== undefined ? { maxCheckExecutions: params.maxCheckExecutions } : {}),
+          ...(params.allowPublishedValueDataChecks !== undefined
+            ? { allowPublishedValueDataChecks: params.allowPublishedValueDataChecks }
+            : {}),
         });
         return {
           runId,
@@ -3807,24 +6977,8 @@ export class V2AgentRunner extends EventEmitter {
       }
     });
 
-    const stop = async (): Promise<void> => {
-      tracked.stopped = true;
-      if (!runAbortController.signal.aborted) {
-        runAbortController.abort("run-stopped");
-      }
-      await currentAgentRun.stop();
-      await done.catch(() => {});
-    };
-
-    tracked = {
-      projectId: params.projectId,
-      runId,
-      report,
-      agentRun: currentAgentRun,
-      stopped: false,
-      done,
-      stop,
-    };
+    donePromise = done;
+    tracked.done = done;
 
     let projectMap = this.activeRuns.get(params.projectId);
     if (!projectMap) {

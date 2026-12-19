@@ -25,17 +25,26 @@ import {
   createSubgroupReversalScript,
 } from "../../src/v2/break-it.ts";
 import {
+  classifyRetiredKind,
   escapeHtml,
   formatActiveRunLabelPlain,
   formatAutopilotStepPlain,
+  formatClaimProsePlain,
   formatClaimStatusLabel,
   formatClaimWhySentence,
+  formatPlainOutcomeLabel,
   formatStaleReasonsPlain,
   formatStopReasonPlain,
+  getEffectiveNeedsData,
   renderDraftHtml,
   renderDraftMarkdown,
   resolveClaimStatusTone,
+  resolvePlainOutcomeTone,
+  resolveTextWithLiveValues,
 } from "../../src/v2/draft-renderer.ts";
+import { evaluateProject } from "../../src/v2/evaluator.ts";
+import { createProjectFolder, readProject, writeProject } from "../../src/v2/store.ts";
+import { acceptChange, proposeChange } from "../../src/v2/tracked-changes.ts";
 import {
   V2_SCHEMA_VERSION,
   type Check,
@@ -1244,9 +1253,11 @@ describe("Living Results Draft renderer (Markdown & HTML)", () => {
     assert.match(md, /## Question/);
     assert.match(md, /## Scope Notes/);
     assert.match(md, /### Competing Claims \(`mech-group`\)/);
-    assert.match(md, /\[STALE\] K=1 \[fragile\] \[independence unknown\] \[control passed\] \[competing\]/);
-    assert.match(md, /\[CONTRADICTED\] K=0 \[control failed\] \[competing\]/);
-    assert.match(md, /\[MISSING: \{\{chk-missing:rate\}\}\]/);
+    assert.match(md, /\[Needs rerun\] K=1 \[fragile\] \[independence unknown\] \[control passed\] \[competing\]/);
+    assert.match(md, /\[Ruled out\] K=0 \[control failed\] \[competing\]/);
+    assert.match(md, /\*\*Broken live values:\*\* `chk-missing:rate`/);
+    assert.equal(md.includes("{{"), false, "Markdown must never leak raw {{ placeholders");
+    assert.equal(md.includes("Review state: Unreviewed"), false);
     assert.match(md, /params\.json hash changed on disk/);
     assert.match(md, /\*\*Break-It:\*\* Only 1 of 5 ecoregions survives all depth cutoffs\./);
     assert.match(md, /## Pending Tracked Changes/);
@@ -1270,6 +1281,9 @@ describe("Living Results Draft renderer (Markdown & HTML)", () => {
     assert.equal(html.includes("<script>"), false, "HTML must never contain raw <script> tags");
     assert.equal(html.includes('onerror="alert(1)"'), false, "HTML must escape event handlers");
     assert.equal(html.includes("javascript:alert(1)"), false, "Unsafe figure URI must be rejected");
+    assert.equal(html.includes("{{"), false, "HTML must never leak raw {{ placeholders");
+    assert.equal(html.includes("Living Results Draft"), false, "HTML must not use obsolete Living Results Draft title");
+    assert.match(html, /<title>Deep Dive — /);
     assert.ok(html.includes(escapeHtml("<script>evil()</script>")));
     assert.ok(html.includes(escapeHtml('KX-417 Study <img src=x onerror="alert(1)">')));
 
@@ -1279,8 +1293,8 @@ describe("Living Results Draft renderer (Markdown & HTML)", () => {
     // Competing claims group, margin warnings, broken/stale alerts, drawers, pending diff, Figures Gallery tab
     assert.match(html, /data-competing-group="mech-group"/);
     assert.match(html, /class="competing-grid"/);
-    assert.match(html, /pill-status-stale">STALE/);
-    assert.match(html, /pill-status-contradicted">CONTRADICTED/);
+    assert.match(html, /pill-status-stale">Needs rerun/);
+    assert.match(html, /pill-status-ruled-out">Ruled out/);
     assert.match(html, /independence unknown/);
     assert.match(html, /control passed/);
     assert.match(html, /control failed/);
@@ -1369,5 +1383,481 @@ describe("Living Results Draft renderer (Markdown & HTML)", () => {
     assert.ok(step1 !== undefined && !step1.includes("claim-1"));
     const step2 = formatAutopilotStepPlain("Discriminating check for competing group mech-group", baseEval.claims);
     assert.ok(step2 !== undefined && !step2.includes("mech-group"));
+  });
+
+  test("F4 live-value scrubbing: formatClaimProsePlain, Markdown, HTML, and run labels emit zero raw {{ or obsolete titles", () => {
+    const baseEval = createFixtureEvaluatedProject();
+    const staleClaim: EvaluatedClaim = {
+      ...baseEval.claims[0]!,
+      claim: {
+        ...baseEval.claims[0]!.claim,
+        text: "Candidate hypothesis. Effect is {{chk-primary:wt_rise_pct:.1f}}% and missing is {{chk-missing:rate}}.",
+        reviewState: "unreviewed",
+      },
+      renderedText:
+        "Candidate hypothesis. Effect is [STALE: {{chk-primary:wt_rise_pct:.1f}}]% and missing is [MISSING: {{chk-missing:rate}}].",
+      brokenValueRefs: ["{{chk-primary:wt_rise_pct:.1f}}", "{{chk-missing:rate}}"],
+    };
+
+    const plainWithFreshness = formatClaimProsePlain(
+      staleClaim,
+      baseEval.project.checks,
+      baseEval.checkFreshness,
+    );
+    assert.equal(plainWithFreshness, "Effect is [needs rerun]% and missing is [value unavailable].");
+    assert.equal(plainWithFreshness.includes("{{"), false);
+    assert.equal(plainWithFreshness.includes("[MISSING:"), false);
+    assert.equal(plainWithFreshness.includes("[STALE:"), false);
+
+    // Without checks argument (fallback scrubbing path used by legacy 2-arg callers)
+    const plainFallback = formatClaimProsePlain(staleClaim);
+    assert.equal(plainFallback, "Effect is [needs rerun]% and missing is [value unavailable].");
+
+    // Active run & autopilot step labels also scrub raw placeholders
+    const runLbl = formatActiveRunLabelPlain(
+      { kind: "break-it", claimId: staleClaim.claim.id },
+      [staleClaim],
+      baseEval.project.checks,
+      baseEval.checkFreshness,
+    );
+    assert.equal(runLbl.includes("{{"), false);
+    assert.equal(runLbl.includes("[MISSING:"), false);
+
+    const stepLbl = formatAutopilotStepPlain(
+      `Break-It on ${staleClaim.claim.id}`,
+      [staleClaim],
+      baseEval.project.checks,
+      baseEval.checkFreshness,
+    );
+    assert.ok(stepLbl !== undefined && !stepLbl.includes("{{") && !stepLbl.includes("[STALE:"));
+
+    // Legacy proposals with {{...}} placeholders in Markdown and HTML must have 0 raw {{
+    const projectWithRawProposals: EvaluatedProject = {
+      ...baseEval,
+      project: {
+        ...baseEval.project,
+        claims: [staleClaim.claim, baseEval.claims[1]!.claim],
+        checks: {
+          ...baseEval.project.checks,
+          "chk-primary": {
+            ...baseEval.project.checks["chk-primary"]!,
+            summary: "Summary with {{chk-primary:wt_rise_pct:.1f}}% and {{chk-missing:x}}",
+          },
+        },
+      },
+      claims: [staleClaim, baseEval.claims[1]!],
+      pendingChanges: [
+        {
+          id: "chg-raw-add",
+          kind: "add-claim",
+          claimId: "clm-legacy-add",
+          proposedText: "Candidate hypothesis: Legacy rise {{chk-primary:wt_rise_pct:.1f}}% vs {{chk-missing:y}}.",
+          reason: "Legacy proposal referencing {{chk-missing:z}}.",
+          status: "pending",
+          authoredBy: { actor: "agent", agentProgram: "codex" },
+          createdAt: "2026-12-15T20:06:00Z",
+        },
+      ],
+    };
+
+    const md = renderDraftMarkdown(projectWithRawProposals);
+    const html = renderDraftHtml(projectWithRawProposals);
+
+    assert.equal(md.includes("{{"), false, "DRAFT.md must never contain raw {{");
+    assert.equal(md.includes("Review state: Unreviewed"), false, "DRAFT.md must omit Review state: Unreviewed");
+    assert.equal(md.includes("[MISSING:"), false, "DRAFT.md must never contain [MISSING:");
+
+    assert.equal(html.includes("{{"), false, "HTML export must never contain raw {{");
+    assert.equal(html.includes("Living Results Draft"), false, "HTML export must not contain Living Results Draft");
+    assert.equal(html.includes("[MISSING:"), false, "HTML export must never contain [MISSING:");
+    assert.ok(html.includes("<title>Deep Dive — "));
+  });
+
+  test("R2-B3 regressions: needsDataClearedCheckIds, retiredKind, Python-style format specs, stale answer/overview, rejection attribution, and zero raw {{ in title/question/suggestedQuestions", () => {
+    const baseEval = createFixtureEvaluatedProject();
+    const freshCheck: Check = {
+      ...baseEval.project.checks["chk-primary"]!,
+      id: "chk-fresh",
+      title: "Fresh assay {{chk-fresh:count:,.0f}}",
+      summary: "Gain {{chk-fresh:delta:+.2f}} across {{chk-fresh:count:,.0f}} samples.",
+      result: {
+        verdict: "supports",
+        summary: "Fresh check",
+        metrics: {
+          count: 12345.6,
+          delta: 3.456,
+          neg_delta: -2.5,
+          ratio: 0.4255,
+          label: "WT",
+        },
+        needsData: "Old cleared gap",
+      },
+    };
+    const newGapCheck: Check = {
+      ...baseEval.project.checks["chk-break-1"]!,
+      id: "chk-new-gap",
+      result: {
+        verdict: "inconclusive",
+        summary: "Still missing dose curve",
+        metrics: { n: 4 },
+        needsData: "Dose-response curve at 10 uM",
+      },
+    };
+    const checks: Record<string, Check> = {
+      ...baseEval.project.checks,
+      "chk-fresh": freshCheck,
+      "chk-new-gap": newGapCheck,
+    };
+    const freshness = {
+      ...baseEval.checkFreshness,
+      "chk-fresh": { checkId: "chk-fresh", isStale: false, reasons: [] },
+      "chk-new-gap": { checkId: "chk-new-gap", isStale: false, reasons: [] },
+    };
+
+    // 1. Astra M17: getEffectiveNeedsData skips needsDataClearedCheckIds while surfacing new checks & direct needsData.
+    const clearedClaim: EvaluatedClaim = {
+      ...baseEval.claims[0]!,
+      primaryStatus: "untested",
+      claim: {
+        ...baseEval.claims[0]!.claim,
+        needsData: undefined,
+        needsDataClearedCheckIds: ["chk-fresh"],
+        evidence: [{ checkId: "chk-fresh", role: "primary" }],
+      },
+    };
+    assert.equal(getEffectiveNeedsData(clearedClaim, checks), undefined);
+
+    const clearedWithNewCheckClaim: EvaluatedClaim = {
+      ...clearedClaim,
+      claim: {
+        ...clearedClaim.claim,
+        evidence: [
+          { checkId: "chk-fresh", role: "primary" },
+          { checkId: "chk-new-gap", role: "replication" },
+        ],
+      },
+    };
+    assert.equal(getEffectiveNeedsData(clearedWithNewCheckClaim, checks), "Dose-response curve at 10 uM");
+
+    const directNeedsClaim: EvaluatedClaim = {
+      ...clearedClaim,
+      claim: { ...clearedClaim.claim, needsData: "Direct scientist gap" },
+    };
+    assert.equal(getEffectiveNeedsData(directNeedsClaim, checks), "Direct scientist gap");
+
+    // 2. Synced Python-style format specifiers in resolveTextWithLiveValues + stale checkFreshness handling.
+    assert.equal(
+      resolveTextWithLiveValues(
+        "n={{chk-fresh:count:,.0f}}, d={{chk-fresh:delta:+.2f}}, neg={{chk-fresh:neg_delta:+,.1f}}, pct={{chk-fresh:ratio:.1%}}, int={{chk-fresh:count:,d}}, g={{chk-fresh:count:.3g}}, s={{chk-fresh:label:s}}",
+        checks,
+        freshness,
+      ),
+      "n=12,346, d=+3.46, neg=-2.5, pct=42.6%, int=12,346, g=1.23e+4, s=WT",
+    );
+    // Stale check passed via checkFreshness renders [needs rerun], NOT stale 34.2.
+    const staleAnswerResolved = resolveTextWithLiveValues(
+      "Rise was {{chk-primary:wt_rise_pct:.1f}}% across {{chk-fresh:count:,.0f}} samples.",
+      checks,
+      freshness,
+    );
+    assert.equal(staleAnswerResolved, "Rise was [needs rerun]% across 12,346 samples.");
+    assert.equal(staleAnswerResolved.includes("34.2"), false);
+
+    // 3. Astra M15: Explicit retiredKind classifies dismissed custom reason cleanly (NEVER "Ruled out").
+    const dismissedCustom: EvaluatedClaim = {
+      ...baseEval.claims[0]!,
+      primaryStatus: "observed",
+      predicates: { S: true, K: 1, D: false, F: false, T: false, R: false },
+      claim: {
+        ...baseEval.claims[0]!.claim,
+        id: "clm-dismissed",
+        text: "Exploratory mouse-only correlation.",
+        evidence: [],
+        retiredAt: "2026-12-19T00:00:00Z",
+        retiredKind: "dismissed",
+        retiredReason: "Outside the scope",
+      },
+    };
+    assert.equal(classifyRetiredKind(dismissedCustom.claim, dismissedCustom.predicates), "dismissed");
+    assert.equal(formatPlainOutcomeLabel(dismissedCustom, checks, freshness), "Dismissed");
+    assert.equal(resolvePlainOutcomeTone(dismissedCustom, checks, freshness), "retired");
+    assert.equal(formatClaimWhySentence(dismissedCustom, checks, freshness), "Dismissed: Outside the scope.");
+
+    const sourceRemovedExplicit: EvaluatedClaim = {
+      ...dismissedCustom,
+      claim: {
+        ...dismissedCustom.claim,
+        id: "clm-src-removed",
+        retiredKind: "source-removed",
+        retiredReason: "assay.csv deleted",
+      },
+    };
+    assert.equal(classifyRetiredKind(sourceRemovedExplicit.claim, sourceRemovedExplicit.predicates), "source-removed");
+    assert.equal(formatPlainOutcomeLabel(sourceRemovedExplicit, checks, freshness), "Source removed");
+    assert.equal(formatClaimWhySentence(sourceRemovedExplicit, checks, freshness), "Source removed: assay.csv deleted.");
+
+    const ruledOutRetired: EvaluatedClaim = {
+      ...baseEval.claims[1]!,
+      claim: {
+        ...baseEval.claims[1]!.claim,
+        id: "clm-ruled-out",
+        retiredAt: "2026-12-19T00:00:00Z",
+        retiredKind: "contradicted",
+        retiredReason: "Negative control failed",
+      },
+    };
+
+    // 4. Astra M20 + Fable Minor 2: Title, question, overview, suggestedQuestions, answer (stale), sections & rejection attribution.
+    const fullProject: EvaluatedProject = {
+      ...baseEval,
+      checkFreshness: freshness,
+      project: {
+        ...baseEval.project,
+        title: "Study {{chk-fresh:count:,.0f}} and {{chk-missing:x}}",
+        question: "Does shift {{chk-fresh:delta:+.2f}} replicate across {{chk-primary:wt_rise_pct:.1f}}%?",
+        overviewSummary: "Overview covers {{chk-fresh:count:,.0f}} samples and stale {{chk-primary:wt_rise_pct:.1f}}%.",
+        suggestedQuestions: [
+          "Does {{chk-fresh:delta:+.2f}} hold after filtering?",
+          "Why is {{chk-missing:y}} unavailable?",
+        ],
+        answerSummary: "Stale check reads {{chk-primary:wt_rise_pct:.1f}}% while fresh delta is {{chk-fresh:delta:+.2f}}.",
+        checks,
+        claims: [dismissedCustom.claim, ruledOutRetired.claim],
+        trackedChanges: [
+          {
+            id: "chg-auto-rej",
+            kind: "reword-claim",
+            claimId: "clm-1",
+            proposedText: "Auto-rejected proposal.",
+            reason: "Auto policy test",
+            status: "rejected",
+            resolvedBy: "full-auto",
+            resolutionNote: "Duplicate of existing finding.",
+            authoredBy: { actor: "agent", agentProgram: "codex" },
+            createdAt: "2026-12-19T00:00:00Z",
+            resolvedAt: "2026-12-19T00:01:00Z",
+          },
+          {
+            id: "chg-auto-rej-nonote",
+            kind: "retire-claim",
+            claimId: "clm-1",
+            reason: "Auto retire test",
+            status: "rejected",
+            resolvedBy: "full-auto",
+            authoredBy: { actor: "agent", agentProgram: "codex" },
+            createdAt: "2026-12-19T00:00:00Z",
+            resolvedAt: "2026-12-19T00:01:00Z",
+          },
+          {
+            id: "chg-sci-rej",
+            kind: "reword-claim",
+            claimId: "clm-1",
+            proposedText: "Scientist-rejected proposal.",
+            reason: "Scientist test",
+            status: "rejected",
+            resolvedBy: "scientist",
+            resolutionNote: "Keep original wording.",
+            authoredBy: { actor: "agent", agentProgram: "codex" },
+            createdAt: "2026-12-19T00:00:00Z",
+            resolvedAt: "2026-12-19T00:02:00Z",
+          },
+        ],
+      },
+      claims: [dismissedCustom, ruledOutRetired],
+      pendingChanges: [],
+    };
+
+    const md = renderDraftMarkdown(fullProject);
+    const html = renderDraftHtml(fullProject);
+
+    // Zero raw {{ in both Markdown and HTML
+    assert.equal(md.includes("{{"), false, "Markdown must emit 0 raw {{");
+    assert.equal(html.includes("{{"), false, "HTML must emit 0 raw {{");
+
+    // Resolved title, question, overview, suggestedQuestions, and stale answer
+    assert.match(md, /^# Study 12,346 and \[value unavailable\]/m);
+    assert.match(md, /Does shift \+3\.46 replicate across \[needs rerun\]%\?/);
+    assert.match(md, /Overview covers 12,346 samples and stale \[needs rerun\]%\./);
+    assert.match(md, /Does \+3\.46 hold after filtering\?/);
+    assert.match(md, /Stale check reads \[needs rerun\]% while fresh delta is \+3\.46\./);
+    assert.equal(md.includes("Stale check reads 34.2%"), false);
+
+    assert.match(html, /<title>Deep Dive — Study 12,346 and \[value unavailable\]<\/title>/);
+    assert.match(html, /<h1>Study 12,346 and \[value unavailable\]<\/h1>/);
+    assert.match(html, /Stale check reads \[needs rerun\]% while fresh delta is \+3\.46\./);
+    assert.match(html, /Does \+3\.46 hold after filtering\?/);
+    assert.equal(html.includes("Stale check reads 34.2%"), false);
+
+    // Separate sections & labels for Dismissed vs Ruled out
+    assert.match(md, /## Ruled Out/);
+    assert.match(md, /## Dismissed & Removed/);
+    assert.match(md, /### clm-dismissed — \[Dismissed\]/);
+    assert.match(md, /Dismissed: Outside the scope\./);
+    assert.equal(md.includes("Ruled out: Outside the scope"), false);
+
+    assert.match(html, /<summary>Ruled out \(1\)<\/summary>/);
+    assert.match(html, /<summary>Dismissed &amp; removed \(1\)<\/summary>/);
+    assert.match(html, /pill-status-retired">Dismissed<\/span>/);
+    assert.match(html, /Dismissed: Outside the scope\./);
+    assert.equal(html.includes("Ruled out: Outside the scope"), false);
+
+    // Fable Minor 2: Accurate rejection attribution in Markdown & HTML
+    assert.match(md, /Automatic policy note: Duplicate of existing finding\./);
+    assert.match(md, /Rejected automatically \(do not re-propose without new evidence\)\./);
+    assert.match(md, /Scientist rejection note: Keep original wording\./);
+    assert.equal(md.includes("Scientist rejection note: Duplicate of existing finding."), false);
+
+    assert.match(html, /<strong>Automatic policy note:<\/strong> Duplicate of existing finding\./);
+    assert.match(html, /pill-tone-danger">Rejected automatically<\/span>/);
+    assert.match(html, /<strong>Scientist rejection note:<\/strong> Keep original wording\./);
+    assert.match(html, /pill-tone-danger">Rejected by scientist<\/span>/);
+    assert.equal(html.includes("<strong>Scientist rejection note:</strong> Duplicate of existing finding."), false);
+  });
+
+  test("R3-A Astra M17: clearing needsData hides old check gap, and rerunning the same check ID with a new gap or resultHash immediately surfaces it", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "deep-dive-r3a-m17-"));
+    try {
+      let project = await createProjectFolder(dir, {
+        id: "proj-r3a-m17",
+        title: "R3-A M17 NeedsData Snapshot Test",
+        question: "Does rerunning a check surface new needsData?",
+      });
+      const baseUnit: DataUnit = {
+        unitIds: ["S1", "S2"],
+        inputHashes: ["h1"],
+        derivedFromHashes: [],
+        cohortIds: [],
+        rowFingerprintCounts: {},
+      };
+      const chkGap: Check = {
+        id: "chk-gap-1",
+        kind: "data",
+        title: "Gap check",
+        role: "primary",
+        verdict: "inconclusive",
+        summary: "Missing fasting insulin cohort.",
+        dataUnit: baseUnit,
+        declaredInputs: ["assay.csv"],
+        result: {
+          verdict: "inconclusive",
+          summary: "Missing fasting insulin cohort.",
+          metrics: { n: 2 },
+          needsData: "Need fasting insulin measurements.",
+        },
+        lastRun: {
+          command: "python3",
+          args: ["script.py"],
+          pythonVersion: "3.13.12",
+          scriptHash: "sh-1",
+          paramsHash: "ph-1",
+          inputHashes: { "assay.csv": "h1" },
+          resultHash: "rh-run-1",
+          exitCode: 0,
+          durationMs: 10,
+          ranAt: "2026-12-19T00:00:00Z",
+        },
+        authoredBy: { actor: "agent", agentProgram: "codex" },
+        createdAt: "2026-12-19T00:00:00Z",
+      };
+      project = {
+        ...project,
+        checks: { [chkGap.id]: chkGap },
+        claims: [
+          {
+            id: "clm-gap",
+            text: "Insulin mediates the shift.",
+            evidence: [{ checkId: "chk-gap-1", role: "primary" }],
+            needsData: "Need fasting insulin measurements.",
+            authoredBy: { actor: "scientist" },
+            createdAt: "2026-12-19T00:00:00Z",
+            updatedAt: "2026-12-19T00:00:00Z",
+          },
+        ],
+      };
+
+      // 1. Before clearing, getEffectiveNeedsData reports the gap.
+      const beforeEval = evaluateProject(project);
+      assert.equal(getEffectiveNeedsData(beforeEval.claims[0]!, project.checks), "Need fasting insulin measurements.");
+
+      // 2. Propose and accept reword-claim clearing needsData ("").
+      project = proposeChange(
+        project,
+        {
+          id: "chg-clear-gap",
+          kind: "reword-claim",
+          claimId: "clm-gap",
+          proposedText: "Insulin shift observed without insulin cohort.",
+          proposedNeedsData: "",
+          reason: "Clear resolved gap",
+        },
+        "scientist",
+        "2026-12-19T00:01:00Z",
+      );
+      project = acceptChange(project, "chg-clear-gap", "scientist", "2026-12-19T00:01:01Z");
+
+      // Persist & reload to verify store.ts validation + schema v1 round-trip.
+      await writeProject(dir, project);
+      const reloaded = await readProject(dir);
+      assert.deepEqual(reloaded.claims[0]?.needsDataClearedSnapshots, {
+        "chk-gap-1": "rh-run-1|Need fasting insulin measurements.",
+      });
+      assert.deepEqual(reloaded.claims[0]?.needsDataClearedCheckIds, ["chk-gap-1"]);
+
+      // Old check gap is hidden!
+      const clearedEval = evaluateProject(reloaded);
+      assert.equal(getEffectiveNeedsData(clearedEval.claims[0]!, reloaded.checks), undefined);
+
+      // 3. Rerun SAME check ID with a NEW needsData message -> surfaces immediately!
+      const rerunNewMsgProject = {
+        ...reloaded,
+        checks: {
+          ...reloaded.checks,
+          "chk-gap-1": {
+            ...chkGap,
+            result: {
+              ...chkGap.result!,
+              needsData: "Need longitudinal RNA-seq timepoints.",
+            },
+            lastRun: {
+              ...chkGap.lastRun!,
+              resultHash: "rh-run-2",
+            },
+          },
+        },
+      };
+      const rerunNewMsgEval = evaluateProject(rerunNewMsgProject);
+      assert.equal(
+        getEffectiveNeedsData(rerunNewMsgEval.claims[0]!, rerunNewMsgProject.checks),
+        "Need longitudinal RNA-seq timepoints.",
+      );
+
+      // 4. Rerun SAME check ID with a new resultHash even if needsData text is identical -> surfaces immediately!
+      const rerunNewHashProject = {
+        ...reloaded,
+        checks: {
+          ...reloaded.checks,
+          "chk-gap-1": {
+            ...chkGap,
+            lastRun: {
+              ...chkGap.lastRun!,
+              resultHash: "rh-run-3",
+            },
+          },
+        },
+      };
+      const rerunNewHashEval = evaluateProject(rerunNewHashProject);
+      assert.equal(
+        getEffectiveNeedsData(rerunNewHashEval.claims[0]!, rerunNewHashProject.checks),
+        "Need fasting insulin measurements.",
+      );
+
+      // 5. Backward compat: legacy claim with only needsDataClearedCheckIds (no needsDataClearedSnapshots) still hides old gap.
+      const { needsDataClearedSnapshots: _legacyStrip, ...legacyClaim } = reloaded.claims[0]!;
+      const legacyProject = { ...reloaded, claims: [legacyClaim] };
+      const legacyEval = evaluateProject(legacyProject);
+      assert.equal(getEffectiveNeedsData(legacyEval.claims[0]!, legacyProject.checks), undefined);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

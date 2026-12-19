@@ -7,12 +7,13 @@ import { copyFile, lstat, mkdir, readdir, readFile, realpath, rename, rm, writeF
 import { EventEmitter } from "node:events";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
-import type { AgentProgram } from "../agent-programs/agent-program.ts";
+import { AgentProgramUnavailable, type AgentProgram } from "../agent-programs/agent-program.ts";
 import { isAgentProgramChoice } from "../server/board-store.ts";
 import { InvalidExportRequest, validateExportDestinationFolder } from "../server/export-pinned.ts";
 import type { AgentProgramChoice } from "../shared/api.ts";
 import { inspectSourcesQuick, V2AgentRunner, type V2LaunchedRun, type V2PythonEnvResolver } from "./agent-runner.ts";
 import type {
+  V2ActiveRunReport,
   V2AddClaimRequest,
   V2AskRequest,
   V2AutopilotConfig,
@@ -22,25 +23,40 @@ import type {
   V2CheckDetailResponse,
   V2CreateProjectRequest,
   V2DeterministicBreakItKind,
+  V2DismissClaimRequest,
   V2EditClaimRequest,
   V2ExportRequest,
   V2ExportResponse,
   V2FigureItem,
   V2GuidanceRequest,
   V2OpenSourceRequest,
+  V2PinClaimRequest,
   V2ProjectStateResponse,
   V2ProjectSummary,
   V2QuickConfoundRequest,
+  V2ReadNewSourcesRequest,
   V2RejectChangeRequest,
+  V2RemoveSourceRequest,
+  V2ResolveDirectionRequest,
+  V2SearchRequest,
+  V2SearchSettingsRequest,
+  V2SelectQuestionRequest,
+  V2StartDirectionRequest,
   V2UndoFullAutoResponse,
   V2UpdateMetaRequest,
   V2UpdateParamsRequest,
   V2UpdateParamsResponse,
 } from "./api-types.ts";
-import { V2AutopilotController, type AutopilotLimitsCache } from "./autopilot.ts";
-import { buildPersistedBriefing, readPersistedBriefing, writePersistedBriefing } from "./briefing.ts";
-import { parseCsvRecords, profileCsvFile } from "./csv-profile.ts";
-import { renderDraftMarkdown } from "./draft-renderer.ts";
+import { computeDeterministicBreakItHashes, V2AutopilotController, type AutopilotLimitsCache } from "./autopilot.ts";
+import { planDeterministicBreakIts } from "./break-it-plan.ts";
+import {
+  buildPersistedBriefing,
+  formatCompactRunSummary,
+  readPersistedBriefing,
+  writePersistedBriefing,
+} from "./briefing.ts";
+import { parseCsvRecords, profileCsvFile, type CsvProfile } from "./csv-profile.ts";
+import { renderDraftMarkdown, resolveTextWithLiveValues } from "./draft-renderer.ts";
 import { evaluateProject } from "./evaluator.ts";
 import { exportReproducibleBundle } from "./export-runner.ts";
 import {
@@ -48,11 +64,29 @@ import {
   updateCheckParamsAndRerunSandboxed,
   type V2SandboxMode,
 } from "./sandbox-runner.ts";
-import { getLatestUndoableSnapshot, SnapshotStaleError, undoFullAutoSnapshot } from "./snapshot.ts";
+import {
+  addBlockedSourceUnlocked,
+  readSearchState,
+  removeBlockedSourceUnlocked,
+  setAllowWebSearch,
+  withSearchStateLock,
+} from "./search-log.ts";
+import {
+  consumeAllOtherSnapshots,
+  createRunSnapshot,
+  discardUnfinalizedSnapshot,
+  finalizeRunSnapshot,
+  getLatestUndoableSnapshot,
+  inspectRunDiskDelta,
+  SnapshotStaleError,
+  undoFullAutoSnapshot,
+} from "./snapshot.ts";
+import { removeProjectSourceFile } from "./source-fetch.ts";
 import {
   assertSafeRelativePath,
   assertValidId,
   createProjectFolder,
+  detectTabularDelimiter,
   isValidId,
   ProjectNotFoundError,
   readCheckParams,
@@ -60,17 +94,29 @@ import {
   readProject,
   resolveSafeProjectPath,
   sha256File,
+  updateProjectMeta,
   validateClaim,
   withProjectLock,
   writeProject,
 } from "./store.ts";
-import { acceptChange, confirmClaim, rejectChange } from "./tracked-changes.ts";
+import {
+  acceptChange,
+  applyDirectRunPolicy,
+  computeBriefingDiff,
+  confirmClaim,
+  dismissClaim,
+  pinClaim,
+  rejectChange,
+  TrackedChangeConflictError,
+} from "./tracked-changes.ts";
 import type {
   BriefingDiff,
   Check,
   Claim,
   ClaimPrimaryStatus,
+  DirectionAnswer,
   DraftProject,
+  ProjectDirectionBrief,
   ProjectGuidanceItem,
 } from "./types.ts";
 
@@ -89,6 +135,71 @@ const DEFAULT_SCRIPT_FILE = "script.py";
 const DEFAULT_OUT_DIR = "out";
 const WORK_CHOICE_REL = "work/v2-agent-choice.json";
 const MAX_NOTE_LENGTH = 500;
+const MAX_AUTO_DETERMINISTIC_CHECKS_PER_RUN = 6;
+const DIRECTION_FALLBACK_ERROR =
+  "Could not generate direction questions from your files — continuing directly with analysis.";
+const DIRECTION_FAILURE_ERROR = "Could not generate direction questions from your files.";
+
+function autoSkipOpenDirectionBrief(project: DraftProject, now: string): DraftProject {
+  if (project.directionBrief?.status !== "awaiting-user") {
+    return project;
+  }
+  return {
+    ...project,
+    directionBrief: {
+      ...project.directionBrief,
+      status: "skipped",
+      resolvedAt: now,
+    },
+    updatedAt: now,
+  };
+}
+
+const WEB_SEARCH_NEGATION =
+  /\b(?:do\s+not|don['’]?t|dont|never|without|no|not\s+to)\b[^.!?\n]{0,50}\b(?:search(?:ing)?|find|look\s+up|lookup|fetch(?:ing)?|download(?:ing)?|pull|get|retrieve|brows(?:e|ing))\b/i;
+const WEB_ACCESS_PROHIBITION =
+  /\b(?:do\s+not|don['’]?t|dont|never|without|no|avoid|refuse|not\s+to)\b[^.!?\n]{0,40}\b(?:using\s+)?(?:the\s+)?(?:web|online|internet|external|remote)\b|\b(?:offline\s+only|local\s+only|locally\s+only)\b/i;
+const WEB_SEARCH_LOCAL_FILE =
+  /\b(?:in|from|inside|within|across)\s+(?:the|this|these|our|my|attached|local|uploaded)\s+(?:attached\s+|local\s+|uploaded\s+)?(?:pdf|pdfs|paper|papers|csv|tsv|table|tables|file|files|data|datasets?|sources?)\b|\b(?:my|our|the\s+attached|attached|local|uploaded|these|this)\s+(?:attached\s+|local\s+|uploaded\s+)?(?:pdf|pdfs|paper|papers|csv|tsv|table|tables|file|files|data|datasets?)\b/i;
+const WEB_SEARCH_PAPERS_INTENT =
+  /\bsearch\s+(?:pubmed|biorxiv|medrxiv|arxiv|openalex|europe\s*pmc|scholar|literature)\b|\b(?:find|search(?:\s+for)?|look\s+up|lookup)\s+(?:more\s+|related\s+|relevant\s+|additional\s+|recent\s+)?(?:papers?|studies|articles|preprints?|literature)\s+(?:online|on\s+the\s+web|on\s+(?:pubmed|biorxiv|medrxiv|arxiv|openalex|europe\s*pmc))\b|\b(?:find|search(?:\s+for)?|look\s+up|lookup)\s+(?:more\s+|related\s+|relevant\s+|additional\s+)?(?:online|public|open(?:-access)?|published)\s+(?:papers?|studies|articles|preprints?|literature)\b|\b(?:find|search(?:\s+for)?|look\s+up|lookup)\s+(?:more\s+|related\s+|relevant\s+|additional\s+|recent\s+)?(?:papers?|preprints?|articles?|literature)(?:\s+(?:on|about|for|regarding)\b|\s*$)|\b(?:fetch|download)\s+(?:a\s+|the\s+|more\s+|some\s+)?(?:public\s+|open(?:-access)?\s+|online\s+|published\s+)?(?:papers?|preprints?|articles?)\b/i;
+const WEB_SEARCH_DATA_INTENT =
+  /\b(?:find|search(?:\s+for)?|look\s+up|lookup)\s+(?:more\s+)?(?:public|online|open|external)\s+(?:data|datasets?|csvs?|tsvs?|tables?)\b|\b(?:find|search(?:\s+for)?|look\s+up|lookup)\s+(?:more\s+)?(?:data|datasets?|csvs?|tsvs?|tables?)\s+(?:online|on\s+the\s+web)\b|\b(?:fetch|download)\s+(?:a\s+|the\s+|more\s+|some\s+)?(?:public\s+|open\s+|online\s+|external\s+)?(?:datasets?|data|csvs?|tsvs?|tables?)\b|\bdownload\s+public\b/i;
+const WEB_SEARCH_ANY_INTENT =
+  /\b(?:search\s+(?:online|the\s+web)|find\s+online|look\s+online|browse\s+the\s+web)\b/i;
+const HYPOTHESIS_INTENT = /^(?:i\s+think\b|hypothesis\s*:|my\s+hypothesis\b|what\s+if\b)/i;
+
+export function detectAskWebSearchIntent(
+  prompt: string,
+): { isSearch: true; kind: "papers" | "data" | "any" } | { isSearch: false } {
+  const trimmed = prompt.trim();
+  if (trimmed.length === 0) {
+    return { isSearch: false };
+  }
+  if (WEB_SEARCH_NEGATION.test(trimmed)) {
+    return { isSearch: false };
+  }
+  if (WEB_ACCESS_PROHIBITION.test(trimmed)) {
+    return { isSearch: false };
+  }
+  if (WEB_SEARCH_LOCAL_FILE.test(trimmed)) {
+    return { isSearch: false };
+  }
+  if (WEB_SEARCH_PAPERS_INTENT.test(trimmed)) {
+    return { isSearch: true, kind: "papers" };
+  }
+  if (WEB_SEARCH_DATA_INTENT.test(trimmed)) {
+    return { isSearch: true, kind: "data" };
+  }
+  if (WEB_SEARCH_ANY_INTENT.test(trimmed)) {
+    return { isSearch: true, kind: "any" };
+  }
+  return { isSearch: false };
+}
+
+function detectHypothesisIntent(prompt: string): boolean {
+  return HYPOTHESIS_INTENT.test(prompt.trim());
+}
 
 const FIGURE_CONTENT_TYPES: Record<string, string> = {
   ".svg": "image/svg+xml",
@@ -445,18 +556,23 @@ async function resolveStrictFileInside(rootDir: string, relPath: string, label: 
   return current;
 }
 
-async function writeDraftMarkdownFile(projectDir: string, project: DraftProject): Promise<void> {
-  const onDiskHashes = await readOnDiskCheckHashes(projectDir, project);
-  const evaluated = evaluateProject(project, onDiskHashes);
-  const draftPath = await resolveSafeProjectPath(projectDir, DRAFT_MD_FILE, DRAFT_MD_FILE);
-  const tmpPath = `${draftPath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+async function writeTextAtomicFile(filePath: string, content: string): Promise<void> {
+  await mkdir(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
   try {
-    await writeFile(tmpPath, renderDraftMarkdown(evaluated), "utf8");
-    await rename(tmpPath, draftPath);
+    await writeFile(tmpPath, content, "utf8");
+    await rename(tmpPath, filePath);
   } catch (err) {
     await rm(tmpPath, { force: true }).catch(() => {});
     throw err;
   }
+}
+
+async function writeDraftMarkdownFile(projectDir: string, project: DraftProject): Promise<void> {
+  const onDiskHashes = await readOnDiskCheckHashes(projectDir, project);
+  const evaluated = evaluateProject(project, onDiskHashes);
+  const draftPath = await resolveSafeProjectPath(projectDir, DRAFT_MD_FILE, DRAFT_MD_FILE);
+  await writeTextAtomicFile(draftPath, renderDraftMarkdown(evaluated));
 }
 
 function validateAgentProgramChoice(choice: unknown, agentPrograms: readonly AgentProgram[]): AgentProgramChoice {
@@ -490,6 +606,48 @@ async function writeSavedProjectChoice(projectDir: string, choice: AgentProgramC
   await writeFile(choicePath, `${JSON.stringify(choice, null, 2)}\n`, "utf8");
 }
 
+async function checkProjectSourceFileExists(projectDir: string, safeRel: string): Promise<boolean> {
+  const rootReal = await realpath(projectDir);
+  const sourcesDir = path.join(rootReal, SOURCES_DIR);
+  const sourcesStat = await lstat(sourcesDir).catch((err: unknown) => {
+    if (isErrnoWithCode(err, "ENOENT")) return undefined;
+    throw err;
+  });
+  if (sourcesStat === undefined) return false;
+  if (sourcesStat.isSymbolicLink() || !sourcesStat.isDirectory()) {
+    throw new V2HttpError(400, `Invalid sourceName: sources directory is not a regular directory.`);
+  }
+  const sourcesRootReal = await realpath(sourcesDir);
+  if (!sourcesRootReal.startsWith(rootReal + path.sep)) {
+    throw new V2HttpError(400, `Invalid sourceName: sources directory escapes project root.`);
+  }
+  const segments = safeRel.split("/");
+  let current = sourcesRootReal;
+  for (let i = 0; i < segments.length; i += 1) {
+    const next = path.resolve(current, segments[i]!);
+    if (!next.startsWith(sourcesRootReal + path.sep)) {
+      throw new V2HttpError(400, `Invalid sourceName: resolved path escapes sources/.`);
+    }
+    const entryStat = await lstat(next).catch((err: unknown) => {
+      if (isErrnoWithCode(err, "ENOENT")) return undefined;
+      throw err;
+    });
+    if (entryStat === undefined) return false;
+    if (entryStat.isSymbolicLink()) {
+      throw new V2HttpError(400, `Invalid sourceName: symbolic links are not allowed.`);
+    }
+    if (i === segments.length - 1) {
+      if (!entryStat.isFile()) {
+        throw new V2HttpError(400, `Invalid sourceName: target is not a regular file.`);
+      }
+    } else if (!entryStat.isDirectory()) {
+      return false;
+    }
+    current = next;
+  }
+  return true;
+}
+
 export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRouter {
   const agentRunner = new V2AgentRunner({
     agentPrograms: options.agentPrograms,
@@ -501,6 +659,9 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
     ...(options.resolvePythonEnv !== undefined ? { resolvePythonEnv: options.resolvePythonEnv } : {}),
     ...(options.requireFigure !== undefined ? { requireFigure: options.requireFigure } : {}),
     ...(options.sandboxMode !== undefined ? { sandboxMode: options.sandboxMode } : {}),
+    ...(options.appDataFolder !== undefined
+      ? { scratchRootFolder: path.join(options.appDataFolder, "v2-agent-workspaces") }
+      : {}),
   });
 
   const autopilot = new V2AutopilotController({
@@ -520,12 +681,60 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
   };
 
   const lastBriefingByProject = new Map<string, BriefingDiff>();
+  const lastRunSummaryByProject = new Map<string, string>();
   const lastErrorByProject = new Map<string, string>();
   const choiceByProject = new Map<string, AgentProgramChoice>();
+  const postProcessingRunsByProject = new Map<string, Map<string, V2ActiveRunReport>>();
+  const activeOutermostRunByProject = new Map<string, string>();
+  const activeDirectionGrillByProject = new Map<
+    string,
+    { token: string; launched: V2LaunchedRun; settled: Promise<void> }
+  >();
+  const scientistEditedDuringRunTokens = new Set<string>();
   const deletingProjects = new Set<string>();
   const inFlightOpsByProject = new Map<string, Set<Promise<unknown>>>();
   const activeSseConnections = new Set<{ projectId: string; close(): void }>();
   let isClosed = false;
+
+  const listMergedActiveRuns = (projectId: string): V2ActiveRunReport[] => {
+    const runnerRuns = agentRunner.listActiveRuns(projectId);
+    const seen = new Set(runnerRuns.map((r) => r.id));
+    const postMap = postProcessingRunsByProject.get(projectId);
+    if (!postMap || postMap.size === 0) return runnerRuns;
+    const merged = [...runnerRuns];
+    for (const [id, report] of postMap.entries()) {
+      if (!seen.has(id)) {
+        merged.push({ ...report });
+      }
+    }
+    return merged;
+  };
+
+  function assertAndReserveOutermostRun(projectId: string, token: string): void {
+    if (
+      activeOutermostRunByProject.has(projectId) ||
+      listMergedActiveRuns(projectId).length > 0 ||
+      autopilot.readStatus(projectId).isRunning
+    ) {
+      throw new V2HttpError(409, "Another analysis run is already in progress on this project.");
+    }
+    activeOutermostRunByProject.set(projectId, token);
+  }
+
+  function releaseOutermostRun(projectId: string, token: string): void {
+    if (activeOutermostRunByProject.get(projectId) === token) {
+      activeOutermostRunByProject.delete(projectId);
+    }
+    scientistEditedDuringRunTokens.delete(token);
+  }
+
+  async function invalidateUndoForScientistEdit(projectId: string, projectDir: string): Promise<void> {
+    const activeToken = activeOutermostRunByProject.get(projectId);
+    if (activeToken !== undefined) {
+      scientistEditedDuringRunTokens.add(activeToken);
+    }
+    await consumeAllOtherSnapshots(projectDir);
+  }
 
   const emitChanged = (projectId: string, options?: { bump?: boolean }): void => {
     if (options?.bump !== false && !deletingProjects.has(projectId)) {
@@ -566,42 +775,435 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
     const status = autopilot.readStatus(projectId);
     if (!status.isRunning && status.lastBriefing !== undefined) {
       lastBriefingByProject.set(projectId, status.lastBriefing);
+      lastRunSummaryByProject.delete(projectId);
     }
     emitChanged(projectId);
   });
 
-  function attachRunOutcomeHandler(projectId: string, projectDir: string, launched: V2LaunchedRun): void {
-    void launched.done
-      .then(async (outcome) => {
+  async function runAutoDeterministicRobustnessForClaims(
+    projectId: string,
+    projectDir: string,
+    touchedClaimIds: ReadonlySet<string>,
+  ): Promise<void> {
+    if (touchedClaimIds.size === 0 || deletingProjects.has(projectId)) return;
+    const project = await readProject(projectDir);
+    const onDiskHashes = await readOnDiskCheckHashes(projectDir, project);
+    const evaluated = evaluateProject(project, onDiskHashes);
+    const profileCache = new Map<string, CsvProfile | null>();
+    let executedCount = 0;
+
+    for (const evalClaim of evaluated.claims) {
+      if (executedCount >= MAX_AUTO_DETERMINISTIC_CHECKS_PER_RUN || deletingProjects.has(projectId)) break;
+      if (!touchedClaimIds.has(evalClaim.claim.id)) continue;
+      if (evalClaim.claim.retiredAt !== undefined || evalClaim.claim.needsData !== undefined) continue;
+      if (evalClaim.primaryStatus !== "observed" && evalClaim.primaryStatus !== "replicated") continue;
+
+      const seenChecks = new Set<string>();
+      for (const checkId of evalClaim.supportingCheckIds) {
+        if (executedCount >= MAX_AUTO_DETERMINISTIC_CHECKS_PER_RUN || deletingProjects.has(projectId)) break;
+        if (seenChecks.has(checkId)) continue;
+        seenChecks.add(checkId);
+        const check = Object.hasOwn(project.checks, checkId) ? project.checks[checkId] : undefined;
+        if (!check || check.kind !== "data" || check.design === undefined) continue;
+
+        const design = check.design;
+        let profile = profileCache.get(design.input_csv);
+        if (profile === undefined) {
+          try {
+            const safeRel = assertSafeRelativePath(design.input_csv, "design.input_csv");
+            const fullPath = await resolveSafeProjectPath(projectDir, `${SOURCES_DIR}/${safeRel}`, "design.input_csv");
+            profile = await profileCsvFile(fullPath, safeRel);
+          } catch {
+            profile = null;
+          }
+          profileCache.set(design.input_csv, profile);
+        }
+        if (profile === null) continue;
+
+        const plannedList = planDeterministicBreakIts(design, profile);
+        for (const planned of plannedList) {
+          if (executedCount >= MAX_AUTO_DETERMINISTIC_CHECKS_PER_RUN || deletingProjects.has(projectId)) break;
+          let hashes: { scriptHash: string; paramsHash: string };
+          try {
+            hashes = computeDeterministicBreakItHashes(planned);
+          } catch {
+            continue;
+          }
+
+          // Dedup against latest on-disk checks linked to this claim by (scriptHash, paramsHash).
+          const latestProject = await readProject(projectDir);
+          const latestClaim = latestProject.claims.find((c) => c.id === evalClaim.claim.id);
+          if (!latestClaim || latestClaim.retiredAt !== undefined) break;
+          const alreadyRan = latestClaim.evidence.some((link) => {
+            const linked = Object.hasOwn(latestProject.checks, link.checkId)
+              ? latestProject.checks[link.checkId]
+              : undefined;
+            return (
+              linked?.lastRun !== undefined &&
+              linked.lastRun.scriptHash === hashes.scriptHash &&
+              linked.lastRun.paramsHash === hashes.paramsHash
+            );
+          });
+          if (alreadyRan) continue;
+
+          try {
+            await agentRunner.runDeterministicBreakIt(
+              projectDir,
+              evalClaim.claim.id,
+              {
+                mode: "deterministic",
+                deterministicKind: planned.kind,
+                sourceFile: planned.sourceFile,
+                params: planned.params,
+              },
+              { actor: "agent" },
+            );
+            executedCount += 1;
+          } catch {
+            // Best-effort automatic robustness: never abort the user run outcome if one deterministic test fails.
+          }
+        }
+      }
+    }
+  }
+
+  async function runDeterministicWithSnapshot<T>(
+    projectId: string,
+    projectDir: string,
+    runKind: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const runToken = `det-${randomBytes(4).toString("hex")}`;
+    assertAndReserveOutermostRun(projectId, runToken);
+    let snap: { snapshotId: string; snapshotPath: string } | undefined;
+    try {
+      snap = await createRunSnapshot(projectDir, runToken, { runKind });
+      const result = await fn();
+      if (!deletingProjects.has(projectId)) {
+        if (scientistEditedDuringRunTokens.has(runToken)) {
+          await discardUnfinalizedSnapshot(projectDir, snap.snapshotId).catch(() => {});
+        } else {
+          const delta = await inspectRunDiskDelta(projectDir, snap.snapshotId);
+          if (!delta.consumed && delta.hasDiskDelta) {
+            await finalizeRunSnapshot(projectDir, snap.snapshotId);
+          } else if (!delta.consumed) {
+            await discardUnfinalizedSnapshot(projectDir, snap.snapshotId).catch(() => {});
+          }
+        }
+      }
+      return result;
+    } catch (err) {
+      if (snap !== undefined && !deletingProjects.has(projectId)) {
+        try {
+          if (scientistEditedDuringRunTokens.has(runToken)) {
+            await discardUnfinalizedSnapshot(projectDir, snap.snapshotId).catch(() => {});
+          } else {
+            const delta = await inspectRunDiskDelta(projectDir, snap.snapshotId);
+            if (!delta.consumed && delta.hasDiskDelta) {
+              await finalizeRunSnapshot(projectDir, snap.snapshotId);
+            } else if (!delta.consumed) {
+              await discardUnfinalizedSnapshot(projectDir, snap.snapshotId).catch(() => {});
+            }
+          }
+        } catch {
+          await discardUnfinalizedSnapshot(projectDir, snap.snapshotId).catch(() => {});
+        }
+      }
+      throw err;
+    } finally {
+      releaseOutermostRun(projectId, runToken);
+    }
+  }
+
+  async function launchTrackedUserRun(
+    projectId: string,
+    projectDir: string,
+    runKind: string,
+    launcher: () => Promise<V2LaunchedRun>,
+    runOptions?: { reservedRunToken?: string },
+  ): Promise<V2LaunchedRun> {
+    const runToken = runOptions?.reservedRunToken ?? `run-${randomBytes(4).toString("hex")}`;
+    if (runOptions?.reservedRunToken === undefined) {
+      assertAndReserveOutermostRun(projectId, runToken);
+    }
+
+    let snap: { snapshotId: string; snapshotPath: string } | undefined;
+    let launched: V2LaunchedRun;
+    try {
+      snap = await createRunSnapshot(projectDir, runToken, { runKind });
+      launched = await launcher();
+    } catch (err) {
+      if (snap !== undefined) {
+        await discardUnfinalizedSnapshot(projectDir, snap.snapshotId).catch(() => {});
+      }
+      releaseOutermostRun(projectId, runToken);
+      throw err;
+    }
+
+    let postMap = postProcessingRunsByProject.get(projectId);
+    if (!postMap) {
+      postMap = new Map();
+      postProcessingRunsByProject.set(projectId, postMap);
+    }
+    postMap.set(launched.runId, { ...launched.report });
+
+    void trackProjectOp(projectId, async () => {
+      let snapshotSettled = false;
+      const settleSnapshot = async (explicitFetchedFiles?: readonly string[]): Promise<void> => {
+        if (snapshotSettled || snap === undefined || deletingProjects.has(projectId)) return;
+        snapshotSettled = true;
+        if (scientistEditedDuringRunTokens.has(runToken)) {
+          await discardUnfinalizedSnapshot(projectDir, snap.snapshotId).catch(() => {});
+          return;
+        }
+        const delta = await inspectRunDiskDelta(projectDir, snap.snapshotId);
+        if (delta.consumed) return;
+        if (delta.hasDiskDelta) {
+          await finalizeRunSnapshot(
+            projectDir,
+            snap.snapshotId,
+            explicitFetchedFiles !== undefined ? { sessionFetchedFiles: explicitFetchedFiles } : undefined,
+          );
+        } else {
+          await discardUnfinalizedSnapshot(projectDir, snap.snapshotId);
+        }
+      };
+
+      try {
+        const outcome = await launched.done;
         if (deletingProjects.has(projectId)) return;
-        if (outcome.ingestion !== undefined) {
-          lastBriefingByProject.set(projectId, outcome.ingestion.diff);
+
+        const currentPost = postProcessingRunsByProject.get(projectId)?.get(launched.runId);
+        if (currentPost) {
+          currentPost.progress = "Applying results and robustness checks";
+        }
+
+        const sessionFetchedFiles = outcome.keptFetchedFiles ?? outcome.ingestion?.keptFetchedFiles ?? [];
+
+        if (outcome.ingestion !== undefined && !outcome.stopped) {
+          const touchedClaimIds = new Set<string>();
+          const newChangeIds = new Set(outcome.ingestion.addedChangeIds);
+
+          await withProjectLock(projectDir, async () => {
+            if (deletingProjects.has(projectId)) return;
+            const currentProject = await readProject(projectDir);
+            const currentHashes = await readOnDiskCheckHashes(projectDir, currentProject);
+            const currentEval = evaluateProject(currentProject, currentHashes);
+
+            let updatedProject = currentProject;
+            let projectMutated = false;
+            if (newChangeIds.size > 0) {
+              const applied = applyDirectRunPolicy(currentProject, currentEval, {
+                onlyChangeIds: newChangeIds,
+              });
+              if (
+                applied.acceptedChangeIds.length > 0 ||
+                applied.rejectedUnresolvedIds.length > 0 ||
+                applied.rejectedPolicyIds.length > 0
+              ) {
+                updatedProject = applied.project;
+                projectMutated = true;
+                for (const acceptedId of applied.acceptedChangeIds) {
+                  const chg = updatedProject.trackedChanges.find((c) => c.id === acceptedId);
+                  if (chg && (chg.kind === "add-claim" || chg.kind === "reword-claim")) {
+                    touchedClaimIds.add(chg.claimId);
+                  }
+                }
+              }
+            }
+
+            if (
+              updatedProject.directionBrief?.status === "awaiting-user" &&
+              updatedProject.claims.some((c) => c.retiredAt === undefined)
+            ) {
+              updatedProject = autoSkipOpenDirectionBrief(updatedProject, new Date().toISOString());
+              projectMutated = true;
+            }
+
+            if (projectMutated) {
+              await writeProject(projectDir, updatedProject);
+              await writeDraftMarkdownFile(projectDir, updatedProject);
+            }
+
+            if (outcome.ingestion!.addedCheckIds.length > 0) {
+              const addedCheckSet = new Set(outcome.ingestion!.addedCheckIds);
+              for (const claim of updatedProject.claims) {
+                if (claim.retiredAt !== undefined) continue;
+                if (claim.evidence.some((e) => addedCheckSet.has(e.checkId))) {
+                  touchedClaimIds.add(claim.id);
+                }
+              }
+            }
+          });
+
+          if (!deletingProjects.has(projectId) && touchedClaimIds.size > 0) {
+            await runAutoDeterministicRobustnessForClaims(projectId, projectDir, touchedClaimIds);
+          }
+
+          if (deletingProjects.has(projectId)) return;
+
+          const finalProject = await readProject(projectDir);
+          const finalHashes = await readOnDiskCheckHashes(projectDir, finalProject);
+          const finalEval = evaluateProject(finalProject, finalHashes);
+          const finalDiff = computeBriefingDiff(outcome.ingestion.before, finalEval);
+
+          await settleSnapshot(sessionFetchedFiles);
+
+          lastBriefingByProject.set(projectId, finalDiff);
           const latestUndo = await getLatestUndoableSnapshot(projectDir).catch(() => undefined);
-          const persisted = buildPersistedBriefing(
-            outcome.ingestion.before,
-            outcome.ingestion.after,
-            outcome.ingestion.diff,
-            {
-              runId: outcome.runId,
+          const persisted = buildPersistedBriefing(outcome.ingestion.before, finalEval, finalDiff, {
+            runId: outcome.runId,
+            mode: "single-run",
+            runLabel: launched.report.label,
+            runsCompleted: Math.max(1, outcome.ingestion.executedCheckCount),
+            undoAvailable: Boolean(latestUndo),
+            ...(latestUndo !== undefined ? { snapshotId: latestUndo.snapshotId } : {}),
+          });
+          await writePersistedBriefing(projectDir, persisted).catch(() => {});
+          lastRunSummaryByProject.set(
+            projectId,
+            formatCompactRunSummary(finalProject, finalEval, finalDiff, {
               mode: "single-run",
               runLabel: launched.report.label,
-              runsCompleted: Math.max(1, outcome.ingestion.executedCheckCount),
-              undoAvailable: Boolean(latestUndo),
-              ...(latestUndo !== undefined ? { snapshotId: latestUndo.snapshotId } : {}),
-            },
+            }),
           );
-          await writePersistedBriefing(projectDir, persisted).catch(() => {});
+        } else {
+          if (outcome.searchSummary !== undefined && !outcome.stopped) {
+            const kept = outcome.searchSummary.keptFetchedFiles.length;
+            lastRunSummaryByProject.set(
+              projectId,
+              kept > 0
+                ? `Found and kept ${kept} online ${kept === 1 ? "source" : "sources"}`
+                : "Online search found no usable sources",
+            );
+          }
+          // Even when stopped or errored, finalize Undo if partial mutations reached disk,
+          // omitting sessionFetchedFiles when outcome.ingestion is absent so disk-added fetched files are detected.
+          await settleSnapshot(outcome.ingestion !== undefined ? sessionFetchedFiles : undefined);
         }
+
         if (outcome.error !== undefined) {
           lastErrorByProject.set(projectId, outcome.error);
         } else if (!outcome.stopped) {
           lastErrorByProject.delete(projectId);
         }
-        emitChanged(projectId);
-      })
-      .catch((error) => {
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
         console.error(`Unhandled error processing v2 run outcome for project "${projectId}":`, error);
+        lastErrorByProject.set(projectId, message);
+        await settleSnapshot(undefined).catch(() => {});
+      } finally {
+        const currentMap = postProcessingRunsByProject.get(projectId);
+        currentMap?.delete(launched.runId);
+        if (currentMap && currentMap.size === 0) {
+          postProcessingRunsByProject.delete(projectId);
+        }
+        releaseOutermostRun(projectId, runToken);
+        if (!deletingProjects.has(projectId)) {
+          emitChanged(projectId);
+        }
+      }
+    }).catch(() => {});
+
+    return launched;
+  }
+
+  async function launchDirectionGrillRun(
+    projectId: string,
+    projectDir: string,
+    choice?: AgentProgramChoice,
+    runOptions?: { reservedRunToken?: string },
+  ): Promise<V2LaunchedRun> {
+    const runToken = runOptions?.reservedRunToken ?? `dir-${randomBytes(4).toString("hex")}`;
+    if (runOptions?.reservedRunToken === undefined) {
+      assertAndReserveOutermostRun(projectId, runToken);
+    }
+
+    let launched: V2LaunchedRun;
+    try {
+      launched = await agentRunner.startDirectionRun(projectId, projectDir, {
+        ...(choice !== undefined ? { choice } : {}),
       });
+    } catch (err) {
+      releaseOutermostRun(projectId, runToken);
+      throw err;
+    }
+
+    let postMap = postProcessingRunsByProject.get(projectId);
+    if (!postMap) {
+      postMap = new Map();
+      postProcessingRunsByProject.set(projectId, postMap);
+    }
+    postMap.set(launched.runId, { ...launched.report });
+
+    const settled = trackProjectOp(projectId, async () => {
+      let handedOffToIntake = false;
+      try {
+        const outcome = await launched.done;
+        if (deletingProjects.has(projectId)) return;
+
+        if (outcome.stopped) {
+          return;
+        }
+
+        const latestProject = await readProject(projectDir);
+        const briefStatus = outcome.directionBrief?.status ?? latestProject.directionBrief?.status;
+
+        if (briefStatus === "skipped" && !latestProject.claims.some((c) => c.retiredAt === undefined)) {
+          const currentMap = postProcessingRunsByProject.get(projectId);
+          currentMap?.delete(launched.runId);
+          if (currentMap && currentMap.size === 0) {
+            postProcessingRunsByProject.delete(projectId);
+          }
+          if (activeDirectionGrillByProject.get(projectId)?.token === runToken) {
+            activeDirectionGrillByProject.delete(projectId);
+          }
+          // Clear any scientist-edit taint accumulated during the direction grill so fallback intake gets a clean Undo snapshot.
+          scientistEditedDuringRunTokens.delete(runToken);
+          if (outcome.error !== undefined) {
+            lastErrorByProject.set(projectId, DIRECTION_FALLBACK_ERROR);
+          } else {
+            lastErrorByProject.delete(projectId);
+          }
+          handedOffToIntake = true;
+          await launchTrackedUserRun(
+            projectId,
+            projectDir,
+            "intake",
+            () => agentRunner.startIntakeRun(projectId, projectDir, choice),
+            { reservedRunToken: runToken },
+          );
+          return;
+        }
+
+        if (outcome.error !== undefined && briefStatus !== "awaiting-user") {
+          lastErrorByProject.set(projectId, DIRECTION_FAILURE_ERROR);
+        } else {
+          lastErrorByProject.delete(projectId);
+        }
+      } catch (error) {
+        console.error(`Unhandled error processing v2 direction grill for project "${projectId}":`, error);
+        lastErrorByProject.set(projectId, DIRECTION_FAILURE_ERROR);
+      } finally {
+        if (activeDirectionGrillByProject.get(projectId)?.token === runToken) {
+          activeDirectionGrillByProject.delete(projectId);
+        }
+        if (!handedOffToIntake) {
+          const currentMap = postProcessingRunsByProject.get(projectId);
+          currentMap?.delete(launched.runId);
+          if (currentMap && currentMap.size === 0) {
+            postProcessingRunsByProject.delete(projectId);
+          }
+          releaseOutermostRun(projectId, runToken);
+        }
+        if (!deletingProjects.has(projectId)) {
+          emitChanged(projectId);
+        }
+      }
+    }).catch(() => {});
+
+    activeDirectionGrillByProject.set(projectId, { token: runToken, launched, settled });
+    return launched;
   }
 
   async function resolveBoardsReal(): Promise<string> {
@@ -674,17 +1276,19 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
       // Capture revision BEFORE reading disk so a slow read can never stamp a newer revision onto stale data.
       const rev = getProjectRevision(projectId);
       const project = await readProject(projectDir);
-      const [onDiskHashes, sources, savedChoice, figures, rawPersistedBriefing, latestUndo] = await Promise.all([
-        readOnDiskCheckHashes(projectDir, project),
-        inspectSourcesQuick(projectDir),
-        resolveProjectChoice(projectId, projectDir),
-        collectFigures(projectId, projectDir, project),
-        readPersistedBriefing(projectDir),
-        getLatestUndoableSnapshot(projectDir),
-      ]);
+      const [onDiskHashes, sources, savedChoice, figures, rawPersistedBriefing, latestUndo, searchState] =
+        await Promise.all([
+          readOnDiskCheckHashes(projectDir, project),
+          inspectSourcesQuick(projectDir),
+          resolveProjectChoice(projectId, projectDir),
+          collectFigures(projectId, projectDir, project),
+          readPersistedBriefing(projectDir),
+          getLatestUndoableSnapshot(projectDir),
+          readSearchState(projectDir),
+        ]);
       const evaluated = evaluateProject(project, onDiskHashes);
       const draftMarkdown = renderDraftMarkdown(evaluated);
-      const activeRuns = agentRunner.listActiveRuns(projectId);
+      const activeRuns = listMergedActiveRuns(projectId);
       const autopilotStatus = autopilot.readStatus(projectId);
       const undoAvailable = Boolean(latestUndo);
       const persistedBriefing =
@@ -694,6 +1298,15 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
       const lastBriefing =
         lastBriefingByProject.get(projectId) ?? autopilotStatus.lastBriefing ?? persistedBriefing?.diff;
       const lastError = lastErrorByProject.get(projectId);
+      const lastRunSummary =
+        lastRunSummaryByProject.get(projectId) ??
+        (persistedBriefing !== undefined
+          ? formatCompactRunSummary(project, evaluated, persistedBriefing.diff, {
+              mode: persistedBriefing.mode,
+              elapsedMs: persistedBriefing.diff.elapsedMs,
+              stopReason: persistedBriefing.stopReason,
+            })
+          : undefined);
 
       if (getProjectRevision(projectId) !== rev && attempt < maxAttempts) {
         continue;
@@ -713,6 +1326,13 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         guidance: project.guidance ?? [],
         ...(lastError !== undefined ? { lastError } : {}),
         ...(savedChoice !== undefined ? { agentProgramChoice: savedChoice } : {}),
+        allowWebSearch: searchState.allowWebSearch,
+        recentSearchAttempts: searchState.attempts.slice(-10),
+        ...(project.overviewSummary !== undefined ? { overviewSummary: project.overviewSummary } : {}),
+        ...(project.suggestedQuestions !== undefined ? { suggestedQuestions: project.suggestedQuestions } : {}),
+        ...(project.directionBrief !== undefined ? { directionBrief: project.directionBrief } : {}),
+        ...(project.answerSummary !== undefined ? { answerSummary: project.answerSummary } : {}),
+        ...(lastRunSummary !== undefined ? { lastRunSummary } : {}),
       };
     }
 
@@ -752,11 +1372,12 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
           statusCounts[claim.primaryStatus] = (statusCounts[claim.primaryStatus] ?? 0) + 1;
         }
         const hasActiveRun =
-          agentRunner.listActiveRuns(project.id).length > 0 || autopilot.readStatus(project.id).isRunning;
+          listMergedActiveRuns(project.id).length > 0 || autopilot.readStatus(project.id).isRunning;
+        const liveTextOptions = { checkFreshness: evaluated.checkFreshness };
         summaries.push({
           id: project.id,
-          title: project.title,
-          question: project.question,
+          title: resolveTextWithLiveValues(project.title, project.checks, liveTextOptions),
+          question: resolveTextWithLiveValues(project.question, project.checks, liveTextOptions),
           claimCount: liveClaims.length,
           statusCounts,
           pendingChangeCount: evaluated.pendingChanges.length,
@@ -787,10 +1408,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
     if (rawQuestion !== undefined && typeof rawQuestion !== "string") {
       throw new V2HttpError(400, "Project question must be a string.");
     }
-    const question =
-      typeof rawQuestion === "string" && rawQuestion.trim() !== ""
-        ? rawQuestion.trim()
-        : `Explore ${title}`;
+    const question = typeof rawQuestion === "string" ? rawQuestion.trim() : "";
     const rawScopeNotes = body.scopeNotes;
     if (rawScopeNotes !== undefined && typeof rawScopeNotes !== "string") {
       throw new V2HttpError(400, "Project scopeNotes must be a string.");
@@ -807,6 +1425,10 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
     if (rawStartIntake !== undefined && typeof rawStartIntake !== "boolean") {
       throw new V2HttpError(400, "startIntake must be a boolean.");
     }
+    const rawSkipDirectionGrill = body.skipDirectionGrill;
+    if (rawSkipDirectionGrill !== undefined && typeof rawSkipDirectionGrill !== "boolean") {
+      throw new V2HttpError(400, "skipDirectionGrill must be a boolean.");
+    }
     const choice =
       body.choice !== undefined ? validateAgentProgramChoice(body.choice, options.agentPrograms) : undefined;
 
@@ -817,6 +1439,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
       ...(validatedSources.length > 0 ? { sourcePaths: validatedSources.map((s) => s.absPath) } : {}),
       ...(choice !== undefined ? { choice } : {}),
       ...(rawStartIntake !== undefined ? { startIntake: rawStartIntake } : {}),
+      ...(rawSkipDirectionGrill !== undefined ? { skipDirectionGrill: rawSkipDirectionGrill } : {}),
     };
 
     const { id, projectDir } = await allocateProjectFolder(req.title);
@@ -836,8 +1459,13 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         await options.writeLastAgentProgramChoice?.(choice).catch(() => {});
       }
       if (req.startIntake !== false && copied.length > 0) {
-        const launched = await agentRunner.startIntakeRun(id, projectDir, choice);
-        attachRunOutcomeHandler(id, projectDir, launched);
+        if (req.skipDirectionGrill === true) {
+          await launchTrackedUserRun(id, projectDir, "intake", () =>
+            agentRunner.startIntakeRun(id, projectDir, choice),
+          );
+        } else {
+          await launchDirectionGrillRun(id, projectDir, choice);
+        }
       }
     } catch (err) {
       await rm(projectDir, { recursive: true, force: true }).catch(() => {});
@@ -889,8 +1517,16 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         autopilot.clearProject(projectId);
         agentRunner.clearProject(projectId);
         lastBriefingByProject.delete(projectId);
+        lastRunSummaryByProject.delete(projectId);
         lastErrorByProject.delete(projectId);
         choiceByProject.delete(projectId);
+        postProcessingRunsByProject.delete(projectId);
+        activeDirectionGrillByProject.delete(projectId);
+        const activeToken = activeOutermostRunByProject.get(projectId);
+        if (activeToken !== undefined) {
+          scientistEditedDuringRunTokens.delete(activeToken);
+          activeOutermostRunByProject.delete(projectId);
+        }
         mutationRevisionByProject.delete(projectId);
       });
 
@@ -958,8 +1594,11 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
           requireBreakItForReplication = patch.requireBreakItForReplication;
         }
 
+        const questionChanged = question !== project.question;
+        const { answerSummary: _droppedAnswer, ...metaBase } = project;
         const updatedProject: DraftProject = {
-          ...project,
+          ...metaBase,
+          ...(!questionChanged && project.answerSummary !== undefined ? { answerSummary: project.answerSummary } : {}),
           title,
           question,
           scopeNotes,
@@ -967,6 +1606,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
           updatedAt: new Date().toISOString(),
         };
         await writeProject(projectDir, updatedProject);
+        await invalidateUndoForScientistEdit(projectId, projectDir);
         await writeDraftMarkdownFile(projectDir, updatedProject);
 
         if (nextChoice !== undefined) {
@@ -998,20 +1638,23 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
       }
       const validated = await validateExternalSourcePaths(body.sourcePaths as string[]);
 
+      let addedFiles: string[] = [];
       await withProjectLock(projectDir, async () => {
         if (deletingProjects.has(projectId)) {
           throw new V2HttpError(409, `Project "${projectId}" is being deleted.`);
         }
-        await copyValidatedSourcesIntoProject(projectDir, validated);
+        addedFiles = await copyValidatedSourcesIntoProject(projectDir, validated);
         const project = await readProject(projectDir);
         const updatedProject: DraftProject = { ...project, updatedAt: new Date().toISOString() };
         await writeProject(projectDir, updatedProject);
+        await invalidateUndoForScientistEdit(projectId, projectDir);
         await writeDraftMarkdownFile(projectDir, updatedProject);
         bumpProjectRevision(projectId);
       });
 
       emitChanged(projectId, { bump: false });
-      sendJson(response, await buildProjectState(projectId, projectDir));
+      const state = await buildProjectState(projectId, projectDir);
+      sendJson(response, { ...state, addedFiles });
     });
   }
 
@@ -1032,8 +1675,9 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
           : await resolveProjectChoice(projectId, projectDir);
 
       lastErrorByProject.delete(projectId);
-      const launched = await agentRunner.startIntakeRun(projectId, projectDir, choice);
-      attachRunOutcomeHandler(projectId, projectDir, launched);
+      await launchTrackedUserRun(projectId, projectDir, "intake", () =>
+        agentRunner.startIntakeRun(projectId, projectDir, choice),
+      );
       emitChanged(projectId);
       sendJson(response, await buildProjectState(projectId, projectDir), 202);
     });
@@ -1087,12 +1731,16 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         };
         validateClaim(newClaim);
 
-        const updatedProject: DraftProject = {
-          ...project,
-          claims: [...project.claims, newClaim],
-          updatedAt: now,
-        };
+        const updatedProject: DraftProject = autoSkipOpenDirectionBrief(
+          {
+            ...project,
+            claims: [...project.claims, newClaim],
+            updatedAt: now,
+          },
+          now,
+        );
         await writeProject(projectDir, updatedProject);
+        await invalidateUndoForScientistEdit(projectId, projectDir);
         await writeDraftMarkdownFile(projectDir, updatedProject);
         bumpProjectRevision(projectId);
       });
@@ -1178,6 +1826,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
           updatedAt: now,
         };
         await writeProject(projectDir, updatedProject);
+        await invalidateUndoForScientistEdit(projectId, projectDir);
         await writeDraftMarkdownFile(projectDir, updatedProject);
         bumpProjectRevision(projectId);
       });
@@ -1302,20 +1951,35 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         throw new V2HttpError(404, `Check "${checkId}" not found.`);
       }
 
-      const resolvedEnv =
-        options.pythonCommand === undefined && options.resolvePythonEnv !== undefined
-          ? await options.resolvePythonEnv()
-          : undefined;
-      const effectivePythonCommand = options.pythonCommand ?? resolvedEnv?.pythonPath;
+      const rerunToken = `params-${randomBytes(4).toString("hex")}`;
+      assertAndReserveOutermostRun(projectId, rerunToken);
+      let rerun: Awaited<ReturnType<typeof updateCheckParamsAndRerunSandboxed>>;
+      try {
+        // Reserve activeOutermostRunByProject and invalidate Undo BEFORE mutating params.json
+        // or running Python so Undo cannot race with an in-flight parameter rerun.
+        await withProjectLock(projectDir, async () => {
+          if (!deletingProjects.has(projectId)) {
+            await invalidateUndoForScientistEdit(projectId, projectDir);
+          }
+        });
 
-      const rerun = await updateCheckParamsAndRerunSandboxed(projectDir, checkId, req.paramsPatch, {
-        pythonsFolder: options.pythonsFolder,
-        uvPath: options.uvPath,
-        sandboxMode: options.sandboxMode ?? "os",
-        ...(effectivePythonCommand !== undefined ? { pythonCommand: effectivePythonCommand } : {}),
-        ...(resolvedEnv?.envLockHash !== undefined ? { envLockHash: resolvedEnv.envLockHash } : {}),
-        ...(resolvedEnv?.mplCacheDir !== undefined ? { mplCacheDir: resolvedEnv.mplCacheDir } : {}),
-      });
+        const resolvedEnv =
+          options.pythonCommand === undefined && options.resolvePythonEnv !== undefined
+            ? await options.resolvePythonEnv()
+            : undefined;
+        const effectivePythonCommand = options.pythonCommand ?? resolvedEnv?.pythonPath;
+
+        rerun = await updateCheckParamsAndRerunSandboxed(projectDir, checkId, req.paramsPatch, {
+          pythonsFolder: options.pythonsFolder,
+          uvPath: options.uvPath,
+          sandboxMode: options.sandboxMode ?? "os",
+          ...(effectivePythonCommand !== undefined ? { pythonCommand: effectivePythonCommand } : {}),
+          ...(resolvedEnv?.envLockHash !== undefined ? { envLockHash: resolvedEnv.envLockHash } : {}),
+          ...(resolvedEnv?.mplCacheDir !== undefined ? { mplCacheDir: resolvedEnv.mplCacheDir } : {}),
+        });
+      } finally {
+        releaseOutermostRun(projectId, rerunToken);
+      }
 
       lastBriefingByProject.set(projectId, rerun.diff);
       lastErrorByProject.delete(projectId);
@@ -1377,12 +2041,28 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
           throw new V2HttpError(409, `Tracked change "${changeId}" is already ${target.status}.`);
         }
 
-        const nextProject =
-          action === "accept"
-            ? acceptChange(project, changeId, "scientist")
-            : rejectChange(project, changeId, "scientist", undefined, resolutionNote);
+        let nextProject: DraftProject;
+        if (action === "accept") {
+          const onDiskHashes = await readOnDiskCheckHashes(projectDir, project);
+          const evaluated = evaluateProject(project, onDiskHashes);
+          const staleCheckIds = new Set(
+            Object.values(evaluated.checkFreshness)
+              .filter((f) => f.isStale)
+              .map((f) => f.checkId),
+          );
+          nextProject = acceptChange(project, changeId, "scientist", undefined, { staleCheckIds });
+          if (
+            nextProject.directionBrief?.status === "awaiting-user" &&
+            nextProject.claims.some((c) => c.retiredAt === undefined)
+          ) {
+            nextProject = autoSkipOpenDirectionBrief(nextProject, new Date().toISOString());
+          }
+        } else {
+          nextProject = rejectChange(project, changeId, "scientist", undefined, resolutionNote);
+        }
 
         await writeProject(projectDir, nextProject);
+        await invalidateUndoForScientistEdit(projectId, projectDir);
         await writeDraftMarkdownFile(projectDir, nextProject);
         bumpProjectRevision(projectId);
       });
@@ -1416,6 +2096,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         }
         const nextProject = confirmClaim(project, claimId, "scientist");
         await writeProject(projectDir, nextProject);
+        await invalidateUndoForScientistEdit(projectId, projectDir);
         await writeDraftMarkdownFile(projectDir, nextProject);
         bumpProjectRevision(projectId);
       });
@@ -1456,8 +2137,9 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
           : await resolveProjectChoice(projectId, projectDir);
 
       lastErrorByProject.delete(projectId);
-      const launched = await agentRunner.startRivalsRun(projectId, projectDir, claimId, choice);
-      attachRunOutcomeHandler(projectId, projectDir, launched);
+      const launched = await launchTrackedUserRun(projectId, projectDir, "rivals", () =>
+        agentRunner.startRivalsRun(projectId, projectDir, claimId, choice),
+      );
       emitChanged(projectId);
       const state = await buildProjectState(projectId, projectDir);
       sendJson(response, { run: launched.report, state }, 202);
@@ -1559,7 +2241,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
           `Could not read CSV "${safeSourceRel}" for confound check: ${readErr instanceof Error ? readErr.message : String(readErr)}`,
         );
       }
-      const records = parseCsvRecords(rawCsv);
+      const records = parseCsvRecords(rawCsv, detectTabularDelimiter(safeSourceRel));
       const headers = (records[0] ?? []).map((h) => h.trim());
       const stratIdx = headers.indexOf(column);
       const condIdx = headers.indexOf(conditionColumn);
@@ -1618,9 +2300,11 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
               },
             };
 
-      const result = await agentRunner.runDeterministicBreakIt(projectDir, claimId, breakItRequest, {
-        actor: "scientist",
-      });
+      const result = await runDeterministicWithSnapshot(projectId, projectDir, "quick-confound", () =>
+        agentRunner.runDeterministicBreakIt(projectDir, claimId, breakItRequest, {
+          actor: "scientist",
+        }),
+      );
       lastBriefingByProject.set(projectId, result.diff);
       lastErrorByProject.delete(projectId);
       emitChanged(projectId);
@@ -1692,6 +2376,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
           updatedAt: now,
         };
         await writeProject(projectDir, updatedProject);
+        await invalidateUndoForScientistEdit(projectId, projectDir);
         await writeDraftMarkdownFile(projectDir, updatedProject);
         bumpProjectRevision(projectId);
       });
@@ -1730,6 +2415,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
           updatedAt: now,
         };
         await writeProject(projectDir, updatedProject);
+        await invalidateUndoForScientistEdit(projectId, projectDir);
         await writeDraftMarkdownFile(projectDir, updatedProject);
         bumpProjectRevision(projectId);
       });
@@ -1746,27 +2432,818 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
   ): Promise<void> {
     await trackProjectOp(projectId, async () => {
       const projectDir = await resolveProjectDir(projectId);
-      if (agentRunner.listActiveRuns(projectId).length > 0 || autopilot.readStatus(projectId).isRunning) {
-        throw new V2HttpError(409, "Cannot undo Full Auto while an analysis run or autopilot session is active.");
+      const undoToken = `undo-${randomBytes(4).toString("hex")}`;
+      if (
+        activeOutermostRunByProject.has(projectId) ||
+        listMergedActiveRuns(projectId).length > 0 ||
+        autopilot.readStatus(projectId).isRunning
+      ) {
+        throw new V2HttpError(409, "Cannot undo while an analysis run or autopilot session is active.");
       }
+      activeOutermostRunByProject.set(projectId, undoToken);
 
-      const latest = await getLatestUndoableSnapshot(projectDir);
-      if (!latest) {
-        throw new V2HttpError(404, "No undoable Full Auto snapshot is available for this project.");
+      let restoredChecksRemoved: string[];
+      let restoredFetchedFilesRemoved: string[];
+      try {
+        const latest = await getLatestUndoableSnapshot(projectDir);
+        if (!latest) {
+          throw new V2HttpError(404, "No undoable snapshot is available for this project.");
+        }
+
+        const undone = await undoFullAutoSnapshot(projectDir, latest.snapshotId);
+        restoredChecksRemoved = undone.restoredChecksRemoved;
+        restoredFetchedFilesRemoved = undone.restoredFetchedFilesRemoved;
+        lastBriefingByProject.delete(projectId);
+        lastRunSummaryByProject.delete(projectId);
+        lastErrorByProject.delete(projectId);
+        autopilot.clearProject(projectId);
+        emitChanged(projectId);
+      } finally {
+        releaseOutermostRun(projectId, undoToken);
       }
-
-      const { restoredChecksRemoved } = await undoFullAutoSnapshot(projectDir, latest.snapshotId);
-      lastBriefingByProject.delete(projectId);
-      lastErrorByProject.delete(projectId);
-      autopilot.clearProject(projectId);
-      emitChanged(projectId);
 
       const state = await buildProjectState(projectId, projectDir);
       const payload: V2UndoFullAutoResponse = {
         state,
         restoredChecksRemoved,
+        restoredFetchedFilesRemoved,
       };
       sendJson(response, payload);
+    });
+  }
+
+  async function handlePinClaim(
+    projectId: string,
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
+    await trackProjectOp(projectId, async () => {
+      const projectDir = await resolveProjectDir(projectId);
+      const body = await readJsonBody(request);
+      if (!isPlainObject(body)) {
+        throw new V2HttpError(400, "Pinning a claim requires a JSON object.");
+      }
+      const req = body as Partial<V2PinClaimRequest>;
+      if (typeof req.claimId !== "string" || !isValidId(req.claimId)) {
+        throw new V2HttpError(400, `Invalid claimId "${String(req.claimId)}".`);
+      }
+      if (typeof req.pinned !== "boolean") {
+        throw new V2HttpError(400, "pinned must be a boolean.");
+      }
+      const claimId = req.claimId;
+      const pinned = req.pinned;
+
+      await withProjectLock(projectDir, async () => {
+        if (deletingProjects.has(projectId)) {
+          throw new V2HttpError(409, `Project "${projectId}" is being deleted.`);
+        }
+        const project = await readProject(projectDir);
+        const target = project.claims.find((c) => c.id === claimId);
+        if (!target) {
+          throw new V2HttpError(404, `Claim "${claimId}" not found.`);
+        }
+        if (target.retiredAt !== undefined) {
+          throw new V2HttpError(409, `Cannot ${pinned ? "pin" : "unpin"} retired claim "${claimId}".`);
+        }
+        const nextProject = pinClaim(project, claimId, pinned, "scientist");
+        await writeProject(projectDir, nextProject);
+        await invalidateUndoForScientistEdit(projectId, projectDir);
+        await writeDraftMarkdownFile(projectDir, nextProject);
+        bumpProjectRevision(projectId);
+      });
+
+      emitChanged(projectId, { bump: false });
+      sendJson(response, await buildProjectState(projectId, projectDir));
+    });
+  }
+
+  async function handleDismissClaim(
+    projectId: string,
+    claimId: string,
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
+    if (!isValidId(claimId)) {
+      throw new V2HttpError(400, `Invalid claim ID "${claimId}".`);
+    }
+    await trackProjectOp(projectId, async () => {
+      const projectDir = await resolveProjectDir(projectId);
+      const body = await readOptionalJsonBody(request);
+      if (!isPlainObject(body)) {
+        throw new V2HttpError(400, "Dismiss request body must be a JSON object.");
+      }
+      const req = body as Partial<V2DismissClaimRequest>;
+      let reason: string | undefined;
+      if (req.reason !== undefined) {
+        if (typeof req.reason !== "string") {
+          throw new V2HttpError(400, "Dismiss reason must be a string.");
+        }
+        const trimmed = req.reason.trim();
+        if (trimmed.length > MAX_NOTE_LENGTH) {
+          throw new V2HttpError(400, `Dismiss reason must be at most ${MAX_NOTE_LENGTH} characters.`);
+        }
+        if (trimmed.length > 0) {
+          reason = trimmed;
+        }
+      }
+
+      await withProjectLock(projectDir, async () => {
+        if (deletingProjects.has(projectId)) {
+          throw new V2HttpError(409, `Project "${projectId}" is being deleted.`);
+        }
+        const project = await readProject(projectDir);
+        const target = project.claims.find((c) => c.id === claimId);
+        if (!target) {
+          throw new V2HttpError(404, `Claim "${claimId}" not found.`);
+        }
+        if (target.retiredAt !== undefined) {
+          throw new V2HttpError(409, `Claim "${claimId}" is already retired.`);
+        }
+        const dismissedProject = dismissClaim(project, claimId, reason, "scientist");
+        const { answerSummary: _droppedAnswer, ...nextProject } = dismissedProject;
+        await writeProject(projectDir, nextProject);
+        await invalidateUndoForScientistEdit(projectId, projectDir);
+        await writeDraftMarkdownFile(projectDir, nextProject);
+        bumpProjectRevision(projectId);
+      });
+
+      emitChanged(projectId, { bump: false });
+      sendJson(response, await buildProjectState(projectId, projectDir));
+    });
+  }
+
+  async function handleSelectQuestion(
+    projectId: string,
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
+    await trackProjectOp(projectId, async () => {
+      const projectDir = await resolveProjectDir(projectId);
+      const body = await readJsonBody(request);
+      if (!isPlainObject(body)) {
+        throw new V2HttpError(400, "Selecting a question requires a JSON object.");
+      }
+      const req = body as Partial<V2SelectQuestionRequest>;
+      if (typeof req.question !== "string" || req.question.trim() === "") {
+        throw new V2HttpError(400, "Selected question must be a non-empty string.");
+      }
+      if (req.startRun !== undefined && typeof req.startRun !== "boolean") {
+        throw new V2HttpError(400, "startRun must be a boolean.");
+      }
+      const choice =
+        req.choice !== undefined
+          ? validateAgentProgramChoice(req.choice, options.agentPrograms)
+          : await resolveProjectChoice(projectId, projectDir);
+      const selectedQuestion = req.question.trim();
+
+      const shouldStartRun = req.startRun !== false;
+      let reservedRunToken: string | undefined;
+      if (shouldStartRun) {
+        reservedRunToken = `run-${randomBytes(4).toString("hex")}`;
+        assertAndReserveOutermostRun(projectId, reservedRunToken);
+      }
+
+      let handedOffToRun = false;
+      try {
+        await withProjectLock(projectDir, async () => {
+          if (deletingProjects.has(projectId)) {
+            throw new V2HttpError(409, `Project "${projectId}" is being deleted.`);
+          }
+          const project = await readProject(projectDir);
+          const now = new Date().toISOString();
+          let updatedProject = updateProjectMeta(
+            project,
+            {
+              question: selectedQuestion,
+              suggestedQuestions: null,
+              answerSummary: null,
+            },
+            now,
+          );
+          updatedProject = autoSkipOpenDirectionBrief(updatedProject, now);
+          await writeProject(projectDir, updatedProject);
+          if (reservedRunToken !== undefined) {
+            // Consume prior snapshots without flagging our own pre-launch reservedRunToken as edited-during-run.
+            await consumeAllOtherSnapshots(projectDir);
+          } else {
+            await invalidateUndoForScientistEdit(projectId, projectDir);
+          }
+          await writeDraftMarkdownFile(projectDir, updatedProject);
+          bumpProjectRevision(projectId);
+        });
+
+        if (shouldStartRun) {
+          lastErrorByProject.delete(projectId);
+          handedOffToRun = true;
+          await launchTrackedUserRun(
+            projectId,
+            projectDir,
+            "intake",
+            () => agentRunner.startIntakeRun(projectId, projectDir, choice),
+            { reservedRunToken },
+          );
+        }
+      } catch (err) {
+        if (reservedRunToken !== undefined && !handedOffToRun) {
+          releaseOutermostRun(projectId, reservedRunToken);
+        }
+        throw err;
+      }
+
+      emitChanged(projectId, { bump: shouldStartRun });
+      sendJson(response, await buildProjectState(projectId, projectDir), shouldStartRun ? 202 : 200);
+    });
+  }
+
+  async function handleStartDirection(
+    projectId: string,
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
+    await trackProjectOp(projectId, async () => {
+      const projectDir = await resolveProjectDir(projectId);
+      const body = await readOptionalJsonBody(request);
+      if (!isPlainObject(body)) {
+        throw new V2HttpError(400, "Starting a direction check requires a JSON object.");
+      }
+      const req = body as Partial<V2StartDirectionRequest>;
+      const choice =
+        req.choice !== undefined
+          ? validateAgentProgramChoice(req.choice, options.agentPrograms)
+          : await resolveProjectChoice(projectId, projectDir);
+
+      const reservedRunToken = `dir-${randomBytes(4).toString("hex")}`;
+      assertAndReserveOutermostRun(projectId, reservedRunToken);
+      let handedOffToRun = false;
+      try {
+        const [project, sources] = await Promise.all([
+          readProject(projectDir),
+          inspectSourcesQuick(projectDir),
+        ]);
+        if (sources.length === 0) {
+          throw new V2HttpError(400, "Add at least one source file before running a direction check.");
+        }
+        if (project.claims.some((c) => c.retiredAt === undefined)) {
+          throw new V2HttpError(409, "Direction check is only available before findings exist on this project.");
+        }
+        lastErrorByProject.delete(projectId);
+        handedOffToRun = true;
+        await launchDirectionGrillRun(projectId, projectDir, choice, { reservedRunToken });
+      } catch (err) {
+        if (!handedOffToRun) {
+          releaseOutermostRun(projectId, reservedRunToken);
+        }
+        throw err;
+      }
+
+      emitChanged(projectId);
+      sendJson(response, await buildProjectState(projectId, projectDir), 202);
+    });
+  }
+
+  async function handleResolveDirection(
+    projectId: string,
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
+    await trackProjectOp(projectId, async () => {
+      const projectDir = await resolveProjectDir(projectId);
+      const body = await readJsonBody(request);
+      if (!isPlainObject(body)) {
+        throw new V2HttpError(400, "Resolving direction requires a JSON object.");
+      }
+      const req = body as Partial<V2ResolveDirectionRequest>;
+      if (req.action !== "apply" && req.action !== "skip") {
+        throw new V2HttpError(400, 'action must be "apply" or "skip".');
+      }
+      if (req.allowWebSearch !== undefined && typeof req.allowWebSearch !== "boolean") {
+        throw new V2HttpError(400, "allowWebSearch must be a boolean.");
+      }
+      let parsedAnswers: Record<string, DirectionAnswer> | undefined;
+      if (req.answers !== undefined) {
+        if (!isPlainObject(req.answers)) {
+          throw new V2HttpError(400, "answers must be an object mapping question IDs to answers.");
+        }
+        parsedAnswers = {};
+        for (const [qId, rawAns] of Object.entries(req.answers)) {
+          if (!isPlainObject(rawAns)) {
+            throw new V2HttpError(400, `answers["${qId}"] must be an object.`);
+          }
+          if (rawAns.optionId !== undefined && typeof rawAns.optionId !== "string") {
+            throw new V2HttpError(400, `answers["${qId}"].optionId must be a string.`);
+          }
+          if (rawAns.otherText !== undefined) {
+            if (typeof rawAns.otherText !== "string") {
+              throw new V2HttpError(400, `answers["${qId}"].otherText must be a string.`);
+            }
+            if (rawAns.otherText.trim().length > MAX_NOTE_LENGTH) {
+              throw new V2HttpError(
+                400,
+                `Custom direction answer must be at most ${MAX_NOTE_LENGTH} characters.`,
+              );
+            }
+          }
+          parsedAnswers[qId] = {
+            ...(typeof rawAns.optionId === "string" ? { optionId: rawAns.optionId } : {}),
+            ...(typeof rawAns.otherText === "string" ? { otherText: rawAns.otherText } : {}),
+          };
+        }
+      }
+      const choice =
+        req.choice !== undefined
+          ? validateAgentProgramChoice(req.choice, options.agentPrograms)
+          : await resolveProjectChoice(projectId, projectDir);
+
+      // If the user skips while the direction grill is still scanning, abort the in-flight direction run cleanly
+      // and wait for its slot to release; any non-direction active run still receives 409 Conflict below.
+      let abortedInFlightDirection = false;
+      if (req.action === "skip") {
+        const inFlightDirection = activeDirectionGrillByProject.get(projectId);
+        if (
+          inFlightDirection !== undefined &&
+          !autopilot.readStatus(projectId).isRunning &&
+          listMergedActiveRuns(projectId).every((r) => r.kind === "direction")
+        ) {
+          abortedInFlightDirection = true;
+          await inFlightDirection.launched.stop();
+          await inFlightDirection.settled.catch(() => {});
+        }
+      }
+
+      const reservedRunToken = `run-${randomBytes(4).toString("hex")}`;
+      assertAndReserveOutermostRun(projectId, reservedRunToken);
+
+      let handedOffToRun = false;
+      try {
+        await withProjectLock(projectDir, async () => {
+          if (deletingProjects.has(projectId)) {
+            throw new V2HttpError(409, `Project "${projectId}" is being deleted.`);
+          }
+          const project = await readProject(projectDir);
+          if (project.claims.some((c) => c.retiredAt === undefined)) {
+            throw new V2HttpError(409, "Cannot resolve direction questions after findings already exist.");
+          }
+          const brief = project.directionBrief;
+          const now = new Date().toISOString();
+
+          let nextQuestion = project.question;
+          let nextGuidance: ProjectGuidanceItem[] | undefined;
+          let nextBrief: ProjectDirectionBrief;
+
+          if (req.action === "apply") {
+            if (!brief || brief.questions.length === 0) {
+              throw new V2HttpError(400, "No direction questions are available to apply.");
+            }
+            if (brief.status !== "awaiting-user") {
+              throw new V2HttpError(409, "Direction brief has already been resolved.");
+            }
+            const guidanceList: ProjectGuidanceItem[] = [...(project.guidance ?? [])];
+            const existingTexts = new Set(guidanceList.map((g) => g.text.trim().toLowerCase()));
+            const existingIds = new Set(guidanceList.map((g) => g.id));
+            const normalizedAnswers: Record<string, DirectionAnswer> = {};
+            const wasBlankQuestion = project.question.trim() === "";
+
+            for (const q of brief.questions) {
+              const rawAns = parsedAnswers?.[q.id];
+              const trimmedOther = rawAns?.otherText?.trim();
+              let chosenText: string;
+              if (trimmedOther !== undefined && trimmedOther.length > 0) {
+                if (trimmedOther.length > MAX_NOTE_LENGTH) {
+                  throw new V2HttpError(
+                    400,
+                    `Custom direction answer must be at most ${MAX_NOTE_LENGTH} characters.`,
+                  );
+                }
+                chosenText = trimmedOther;
+                normalizedAnswers[q.id] = { otherText: chosenText };
+              } else if (rawAns?.optionId !== undefined) {
+                const chosenOption = q.options.find((opt) => opt.id === rawAns.optionId);
+                if (chosenOption === undefined) {
+                  throw new V2HttpError(400, "Unknown option selected for direction question.");
+                }
+                chosenText = chosenOption.label.trim();
+                normalizedAnswers[q.id] = { optionId: chosenOption.id };
+              } else {
+                const chosenOption = q.options.find((opt) => opt.recommended === true) ?? q.options[0]!;
+                chosenText = chosenOption.label.trim();
+                normalizedAnswers[q.id] = { optionId: chosenOption.id };
+              }
+
+              if (q.effect === "sets-question" && wasBlankQuestion) {
+                nextQuestion = chosenText;
+              } else if (q.effect === "focus") {
+                const key = chosenText.toLowerCase();
+                if (!existingTexts.has(key) && guidanceList.length < 50) {
+                  let guidanceId = assertValidId(`guid-${randomBytes(4).toString("hex")}`, "guidanceId");
+                  while (existingIds.has(guidanceId)) {
+                    guidanceId = assertValidId(`guid-${randomBytes(4).toString("hex")}`, "guidanceId");
+                  }
+                  existingIds.add(guidanceId);
+                  existingTexts.add(key);
+                  guidanceList.push({
+                    id: guidanceId,
+                    text: chosenText,
+                    createdAt: now,
+                  });
+                }
+              }
+            }
+
+            if (guidanceList.length !== (project.guidance ?? []).length) {
+              nextGuidance = guidanceList;
+            }
+            nextBrief = {
+              ...brief,
+              status: "applied",
+              answers: normalizedAnswers,
+              resolvedBy: "scientist",
+              resolvedAt: now,
+            };
+          } else {
+            if (
+              !abortedInFlightDirection &&
+              (brief?.status === "applied" || brief?.status === "skipped")
+            ) {
+              throw new V2HttpError(409, "Direction questions have already been resolved.");
+            }
+            // action === "skip": if the project question was blank and a sets-question prompt exists,
+            // fall back to its recommended option so Skip launches a real investigation immediately.
+            if (project.question.trim() === "") {
+              const setsQuestion = brief?.questions.find((q) => q.effect === "sets-question");
+              const fallbackOption =
+                setsQuestion?.options.find((opt) => opt.recommended === true) ?? setsQuestion?.options[0];
+              if (fallbackOption !== undefined) {
+                nextQuestion = fallbackOption.label.trim();
+              }
+            }
+            nextBrief = {
+              ...(brief ?? { questions: [], createdAt: now }),
+              status: "skipped",
+              resolvedBy: "scientist",
+              resolvedAt: now,
+            };
+          }
+
+          let updatedProject = updateProjectMeta(
+            project,
+            {
+              question: nextQuestion,
+              directionBrief: nextBrief,
+              suggestedQuestions: null,
+              answerSummary: null,
+            },
+            now,
+          );
+          if (nextGuidance !== undefined) {
+            updatedProject = { ...updatedProject, guidance: nextGuidance };
+          }
+          await writeProject(projectDir, updatedProject);
+          await consumeAllOtherSnapshots(projectDir);
+          if (typeof req.allowWebSearch === "boolean") {
+            await setAllowWebSearch(projectDir, req.allowWebSearch);
+          }
+          await writeDraftMarkdownFile(projectDir, updatedProject);
+          bumpProjectRevision(projectId);
+        });
+
+        lastErrorByProject.delete(projectId);
+        handedOffToRun = true;
+        await launchTrackedUserRun(
+          projectId,
+          projectDir,
+          "intake",
+          () => agentRunner.startIntakeRun(projectId, projectDir, choice),
+          { reservedRunToken },
+        );
+      } catch (err) {
+        if (!handedOffToRun) {
+          releaseOutermostRun(projectId, reservedRunToken);
+        }
+        throw err;
+      }
+
+      emitChanged(projectId);
+      sendJson(response, await buildProjectState(projectId, projectDir), 202);
+    });
+  }
+
+  async function handleSearchSources(
+    projectId: string,
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
+    await trackProjectOp(projectId, async () => {
+      const projectDir = await resolveProjectDir(projectId);
+      const body = await readOptionalJsonBody(request);
+      if (!isPlainObject(body)) {
+        throw new V2HttpError(400, "Search request requires a JSON object.");
+      }
+      const req = body as Partial<V2SearchRequest>;
+      if (req.query !== undefined && typeof req.query !== "string") {
+        throw new V2HttpError(400, "Search query must be a string.");
+      }
+      if (req.claimId !== undefined && !isValidId(req.claimId)) {
+        throw new V2HttpError(400, `Invalid claimId "${String(req.claimId)}".`);
+      }
+      if (req.kind !== undefined && req.kind !== "papers" && req.kind !== "data" && req.kind !== "any") {
+        throw new V2HttpError(400, `Invalid search kind "${String(req.kind)}".`);
+      }
+      const choice =
+        req.choice !== undefined
+          ? validateAgentProgramChoice(req.choice, options.agentPrograms)
+          : await resolveProjectChoice(projectId, projectDir);
+
+      lastErrorByProject.delete(projectId);
+      const launched = await launchTrackedUserRun(projectId, projectDir, "search", () =>
+        agentRunner.startSearchRun(projectId, projectDir, {
+          ...(req.query !== undefined && req.query.trim() !== "" ? { query: req.query.trim() } : {}),
+          ...(req.claimId !== undefined ? { claimId: req.claimId } : {}),
+          ...(req.kind !== undefined ? { kind: req.kind } : {}),
+          ...(choice !== undefined ? { choice } : {}),
+        }),
+      );
+      emitChanged(projectId);
+      const state = await buildProjectState(projectId, projectDir);
+      sendJson(response, { runId: launched.runId, state }, 202);
+    });
+  }
+
+  async function handleRemoveSource(
+    projectId: string,
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
+    await trackProjectOp(projectId, async () => {
+      const projectDir = await resolveProjectDir(projectId);
+      const body = await readJsonBody(request);
+      if (!isPlainObject(body)) {
+        throw new V2HttpError(400, "Removing a source requires a JSON object.");
+      }
+      const req = body as Partial<V2RemoveSourceRequest>;
+      if (typeof req.sourceName !== "string" || req.sourceName.trim() === "") {
+        throw new V2HttpError(400, "sourceName must be a non-empty relative path.");
+      }
+      const safeSourceName = assertSafeRelativePath(req.sourceName.trim(), "sourceName");
+
+      await withProjectLock(projectDir, async () => {
+        if (deletingProjects.has(projectId)) {
+          throw new V2HttpError(409, `Project "${projectId}" is being deleted.`);
+        }
+        const project = await readProject(projectDir);
+        const fileExists = await checkProjectSourceFileExists(projectDir, safeSourceName);
+
+        const matchingFetched = (project.fetchedSources ?? []).filter((rec) => rec.relPath === safeSourceName);
+        const affectedCheckIds = new Set<string>();
+        for (const check of Object.values(project.checks)) {
+          if (check.declaredInputs.includes(safeSourceName) || check.passage?.sourceFile === safeSourceName) {
+            affectedCheckIds.add(check.id);
+          }
+        }
+
+        if (!fileExists && matchingFetched.length === 0 && affectedCheckIds.size === 0) {
+          throw new V2HttpError(404, `Source "${safeSourceName}" not found.`);
+        }
+
+        // Snapshot original project/claims/affected check.json files before mutating
+        // so any failure during blocklist write, project write, or unlink rolls back cleanly.
+        // Search-state blocklist changes are rolled back transactionally via withSearchStateLock
+        // so concurrent PATCH /search-settings toggles are never clobbered.
+        const [projectPath, claimsPath] = await Promise.all([
+          resolveSafeProjectPath(projectDir, PROJECT_FILE, PROJECT_FILE),
+          resolveSafeProjectPath(projectDir, CLAIMS_FILE, CLAIMS_FILE),
+        ]);
+        const [originalProjectJson, originalClaimsJson] = await Promise.all([
+          readFile(projectPath, "utf8"),
+          readFile(claimsPath, "utf8"),
+        ]);
+        const originalAffectedChecks = new Map<string, string>();
+        for (const checkId of affectedCheckIds) {
+          const checkJsonPath = await resolveSafeProjectPath(
+            projectDir,
+            `${CHECKS_DIR}/${checkId}/check.json`,
+            `checks/${checkId}/check.json`,
+          );
+          const checkText = await readFile(checkJsonPath, "utf8").catch((err: unknown) => {
+            if (isErrnoWithCode(err, "ENOENT")) return undefined;
+            throw err;
+          });
+          if (checkText !== undefined) {
+            originalAffectedChecks.set(checkJsonPath, checkText);
+          }
+        }
+
+        const now = new Date().toISOString();
+        const nextChecks: Record<string, Check> = {};
+        for (const [checkId, check] of Object.entries(project.checks)) {
+          nextChecks[checkId] = affectedCheckIds.has(checkId) ? { ...check, verdict: "stale" } : check;
+        }
+
+        const retiredEvidenceByParent = new Map<string, string[]>();
+        const retiredClaimIds = new Set<string>();
+        for (const claim of project.claims) {
+          if (claim.retiredAt !== undefined) continue;
+          if (claim.evidence.length === 0) continue;
+          const allEvidenceRemoved = claim.evidence.every((link) => affectedCheckIds.has(link.checkId));
+          if (!allEvidenceRemoved) continue;
+          retiredClaimIds.add(claim.id);
+          const parentEvidenceIds = [
+            ...claim.evidence.filter((e) => e.role !== "context").map((e) => e.checkId),
+            ...(claim.refinedFromCheckIds ?? []),
+          ];
+          if (parentEvidenceIds.length > 0) {
+            retiredEvidenceByParent.set(claim.id, parentEvidenceIds);
+          }
+        }
+
+        const retiredReason = `Source removed: ${safeSourceName}`;
+        const nextClaims = project.claims.map((claim) => {
+          if (retiredClaimIds.has(claim.id)) {
+            return {
+              ...claim,
+              retiredAt: now,
+              retiredReason,
+              retiredKind: "source-removed" as const,
+              updatedAt: now,
+            };
+          }
+          if (claim.refinedFrom !== undefined && retiredEvidenceByParent.has(claim.refinedFrom)) {
+            const preserved = Array.from(
+              new Set([...(claim.refinedFromCheckIds ?? []), ...retiredEvidenceByParent.get(claim.refinedFrom)!]),
+            );
+            return { ...claim, refinedFromCheckIds: preserved, updatedAt: now };
+          }
+          return claim;
+        });
+
+        const nextTrackedChanges = project.trackedChanges.map((item) =>
+          item.status === "pending" && retiredClaimIds.has(item.claimId)
+            ? { ...item, status: "rejected" as const, resolvedAt: now, resolvedBy: "scientist" as const }
+            : item,
+        );
+
+        const remainingFetched = (project.fetchedSources ?? []).filter((rec) => rec.relPath !== safeSourceName);
+        const { fetchedSources: _droppedFetched, answerSummary: _droppedAnswer, ...projectBase } = project;
+        const updatedProject: DraftProject = {
+          ...projectBase,
+          checks: nextChecks,
+          claims: nextClaims,
+          trackedChanges: nextTrackedChanges,
+          ...(remainingFetched.length > 0 ? { fetchedSources: remainingFetched } : {}),
+          updatedAt: now,
+        };
+
+        const addedUrlsToRollback: string[] = [];
+        const addedDoisToRollback: string[] = [];
+        const priorBlockedDois = new Set<string>();
+        try {
+          if (matchingFetched.length > 0) {
+            await withSearchStateLock(projectDir, async () => {
+              const beforeState = await readSearchState(projectDir);
+              const priorUrls = new Set(beforeState.blockedUrls);
+              for (const doi of beforeState.blockedDois) {
+                priorBlockedDois.add(doi);
+              }
+              for (const rec of matchingFetched) {
+                const afterState = await addBlockedSourceUnlocked(projectDir, {
+                  url: rec.requestedUrl,
+                  finalUrl: rec.finalUrl,
+                  ...(rec.doi !== undefined ? { doi: rec.doi } : {}),
+                });
+                for (const u of afterState.blockedUrls) {
+                  if (!priorUrls.has(u) && !addedUrlsToRollback.includes(u)) {
+                    addedUrlsToRollback.push(u);
+                  }
+                }
+                for (const d of afterState.blockedDois) {
+                  if (!priorBlockedDois.has(d) && !addedDoisToRollback.includes(d)) {
+                    addedDoisToRollback.push(d);
+                  }
+                }
+              }
+            });
+          }
+          await writeProject(projectDir, updatedProject);
+          if (fileExists) {
+            await removeProjectSourceFile(projectDir, safeSourceName);
+          }
+        } catch (err) {
+          const rollbackErrors: string[] = [];
+          const recordRollbackError = (label: string, rollbackErr: unknown): void => {
+            const msg = rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr);
+            rollbackErrors.push(`${label}: ${msg}`);
+          };
+
+          try {
+            await writeTextAtomicFile(projectPath, originalProjectJson);
+          } catch (rollbackErr) {
+            recordRollbackError(PROJECT_FILE, rollbackErr);
+          }
+          try {
+            await writeTextAtomicFile(claimsPath, originalClaimsJson);
+          } catch (rollbackErr) {
+            recordRollbackError(CLAIMS_FILE, rollbackErr);
+          }
+          for (const [checkJsonPath, originalText] of originalAffectedChecks.entries()) {
+            try {
+              await writeTextAtomicFile(checkJsonPath, originalText);
+            } catch (rollbackErr) {
+              recordRollbackError(`checks/${path.basename(path.dirname(checkJsonPath))}/check.json`, rollbackErr);
+            }
+          }
+          if (addedUrlsToRollback.length > 0 || addedDoisToRollback.length > 0) {
+            try {
+              await withSearchStateLock(projectDir, async () => {
+                for (const url of addedUrlsToRollback) {
+                  await removeBlockedSourceUnlocked(projectDir, { url });
+                }
+                for (const doi of addedDoisToRollback) {
+                  await removeBlockedSourceUnlocked(projectDir, { doi });
+                }
+                // Re-preserve any DOI that was already blocked before this call if a doi.org URL removal touched it.
+                for (const doi of priorBlockedDois) {
+                  const current = await readSearchState(projectDir);
+                  if (!current.blockedDois.includes(doi)) {
+                    await addBlockedSourceUnlocked(projectDir, { doi });
+                  }
+                }
+              });
+            } catch (rollbackErr) {
+              recordRollbackError("v2-search-state.json", rollbackErr);
+            }
+          }
+
+          if (rollbackErrors.length > 0) {
+            const origMessage = err instanceof Error ? err.message : String(err);
+            throw new Error(`${origMessage} (rollback also failed: ${rollbackErrors.join("; ")})`);
+          }
+          throw err;
+        }
+
+        await invalidateUndoForScientistEdit(projectId, projectDir);
+        await writeDraftMarkdownFile(projectDir, updatedProject);
+        bumpProjectRevision(projectId);
+      });
+
+      emitChanged(projectId, { bump: false });
+      sendJson(response, await buildProjectState(projectId, projectDir));
+    });
+  }
+
+  async function handleUpdateSearchSettings(
+    projectId: string,
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
+    await trackProjectOp(projectId, async () => {
+      const projectDir = await resolveProjectDir(projectId);
+      const body = await readJsonBody(request);
+      if (!isPlainObject(body)) {
+        throw new V2HttpError(400, "Updating search settings requires a JSON object.");
+      }
+      const req = body as Partial<V2SearchSettingsRequest>;
+      if (typeof req.allowWebSearch !== "boolean") {
+        throw new V2HttpError(400, "allowWebSearch must be a boolean.");
+      }
+      // Stored strictly in work/v2-search-state.json outside project.json so Undo stays valid.
+      await setAllowWebSearch(projectDir, req.allowWebSearch);
+      emitChanged(projectId);
+      sendJson(response, await buildProjectState(projectId, projectDir));
+    });
+  }
+
+  async function handleReadNewSources(
+    projectId: string,
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
+    await trackProjectOp(projectId, async () => {
+      const projectDir = await resolveProjectDir(projectId);
+      const body = await readJsonBody(request);
+      if (!isPlainObject(body)) {
+        throw new V2HttpError(400, "Reading new sources requires a JSON object.");
+      }
+      const req = body as Partial<V2ReadNewSourcesRequest>;
+      if (
+        !Array.isArray(req.sourceNames) ||
+        req.sourceNames.length === 0 ||
+        req.sourceNames.some((s) => typeof s !== "string" || s.trim() === "")
+      ) {
+        throw new V2HttpError(400, "sourceNames must be a non-empty array of source filenames.");
+      }
+      const choice =
+        req.choice !== undefined
+          ? validateAgentProgramChoice(req.choice, options.agentPrograms)
+          : await resolveProjectChoice(projectId, projectDir);
+
+      lastErrorByProject.delete(projectId);
+      const launched = await launchTrackedUserRun(projectId, projectDir, "read-new-sources", () =>
+        agentRunner.startReadNewSourcesRun(projectId, projectDir, req.sourceNames!, {
+          ...(choice !== undefined ? { choice } : {}),
+        }),
+      );
+      emitChanged(projectId);
+      const state = await buildProjectState(projectId, projectDir);
+      sendJson(response, { runId: launched.runId, state }, 202);
     });
   }
 
@@ -1791,18 +3268,100 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
       if (req.claimId !== undefined && !isValidId(req.claimId)) {
         throw new V2HttpError(400, `Invalid claimId "${String(req.claimId)}".`);
       }
+      if (req.saveAsFocus !== undefined && typeof req.saveAsFocus !== "boolean") {
+        throw new V2HttpError(400, "saveAsFocus must be a boolean.");
+      }
+      if (req.isHypothesis !== undefined && typeof req.isHypothesis !== "boolean") {
+        throw new V2HttpError(400, "isHypothesis must be a boolean.");
+      }
+
+      const trimmedPrompt = req.prompt.trim();
+
+      // Save as a persistent Focus chip without launching an agent run.
+      if (req.saveAsFocus === true) {
+        if (trimmedPrompt.length > MAX_NOTE_LENGTH) {
+          throw new V2HttpError(400, `Focus note must be at most ${MAX_NOTE_LENGTH} characters.`);
+        }
+        await withProjectLock(projectDir, async () => {
+          if (deletingProjects.has(projectId)) {
+            throw new V2HttpError(409, `Project "${projectId}" is being deleted.`);
+          }
+          const project = await readProject(projectDir);
+          if ((project.guidance ?? []).length >= 50) {
+            throw new V2HttpError(400, "Project guidance list is limited to 50 notes; remove older notes first.");
+          }
+          if (req.claimId !== undefined) {
+            const targetClaim = project.claims.find((c) => c.id === req.claimId);
+            if (!targetClaim) {
+              throw new V2HttpError(404, `Claim "${req.claimId}" not found.`);
+            }
+            if (targetClaim.retiredAt !== undefined) {
+              throw new V2HttpError(409, `Cannot attach guidance to retired claim "${req.claimId}".`);
+            }
+          }
+          const now = new Date().toISOString();
+          const existingIds = new Set((project.guidance ?? []).map((g) => g.id));
+          let guidanceId = assertValidId(`guid-${randomBytes(4).toString("hex")}`, "guidanceId");
+          while (existingIds.has(guidanceId)) {
+            guidanceId = assertValidId(`guid-${randomBytes(4).toString("hex")}`, "guidanceId");
+          }
+          const guidanceItem: ProjectGuidanceItem = {
+            id: guidanceId,
+            text: trimmedPrompt,
+            ...(req.claimId !== undefined ? { claimId: req.claimId } : {}),
+            createdAt: now,
+          };
+          const updatedProject: DraftProject = {
+            ...project,
+            guidance: [...(project.guidance ?? []), guidanceItem],
+            updatedAt: now,
+          };
+          await writeProject(projectDir, updatedProject);
+          await invalidateUndoForScientistEdit(projectId, projectDir);
+          await writeDraftMarkdownFile(projectDir, updatedProject);
+          bumpProjectRevision(projectId);
+        });
+        emitChanged(projectId, { bump: false });
+        const state = await buildProjectState(projectId, projectDir);
+        sendJson(response, { runId: null, state }, 201);
+        return;
+      }
+
       const choice =
         req.choice !== undefined
           ? validateAgentProgramChoice(req.choice, options.agentPrograms)
           : await resolveProjectChoice(projectId, projectDir);
 
       lastErrorByProject.delete(projectId);
-      const launched = await agentRunner.startAskRun(projectId, projectDir, req.prompt.trim(), {
-        ...(req.claimId !== undefined ? { claimId: req.claimId } : {}),
-        ...(req.kind !== undefined ? { kind: req.kind } : {}),
-        ...(choice !== undefined ? { choice } : {}),
-      });
-      attachRunOutcomeHandler(projectId, projectDir, launched);
+
+      // Route explicit web-search prompts directly to the isolated two-turn search run.
+      const searchIntent =
+        req.kind !== "literature" && req.isHypothesis !== true
+          ? detectAskWebSearchIntent(trimmedPrompt)
+          : ({ isSearch: false } as const);
+      if (searchIntent.isSearch) {
+        await launchTrackedUserRun(projectId, projectDir, "search", () =>
+          agentRunner.startSearchRun(projectId, projectDir, {
+            query: trimmedPrompt,
+            ...(req.claimId !== undefined ? { claimId: req.claimId } : {}),
+            kind: searchIntent.kind,
+            ...(choice !== undefined ? { choice } : {}),
+          }),
+        );
+        emitChanged(projectId);
+        sendJson(response, await buildProjectState(projectId, projectDir), 202);
+        return;
+      }
+
+      const isHypothesis = req.isHypothesis === true || detectHypothesisIntent(trimmedPrompt);
+      await launchTrackedUserRun(projectId, projectDir, req.kind ?? "ask", () =>
+        agentRunner.startAskRun(projectId, projectDir, trimmedPrompt, {
+          ...(req.claimId !== undefined ? { claimId: req.claimId } : {}),
+          ...(req.kind !== undefined ? { kind: req.kind } : {}),
+          ...(isHypothesis ? { isHypothesis: true } : {}),
+          ...(choice !== undefined ? { choice } : {}),
+        }),
+      );
       emitChanged(projectId);
       sendJson(response, await buildProjectState(projectId, projectDir), 202);
     });
@@ -1848,9 +3407,11 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         };
         let result;
         try {
-          result = await agentRunner.runDeterministicBreakIt(projectDir, claimId, req, {
-            actor: "scientist",
-          });
+          result = await runDeterministicWithSnapshot(projectId, projectDir, "break-it", () =>
+            agentRunner.runDeterministicBreakIt(projectDir, claimId, req, {
+              actor: "scientist",
+            }),
+          );
         } catch (err) {
           if (err instanceof TypeError) {
             throw new V2HttpError(400, "Missing or invalid Break-It parameter.");
@@ -1867,8 +3428,9 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
       const choice =
         body.choice !== undefined ? validateAgentProgramChoice(body.choice, options.agentPrograms) : undefined;
       lastErrorByProject.delete(projectId);
-      const launched = await agentRunner.startBreakItRun(projectId, projectDir, claimId, choice);
-      attachRunOutcomeHandler(projectId, projectDir, launched);
+      await launchTrackedUserRun(projectId, projectDir, "break-it", () =>
+        agentRunner.startBreakItRun(projectId, projectDir, claimId, choice),
+      );
       emitChanged(projectId);
       sendJson(response, await buildProjectState(projectId, projectDir), 202);
     });
@@ -1914,18 +3476,25 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         throw new V2HttpError(400, 'Autopilot mode must be "guided" or "full-auto".');
       }
 
+      if (body.allowWebSearch !== undefined && typeof body.allowWebSearch !== "boolean") {
+        throw new V2HttpError(400, "allowWebSearch must be a boolean.");
+      }
+
       const config: V2AutopilotConfig = {
-        scope: body.scope as V2AutopilotScope,
+        scope: (body.scope ?? "all") as V2AutopilotScope,
         maxDurationMs: body.maxDurationMs as number,
-        maxRuns: body.maxRuns as number,
-        stopWhen: body.stopWhen as V2AutopilotStopWhen,
-        ...(body.mode !== undefined ? { mode: body.mode } : {}),
+        maxRuns: (body.maxRuns ?? 25) as number,
+        stopWhen: (body.stopWhen ?? "separated") as V2AutopilotStopWhen,
+        mode: (body.mode ?? "full-auto") as "guided" | "full-auto",
         ...(choice !== undefined ? { choice } : {}),
         ...(typeof body.crossProviderBreakIt === "boolean"
           ? { crossProviderBreakIt: body.crossProviderBreakIt }
           : {}),
+        ...(typeof body.allowWebSearch === "boolean" ? { allowWebSearch: body.allowWebSearch } : {}),
       };
 
+      const apReserveToken = `ap-launch-${randomBytes(4).toString("hex")}`;
+      assertAndReserveOutermostRun(projectId, apReserveToken);
       try {
         await autopilot.start(projectId, projectDir, config);
       } catch (err) {
@@ -1934,6 +3503,8 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
           throw new V2HttpError(409, msg);
         }
         throw new V2HttpError(400, msg);
+      } finally {
+        releaseOutermostRun(projectId, apReserveToken);
       }
       emitChanged(projectId);
       sendJson(response, await buildProjectState(projectId, projectDir), 202);
@@ -2076,6 +3647,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         exportedChecks: exported.exportedChecks,
         ...(exported.skippedChecks.length > 0 ? { skippedChecks: exported.skippedChecks } : {}),
         ...(exported.warnings.length > 0 ? { warnings: exported.warnings } : {}),
+        ...(exported.referenceSources.length > 0 ? { referenceSources: exported.referenceSources } : {}),
       };
       sendJson(response, payload, 201);
     });
@@ -2195,10 +3767,10 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
     if (error instanceof InvalidExportRequest) {
       return { status: 400, message: error.message };
     }
-    if (error instanceof SandboxUnavailableError) {
+    if (error instanceof SandboxUnavailableError || error instanceof AgentProgramUnavailable) {
       return { status: 503, message: error.message };
     }
-    if (error instanceof SnapshotStaleError) {
+    if (error instanceof SnapshotStaleError || error instanceof TrackedChangeConflictError) {
       return { status: 409, message: error.message };
     }
     if (error instanceof Error) {
@@ -2206,8 +3778,11 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
       if (/not found/i.test(msg)) {
         return { status: 404, message: msg };
       }
+      if (/was not started:|not signed in|not installed|cannot start/i.test(msg)) {
+        return { status: 503, message: msg };
+      }
       if (
-        /already exists|already running|already accepted|already rejected|already been undone|already explains|cannot generate rivals|retired/i.test(
+        /already exists|already running|already accepted|already rejected|already been undone|already explains|cannot generate rivals|retired|unresolved live value|has not been accepted yet|forms a cycle|still references check/i.test(
           msg,
         )
       ) {
@@ -2275,6 +3850,46 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         return true;
       }
 
+      if (parts.length === 5 && section === "sources" && method === "DELETE") {
+        await handleRemoveSource(projectId, request, response);
+        return true;
+      }
+
+      if (parts.length === 6 && section === "sources" && parts[5] === "read-new" && method === "POST") {
+        await handleReadNewSources(projectId, request, response);
+        return true;
+      }
+
+      if (parts.length === 5 && section === "pin" && method === "POST") {
+        await handlePinClaim(projectId, request, response);
+        return true;
+      }
+
+      if (parts.length === 6 && section === "question" && parts[5] === "select" && method === "POST") {
+        await handleSelectQuestion(projectId, request, response);
+        return true;
+      }
+
+      if (parts.length === 5 && section === "direction" && method === "POST") {
+        await handleStartDirection(projectId, request, response);
+        return true;
+      }
+
+      if (parts.length === 6 && section === "direction" && parts[5] === "resolve" && method === "POST") {
+        await handleResolveDirection(projectId, request, response);
+        return true;
+      }
+
+      if (parts.length === 5 && section === "search" && method === "POST") {
+        await handleSearchSources(projectId, request, response);
+        return true;
+      }
+
+      if (parts.length === 5 && section === "search-settings" && method === "PATCH") {
+        await handleUpdateSearchSettings(projectId, request, response);
+        return true;
+      }
+
       if (parts.length === 5 && section === "intake" && method === "POST") {
         await handleStartIntake(projectId, request, response);
         return true;
@@ -2309,6 +3924,17 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         method === "POST"
       ) {
         await handleConfirmClaim(projectId, parts[5], response);
+        return true;
+      }
+
+      if (
+        parts.length === 7 &&
+        section === "claims" &&
+        parts[5] !== undefined &&
+        parts[6] === "dismiss" &&
+        method === "POST"
+      ) {
+        await handleDismissClaim(projectId, parts[5], request, response);
         return true;
       }
 
@@ -2465,6 +4091,11 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
       }
       activeSseConnections.clear();
       await Promise.allSettled([autopilot.close(), agentRunner.close()]);
+      while (inFlightOpsByProject.size > 0) {
+        const pending = Array.from(inFlightOpsByProject.values()).flatMap((set) => Array.from(set));
+        if (pending.length === 0) break;
+        await Promise.allSettled(pending);
+      }
     },
   };
 }

@@ -1,11 +1,46 @@
 // Deterministic data-unit independence classification and exact maximum disjoint clique computation.
 
-import type { Check, CheckKind, DataRelation, DataUnit } from "./types.ts";
+import type { Check, CheckKind, CheckOrigin, DataRelation, DataUnit } from "./types.ts";
 
 export interface CheckRelationMeta {
   kind: CheckKind;
   passageSourceHash?: string;
   passagePage?: number;
+  origin?: CheckOrigin;
+  declaredInputs?: readonly string[];
+}
+
+const PUBLIC_ACCESSION_PATTERN =
+  /^(?:GSE\d+|PRJ[A-Z]+\d+|SRP\d+|ERR\d+|DRP\d+|E-[A-Z]+-\d+|ZENODO[:.]\d+)$/i;
+
+export function isFetchedCheck(check: Pick<Check, "origin" | "declaredInputs">): boolean {
+  return check.origin === "fetched" || check.declaredInputs.some((p) => p.startsWith("fetched/"));
+}
+
+function isFetchedMeta(meta?: CheckRelationMeta): boolean {
+  if (!meta) return false;
+  return meta.origin === "fetched" || (meta.declaredInputs?.some((p) => p.startsWith("fetched/")) ?? false);
+}
+
+function isFetchedPassageMeta(meta?: CheckRelationMeta): boolean {
+  return isFetchedMeta(meta) && meta?.kind === "passage";
+}
+
+function hasTabularSamplingProvenance(unit: DataUnit): boolean {
+  return (
+    toTrimmedSet(unit.unitIds).size > 0 ||
+    Object.values(unit.rowFingerprintCounts).some((count) => count > 0)
+  );
+}
+
+function getVerifiedAccessionSet(cohortSet: ReadonlySet<string>): Set<string> {
+  const out = new Set<string>();
+  for (const id of cohortSet) {
+    if (PUBLIC_ACCESSION_PATTERN.test(id)) {
+      out.add(id.toUpperCase());
+    }
+  }
+  return out;
 }
 
 export interface MaxDisjointCliqueResult {
@@ -221,22 +256,56 @@ export function classifyDataRelation(
     };
   }
 
-  // 3. disjoint (requires positive comparable sampling provenance on BOTH checks)
-  if (cohortSetA.size > 0 && cohortSetB.size > 0) {
+  const eitherFetched = isFetchedMeta(metaA) || isFetchedMeta(metaB);
+  const eitherFetchedPassage = isFetchedPassageMeta(metaA) || isFetchedPassageMeta(metaB);
+  const accSetA = eitherFetched ? getVerifiedAccessionSet(cohortSetA) : null;
+  const accSetB = eitherFetched ? getVerifiedAccessionSet(cohortSetB) : null;
+
+  if (accSetA && accSetB && accSetA.size > 0 && accSetB.size > 0 && hasIntersection(accSetA, accSetB)) {
     return {
-      relation: "disjoint",
-      reason: "Disjoint study cohort provenance",
+      relation: "overlapping",
+      reason: "Shared study cohort or accession identifier",
       ...diag,
     };
   }
-  if (globalUnitsA && globalUnitsB && globalUnitsA.size > 0 && globalUnitsB.size > 0) {
+
+  // Fetched literature/passage checks can detect overlap via shared accessions,
+  // but regex-scraped accessions never establish dataset independence.
+  if (eitherFetchedPassage) {
+    return {
+      relation: "unknown",
+      reason: "Independence not established for fetched literature",
+      ...diag,
+    };
+  }
+
+  // 3. disjoint (requires positive comparable sampling provenance on BOTH checks)
+  const bothDataChecks = metaA?.kind !== "passage" && metaB?.kind !== "passage";
+  if (cohortSetA.size > 0 && cohortSetB.size > 0) {
+    if (!eitherFetched) {
+      return {
+        relation: "disjoint",
+        reason: "Disjoint study cohort provenance",
+        ...diag,
+      };
+    }
+    const bothHaveTabularProvenance = bothDataChecks && hasTabularSamplingProvenance(a) && hasTabularSamplingProvenance(b);
+    if (bothHaveTabularProvenance) {
+      return {
+        relation: "disjoint",
+        reason: "Disjoint study cohort provenance with verified tabular sampling",
+        ...diag,
+      };
+    }
+  }
+  if ((!eitherFetched || bothDataChecks) && globalUnitsA && globalUnitsB && globalUnitsA.size > 0 && globalUnitsB.size > 0) {
     return {
       relation: "disjoint",
       reason: "Disjoint global experimental unit IDs",
       ...diag,
     };
   }
-  if (localA && localB && localA.studyId !== localB.studyId) {
+  if ((!eitherFetched || bothDataChecks) && localA && localB && localA.studyId !== localB.studyId) {
     return {
       relation: "disjoint",
       reason: `Disjoint study-scoped local units ("${localA.studyId}" vs "${localB.studyId}")`,
@@ -247,15 +316,19 @@ export function classifyDataRelation(
   // 4. unknown
   return {
     relation: "unknown",
-    reason: "Insufficient comparable sampling provenance to establish independence",
+    reason: eitherFetched
+      ? "Independence not established for fetched sources"
+      : "Insufficient comparable sampling provenance to establish independence",
     ...diag,
   };
 }
 
-function extractCheckRelationMeta(check: Check): CheckRelationMeta {
+export function extractCheckRelationMeta(check: Check): CheckRelationMeta {
   return {
     kind: check.kind,
     ...(check.passage ? { passageSourceHash: check.passage.sourceHash, passagePage: check.passage.page } : {}),
+    ...(check.origin !== undefined ? { origin: check.origin } : {}),
+    declaredInputs: check.declaredInputs,
   };
 }
 

@@ -4,6 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import type { AgentProgram, AgentRun, RunRequest } from "../../src/agent-programs/agent-program.ts";
+import { createAntigravitySettings } from "../../src/agent-programs/antigravity.ts";
 import {
   ingestAgentProposal,
   inspectSourcesQuick,
@@ -2587,9 +2588,10 @@ test("Fault 3: Autopilot runs intake once on a fresh project and stops cleanly w
     });
     const autopilot = new V2AutopilotController({ agentRunner: runner });
 
-    // First run on fresh project (0 claims, 0 pending, sources/assay.csv exists): runs intake once, then stops awaiting user review.
+    // First run on fresh project (0 claims, 0 pending, sources/assay.csv exists): runs intake once, then stops awaiting user review in explicit guided mode.
     await autopilot.start("proj-fresh", projectDir, {
       scope: "all",
+      mode: "guided",
       maxDurationMs: 30_000,
       maxRuns: 3,
       stopWhen: "separated",
@@ -2609,6 +2611,7 @@ test("Fault 3: Autopilot runs intake once on a fresh project and stops cleanly w
     // Second run while starter claim is still pending: immediately stops with awaiting-user-review without re-running intake.
     await autopilot.start("proj-fresh", projectDir, {
       scope: "all",
+      mode: "guided",
       maxDurationMs: 30_000,
       maxRuns: 3,
       stopWhen: "separated",
@@ -2885,6 +2888,47 @@ payload = {
     await runner.close();
   } finally {
     await rm(cacheDir, { recursive: true, force: true });
+    await cleanup();
+  }
+});
+
+test("Antigravity compatibility: V2AgentRunner scratchRootFolder keeps disposableStagingDir outside os.tmpdir() so createAntigravitySettings succeeds", async () => {
+  const { projectDir, cleanup } = await createTempProject();
+  // Place simulated appDataFolder outside os.tmpdir() (mirroring ~/Library/Application Support/deep-dive).
+  const fakeAppData = await mkdtemp(path.join(homedir(), ".deep-dive-v2-agy-test-"));
+  const packageCache = path.join(fakeAppData, "package-cache");
+  const pythonsDir = path.join(fakeAppData, "python");
+  const scratchRoot = path.join(fakeAppData, "v2-agent-workspaces");
+
+  try {
+    await Promise.all([mkdir(packageCache, { recursive: true }), mkdir(pythonsDir, { recursive: true })]);
+    let capturedRequest: RunRequest | undefined;
+    const provider = createFakeAgentProgram("Antigravity", "gemini-4-neon", async (req) => {
+      capturedRequest = req;
+      // Must NOT throw Antigravity's tmpdir overlap error!
+      const settings = createAntigravitySettings(req);
+      assert.ok(settings.permissions.allow.some((rule) => rule.startsWith("write_file(")));
+      const stagingDir = extractStagingDir(req);
+      await writeFile(path.join(stagingDir, "proposal.json"), JSON.stringify({ checks: [], changes: [] }), "utf8");
+    });
+
+    const runner = new V2AgentRunner({
+      agentPrograms: [provider.program],
+      packageCacheFolder: packageCache,
+      pythonsFolder: pythonsDir,
+      uvPath: "/usr/bin/env",
+      sandboxMode: "workspace-only",
+      scratchRootFolder: scratchRoot,
+    });
+
+    const launched = await runner.startIntakeRun("proj-agy", projectDir);
+    const outcome = await launched.done;
+    assert.equal(outcome.error, undefined);
+    assert.ok(capturedRequest !== undefined);
+    assert.ok(capturedRequest.boardFolder.startsWith(scratchRoot));
+    await runner.close();
+  } finally {
+    await rm(fakeAppData, { recursive: true, force: true });
     await cleanup();
   }
 });

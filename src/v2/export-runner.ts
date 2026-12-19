@@ -2,6 +2,7 @@
 
 import { chmod, copyFile, lstat, mkdir, readdir, realpath, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
+import type { V2ExportReferenceSource } from "./api-types.ts";
 import { PLOT_STYLE_FILE, resolvePlotStylePath } from "./check-runner.ts";
 import { renderDraftMarkdown } from "./draft-renderer.ts";
 import { evaluateProject } from "./evaluator.ts";
@@ -14,6 +15,7 @@ import {
   resolveSafeProjectPath,
   sha256File,
 } from "./store.ts";
+import type { FetchedSourceRecord } from "./types.ts";
 
 const DEFAULT_TOLERANCE = 1e-6;
 const PROJECT_FILE = "project.json";
@@ -46,6 +48,7 @@ export interface ExportBundleResult {
   exportedChecks: string[];
   skippedChecks: SkippedExportCheck[];
   warnings: string[];
+  referenceSources: V2ExportReferenceSource[];
 }
 
 function isErrnoWithCode(error: unknown, code: string): boolean {
@@ -321,6 +324,107 @@ def _serialize_scalar(val: Any) -> str:
     raise ValueError(f"Unsupported scalar value: {val!r}")
 
 
+def _validate_result_table(table: Any) -> dict[str, Any] | None:
+    if isinstance(table, list):
+        if len(table) == 0:
+            return None
+        columns: list[str] = []
+        seen_columns: set[str] = set()
+        rows: list[dict[str, Any]] = []
+        for idx, raw_row in enumerate(table):
+            if not isinstance(raw_row, dict):
+                raise ValueError(f"result.table[{idx}] must be an object")
+            validated_row: dict[str, Any] = {}
+            for col, cell in raw_row.items():
+                if not isinstance(col, str) or len(col.strip()) == 0:
+                    raise ValueError(f"result.table[{idx}] contains an empty column name")
+                if col not in seen_columns:
+                    seen_columns.add(col)
+                    columns.append(col)
+                if cell is None or isinstance(cell, (str, bool)):
+                    validated_row[col] = cell
+                elif _is_number(cell):
+                    if not math.isfinite(float(cell)):
+                        raise ValueError(f"result.table[{idx}][{col!r}] must be finite")
+                    validated_row[col] = cell
+                else:
+                    raise ValueError(f"result.table[{idx}][{col!r}] has unsupported type {type(cell).__name__}")
+            rows.append(validated_row)
+
+        columns.sort()
+
+        key_col: str | None = None
+        for col in columns:
+            seen_keys: set[str] = set()
+            usable = True
+            for row in rows:
+                if col not in row or row[col] is None:
+                    usable = False
+                    break
+                key_str = _serialize_scalar(row[col])
+                if key_str in seen_keys:
+                    usable = False
+                    break
+                seen_keys.add(key_str)
+            if usable:
+                key_col = col
+                break
+
+        if key_col is None:
+            synth_key = "row_index"
+            if synth_key in seen_columns:
+                synth_key = "_row_index"
+                suffix = 2
+                while synth_key in seen_columns:
+                    synth_key = f"_row_index_{suffix}"
+                    suffix += 1
+            key_col = synth_key
+            columns = [synth_key, *columns]
+            rows = [{synth_key: idx + 1, **row} for idx, row in enumerate(rows)]
+
+        return {"keyColumn": key_col, "columns": columns, "rows": rows}
+
+    if not isinstance(table, dict):
+        raise ValueError("result.table must be an object")
+    key_col = table.get("keyColumn")
+    columns = table.get("columns")
+    rows = table.get("rows")
+    if not isinstance(key_col, str) or len(key_col.strip()) == 0:
+        raise ValueError("result.table.keyColumn must be a non-empty string")
+    if not isinstance(columns, list) or len(columns) == 0 or not all(isinstance(c, str) and c.strip() for c in columns):
+        raise ValueError("result.table.columns must be a non-empty list of strings")
+    if len(set(columns)) != len(columns):
+        raise ValueError("result.table.columns contains duplicate column names")
+    if key_col not in columns:
+        raise ValueError(f"result.table.keyColumn {key_col!r} not in columns")
+    if not isinstance(rows, list):
+        raise ValueError("result.table.rows must be a list")
+    seen_keys: set[str] = set()
+    for idx, row in enumerate(rows):
+        if not isinstance(row, dict):
+            raise ValueError(f"result.table.rows[{idx}] must be an object")
+        if key_col not in row or row[key_col] is None:
+            raise ValueError(f"result.table.rows[{idx}] missing keyColumn {key_col!r}")
+        raw_key = row[key_col]
+        if _is_number(raw_key) and not math.isfinite(float(raw_key)):
+            raise ValueError(f"result.table.rows[{idx}][{key_col!r}] must be finite")
+        if not isinstance(raw_key, (str, int, float, bool)):
+            raise ValueError(f"result.table.rows[{idx}][{key_col!r}] must be scalar")
+        key_str = _serialize_scalar(raw_key)
+        if key_str in seen_keys:
+            raise ValueError(f"Duplicate table row key {key_str!r} in column {key_col!r}")
+        seen_keys.add(key_str)
+        for col, cell in row.items():
+            if cell is None or isinstance(cell, (str, bool)):
+                continue
+            if _is_number(cell):
+                if not math.isfinite(float(cell)):
+                    raise ValueError(f"result.table.rows[{idx}][{col!r}] must be finite")
+                continue
+            raise ValueError(f"result.table.rows[{idx}][{col!r}] has unsupported type {type(cell).__name__}")
+    return table
+
+
 def _validate_result_payload(payload: Any, out_dir: Path) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError("out/result.json must be a JSON object")
@@ -361,45 +465,13 @@ def _validate_result_payload(payload: Any, out_dir: Path) -> dict[str, Any]:
                 raise ValueError(f"result.intervals[{key!r}].low ({lo}) must be <= high ({hi})")
 
     if "table" in payload and payload["table"] is not None:
-        table = payload["table"]
-        if not isinstance(table, dict):
-            raise ValueError("result.table must be an object")
-        key_col = table.get("keyColumn")
-        columns = table.get("columns")
-        rows = table.get("rows")
-        if not isinstance(key_col, str) or len(key_col.strip()) == 0:
-            raise ValueError("result.table.keyColumn must be a non-empty string")
-        if not isinstance(columns, list) or len(columns) == 0 or not all(isinstance(c, str) and c.strip() for c in columns):
-            raise ValueError("result.table.columns must be a non-empty list of strings")
-        if len(set(columns)) != len(columns):
-            raise ValueError("result.table.columns contains duplicate column names")
-        if key_col not in columns:
-            raise ValueError(f"result.table.keyColumn {key_col!r} not in columns")
-        if not isinstance(rows, list):
-            raise ValueError("result.table.rows must be a list")
-        seen_keys: set[str] = set()
-        for idx, row in enumerate(rows):
-            if not isinstance(row, dict):
-                raise ValueError(f"result.table.rows[{idx}] must be an object")
-            if key_col not in row or row[key_col] is None:
-                raise ValueError(f"result.table.rows[{idx}] missing keyColumn {key_col!r}")
-            raw_key = row[key_col]
-            if _is_number(raw_key) and not math.isfinite(float(raw_key)):
-                raise ValueError(f"result.table.rows[{idx}][{key_col!r}] must be finite")
-            if not isinstance(raw_key, (str, int, float, bool)):
-                raise ValueError(f"result.table.rows[{idx}][{key_col!r}] must be scalar")
-            key_str = _serialize_scalar(raw_key)
-            if key_str in seen_keys:
-                raise ValueError(f"Duplicate table row key {key_str!r} in column {key_col!r}")
-            seen_keys.add(key_str)
-            for col, cell in row.items():
-                if cell is None or isinstance(cell, (str, bool)):
-                    continue
-                if _is_number(cell):
-                    if not math.isfinite(float(cell)):
-                        raise ValueError(f"result.table.rows[{idx}][{col!r}] must be finite")
-                    continue
-                raise ValueError(f"result.table.rows[{idx}][{col!r}] has unsupported type {type(cell).__name__}")
+        normalized_table = _validate_result_table(payload["table"])
+        if normalized_table is None:
+            payload = dict(payload)
+            payload.pop("table", None)
+        elif normalized_table is not payload["table"]:
+            payload = dict(payload)
+            payload["table"] = normalized_table
 
     if "figurePath" in payload and payload["figurePath"] is not None:
         fig_rel = _assert_safe_rel_path(payload["figurePath"], "result.figurePath")
@@ -835,13 +907,30 @@ def main() -> int:
         if not isinstance(manifest, dict):
             raise ValueError("expected/manifest.json must contain a JSON object")
         manifest_sources = manifest.get("exportedSources")
+        manifest_reference_raw = manifest.get("referenceSources", [])
         manifest_checks = manifest.get("checks")
         manifest_claims = manifest.get("claims")
         manifest_skipped_raw = manifest.get("skippedFailedChecks", [])
         if not isinstance(manifest_sources, dict) or not isinstance(manifest_checks, list) or not isinstance(manifest_claims, list):
             raise ValueError("expected/manifest.json missing exportedSources, checks, or claims")
+        if not isinstance(manifest_reference_raw, list):
+            raise ValueError("expected/manifest.json referenceSources must be a list")
         if not isinstance(manifest_skipped_raw, list):
             raise ValueError("expected/manifest.json skippedFailedChecks must be a list")
+        reference_sources_by_rel: dict[str, dict[str, Any]] = {}
+        for entry in manifest_reference_raw:
+            if not isinstance(entry, dict):
+                raise ValueError(f"expected/manifest.json contains invalid referenceSources entry: {entry!r}")
+            ref_rel = _assert_safe_rel_path(entry.get("relPath"), "manifest.referenceSources.relPath")
+            ref_url = entry.get("finalUrl")
+            ref_hash = entry.get("sha256")
+            if not isinstance(ref_url, str) or not ref_url.strip():
+                raise ValueError(f"expected/manifest.json referenceSources[{ref_rel!r}] missing finalUrl")
+            if not isinstance(ref_hash, str) or not ref_hash.strip():
+                raise ValueError(f"expected/manifest.json referenceSources[{ref_rel!r}] missing sha256")
+            if ref_rel in reference_sources_by_rel:
+                raise ValueError(f"expected/manifest.json contains duplicate referenceSources entry {ref_rel!r}")
+            reference_sources_by_rel[ref_rel] = entry
         skipped_failed_ids: set[str] = set()
         for entry in manifest_skipped_raw:
             if not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or not ID_RE.match(entry["id"]):
@@ -889,6 +978,52 @@ def main() -> int:
             )
             continue
         verified_sources[src_rel] = actual_hash
+
+    # Step 1a-ref: Verify external referenceSources gracefully (not_bundled when absent; hash-checked when supplied).
+    reference_source_statuses: list[dict[str, Any]] = []
+    for ref_rel in sorted(reference_sources_by_rel.keys()):
+        ref_entry = reference_sources_by_rel[ref_rel]
+        expected_hash = ref_entry["sha256"]
+        final_url = ref_entry["finalUrl"]
+        try:
+            src_path = _resolve_inside(sources_dir, ref_rel, f"manifest.referenceSource({ref_rel})")
+        except Exception as exc:
+            errors.append(f"manifest: invalid reference source path {ref_rel!r}: {exc}")
+            continue
+        if not src_path.is_file():
+            reference_source_statuses.append(
+                {
+                    "relPath": ref_rel,
+                    "status": "not_bundled",
+                    "finalUrl": final_url,
+                    "sha256": expected_hash,
+                }
+            )
+            continue
+        actual_hash = _sha256_file(src_path)
+        if actual_hash != expected_hash:
+            errors.append(
+                f"manifest: SHA-256 mismatch for reference source sources/{ref_rel} (expected {expected_hash}, got {actual_hash})"
+            )
+            reference_source_statuses.append(
+                {
+                    "relPath": ref_rel,
+                    "status": "hash_mismatch",
+                    "finalUrl": final_url,
+                    "sha256": expected_hash,
+                    "actualSha256": actual_hash,
+                }
+            )
+            continue
+        verified_sources[ref_rel] = actual_hash
+        reference_source_statuses.append(
+            {
+                "relPath": ref_rel,
+                "status": "verified",
+                "finalUrl": final_url,
+                "sha256": expected_hash,
+            }
+        )
 
     # Step 1b: Validate complete check and claim inventory against expected/manifest.json.
     manifest_checks_by_id: dict[str, dict[str, Any]] = {}
@@ -1057,6 +1192,30 @@ def main() -> int:
                 errors.append(f"{cid}: invalid passage sourceFile {src_rel!r}: {exc}")
                 continue
             if not src_path.is_file():
+                if src_rel in reference_sources_by_rel:
+                    if check.get("verdict") != manifest_entry.get("verdict"):
+                        errors.append(
+                            f"{cid}: passage verdict mismatch (expected {manifest_entry.get('verdict')!r}, got {check.get('verdict')!r})"
+                        )
+                        continue
+                    ref_entry = reference_sources_by_rel[src_rel]
+                    if expected_hash != ref_entry["sha256"]:
+                        errors.append(
+                            f"{cid}: passage sourceHash mismatch against manifest referenceSources[{src_rel!r}] (passage={expected_hash!r}, reference={ref_entry['sha256']!r})"
+                        )
+                        continue
+                    verified_checks.append(
+                        {
+                            "checkId": cid,
+                            "kind": "passage",
+                            "verdict": check.get("verdict"),
+                            "status": "not_bundled",
+                            "sourceFile": src_rel,
+                            "finalUrl": ref_entry["finalUrl"],
+                            "sha256": expected_hash,
+                        }
+                    )
+                    continue
                 errors.append(f"{cid}: missing passage source sources/{src_rel}")
                 continue
             actual_hash = _sha256_file(src_path)
@@ -1080,6 +1239,7 @@ def main() -> int:
             "ok": False,
             "tolerance": args.tolerance,
             "verifiedSources": sorted(verified_sources.keys()),
+            "referenceSources": reference_source_statuses,
             "verifiedChecks": verified_checks,
             "resolvedLiveValues": [],
             "errors": errors,
@@ -1173,18 +1333,26 @@ def main() -> int:
                 continue
 
             try:
-                actual_payload = _validate_result_payload(
-                    json.loads(result_path.read_text(encoding="utf-8")),
-                    tmp_out,
-                )
+                raw_actual = json.loads(result_path.read_text(encoding="utf-8"))
+                actual_payload = _validate_result_payload(raw_actual, tmp_out)
+                if actual_payload is not raw_actual:
+                    result_path.write_text(json.dumps(actual_payload, indent=2) + "\\n", encoding="utf-8")
             except Exception as exc:
                 errors.append(f"{cid}: invalid out/result.json: {exc}")
                 continue
 
             expected_payload = json.loads(expected_result_path.read_text(encoding="utf-8"))
-            if isinstance(expected_payload, dict) and "details" in expected_payload and not isinstance(expected_payload["details"], dict):
-                expected_payload = dict(expected_payload)
-                expected_payload.pop("details", None)
+            if isinstance(expected_payload, dict):
+                if "table" in expected_payload and isinstance(expected_payload["table"], list):
+                    normalized_expected_table = _validate_result_table(expected_payload["table"])
+                    expected_payload = dict(expected_payload)
+                    if normalized_expected_table is None:
+                        expected_payload.pop("table", None)
+                    else:
+                        expected_payload["table"] = normalized_expected_table
+                if "details" in expected_payload and not isinstance(expected_payload["details"], dict):
+                    expected_payload = dict(expected_payload)
+                    expected_payload.pop("details", None)
             mismatches = _compare_results(cid, actual_payload, expected_payload, args.tolerance)
             if actual_payload.get("verdict") != manifest_entry.get("verdict"):
                 mismatches.append(
@@ -1225,6 +1393,7 @@ def main() -> int:
         "ok": len(errors) == 0,
         "tolerance": args.tolerance,
         "verifiedSources": sorted(verified_sources.keys()),
+        "referenceSources": reference_source_statuses,
         "verifiedChecks": verified_checks,
         "skippedFailedChecks": manifest_skipped_raw,
         "resolvedLiveValues": resolved_live_values,
@@ -1261,15 +1430,23 @@ export async function exportReproducibleBundle(
 
   const allCheckIds = Object.keys(project.checks).sort();
   const requiredCheckIds = new Set<string>();
+  const activeLinkedCheckIds = new Set<string>();
   for (const claim of project.claims) {
     if (claim.retiredAt !== undefined) continue;
     for (const ref of parseValueRefs(claim.text).refs) {
       requiredCheckIds.add(ref.checkId);
+      activeLinkedCheckIds.add(ref.checkId);
     }
     for (const link of claim.evidence) {
+      activeLinkedCheckIds.add(link.checkId);
       if (link.role === "primary" || link.role === "replication" || link.role === "control") {
         requiredCheckIds.add(link.checkId);
       }
+    }
+  }
+  for (const checkId of activeLinkedCheckIds) {
+    if (!Object.hasOwn(project.checks, checkId)) {
+      throw new Error(`Cannot export bundle: active claim depends on missing check "${checkId}"`);
     }
   }
 
@@ -1296,11 +1473,28 @@ export async function exportReproducibleBundle(
   const requiredSources = new Set<string>();
   const lineageHashes = new Set<string>();
 
+  // Fetched publisher PDFs under sources/fetched/ are listed in manifest.referenceSources
+  // instead of bundled into sources/ so publisher PDFs are never redistributed.
+  const fetchedPaperByRelPath = new Map<string, FetchedSourceRecord>();
+  for (const record of project.fetchedSources ?? []) {
+    if (record.kind !== "paper") continue;
+    const safeRel = assertSafeRelativePath(record.relPath, "project.fetchedSources.relPath");
+    if (safeRel.startsWith("fetched/")) {
+      fetchedPaperByRelPath.set(safeRel, record);
+    }
+  }
+
   for (const checkId of allCheckIds) {
     const check = project.checks[checkId]!;
     const freshness = evaluated.checkFreshness[checkId];
     if (freshness?.isStale) {
-      throw new Error(`Cannot export bundle: check "${checkId}" is stale (${freshness.reasons.join("; ")})`);
+      if (activeLinkedCheckIds.has(checkId)) {
+        throw new Error(`Cannot export bundle: check "${checkId}" is stale (${freshness.reasons.join("; ")})`);
+      }
+      const reason = `Check is stale (${freshness.reasons.join("; ")})`;
+      skippedChecks.push({ checkId, reason });
+      warnings.push(`Skipped stale unreferenced/retired check "${checkId}": ${reason}`);
+      continue;
     }
 
     if (check.kind === "data") {
@@ -1321,7 +1515,13 @@ export async function exportReproducibleBundle(
 
     exportedChecks.push(checkId);
     for (const input of check.declaredInputs) {
-      requiredSources.add(assertSafeRelativePath(input, `check("${checkId}").declaredInputs entry`));
+      const safeInput = assertSafeRelativePath(input, `check("${checkId}").declaredInputs entry`);
+      if (check.kind === "data" && fetchedPaperByRelPath.has(safeInput)) {
+        throw new Error(
+          `Cannot export bundle: data check "${checkId}" depends on fetched publisher PDF "${safeInput}", which cannot be redistributed in an export bundle`,
+        );
+      }
+      requiredSources.add(safeInput);
     }
     for (const hash of check.dataUnit.derivedFromHashes) {
       if (hash.trim().length > 0) lineageHashes.add(hash.trim());
@@ -1341,7 +1541,13 @@ export async function exportReproducibleBundle(
         throw new Error(`Cannot export bundle: data check "${checkId}" has no lastRun record`);
       }
       for (const recordedSrc of Object.keys(check.lastRun.inputHashes)) {
-        requiredSources.add(assertSafeRelativePath(recordedSrc, `check("${checkId}").lastRun.inputHashes key`));
+        const safeRecorded = assertSafeRelativePath(recordedSrc, `check("${checkId}").lastRun.inputHashes key`);
+        if (fetchedPaperByRelPath.has(safeRecorded)) {
+          throw new Error(
+            `Cannot export bundle: data check "${checkId}" depends on fetched publisher PDF "${safeRecorded}", which cannot be redistributed in an export bundle`,
+          );
+        }
+        requiredSources.add(safeRecorded);
       }
 
       const scriptRel = resolveCheckScopedRelPath(checkId, check.scriptPath, DEFAULT_SCRIPT_FILE, "scriptPath");
@@ -1378,10 +1584,14 @@ export async function exportReproducibleBundle(
       if (!check.passage) {
         throw new Error(`Cannot export bundle: passage check "${checkId}" is missing passage evidence`);
       }
-      requiredSources.add(assertSafeRelativePath(check.passage.sourceFile, `check("${checkId}").passage.sourceFile`));
+      const passageSourceRel = assertSafeRelativePath(check.passage.sourceFile, `check("${checkId}").passage.sourceFile`);
+      const isReferencePaper = fetchedPaperByRelPath.has(passageSourceRel);
+      if (!isReferencePaper) {
+        requiredSources.add(passageSourceRel);
+      }
       let cropRel: string | undefined;
       let cropFull: string | undefined;
-      if (check.passage.cropPath !== undefined) {
+      if (!isReferencePaper && check.passage.cropPath !== undefined) {
         cropRel = assertSafeRelativePath(check.passage.cropPath, `check("${checkId}").passage.cropPath`);
         const candidate = await resolveSafeProjectPath(projectDir, cropRel, `check("${checkId}").passage.cropPath`);
         try {
@@ -1401,10 +1611,15 @@ export async function exportReproducibleBundle(
     }
   }
 
-  // Include any parent sources in sources/ whose SHA-256 appears in derivedFromHashes or inputHashes.
-  const lineageMatchedSources = await findSourcesMatchingHashes(projectDir, lineageHashes, requiredSources);
+  // Include any parent sources in sources/ whose SHA-256 appears in derivedFromHashes or inputHashes,
+  // excluding fetched publisher PDFs that are exported by reference only.
+  const excludeFromLineage = new Set<string>([...requiredSources, ...fetchedPaperByRelPath.keys()]);
+  const lineageMatchedSources = await findSourcesMatchingHashes(projectDir, lineageHashes, excludeFromLineage);
   for (const matched of lineageMatchedSources) {
     requiredSources.add(matched);
+  }
+  for (const refRel of fetchedPaperByRelPath.keys()) {
+    requiredSources.delete(refRel);
   }
 
   const exportedSources = Array.from(requiredSources).sort();
@@ -1414,6 +1629,28 @@ export async function exportReproducibleBundle(
     const sourceFull = await resolveSafeSourceFile(projectDir, sourceRel, `source("${sourceRel}")`);
     resolvedSourcePaths.set(sourceRel, sourceFull);
     exportedSourceHashes[sourceRel] = await sha256File(sourceFull);
+  }
+
+  const referenceSources: V2ExportReferenceSource[] = [];
+  for (const refRel of Array.from(fetchedPaperByRelPath.keys()).sort()) {
+    const record = fetchedPaperByRelPath.get(refRel)!;
+    let sha256 = record.sha256;
+    try {
+      const sourceFull = await resolveSafeSourceFile(projectDir, refRel, `referenceSource("${refRel}")`);
+      sha256 = await sha256File(sourceFull);
+    } catch (err) {
+      if (!isErrnoWithCode(err, "ENOENT")) {
+        throw err;
+      }
+    }
+    referenceSources.push({
+      relPath: refRel,
+      title: record.title,
+      finalUrl: record.finalUrl,
+      sha256,
+      ...(record.doi !== undefined ? { doi: record.doi } : {}),
+      retrievedAt: record.retrievedAt,
+    });
   }
 
   const dataSpecsById = new Map(dataCheckCopySpecs.map((spec) => [spec.checkId, spec]));
@@ -1467,6 +1704,7 @@ export async function exportReproducibleBundle(
   const manifestPayload = {
     schemaVersion: project.schemaVersion,
     exportedSources: exportedSourceHashes,
+    ...(referenceSources.length > 0 ? { referenceSources } : {}),
     checks: manifestChecks,
     ...(skippedChecks.length > 0
       ? { skippedFailedChecks: skippedChecks.map((s) => ({ id: s.checkId, reason: s.reason })) }
@@ -1529,5 +1767,6 @@ export async function exportReproducibleBundle(
     exportedChecks,
     skippedChecks,
     warnings,
+    referenceSources,
   };
 }

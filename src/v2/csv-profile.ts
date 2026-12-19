@@ -1,8 +1,16 @@
-// Pure RFC-4180 CSV column profiler and CheckDesign validator for Deep Dive v2 (zero external dependencies).
+// Pure RFC-4180 CSV/TSV column profiler and CheckDesign validator for Deep Dive v2 (zero external dependencies).
 
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { detectTabularDelimiter, parseCsvRecords } from "./store.ts";
 import type { CheckDesign } from "./types.ts";
+
+export { parseCsvRecords };
+
+export function isTabularSourceFile(filePath: string): boolean {
+  const lower = filePath.toLowerCase();
+  return lower.endsWith(".csv") || lower.endsWith(".tsv");
+}
 
 export interface CsvColumnQuantiles {
   q20: number;
@@ -38,119 +46,6 @@ const MIN_GROUP_DISTINCT_COUNT = 2;
 const MAX_GROUP_DISTINCT_COUNT = 200;
 const MAX_GROUP_COLUMNS = 3;
 
-/**
- * RFC-4180 CSV parser supporting quoted fields, escaped quotes, embedded newlines,
- * CRLF/LF line endings, and blank trailing lines.
- */
-export function parseCsvRecords(rawText: string): string[][] {
-  const text = rawText.startsWith("\uFEFF") ? rawText.slice(1) : rawText;
-  const records: Array<{ fields: string[]; hadQuotedField: boolean }> = [];
-  let row: string[] = [];
-  let field = "";
-  let inQuotes = false;
-  let fieldStartedQuoted = false;
-  let fieldClosedQuote = false;
-  let rowHadQuotedField = false;
-  let i = 0;
-
-  while (i < text.length) {
-    const ch = text[i]!;
-    if (inQuotes) {
-      if (ch === '"') {
-        if (text[i + 1] === '"') {
-          field += '"';
-          i += 2;
-          continue;
-        }
-        inQuotes = false;
-        fieldClosedQuote = true;
-        i += 1;
-        continue;
-      }
-      field += ch;
-      i += 1;
-      continue;
-    }
-
-    if (fieldClosedQuote) {
-      if (ch === ",") {
-        row.push(field);
-        field = "";
-        fieldStartedQuoted = false;
-        fieldClosedQuote = false;
-        i += 1;
-        continue;
-      }
-      if (ch === "\r" || ch === "\n") {
-        row.push(field);
-        field = "";
-        fieldStartedQuoted = false;
-        fieldClosedQuote = false;
-        records.push({ fields: row, hadQuotedField: rowHadQuotedField });
-        row = [];
-        rowHadQuotedField = false;
-        if (ch === "\r" && text[i + 1] === "\n") {
-          i += 2;
-        } else {
-          i += 1;
-        }
-        continue;
-      }
-      if (ch === " " || ch === "\t") {
-        i += 1;
-        continue;
-      }
-      throw new Error(`Malformed CSV: unexpected character "${ch}" after closing quote`);
-    }
-
-    if (ch === '"') {
-      if (field.length === 0 && !fieldStartedQuoted) {
-        inQuotes = true;
-        fieldStartedQuoted = true;
-        rowHadQuotedField = true;
-        i += 1;
-        continue;
-      }
-      throw new Error("Malformed CSV: unexpected quote inside unquoted field");
-    }
-    if (ch === ",") {
-      row.push(field);
-      field = "";
-      fieldStartedQuoted = false;
-      i += 1;
-      continue;
-    }
-    if (ch === "\r" || ch === "\n") {
-      row.push(field);
-      field = "";
-      fieldStartedQuoted = false;
-      records.push({ fields: row, hadQuotedField: rowHadQuotedField });
-      row = [];
-      rowHadQuotedField = false;
-      if (ch === "\r" && text[i + 1] === "\n") {
-        i += 2;
-      } else {
-        i += 1;
-      }
-      continue;
-    }
-    field += ch;
-    i += 1;
-  }
-
-  if (inQuotes) {
-    throw new Error("Malformed CSV: unclosed quoted field");
-  }
-  if (field.length > 0 || row.length > 0 || fieldStartedQuoted) {
-    row.push(field);
-    records.push({ fields: row, hadQuotedField: rowHadQuotedField });
-  }
-
-  return records
-    .filter((rec) => rec.hadQuotedField || !(rec.fields.length === 1 && rec.fields[0]!.trim() === ""))
-    .map((rec) => rec.fields);
-}
-
 function computeQuantile(sorted: readonly number[], p: number): number {
   if (sorted.length === 1) return sorted[0]!;
   const idx = p * (sorted.length - 1);
@@ -162,22 +57,24 @@ function computeQuantile(sorted: readonly number[], p: number): number {
 }
 
 /**
- * Profiles CSV text into per-column types, counts, samples, min/max, and quantiles.
+ * Profiles CSV/TSV text into per-column types, counts, samples, min/max, and quantiles.
  */
-export function profileCsvText(fileName: string, rawText: string): CsvProfile {
-  const records = parseCsvRecords(rawText);
+export function profileCsvText(fileName: string, rawText: string, delimiter?: "," | "\t"): CsvProfile {
+  const resolvedDelimiter = delimiter ?? detectTabularDelimiter(fileName);
+  const formatLabel = resolvedDelimiter === "\t" ? "TSV" : "CSV";
+  const records = parseCsvRecords(rawText, resolvedDelimiter);
   if (records.length === 0) {
-    throw new Error(`CSV file "${fileName}" is empty`);
+    throw new Error(`${formatLabel} file "${fileName}" is empty`);
   }
 
   const headers = records[0]!.map((h) => h.trim());
   const seenHeaders = new Set<string>();
   for (const h of headers) {
     if (h.length === 0) {
-      throw new Error(`CSV file "${fileName}" contains an empty header column`);
+      throw new Error(`${formatLabel} file "${fileName}" contains an empty header column`);
     }
     if (seenHeaders.has(h)) {
-      throw new Error(`CSV file "${fileName}" contains duplicate header column "${h}"`);
+      throw new Error(`${formatLabel} file "${fileName}" contains duplicate header column "${h}"`);
     }
     seenHeaders.add(h);
   }
@@ -253,18 +150,28 @@ export function profileCsvText(fileName: string, rawText: string): CsvProfile {
 }
 
 /**
- * Profiles a UTF-8 CSV Buffer into a CsvProfile.
+ * Profiles a UTF-8 CSV/TSV Buffer into a CsvProfile.
  */
-export function profileCsvBuffer(fileName: string, buffer: Buffer): CsvProfile {
-  return profileCsvText(fileName, buffer.toString("utf8"));
+export function profileCsvBuffer(fileName: string, buffer: Buffer, delimiter?: "," | "\t"): CsvProfile {
+  return profileCsvText(fileName, buffer.toString("utf8"), delimiter);
 }
 
 /**
- * Reads and profiles a CSV file on disk into column statistics and quantiles.
+ * Reads and profiles a CSV or TSV file on disk into column statistics and quantiles.
  */
-export async function profileCsvFile(csvPath: string, fileName?: string): Promise<CsvProfile> {
+export async function profileCsvFile(
+  csvPath: string,
+  fileName?: string,
+  delimiter?: "," | "\t",
+): Promise<CsvProfile> {
   const rawText = await readFile(csvPath, "utf8");
-  return profileCsvText(fileName ?? path.basename(csvPath), rawText);
+  const resolvedName = fileName ?? path.basename(csvPath);
+  const resolvedDelimiter =
+    delimiter ??
+    (fileName !== undefined && isTabularSourceFile(fileName)
+      ? detectTabularDelimiter(fileName)
+      : detectTabularDelimiter(csvPath));
+  return profileCsvText(resolvedName, rawText, resolvedDelimiter);
 }
 
 function columnContainsValue(col: CsvColumnProfile, target: string): boolean {

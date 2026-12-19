@@ -6,12 +6,18 @@ import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { V2AgentRunner, V2LaunchedRun } from "./agent-runner.ts";
+import type {
+  StartSearchRunOptions,
+  V2AgentRunner,
+  V2LaunchedRun,
+  V2SearchSessionBudget,
+} from "./agent-runner.ts";
 import type {
   V2AutopilotConfig,
   V2AutopilotScope,
   V2AutopilotStatus,
   V2AutopilotStopWhen,
+  V2SourceInfo,
 } from "./api-types.ts";
 import { buildPersistedBriefing, writePersistedBriefing } from "./briefing.ts";
 import {
@@ -33,9 +39,26 @@ import {
 import { planDeterministicBreakIts, type PlannedBreakIt } from "./break-it-plan.ts";
 import { CheckAbortedError } from "./check-runner.ts";
 import { profileCsvFile, type CsvProfile } from "./csv-profile.ts";
-import { renderDraftMarkdown } from "./draft-renderer.ts";
+import {
+  classifyRetiredKind,
+  getEffectiveNeedsData,
+  hasOpenDirectionBrief,
+  renderDraftMarkdown,
+} from "./draft-renderer.ts";
 import { evaluateProject } from "./evaluator.ts";
-import { createFullAutoSnapshot, finalizeFullAutoSnapshot, getLatestUndoableSnapshot } from "./snapshot.ts";
+import { hasAttemptedSearchGap, readSearchState, type ProjectSearchState } from "./search-log.ts";
+import {
+  createFullAutoSnapshot,
+  discardUnfinalizedSnapshot,
+  finalizeFullAutoSnapshot,
+  getLatestUndoableSnapshot,
+  inspectRunDiskDelta,
+} from "./snapshot.ts";
+import {
+  MAX_FETCH_PAPERS_PER_RUN,
+  MAX_FETCH_SESSION_BYTES,
+  MAX_FETCH_TABLES_PER_RUN,
+} from "./source-fetch.ts";
 import {
   assertSafeRelativePath,
   assertValidId,
@@ -43,15 +66,24 @@ import {
   readProject,
   resolveSafeProjectPath,
   sha256Text,
+  updateProjectMeta,
   withProjectLock,
   writeProject,
 } from "./store.ts";
 import {
-  acceptChangeForFullAuto,
+  applyDirectRunPolicy,
   computeBriefingDiff,
-  isFullAutoAcceptable,
 } from "./tracked-changes.ts";
-import type { Check, DraftProject, EvaluatedClaim, EvaluatedProject } from "./types.ts";
+import type {
+  Check,
+  ClaimRelevanceRole,
+  DirectionAnswer,
+  DraftProject,
+  EvaluatedClaim,
+  EvaluatedProject,
+  ProjectDirectionBrief,
+  ProjectGuidanceItem,
+} from "./types.ts";
 
 export const MIN_AUTOPILOT_DURATION_MS = 1_000;
 export const MAX_AUTOPILOT_DURATION_MS = 12 * 3_600_000;
@@ -131,10 +163,16 @@ export interface V2AutopilotControllerOptions {
   limitsCache?: AutopilotLimitsCache;
   now?: () => number;
   stopTeardownTimeoutMs?: number;
+  /** Optional download/network overrides forwarded into web search runs (used by offline tests). */
+  searchRunDefaults?: Pick<
+    StartSearchRunOptions,
+    "allowPrivateAddresses" | "lookupHost" | "downloadPaperFn" | "downloadTableFn" | "maxSessionBytes"
+  >;
 }
 
 type PlannedAction =
   | { kind: "intake"; key: "intake"; label: string }
+  | { kind: "papers-comparison"; key: "papers-comparison"; label: string }
   | {
       kind: "deterministic-break-it";
       claim: EvaluatedClaim;
@@ -145,7 +183,15 @@ type PlannedAction =
   | { kind: "break-it"; claim: EvaluatedClaim; key: string; label: string }
   | { kind: "rivals"; claim: EvaluatedClaim; key: string; label: string }
   | { kind: "discriminate"; claim: EvaluatedClaim; key: string; label: string }
-  | { kind: "literature"; claim: EvaluatedClaim; key: string; label: string };
+  | { kind: "literature"; claim: EvaluatedClaim; key: string; label: string }
+  | {
+      kind: "search";
+      claim: EvaluatedClaim;
+      searchKind: "papers" | "data" | "any";
+      query: string;
+      key: string;
+      label: string;
+    };
 
 export type CompetingOutcome =
   | "no-competing-groups"
@@ -217,6 +263,25 @@ async function writeTextAtomic(filePath: string, content: string): Promise<void>
 
 function isLiveClaim(evaluatedClaim: EvaluatedClaim): boolean {
   return evaluatedClaim.claim.retiredAt === undefined;
+}
+
+function relevanceRank(role: ClaimRelevanceRole | undefined): number {
+  switch (role) {
+    case "direct":
+      return 0;
+    case "limitation":
+      return 1;
+    case "alternative":
+      return 2;
+    case undefined:
+      return 3;
+    case "background":
+      return 4;
+  }
+}
+
+function sortClaimsByRelevance(claims: readonly EvaluatedClaim[]): EvaluatedClaim[] {
+  return [...claims].sort((a, b) => relevanceRank(a.claim.relevanceRole) - relevanceRank(b.claim.relevanceRole));
 }
 
 function normalizeSourceCsvParamValue(rawPath: unknown, fallbackSourceFile: string): string {
@@ -463,12 +528,17 @@ export function classifyCompetingOutcome(evaluated: EvaluatedProject): Competing
   let allOneSupported = true;
 
   for (const allMembers of allGroups.values()) {
-    if (allMembers.length < 2) continue;
-    const liveMembers = allMembers.filter(isLiveClaim);
+    // Count only live members and scientifically refuted retirements; administrative
+    // dismissals and source removals must not manufacture competing-group outcomes.
+    const scientificMembers = allMembers.filter(
+      (item) => isLiveClaim(item) || classifyRetiredKind(item.claim, item.predicates) === "contradicted",
+    );
+    if (scientificMembers.length < 2) continue;
+    const liveMembers = scientificMembers.filter(isLiveClaim);
     competingGroupCount += 1;
 
-    const needsDataLive = liveMembers.filter((c) => c.claim.needsData !== undefined);
-    const testableLive = liveMembers.filter((c) => c.claim.needsData === undefined);
+    const needsDataLive = liveMembers.filter((c) => getEffectiveNeedsData(c, evaluated.project.checks) !== undefined);
+    const testableLive = liveMembers.filter((c) => getEffectiveNeedsData(c, evaluated.project.checks) === undefined);
     const aliveTestable = testableLive.filter((c) => !c.predicates.D);
     const supportedAliveTestable = aliveTestable.filter((c) => c.predicates.S);
 
@@ -503,7 +573,7 @@ function groupHasTwoLiveTestableRivals(
   for (const item of evaluated.claims) {
     if (!isLiveClaim(item)) continue;
     if (item.claim.competingGroupId !== groupId) continue;
-    if (item.claim.needsData !== undefined) continue;
+    if (getEffectiveNeedsData(item, evaluated.project.checks) !== undefined) continue;
     if (item.predicates.D) continue;
     liveTestableAlive += 1;
     if (liveTestableAlive >= 2) return true;
@@ -516,11 +586,11 @@ function pickNextAction(
   scope: V2AutopilotScope,
   attemptedKeys: ReadonlySet<string>,
 ): PlannedAction | null {
-  const liveClaims = evaluated.claims.filter(isLiveClaim);
+  const liveClaims = sortClaimsByRelevance(evaluated.claims.filter(isLiveClaim));
 
   const pickBreakIt = (candidates: readonly EvaluatedClaim[]): PlannedAction | null => {
     for (const claim of candidates) {
-      if (claim.claim.needsData !== undefined) continue;
+      if (getEffectiveNeedsData(claim, evaluated.project.checks) !== undefined) continue;
       if (hasCompletedBreakItCheck(claim, evaluated)) continue;
       const key = `break-it:${claim.claim.id}`;
       if (attemptedKeys.has(key)) continue;
@@ -532,7 +602,7 @@ function pickNextAction(
   const pickDiscriminating = (candidates: readonly EvaluatedClaim[]): PlannedAction | null => {
     for (const claim of candidates) {
       if (!claim.isCompeting) continue;
-      if (claim.claim.needsData !== undefined) continue;
+      if (getEffectiveNeedsData(claim, evaluated.project.checks) !== undefined) continue;
       const groupKey = claim.claim.competingGroupId;
       if (!groupHasTwoLiveTestableRivals(evaluated, groupKey)) continue;
       const key = `discriminate:${groupKey}`;
@@ -550,7 +620,7 @@ function pickNextAction(
   const pickLiterature = (candidates: readonly EvaluatedClaim[]): PlannedAction | null => {
     for (const claim of candidates) {
       if (claim.primaryStatus === "contradicted") continue;
-      if (claim.claim.needsData !== undefined) continue;
+      if (getEffectiveNeedsData(claim, evaluated.project.checks) !== undefined) continue;
       if (!claim.hasUnknownIndependence && claim.predicates.K >= 2) continue;
       const key = `literature:${claim.claim.id}`;
       if (attemptedKeys.has(key)) continue;
@@ -604,7 +674,7 @@ async function pickDeterministicBreakItForClaims(
 ): Promise<PlannedAction | null> {
   const project = evaluated.project;
   for (const claim of candidates) {
-    if (!isLiveClaim(claim) || claim.claim.needsData !== undefined) continue;
+    if (!isLiveClaim(claim) || getEffectiveNeedsData(claim, project.checks) !== undefined) continue;
     if (claim.primaryStatus !== "observed" && claim.primaryStatus !== "replicated") continue;
 
     const supportingChecks: Check[] = [];
@@ -661,13 +731,204 @@ async function pickDeterministicBreakItForClaims(
   return null;
 }
 
+interface WebSearchLoopContext {
+  allowWebSearch: boolean;
+  searchState: ProjectSearchState;
+  remainingPapers: number;
+  remainingTables: number;
+  remainingBytes: number;
+}
+
+class FullAutoSearchBudget implements V2SearchSessionBudget {
+  remainingBytes: number;
+  downloadedPapers = 0;
+  downloadedTables = 0;
+  maxPapers: number;
+  maxTables: number;
+
+  constructor(maxPapers: number, maxTables: number, maxBytes: number) {
+    this.maxPapers = Math.max(0, maxPapers);
+    this.maxTables = Math.max(0, maxTables);
+    this.remainingBytes = Math.max(0, maxBytes);
+  }
+
+  get remainingPapers(): number {
+    return Math.max(0, this.maxPapers - this.downloadedPapers);
+  }
+
+  get remainingTables(): number {
+    return Math.max(0, this.maxTables - this.downloadedTables);
+  }
+
+  reconcileStep(
+    before: { remainingBytes: number; downloadedPapers: number; downloadedTables: number },
+    observed: { bytes: number; papers: number; tables: number },
+  ): void {
+    const mutatedBytes = Math.max(0, before.remainingBytes - this.remainingBytes);
+    const mutatedPapers = Math.max(0, this.downloadedPapers - before.downloadedPapers);
+    const mutatedTables = Math.max(0, this.downloadedTables - before.downloadedTables);
+    this.remainingBytes = Math.max(0, before.remainingBytes - Math.max(mutatedBytes, Math.max(0, observed.bytes)));
+    this.downloadedPapers = before.downloadedPapers + Math.max(mutatedPapers, Math.max(0, observed.papers));
+    this.downloadedTables = before.downloadedTables + Math.max(mutatedTables, Math.max(0, observed.tables));
+  }
+}
+
+function pickWebSearchGapAction(
+  evaluated: EvaluatedProject,
+  scope: V2AutopilotScope,
+  attemptedKeys: ReadonlySet<string>,
+  webSearch: WebSearchLoopContext | undefined,
+): PlannedAction | null {
+  if (!webSearch || !webSearch.allowWebSearch) return null;
+  if (webSearch.remainingBytes <= 0) return null;
+  if (webSearch.remainingPapers <= 0 && webSearch.remainingTables <= 0) return null;
+
+  const liveClaims = sortClaimsByRelevance(evaluated.claims.filter(isLiveClaim));
+  let scopedClaims: EvaluatedClaim[];
+  if (scope.startsWith("claim:")) {
+    const targetClaimId = scope.slice("claim:".length);
+    const target = liveClaims.find((c) => c.claim.id === targetClaimId);
+    if (!target) return null;
+    scopedClaims = [target];
+  } else {
+    scopedClaims = liveClaims;
+  }
+
+  // First target open needsData hypotheses (either public tables or papers with public datasets).
+  const needsDataKind: "papers" | "data" | "any" =
+    webSearch.remainingTables > 0 && webSearch.remainingPapers > 0
+      ? "any"
+      : webSearch.remainingTables > 0
+        ? "data"
+        : "papers";
+
+  for (const claim of scopedClaims) {
+    const effectiveNeedsData = getEffectiveNeedsData(claim, evaluated.project.checks);
+    if (effectiveNeedsData === undefined) continue;
+    const key = `search:${claim.claim.id}`;
+    if (attemptedKeys.has(key)) continue;
+    if (hasAttemptedSearchGap(webSearch.searchState, { targetClaimId: claim.claim.id, kind: needsDataKind })) {
+      continue;
+    }
+    const query = effectiveNeedsData || claim.renderedText;
+    return {
+      kind: "search",
+      claim,
+      searchKind: needsDataKind,
+      query,
+      key,
+      label: `Search online sources for ${claim.claim.id}`,
+    };
+  }
+
+  // Next target unresolved cross-paper passage disagreements.
+  const disagreementKind: "papers" | "data" | "any" = webSearch.remainingPapers > 0 ? "papers" : "data";
+  for (const claim of scopedClaims) {
+    if (claim.hasPassageDisagreement !== true) continue;
+    const key = `search:${claim.claim.id}`;
+    if (attemptedKeys.has(key)) continue;
+    if (hasAttemptedSearchGap(webSearch.searchState, { targetClaimId: claim.claim.id, kind: disagreementKind })) {
+      continue;
+    }
+    return {
+      kind: "search",
+      claim,
+      searchKind: disagreementKind,
+      query: claim.renderedText,
+      key,
+      label: `Search online sources for ${claim.claim.id}`,
+    };
+  }
+
+  return null;
+}
+
+function pickNextPapersOnlyAction(
+  evaluated: EvaluatedProject,
+  scope: V2AutopilotScope,
+  sources: readonly V2SourceInfo[],
+  attemptedKeys: ReadonlySet<string>,
+  webSearch: WebSearchLoopContext | undefined,
+): PlannedAction | null {
+  const liveClaims = sortClaimsByRelevance(evaluated.claims.filter(isLiveClaim));
+  const project = evaluated.project;
+
+  let scopedClaims: EvaluatedClaim[];
+  if (scope.startsWith("claim:")) {
+    const targetClaimId = scope.slice("claim:".length);
+    const target = liveClaims.find((c) => c.claim.id === targetClaimId);
+    if (!target) return null;
+    scopedClaims = [target];
+  } else {
+    scopedClaims = liveClaims;
+  }
+
+  const pdfSources = sources.filter((s) => s.kind === "pdf");
+  const hasActivePassageClaims = liveClaims.some((claim) =>
+    claim.claim.evidence.some((e) => {
+      const chk = Object.hasOwn(project.checks, e.checkId) ? project.checks[e.checkId] : undefined;
+      return chk?.kind === "passage";
+    }),
+  );
+
+  if (scope === "break-it") {
+    for (const claim of scopedClaims) {
+      if (getEffectiveNeedsData(claim, project.checks) !== undefined) continue;
+      if (hasCompletedAgentBreakItCheck(claim, evaluated)) continue;
+      const key = `break-it:${claim.claim.id}`;
+      if (attemptedKeys.has(key)) continue;
+      return { kind: "break-it", claim, key, label: `Adversarial stress test on ${claim.claim.id}` };
+    }
+    return null;
+  }
+
+  // 1. Cross-paper comparison / disagreement check (once per session) when >= 2 PDFs or active passage claims exist.
+  if (!attemptedKeys.has("papers-comparison") && (pdfSources.length >= 2 || hasActivePassageClaims)) {
+    return {
+      kind: "papers-comparison",
+      key: "papers-comparison",
+      label: "Compare findings across papers",
+    };
+  }
+
+  // 2. Rivals on top relevant finding without competing hypotheses.
+  if (scope !== "literature" && liveClaims.length < MAX_FULL_AUTO_LIVE_CLAIMS) {
+    for (const claim of scopedClaims) {
+      if (claim.primaryStatus === "contradicted") continue;
+      if (getEffectiveNeedsData(claim, project.checks) !== undefined) continue;
+      if (claim.claim.explainsClaimId !== undefined) continue;
+      const alreadyHasExplanations =
+        project.claims.some((other) => other.explainsClaimId === claim.claim.id) ||
+        evaluated.pendingChanges.some(
+          (chg) => chg.kind === "add-claim" && chg.proposedExplainsClaimId === claim.claim.id,
+        );
+      if (alreadyHasExplanations) continue;
+      const key = `rivals:${claim.claim.id}`;
+      if (attemptedKeys.has(key)) continue;
+      return {
+        kind: "rivals",
+        claim,
+        key,
+        label: `Generate competing hypotheses for ${claim.claim.id}`,
+      };
+    }
+  }
+
+  // 3. Optional web search targeting open needsData hypotheses or unresolved disagreements.
+  const searchAction = pickWebSearchGapAction(evaluated, scope, attemptedKeys, webSearch);
+  if (searchAction) return searchAction;
+
+  return null;
+}
+
 async function pickNextFullAutoAction(
   projectDir: string,
   evaluated: EvaluatedProject,
   scope: V2AutopilotScope,
   attemptedKeys: ReadonlySet<string>,
+  webSearch?: WebSearchLoopContext,
 ): Promise<PlannedAction | null> {
-  const liveClaims = evaluated.claims.filter(isLiveClaim);
+  const liveClaims = sortClaimsByRelevance(evaluated.claims.filter(isLiveClaim));
   const project = evaluated.project;
   const profileCache = new Map<string, CsvProfile | null>();
 
@@ -682,12 +943,14 @@ async function pickNextFullAutoAction(
   }
 
   const supportedLive = scopedClaims.filter(
-    (c) => (c.primaryStatus === "observed" || c.primaryStatus === "replicated") && c.claim.needsData === undefined,
+    (c) =>
+      (c.primaryStatus === "observed" || c.primaryStatus === "replicated") &&
+      getEffectiveNeedsData(c, project.checks) === undefined,
   );
 
   const pickAgentBreakIt = (candidates: readonly EvaluatedClaim[]): PlannedAction | null => {
     for (const claim of candidates) {
-      if (claim.claim.needsData !== undefined) continue;
+      if (getEffectiveNeedsData(claim, project.checks) !== undefined) continue;
       if (hasCompletedAgentBreakItCheck(claim, evaluated)) continue;
       const key = `break-it:${claim.claim.id}`;
       if (attemptedKeys.has(key)) continue;
@@ -717,7 +980,7 @@ async function pickNextFullAutoAction(
 
   const pickDiscriminating = (candidates: readonly EvaluatedClaim[]): PlannedAction | null => {
     for (const claim of candidates) {
-      if (claim.claim.needsData !== undefined) continue;
+      if (getEffectiveNeedsData(claim, project.checks) !== undefined) continue;
       const groupId = claim.claim.competingGroupId;
       if (!groupId) continue;
       if (!groupHasTwoLiveTestableRivals(evaluated, groupId)) continue;
@@ -736,7 +999,7 @@ async function pickNextFullAutoAction(
   const pickLiterature = (candidates: readonly EvaluatedClaim[]): PlannedAction | null => {
     for (const claim of candidates) {
       if (claim.primaryStatus === "contradicted") continue;
-      if (claim.claim.needsData !== undefined) continue;
+      if (getEffectiveNeedsData(claim, project.checks) !== undefined) continue;
       if (!claim.hasUnknownIndependence && claim.predicates.K >= 2) continue;
       const key = `literature:${claim.claim.id}`;
       if (attemptedKeys.has(key)) continue;
@@ -749,7 +1012,7 @@ async function pickNextFullAutoAction(
     return pickLiterature(scopedClaims);
   }
 
-  // a. Deterministic Break-It first on live observed/replicated claims with valid design.
+  // a. Deterministic Break-It first on live observed/replicated claims with valid design (ranked by relevance).
   const detBreakIt = await pickDeterministicBreakItForClaims(
     projectDir,
     evaluated,
@@ -765,43 +1028,80 @@ async function pickNextFullAutoAction(
 
   if (scope === "break-it") {
     const untestedLive = scopedClaims.filter(
-      (c) => c.primaryStatus === "untested" && c.claim.needsData === undefined,
+      (c) => c.primaryStatus === "untested" && getEffectiveNeedsData(c, project.checks) === undefined,
     );
     return pickAgentBreakIt(untestedLive);
   }
 
-  // c. Rivals on live observed/replicated non-explanation claims that no claim (including retired) explains yet.
-  const rivals = pickRivals(supportedLive);
-  if (rivals) return rivals;
-
-  // d. Discriminate on competing groups with >= 2 live testable rivals (skipping needsData explanations).
+  // c. Discriminate on competing groups with >= 2 live testable rivals (skipping needsData explanations).
   const discriminate = pickDiscriminating(scope.startsWith("claim:") ? scopedClaims : liveClaims);
   if (discriminate) return discriminate;
 
-  // e. One literature pass on surviving live non-retired claims.
+  // d. Rivals on live observed/replicated non-explanation claims that no claim (including retired) explains yet.
+  const rivals = pickRivals(supportedLive);
+  if (rivals) return rivals;
+
+  // e. Attempt optional web search for open needsData gaps BEFORE literature/data-insufficient stops.
+  const searchAction = pickWebSearchGapAction(evaluated, scope, attemptedKeys, webSearch);
+  if (searchAction) return searchAction;
+
+  // f. One literature pass on surviving live non-retired claims.
   return pickLiterature(scopedClaims);
+}
+
+export interface ApplyFullAutoPoliciesOptions {
+  onlyChangeIds?: ReadonlySet<string>;
 }
 
 /**
  * Applies Full-Auto policy to eligible pending TrackedChanges under the project lock:
- * - accepts `add-claim` (marked `reviewState: "unreviewed"`, capped at 6 live claims and max 1 refinement level),
+ * - accepts validated `add-claim` (marked `reviewState: "unreviewed"`, capped at 6 live claims and max 1 refinement level),
+ * - auto-rejects `add-claim` / `reword-claim` with unresolved {{checkId:key}} references,
  * - accepts `reword-claim` on active unreviewed claims only,
  * - accepts `retire-claim` on active unreviewed contradicted claims only,
- * - never mutates scientist-confirmed claims and never removes or reclassifies evidence.
+ * - never mutates scientist-confirmed (pinned) claims and never removes or reclassifies evidence.
  */
-export async function applyFullAutoPolicies(projectDir: string): Promise<{
+export async function applyFullAutoPolicies(
+  projectDir: string,
+  options?: ApplyFullAutoPoliciesOptions,
+): Promise<{
   acceptedChangeIds: string[];
+  rejectedUnresolvedIds: string[];
+  rejectedPolicyIds: string[];
   evaluated: EvaluatedProject;
 }> {
   return withProjectLock(projectDir, async () => {
     let currentProject = await readProject(projectDir);
     const hashes = await readOnDiskCheckHashes(projectDir, currentProject);
     let currentEval = evaluateProject(currentProject, hashes);
-    const pendingIds = currentProject.trackedChanges
-      .filter((c) => c.status === "pending")
-      .map((c) => c.id);
+    const rawPending = currentProject.trackedChanges.filter(
+      (c) => c.status === "pending" && (!options?.onlyChangeIds || options.onlyChangeIds.has(c.id)),
+    );
+    // Process retire-claim and non-causal existing-claim changes first so retired contradicted
+    // claims free live-claim slots under MAX_FULL_AUTO_LIVE_CLAIMS, then standalone add-claim,
+    // then causal explanation add-claim, and finally reword-claim linking to a newly added finding.
+    const standaloneAddIds: string[] = [];
+    const causalAddIds: string[] = [];
+    const causalRewordIds: string[] = [];
+    const otherChangeIds: string[] = [];
+    for (const change of rawPending) {
+      if (change.kind === "add-claim") {
+        if (change.proposedExplainsClaimId === undefined) {
+          standaloneAddIds.push(change.id);
+        } else {
+          causalAddIds.push(change.id);
+        }
+      } else if (change.kind === "reword-claim" && change.proposedExplainsClaimId !== undefined) {
+        causalRewordIds.push(change.id);
+      } else {
+        otherChangeIds.push(change.id);
+      }
+    }
+    const pendingIds = [...otherChangeIds, ...standaloneAddIds, ...causalAddIds, ...causalRewordIds];
 
     const acceptedChangeIds: string[] = [];
+    const rejectedUnresolvedIds: string[] = [];
+    const rejectedPolicyIds: string[] = [];
 
     for (const changeId of pendingIds) {
       const change = currentProject.trackedChanges.find((c) => c.id === changeId);
@@ -821,28 +1121,35 @@ export async function applyFullAutoPolicies(projectDir: string): Promise<{
         }
       }
 
-      if (!isFullAutoAcceptable(change, currentEval)) {
-        continue;
-      }
-
       try {
-        // Always pass a fresh EvaluatedProject computed from the exact currentProject reference.
-        const nextProject = acceptChangeForFullAuto(currentProject, change.id, currentEval);
-        currentProject = nextProject;
-        currentEval = evaluateProject(currentProject, hashes);
-        acceptedChangeIds.push(change.id);
+        // Delegate consistently to applyDirectRunPolicy so disallowed changes on unpinned findings
+        // are rejected while changes targeting pinned findings remain pending for Keep mine / Use this.
+        const applied = applyDirectRunPolicy(currentProject, currentEval, {
+          onlyChangeIds: new Set([change.id]),
+        });
+        if (
+          applied.acceptedChangeIds.length > 0 ||
+          applied.rejectedUnresolvedIds.length > 0 ||
+          applied.rejectedPolicyIds.length > 0
+        ) {
+          currentProject = applied.project;
+          currentEval = evaluateProject(currentProject, hashes);
+          acceptedChangeIds.push(...applied.acceptedChangeIds);
+          rejectedUnresolvedIds.push(...applied.rejectedUnresolvedIds);
+          rejectedPolicyIds.push(...applied.rejectedPolicyIds);
+        }
       } catch {
         // Ineligible or conflicting change remains pending for scientist review.
       }
     }
 
-    if (acceptedChangeIds.length > 0) {
+    if (acceptedChangeIds.length > 0 || rejectedUnresolvedIds.length > 0 || rejectedPolicyIds.length > 0) {
       await writeProject(projectDir, currentProject);
       const draftPath = await resolveSafeProjectPath(projectDir, DRAFT_MD_FILE, DRAFT_MD_FILE);
       await writeTextAtomic(draftPath, renderDraftMarkdown(currentEval));
     }
 
-    return { acceptedChangeIds, evaluated: currentEval };
+    return { acceptedChangeIds, rejectedUnresolvedIds, rejectedPolicyIds, evaluated: currentEval };
   });
 }
 
@@ -859,6 +1166,12 @@ export class V2AutopilotController extends EventEmitter {
   private readonly limitsCache: AutopilotLimitsCache | undefined;
   private readonly now: () => number;
   private readonly stopTeardownTimeoutMs: number;
+  private readonly searchRunDefaults:
+    | Pick<
+        StartSearchRunOptions,
+        "allowPrivateAddresses" | "lookupHost" | "downloadPaperFn" | "downloadTableFn" | "maxSessionBytes"
+      >
+    | undefined;
   private readonly activeSessions = new Map<string, ActiveAutopilotSession>();
   private readonly lastStatusByProject = new Map<string, V2AutopilotStatus>();
 
@@ -868,6 +1181,7 @@ export class V2AutopilotController extends EventEmitter {
     this.limitsCache = options.limitsCache;
     this.now = options.now ?? (() => Date.now());
     this.stopTeardownTimeoutMs = options.stopTeardownTimeoutMs ?? STOP_TEARDOWN_TIMEOUT_MS;
+    this.searchRunDefaults = options.searchRunDefaults;
   }
 
   readStatus(projectId: string): V2AutopilotStatus {
@@ -947,7 +1261,7 @@ export class V2AutopilotController extends EventEmitter {
     }
     validateAutopilotConfig(config);
 
-    const mode: "guided" | "full-auto" = config.mode ?? "guided";
+    const mode: "guided" | "full-auto" = config.mode ?? "full-auto";
     const runId = `ap-${randomBytes(4).toString("hex")}`;
     const startedAtMs = this.now();
     const deadlineMs = startedAtMs + config.maxDurationMs;
@@ -1059,7 +1373,7 @@ export class V2AutopilotController extends EventEmitter {
     // Take pre-run snapshot BEFORE Full Auto mutates anything.
     if (mode === "full-auto") {
       try {
-        const snap = await createFullAutoSnapshot(projectDir, runId);
+        const snap = await createFullAutoSnapshot(projectDir, runId, { runKind: "full-auto" });
         session.snapshotId = snap.snapshotId;
       } catch (err) {
         if (this.activeSessions.get(projectId) === session) {
@@ -1159,6 +1473,15 @@ export class V2AutopilotController extends EventEmitter {
 
     let consecutiveErrors = 0;
     let lastRunError: string | undefined;
+    const initialMaxSessionBytes = Math.max(
+      1,
+      Math.min(this.searchRunDefaults?.maxSessionBytes ?? MAX_FETCH_SESSION_BYTES, MAX_FETCH_SESSION_BYTES),
+    );
+    const searchBudget = new FullAutoSearchBudget(
+      MAX_FETCH_PAPERS_PER_RUN,
+      MAX_FETCH_TABLES_PER_RUN,
+      initialMaxSessionBytes,
+    );
 
     try {
       while (!signal.aborted && session.status.runsCompleted < config.maxRuns) {
@@ -1167,23 +1490,92 @@ export class V2AutopilotController extends EventEmitter {
           break;
         }
 
-        let currentProject = await raceWithAbort(readProject(projectDir), signal);
-        let currentHashes = await raceWithAbort(readOnDiskCheckHashes(projectDir, currentProject), signal);
-        let currentEval = evaluateProject(currentProject, currentHashes);
+        const currentProject = await raceWithAbort(readProject(projectDir), signal);
+        const currentHashes = await raceWithAbort(readOnDiskCheckHashes(projectDir, currentProject), signal);
+        const currentEval = evaluateProject(currentProject, currentHashes);
+        const [sources, searchState] = await raceWithAbort(
+          Promise.all([this.agentRunner.inspectSourcesQuick(projectDir), readSearchState(projectDir)]),
+          signal,
+        );
         if (signal.aborted) break;
 
-        let liveClaims = currentEval.claims.filter(isLiveClaim);
+        const tabularSources = sources.filter((s) => s.kind === "csv" || s.kind === "tsv");
+        const isPapersOnly = tabularSources.length === 0;
+        const allowWebSearch = config.allowWebSearch ?? searchState.allowWebSearch;
+        const webSearchCtx: WebSearchLoopContext = {
+          allowWebSearch,
+          searchState,
+          remainingPapers: searchBudget.remainingPapers,
+          remainingTables: searchBudget.remainingTables,
+          remainingBytes: searchBudget.remainingBytes,
+        };
 
-        // In Full Auto, auto-accept any eligible pre-existing pending changes before deciding next action.
-        if (mode === "full-auto" && liveClaims.length === 0 && currentEval.pendingChanges.length > 0) {
-          const applied = await raceWithAbort(applyFullAutoPolicies(projectDir), signal);
-          if (signal.aborted) break;
-          if (applied.acceptedChangeIds.length > 0) {
-            currentEval = applied.evaluated;
-            currentProject = currentEval.project;
-            liveClaims = currentEval.claims.filter(isLiveClaim);
-            this.emit("changed", projectId);
+        const liveClaims = currentEval.claims.filter(isLiveClaim);
+
+        if (hasOpenDirectionBrief(currentProject)) {
+          if (mode === "guided" || currentProject.question.trim() === "") {
+            session.stopReason = "awaiting-user-review";
+            break;
           }
+          // Full Auto with a typed question auto-applies recommended Focus options and proceeds into intake.
+          await raceWithAbort(
+            withProjectLock(projectDir, async () => {
+              const latestProject = await readProject(projectDir);
+              if (!hasOpenDirectionBrief(latestProject) || latestProject.question.trim() === "") {
+                return;
+              }
+              const brief = latestProject.directionBrief!;
+              const nowIso = new Date(this.now()).toISOString();
+              const nextGuidance: ProjectGuidanceItem[] = [...(latestProject.guidance ?? [])];
+              const existingTexts = new Set(nextGuidance.map((g) => g.text.trim().toLowerCase()));
+              const existingIds = new Set(nextGuidance.map((g) => g.id));
+              const autoAnswers: Record<string, DirectionAnswer> = {};
+              for (const q of brief.questions) {
+                const chosen = q.options.find((opt) => opt.recommended === true) ?? q.options[0];
+                if (!chosen) continue;
+                autoAnswers[q.id] = { optionId: chosen.id };
+                if (q.effect === "focus") {
+                  const text = chosen.label.trim();
+                  if (text.length > 0 && !existingTexts.has(text.toLowerCase()) && nextGuidance.length < 50) {
+                    let guidanceId = assertValidId(`guid-${randomBytes(4).toString("hex")}`, "guidanceId");
+                    while (existingIds.has(guidanceId)) {
+                      guidanceId = assertValidId(`guid-${randomBytes(4).toString("hex")}`, "guidanceId");
+                    }
+                    existingIds.add(guidanceId);
+                    existingTexts.add(text.toLowerCase());
+                    nextGuidance.push({ id: guidanceId, text, createdAt: nowIso });
+                  }
+                }
+              }
+              const resolvedBrief: ProjectDirectionBrief = {
+                ...brief,
+                status: "applied",
+                answers: autoAnswers,
+                resolvedBy: "full-auto",
+                resolvedAt: nowIso,
+              };
+              let updated = updateProjectMeta(
+                latestProject,
+                {
+                  directionBrief: resolvedBrief,
+                  suggestedQuestions: null,
+                },
+                nowIso,
+              );
+              if (nextGuidance.length !== (latestProject.guidance ?? []).length) {
+                updated = { ...updated, guidance: nextGuidance };
+              }
+              await writeProject(projectDir, updated);
+              const updatedHashes = await readOnDiskCheckHashes(projectDir, updated);
+              const updatedEval = evaluateProject(updated, updatedHashes);
+              const draftPath = await resolveSafeProjectPath(projectDir, DRAFT_MD_FILE, DRAFT_MD_FILE);
+              await writeTextAtomic(draftPath, renderDraftMarkdown(updatedEval));
+            }),
+            signal,
+          );
+          if (signal.aborted) break;
+          this.emit("changed", projectId);
+          continue;
         }
 
         let action: PlannedAction | null = null;
@@ -1192,23 +1584,28 @@ export class V2AutopilotController extends EventEmitter {
             session.stopReason = "awaiting-user-review";
             break;
           }
-          if (config.scope === "all" && !attemptedKeys.has("intake")) {
-            const sources = await raceWithAbort(this.agentRunner.inspectSourcesQuick(projectDir), signal);
-            if (signal.aborted) break;
-            if (sources.length > 0) {
-              action = { kind: "intake", key: "intake", label: "Initial source intake" };
-            }
+          const canRunIntake =
+            config.scope === "all" &&
+            !attemptedKeys.has("intake") &&
+            sources.length > 0 &&
+            (currentProject.question.trim() !== "" || (currentProject.suggestedQuestions?.length ?? 0) === 0);
+          if (canRunIntake) {
+            action = { kind: "intake", key: "intake", label: "Initial source intake" };
           }
           if (!action && currentEval.pendingChanges.length > 0) {
             session.stopReason = "awaiting-user-review";
             break;
           }
         } else if (mode === "full-auto") {
-          action = await raceWithAbort(
-            pickNextFullAutoAction(projectDir, currentEval, config.scope, attemptedKeys),
-            signal,
-          );
-          if (signal.aborted) break;
+          if (isPapersOnly) {
+            action = pickNextPapersOnlyAction(currentEval, config.scope, sources, attemptedKeys, webSearchCtx);
+          } else {
+            action = await raceWithAbort(
+              pickNextFullAutoAction(projectDir, currentEval, config.scope, attemptedKeys, webSearchCtx),
+              signal,
+            );
+            if (signal.aborted) break;
+          }
         } else {
           action = pickNextAction(currentEval, config.scope, attemptedKeys);
         }
@@ -1217,10 +1614,14 @@ export class V2AutopilotController extends EventEmitter {
           const hadAnyCompeting = hadInitialCompeting || hasCompetingGroups(currentEval);
           const competingOutcome = hadAnyCompeting ? classifyCompetingOutcome(currentEval) : "no-competing-groups";
           const allObservedHaveBreakIt = areObservedClaimsChecked(currentEval, config.scope);
+          const hasOpenNeedsData = liveClaims.some((c) => getEffectiveNeedsData(c, currentProject.checks) !== undefined);
 
           if (session.status.runsCompleted === 0 && lastRunError !== undefined) {
             session.stopReason = `error: ${lastRunError}`;
-          } else if (hadAnyCompeting && competingOutcome === "data-insufficient") {
+          } else if (
+            (hadAnyCompeting && competingOutcome === "data-insufficient") ||
+            (isPapersOnly && hasOpenNeedsData)
+          ) {
             session.stopReason = "data-insufficient";
           } else if (config.stopWhen === "data-insufficient" && attemptedKeys.size > 0) {
             session.stopReason = "data-insufficient";
@@ -1235,9 +1636,11 @@ export class V2AutopilotController extends EventEmitter {
             hadAnyCompeting &&
             competingOutcome === "one-supported-survivor" &&
             config.stopWhen === "separated" &&
-            allObservedHaveBreakIt
+            (isPapersOnly || allObservedHaveBreakIt)
           ) {
             session.stopReason = "one-supported-survivor";
+          } else if (isPapersOnly && (attemptedKeys.has("papers-comparison") || session.status.runsCompleted > 0)) {
+            session.stopReason = "papers-synthesized";
           } else {
             session.stopReason = "no-further-actions";
           }
@@ -1350,9 +1753,33 @@ export class V2AutopilotController extends EventEmitter {
           ...(actionAuthorizedClaimIds !== undefined ? { authorizedClaimIds: actionAuthorizedClaimIds } : {}),
         };
 
+        const budgetBeforeStep = {
+          remainingBytes: searchBudget.remainingBytes,
+          downloadedPapers: searchBudget.downloadedPapers,
+          downloadedTables: searchBudget.downloadedTables,
+        };
+
         let launchPromise: Promise<V2LaunchedRun>;
         if (action.kind === "intake") {
           launchPromise = this.agentRunner.startIntakeRun(projectId, projectDir, config.choice, controlOpts);
+        } else if (action.kind === "papers-comparison") {
+          launchPromise = this.agentRunner.startPapersComparisonRun(projectId, projectDir, {
+            ...(config.choice !== undefined ? { choice: config.choice } : {}),
+            ...controlOpts,
+          });
+        } else if (action.kind === "search") {
+          launchPromise = this.agentRunner.startSearchRun(projectId, projectDir, {
+            claimId: action.claim.claim.id,
+            query: action.query,
+            kind: action.searchKind,
+            ...(this.searchRunDefaults ?? {}),
+            maxPapers: searchBudget.remainingPapers,
+            maxTables: searchBudget.remainingTables,
+            maxSessionBytes: searchBudget.remainingBytes,
+            sessionBudget: searchBudget,
+            ...(config.choice !== undefined ? { choice: config.choice } : {}),
+            ...controlOpts,
+          });
         } else if (action.kind === "break-it") {
           launchPromise = this.agentRunner.startBreakItRun(
             projectId,
@@ -1380,7 +1807,7 @@ export class V2AutopilotController extends EventEmitter {
                   .filter(
                     (c) =>
                       c.claim.competingGroupId === action.claim.claim.competingGroupId &&
-                      c.claim.needsData === undefined &&
+                      getEffectiveNeedsData(c, currentProject.checks) === undefined &&
                       !c.predicates.D,
                   )
                   .map((c) => c.claim.id)
@@ -1439,6 +1866,45 @@ export class V2AutopilotController extends EventEmitter {
         session.activeRun = undefined;
         const outcome = raceOutcome.outcome;
 
+        // Rely directly on the shared sessionBudget debited during download; only fall back to
+        // searchSummary accounting if a mocked startSearchRun did not mutate sessionBudget at all.
+        if (action.kind === "search") {
+          const budgetMutatedByRunner =
+            searchBudget.remainingBytes !== budgetBeforeStep.remainingBytes ||
+            searchBudget.downloadedPapers !== budgetBeforeStep.downloadedPapers ||
+            searchBudget.downloadedTables !== budgetBeforeStep.downloadedTables;
+          if (!budgetMutatedByRunner) {
+            const summary = outcome.searchSummary;
+            const allDownloadedPaths = new Set<string>([
+              ...(summary?.keptFetchedFiles ?? []),
+              ...(summary?.discardedFetchedFiles ?? []),
+              ...(outcome.keptFetchedFiles ?? []),
+              ...(outcome.ingestion?.keptFetchedFiles ?? []),
+            ]);
+            let summaryPapers = 0;
+            let summaryTables = 0;
+            for (const relPath of allDownloadedPaths) {
+              if (relPath.toLowerCase().endsWith(".pdf")) {
+                summaryPapers += 1;
+              } else {
+                summaryTables += 1;
+              }
+            }
+            const summaryBytesRaw =
+              (summary as { bytesDownloaded?: unknown; downloadedBytes?: unknown } | undefined)?.bytesDownloaded ??
+              (summary as { downloadedBytes?: unknown } | undefined)?.downloadedBytes;
+            const summaryBytes =
+              typeof summaryBytesRaw === "number" && Number.isFinite(summaryBytesRaw) && summaryBytesRaw > 0
+                ? summaryBytesRaw
+                : 0;
+            searchBudget.reconcileStep(budgetBeforeStep, {
+              bytes: summaryBytes,
+              papers: summaryPapers,
+              tables: summaryTables,
+            });
+          }
+        }
+
         if (outcome.stopped) {
           break;
         }
@@ -1461,19 +1927,43 @@ export class V2AutopilotController extends EventEmitter {
         session.status.runsCompleted = Math.min(config.maxRuns, session.status.runsCompleted + budgetConsumed);
         this.emit("changed", projectId);
 
-        // Apply Full Auto policies after every agent step in Full Auto mode.
-        if (mode === "full-auto") {
-          const applied = await raceWithAbort(applyFullAutoPolicies(projectDir), signal);
+        // Apply Full Auto direct policy ONLY to changes created during THIS step (never pre-existing pending changes).
+        const stepAddedChangeIds = outcome.ingestion?.addedChangeIds ?? [];
+        if (mode === "full-auto" && stepAddedChangeIds.length > 0) {
+          const applied = await raceWithAbort(
+            applyFullAutoPolicies(projectDir, { onlyChangeIds: new Set(stepAddedChangeIds) }),
+            signal,
+          );
           if (signal.aborted) break;
-          if (applied.acceptedChangeIds.length > 0) {
+          if (
+            applied.acceptedChangeIds.length > 0 ||
+            applied.rejectedUnresolvedIds.length > 0 ||
+            applied.rejectedPolicyIds.length > 0
+          ) {
             this.emit("changed", projectId);
           }
         }
 
-        const postProject = await raceWithAbort(readProject(projectDir), signal);
+        const [postProject, postSources, postSearchState] = await raceWithAbort(
+          Promise.all([
+            readProject(projectDir),
+            this.agentRunner.inspectSourcesQuick(projectDir),
+            readSearchState(projectDir),
+          ]),
+          signal,
+        );
         const postHashes = await raceWithAbort(readOnDiskCheckHashes(projectDir, postProject), signal);
         const postEval = evaluateProject(postProject, postHashes);
         const postLiveClaims = postEval.claims.filter(isLiveClaim);
+        const postIsPapersOnly = postSources.every((s) => s.kind !== "csv" && s.kind !== "tsv");
+        const postAllowWebSearch = config.allowWebSearch ?? postSearchState.allowWebSearch;
+        const postWebSearchCtx: WebSearchLoopContext = {
+          allowWebSearch: postAllowWebSearch,
+          searchState: postSearchState,
+          remainingPapers: searchBudget.remainingPapers,
+          remainingTables: searchBudget.remainingTables,
+          remainingBytes: searchBudget.remainingBytes,
+        };
 
         if (postLiveClaims.length === 0 && postEval.pendingChanges.length > 0) {
           session.stopReason = "awaiting-user-review";
@@ -1489,13 +1979,15 @@ export class V2AutopilotController extends EventEmitter {
               session.stopReason = "none-survived";
               break;
             }
-            if (competingOutcome === "data-insufficient" && allObservedHaveBreakIt) {
+            if (competingOutcome === "data-insufficient" && (postIsPapersOnly || allObservedHaveBreakIt)) {
               const nextWork =
                 mode === "full-auto"
-                  ? await raceWithAbort(
-                      pickNextFullAutoAction(projectDir, postEval, config.scope, attemptedKeys),
-                      signal,
-                    )
+                  ? postIsPapersOnly
+                    ? pickNextPapersOnlyAction(postEval, config.scope, postSources, attemptedKeys, postWebSearchCtx)
+                    : await raceWithAbort(
+                        pickNextFullAutoAction(projectDir, postEval, config.scope, attemptedKeys, postWebSearchCtx),
+                        signal,
+                      )
                   : null;
               if (signal.aborted) break;
               if (!nextWork || nextWork.kind === "literature") {
@@ -1506,17 +1998,21 @@ export class V2AutopilotController extends EventEmitter {
             if (
               config.stopWhen === "separated" &&
               competingOutcome === "one-supported-survivor" &&
-              allObservedHaveBreakIt
+              (postIsPapersOnly || allObservedHaveBreakIt)
             ) {
               const nextWork =
                 mode === "full-auto"
-                  ? await raceWithAbort(
-                      pickNextFullAutoAction(projectDir, postEval, config.scope, attemptedKeys),
-                      signal,
-                    )
+                  ? postIsPapersOnly
+                    ? pickNextPapersOnlyAction(postEval, config.scope, postSources, attemptedKeys, postWebSearchCtx)
+                    : await raceWithAbort(
+                        pickNextFullAutoAction(projectDir, postEval, config.scope, attemptedKeys, postWebSearchCtx),
+                        signal,
+                      )
                   : null;
               if (signal.aborted) break;
-              if (!nextWork || nextWork.kind === "literature") {
+              const isRedundantRivalOnSeparatedClaim =
+                nextWork?.kind === "rivals" && nextWork.claim.claim.competingGroupId !== undefined;
+              if (!nextWork || nextWork.kind === "literature" || isRedundantRivalOnSeparatedClaim) {
                 session.stopReason = "one-supported-survivor";
                 break;
               }
@@ -1567,7 +2063,17 @@ export class V2AutopilotController extends EventEmitter {
       if (!session.cleared) {
         try {
           if (mode === "full-auto" && session.snapshotId !== undefined) {
-            await finalizeFullAutoSnapshot(projectDir, session.snapshotId);
+            const delta = await inspectRunDiskDelta(projectDir, session.snapshotId);
+            if (!delta.consumed) {
+              if (delta.hasDiskDelta) {
+                // Omit sessionFetchedFiles so finalizeFullAutoSnapshot derives all newly added
+                // sources/fetched/ files from disk.
+                await finalizeFullAutoSnapshot(projectDir, session.snapshotId);
+              } else {
+                // No-op Full Auto session: discard unfinalized snapshot so the previous run's Undo stays intact.
+                await discardUnfinalizedSnapshot(projectDir, session.snapshotId);
+              }
+            }
           }
           const latestUndo = await getLatestUndoableSnapshot(projectDir).catch(() => undefined);
           const persistedBriefing = buildPersistedBriefing(before, after, lastBriefing, {
@@ -1577,7 +2083,7 @@ export class V2AutopilotController extends EventEmitter {
             runsCompleted: session.status.runsCompleted,
             elapsedMs,
             undoAvailable: Boolean(latestUndo),
-            ...(session.snapshotId !== undefined ? { snapshotId: session.snapshotId } : {}),
+            ...(latestUndo !== undefined ? { snapshotId: latestUndo.snapshotId } : {}),
           });
           await writePersistedBriefing(projectDir, persistedBriefing);
         } catch (briefingErr) {

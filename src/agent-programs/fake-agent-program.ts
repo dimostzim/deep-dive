@@ -154,6 +154,10 @@ export class FakeAgentProgram implements AgentProgram {
   startUpQuestions: StartUpQuestion[] = [];
   /** Waited for by the start-up questions run before it writes its questions. */
   startUpQuestionsPause: FakePause = async () => {};
+  /** Most recent RunRequest passed to startRun, recorded for tests (including webAccess). */
+  lastRequest: RunRequest | undefined = undefined;
+  /** All RunRequests passed to startRun in order, recorded for tests. */
+  recordedRequests: RunRequest[] = [];
   readonly pause: FakePause;
 
   /** `name`: another name lets a test have two agent programs. */
@@ -186,6 +190,8 @@ export class FakeAgentProgram implements AgentProgram {
    * card id. A stop ends the run at once, also during a pause.
    */
   startRun(request: RunRequest, reportProgress: (message: string) => void): AgentRun {
+    this.lastRequest = request;
+    this.recordedRequests.push(request);
     const { cards, unreadSources, cardsBroughtBack, failedAnalyses, remakeCards, redoSentence, redoOutputCardIds, remakeReason, webSearchCards, promptCards, sourceIngestCards, specs, specRunWork, prominentCards } = this;
     const explicitOrder = this.cardOrder;
     let stopped = false;

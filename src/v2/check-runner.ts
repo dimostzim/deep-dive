@@ -21,8 +21,10 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { isTabularSourceFile } from "./csv-profile.ts";
 import { renderDraftMarkdown } from "./draft-renderer.ts";
 import { evaluateProject } from "./evaluator.ts";
+import { stringifyTableKey } from "./live-values.ts";
 import {
   assertSafeRelativePath,
   assertValidId,
@@ -478,7 +480,99 @@ async function resolveNonSymlinkFileInside(baseDir: string, relPath: string, lab
   return current;
 }
 
-function validateResultTable(raw: unknown): KeyedTable {
+function normalizeRowArrayTable(rawRows: unknown[]): KeyedTable | undefined {
+  if (rawRows.length === 0) {
+    return undefined;
+  }
+
+  const columns: string[] = [];
+  const seenColumns = new Set<string>();
+  const rows: Record<string, string | number | boolean | null>[] = [];
+
+  for (let i = 0; i < rawRows.length; i += 1) {
+    const rawRow = rawRows[i];
+    if (!isPlainObject(rawRow)) {
+      throw new Error(`result.table[${i}] must be an object`);
+    }
+    const validatedRow: Record<string, string | number | boolean | null> = {};
+    for (const [col, cell] of Object.entries(rawRow)) {
+      if (col.trim().length === 0) {
+        throw new Error(`result.table[${i}] contains an empty column name`);
+      }
+      if (!seenColumns.has(col)) {
+        seenColumns.add(col);
+        columns.push(col);
+      }
+      if (cell === null) {
+        validatedRow[col] = null;
+      } else if (typeof cell === "number") {
+        if (!Number.isFinite(cell)) {
+          throw new Error(`result.table[${i}].${col} must be a finite number`);
+        }
+        validatedRow[col] = cell;
+      } else if (typeof cell === "string" || typeof cell === "boolean") {
+        validatedRow[col] = cell;
+      } else {
+        throw new Error(`result.table[${i}].${col} must be a string, finite number, boolean, or null`);
+      }
+    }
+    rows.push(validatedRow);
+  }
+
+  columns.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+  let keyColumn: string | undefined;
+  for (const col of columns) {
+    const seenKeys = new Set<string>();
+    let usable = true;
+    for (const row of rows) {
+      if (!Object.hasOwn(row, col)) {
+        usable = false;
+        break;
+      }
+      const val = row[col];
+      if (val === null || val === undefined) {
+        usable = false;
+        break;
+      }
+      const keyStr = stringifyTableKey(val);
+      if (keyStr === null || seenKeys.has(keyStr)) {
+        usable = false;
+        break;
+      }
+      seenKeys.add(keyStr);
+    }
+    if (usable) {
+      keyColumn = col;
+      break;
+    }
+  }
+
+  if (keyColumn === undefined) {
+    let synthKey = "row_index";
+    if (seenColumns.has(synthKey)) {
+      synthKey = "_row_index";
+      let suffix = 2;
+      while (seenColumns.has(synthKey)) {
+        synthKey = `_row_index_${suffix}`;
+        suffix += 1;
+      }
+    }
+    keyColumn = synthKey;
+    return {
+      keyColumn,
+      columns: [synthKey, ...columns],
+      rows: rows.map((row, idx) => ({ [synthKey]: idx + 1, ...row })),
+    };
+  }
+
+  return { keyColumn, columns, rows };
+}
+
+function validateResultTable(raw: unknown): KeyedTable | undefined {
+  if (Array.isArray(raw)) {
+    return normalizeRowArrayTable(raw);
+  }
   if (!isPlainObject(raw)) {
     throw new Error("result.table must be an object");
   }
@@ -528,7 +622,10 @@ function validateResultTable(raw: unknown): KeyedTable {
     if (typeof rawKey !== "string" && typeof rawKey !== "number" && typeof rawKey !== "boolean") {
       throw new Error(`result.table.rows[${i}].${keyColumn} must be a scalar key`);
     }
-    const keyStr = String(rawKey);
+    const keyStr = stringifyTableKey(rawKey);
+    if (keyStr === null) {
+      throw new Error(`result.table.rows[${i}].${keyColumn} must be a scalar key`);
+    }
     if (seenRowKeys.has(keyStr)) {
       throw new Error(`result.table contains duplicate key "${keyStr}" in keyColumn "${keyColumn}"`);
     }
@@ -665,6 +762,10 @@ async function validateFreshResultFile(
     ...(needsData !== undefined ? { needsData } : {}),
     ...(details !== undefined ? { details } : {}),
   };
+
+  if (Array.isArray(normalizedRaw.table) || droppedDetailsWarning !== undefined) {
+    await writeTextAtomic(resultFullPath, `${JSON.stringify(payload, null, 2)}\n`);
+  }
 
   return {
     ok: true,
@@ -812,7 +913,7 @@ async function refreshDataUnitOnInputChange(
 
   if (check.declaredInputs.length === 1 && verifiedInputs.size === 1) {
     const [singleRel, singleFull] = Array.from(verifiedInputs.entries())[0]!;
-    if (singleRel.toLowerCase().endsWith(".csv")) {
+    if (isTabularSourceFile(singleRel)) {
       try {
         return await extractCsvDataUnit(singleFull, {
           ...(check.dataUnit.unitColumn !== undefined ? { unitColumn: check.dataUnit.unitColumn } : {}),

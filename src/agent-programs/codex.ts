@@ -227,12 +227,14 @@ export class CodexConnection implements AgentProgram {
       if (!existsSync(request.packageCacheFolder)) throw new Error(`${this.name} was not started: the package cache folder does not exist.`);
       const packageCacheFolder = realpathSync(request.packageCacheFolder);
       const extraWritableFolders = (isSpare ? [] : (request.extraWritableFolders ?? [])).map((folder) => (existsSync(folder) ? realpathSync(folder) : folder));
+      const webAccess = request.webAccess !== false;
       const sessionKey = JSON.stringify({
         boardFolder,
         model: request.model,
         effort: request.effort ?? null,
         packageCacheFolder,
         extraWritableFolders,
+        webAccess,
       });
       const args = [
         "exec",
@@ -261,7 +263,7 @@ export class CodexConnection implements AgentProgram {
         "--config", "sandbox_workspace_write.network_access=true",
         "--config", "sandbox_workspace_write.exclude_slash_tmp=true",
         "--config", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
-        "--config", 'web_search="live"',
+        "--config", webAccess ? 'web_search="live"' : 'web_search="disabled"',
         // Read the run instruction from stdin until EOF so an idle hot spare waits cleanly until claimed.
         "-",
       ];

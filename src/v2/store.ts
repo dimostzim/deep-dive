@@ -8,19 +8,26 @@ import type {
   ActorKind,
   Check,
   CheckKind,
+  CheckOrigin,
   CheckResultPayload,
   CheckRole,
   CheckRunRecord,
   CheckVerdict,
   Claim,
   ClaimEvidenceLink,
+  ClaimRelevanceRole,
+  ClaimRetiredKind,
   DataUnit,
   DataUnitKind,
+  DirectionBriefStatus,
+  DirectionQuestionEffect,
   DraftProject,
   EvidenceDirection,
+  FetchedSourceRecord,
   KeyedTable,
   OnDiskCheckHashes,
   PassageEvidence,
+  ProjectDirectionBrief,
   ProjectGuidanceItem,
   TrackedChange,
   TrackedChangeKind,
@@ -32,6 +39,22 @@ export const ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
 const VALID_ACTORS: ReadonlySet<string> = new Set<ActorKind>(["scientist", "agent"]);
 const VALID_CHECK_KINDS: ReadonlySet<string> = new Set<CheckKind>(["data", "passage"]);
+const VALID_CHECK_ORIGINS: ReadonlySet<string> = new Set<CheckOrigin>(["local", "fetched"]);
+const VALID_RELEVANCE_ROLES: ReadonlySet<string> = new Set<ClaimRelevanceRole>([
+  "direct",
+  "limitation",
+  "alternative",
+  "background",
+]);
+const VALID_CLAIM_RETIRED_KINDS: ReadonlySet<string> = new Set<ClaimRetiredKind>([
+  "contradicted",
+  "dismissed",
+  "source-removed",
+]);
+const VALID_FETCHED_SOURCE_KINDS: ReadonlySet<string> = new Set<FetchedSourceRecord["kind"]>(["paper", "table"]);
+const VALID_DIRECTION_EFFECTS: ReadonlySet<string> = new Set<DirectionQuestionEffect>(["sets-question", "focus"]);
+const VALID_DIRECTION_STATUSES: ReadonlySet<string> = new Set<DirectionBriefStatus>(["awaiting-user", "applied", "skipped"]);
+const VALID_DIRECTION_RESOLVED_BY: ReadonlySet<string> = new Set(["scientist", "full-auto"]);
 const VALID_CHECK_ROLES: ReadonlySet<string> = new Set<CheckRole>(["primary", "replication", "control", "break-it", "context"]);
 const VALID_CHECK_VERDICTS: ReadonlySet<string> = new Set<CheckVerdict>(["supports", "contradicts", "fragile", "inconclusive", "failed", "stale"]);
 const VALID_RESULT_VERDICTS: ReadonlySet<string> = new Set<Exclude<CheckVerdict, "stale">>(["supports", "contradicts", "fragile", "inconclusive", "failed"]);
@@ -122,20 +145,38 @@ export interface ExtractCsvDataUnitOptions {
   studyId?: string;
   cohortIds?: string[];
   derivedFromHashes?: string[];
+  delimiter?: "," | "\t";
 }
 
 export interface CreateProjectInit {
   id: string;
   title: string;
-  question: string;
+  question?: string;
   scopeNotes?: string;
   requireBreakItForReplication?: boolean;
   claims?: Claim[];
   checks?: Record<string, Check>;
   trackedChanges?: TrackedChange[];
   guidance?: ProjectGuidanceItem[];
+  overviewSummary?: string;
+  suggestedQuestions?: string[];
+  directionBrief?: ProjectDirectionBrief;
+  answerSummary?: string;
+  fetchedSources?: FetchedSourceRecord[];
   createdAt?: string;
   updatedAt?: string;
+}
+
+export interface UpdateProjectMetaPatch {
+  title?: string;
+  question?: string;
+  scopeNotes?: string;
+  requireBreakItForReplication?: boolean;
+  overviewSummary?: string | null;
+  suggestedQuestions?: string[] | null;
+  directionBrief?: ProjectDirectionBrief | null;
+  answerSummary?: string | null;
+  fetchedSources?: FetchedSourceRecord[];
 }
 
 export interface CheckSupplementalFiles {
@@ -151,6 +192,11 @@ interface StoredProjectMetadata {
   scopeNotes: string;
   requireBreakItForReplication: boolean;
   guidance?: ProjectGuidanceItem[];
+  overviewSummary?: string;
+  suggestedQuestions?: string[];
+  directionBrief?: ProjectDirectionBrief;
+  answerSummary?: string;
+  fetchedSources?: FetchedSourceRecord[];
   createdAt: string;
   updatedAt: string;
 }
@@ -299,11 +345,37 @@ export async function hashSourceFile(projectDir: string, sourceRelativePath: str
   return sha256File(fullPath);
 }
 
+export function detectTabularDelimiter(filePath: string): "," | "\t" {
+  return filePath.toLowerCase().endsWith(".tsv") ? "\t" : ",";
+}
+
+function isValidQuotedTsvFieldStart(text: string, startQuoteIdx: number): boolean {
+  let j = startQuoteIdx + 1;
+  while (j < text.length) {
+    if (text[j] === '"') {
+      if (text[j + 1] === '"') {
+        j += 2;
+        continue;
+      }
+      let k = j + 1;
+      while (k < text.length && text[k] === " ") {
+        k += 1;
+      }
+      return k >= text.length || text[k] === "\t" || text[k] === "\r" || text[k] === "\n";
+    }
+    j += 1;
+  }
+  return false;
+}
+
 /**
- * RFC-4180 CSV parser supporting quoted fields, escaped quotes, embedded newlines,
+ * RFC-4180 CSV/TSV parser supporting quoted fields, escaped quotes, embedded newlines,
  * CRLF/LF line endings, and blank trailing lines.
+ * For tab-delimited TSV files, bare quotes inside unquoted fields (e.g. `5"UTR` or `gene "A"`)
+ * are preserved as literal characters while still supporting RFC-4180 quoted TSV fields.
  */
-function parseCsvRecords(rawText: string): string[][] {
+export function parseCsvRecords(rawText: string, delimiter: "," | "\t" = ","): string[][] {
+  const formatLabel = delimiter === "\t" ? "TSV" : "CSV";
   const text = rawText.startsWith("\uFEFF") ? rawText.slice(1) : rawText;
   const records: Array<{ fields: string[]; hadQuotedField: boolean }> = [];
   let row: string[] = [];
@@ -334,7 +406,7 @@ function parseCsvRecords(rawText: string): string[][] {
     }
 
     if (fieldClosedQuote) {
-      if (ch === ",") {
+      if (ch === delimiter) {
         row.push(field);
         field = "";
         fieldStartedQuoted = false;
@@ -357,24 +429,34 @@ function parseCsvRecords(rawText: string): string[][] {
         }
         continue;
       }
-      if (ch === " " || ch === "\t") {
+      if (ch === " " || (delimiter !== "\t" && ch === "\t")) {
         i += 1;
         continue;
       }
-      throw new Error(`Malformed CSV: unexpected character "${ch}" after closing quote`);
+      throw new Error(`Malformed ${formatLabel}: unexpected character "${ch}" after closing quote`);
     }
 
     if (ch === '"') {
       if (field.length === 0 && !fieldStartedQuoted) {
-        inQuotes = true;
-        fieldStartedQuoted = true;
-        rowHadQuotedField = true;
+        if (delimiter !== "\t" || isValidQuotedTsvFieldStart(text, i)) {
+          inQuotes = true;
+          fieldStartedQuoted = true;
+          rowHadQuotedField = true;
+          i += 1;
+          continue;
+        }
+        field += ch;
         i += 1;
         continue;
       }
-      throw new Error("Malformed CSV: unexpected quote inside unquoted field");
+      if (delimiter === "\t") {
+        field += ch;
+        i += 1;
+        continue;
+      }
+      throw new Error(`Malformed ${formatLabel}: unexpected quote inside unquoted field`);
     }
-    if (ch === ",") {
+    if (ch === delimiter) {
       row.push(field);
       field = "";
       fieldStartedQuoted = false;
@@ -400,7 +482,7 @@ function parseCsvRecords(rawText: string): string[][] {
   }
 
   if (inQuotes) {
-    throw new Error("Malformed CSV: unclosed quoted field");
+    throw new Error(`Malformed ${formatLabel}: unclosed quoted field`);
   }
   if (field.length > 0 || row.length > 0 || fieldStartedQuoted) {
     row.push(field);
@@ -413,10 +495,12 @@ function parseCsvRecords(rawText: string): string[][] {
 }
 
 export async function extractCsvDataUnit(filePath: string, options: ExtractCsvDataUnitOptions = {}): Promise<DataUnit> {
+  const delimiter = options.delimiter ?? detectTabularDelimiter(filePath);
+  const formatLabel = delimiter === "\t" ? "TSV" : "CSV";
   const [fileHash, content] = await Promise.all([sha256File(filePath), readFile(filePath, "utf8")]);
-  const records = parseCsvRecords(content);
+  const records = parseCsvRecords(content, delimiter);
   if (records.length === 0) {
-    throw new Error(`CSV file "${filePath}" is empty`);
+    throw new Error(`${formatLabel} file "${filePath}" is empty`);
   }
 
   const rawHeader = records[0]!;
@@ -424,10 +508,10 @@ export async function extractCsvDataUnit(filePath: string, options: ExtractCsvDa
   const seenHeaders = new Set<string>();
   for (const h of headers) {
     if (h.length === 0) {
-      throw new Error(`CSV file "${filePath}" contains an empty header column`);
+      throw new Error(`${formatLabel} file "${filePath}" contains an empty header column`);
     }
     if (seenHeaders.has(h)) {
-      throw new Error(`CSV file "${filePath}" contains duplicate header column "${h}"`);
+      throw new Error(`${formatLabel} file "${filePath}" contains duplicate header column "${h}"`);
     }
     seenHeaders.add(h);
   }
@@ -439,7 +523,7 @@ export async function extractCsvDataUnit(filePath: string, options: ExtractCsvDa
     unitColIndex = headers.indexOf(trimmedUnitColumn);
     if (unitColIndex === -1) {
       throw new Error(
-        `Requested unitColumn "${trimmedUnitColumn}" not found in CSV "${filePath}" (available: ${headers.join(", ")})`,
+        `Requested unitColumn "${trimmedUnitColumn}" not found in ${formatLabel} "${filePath}" (available: ${headers.join(", ")})`,
       );
     }
   }
@@ -457,14 +541,14 @@ export async function extractCsvDataUnit(filePath: string, options: ExtractCsvDa
     const rec = records[rowIdx]!;
     if (rec.length !== headers.length) {
       throw new Error(
-        `CSV file "${filePath}" row ${rowIdx + 1} has ${rec.length} columns; expected ${headers.length}`,
+        `${formatLabel} file "${filePath}" row ${rowIdx + 1} has ${rec.length} columns; expected ${headers.length}`,
       );
     }
     if (unitColIndex !== -1) {
       const unitValue = rec[unitColIndex]!.trim();
       if (unitValue.length === 0) {
         throw new Error(
-          `CSV file "${filePath}" row ${rowIdx + 1} has a blank identifier in unitColumn "${trimmedUnitColumn}"`,
+          `${formatLabel} file "${filePath}" row ${rowIdx + 1} has a blank identifier in unitColumn "${trimmedUnitColumn}"`,
         );
       }
       if (!unitIdSet.has(unitValue)) {
@@ -876,6 +960,9 @@ export function validateCheck(check: Check): void {
   for (const input of declaredInputs) {
     assertSafeRelativePath(input, `check("${check.id}").declaredInputs entry`);
   }
+  if (check.origin !== undefined && (typeof check.origin !== "string" || !VALID_CHECK_ORIGINS.has(check.origin))) {
+    throw new Error(`Invalid check("${check.id}").origin: "${String(check.origin)}"`);
+  }
   if (check.scriptPath !== undefined) {
     assertSafeRelativePath(check.scriptPath, `check("${check.id}").scriptPath`);
   }
@@ -943,8 +1030,37 @@ export function validateClaim(claim: Claim): void {
   if (claim.needsData !== undefined) {
     assertNonEmptyString(claim.needsData, `claim("${claim.id}").needsData`);
   }
+  if (claim.needsDataClearedCheckIds !== undefined) {
+    const clearedIds = assertStringArray(
+      claim.needsDataClearedCheckIds,
+      `claim("${claim.id}").needsDataClearedCheckIds`,
+    );
+    for (const cid of clearedIds) {
+      assertValidId(cid, `claim("${claim.id}").needsDataClearedCheckIds entry`);
+    }
+  }
+  if (claim.needsDataClearedSnapshots !== undefined) {
+    if (!isPlainObject(claim.needsDataClearedSnapshots)) {
+      throw new Error(`claim("${claim.id}").needsDataClearedSnapshots must be an object`);
+    }
+    for (const [cid, token] of Object.entries(claim.needsDataClearedSnapshots)) {
+      assertValidId(cid, `claim("${claim.id}").needsDataClearedSnapshots key`);
+      if (typeof token !== "string" || token.trim().length === 0) {
+        throw new Error(`claim("${claim.id}").needsDataClearedSnapshots["${cid}"] must be a non-empty string`);
+      }
+    }
+  }
   if (claim.mechanismColumn !== undefined && claim.needsData !== undefined) {
     throw new Error(`claim("${claim.id}") cannot specify both mechanismColumn and needsData`);
+  }
+  if (
+    claim.relevanceRole !== undefined &&
+    (typeof claim.relevanceRole !== "string" || !VALID_RELEVANCE_ROLES.has(claim.relevanceRole))
+  ) {
+    throw new Error(`Invalid claim("${claim.id}").relevanceRole: "${String(claim.relevanceRole)}"`);
+  }
+  if (claim.relevanceNote !== undefined && typeof claim.relevanceNote !== "string") {
+    throw new Error(`claim("${claim.id}").relevanceNote must be a string`);
   }
   if (claim.retiredAt !== undefined) {
     assertNonEmptyString(claim.retiredAt, `claim("${claim.id}").retiredAt`);
@@ -954,6 +1070,15 @@ export function validateClaim(claim: Claim): void {
   }
   if ((claim.retiredAt !== undefined) !== (claim.retiredReason !== undefined)) {
     throw new Error(`claim("${claim.id}") must specify both retiredAt and retiredReason together`);
+  }
+  if (
+    claim.retiredKind !== undefined &&
+    (typeof claim.retiredKind !== "string" || !VALID_CLAIM_RETIRED_KINDS.has(claim.retiredKind))
+  ) {
+    throw new Error(`Invalid claim("${claim.id}").retiredKind: "${String(claim.retiredKind)}"`);
+  }
+  if (claim.retiredKind !== undefined && claim.retiredAt === undefined) {
+    throw new Error(`claim("${claim.id}").retiredKind requires retiredAt`);
   }
   if (claim.reviewState !== undefined && claim.reviewState !== "unreviewed") {
     throw new Error(`Invalid claim("${claim.id}").reviewState: "${String(claim.reviewState)}"`);
@@ -997,10 +1122,27 @@ function validateTrackedChange(change: TrackedChange, label: string): void {
     assertNonEmptyString(change.proposedMechanismColumn, `${label}.proposedMechanismColumn`);
   }
   if (change.proposedNeedsData !== undefined) {
-    assertNonEmptyString(change.proposedNeedsData, `${label}.proposedNeedsData`);
+    if (change.kind === "reword-claim" && change.proposedNeedsData === "") {
+      // Explicit empty string clears claim.needsData when accepted.
+    } else {
+      assertNonEmptyString(change.proposedNeedsData, `${label}.proposedNeedsData`);
+    }
   }
-  if (change.proposedMechanismColumn !== undefined && change.proposedNeedsData !== undefined) {
+  if (
+    change.proposedMechanismColumn !== undefined &&
+    change.proposedNeedsData !== undefined &&
+    change.proposedNeedsData !== ""
+  ) {
     throw new Error(`${label} cannot specify both proposedMechanismColumn and proposedNeedsData`);
+  }
+  if (
+    change.proposedRelevanceRole !== undefined &&
+    (typeof change.proposedRelevanceRole !== "string" || !VALID_RELEVANCE_ROLES.has(change.proposedRelevanceRole))
+  ) {
+    throw new Error(`Invalid ${label}.proposedRelevanceRole: "${String(change.proposedRelevanceRole)}"`);
+  }
+  if (change.proposedRelevanceNote !== undefined && typeof change.proposedRelevanceNote !== "string") {
+    throw new Error(`${label}.proposedRelevanceNote must be a string`);
   }
   if (change.targetCheckId !== undefined) {
     assertValidId(change.targetCheckId, `${label}.targetCheckId`);
@@ -1034,6 +1176,8 @@ function validateTrackedChange(change: TrackedChange, label: string): void {
         "proposedExplainsClaimId",
         "proposedMechanismColumn",
         "proposedNeedsData",
+        "proposedRelevanceRole",
+        "proposedRelevanceNote",
         "targetCheckId",
         "proposedRole",
       ]);
@@ -1047,6 +1191,8 @@ function validateTrackedChange(change: TrackedChange, label: string): void {
         "proposedExplainsClaimId",
         "proposedMechanismColumn",
         "proposedNeedsData",
+        "proposedRelevanceRole",
+        "proposedRelevanceNote",
         "proposedRole",
       ]);
       assertValidId(change.targetCheckId, `${label}.targetCheckId`);
@@ -1060,6 +1206,8 @@ function validateTrackedChange(change: TrackedChange, label: string): void {
         "proposedExplainsClaimId",
         "proposedMechanismColumn",
         "proposedNeedsData",
+        "proposedRelevanceRole",
+        "proposedRelevanceNote",
       ]);
       assertValidId(change.targetCheckId, `${label}.targetCheckId`);
       if (change.proposedRole === undefined) {
@@ -1116,6 +1264,132 @@ function validateGuidanceItems(guidance: unknown, label: string): void {
   }
 }
 
+function validateFetchedSources(fetchedSources: unknown, label: string): void {
+  if (!Array.isArray(fetchedSources)) {
+    throw new Error(`${label} must be an array`);
+  }
+  const seenPaths = new Set<string>();
+  for (let i = 0; i < fetchedSources.length; i += 1) {
+    const item = fetchedSources[i];
+    if (!isPlainObject(item)) {
+      throw new Error(`${label}[${i}] must be an object`);
+    }
+    const relPath = assertSafeRelativePath(item.relPath, `${label}[${i}].relPath`);
+    if (seenPaths.has(relPath)) {
+      throw new Error(`Duplicate relPath "${relPath}" in ${label}`);
+    }
+    seenPaths.add(relPath);
+    assertNonEmptyString(item.title, `${label}[${i}].title`);
+    assertNonEmptyString(item.requestedUrl, `${label}[${i}].requestedUrl`);
+    assertNonEmptyString(item.finalUrl, `${label}[${i}].finalUrl`);
+    assertNonEmptyString(item.host, `${label}[${i}].host`);
+    assertNonEmptyString(item.retrievedAt, `${label}[${i}].retrievedAt`);
+    assertNonEmptyString(item.sha256, `${label}[${i}].sha256`);
+    if (typeof item.sizeBytes !== "number" || !Number.isInteger(item.sizeBytes) || item.sizeBytes < 0) {
+      throw new Error(`${label}[${i}].sizeBytes must be a non-negative integer`);
+    }
+    if (typeof item.kind !== "string" || !VALID_FETCHED_SOURCE_KINDS.has(item.kind)) {
+      throw new Error(`Invalid ${label}[${i}].kind: "${String(item.kind)}"`);
+    }
+    if (item.doi !== undefined) {
+      assertNonEmptyString(item.doi, `${label}[${i}].doi`);
+    }
+    if (item.forClaimId !== undefined) {
+      assertValidId(item.forClaimId, `${label}[${i}].forClaimId`);
+    }
+    assertNonEmptyString(item.reason, `${label}[${i}].reason`);
+    if (item.extractedAccessions !== undefined) {
+      assertStringArray(item.extractedAccessions, `${label}[${i}].extractedAccessions`);
+    }
+    if (item.agentProgram !== undefined && typeof item.agentProgram !== "string") {
+      throw new Error(`${label}[${i}].agentProgram must be a string`);
+    }
+    if (item.model !== undefined && typeof item.model !== "string") {
+      throw new Error(`${label}[${i}].model must be a string`);
+    }
+  }
+}
+
+function validateDirectionBrief(brief: unknown, label: string): void {
+  if (!isPlainObject(brief)) {
+    throw new Error(`${label} must be an object`);
+  }
+  if (typeof brief.status !== "string" || !VALID_DIRECTION_STATUSES.has(brief.status)) {
+    throw new Error(`Invalid ${label}.status: "${String(brief.status)}"`);
+  }
+  if (!Array.isArray(brief.questions)) {
+    throw new Error(`${label}.questions must be an array`);
+  }
+  const seenQuestionIds = new Set<string>();
+  for (let i = 0; i < brief.questions.length; i += 1) {
+    const q = brief.questions[i];
+    if (!isPlainObject(q)) {
+      throw new Error(`${label}.questions[${i}] must be an object`);
+    }
+    const qId = assertNonEmptyString(q.id, `${label}.questions[${i}].id`).trim();
+    if (seenQuestionIds.has(qId)) {
+      throw new Error(`Duplicate direction question ID "${qId}" in ${label}.questions`);
+    }
+    seenQuestionIds.add(qId);
+    assertNonEmptyString(q.prompt, `${label}.questions[${i}].prompt`);
+    if (typeof q.effect !== "string" || !VALID_DIRECTION_EFFECTS.has(q.effect)) {
+      throw new Error(`Invalid ${label}.questions[${i}].effect: "${String(q.effect)}"`);
+    }
+    const groundedIn = assertStringArray(q.groundedIn, `${label}.questions[${i}].groundedIn`);
+    if (groundedIn.length === 0) {
+      throw new Error(`${label}.questions[${i}].groundedIn must be non-empty`);
+    }
+    for (let g = 0; g < groundedIn.length; g += 1) {
+      assertNonEmptyString(groundedIn[g], `${label}.questions[${i}].groundedIn[${g}]`);
+    }
+    if (!Array.isArray(q.options) || q.options.length === 0) {
+      throw new Error(`${label}.questions[${i}].options must be a non-empty array`);
+    }
+    const seenOptionIds = new Set<string>();
+    for (let o = 0; o < q.options.length; o += 1) {
+      const opt = q.options[o];
+      if (!isPlainObject(opt)) {
+        throw new Error(`${label}.questions[${i}].options[${o}] must be an object`);
+      }
+      const optId = assertNonEmptyString(opt.id, `${label}.questions[${i}].options[${o}].id`).trim();
+      if (seenOptionIds.has(optId)) {
+        throw new Error(`Duplicate option ID "${optId}" in ${label}.questions[${i}].options`);
+      }
+      seenOptionIds.add(optId);
+      assertNonEmptyString(opt.label, `${label}.questions[${i}].options[${o}].label`);
+      if (opt.recommended !== undefined && typeof opt.recommended !== "boolean") {
+        throw new Error(`${label}.questions[${i}].options[${o}].recommended must be a boolean`);
+      }
+    }
+  }
+  if (brief.answers !== undefined) {
+    if (!isPlainObject(brief.answers)) {
+      throw new Error(`${label}.answers must be an object`);
+    }
+    for (const [qId, ans] of Object.entries(brief.answers)) {
+      if (!isPlainObject(ans)) {
+        throw new Error(`${label}.answers["${qId}"] must be an object`);
+      }
+      if (ans.optionId !== undefined && typeof ans.optionId !== "string") {
+        throw new Error(`${label}.answers["${qId}"].optionId must be a string`);
+      }
+      if (ans.otherText !== undefined && typeof ans.otherText !== "string") {
+        throw new Error(`${label}.answers["${qId}"].otherText must be a string`);
+      }
+    }
+  }
+  if (
+    brief.resolvedBy !== undefined &&
+    (typeof brief.resolvedBy !== "string" || !VALID_DIRECTION_RESOLVED_BY.has(brief.resolvedBy))
+  ) {
+    throw new Error(`Invalid ${label}.resolvedBy: "${String(brief.resolvedBy)}"`);
+  }
+  assertNonEmptyString(brief.createdAt, `${label}.createdAt`);
+  if (brief.resolvedAt !== undefined) {
+    assertNonEmptyString(brief.resolvedAt, `${label}.resolvedAt`);
+  }
+}
+
 export function validateProject(project: DraftProject): void {
   if (!isPlainObject(project)) {
     throw new Error("project must be an object");
@@ -1125,12 +1399,32 @@ export function validateProject(project: DraftProject): void {
   }
   assertValidId(project.id, "project.id");
   assertNonEmptyString(project.title, "project.title");
-  assertNonEmptyString(project.question, "project.question");
+  if (typeof project.question !== "string") {
+    throw new Error("project.question must be a string");
+  }
   if (typeof project.scopeNotes !== "string") {
     throw new Error("project.scopeNotes must be a string");
   }
   if (typeof project.requireBreakItForReplication !== "boolean") {
     throw new Error("project.requireBreakItForReplication must be a boolean");
+  }
+  if (project.overviewSummary !== undefined && typeof project.overviewSummary !== "string") {
+    throw new Error("project.overviewSummary must be a string");
+  }
+  if (project.suggestedQuestions !== undefined) {
+    const questions = assertStringArray(project.suggestedQuestions, "project.suggestedQuestions");
+    for (let i = 0; i < questions.length; i += 1) {
+      assertNonEmptyString(questions[i], `project.suggestedQuestions[${i}]`);
+    }
+  }
+  if (project.directionBrief !== undefined) {
+    validateDirectionBrief(project.directionBrief, "project.directionBrief");
+  }
+  if (project.answerSummary !== undefined && typeof project.answerSummary !== "string") {
+    throw new Error("project.answerSummary must be a string");
+  }
+  if (project.fetchedSources !== undefined) {
+    validateFetchedSources(project.fetchedSources, "project.fetchedSources");
   }
   assertNonEmptyString(project.createdAt, "project.createdAt");
   assertNonEmptyString(project.updatedAt, "project.updatedAt");
@@ -1228,10 +1522,15 @@ async function writeProjectFiles(projectDir: string, project: DraftProject): Pro
     schemaVersion: project.schemaVersion,
     id: project.id,
     title: project.title,
-    question: project.question,
+    question: project.question.trim(),
     scopeNotes: project.scopeNotes,
     requireBreakItForReplication: project.requireBreakItForReplication,
     ...(project.guidance !== undefined ? { guidance: project.guidance } : {}),
+    ...(project.overviewSummary !== undefined ? { overviewSummary: project.overviewSummary } : {}),
+    ...(project.suggestedQuestions !== undefined ? { suggestedQuestions: project.suggestedQuestions } : {}),
+    ...(project.directionBrief !== undefined ? { directionBrief: project.directionBrief } : {}),
+    ...(project.answerSummary !== undefined ? { answerSummary: project.answerSummary } : {}),
+    ...(project.fetchedSources !== undefined ? { fetchedSources: project.fetchedSources } : {}),
     createdAt: project.createdAt,
     updatedAt: project.updatedAt,
   };
@@ -1258,18 +1557,26 @@ async function writeProjectFiles(projectDir: string, project: DraftProject): Pro
 
 export async function createProjectFolder(projectDir: string, init: CreateProjectInit): Promise<DraftProject> {
   assertValidId(init.id, "project.id");
+  if (init.question !== undefined && typeof init.question !== "string") {
+    throw new Error("project.question must be a string");
+  }
   const now = init.createdAt ?? new Date().toISOString();
   const project: DraftProject = {
     schemaVersion: V2_SCHEMA_VERSION,
     id: init.id,
     title: init.title,
-    question: init.question,
+    question: (init.question ?? "").trim(),
     scopeNotes: init.scopeNotes ?? "",
     requireBreakItForReplication: init.requireBreakItForReplication ?? true,
     claims: init.claims ?? [],
     checks: init.checks ?? {},
     trackedChanges: init.trackedChanges ?? [],
     ...(init.guidance !== undefined ? { guidance: init.guidance } : {}),
+    ...(init.overviewSummary !== undefined ? { overviewSummary: init.overviewSummary } : {}),
+    ...(init.suggestedQuestions !== undefined ? { suggestedQuestions: init.suggestedQuestions } : {}),
+    ...(init.directionBrief !== undefined ? { directionBrief: structuredClone(init.directionBrief) } : {}),
+    ...(init.answerSummary !== undefined ? { answerSummary: init.answerSummary } : {}),
+    ...(init.fetchedSources !== undefined ? { fetchedSources: init.fetchedSources } : {}),
     createdAt: now,
     updatedAt: init.updatedAt ?? now,
   };
@@ -1278,6 +1585,116 @@ export async function createProjectFolder(projectDir: string, init: CreateProjec
   await mkdir(projectDir, { recursive: true });
   await writeProjectFiles(projectDir, project);
   return project;
+}
+
+export function updateProjectMeta(
+  project: DraftProject,
+  patch: UpdateProjectMetaPatch,
+  nowIso?: string,
+): DraftProject {
+  const {
+    overviewSummary: currentOverview,
+    suggestedQuestions: currentSuggested,
+    directionBrief: currentDirectionBrief,
+    answerSummary: currentAnswer,
+    fetchedSources: currentFetched,
+    ...base
+  } = project;
+
+  let title = project.title;
+  if (patch.title !== undefined) {
+    title = assertNonEmptyString(patch.title, "project.title").trim();
+  }
+
+  let question = project.question;
+  if (patch.question !== undefined) {
+    if (typeof patch.question !== "string") {
+      throw new Error("project.question must be a string");
+    }
+    question = patch.question.trim();
+  }
+
+  let scopeNotes = project.scopeNotes;
+  if (patch.scopeNotes !== undefined) {
+    if (typeof patch.scopeNotes !== "string") {
+      throw new Error("project.scopeNotes must be a string");
+    }
+    scopeNotes = patch.scopeNotes;
+  }
+
+  let requireBreakItForReplication = project.requireBreakItForReplication;
+  if (patch.requireBreakItForReplication !== undefined) {
+    if (typeof patch.requireBreakItForReplication !== "boolean") {
+      throw new Error("project.requireBreakItForReplication must be a boolean");
+    }
+    requireBreakItForReplication = patch.requireBreakItForReplication;
+  }
+
+  let overviewSummary = currentOverview;
+  if (patch.overviewSummary !== undefined) {
+    if (patch.overviewSummary === null) {
+      overviewSummary = undefined;
+    } else if (typeof patch.overviewSummary !== "string") {
+      throw new Error("project.overviewSummary must be a string or null");
+    } else {
+      const trimmed = patch.overviewSummary.trim();
+      overviewSummary = trimmed.length > 0 ? trimmed : undefined;
+    }
+  }
+
+  let suggestedQuestions = currentSuggested;
+  if (patch.suggestedQuestions !== undefined) {
+    if (patch.suggestedQuestions === null) {
+      suggestedQuestions = undefined;
+    } else {
+      const items = dedupeNonEmptyStrings(assertStringArray(patch.suggestedQuestions, "project.suggestedQuestions"));
+      suggestedQuestions = items.length > 0 ? items : undefined;
+    }
+  }
+
+  let directionBrief = currentDirectionBrief;
+  if (patch.directionBrief !== undefined) {
+    if (patch.directionBrief === null) {
+      directionBrief = undefined;
+    } else {
+      validateDirectionBrief(patch.directionBrief, "project.directionBrief");
+      directionBrief = structuredClone(patch.directionBrief);
+    }
+  }
+
+  let answerSummary = currentAnswer;
+  if (patch.answerSummary !== undefined) {
+    if (patch.answerSummary === null) {
+      answerSummary = undefined;
+    } else if (typeof patch.answerSummary !== "string") {
+      throw new Error("project.answerSummary must be a string or null");
+    } else {
+      const trimmed = patch.answerSummary.trim();
+      answerSummary = trimmed.length > 0 ? trimmed : undefined;
+    }
+  }
+
+  let fetchedSources = currentFetched;
+  if (patch.fetchedSources !== undefined) {
+    validateFetchedSources(patch.fetchedSources, "project.fetchedSources");
+    fetchedSources = structuredClone(patch.fetchedSources);
+  }
+
+  const next: DraftProject = {
+    ...base,
+    title,
+    question,
+    scopeNotes,
+    requireBreakItForReplication,
+    ...(overviewSummary !== undefined ? { overviewSummary } : {}),
+    ...(suggestedQuestions !== undefined ? { suggestedQuestions } : {}),
+    ...(directionBrief !== undefined ? { directionBrief } : {}),
+    ...(answerSummary !== undefined ? { answerSummary } : {}),
+    ...(fetchedSources !== undefined ? { fetchedSources } : {}),
+    updatedAt: nowIso ?? new Date().toISOString(),
+  };
+  validateProject(next);
+  return next;
 }
 
 export async function writeProject(projectDir: string, project: DraftProject): Promise<void> {
@@ -1351,13 +1768,18 @@ export async function readProject(projectDir: string): Promise<DraftProject> {
     schemaVersion: meta.schemaVersion,
     id: meta.id,
     title: meta.title,
-    question: meta.question,
+    question: typeof meta.question === "string" ? meta.question.trim() : meta.question,
     scopeNotes: meta.scopeNotes,
     requireBreakItForReplication: meta.requireBreakItForReplication,
     claims: claimsParsed.claims,
     checks,
     trackedChanges: claimsParsed.trackedChanges,
     ...(meta.guidance !== undefined ? { guidance: meta.guidance } : {}),
+    ...(meta.overviewSummary !== undefined ? { overviewSummary: meta.overviewSummary } : {}),
+    ...(meta.suggestedQuestions !== undefined ? { suggestedQuestions: meta.suggestedQuestions } : {}),
+    ...(meta.directionBrief !== undefined ? { directionBrief: meta.directionBrief } : {}),
+    ...(meta.answerSummary !== undefined ? { answerSummary: meta.answerSummary } : {}),
+    ...(meta.fetchedSources !== undefined ? { fetchedSources: meta.fetchedSources } : {}),
     createdAt: meta.createdAt,
     updatedAt: meta.updatedAt,
   };

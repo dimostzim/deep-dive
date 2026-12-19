@@ -785,9 +785,12 @@ test("Failed data checks are saved in project.checks with ZERO links attached to
     const obsClaim = saved.claims.find((c) => c.id === "claim-obs")!;
     assert.equal(obsClaim.evidence.some((e) => e.checkId === "chk-crash"), false);
 
-    // Stripped from newly proposed add-claim.proposedEvidence as well!
-    const pendingAdd = saved.trackedChanges.find((c) => c.claimId === "claim-referencing-crash")!;
-    assert.deepEqual(pendingAdd.proposedEvidence, []);
+    // Newly proposed add-claim depending on the failed check is excluded/rejected!
+    assert.equal(saved.trackedChanges.find((c) => c.claimId === "claim-referencing-crash"), undefined);
+    assert.ok(
+      ingested.rejectedItems.some((item) => item.itemRef === "change:claim-referencing-crash"),
+      "Expected add-claim depending on failed check to be recorded in rejectedItems",
+    );
   } finally {
     await cleanup();
   }
@@ -1605,6 +1608,186 @@ test("T3 review regressions (Fable M1, M2, Minor 1 & 3): repair startRun throw p
     }
   } finally {
     await rm(cacheDir, { recursive: true, force: true });
+    await cleanup();
+  }
+});
+
+test("F2 regressions: answerSummary suppressed when 0 checks succeed, maxCheckExecutions excludes dependent add-claims, and reword-claim accepts proposedNeedsData empty string", async () => {
+  const { projectDir, cleanup } = await createTempProject();
+  try {
+    await seedObservationClaimWithDesign(projectDir);
+
+    // 1. Astra M16: When checks are proposed and ALL fail (0 succeed), answerSummary must NOT be persisted.
+    const runFailAll = "run-fail-all-summary";
+    const stagingFailAll = path.join(projectDir, "work", "v2-runs", runFailAll);
+    await mkdir(path.join(stagingFailAll, "scripts"), { recursive: true });
+    await writeFile(path.join(stagingFailAll, "scripts", "chk-crash-only.py"), CRASHING_SCRIPT, "utf8");
+    await writeFile(
+      path.join(stagingFailAll, "proposal.json"),
+      JSON.stringify({
+        answerSummary: "Premature answer that should NOT be persisted because all checks crashed.",
+        checks: [
+          {
+            id: "chk-crash-only",
+            kind: "data",
+            title: "Only check crashes",
+            role: "primary",
+            targetClaimIds: ["claim-obs"],
+            declaredInputs: ["assay.csv"],
+            scriptFile: "scripts/chk-crash-only.py",
+            params: {},
+          },
+        ],
+        changes: [],
+      }),
+      "utf8",
+    );
+    const failAllRes = await ingestAgentProposal(
+      projectDir,
+      runFailAll,
+      { actor: "agent", agentProgram: "Codex", model: "gpt-5.4" },
+      { sandboxMode: "workspace-only" },
+    );
+    assert.equal(failAllRes.answerSummary, undefined);
+    const afterFailAll = await readProject(projectDir);
+    assert.equal(afterFailAll.answerSummary, undefined);
+
+    // 2. Astra M16: maxCheckExecutions stops 2nd check before execution -> unexecuted check is NOT succeeded,
+    //    and add-claims referencing it via proposedEvidence or {{checkId:...}} are excluded/rejected!
+    const runCap = "run-max-exec-cap";
+    const stagingCap = path.join(projectDir, "work", "v2-runs", runCap);
+    await mkdir(path.join(stagingCap, "scripts"), { recursive: true });
+    await writeFile(path.join(stagingCap, "scripts", "chk-cap-1.py"), PASSING_CI_SCRIPT, "utf8");
+    await writeFile(path.join(stagingCap, "scripts", "chk-cap-2.py"), PASSING_CI_SCRIPT, "utf8");
+    await writeFile(
+      path.join(stagingCap, "proposal.json"),
+      JSON.stringify({
+        answerSummary: "First check succeeded so summary can be saved.",
+        checks: [
+          {
+            id: "chk-cap-1",
+            kind: "data",
+            title: "Executed check 1",
+            role: "primary",
+            declaredInputs: ["assay.csv"],
+            scriptFile: "scripts/chk-cap-1.py",
+            params: {},
+          },
+          {
+            id: "chk-cap-2",
+            kind: "data",
+            title: "Unexecuted check 2",
+            role: "primary",
+            declaredInputs: ["assay.csv"],
+            scriptFile: "scripts/chk-cap-2.py",
+            params: {},
+          },
+        ],
+        changes: [
+          {
+            kind: "add-claim",
+            claimId: "claim-cap-1",
+            proposedText: "Executed claim shows {{chk-cap-1:mean_diff:.1f}}.",
+            proposedEvidence: [{ checkId: "chk-cap-1", role: "primary" }],
+            reason: "Backed by executed check 1",
+          },
+          {
+            kind: "add-claim",
+            claimId: "claim-cap-2-ev",
+            proposedText: "Claim depending on unexecuted check via evidence.",
+            proposedEvidence: [{ checkId: "chk-cap-2", role: "primary" }],
+            reason: "Depends on check 2 evidence",
+          },
+          {
+            kind: "add-claim",
+            claimId: "claim-cap-2-ref",
+            proposedText: "Claim depending on unexecuted check via binding {{chk-cap-2:mean_diff:.1f}}.",
+            proposedEvidence: [{ checkId: "chk-cap-1", role: "primary" }],
+            reason: "Depends on check 2 live binding",
+          },
+        ],
+      }),
+      "utf8",
+    );
+    const capRes = await ingestAgentProposal(
+      projectDir,
+      runCap,
+      { actor: "agent", agentProgram: "Codex", model: "gpt-5.4" },
+      { sandboxMode: "workspace-only", maxCheckExecutions: 1 },
+    );
+    assert.deepEqual(capRes.addedCheckIds, ["chk-cap-1"]);
+    assert.equal(capRes.executedCheckCount, 1);
+    assert.equal(capRes.answerSummary, "First check succeeded so summary can be saved.");
+    const afterCap = await readProject(projectDir);
+    assert.ok(afterCap.checks["chk-cap-1"]);
+    assert.equal(afterCap.checks["chk-cap-2"], undefined);
+    assert.ok(afterCap.trackedChanges.some((c) => c.claimId === "claim-cap-1"));
+    assert.equal(afterCap.trackedChanges.some((c) => c.claimId === "claim-cap-2-ev"), false);
+    assert.equal(afterCap.trackedChanges.some((c) => c.claimId === "claim-cap-2-ref"), false);
+    assert.ok(capRes.rejectedItems.some((item) => item.itemRef === "check:chk-cap-2"));
+    assert.ok(capRes.rejectedItems.some((item) => item.itemRef === "change:claim-cap-2-ev"));
+    assert.ok(capRes.rejectedItems.some((item) => item.itemRef === "change:claim-cap-2-ref"));
+
+    // 3. proposedNeedsData: "" on reword-claim clears resolved needsData, while short non-empty strings still fail.
+    const projWithNeeds = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...projWithNeeds,
+      claims: projWithNeeds.claims.map((c) =>
+        c.id === "claim-obs"
+          ? { ...c, needsData: "Requires time-course RNA-seq measurements across all sites." }
+          : c,
+      ),
+    });
+
+    const runClear = "run-clear-needs-data";
+    const stagingClear = path.join(projectDir, "work", "v2-runs", runClear);
+    await mkdir(stagingClear, { recursive: true });
+    await writeFile(
+      path.join(stagingClear, "proposal.json"),
+      JSON.stringify({
+        checks: [],
+        changes: [
+          {
+            kind: "reword-claim",
+            claimId: "claim-obs",
+            proposedText: "Compound X increases value by {{chk-obs:mean_diff:.1f}} units across sites.",
+            proposedNeedsData: "",
+            reason: "Time-course data requirement resolved",
+          },
+          {
+            kind: "add-claim",
+            claimId: "claim-bad-empty-needs",
+            proposedText: "Cannot use empty proposedNeedsData on add-claim.",
+            proposedNeedsData: "",
+            reason: "Should be rejected",
+          },
+          {
+            kind: "add-claim",
+            claimId: "claim-bad-short-needs",
+            proposedText: "Cannot use too-short proposedNeedsData.",
+            proposedNeedsData: "too short",
+            reason: "Should be rejected",
+          },
+        ],
+      }),
+      "utf8",
+    );
+    const clearRes = await ingestAgentProposal(
+      projectDir,
+      runClear,
+      { actor: "agent", agentProgram: "Codex", model: "gpt-5.4" },
+      { sandboxMode: "workspace-only" },
+    );
+    assert.equal(clearRes.addedChangeIds.length, 1);
+    assert.ok(clearRes.rejectedItems.some((item) => item.itemRef === "change:claim-bad-empty-needs"));
+    assert.ok(clearRes.rejectedItems.some((item) => item.itemRef === "change:claim-bad-short-needs"));
+
+    const projPendingClear = await readProject(projectDir);
+    const clearChange = projPendingClear.trackedChanges.find((c) => c.id === clearRes.addedChangeIds[0])!;
+    assert.equal(clearChange.proposedNeedsData, "");
+    const projAccepted = acceptChange(projPendingClear, clearChange.id, "scientist", "2026-12-19T01:00:00.000Z");
+    assert.equal(projAccepted.claims.find((c) => c.id === "claim-obs")?.needsData, undefined);
+  } finally {
     await cleanup();
   }
 });

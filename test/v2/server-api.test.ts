@@ -25,13 +25,22 @@ import type {
 import { resolveRequirementsLockPath } from "../../src/v2/python-env.ts";
 import { runSandboxedDataCheck } from "../../src/v2/sandbox-runner.ts";
 import {
+  addBlockedSource,
+  isSourceBlocked,
+  readSearchState,
+  removeBlockedSource,
+  setAllowWebSearch,
+  withSearchStateLock,
+} from "../../src/v2/search-log.ts";
+import { createRunSnapshot, finalizeRunSnapshot } from "../../src/v2/snapshot.ts";
+import {
   extractCsvDataUnit,
   readProject,
   writeCheckFiles,
   writeProject,
 } from "../../src/v2/store.ts";
 import { proposeChange } from "../../src/v2/tracked-changes.ts";
-import type { Check, ProjectGuidanceItem } from "../../src/v2/types.ts";
+import type { Check, Claim, FetchedSourceRecord, ProjectGuidanceItem } from "../../src/v2/types.ts";
 
 const execFileAsync = promisify(execFile);
 const STAND_IN_UV_FOLDER = fileURLToPath(new URL("../stand-in-uv", import.meta.url));
@@ -1275,5 +1284,1039 @@ out_dir.mkdir(parents=True, exist_ok=True)
       false,
       "Later parameter edit must disable Full Auto undo so scientist work cannot be lost",
     );
+  });
+
+  test("F3 regressions: overlapping outermost runs return 409, scientist edits during/after runs invalidate Undo, no-op/failed launch preserves previous Undo, stopped/failed partial run is Undoable, and deterministic Break-It & Quick Confound support Undo", async () => {
+    assert.ok(server);
+    await server.close();
+
+    // Start a server with controllable blocking/no-op/partial-write/throw agent modes.
+    let gateResolve: (() => void) | undefined;
+    let gateStartedResolve: (() => void) | undefined;
+    let gateStarted = new Promise<void>((r) => {
+      gateStartedResolve = r;
+    });
+
+    const controlledClaude: AgentProgram = {
+      name: "Claude",
+      defaultChoice: { model: "claude-sonnet-4-6" },
+      listModels: async () => [{ name: "claude-sonnet-4-6", displayName: "claude-sonnet-4-6", efforts: [] }],
+      startRun(request: RunRequest): AgentRun {
+        if (request.instruction.includes("THROW_ON_LAUNCH")) {
+          throw new Error("Simulated launch failure before run started");
+        }
+        let stopped = false;
+        const done = (async () => {
+          const stagingDir = extractStagingDir(request);
+          if (request.instruction.includes("BLOCK_UNTIL_RELEASED")) {
+            gateStartedResolve?.();
+            await new Promise<void>((resolve) => {
+              gateResolve = resolve;
+            });
+            if (stopped) return;
+            await writeFile(
+              path.join(stagingDir, "proposal.json"),
+              JSON.stringify({
+                checks: [
+                  {
+                    id: "chk-after-edit",
+                    kind: "passage",
+                    title: "Passage written after scientist edited",
+                    role: "context",
+                    verdict: "supports",
+                    summary: "Written after intervening edit.",
+                    passage: {
+                      sourceFile: "notes.txt",
+                      page: 1,
+                      quote: "Independent assay note confirms treatment direction.",
+                    },
+                  },
+                ],
+                changes: [],
+              }),
+              "utf8",
+            );
+            return;
+          }
+          if (request.instruction.includes("STOP_AFTER_PARTIAL_WRITE")) {
+            // Simulate a run that already wrote a partial check + fetched file on disk before failing (outcome.ingestion === undefined).
+            const partialProjectDir = path.join(boardsFolder, "f3-concurrency-undo-study");
+            const partialCheckDir = path.join(partialProjectDir, "checks", "chk-partial-99");
+            await mkdir(partialCheckDir, { recursive: true });
+            const partialCheck: Check = {
+              id: "chk-partial-99",
+              kind: "passage",
+              title: "Partial passage check",
+              role: "context",
+              verdict: "inconclusive",
+              summary: "Partial output written before failure.",
+              dataUnit: {
+                unitIds: [],
+                inputHashes: [],
+                derivedFromHashes: [],
+                cohortIds: [],
+                rowFingerprintCounts: {},
+              },
+              declaredInputs: ["notes.txt"],
+              passage: {
+                sourceFile: "notes.txt",
+                sourceHash: "partialhash",
+                page: 1,
+                quote: "Independent assay note confirms treatment direction.",
+              },
+              authoredBy: { actor: "agent", agentProgram: "Claude", model: "claude-sonnet-4-6" },
+              createdAt: new Date().toISOString(),
+            };
+            await writeFile(path.join(partialCheckDir, "check.json"), `${JSON.stringify(partialCheck, null, 2)}\n`, "utf8");
+            const fetchedDir = path.join(partialProjectDir, "sources", "fetched");
+            await mkdir(fetchedDir, { recursive: true });
+            await writeFile(path.join(fetchedDir, "partial-source.csv"), "a,b\n1,2\n", "utf8");
+            throw new Error("Run failed after writing partial check");
+          }
+          if (request.instruction.includes("NOOP_RUN")) {
+            await writeFile(path.join(stagingDir, "proposal.json"), JSON.stringify({ checks: [], changes: [] }), "utf8");
+            return;
+          }
+          await writeFile(
+            path.join(stagingDir, "proposal.json"),
+            JSON.stringify({
+              checks: [
+                {
+                  id: "chk-valid-undo-1",
+                  kind: "passage",
+                  title: "Valid undoable check",
+                  role: "context",
+                  verdict: "supports",
+                  summary: "Supports assay.",
+                  passage: {
+                    sourceFile: "notes.txt",
+                    page: 1,
+                    quote: "Independent assay note confirms treatment direction.",
+                  },
+                },
+              ],
+              changes: [],
+            }),
+            "utf8",
+          );
+        })();
+        return {
+          done,
+          stop: async () => {
+            stopped = true;
+            gateResolve?.();
+            await done.catch(() => {});
+          },
+        };
+      },
+    };
+
+    server = await startServer({
+      boardsFolder,
+      settingsFile: path.join(dataFolder, "settings.json"),
+      rendererFolder,
+      agentPrograms: [controlledClaude],
+      cardCheckIntervalMs: 50,
+      openSourcePage: async () => {},
+      openExternalLink: async () => {},
+      openSignInLink: async () => {},
+      uvSetup: { uvFolders: [STAND_IN_UV_FOLDER], dataFolder, uvDownload: pinUvDownload() },
+    });
+
+    const assayCsvPath = path.join(root, "assay.csv");
+    const notesTxtPath = path.join(root, "notes.txt");
+    await writeFile(assayCsvPath, ASSAY_CSV, "utf8");
+    await writeFile(notesTxtPath, "Independent assay note confirms treatment direction.\n", "utf8");
+
+    const created = await apiJson<V2ProjectStateResponse>("/api/v2/projects", {
+      method: "POST",
+      body: {
+        title: "F3 Concurrency Undo Study",
+        question: "Does treatment raise assay value?",
+        sourcePaths: [assayCsvPath, notesTxtPath],
+        startIntake: false,
+      },
+    });
+    assert.equal(created.status, 201);
+    const projectId = created.body.evaluated.project.id;
+    const projectDir = path.join(boardsFolder, projectId);
+
+    const waitForIdle = async (): Promise<V2ProjectStateResponse> => {
+      for (let i = 0; i < 150; i += 1) {
+        const st = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`);
+        if (st.body.activeRuns.length === 0 && !st.body.autopilot.isRunning) {
+          return st.body;
+        }
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      throw new Error("Timed out waiting for project to become idle");
+    };
+
+    // Seed a claim with a two-group primary check design for deterministic Break-It & Quick Confound Undo tests.
+    const dataUnit = await extractCsvDataUnit(path.join(projectDir, "sources", "assay.csv"), {
+      unitColumn: "sample_id",
+      unitKind: "global",
+      cohortIds: ["assay-1"],
+    });
+    const now = new Date().toISOString();
+    const seedCheck: Check = {
+      id: "chk-assay",
+      kind: "data",
+      title: "Seeded two-group check",
+      role: "primary",
+      verdict: "supports",
+      summary: "Treated > vehicle.",
+      dataUnit,
+      declaredInputs: ["assay.csv"],
+      scriptPath: "checks/chk-assay/script.py",
+      paramsPath: "checks/chk-assay/params.json",
+      outDir: "checks/chk-assay/out",
+      design: {
+        input_csv: "assay.csv",
+        value_column: "value",
+        comparison: {
+          kind: "two-group",
+          condition_column: "condition",
+          group_a: "treated",
+          group_b: "vehicle",
+        },
+        unit_column: "sample_id",
+        group_columns: ["site"],
+      },
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+    };
+    await writeCheckFiles(projectDir, seedCheck, {
+      script: SCALABLE_SVG_SCRIPT,
+      params: { input_file: "assay.csv", scale: 1.0, min_diff: 5.0 },
+    });
+    const seededProj = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...seededProj,
+      checks: { "chk-assay": seedCheck },
+      claims: [
+        {
+          id: "claim-1",
+          text: "Treatment raises signal.",
+          evidence: [{ checkId: "chk-assay", role: "primary" }],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+    await runSandboxedDataCheck(projectDir, "chk-assay", { sandboxMode: "workspace-only" });
+
+    // 1. Deterministic Break-It creates an Undoable snapshot that removes the created check cleanly!
+    const detBi = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/claims/claim-1/break-it`, {
+      method: "POST",
+      body: {
+        mode: "deterministic",
+        deterministicKind: "duplicate-rows",
+        sourceFile: "assay.csv",
+        params: {
+          id_column: "sample_id",
+          value_columns: ["value"],
+        },
+      },
+    });
+    assert.equal(detBi.status, 200);
+    assert.equal(detBi.body.undoAvailable, true, "Deterministic Break-It must create an undoable snapshot");
+    const detBiCheckIds = Object.keys(detBi.body.evaluated.project.checks).filter((id) => id.startsWith("breakit-"));
+    assert.equal(detBiCheckIds.length, 1);
+
+    const undoDetBi = await apiJson<V2UndoFullAutoResponse>(`/api/v2/projects/${projectId}/undo-full-auto`, {
+      method: "POST",
+    });
+    assert.equal(undoDetBi.status, 200);
+    assert.deepEqual(undoDetBi.body.restoredChecksRemoved, detBiCheckIds);
+    assert.equal(Object.keys(undoDetBi.body.state.evaluated.project.checks).includes(detBiCheckIds[0]!), false);
+
+    // 2. Quick Confound creates an Undoable snapshot that removes the created check cleanly!
+    const qc = await apiJson<{ state: V2ProjectStateResponse; check: Check }>(
+      `/api/v2/projects/${projectId}/claims/claim-1/quick-confound`,
+      { method: "POST", body: { column: "site" } },
+    );
+    assert.equal(qc.status, 200);
+    assert.equal(qc.body.state.undoAvailable, true, "Quick confound must create an undoable snapshot");
+    const qcCheckId = qc.body.check.id;
+
+    const undoQc = await apiJson<V2UndoFullAutoResponse>(`/api/v2/projects/${projectId}/undo-full-auto`, {
+      method: "POST",
+    });
+    assert.equal(undoQc.status, 200);
+    assert.deepEqual(undoQc.body.restoredChecksRemoved, [qcCheckId]);
+
+    // 3. Valid run -> Undo available; then NO-OP run & FAILED launch MUST PRESERVE previous Undo!
+    const validRun = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/ask`, {
+      method: "POST",
+      body: { prompt: "Run valid passage check" },
+    });
+    assert.equal(validRun.status, 202);
+    const afterValid = await waitForIdle();
+    assert.equal(
+      afterValid.undoAvailable,
+      true,
+      `Expected undoAvailable after validRun; checks=${JSON.stringify(Object.keys(afterValid.evaluated.project.checks))}; lastError=${JSON.stringify(afterValid.lastError)}; activeRuns=${JSON.stringify(afterValid.activeRuns)}`,
+    );
+    assert.ok(afterValid.evaluated.project.checks["chk-valid-undo-1"]);
+
+    const noopRun = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/ask`, {
+      method: "POST",
+      body: { prompt: "NOOP_RUN" },
+    });
+    assert.equal(noopRun.status, 202);
+    const afterNoop = await waitForIdle();
+    assert.equal(afterNoop.undoAvailable, true, "No-op run must preserve previous valid Undo snapshot");
+
+    const failedLaunch = await apiJson<{ error: string }>(`/api/v2/projects/${projectId}/ask`, {
+      method: "POST",
+      body: { prompt: "THROW_ON_LAUNCH" },
+    });
+    assert.ok(failedLaunch.status >= 400);
+    const afterFailedLaunch = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`);
+    assert.equal(
+      afterFailedLaunch.body.undoAvailable,
+      true,
+      "Failed launch must discard unfinalized snapshot and preserve previous valid Undo",
+    );
+
+    // Undo still cleanly rolls back chk-valid-undo-1!
+    const undoValid = await apiJson<V2UndoFullAutoResponse>(`/api/v2/projects/${projectId}/undo-full-auto`, {
+      method: "POST",
+    });
+    assert.equal(undoValid.status, 200);
+    assert.equal(undoValid.body.restoredChecksRemoved.includes("chk-valid-undo-1"), true);
+
+    // 4. Failed run that already wrote partial results on disk MUST finalize Undo so scientist can roll back partial work!
+    const partialFail = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/ask`, {
+      method: "POST",
+      body: { prompt: "STOP_AFTER_PARTIAL_WRITE" },
+    });
+    assert.equal(partialFail.status, 202, `Expected 202, got ${partialFail.status}: ${JSON.stringify(partialFail.body)}`);
+    const afterPartialFail = await waitForIdle();
+    assert.ok(afterPartialFail.lastError?.includes("partial check"));
+    assert.equal(
+      afterPartialFail.undoAvailable,
+      true,
+      "Failed run with partial disk mutations must finalize Undo so partial work can be rolled back",
+    );
+    const undoPartial = await apiJson<V2UndoFullAutoResponse>(`/api/v2/projects/${projectId}/undo-full-auto`, {
+      method: "POST",
+    });
+    assert.equal(undoPartial.status, 200);
+    assert.equal(undoPartial.body.restoredChecksRemoved.includes("chk-partial-99"), true);
+    assert.deepEqual(undoPartial.body.restoredFetchedFilesRemoved, ["fetched/partial-source.csv"]);
+    assert.equal(
+      await stat(path.join(projectDir, "checks", "chk-partial-99")).then(() => true, () => false),
+      false,
+    );
+    assert.equal(
+      await stat(path.join(projectDir, "sources", "fetched", "partial-source.csv")).then(() => true, () => false),
+      false,
+    );
+
+    // 5. Overlapping outermost runs rejected with 409; PATCH /search-settings & POST /runs/stop allowed;
+    //    AND scientist edit DURING active run prevents that run from finalizing Undo over the scientist's edit!
+    const blockingAsk = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/ask`, {
+      method: "POST",
+      body: { prompt: "BLOCK_UNTIL_RELEASED" },
+    });
+    assert.equal(blockingAsk.status, 202);
+    await gateStarted;
+
+    // Overlapping ask, intake, search, rivals, deterministic break-it, quick-confound, autopilot ALL return 409!
+    const overlapAsk = await apiJson<{ error: string }>(`/api/v2/projects/${projectId}/ask`, {
+      method: "POST",
+      body: { prompt: "Second overlapping ask" },
+    });
+    assert.equal(overlapAsk.status, 409);
+    assert.match(overlapAsk.body.error, /already in progress/i);
+
+    const overlapIntake = await apiJson<{ error: string }>(`/api/v2/projects/${projectId}/intake`, {
+      method: "POST",
+      body: {},
+    });
+    assert.equal(overlapIntake.status, 409);
+
+    const overlapQuickConfound = await apiJson<{ error: string }>(
+      `/api/v2/projects/${projectId}/claims/claim-1/quick-confound`,
+      { method: "POST", body: { column: "site" } },
+    );
+    assert.equal(overlapQuickConfound.status, 409);
+
+    const overlapAutopilot = await apiJson<{ error: string }>(`/api/v2/projects/${projectId}/autopilot/start`, {
+      method: "POST",
+      body: { scope: "all", maxDurationMs: 10_000, maxRuns: 1, stopWhen: "budget" },
+    });
+    assert.equal(overlapAutopilot.status, 409);
+
+    // PATCH /search-settings MUST still succeed while a run is active!
+    const toggleDuringRun = await apiJson<V2ProjectStateResponse>(
+      `/api/v2/projects/${projectId}/search-settings`,
+      { method: "PATCH", body: { allowWebSearch: true } },
+    );
+    assert.equal(toggleDuringRun.status, 200);
+    assert.equal(toggleDuringRun.body.allowWebSearch, true);
+
+    // Scientist adds a claim WHILE the blocking run is in flight -> invalidates active run's Undo!
+    const editDuringRun = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/claims`, {
+      method: "POST",
+      body: { text: "Scientist claim added during active run." },
+    });
+    assert.equal(editDuringRun.status, 201);
+
+    // Release the blocking run and wait for it to finish.
+    gateResolve?.();
+    const afterEditedRun = await waitForIdle();
+    assert.equal(
+      afterEditedRun.undoAvailable,
+      false,
+      "Run that saw an intervening scientist edit must NOT finalize Undo over the scientist's edit",
+    );
+    assert.ok(
+      afterEditedRun.evaluated.claims.some((c) => c.claim.text === "Scientist claim added during active run."),
+    );
+
+    // Reset gate and verify POST /runs/stop works while a run is active.
+    gateStarted = new Promise<void>((r) => {
+      gateStartedResolve = r;
+    });
+    const blockingForStop = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/ask`, {
+      method: "POST",
+      body: { prompt: "BLOCK_UNTIL_RELEASED" },
+    });
+    assert.equal(blockingForStop.status, 202);
+    await gateStarted;
+    const stopRes = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/runs/stop`, {
+      method: "POST",
+    });
+    assert.equal(stopRes.status, 200);
+    await waitForIdle();
+  });
+
+  test("R2-B2 regressions: no-op Full Auto preserves intake Undo, Undo & question/select reserve concurrency cleanly, manual accept enforces freshness with HTTP 409, and DELETE /sources rolls back transactionally on failure", async () => {
+    assert.ok(server);
+    await server.close();
+
+    let blockGateResolve: (() => void) | undefined;
+    let blockGateStartedResolve: (() => void) | undefined;
+    let blockGateStarted = new Promise<void>((r) => {
+      blockGateStartedResolve = r;
+    });
+
+    const r2Claude: AgentProgram = {
+      name: "Claude",
+      defaultChoice: { model: "claude-sonnet-4-6" },
+      listModels: async () => [{ name: "claude-sonnet-4-6", displayName: "claude-sonnet-4-6", efforts: [] }],
+      startRun(request: RunRequest): AgentRun {
+        let stopped = false;
+        const done = (async () => {
+          const stagingDir = extractStagingDir(request);
+          if (request.instruction.includes("BLOCK_CONCURRENCY_CHECK")) {
+            blockGateStartedResolve?.();
+            await new Promise<void>((resolve) => {
+              blockGateResolve = resolve;
+            });
+            if (stopped) return;
+            await writeFile(path.join(stagingDir, "proposal.json"), JSON.stringify({ checks: [], changes: [] }), "utf8");
+            return;
+          }
+          if (request.instruction.includes("initial scientific intake")) {
+            await writeFile(
+              path.join(stagingDir, "proposal.json"),
+              JSON.stringify({
+                checks: [
+                  {
+                    id: "chk-intake-note",
+                    kind: "passage",
+                    title: "Intake passage check",
+                    role: "primary",
+                    verdict: "supports",
+                    summary: "Supports treatment direction.",
+                    passage: {
+                      sourceFile: "notes.txt",
+                      page: 1,
+                      quote: "Independent assay note confirms treatment direction.",
+                    },
+                  },
+                ],
+                changes: [
+                  {
+                    kind: "add-claim",
+                    claimId: "claim-intake-1",
+                    proposedText: "Intake finding: treatment raises signal.",
+                    proposedEvidence: [{ checkId: "chk-intake-note", role: "primary" }],
+                    reason: "Observed in intake.",
+                  },
+                ],
+              }),
+              "utf8",
+            );
+            return;
+          }
+          // All follow-up Full Auto runs emit zero mutations!
+          await writeFile(path.join(stagingDir, "proposal.json"), JSON.stringify({ checks: [], changes: [] }), "utf8");
+        })();
+        return {
+          done,
+          stop: async () => {
+            stopped = true;
+            blockGateResolve?.();
+            await done.catch(() => {});
+          },
+        };
+      },
+    };
+
+    server = await startServer({
+      boardsFolder,
+      settingsFile: path.join(dataFolder, "settings.json"),
+      rendererFolder,
+      agentPrograms: [r2Claude],
+      cardCheckIntervalMs: 50,
+      openSourcePage: async () => {},
+      openExternalLink: async () => {},
+      openSignInLink: async () => {},
+      uvSetup: { uvFolders: [STAND_IN_UV_FOLDER], dataFolder, uvDownload: pinUvDownload() },
+    });
+
+    const notesTxtPath = path.join(root, "notes.txt");
+    await writeFile(notesTxtPath, "Independent assay note confirms treatment direction.\n", "utf8");
+
+    const created = await apiJson<V2ProjectStateResponse>("/api/v2/projects", {
+      method: "POST",
+      body: {
+        title: "R2-B2 HTTP Regression Study",
+        question: "Initial question before Full Auto",
+        sourcePaths: [notesTxtPath],
+        startIntake: true,
+      },
+    });
+    assert.equal(created.status, 201);
+    const projectId = created.body.evaluated.project.id;
+    const projectDir = path.join(boardsFolder, projectId);
+
+    const waitForIdle = async (): Promise<V2ProjectStateResponse> => {
+      for (let i = 0; i < 150; i += 1) {
+        const st = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`);
+        if (st.body.activeRuns.length === 0 && !st.body.autopilot.isRunning) {
+          return st.body;
+        }
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      throw new Error("Timed out waiting for project to become idle");
+    };
+
+    // 1. Astra M1 + Fable M2: Intake publishes finding -> Undo available -> Full Auto changes nothing ->
+    //    previous intake Undo stays valid and reverts the intake finding!
+    const afterIntake = await waitForIdle();
+    assert.equal(afterIntake.undoAvailable, true, "Intake run must make Undo available");
+    assert.equal(
+      afterIntake.evaluated.claims.some((c) => c.claim.id === "claim-intake-1"),
+      true,
+      "Intake must publish claim-intake-1",
+    );
+
+    const noopFullAuto = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/autopilot/start`, {
+      method: "POST",
+      body: {
+        mode: "full-auto",
+        scope: "all",
+        maxDurationMs: 15_000,
+        maxRuns: 3,
+        stopWhen: "budget",
+      },
+    });
+    assert.equal(noopFullAuto.status, 202);
+    const afterNoopFullAuto = await waitForIdle();
+    assert.equal(
+      afterNoopFullAuto.undoAvailable,
+      true,
+      "No-op Full Auto must discard its empty snapshot and preserve previous intake Undo",
+    );
+
+    const undoIntake = await apiJson<V2UndoFullAutoResponse>(`/api/v2/projects/${projectId}/undo-full-auto`, {
+      method: "POST",
+    });
+    assert.equal(undoIntake.status, 200);
+    assert.equal(
+      undoIntake.body.state.evaluated.claims.some((c) => c.claim.id === "claim-intake-1"),
+      false,
+      "Preserved intake Undo must revert claim-intake-1 cleanly",
+    );
+    assert.equal(undoIntake.body.restoredChecksRemoved.includes("chk-intake-note"), true);
+
+    // 2. Astra M7 + Fable Minor 1: While an outermost run is active, POST /undo-full-auto returns 409,
+    //    AND POST /question/select (startRun: true) returns 409 WITHOUT mutating project.json!
+    const blockingRun = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/ask`, {
+      method: "POST",
+      body: { prompt: "BLOCK_CONCURRENCY_CHECK" },
+    });
+    assert.equal(blockingRun.status, 202);
+    await blockGateStarted;
+
+    const undoDuringRun = await apiJson<{ error: string }>(`/api/v2/projects/${projectId}/undo-full-auto`, {
+      method: "POST",
+    });
+    assert.equal(undoDuringRun.status, 409);
+
+    const questionBeforeSelect = (await readProject(projectDir)).question;
+    const selectDuringRun = await apiJson<{ error: string }>(`/api/v2/projects/${projectId}/question/select`, {
+      method: "POST",
+      body: { question: "Overwritten question that must NOT persist on 409", startRun: true },
+    });
+    assert.equal(selectDuringRun.status, 409);
+    assert.equal(
+      (await readProject(projectDir)).question,
+      questionBeforeSelect,
+      "Failed 409 question/select must NOT overwrite project.json",
+    );
+
+    blockGateResolve?.();
+    await waitForIdle();
+
+    // 3. Astra M10 + Fable M1 part 3: Manual POST /changes/:id/accept enforces on-disk freshness
+    //    and returns HTTP 409 (never 500) on stale referenced checks OR missing explained claim!
+    const assayCsvPath = path.join(projectDir, "sources", "assay-fresh.csv");
+    await writeFile(assayCsvPath, ASSAY_CSV, "utf8");
+    const dataUnit = await extractCsvDataUnit(assayCsvPath, {
+      unitColumn: "sample_id",
+      unitKind: "global",
+      cohortIds: ["assay-fresh"],
+    });
+    const now = new Date().toISOString();
+    const freshCheck: Check = {
+      id: "chk-fresh-1",
+      kind: "data",
+      title: "Freshness check",
+      role: "primary",
+      verdict: "supports",
+      summary: "Treated > vehicle.",
+      dataUnit,
+      declaredInputs: ["assay-fresh.csv"],
+      scriptPath: "checks/chk-fresh-1/script.py",
+      paramsPath: "checks/chk-fresh-1/params.json",
+      outDir: "checks/chk-fresh-1/out",
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+    };
+    await writeCheckFiles(projectDir, freshCheck, {
+      script: SCALABLE_SVG_SCRIPT,
+      params: { input_file: "assay-fresh.csv", scale: 1.0, min_diff: 5.0 },
+    });
+    let projForAccept = await readProject(projectDir);
+    projForAccept = {
+      ...projForAccept,
+      checks: { ...projForAccept.checks, "chk-fresh-1": freshCheck },
+    };
+    await writeProject(projectDir, projForAccept);
+    await runSandboxedDataCheck(projectDir, "chk-fresh-1", { sandboxMode: "workspace-only" });
+
+    projForAccept = await readProject(projectDir);
+    projForAccept = proposeChange(
+      projForAccept,
+      {
+        id: "chg-stale-ref",
+        kind: "add-claim",
+        claimId: "claim-from-stale",
+        proposedText: "Effect is {{chk-fresh-1:mean_diff:.2f}} units.",
+        proposedEvidence: [{ checkId: "chk-fresh-1", role: "primary" }],
+        reason: "References chk-fresh-1 live metric.",
+      },
+      "agent",
+      now,
+    );
+    projForAccept = proposeChange(
+      projForAccept,
+      {
+        id: "chg-missing-parent",
+        kind: "add-claim",
+        claimId: "claim-orphan-hyp",
+        proposedText: "Hypothesis explaining an unaccepted parent.",
+        proposedExplainsClaimId: "claim-not-yet-accepted",
+        reason: "Explained claim is not accepted yet.",
+      },
+      "agent",
+      now,
+    );
+    await writeProject(projectDir, projForAccept);
+
+    // Mutate assay-fresh.csv on disk so chk-fresh-1 becomes STALE on disk without changing check.verdict!
+    await writeFile(assayCsvPath, `${ASSAY_CSV}S7,SiteC,treated,25.0\n`, "utf8");
+
+    const acceptStale = await apiJson<{ error: string }>(
+      `/api/v2/projects/${projectId}/changes/chg-stale-ref/accept`,
+      { method: "POST" },
+    );
+    assert.equal(acceptStale.status, 409, `Expected 409 for stale check reference, got ${acceptStale.status}: ${JSON.stringify(acceptStale.body)}`);
+    assert.match(acceptStale.body.error, /stale/i);
+
+    const acceptOrphan = await apiJson<{ error: string }>(
+      `/api/v2/projects/${projectId}/changes/chg-missing-parent/accept`,
+      { method: "POST" },
+    );
+    assert.equal(acceptOrphan.status, 409, `Expected 409 for unaccepted explainsClaimId, got ${acceptOrphan.status}: ${JSON.stringify(acceptOrphan.body)}`);
+    assert.match(acceptOrphan.body.error, /not been accepted/i);
+
+    // 4. Astra M11: Transactional rollback on DELETE /sources when file unlink fails,
+    //    and retiredKind === "source-removed" on successful delete!
+    const fetchedDir = path.join(projectDir, "sources", "fetched");
+    await mkdir(fetchedDir, { recursive: true });
+    const fetchedRel = "fetched/rollback-test.txt";
+    const fetchedAbs = path.join(projectDir, "sources", fetchedRel);
+    const fetchedContent = "Fetched paper text for rollback test.\n";
+    await writeFile(fetchedAbs, fetchedContent, "utf8");
+    const fetchedHash = createHash("sha256").update(fetchedContent).digest("hex");
+
+    const fetchedRec: FetchedSourceRecord = {
+      relPath: fetchedRel,
+      title: "Rollback Test Paper",
+      requestedUrl: "https://example.org/rollback-paper.pdf",
+      finalUrl: "https://cdn.example.org/rollback-paper.pdf",
+      host: "cdn.example.org",
+      retrievedAt: now,
+      sha256: fetchedHash,
+      sizeBytes: Buffer.byteLength(fetchedContent, "utf8"),
+      kind: "paper",
+      doi: "10.9999/rollback.test",
+      reason: "Test rollback",
+    };
+    const fetchedCheck: Check = {
+      id: "chk-rollback-src",
+      kind: "passage",
+      title: "Rollback passage check",
+      role: "primary",
+      verdict: "supports",
+      summary: "Supports claim from fetched source.",
+      origin: "fetched",
+      dataUnit: {
+        unitIds: [],
+        inputHashes: [fetchedHash],
+        derivedFromHashes: [],
+        cohortIds: [],
+        rowFingerprintCounts: {},
+      },
+      declaredInputs: [fetchedRel],
+      passage: {
+        sourceFile: fetchedRel,
+        sourceHash: fetchedHash,
+        page: 1,
+        quote: "Fetched paper text for rollback test.",
+      },
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    };
+    const soleClaim: Claim = {
+      id: "claim-rollback-sole",
+      text: "Sole-source finding from fetched paper.",
+      evidence: [{ checkId: "chk-rollback-src", role: "primary" }],
+      reviewState: "unreviewed",
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const projBeforeDel = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...projBeforeDel,
+      fetchedSources: [fetchedRec],
+      checks: { ...projBeforeDel.checks, [fetchedCheck.id]: fetchedCheck },
+      claims: [...projBeforeDel.claims, soleClaim],
+    });
+
+    const projectJsonBeforeFail = await readFile(path.join(projectDir, "project.json"), "utf8");
+    const claimsJsonBeforeFail = await readFile(path.join(projectDir, "claims.json"), "utf8");
+    const checkJsonBeforeFail = await readFile(path.join(projectDir, "checks", "chk-rollback-src", "check.json"), "utf8");
+
+    // Force unlink failure by making sources/fetched read-only (0o555) so lstat succeeds but unlink throws EACCES!
+    if (process.getuid?.() !== 0) {
+      await chmod(fetchedDir, 0o555);
+      try {
+        const failedDelete = await apiJson<{ error: string }>(`/api/v2/projects/${projectId}/sources`, {
+          method: "DELETE",
+          body: { sourceName: fetchedRel },
+        });
+        assert.ok(failedDelete.status >= 400, `Expected failure when unlink is blocked, got ${failedDelete.status}`);
+      } finally {
+        await chmod(fetchedDir, 0o755);
+      }
+
+      // Verify FULL transactional rollback: project.json, claims.json, check.json, and blocklist are completely intact!
+      assert.equal(await readFile(path.join(projectDir, "project.json"), "utf8"), projectJsonBeforeFail);
+      assert.equal(await readFile(path.join(projectDir, "claims.json"), "utf8"), claimsJsonBeforeFail);
+      assert.equal(
+        await readFile(path.join(projectDir, "checks", "chk-rollback-src", "check.json"), "utf8"),
+        checkJsonBeforeFail,
+      );
+      const searchStateAfterRollback = await readSearchState(projectDir);
+      assert.equal(
+        isSourceBlocked(searchStateAfterRollback, {
+          url: fetchedRec.requestedUrl,
+          finalUrl: fetchedRec.finalUrl,
+          doi: fetchedRec.doi,
+        }),
+        false,
+        "Blocklist must be rolled back when source deletion fails",
+      );
+    }
+
+    // Now delete succeeds cleanly and sets retiredKind === "source-removed"!
+    const okDelete = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/sources`, {
+      method: "DELETE",
+      body: { sourceName: fetchedRel },
+    });
+    assert.equal(okDelete.status, 200);
+    const retiredClaim = okDelete.body.evaluated.claims.find((c) => c.claim.id === "claim-rollback-sole");
+    assert.ok(retiredClaim?.claim.retiredAt !== undefined);
+    assert.equal(retiredClaim?.claim.retiredKind, "source-removed");
+    assert.equal(retiredClaim?.claim.retiredReason, `Source removed: ${fetchedRel}`);
+  });
+
+  test("R3-B regressions: Astra M7 params rerun reserves outermost run against Undo, Astra M11 DELETE /sources rollback preserves concurrent allowWebSearch, and Astra M20 GET /api/v2/projects resolves placeholders", async () => {
+    const created = await apiJson<V2ProjectStateResponse>("/api/v2/projects", {
+      method: "POST",
+      body: {
+        title: "R3-B API Study",
+        question: "Does treated exceed vehicle?",
+      },
+    });
+    assert.equal(created.status, 201);
+    const actualProjectId = created.body.evaluated.project.id;
+    const projectDir = path.join(boardsFolder, actualProjectId);
+
+    const assayPath = path.join(projectDir, "sources", "assay.csv");
+    await writeFile(assayPath, ASSAY_CSV, "utf8");
+    const dataUnit = await extractCsvDataUnit(assayPath, {
+      unitColumn: "sample_id",
+      unitKind: "global",
+      cohortIds: ["assay-r3b"],
+    });
+
+    const slowScript = [
+      "import argparse, json, time",
+      "from pathlib import Path",
+      "",
+      "def main():",
+      "    parser = argparse.ArgumentParser()",
+      "    parser.add_argument('--params', required=True)",
+      "    parser.add_argument('--out', required=True)",
+      "    args = parser.parse_args()",
+      "    params = json.loads(Path(args.params).read_text(encoding='utf-8'))",
+      "    out = Path(args.out)",
+      "    out.mkdir(parents=True, exist_ok=True)",
+      "    sleep_s = float(params.get('sleep_s', 0.0))",
+      "    if sleep_s > 0:",
+      "        time.sleep(sleep_s)",
+      "    delta = float(params.get('delta', 7.5))",
+      "    (out / 'metrics.json').write_text(json.dumps({'delta': delta, 'n_samples': 4}), encoding='utf-8')",
+      "    (out / 'result.json').write_text(json.dumps({",
+      "        'verdict': 'supports',",
+      "        'summary': f'Observed delta {delta:.1f}',",
+      "        'metrics': {'delta': delta, 'n_samples': 4},",
+      "    }), encoding='utf-8')",
+      "",
+      "if __name__ == '__main__':",
+      "    main()",
+      "",
+    ].join("\n");
+
+    const now = new Date().toISOString();
+    const slowCheck: Check = {
+      id: "chk-slow",
+      kind: "data",
+      title: "Gated assay check",
+      role: "primary",
+      verdict: "inconclusive",
+      summary: "Pending execution",
+      dataUnit,
+      declaredInputs: ["assay.csv"],
+      scriptPath: "checks/chk-slow/script.py",
+      paramsPath: "checks/chk-slow/params.json",
+      outDir: "checks/chk-slow/out",
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+    };
+
+    await writeCheckFiles(projectDir, slowCheck, {
+      script: slowScript,
+      params: { delta: 7.5 },
+    });
+    const initialProj = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...initialProj,
+      title: "R3-B Study (n={{chk-slow:n_samples:,.0f}})",
+      question: "Does delta={{chk-slow:delta:+.1f}} hold vs {{chk-missing:val}}?",
+      checks: { ...initialProj.checks, [slowCheck.id]: slowCheck },
+    });
+
+    // Run once without gate to populate metrics for Astra M20 verification.
+    const initialRun = await runSandboxedDataCheck(projectDir, slowCheck.id, { sandboxMode: "os" });
+    assert.equal(initialRun.check.verdict, "supports");
+
+    // 1. Astra M20: GET /api/v2/projects MUST resolve {{...}} in title & question with zero raw "{{".
+    const listResp = await apiJson<V2ProjectSummary[]>("/api/v2/projects");
+    assert.equal(listResp.status, 200);
+    const summary = listResp.body.find((item) => item.id === actualProjectId);
+    assert.ok(summary, "Expected project in GET /api/v2/projects list");
+    assert.equal(summary.title, "R3-B Study (n=4)");
+    assert.ok(summary.question.includes("+7.5"), `Expected resolved delta in Home question: ${summary.question}`);
+    assert.ok(
+      summary.question.includes("[value unavailable]"),
+      `Expected missing ref fallback in Home question: ${summary.question}`,
+    );
+    assert.equal(summary.title.includes("{{"), false, "Home title must never contain raw {{");
+    assert.equal(summary.question.includes("{{"), false, "Home question must never contain raw {{");
+
+    // 2. Astra M7: PATCH /checks/:checkId/params reserves activeOutermostRunByProject BEFORE invalidating Undo
+    //    and running Python, so concurrent Undo and concurrent params reruns return 409 Conflict!
+    const snap = await createRunSnapshot(projectDir, "run-before-params");
+    await finalizeRunSnapshot(projectDir, snap.snapshotId);
+
+    const paramsPromise = apiJson<V2UpdateParamsResponse>(
+      `/api/v2/projects/${actualProjectId}/checks/${slowCheck.id}/params`,
+      {
+        method: "PATCH",
+        body: {
+          paramsPatch: {
+            delta: 9.2,
+            sleep_s: 0.8,
+          },
+        },
+      },
+    );
+
+    // Give the HTTP request time to reserve activeOutermostRunByProject and enter Python execution.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+
+    const undoDuringParams = await apiJson<{ error: string }>(
+      `/api/v2/projects/${actualProjectId}/undo-full-auto`,
+      { method: "POST" },
+    );
+    assert.equal(
+      undoDuringParams.status,
+      409,
+      "POST /undo-full-auto must return 409 Conflict while a parameter rerun holds activeOutermostRunByProject",
+    );
+
+    const overlappingParams = await apiJson<{ error: string }>(
+      `/api/v2/projects/${actualProjectId}/checks/${slowCheck.id}/params`,
+      {
+        method: "PATCH",
+        body: { paramsPatch: { delta: 11.0, sleep_s: 0 } },
+      },
+    );
+    assert.equal(
+      overlappingParams.status,
+      409,
+      "Overlapping PATCH /checks/:id/params must return 409 Conflict",
+    );
+
+    const paramsDone = await paramsPromise;
+    assert.equal(paramsDone.status, 200);
+    assert.equal(paramsDone.body.check.result?.metrics.delta, 9.2);
+
+    // Undo was invalidated BEFORE running Python, so after completion no undoable snapshot remains.
+    const undoAfterParams = await apiJson<{ error: string }>(
+      `/api/v2/projects/${actualProjectId}/undo-full-auto`,
+      { method: "POST" },
+    );
+    assert.equal(undoAfterParams.status, 404);
+
+    // 3. Astra M11: Concurrent PATCH /search-settings (allowWebSearch: true) is preserved even when
+    //    DELETE /sources rolls back on unlink failure, and removeBlockedSource only removes target keys!
+    const fetchedDir = path.join(projectDir, "sources", "fetched");
+    await mkdir(fetchedDir, { recursive: true });
+    const fetchedRel = "fetched/concurrent-rollback.txt";
+    const fetchedAbs = path.join(projectDir, "sources", fetchedRel);
+    const fetchedContent = "Fetched paper for concurrent search-settings rollback test.\n";
+    await writeFile(fetchedAbs, fetchedContent, "utf8");
+    const fetchedHash = createHash("sha256").update(fetchedContent).digest("hex");
+
+    const fetchedRec: FetchedSourceRecord = {
+      relPath: fetchedRel,
+      title: "Concurrent Rollback Paper",
+      requestedUrl: "https://example.org/concurrent-rollback.pdf",
+      finalUrl: "https://cdn.example.org/concurrent-rollback.pdf",
+      host: "cdn.example.org",
+      retrievedAt: now,
+      sha256: fetchedHash,
+      sizeBytes: Buffer.byteLength(fetchedContent, "utf8"),
+      kind: "paper",
+      doi: "10.9999/concurrent.rollback",
+      reason: "Test concurrent rollback preservation",
+    };
+
+    const projWithFetched = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...projWithFetched,
+      fetchedSources: [fetchedRec],
+    });
+
+    // Seed a pre-existing blocked source and explicit allowWebSearch=false before the concurrent race.
+    await setAllowWebSearch(projectDir, false);
+    await addBlockedSource(projectDir, {
+      url: "https://preexisting.example.org/stay-blocked.pdf",
+      doi: "10.9999/preexisting.stay",
+    });
+
+    // Direct unit check on removeBlockedSource + withSearchStateLock preserving allowWebSearch & other entries.
+    await addBlockedSource(projectDir, { url: "https://temp.example.org/remove-me.pdf" });
+    await setAllowWebSearch(projectDir, true);
+    await withSearchStateLock(projectDir, async () => {
+      // Lock callback executes cleanly without interfering with subsequent locked calls.
+      const inside = await readSearchState(projectDir);
+      assert.equal(inside.allowWebSearch, true);
+    });
+    const afterDirectRemove = await removeBlockedSource(projectDir, { url: "https://temp.example.org/remove-me.pdf" });
+    assert.equal(afterDirectRemove.allowWebSearch, true);
+    assert.equal(isSourceBlocked(afterDirectRemove, { url: "https://temp.example.org/remove-me.pdf" }), false);
+    assert.equal(isSourceBlocked(afterDirectRemove, { url: "https://preexisting.example.org/stay-blocked.pdf" }), true);
+
+    // Reset allowWebSearch to false, then race failing DELETE /sources with PATCH /search-settings (allowWebSearch: true)!
+    await setAllowWebSearch(projectDir, false);
+    if (process.getuid?.() !== 0) {
+      await chmod(fetchedDir, 0o555);
+      try {
+        const [failedDelete, toggleRes] = await Promise.all([
+          apiJson<{ error: string }>(`/api/v2/projects/${actualProjectId}/sources`, {
+            method: "DELETE",
+            body: { sourceName: fetchedRel },
+          }),
+          apiJson<V2ProjectStateResponse>(`/api/v2/projects/${actualProjectId}/search-settings`, {
+            method: "PATCH",
+            body: { allowWebSearch: true },
+          }),
+        ]);
+        assert.ok(failedDelete.status >= 400, `Expected unlink failure, got ${failedDelete.status}`);
+        assert.equal(toggleRes.status, 200);
+      } finally {
+        await chmod(fetchedDir, 0o755);
+      }
+
+      const stateAfterConcurrentRollback = await readSearchState(projectDir);
+      assert.equal(
+        stateAfterConcurrentRollback.allowWebSearch,
+        true,
+        "Concurrent PATCH /search-settings (allowWebSearch: true) must survive DELETE /sources rollback",
+      );
+      assert.equal(
+        isSourceBlocked(stateAfterConcurrentRollback, {
+          url: fetchedRec.requestedUrl,
+          finalUrl: fetchedRec.finalUrl,
+          doi: fetchedRec.doi,
+        }),
+        false,
+        "Failed DELETE /sources must still roll back its own newly added blocklist entries",
+      );
+      assert.equal(
+        isSourceBlocked(stateAfterConcurrentRollback, {
+          url: "https://preexisting.example.org/stay-blocked.pdf",
+          doi: "10.9999/preexisting.stay",
+        }),
+        true,
+        "Pre-existing blocked sources must remain intact after DELETE /sources rollback",
+      );
+    }
   });
 });

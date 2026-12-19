@@ -1,5 +1,6 @@
 // Minimal, unbiased prompt builders and cross-provider adversarial selector for Deep Dive v2.
 
+import type { V2SourceInfo } from "./api-types.ts";
 import type { CsvProfile } from "./csv-profile.ts";
 import { effectiveVerdict } from "./evaluator.ts";
 import type {
@@ -8,7 +9,9 @@ import type {
   CheckDesign,
   DraftProject,
   EvaluatedClaim,
+  EvaluatedProject,
   ProjectGuidanceItem,
+  SearchAttemptRecord,
   TrackedChange,
   TrackedChangeKind,
 } from "./types.ts";
@@ -170,9 +173,80 @@ export function selectAdversarialProvider(
 }
 
 /**
- * Builds an intake prompt that exposes profiled CSV columns, scientist guidance, and prior
- * rejected-change notes, asking for factual observation claims plus one rival set of causal
- * explanations grounded in distinct CSV mechanism columns (or explicit needsData).
+ * Builds a fast, lightweight orientation and direction-grill prompt that summarizes the dropped files
+ * and produces 1 to 3 file-grounded multiple-choice questions before full analysis begins.
+ */
+export function createDirectionPrompt(
+  project: DraftProject,
+  sources: readonly V2SourceInfo[],
+  csvProfiles: readonly CsvProfile[],
+): string {
+  const trimmedQuestion = project.question.trim();
+  const isBlankQuestion = trimmedQuestion.length === 0;
+  const guidance = project.guidance ?? [];
+
+  const payload: Record<string, unknown> = {
+    question: trimmedQuestion,
+    scopeNotes: project.scopeNotes.trim(),
+    sources: sources.map((s) => ({
+      name: s.name,
+      kind: s.kind,
+      sizeBytes: s.sizeBytes,
+      ...(s.summary !== undefined ? { summary: s.summary } : {}),
+      ...(s.columns !== undefined ? { columns: s.columns } : {}),
+    })),
+  };
+  if (csvProfiles.length > 0) {
+    payload.csvProfiles = summarizeCsvProfilesForPrompt(csvProfiles);
+  }
+  if (guidance.length > 0) {
+    payload.guidance = guidance.map((g) => ({
+      id: g.id,
+      text: g.text,
+      ...(g.claimId !== undefined ? { claimId: g.claimId } : {}),
+    }));
+  }
+
+  const questionRules = isBlankQuestion
+    ? [
+        '1. Question 1 MUST have `"effect": "sets-question"` offering 3 concrete research questions these files can actually investigate, with the strongest option marked `"recommended": true`.',
+        '2. Optional questions 2 and 3 (at most 3 total) MUST have `"effect": "focus"` narrowing scope, endpoints/metrics, subgroups, or confounders.',
+      ]
+    : [
+        '1. Every question MUST have `"effect": "focus"` sharpening a genuine ambiguity in the scientist\'s question (endpoint/metric choice, subgroup or assay scope, comparison baseline, or key confounder to check).',
+        '2. NEVER use `"effect": "sets-question"` and NEVER rewrite or replace the scientist\'s typed question.',
+      ];
+
+  return [
+    "You are conducting a fast, lightweight orientation and direction check before analysis begins.",
+    "Do NOT write Python scripts, do NOT run statistical checks, do NOT propose `checks` or `changes`, and do NOT search the web.",
+    "",
+    "Project input (JSON):",
+    JSON.stringify(payload, null, 2),
+    "",
+    "Tasks:",
+    "1. Set `overviewSummary` in `proposal.json` to 2 to 3 plain sentences summarizing what the dropped files actually contain (datasets or papers, measurements/columns, populations/organisms, and scope).",
+    "2. Set `directionQuestions` in `proposal.json` to 1 to 3 crisp multiple-choice questions that genuinely steer which analyses and comparisons will run next.",
+    "",
+    "Question rules:",
+    ...questionRules,
+    "- Anti-filler: ask ONLY if the answer changes which analyses or comparisons run. Never ask something the CSV/TSV column profile already answers.",
+    "- Keep each `prompt` at most 120 characters.",
+    "- Provide 2 to 4 concrete `options` per question (`{ id, label, recommended? }`), each `label` at most 80 characters, with unique option IDs and EXACTLY ONE option marked `\"recommended\": true`.",
+    "- Every question MUST include a non-empty `groundedIn` array listing exact filenames from `sources` or exact column names from `csvProfiles` proving the question is grounded in these files.",
+    "- Do NOT ask about web search (the interface already shows a dedicated Allow web search toggle).",
+    "- Leave `checks` and `changes` omitted or empty (`[]`), and do NOT use `{{...}}` placeholders.",
+  ].join("\n");
+}
+
+/**
+ * Builds an intake prompt branching on:
+ * 1. Blank question: produce `overviewSummary` + 3 concrete `suggestedQuestions`.
+ * 2. Papers-only (`csvProfiles.length === 0`): verified verbatim passages, cross-paper
+ *    agreements/disagreements, coherent competing hypotheses with `proposedNeedsData`, and `answerSummary`
+ *    (no Python scripts over hand-copied PDF numbers).
+ * 3. Data or mixed (`csvProfiles.length > 0`): runnable Python checks & figures leading, with papers
+ *    providing context, rivals, and cross-checks.
  */
 export function createIntakePrompt(
   projectQuestion: string,
@@ -183,9 +257,11 @@ export function createIntakePrompt(
   const csvProfiles = context.csvProfiles ?? [];
   const guidance = context.guidance ?? [];
   const rejectedNotes = context.rejectedNotes ?? [];
+  const trimmedQuestion = projectQuestion.trim();
+  const isPapersOnly = csvProfiles.length === 0;
 
   const payload: Record<string, unknown> = {
-    question: projectQuestion.trim(),
+    question: trimmedQuestion,
     scopeNotes: scopeNotes.trim(),
     sourceFiles: [...sourceFiles],
   };
@@ -203,23 +279,74 @@ export function createIntakePrompt(
     payload.rejectedChangeNotes = rejectedNotes;
   }
 
+  if (trimmedQuestion.length === 0) {
+    return [
+      "You are conducting initial source inspection for a research project whose question has not been chosen yet.",
+      "Inspect the declared source files factually without inventing statistics or fabricating analyses.",
+      "",
+      "Project input (JSON):",
+      JSON.stringify(payload, null, 2),
+      "",
+      "Tasks:",
+      "1. Set `overviewSummary` in `proposal.json` to 2 to 3 plain sentences summarizing what the source files contain (experimental datasets or papers, measurements/columns, populations/organisms, and scope).",
+      "2. Set `suggestedQuestions` in `proposal.json` to an array of exactly 3 concrete, specific research questions that these sources can investigate (plain question strings with no leading numbering).",
+      "3. Only propose high-signal findings (`checks` and `changes`) or open hypotheses if clearly warranted directly by the files; leaving `checks: []` and `changes: []` is completely valid for blank-question intake.",
+      ...(isPapersOnly
+        ? [
+            "4. Because there are no CSV/TSV data files, do NOT write Python scripts over hand-transcribed numbers from PDF tables.",
+          ]
+        : [
+            "4. If you propose any optional quantitative finding from tabular data, back it with a runnable Python data check and bind reported numbers with live value references.",
+          ]),
+      "",
+      "Rules:",
+      "- Report only what is directly supported by the source files; never invent synthetic statistics.",
+      "- Respect all scientist `guidance` notes and do not repeat proposals already rejected in `rejectedChangeNotes`.",
+    ].join("\n");
+  }
+
+  if (isPapersOnly) {
+    return [
+      "You are conducting initial scientific intake for a papers-only research project (no local CSV/TSV data tables).",
+      "Inspect the declared source documents factually and produce an unbiased starting synthesis directly addressing the project question.",
+      "",
+      "Project input (JSON):",
+      JSON.stringify(payload, null, 2),
+      "",
+      "Tasks:",
+      "1. Do NOT write Python scripts over hand-transcribed numbers from PDF tables (unless the scientist explicitly requested a quantitative comparison of published values). Use `kind: \"passage\"` checks backed by exact verbatim quotes and accurate page numbers.",
+      "2. Extract concise reported findings (each claim: 1 plain sentence with at most 3 numbers) directly relevant to the project question, backed by verified `kind: \"passage\"` checks (`sourceFile`, `page`, exact verbatim `quote`).",
+      "3. Surface genuine cross-paper agreements and disagreements clearly: when papers disagree on an effect or mechanism, link both supporting (`verdict: \"supports\"`) and contradicting (`verdict: \"contradicts\"`) passage checks to the same claim so disagreement is explicitly captured.",
+      "4. Where the question benefits from competing explanations, propose coherent competing hypotheses sharing a `proposedCompetingGroupId` and `proposedExplainsClaimId` explaining the SAME observation under the SAME conditions, each setting `proposedNeedsData` (10 to 300 characters, with NO primary or replication links) naming the exact missing measurement required to distinguish them. Do NOT force a rival group when the question does not benefit from one.",
+      "5. Set `proposedRelevanceRole` (`\"direct\" | \"limitation\" | \"alternative\" | \"background\"`) and `proposedRelevanceNote` (1 concise line explaining how it relates to the question) on every proposed claim or hypothesis.",
+      "6. Set `answerSummary` in `proposal.json` to 2 to 3 plain sentences directly answering the project question plus the single biggest limitation or missing evidence in these papers.",
+      "",
+      "Rules:",
+      "- Quote passages verbatim from the PDF page cited; never paraphrase inside `passage.quote` or guess page numbers.",
+      "- Report only what is directly supported by the files; mark gaps as unknown rather than guessing.",
+      "- Respect all scientist `guidance` notes and do not repeat proposals already rejected in `rejectedChangeNotes`.",
+    ].join("\n");
+  }
+
   return [
-    "You are conducting initial scientific intake for a research project.",
-    "Inspect the declared source files and produce an unbiased starting analysis without assuming the outcome.",
+    "You are conducting initial scientific intake for a research project with tabular data (and optional papers for context).",
+    "Data leads with runnable Python checks and figures; papers provide context, rivals, and cross-checks. Produce an unbiased starting analysis without assuming the outcome.",
     "",
     "Project input (JSON):",
     JSON.stringify(payload, null, 2),
     "",
     "Tasks:",
     "1. Inspect each source file factually: experimental design or provenance, columns/variables, units, sample or cohort identifiers, and obvious caveats or missingness.",
-    "2. Propose 2 to 3 concise, falsifiable factual observation claims directly addressing the project question, each backed by a primary data check (or cited passage check).",
-    "   - Whenever a primary data check compares two groups or a numeric threshold on a source CSV, declare a valid `design` object on the check (`input_csv`, `value_column`, `comparison`, optional `unit_column` and `group_columns`) so deterministic robustness checks can run automatically.",
+    "2. Propose 2 to 3 concise, falsifiable factual observation claims (each 1 plain sentence, at most 3 numbers) directly addressing the project question, each backed by a primary data check (and cited passage checks where papers add context or cross-checks).",
+    "   - Whenever a primary data check compares two groups or a numeric threshold on a source CSV or TSV, declare a valid `design` object on the check (`input_csv`, `value_column`, `comparison`, optional `unit_column` and `group_columns`) so deterministic robustness checks can run automatically.",
     "   - Report finite `metrics`, confidence `intervals` where applicable, and render a figure to `out/figure.svg` (or `out/figure.png`).",
-    "3. For the most question-relevant observation claim, also propose one rival set (`proposedCompetingGroupId`) of at least 2 causal explanation claims (`proposedExplainsClaimId`) explaining why that observation occurs:",
+    "3. Where the question benefits from mechanistic explanations, propose a coherent rival set (`proposedCompetingGroupId`) of at least 2 competing hypotheses (`proposedExplainsClaimId`) explaining the SAME observation under the SAME conditions:",
     "   - Every causal explanation MUST specify EITHER `proposedMechanismColumn` OR `proposedNeedsData` (never both, never neither).",
-    "   - `proposedMechanismColumn` must be a real column from a source CSV, NOT one of the `design` columns of the explained claim's checks, and distinct from every other rival in the group. Pair each mechanism explanation with a primary signature data check in the same proposal whose `params` reference that mechanism column, whose `declaredInputs` include a CSV with that column, and whose link specifies a `predicts` range.",
-    "   - Use `proposedNeedsData` (10 to 300 characters, with NO primary or replication evidence links) when a plausible rival mechanism cannot be tested because the required variable is missing from the sources.",
-    "   - Do not propose logical-complement negation pairs (such as 'holds everywhere' vs 'varies across groups'); each rival must name a distinct mechanism or missing measurement.",
+    "   - `proposedMechanismColumn` must be a real column from a source CSV/TSV, NOT one of the `design` columns of the explained claim's checks, and distinct from every other rival in the group. Pair each mechanism explanation with a primary signature data check in the same proposal whose `params` reference that mechanism column, whose `declaredInputs` include a table with that column, and whose link specifies a `predicts` range.",
+    "   - Use `proposedNeedsData` (10 to 300 characters, with NO primary or replication evidence links) when a plausible rival mechanism cannot be tested because the required measurement is missing from the sources.",
+    "   - Do NOT force a rival group when the question does not benefit from one, and never propose logical-complement negation pairs.",
+    "4. Set `proposedRelevanceRole` (`\"direct\" | \"limitation\" | \"alternative\" | \"background\"`) and `proposedRelevanceNote` (1 concise line explaining how it relates to the question) on every proposed claim or hypothesis.",
+    "5. Set `answerSummary` in `proposal.json` to 2 to 3 plain sentences directly answering the project question plus the biggest limitation or caveat.",
     "",
     "Rules:",
     "- Report only what is directly supported by the files; mark gaps as unknown rather than guessing.",
@@ -230,8 +357,8 @@ export function createIntakePrompt(
 }
 
 /**
- * Builds an adversarial Break-It prompt focused solely on trying to falsify an evaluated claim
- * using data checks, controls, or contradicting passages, enriched with CSV column profiles,
+ * Builds an adversarial Break-It / Challenge prompt focused solely on trying to falsify an evaluated claim
+ * using data checks, controls, or contradicting passages, enriched with CSV/TSV column profiles,
  * scientist guidance, and prior rejected-change notes.
  */
 export function createBreakItPrompt(
@@ -282,6 +409,7 @@ export function createBreakItPrompt(
   const csvProfiles = context.csvProfiles ?? [];
   const guidance = context.guidance ?? [];
   const rejectedNotes = context.rejectedNotes ?? [];
+  const isPapersOnly = csvProfiles.length === 0;
 
   const contextPayload: Record<string, unknown> = {
     claim: {
@@ -290,6 +418,7 @@ export function createBreakItPrompt(
       competingGroupId: evaluatedClaim.claim.competingGroupId ?? null,
       explainsClaimId: evaluatedClaim.claim.explainsClaimId ?? null,
       mechanismColumn: evaluatedClaim.claim.mechanismColumn ?? null,
+      needsData: evaluatedClaim.claim.needsData ?? null,
       primaryStatus: evaluatedClaim.primaryStatus,
       predicates: evaluatedClaim.predicates,
       controlPassed: evaluatedClaim.controlPassed,
@@ -316,7 +445,7 @@ export function createBreakItPrompt(
   }
 
   return [
-    "You are running an adversarial Break-It review on a single scientific claim.",
+    "You are running an adversarial Break-It challenge on a single scientific claim.",
     crossProviderNote.trim(),
     "Your sole objective is to try to falsify this claim or expose hidden fragility. If the claim genuinely withstands rigorous scrutiny, report verdict \"supports\" honestly.",
     "",
@@ -331,7 +460,13 @@ export function createBreakItPrompt(
     "5. Alternative explanations or contradicting evidence in the declared project sources or cited literature.",
     "",
     "Output expectations:",
-    "- Propose concrete, reproducible Break-It checks (data checks with explicit parameters or cited passage checks) targeting the sharpest failure mode.",
+    "- Propose concrete, reproducible Break-It checks (data checks with explicit parameters or verified verbatim passage checks) targeting the sharpest failure mode.",
+    "- If the current project files do NOT contain the measurements needed to test this hypothesis or challenge this finding, do NOT fake a test or invent a weak proxy — instead propose a `reword-claim` (or `add-claim`) setting `proposedNeedsData` (10 to 300 characters) to the exact missing measurement.",
+    ...(isPapersOnly
+      ? [
+          "- Because there are no CSV/TSV data files, do NOT write Python scripts over hand-transcribed numbers from PDF tables; use verified verbatim passage checks or set `proposedNeedsData`.",
+        ]
+      : []),
     "- Do not modify accepted claim prose directly; if the claim should be narrowed, reworded, or retired, submit a pending tracked change with a factual reason.",
     "- Respect any scientist `guidance` notes and avoid repeating proposals already rejected in `rejectedChangeNotes`.",
     "- Keep findings specific, quantitative, and strictly grounded in the source data.",
@@ -340,7 +475,7 @@ export function createBreakItPrompt(
 
 /**
  * Builds a prompt for generating causal rival explanations for a specific observation claim,
- * exposing CSV column profiles, forbidden design columns, existing rivals (including retired),
+ * exposing CSV/TSV column profiles, forbidden design columns, existing rivals (including retired),
  * scientist guidance, and rejected-change notes.
  */
 export function createRivalsPrompt(
@@ -415,20 +550,383 @@ export function createRivalsPrompt(
   }
 
   return [
-    "You are generating distinct causal rival explanations for an established observation claim.",
-    "Propose genuinely competing mechanistic explanations rather than logical-complement negation pairs.",
+    "You are generating distinct competing causal hypotheses for an established observation claim.",
+    "Propose genuinely competing mechanistic explanations explaining the SAME observation under the SAME conditions rather than logical-complement negation pairs.",
     "",
     "Target claim and project context (JSON):",
     JSON.stringify(payload, null, 2),
     "",
     "Requirements (strictly enforced at ingestion):",
-    `1. Set \`proposedExplainsClaimId: "${claim.claim.id}"\` and a shared \`proposedCompetingGroupId\` on every rival explanation.`,
-    "2. The rival set (existing rivals in that group + your newly proposed rivals) must have at least 2 members, all explaining the same claim.",
+    `1. Set \`proposedExplainsClaimId: "${claim.claim.id}"\` and a shared \`proposedCompetingGroupId\` on every competing hypothesis.`,
+    "2. The rival set (existing rivals in that group + your newly proposed rivals) must have at least 2 members, all explaining the same claim under the same conditions.",
     "3. Each explanation must specify EITHER `proposedMechanismColumn` OR `proposedNeedsData` (never both, never neither):",
-    "   - If testable with the current CSVs: set `proposedMechanismColumn` to an existing source CSV column that is NOT in `forbiddenMechanismColumnsFromDesign` and NOT already used as `mechanismColumn` by any other rival (including retired rivals). Pair it with a `data` check created in the same proposal, linked with `role: \"primary\"` and a `predicts` range, whose `params` include the mechanism column name and whose `declaredInputs` include a CSV containing that column.",
-    "   - If the distinguishing measurement is absent from the sources: set `proposedNeedsData` (10 to 300 characters describing the needed measurement) and attach NO `primary` or `replication` links to that claim.",
+    "   - If testable with the current CSV/TSV tables: set `proposedMechanismColumn` to an existing source CSV/TSV column that is NOT in `forbiddenMechanismColumnsFromDesign` and NOT already used as `mechanismColumn` by any other rival (including retired rivals). Pair it with a `data` check created in the same proposal, linked with `role: \"primary\"` and a `predicts` range, whose `params` include the mechanism column name and whose `declaredInputs` include a table containing that column.",
+    "   - If the distinguishing measurement is absent from the sources: set `proposedNeedsData` (10 to 300 characters describing the exact missing measurement) and attach NO `primary` or `replication` links to that claim.",
     "4. If two or more rivals in the same competing group predict on the same check, their `predicts` ranges on the same metric must NOT overlap (including against existing claims in that group).",
-    "5. Report confidence `intervals` on signature checks and render a figure to `out/figure.svg` (or `out/figure.png`).",
-    "6. Respect all scientist `guidance` notes and avoid repeating proposals rejected in `rejectedChangeNotes`.",
+    "5. Set `proposedRelevanceRole` (`\"direct\" | \"alternative\" | \"limitation\" | \"background\"`) and `proposedRelevanceNote` (1 concise line) on each proposed hypothesis.",
+    "6. Report confidence `intervals` on signature checks and render a figure to `out/figure.svg` (or `out/figure.png`).",
+    "7. Respect all scientist `guidance` notes and avoid repeating proposals rejected in `rejectedChangeNotes`.",
+  ].join("\n");
+}
+
+function buildCompactProjectContextPayload(
+  project: DraftProject,
+  evaluated: EvaluatedProject,
+  sources: readonly V2SourceInfo[],
+  context: PromptContextOptions = {},
+  targetClaim?: EvaluatedClaim,
+): Record<string, unknown> {
+  const csvProfiles = context.csvProfiles ?? [];
+  const guidance = context.guidance ?? project.guidance ?? [];
+  const rejectedNotes = context.rejectedNotes ?? extractRejectedChangeNotes(project.trackedChanges);
+
+  const payload: Record<string, unknown> = {
+    question: project.question,
+    scopeNotes: project.scopeNotes,
+    sources: sources.map((s) => ({
+      name: s.name,
+      kind: s.kind,
+      ...(s.origin !== undefined ? { origin: s.origin } : {}),
+      summary: s.summary,
+      ...(s.columns !== undefined ? { columns: s.columns } : {}),
+    })),
+    existingClaimIds: project.claims.map((c) => c.id),
+    existingCheckIds: Object.keys(project.checks),
+    activeClaims: evaluated.claims
+      .filter((c) => c.claim.retiredAt === undefined)
+      .map((c) => ({
+        id: c.claim.id,
+        text: c.renderedText,
+        primaryStatus: c.primaryStatus,
+        ...(c.claim.competingGroupId !== undefined ? { competingGroupId: c.claim.competingGroupId } : {}),
+        ...(c.claim.explainsClaimId !== undefined ? { explainsClaimId: c.claim.explainsClaimId } : {}),
+        ...(c.claim.needsData !== undefined ? { needsData: c.claim.needsData } : {}),
+        ...(c.claim.relevanceRole !== undefined ? { relevanceRole: c.claim.relevanceRole } : {}),
+        ...(c.hasPassageDisagreement ? { hasPassageDisagreement: true } : {}),
+      })),
+  };
+
+  if (targetClaim !== undefined) {
+    payload.targetClaim = {
+      id: targetClaim.claim.id,
+      text: targetClaim.renderedText,
+      primaryStatus: targetClaim.primaryStatus,
+      predicates: targetClaim.predicates,
+      isCompeting: targetClaim.isCompeting,
+      hasUnknownIndependence: targetClaim.hasUnknownIndependence,
+      ...(targetClaim.claim.needsData !== undefined ? { needsData: targetClaim.claim.needsData } : {}),
+      evidence: targetClaim.claim.evidence,
+    };
+  }
+  if (csvProfiles.length > 0) {
+    payload.csvProfiles = summarizeCsvProfilesForPrompt(csvProfiles);
+  }
+  if (guidance.length > 0) {
+    payload.guidance = guidance.map((g) => ({
+      id: g.id,
+      text: g.text,
+      ...(g.claimId !== undefined ? { claimId: g.claimId } : {}),
+    }));
+  }
+  if (rejectedNotes.length > 0) {
+    payload.rejectedChangeNotes = rejectedNotes;
+  }
+  return payload;
+}
+
+/**
+ * Builds a prompt for a scientist's free-form Ask or Literature request.
+ */
+export function createAskPrompt(
+  userPrompt: string,
+  kind: "ask" | "literature",
+  project: DraftProject,
+  evaluated: EvaluatedProject,
+  sources: readonly V2SourceInfo[],
+  context: PromptContextOptions & { targetClaim?: EvaluatedClaim } = {},
+): string {
+  const csvProfiles = context.csvProfiles ?? [];
+  const isPapersOnly = csvProfiles.length === 0;
+  const contextPayload = buildCompactProjectContextPayload(
+    project,
+    evaluated,
+    sources,
+    context,
+    context.targetClaim,
+  );
+
+  return [
+    kind === "literature"
+      ? "You are conducting a focused literature and provenance check for this research project."
+      : "You are answering a scientist's research request by adding reproducible evidence checks or tracked claim proposals.",
+    "",
+    "Scientist request:",
+    userPrompt.trim(),
+    "",
+    "Project context (JSON):",
+    JSON.stringify(contextPayload, null, 2),
+    "",
+    "Guidelines:",
+    "- Keep each proposed finding concise (1 plain sentence, at most 3 numbers, bound via live value references for data checks) and set `proposedRelevanceRole` (`\"direct\" | \"limitation\" | \"alternative\" | \"background\"`) plus `proposedRelevanceNote` (1 line).",
+    "- If the current project files do NOT contain the measurements needed to test a hypothesis or answer this request quantitatively, do NOT fake a test — propose a `reword-claim` or `add-claim` setting `proposedNeedsData` (10 to 300 characters) to the exact missing measurement.",
+    ...(isPapersOnly
+      ? [
+          "- Because there are no CSV/TSV data files, do NOT write Python scripts over hand-transcribed numbers from PDF tables unless the scientist explicitly requested a quantitative comparison of published values. Use verified verbatim `kind: \"passage\"` checks.",
+        ]
+      : []),
+    "- Update `answerSummary` in `proposal.json` (2 to 3 plain sentences) if the new evidence sharpens the direct answer to the project question.",
+    "- Respect all scientist `guidance` notes and avoid repeating proposals rejected in `rejectedChangeNotes`.",
+  ].join("\n");
+}
+
+/**
+ * Builds a prompt when the scientist states a hypothesis (e.g. "I think X causes Y..."):
+ * formalizes the hypothesis with a distinguishing prediction, adds at least one coherent competing
+ * hypothesis, and tests against available data OR sets `proposedNeedsData`.
+ */
+export function createHypothesisPrompt(
+  hypothesisText: string,
+  project: DraftProject,
+  evaluated: EvaluatedProject,
+  sources: readonly V2SourceInfo[],
+  context: PromptContextOptions & { targetClaim?: EvaluatedClaim } = {},
+): string {
+  const csvProfiles = context.csvProfiles ?? [];
+  const isPapersOnly = csvProfiles.length === 0;
+  const contextPayload = buildCompactProjectContextPayload(
+    project,
+    evaluated,
+    sources,
+    context,
+    context.targetClaim,
+  );
+
+  return [
+    "The scientist has proposed a research hypothesis to formalize, pit against a coherent rival, and test against the project sources.",
+    "",
+    "Scientist hypothesis:",
+    hypothesisText.trim(),
+    "",
+    "Project context (JSON):",
+    JSON.stringify(contextPayload, null, 2),
+    "",
+    "Tasks:",
+    "1. Formalize the scientist's hypothesis as a crisp, falsifiable 1-sentence claim with a distinguishing prediction (and set `proposedRelevanceRole` + `proposedRelevanceNote`).",
+    "2. Add at least one coherent competing hypothesis in the same `proposedCompetingGroupId` explaining the SAME observation under the SAME conditions (never a trivial negation pair).",
+    "   - If the hypotheses explain an existing observation claim, set `proposedExplainsClaimId` to that claim's ID and follow the causal rival rules (each member sets EITHER a distinct `proposedMechanismColumn` paired with a signature data check + `predicts` OR `proposedNeedsData` with no primary/replication links).",
+    "3. Test the hypothesis honestly against the current project sources:",
+    ...(isPapersOnly
+      ? [
+          "   - Because there are no local CSV/TSV data tables, do NOT write Python scripts over hand-copied PDF numbers; use verified verbatim `kind: \"passage\"` checks where papers address the hypothesis, and set `proposedNeedsData` (10 to 300 characters) naming the exact missing measurement whenever the papers cannot decide between the competing hypotheses.",
+        ]
+      : [
+          "   - If the current CSV/TSV tables contain the required measurements, write a reproducible Python check reporting confidence `intervals` and non-overlapping `predicts` ranges for the competing hypotheses, plus a figure (`out/figure.svg`).",
+          "   - If the current project files do NOT contain the measurements needed to test the hypothesis, do NOT fake a test — set `proposedNeedsData` (10 to 300 characters) to the exact missing measurement.",
+        ]),
+    "4. Respect all scientist `guidance` notes and avoid repeating proposals rejected in `rejectedChangeNotes`.",
+  ].join("\n");
+}
+
+/**
+ * Builds a prompt for a papers-only cross-paper disagreement & verification pass (used in Full Auto).
+ */
+export function createPapersComparisonPrompt(
+  project: DraftProject,
+  evaluated: EvaluatedProject,
+  sources: readonly V2SourceInfo[],
+  context: PromptContextOptions = {},
+): string {
+  const contextPayload = buildCompactProjectContextPayload(project, evaluated, sources, context);
+
+  return [
+    "You are running a cross-paper disagreement and verification pass across the project's papers.",
+    "Check every active claim against ALL other PDF sources in `sources/` to find independent corroboration, direct contradictions, methodological differences, or unstated caveats.",
+    "",
+    "Project context (JSON):",
+    JSON.stringify(contextPayload, null, 2),
+    "",
+    "Tasks:",
+    "1. Do NOT write Python scripts over hand-transcribed numbers from PDF tables. Use `kind: \"passage\"` checks with exact verbatim quotes and accurate page numbers.",
+    "2. For each active claim, inspect other papers that have not yet been cited on that claim:",
+    "   - Attach verified `kind: \"passage\"` checks with `verdict: \"supports\"` when another paper independently corroborates the claim, or `verdict: \"contradicts\"` when another paper reports conflicting results, null effects, or opposite direction.",
+    "   - If papers disagree because of differing assays, cohorts, or conditions, explain the methodological conflict clearly and propose a `reword-claim` or competing hypothesis with `proposedNeedsData` naming the exact experiment or dataset needed to resolve the disagreement.",
+    "3. Update `answerSummary` in `proposal.json` (2 to 3 plain sentences) if cross-paper comparison changes or sharpens the overall answer and its main limitation.",
+    "4. Respect all scientist `guidance` notes and avoid repeating proposals rejected in `rejectedChangeNotes`.",
+  ].join("\n");
+}
+
+/**
+ * Builds a prompt for incremental analysis of newly dropped local files against open hypotheses
+ * and existing findings.
+ */
+export function createReadNewSourcesPrompt(
+  project: DraftProject,
+  evaluated: EvaluatedProject,
+  newSourceNames: readonly string[],
+  allSources: readonly V2SourceInfo[],
+  context: PromptContextOptions = {},
+): string {
+  const csvProfiles = context.csvProfiles ?? [];
+  const newNamesSet = new Set(newSourceNames);
+  const hasNewTabular = allSources.some((s) => newNamesSet.has(s.name) && (s.kind === "csv" || s.kind === "tsv"));
+  const contextPayload = buildCompactProjectContextPayload(project, evaluated, allSources, context);
+  contextPayload.newlyAddedSources = [...newSourceNames];
+
+  return [
+    "New source file(s) were just added to this project. Perform an incremental analysis focused on what these new file(s) add, confirm, refute, or unlock.",
+    "",
+    "Project context and newly added sources (JSON):",
+    JSON.stringify(contextPayload, null, 2),
+    "",
+    "Tasks:",
+    "1. Prioritize testing open hypotheses — especially claims with `needsData`, competing hypotheses, or `untested`/`observed` claims — against `newlyAddedSources`.",
+    ...(hasNewTabular
+      ? [
+          "2. For newly added CSV/TSV files, write runnable Python checks (`declaredInputs` referencing the new table) with finite `metrics`, confidence `intervals`, `design` metadata where applicable, and figures (`out/figure.svg`). If a new table supplies measurements previously listed in `needsData`, link the check and propose a `reword-claim` with `proposedNeedsData: \"\"` to clear the resolved requirement.",
+        ]
+      : [
+          "2. For newly added PDF papers, extract verified verbatim `kind: \"passage\"` checks (`sourceFile`, `page`, exact verbatim `quote`) and do NOT write Python scripts over hand-copied PDF numbers.",
+        ]),
+    "3. Propose new concise 1-sentence findings (at most 3 numbers, with `proposedRelevanceRole` and `proposedRelevanceNote`) only where the new source(s) contribute distinct, question-relevant evidence not already captured.",
+    "4. Update `answerSummary` in `proposal.json` (2 to 3 plain sentences) if the new source(s) change the answer or narrow the biggest limitation.",
+    "5. Respect all scientist `guidance` notes and avoid repeating proposals rejected in `rejectedChangeNotes`.",
+  ].join("\n");
+}
+
+export interface SearchDiscoveryBrief {
+  question: string;
+  query?: string;
+  kind: "papers" | "data" | "any";
+  targetClaim?: {
+    id: string;
+    text: string;
+    needsData?: string;
+    primaryStatus?: string;
+  };
+  focusNotes: string[];
+  existingSourceFileNames: string[];
+  blockedUrls: string[];
+  blockedDois: string[];
+  priorAttempts: SearchAttemptRecord[];
+  maxPapers: number;
+  maxTables: number;
+}
+
+/**
+ * Builds the Turn A web-search discovery prompt (runs in a no-user-files workspace with `webAccess: true`).
+ * Instructs the agent to return ONLY `{ "fetch": [...] }` in `proposal.json` (zero claims or checks).
+ */
+export function createSearchDiscoveryPrompt(
+  brief: SearchDiscoveryBrief,
+  stagingRelDir: string,
+): string {
+  const schemaExample = {
+    fetch: [
+      {
+        id: "cand-1",
+        url: "https://example.org/paper.pdf",
+        kind: "paper | table",
+        title: "Exact title of the paper or public dataset",
+        doi: "optional 10.xxxx/...",
+        forClaimId: "optional target claim id",
+        reason: "One-sentence explanation of how this source tests or challenges the question/hypothesis",
+      },
+    ],
+  };
+
+  const kindGuidance =
+    brief.kind === "papers"
+      ? `Find up to ${brief.maxPapers} directly downloadable open-access papers (kind: "paper"). Do not include tables.`
+      : brief.kind === "data"
+        ? `Find up to ${brief.maxTables} directly downloadable public CSV or TSV data table (kind: "table"). Do not include papers.`
+        : `Find up to ${brief.maxPapers} directly downloadable open-access papers (kind: "paper") and/or up to ${brief.maxTables} directly downloadable public CSV or TSV data table (kind: "table").`;
+
+  return [
+    "You are running Turn A (web source discovery) for a scientific research project.",
+    "For privacy, local user data files are NOT mounted in this workspace. Read `search-brief.json` and search the web for directly downloadable open-access papers and/or public tabular datasets.",
+    "",
+    "Search brief (also saved in `search-brief.json`):",
+    JSON.stringify(brief, null, 2),
+    "",
+    "Discovery goals:",
+    `1. ${kindGuidance}`,
+    "2. Target the explicit `query`, `targetClaim.needsData`, or project `question` directly.",
+    "3. Prioritize **contradicting evidence, null results, and independent replication datasets** first to counter confirmation bias.",
+    "4. Prefer direct open-access PDF links (or resolvable DOI / arXiv / PMC / bioRxiv links) for papers, and direct raw `.csv` or `.tsv` links for tables. Avoid `.xlsx`, `.zip`, `.gz`, HTML-only landing pages, or paywalled articles.",
+    "5. Do NOT propose any URL or DOI listed in `blockedUrls` or `blockedDois`, and do not repeat dead-end searches already listed in `priorAttempts`.",
+    "6. If no suitable directly downloadable open-access source exists, return `{ \"fetch\": [] }` honestly.",
+    "",
+    "Output rules (strictly enforced):",
+    `- Write ONLY \`${stagingRelDir}/proposal.json\` matching the schema below.`,
+    "- Return ONLY the `fetch` array in Turn A — emit ZERO `checks` and ZERO `changes` in Turn A.",
+    "- Every entry in `fetch` must include a valid `id`, valid `http(s)` `url`, `kind` (`\"paper\"` or `\"table\"`), non-empty `title`, and non-empty `reason`.",
+    "",
+    "Turn A proposal.json schema:",
+    JSON.stringify(schemaExample, null, 2),
+  ].join("\n");
+}
+
+export interface SearchDownloadedSourceInfo {
+  relPath: string;
+  kind: "paper" | "table";
+  title: string;
+  finalUrl: string;
+  doi?: string;
+  forClaimId?: string;
+  reason: string;
+  extractedAccessions?: string[];
+}
+
+/**
+ * Builds the Turn B local analysis prompt (runs with `webAccess: false` and staged downloaded files
+ * mounted at `sources/fetched/<name>`).
+ */
+export function createSearchAnalysisPrompt(
+  project: DraftProject,
+  evaluated: EvaluatedProject,
+  downloadedSources: readonly SearchDownloadedSourceInfo[],
+  allSources: readonly V2SourceInfo[],
+  context: PromptContextOptions & {
+    query?: string;
+    targetClaim?: EvaluatedClaim;
+  } = {},
+): string {
+  const contextPayload = buildCompactProjectContextPayload(
+    project,
+    evaluated,
+    allSources,
+    context,
+    context.targetClaim,
+  );
+  contextPayload.newlyFetchedSources = downloadedSources;
+  if (context.query !== undefined && context.query.trim().length > 0) {
+    contextPayload.searchQuery = context.query.trim();
+  }
+
+  const hasFetchedTable = downloadedSources.some((s) => s.kind === "table");
+  const hasFetchedPaper = downloadedSources.some((s) => s.kind === "paper");
+
+  return [
+    "You are running Turn B (local verification and analysis) on newly downloaded web sources.",
+    "The newly downloaded files are mounted under `sources/fetched/...` alongside the existing project sources.",
+    "Analyze and cite ONLY the newly fetched files (`newlyFetchedSources`, using their exact `relPath` like `fetched/...` in `declaredInputs` or `passage.sourceFile`) against the project question or target hypothesis.",
+    "",
+    "Project context and newly fetched sources (JSON):",
+    JSON.stringify(contextPayload, null, 2),
+    "",
+    "Tasks:",
+    ...(hasFetchedPaper
+      ? [
+          "- For fetched PDF papers (`kind: \"paper\"`): extract verified `kind: \"passage\"` checks with exact verbatim quotes copied from the PDF text and accurate `page` numbers (`passage.sourceFile: \"fetched/<name>\"`). Unverified quotes from fetched PDFs are strictly rejected. Do NOT write Python scripts over hand-transcribed numbers from PDF tables.",
+        ]
+      : []),
+    ...(hasFetchedTable
+      ? [
+          "- For fetched CSV/TSV tables (`kind: \"table\"`): write reproducible Python `kind: \"data\"` checks reading `sources/fetched/<name>` (`declaredInputs: [\"fetched/<name>\"]`) with finite `metrics`, confidence `intervals`, `design` metadata where applicable, and a figure (`out/figure.svg`). If a fetched table resolves a claim's `needsData`, propose a `reword-claim` with `proposedNeedsData: \"\"` to clear it.",
+        ]
+      : []),
+    "- Keep-only-if-used rule: only cite a newly fetched file if it genuinely provides relevant evidence for the question or target claim. If a downloaded file turns out to be off-topic or unhelpful, leave it uncited (return `checks: []`, `changes: []` if none are useful) so it is discarded automatically.",
+    "- Set `proposedRelevanceRole` (`\"direct\" | \"limitation\" | \"alternative\" | \"background\"`) and `proposedRelevanceNote` (1 line) on any proposed claim, and update `answerSummary` if warranted.",
+    "- Respect all scientist `guidance` notes and avoid repeating proposals rejected in `rejectedChangeNotes`.",
   ].join("\n");
 }

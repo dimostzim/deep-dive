@@ -1,5 +1,6 @@
-// Real headless Chromium end-to-end UI verification of the built Deep Dive v2
-// Living Results Draft across 1280x800 and 800x700 in both light and dark themes.
+// Real headless Chromium end-to-end UI verification of the Deep Dive v1.3.1
+// simplified, steerable workspace across 1280x800 and 800x700 in both light and dark themes,
+// plus unit tests for plain-outcome, robustness-strip, and browser-safe live-value helpers.
 
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -15,6 +16,17 @@ import { findSystemCommand } from "../../src/server/platform.ts";
 import { pinUvDownload } from "../../src/server/python-environment.ts";
 import { startServer, type RunningServer } from "../../src/server/server.ts";
 import { runDeterministicBreakIt } from "../../src/v2/agent-runner.ts";
+import {
+  classifyRetiredKind,
+  formatClaimProsePlain,
+  formatClaimWhySentence,
+  formatPlainOutcomeLabel,
+  formatRobustnessSummary,
+  getEffectiveNeedsData,
+  resolvePlainOutcomeTone,
+  resolveTextWithLiveValues,
+} from "../../src/v2/draft-renderer.ts";
+import { addV2Sources } from "../../src/renderer/v2/v2-api.ts";
 import { resolveRequirementsLockPath } from "../../src/v2/python-env.ts";
 import { runSandboxedDataCheck } from "../../src/v2/sandbox-runner.ts";
 import {
@@ -25,7 +37,7 @@ import {
   writeProject,
 } from "../../src/v2/store.ts";
 import { proposeChange } from "../../src/v2/tracked-changes.ts";
-import type { Check, Claim, PersistedBriefing } from "../../src/v2/types.ts";
+import type { Check, Claim, EvaluatedClaim, PersistedBriefing, ProjectDirectionBrief } from "../../src/v2/types.ts";
 
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
@@ -173,11 +185,220 @@ function createIdleAgent(name: string, model: string): AgentProgram {
   };
 }
 
+function createHoldingAgent(name: string, model: string): AgentProgram {
+  return {
+    name,
+    defaultChoice: { model },
+    listModels: async () => [{ name: model, displayName: model, efforts: [] }],
+    startRun(): AgentRun {
+      let release: (() => void) | undefined;
+      const done = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return {
+        done,
+        stop: async () => {
+          release?.();
+          await done;
+        },
+      };
+    },
+  };
+}
+
+const PLAYWRIGHT_DIRECTION_GRILL_SCRIPT = `
+import os, sys
+from playwright.sync_api import sync_playwright
+
+launch_url, screenshots_dir, typed_title, blank_title, reopen_title, skipped_blank_title = sys.argv[1:7]
+os.makedirs(screenshots_dir, exist_ok=True)
+
+console_errors = []
+page_errors = []
+
+FORBIDDEN_TERMS = [
+    "Living Results Draft",
+    "Research Drafts",
+    "Why?",
+    "Test harder",
+    "Tracked change",
+    "Pending decisions",
+    "Break-It",
+    "Briefing",
+    "Unreviewed",
+    "K = 1",
+    "K = 0",
+    "K=1",
+    "K=0",
+    "not-separable",
+    "Candidate hypothesis.",
+    "{{",
+]
+
+def assert_clean_ui(page, label):
+    combined = page.locator(".v2-workspace").inner_text() + "\\n" + page.locator(".top-bar").inner_text()
+    for term in FORBIDDEN_TERMS:
+        assert term not in combined, f"Forbidden term {term!r} leaked in {label}: {combined!r}"
+    overflow = page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")
+    assert overflow <= 2, f"Horizontal overflow in {label}: {overflow}px"
+
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True)
+    page = browser.new_page(viewport={"width": 1280, "height": 800})
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+    page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+
+    page.goto(launch_url, wait_until="networkidle")
+    page.get_by_role("heading", name="Projects", exact=True).wait_for()
+
+    # 1. Open typed-question project with awaiting direction brief.
+    page.locator(".v2-project-row-main", has_text=typed_title).click()
+    card = page.locator(".v2-direction-card")
+    card.wait_for()
+    assert page.locator(".v2-doc-question").inner_text().strip() == "Does TR9 raise fluorescence across sites?"
+    assert "Align your direction" in card.inner_text()
+    assert "Pick how Deep Dive should focus on your files" in card.inner_text()
+    assert "12 samples across SiteA, SiteB, and SiteC" in card.inner_text()
+    assert "[value unavailable]" in card.inner_text(), "Unresolved placeholder must be scrubbed cleanly"
+    assert page.locator(".v2-direction-grounding-pill", has_text="lab2_sites.csv").first.is_visible()
+    assert page.locator(".v2-direction-grounding-pill", has_text="site").first.is_visible()
+    assert page.locator(".v2-direction-recommended-pill").count() == 2
+
+    # Verify recommended options are pre-selected on mount.
+    q_blocks = card.locator(".v2-direction-question")
+    assert q_blocks.count() == 2
+    q0_radios = q_blocks.nth(0).get_by_role("radio")
+    q1_radios = q_blocks.nth(1).get_by_role("radio")
+    assert q0_radios.nth(0).get_attribute("aria-checked") == "true"
+    assert q0_radios.nth(1).get_attribute("aria-checked") == "false"
+    assert q1_radios.nth(0).get_attribute("aria-checked") == "true"
+    assert q1_radios.nth(1).get_attribute("aria-checked") == "false"
+
+    # Capture light 1280px screenshot of the Align your direction card.
+    assert_clean_ui(page, "typed-direction-light-1280")
+    page.screenshot(path=os.path.join(screenshots_dir, "direction-grill-light-1280.png"), full_page=False)
+
+    # Capture dark 1280px screenshot and 800px narrow screenshot (zero overflow).
+    page.get_by_role("button", name="Switch to dark mode").click()
+    page.wait_for_function("() => document.documentElement.dataset.theme === 'dark'")
+    page.wait_for_timeout(200)
+    assert_clean_ui(page, "typed-direction-dark-1280")
+    page.screenshot(path=os.path.join(screenshots_dir, "direction-grill-dark-1280.png"), full_page=False)
+
+    page.set_viewport_size({"width": 800, "height": 700})
+    page.wait_for_timeout(150)
+    assert_clean_ui(page, "typed-direction-dark-800")
+    page.screenshot(path=os.path.join(screenshots_dir, "direction-grill-800.png"), full_page=False)
+
+    # Return to light 1280px for interactive checks.
+    page.set_viewport_size({"width": 1280, "height": 800})
+    page.get_by_role("button", name="Switch to light mode").click()
+    page.wait_for_function("() => document.documentElement.dataset.theme === 'light'")
+
+    # Switch Q1 radio option via keyboard ArrowDown (verifying focus moves with selection) then select option 1.
+    q0_radios.nth(0).focus()
+    page.keyboard.press("ArrowDown")
+    assert q0_radios.nth(1).get_attribute("aria-checked") == "true"
+    assert page.evaluate("() => document.activeElement?.textContent?.includes('Pool all sites')") is True
+    page.keyboard.press("ArrowDown")
+    assert q0_radios.nth(2).get_attribute("aria-checked") == "true"
+    assert page.evaluate("() => document.activeElement?.textContent?.includes('SiteC response')") is True
+    page.keyboard.press("ArrowUp")
+    assert q0_radios.nth(0).get_attribute("aria-checked") == "false"
+    assert q0_radios.nth(1).get_attribute("aria-checked") == "true"
+
+    # Enter custom "Other…" text on Q2: overrides radio, then clearing returns to selected radio, then enter final custom text.
+    q1_other = q_blocks.nth(1).locator("input.v2-direction-other-input")
+    q1_other.fill("Exclude SiteC outliers")
+    assert q1_radios.nth(0).get_attribute("aria-checked") == "false"
+    assert q1_radios.nth(1).get_attribute("aria-checked") == "false"
+    assert q_blocks.nth(1).locator(".v2-direction-other-badge").is_visible()
+    q1_other.fill("")
+    assert q1_radios.nth(0).get_attribute("aria-checked") == "true"
+    q1_other.fill("Analyze SiteA and SiteB separately from SiteC")
+    assert q1_radios.nth(0).get_attribute("aria-checked") == "false"
+
+    # Toggle fixed "Allow web search" checkbox in card footer.
+    web_checkbox = card.get_by_label("Allow web search")
+    assert web_checkbox.is_visible()
+    assert web_checkbox.is_checked() is False
+    web_checkbox.check()
+    page.wait_for_function("() => document.querySelector('.v2-direction-web-toggle input')?.checked === true", timeout=5000)
+
+    # Submit via Start investigation -> calls POST /direction/resolve, applies Focus chips, transitions cleanly.
+    resolve_requests = []
+    def on_request(req):
+        if "/direction/resolve" in req.url and req.method == "POST":
+            resolve_requests.append(req.url)
+    page.on("request", on_request)
+
+    card.get_by_role("button", name="Start investigation").click()
+    card.wait_for(state="detached", timeout=10000)
+    assert len(resolve_requests) == 1, f"Expected 1 /direction/resolve POST, saw {resolve_requests}"
+    page.locator(".v2-focus-chip", has_text="Pool all sites with site covariate").wait_for(timeout=10000)
+    page.locator(".v2-focus-chip", has_text="Analyze SiteA and SiteB separately from SiteC").wait_for(timeout=10000)
+    assert_clean_ui(page, "typed-direction-post-apply")
+
+    # 2. Open blank-question project with awaiting direction brief (sets-question + focus).
+    page.get_by_role("button", name="Projects", exact=True).click()
+    page.get_by_role("heading", name="Projects", exact=True).wait_for()
+    page.locator(".v2-project-row-main", has_text=blank_title).click()
+    blank_card = page.locator(".v2-direction-card")
+    blank_card.wait_for()
+    assert page.locator(".v2-suggested-questions-block").count() == 0, "Legacy picker must not render when directionBrief exists"
+    blank_q_blocks = blank_card.locator(".v2-direction-question")
+    assert blank_q_blocks.count() == 2
+    assert blank_q_blocks.nth(0).get_by_role("radio").nth(0).get_attribute("aria-checked") == "true"
+    # Select second option for sets-question.
+    blank_q_blocks.nth(0).get_by_role("radio").nth(1).click()
+    assert blank_q_blocks.nth(0).get_by_role("radio").nth(1).get_attribute("aria-checked") == "true"
+    assert_clean_ui(page, "blank-direction-light-1280")
+    blank_card.get_by_role("button", name="Start investigation").click()
+    blank_card.wait_for(state="detached", timeout=10000)
+    page.locator(".v2-doc-question", has_text="Does baseline value differ across sites?").wait_for(timeout=10000)
+    page.locator(".v2-focus-chip", has_text="Check leave-one-site-out sensitivity").wait_for(timeout=10000)
+    assert_clean_ui(page, "blank-direction-post-apply")
+
+    # 3. Open empty project with sources (no brief yet) -> verify Align direction button alongside Analyze files.
+    page.get_by_role("button", name="Projects", exact=True).click()
+    page.get_by_role("heading", name="Projects", exact=True).wait_for()
+    page.locator(".v2-project-row-main", has_text=reopen_title).click()
+    empty_box = page.locator(".v2-empty-box")
+    empty_box.wait_for()
+    assert empty_box.get_by_role("button", name="Analyze files").is_visible()
+    assert empty_box.get_by_role("button", name="Align direction").is_visible()
+    # Click Align direction -> starts direction run -> shows progress card with Skip & run now on typed question.
+    empty_box.get_by_role("button", name="Align direction").click()
+    progress_card = page.locator(".v2-direction-progress-card")
+    progress_card.wait_for(timeout=10000)
+    assert "Scanning your files to align direction…" in progress_card.inner_text()
+    assert progress_card.get_by_role("button", name="Skip & run now").is_visible()
+    status_text = page.locator(".v2-status-bar--running").inner_text()
+    assert "Scanning your files to align direction…" in status_text
+    assert "— Scanning your files to align direction" not in status_text, f"Awkward duplicate status bar text: {status_text!r}"
+    assert_clean_ui(page, "direction-progress-card")
+
+    # 4. Open blank-question project whose directionBrief was auto-skipped -> legacy suggestedQuestions picker MUST render!
+    page.get_by_role("button", name="Projects", exact=True).click()
+    page.get_by_role("heading", name="Projects", exact=True).wait_for()
+    page.locator(".v2-project-row-main", has_text=skipped_blank_title).click()
+    page.locator(".v2-suggested-questions-block").wait_for(timeout=10000)
+    assert page.locator(".v2-direction-card").count() == 0
+    assert page.locator(".v2-suggested-card").count() == 3
+    assert_clean_ui(page, "blank-skipped-suggested-questions")
+
+    browser.close()
+
+assert len(page_errors) == 0, f"Uncaught page errors: {page_errors}"
+assert len(console_errors) == 0, f"Console errors: {console_errors}"
+print("DIRECTION_UI_TEST_OK")
+`;
+
 const PLAYWRIGHT_UI_SCRIPT = `
 import os, sys
 from playwright.sync_api import sync_playwright
 
-launch_url, screenshots_dir, project_title = sys.argv[1:4]
+launch_url, screenshots_dir, project_title, blank_project_title = sys.argv[1:5]
 os.makedirs(screenshots_dir, exist_ok=True)
 
 console_errors = []
@@ -189,245 +410,274 @@ with sync_playwright() as p:
     page.on("pageerror", lambda err: page_errors.append(str(err)))
     page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
 
-    # 1. Open app Home (light theme) and open the Living Results Draft project.
+    # 1. Open app Home (light theme) and verify simplified creation form (no Scope field).
     page.goto(launch_url, wait_until="networkidle")
     assert page.evaluate("document.documentElement.dataset.theme") == "light", "Expected initial light theme"
-    page.get_by_role("heading", name="Living Results Drafts").wait_for()
-    page.locator(".v2-project-row-main", has_text=project_title).click()
+    page.get_by_role("heading", name="Projects", exact=True).wait_for()
+    home_text = page.locator(".v2-home").inner_text()
+    assert "Research question (optional — leave blank for suggested questions)" in home_text
+    assert "Drop PDFs, CSV, or TSV files" in home_text
+    assert "Scope & preferences" not in home_text, "Redundant Scope field must be removed from home form"
+    assert "{{" not in home_text, f"Raw {{ leaked into Home project list: {home_text!r}"
+    assert "TR9 Fluorescence Study (n=6)" in home_text, f"Expected resolved project title on Home: {home_text!r}"
+    assert "+42.5%" in home_text, f"Expected resolved project question on Home: {home_text!r}"
 
-    # Wait for Living Results Draft to render claims, live values, Break-It note, ruled-out section, and pending decisions.
+    # 1b. Open blank-question project and verify Source overview + 3 clickable suggested question cards (0 raw {{ and stale -> [needs rerun]).
+    page.locator(".v2-project-row-main", has_text=blank_project_title).click()
+    page.locator(".v2-suggested-questions-block").wait_for()
+    overview_text = page.locator(".v2-source-overview").inner_text()
+    assert "Two assay tables measuring TR9 fluorescence" in overview_text
+    assert "[needs rerun]" in overview_text, f"Stale ref in overview must render [needs rerun]: {overview_text!r}"
+    assert "99.9" not in overview_text, f"Stale value leaked into overview: {overview_text!r}"
+    assert "{{" not in page.locator(".v2-suggested-questions-block").inner_text(), "Raw {{ leaked into suggested questions block"
+    assert page.locator(".v2-suggested-card").count() == 3, "Expected 3 clickable suggested question cards"
+    assert "+42.5" in page.locator(".v2-suggested-card").first.inner_text()
+    assert page.get_by_placeholder("Or type your own question…").is_visible()
+    page.get_by_role("button", name="Projects", exact=True).click()
+    page.get_by_role("heading", name="Projects", exact=True).wait_for()
+
+    # 2. Open the main investigation workspace.
+    page.locator(".v2-project-row-main", has_text=project_title).click()
     page.locator("#v2-claim-claim-1").wait_for()
     page.locator("#v2-claim-claim-2").wait_for()
     page.locator("#v2-claim-claim-needs").wait_for()
-    page.locator("#v2-claim-claim-retired").wait_for()
-    page.locator("#v2-pending-decisions").wait_for()
+    page.locator("#v2-claim-claim-untested").wait_for()
 
-    # 1b. Plain-language & zero-jargon assertions across default draft reading view & briefing banner.
-    draft_text = page.locator(".v2-workspace-main").inner_text()
+    # 2b. Strict vocabulary & zero-jargon assertions across main view, top bar, and bottom bar.
+    workspace_text = page.locator(".v2-workspace").inner_text()
+    topbar_text = page.locator(".top-bar").inner_text()
+    combined_text = workspace_text + "\\n" + topbar_text
+    assert "TR9 Fluorescence Study (n=6)" in topbar_text, f"Expected resolved project title in top bar: {topbar_text!r}"
+    assert "+42.5%" in page.locator(".v2-doc-question").inner_text(), "Expected resolved live value in Question heading"
     for forbidden in [
+        "Living Results Draft",
+        "Research Drafts",
+        "Why?",
+        "Test harder",
+        "Tracked change",
+        "Pending decisions",
+        "Break-It",
+        "Briefing",
+        "Unreviewed",
         "K = 1",
         "K = 0",
-        "K = 2",
         "K=1",
         "K=0",
-        "K=2",
         "claim-1",
         "claim-2",
         "claim-needs",
         "claim-retired",
+        "claim-dismissed",
         "tr9-mechanism",
         "not-separable",
-        "awaiting-user-review",
         "Candidate hypothesis.",
+        "{{",
     ]:
-        assert forbidden not in draft_text, f"Unexpected internal jargon {forbidden!r} in default view"
+        assert forbidden not in combined_text, f"Forbidden vocabulary/jargon {forbidden!r} leaked into UI"
 
-    # Plain-language status labels and "why" lines present.
-    claim1_text = page.locator("#v2-claim-claim-1").inner_text()
-    claim2_text = page.locator("#v2-claim-claim-2").inner_text()
-    claim_needs_text = page.locator("#v2-claim-claim-needs").inner_text()
-    assert "42.5" in claim1_text, "Expected initial live value 42.5"
-    assert "OBSERVED" in claim1_text.upper(), f"Expected Observed badge on claim-1: {claim1_text!r}"
-    assert "Unreviewed" in claim1_text, f"Expected Unreviewed badge on claim-1: {claim1_text!r}"
-    assert "Seen in one dataset" in claim1_text, f"Expected plain why sentence on claim-1: {claim1_text!r}"
-    assert "FRAGILE" in claim2_text.upper(), f"Expected Fragile badge on claim-2: {claim2_text!r}"
-    assert page.locator("#v2-claim-claim-2 .v2-margin-notes").is_visible(), "Expected stress-test note on claim-2"
-    assert "Needs data" in claim_needs_text, f"Expected Needs data badge on claim-needs: {claim_needs_text!r}"
-    assert "24h and 48h time-course" in claim_needs_text, "Expected needsData callout on claim-needs"
-    assert "Delayed toxicity drives late-stage drop." in claim_needs_text, "Expected stripped prose on claim-needs"
+    # 2c. Answer callout renders resolved live values (no raw {{...}}) and [needs rerun] for stale checks.
+    answer_text = page.locator(".v2-answer-card").inner_text()
+    assert "42.5%" in answer_text, f"Expected resolved live value in Answer block: {answer_text!r}"
+    assert "[needs rerun]" in answer_text, f"Expected [needs rerun] for stale check in Answer block: {answer_text!r}"
+    assert "99.9" not in answer_text, f"Stale metric number leaked into Answer block: {answer_text!r}"
 
-    # Background paper passage is collapsed by default under "Background from papers (1)".
-    bg_papers = page.locator("#v2-claim-claim-2 details.v2-background-papers")
-    assert bg_papers.is_visible(), "Expected Background from papers disclosure on claim-2"
-    assert "Background from papers (1)" in bg_papers.inner_text()
-    assert bg_papers.get_attribute("open") is None, "Expected Background from papers to be collapsed by default"
+    # 2d. Finding cards: Held + Pinned on claim-1, inline Keep mine / Use this update banner,
+    #     Fragile + Robustness strip on claim-2 (NO Unreviewed badge!).
+    claim1 = page.locator("#v2-claim-claim-1")
+    claim1_text = claim1.inner_text()
+    assert "Held" in claim1_text
+    assert "Pinned" in claim1_text
+    assert "42.5" in claim1_text
+    assert "Suggested update to your pinned finding:" in claim1_text
+    assert claim1.get_by_role("button", name="Challenge").is_visible()
+    assert claim1.get_by_role("button", name="Keep mine").is_visible()
+    assert claim1.get_by_role("button", name="Use this").is_visible()
 
-    # Ruled out section is visible below active findings with retired reason.
-    ruled_out = page.locator("details.v2-ruled-out-section")
-    assert ruled_out.is_visible(), "Expected Ruled out section"
+    # Click Keep mine to reject the suggested edit to the pinned finding.
+    claim1.get_by_role("button", name="Keep mine").click()
+    claim1.locator(".v2-inline-update-banner").wait_for(state="detached", timeout=10000)
+
+    claim2 = page.locator("#v2-claim-claim-2")
+    claim2_text = claim2.inner_text()
+    assert "Fragile" in claim2_text
+    assert "Unreviewed" not in claim2_text
+    assert "Pinned" not in claim2_text
+    assert "Robustness: 0/1 passed" in claim2_text
+    assert "SiteC" in claim2_text
+
+    # 2d-ii. Overflow menu (...) opens via fixed portal and stays unclipped inside viewport.
+    untested_row_pre = page.locator("#v2-claim-claim-untested")
+    untested_row_pre.get_by_role("button", name="More actions").click()
+    overflow_menu = page.get_by_role("menu")
+    overflow_menu.wait_for()
+    menu_box = overflow_menu.bounding_box()
+    assert menu_box is not None and menu_box["y"] >= 0 and (menu_box["y"] + menu_box["height"]) <= 800, f"Overflow menu clipped: {menu_box}"
+    assert page.get_by_role("menuitem", name="Pin").is_visible()
+    assert page.get_by_role("menuitem", name="Dismiss").is_visible()
+    page.keyboard.press("Escape")
+    overflow_menu.wait_for(state="detached")
+
+    # 2e. Competing hypotheses table with columns Hypothesis | Predicts | Result / Data needed | Outcome.
+    hyp_section = page.locator(".v2-hypotheses-section").first
+    hyp_headers = hyp_section.locator("thead th").all_inner_texts()
+    assert [h.upper() for h in hyp_headers] == ["HYPOTHESIS", "PREDICTS", "RESULT / DATA NEEDED", "OUTCOME"], f"Unexpected headers: {hyp_headers}"
+    needs_row = page.locator("#v2-claim-claim-needs")
+    assert "Needs data" in needs_row.inner_text()
+    assert "24h and 48h time-course" in needs_row.inner_text()
+    needs_row.get_by_role("button", name="Find data").click()
+    assert page.get_by_role("menuitem", name="Search online").is_visible()
+    assert page.get_by_role("menuitem", name="Add my files").is_visible()
+    page.keyboard.press("Escape")
+
+    untested_row = page.locator("#v2-claim-claim-untested")
+    assert "Not tested" in untested_row.inner_text()
+    assert untested_row.get_by_role("button", name="Test").is_visible()
+
+    # 2f. Background & context (1), Ruled out (1), and Dismissed & removed (1) are separate and collapsed by default.
+    bg_section = page.locator("details.v2-background-section")
+    assert bg_section.is_visible()
+    assert "Background & context (1)" in bg_section.inner_text()
+    assert bg_section.get_attribute("open") is None, "Background & context must be collapsed by default"
+
+    ruled_out = page.locator("details[data-section='ruled-out']")
+    assert ruled_out.is_visible()
     assert "Ruled out (1)" in ruled_out.inner_text()
-    assert "Heat-inactivated control showed no baseline fluorescence shift." in ruled_out.inner_text()
+    assert ruled_out.get_attribute("open") is None, "Ruled out must be collapsed by default"
 
-    # Active findings MUST appear above pending decisions!
-    claim1_box = page.locator("#v2-claim-claim-1").bounding_box()
-    pending_box = page.locator("#v2-pending-decisions").bounding_box()
-    assert claim1_box is not None and pending_box is not None
-    assert claim1_box["y"] < pending_box["y"], (
-        f"Expected active findings (y={claim1_box['y']}) above pending decisions (y={pending_box['y']})"
-    )
+    dismissed_section = page.locator("details[data-section='dismissed']")
+    assert dismissed_section.is_visible()
+    assert "Dismissed & removed (1)" in dismissed_section.inner_text()
+    assert dismissed_section.get_attribute("open") is None, "Dismissed & removed must be collapsed by default"
+    dismissed_section.locator("summary").click()
+    dismissed_text = dismissed_section.inner_text()
+    assert "Dismissed: Outside the scope." in dismissed_text, f"Expected custom dismissed reason: {dismissed_text!r}"
+    assert "Ruled out" not in dismissed_text, f"Dismissed claim must never be labeled Ruled out: {dismissed_text!r}"
+    dismissed_section.locator("summary").click()
 
-    # Pending decisions capped at 3 by default with Show 1 more expand toggle.
-    assert page.locator("#v2-pending-decisions .v2-change-card").count() == 3, "Expected 3 visible pending changes by default"
-    page.get_by_role("button", name="Show 1 more").click()
-    assert page.locator("#v2-pending-decisions .v2-change-card").count() == 4, "Expected 4 visible pending changes after expand"
+    # 2g. Legacy add-claim compatibility renders with resolved live value (42.5) and Accept button.
+    legacy_section = page.locator(".v2-legacy-proposals")
+    assert legacy_section.is_visible()
+    assert "42.5%" in legacy_section.inner_text(), "Legacy add-claim must resolve {{...}} live values"
 
-    # Persisted briefing banner renders plain-language answer & stop reason (if loaded from briefing.json).
-    briefing_el = page.locator(".v2-briefing")
-    if briefing_el.count() > 0:
-        briefing_text = briefing_el.inner_text()
-        assert "TR9 raised fluorescence in Assay 1" in briefing_text
-        assert "Remaining explanations cannot be separated" in briefing_text
-
-    # Wait for inline SVG figure inside draft to finish loading, scroll to top, and capture 1280px light screenshot.
+    # Wait for inline SVG figure inside draft to finish loading and capture 1280px light screenshot.
     page.wait_for_function(
         "() => Array.from(document.querySelectorAll('.v2-claim-figure img')).every((img) => img.complete && img.naturalWidth > 0)"
     )
     page.locator(".v2-workspace-main").evaluate("el => { el.scrollTop = 0; }")
     page.screenshot(path=os.path.join(screenshots_dir, "draft-light-1280.png"), full_page=False)
 
-    # 2. Confirm unreviewed claim-1 via 1-click Confirm button.
-    page.locator("#v2-claim-claim-1").get_by_role("button", name="Confirm").click()
-    page.wait_for_function(
-        "() => !document.querySelector('#v2-claim-claim-1')?.textContent?.includes('Unreviewed')",
-        timeout=10000,
-    )
+    # 3. Collapsible Sources drawer (Your files + Found online + Find papers + Add files + two-click Remove).
+    page.get_by_role("button", name="Sources").click()
+    sources_panel = page.locator(".v2-sources-panel")
+    sources_panel.wait_for()
+    sources_text = sources_panel.inner_text()
+    assert "Your files" in sources_text
+    assert "lab1_assay.csv" in sources_text
+    assert "Found online" in sources_text
+    assert "doi.org" in sources_text
+    assert "42.5%" in sources_text, f"Expected resolved live value in fetched source reason: {sources_text!r}"
+    assert "{{" not in sources_text, f"Raw {{ leaked into Sources panel: {sources_text!r}"
+    assert sources_panel.get_by_role("button", name="Add files").is_visible()
+    assert sources_panel.get_by_role("button", name="Find papers").is_visible()
+    # Two-click source removal guard: first click shows Confirm remove + Cancel without deleting.
+    sources_panel.get_by_role("button", name="Remove lab1_assay.csv").click()
+    assert sources_panel.get_by_role("button", name="Confirm remove lab1_assay.csv").is_visible()
+    assert sources_panel.get_by_role("button", name="Cancel").is_visible()
+    sources_panel.get_by_role("button", name="Cancel").click()
+    assert sources_panel.get_by_role("button", name="Remove lab1_assay.csv").is_visible()
+    assert "lab1_assay.csv" in sources_panel.inner_text()
+    page.get_by_role("button", name="Close Sources panel").click()
+    sources_panel.wait_for(state="detached")
 
-    # 3. Guidance list: add a steering note and delete it.
-    guidance_input = page.get_by_label("Add guidance note")
-    guidance_input.fill("Ignore mouse replicates")
-    page.get_by_role("button", name="Add note").click()
-    page.locator(".v2-guidance-chip", has_text="Ignore mouse replicates").wait_for(timeout=10000)
-    page.get_by_role("button", name="Remove guidance: Ignore mouse replicates").click()
-    page.locator(".v2-guidance-chip", has_text="Ignore mouse replicates").wait_for(state="detached", timeout=10000)
+    # 4. One-line status bar with What changed expandable summary (no giant BriefingBanner!).
+    assert page.locator(".v2-briefing").count() == 0, "BriefingBanner must not exist"
+    status_bar = page.locator(".v2-status-bar")
+    assert status_bar.is_visible()
+    status_text = status_bar.inner_text()
+    assert "held" in status_text.lower() or "TR9 raised fluorescence in Assay 1" in status_text, f"Unexpected status bar text: {status_text!r}"
+    status_bar.get_by_role("button", name="What changed").click()
+    page.locator(".v2-status-bar-details").wait_for()
+    status_bar.get_by_role("button", name="What changed").click()
 
-    # 4. Reject-with-reason quick chips on a pending change.
-    last_change_card = page.locator("#v2-pending-decisions .v2-change-card").last
-    last_change_card.get_by_role("button", name="Reject").click()
-    reject_tray = last_change_card.locator(".v2-reject-tray")
-    reject_tray.wait_for()
-    for chip_label in ["Wrong", "Already known", "Confounded", "Not interesting"]:
-        assert reject_tray.get_by_role("button", name=chip_label).is_visible()
-    reject_tray.get_by_role("button", name="Confounded").click()
-    page.wait_for_function(
-        "() => document.querySelectorAll('#v2-pending-decisions .v2-change-card').length === 3",
-        timeout=10000,
-    )
+    # 5. Single bottom steering bar + Always toggle adds & deletes a Focus chip.
+    ask_bar = page.locator(".v2-ask-bar")
+    assert ask_bar.get_by_role("button", name="Find literature").count() == 0, "No Ask/Literature tabs in bottom bar"
+    assert ask_bar.get_by_role("button", name="Add manual finding").count() == 0, "No Add manual finding button"
+    ask_bar.get_by_role("button", name="Always").click()
+    ask_bar.get_by_label("Ask or steer project").fill("Ignore mouse replicates")
+    ask_bar.get_by_role("button", name="Save focus").click()
+    page.locator(".v2-focus-chip", has_text="Ignore mouse replicates").wait_for(timeout=10000)
+    page.get_by_role("button", name="Remove focus: Ignore mouse replicates").click()
+    page.locator(".v2-focus-chip", has_text="Ignore mouse replicates").wait_for(state="detached", timeout=10000)
 
-    # 5. Per-claim "Confounded by..." CSV column chip picker on claim-2.
-    claim2_card = page.locator("#v2-claim-claim-2")
-    claim2_card.get_by_role("button", name="Confounded by…").click()
-    confound_picker = claim2_card.locator(".v2-confound-picker")
-    confound_picker.wait_for()
-    assert confound_picker.get_by_role("button", name="site").is_visible()
-    confound_picker.get_by_role("button", name="site").click()
-    toast = page.locator(".v2-status-toast", has_text='Checked confounding by "site"')
-    toast.wait_for(timeout=15000)
-    # Visual layout check: toast must NOT overlap the bottom Ask bar!
-    toast_box = toast.bounding_box()
-    ask_bar_box = page.locator(".v2-ask-bar-wrap").bounding_box()
-    assert toast_box is not None and ask_bar_box is not None
-    assert toast_box["y"] + toast_box["height"] <= ask_bar_box["y"] + 2, (
-        f"Status toast overlaps Ask bar: toast bottom={toast_box['y'] + toast_box['height']}, ask top={ask_bar_box['y']}"
-    )
+    # 6. Simplified Full Auto popover: time limits 5/15/30/60 min + Allow web search, NO Guided, NO Advanced.
+    page.get_by_role("button", name="Full Auto").click()
+    full_auto_dialog = page.get_by_role("dialog", name="Full Auto")
+    full_auto_dialog.wait_for()
+    assert full_auto_dialog.get_by_role("button", name="Guided").count() == 0, "Guided toggle must be removed"
+    assert full_auto_dialog.locator("details.v2-autopilot-advanced").count() == 0, "Advanced section must be removed"
+    for preset in ["5 min", "15 min", "30 min", "60 min"]:
+        assert full_auto_dialog.get_by_role("button", name=preset, exact=True).is_visible()
+    assert full_auto_dialog.get_by_label("Allow web search").is_visible()
+    assert full_auto_dialog.get_by_role("button", name="Start Full Auto").is_visible()
+    page.get_by_role("button", name="Close Full Auto menu").click()
+    full_auto_dialog.wait_for(state="detached")
 
-    # 6. Per-claim "Ask about this" focuses bottom Ask bar without opening EvidenceDrawer,
-    #    and inspecting a Ruled-out (retired) claim must NOT set Ask target to the retired claim.
-    page.locator("#v2-claim-claim-retired").get_by_role("button", name="Inspect").click()
-    page.get_by_role("complementary", name="Evidence and parameters inspector").wait_for()
-    assert page.locator(".v2-ask-context-chip").count() == 0, "Retired claim must not become active Ask target"
+    # 7. Click claim-1 card -> EvidenceDrawer leads with figure + collapsed Reproducibility details.
+    claim1.locator(".v2-claim-prose").click()
+    drawer = page.get_by_role("complementary", name="Evidence inspector")
+    drawer.wait_for()
+    assert "Your file" in drawer.inner_text()
+    repro = drawer.locator("details.v2-repro-details")
+    assert repro.is_visible()
+    assert repro.get_attribute("open") is None, "Reproducibility details must be collapsed by default"
+    assert "Focused on:" in page.locator(".v2-ask-context-chip").inner_text()
     page.get_by_role("button", name="Close inspector").click()
+    drawer.wait_for(state="detached")
 
-    page.locator("#v2-claim-claim-1").get_by_role("button", name="Ask about this").click()
-    ask_chip = page.locator(".v2-ask-context-chip")
-    ask_chip.wait_for()
-    assert "Asking about:" in ask_chip.inner_text()
-    assert "claim-1" not in ask_chip.inner_text()
-    assert page.locator(".v2-drawer").count() == 0, "Ask about this must not force EvidenceDrawer open"
-    page.get_by_role("button", name="Clear focused finding").click()
-    ask_chip.wait_for(state="detached")
-
-    # 7. Simplified Autopilot popover: Guided vs Full Auto toggle + time budget + collapsed Advanced.
-    page.get_by_role("button", name="Autopilot").click()
-    autopilot_dialog = page.get_by_role("dialog", name="Autopilot")
-    autopilot_dialog.wait_for()
-    assert autopilot_dialog.get_by_role("button", name="Guided", exact=True).is_visible()
-    assert autopilot_dialog.get_by_role("button", name="Full Auto", exact=True).is_visible()
-    for budget in ["5 min", "15 min", "30 min", "1 hr"]:
-        assert autopilot_dialog.get_by_role("button", name=budget, exact=True).is_visible()
-    advanced_details = autopilot_dialog.locator("details.v2-autopilot-advanced")
-    assert advanced_details.is_visible()
-    assert advanced_details.get_attribute("open") is None, "Advanced Autopilot options must be collapsed by default"
-    page.get_by_role("button", name="Close Autopilot menu").click()
-    autopilot_dialog.wait_for(state="detached")
-
-    # 8. Click a live-bound value in claim-1 -> opens Evidence Drawer on Data & Params tab.
-    page.locator("#v2-claim-claim-1 button", has_text="42.5").first.click()
-    drawer = page.get_by_role("complementary", name="Evidence and parameters inspector")
+    # 8. Click live-bound value 42.5 in claim-1 -> opens EvidenceDrawer with Reproducibility details expanded & param editor live!
+    claim1.locator("button.v2-live-val", has_text="42.5").first.click()
     drawer.wait_for()
     page.locator("#v2-param-scale").wait_for()
-    # Technical claim ID remains accessible inside the Evidence Drawer behind a click.
-    assert "claim-1" in drawer.inner_text()
     page.screenshot(path=os.path.join(screenshots_dir, "draft-drawer-1280.png"), full_page=False)
 
-    # 8b. Unsubmitted parameter edit must survive an incoming SSE update.
+    # 8b. Unsubmitted param edit survives SSE revision update (accept legacy add-claim while drawer is open).
     page.locator("#v2-param-scale").fill("3.75")
-    assert page.locator("#v2-param-scale").input_value() == "3.75"
-    # Accept the first pending tracked change while the drawer is open to trigger a real SSE revision broadcast.
-    page.locator("#v2-pending-decisions .v2-change-card").first.get_by_role("button", name="Accept").click()
+    legacy_section.get_by_role("button", name="Accept").click()
     page.locator("#v2-claim-claim-3").wait_for(timeout=10000)
-    assert "Heat-inactivated TR9 shows no fluorescence rise" in page.locator("#v2-claim-claim-3").inner_text()
     page.wait_for_timeout(200)
-    assert page.locator("#v2-param-scale").input_value() == "3.75", (
-        f"Expected unsubmitted scale edit '3.75' to survive SSE update, got {page.locator('#v2-param-scale').input_value()!r}"
-    )
+    assert page.locator("#v2-param-scale").input_value() == "3.75"
 
-    # 9. Edit scale parameter to 2 and click Re-run now (no AI); verify live draft updates without reload!
+    # 8c. Edit scale to 2 and Re-run now (no AI); verify live value updates to 85.0 without reload.
     page.locator("#v2-param-scale").fill("2")
     page.get_by_role("button", name="Re-run now (no AI)").click()
-    page.get_by_text("Re-run complete — draft updated live").wait_for(timeout=15000)
+    page.get_by_text("Re-run complete — updated live").wait_for(timeout=15000)
     page.wait_for_function(
         "() => document.querySelector('#v2-claim-claim-1')?.textContent?.includes('85.0') === true",
         timeout=15000,
     )
-    assert "2.0x" in page.locator("#v2-claim-claim-1").inner_text(), "Expected updated scale 2.0x in claim-1"
-
-    # Close drawer.
     page.get_by_role("button", name="Close inspector").click()
     drawer.wait_for(state="detached")
 
-    # 10. Switch to Figures tab and verify exclusive active styling, no raw claim IDs, + rendered figure images.
-    draft_tab = page.get_by_role("tab", name="Draft")
-    figures_tab = page.get_by_role("tab", name="Figures")
-    figures_tab.click()
+    # 9. Figures tab toggle (shown because figures.length > 0).
+    page.get_by_role("button", name="Figures").click()
     page.locator(".v2-figures-view").wait_for()
-    assert "claim-1" not in page.locator(".v2-figures-view").inner_text(), "No raw claim IDs in Figures view"
-    assert figures_tab.get_attribute("aria-selected") == "true", "Expected Figures tab aria-selected=true"
-    assert draft_tab.get_attribute("aria-selected") == "false", "Expected Draft tab aria-selected=false"
-    assert "v2-segmented-btn--active" in (figures_tab.get_attribute("class") or ""), "Expected active class on Figures tab"
-    assert "v2-segmented-btn--active" not in (draft_tab.get_attribute("class") or ""), "Expected no active class on Draft tab"
-    tab_styles = page.evaluate(
-        """() => Array.from(document.querySelectorAll('.v2-segmented--topbar [role="tab"]')).map((el) => ({
-            label: (el.textContent || '').trim(),
-            selected: el.getAttribute('aria-selected'),
-            bg: getComputedStyle(el).backgroundColor,
-        }))"""
-    )
-    assert len(tab_styles) == 2, f"Expected 2 workspace tabs, got {tab_styles}"
-    assert tab_styles[0]["bg"] in ("rgba(0, 0, 0, 0)", "transparent"), (
-        f"Expected inactive Draft tab to have transparent background, got {tab_styles}"
-    )
-    assert tab_styles[1]["bg"] not in ("rgba(0, 0, 0, 0)", "transparent"), (
-        f"Expected active Figures tab to have highlighted background, got {tab_styles}"
-    )
+    assert "claim-1" not in page.locator(".v2-figures-view").inner_text()
     page.wait_for_function(
         "() => { const imgs = Array.from(document.querySelectorAll('.v2-figures-view img')); return imgs.length > 0 && imgs.every((img) => img.complete && img.naturalWidth > 0); }",
         timeout=10000,
     )
     page.screenshot(path=os.path.join(screenshots_dir, "figures-1280.png"), full_page=False)
-
-    # Switch back to Draft tab and verify active state flips back cleanly.
-    draft_tab.click()
+    page.get_by_role("button", name="Back to findings").click()
     page.locator("#v2-claim-claim-1").wait_for()
-    assert draft_tab.get_attribute("aria-selected") == "true", "Expected Draft tab aria-selected=true after switching back"
-    assert figures_tab.get_attribute("aria-selected") == "false", "Expected Figures tab aria-selected=false after switching back"
 
-    # 11. Toggle dark theme and capture 1280x800 dark screenshot after theme transitions settle.
+    # 10. Toggle dark theme and capture 1280x800 dark screenshot.
     page.get_by_role("button", name="Switch to dark mode").click()
     page.wait_for_function("() => document.documentElement.dataset.theme === 'dark'")
     page.wait_for_timeout(350)
     page.screenshot(path=os.path.join(screenshots_dir, "draft-dark-1280.png"), full_page=False)
 
-    # 12. Resize to narrow 800x700 viewport, verify no horizontal overflow, capture screenshot.
+    # 11. Resize to narrow 800x700 viewport, verify zero horizontal overflow, capture screenshot.
     page.set_viewport_size({"width": 800, "height": 700})
     page.wait_for_timeout(150)
     overflow = page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")
@@ -441,7 +691,550 @@ assert len(console_errors) == 0, f"Console errors: {console_errors}"
 print("UI_TEST_OK")
 `;
 
-describe("Deep Dive v2 Living Results Draft UI (headless Chromium)", () => {
+function makeUnitEvaluatedClaim(
+  overrides: Omit<Partial<EvaluatedClaim>, "claim"> & { claim?: Partial<Claim> },
+): EvaluatedClaim {
+  const { claim: claimOverrides, ...rest } = overrides;
+  const now = "2026-12-19T00:00:00Z";
+  const claim: Claim = {
+    id: "clm-test",
+    text: "Test finding.",
+    evidence: [],
+    authoredBy: { actor: "agent", agentProgram: "Claude" },
+    createdAt: now,
+    updatedAt: now,
+    ...(claimOverrides ?? {}),
+  };
+  return {
+    claim,
+    renderedText: claim.text,
+    bindings: [],
+    brokenValueRefs: [],
+    primaryStatus: "untested",
+    predicates: { S: false, K: 0, D: false, F: false, T: false, R: false },
+    controlPassed: null,
+    hasUnknownIndependence: false,
+    isCompeting: false,
+    supportingCheckIds: [],
+    contradictingCheckIds: [],
+    breakItSummaries: [],
+    staleReasons: [],
+    pairwiseRelations: [],
+    ...rest,
+  };
+}
+
+describe("Deep Dive v1.3.1 plain-outcome, robustness-strip & live-value helpers", () => {
+  test("formatPlainOutcomeLabel maps all v1.3.1 outcomes cleanly", () => {
+    const heldObserved = makeUnitEvaluatedClaim({ primaryStatus: "observed" });
+    assert.equal(formatPlainOutcomeLabel(heldObserved), "Held");
+    assert.equal(resolvePlainOutcomeTone(heldObserved), "held");
+
+    const heldReplicated = makeUnitEvaluatedClaim({ primaryStatus: "replicated" });
+    assert.equal(formatPlainOutcomeLabel(heldReplicated), "Held");
+
+    const fragile = makeUnitEvaluatedClaim({ primaryStatus: "fragile" });
+    assert.equal(formatPlainOutcomeLabel(fragile), "Fragile");
+    assert.equal(resolvePlainOutcomeTone(fragile), "fragile");
+
+    const ruledOut = makeUnitEvaluatedClaim({ primaryStatus: "contradicted" });
+    assert.equal(formatPlainOutcomeLabel(ruledOut), "Ruled out");
+    assert.equal(resolvePlainOutcomeTone(ruledOut), "ruled-out");
+
+    const retired = makeUnitEvaluatedClaim({
+      primaryStatus: "observed",
+      claim: { retiredAt: "2026-12-19T00:00:00Z" },
+    });
+    assert.equal(formatPlainOutcomeLabel(retired), "Ruled out");
+
+    const needsData = makeUnitEvaluatedClaim({
+      primaryStatus: "untested",
+      claim: { needsData: "24h time-course assay" },
+    });
+    assert.equal(formatPlainOutcomeLabel(needsData), "Needs data");
+    assert.equal(resolvePlainOutcomeTone(needsData), "needs-data");
+
+    const disagree = makeUnitEvaluatedClaim({
+      primaryStatus: "untested",
+      hasPassageDisagreement: true,
+    });
+    assert.equal(formatPlainOutcomeLabel(disagree), "Papers disagree");
+    assert.equal(resolvePlainOutcomeTone(disagree), "papers-disagree");
+
+    const reported = makeUnitEvaluatedClaim({
+      primaryStatus: "untested",
+      supportingPassageCheckIds: ["chk-p1"],
+    });
+    assert.equal(formatPlainOutcomeLabel(reported), "Reported");
+    assert.equal(resolvePlainOutcomeTone(reported), "reported");
+
+    const notTested = makeUnitEvaluatedClaim({ primaryStatus: "untested" });
+    assert.equal(formatPlainOutcomeLabel(notTested), "Not tested");
+    assert.equal(resolvePlainOutcomeTone(notTested), "not-tested");
+  });
+
+  test("formatRobustnessSummary summarizes pass/fail break-it counts cleanly", () => {
+    const emptyUnit = {
+      unitIds: [],
+      inputHashes: [],
+      derivedFromHashes: [],
+      cohortIds: [],
+      rowFingerprintCounts: {},
+    };
+    const checks: Record<string, Check> = {
+      "chk-b1": {
+        id: "chk-b1",
+        kind: "data",
+        title: "Permutation test",
+        role: "break-it",
+        verdict: "supports",
+        summary: "Permutation p=0.002",
+        dataUnit: emptyUnit,
+        declaredInputs: [],
+        authoredBy: { actor: "agent" },
+        createdAt: "2026-12-19T00:00:00Z",
+      },
+      "chk-b2": {
+        id: "chk-b2",
+        kind: "data",
+        title: "Leave-one-site-out",
+        role: "break-it",
+        verdict: "fragile",
+        summary: "Flips when site 2615 is left out.",
+        dataUnit: emptyUnit,
+        declaredInputs: [],
+        authoredBy: { actor: "agent" },
+        createdAt: "2026-12-19T00:00:00Z",
+      },
+    };
+
+    const passingClaim = makeUnitEvaluatedClaim({
+      claim: { evidence: [{ checkId: "chk-b1", role: "break-it" }] },
+    });
+    const okSummary = formatRobustnessSummary(passingClaim, checks);
+    assert.ok(okSummary !== undefined);
+    assert.equal(okSummary.passed, 1);
+    assert.equal(okSummary.total, 1);
+    assert.equal(okSummary.tone, "ok");
+    assert.equal(okSummary.label, "Robustness: 1/1 check passed");
+
+    const mixedClaim = makeUnitEvaluatedClaim({
+      claim: {
+        evidence: [
+          { checkId: "chk-b1", role: "break-it" },
+          { checkId: "chk-b2", role: "break-it" },
+        ],
+      },
+    });
+    const warnSummary = formatRobustnessSummary(mixedClaim, checks);
+    assert.ok(warnSummary !== undefined);
+    assert.equal(warnSummary.passed, 1);
+    assert.equal(warnSummary.total, 2);
+    assert.equal(warnSummary.tone, "warn");
+    assert.match(warnSummary.label, /^Robustness: 1\/2 passed — Flips when site 2615 is left out$/);
+  });
+
+  test("resolveTextWithLiveValues resolves valid placeholders and never leaks raw {{...}}", () => {
+    const checks: Record<string, Check> = {
+      "chk-1": {
+        id: "chk-1",
+        kind: "data",
+        title: "Assay",
+        role: "primary",
+        verdict: "supports",
+        summary: "ok",
+        dataUnit: {
+          unitIds: [],
+          inputHashes: [],
+          derivedFromHashes: [],
+          cohortIds: [],
+          rowFingerprintCounts: {},
+        },
+        declaredInputs: [],
+        result: {
+          verdict: "supports",
+          summary: "ok",
+          metrics: { rise_pct: 42.55 },
+          table: {
+            keyColumn: "arm",
+            columns: ["arm", "mean"],
+            rows: [{ arm: "treated", mean: 142.5 }],
+          },
+        },
+        authoredBy: { actor: "agent" },
+        createdAt: "2026-12-19T00:00:00Z",
+      },
+    };
+
+    const resolved = resolveTextWithLiveValues(
+      "Rise was {{chk-1:rise_pct:.1f}}% (signed {{chk-1:rise_pct:+.2f}}, count {{chk-1:table[treated].mean:,.0f}}, mean {{chk-1:table[treated].mean:.1f}}, missing {{chk-missing:x}}).",
+      checks,
+    );
+    assert.equal(resolved, "Rise was 42.6% (signed +42.55, count 143, mean 142.5, missing [value unavailable]).");
+    assert.equal(resolved.includes("{{"), false);
+
+    // Stale check via checkFreshness renders [needs rerun] rather than stale metric.
+    const staleResolved = resolveTextWithLiveValues(
+      "Rise was {{chk-1:rise_pct:.1f}}%.",
+      checks,
+      { "chk-1": { checkId: "chk-1", isStale: true, reasons: ["input modified"] } },
+    );
+    assert.equal(staleResolved, "Rise was [needs rerun]%.");
+  });
+
+  test("R2-B3 unit regressions: getEffectiveNeedsData respects needsDataClearedCheckIds and classifyRetiredKind separates dismissed custom reasons", () => {
+    const emptyUnit = {
+      unitIds: [],
+      inputHashes: [],
+      derivedFromHashes: [],
+      cohortIds: [],
+      rowFingerprintCounts: {},
+    };
+    const checks: Record<string, Check> = {
+      "chk-old": {
+        id: "chk-old",
+        kind: "data",
+        title: "Old check",
+        role: "primary",
+        verdict: "inconclusive",
+        summary: "Old gap",
+        dataUnit: emptyUnit,
+        declaredInputs: [],
+        result: { verdict: "inconclusive", summary: "Old gap", metrics: {}, needsData: "Historical gap" },
+        authoredBy: { actor: "agent" },
+        createdAt: "2026-12-19T00:00:00Z",
+      },
+      "chk-new": {
+        id: "chk-new",
+        kind: "data",
+        title: "New check",
+        role: "replication",
+        verdict: "inconclusive",
+        summary: "New gap",
+        dataUnit: emptyUnit,
+        declaredInputs: [],
+        result: { verdict: "inconclusive", summary: "New gap", metrics: {}, needsData: "Fresh replicate needed" },
+        authoredBy: { actor: "agent" },
+        createdAt: "2026-12-19T00:00:00Z",
+      },
+    };
+
+    const clearedOnly = makeUnitEvaluatedClaim({
+      claim: {
+        evidence: [{ checkId: "chk-old", role: "primary" }],
+        needsDataClearedCheckIds: ["chk-old"],
+      },
+    });
+    assert.equal(getEffectiveNeedsData(clearedOnly, checks), undefined);
+
+    const clearedPlusNew = makeUnitEvaluatedClaim({
+      claim: {
+        evidence: [
+          { checkId: "chk-old", role: "primary" },
+          { checkId: "chk-new", role: "replication" },
+        ],
+        needsDataClearedCheckIds: ["chk-old"],
+      },
+    });
+    assert.equal(getEffectiveNeedsData(clearedPlusNew, checks), "Fresh replicate needed");
+
+    const customDismissed = makeUnitEvaluatedClaim({
+      primaryStatus: "observed",
+      claim: {
+        retiredAt: "2026-12-19T00:00:00Z",
+        retiredKind: "dismissed",
+        retiredReason: "Outside the scope",
+      },
+    });
+    assert.equal(classifyRetiredKind(customDismissed.claim, customDismissed.predicates), "dismissed");
+    assert.equal(formatPlainOutcomeLabel(customDismissed, checks), "Dismissed");
+    assert.equal(resolvePlainOutcomeTone(customDismissed, checks), "retired");
+    assert.equal(formatClaimWhySentence(customDismissed, checks), "Dismissed: Outside the scope.");
+  });
+
+  test("F4 Astra M15 part 2: opposite-direction & stale break-it checks, cross-paper disagreement, and administrative retirement", () => {
+    const emptyUnit = {
+      unitIds: [],
+      inputHashes: [],
+      derivedFromHashes: [],
+      cohortIds: [],
+      rowFingerprintCounts: {},
+    };
+    const checks: Record<string, Check> = {
+      "chk-break-opp": {
+        id: "chk-break-opp",
+        kind: "data",
+        title: "Opposite break-it",
+        role: "break-it",
+        verdict: "supports",
+        summary: "Supports alternative mechanism.",
+        dataUnit: emptyUnit,
+        declaredInputs: [],
+        authoredBy: { actor: "agent" },
+        createdAt: "2026-12-19T00:00:00Z",
+      },
+      "chk-break-stale": {
+        id: "chk-break-stale",
+        kind: "data",
+        title: "Stale break-it",
+        role: "break-it",
+        verdict: "supports",
+        summary: "Older run passed.",
+        dataUnit: emptyUnit,
+        declaredInputs: [],
+        authoredBy: { actor: "agent" },
+        createdAt: "2026-12-19T00:00:00Z",
+      },
+      "chk-paper-sup": {
+        id: "chk-paper-sup",
+        kind: "passage",
+        title: "Paper A",
+        role: "primary",
+        verdict: "supports",
+        summary: "Paper A reports effect.",
+        dataUnit: emptyUnit,
+        declaredInputs: ["paperA.pdf"],
+        authoredBy: { actor: "agent" },
+        createdAt: "2026-12-19T00:00:00Z",
+      },
+      "chk-paper-con": {
+        id: "chk-paper-con",
+        kind: "passage",
+        title: "Paper B",
+        role: "primary",
+        verdict: "contradicts",
+        summary: "Paper B reports null effect.",
+        dataUnit: emptyUnit,
+        declaredInputs: ["paperB.pdf"],
+        authoredBy: { actor: "agent" },
+        createdAt: "2026-12-19T00:00:00Z",
+      },
+      "chk-data-con": {
+        id: "chk-data-con",
+        kind: "data",
+        title: "Primary assay",
+        role: "primary",
+        verdict: "contradicts",
+        summary: "Raw data shows no effect.",
+        dataUnit: emptyUnit,
+        declaredInputs: ["assay.csv"],
+        authoredBy: { actor: "agent" },
+        createdAt: "2026-12-19T00:00:00Z",
+      },
+    };
+
+    // 1. Opposite-direction break-it check with verdict="supports" is an effective CONTRADICTION (0/1 passed, danger).
+    const oppBreakClaim = makeUnitEvaluatedClaim({
+      primaryStatus: "contradicted",
+      predicates: { S: false, K: 0, D: true, F: false, T: false, R: false },
+      contradictingCheckIds: ["chk-break-opp"],
+      claim: {
+        evidence: [{ checkId: "chk-break-opp", role: "break-it", direction: "opposite" }],
+      },
+    });
+    const oppSummary = formatRobustnessSummary(oppBreakClaim, checks);
+    assert.ok(oppSummary !== undefined);
+    assert.equal(oppSummary.passed, 0);
+    assert.equal(oppSummary.total, 1);
+    assert.equal(oppSummary.tone, "danger");
+    assert.equal(oppSummary.label.includes("1/1 check passed"), false);
+
+    // 2. Stale break-it check (via checkFreshness) does NOT count as passed.
+    const staleBreakClaim = makeUnitEvaluatedClaim({
+      primaryStatus: "observed",
+      claim: {
+        evidence: [{ checkId: "chk-break-stale", role: "break-it" }],
+      },
+    });
+    const staleSummary = formatRobustnessSummary(staleBreakClaim, checks, {
+      "chk-break-stale": { checkId: "chk-break-stale", isStale: true, reasons: ["script changed"] },
+    });
+    assert.ok(staleSummary !== undefined);
+    assert.equal(staleSummary.passed, 0);
+    assert.equal(staleSummary.total, 1);
+    assert.equal(staleSummary.tone, "warn");
+    assert.match(staleSummary.label, /Needs rerun/);
+
+    // 3. Contradicted finding NEVER displays "Robustness: 1/1 check passed" even if a separate break-it passed.
+    const contradictedWithPassingBreak = makeUnitEvaluatedClaim({
+      primaryStatus: "contradicted",
+      predicates: { S: false, K: 0, D: true, F: false, T: false, R: true },
+      contradictingCheckIds: ["chk-data-con"],
+      claim: {
+        evidence: [
+          { checkId: "chk-data-con", role: "primary" },
+          { checkId: "chk-break-stale", role: "break-it" },
+        ],
+      },
+    });
+    assert.equal(formatRobustnessSummary(contradictedWithPassingBreak, checks), undefined);
+
+    // 4. Conflicting papers (no overriding primary/replication data check) display "Papers disagree", NOT "Ruled out".
+    const conflictingPapers = makeUnitEvaluatedClaim({
+      primaryStatus: "contradicted",
+      predicates: { S: true, K: 1, D: true, F: false, T: false, R: false },
+      hasPassageDisagreement: true,
+      supportingCheckIds: ["chk-paper-sup"],
+      contradictingCheckIds: ["chk-paper-con"],
+      supportingPassageCheckIds: ["chk-paper-sup"],
+      contradictingPassageCheckIds: ["chk-paper-con"],
+      claim: {
+        evidence: [
+          { checkId: "chk-paper-sup", role: "primary" },
+          { checkId: "chk-paper-con", role: "primary" },
+        ],
+      },
+    });
+    assert.equal(formatPlainOutcomeLabel(conflictingPapers, checks), "Papers disagree");
+    assert.equal(resolvePlainOutcomeTone(conflictingPapers, checks), "papers-disagree");
+
+    // 5. Conflicting papers WITH an overriding primary data contradiction display "Ruled out".
+    const papersPlusDataCon = makeUnitEvaluatedClaim({
+      ...conflictingPapers,
+      contradictingCheckIds: ["chk-paper-con", "chk-data-con"],
+      claim: {
+        ...conflictingPapers.claim,
+        evidence: [
+          ...conflictingPapers.claim.evidence,
+          { checkId: "chk-data-con", role: "primary" },
+        ],
+      },
+    });
+    assert.equal(formatPlainOutcomeLabel(papersPlusDataCon, checks), "Ruled out");
+    assert.equal(resolvePlainOutcomeTone(papersPlusDataCon, checks), "ruled-out");
+
+    // 6. Administrative retirement vs scientific refutation.
+    const sourceRemovedClaim = makeUnitEvaluatedClaim({
+      primaryStatus: "observed",
+      predicates: { S: true, K: 1, D: false, F: false, T: false, R: false },
+      claim: {
+        retiredAt: "2026-12-19T00:00:00Z",
+        retiredReason: "Source removed: assay.csv",
+      },
+    });
+    assert.equal(formatPlainOutcomeLabel(sourceRemovedClaim, checks), "Source removed");
+    assert.equal(resolvePlainOutcomeTone(sourceRemovedClaim, checks), "retired");
+
+    const dismissedClaim = makeUnitEvaluatedClaim({
+      primaryStatus: "untested",
+      claim: {
+        retiredAt: "2026-12-19T00:00:00Z",
+        retiredReason: "Dismissed by scientist",
+      },
+    });
+    assert.equal(formatPlainOutcomeLabel(dismissedClaim, checks), "Dismissed");
+    assert.equal(resolvePlainOutcomeTone(dismissedClaim, checks), "retired");
+
+    // Scientific contradiction (D=true) still reports "Ruled out" even if retiredReason starts with "Dismissed".
+    const refutedClaim = makeUnitEvaluatedClaim({
+      primaryStatus: "contradicted",
+      predicates: { S: false, K: 0, D: true, F: false, T: false, R: false },
+      claim: {
+        retiredAt: "2026-12-19T00:00:00Z",
+        retiredReason: "Dismissed after negative control failed",
+      },
+    });
+    assert.equal(formatPlainOutcomeLabel(refutedClaim, checks), "Ruled out");
+    assert.equal(resolvePlainOutcomeTone(refutedClaim, checks), "ruled-out");
+  });
+
+  test("F4 Astra M20 & M19: formatClaimProsePlain handles stale/missing cleanly and addV2Sources preserves deduplicated server filenames", async () => {
+    const emptyUnit = {
+      unitIds: [],
+      inputHashes: [],
+      derivedFromHashes: [],
+      cohortIds: [],
+      rowFingerprintCounts: {},
+    };
+    const checks: Record<string, Check> = {
+      "chk-ok": {
+        id: "chk-ok",
+        kind: "data",
+        title: "OK",
+        role: "primary",
+        verdict: "supports",
+        summary: "ok",
+        dataUnit: emptyUnit,
+        declaredInputs: [],
+        result: { verdict: "supports", summary: "ok", metrics: { pct: 12.34 } },
+        authoredBy: { actor: "agent" },
+        createdAt: "2026-12-19T00:00:00Z",
+      },
+      "chk-stale": {
+        id: "chk-stale",
+        kind: "data",
+        title: "Stale",
+        role: "primary",
+        verdict: "stale",
+        summary: "stale",
+        dataUnit: emptyUnit,
+        declaredInputs: [],
+        result: { verdict: "supports", summary: "old", metrics: { pct: 9.9 } },
+        authoredBy: { actor: "agent" },
+        createdAt: "2026-12-19T00:00:00Z",
+      },
+    };
+    const claim = makeUnitEvaluatedClaim({
+      claim: {
+        text: "Candidate hypothesis: OK={{chk-ok:pct:.1f}}%, stale={{chk-stale:pct:.1f}}%, miss={{chk-none:x}}.",
+      },
+      renderedText:
+        "Candidate hypothesis: OK=12.3%, stale=[STALE: {{chk-stale:pct:.1f}}]%, miss=[MISSING: {{chk-none:x}}].",
+      brokenValueRefs: ["{{chk-stale:pct:.1f}}", "{{chk-none:x}}"],
+    });
+    const plain = formatClaimProsePlain(claim, checks);
+    assert.equal(plain, "OK=12.3%, stale=[needs rerun]%, miss=[value unavailable].");
+    assert.equal(plain.includes("{{"), false);
+    assert.equal(plain.includes("[MISSING:"), false);
+
+    // Astra M19: addV2Sources reads addedFiles from flat { ...state, addedFiles } response and strips addedFiles from state.
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({
+            revision: 7,
+            sources: [],
+            figures: [],
+            activeRuns: [],
+            autopilot: { isRunning: false, mode: "full-auto" },
+            evaluated: { project: { id: "p1" }, claims: [], checkFreshness: {}, pendingChanges: [], evaluatedAt: "" },
+            addedFiles: ["assay-2.tsv"],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        )) as typeof fetch;
+
+      const flatRes = await addV2Sources("p1", ["/tmp/assay.tsv"]);
+      assert.deepEqual(flatRes.addedFiles, ["assay-2.tsv"]);
+      assert.equal("addedFiles" in flatRes.state, false);
+      assert.equal(flatRes.state.revision, 7);
+
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({
+            state: {
+              revision: 8,
+              sources: [],
+              figures: [],
+              activeRuns: [],
+              autopilot: { isRunning: false, mode: "full-auto" },
+              evaluated: { project: { id: "p1" }, claims: [], checkFreshness: {}, pendingChanges: [], evaluatedAt: "" },
+            },
+            addedFiles: ["assay-3.tsv"],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        )) as typeof fetch;
+
+      const wrappedRes = await addV2Sources("p1", ["/tmp/assay.tsv"]);
+      assert.deepEqual(wrappedRes.addedFiles, ["assay-3.tsv"]);
+      assert.equal(wrappedRes.state.revision, 8);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+describe("Deep Dive v1.3.1 Workspace UI (headless Chromium)", () => {
   let root: string;
   let server: RunningServer | undefined;
 
@@ -455,7 +1248,7 @@ describe("Deep Dive v2 Living Results Draft UI (headless Chromium)", () => {
     await rm(root, { recursive: true, force: true });
   });
 
-  test("renders plain-language Living Results Draft, guidance, reject-with-reason, quick-confound, Full Auto popover, and light/dark 1280px & 800px views", async (t: TestContext) => {
+  test("renders simplified v1.3.1 workspace, blank-question picker, Answer, Findings, Robustness, Competing hypotheses, Sources drawer, Full Auto, and EvidenceDrawer across 1280px & 800px light/dark views", async (t: TestContext) => {
     const hasDistRenderer = await stat(path.join(DIST_RENDERER_FOLDER, "index.html")).then(
       (info) => info.isFile(),
       () => false,
@@ -501,15 +1294,102 @@ describe("Deep Dive v2 Living Results Draft UI (headless Chromium)", () => {
     await symlink(realPython, path.join(envDir, "bin", "python"));
     await writeFile(path.join(envDir, ".ready"), `${JSON.stringify({ envLockHash, seededForTest: true })}\n`, "utf8");
 
-    const projectId = "tr9-viability";
-    const projectTitle = "TR9 Fluorescence & Cell Viability";
-    const projectDir = path.join(boardsFolder, projectId);
     const now = new Date().toISOString();
+
+    // Seed a blank-question project with source overview + 3 clickable suggested questions.
+    const blankProjectId = "blank-question-study";
+    const blankProjectTitle = "TR9 Exploratory Files";
+    const blankProjectDir = path.join(boardsFolder, blankProjectId);
+    await createProjectFolder(blankProjectDir, {
+      id: blankProjectId,
+      title: blankProjectTitle,
+      question: "",
+      scopeNotes: "",
+      createdAt: now,
+      updatedAt: now,
+    });
+    await writeFile(path.join(blankProjectDir, "sources", "lab1_assay.csv"), LAB1_ASSAY_CSV, "utf8");
+    const blankLab1Unit = await extractCsvDataUnit(path.join(blankProjectDir, "sources", "lab1_assay.csv"), {
+      unitColumn: "sample_id",
+      unitKind: "global",
+      cohortIds: ["blank-lab1"],
+    });
+    const blankFreshCheck: Check = {
+      id: "chk-blank-ok",
+      kind: "data",
+      title: "Blank preview",
+      role: "primary",
+      verdict: "inconclusive",
+      summary: "Pending execution",
+      dataUnit: blankLab1Unit,
+      declaredInputs: ["lab1_assay.csv"],
+      scriptPath: "checks/chk-blank-ok/script.py",
+      paramsPath: "checks/chk-blank-ok/params.json",
+      outDir: "checks/chk-blank-ok/out",
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    };
+    await writeCheckFiles(blankProjectDir, blankFreshCheck, {
+      script: WT_RISE_SCRIPT,
+      params: { input_file: "lab1_assay.csv", scale: 1.0, min_rise_pct: 10.0 },
+    });
+    const blankStaleCheck: Check = {
+      id: "chk-blank-stale",
+      kind: "data",
+      title: "Stale preview",
+      role: "primary",
+      verdict: "supports",
+      summary: "Outdated preview",
+      dataUnit: blankLab1Unit,
+      declaredInputs: ["lab1_assay.csv"],
+      scriptPath: "checks/chk-blank-stale/script.py",
+      paramsPath: "checks/chk-blank-stale/params.json",
+      outDir: "checks/chk-blank-stale/out",
+      result: { verdict: "supports", summary: "Outdated preview", metrics: { stale_val: 99.9 } },
+      lastRun: {
+        command: "python3",
+        args: ["script.py"],
+        pythonVersion: "3.12",
+        scriptHash: "stale-hash-mismatch",
+        paramsHash: "stale-params-mismatch",
+        inputHashes: { "lab1_assay.csv": "stale-input-hash" },
+        resultHash: "stale-result-mismatch",
+        exitCode: 0,
+        durationMs: 5,
+        ranAt: now,
+      },
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    };
+    let blankProject = await readProject(blankProjectDir);
+    blankProject = {
+      ...blankProject,
+      checks: {
+        "chk-blank-ok": blankFreshCheck,
+        "chk-blank-stale": blankStaleCheck,
+      },
+      overviewSummary:
+        "Two assay tables measuring TR9 fluorescence and multi-site viability (prior check: {{chk-blank-stale:stale_val:.1f}}%).",
+      suggestedQuestions: [
+        "Does TR9 consistently elevate fluorescence by {{chk-blank-ok:wt_rise_pct:+.1f}}% across sites?",
+        "Is the pooled viability effect driven by a single outlier site?",
+        "Which covariates explain site-level baseline differences?",
+      ],
+    };
+    await writeProject(blankProjectDir, blankProject);
+    await runSandboxedDataCheck(blankProjectDir, "chk-blank-ok", { sandboxMode: "os" });
+
+    // Seed the main investigation project.
+    const projectId = "tr9-viability";
+    const projectTitleSearch = "TR9 Fluorescence Study";
+    const projectTitle = "TR9 Fluorescence Study (n={{chk-wt-rise:n_samples:,.0f}})";
+    const projectDir = path.join(boardsFolder, projectId);
 
     await createProjectFolder(projectDir, {
       id: projectId,
       title: projectTitle,
-      question: "Does TR9 drive a genuine post-stress fluorescence rise across independent assays?",
+      question:
+        "Does TR9 drive a genuine {{chk-wt-rise:wt_rise_pct:+.1f}}% post-stress fluorescence rise across independent assays?",
       scopeNotes: "",
       createdAt: now,
       updatedAt: now,
@@ -517,6 +1397,8 @@ describe("Deep Dive v2 Living Results Draft UI (headless Chromium)", () => {
 
     await writeFile(path.join(projectDir, "sources", "lab1_assay.csv"), LAB1_ASSAY_CSV, "utf8");
     await writeFile(path.join(projectDir, "sources", "lab2_sites.csv"), LAB2_SITES_CSV, "utf8");
+    await mkdir(path.join(projectDir, "sources", "fetched"), { recursive: true });
+    await writeFile(path.join(projectDir, "sources", "fetched", "prior_tr9.pdf"), "%PDF-1.4\n%%EOF\n", "utf8");
 
     const [lab1Unit, lab2Unit] = await Promise.all([
       extractCsvDataUnit(path.join(projectDir, "sources", "lab1_assay.csv"), {
@@ -591,8 +1473,9 @@ describe("Deep Dive v2 Living Results Draft UI (headless Chromium)", () => {
       kind: "passage",
       title: "Prior study site-variation note",
       role: "context",
-      verdict: "inconclusive",
+      verdict: "supports",
       summary: "Notes that multi-site assays can show site-specific drift.",
+      origin: "fetched",
       dataUnit: {
         unitIds: [],
         inputHashes: ["hash-paper-1"],
@@ -600,9 +1483,9 @@ describe("Deep Dive v2 Living Results Draft UI (headless Chromium)", () => {
         cohortIds: [],
         rowFingerprintCounts: {},
       },
-      declaredInputs: [],
+      declaredInputs: ["fetched/prior_tr9.pdf"],
       passage: {
-        sourceFile: "tr9_prior_study.pdf",
+        sourceFile: "fetched/prior_tr9.pdf",
         sourceHash: "hash-paper-1",
         page: 3,
         quote: "Site-level variance accounted for a large fraction of baseline spread.",
@@ -625,8 +1508,8 @@ describe("Deep Dive v2 Living Results Draft UI (headless Chromium)", () => {
         id: "claim-1",
         text: "TR9 increases WT fluorescence by {{chk-wt-rise:wt_rise_pct:.1f}}% ({{chk-wt-rise:scale:.1f}}x scale, n={{chk-wt-rise:n_samples}}) relative to vehicle in Assay 1.",
         evidence: [{ checkId: "chk-wt-rise", role: "primary" }],
-        competingGroupId: "tr9-mechanism",
-        reviewState: "unreviewed",
+        relevanceRole: "direct",
+        relevanceNote: "Directly tests the post-stress fluorescence rise in Assay 1.",
         authoredBy: { actor: "scientist" },
         createdAt: now,
         updatedAt: now,
@@ -634,11 +1517,9 @@ describe("Deep Dive v2 Living Results Draft UI (headless Chromium)", () => {
       {
         id: "claim-2",
         text: "Pooled 3-site viability shift averages +{{chk-site-effect:pooled_diff:.2f}} units across Sites A–C.",
-        evidence: [
-          { checkId: "chk-site-effect", role: "primary" },
-          { checkId: "chk-paper-bg", role: "context" },
-        ],
-        competingGroupId: "tr9-mechanism",
+        evidence: [{ checkId: "chk-site-effect", role: "primary" }],
+        relevanceRole: "limitation",
+        reviewState: "unreviewed",
         authoredBy: { actor: "agent", agentProgram: "Claude", model: "claude-sonnet-4-6" },
         createdAt: now,
         updatedAt: now,
@@ -647,8 +1528,33 @@ describe("Deep Dive v2 Living Results Draft UI (headless Chromium)", () => {
         id: "claim-needs",
         text: "Candidate hypothesis. Delayed toxicity drives late-stage drop.",
         evidence: [],
+        competingGroupId: "tr9-mechanism",
         needsData: "24h and 48h time-course viability measurements",
+        relevanceRole: "alternative",
+        reviewState: "unreviewed",
         authoredBy: { actor: "agent", agentProgram: "Codex", model: "gpt-5.4" },
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: "claim-untested",
+        text: "Plate batch order explains Site C elevation.",
+        evidence: [],
+        competingGroupId: "tr9-mechanism",
+        mechanismColumn: "site",
+        relevanceRole: "alternative",
+        reviewState: "unreviewed",
+        authoredBy: { actor: "agent", agentProgram: "Codex", model: "gpt-5.4" },
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: "claim-bg",
+        text: "Prior multi-site TR9 studies reported elevated baseline site spread.",
+        evidence: [{ checkId: "chk-paper-bg", role: "context" }],
+        relevanceRole: "background",
+        reviewState: "unreviewed",
+        authoredBy: { actor: "agent", agentProgram: "Claude", model: "claude-sonnet-4-6" },
         createdAt: now,
         updatedAt: now,
       },
@@ -657,73 +1563,108 @@ describe("Deep Dive v2 Living Results Draft UI (headless Chromium)", () => {
         text: "Dye auto-fluorescence accounts for the entire untreated baseline shift.",
         evidence: [],
         retiredAt: now,
+        retiredKind: "contradicted",
         retiredReason: "Heat-inactivated control showed no baseline fluorescence shift.",
+        authoredBy: { actor: "agent", agentProgram: "Claude", model: "claude-sonnet-4-6" },
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: "claim-dismissed",
+        text: "Mouse liver replicates show baseline drift.",
+        evidence: [],
+        retiredAt: now,
+        retiredKind: "dismissed",
+        retiredReason: "Outside the scope",
         authoredBy: { actor: "agent", agentProgram: "Claude", model: "claude-sonnet-4-6" },
         createdAt: now,
         updatedAt: now,
       },
     ];
 
+    const chkStaleAnswer: Check = {
+      id: "chk-stale-answer",
+      kind: "data",
+      title: "Outdated follow-up check",
+      role: "replication",
+      verdict: "supports",
+      summary: "Earlier run before input change.",
+      dataUnit: lab1Unit,
+      declaredInputs: ["lab1_assay.csv"],
+      scriptPath: "checks/chk-stale-answer/script.py",
+      paramsPath: "checks/chk-stale-answer/params.json",
+      outDir: "checks/chk-stale-answer/out",
+      result: { verdict: "supports", summary: "Earlier run", metrics: { stale_val: 99.9 } },
+      lastRun: {
+        command: "python3",
+        args: ["script.py"],
+        pythonVersion: "3.12",
+        scriptHash: "old-hash-does-not-match",
+        paramsHash: "old-params-does-not-match",
+        inputHashes: { "lab1_assay.csv": "old-input-hash" },
+        resultHash: "old-result-hash",
+        exitCode: 0,
+        durationMs: 10,
+        ranAt: now,
+      },
+      authoredBy: { actor: "agent", agentProgram: "Claude", model: "claude-sonnet-4-6" },
+      createdAt: now,
+    };
+
     let project = await readProject(projectDir);
     project = {
       ...project,
+      answerSummary:
+        "TR9 increased WT fluorescence by {{chk-wt-rise:wt_rise_pct:.1f}}% in Assay 1 (follow-up check: {{chk-stale-answer:stale_val:.1f}}%), while the pooled 3-site effect depends on Site C alone.",
+      fetchedSources: [
+        {
+          relPath: "fetched/prior_tr9.pdf",
+          title: "Multi-site TR9 Baseline Variance (Smith et al.)",
+          requestedUrl: "https://doi.org/10.1000/tr9-demo",
+          finalUrl: "https://doi.org/10.1000/tr9-demo",
+          host: "doi.org",
+          retrievedAt: now,
+          sha256: "hash-paper-1",
+          sizeBytes: 18,
+          kind: "paper",
+          reason: "Background comparison on site-to-site variance vs {{chk-wt-rise:wt_rise_pct:.1f}}% Assay 1 rise",
+        },
+      ],
       claims,
       checks: {
         "chk-wt-rise": chkWtRise,
         "chk-site-effect": chkSiteEffect,
         "chk-paper-bg": chkPaperBackground,
+        "chk-stale-answer": chkStaleAnswer,
       },
     };
+    // Inline update proposal on pinned claim-1 -> rendered inline with Keep mine / Use this.
+    project = proposeChange(
+      project,
+      {
+        id: "chg-reword-pinned",
+        kind: "reword-claim",
+        claimId: "claim-1",
+        proposedText:
+          "TR9 increases WT fluorescence by {{chk-wt-rise:wt_rise_pct:.1f}}% in Assay 1 (single-site assay).",
+        reason: "Clarifies single-site scope.",
+        agentProgram: "Codex",
+        model: "gpt-5.4",
+      },
+      "agent",
+      now,
+    );
+    // Legacy add-claim with live value placeholder -> must resolve cleanly to 42.5% (zero raw {{...}}).
     project = proposeChange(
       project,
       {
         id: "chg-add-control",
         kind: "add-claim",
         claimId: "claim-3",
-        proposedText: "Heat-inactivated TR9 shows no fluorescence rise (negative control).",
-        reason: "Recommended negative control finding to rule out dye auto-fluorescence.",
-        agentProgram: "Codex",
-        model: "gpt-5.4",
-      },
-      "agent",
-      now,
-    );
-    project = proposeChange(
-      project,
-      {
-        id: "chg-add-dose",
-        kind: "add-claim",
-        claimId: "claim-4",
-        proposedText: "TR9 fluorescence response increases monotonically with concentration.",
-        reason: "Dose-response hypothesis for follow-up.",
-        agentProgram: "Codex",
-        model: "gpt-5.4",
-      },
-      "agent",
-      now,
-    );
-    project = proposeChange(
-      project,
-      {
-        id: "chg-add-temp",
-        kind: "add-claim",
-        claimId: "claim-5",
-        proposedText: "Ambient temperature fluctuations explain site-level differences.",
-        reason: "Environmental alternative hypothesis.",
-        agentProgram: "Codex",
-        model: "gpt-5.4",
-      },
-      "agent",
-      now,
-    );
-    project = proposeChange(
-      project,
-      {
-        id: "chg-add-batch",
-        kind: "add-claim",
-        claimId: "claim-6",
-        proposedText: "Plate batch order explains Site C elevation.",
-        reason: "Potential technical confound to check.",
+        proposedText:
+          "Heat-inactivated TR9 control should stay well below the {{chk-wt-rise:wt_rise_pct:.1f}}% active rise.",
+        proposedEvidence: [{ checkId: "chk-wt-rise", role: "context" }],
+        reason: "Recommended negative control check.",
         agentProgram: "Codex",
         model: "gpt-5.4",
       },
@@ -736,7 +1677,8 @@ describe("Deep Dive v2 Living Results Draft UI (headless Chromium)", () => {
       mode: "full-auto",
       generatedAt: now,
       stopReason: "not-separable",
-      oneSentenceAnswer: "TR9 raised fluorescence in Assay 1, while the 3-site viability effect depends on Site C alone.",
+      oneSentenceAnswer:
+        "TR9 raised fluorescence in Assay 1, while the 3-site viability effect depends on Site C alone.",
       whatHeld: [
         {
           claimId: "claim-1",
@@ -758,27 +1700,19 @@ describe("Deep Dive v2 Living Results Draft UI (headless Chromium)", () => {
           needsData: "24h and 48h time-course viability measurements",
         },
       ],
-      decisionsForUser: [
-        {
-          changeId: "chg-add-control",
-          kind: "add-claim",
-          summary: "Heat-inactivated TR9 shows no fluorescence rise (negative control).",
-          reason: "Recommended negative control finding.",
-        },
-      ],
-      runLogSummary: "Ran 2 primary checks and 1 leave-one-site-out stress test.",
+      decisionsForUser: [],
+      runLogSummary: "Ran 2 primary checks and 1 leave-one-site-out check.",
       diff: {
         statusTransitions: [],
         addedCheckIds: ["chk-wt-rise", "chk-site-effect"],
         newBreakItSummaries: [],
-        newPendingChangeIds: ["chg-add-control"],
+        newPendingChangeIds: [],
         elapsedMs: 12_400,
         stopReason: "not-separable",
       },
     };
     await writeFile(path.join(projectDir, "briefing.json"), JSON.stringify(seededBriefing, null, 2), "utf8");
 
-    // Run both data checks + deterministic Break-It inside the real OS sandbox.
     await runSandboxedDataCheck(projectDir, "chk-wt-rise", { sandboxMode: "os" });
     await runSandboxedDataCheck(projectDir, "chk-site-effect", { sandboxMode: "os" });
     await runDeterministicBreakIt(
@@ -815,10 +1749,13 @@ describe("Deep Dive v2 Living Results Draft UI (headless Chromium)", () => {
 
     const result = await execFileAsync(
       "python3",
-      ["-c", PLAYWRIGHT_UI_SCRIPT, server.launchUrl, SCREENSHOTS_DIR, projectTitle],
+      ["-c", PLAYWRIGHT_UI_SCRIPT, server.launchUrl, SCREENSHOTS_DIR, projectTitleSearch, blankProjectTitle],
       { timeout: 60_000 },
     );
-    assert.ok(result.stdout.includes("UI_TEST_OK"), `Unexpected Playwright output:\n${result.stdout}\n${result.stderr}`);
+    assert.ok(
+      result.stdout.includes("UI_TEST_OK"),
+      `Unexpected Playwright output:\n${result.stdout}\n${result.stderr}`,
+    );
 
     for (const fileName of [
       "draft-light-1280.png",
@@ -826,6 +1763,198 @@ describe("Deep Dive v2 Living Results Draft UI (headless Chromium)", () => {
       "draft-drawer-1280.png",
       "draft-800.png",
       "figures-1280.png",
+    ]) {
+      const info = await stat(path.join(SCREENSHOTS_DIR, fileName));
+      assert.ok(info.isFile() && info.size > 1_000, `Expected non-empty screenshot ${fileName}`);
+    }
+  });
+
+  test("renders Align your direction card for typed & blank questions, custom Other override, web search toggle, apply transition, and reopen progress card", async (t: TestContext) => {
+    const hasDistRenderer = await stat(path.join(DIST_RENDERER_FOLDER, "index.html")).then(
+      (info) => info.isFile(),
+      () => false,
+    );
+    if (!hasDistRenderer) {
+      t.skip("dist/renderer is not built yet; run npm run build first");
+      return;
+    }
+
+    const hasPlaywright = await execFileAsync("python3", ["-c", "import playwright.sync_api"], {
+      timeout: 10_000,
+    }).then(
+      () => true,
+      () => false,
+    );
+    if (!hasPlaywright) {
+      t.skip("Python Playwright is not installed on this host");
+      return;
+    }
+
+    const boardsFolder = path.join(root, "boards");
+    const dataFolder = path.join(root, "data");
+    await Promise.all([mkdir(boardsFolder), mkdir(dataFolder)]);
+    await writeFile(path.join(dataFolder, "settings.json"), JSON.stringify({ theme: "light" }, null, 2), "utf8");
+
+    const now = "2026-12-19T17:10:00.000Z";
+
+    // 1. Typed-question project with awaiting direction brief.
+    const typedId = "dir-typed-study";
+    const typedTitle = "TR9 Site Stratification";
+    const typedDir = path.join(boardsFolder, typedId);
+    const typedBrief: ProjectDirectionBrief = {
+      status: "awaiting-user",
+      createdAt: now,
+      questions: [
+        {
+          id: "q-model",
+          prompt: "How should we handle site variation in lab2_sites.csv?",
+          effect: "focus",
+          groundedIn: ["lab2_sites.csv", "site", "value"],
+          options: [
+            { id: "opt-strat", label: "Stratify treated vs vehicle within each site", recommended: true },
+            { id: "opt-pool", label: "Pool all sites with site covariate" },
+            { id: "opt-sitec", label: "Focus primarily on SiteC response" },
+          ],
+        },
+        {
+          id: "q-outliers",
+          prompt: "How should extreme values in SiteC be treated?",
+          effect: "focus",
+          groundedIn: ["lab2_sites.csv", "condition", "value"],
+          options: [
+            { id: "opt-robust", label: "Run robustness check leaving out SiteC", recommended: true },
+            { id: "opt-keep", label: "Keep all samples unweighted" },
+          ],
+        },
+      ],
+    };
+    await createProjectFolder(typedDir, {
+      id: typedId,
+      title: typedTitle,
+      question: "Does TR9 raise fluorescence across sites?",
+      overviewSummary:
+        "lab2_sites.csv contains 12 samples across SiteA, SiteB, and SiteC comparing vehicle and treated values (prior check: {{chk-missing:x}}).",
+      directionBrief: typedBrief,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await writeFile(path.join(typedDir, "sources", "lab2_sites.csv"), LAB2_SITES_CSV, "utf8");
+
+    // 2. Blank-question project with awaiting direction brief (sets-question + focus).
+    const blankId = "dir-blank-study";
+    const blankTitle = "TR9 Multi-Site Upload";
+    const blankDir = path.join(boardsFolder, blankId);
+    const blankBrief: ProjectDirectionBrief = {
+      status: "awaiting-user",
+      createdAt: now,
+      questions: [
+        {
+          id: "q-main",
+          prompt: "Which question should we investigate in lab2_sites.csv?",
+          effect: "sets-question",
+          groundedIn: ["lab2_sites.csv", "condition", "value"],
+          options: [
+            { id: "opt-q1", label: "Does TR9 treatment raise value compared to vehicle?", recommended: true },
+            { id: "opt-q2", label: "Does baseline value differ across sites?" },
+          ],
+        },
+        {
+          id: "q-confound",
+          prompt: "Which robustness check should we prioritize?",
+          effect: "focus",
+          groundedIn: ["site"],
+          options: [
+            { id: "opt-f1", label: "Check leave-one-site-out sensitivity", recommended: true },
+            { id: "opt-f2", label: "Compare site means without pooling" },
+          ],
+        },
+      ],
+    };
+    await createProjectFolder(blankDir, {
+      id: blankId,
+      title: blankTitle,
+      question: "",
+      overviewSummary: "lab2_sites.csv contains 12 multi-site vehicle and treated readings.",
+      directionBrief: blankBrief,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await writeFile(path.join(blankDir, "sources", "lab2_sites.csv"), LAB2_SITES_CSV, "utf8");
+
+    // 3. Empty ready project with sources (no brief yet) for re-open & progress card verification.
+    const reopenId = "dir-reopen-study";
+    const reopenTitle = "TR9 Ready Files";
+    const reopenDir = path.join(boardsFolder, reopenId);
+    await createProjectFolder(reopenDir, {
+      id: reopenId,
+      title: reopenTitle,
+      question: "Does TR9 raise WT fluorescence?",
+      createdAt: now,
+      updatedAt: now,
+    });
+    await writeFile(path.join(reopenDir, "sources", "lab1_assay.csv"), LAB1_ASSAY_CSV, "utf8");
+
+    // 4. Blank-question project with skipped directionBrief + fallback suggestedQuestions (Must-Fix 2 UI regression).
+    const skippedBlankId = "dir-skipped-blank";
+    const skippedBlankTitle = "TR9 Fallback Suggestions";
+    const skippedBlankDir = path.join(boardsFolder, skippedBlankId);
+    await createProjectFolder(skippedBlankDir, {
+      id: skippedBlankId,
+      title: skippedBlankTitle,
+      question: "",
+      overviewSummary: "lab2_sites.csv compares treated and vehicle fluorescence across three sites.",
+      suggestedQuestions: [
+        "Does TR9 treatment raise fluorescence compared to vehicle?",
+        "Does baseline fluorescence vary across SiteA, SiteB, and SiteC?",
+        "Is the TR9 effect consistent when leaving each site out?",
+      ],
+      directionBrief: {
+        status: "skipped",
+        questions: [],
+        resolvedBy: "full-auto",
+        createdAt: now,
+        resolvedAt: now,
+      },
+      createdAt: now,
+      updatedAt: now,
+    });
+    await writeFile(path.join(skippedBlankDir, "sources", "lab2_sites.csv"), LAB2_SITES_CSV, "utf8");
+
+    server = await startServer({
+      boardsFolder,
+      settingsFile: path.join(dataFolder, "settings.json"),
+      rendererFolder: DIST_RENDERER_FOLDER,
+      agentPrograms: [createHoldingAgent("Claude", "claude-sonnet-4-6")],
+      cardCheckIntervalMs: 50,
+      openSourcePage: async () => {},
+      openExternalLink: async () => {},
+      openSignInLink: async () => {},
+      uvSetup: { uvFolders: [STAND_IN_UV_FOLDER], dataFolder, uvDownload: pinUvDownload() },
+    });
+
+    const result = await execFileAsync(
+      "python3",
+      [
+        "-c",
+        PLAYWRIGHT_DIRECTION_GRILL_SCRIPT,
+        server.launchUrl,
+        SCREENSHOTS_DIR,
+        typedTitle,
+        blankTitle,
+        reopenTitle,
+        skippedBlankTitle,
+      ],
+      { timeout: 60_000 },
+    );
+    assert.ok(
+      result.stdout.includes("DIRECTION_UI_TEST_OK"),
+      `Unexpected Playwright output:\n${result.stdout}\n${result.stderr}`,
+    );
+
+    for (const fileName of [
+      "direction-grill-light-1280.png",
+      "direction-grill-dark-1280.png",
+      "direction-grill-800.png",
     ]) {
       const info = await stat(path.join(SCREENSHOTS_DIR, fileName));
       assert.ok(info.isFile() && info.size > 1_000, `Expected non-empty screenshot ${fileName}`);

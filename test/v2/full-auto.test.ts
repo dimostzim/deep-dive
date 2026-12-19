@@ -26,6 +26,7 @@ import {
 import { evaluateProject } from "../../src/v2/evaluator.ts";
 import { exportReproducibleBundle } from "../../src/v2/export-runner.ts";
 import {
+  consumeAllOtherSnapshots,
   createFullAutoSnapshot,
   finalizeFullAutoSnapshot,
   getLatestUndoableSnapshot,
@@ -538,7 +539,7 @@ test("Full Auto runs end-to-end from raw CSV with zero human input: deterministi
         return;
       }
 
-      if (request.instruction.includes("distinct causal rival explanations")) {
+      if (request.instruction.includes("distinct competing causal hypotheses")) {
         eventOrder.push("agent:rivals");
         await writeFile(path.join(scriptsDir, "chk-sig-batch.py"), MECHANISM_SIGNATURE_SCRIPT, "utf8");
         const proposal = {
@@ -672,7 +673,8 @@ test("Full Auto runs end-to-end from raw CSV with zero human input: deterministi
     assertNoJargonInBriefingProse(briefing);
 
     // Running Full Auto a second time MUST NOT duplicate identical (scriptHash, paramsHash) deterministic Break-It checks,
-    // AND starting session #2 consumes session #1's snapshot so undo never cascades across sessions!
+    // AND because session #2 made zero disk mutations (runsCompleted === 0), it MUST discard its unfinalized snapshot
+    // so session #1's Undo snapshot remains intact and usable (Astra M1 + Fable M2)!
     await autopilot.start("proj-fullauto", projectDir, {
       mode: "full-auto",
       scope: "break-it",
@@ -686,15 +688,16 @@ test("Full Auto runs end-to-end from raw CSV with zero human input: deterministi
     const detChecksAfterSecondRun = Object.keys(projectAfterSecond.checks).filter((id) => id.startsWith("breakit-"));
     assert.equal(detChecksAfterSecondRun.length, 4, "Must never duplicate identical (scriptHash, paramsHash) deterministic Break-It checks");
 
-    // First snapshot is now consumed (no cascade!); undoing latest snapshot undoes session #2 only, leaving session #1's work intact.
+    // Session #1's snapshot is preserved across the no-op session #2; undoing it reverts session #1 byte-for-byte!
     assert.ok(briefing.snapshotId);
-    await assert.rejects(
-      () => undoFullAutoSnapshot(projectDir, briefing.snapshotId!),
-      /already been undone/,
+    const latestAfterNoop = await getLatestUndoableSnapshot(projectDir);
+    assert.equal(
+      latestAfterNoop?.snapshotId,
+      briefing.snapshotId,
+      "No-op Full Auto session must preserve the previous Undo snapshot",
     );
-    const latestAfterSecond = await getLatestUndoableSnapshot(projectDir);
-    assert.ok(latestAfterSecond !== undefined && latestAfterSecond.snapshotId !== briefing.snapshotId);
-    await undoFullAutoSnapshot(projectDir, latestAfterSecond.snapshotId);
+    await undoFullAutoSnapshot(projectDir, latestAfterNoop!.snapshotId);
+    assert.equal(await readFile(path.join(projectDir, "claims.json"), "utf8"), claimsBefore);
     assert.equal(await getLatestUndoableSnapshot(projectDir), undefined, "No older snapshot becomes undoable after undo");
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -1137,7 +1140,7 @@ if __name__ == "__main__":
           }),
           "utf8",
         );
-      } else if (req.instruction.includes("distinct causal rival explanations")) {
+      } else if (req.instruction.includes("distinct competing causal hypotheses")) {
         await writeFile(path.join(scriptsDir, "chk-sig-coral.py"), coralDiscrimScript, "utf8");
         await writeFile(
           path.join(stagingDir, "proposal.json"),
@@ -1283,6 +1286,816 @@ if __name__ == "__main__":
     assert.ok(undoRes.restoredChecksRemoved.includes("chk-sig-coral"));
     assert.equal(await readFile(path.join(projectDir, "claims.json"), "utf8"), claimsBefore);
     assert.deepEqual(await readdir(path.join(projectDir, "checks")).catch(() => [] as string[]), []);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("F3 regressions (Astra M17, M18, Fable M4): mixed/data Full Auto runs search before data-insufficient stop even with pending literature, enforces shared session download budget across discarded downloads, and respects mid-session snapshot consumption", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-v2-f3-ap-"));
+  const cacheDir = path.join(root, "cache");
+  try {
+    // --- Part A (Astra M17): Mixed/data mode with competing needsData (via check.result.needsData) + pending literature ---
+    // With allowWebSearch: true, Full Auto MUST run web search BEFORE stopping on data-insufficient!
+    const projADir = path.join(root, "proj-m17");
+    await createProjectFolder(projADir, {
+      id: "proj-m17",
+      title: "Mixed Mode Search Priority Study",
+      question: "What drives the treatment effect?",
+      scopeNotes: "",
+    });
+    await writeFile(path.join(projADir, "sources", "assay.csv"), MULTI_SITE_CSV, "utf8");
+    const csvHash = createHash("sha256").update(MULTI_SITE_CSV).digest("hex");
+    const now = "2026-12-19T00:00:00.000Z";
+    const fakeLastRun = {
+      command: "python3",
+      args: ["script.py"],
+      pythonVersion: "Python 3.12.0",
+      scriptHash: "custom-agent-script-hash",
+      paramsHash: "p1",
+      inputHashes: { "assay.csv": csvHash },
+      resultHash: "r1",
+      exitCode: 0,
+      durationMs: 10,
+      ranAt: now,
+    };
+
+    const baseA = await readProject(projADir);
+    await writeProject(projADir, {
+      ...baseA,
+      checks: {
+        "chk-main": {
+          id: "chk-main",
+          kind: "data",
+          title: "Primary assay check",
+          role: "primary",
+          verdict: "supports",
+          summary: "Treatment raises value.",
+          dataUnit: {
+            unitKind: "global",
+            unitIds: ["S1", "S2"],
+            inputHashes: [csvHash],
+            derivedFromHashes: [],
+            cohortIds: ["c1"],
+            rowFingerprintCounts: {},
+          },
+          declaredInputs: ["assay.csv"],
+          result: { verdict: "supports", summary: "Treated > vehicle.", metrics: { mean_diff: 8.0 } },
+          lastRun: fakeLastRun,
+          authoredBy: { actor: "agent", agentProgram: "Claude", model: "claude-sonnet-4-6" },
+          createdAt: now,
+        },
+        "chk-bi-done": {
+          id: "chk-bi-done",
+          kind: "data",
+          title: "Completed agent break-it",
+          role: "break-it",
+          verdict: "supports",
+          summary: "Passed break-it.",
+          dataUnit: {
+            unitKind: "global",
+            unitIds: ["S1", "S2"],
+            inputHashes: [csvHash],
+            derivedFromHashes: [],
+            cohortIds: ["c1"],
+            rowFingerprintCounts: {},
+          },
+          declaredInputs: ["assay.csv"],
+          result: { verdict: "supports", summary: "Passed.", metrics: {} },
+          lastRun: fakeLastRun,
+          authoredBy: { actor: "agent", agentProgram: "Codex", model: "gpt-5.4" },
+          createdAt: now,
+        },
+        "chk-needs-only-on-result": {
+          id: "chk-needs-only-on-result",
+          kind: "data",
+          title: "Inconclusive check needing metabolomics",
+          role: "primary",
+          verdict: "inconclusive",
+          summary: "Cannot test without metabolomics.",
+          dataUnit: {
+            unitKind: "global",
+            unitIds: [],
+            inputHashes: [],
+            derivedFromHashes: [],
+            cohortIds: [],
+            rowFingerprintCounts: {},
+          },
+          declaredInputs: [],
+          result: {
+            verdict: "inconclusive",
+            summary: "Missing metabolomics.",
+            metrics: {},
+            needsData: "Requires public metabolomics table for treated wells.",
+          },
+          authoredBy: { actor: "agent", agentProgram: "Claude", model: "claude-sonnet-4-6" },
+          createdAt: now,
+        },
+      },
+      claims: [
+        // Surviving supported claim with K = 1 (so literature WOULD be eligible!) AND already has agent Break-It + rival explanations.
+        {
+          id: "claim-main",
+          text: "Treatment raises assay values.",
+          evidence: [
+            { checkId: "chk-main", role: "primary" },
+            { checkId: "chk-bi-done", role: "break-it" },
+          ],
+          competingGroupId: "grp-m17",
+          authoredBy: { actor: "agent", agentProgram: "Claude", model: "claude-sonnet-4-6" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        // Competing rival whose needsData lives ONLY on its linked check's result.needsData (testing shared getEffectiveNeedsData!).
+        {
+          id: "claim-rival-needs",
+          text: "Metabolic shift explains the signal.",
+          evidence: [{ checkId: "chk-needs-only-on-result", role: "primary" }],
+          competingGroupId: "grp-m17",
+          explainsClaimId: "claim-main",
+          authoredBy: { actor: "agent", agentProgram: "Claude", model: "claude-sonnet-4-6" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+
+    const m17Steps: string[] = [];
+    const m17Agent = createScriptedAgent("Claude", "claude-sonnet-4-6", async (req) => {
+      const staging = extractStagingDir(req);
+      if (req.webAccess === true) {
+        m17Steps.push("search");
+        await writeFile(path.join(staging, "proposal.json"), JSON.stringify({ fetch: [] }), "utf8");
+        return;
+      }
+      if (req.instruction.includes("literature") || req.instruction.includes("Literature")) {
+        m17Steps.push("literature");
+      } else {
+        m17Steps.push("other");
+      }
+      await writeFile(path.join(staging, "proposal.json"), JSON.stringify({ checks: [], changes: [] }), "utf8");
+    });
+
+    const m17Runner = new V2AgentRunner({
+      agentPrograms: [m17Agent],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      sandboxMode: "workspace-only",
+    });
+    const m17Autopilot = new V2AutopilotController({ agentRunner: m17Runner });
+    await m17Autopilot.start("proj-m17", projADir, {
+      mode: "full-auto",
+      scope: "all",
+      maxDurationMs: 20_000,
+      maxRuns: 4,
+      stopWhen: "separated",
+      allowWebSearch: true,
+    });
+    const m17Status = await m17Autopilot.waitForCompletion("proj-m17");
+    assert.equal(
+      m17Steps[0],
+      "search",
+      `Expected mixed/data Full Auto to run eligible web search BEFORE literature / data-insufficient stop, got steps: ${JSON.stringify(m17Steps)}`,
+    );
+    assert.equal(m17Status.stopReason, "data-insufficient");
+
+    // --- Part B (Astra M18 + Fable M4): Shared outer-session download budget across discarded downloads + mid-session snapshot consumption ---
+    const projBDir = path.join(root, "proj-m18");
+    await createProjectFolder(projBDir, {
+      id: "proj-m18",
+      title: "Shared Download Budget & Snapshot Invalidation Study",
+      question: "Do two hypotheses have supporting public tables?",
+      scopeNotes: "",
+    });
+    const baseB = await readProject(projBDir);
+    await writeProject(projBDir, {
+      ...baseB,
+      claims: [
+        {
+          id: "hyp-gap-1",
+          text: "Hypothesis 1 needs a public table.",
+          evidence: [],
+          needsData: "Needs cohort 1 CSV table.",
+          authoredBy: { actor: "agent", agentProgram: "Claude", model: "claude-sonnet-4-6" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "hyp-gap-2",
+          text: "Hypothesis 2 needs a second public table.",
+          evidence: [],
+          needsData: "Needs cohort 2 CSV table.",
+          authoredBy: { actor: "agent", agentProgram: "Claude", model: "claude-sonnet-4-6" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+
+    const csvPayload = Buffer.from(MULTI_SITE_CSV, "utf8");
+    let searchTurnACalls = 0;
+    let tableDownloadCalls = 0;
+
+    const m18Agent = createScriptedAgent("Claude", "claude-sonnet-4-6", async (req) => {
+      const staging = extractStagingDir(req);
+      if (req.webAccess === true) {
+        searchTurnACalls += 1;
+        // Simulate an intervening scientist edit during Full Auto consuming the active snapshot!
+        if (searchTurnACalls === 1) {
+          await consumeAllOtherSnapshots(projBDir);
+        }
+        await writeFile(
+          path.join(staging, "proposal.json"),
+          JSON.stringify({
+            fetch: [
+              {
+                id: `cand-t-${searchTurnACalls}`,
+                url: `https://data.example.org/table-${searchTurnACalls}.csv`,
+                kind: "table",
+                title: `Public table ${searchTurnACalls}`,
+                forClaimId: `hyp-gap-${searchTurnACalls}`,
+                reason: "Candidate table for open gap.",
+              },
+            ],
+          }),
+          "utf8",
+        );
+        return;
+      }
+      // Turn B intentionally emits 0 checks -> downloaded table is DISCARDED (0 promoted files)!
+      await writeFile(path.join(staging, "proposal.json"), JSON.stringify({ checks: [], changes: [] }), "utf8");
+    });
+
+    const m18Runner = new V2AgentRunner({
+      agentPrograms: [m18Agent],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      sandboxMode: "workspace-only",
+    });
+    // Set maxSessionBytes tightly to csvPayload.byteLength so Search #1's discarded download exhausts the ENTIRE outer-session byte budget!
+    const m18Autopilot = new V2AutopilotController({
+      agentRunner: m18Runner,
+      searchRunDefaults: {
+        maxSessionBytes: csvPayload.byteLength,
+        downloadTableFn: async (url) => {
+          tableDownloadCalls += 1;
+          return {
+            ok: true,
+            finalUrl: url,
+            fileName: `table-${tableDownloadCalls}.csv`,
+            format: "csv",
+            bytes: csvPayload,
+          };
+        },
+      },
+    });
+
+    await m18Autopilot.start("proj-m18", projBDir, {
+      mode: "full-auto",
+      scope: "all",
+      maxDurationMs: 20_000,
+      maxRuns: 6,
+      stopWhen: "budget",
+      allowWebSearch: true,
+    });
+    await m18Autopilot.waitForCompletion("proj-m18");
+
+    // Search #1 downloaded & discarded 1 table consuming all remainingBytes -> Search #2 MUST NOT run!
+    assert.equal(searchTurnACalls, 1, "Shared outer-session download budget must block Search #2 after Search #1 exhausted bytes even with 0 promoted files");
+    assert.equal(tableDownloadCalls, 1);
+
+    // Because consumeAllOtherSnapshots consumed Full Auto's active snapshot mid-session, Undo MUST NOT be finalized!
+    assert.equal(
+      await getLatestUndoableSnapshot(projBDir),
+      undefined,
+      "Full Auto must not finalize Undo when its snapshot was consumed by an intervening scientist edit",
+    );
+    const m18Briefing = await readPersistedBriefing(projBDir);
+    assert.ok(m18Briefing);
+    assert.equal(m18Briefing.undoAvailable, false);
+    assert.equal(m18Briefing.snapshotId, undefined);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("R2-B2 regressions: applyFullAutoPolicies rejects disallowed changes on unpinned findings while keeping pinned pending, and briefing excludes dismissed/source-removed claims from whatRuledOut", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-v2-r2b2-"));
+  const projectDir = path.join(root, "proj");
+  try {
+    await createProjectFolder(projectDir, {
+      id: "proj-r2b2",
+      title: "R2-B2 Policy & Briefing Study",
+      question: "Do policy rejections and retiredKind work cleanly?",
+      scopeNotes: "",
+    });
+    const now = "2026-12-19T01:00:00.000Z";
+    await writeFile(path.join(projectDir, "sources", "paper-a.txt"), "Supporting quote.\n", "utf8");
+    const hashA = await readFile(path.join(projectDir, "sources", "paper-a.txt")).then((b) =>
+      createHash("sha256").update(b).digest("hex"),
+    );
+    const supportCheck: Check = {
+      id: "chk-sup",
+      kind: "passage",
+      title: "Supporting check",
+      role: "primary",
+      verdict: "supports",
+      summary: "Effect holds.",
+      dataUnit: {
+        unitKind: "global",
+        unitIds: ["S1"],
+        inputHashes: [hashA],
+        derivedFromHashes: [],
+        cohortIds: ["c1"],
+        rowFingerprintCounts: {},
+      },
+      declaredInputs: ["paper-a.txt"],
+      passage: { sourceFile: "paper-a.txt", sourceHash: hashA, page: 1, quote: "Supporting quote." },
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    };
+
+    const base = await readProject(projectDir);
+    let project: DraftProject = {
+      ...base,
+      checks: { "chk-sup": supportCheck },
+      claims: [
+        {
+          id: "claim-unpinned",
+          text: "Unpinned supported finding.",
+          evidence: [{ checkId: "chk-sup", role: "primary" }],
+          reviewState: "unreviewed",
+          authoredBy: { actor: "agent" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "claim-pinned",
+          text: "Pinned scientist finding.",
+          evidence: [{ checkId: "chk-sup", role: "primary" }],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "claim-dismissed",
+          text: "Administratively dismissed finding.",
+          evidence: [],
+          retiredAt: now,
+          retiredReason: "Out of scope for this paper.",
+          retiredKind: "dismissed",
+          authoredBy: { actor: "agent" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "claim-source-removed",
+          text: "Finding whose sole source was deleted.",
+          evidence: [],
+          retiredAt: now,
+          retiredReason: "Source removed: fetched/deleted.pdf",
+          retiredKind: "source-removed",
+          authoredBy: { actor: "agent" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "claim-scientifically-refuted",
+          text: "Scientifically refuted hypothesis.",
+          evidence: [],
+          retiredAt: now,
+          retiredReason: "Contradicted by independent cohort.",
+          retiredKind: "contradicted",
+          authoredBy: { actor: "agent" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    };
+
+    // Propose disallowed changes on unpinned finding (must be REJECTED via applyDirectRunPolicy!)
+    // and disallowed changes on pinned finding (must stay PENDING for inline Keep mine / Use this!).
+    project = proposeChange(
+      project,
+      {
+        id: "chg-rm-unpinned",
+        kind: "remove-evidence",
+        claimId: "claim-unpinned",
+        targetCheckId: "chk-sup",
+        reason: "Attempted evidence removal on unpinned claim.",
+      },
+      "agent",
+      now,
+    );
+    project = proposeChange(
+      project,
+      {
+        id: "chg-reclass-unpinned",
+        kind: "reclassify-evidence",
+        claimId: "claim-unpinned",
+        targetCheckId: "chk-sup",
+        proposedRole: "context",
+        reason: "Attempted evidence reclassification on unpinned claim.",
+      },
+      "agent",
+      now,
+    );
+    project = proposeChange(
+      project,
+      {
+        id: "chg-retire-supported-unpinned",
+        kind: "retire-claim",
+        claimId: "claim-unpinned",
+        reason: "Attempted retire on non-contradicted unpinned claim.",
+      },
+      "agent",
+      now,
+    );
+    project = proposeChange(
+      project,
+      {
+        id: "chg-reword-pinned",
+        kind: "reword-claim",
+        claimId: "claim-pinned",
+        proposedText: "Reworded pinned finding.",
+        reason: "Must stay pending for scientist decision.",
+      },
+      "agent",
+      now,
+    );
+
+    await writeProject(projectDir, project);
+    const applied = await applyFullAutoPolicies(projectDir);
+
+    assert.deepEqual(applied.acceptedChangeIds, []);
+    assert.deepEqual(applied.rejectedPolicyIds, [
+      "chg-rm-unpinned",
+      "chg-reclass-unpinned",
+      "chg-retire-supported-unpinned",
+    ]);
+
+    const afterPolicy = await readProject(projectDir);
+    assert.equal(afterPolicy.trackedChanges.find((c) => c.id === "chg-rm-unpinned")?.status, "rejected");
+    assert.equal(afterPolicy.trackedChanges.find((c) => c.id === "chg-reclass-unpinned")?.status, "rejected");
+    assert.equal(afterPolicy.trackedChanges.find((c) => c.id === "chg-retire-supported-unpinned")?.status, "rejected");
+    assert.equal(
+      afterPolicy.trackedChanges.find((c) => c.id === "chg-reword-pinned")?.status,
+      "pending",
+      "Changes on pinned findings must remain pending for Keep mine / Use this",
+    );
+
+    // Astra M15: briefing.whatRuledOut includes ONLY scientifically refuted claims (retiredKind: "contradicted"),
+    // NEVER administratively dismissed ("dismissed") or source-removed ("source-removed") claims!
+    const evalAfter = evaluateProject(afterPolicy);
+    const briefing = buildPersistedBriefing(evalAfter, evalAfter, computeBriefingDiff(evalAfter, evalAfter), {
+      mode: "full-auto",
+      stopReason: "completed",
+    });
+    assert.deepEqual(
+      briefing.whatRuledOut.map((item) => item.claimId),
+      ["claim-scientifically-refuted"],
+      "Dismissed and source-removed claims must not appear in whatRuledOut",
+    );
+    assert.equal(
+      briefing.whatHeld.some((item) => item.claimId === "claim-dismissed" || item.claimId === "claim-source-removed"),
+      false,
+    );
+    assert.equal(
+      briefing.whatCannotBeDecided.some(
+        (item) => item.claimId === "claim-dismissed" || item.claimId === "claim-source-removed",
+      ),
+      false,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("R3-B regressions: applyFullAutoPolicies accepts explanations listed before parent finding, and classifyRetiredKind filters legacy/administrative retirements in briefing & competing outcomes", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "dd-v2-r3b-full-auto-"));
+  const projectDir = path.join(root, "r3b-proj");
+  const now = new Date().toISOString();
+
+  try {
+    let project = await createProjectFolder(projectDir, {
+      id: "r3b-proj",
+      title: "R3-B Ordering & Retirement Test",
+      question: "Does ordering or legacy retirement break Full Auto?",
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    await writeFile(path.join(projectDir, "sources", "paper.txt"), "Observed effect +12.5%.\n", "utf8");
+    const paperHash = await readFile(path.join(projectDir, "sources", "paper.txt")).then((b) =>
+      createHash("sha256").update(b).digest("hex"),
+    );
+
+    const chkParent: Check = {
+      id: "chk-parent-ok",
+      kind: "passage",
+      title: "Primary passage check",
+      role: "primary",
+      verdict: "supports",
+      summary: "Supports parent finding.",
+      dataUnit: {
+        unitIds: [],
+        inputHashes: [paperHash],
+        derivedFromHashes: [],
+        cohortIds: [],
+        rowFingerprintCounts: {},
+      },
+      declaredInputs: ["paper.txt"],
+      passage: {
+        sourceFile: "paper.txt",
+        sourceHash: paperHash,
+        page: 1,
+        quote: "Observed effect +12.5%.",
+      },
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    };
+
+    const chkContra: Check = {
+      id: "chk-contra-ok",
+      kind: "passage",
+      title: "Contradicting passage check",
+      role: "primary",
+      verdict: "contradicts",
+      summary: "Refutes rival scientifically.",
+      dataUnit: {
+        unitIds: [],
+        inputHashes: [paperHash],
+        derivedFromHashes: [],
+        cohortIds: [],
+        rowFingerprintCounts: {},
+      },
+      declaredInputs: ["paper.txt"],
+      passage: {
+        sourceFile: "paper.txt",
+        sourceHash: paperHash,
+        page: 1,
+        quote: "Observed effect +12.5%.",
+      },
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    };
+
+    project = {
+      ...project,
+      checks: {
+        [chkParent.id]: chkParent,
+        [chkContra.id]: chkContra,
+      },
+      claims: [],
+    };
+
+    // Fable R3 M1: List TWO causal explanations BEFORE their valid parent finding in trackedChanges!
+    project = proposeChange(
+      project,
+      {
+        id: "chg-exp-1",
+        kind: "add-claim",
+        claimId: "claim-exp-1",
+        proposedText: "Explanation A accounts for the parent effect.",
+        proposedEvidence: [],
+        proposedExplainsClaimId: "claim-parent",
+        proposedCompetingGroupId: "grp-parent-exp",
+        reason: "First competing explanation listed before parent.",
+      },
+      "agent",
+      now,
+    );
+    project = proposeChange(
+      project,
+      {
+        id: "chg-exp-2",
+        kind: "add-claim",
+        claimId: "claim-exp-2",
+        proposedText: "Explanation B accounts for the parent effect.",
+        proposedEvidence: [],
+        proposedExplainsClaimId: "claim-parent",
+        proposedCompetingGroupId: "grp-parent-exp",
+        reason: "Second competing explanation listed before parent.",
+      },
+      "agent",
+      now,
+    );
+    project = proposeChange(
+      project,
+      {
+        id: "chg-parent",
+        kind: "add-claim",
+        claimId: "claim-parent",
+        proposedText: "Parent finding holds in paper.txt.",
+        proposedEvidence: [{ checkId: "chk-parent-ok", role: "primary" }],
+        reason: "Valid parent finding listed after its two explanations.",
+      },
+      "agent",
+      now,
+    );
+
+    await writeProject(projectDir, project);
+    const applied = await applyFullAutoPolicies(projectDir);
+
+    assert.deepEqual(applied.acceptedChangeIds, ["chg-parent", "chg-exp-1", "chg-exp-2"]);
+    assert.deepEqual(applied.rejectedPolicyIds, []);
+    assert.deepEqual(applied.rejectedUnresolvedIds, []);
+
+    const persisted = await readProject(projectDir);
+    assert.ok(persisted.claims.some((c) => c.id === "claim-parent"));
+    assert.equal(persisted.claims.find((c) => c.id === "claim-exp-1")?.explainsClaimId, "claim-parent");
+    assert.equal(persisted.claims.find((c) => c.id === "claim-exp-2")?.explainsClaimId, "claim-parent");
+
+    // Fable R4 M1: reword-claim linking an existing unreviewed claim via proposedExplainsClaimId to
+    // a new finding added in the same batch must run AFTER the new finding is added (never rejected).
+    let rewordBatchProject: DraftProject = {
+      ...persisted,
+      claims: [
+        {
+          id: "claim-existing-unreviewed",
+          text: "Existing unreviewed hypothesis prior to linking.",
+          evidence: [],
+          reviewState: "unreviewed",
+          authoredBy: { actor: "agent" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      trackedChanges: [],
+    };
+    rewordBatchProject = proposeChange(
+      rewordBatchProject,
+      {
+        id: "chg-reword-causal",
+        kind: "reword-claim",
+        claimId: "claim-existing-unreviewed",
+        proposedText: "Existing unreviewed hypothesis explains the new parent finding.",
+        proposedExplainsClaimId: "claim-new-parent",
+        proposedCompetingGroupId: "grp-new-parent",
+        reason: "Link existing unreviewed hypothesis to newly added parent finding.",
+      },
+      "agent",
+      now,
+    );
+    rewordBatchProject = proposeChange(
+      rewordBatchProject,
+      {
+        id: "chg-exp-sibling",
+        kind: "add-claim",
+        claimId: "claim-exp-sibling",
+        proposedText: "Sibling rival explanation for the new parent finding.",
+        proposedEvidence: [],
+        proposedExplainsClaimId: "claim-new-parent",
+        proposedCompetingGroupId: "grp-new-parent",
+        reason: "Competing explanation for newly added parent finding.",
+      },
+      "agent",
+      now,
+    );
+    rewordBatchProject = proposeChange(
+      rewordBatchProject,
+      {
+        id: "chg-new-parent",
+        kind: "add-claim",
+        claimId: "claim-new-parent",
+        proposedText: "New parent finding holds in paper.txt.",
+        proposedEvidence: [{ checkId: "chk-parent-ok", role: "primary" }],
+        reason: "New parent finding added in the same batch.",
+      },
+      "agent",
+      now,
+    );
+    await writeProject(projectDir, rewordBatchProject);
+    const rewordApplied = await applyFullAutoPolicies(projectDir);
+    assert.deepEqual(rewordApplied.acceptedChangeIds, [
+      "chg-new-parent",
+      "chg-exp-sibling",
+      "chg-reword-causal",
+    ]);
+    assert.deepEqual(rewordApplied.rejectedPolicyIds, []);
+    const afterRewordBatch = await readProject(projectDir);
+    assert.equal(
+      afterRewordBatch.claims.find((c) => c.id === "claim-existing-unreviewed")?.explainsClaimId,
+      "claim-new-parent",
+    );
+    assert.equal(
+      afterRewordBatch.claims.find((c) => c.id === "claim-exp-sibling")?.explainsClaimId,
+      "claim-new-parent",
+    );
+
+    // Astra M15: Legacy "Source removed: data.csv" / "Dismissed: ..." retirements (no retiredKind)
+    // must be excluded from briefing.whatRuledOut AND must NOT trigger competing "none-survived"!
+    const adminGroupProject: DraftProject = {
+      ...persisted,
+      claims: [
+        {
+          id: "claim-legacy-src-removed-1",
+          text: "Legacy source-removed rival 1.",
+          competingGroupId: "grp-admin-only",
+          evidence: [{ checkId: "chk-parent-ok", role: "primary" }],
+          retiredAt: now,
+          retiredReason: "Source removed: data.csv",
+          authoredBy: { actor: "agent" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "claim-legacy-dismissed-2",
+          text: "Legacy dismissed rival 2.",
+          competingGroupId: "grp-admin-only",
+          evidence: [{ checkId: "chk-parent-ok", role: "primary" }],
+          retiredAt: now,
+          retiredReason: "Dismissed: out of scope",
+          authoredBy: { actor: "agent" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "claim-explicit-admin-1",
+          text: "Explicit dismissed rival 1.",
+          competingGroupId: "grp-explicit-admin",
+          evidence: [{ checkId: "chk-parent-ok", role: "primary" }],
+          retiredAt: now,
+          retiredKind: "dismissed",
+          retiredReason: "Not relevant",
+          authoredBy: { actor: "agent" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "claim-explicit-admin-2",
+          text: "Explicit source-removed rival 2.",
+          competingGroupId: "grp-explicit-admin",
+          evidence: [{ checkId: "chk-parent-ok", role: "primary" }],
+          retiredAt: now,
+          retiredKind: "source-removed",
+          retiredReason: "Deleted file",
+          authoredBy: { actor: "agent" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "claim-sci-refuted-only",
+          text: "Scientifically refuted finding.",
+          evidence: [{ checkId: "chk-contra-ok", role: "primary" }],
+          retiredAt: now,
+          retiredReason: "Refuted by assay data.",
+          authoredBy: { actor: "agent" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    };
+
+    const evalAdmin = evaluateProject(adminGroupProject);
+    assert.equal(
+      classifyCompetingOutcome(evalAdmin),
+      "no-competing-groups",
+      "Two administratively retired rivals must NOT be misclassified as scientific none-survived",
+    );
+
+    const adminBriefing = buildPersistedBriefing(evalAdmin, evalAdmin, computeBriefingDiff(evalAdmin, evalAdmin), {
+      mode: "full-auto",
+      stopReason: "completed",
+    });
+    assert.deepEqual(
+      adminBriefing.whatRuledOut.map((item) => item.claimId),
+      ["claim-sci-refuted-only"],
+      "Legacy Source removed and Dismissed retirements must be excluded from briefing.whatRuledOut",
+    );
+
+    // Sanity check: two scientifically refuted rivals STILL classify as "none-survived".
+    const sciEliminatedProject: DraftProject = {
+      ...persisted,
+      claims: [
+        {
+          id: "claim-sci-rival-1",
+          text: "Scientifically contradicted rival 1.",
+          competingGroupId: "grp-sci-elim",
+          evidence: [{ checkId: "chk-contra-ok", role: "primary" }],
+          retiredAt: now,
+          retiredKind: "contradicted",
+          retiredReason: "Refuted by check.",
+          authoredBy: { actor: "agent" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "claim-sci-rival-2",
+          text: "Scientifically contradicted rival 2.",
+          competingGroupId: "grp-sci-elim",
+          evidence: [{ checkId: "chk-contra-ok", role: "primary" }],
+          retiredAt: now,
+          retiredReason: "Refuted by check.",
+          authoredBy: { actor: "agent" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    };
+    assert.equal(classifyCompetingOutcome(evaluateProject(sciEliminatedProject)), "none-survived");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

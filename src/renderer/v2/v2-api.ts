@@ -1,4 +1,4 @@
-// HTTP & SSE client for Deep Dive v2 Living Results Draft endpoints.
+// HTTP & SSE client for Deep Dive v2 project endpoints.
 
 import type { AgentProgramChoice } from "../../shared/api.ts";
 import type {
@@ -8,15 +8,24 @@ import type {
   V2BreakItRequest,
   V2CheckDetailResponse,
   V2CreateProjectRequest,
+  V2DismissClaimRequest,
   V2EditClaimRequest,
   V2ExportRequest,
   V2ExportResponse,
   V2GuidanceRequest,
   V2OpenSourceRequest,
+  V2PinClaimRequest,
   V2ProjectStateResponse,
   V2ProjectSummary,
   V2QuickConfoundRequest,
+  V2ReadNewSourcesRequest,
   V2RejectChangeRequest,
+  V2RemoveSourceRequest,
+  V2ResolveDirectionRequest,
+  V2SearchRequest,
+  V2SearchSettingsRequest,
+  V2SelectQuestionRequest,
+  V2StartDirectionRequest,
   V2UndoFullAutoResponse,
   V2UpdateMetaRequest,
   V2UpdateParamsRequest,
@@ -130,17 +139,198 @@ export const updateV2Meta = (id: string, req: V2UpdateMetaRequest): Promise<V2Pr
     body: JSON.stringify(req),
   });
 
-export const addV2Sources = (id: string, filePaths: string[]): Promise<V2ProjectStateResponse> =>
-  requestV2Json<V2ProjectStateResponse>(`${v2ProjectPath(id)}/sources`, {
+export interface V2AddSourcesResult {
+  state: V2ProjectStateResponse;
+  addedFiles: string[];
+}
+
+export interface V2RunLaunchResult {
+  runId?: string;
+  state: V2ProjectStateResponse;
+}
+
+function fileBasename(filePath: string): string {
+  const parts = filePath.split(/[\\/]/);
+  return parts[parts.length - 1] ?? filePath;
+}
+
+export const addV2Sources = async (id: string, filePaths: string[]): Promise<V2AddSourcesResult> => {
+  const payload = await requestV2Json<
+    | (V2ProjectStateResponse & { addedFiles?: unknown })
+    | { state: V2ProjectStateResponse; addedFiles?: unknown }
+  >(`${v2ProjectPath(id)}/sources`, {
     method: "POST",
     body: JSON.stringify({ sourcePaths: filePaths }),
   });
+  const serverAddedFiles =
+    typeof payload === "object" &&
+    payload !== null &&
+    "addedFiles" in payload &&
+    Array.isArray(payload.addedFiles)
+      ? payload.addedFiles.filter((item): item is string => typeof item === "string")
+      : undefined;
+  const addedFiles = serverAddedFiles ?? filePaths.map(fileBasename);
+
+  if ("state" in payload && typeof payload.state === "object" && payload.state !== null) {
+    return { state: payload.state, addedFiles };
+  }
+
+  const { addedFiles: _stripped, ...cleanState } = payload as V2ProjectStateResponse & {
+    addedFiles?: unknown;
+  };
+  return { state: cleanState as V2ProjectStateResponse, addedFiles };
+};
+
+export const removeV2Source = async (id: string, sourceName: string): Promise<V2ProjectStateResponse> => {
+  const body: V2RemoveSourceRequest = { sourceName };
+  const payload = await requestV2Json<V2ProjectStateResponse | { state: V2ProjectStateResponse }>(
+    `${v2ProjectPath(id)}/sources`,
+    {
+      method: "DELETE",
+      body: JSON.stringify(body),
+    },
+  );
+  return unwrapProjectState(payload);
+};
+
+export const readNewV2Sources = async (
+  id: string,
+  sourceNames: string[],
+  choice?: AgentProgramChoice,
+): Promise<V2RunLaunchResult> => {
+  const body: V2ReadNewSourcesRequest = {
+    sourceNames,
+    ...(choice !== undefined ? { choice } : {}),
+  };
+  const payload = await requestV2Json<
+    V2ProjectStateResponse | { runId?: string; state: V2ProjectStateResponse }
+  >(`${v2ProjectPath(id)}/sources/read-new`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+  if ("state" in payload && typeof payload.state === "object" && payload.state !== null) {
+    return {
+      ...(typeof payload.runId === "string" ? { runId: payload.runId } : {}),
+      state: payload.state,
+    };
+  }
+  return { state: payload as V2ProjectStateResponse };
+};
+
+export const pinV2Claim = async (
+  id: string,
+  claimId: string,
+  pinned: boolean,
+): Promise<V2ProjectStateResponse> => {
+  const body: V2PinClaimRequest = { claimId, pinned };
+  const payload = await requestV2Json<V2ProjectStateResponse | { state: V2ProjectStateResponse }>(
+    `${v2ProjectPath(id)}/pin`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
+  return unwrapProjectState(payload);
+};
+
+export const dismissV2Claim = async (
+  id: string,
+  claimId: string,
+  reason?: string,
+): Promise<V2ProjectStateResponse> => {
+  const trimmed = reason?.trim();
+  const body: V2DismissClaimRequest = trimmed !== undefined && trimmed !== "" ? { reason: trimmed } : {};
+  const payload = await requestV2Json<V2ProjectStateResponse | { state: V2ProjectStateResponse }>(
+    `${v2ProjectPath(id)}/claims/${encodeURIComponent(claimId)}/dismiss`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
+  return unwrapProjectState(payload);
+};
+
+export const selectV2Question = async (
+  id: string,
+  req: V2SelectQuestionRequest,
+): Promise<V2ProjectStateResponse> => {
+  const payload = await requestV2Json<V2ProjectStateResponse | { state: V2ProjectStateResponse }>(
+    `${v2ProjectPath(id)}/question/select`,
+    {
+      method: "POST",
+      body: JSON.stringify(req),
+    },
+  );
+  return unwrapProjectState(payload);
+};
+
+export const searchV2Sources = async (
+  id: string,
+  req: V2SearchRequest,
+): Promise<V2RunLaunchResult> => {
+  const payload = await requestV2Json<
+    V2ProjectStateResponse | { runId?: string; state: V2ProjectStateResponse }
+  >(`${v2ProjectPath(id)}/search`, {
+    method: "POST",
+    body: JSON.stringify(req),
+  });
+  if ("state" in payload && typeof payload.state === "object" && payload.state !== null) {
+    return {
+      ...(typeof payload.runId === "string" ? { runId: payload.runId } : {}),
+      state: payload.state,
+    };
+  }
+  return { state: payload as V2ProjectStateResponse };
+};
+
+export const updateV2SearchSettings = async (
+  id: string,
+  allowWebSearch: boolean,
+): Promise<V2ProjectStateResponse> => {
+  const body: V2SearchSettingsRequest = { allowWebSearch };
+  const payload = await requestV2Json<V2ProjectStateResponse | { state: V2ProjectStateResponse }>(
+    `${v2ProjectPath(id)}/search-settings`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    },
+  );
+  return unwrapProjectState(payload);
+};
 
 export const startV2Intake = (id: string, choice?: AgentProgramChoice): Promise<V2ProjectStateResponse> =>
   requestV2Json<V2ProjectStateResponse>(`${v2ProjectPath(id)}/intake`, {
     method: "POST",
     body: JSON.stringify(choice !== undefined ? { choice } : {}),
   });
+
+export const startV2DirectionGrill = async (
+  projectId: string,
+  req?: V2StartDirectionRequest,
+): Promise<V2ProjectStateResponse> => {
+  const payload = await requestV2Json<V2ProjectStateResponse | { state: V2ProjectStateResponse }>(
+    `${v2ProjectPath(projectId)}/direction`,
+    {
+      method: "POST",
+      body: JSON.stringify(req ?? {}),
+    },
+  );
+  return unwrapProjectState(payload);
+};
+
+export const resolveV2DirectionGrill = async (
+  projectId: string,
+  req: V2ResolveDirectionRequest,
+): Promise<V2ProjectStateResponse> => {
+  const payload = await requestV2Json<V2ProjectStateResponse | { state: V2ProjectStateResponse }>(
+    `${v2ProjectPath(projectId)}/direction/resolve`,
+    {
+      method: "POST",
+      body: JSON.stringify(req),
+    },
+  );
+  return unwrapProjectState(payload);
+};
 
 export const addV2Claim = (id: string, req: V2AddClaimRequest): Promise<V2ProjectStateResponse> =>
   requestV2Json<V2ProjectStateResponse>(`${v2ProjectPath(id)}/claims`, {
@@ -270,11 +460,16 @@ export const rejectV2Change = async (
   return unwrapProjectState(payload);
 };
 
-export const askV2Project = (id: string, req: V2AskRequest): Promise<V2ProjectStateResponse> =>
-  requestV2Json<V2ProjectStateResponse>(`${v2ProjectPath(id)}/ask`, {
-    method: "POST",
-    body: JSON.stringify(req),
-  });
+export const askV2Project = async (id: string, req: V2AskRequest): Promise<V2ProjectStateResponse> => {
+  const payload = await requestV2Json<V2ProjectStateResponse | { state: V2ProjectStateResponse }>(
+    `${v2ProjectPath(id)}/ask`,
+    {
+      method: "POST",
+      body: JSON.stringify(req),
+    },
+  );
+  return unwrapProjectState(payload);
+};
 
 export const triggerV2BreakIt = (
   id: string,

@@ -3,7 +3,14 @@
 import { randomBytes } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { formatStopReasonPlain, stripClaimProsePrefix } from "./draft-renderer.ts";
+import {
+  classifyRetiredKind,
+  formatStopReasonPlain,
+  getEffectiveNeedsData,
+  hasOpenDirectionBrief,
+  stripClaimProsePrefix,
+} from "./draft-renderer.ts";
+import { formatTextWithLiveValues } from "./live-values.ts";
 import { resolveSafeProjectPath } from "./store.ts";
 import type {
   BriefingDiff,
@@ -30,12 +37,20 @@ export interface BuildPersistedBriefingMeta {
   runLabel?: string;
 }
 
+export interface FormatCompactRunSummaryMeta {
+  mode?: "guided" | "full-auto" | "single-run";
+  elapsedMs?: number;
+  stopReason?: string;
+  runLabel?: string;
+}
+
 const STOP_REASON_LABELS: Readonly<Record<string, string>> = {
   "one-supported-survivor": "one hypothesis held up while rival explanations were ruled out",
   "none-survived": "none of the competing hypotheses held up against the data",
   "not-separable": "the available data could not separate the remaining competing hypotheses",
   "data-insufficient": "the available data cannot decide between all remaining explanations yet",
-  "awaiting-user-review": "new draft proposals are ready for your review",
+  "papers-synthesized": "the papers were compared and synthesized",
+  "awaiting-user-review": "new updates need your decision",
   "run-budget-reached": "the run limit was reached",
   "time-budget-reached": "the time limit was reached",
   "provider-quota-exhausted": "paused because the model usage limit was reached",
@@ -130,24 +145,55 @@ export function translateStopReason(stopReason: string | undefined): string {
   return trimmed.replace(/[-_]+/g, " ");
 }
 
+function collectStaleCheckIds(project: DraftProject, evaluated?: EvaluatedProject): Set<string> {
+  const stale = new Set<string>();
+  if (evaluated !== undefined) {
+    for (const [checkId, freshness] of Object.entries(evaluated.checkFreshness)) {
+      if (freshness.isStale) stale.add(checkId);
+    }
+  }
+  for (const check of Object.values(project.checks)) {
+    if (check.verdict === "stale") stale.add(check.id);
+  }
+  return stale;
+}
+
 /**
  * Lightly cleans scientist/claim prose, check summaries, and needsData notes WITHOUT rewriting
  * hyphenated scientific terms (e.g. "dose-response", "claim-level") or scientific notation
- * (e.g. "K = 3 clusters").
+ * (e.g. "K = 3 clusters"), resolving live {{check:metric:fmt}} placeholders against checks.
  */
-function cleanScientificProse(raw: string): string {
+function cleanScientificProse(
+  raw: string,
+  project?: DraftProject,
+  staleCheckIds?: ReadonlySet<string>,
+): string {
   let text = stripCandidatePrefix(raw);
-  text = text.replace(/\{\{[^}]+\}\}/g, "[value unavailable]");
+  text = text.replace(/\[(?:MISSING|STALE):\s*\{\{[^}\]]*(?:\}\})?\]/g, "[value unavailable]");
+  if (project !== undefined) {
+    text = formatTextWithLiveValues(text, project.checks, { staleCheckIds }).renderedText;
+  } else {
+    text = text.replace(/\{\{[^}]*\}\}/g, "[value unavailable]");
+  }
+  text = text
+    .replace(/\[(?:MISSING|STALE):\s*\{\{[^}\]]*(?:\}\})?\]/g, "[value unavailable]")
+    .replace(/\{\{[^}]*\}\}/g, "[value unavailable]")
+    .replace(/\{\{[^\s]*$/g, "[value unavailable]");
   return collapseWhitespace(text);
 }
 
 /**
  * Scrubs engine-generated strings (tracked-change reasons, run labels, check metadata)
- * of known stop-reason slugs, parenthetical K-cluster counters, and explicit internal
- * Deep Dive IDs that exist in the project (never arbitrary hyphenated prose words).
+ * of known stop-reason slugs, parenthetical K-cluster counters, live placeholders, and explicit
+ * internal Deep Dive IDs that exist in the project (never arbitrary hyphenated prose words).
  */
-function sanitizeEngineText(raw: string, project: DraftProject, extraIds?: readonly string[]): string {
-  let text = cleanScientificProse(raw);
+function sanitizeEngineText(
+  raw: string,
+  project: DraftProject,
+  extraIds?: readonly string[],
+  staleCheckIds?: ReadonlySet<string>,
+): string {
+  let text = cleanScientificProse(raw, project, staleCheckIds);
 
   // Replace known hyphenated stop-reason slugs.
   for (const [slug, phrase] of Object.entries(STOP_REASON_LABELS)) {
@@ -222,32 +268,28 @@ function findFigureCheckId(claim: EvaluatedClaim, project: DraftProject): string
   return undefined;
 }
 
-function findNeedsDataNote(claim: EvaluatedClaim, project: DraftProject): string | undefined {
-  if (typeof claim.claim.needsData === "string" && claim.claim.needsData.trim().length > 0) {
-    return cleanScientificProse(claim.claim.needsData);
-  }
-  const linkedChecks = claim.claim.evidence
-    .map((e) => (Object.hasOwn(project.checks, e.checkId) ? project.checks[e.checkId] : undefined))
-    .filter((c): c is NonNullable<typeof c> => c !== undefined)
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-
-  for (const check of linkedChecks) {
-    if (typeof check.result?.needsData === "string" && check.result.needsData.trim().length > 0) {
-      return cleanScientificProse(check.result.needsData);
-    }
-  }
-  return undefined;
+function findNeedsDataNote(
+  claim: EvaluatedClaim,
+  project: DraftProject,
+  staleCheckIds?: ReadonlySet<string>,
+): string | undefined {
+  const effective = getEffectiveNeedsData(claim, project.checks);
+  return effective !== undefined ? cleanScientificProse(effective, project, staleCheckIds) : undefined;
 }
 
-function findRuledOutReason(claim: EvaluatedClaim, project: DraftProject): string {
+function findRuledOutReason(
+  claim: EvaluatedClaim,
+  project: DraftProject,
+  staleCheckIds?: ReadonlySet<string>,
+): string {
   if (typeof claim.claim.retiredReason === "string" && claim.claim.retiredReason.trim().length > 0) {
-    return clipText(sanitizeEngineText(claim.claim.retiredReason, project), 200);
+    return clipText(sanitizeEngineText(claim.claim.retiredReason, project, undefined, staleCheckIds), 200);
   }
   for (const checkId of claim.contradictingCheckIds) {
     const check = Object.hasOwn(project.checks, checkId) ? project.checks[checkId] : undefined;
     const raw = check?.result?.summary || check?.summary;
     if (raw && raw.trim().length > 0) {
-      return clipText(sanitizeEngineText(raw, project), 200);
+      return clipText(sanitizeEngineText(raw, project, undefined, staleCheckIds), 200);
     }
   }
   return "Contradicted by the data checks.";
@@ -284,20 +326,25 @@ function formatDecisionSummary(
   change: TrackedChange,
   claimsById: ReadonlyMap<string, EvaluatedClaim>,
   project: DraftProject,
+  staleCheckIds?: ReadonlySet<string>,
 ): string {
   const targetClaim = claimsById.get(change.claimId);
-  const targetProse = targetClaim ? clipText(cleanScientificProse(targetClaim.renderedText), 110) : "existing finding";
+  const targetProse = targetClaim
+    ? clipText(cleanScientificProse(targetClaim.renderedText, project, staleCheckIds), 110)
+    : "existing finding";
   const targetCheck =
     change.targetCheckId !== undefined && Object.hasOwn(project.checks, change.targetCheckId)
       ? project.checks[change.targetCheckId]
       : undefined;
-  const checkTitle = targetCheck ? clipText(cleanScientificProse(targetCheck.title), 80) : "an analysis check";
+  const checkTitle = targetCheck
+    ? clipText(cleanScientificProse(targetCheck.title, project, staleCheckIds), 80)
+    : "an analysis check";
 
   switch (change.kind) {
     case "add-claim":
-      return `Add finding: ${clipText(cleanScientificProse(change.proposedText ?? ""), 120)}`;
+      return `Add finding: ${clipText(cleanScientificProse(change.proposedText ?? "", project, staleCheckIds), 120)}`;
     case "reword-claim":
-      return `Revise wording to: ${clipText(cleanScientificProse(change.proposedText ?? ""), 120)}`;
+      return `Revise wording to: ${clipText(cleanScientificProse(change.proposedText ?? "", project, staleCheckIds), 120)}`;
     case "retire-claim":
       return `Retire finding: ${targetProse}`;
     case "remove-evidence":
@@ -316,6 +363,137 @@ function formatDurationCompact(elapsedMs: number | undefined): string | undefine
   return remSeconds > 0 ? `${minutes}m ${remSeconds}s` : `${minutes}m`;
 }
 
+function formatDurationWords(elapsedMs: number | undefined): string | undefined {
+  if (elapsedMs === undefined || !Number.isFinite(elapsedMs) || elapsedMs < 0) return undefined;
+  const seconds = Math.round(elapsedMs / 1000);
+  if (seconds < 60) return `${Math.max(1, seconds)}s`;
+  const minutes = Math.round(seconds / 60);
+  return `${minutes} min`;
+}
+
+/**
+ * Formats a compact, placeholder-free single-line summary of the latest run for workspace headers.
+ */
+export function formatCompactRunSummary(
+  project: DraftProject,
+  evaluated: EvaluatedProject,
+  diff: BriefingDiff,
+  meta?: FormatCompactRunSummaryMeta,
+): string {
+  const staleCheckIds = collectStaleCheckIds(project, evaluated);
+  const liveClaims = evaluated.claims.filter((c) => c.claim.retiredAt === undefined);
+
+  let heldCount = 0;
+  let fragileCount = 0;
+  let ruledOutCount = 0;
+  let needsDataCount = 0;
+  let untestedCount = 0;
+
+  for (const claim of liveClaims) {
+    if (claim.primaryStatus === "contradicted") {
+      ruledOutCount += 1;
+    } else if (getEffectiveNeedsData(claim, project.checks) !== undefined) {
+      needsDataCount += 1;
+    } else if (claim.primaryStatus === "fragile") {
+      fragileCount += 1;
+    } else if (claim.primaryStatus === "replicated" || claim.primaryStatus === "observed") {
+      heldCount += 1;
+    } else if (claim.primaryStatus === "untested") {
+      untestedCount += 1;
+    }
+  }
+
+  const newlyAddedClaimCount = diff.statusTransitions.filter(
+    (tr) => tr.beforeStatus === undefined && tr.afterStatus !== undefined,
+  ).length;
+  const failedNewChecks = diff.addedCheckIds.filter((checkId) => {
+    const check = Object.hasOwn(project.checks, checkId) ? project.checks[checkId] : undefined;
+    return check?.verdict === "failed";
+  }).length;
+  const totalFailedChecks = Object.values(project.checks).filter((c) => c.verdict === "failed").length;
+
+  const isAutopilot = meta?.mode === "full-auto" || meta?.mode === "guided";
+  if (isAutopilot) {
+    const duration = formatDurationWords(meta?.elapsedMs ?? diff.elapsedMs);
+    const prefix = duration !== undefined ? `Full Auto ${duration}` : "Full Auto";
+    const parts: string[] = [];
+    if (heldCount > 0) parts.push(`${heldCount} held`);
+    if (fragileCount > 0) parts.push(`${fragileCount} fragile`);
+    if (ruledOutCount > 0) parts.push(`${ruledOutCount} ruled out`);
+    if (needsDataCount > 0) parts.push(`${needsDataCount} ${needsDataCount === 1 ? "needs" : "need"} data`);
+    if (parts.length === 0 && untestedCount > 0) parts.push(`${untestedCount} untested`);
+    if (parts.length > 0) {
+      return cleanScientificProse(`${prefix}: ${parts.join(", ")}`, project, staleCheckIds);
+    }
+    if (hasOpenDirectionBrief(project)) {
+      return `${prefix}: waiting to confirm research direction`;
+    }
+    if (project.question.trim().length === 0 && (project.suggestedQuestions?.length ?? 0) > 0) {
+      const n = project.suggestedQuestions!.length;
+      return `${prefix}: ${n} suggested ${n === 1 ? "question" : "questions"} ready`;
+    }
+    const stopPlain = translateStopReason(meta?.stopReason ?? diff.stopReason);
+    return cleanScientificProse(`${prefix}: ${stopPlain}`, project, staleCheckIds);
+  }
+
+  if (hasOpenDirectionBrief(project)) {
+    return "Ready to align your research direction";
+  }
+
+  if (
+    project.question.trim().length === 0 &&
+    liveClaims.length === 0 &&
+    (project.suggestedQuestions?.length ?? 0) > 0
+  ) {
+    const n = project.suggestedQuestions!.length;
+    return `${n} suggested ${n === 1 ? "question" : "questions"} ready to explore`;
+  }
+
+  if (newlyAddedClaimCount > 0) {
+    const parts: string[] = [];
+    const addedFindings = Math.max(0, newlyAddedClaimCount - needsDataCount);
+    if (addedFindings > 0) {
+      parts.push(`Added ${addedFindings} ${addedFindings === 1 ? "finding" : "findings"}`);
+    }
+    if (needsDataCount > 0) {
+      parts.push(`${needsDataCount} ${needsDataCount === 1 ? "hypothesis needs" : "hypotheses need"} data`);
+    }
+    if (fragileCount > 0) {
+      parts.push(`${fragileCount} fragile`);
+    }
+    if (parts.length > 0) {
+      return cleanScientificProse(parts.join(", "), project, staleCheckIds);
+    }
+  }
+
+  const stateParts: string[] = [];
+  if (heldCount > 0) stateParts.push(`${heldCount} ${heldCount === 1 ? "finding" : "findings"} held`);
+  if (fragileCount > 0) stateParts.push(`${fragileCount} fragile`);
+  if (ruledOutCount > 0) stateParts.push(`${ruledOutCount} ruled out`);
+  if (needsDataCount > 0) {
+    stateParts.push(`${needsDataCount} ${needsDataCount === 1 ? "hypothesis needs" : "hypotheses need"} data`);
+  }
+  if (stateParts.length > 0) {
+    return cleanScientificProse(stateParts.join(", "), project, staleCheckIds);
+  }
+
+  const failCount = failedNewChecks > 0 ? failedNewChecks : totalFailedChecks;
+  if (failCount > 0) {
+    return `${failCount} ${failCount === 1 ? "analysis" : "analyses"} failed — inspect details`;
+  }
+
+  if (diff.addedCheckIds.length > 0) {
+    const n = diff.addedCheckIds.length;
+    return `Added ${n} ${n === 1 ? "check" : "checks"}`;
+  }
+
+  if (typeof project.answerSummary === "string" && project.answerSummary.trim().length > 0) {
+    return clipText(cleanScientificProse(project.answerSummary, project, staleCheckIds), 120);
+  }
+
+  return "Analysis finished";
+}
+
 /**
  * Builds a plain-language persisted briefing summarizing what held up, what was ruled out,
  * what cannot be decided yet, and up to 3 top decisions for the scientist.
@@ -327,6 +505,7 @@ export function buildPersistedBriefing(
   meta: BuildPersistedBriefingMeta,
 ): PersistedBriefing {
   const project = after.project;
+  const staleCheckIds = collectStaleCheckIds(project, after);
   const beforeIds = [
     ...before.claims.map((c) => c.claim.id),
     ...Object.keys(before.project.checks),
@@ -340,28 +519,42 @@ export function buildPersistedBriefing(
   const heldCandidates: EvaluatedClaim[] = [];
   for (const claim of after.claims) {
     const isRetired = claim.claim.retiredAt !== undefined;
-    if (isRetired || claim.primaryStatus === "contradicted") {
+    if (isRetired) {
+      // Only scientifically refuted retirements belong in whatRuledOut; administrative
+      // dismissals and source removals (including legacy retiredReason strings) are excluded.
+      if (classifyRetiredKind(claim.claim, claim.predicates) === "contradicted") {
+        whatRuledOut.push({
+          claimId: claim.claim.id,
+          summary: clipText(cleanScientificProse(claim.renderedText, project, staleCheckIds), 160),
+          reason: ensureSentence(findRuledOutReason(claim, project, staleCheckIds)),
+        });
+      }
+      continue;
+    }
+    if (claim.primaryStatus === "contradicted") {
       whatRuledOut.push({
         claimId: claim.claim.id,
-        summary: clipText(cleanScientificProse(claim.renderedText), 160),
-        reason: ensureSentence(findRuledOutReason(claim, project)),
+        summary: clipText(cleanScientificProse(claim.renderedText, project, staleCheckIds), 160),
+        reason: ensureSentence(findRuledOutReason(claim, project, staleCheckIds)),
       });
       continue;
     }
 
-    const needsData = findNeedsDataNote(claim, project);
+    const needsData = findNeedsDataNote(claim, project, staleCheckIds);
     if (
-      claim.claim.needsData !== undefined ||
+      needsData !== undefined ||
       claim.primaryStatus === "fragile" ||
       claim.primaryStatus === "untested" ||
       claim.primaryStatus === "stale"
     ) {
-      const baseText = stripTrailingPunctuation(clipText(cleanScientificProse(claim.renderedText), 140));
+      const baseText = stripTrailingPunctuation(
+        clipText(cleanScientificProse(claim.renderedText, project, staleCheckIds), 140),
+      );
       let detail: string;
       if (claim.primaryStatus === "fragile") {
         const firstBreakIt = claim.breakItSummaries[0];
         detail = firstBreakIt
-          ? `Fragile under robustness checks: ${clipText(cleanScientificProse(firstBreakIt), 120)}`
+          ? `Fragile under robustness checks: ${clipText(cleanScientificProse(firstBreakIt, project, staleCheckIds), 120)}`
           : "Fragile under robustness checks";
       } else if (claim.primaryStatus === "stale") {
         detail = "Needs a fresh rerun because inputs or settings changed";
@@ -372,7 +565,7 @@ export function buildPersistedBriefing(
       }
       whatCannotBeDecided.push({
         claimId: claim.claim.id,
-        summary: ensureSentence(`${baseText} — ${detail}`),
+        summary: ensureSentence(cleanScientificProse(`${baseText} — ${detail}`, project, staleCheckIds)),
         ...(needsData !== undefined ? { needsData } : {}),
       });
       continue;
@@ -391,7 +584,9 @@ export function buildPersistedBriefing(
   });
 
   for (const claim of heldCandidates) {
-    const baseText = stripTrailingPunctuation(clipText(cleanScientificProse(claim.renderedText), 150));
+    const baseText = stripTrailingPunctuation(
+      clipText(cleanScientificProse(claim.renderedText, project, staleCheckIds), 150),
+    );
     const figureCheckId = findFigureCheckId(claim, project);
     let backingNote: string;
     if (claim.primaryStatus === "replicated") {
@@ -404,7 +599,7 @@ export function buildPersistedBriefing(
     }
     whatHeld.push({
       claimId: claim.claim.id,
-      summary: ensureSentence(`${baseText} (${backingNote})`),
+      summary: ensureSentence(cleanScientificProse(`${baseText} (${backingNote})`, project, staleCheckIds)),
       ...(figureCheckId !== undefined ? { figureCheckId } : {}),
     });
   }
@@ -426,19 +621,37 @@ export function buildPersistedBriefing(
   const decisionsForUser: PersistedBriefing["decisionsForUser"] = sortedPending.slice(0, 3).map((change) => ({
     changeId: change.id,
     kind: change.kind,
-    summary: formatDecisionSummary(change, claimsById, project),
-    reason: ensureSentence(clipText(sanitizeEngineText(change.reason, project, beforeIds), 160)),
+    summary: formatDecisionSummary(change, claimsById, project, staleCheckIds),
+    reason: ensureSentence(clipText(sanitizeEngineText(change.reason, project, beforeIds, staleCheckIds), 160)),
   }));
 
   const effectiveStopReason = meta.stopReason ?? diff.stopReason;
   const plainStop = translateStopReason(effectiveStopReason);
+  const liveClaimCount = after.claims.filter((c) => c.claim.retiredAt === undefined).length;
+  const failedChecksCount = diff.addedCheckIds.filter((checkId) => {
+    const check = Object.hasOwn(project.checks, checkId) ? project.checks[checkId] : undefined;
+    return check?.verdict === "failed";
+  }).length || Object.values(project.checks).filter((c) => c.verdict === "failed").length;
 
-  // Build crisp one-sentence answer leading with the strongest finding or missing-data blocker.
+  // Build crisp, genuinely scientific one-sentence answer.
   let oneSentenceAnswer: string;
-  if (effectiveStopReason === "data-insufficient" && whatCannotBeDecided.length > 0) {
+  if (hasOpenDirectionBrief(project)) {
+    oneSentenceAnswer = "Ready to align your research direction before starting.";
+  } else if (typeof project.answerSummary === "string" && project.answerSummary.trim().length > 0) {
+    oneSentenceAnswer = ensureSentence(cleanScientificProse(project.answerSummary, project, staleCheckIds));
+  } else if (
+    project.question.trim().length === 0 &&
+    liveClaimCount === 0 &&
+    (project.suggestedQuestions?.length ?? 0) > 0
+  ) {
+    const n = project.suggestedQuestions!.length;
+    oneSentenceAnswer = `${n} suggested ${n === 1 ? "question" : "questions"} ready to explore.`;
+  } else if (effectiveStopReason === "data-insufficient" && whatCannotBeDecided.length > 0) {
     const missing = whatCannotBeDecided.find((item) => item.needsData !== undefined)?.needsData;
     if (whatHeld.length > 0) {
-      const lead = stripTrailingPunctuation(clipText(cleanScientificProse(heldCandidates[0]!.renderedText), 100));
+      const lead = stripTrailingPunctuation(
+        clipText(cleanScientificProse(heldCandidates[0]!.renderedText, project, staleCheckIds), 100),
+      );
       oneSentenceAnswer = ensureSentence(
         missing
           ? `${lead}, but remaining explanations cannot be separated without more data (${clipText(missing, 90)})`
@@ -452,7 +665,9 @@ export function buildPersistedBriefing(
       );
     }
   } else if (whatHeld.length > 0) {
-    const lead = stripTrailingPunctuation(clipText(cleanScientificProse(heldCandidates[0]!.renderedText), 120));
+    const lead = stripTrailingPunctuation(
+      clipText(cleanScientificProse(heldCandidates[0]!.renderedText, project, staleCheckIds), 120),
+    );
     const extras: string[] = [];
     if (whatRuledOut.length > 0) {
       extras.push(
@@ -479,22 +694,29 @@ export function buildPersistedBriefing(
         ? `Current files cannot decide this question yet; needed: ${clipText(missing, 110)}`
         : "Current findings are still fragile or untested and need stronger evidence",
     );
-  } else if (decisionsForUser.length > 0) {
+  } else if (failedChecksCount > 0) {
+    oneSentenceAnswer = `${failedChecksCount} ${failedChecksCount === 1 ? "analysis" : "analyses"} failed — inspect details.`;
+  } else if (typeof project.overviewSummary === "string" && project.overviewSummary.trim().length > 0) {
     oneSentenceAnswer = ensureSentence(
-      `Analysis finished with ${decisionsForUser.length} draft ${decisionsForUser.length === 1 ? "proposal" : "proposals"} ready for your review`,
+      clipText(cleanScientificProse(project.overviewSummary, project, staleCheckIds), 180),
     );
+  } else if (decisionsForUser.length > 0) {
+    const n = decisionsForUser.length;
+    oneSentenceAnswer = `${n} suggested ${n === 1 ? "update on protected findings needs" : "updates on protected findings need"} your decision.`;
   } else {
     oneSentenceAnswer = ensureSentence(`Analysis finished: ${plainStop}`);
   }
 
-  // Compact one-line run log summary without raw slugs or IDs.
+  oneSentenceAnswer = cleanScientificProse(oneSentenceAnswer, project, staleCheckIds);
+
+  // Compact one-line run log summary without raw slugs, placeholders, or IDs.
   const modePrefix =
     meta.mode === "full-auto"
       ? "Full Auto"
       : meta.mode === "guided"
         ? "Guided autopilot"
         : meta.runLabel
-          ? sanitizeEngineText(meta.runLabel, project, beforeIds)
+          ? sanitizeEngineText(meta.runLabel, project, beforeIds, staleCheckIds)
           : "Analysis run";
   const logParts: string[] = [];
   if (meta.runsCompleted !== undefined && meta.runsCompleted > 0) {
@@ -506,7 +728,7 @@ export function buildPersistedBriefing(
   }
   const newChanges = diff.newPendingChangeIds.length;
   if (newChanges > 0) {
-    logParts.push(`${newChanges} new ${newChanges === 1 ? "proposal" : "proposals"}`);
+    logParts.push(`${newChanges} new ${newChanges === 1 ? "update" : "updates"}`);
   }
   const durationLabel = formatDurationCompact(meta.elapsedMs ?? diff.elapsedMs);
   if (durationLabel !== undefined) {
@@ -514,7 +736,11 @@ export function buildPersistedBriefing(
   }
   const activityClause = logParts.length > 0 ? `ran ${logParts.join(", ")}` : "completed";
   const runLogSummary = ensureSentence(
-    effectiveStopReason ? `${modePrefix} ${activityClause} — ${plainStop}` : `${modePrefix} ${activityClause}`,
+    cleanScientificProse(
+      effectiveStopReason ? `${modePrefix} ${activityClause} — ${plainStop}` : `${modePrefix} ${activityClause}`,
+      project,
+      staleCheckIds,
+    ),
   );
 
   return {

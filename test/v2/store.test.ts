@@ -417,8 +417,10 @@ test("validators fail loudly on invalid IDs, duplicate check IDs, invalid roles/
     /Duplicate claim ID/,
   );
 
-  // Missing required title / question must throw.
-  assert.throws(() => validateProject({ ...validProject, question: "   " }), /project\.question/);
+  // Missing required title or non-string question must throw (blank string question is allowed in v1.3.1+).
+  assert.throws(() => validateProject({ ...validProject, title: "   " }), /project\.title/);
+  assert.throws(() => validateProject({ ...validProject, question: 123 as unknown as string }), /project\.question/);
+  validateProject({ ...validProject, question: "" });
 
   // TrackedChange forbidden fields must throw in validateProject.
   assert.throws(

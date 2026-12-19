@@ -1,6 +1,6 @@
 // Deterministic six-predicate evaluator, freshness checker, and status lattice for Deep Dive v2.
 
-import { classifyDataRelation, computeMaxDisjointClique } from "./independence.ts";
+import { classifyDataRelation, computeMaxDisjointClique, extractCheckRelationMeta } from "./independence.ts";
 import { parseValueRefs, resolveClaimText } from "./live-values.ts";
 import type {
   Check,
@@ -257,24 +257,41 @@ function isDisjointFromAllAncestors(
     const rel = classifyDataRelation(
       candidate.dataUnit,
       parentCheck.dataUnit,
-      {
-        kind: candidate.kind,
-        ...(candidate.passage !== undefined
-          ? { passageSourceHash: candidate.passage.sourceHash, passagePage: candidate.passage.page }
-          : {}),
-      },
-      {
-        kind: parentCheck.kind,
-        ...(parentCheck.passage !== undefined
-          ? { passageSourceHash: parentCheck.passage.sourceHash, passagePage: parentCheck.passage.page }
-          : {}),
-      },
+      extractCheckRelationMeta(candidate),
+      extractCheckRelationMeta(parentCheck),
     );
     if (rel.relation !== "disjoint") {
       return false;
     }
   }
   return true;
+}
+
+interface PassageSourceIdentity {
+  sourceFile: string;
+  sourceHash: string;
+}
+
+function normalizePassageSourceIdentity(check: Check): PassageSourceIdentity | undefined {
+  if (!check.passage) return undefined;
+  return {
+    sourceFile: check.passage.sourceFile.trim().replace(/\\/g, "/"),
+    sourceHash: check.passage.sourceHash.trim().toLowerCase(),
+  };
+}
+
+function hasCrossSourcePassageDisagreement(
+  supporting: readonly PassageSourceIdentity[],
+  contradicting: readonly PassageSourceIdentity[],
+): boolean {
+  for (const sup of supporting) {
+    for (const con of contradicting) {
+      if (sup.sourceFile === con.sourceFile) continue;
+      if (sup.sourceHash.length > 0 && con.sourceHash.length > 0 && sup.sourceHash === con.sourceHash) continue;
+      return true;
+    }
+  }
+  return false;
 }
 
 export function computePrimaryStatus(predicates: ClaimPredicates): ClaimPrimaryStatus {
@@ -298,6 +315,10 @@ function evaluateSingleClaim(
 
   const supportingChecks: Check[] = [];
   const contradictingCheckIds: string[] = [];
+  const supportingPassageCheckIds: string[] = [];
+  const contradictingPassageCheckIds: string[] = [];
+  const supportingPassageSources: PassageSourceIdentity[] = [];
+  const contradictingPassageSources: PassageSourceIdentity[] = [];
   const refinedSupportBlockedCheckIds: string[] = [];
   const breakItSummaries: string[] = [];
   const staleReasons: string[] = [];
@@ -348,6 +369,17 @@ function evaluateSingleClaim(
     if ((link.role === "primary" || link.role === "replication") && isFailed && referencedCheckIds.has(check.id)) {
       hasRelevantStaleOrFailedRef = true;
       staleReasons.push(`${check.id}: Referenced ${link.role} check failed`);
+    }
+
+    if (check.kind === "passage" && isValid) {
+      const passageSource = normalizePassageSourceIdentity(check);
+      if (verdict === "supports") {
+        supportingPassageCheckIds.push(check.id);
+        if (passageSource) supportingPassageSources.push(passageSource);
+      } else if (verdict === "contradicts") {
+        contradictingPassageCheckIds.push(check.id);
+        if (passageSource) contradictingPassageSources.push(passageSource);
+      }
     }
 
     if (link.role === "primary" || link.role === "replication") {
@@ -407,6 +439,11 @@ function evaluateSingleClaim(
     R: allBreakItsHealthy && (!project.requireBreakItForReplication || anyValidBreakItSupports),
   };
 
+  const hasPassageDisagreement =
+    supportingPassageCheckIds.length > 0 &&
+    contradictingPassageCheckIds.length > 0 &&
+    hasCrossSourcePassageDisagreement(supportingPassageSources, contradictingPassageSources);
+
   return {
     claim,
     renderedText,
@@ -419,6 +456,9 @@ function evaluateSingleClaim(
     isCompeting: false,
     supportingCheckIds: supportingChecks.map((c) => c.id),
     contradictingCheckIds,
+    hasPassageDisagreement,
+    ...(supportingPassageCheckIds.length > 0 ? { supportingPassageCheckIds } : {}),
+    ...(contradictingPassageCheckIds.length > 0 ? { contradictingPassageCheckIds } : {}),
     ...(refinedSupportBlockedCheckIds.length > 0 ? { refinedSupportBlockedCheckIds } : {}),
     breakItSummaries,
     staleReasons,

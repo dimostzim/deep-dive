@@ -63,6 +63,7 @@ import { describeChangesSince } from "./since-last-visit.ts";
 import { writeLineOfOrigin } from "./line-of-origin.ts";
 import { ProviderLimitsCache, type ProviderLimitsCacheOptions } from "./limits-cache.ts";
 import { DEFAULT_PAPER_DOWNLOAD, downloadSuggestedPaper, type PaperDownloadOptions } from "./paper-download.ts";
+import { installedPdfToolsFolder } from "./pdf-tools.ts";
 import { DisabledReleaseChecker, type ReleaseCheckerLike } from "./release-checker.ts";
 import {
   AGENT_PROGRAMS_CHANGED,
@@ -258,12 +259,14 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     ])) ??
     findSystemCommand("uv", options.uvSetup.uvFolders) ??
     "";
+  const pdfToolsFolder = installedPdfToolsFolder();
   const v2Router = createV2ServerRouter({
     boardsFolder: options.boardsFolder,
     agentPrograms: options.agentPrograms,
     packageCacheFolder: python.packageCacheFolder,
     pythonsFolder: python.pythonsFolder,
     uvPath: resolvedV2UvPath,
+    ...(pdfToolsFolder !== undefined ? { pdfToolsFolder } : {}),
     resolvePythonEnv: async (signal) => {
       const effectiveSignal = signal ?? closingController.signal;
       const uvPath = await python.ensureUv(effectiveSignal);

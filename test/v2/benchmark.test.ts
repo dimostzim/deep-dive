@@ -79,14 +79,14 @@ test("v2 core benchmark suite passes 100% of frozen assertions and renders score
     // Verify preview artifacts were written with embedded SVG figures
     const refHtml = await readFile(path.join(previewDir, "reference-board-draft.html"), "utf8");
     assert.ok(refHtml.includes("data:image/svg+xml;base64,"), "reference-board-draft.html should embed SVG figures");
-    assert.ok(refHtml.includes("CONTRADICTED"), "reference-board-draft.html should reflect Lab 2 contradiction");
+    assert.ok(refHtml.includes("Ruled out"), "reference-board-draft.html should reflect Lab 2 contradiction");
     assert.ok(refHtml.includes("(n=12)"), "reference-board-draft.html should cite exact wild-type arm sample sizes (n=12)");
     assert.ok(refHtml.includes("+20.5%"), "reference-board-draft.html should reflect true wild-type rise (+20.5%)");
     assert.ok(!refHtml.includes("n=144 wells"), "reference-board-draft.html must not conflate total CSV rows (144) with compared wells");
 
     const coralHtml = await readFile(path.join(previewDir, "coral-reefs-draft.html"), "utf8");
     assert.ok(coralHtml.includes("data:image/svg+xml;base64,"), "coral-reefs-draft.html should embed SVG figures");
-    assert.ok(coralHtml.includes("FRAGILE"), "coral-reefs-draft.html should reflect automatic fragility downgrade");
+    assert.ok(coralHtml.includes("Fragile"), "coral-reefs-draft.html should reflect automatic fragility downgrade");
     assert.ok(
       coralHtml.includes("Miniature 5-Ecoregion Synthetic Fixture"),
       "coral-reefs-draft.html should clearly label the miniature 5-ecoregion synthetic fixture",

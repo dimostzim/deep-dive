@@ -200,12 +200,15 @@ export class ClaudeCodeConnection implements AgentProgram {
       const boardFolder = realpathSync(request.boardFolder);
       const packageCacheFolder = realpathSync(request.packageCacheFolder);
       const extraWritableFolders = (isSpare ? [] : (request.extraWritableFolders ?? [])).map((folder) => (existsSync(folder) ? realpathSync(folder) : folder));
+      const webAccess = request.webAccess !== false;
+      const runTools = webAccess ? RUN_TOOLS : RUN_TOOLS.filter((tool) => tool !== "WebFetch" && tool !== "WebSearch");
       const sessionKey = JSON.stringify({
         boardFolder,
         model: request.model,
         effort: request.effort ?? null,
         packageCacheFolder,
         extraWritableFolders,
+        webAccess,
       });
       const args = [
         "--print",
@@ -217,13 +220,14 @@ export class ClaudeCodeConnection implements AgentProgram {
         ...WITHOUT_USER_SETUP,
         "--model", request.model,
         ...(request.effort === undefined ? [] : ["--effort", request.effort]),
-        "--tools", RUN_TOOLS.join(","),
+        "--tools", runTools.join(","),
         // File edits inside the working folder are accepted; anything that would ask is denied. Every shell
         // command is allowed, because the sandbox confines it; without this, commands it cannot check ahead,
         // such as ones with `$(...)`, would ask and so be denied.
         "--permission-mode", "acceptEdits",
         "--permission-prompts", "none",
-        "--allowedTools", "Bash,WebFetch,WebSearch",
+        "--allowedTools", webAccess ? "Bash,WebFetch,WebSearch" : "Bash",
+        ...(webAccess ? [] : ["--disallowedTools", "WebFetch,WebSearch"]),
         "--settings", JSON.stringify(createSettings(packageCacheFolder, extraWritableFolders)),
       ];
       // Without this the scratchpad is under /private/tmp/claude-<uid>, outside the board folder.

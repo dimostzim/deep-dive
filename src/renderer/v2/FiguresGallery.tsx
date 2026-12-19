@@ -1,12 +1,18 @@
 import { Columns2, ExternalLink, FileSpreadsheet, FileText, Microscope, Search, X } from "lucide-react";
 import { useMemo, useState } from "react";
 import type { V2FigureItem } from "../../v2/api-types.ts";
-import { stripClaimProsePrefix } from "../../v2/draft-renderer.ts";
-import type { EvaluatedClaim } from "../../v2/types.ts";
+import {
+  formatClaimProsePlain,
+  resolveTextWithLiveValues,
+  stripClaimProsePrefix,
+} from "../../v2/draft-renderer.ts";
+import type { Check, CheckFreshness, EvaluatedClaim } from "../../v2/types.ts";
 
 export interface FiguresGalleryProps {
   figures: V2FigureItem[];
   claims: EvaluatedClaim[];
+  checks?: Readonly<Record<string, Check>>;
+  checkFreshness?: Readonly<Record<string, CheckFreshness>>;
   onInspectCheck: (checkId: string, claimId?: string) => void;
   onOpenSourcePage: (sourceFile: string, page: number) => void;
 }
@@ -22,6 +28,8 @@ function truncateLabel(text: string, maxLen = 52): string {
 export function FiguresGallery({
   figures,
   claims,
+  checks,
+  checkFreshness,
   onInspectCheck,
   onOpenSourcePage,
 }: FiguresGalleryProps) {
@@ -29,6 +37,11 @@ export function FiguresGallery({
   const [kindFilter, setKindFilter] = useState<KindFilter>("all");
   const [claimFilter, setClaimFilter] = useState<string>("all");
   const [compareIds, setCompareIds] = useState<string[]>([]);
+
+  const resolveFigureText = (text: string): string =>
+    resolveTextWithLiveValues(text, checks ?? {}, {
+      ...(checkFreshness !== undefined ? { checkFreshness } : {}),
+    });
 
   const claimById = useMemo(() => {
     const map = new Map<string, EvaluatedClaim>();
@@ -45,12 +58,21 @@ export function FiguresGallery({
       if (claimFilter !== "all" && !fig.claimIds.includes(claimFilter)) return false;
       if (q === "") return true;
       const claimTexts = fig.claimIds
-        .map((id) => claimById.get(id)?.renderedText ?? "")
+        .map((id) => {
+          const linked = claimById.get(id);
+          return linked !== undefined ? formatClaimProsePlain(linked, checks, checkFreshness) : "";
+        })
         .filter((text) => text !== "");
       const haystack = [
         fig.checkId,
-        fig.checkTitle,
-        fig.caption ?? "",
+        resolveTextWithLiveValues(fig.checkTitle, checks ?? {}, {
+          ...(checkFreshness !== undefined ? { checkFreshness } : {}),
+        }),
+        fig.caption !== undefined
+          ? resolveTextWithLiveValues(fig.caption, checks ?? {}, {
+              ...(checkFreshness !== undefined ? { checkFreshness } : {}),
+            })
+          : "",
         ...fig.sourceFiles,
         ...claimTexts,
       ]
@@ -58,7 +80,7 @@ export function FiguresGallery({
         .toLowerCase();
       return haystack.includes(q);
     });
-  }, [figures, kindFilter, claimFilter, searchQuery, claimById]);
+  }, [figures, kindFilter, claimFilter, searchQuery, claimById, checks, checkFreshness]);
 
   const compareFigures = useMemo(
     () =>
@@ -123,7 +145,7 @@ export function FiguresGallery({
           <option value="all">All findings</option>
           {claims.map((item) => (
             <option key={item.claim.id} value={item.claim.id}>
-              {truncateLabel(item.renderedText, 48)}
+              {truncateLabel(formatClaimProsePlain(item, checks, checkFreshness), 48)}
             </option>
           ))}
         </select>
@@ -160,29 +182,33 @@ export function FiguresGallery({
             </button>
           </div>
           <div className="v2-compare-grid">
-            {compareFigures.map((fig) => (
-              <div key={fig.checkId} className="v2-compare-slot">
-                <div className="v2-compare-slot-head">
-                  <span className="v2-figure-title">{fig.checkTitle}</span>
-                  <button
-                    type="button"
-                    className="v2-icon-btn"
-                    onClick={() => toggleCompare(fig.checkId)}
-                    aria-label={`Remove ${fig.checkTitle} from comparison`}
-                  >
-                    <X size={13} strokeWidth={2} aria-hidden="true" />
-                  </button>
+            {compareFigures.map((fig) => {
+              const titleText = resolveFigureText(fig.checkTitle);
+              const captionText = fig.caption !== undefined ? resolveFigureText(fig.caption) : undefined;
+              return (
+                <div key={fig.checkId} className="v2-compare-slot">
+                  <div className="v2-compare-slot-head">
+                    <span className="v2-figure-title">{titleText}</span>
+                    <button
+                      type="button"
+                      className="v2-icon-btn"
+                      onClick={() => toggleCompare(fig.checkId)}
+                      aria-label={`Remove ${titleText} from comparison`}
+                    >
+                      <X size={13} strokeWidth={2} aria-hidden="true" />
+                    </button>
+                  </div>
+                  <div className="v2-figure-surface v2-figure-surface--compare">
+                    {fig.figureUrl !== undefined ? (
+                      <img src={fig.figureUrl} alt={titleText} className="v2-figure-img" />
+                    ) : (
+                      <div className="v2-figure-empty-surface">No rendered image</div>
+                    )}
+                  </div>
+                  {captionText !== undefined && <p className="v2-figure-caption">{captionText}</p>}
                 </div>
-                <div className="v2-figure-surface v2-figure-surface--compare">
-                  {fig.figureUrl !== undefined ? (
-                    <img src={fig.figureUrl} alt={fig.checkTitle} className="v2-figure-img" />
-                  ) : (
-                    <div className="v2-figure-empty-surface">No rendered image</div>
-                  )}
-                </div>
-                {fig.caption !== undefined && <p className="v2-figure-caption">{fig.caption}</p>}
-              </div>
-            ))}
+              );
+            })}
             {compareFigures.length === 1 && (
               <div className="v2-compare-slot v2-compare-slot--placeholder">
                 <Columns2 size={20} strokeWidth={1.6} aria-hidden="true" />
@@ -210,6 +236,8 @@ export function FiguresGallery({
             const isComparing = compareIds.includes(fig.checkId);
             const firstClaimId = fig.claimIds[0];
             const firstSource = fig.sourceFiles[0];
+            const titleText = resolveFigureText(fig.checkTitle);
+            const captionText = fig.caption !== undefined ? resolveFigureText(fig.caption) : undefined;
             return (
               <article
                 key={fig.checkId}
@@ -219,10 +247,10 @@ export function FiguresGallery({
                   type="button"
                   className="v2-figure-surface"
                   onClick={() => onInspectCheck(fig.checkId, firstClaimId)}
-                  aria-label={`Inspect ${fig.checkTitle}`}
+                  aria-label={`Inspect ${titleText}`}
                 >
                   {fig.figureUrl !== undefined ? (
-                    <img src={fig.figureUrl} alt={fig.checkTitle} className="v2-figure-img" loading="lazy" />
+                    <img src={fig.figureUrl} alt={titleText} className="v2-figure-img" loading="lazy" />
                   ) : (
                     <div className="v2-figure-empty-surface">No rendered image</div>
                   )}
@@ -230,7 +258,7 @@ export function FiguresGallery({
 
                 <div className="v2-figure-card-body">
                   <div className="v2-figure-card-head">
-                    <h3 className="v2-figure-title">{fig.checkTitle}</h3>
+                    <h3 className="v2-figure-title">{titleText}</h3>
                     <span className={`v2-kind-badge v2-kind-badge--${fig.kind}`}>
                       {fig.kind === "data" ? (
                         <>
@@ -246,22 +274,26 @@ export function FiguresGallery({
                     </span>
                   </div>
 
-                  {fig.caption !== undefined && <p className="v2-figure-caption">{fig.caption}</p>}
+                  {captionText !== undefined && <p className="v2-figure-caption">{captionText}</p>}
 
                   {fig.claimIds.length > 0 && (
                     <div className="v2-figure-tags">
                       {fig.claimIds.map((claimId) => {
                         const linkedClaim = claimById.get(claimId);
-                        const label =
+                        const linkedPlain =
                           linkedClaim !== undefined
-                            ? truncateLabel(linkedClaim.renderedText, 40)
+                            ? formatClaimProsePlain(linkedClaim, checks, checkFreshness)
+                            : undefined;
+                        const label =
+                          linkedPlain !== undefined
+                            ? truncateLabel(linkedPlain, 40)
                             : "Linked finding";
                         return (
                           <button
                             key={claimId}
                             type="button"
                             className="v2-claim-tag"
-                            title={linkedClaim !== undefined ? stripClaimProsePrefix(linkedClaim.renderedText) : undefined}
+                            title={linkedPlain}
                             onClick={() => onInspectCheck(fig.checkId, claimId)}
                           >
                             {linkedClaim !== undefined && (
@@ -310,7 +342,7 @@ export function FiguresGallery({
                     onClick={() => onInspectCheck(fig.checkId, firstClaimId)}
                   >
                     <Microscope size={12} strokeWidth={2} aria-hidden="true" />
-                    Inspect check
+                    Inspect evidence
                   </button>
                 </div>
               </article>

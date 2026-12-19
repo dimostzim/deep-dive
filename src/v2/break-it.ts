@@ -348,16 +348,18 @@ def _resolve_csv(raw_path: str, params_path: pathlib.Path) -> pathlib.Path:
 
 
 def _read_csv_rows(csv_path: pathlib.Path, required_columns: list[str]) -> list[dict[str, str]]:
+    delimiter = "\\t" if str(csv_path).lower().endswith(".tsv") else ","
+    table_fmt = "TSV" if delimiter == "\\t" else "CSV"
     with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
-        reader = csv.DictReader(handle)
+        reader = csv.DictReader(handle, delimiter=delimiter)
         if reader.fieldnames is None:
-            _fail(f"CSV file has no header row: {csv_path}")
+            _fail(f"{table_fmt} file has no header row: {csv_path}")
         missing = [col for col in required_columns if col not in reader.fieldnames]
         if missing:
-            _fail(f"missing required CSV column(s): {', '.join(missing)}")
+            _fail(f"missing required {table_fmt} column(s): {', '.join(missing)}")
         rows = list(reader)
     if not rows:
-        _fail(f"CSV file has no data rows: {csv_path}")
+        _fail(f"{table_fmt} file has no data rows: {csv_path}")
     return rows
 
 

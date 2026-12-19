@@ -7,12 +7,30 @@ import type {
   CheckResultPayload,
   CheckRole,
   ClaimPrimaryStatus,
+  DirectionAnswer,
+  DirectionBriefStatus,
+  DirectionOption,
+  DirectionQuestion,
+  DirectionQuestionEffect,
   EvaluatedProject,
+  FetchedSourceRecord,
   PersistedBriefing,
+  ProjectDirectionBrief,
   ProjectGuidanceItem,
+  SearchAttemptRecord,
 } from "./types.ts";
 
-export type { PersistedBriefing };
+export type {
+  DirectionAnswer,
+  DirectionBriefStatus,
+  DirectionOption,
+  DirectionQuestion,
+  DirectionQuestionEffect,
+  FetchedSourceRecord,
+  PersistedBriefing,
+  ProjectDirectionBrief,
+  SearchAttemptRecord,
+};
 
 export interface V2ProjectSummary {
   id: string;
@@ -29,10 +47,12 @@ export interface V2ProjectSummary {
 export interface V2SourceInfo {
   name: string;
   sizeBytes: number;
-  kind: "pdf" | "csv" | "other";
+  kind: "pdf" | "csv" | "tsv" | "other";
   sha256?: string;
   summary?: string;
   columns?: string[];
+  origin?: "local" | "fetched";
+  fetchedMeta?: FetchedSourceRecord;
 }
 
 export interface V2FigureItem {
@@ -46,7 +66,7 @@ export interface V2FigureItem {
   page?: number;
 }
 
-export type V2RunKind = "intake" | "ask" | "break-it" | "literature" | "rivals";
+export type V2RunKind = "direction" | "intake" | "ask" | "break-it" | "literature" | "rivals" | "search";
 
 export interface V2ActiveRunReport {
   id: string;
@@ -70,6 +90,7 @@ export interface V2AutopilotConfig {
   mode?: "guided" | "full-auto";
   choice?: AgentProgramChoice;
   crossProviderBreakIt?: boolean;
+  allowWebSearch?: boolean;
 }
 
 export interface V2AutopilotStatus {
@@ -100,6 +121,13 @@ export interface V2ProjectStateResponse {
   guidance?: ProjectGuidanceItem[];
   lastError?: string;
   agentProgramChoice?: AgentProgramChoice;
+  allowWebSearch?: boolean;
+  overviewSummary?: string;
+  suggestedQuestions?: string[];
+  directionBrief?: ProjectDirectionBrief;
+  answerSummary?: string;
+  lastRunSummary?: string;
+  recentSearchAttempts?: SearchAttemptRecord[];
 }
 
 export interface V2CreateProjectRequest {
@@ -108,8 +136,10 @@ export interface V2CreateProjectRequest {
   scopeNotes?: string;
   sourcePaths?: string[];
   choice?: AgentProgramChoice;
-  /** If true (default when sources are provided), automatically starts the initial agent intake run. */
+  /** If true (default when sources are provided), automatically starts the initial direction grill / intake flow. */
   startIntake?: boolean;
+  /** If true, bypasses the file-grounded direction grill and launches direct intake immediately. */
+  skipDirectionGrill?: boolean;
 }
 
 export interface V2UpdateMetaRequest {
@@ -153,6 +183,8 @@ export interface V2AskRequest {
   claimId?: string;
   kind?: "ask" | "literature";
   choice?: AgentProgramChoice;
+  saveAsFocus?: boolean;
+  isHypothesis?: boolean;
 }
 
 export type V2DeterministicBreakItKind =
@@ -185,6 +217,15 @@ export interface V2ExportRequest {
   tolerance?: number;
 }
 
+export interface V2ExportReferenceSource {
+  relPath: string;
+  title: string;
+  finalUrl: string;
+  sha256: string;
+  doi?: string;
+  retrievedAt: string;
+}
+
 export interface V2ExportResponse {
   exportFolder: string;
   runAllPath: string;
@@ -192,6 +233,7 @@ export interface V2ExportResponse {
   exportedChecks: string[];
   skippedChecks?: Array<{ checkId: string; reason: string }>;
   warnings?: string[];
+  referenceSources?: V2ExportReferenceSource[];
 }
 
 export interface V2EvidenceActionRequest {
@@ -215,4 +257,51 @@ export interface V2QuickConfoundRequest {
 export interface V2UndoFullAutoResponse {
   state: V2ProjectStateResponse;
   restoredChecksRemoved: string[];
+  restoredFetchedFilesRemoved?: string[];
+}
+
+export interface V2PinClaimRequest {
+  claimId: string;
+  pinned: boolean;
+}
+
+export interface V2DismissClaimRequest {
+  reason?: string;
+}
+
+export interface V2SelectQuestionRequest {
+  question: string;
+  startRun?: boolean;
+  choice?: AgentProgramChoice;
+}
+
+export interface V2SearchRequest {
+  query?: string;
+  claimId?: string;
+  kind?: "papers" | "data" | "any";
+  choice?: AgentProgramChoice;
+}
+
+export interface V2RemoveSourceRequest {
+  sourceName: string;
+}
+
+export interface V2SearchSettingsRequest {
+  allowWebSearch: boolean;
+}
+
+export interface V2ReadNewSourcesRequest {
+  sourceNames: string[];
+  choice?: AgentProgramChoice;
+}
+
+export interface V2StartDirectionRequest {
+  choice?: AgentProgramChoice;
+}
+
+export interface V2ResolveDirectionRequest {
+  action: "apply" | "skip";
+  answers?: Record<string, DirectionAnswer>;
+  allowWebSearch?: boolean;
+  choice?: AgentProgramChoice;
 }

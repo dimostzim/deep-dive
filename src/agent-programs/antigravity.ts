@@ -348,9 +348,11 @@ export class AntigravityConnection implements AgentProgram {
       }
       const env = this.programEnv();
       const modelArg = request.effort === undefined ? request.model : `${request.model}-${request.effort}`;
+      const webAccess = request.webAccess !== false;
       const sessionKey = JSON.stringify({
         boardFolder,
         modelArg,
+        webAccess,
         settings,
         profileHome: this.profileHome,
       });
@@ -459,7 +461,7 @@ function profileEnvironment(home: string) {
  * folder read-only (Antigravity 1.5.15); the line parser refuses a run that does not start in the expected mode.
  */
 export function createAntigravitySettings(
-  request: Pick<RunRequest, "packageCacheFolder" | "pythonsFolder" | "uvPath" | "pdfToolsFolder" | "extraWritableFolders">,
+  request: Pick<RunRequest, "packageCacheFolder" | "pythonsFolder" | "uvPath" | "pdfToolsFolder" | "extraWritableFolders" | "webAccess">,
   options: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; home?: string; profileHome?: string } = {},
 ) {
   const platform = options.platform ?? process.platform;
@@ -501,15 +503,19 @@ export function createAntigravitySettings(
       `${ANTIGRAVITY_NAME} was not started: the package cache folder "${request.packageCacheFolder}" overlaps "${overlap}", which ${ANTIGRAVITY_NAME} keeps closed to writes. Keep the app's data folder outside temporary folders and system caches.`,
     );
   }
+  const webAccess = request.webAccess !== false;
   return {
     permissions: {
       allow: [
-        "read_url(*)",
+        ...(webAccess ? ["read_url(*)"] : []),
         ...allWritablePlaces.map((place) => `write_file(${place})`),
         ...extraWritablePlaces.map((place) => `read_file(${place})`),
         ...readOnlyPlaces.map((place) => `read_file(${place})`),
       ],
-      deny: denied.map((place) => `write_file(${place})`),
+      deny: [
+        ...(webAccess ? [] : ["read_url(*)", "execute_url(*)", "search_web", "search_web(*)"]),
+        ...denied.map((place) => `write_file(${place})`),
+      ],
     },
   };
 }
