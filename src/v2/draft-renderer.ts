@@ -452,16 +452,16 @@ export interface RenderDraftHtmlOptions {
 }
 
 const PLAIN_PRIMARY_STATUS_LABELS: Record<ClaimPrimaryStatus, string> = {
-  contradicted: "Ruled out",
+  contradicted: "Rejected",
   stale: "Needs rerun",
   fragile: "Fragile",
   replicated: "Replicated",
-  observed: "Observed",
+  observed: "Supported",
   untested: "Untested",
 };
 
 const EVIDENCE_ROLE_LABELS: Record<CheckRole, string> = {
-  primary: "Support",
+  primary: "",
   replication: "Replication",
   control: "Control",
   "break-it": "Stress test",
@@ -472,9 +472,9 @@ const STOP_REASON_LABELS: Record<string, string> = {
   completed: "Completed all planned checks.",
   "awaiting-user-review": "Paused for your review of proposed changes.",
   "not-separable": "Remaining explanations cannot be separated with the current files.",
-  "one-supported-survivor": "Stopped early because one finding held up while rivals were ruled out.",
+  "one-supported-survivor": "Stopped early because one finding was supported while rivals were rejected.",
   "data-insufficient": "Stopped because deciding further requires additional data.",
-  "none-survived": "All tested explanations were ruled out by the available evidence.",
+  "none-survived": "All tested explanations were rejected by the available evidence.",
   "run-budget-reached": "Reached the maximum number of runs for this session.",
   "time-budget-reached": "Reached the time limit for this session.",
   "provider-quota-exhausted": "Stopped because the model usage limit was reached.",
@@ -573,6 +573,10 @@ export function formatPrimaryStatusLabel(status: ClaimPrimaryStatus): string {
   return PLAIN_PRIMARY_STATUS_LABELS[status];
 }
 
+export function formatClaimStatusTransitionLabel(status: ClaimPrimaryStatus): string {
+  return PLAIN_PRIMARY_STATUS_LABELS[status];
+}
+
 export function formatEvidenceRoleLabel(role: CheckRole): string {
   return EVIDENCE_ROLE_LABELS[role];
 }
@@ -623,15 +627,15 @@ export type PlainOutcomeTone =
   | "not-tested";
 
 const PLAIN_OUTCOME_LABELS: Record<PlainOutcomeTone, string> = {
-  held: "Held",
+  held: "Supported",
   fragile: "Fragile",
-  "ruled-out": "Ruled out",
+  "ruled-out": "Rejected",
   retired: "Dismissed",
   "needs-data": "Needs data",
   "papers-disagree": "Papers disagree",
   reported: "Reported",
   stale: "Needs rerun",
-  "not-tested": "Not tested",
+  "not-tested": "Untested",
 };
 
 export interface RobustnessSummary {
@@ -697,14 +701,14 @@ export function classifyRetiredKind(
   return "contradicted";
 }
 
-function formatRetiredKindLabel(kind: ClaimRetiredKind): "Dismissed" | "Source removed" | "Ruled out" {
+function formatRetiredKindLabel(kind: ClaimRetiredKind): "Dismissed" | "Source removed" | "Rejected" {
   switch (kind) {
     case "dismissed":
       return "Dismissed";
     case "source-removed":
       return "Source removed";
     case "contradicted":
-      return "Ruled out";
+      return "Rejected";
   }
 }
 
@@ -809,7 +813,11 @@ export function formatPlainOutcomeLabel(
   if (evaluated.claim.retiredAt !== undefined) {
     return formatRetiredKindLabel(classifyRetiredKind(evaluated.claim, evaluated.predicates));
   }
-  return PLAIN_OUTCOME_LABELS[resolvePlainOutcomeTone(evaluated, checks, checkFreshness)];
+  const tone = resolvePlainOutcomeTone(evaluated, checks, checkFreshness);
+  if (tone === "held" && evaluated.primaryStatus === "replicated") {
+    return "Replicated";
+  }
+  return PLAIN_OUTCOME_LABELS[tone];
 }
 
 export function formatRobustnessSummary(
@@ -960,12 +968,12 @@ export function formatClaimWhySentence(
       return "Source removed.";
     }
     if (resolvedReason !== undefined) {
-      return `Ruled out: ${ensureSentence(resolvedReason)}`;
+      return `Rejected: ${ensureSentence(resolvedReason)}`;
     }
     if (firstContradictingSummary !== undefined) {
-      return `Ruled out by evidence: ${conciseClause(firstContradictingSummary)}.`;
+      return `Rejected by evidence: ${conciseClause(firstContradictingSummary)}.`;
     }
-    return "Ruled out during analysis.";
+    return "Rejected during analysis.";
   }
 
   if (
@@ -980,9 +988,9 @@ export function formatClaimWhySentence(
   switch (evaluated.primaryStatus) {
     case "contradicted": {
       if (firstContradictingSummary !== undefined) {
-        return `Ruled out by evidence: ${conciseClause(firstContradictingSummary)}.`;
+        return `Rejected by evidence: ${conciseClause(firstContradictingSummary)}.`;
       }
-      return "Ruled out by evidence.";
+      return "Rejected by evidence.";
     }
     case "replicated":
       return "Repeated in independent data and survived attempts to break it.";
@@ -1105,6 +1113,8 @@ export function formatActiveRunLabelPlain(
   switch (run.kind) {
     case "direction":
       return "Scanning your files to align direction…";
+    case "orchestrate":
+      return "Investigating in parallel";
     case "intake":
       return "Reading files";
     case "break-it":
@@ -1344,7 +1354,7 @@ function renderClaimMarkdownBlock(
       retiredReason && retiredReason !== ""
         ? resolveTextWithLiveValues(retiredReason, checks, { checkFreshness })
         : retiredKind === "contradicted"
-          ? "Ruled out during analysis."
+          ? "Rejected during analysis."
           : `${retiredLabel}.`;
     lines.push(`- **${retiredLabel}:** ${sanitizeMarkdownInline(resolvedReason)}`);
   }
@@ -1493,7 +1503,7 @@ export function renderDraftMarkdown(evaluated: EvaluatedProject): string {
   const lines: string[] = [];
 
   const retiredSummaryParts: string[] = [];
-  if (ruledOutClaims.length > 0) retiredSummaryParts.push(`${ruledOutClaims.length} ruled out`);
+  if (ruledOutClaims.length > 0) retiredSummaryParts.push(`${ruledOutClaims.length} rejected`);
   if (dismissedClaims.length > 0) retiredSummaryParts.push(`${dismissedClaims.length} dismissed/removed`);
   const retiredSummarySuffix = retiredSummaryParts.length > 0 ? ` (${retiredSummaryParts.join(", ")})` : "";
 
@@ -1592,7 +1602,7 @@ export function renderDraftMarkdown(evaluated: EvaluatedProject): string {
   }
 
   if (ruledOutClaims.length > 0) {
-    lines.push("## Ruled Out");
+    lines.push("## Rejected");
     lines.push("");
     for (const retired of ruledOutClaims) {
       lines.push(...renderClaimMarkdownBlock(retired, project.checks, checkFreshness, "###"));
@@ -1984,12 +1994,14 @@ function renderFiguresGalleryHtml(
       const visualHtml = uri
         ? `<img src="${escapeHtml(uri)}" alt="${escapeHtml(resolvedTitle)}" class="figure-img"/>`
         : `<div class="figure-placeholder">Figure file: <code>${escapeHtml(check.result?.figurePath ?? "")}</code> (not embedded)</div>`;
+      const roleLabel = formatEvidenceRoleLabel(check.role);
+      const rolePillHtml = roleLabel !== "" ? `<span class="pill pill-neutral">${escapeHtml(roleLabel)}</span>` : "";
       return `<figure class="gallery-card">
         <div class="gallery-visual">${visualHtml}</div>
         <figcaption class="gallery-caption">
           <div class="gallery-head">
             <span class="check-id">${escapeHtml(check.id)}</span>
-            <span class="pill pill-neutral">${escapeHtml(formatEvidenceRoleLabel(check.role))}</span>
+            ${rolePillHtml}
             <span class="pill pill-verdict-${escapeHtml(check.verdict)}">${escapeHtml(check.verdict)}</span>
           </div>
           <div class="gallery-title">${escapeHtml(resolvedTitle)}</div>
@@ -2054,7 +2066,7 @@ export function renderDraftHtml(
   const ruledOutHtml =
     ruledOutClaims.length > 0
       ? `<details class="ruled-out-section" open>
-          <summary>Ruled out (${ruledOutClaims.length})</summary>
+          <summary>Rejected (${ruledOutClaims.length})</summary>
           <div class="ruled-out-list">${ruledOutClaims
             .map((member) => renderClaimCardHtml(member, project.checks, checkFreshness, figureUris))
             .join("")}</div>
@@ -2542,7 +2554,7 @@ export function renderDraftHtml(
   <main class="sheet">
     <header class="doc-head">
       <h1>${escapeHtml(resolvedTitle)}</h1>
-      <div class="doc-meta">Evaluated ${escapeHtml(evaluatedAt)} &middot; ${activeClaims.length} claim${activeClaims.length === 1 ? "" : "s"}${ruledOutClaims.length > 0 ? ` &middot; ${ruledOutClaims.length} ruled out` : ""}${dismissedClaims.length > 0 ? ` &middot; ${dismissedClaims.length} dismissed` : ""} &middot; ${allChecks.length} check${allChecks.length === 1 ? "" : "s"} &middot; ${pendingChanges.length} pending change${pendingChanges.length === 1 ? "" : "s"}</div>
+      <div class="doc-meta">Evaluated ${escapeHtml(evaluatedAt)} &middot; ${activeClaims.length} claim${activeClaims.length === 1 ? "" : "s"}${ruledOutClaims.length > 0 ? ` &middot; ${ruledOutClaims.length} rejected` : ""}${dismissedClaims.length > 0 ? ` &middot; ${dismissedClaims.length} dismissed` : ""} &middot; ${allChecks.length} check${allChecks.length === 1 ? "" : "s"} &middot; ${pendingChanges.length} pending change${pendingChanges.length === 1 ? "" : "s"}</div>
       <div class="question-box"><strong>Question:</strong> ${escapeHtml(resolvedQuestion)}</div>
       ${answerHtml}
       ${overviewHtml}

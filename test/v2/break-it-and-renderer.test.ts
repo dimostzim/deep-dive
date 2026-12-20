@@ -1030,7 +1030,7 @@ describe("Cross-provider adversarial selection and prompts", () => {
     );
     assert.match(intake, /KX-417/);
     assert.match(intake, /growth-rates\.csv/);
-    assert.match(intake, /2 to 3/);
+    assert.match(intake, /2 short plain-English takeaway sentences/);
     assert.doesNotMatch(intake, /<svg|<div|CSS|four-column/i);
 
     const sampleProject = createFixtureEvaluatedProject();
@@ -1254,7 +1254,7 @@ describe("Living Results Draft renderer (Markdown & HTML)", () => {
     assert.match(md, /## Scope Notes/);
     assert.match(md, /### Competing Claims \(`mech-group`\)/);
     assert.match(md, /\[Needs rerun\] K=1 \[fragile\] \[independence unknown\] \[control passed\] \[competing\]/);
-    assert.match(md, /\[Ruled out\] K=0 \[control failed\] \[competing\]/);
+    assert.match(md, /\[Rejected\] K=0 \[control failed\] \[competing\]/);
     assert.match(md, /\*\*Broken live values:\*\* `chk-missing:rate`/);
     assert.equal(md.includes("{{"), false, "Markdown must never leak raw {{ placeholders");
     assert.equal(md.includes("Review state: Unreviewed"), false);
@@ -1294,7 +1294,7 @@ describe("Living Results Draft renderer (Markdown & HTML)", () => {
     assert.match(html, /data-competing-group="mech-group"/);
     assert.match(html, /class="competing-grid"/);
     assert.match(html, /pill-status-stale">Needs rerun/);
-    assert.match(html, /pill-status-ruled-out">Ruled out/);
+    assert.match(html, /pill-status-ruled-out">Rejected/);
     assert.match(html, /independence unknown/);
     assert.match(html, /control passed/);
     assert.match(html, /control failed/);
@@ -1341,9 +1341,9 @@ describe("Living Results Draft renderer (Markdown & HTML)", () => {
       primaryStatus: "contradicted",
       claim: { ...obsK1.claim, needsData: "24h time-course" },
     };
-    assert.equal(formatClaimStatusLabel(contradictedWithNeeds), "Ruled out");
+    assert.equal(formatClaimStatusLabel(contradictedWithNeeds), "Rejected");
     assert.equal(resolveClaimStatusTone(contradictedWithNeeds), "contradicted");
-    assert.match(formatClaimWhySentence(contradictedWithNeeds), /Ruled out by evidence/);
+    assert.match(formatClaimWhySentence(contradictedWithNeeds), /Rejected by evidence/);
 
     const untestedWithNeeds: EvaluatedClaim = {
       ...obsK1,
@@ -1688,17 +1688,19 @@ describe("Living Results Draft renderer (Markdown & HTML)", () => {
     assert.match(html, /Does \+3\.46 hold after filtering\?/);
     assert.equal(html.includes("Stale check reads 34.2%"), false);
 
-    // Separate sections & labels for Dismissed vs Ruled out
-    assert.match(md, /## Ruled Out/);
+    // Separate sections & labels for Dismissed vs Rejected
+    assert.match(md, /## Rejected/);
     assert.match(md, /## Dismissed & Removed/);
     assert.match(md, /### clm-dismissed — \[Dismissed\]/);
     assert.match(md, /Dismissed: Outside the scope\./);
+    assert.equal(md.includes("Rejected: Outside the scope"), false);
     assert.equal(md.includes("Ruled out: Outside the scope"), false);
 
-    assert.match(html, /<summary>Ruled out \(1\)<\/summary>/);
+    assert.match(html, /<summary>Rejected \(1\)<\/summary>/);
     assert.match(html, /<summary>Dismissed &amp; removed \(1\)<\/summary>/);
     assert.match(html, /pill-status-retired">Dismissed<\/span>/);
     assert.match(html, /Dismissed: Outside the scope\./);
+    assert.equal(html.includes("Rejected: Outside the scope"), false);
     assert.equal(html.includes("Ruled out: Outside the scope"), false);
 
     // Fable Minor 2: Accurate rejection attribution in Markdown & HTML

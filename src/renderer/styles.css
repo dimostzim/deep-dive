@@ -270,7 +270,14 @@ button svg {
   -webkit-app-region: drag;
 }
 
-:root[data-platform="darwin"] .top-bar button {
+:root[data-platform="darwin"] .top-bar button,
+:root[data-platform="darwin"] .top-bar input,
+:root[data-platform="darwin"] .top-bar label,
+:root[data-platform="darwin"] .top-bar select,
+:root[data-platform="darwin"] .top-bar textarea,
+:root[data-platform="darwin"] .top-bar a,
+:root[data-platform="darwin"] .top-bar [role="dialog"],
+:root[data-platform="darwin"] .top-bar [role="tooltip"] {
   -webkit-app-region: no-drag;
 }
 

@@ -263,7 +263,7 @@ test("runDataCheck executes cleanly in isolation and records all provenance hash
     assert.match(figureSvg, /<svg/);
     const draftMd = await readFile(path.join(projectDir, "DRAFT.md"), "utf8");
     assert.match(draftMd, /19\.0%/);
-    assert.match(draftMd, /\[Held\]/);
+    assert.match(draftMd, /\[Supported\]/);
   } finally {
     await cleanup();
   }

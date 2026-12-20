@@ -7,6 +7,7 @@ import { EventEmitter } from "node:events";
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type {
+  IngestAgentProposalResult,
   StartSearchRunOptions,
   V2AgentRunner,
   V2LaunchedRun,
@@ -1759,9 +1760,35 @@ export class V2AutopilotController extends EventEmitter {
           downloadedTables: searchBudget.downloadedTables,
         };
 
+        const progressivelyAppliedChangeIds = new Set<string>();
+        const onWorkerIngested = async (workerIngestion: IngestAgentProposalResult): Promise<void> => {
+          if (signal.aborted) return;
+          if (mode === "full-auto" && workerIngestion.addedChangeIds.length > 0) {
+            const unapplied = workerIngestion.addedChangeIds.filter((id) => !progressivelyAppliedChangeIds.has(id));
+            if (unapplied.length > 0) {
+              for (const id of unapplied) {
+                progressivelyAppliedChangeIds.add(id);
+              }
+              await applyFullAutoPolicies(projectDir, { onlyChangeIds: new Set(unapplied) });
+            }
+          }
+          if (!signal.aborted) {
+            this.emit("changed", projectId);
+          }
+        };
+
         let launchPromise: Promise<V2LaunchedRun>;
         if (action.kind === "intake") {
-          launchPromise = this.agentRunner.startIntakeRun(projectId, projectDir, config.choice, controlOpts);
+          if (currentProject.question.trim() !== "" && sources.length > 0) {
+            launchPromise = this.agentRunner.startOrchestratedIntakeRun(projectId, projectDir, config.choice, {
+              signal,
+              deadlineMs,
+              ...(actionAuthorizedClaimIds !== undefined ? { authorizedClaimIds: actionAuthorizedClaimIds } : {}),
+              onWorkerIngested,
+            });
+          } else {
+            launchPromise = this.agentRunner.startIntakeRun(projectId, projectDir, config.choice, controlOpts);
+          }
         } else if (action.kind === "papers-comparison") {
           launchPromise = this.agentRunner.startPapersComparisonRun(projectId, projectDir, {
             ...(config.choice !== undefined ? { choice: config.choice } : {}),
@@ -1923,12 +1950,14 @@ export class V2AutopilotController extends EventEmitter {
 
         consecutiveErrors = 0;
         const executedChecks = outcome.executedCheckCount ?? outcome.ingestion?.executedCheckCount ?? 0;
-        const budgetConsumed = Math.max(1, executedChecks);
+        const budgetConsumed = outcome.kind === "orchestrate" ? 1 : Math.max(1, executedChecks);
         session.status.runsCompleted = Math.min(config.maxRuns, session.status.runsCompleted + budgetConsumed);
         this.emit("changed", projectId);
 
-        // Apply Full Auto direct policy ONLY to changes created during THIS step (never pre-existing pending changes).
-        const stepAddedChangeIds = outcome.ingestion?.addedChangeIds ?? [];
+        // Apply Full Auto direct policy ONLY to changes created during THIS step (never pre-existing or already-applied changes).
+        const stepAddedChangeIds = (outcome.ingestion?.addedChangeIds ?? []).filter(
+          (id) => !progressivelyAppliedChangeIds.has(id),
+        );
         if (mode === "full-auto" && stepAddedChangeIds.length > 0) {
           const applied = await raceWithAbort(
             applyFullAutoPolicies(projectDir, { onlyChangeIds: new Set(stepAddedChangeIds) }),

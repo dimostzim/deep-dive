@@ -1,6 +1,7 @@
 import {
   AlertTriangle,
   ArrowLeft,
+  ArrowRight,
   Check,
   ChevronDown,
   ChevronUp,
@@ -33,16 +34,18 @@ import type {
   V2ProjectStateResponse,
   V2ResolveDirectionRequest,
   V2SourceInfo,
+  V2WorkerProgressItem,
 } from "../../v2/api-types.ts";
 import {
   formatActiveRunLabelPlain,
   formatAutopilotStepPlain,
   formatClaimProsePlain,
-  formatPrimaryStatusLabel,
+  formatClaimStatusTransitionLabel,
   formatStopReasonPlain,
   resolveTextWithLiveValues,
   stripClaimProsePrefix,
 } from "../../v2/draft-renderer.ts";
+import type { ClaimPrimaryStatus } from "../../v2/types.ts";
 import { AgentProgramPicker } from "../AgentProgramPicker.tsx";
 import { readDroppedFiles } from "../dropped-files.ts";
 import { resolveInitialHomeChoice } from "../picker-state.ts";
@@ -53,6 +56,7 @@ import { EvidenceDrawer, type EvidenceDrawerTab } from "./EvidenceDrawer.tsx";
 import { FiguresGallery } from "./FiguresGallery.tsx";
 import {
   acceptV2Change,
+  addV2Claim,
   addV2Guidance,
   addV2Sources,
   askV2Project,
@@ -97,6 +101,31 @@ interface DrawerTarget {
   tab: EvidenceDrawerTab;
 }
 
+type StatusDotTone = "good" | "warn" | "danger" | "neutral" | "accent";
+
+interface WhatChangedItem {
+  text: string;
+  statusBadge?: string;
+  statusTone?: StatusDotTone;
+  claimId?: string;
+}
+
+function statusToDotTone(status: ClaimPrimaryStatus | undefined): StatusDotTone {
+  switch (status) {
+    case "replicated":
+    case "observed":
+      return "good";
+    case "fragile":
+    case "stale":
+      return "warn";
+    case "contradicted":
+      return "danger";
+    case "untested":
+    case undefined:
+      return "neutral";
+  }
+}
+
 const SSE_RECONNECT_DELAY_MS = 2_500;
 
 function formatRemainingShort(deadlineAt: string | undefined, nowMs: number): string | undefined {
@@ -136,6 +165,47 @@ function SourceKindIcon({ kind }: { kind: V2SourceInfo["kind"] }) {
   return <File size={14} strokeWidth={1.9} className="v2-muted-icon" aria-hidden="true" />;
 }
 
+function WorkerStatusIcon({ status }: { status: V2WorkerProgressItem["status"] }) {
+  switch (status) {
+    case "done":
+      return <Check size={13.5} strokeWidth={2.2} className="v2-worker-icon v2-worker-icon--done" aria-hidden="true" />;
+    case "running":
+      return <Loader2 size={13.5} className="v2-spin v2-worker-icon v2-worker-icon--running" aria-hidden="true" />;
+    case "queued":
+      return <span className="v2-worker-queued-dot" aria-hidden="true" />;
+    case "failed":
+      return (
+        <AlertTriangle size={13.5} strokeWidth={2} className="v2-worker-icon v2-worker-icon--failed" aria-hidden="true" />
+      );
+    case "stopped":
+      return <Square size={11} className="v2-worker-icon v2-worker-icon--stopped" aria-hidden="true" />;
+  }
+}
+
+function formatWorkerDetail(worker: V2WorkerProgressItem): string {
+  switch (worker.status) {
+    case "done": {
+      const findings = worker.findingsAdded ?? 0;
+      if (findings > 0) return `${findings} ${findings === 1 ? "finding" : "findings"}`;
+      const checks = worker.checksAdded ?? 0;
+      if (checks > 0) return `${checks} ${checks === 1 ? "check" : "checks"}`;
+      return "Done";
+    }
+    case "running": {
+      const progress = worker.progress?.trim();
+      return progress !== undefined && progress !== "" ? progress : "Working…";
+    }
+    case "queued":
+      return "Queued";
+    case "failed": {
+      const error = worker.error?.trim();
+      return error !== undefined && error !== "" ? error : "Could not finish";
+    }
+    case "stopped":
+      return "Stopped";
+  }
+}
+
 export function DraftWorkspace({
   projectId,
   runBarSlot,
@@ -149,12 +219,17 @@ export function DraftWorkspace({
   const [isReconnecting, setIsReconnecting] = useState(false);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("draft");
   const [isSourcesOpen, setIsSourcesOpen] = useState(false);
+  const [isFocusOpen, setIsFocusOpen] = useState(false);
+  const [focusInput, setFocusInput] = useState("");
+  const [isSavingFocus, setIsSavingFocus] = useState(false);
   const [recentlyAddedFiles, setRecentlyAddedFiles] = useState<string[]>([]);
   const [isReadingNewFiles, setIsReadingNewFiles] = useState(false);
   const [removingSources, setRemovingSources] = useState<ReadonlySet<string>>(() => new Set());
   const [confirmingRemoveSource, setConfirmingRemoveSource] = useState<string>();
   const [isSearchingPapers, setIsSearchingPapers] = useState(false);
   const [drawerTarget, setDrawerTarget] = useState<DrawerTarget>();
+  const [lightboxCheckId, setLightboxCheckId] = useState<string>();
+  const [lightboxZoomActual, setLightboxZoomActual] = useState(false);
   const [focusedAskClaimId, setFocusedAskClaimId] = useState<string>();
   const [isAutopilotOpen, setIsAutopilotOpen] = useState(false);
   const [isAutopilotBusy, setIsAutopilotBusy] = useState(false);
@@ -168,7 +243,6 @@ export function DraftWorkspace({
 
   // Unified bottom steering bar state
   const [askPrompt, setAskPrompt] = useState("");
-  const [saveAsFocus, setSaveAsFocus] = useState(false);
   const [isSendingAsk, setIsSendingAsk] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [localChoice, setLocalChoice] = useState<AgentProgramChoice>();
@@ -177,6 +251,29 @@ export function DraftWorkspace({
   const revisionRef = useRef(-1);
   const dragDepthRef = useRef(0);
   const askInputRef = useRef<HTMLInputElement>(null);
+  const focusAnchorRef = useRef<HTMLDivElement>(null);
+  const workspaceMainRef = useRef<HTMLDivElement>(null);
+  const savedScrollTopRef = useRef(0);
+
+  useEffect(() => {
+    if (!isFocusOpen) return;
+    function handlePointerDown(event: MouseEvent) {
+      if (focusAnchorRef.current && !focusAnchorRef.current.contains(event.target as Node)) {
+        setIsFocusOpen(false);
+      }
+    }
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") {
+        setIsFocusOpen(false);
+      }
+    }
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [isFocusOpen]);
 
   const adoptState = useCallback(
     (next: V2ProjectStateResponse) => {
@@ -203,6 +300,9 @@ export function DraftWorkspace({
     setActionError(undefined);
     setStatusToast(undefined);
     setDrawerTarget(undefined);
+    setLightboxCheckId(undefined);
+    setLightboxZoomActual(false);
+    savedScrollTopRef.current = 0;
     setFocusedAskClaimId(undefined);
     setRecentlyAddedFiles([]);
     setConfirmingRemoveSource(undefined);
@@ -277,6 +377,79 @@ export function DraftWorkspace({
       setActiveTab("draft");
     }
   }, [activeTab, state]);
+
+  // Reset lightbox zoom whenever a different figure is opened.
+  useEffect(() => {
+    setLightboxZoomActual(false);
+  }, [lightboxCheckId]);
+
+  const lightboxFigures = useMemo(
+    () => (state?.figures ?? []).filter((fig) => fig.figureUrl !== undefined),
+    [state?.figures],
+  );
+
+  const activeLightboxIndex = useMemo(() => {
+    if (lightboxCheckId === undefined) return -1;
+    return lightboxFigures.findIndex((fig) => fig.checkId === lightboxCheckId);
+  }, [lightboxCheckId, lightboxFigures]);
+
+  const activeLightboxFigure =
+    activeLightboxIndex >= 0 ? lightboxFigures[activeLightboxIndex] : undefined;
+
+  useEffect(() => {
+    if (lightboxCheckId === undefined) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setLightboxCheckId(undefined);
+      } else if (event.key === "ArrowLeft" && lightboxFigures.length > 1) {
+        event.preventDefault();
+        event.stopPropagation();
+        const prevIdx =
+          activeLightboxIndex <= 0 ? lightboxFigures.length - 1 : activeLightboxIndex - 1;
+        setLightboxCheckId(lightboxFigures[prevIdx]?.checkId);
+      } else if (event.key === "ArrowRight" && lightboxFigures.length > 1) {
+        event.preventDefault();
+        event.stopPropagation();
+        const nextIdx =
+          activeLightboxIndex < 0 || activeLightboxIndex >= lightboxFigures.length - 1
+            ? 0
+            : activeLightboxIndex + 1;
+        setLightboxCheckId(lightboxFigures[nextIdx]?.checkId);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [lightboxCheckId, lightboxFigures, activeLightboxIndex]);
+
+  const openDetailView = useCallback(
+    (target: DrawerTarget) => {
+      if (drawerTarget === undefined && activeTab === "draft") {
+        savedScrollTopRef.current = workspaceMainRef.current?.scrollTop ?? 0;
+      }
+      setDrawerTarget(target);
+      setActiveTab("draft");
+      if (target.checkId === undefined) {
+        requestAnimationFrame(() => {
+          if (workspaceMainRef.current !== null) {
+            workspaceMainRef.current.scrollTop = 0;
+          }
+        });
+      }
+    },
+    [drawerTarget, activeTab],
+  );
+
+  const closeDetailView = useCallback(() => {
+    setDrawerTarget(undefined);
+    const restoreTop = savedScrollTopRef.current;
+    requestAnimationFrame(() => {
+      if (workspaceMainRef.current !== null) {
+        workspaceMainRef.current.scrollTop = restoreTop;
+      }
+    });
+  }, []);
 
   const effectiveChoice = useMemo(() => {
     if (localChoice !== undefined) return localChoice;
@@ -565,7 +738,7 @@ export function DraftWorkspace({
         setFocusedAskClaimId(undefined);
       }
       if (drawerTarget?.claimId === claimId) {
-        setDrawerTarget(undefined);
+        closeDetailView();
       }
     } catch (err) {
       setActionError((err as Error).message);
@@ -638,6 +811,50 @@ export function DraftWorkspace({
       adoptState(updated);
     } catch (err) {
       setActionError((err as Error).message);
+    }
+  }
+
+  async function handleAddHypothesis(
+    text: string,
+    options?: { explainsClaimId?: string; testImmediately?: boolean },
+  ) {
+    const trimmed = text.trim();
+    if (trimmed === "") return;
+    setActionError(undefined);
+    try {
+      if (options?.testImmediately === true) {
+        if (options.explainsClaimId !== undefined) {
+          const updated = await askV2Project(projectId, {
+            prompt: trimmed,
+            claimId: options.explainsClaimId,
+            isHypothesis: true,
+            ...(effectiveChoice !== undefined ? { choice: effectiveChoice } : {}),
+          });
+          adoptState(updated);
+          return;
+        }
+        const beforeIds = new Set((state?.evaluated.claims ?? []).map((item) => item.claim.id));
+        const addedState = await addV2Claim(projectId, { text: trimmed });
+        adoptState(addedState);
+        const created = addedState.evaluated.claims.find((item) => !beforeIds.has(item.claim.id));
+        if (created !== undefined) {
+          await handleTestClaim(created.claim.id);
+        } else {
+          const tested = await askV2Project(projectId, {
+            prompt: trimmed,
+            isHypothesis: true,
+            ...(effectiveChoice !== undefined ? { choice: effectiveChoice } : {}),
+          });
+          adoptState(tested);
+        }
+        return;
+      }
+      const updated = await addV2Claim(projectId, { text: trimmed });
+      adoptState(updated);
+      setStatusToast("Added hypothesis.");
+    } catch (err) {
+      setActionError((err as Error).message);
+      throw err;
     }
   }
 
@@ -739,6 +956,21 @@ export function DraftWorkspace({
     }
   }
 
+  async function handleSubmitFocusRule(event: FormEvent) {
+    event.preventDefault();
+    const trimmed = focusInput.trim();
+    if (trimmed === "" || isSavingFocus) return;
+    setIsSavingFocus(true);
+    try {
+      await handleAddGuidance(trimmed);
+      setFocusInput("");
+    } catch {
+      // Action error is already surfaced via handleAddGuidance.
+    } finally {
+      setIsSavingFocus(false);
+    }
+  }
+
   async function handleSubmitAsk(event: FormEvent) {
     event.preventDefault();
     const prompt = askPrompt.trim();
@@ -746,23 +978,13 @@ export function DraftWorkspace({
     setIsSendingAsk(true);
     setActionError(undefined);
     try {
-      if (saveAsFocus) {
-        const updated = await addV2Guidance(projectId, {
-          text: prompt,
-          ...(activeAskClaim !== undefined ? { claimId: activeAskClaim.claim.id } : {}),
-        });
-        adoptState(updated);
-        setAskPrompt("");
-        setSaveAsFocus(false);
-      } else {
-        const updated = await askV2Project(projectId, {
-          prompt,
-          ...(activeAskClaim !== undefined ? { claimId: activeAskClaim.claim.id } : {}),
-          ...(effectiveChoice !== undefined ? { choice: effectiveChoice } : {}),
-        });
-        adoptState(updated);
-        setAskPrompt("");
-      }
+      const updated = await askV2Project(projectId, {
+        prompt,
+        ...(activeAskClaim !== undefined ? { claimId: activeAskClaim.claim.id } : {}),
+        ...(effectiveChoice !== undefined ? { choice: effectiveChoice } : {}),
+      });
+      adoptState(updated);
+      setAskPrompt("");
     } catch (err) {
       setActionError((err as Error).message);
     } finally {
@@ -784,6 +1006,15 @@ export function DraftWorkspace({
   const undoAvailable = state?.undoAvailable ?? persistedBriefing?.undoAvailable ?? false;
   const isRunningAnything = (state?.activeRuns.length ?? 0) > 0 || state?.autopilot.isRunning === true;
   const primaryActiveRun = state?.activeRuns[0];
+  const activeWorkerRun = state?.activeRuns.find((r) => r.workers !== undefined && r.workers.length > 0);
+
+  function handleStopRuns() {
+    if (state?.autopilot.isRunning) {
+      void handleStopAutopilot();
+    } else {
+      void handleStopActiveRun(activeWorkerRun?.id ?? primaryActiveRun?.id);
+    }
+  }
   const primaryActiveRunLabel = useMemo(() => {
     if (state?.autopilot.isRunning) {
       return (
@@ -814,6 +1045,8 @@ export function DraftWorkspace({
 
   const autopilotRemaining = formatRemainingShort(state?.autopilot.deadlineAt, nowMs);
   const guidanceItems = state?.guidance ?? state?.evaluated.project.guidance ?? [];
+  const scopeNoteText = state?.evaluated.project.scopeNotes.trim() ?? "";
+  const focusRuleCount = guidanceItems.length + (scopeNoteText !== "" ? 1 : 0);
   const allowWebSearch = state?.allowWebSearch ?? false;
 
   const resolvedRunSummary = useMemo(() => {
@@ -825,61 +1058,110 @@ export function DraftWorkspace({
     }).trim();
   }, [state, persistedBriefing?.oneSentenceAnswer]);
 
-  const whatChangedLines = useMemo(() => {
+  const whatChangedItems = useMemo((): WhatChangedItem[] => {
     if (state === undefined) return [];
-    const lines: string[] = [];
+    const items: WhatChangedItem[] = [];
+    const seenKeys = new Set<string>();
     const checks = state.evaluated.project.checks;
     const claimById = new Map(state.evaluated.claims.map((c) => [c.claim.id, c]));
+    const opts = { checkFreshness: state.evaluated.checkFreshness };
+
+    const pushItem = (item: WhatChangedItem) => {
+      const key = `${item.claimId ?? ""}|${item.statusBadge ?? ""}|${item.text}`;
+      if (seenKeys.has(key)) return;
+      seenKeys.add(key);
+      items.push(item);
+    };
 
     const stopPlain = formatStopReasonPlain(
       persistedBriefing?.stopReason ?? persistedBriefing?.diff.stopReason ?? fallbackBriefing?.stopReason,
     );
     if (stopPlain !== undefined) {
-      lines.push(stopPlain);
+      pushItem({ text: stopPlain });
     }
 
     const transitions = persistedBriefing?.diff.statusTransitions ?? fallbackBriefing?.statusTransitions ?? [];
     for (const tr of transitions) {
       const claim = claimById.get(tr.claimId);
-      const label =
+      const text =
         claim !== undefined
-          ? truncateAskLabel(formatClaimProsePlain(claim, checks, state.evaluated.checkFreshness), 64)
-          : "Finding";
-      const before = tr.beforeStatus !== undefined ? formatPrimaryStatusLabel(tr.beforeStatus) : "New";
-      const after = tr.afterStatus !== undefined ? formatPrimaryStatusLabel(tr.afterStatus) : "Updated";
-      lines.push(`${label}: ${before} → ${after}`);
+          ? formatClaimProsePlain(claim, checks, state.evaluated.checkFreshness)
+          : resolveTextWithLiveValues(tr.summary, checks, opts).trim() || "Finding updated";
+      const statusBadge =
+        tr.beforeStatus === undefined && tr.afterStatus !== undefined
+          ? `Added · ${formatClaimStatusTransitionLabel(tr.afterStatus)}`
+          : tr.beforeStatus !== undefined && tr.afterStatus !== undefined
+            ? `${formatClaimStatusTransitionLabel(tr.beforeStatus)} → ${formatClaimStatusTransitionLabel(tr.afterStatus)}`
+            : tr.afterStatus !== undefined
+              ? formatClaimStatusTransitionLabel(tr.afterStatus)
+              : "Updated";
+      pushItem({
+        text,
+        statusBadge,
+        statusTone: statusToDotTone(tr.afterStatus),
+        ...(claim !== undefined ? { claimId: tr.claimId } : {}),
+      });
     }
 
     if (transitions.length === 0 && persistedBriefing !== undefined) {
-      const opts = { checkFreshness: state.evaluated.checkFreshness };
       for (const item of persistedBriefing.whatHeld) {
-        lines.push(`Held: ${resolveTextWithLiveValues(item.summary, checks, opts)}`);
+        const claim = claimById.get(item.claimId);
+        const text =
+          claim !== undefined
+            ? formatClaimProsePlain(claim, checks, state.evaluated.checkFreshness)
+            : resolveTextWithLiveValues(item.summary, checks, opts);
+        pushItem({
+          text,
+          statusBadge: "Supported",
+          statusTone: "good",
+          ...(claim !== undefined ? { claimId: item.claimId } : {}),
+        });
       }
       for (const item of persistedBriefing.whatRuledOut) {
-        lines.push(`Ruled out: ${resolveTextWithLiveValues(item.summary, checks, opts)}`);
+        const claim = claimById.get(item.claimId);
+        const text =
+          claim !== undefined
+            ? formatClaimProsePlain(claim, checks, state.evaluated.checkFreshness)
+            : resolveTextWithLiveValues(item.summary, checks, opts);
+        pushItem({
+          text,
+          statusBadge: "Rejected",
+          statusTone: "danger",
+          ...(claim !== undefined ? { claimId: item.claimId } : {}),
+        });
       }
       for (const item of persistedBriefing.whatCannotBeDecided) {
+        const claim = claimById.get(item.claimId);
         const suffix = item.needsData
           ? ` (needs ${resolveTextWithLiveValues(item.needsData, checks, opts)})`
           : "";
-        lines.push(`Needs data: ${resolveTextWithLiveValues(item.summary, checks, opts)}${suffix}`);
+        const baseText =
+          claim !== undefined
+            ? formatClaimProsePlain(claim, checks, state.evaluated.checkFreshness)
+            : resolveTextWithLiveValues(item.summary, checks, opts);
+        pushItem({
+          text: `${baseText}${suffix}`,
+          statusBadge: "Needs data",
+          statusTone: "warn",
+          ...(claim !== undefined ? { claimId: item.claimId } : {}),
+        });
       }
     }
 
     const addedChecks = persistedBriefing?.diff.addedCheckIds ?? fallbackBriefing?.addedCheckIds ?? [];
-    if (addedChecks.length > 0 && lines.length === 0) {
-      lines.push(`Ran ${addedChecks.length} ${addedChecks.length === 1 ? "check" : "checks"}.`);
+    if (addedChecks.length > 0 && items.length === 0) {
+      pushItem({
+        text: `Ran ${addedChecks.length} ${addedChecks.length === 1 ? "check" : "checks"}.`,
+      });
     }
 
     if (persistedBriefing?.runLogSummary && persistedBriefing.runLogSummary.trim() !== "") {
-      lines.push(
-        resolveTextWithLiveValues(persistedBriefing.runLogSummary, checks, {
-          checkFreshness: state.evaluated.checkFreshness,
-        }),
-      );
+      pushItem({
+        text: resolveTextWithLiveValues(persistedBriefing.runLogSummary, checks, opts),
+      });
     }
 
-    return [...new Set(lines)].slice(0, 6);
+    return items.slice(0, 8);
   }, [state, persistedBriefing, fallbackBriefing]);
 
   const showStatusBar =
@@ -889,35 +1171,155 @@ export function DraftWorkspace({
     state !== undefined && runBarSlot !== null
       ? createPortal(
           <div className="v2-topbar-controls">
-            <button
-              type="button"
-              className="v2-topbar-btn v2-topbar-btn--back"
-              onClick={onBack}
-              title="Back to Projects"
-            >
-              <ArrowLeft size={13.5} strokeWidth={2} aria-hidden="true" />
-              <span className="v2-topbar-btn-label">Projects</span>
-            </button>
+            <div className="v2-hover-explain-anchor">
+              <button
+                type="button"
+                className={isSourcesOpen ? "v2-topbar-btn v2-topbar-btn--active" : "v2-topbar-btn"}
+                aria-expanded={isSourcesOpen}
+                onClick={() => {
+                  setIsSourcesOpen((open) => !open);
+                  setIsFocusOpen(false);
+                  setIsAutopilotOpen(false);
+                }}
+              >
+                <FileText size={13.5} strokeWidth={1.9} aria-hidden="true" />
+                <span className="v2-topbar-btn-label">Sources</span>
+                <span className="v2-tab-count">{localSources.length + fetchedSources.length}</span>
+              </button>
+              {!isSourcesOpen && (
+                <div className="v2-hover-explain" role="tooltip">
+                  <div className="v2-hover-explain-title">Sources</div>
+                  <p className="v2-hover-explain-body">
+                    Inspect your dropped files and any papers or datasets found online, add new files, or remove sources from this project.
+                  </p>
+                </div>
+              )}
+            </div>
 
-            <button
-              type="button"
-              className={isSourcesOpen ? "v2-topbar-btn v2-topbar-btn--active" : "v2-topbar-btn"}
-              aria-expanded={isSourcesOpen}
-              onClick={() => setIsSourcesOpen((open) => !open)}
-              title="View or manage project sources"
-            >
-              <FileText size={13.5} strokeWidth={1.9} aria-hidden="true" />
-              <span className="v2-topbar-btn-label">Sources</span>
-              <span className="v2-tab-count">{localSources.length + fetchedSources.length}</span>
-            </button>
+            <div className="v2-focus-anchor v2-hover-explain-anchor" ref={focusAnchorRef}>
+              <button
+                type="button"
+                className={isFocusOpen ? "v2-topbar-btn v2-topbar-btn--active" : "v2-topbar-btn"}
+                aria-haspopup="dialog"
+                aria-expanded={isFocusOpen}
+                onClick={() => {
+                  setIsFocusOpen((open) => !open);
+                  setIsAutopilotOpen(false);
+                }}
+              >
+                <Compass size={13.5} strokeWidth={1.9} aria-hidden="true" />
+                <span className="v2-topbar-btn-label">Focus</span>
+                {focusRuleCount > 0 && <span className="v2-tab-count">{focusRuleCount}</span>}
+              </button>
+              {!isFocusOpen && (
+                <div className="v2-hover-explain" role="tooltip">
+                  <div className="v2-hover-explain-title">Focus rules</div>
+                  <p className="v2-hover-explain-body">
+                    Standing instructions applied automatically to every future run—like which subgroups, metrics, or exclusions to keep in mind.
+                  </p>
+                </div>
+              )}
+              {isFocusOpen && (
+                <div className="v2-focus-popover" role="dialog" aria-label="Focus rules">
+                  <div className="v2-focus-popover-head">
+                    <div className="v2-focus-popover-heading">
+                      <h3 className="v2-focus-popover-title">Focus rules</h3>
+                      <p className="v2-focus-popover-subtitle">
+                        Standing rules applied automatically to every future run.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      className="v2-icon-btn"
+                      onClick={() => setIsFocusOpen(false)}
+                      aria-label="Close Focus rules"
+                    >
+                      <X size={14} strokeWidth={2} aria-hidden="true" />
+                    </button>
+                  </div>
+
+                  {focusRuleCount === 0 ? (
+                    <p className="v2-focus-popover-empty">
+                      No standing rules yet. Add one below to steer all future runs.
+                    </p>
+                  ) : (
+                    <ul className="v2-focus-rules-list">
+                      {scopeNoteText !== "" && (() => {
+                        const scopeDisplay = resolveTextWithLiveValues(
+                          scopeNoteText,
+                          state.evaluated.project.checks,
+                          { checkFreshness: state.evaluated.checkFreshness },
+                        );
+                        return (
+                          <li className="v2-focus-rule-row">
+                            <span className="v2-focus-rule-text">{scopeDisplay}</span>
+                            <button
+                              type="button"
+                              className="v2-icon-btn v2-focus-rule-remove"
+                              onClick={() => void handleUpdateMeta({ scopeNotes: "" })}
+                              aria-label={`Remove focus: ${scopeDisplay}`}
+                            >
+                              <X size={13} strokeWidth={2} aria-hidden="true" />
+                            </button>
+                          </li>
+                        );
+                      })()}
+                      {guidanceItems.map((item) => {
+                        const guidanceDisplay = resolveTextWithLiveValues(
+                          item.text,
+                          state.evaluated.project.checks,
+                          { checkFreshness: state.evaluated.checkFreshness },
+                        );
+                        return (
+                          <li key={item.id} className="v2-focus-rule-row">
+                            <span className="v2-focus-rule-text">{guidanceDisplay}</span>
+                            <button
+                              type="button"
+                              className="v2-icon-btn v2-focus-rule-remove"
+                              onClick={() => void handleDeleteGuidance(item.id)}
+                              aria-label={`Remove focus: ${guidanceDisplay}`}
+                            >
+                              <X size={13} strokeWidth={2} aria-hidden="true" />
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+
+                  <form
+                    className="v2-focus-add-form"
+                    onSubmit={(event) => void handleSubmitFocusRule(event)}
+                  >
+                    <input
+                      type="text"
+                      className="v2-input v2-focus-add-input"
+                      value={focusInput}
+                      onChange={(event) => setFocusInput(event.target.value)}
+                      placeholder="Add a standing rule (e.g. ignore mouse data)…"
+                      aria-label="Add focus rule"
+                    />
+                    <button
+                      type="submit"
+                      className="v2-btn v2-btn--primary v2-btn--sm"
+                      disabled={isSavingFocus || focusInput.trim() === ""}
+                    >
+                      {isSavingFocus ? "Saving…" : "Add"}
+                    </button>
+                  </form>
+                </div>
+              )}
+            </div>
 
             {state.figures.length > 0 && (
               <button
                 type="button"
                 className={activeTab === "figures" ? "v2-topbar-btn v2-topbar-btn--active" : "v2-topbar-btn"}
                 aria-pressed={activeTab === "figures"}
-                onClick={() => setActiveTab((tab) => (tab === "figures" ? "draft" : "figures"))}
-                title={activeTab === "figures" ? "Return to findings" : "Browse project figures"}
+                onClick={() => {
+                  setDrawerTarget(undefined);
+                  setActiveTab((tab) => (tab === "figures" ? "draft" : "figures"));
+                }}
               >
                 <ImageIcon size={13.5} strokeWidth={1.9} aria-hidden="true" />
                 <span className="v2-topbar-btn-label">Figures</span>
@@ -925,17 +1327,22 @@ export function DraftWorkspace({
               </button>
             )}
 
-            <div className="v2-autopilot-anchor">
+            <div className="v2-autopilot-anchor v2-hover-explain-anchor">
               <button
                 type="button"
                 className={
                   state.autopilot.isRunning
                     ? "v2-topbar-btn v2-topbar-btn--autopilot-active"
-                    : "v2-topbar-btn"
+                    : isAutopilotOpen
+                      ? "v2-topbar-btn v2-topbar-btn--active"
+                      : "v2-topbar-btn"
                 }
                 aria-haspopup="dialog"
                 aria-expanded={isAutopilotOpen}
-                onClick={() => setIsAutopilotOpen((open) => !open)}
+                onClick={() => {
+                  setIsAutopilotOpen((open) => !open);
+                  setIsFocusOpen(false);
+                }}
               >
                 {state.autopilot.isRunning ? (
                   <>
@@ -952,6 +1359,14 @@ export function DraftWorkspace({
                   </>
                 )}
               </button>
+              {!isAutopilotOpen && (
+                <div className="v2-hover-explain v2-hover-explain--right" role="tooltip">
+                  <div className="v2-hover-explain-title">Full Auto</div>
+                  <p className="v2-hover-explain-body">
+                    Runs autonomously up to your time limit: tests findings against your files, stress-tests them with follow-up checks, compares competing hypotheses, and optionally searches online for missing papers or datasets. Everything it changes can be undone in one click.
+                  </p>
+                </div>
+              )}
               {isAutopilotOpen && (
                 <AutopilotPopover
                   autopilot={state.autopilot}
@@ -974,20 +1389,27 @@ export function DraftWorkspace({
               )}
             </div>
 
-            <button
-              type="button"
-              className="v2-topbar-btn"
-              disabled={isExporting}
-              onClick={() => void handleExport()}
-              title="Export reproducible project bundle"
-            >
-              {isExporting ? (
-                <Loader2 size={13.5} className="v2-spin" aria-hidden="true" />
-              ) : (
-                <Download size={13.5} strokeWidth={2} aria-hidden="true" />
-              )}
-              <span className="v2-topbar-btn-label">Export</span>
-            </button>
+            <div className="v2-hover-explain-anchor">
+              <button
+                type="button"
+                className="v2-topbar-btn"
+                disabled={isExporting}
+                onClick={() => void handleExport()}
+              >
+                {isExporting ? (
+                  <Loader2 size={13.5} className="v2-spin" aria-hidden="true" />
+                ) : (
+                  <Download size={13.5} strokeWidth={2} aria-hidden="true" />
+                )}
+                <span className="v2-topbar-btn-label">Export</span>
+              </button>
+              <div className="v2-hover-explain v2-hover-explain--right" role="tooltip">
+                <div className="v2-hover-explain-title">Export bundle</div>
+                <p className="v2-hover-explain-body">
+                  Saves a standalone reproducible folder containing the draft, figures, runnable Python checks, and a verification script.
+                </p>
+              </div>
+            </div>
 
             <div className="v2-topbar-picker">
               <AgentProgramPicker
@@ -1061,8 +1483,8 @@ export function DraftWorkspace({
     >
       {topBarControls}
 
-      <div className={drawerTarget !== undefined ? "v2-workspace-body v2-workspace-body--drawer-open" : "v2-workspace-body"}>
-        <div className="v2-workspace-main">
+      <div className="v2-workspace-body">
+        <div className="v2-workspace-main" ref={workspaceMainRef}>
           {isReconnecting && (
             <div className="v2-status-notice" role="status">
               <Loader2 size={13} className="v2-spin" aria-hidden="true" />
@@ -1344,36 +1766,93 @@ export function DraftWorkspace({
           {showStatusBar && (
             <section className="v2-status-bar-wrap" aria-label="Run status">
               {isRunningAnything ? (
-                <div className="v2-status-bar v2-status-bar--running" role="status">
-                  <Loader2 size={14} className="v2-spin v2-accent-icon" aria-hidden="true" />
-                  <span className="v2-status-bar-text">{runningStatusText}</span>
-                  {state.autopilot.isRunning && autopilotRemaining !== undefined && (
-                    <span className="v2-topbar-countdown">{autopilotRemaining}</span>
-                  )}
-                  <button
-                    type="button"
-                    className="v2-btn v2-btn--danger v2-btn--xs"
-                    disabled={isAutopilotBusy}
-                    onClick={() =>
-                      state.autopilot.isRunning
-                        ? void handleStopAutopilot()
-                        : void handleStopActiveRun(primaryActiveRun?.id)
-                    }
-                  >
-                    <Square size={10} fill="currentColor" aria-hidden="true" />
-                    Stop
-                  </button>
-                </div>
+                activeWorkerRun?.workers !== undefined && activeWorkerRun.workers.length > 0 ? (
+                  (() => {
+                    const workers = activeWorkerRun.workers;
+                    const completedCount = workers.filter((w) => w.status === "done").length;
+                    const isStillStarting =
+                      completedCount === 0 && workers.every((w) => w.status === "queued");
+                    const summaryCount = isStillStarting
+                      ? "Planning…"
+                      : `${completedCount} of ${workers.length} complete`;
+                    return (
+                      <div
+                        className="v2-status-bar v2-status-bar--running v2-status-bar--parallel"
+                        role="status"
+                      >
+                        <div className="v2-status-bar-head">
+                          <div className="v2-status-bar-lead">
+                            <Loader2 size={14} className="v2-spin v2-accent-icon" aria-hidden="true" />
+                            <span className="v2-status-bar-text">Investigating in parallel</span>
+                            <span className="v2-status-bar-count">· {summaryCount}</span>
+                          </div>
+                          <div className="v2-status-bar-actions">
+                            {state.autopilot.isRunning && autopilotRemaining !== undefined && (
+                              <span className="v2-topbar-countdown">{autopilotRemaining}</span>
+                            )}
+                            <button
+                              type="button"
+                              className="v2-btn v2-btn--ghost v2-btn--xs v2-status-stop-btn"
+                              disabled={isAutopilotBusy}
+                              onClick={handleStopRuns}
+                            >
+                              <Square size={10} fill="currentColor" aria-hidden="true" />
+                              Stop
+                            </button>
+                          </div>
+                        </div>
+                        <ul className="v2-workers-list" aria-label="Parallel workers">
+                          {workers.map((worker) => {
+                            const detail = formatWorkerDetail(worker);
+                            return (
+                              <li
+                                key={worker.id}
+                                className={`v2-worker-row v2-worker-row--${worker.status}`}
+                              >
+                                <span className="v2-worker-status-slot" aria-hidden="true">
+                                  <WorkerStatusIcon status={worker.status} />
+                                </span>
+                                <span className="v2-worker-title" title={worker.title}>
+                                  {worker.title}
+                                </span>
+                                <span className="v2-worker-detail" title={detail}>
+                                  {detail}
+                                </span>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      </div>
+                    );
+                  })()
+                ) : (
+                  <div className="v2-status-bar v2-status-bar--running" role="status">
+                    <Loader2 size={14} className="v2-spin v2-accent-icon" aria-hidden="true" />
+                    <span className="v2-status-bar-text">{runningStatusText}</span>
+                    {state.autopilot.isRunning && autopilotRemaining !== undefined && (
+                      <span className="v2-topbar-countdown">{autopilotRemaining}</span>
+                    )}
+                    <button
+                      type="button"
+                      className="v2-btn v2-btn--ghost v2-btn--xs v2-status-stop-btn"
+                      disabled={isAutopilotBusy}
+                      onClick={handleStopRuns}
+                    >
+                      <Square size={10} fill="currentColor" aria-hidden="true" />
+                      Stop
+                    </button>
+                  </div>
+                )
               ) : (
                 <div className="v2-status-bar" role="status">
                   <span className="v2-status-bar-text">
                     {resolvedRunSummary ?? "Last automated run finished."}
                   </span>
                   <div className="v2-status-bar-actions">
-                    {whatChangedLines.length > 0 && (
+                    {whatChangedItems.length > 0 && (
                       <button
                         type="button"
-                        className="v2-btn v2-btn--ghost v2-btn--xs"
+                        className="v2-row-action-btn"
                         aria-expanded={isWhatChangedOpen}
                         onClick={() => setIsWhatChangedOpen((open) => !open)}
                       >
@@ -1388,7 +1867,7 @@ export function DraftWorkspace({
                     {undoAvailable && (
                       <button
                         type="button"
-                        className="v2-btn v2-btn--ghost v2-btn--xs"
+                        className="v2-row-action-btn"
                         disabled={isUndoingFullAuto || isRunningAnything}
                         title="Undo available until your next edit"
                         onClick={() => void handleUndoFullAuto()}
@@ -1398,17 +1877,53 @@ export function DraftWorkspace({
                         ) : (
                           <Undo2 size={12} strokeWidth={2} aria-hidden="true" />
                         )}
-                        Undo
+                        <span>Undo</span>
                       </button>
                     )}
                   </div>
                 </div>
               )}
 
-              {!isRunningAnything && isWhatChangedOpen && whatChangedLines.length > 0 && (
-                <ul className="v2-status-bar-details">
-                  {whatChangedLines.map((line, idx) => (
-                    <li key={idx}>{line}</li>
+              {!isRunningAnything && isWhatChangedOpen && whatChangedItems.length > 0 && (
+                <ul className="v2-what-changed-list">
+                  {whatChangedItems.map((item, idx) => (
+                    <li key={idx} className="v2-what-changed-item">
+                      {item.claimId !== undefined ? (
+                        <button
+                          type="button"
+                          className="v2-what-changed-btn"
+                          onClick={() => {
+                            const target = state.evaluated.claims.find((c) => c.claim.id === item.claimId);
+                            if (target !== undefined && target.claim.retiredAt === undefined) {
+                              setFocusedAskClaimId(item.claimId);
+                            }
+                            openDetailView({ claimId: item.claimId, tab: "evidence" });
+                          }}
+                        >
+                          {item.statusBadge !== undefined && (
+                            <span
+                              className={`v2-status-dot-row v2-status-dot-row--${item.statusTone ?? "neutral"} v2-what-changed-status`}
+                            >
+                              <span className="v2-status-dot" aria-hidden="true" />
+                              <span className="v2-status-dot-label">{item.statusBadge}</span>
+                            </span>
+                          )}
+                          <span className="v2-what-changed-text">{item.text}</span>
+                        </button>
+                      ) : (
+                        <div className="v2-what-changed-static">
+                          {item.statusBadge !== undefined && (
+                            <span
+                              className={`v2-status-dot-row v2-status-dot-row--${item.statusTone ?? "neutral"} v2-what-changed-status`}
+                            >
+                              <span className="v2-status-dot" aria-hidden="true" />
+                              <span className="v2-status-dot-label">{item.statusBadge}</span>
+                            </span>
+                          )}
+                          <span className="v2-what-changed-text">{item.text}</span>
+                        </div>
+                      )}
+                    </li>
                   ))}
                 </ul>
               )}
@@ -1416,61 +1931,85 @@ export function DraftWorkspace({
           )}
 
           {activeTab === "draft" ? (
-            <DraftDocument
-              evaluated={state.evaluated}
-              sources={state.sources}
-              figures={state.figures}
-              guidance={guidanceItems}
-              activeRuns={state.activeRuns}
-              overviewSummary={overviewSummary}
-              suggestedQuestions={suggestedQuestions}
-              directionBrief={directionBrief}
-              allowWebSearch={allowWebSearch}
-              answerSummary={answerSummary}
-              selectedClaimId={focusedAskClaimId ?? drawerTarget?.claimId}
-              onUpdateMeta={handleUpdateMeta}
-              onSelectQuestion={handleSelectQuestion}
-              onToggleAllowWebSearch={handleToggleAllowWebSearch}
-              onStartDirectionGrill={handleStartDirectionGrill}
-              onResolveDirectionGrill={handleResolveDirectionGrill}
-              onAddSources={handleChooseFiles}
-              onSearchPapers={handleSearchPapers}
-              onStartIntake={handleStartIntake}
-              onEditClaim={handleEditClaim}
-              onPinClaim={handlePinClaim}
-              onDismissClaim={handleDismissClaim}
-              onAddGuidance={handleAddGuidance}
-              onDeleteGuidance={handleDeleteGuidance}
-              onAcceptChange={handleAcceptChange}
-              onRejectChange={handleRejectChange}
-              onInspectClaim={(claimId, checkId) => {
-                const target = state.evaluated.claims.find((c) => c.claim.id === claimId);
-                if (target !== undefined && target.claim.retiredAt === undefined) {
-                  setFocusedAskClaimId(claimId);
-                }
-                setDrawerTarget({ claimId, ...(checkId !== undefined ? { checkId } : {}), tab: "evidence" });
-              }}
-              onInspectLiveValue={(claimId, checkId) => {
-                const target = state.evaluated.claims.find((c) => c.claim.id === claimId);
-                if (target !== undefined && target.claim.retiredAt === undefined) {
-                  setFocusedAskClaimId(claimId);
-                }
-                setDrawerTarget({ claimId, checkId, tab: "params" });
-              }}
-              onChallengeClaim={handleChallengeClaim}
-              onTestClaim={handleTestClaim}
-              onSearchForClaim={handleSearchForClaim}
-            />
+            drawerTarget !== undefined ? (
+              <EvidenceDrawer
+                projectId={projectId}
+                evaluated={state.evaluated}
+                sources={state.sources}
+                figures={state.figures}
+                claimId={drawerTarget.claimId}
+                initialCheckId={drawerTarget.checkId}
+                initialTab={drawerTarget.tab}
+                onStateUpdated={adoptState}
+                onClose={closeDetailView}
+                onOpenFigureLightbox={(checkId) => setLightboxCheckId(checkId)}
+                onPinClaim={handlePinClaim}
+                onEditClaim={handleEditClaim}
+                onDismissClaim={handleDismissClaim}
+                onChallengeClaim={handleChallengeClaim}
+                onTestClaim={handleTestClaim}
+                onAddHypothesis={handleAddHypothesis}
+              />
+            ) : (
+              <DraftDocument
+                evaluated={state.evaluated}
+                sources={state.sources}
+                figures={state.figures}
+                activeRuns={state.activeRuns}
+                overviewSummary={overviewSummary}
+                suggestedQuestions={suggestedQuestions}
+                directionBrief={directionBrief}
+                allowWebSearch={allowWebSearch}
+                answerSummary={answerSummary}
+                selectedClaimId={focusedAskClaimId}
+                onUpdateMeta={handleUpdateMeta}
+                onSelectQuestion={handleSelectQuestion}
+                onToggleAllowWebSearch={handleToggleAllowWebSearch}
+                onStartDirectionGrill={handleStartDirectionGrill}
+                onResolveDirectionGrill={handleResolveDirectionGrill}
+                onAddSources={handleChooseFiles}
+                onSearchPapers={handleSearchPapers}
+                onStartIntake={handleStartIntake}
+                onEditClaim={handleEditClaim}
+                onPinClaim={handlePinClaim}
+                onDismissClaim={handleDismissClaim}
+                onAcceptChange={handleAcceptChange}
+                onRejectChange={handleRejectChange}
+                onInspectClaim={(claimId, checkId) => {
+                  const target = state.evaluated.claims.find((c) => c.claim.id === claimId);
+                  if (target !== undefined && target.claim.retiredAt === undefined) {
+                    setFocusedAskClaimId(claimId);
+                  }
+                  openDetailView({
+                    claimId,
+                    ...(checkId !== undefined ? { checkId } : {}),
+                    tab: "evidence",
+                  });
+                }}
+                onInspectLiveValue={(claimId, checkId) => {
+                  const target = state.evaluated.claims.find((c) => c.claim.id === claimId);
+                  if (target !== undefined && target.claim.retiredAt === undefined) {
+                    setFocusedAskClaimId(claimId);
+                  }
+                  openDetailView({ claimId, checkId, tab: "params" });
+                }}
+                onChallengeClaim={handleChallengeClaim}
+                onTestClaim={handleTestClaim}
+                onSearchForClaim={handleSearchForClaim}
+                onOpenFigureLightbox={(checkId) => setLightboxCheckId(checkId)}
+                onAddHypothesis={handleAddHypothesis}
+              />
+            )
           ) : (
             <div className="v2-figures-container">
               <div className="v2-figures-back-row">
                 <button
                   type="button"
-                  className="v2-btn v2-btn--ghost v2-btn--sm"
+                  className="v2-row-action-btn"
                   onClick={() => setActiveTab("draft")}
                 >
                   <ArrowLeft size={13} strokeWidth={2} aria-hidden="true" />
-                  Back to findings
+                  <span>Back to findings</span>
                 </button>
               </div>
               <FiguresGallery
@@ -1479,7 +2018,7 @@ export function DraftWorkspace({
                 checks={state.evaluated.project.checks}
                 checkFreshness={state.evaluated.checkFreshness}
                 onInspectCheck={(checkId, claimId) =>
-                  setDrawerTarget({
+                  openDetailView({
                     checkId,
                     ...(claimId !== undefined ? { claimId } : {}),
                     tab: "evidence",
@@ -1490,27 +2029,6 @@ export function DraftWorkspace({
             </div>
           )}
         </div>
-
-        {drawerTarget !== undefined && (
-          <>
-            <div
-              className="v2-drawer-backdrop"
-              onClick={() => setDrawerTarget(undefined)}
-              aria-hidden="true"
-            />
-            <EvidenceDrawer
-              projectId={projectId}
-              evaluated={state.evaluated}
-              sources={state.sources}
-              figures={state.figures}
-              claimId={drawerTarget.claimId}
-              initialCheckId={drawerTarget.checkId}
-              initialTab={drawerTarget.tab}
-              onStateUpdated={adoptState}
-              onClose={() => setDrawerTarget(undefined)}
-            />
-          </>
-        )}
       </div>
 
       <footer className="v2-ask-bar-wrap">
@@ -1531,7 +2049,7 @@ export function DraftWorkspace({
                     onClick={() => {
                       setFocusedAskClaimId(undefined);
                       if (focusedAskClaimId === undefined && drawerTarget !== undefined) {
-                        setDrawerTarget(undefined);
+                        closeDetailView();
                       }
                     }}
                     aria-label="Clear focused finding"
@@ -1550,23 +2068,9 @@ export function DraftWorkspace({
               className="v2-ask-input"
               value={askPrompt}
               onChange={(event) => setAskPrompt(event.target.value)}
-              placeholder={
-                saveAsFocus
-                  ? "Add a standing focus rule for future runs (e.g. ignore mouse data)…"
-                  : "Ask a question, propose a hypothesis, search for papers/data, or steer the focus…"
-              }
+              placeholder="Ask a question, propose a hypothesis, search for papers or data, or steer the next run…"
               aria-label="Ask or steer project"
             />
-            <button
-              type="button"
-              aria-pressed={saveAsFocus}
-              className={saveAsFocus ? "v2-always-toggle v2-always-toggle--active" : "v2-always-toggle"}
-              onClick={() => setSaveAsFocus((on) => !on)}
-              title="Save this instruction as a standing Focus rule for all future runs"
-            >
-              <Compass size={12} strokeWidth={2} aria-hidden="true" />
-              <span>Always</span>
-            </button>
             <button
               type="submit"
               className="v2-btn v2-btn--primary v2-ask-send"
@@ -1577,7 +2081,7 @@ export function DraftWorkspace({
               ) : (
                 <Send size={14} strokeWidth={2} aria-hidden="true" />
               )}
-              <span>{saveAsFocus ? "Save focus" : "Send"}</span>
+              <span>Send</span>
             </button>
           </div>
         </form>
@@ -1650,6 +2154,132 @@ export function DraftWorkspace({
           </button>
         </div>
       )}
+
+      {activeLightboxFigure !== undefined &&
+        activeLightboxFigure.figureUrl !== undefined &&
+        createPortal(
+          <div
+            className="v2-lightbox-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Figure viewer"
+            onClick={(event) => {
+              if (event.target === event.currentTarget) {
+                setLightboxCheckId(undefined);
+              }
+            }}
+          >
+            <div className="v2-lightbox-shell" onClick={(event) => event.stopPropagation()}>
+              <div className="v2-lightbox-bar">
+                <div className="v2-lightbox-title">
+                  <span className="v2-lightbox-title-main">
+                    {resolveTextWithLiveValues(
+                      activeLightboxFigure.checkTitle,
+                      state.evaluated.project.checks,
+                      { checkFreshness: state.evaluated.checkFreshness },
+                    )}
+                  </span>
+                  {activeLightboxFigure.caption !== undefined &&
+                    activeLightboxFigure.caption.trim() !== "" && (
+                      <span className="v2-lightbox-caption">
+                        {resolveTextWithLiveValues(
+                          activeLightboxFigure.caption,
+                          state.evaluated.project.checks,
+                          { checkFreshness: state.evaluated.checkFreshness },
+                        )}
+                      </span>
+                    )}
+                </div>
+
+                <div className="v2-lightbox-controls">
+                  {lightboxFigures.length > 1 && (
+                    <div className="v2-lightbox-nav">
+                      <button
+                        type="button"
+                        className="v2-icon-btn"
+                        onClick={() => {
+                          const prevIdx =
+                            activeLightboxIndex <= 0
+                              ? lightboxFigures.length - 1
+                              : activeLightboxIndex - 1;
+                          setLightboxCheckId(lightboxFigures[prevIdx]?.checkId);
+                        }}
+                        aria-label="Previous figure"
+                        title="Previous figure (←)"
+                      >
+                        <ArrowLeft size={15} strokeWidth={2} aria-hidden="true" />
+                      </button>
+                      <span className="v2-lightbox-counter">
+                        {activeLightboxIndex + 1} / {lightboxFigures.length}
+                      </span>
+                      <button
+                        type="button"
+                        className="v2-icon-btn"
+                        onClick={() => {
+                          const nextIdx =
+                            activeLightboxIndex >= lightboxFigures.length - 1
+                              ? 0
+                              : activeLightboxIndex + 1;
+                          setLightboxCheckId(lightboxFigures[nextIdx]?.checkId);
+                        }}
+                        aria-label="Next figure"
+                        title="Next figure (→)"
+                      >
+                        <ArrowRight size={15} strokeWidth={2} aria-hidden="true" />
+                      </button>
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    className="v2-row-action-btn"
+                    aria-pressed={lightboxZoomActual}
+                    onClick={() => setLightboxZoomActual((actual) => !actual)}
+                    title={lightboxZoomActual ? "Fit figure to window" : "View at 100% size"}
+                  >
+                    {lightboxZoomActual ? "Fit" : "100%"}
+                  </button>
+
+                  <button
+                    type="button"
+                    className="v2-icon-btn"
+                    onClick={() => setLightboxCheckId(undefined)}
+                    aria-label="Close figure viewer"
+                    title="Close (Esc)"
+                  >
+                    <X size={16} strokeWidth={2} aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+
+              <div
+                className={
+                  lightboxZoomActual
+                    ? "v2-lightbox-stage v2-lightbox-stage--actual"
+                    : "v2-lightbox-stage"
+                }
+                onClick={(event) => {
+                  if (event.target === event.currentTarget) {
+                    setLightboxCheckId(undefined);
+                  }
+                }}
+              >
+                <img
+                  src={activeLightboxFigure.figureUrl}
+                  alt={resolveTextWithLiveValues(
+                    activeLightboxFigure.checkTitle,
+                    state.evaluated.project.checks,
+                    { checkFreshness: state.evaluated.checkFreshness },
+                  )}
+                  className={
+                    lightboxZoomActual ? "v2-lightbox-img v2-lightbox-img--actual" : "v2-lightbox-img"
+                  }
+                />
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

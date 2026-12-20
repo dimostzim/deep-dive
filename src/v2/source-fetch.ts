@@ -27,9 +27,9 @@ export const FETCHED_SOURCES_SUBDIR = "fetched";
 export const MAX_FETCH_PAPER_BYTES = 50 * 1024 * 1024;
 export const MAX_FETCH_TABLE_BYTES = 50 * 1024 * 1024;
 export const MAX_FETCH_SESSION_BYTES = 100 * 1024 * 1024;
-export const MAX_FETCH_PAPERS_PER_RUN = 3;
-export const MAX_FETCH_TABLES_PER_RUN = 1;
-export const MAX_FETCH_SOURCES_PER_PROJECT = 10;
+export const MAX_FETCH_PAPERS_PER_RUN = 10;
+export const MAX_FETCH_TABLES_PER_RUN = 5;
+export const MAX_FETCH_SOURCES_PER_PROJECT = 30;
 
 const SOURCES_DIR = "sources";
 const PDF_VERIFY_TIMEOUT_MS = 15_000;

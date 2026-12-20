@@ -3,6 +3,7 @@
 import type { V2SourceInfo } from "./api-types.ts";
 import type { CsvProfile } from "./csv-profile.ts";
 import { effectiveVerdict } from "./evaluator.ts";
+import type { V2WorkstreamSpec } from "./orchestrator.ts";
 import type {
   AuthorStamp,
   Check,
@@ -63,6 +64,9 @@ export function extractRejectedChangeNotes(
 }
 
 const MAX_PROMPT_CSV_COLUMNS = 60;
+
+const ANSWER_SUMMARY_STYLE_RULE =
+  "2 short plain-English takeaway sentences (~40–50 words max) directly answering the project question and noting the single biggest caveat or gap—NO parenthetical number dumps, confidence intervals, p-values, or raw column names (exact metrics and figures belong in the Findings below)";
 
 /**
  * Formats profiled CSV columns into a compact JSON-serializable summary for prompts,
@@ -225,15 +229,16 @@ export function createDirectionPrompt(
     JSON.stringify(payload, null, 2),
     "",
     "Tasks:",
-    "1. Set `overviewSummary` in `proposal.json` to 2 to 3 plain sentences summarizing what the dropped files actually contain (datasets or papers, measurements/columns, populations/organisms, and scope).",
+    "1. Set `overviewSummary` in `proposal.json` to 2 to 3 short, plain-English sentences for a scientist summarizing what the dropped files cover (data scope, biological or experimental context, and papers). Do NOT list raw column names, snake_case identifiers, or file paths—describe concepts in plain words (for example, 'evolutionary conservation and transcript region').",
     "2. Set `directionQuestions` in `proposal.json` to 1 to 3 crisp multiple-choice questions that genuinely steer which analyses and comparisons will run next.",
     "",
     "Question rules:",
     ...questionRules,
     "- Anti-filler: ask ONLY if the answer changes which analyses or comparisons run. Never ask something the CSV/TSV column profile already answers.",
+    "- Plain scientific English: write every `prompt` and option `label` without raw column names, snake_case identifiers, or filenames (for example, say 'excluding read support' or 'by transcript region' rather than raw column headers).",
     "- Keep each `prompt` at most 120 characters.",
     "- Provide 2 to 4 concrete `options` per question (`{ id, label, recommended? }`), each `label` at most 80 characters, with unique option IDs and EXACTLY ONE option marked `\"recommended\": true`.",
-    "- Every question MUST include a non-empty `groundedIn` array listing exact filenames from `sources` or exact column names from `csvProfiles` proving the question is grounded in these files.",
+    "- Every question MUST include a non-empty `groundedIn` array listing exact filenames from `sources` or exact column names from `csvProfiles` for internal grounding verification (never shown as UI tags).",
     "- Do NOT ask about web search (the interface already shows a dedicated Allow web search toggle).",
     "- Leave `checks` and `changes` omitted or empty (`[]`), and do NOT use `{{...}}` placeholders.",
   ].join("\n");
@@ -288,7 +293,7 @@ export function createIntakePrompt(
       JSON.stringify(payload, null, 2),
       "",
       "Tasks:",
-      "1. Set `overviewSummary` in `proposal.json` to 2 to 3 plain sentences summarizing what the source files contain (experimental datasets or papers, measurements/columns, populations/organisms, and scope).",
+      "1. Set `overviewSummary` in `proposal.json` to 2 to 3 short, plain-English sentences for a scientist summarizing what the source files cover (data scope, biological or experimental context, and papers), without listing raw column names, snake_case identifiers, or file paths.",
       "2. Set `suggestedQuestions` in `proposal.json` to an array of exactly 3 concrete, specific research questions that these sources can investigate (plain question strings with no leading numbering).",
       "3. Only propose high-signal findings (`checks` and `changes`) or open hypotheses if clearly warranted directly by the files; leaving `checks: []` and `changes: []` is completely valid for blank-question intake.",
       ...(isPapersOnly
@@ -319,7 +324,7 @@ export function createIntakePrompt(
       "3. Surface genuine cross-paper agreements and disagreements clearly: when papers disagree on an effect or mechanism, link both supporting (`verdict: \"supports\"`) and contradicting (`verdict: \"contradicts\"`) passage checks to the same claim so disagreement is explicitly captured.",
       "4. Where the question benefits from competing explanations, propose coherent competing hypotheses sharing a `proposedCompetingGroupId` and `proposedExplainsClaimId` explaining the SAME observation under the SAME conditions, each setting `proposedNeedsData` (10 to 300 characters, with NO primary or replication links) naming the exact missing measurement required to distinguish them. Do NOT force a rival group when the question does not benefit from one.",
       "5. Set `proposedRelevanceRole` (`\"direct\" | \"limitation\" | \"alternative\" | \"background\"`) and `proposedRelevanceNote` (1 concise line explaining how it relates to the question) on every proposed claim or hypothesis.",
-      "6. Set `answerSummary` in `proposal.json` to 2 to 3 plain sentences directly answering the project question plus the single biggest limitation or missing evidence in these papers.",
+      `6. Set \`answerSummary\` in \`proposal.json\` to ${ANSWER_SUMMARY_STYLE_RULE}.`,
       "",
       "Rules:",
       "- Quote passages verbatim from the PDF page cited; never paraphrase inside `passage.quote` or guess page numbers.",
@@ -346,7 +351,7 @@ export function createIntakePrompt(
     "   - Use `proposedNeedsData` (10 to 300 characters, with NO primary or replication evidence links) when a plausible rival mechanism cannot be tested because the required measurement is missing from the sources.",
     "   - Do NOT force a rival group when the question does not benefit from one, and never propose logical-complement negation pairs.",
     "4. Set `proposedRelevanceRole` (`\"direct\" | \"limitation\" | \"alternative\" | \"background\"`) and `proposedRelevanceNote` (1 concise line explaining how it relates to the question) on every proposed claim or hypothesis.",
-    "5. Set `answerSummary` in `proposal.json` to 2 to 3 plain sentences directly answering the project question plus the biggest limitation or caveat.",
+    `5. Set \`answerSummary\` in \`proposal.json\` to ${ANSWER_SUMMARY_STYLE_RULE}.`,
     "",
     "Rules:",
     "- Report only what is directly supported by the files; mark gaps as unknown rather than guessing.",
@@ -674,7 +679,7 @@ export function createAskPrompt(
           "- Because there are no CSV/TSV data files, do NOT write Python scripts over hand-transcribed numbers from PDF tables unless the scientist explicitly requested a quantitative comparison of published values. Use verified verbatim `kind: \"passage\"` checks.",
         ]
       : []),
-    "- Update `answerSummary` in `proposal.json` (2 to 3 plain sentences) if the new evidence sharpens the direct answer to the project question.",
+    `- Update \`answerSummary\` in \`proposal.json\` if the new evidence sharpens the direct answer: write ${ANSWER_SUMMARY_STYLE_RULE}.`,
     "- Respect all scientist `guidance` notes and avoid repeating proposals rejected in `rejectedChangeNotes`.",
   ].join("\n");
 }
@@ -750,7 +755,7 @@ export function createPapersComparisonPrompt(
     "2. For each active claim, inspect other papers that have not yet been cited on that claim:",
     "   - Attach verified `kind: \"passage\"` checks with `verdict: \"supports\"` when another paper independently corroborates the claim, or `verdict: \"contradicts\"` when another paper reports conflicting results, null effects, or opposite direction.",
     "   - If papers disagree because of differing assays, cohorts, or conditions, explain the methodological conflict clearly and propose a `reword-claim` or competing hypothesis with `proposedNeedsData` naming the exact experiment or dataset needed to resolve the disagreement.",
-    "3. Update `answerSummary` in `proposal.json` (2 to 3 plain sentences) if cross-paper comparison changes or sharpens the overall answer and its main limitation.",
+    `3. Update \`answerSummary\` in \`proposal.json\` if cross-paper comparison changes or sharpens the overall answer: write ${ANSWER_SUMMARY_STYLE_RULE}.`,
     "4. Respect all scientist `guidance` notes and avoid repeating proposals rejected in `rejectedChangeNotes`.",
   ].join("\n");
 }
@@ -788,7 +793,7 @@ export function createReadNewSourcesPrompt(
           "2. For newly added PDF papers, extract verified verbatim `kind: \"passage\"` checks (`sourceFile`, `page`, exact verbatim `quote`) and do NOT write Python scripts over hand-copied PDF numbers.",
         ]),
     "3. Propose new concise 1-sentence findings (at most 3 numbers, with `proposedRelevanceRole` and `proposedRelevanceNote`) only where the new source(s) contribute distinct, question-relevant evidence not already captured.",
-    "4. Update `answerSummary` in `proposal.json` (2 to 3 plain sentences) if the new source(s) change the answer or narrow the biggest limitation.",
+    `4. Update \`answerSummary\` in \`proposal.json\` if the new source(s) change the answer: write ${ANSWER_SUMMARY_STYLE_RULE}.`,
     "5. Respect all scientist `guidance` notes and avoid repeating proposals rejected in `rejectedChangeNotes`.",
   ].join("\n");
 }
@@ -834,12 +839,14 @@ export function createSearchDiscoveryPrompt(
     ],
   };
 
+  const paperNoun = brief.maxPapers === 1 ? "paper" : "papers";
+  const tableNoun = brief.maxTables === 1 ? "table" : "tables";
   const kindGuidance =
     brief.kind === "papers"
-      ? `Find up to ${brief.maxPapers} directly downloadable open-access papers (kind: "paper"). Do not include tables.`
+      ? `Find up to ${brief.maxPapers} directly downloadable open-access ${paperNoun} (kind: "paper"). Do not include tables.`
       : brief.kind === "data"
-        ? `Find up to ${brief.maxTables} directly downloadable public CSV or TSV data table (kind: "table"). Do not include papers.`
-        : `Find up to ${brief.maxPapers} directly downloadable open-access papers (kind: "paper") and/or up to ${brief.maxTables} directly downloadable public CSV or TSV data table (kind: "table").`;
+        ? `Find up to ${brief.maxTables} directly downloadable public CSV or TSV data ${tableNoun} (kind: "table"). Do not include papers.`
+        : `Find up to ${brief.maxPapers} directly downloadable open-access ${paperNoun} (kind: "paper") and/or up to ${brief.maxTables} directly downloadable public CSV or TSV data ${tableNoun} (kind: "table").`;
 
   return [
     "You are running Turn A (web source discovery) for a scientific research project.",
@@ -926,7 +933,194 @@ export function createSearchAnalysisPrompt(
         ]
       : []),
     "- Keep-only-if-used rule: only cite a newly fetched file if it genuinely provides relevant evidence for the question or target claim. If a downloaded file turns out to be off-topic or unhelpful, leave it uncited (return `checks: []`, `changes: []` if none are useful) so it is discarded automatically.",
-    "- Set `proposedRelevanceRole` (`\"direct\" | \"limitation\" | \"alternative\" | \"background\"`) and `proposedRelevanceNote` (1 line) on any proposed claim, and update `answerSummary` if warranted.",
+    "- Set `proposedRelevanceRole` (`\"direct\" | \"limitation\" | \"alternative\" | \"background\"`) and `proposedRelevanceNote` (1 line) on any proposed claim.",
+    `- Update \`answerSummary\` in \`proposal.json\` if warranted: write ${ANSWER_SUMMARY_STYLE_RULE}.`,
     "- Respect all scientist `guidance` notes and avoid repeating proposals rejected in `rejectedChangeNotes`.",
+  ].join("\n");
+}
+
+/**
+ * Builds the fast Stage 1 Orchestrator planning prompt.
+ * Produces 2–4 non-overlapping parallel workstreams in `proposal.json` without running Python or checks.
+ */
+export function createOrchestratorPlanPrompt(
+  project: DraftProject,
+  sources: readonly V2SourceInfo[],
+  csvProfiles: readonly CsvProfile[],
+  rejectedNotes: readonly string[] = [],
+): string {
+  const hasTabular = csvProfiles.length > 0;
+  const payload: Record<string, unknown> = {
+    question: project.question.trim(),
+    scopeNotes: project.scopeNotes.trim(),
+    sources: sources.map((s) => ({
+      name: s.name,
+      kind: s.kind,
+      ...(s.origin !== undefined ? { origin: s.origin } : {}),
+      ...(s.summary !== undefined ? { summary: s.summary } : {}),
+      ...(s.columns !== undefined ? { columns: s.columns } : {}),
+    })),
+  };
+  if (hasTabular) {
+    payload.csvProfiles = summarizeCsvProfilesForPrompt(csvProfiles);
+  }
+  const guidance = project.guidance ?? [];
+  if (guidance.length > 0) {
+    payload.guidance = guidance.map((g) => ({
+      id: g.id,
+      text: g.text,
+      ...(g.claimId !== undefined ? { claimId: g.claimId } : {}),
+    }));
+  }
+  if (rejectedNotes.length > 0) {
+    payload.rejectedChangeNotes = rejectedNotes;
+  }
+
+  return [
+    "You are the Research Orchestrator planning a fast, parallel first-wave investigation.",
+    "Do NOT write Python scripts, do NOT run checks, do NOT propose `checks` or `changes`, and do NOT search the web.",
+    "",
+    "Project input (JSON):",
+    JSON.stringify(payload, null, 2),
+    "",
+    "Task:",
+    "Split this investigation into 2 to 4 genuinely independent, non-overlapping worker tasks in `proposal.json` under `workstreams` so parallel workers can run simultaneously and land findings progressively.",
+    "",
+    "Output format inside `proposal.json`:",
+    JSON.stringify(
+      {
+        workstreams: [
+          {
+            id: "short-slug",
+            title: "Plain 3–6 word title",
+            goal: "1–2 plain sentences specifying what this worker checks and what it leaves to sibling workers.",
+            kind: hasTabular ? "data | papers | mixed" : "papers",
+            estimatedSpeed: "fast | medium",
+          },
+        ],
+      },
+      null,
+      2,
+    ),
+    "",
+    "Rules:",
+    "- Produce 2 to 4 workstreams (never more than 4). Each worker owns a distinct angle—no two workers should run the same analysis or duplicate the same script.",
+    "- At least ONE workstream MUST have `estimatedSpeed: \"fast\"` (for example, a quick dataset/split/balance audit or fast baseline check) so verified findings appear on screen quickly while deeper workers finish.",
+    ...(hasTabular
+      ? [
+          "- Keep each data workstream tight and fast on CPU (1–2 focused checks per worker, avoiding heavy multi-minute deep-learning training loops on the first wave; prefer fast baselines, ablations, stratified checks, or lightweight models).",
+          "- If the project includes both papers and data tables, assign papers/literature baselines to a dedicated `papers` workstream so it runs in parallel with `data` workers.",
+        ]
+      : [
+          "- Because there are no CSV/TSV data tables, EVERY workstream MUST have `kind: \"papers\"` (verbatim verified PDF passages and cross-paper synthesis; no Python data scripts).",
+        ]),
+    "- Write every `title` (max 80 chars) and `goal` (max 320 chars) in plain scientific English without raw snake_case column dumps or `{{...}}` placeholders.",
+    "- Respect all scientist `guidance` notes and avoid repeating proposals already rejected in `rejectedChangeNotes`.",
+    "- Leave `checks` and `changes` omitted or empty (`[]`).",
+  ].join("\n");
+}
+
+/**
+ * Builds a focused parallel worker prompt scoped strictly to one orchestrator workstream.
+ */
+export function createWorkerTaskPrompt(
+  project: DraftProject,
+  workstream: V2WorkstreamSpec,
+  siblingWorkstreams: readonly V2WorkstreamSpec[],
+  sourceFiles: readonly string[],
+  context: PromptContextOptions = {},
+): string {
+  const csvProfiles = context.csvProfiles ?? [];
+  const guidance = context.guidance ?? [];
+  const rejectedNotes = context.rejectedNotes ?? [];
+  const isPapersOnlyWorker = workstream.kind === "papers" || csvProfiles.length === 0;
+
+  const payload: Record<string, unknown> = {
+    question: project.question.trim(),
+    scopeNotes: project.scopeNotes.trim(),
+    assignedWorkstream: workstream,
+    siblingWorkstreamsRunningInParallel: siblingWorkstreams
+      .filter((s) => s.id !== workstream.id)
+      .map((s) => ({ id: s.id, title: s.title, goal: s.goal, kind: s.kind })),
+    sourceFiles: [...sourceFiles],
+  };
+  if (!isPapersOnlyWorker && csvProfiles.length > 0) {
+    payload.csvProfiles = summarizeCsvProfilesForPrompt(csvProfiles);
+  }
+  if (guidance.length > 0) {
+    payload.guidance = guidance.map((g) => ({
+      id: g.id,
+      text: g.text,
+      ...(g.claimId !== undefined ? { claimId: g.claimId } : {}),
+    }));
+  }
+  if (rejectedNotes.length > 0) {
+    payload.rejectedChangeNotes = rejectedNotes;
+  }
+
+  return [
+    `You are a focused parallel research worker assigned strictly to: "${workstream.title}".`,
+    "Other sibling workers are running at the same time on separate workstreams—stay strictly within your assigned scope and do NOT duplicate sibling workstreams.",
+    "",
+    "Worker input (JSON):",
+    JSON.stringify(payload, null, 2),
+    "",
+    "Tasks:",
+    ...(isPapersOnlyWorker
+      ? [
+          "1. Produce 1 to 2 verified `kind: \"passage\"` checks with exact verbatim quotes copied from the PDF text and accurate `page` numbers addressing your assigned workstream.",
+          "2. Do NOT write Python scripts over hand-transcribed numbers from PDF tables.",
+          "3. Propose 1 to 2 crisp, question-relevant claims (`add-claim`) grounded in those verified passages, setting `proposedRelevanceRole`, `proposedRelevanceNote`, and `proposedNeedsData` where local data is needed.",
+        ]
+      : [
+          "1. Produce 1 to 2 focused, reproducible Python `kind: \"data\"` checks (plus verified PDF `passage` checks only if directly needed for comparison) addressing ONLY your assigned workstream.",
+          "2. RUNTIME BUDGET: Keep each Python script fast and lean—it MUST finish in under 45 seconds on CPU. Do NOT train slow multi-minute neural networks or run huge grid searches on this first pass; use fast vectorized baselines, concise cross-validation/holdout runs, or lightweight models that complete reliably and emit `<out>/figure.svg`, finite `metrics`, and keyed `table` summaries.",
+          "3. Propose 1 to 2 crisp, question-relevant claims (`add-claim`) backed by your checks with live value references (`{{checkId:metric}}`), setting `proposedRelevanceRole` and `proposedRelevanceNote`.",
+        ]),
+    `- Use unique check IDs prefixed with your workstream slug (for example, \`chk-${workstream.id}-...\`) so they never collide with sibling workers.`,
+    "- Write claim prose and titles in plain scientific English without raw snake_case column dumps.",
+    "- Respect all scientist `guidance` notes and avoid repeating proposals already rejected in `rejectedChangeNotes`.",
+  ].join("\n");
+}
+
+/**
+ * Builds the fast Stage 3 cross-worker synthesis prompt (no Python/checks) that writes one
+ * unified plain-English `answerSummary` across all verified findings landed by the wave.
+ */
+export function createWaveSynthesisPrompt(
+  project: DraftProject,
+  evaluated: EvaluatedProject,
+  workerSummaries: ReadonlyArray<{ title: string; findingsAdded: number; checksAdded: number }>,
+): string {
+  const liveClaims = evaluated.claims
+    .filter((c) => c.claim.retiredAt === undefined)
+    .map((c) => ({
+      id: c.claim.id,
+      status: c.primaryStatus,
+      role: c.claim.relevanceRole ?? "direct",
+      text: c.claim.text,
+      evidenceCheckIds: c.claim.evidence.map((e) => e.checkId),
+    }));
+
+  return [
+    "You are synthesizing the results of a completed parallel investigation wave into a concise answer.",
+    "Do NOT write Python scripts, do NOT run checks, do NOT propose `checks` or `changes`, and do NOT search the web.",
+    "",
+    "Landed project state (JSON):",
+    JSON.stringify(
+      {
+        question: project.question.trim(),
+        completedWorkers: workerSummaries,
+        liveFindings: liveClaims,
+      },
+      null,
+      2,
+    ),
+    "",
+    "Task:",
+    "Write `proposal.json` with ONLY `{ \"answerSummary\": \"...\" }`:",
+    `- Set \`answerSummary\` to ${ANSWER_SUMMARY_STYLE_RULE}, combining the verified findings above.`,
+    "- Do NOT invent facts not present in `liveFindings`, and do NOT include raw `{{...}}` placeholders, parenthetical metric dumps, confidence intervals, p-values, or raw column names—leave exact metrics and figures to the Findings below.",
+    "- Leave `checks` and `changes` omitted or empty (`[]`).",
   ].join("\n");
 }

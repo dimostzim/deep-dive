@@ -79,7 +79,7 @@ test("v2 core benchmark suite passes 100% of frozen assertions and renders score
     // Verify preview artifacts were written with embedded SVG figures
     const refHtml = await readFile(path.join(previewDir, "reference-board-draft.html"), "utf8");
     assert.ok(refHtml.includes("data:image/svg+xml;base64,"), "reference-board-draft.html should embed SVG figures");
-    assert.ok(refHtml.includes("Ruled out"), "reference-board-draft.html should reflect Lab 2 contradiction");
+    assert.ok(refHtml.includes("Rejected"), "reference-board-draft.html should reflect Lab 2 contradiction");
     assert.ok(refHtml.includes("(n=12)"), "reference-board-draft.html should cite exact wild-type arm sample sizes (n=12)");
     assert.ok(refHtml.includes("+20.5%"), "reference-board-draft.html should reflect true wild-type rise (+20.5%)");
     assert.ok(!refHtml.includes("n=144 wells"), "reference-board-draft.html must not conflate total CSV rows (144) with compared wells");

@@ -11,7 +11,13 @@ import { AgentProgramUnavailable, type AgentProgram } from "../agent-programs/ag
 import { isAgentProgramChoice } from "../server/board-store.ts";
 import { InvalidExportRequest, validateExportDestinationFolder } from "../server/export-pinned.ts";
 import type { AgentProgramChoice } from "../shared/api.ts";
-import { inspectSourcesQuick, V2AgentRunner, type V2LaunchedRun, type V2PythonEnvResolver } from "./agent-runner.ts";
+import {
+  inspectSourcesQuick,
+  V2AgentRunner,
+  type IngestAgentProposalResult,
+  type V2LaunchedRun,
+  type V2PythonEnvResolver,
+} from "./agent-runner.ts";
 import type {
   V2ActiveRunReport,
   V2AddClaimRequest,
@@ -704,7 +710,10 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
     const merged = [...runnerRuns];
     for (const [id, report] of postMap.entries()) {
       if (!seen.has(id)) {
-        merged.push({ ...report });
+        merged.push({
+          ...report,
+          ...(report.workers !== undefined ? { workers: report.workers.map((w) => ({ ...w })) } : {}),
+        });
       }
     }
     return merged;
@@ -919,7 +928,9 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
     projectId: string,
     projectDir: string,
     runKind: string,
-    launcher: () => Promise<V2LaunchedRun>,
+    launcher: (callbacks: {
+      onWorkerIngested: (ingestion: IngestAgentProposalResult) => Promise<void>;
+    }) => Promise<V2LaunchedRun>,
     runOptions?: { reservedRunToken?: string },
   ): Promise<V2LaunchedRun> {
     const runToken = runOptions?.reservedRunToken ?? `run-${randomBytes(4).toString("hex")}`;
@@ -927,11 +938,81 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
       assertAndReserveOutermostRun(projectId, runToken);
     }
 
+    const progressiveAppliedChangeIds = new Set<string>();
+    const progressiveTouchedClaimIds = new Set<string>();
+
+    const onWorkerIngested = async (workerIngestion: IngestAgentProposalResult): Promise<void> => {
+      if (deletingProjects.has(projectId)) return;
+      const pendingChangeIds = new Set(
+        workerIngestion.addedChangeIds.filter((id) => !progressiveAppliedChangeIds.has(id)),
+      );
+
+      await withProjectLock(projectDir, async () => {
+        if (deletingProjects.has(projectId)) return;
+        const currentProject = await readProject(projectDir);
+        const currentHashes = await readOnDiskCheckHashes(projectDir, currentProject);
+        const currentEval = evaluateProject(currentProject, currentHashes);
+
+        let updatedProject = currentProject;
+        let projectMutated = false;
+        if (pendingChangeIds.size > 0) {
+          const applied = applyDirectRunPolicy(currentProject, currentEval, {
+            onlyChangeIds: pendingChangeIds,
+          });
+          for (const id of pendingChangeIds) {
+            progressiveAppliedChangeIds.add(id);
+          }
+          if (
+            applied.acceptedChangeIds.length > 0 ||
+            applied.rejectedUnresolvedIds.length > 0 ||
+            applied.rejectedPolicyIds.length > 0
+          ) {
+            updatedProject = applied.project;
+            projectMutated = true;
+            for (const acceptedId of applied.acceptedChangeIds) {
+              const chg = updatedProject.trackedChanges.find((c) => c.id === acceptedId);
+              if (chg && (chg.kind === "add-claim" || chg.kind === "reword-claim")) {
+                progressiveTouchedClaimIds.add(chg.claimId);
+              }
+            }
+          }
+        }
+
+        if (
+          updatedProject.directionBrief?.status === "awaiting-user" &&
+          updatedProject.claims.some((c) => c.retiredAt === undefined)
+        ) {
+          updatedProject = autoSkipOpenDirectionBrief(updatedProject, new Date().toISOString());
+          projectMutated = true;
+        }
+
+        if (projectMutated) {
+          await writeProject(projectDir, updatedProject);
+          await writeDraftMarkdownFile(projectDir, updatedProject);
+          bumpProjectRevision(projectId);
+        }
+
+        if (workerIngestion.addedCheckIds.length > 0) {
+          const addedCheckSet = new Set(workerIngestion.addedCheckIds);
+          for (const claim of updatedProject.claims) {
+            if (claim.retiredAt !== undefined) continue;
+            if (claim.evidence.some((e) => addedCheckSet.has(e.checkId))) {
+              progressiveTouchedClaimIds.add(claim.id);
+            }
+          }
+        }
+      });
+
+      if (!deletingProjects.has(projectId)) {
+        emitChanged(projectId);
+      }
+    };
+
     let snap: { snapshotId: string; snapshotPath: string } | undefined;
     let launched: V2LaunchedRun;
     try {
       snap = await createRunSnapshot(projectDir, runToken, { runKind });
-      launched = await launcher();
+      launched = await launcher({ onWorkerIngested });
     } catch (err) {
       if (snap !== undefined) {
         await discardUnfinalizedSnapshot(projectDir, snap.snapshotId).catch(() => {});
@@ -945,7 +1026,12 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
       postMap = new Map();
       postProcessingRunsByProject.set(projectId, postMap);
     }
-    postMap.set(launched.runId, { ...launched.report });
+    postMap.set(launched.runId, {
+      ...launched.report,
+      ...(launched.report.workers !== undefined
+        ? { workers: launched.report.workers.map((w) => ({ ...w })) }
+        : {}),
+    });
 
     void trackProjectOp(projectId, async () => {
       let snapshotSettled = false;
@@ -976,13 +1062,16 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         const currentPost = postProcessingRunsByProject.get(projectId)?.get(launched.runId);
         if (currentPost) {
           currentPost.progress = "Applying results and robustness checks";
+          delete currentPost.workers;
         }
 
         const sessionFetchedFiles = outcome.keptFetchedFiles ?? outcome.ingestion?.keptFetchedFiles ?? [];
 
         if (outcome.ingestion !== undefined && !outcome.stopped) {
-          const touchedClaimIds = new Set<string>();
-          const newChangeIds = new Set(outcome.ingestion.addedChangeIds);
+          const touchedClaimIds = new Set<string>(progressiveTouchedClaimIds);
+          const newChangeIds = new Set(
+            outcome.ingestion.addedChangeIds.filter((id) => !progressiveAppliedChangeIds.has(id)),
+          );
 
           await withProjectLock(projectDir, async () => {
             if (deletingProjects.has(projectId)) return;
@@ -1170,7 +1259,8 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
             projectId,
             projectDir,
             "intake",
-            () => agentRunner.startIntakeRun(projectId, projectDir, choice),
+            ({ onWorkerIngested }) =>
+              agentRunner.startOrchestratedIntakeRun(projectId, projectDir, choice, { onWorkerIngested }),
             { reservedRunToken: runToken },
           );
           return;
@@ -1460,8 +1550,8 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
       }
       if (req.startIntake !== false && copied.length > 0) {
         if (req.skipDirectionGrill === true) {
-          await launchTrackedUserRun(id, projectDir, "intake", () =>
-            agentRunner.startIntakeRun(id, projectDir, choice),
+          await launchTrackedUserRun(id, projectDir, "intake", ({ onWorkerIngested }) =>
+            agentRunner.startOrchestratedIntakeRun(id, projectDir, choice, { onWorkerIngested }),
           );
         } else {
           await launchDirectionGrillRun(id, projectDir, choice);
@@ -1675,8 +1765,8 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
           : await resolveProjectChoice(projectId, projectDir);
 
       lastErrorByProject.delete(projectId);
-      await launchTrackedUserRun(projectId, projectDir, "intake", () =>
-        agentRunner.startIntakeRun(projectId, projectDir, choice),
+      await launchTrackedUserRun(projectId, projectDir, "intake", ({ onWorkerIngested }) =>
+        agentRunner.startOrchestratedIntakeRun(projectId, projectDir, choice, { onWorkerIngested }),
       );
       emitChanged(projectId);
       sendJson(response, await buildProjectState(projectId, projectDir), 202);
@@ -2639,7 +2729,8 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
             projectId,
             projectDir,
             "intake",
-            () => agentRunner.startIntakeRun(projectId, projectDir, choice),
+            ({ onWorkerIngested }) =>
+              agentRunner.startOrchestratedIntakeRun(projectId, projectDir, choice, { onWorkerIngested }),
             { reservedRunToken },
           );
         }
@@ -2912,7 +3003,8 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
           projectId,
           projectDir,
           "intake",
-          () => agentRunner.startIntakeRun(projectId, projectDir, choice),
+          ({ onWorkerIngested }) =>
+            agentRunner.startOrchestratedIntakeRun(projectId, projectDir, choice, { onWorkerIngested }),
           { reservedRunToken },
         );
       } catch (err) {

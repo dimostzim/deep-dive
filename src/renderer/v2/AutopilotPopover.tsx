@@ -152,7 +152,7 @@ export function AutopilotPopover({
         <div>
           <h3 className="v2-popover-title">Full Auto</h3>
           <p className="v2-popover-subtitle">
-            Works through your open findings and hypotheses until they hold, break, or need data—never changing your question, focus, or pinned findings.
+            Works through your open findings and hypotheses until they are supported, rejected, or need data—never changing your question, focus, or pinned findings.
           </p>
         </div>
         <button type="button" className="v2-icon-btn" onClick={onClose} aria-label="Close Full Auto menu">
@@ -237,7 +237,7 @@ export function AutopilotPopover({
                 Allow web search
               </span>
               <span className="v2-web-toggle-hint">
-                Lets Full Auto search for up to 3 papers and 1 public table when stuck on missing data.
+                Searches online for relevant papers and public datasets when local data is missing.
               </span>
             </span>
           </label>

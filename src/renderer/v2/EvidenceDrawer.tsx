@@ -1,18 +1,16 @@
 import {
-  AlertTriangle,
+  ArrowLeft,
   ArrowRight,
   Check as CheckIcon,
   Copy,
   Database,
   ExternalLink,
-  FileText,
-  Globe,
   Loader2,
   Play,
+  Plus,
   RotateCcw,
-  X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import type {
   V2CheckDetailResponse,
   V2FigureItem,
@@ -21,23 +19,30 @@ import type {
   V2UpdateParamsResponse,
 } from "../../v2/api-types.ts";
 import {
-  formatClaimProsePlain,
+  formatClaimStatusTransitionLabel,
   formatClaimWhySentence,
   formatEvidenceRoleLabel,
   formatPlainOutcomeLabel,
-  formatPrimaryStatusLabel,
   formatStaleReasonsPlain,
   getEffectiveNeedsData,
   resolvePlainOutcomeTone,
   resolveTextWithLiveValues,
+  stripClaimProsePrefix,
+  type PlainOutcomeTone,
 } from "../../v2/draft-renderer.ts";
 import type {
   BriefingDiff,
   Check,
+  CheckFreshness,
+  CheckRole,
+  CheckVerdict,
+  ClaimEvidenceLink,
   DataRelationKind,
   EvaluatedClaim,
   EvaluatedProject,
   FetchedSourceRecord,
+  MetricInterval,
+  MetricPrediction,
 } from "../../v2/types.ts";
 import { openV2SourcePage, readV2CheckDetail, updateV2CheckParams } from "./v2-api.ts";
 
@@ -53,6 +58,16 @@ export interface EvidenceDrawerProps {
   initialTab?: EvidenceDrawerTab;
   onStateUpdated: (state: V2ProjectStateResponse) => void;
   onClose: () => void;
+  onOpenFigureLightbox?: (checkId: string) => void;
+  onPinClaim?: (claimId: string, pinned: boolean) => Promise<void>;
+  onEditClaim?: (claimId: string, text: string) => Promise<void>;
+  onDismissClaim?: (claimId: string, reason?: string) => Promise<void>;
+  onChallengeClaim?: (claimId: string) => Promise<void>;
+  onTestClaim?: (claimId: string) => Promise<void>;
+  onAddHypothesis?: (
+    text: string,
+    options?: { explainsClaimId?: string; testImmediately?: boolean },
+  ) => Promise<void>;
 }
 
 interface ParamFieldDraft {
@@ -70,9 +85,26 @@ interface RerunFeedback {
   checkId: string;
   diff: BriefingDiff;
   metricChanges: MetricChange[];
-  verdictBefore?: string;
-  verdictAfter: string;
+  verdictBefore?: CheckVerdict;
+  verdictAfter: CheckVerdict;
 }
+
+type StatusDotTone = "good" | "warn" | "danger" | "neutral" | "accent";
+
+const CHECK_ROLE_ORDER: Record<CheckRole, number> = {
+  primary: 0,
+  replication: 1,
+  control: 2,
+  "break-it": 3,
+  context: 4,
+};
+
+const RELATION_LABEL: Record<DataRelationKind, string> = {
+  disjoint: "Independent",
+  overlapping: "Overlapping",
+  identical: "Identical",
+  unknown: "Unknown",
+};
 
 function createNullDict<T>(): Record<string, T> {
   return Object.create(null) as Record<string, T>;
@@ -180,10 +212,7 @@ function computeMetricChanges(
   beforeMetrics: Record<string, number | string | boolean> | undefined,
   afterMetrics: Record<string, number | string | boolean> | undefined,
 ): MetricChange[] {
-  const keys = new Set([
-    ...Object.keys(beforeMetrics ?? {}),
-    ...Object.keys(afterMetrics ?? {}),
-  ]);
+  const keys = new Set([...Object.keys(beforeMetrics ?? {}), ...Object.keys(afterMetrics ?? {})]);
   const changes: MetricChange[] = [];
   for (const key of keys) {
     const beforeVal = hasOwn(beforeMetrics, key) ? beforeMetrics![key] : undefined;
@@ -206,12 +235,237 @@ function isSafeHttpUrl(url: string | undefined): url is string {
   return /^https?:\/\//i.test(url.trim());
 }
 
-const RELATION_LABEL: Record<DataRelationKind, string> = {
-  disjoint: "Independent",
-  overlapping: "Overlapping",
-  identical: "Identical",
-  unknown: "Unknown",
-};
+// Browser-safe mirror of effectiveVerdict() in src/v2/evaluator.ts (avoids pulling Node-only store.ts into renderer bundle).
+function gradeIntervalPrediction(
+  interval: MetricInterval,
+  prediction: MetricPrediction,
+): "supports" | "contradicts" | "inconclusive" {
+  const predLow = prediction.low ?? -Infinity;
+  const predHigh = prediction.high ?? Infinity;
+  if (interval.low >= predLow && interval.high <= predHigh) {
+    return "supports";
+  }
+  if (interval.high < predLow || interval.low > predHigh) {
+    return "contradicts";
+  }
+  return "inconclusive";
+}
+
+function computeEffectiveVerdict(check: Check, link: ClaimEvidenceLink): CheckVerdict {
+  if (check.kind === "data" && link.predicts !== undefined) {
+    if (check.verdict === "failed" || check.verdict === "stale") {
+      return check.verdict;
+    }
+    const intervals = check.result?.intervals;
+    const interval =
+      intervals !== undefined && Object.hasOwn(intervals, link.predicts.metric)
+        ? intervals[link.predicts.metric]
+        : undefined;
+    if (!interval) {
+      return "inconclusive";
+    }
+    return gradeIntervalPrediction(interval, link.predicts);
+  }
+  if (link.direction === "opposite") {
+    if (check.verdict === "supports") return "contradicts";
+    if (check.verdict === "contradicts") return "supports";
+  }
+  return check.verdict;
+}
+
+function mapPlainOutcomeToDotTone(tone: PlainOutcomeTone): StatusDotTone {
+  switch (tone) {
+    case "held":
+      return "good";
+    case "fragile":
+    case "stale":
+    case "needs-data":
+    case "papers-disagree":
+      return "warn";
+    case "ruled-out":
+      return "danger";
+    case "reported":
+      return "accent";
+    case "not-tested":
+    case "retired":
+      return "neutral";
+  }
+}
+
+function formatEffectiveVerdictDisplay(
+  verdict: CheckVerdict,
+  isStale: boolean,
+): { label: string; tone: StatusDotTone } {
+  if (isStale || verdict === "stale") {
+    return { label: "Needs rerun", tone: "warn" };
+  }
+  switch (verdict) {
+    case "supports":
+      return { label: "Supports", tone: "good" };
+    case "contradicts":
+      return { label: "Contradicts", tone: "danger" };
+    case "fragile":
+      return { label: "Fragile", tone: "warn" };
+    case "failed":
+      return { label: "Failed", tone: "danger" };
+    case "inconclusive":
+      return { label: "Inconclusive", tone: "neutral" };
+  }
+}
+
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+}
+
+interface TextSegment {
+  kind: "text" | "token";
+  value: string;
+}
+
+function scanPlaceholderTokens(text: string): TextSegment[] {
+  const segments: TextSegment[] = [];
+  let pos = 0;
+  let plainStart = 0;
+
+  while (pos < text.length) {
+    const openIdx = text.indexOf("{{", pos);
+    if (openIdx === -1) break;
+
+    if (openIdx > plainStart) {
+      segments.push({ kind: "text", value: text.slice(plainStart, openIdx) });
+    }
+
+    const closeIdx = text.indexOf("}}", openIdx + 2);
+    const nextOpenIdx = text.indexOf("{{", openIdx + 2);
+
+    if (closeIdx === -1) {
+      segments.push({ kind: "token", value: text.slice(openIdx) });
+      plainStart = text.length;
+      break;
+    }
+
+    if (nextOpenIdx !== -1 && nextOpenIdx < closeIdx) {
+      segments.push({ kind: "token", value: text.slice(openIdx, nextOpenIdx) });
+      pos = nextOpenIdx;
+      plainStart = nextOpenIdx;
+      continue;
+    }
+
+    const end = closeIdx + 2;
+    segments.push({ kind: "token", value: text.slice(openIdx, end) });
+    pos = end;
+    plainStart = end;
+  }
+
+  if (plainStart < text.length) {
+    segments.push({ kind: "text", value: text.slice(plainStart) });
+  }
+  return segments;
+}
+
+function extractCheckIdFromRaw(raw: string): string | undefined {
+  if (!raw.startsWith("{{") || !raw.endsWith("}}")) return undefined;
+  const body = raw.slice(2, -2);
+  const colonIdx = body.indexOf(":");
+  if (colonIdx <= 0) return undefined;
+  return body.slice(0, colonIdx);
+}
+
+function renderDetailStatement(
+  evaluatedClaim: EvaluatedClaim,
+  checks: Readonly<Record<string, Check>>,
+  checkFreshness: Readonly<Record<string, CheckFreshness>>,
+  onJumpToCheckParams: (checkId: string) => void,
+): ReactNode {
+  const segments = scanPlaceholderTokens(evaluatedClaim.claim.text);
+  let bindingIdx = 0;
+  let brokenIdx = 0;
+  let strippedLeadingPrefix = false;
+
+  return segments.map((segment, index) => {
+    if (segment.kind === "text") {
+      const value = !strippedLeadingPrefix ? stripClaimProsePrefix(segment.value) : segment.value;
+      strippedLeadingPrefix = true;
+      return <Fragment key={index}>{value}</Fragment>;
+    }
+    strippedLeadingPrefix = true;
+
+    const raw = segment.value;
+    const nextBinding = evaluatedClaim.bindings[bindingIdx];
+    if (nextBinding !== undefined && nextBinding.raw === raw) {
+      bindingIdx += 1;
+      const checkTitle = checks[nextBinding.checkId]?.title ?? "data check";
+      return (
+        <button
+          key={index}
+          type="button"
+          className="v2-live-val"
+          title={`Live value from ${checkTitle} — click to jump to parameters`}
+          onClick={() => onJumpToCheckParams(nextBinding.checkId)}
+        >
+          {nextBinding.formatted}
+        </button>
+      );
+    }
+
+    const nextBroken = evaluatedClaim.brokenValueRefs[brokenIdx];
+    if (nextBroken === raw) {
+      brokenIdx += 1;
+      const targetCheckId = extractCheckIdFromRaw(raw);
+      const isStale =
+        evaluatedClaim.renderedText.includes(`[STALE: ${raw}]`) ||
+        (targetCheckId !== undefined &&
+          (checks[targetCheckId]?.verdict === "stale" || checkFreshness[targetCheckId]?.isStale === true));
+      const hasCheck = targetCheckId !== undefined && checks[targetCheckId] !== undefined;
+      const label = isStale ? "[needs rerun]" : "[value unavailable]";
+      if (hasCheck && targetCheckId !== undefined) {
+        return (
+          <button
+            key={index}
+            type="button"
+            className={isStale ? "v2-live-val v2-live-val--stale" : "v2-live-val v2-live-val--missing"}
+            title={isStale ? "Value needs rerun — click to jump to check" : "Value unavailable — click to jump to check"}
+            onClick={() => onJumpToCheckParams(targetCheckId)}
+          >
+            {label}
+          </button>
+        );
+      }
+      return (
+        <span
+          key={index}
+          className={isStale ? "v2-live-val v2-live-val--stale" : "v2-live-val v2-live-val--missing"}
+        >
+          {label}
+        </span>
+      );
+    }
+
+    const fallbackBinding = evaluatedClaim.bindings.find((item) => item.raw === raw);
+    if (fallbackBinding !== undefined) {
+      const checkTitle = checks[fallbackBinding.checkId]?.title ?? "data check";
+      return (
+        <button
+          key={index}
+          type="button"
+          className="v2-live-val"
+          title={`Live value from ${checkTitle} — click to jump to parameters`}
+          onClick={() => onJumpToCheckParams(fallbackBinding.checkId)}
+        >
+          {fallbackBinding.formatted}
+        </button>
+      );
+    }
+
+    return (
+      <Fragment key={index}>
+        {resolveTextWithLiveValues(raw, checks, { checkFreshness })}
+      </Fragment>
+    );
+  });
+}
 
 export function EvidenceDrawer({
   projectId,
@@ -223,55 +477,99 @@ export function EvidenceDrawer({
   initialTab = "evidence",
   onStateUpdated,
   onClose,
+  onOpenFigureLightbox,
+  onPinClaim,
+  onEditClaim,
+  onDismissClaim,
+  onChallengeClaim,
+  onTestClaim,
+  onAddHypothesis,
 }: EvidenceDrawerProps) {
-  const [selectedCheckId, setSelectedCheckId] = useState<string | undefined>(initialCheckId);
-  const [reproOpen, setReproOpen] = useState<boolean>(initialTab !== "evidence");
-  const [detail, setDetail] = useState<V2CheckDetailResponse>();
-  const [isLoadingDetail, setIsLoadingDetail] = useState(false);
-  const [detailError, setDetailError] = useState<string>();
+  const [detailsByCheckId, setDetailsByCheckId] = useState<Record<string, V2CheckDetailResponse>>({});
+  const [loadingCheckIds, setLoadingCheckIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [detailErrorByCheckId, setDetailErrorByCheckId] = useState<Record<string, string>>({});
   const [dirtyDraftsByKey, setDirtyDraftsByKey] = useState<Map<string, Record<string, ParamFieldDraft>>>(
     () => new Map(),
   );
-  const [paramValidationError, setParamValidationError] = useState<string>();
+  const [paramErrorByCheckId, setParamErrorByCheckId] = useState<Record<string, string>>({});
   const [rerunningKeys, setRerunningKeys] = useState<ReadonlySet<string>>(() => new Set());
-  const [rerunFeedback, setRerunFeedback] = useState<RerunFeedback>();
+  const [rerunFeedbackByCheckId, setRerunFeedbackByCheckId] = useState<Record<string, RerunFeedback>>({});
   const [openPdfError, setOpenPdfError] = useState<string>();
-  const [copiedScript, setCopiedScript] = useState(false);
+  const [copiedScriptCheckId, setCopiedScriptCheckId] = useState<string>();
 
-  const requestSeqRef = useRef(0);
-  const rerunSeqRef = useRef(0);
-  const activeTargetRef = useRef<{ projectId: string; checkId: string | undefined }>({
-    projectId,
-    checkId: undefined,
-  });
-  const detailRef = useRef<V2CheckDetailResponse | undefined>(detail);
-  detailRef.current = detail;
-  const syncedRunKeyRef = useRef<string | undefined>(undefined);
+  // Header action states
+  const [isEditing, setIsEditing] = useState(false);
+  const [editDraft, setEditDraft] = useState("");
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
+  const [isDismissing, setIsDismissing] = useState(false);
+  const [dismissReason, setDismissReason] = useState("");
+  const [isSubmittingDismiss, setIsSubmittingDismiss] = useState(false);
+  const [isAddingHypothesis, setIsAddingHypothesis] = useState(false);
+  const [hypothesisDraft, setHypothesisDraft] = useState("");
+  const [isSubmittingHypothesis, setIsSubmittingHypothesis] = useState(false);
+  const [headerBusyAction, setHeaderBusyAction] = useState<"pin" | "challenge" | "test">();
+  const [headerError, setHeaderError] = useState<string>();
+
+  const mountedProjectRef = useRef(projectId);
+  mountedProjectRef.current = projectId;
+  const syncedRunKeyByCheckRef = useRef<Map<string, string>>(new Map());
+  const detailsRef = useRef<Record<string, V2CheckDetailResponse>>(detailsByCheckId);
+  detailsRef.current = detailsByCheckId;
+  const lastScrolledTargetRef = useRef<string | undefined>(undefined);
 
   const evaluatedClaim: EvaluatedClaim | undefined = useMemo(
     () => (claimId === undefined ? undefined : evaluated.claims.find((item) => item.claim.id === claimId)),
     [claimId, evaluated.claims],
   );
 
+  const isRetired = evaluatedClaim?.claim.retiredAt !== undefined;
+  const isPinned =
+    evaluatedClaim !== undefined &&
+    !isRetired &&
+    evaluatedClaim.claim.reviewState !== "unreviewed";
+
+  // Reset inline header forms when switching findings.
+  useEffect(() => {
+    setIsEditing(false);
+    setEditDraft("");
+    setIsDismissing(false);
+    setDismissReason("");
+    setIsAddingHypothesis(false);
+    setHypothesisDraft("");
+    setHeaderError(undefined);
+    setOpenPdfError(undefined);
+  }, [projectId, claimId]);
+
   const linkedChecks = useMemo(() => {
+    let entries: Array<{ link: ClaimEvidenceLink; check: Check }> = [];
     if (evaluatedClaim !== undefined) {
-      return evaluatedClaim.claim.evidence
+      entries = evaluatedClaim.claim.evidence
         .map((link) => {
           const check = evaluated.project.checks[link.checkId];
           return check === undefined ? undefined : { link, check };
         })
-        .filter((entry): entry is { link: EvaluatedClaim["claim"]["evidence"][number]; check: Check } => entry !== undefined);
-    }
-    if (initialCheckId !== undefined) {
+        .filter((entry): entry is { link: ClaimEvidenceLink; check: Check } => entry !== undefined);
+    } else if (initialCheckId !== undefined) {
       const check = evaluated.project.checks[initialCheckId];
       if (check !== undefined) {
-        return [{ link: { checkId: check.id, role: check.role }, check }];
+        entries = [{ link: { checkId: check.id, role: check.role }, check }];
       }
+    } else {
+      entries = Object.values(evaluated.project.checks).map((check) => ({
+        link: { checkId: check.id, role: check.role },
+        check,
+      }));
     }
-    return Object.values(evaluated.project.checks).map((check) => ({
-      link: { checkId: check.id, role: check.role },
-      check,
-    }));
+
+    return entries
+      .map((entry, idx) => ({ entry, idx }))
+      .sort((a, b) => {
+        const rankA = CHECK_ROLE_ORDER[a.entry.link.role] ?? 99;
+        const rankB = CHECK_ROLE_ORDER[b.entry.link.role] ?? 99;
+        if (rankA !== rankB) return rankA - rankB;
+        return a.idx - b.idx;
+      })
+      .map(({ entry }) => entry);
   }, [evaluatedClaim, evaluated.project.checks, initialCheckId]);
 
   const figureByCheckId = useMemo(() => {
@@ -296,137 +594,127 @@ export function EvidenceDrawer({
     return map;
   }, [evaluated.project.fetchedSources, sources]);
 
-  useEffect(() => {
-    setReproOpen(initialTab !== "evidence");
-  }, [initialTab, claimId, initialCheckId]);
-
-  useEffect(() => {
-    if (initialCheckId !== undefined && evaluated.project.checks[initialCheckId] !== undefined) {
-      setSelectedCheckId(initialCheckId);
-      return;
-    }
-    setSelectedCheckId((current) => {
-      if (current !== undefined && linkedChecks.some((entry) => entry.check.id === current)) {
-        return current;
-      }
-      const firstData = linkedChecks.find((entry) => entry.check.kind === "data");
-      return firstData?.check.id ?? linkedChecks[0]?.check.id;
-    });
-  }, [initialCheckId, linkedChecks, evaluated.project.checks]);
-
+  // Escape closes inline form first, otherwise returns to findings when no input or lightbox is active.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        onClose();
+      if (event.key !== "Escape") return;
+      if (document.querySelector(".v2-lightbox-backdrop") !== null) return;
+      if (isEditing || isDismissing || isAddingHypothesis) {
+        if (!isEditableElement(event.target)) {
+          setIsEditing(false);
+          setIsDismissing(false);
+          setIsAddingHypothesis(false);
+        }
+        return;
       }
+      if (isEditableElement(event.target)) return;
+      onClose();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
+  }, [onClose, isEditing, isDismissing, isAddingHypothesis]);
 
-  const effectiveSelectedCheckId = useMemo(() => {
-    if (
-      selectedCheckId !== undefined &&
-      linkedChecks.some((entry) => entry.check.id === selectedCheckId)
-    ) {
-      return selectedCheckId;
-    }
-    if (initialCheckId !== undefined && evaluated.project.checks[initialCheckId] !== undefined) {
-      return initialCheckId;
-    }
-    const firstData = linkedChecks.find((entry) => entry.check.kind === "data");
-    return firstData?.check.id ?? linkedChecks[0]?.check.id;
-  }, [selectedCheckId, initialCheckId, linkedChecks, evaluated.project.checks]);
-
-  const selectedCheck =
-    effectiveSelectedCheckId !== undefined
-      ? evaluated.project.checks[effectiveSelectedCheckId]
-      : undefined;
-  activeTargetRef.current = { projectId, checkId: effectiveSelectedCheckId };
-  const selectedLink = linkedChecks.find((entry) => entry.check.id === effectiveSelectedCheckId)?.link;
-  const selectedCheckRunKey = makeCheckRunKey(selectedCheck);
-  const activeDraftKey =
-    effectiveSelectedCheckId !== undefined
-      ? makeCheckDraftKey(projectId, effectiveSelectedCheckId)
-      : undefined;
-  const activeDetail =
-    detail !== undefined && detail.check.id === effectiveSelectedCheckId ? detail : undefined;
-  const loadedParamDrafts = useMemo(
-    () => buildParamDrafts(activeDetail?.params),
-    [activeDetail],
-  );
-  const paramDrafts =
-    activeDraftKey !== undefined && dirtyDraftsByKey.has(activeDraftKey)
-      ? dirtyDraftsByKey.get(activeDraftKey)!
-      : loadedParamDrafts;
-  const isRerunning = activeDraftKey !== undefined && rerunningKeys.has(activeDraftKey);
-
+  // Scroll smoothly to initialCheckId on mount or when target check changes.
   useEffect(() => {
-    setParamValidationError(undefined);
-  }, [projectId, effectiveSelectedCheckId]);
-
-  useEffect(() => {
-    if (effectiveSelectedCheckId === undefined) {
-      requestSeqRef.current += 1;
-      syncedRunKeyRef.current = undefined;
-      setDetail(undefined);
-      setDetailError(undefined);
-      setIsLoadingDetail(false);
+    if (initialCheckId === undefined) {
+      lastScrolledTargetRef.current = undefined;
       return;
     }
+    const targetKey = `${claimId ?? ""}::${initialCheckId}::${initialTab}`;
+    if (lastScrolledTargetRef.current === targetKey) return;
+    const raf = requestAnimationFrame(() => {
+      const targetEl =
+        initialTab === "params"
+          ? (document.getElementById(`v2-check-${initialCheckId}-params`) ??
+            document.getElementById(`v2-check-${initialCheckId}`))
+          : document.getElementById(`v2-check-${initialCheckId}`);
+      if (targetEl !== null) {
+        lastScrolledTargetRef.current = targetKey;
+        targetEl.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [claimId, initialCheckId, initialTab, linkedChecks.length]);
 
-    const fullRunKey = `${projectId}::${effectiveSelectedCheckId}::${selectedCheckRunKey}`;
-    if (
-      syncedRunKeyRef.current === fullRunKey &&
-      detailRef.current?.check.id === effectiveSelectedCheckId
-    ) {
-      return;
-    }
+  // Load full details (params, script, full results) for every linked check in the vertical stack.
+  const checkRunSignature = linkedChecks
+    .map(({ check }) => `${check.id}:${makeCheckRunKey(check)}`)
+    .join(";");
 
-    const targetProjectId = projectId;
-    const targetCheckId = effectiveSelectedCheckId;
-    const seq = ++requestSeqRef.current;
+  useEffect(() => {
     let isActive = true;
-    setIsLoadingDetail(true);
-    setDetailError(undefined);
-    readV2CheckDetail(targetProjectId, targetCheckId).then(
-      (loaded) => {
-        if (
-          !isActive ||
-          requestSeqRef.current !== seq ||
-          activeTargetRef.current.projectId !== targetProjectId ||
-          activeTargetRef.current.checkId !== targetCheckId
-        ) {
-          return;
-        }
-        syncedRunKeyRef.current = `${targetProjectId}::${targetCheckId}::${makeCheckRunKey(loaded.check)}`;
-        setDetail(loaded);
-        setIsLoadingDetail(false);
-      },
-      (err: Error) => {
-        if (
-          !isActive ||
-          requestSeqRef.current !== seq ||
-          activeTargetRef.current.projectId !== targetProjectId ||
-          activeTargetRef.current.checkId !== targetCheckId
-        ) {
-          return;
-        }
-        setDetailError(err.message);
-        setIsLoadingDetail(false);
-      },
-    );
+    const targetProjectId = projectId;
+
+    const toFetch = linkedChecks.filter(({ check }) => {
+      const fullKey = `${targetProjectId}::${check.id}::${makeCheckRunKey(check)}`;
+      return (
+        syncedRunKeyByCheckRef.current.get(check.id) !== fullKey ||
+        detailsRef.current[check.id] === undefined
+      );
+    });
+
+    if (toFetch.length === 0) return;
+
+    setLoadingCheckIds((prev) => {
+      const next = new Set(prev);
+      for (const { check } of toFetch) next.add(check.id);
+      return next;
+    });
+
+    for (const { check } of toFetch) {
+      const targetCheckId = check.id;
+      readV2CheckDetail(targetProjectId, targetCheckId).then(
+        (loaded) => {
+          if (!isActive || mountedProjectRef.current !== targetProjectId) return;
+          syncedRunKeyByCheckRef.current.set(
+            targetCheckId,
+            `${targetProjectId}::${targetCheckId}::${makeCheckRunKey(loaded.check)}`,
+          );
+          setDetailsByCheckId((prev) => ({ ...prev, [targetCheckId]: loaded }));
+          setDetailErrorByCheckId((prev) => {
+            if (!(targetCheckId in prev)) return prev;
+            const next = { ...prev };
+            delete next[targetCheckId];
+            return next;
+          });
+          setLoadingCheckIds((prev) => {
+            if (!prev.has(targetCheckId)) return prev;
+            const next = new Set(prev);
+            next.delete(targetCheckId);
+            return next;
+          });
+        },
+        (err: Error) => {
+          if (!isActive || mountedProjectRef.current !== targetProjectId) return;
+          setDetailErrorByCheckId((prev) => ({ ...prev, [targetCheckId]: err.message }));
+          setLoadingCheckIds((prev) => {
+            if (!prev.has(targetCheckId)) return prev;
+            const next = new Set(prev);
+            next.delete(targetCheckId);
+            return next;
+          });
+        },
+      );
+    }
+
     return () => {
       isActive = false;
     };
-  }, [projectId, effectiveSelectedCheckId, selectedCheckRunKey]);
+  }, [projectId, checkRunSignature, linkedChecks]);
 
-  function updateParamDraftField(key: string, field: ParamFieldDraft) {
-    if (activeDraftKey === undefined) return;
+  function scrollToCheckParams(checkId: string) {
+    const targetEl =
+      document.getElementById(`v2-check-${checkId}-params`) ??
+      document.getElementById(`v2-check-${checkId}`);
+    targetEl?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  function updateParamDraftField(checkId: string, loadedDrafts: Record<string, ParamFieldDraft>, key: string, field: ParamFieldDraft) {
+    const draftKey = makeCheckDraftKey(projectId, checkId);
     setDirtyDraftsByKey((current) => {
-      const base = current.get(activeDraftKey) ?? loadedParamDrafts;
+      const base = current.get(draftKey) ?? loadedDrafts;
       const next = new Map(current);
-      next.set(activeDraftKey, cloneParamDraftsWithUpdate(base, key, field));
+      next.set(draftKey, cloneParamDraftsWithUpdate(base, key, field));
       return next;
     });
   }
@@ -437,29 +725,36 @@ export function EvidenceDrawer({
     try {
       await openV2SourcePage(targetProjectId, sourceFile, page);
     } catch (err) {
-      if (activeTargetRef.current.projectId === targetProjectId) {
+      if (mountedProjectRef.current === targetProjectId) {
         setOpenPdfError((err as Error).message);
       }
     }
   }
 
-  async function handleRerunParams() {
-    if (effectiveSelectedCheckId === undefined || activeDraftKey === undefined) return;
+  async function handleRerunParams(check: Check, link: ClaimEvidenceLink, paramDrafts: Record<string, ParamFieldDraft>) {
+    const draftKey = makeCheckDraftKey(projectId, check.id);
     const parsed = parseParamDrafts(paramDrafts);
     if (!parsed.ok) {
-      setParamValidationError(parsed.error);
+      setParamErrorByCheckId((prev) => ({ ...prev, [check.id]: parsed.error }));
       return;
     }
-    const targetProjectId = projectId;
-    const targetCheckId = effectiveSelectedCheckId;
-    const targetDraftKey = activeDraftKey;
-    const submittedDrafts = paramDrafts;
-    const rerunSeq = ++rerunSeqRef.current;
 
-    setParamValidationError(undefined);
-    setRerunningKeys((prev) => new Set(prev).add(targetDraftKey));
-    const beforeMetrics = activeDetail?.result?.metrics ?? selectedCheck?.result?.metrics;
-    const beforeVerdict = selectedCheck?.verdict;
+    const targetProjectId = projectId;
+    const targetCheckId = check.id;
+    const submittedDrafts = paramDrafts;
+
+    setParamErrorByCheckId((prev) => {
+      if (!(targetCheckId in prev)) return prev;
+      const next = { ...prev };
+      delete next[targetCheckId];
+      return next;
+    });
+    setRerunningKeys((prev) => new Set(prev).add(draftKey));
+
+    const prevDetail = detailsRef.current[targetCheckId];
+    const beforeMetrics = prevDetail?.result?.metrics ?? check.result?.metrics;
+    const beforeVerdict = computeEffectiveVerdict(check, link);
+
     try {
       const response: V2UpdateParamsResponse = await updateV2CheckParams(
         targetProjectId,
@@ -467,75 +762,126 @@ export function EvidenceDrawer({
         parsed.patch,
       );
       setDirtyDraftsByKey((current) => {
-        if (!current.has(targetDraftKey) || current.get(targetDraftKey) !== submittedDrafts) {
+        if (!current.has(draftKey) || current.get(draftKey) !== submittedDrafts) {
           return current;
         }
         const next = new Map(current);
-        next.delete(targetDraftKey);
+        next.delete(draftKey);
         return next;
       });
-      if (activeTargetRef.current.projectId === targetProjectId) {
+      if (mountedProjectRef.current === targetProjectId) {
         onStateUpdated(response.state);
-      }
-      if (
-        rerunSeqRef.current !== rerunSeq ||
-        activeTargetRef.current.projectId !== targetProjectId ||
-        activeTargetRef.current.checkId !== targetCheckId
-      ) {
+      } else {
         return;
       }
-      requestSeqRef.current += 1;
+
       const updatedFigureUrl = response.state.figures.find((fig) => fig.checkId === targetCheckId)?.figureUrl;
-      const prevDetail = detailRef.current;
-      const hasMatchingPrev = prevDetail !== undefined && prevDetail.check.id === targetCheckId;
+      const existingDetail = detailsRef.current[targetCheckId];
       const nextDetail: V2CheckDetailResponse = {
-        ...(hasMatchingPrev && prevDetail.script !== undefined ? { script: prevDetail.script } : {}),
+        ...(existingDetail?.script !== undefined ? { script: existingDetail.script } : {}),
         check: response.check,
-        params: mergeParamRecords(hasMatchingPrev ? prevDetail.params : undefined, parsed.patch),
+        params: mergeParamRecords(existingDetail?.params, parsed.patch),
         ...(response.check.result !== undefined ? { result: response.check.result } : {}),
         ...(updatedFigureUrl !== undefined
           ? { figureUrl: updatedFigureUrl }
-          : hasMatchingPrev && prevDetail.figureUrl !== undefined
-            ? { figureUrl: prevDetail.figureUrl }
+          : existingDetail?.figureUrl !== undefined
+            ? { figureUrl: existingDetail.figureUrl }
             : {}),
       };
-      if (hasMatchingPrev) {
-        syncedRunKeyRef.current = `${targetProjectId}::${targetCheckId}::${makeCheckRunKey(response.check)}`;
-      }
-      setDetail(nextDetail);
-      setRerunFeedback({
-        checkId: targetCheckId,
-        diff: response.diff,
-        metricChanges: computeMetricChanges(beforeMetrics, response.check.result?.metrics),
-        ...(beforeVerdict !== undefined ? { verdictBefore: beforeVerdict } : {}),
-        verdictAfter: response.check.verdict,
-      });
+      syncedRunKeyByCheckRef.current.set(
+        targetCheckId,
+        `${targetProjectId}::${targetCheckId}::${makeCheckRunKey(response.check)}`,
+      );
+      setDetailsByCheckId((prev) => ({ ...prev, [targetCheckId]: nextDetail }));
+      setRerunFeedbackByCheckId((prev) => ({
+        ...prev,
+        [targetCheckId]: {
+          checkId: targetCheckId,
+          diff: response.diff,
+          metricChanges: computeMetricChanges(beforeMetrics, response.check.result?.metrics),
+          verdictBefore: beforeVerdict,
+          verdictAfter: computeEffectiveVerdict(response.check, link),
+        },
+      }));
     } catch (err) {
-      if (
-        rerunSeqRef.current === rerunSeq &&
-        activeTargetRef.current.projectId === targetProjectId &&
-        activeTargetRef.current.checkId === targetCheckId
-      ) {
-        setParamValidationError((err as Error).message);
+      if (mountedProjectRef.current === targetProjectId) {
+        setParamErrorByCheckId((prev) => ({ ...prev, [targetCheckId]: (err as Error).message }));
       }
     } finally {
       setRerunningKeys((prev) => {
-        if (!prev.has(targetDraftKey)) return prev;
+        if (!prev.has(draftKey)) return prev;
         const next = new Set(prev);
-        next.delete(targetDraftKey);
+        next.delete(draftKey);
         return next;
       });
     }
   }
 
-  async function handleCopyScript() {
-    if (activeDetail?.script === undefined) return;
+  async function handleCopyScript(checkId: string, script: string) {
     try {
-      await navigator.clipboard.writeText(activeDetail.script);
-      setCopiedScript(true);
-      setTimeout(() => setCopiedScript(false), 1800);
+      await navigator.clipboard.writeText(script);
+      setCopiedScriptCheckId(checkId);
+      setTimeout(() => {
+        setCopiedScriptCheckId((cur) => (cur === checkId ? undefined : cur));
+      }, 1800);
     } catch {
       // Clipboard may be unavailable in restricted contexts.
+    }
+  }
+
+  async function handleSaveEdit(event: FormEvent) {
+    event.preventDefault();
+    if (evaluatedClaim === undefined || onEditClaim === undefined || isSavingEdit) return;
+    const trimmed = editDraft.trim();
+    if (trimmed === "") return;
+    setIsSavingEdit(true);
+    setHeaderError(undefined);
+    try {
+      await onEditClaim(evaluatedClaim.claim.id, trimmed);
+      setIsEditing(false);
+    } catch (err) {
+      setHeaderError((err as Error).message);
+    } finally {
+      setIsSavingEdit(false);
+    }
+  }
+
+  async function handleSubmitDismiss(event: FormEvent) {
+    event.preventDefault();
+    if (evaluatedClaim === undefined || onDismissClaim === undefined || isSubmittingDismiss) return;
+    setIsSubmittingDismiss(true);
+    setHeaderError(undefined);
+    try {
+      await onDismissClaim(
+        evaluatedClaim.claim.id,
+        dismissReason.trim() !== "" ? dismissReason.trim() : undefined,
+      );
+      setIsDismissing(false);
+      setDismissReason("");
+    } catch (err) {
+      setHeaderError((err as Error).message);
+    } finally {
+      setIsSubmittingDismiss(false);
+    }
+  }
+
+  async function handleSubmitHypothesis(testImmediately: boolean) {
+    if (onAddHypothesis === undefined || isSubmittingHypothesis) return;
+    const trimmed = hypothesisDraft.trim();
+    if (trimmed === "") return;
+    setIsSubmittingHypothesis(true);
+    setHeaderError(undefined);
+    try {
+      await onAddHypothesis(trimmed, {
+        ...(evaluatedClaim !== undefined ? { explainsClaimId: evaluatedClaim.claim.id } : {}),
+        testImmediately,
+      });
+      setHypothesisDraft("");
+      setIsAddingHypothesis(false);
+    } catch (err) {
+      setHeaderError((err as Error).message);
+    } finally {
+      setIsSubmittingHypothesis(false);
     }
   }
 
@@ -551,579 +897,888 @@ export function EvidenceDrawer({
     return undefined;
   }
 
-  const paramEntries = Object.entries(paramDrafts);
-  const activeResult = activeDetail?.result ?? selectedCheck?.result;
-  const activeFigureUrl =
-    activeDetail?.figureUrl ??
-    (effectiveSelectedCheckId !== undefined
-      ? figureByCheckId.get(effectiveSelectedCheckId)?.figureUrl
-      : undefined);
-  const showDetailSpinner = isLoadingDetail && activeDetail === undefined;
-  const selectedFetchedMeta = selectedCheck !== undefined ? findFetchedMetaForCheck(selectedCheck) : undefined;
-  const selectedIsFetched = selectedCheck?.origin === "fetched" || selectedFetchedMeta !== undefined;
-  const selectedFreshness = selectedCheck !== undefined ? evaluated.checkFreshness[selectedCheck.id] : undefined;
   const resolveDrawerText = (text: string): string =>
     resolveTextWithLiveValues(text, evaluated.project.checks, { checkFreshness: evaluated.checkFreshness });
-  const selectedStaleReasonsPlain = useMemo(
-    () =>
-      selectedFreshness?.isStale
-        ? formatStaleReasonsPlain(selectedFreshness.reasons, evaluated.project.checks)
-        : [],
-    [selectedFreshness, evaluated.project.checks],
-  );
+
+  const claimOutcomeTone: StatusDotTone | undefined =
+    evaluatedClaim !== undefined
+      ? mapPlainOutcomeToDotTone(
+          resolvePlainOutcomeTone(evaluatedClaim, evaluated.project.checks, evaluated.checkFreshness),
+        )
+      : undefined;
+  const claimOutcomeLabel =
+    evaluatedClaim !== undefined
+      ? formatPlainOutcomeLabel(evaluatedClaim, evaluated.project.checks, evaluated.checkFreshness)
+      : undefined;
+  const claimNeedsData =
+    evaluatedClaim !== undefined
+      ? getEffectiveNeedsData(evaluatedClaim, evaluated.project.checks)
+      : undefined;
+  const isClaimUntested =
+    evaluatedClaim !== undefined &&
+    !isRetired &&
+    evaluatedClaim.primaryStatus === "untested";
 
   return (
-    <aside className="v2-drawer" role="complementary" aria-label="Evidence inspector">
-      <div className="v2-drawer-header">
-        <div className="v2-drawer-heading">
-          <span className="v2-drawer-kicker">
-            {evaluatedClaim !== undefined ? "Finding evidence" : "Evidence"}
-          </span>
-          <h2 className="v2-drawer-title">
-            {selectedCheck !== undefined ? resolveDrawerText(selectedCheck.title) : "Evidence"}
-          </h2>
-        </div>
+    <section className="v2-detail-page" aria-label="Evidence inspector">
+      <div className="v2-detail-topbar">
         <button
           type="button"
-          className="v2-icon-btn"
+          className="v2-row-action-btn v2-detail-back-btn"
           onClick={onClose}
-          aria-label="Close inspector"
-          title="Close (Esc)"
+          title="Return to findings (Esc)"
         >
-          <X size={16} strokeWidth={2} aria-hidden="true" />
+          <ArrowLeft size={14} strokeWidth={2} aria-hidden="true" />
+          <span>Back to findings</span>
         </button>
       </div>
 
-      {linkedChecks.length > 1 && (
-        <div className="v2-drawer-check-switcher">
-          {linkedChecks.map(({ check, link }) => (
-            <button
-              key={check.id}
-              type="button"
-              className={
-                effectiveSelectedCheckId === check.id
-                  ? "v2-drawer-check-pill v2-drawer-check-pill--active"
-                  : "v2-drawer-check-pill"
-              }
-              onClick={() => {
-                setSelectedCheckId(check.id);
-                setRerunFeedback(undefined);
-              }}
-            >
-              <span className={`v2-dot v2-dot--verdict-${check.verdict}`} aria-hidden="true" />
-              <span className="v2-drawer-check-pill-id">{resolveDrawerText(check.title)}</span>
-              <span className="v2-drawer-check-pill-role">{formatEvidenceRoleLabel(link.role)}</span>
-            </button>
-          ))}
-        </div>
-      )}
-
-      <div className="v2-drawer-body">
-        {openPdfError !== undefined && <p className="v2-inline-error">{openPdfError}</p>}
-
-        <div className="v2-drawer-section-stack">
-          {evaluatedClaim !== undefined && (
-            <section className="v2-drawer-block" aria-label="Finding summary">
-              <div className="v2-drawer-block-head">
-                <span
-                  className={`v2-outcome-pill v2-outcome-pill--${resolvePlainOutcomeTone(evaluatedClaim, evaluated.project.checks, evaluated.checkFreshness)} v2-outcome-pill--xs`}
-                >
-                  {formatPlainOutcomeLabel(evaluatedClaim, evaluated.project.checks, evaluated.checkFreshness)}
-                </span>
-              </div>
-              <p className="v2-drawer-claim-prose">
-                {formatClaimProsePlain(evaluatedClaim, evaluated.project.checks, evaluated.checkFreshness)}
-              </p>
-              <p className="v2-evidence-summary">
-                {formatClaimWhySentence(evaluatedClaim, evaluated.project.checks, evaluated.checkFreshness)}
-              </p>
-              {getEffectiveNeedsData(evaluatedClaim, evaluated.project.checks) !== undefined && (
-                <p className="v2-drawer-block-hint">
-                  <strong>Needs data:</strong>{" "}
-                  {resolveDrawerText(getEffectiveNeedsData(evaluatedClaim, evaluated.project.checks)!)}
-                </p>
-              )}
-            </section>
-          )}
-
-          {selectedCheck === undefined ? (
-            <div className="v2-empty-box v2-empty-box--compact">
-              <p className="v2-empty-title">No evidence attached yet</p>
-              <p className="v2-empty-subtitle">Run Test or Challenge to evaluate this finding against your files.</p>
-            </div>
-          ) : (
-            <>
-              <section className="v2-drawer-block v2-drawer-lead" aria-label="Primary evidence">
-                <div className="v2-evidence-meta-row">
-                  {selectedLink !== undefined && (
-                    <span className="v2-meta-tag">{formatEvidenceRoleLabel(selectedLink.role)}</span>
-                  )}
-                  <span className={`v2-verdict-chip v2-verdict-chip--${selectedCheck.verdict}`}>
-                    {selectedCheck.verdict}
+      <header className="v2-detail-header">
+        {evaluatedClaim !== undefined ? (
+          <>
+            <div className="v2-detail-header-meta">
+              <div className="v2-detail-status-cluster">
+                {claimOutcomeTone !== undefined && claimOutcomeLabel !== undefined && (
+                  <span className={`v2-status-dot-row v2-status-dot-row--${claimOutcomeTone}`}>
+                    <span className="v2-status-dot" aria-hidden="true" />
+                    <span className="v2-status-dot-label">{claimOutcomeLabel}</span>
                   </span>
-                  {selectedIsFetched ? (
-                    isSafeHttpUrl(selectedFetchedMeta?.finalUrl) ? (
-                      <a
-                        href={selectedFetchedMeta!.finalUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="v2-origin-chip v2-origin-chip--fetched"
-                        title={selectedFetchedMeta!.finalUrl}
-                      >
-                        <Globe size={11} strokeWidth={2} aria-hidden="true" />
-                        <span>Found online</span>
-                        <ExternalLink size={10} strokeWidth={2} aria-hidden="true" />
-                      </a>
-                    ) : (
-                      <span className="v2-origin-chip v2-origin-chip--fetched">
-                        <Globe size={11} strokeWidth={2} aria-hidden="true" />
-                        Found online
-                      </span>
+                )}
+                {isPinned && <span className="v2-detail-pinned-label">Pinned</span>}
+              </div>
+
+              {!isRetired && (
+                <div className="v2-row-actions v2-row-actions--visible">
+                  {isClaimUntested ? (
+                    onTestClaim !== undefined && (
+                      <div className="v2-hover-explain-anchor">
+                        <button
+                          type="button"
+                          className="v2-row-action-btn"
+                          disabled={headerBusyAction !== undefined}
+                          onClick={async () => {
+                            setHeaderBusyAction("test");
+                            setHeaderError(undefined);
+                            try {
+                              await onTestClaim(evaluatedClaim.claim.id);
+                            } catch (err) {
+                              setHeaderError((err as Error).message);
+                            } finally {
+                              setHeaderBusyAction(undefined);
+                            }
+                          }}
+                        >
+                          {headerBusyAction === "test" ? "Testing…" : "Test"}
+                        </button>
+                        <div className="v2-hover-explain v2-hover-explain--right" role="tooltip">
+                          <div className="v2-hover-explain-title">Test against files</div>
+                          <p className="v2-hover-explain-body">
+                            Writes and runs a reproducible check against your project files to see whether the data supports or rejects this statement.
+                          </p>
+                        </div>
+                      </div>
                     )
                   ) : (
-                    <span className="v2-origin-chip v2-origin-chip--local">
-                      <FileText size={11} strokeWidth={2} aria-hidden="true" />
-                      Your file
-                    </span>
+                    onChallengeClaim !== undefined && (
+                      <div className="v2-hover-explain-anchor">
+                        <button
+                          type="button"
+                          className="v2-row-action-btn"
+                          disabled={headerBusyAction !== undefined}
+                          onClick={async () => {
+                            setHeaderBusyAction("challenge");
+                            setHeaderError(undefined);
+                            try {
+                              await onChallengeClaim(evaluatedClaim.claim.id);
+                            } catch (err) {
+                              setHeaderError((err as Error).message);
+                            } finally {
+                              setHeaderBusyAction(undefined);
+                            }
+                          }}
+                        >
+                          {headerBusyAction === "challenge" ? "Stress-testing…" : "Stress-test"}
+                        </button>
+                        <div className="v2-hover-explain v2-hover-explain--right" role="tooltip">
+                          <div className="v2-hover-explain-title">Stress-test finding</div>
+                          <p className="v2-hover-explain-body">
+                            Runs adversarial follow-up checks (subgroups, alternative cutoffs, confounders, or controls) to test whether this result still holds.
+                          </p>
+                        </div>
+                      </div>
+                    )
                   )}
-                  {selectedFreshness?.isStale && (
-                    <span
-                      className="v2-meta-tag v2-meta-tag--warn"
-                      title={selectedStaleReasonsPlain.join("; ")}
+
+                  {onPinClaim !== undefined && (
+                    <div className="v2-hover-explain-anchor">
+                      <button
+                        type="button"
+                        className="v2-row-action-btn"
+                        disabled={headerBusyAction !== undefined}
+                        onClick={async () => {
+                          setHeaderBusyAction("pin");
+                          setHeaderError(undefined);
+                          try {
+                            await onPinClaim(evaluatedClaim.claim.id, !isPinned);
+                          } catch (err) {
+                            setHeaderError((err as Error).message);
+                          } finally {
+                            setHeaderBusyAction(undefined);
+                          }
+                        }}
+                      >
+                        {isPinned ? "Unpin" : "Pin"}
+                      </button>
+                      <div className="v2-hover-explain v2-hover-explain--right" role="tooltip">
+                        <div className="v2-hover-explain-title">{isPinned ? "Unpin finding" : "Pin finding"}</div>
+                        <p className="v2-hover-explain-body">
+                          Pinned findings stay locked in place and are never rewritten or retired automatically during Full Auto runs.
+                        </p>
+                      </div>
+                    </div>
+                  )}
+
+                  {onEditClaim !== undefined && (
+                    <button
+                      type="button"
+                      className="v2-row-action-btn"
+                      onClick={() => {
+                        setEditDraft(evaluatedClaim.claim.text);
+                        setIsEditing((open) => !open);
+                        setIsDismissing(false);
+                        setIsAddingHypothesis(false);
+                      }}
                     >
-                      <AlertTriangle size={11} strokeWidth={2} aria-hidden="true" />
-                      Needs rerun
+                      Edit
+                    </button>
+                  )}
+
+                  {onDismissClaim !== undefined && (
+                    <div className="v2-hover-explain-anchor">
+                      <button
+                        type="button"
+                        className="v2-row-action-btn v2-row-action-btn--danger"
+                        onClick={() => {
+                          setIsDismissing((open) => !open);
+                          setIsEditing(false);
+                          setIsAddingHypothesis(false);
+                        }}
+                      >
+                        Dismiss
+                      </button>
+                      <div className="v2-hover-explain v2-hover-explain--right" role="tooltip">
+                        <div className="v2-hover-explain-title">Dismiss</div>
+                        <p className="v2-hover-explain-body">
+                          Moves this item out of your active results while preserving its checks and provenance in history.
+                        </p>
+                      </div>
+                    </div>
+                  )}
+
+                  {onAddHypothesis !== undefined && (
+                    <button
+                      type="button"
+                      className="v2-row-action-btn"
+                      onClick={() => {
+                        setIsAddingHypothesis((open) => !open);
+                        setIsEditing(false);
+                        setIsDismissing(false);
+                      }}
+                    >
+                      <Plus size={12} strokeWidth={2.2} aria-hidden="true" />
+                      <span>Add hypothesis</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {isEditing ? (
+              <form className="v2-detail-inline-form" onSubmit={(event) => void handleSaveEdit(event)}>
+                <textarea
+                  className="v2-textarea"
+                  value={editDraft}
+                  onChange={(event) => setEditDraft(event.target.value)}
+                  rows={3}
+                  aria-label="Edit finding statement"
+                  autoFocus
+                />
+                <div className="v2-detail-inline-actions">
+                  <button
+                    type="submit"
+                    className="v2-btn v2-btn--primary v2-btn--xs"
+                    disabled={isSavingEdit || editDraft.trim() === ""}
+                  >
+                    {isSavingEdit ? "Saving…" : "Save"}
+                  </button>
+                  <button
+                    type="button"
+                    className="v2-btn v2-btn--ghost v2-btn--xs"
+                    onClick={() => setIsEditing(false)}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <h1 className="v2-detail-statement">
+                {renderDetailStatement(
+                  evaluatedClaim,
+                  evaluated.project.checks,
+                  evaluated.checkFreshness,
+                  scrollToCheckParams,
+                )}
+              </h1>
+            )}
+
+            <p className="v2-detail-why">
+              {formatClaimWhySentence(evaluatedClaim, evaluated.project.checks, evaluated.checkFreshness)}
+            </p>
+
+            {claimNeedsData !== undefined && (
+              <p className="v2-detail-needs-data">
+                <strong>Needs data:</strong> {resolveDrawerText(claimNeedsData)}
+              </p>
+            )}
+
+            {isDismissing && (
+              <form
+                className="v2-dismiss-inline-form"
+                onSubmit={(event) => void handleSubmitDismiss(event)}
+              >
+                <input
+                  type="text"
+                  className="v2-input v2-input--sm"
+                  value={dismissReason}
+                  onChange={(event) => setDismissReason(event.target.value)}
+                  placeholder="Optional reason for dismissing…"
+                  aria-label="Reason for dismissing"
+                  autoFocus
+                />
+                <button
+                  type="submit"
+                  className="v2-btn v2-btn--danger v2-btn--xs"
+                  disabled={isSubmittingDismiss}
+                >
+                  {isSubmittingDismiss ? "Dismissing…" : "Confirm dismiss"}
+                </button>
+                <button
+                  type="button"
+                  className="v2-btn v2-btn--ghost v2-btn--xs"
+                  onClick={() => setIsDismissing(false)}
+                >
+                  Cancel
+                </button>
+              </form>
+            )}
+
+            {isAddingHypothesis && (
+              <form
+                className="v2-add-hypothesis-form"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void handleSubmitHypothesis(false);
+                }}
+              >
+                <input
+                  type="text"
+                  className="v2-input v2-input--sm v2-add-hypothesis-input"
+                  value={hypothesisDraft}
+                  onChange={(event) => setHypothesisDraft(event.target.value)}
+                  placeholder="Propose an explanation for this finding…"
+                  aria-label="New hypothesis"
+                  autoFocus
+                />
+                <button
+                  type="submit"
+                  className="v2-btn v2-btn--secondary v2-btn--xs"
+                  disabled={isSubmittingHypothesis || hypothesisDraft.trim() === ""}
+                >
+                  Add
+                </button>
+                <button
+                  type="button"
+                  className="v2-btn v2-btn--primary v2-btn--xs"
+                  disabled={isSubmittingHypothesis || hypothesisDraft.trim() === ""}
+                  onClick={() => void handleSubmitHypothesis(true)}
+                >
+                  {isSubmittingHypothesis ? "Working…" : "Add & test"}
+                </button>
+                <button
+                  type="button"
+                  className="v2-btn v2-btn--ghost v2-btn--xs"
+                  onClick={() => setIsAddingHypothesis(false)}
+                >
+                  Cancel
+                </button>
+              </form>
+            )}
+
+            {headerError !== undefined && <p className="v2-inline-error">{headerError}</p>}
+          </>
+        ) : (
+          <h1 className="v2-detail-statement">
+            {linkedChecks[0] !== undefined ? resolveDrawerText(linkedChecks[0].check.title) : "Evidence"}
+          </h1>
+        )}
+      </header>
+
+      {openPdfError !== undefined && <p className="v2-inline-error">{openPdfError}</p>}
+
+      {linkedChecks.length === 0 ? (
+        <div className="v2-detail-empty">
+          <p className="v2-empty-title">No evidence attached yet</p>
+          <p className="v2-empty-subtitle">
+            Run Test or Stress-test to evaluate this statement against your files.
+          </p>
+        </div>
+      ) : (
+        <div className="v2-detail-checks-stack">
+          {linkedChecks.map(({ check, link }) => {
+            const checkDetail = detailsByCheckId[check.id];
+            const checkFreshness = evaluated.checkFreshness[check.id];
+            const isStale = checkFreshness?.isStale === true || check.verdict === "stale";
+            const effVerdict = computeEffectiveVerdict(check, link);
+            const verdictDisplay = formatEffectiveVerdictDisplay(effVerdict, isStale);
+            const rawRoleLabel = formatEvidenceRoleLabel(link.role).trim();
+            const roleLabel = link.role === "primary" ? "" : rawRoleLabel;
+
+            const resolvedTitle = resolveDrawerText(check.title);
+            const resolvedSummary = resolveDrawerText(check.summary);
+            const staleReasonsPlain = checkFreshness?.isStale
+              ? formatStaleReasonsPlain(checkFreshness.reasons, evaluated.project.checks)
+              : [];
+
+            const fetchedMeta = findFetchedMetaForCheck(check);
+            const safeFetchedUrl = isSafeHttpUrl(fetchedMeta?.finalUrl)
+              ? fetchedMeta.finalUrl
+              : isSafeHttpUrl(fetchedMeta?.requestedUrl)
+                ? fetchedMeta.requestedUrl
+                : undefined;
+
+            const sourceDisplay =
+              check.passage !== undefined
+                ? `${check.passage.sourceFile} · p.${check.passage.page}`
+                : check.declaredInputs.length > 0
+                  ? check.declaredInputs.join(", ")
+                  : fetchedMeta?.title;
+
+            const figureUrl = checkDetail?.figureUrl ?? figureByCheckId.get(check.id)?.figureUrl;
+            const activeResult = checkDetail?.result ?? check.result;
+            const draftKey = makeCheckDraftKey(projectId, check.id);
+            const loadedParamDrafts = buildParamDrafts(checkDetail?.params);
+            const isDirty = dirtyDraftsByKey.has(draftKey);
+            const paramDrafts = isDirty ? dirtyDraftsByKey.get(draftKey)! : loadedParamDrafts;
+            const paramEntries = Object.entries(paramDrafts);
+            const isRerunning = rerunningKeys.has(draftKey);
+            const paramError = paramErrorByCheckId[check.id];
+            const detailError = detailErrorByCheckId[check.id];
+            const isLoadingThisCheck = loadingCheckIds.has(check.id) && checkDetail === undefined;
+            const rerunFeedback = rerunFeedbackByCheckId[check.id];
+            const defaultCodeOpen = initialTab === "code" && initialCheckId === check.id;
+
+            return (
+              <article
+                key={check.id}
+                id={`v2-check-${check.id}`}
+                className="v2-detail-check-section"
+              >
+                <div className="v2-detail-check-header">
+                  <span className={`v2-status-dot-row v2-status-dot-row--${verdictDisplay.tone}`}>
+                    <span className="v2-status-dot" aria-hidden="true" />
+                    <span className="v2-status-dot-label">{verdictDisplay.label}</span>
+                  </span>
+
+                  {roleLabel !== "" && (
+                    <>
+                      <span className="v2-detail-sep" aria-hidden="true">·</span>
+                      <span className="v2-detail-check-role">{roleLabel}</span>
+                    </>
+                  )}
+
+                  <span className="v2-detail-sep" aria-hidden="true">·</span>
+                  <h2 className="v2-detail-check-title">{resolvedTitle}</h2>
+
+                  {(safeFetchedUrl !== undefined || sourceDisplay !== undefined) && (
+                    <span className="v2-detail-check-meta">
+                      {safeFetchedUrl !== undefined ? (
+                        <a
+                          href={safeFetchedUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="v2-detail-source-link"
+                          title={safeFetchedUrl}
+                        >
+                          <span>{fetchedMeta?.host ?? sourceDisplay ?? "Online source"}</span>
+                          <ExternalLink size={11} strokeWidth={2} aria-hidden="true" />
+                        </a>
+                      ) : (
+                        <span className="v2-detail-source-text" title={sourceDisplay}>
+                          {sourceDisplay}
+                        </span>
+                      )}
                     </span>
                   )}
                 </div>
 
-                {activeFigureUrl !== undefined && (
-                  <div className="v2-figure-surface v2-figure-surface--drawer">
-                    <img
-                      src={activeFigureUrl}
-                      alt={resolveDrawerText(selectedCheck.title)}
-                      className="v2-figure-img"
-                    />
-                  </div>
+                {figureUrl !== undefined && (
+                  <button
+                    type="button"
+                    className="v2-detail-figure-btn"
+                    onClick={() => onOpenFigureLightbox?.(check.id)}
+                    aria-label={`View ${resolvedTitle} full screen`}
+                  >
+                    <img src={figureUrl} alt={resolvedTitle} className="v2-figure-img" />
+                    <span className="v2-detail-figure-hint" aria-hidden="true">
+                      Click to view full screen
+                    </span>
+                  </button>
                 )}
 
-                {selectedCheck.passage !== undefined && (
-                  <div className="v2-passage-box">
-                    <blockquote className="v2-passage-quote">“{selectedCheck.passage.quote}”</blockquote>
-                    <div className="v2-passage-footer">
-                      <span className="v2-passage-source" title={selectedCheck.passage.sourceFile}>
-                        {selectedCheck.passage.sourceFile} · p.{selectedCheck.passage.page}
-                        {selectedCheck.passage.figureOrTable !== undefined
-                          ? ` (${selectedCheck.passage.figureOrTable})`
-                          : ""}
-                      </span>
-                      <button
-                        type="button"
-                        className="v2-btn v2-btn--ghost v2-btn--xs"
-                        onClick={() => void handleOpenPdf(selectedCheck.passage!.sourceFile, selectedCheck.passage!.page)}
-                      >
-                        <ExternalLink size={12} strokeWidth={2} aria-hidden="true" />
-                        Open PDF p.{selectedCheck.passage.page}
-                      </button>
-                    </div>
-                  </div>
+                {resolvedSummary !== "" && (
+                  <p className="v2-detail-check-summary">{resolvedSummary}</p>
                 )}
 
-                <p className="v2-evidence-summary">{resolveDrawerText(selectedCheck.summary)}</p>
-
-                {selectedStaleReasonsPlain.length > 0 && (
+                {staleReasonsPlain.length > 0 && (
                   <ul className="v2-stale-reasons">
-                    {selectedStaleReasonsPlain.map((reason, idx) => (
+                    {staleReasonsPlain.map((reason, idx) => (
                       <li key={idx}>{reason}</li>
                     ))}
                   </ul>
                 )}
-              </section>
 
-              <details
-                className="v2-repro-details"
-                open={reproOpen}
-                onToggle={(event) => setReproOpen(event.currentTarget.open)}
-              >
-                <summary className="v2-repro-summary">Reproducibility details</summary>
-
-                <div className="v2-repro-body">
-                  {showDetailSpinner && (
-                    <div className="v2-drawer-loading">
-                      <Loader2 size={15} className="v2-spin" aria-hidden="true" />
-                      <span>Loading check details…</span>
+                {check.passage !== undefined && (
+                  <div className="v2-passage-box">
+                    <blockquote className="v2-passage-quote">“{check.passage.quote}”</blockquote>
+                    <div className="v2-passage-footer">
+                      <span className="v2-passage-source" title={check.passage.sourceFile}>
+                        {check.passage.sourceFile} · p.{check.passage.page}
+                        {check.passage.figureOrTable !== undefined
+                          ? ` (${check.passage.figureOrTable})`
+                          : ""}
+                      </span>
+                      <button
+                        type="button"
+                        className="v2-row-action-btn"
+                        onClick={() => void handleOpenPdf(check.passage!.sourceFile, check.passage!.page)}
+                      >
+                        <ExternalLink size={12} strokeWidth={2} aria-hidden="true" />
+                        <span>Open page {check.passage.page}</span>
+                      </button>
                     </div>
-                  )}
+                  </div>
+                )}
 
-                  {detailError !== undefined && <p className="v2-inline-error">{detailError}</p>}
+                {activeResult !== undefined && Object.keys(activeResult.metrics).length > 0 && (
+                  <div className="v2-detail-subsection">
+                    <h3 className="v2-detail-subsection-title">Key metrics</h3>
+                    <dl className="v2-metrics-grid">
+                      {Object.entries(activeResult.metrics).map(([metricKey, val]) => (
+                        <div key={metricKey} className="v2-metric-item">
+                          <dt>{metricKey}</dt>
+                          <dd>{String(val)}</dd>
+                        </div>
+                      ))}
+                    </dl>
+                  </div>
+                )}
 
-                  {selectedCheck.kind === "data" && (
-                    <section className="v2-drawer-block">
-                      <div className="v2-drawer-block-head">
-                        <h3 className="v2-drawer-block-title">Parameters (params.json)</h3>
+                {activeResult?.table !== undefined && (
+                  <div className="v2-detail-subsection">
+                    <div className="v2-drawer-block-head">
+                      <h3 className="v2-detail-subsection-title">
+                        <Database size={12.5} strokeWidth={2} aria-hidden="true" />
+                        <span>Result table</span>
+                      </h3>
+                      <span className="v2-drawer-block-hint">
+                        key: <code>{activeResult.table.keyColumn}</code> · {activeResult.table.rows.length} rows
+                      </span>
+                    </div>
+                    <div className="v2-table-scroll">
+                      <table className="v2-data-table">
+                        <thead>
+                          <tr>
+                            {activeResult.table.columns.map((col) => (
+                              <th key={col}>{col}</th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {activeResult.table.rows.map((row, rowIdx) => (
+                            <tr key={rowIdx}>
+                              {activeResult.table!.columns.map((col) => {
+                                const cell = row[col];
+                                return (
+                                  <td key={col}>
+                                    {cell === null || cell === undefined ? "—" : String(cell)}
+                                  </td>
+                                );
+                              })}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+
+                {check.kind === "data" && (paramEntries.length > 0 || isLoadingThisCheck || isStale) && (
+                  <div
+                    id={`v2-check-${check.id}-params`}
+                    className="v2-detail-subsection v2-detail-params-section"
+                  >
+                    <div className="v2-drawer-block-head">
+                      <h3 className="v2-detail-subsection-title">Parameters</h3>
+                      {isDirty && (
                         <button
                           type="button"
-                          className="v2-btn v2-btn--ghost v2-btn--xs"
+                          className="v2-row-action-btn"
                           onClick={() => {
-                            if (activeDraftKey !== undefined) {
-                              setDirtyDraftsByKey((current) => {
-                                if (!current.has(activeDraftKey)) return current;
-                                const next = new Map(current);
-                                next.delete(activeDraftKey);
-                                return next;
-                              });
-                            }
-                            setParamValidationError(undefined);
+                            setDirtyDraftsByKey((current) => {
+                              if (!current.has(draftKey)) return current;
+                              const next = new Map(current);
+                              next.delete(draftKey);
+                              return next;
+                            });
+                            setParamErrorByCheckId((prev) => {
+                              if (!(check.id in prev)) return prev;
+                              const next = { ...prev };
+                              delete next[check.id];
+                              return next;
+                            });
                           }}
                           title="Reset parameter edits"
                         >
                           <RotateCcw size={12} strokeWidth={2} aria-hidden="true" />
-                          Reset
+                          <span>Reset</span>
                         </button>
-                      </div>
+                      )}
+                    </div>
 
-                      {paramEntries.length === 0 ? (
-                        <p className="v2-drawer-block-hint">No editable parameters defined in params.json.</p>
-                      ) : (
+                    {isLoadingThisCheck ? (
+                      <div className="v2-detail-inline-loading">
+                        <Loader2 size={13} className="v2-spin" aria-hidden="true" />
+                        <span>Loading parameters…</span>
+                      </div>
+                    ) : (
+                      <>
                         <div className="v2-params-form">
-                          {paramEntries.map(([key, field]) => (
-                            <div key={key} className="v2-param-row">
-                              <label className="v2-param-label" htmlFor={`v2-param-${key}`}>
-                                <code>{key}</code>
-                              </label>
-                              {field.kind === "boolean" ? (
-                                <label className="v2-toggle">
+                          {paramEntries.map(([key, field]) => {
+                            const inputId = `v2-param-${check.id}-${key}`;
+                            return (
+                              <div key={key} className="v2-param-row">
+                                <label className="v2-param-label" htmlFor={inputId}>
+                                  <code>{key}</code>
+                                </label>
+                                {field.kind === "boolean" ? (
+                                  <label className="v2-toggle">
+                                    <input
+                                      id={inputId}
+                                      type="checkbox"
+                                      checked={Boolean(field.value)}
+                                      onChange={(event) =>
+                                        updateParamDraftField(check.id, loadedParamDrafts, key, {
+                                          kind: "boolean",
+                                          value: event.target.checked,
+                                        })
+                                      }
+                                    />
+                                    <span>{Boolean(field.value) ? "true" : "false"}</span>
+                                  </label>
+                                ) : field.kind === "number" ? (
                                   <input
-                                    id={`v2-param-${key}`}
-                                    type="checkbox"
-                                    checked={Boolean(field.value)}
+                                    id={inputId}
+                                    type="number"
+                                    step="any"
+                                    className="v2-input v2-input--sm v2-input--mono"
+                                    value={String(field.value)}
                                     onChange={(event) =>
-                                      updateParamDraftField(key, {
-                                        kind: "boolean",
-                                        value: event.target.checked,
+                                      updateParamDraftField(check.id, loadedParamDrafts, key, {
+                                        kind: "number",
+                                        value: event.target.value,
                                       })
                                     }
                                   />
-                                  <span>{Boolean(field.value) ? "true" : "false"}</span>
-                                </label>
-                              ) : field.kind === "number" ? (
-                                <input
-                                  id={`v2-param-${key}`}
-                                  type="number"
-                                  step="any"
-                                  className="v2-input v2-input--mono"
-                                  value={String(field.value)}
-                                  onChange={(event) =>
-                                    updateParamDraftField(key, {
-                                      kind: "number",
-                                      value: event.target.value,
-                                    })
-                                  }
-                                />
-                              ) : (
-                                <input
-                                  id={`v2-param-${key}`}
-                                  type="text"
-                                  className={field.kind === "json" ? "v2-input v2-input--mono" : "v2-input"}
-                                  value={String(field.value)}
-                                  onChange={(event) =>
-                                    updateParamDraftField(key, {
-                                      kind: field.kind,
-                                      value: event.target.value,
-                                    })
-                                  }
-                                />
-                              )}
-                            </div>
-                          ))}
+                                ) : (
+                                  <input
+                                    id={inputId}
+                                    type="text"
+                                    className={
+                                      field.kind === "json"
+                                        ? "v2-input v2-input--sm v2-input--mono"
+                                        : "v2-input v2-input--sm"
+                                    }
+                                    value={String(field.value)}
+                                    onChange={(event) =>
+                                      updateParamDraftField(check.id, loadedParamDrafts, key, {
+                                        kind: field.kind,
+                                        value: event.target.value,
+                                      })
+                                    }
+                                  />
+                                )}
+                              </div>
+                            );
+                          })}
                         </div>
-                      )}
 
-                      {paramValidationError !== undefined && (
-                        <p className="v2-inline-error">{paramValidationError}</p>
-                      )}
+                        {paramError !== undefined && <p className="v2-inline-error">{paramError}</p>}
 
-                      <button
-                        type="button"
-                        className="v2-btn v2-btn--primary v2-btn--full"
-                        disabled={isRerunning}
-                        onClick={() => void handleRerunParams()}
-                      >
-                        {isRerunning ? (
-                          <>
-                            <Loader2 size={14} className="v2-spin" aria-hidden="true" />
-                            Re-running check…
-                          </>
-                        ) : (
-                          <>
-                            <Play size={13} strokeWidth={2.2} aria-hidden="true" />
-                            Re-run now (no AI)
-                          </>
-                        )}
-                      </button>
+                        <div className="v2-detail-params-actions">
+                          <button
+                            type="button"
+                            className="v2-btn v2-btn--primary v2-btn--sm"
+                            disabled={isRerunning}
+                            onClick={() => void handleRerunParams(check, link, paramDrafts)}
+                          >
+                            {isRerunning ? (
+                              <>
+                                <Loader2 size={13} className="v2-spin" aria-hidden="true" />
+                                <span>Re-running…</span>
+                              </>
+                            ) : (
+                              <>
+                                <Play size={12} strokeWidth={2.2} aria-hidden="true" />
+                                <span>Rerun</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
 
-                      {rerunFeedback !== undefined && rerunFeedback.checkId === effectiveSelectedCheckId && (
-                        <div className="v2-rerun-diff" role="status">
-                          <div className="v2-rerun-diff-head">
-                            <CheckIcon size={14} strokeWidth={2.2} aria-hidden="true" />
-                            <span>Re-run complete — updated live</span>
-                          </div>
-                          {rerunFeedback.verdictBefore !== undefined &&
-                            rerunFeedback.verdictBefore !== rerunFeedback.verdictAfter && (
-                              <div className="v2-rerun-diff-row">
-                                <span>Verdict:</span>
-                                <span className={`v2-verdict-chip v2-verdict-chip--${rerunFeedback.verdictBefore}`}>
-                                  {rerunFeedback.verdictBefore}
-                                </span>
-                                <ArrowRight size={12} aria-hidden="true" />
-                                <span className={`v2-verdict-chip v2-verdict-chip--${rerunFeedback.verdictAfter}`}>
-                                  {rerunFeedback.verdictAfter}
+                        {rerunFeedback !== undefined && (
+                          <div className="v2-rerun-diff" role="status">
+                            <div className="v2-rerun-diff-head">
+                              <CheckIcon size={13} strokeWidth={2.2} aria-hidden="true" />
+                              <span>Rerun complete — updated live</span>
+                            </div>
+                            {rerunFeedback.verdictBefore !== undefined &&
+                              rerunFeedback.verdictBefore !== rerunFeedback.verdictAfter && (
+                                <div className="v2-rerun-diff-row">
+                                  <span>Verdict:</span>
+                                  <span>
+                                    {formatEffectiveVerdictDisplay(rerunFeedback.verdictBefore, false).label}
+                                  </span>
+                                  <ArrowRight size={12} aria-hidden="true" />
+                                  <span>
+                                    {formatEffectiveVerdictDisplay(rerunFeedback.verdictAfter, false).label}
+                                  </span>
+                                </div>
+                              )}
+                            {rerunFeedback.diff.statusTransitions.map((tr, idx) => (
+                              <div key={idx} className="v2-rerun-diff-row">
+                                <span>
+                                  {tr.beforeStatus !== undefined
+                                    ? `${formatClaimStatusTransitionLabel(tr.beforeStatus)} → ${
+                                        tr.afterStatus !== undefined
+                                          ? formatClaimStatusTransitionLabel(tr.afterStatus)
+                                          : "Updated"
+                                      }`
+                                    : tr.afterStatus !== undefined
+                                      ? `Added · ${formatClaimStatusTransitionLabel(tr.afterStatus)}`
+                                      : "Updated"}
                                 </span>
                               </div>
+                            ))}
+                            {rerunFeedback.metricChanges.length > 0 ? (
+                              <div className="v2-rerun-metric-diffs">
+                                {rerunFeedback.metricChanges.map((change) => (
+                                  <div key={change.key} className="v2-rerun-metric-line">
+                                    <code>{change.key}</code>
+                                    <span className="v2-diff-old">{change.before}</span>
+                                    <ArrowRight size={11} aria-hidden="true" />
+                                    <span className="v2-diff-new">{change.after}</span>
+                                  </div>
+                                ))}
+                              </div>
+                            ) : (
+                              <p className="v2-drawer-block-hint">All scalar metrics remained unchanged.</p>
                             )}
-                          {rerunFeedback.diff.statusTransitions.map((tr, i) => (
-                            <div key={i} className="v2-rerun-diff-row">
-                              <code>{tr.claimId}</code>
-                              <span>
-                                {tr.beforeStatus !== undefined ? formatPrimaryStatusLabel(tr.beforeStatus) : "—"} →{" "}
-                                {tr.afterStatus !== undefined ? formatPrimaryStatusLabel(tr.afterStatus) : "—"}
-                              </span>
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+                )}
+
+                <details className="v2-repro-details" open={defaultCodeOpen ? true : undefined}>
+                  <summary className="v2-repro-summary">Code &amp; provenance</summary>
+                  <div className="v2-repro-body">
+                    {isLoadingThisCheck && (
+                      <div className="v2-detail-inline-loading">
+                        <Loader2 size={13} className="v2-spin" aria-hidden="true" />
+                        <span>Loading code &amp; provenance…</span>
+                      </div>
+                    )}
+
+                    {detailError !== undefined && <p className="v2-inline-error">{detailError}</p>}
+
+                    {checkDetail?.script !== undefined && (
+                      <div className="v2-detail-repro-block">
+                        <div className="v2-drawer-block-head">
+                          <h4 className="v2-drawer-block-title">{check.scriptPath ?? "script.py"}</h4>
+                          <button
+                            type="button"
+                            className="v2-row-action-btn"
+                            onClick={() => void handleCopyScript(check.id, checkDetail.script!)}
+                          >
+                            {copiedScriptCheckId === check.id ? (
+                              <CheckIcon size={12} strokeWidth={2.2} aria-hidden="true" />
+                            ) : (
+                              <Copy size={12} strokeWidth={2} aria-hidden="true" />
+                            )}
+                            <span>{copiedScriptCheckId === check.id ? "Copied" : "Copy"}</span>
+                          </button>
+                        </div>
+                        <pre className="v2-code-block">
+                          <code>{checkDetail.script}</code>
+                        </pre>
+                      </div>
+                    )}
+
+                    {check.lastRun !== undefined && (
+                      <div className="v2-detail-repro-block">
+                        <h4 className="v2-drawer-block-title">Execution record</h4>
+                        <dl className="v2-kv-list">
+                          <div className="v2-kv-row">
+                            <dt>Check ID</dt>
+                            <dd><code>{check.id}</code></dd>
+                          </div>
+                          {evaluatedClaim !== undefined && (
+                            <div className="v2-kv-row">
+                              <dt>Finding ID</dt>
+                              <dd><code>{evaluatedClaim.claim.id}</code></dd>
+                            </div>
+                          )}
+                          <div className="v2-kv-row">
+                            <dt>Command</dt>
+                            <dd>
+                              <code>{[check.lastRun.command, ...check.lastRun.args].join(" ")}</code>
+                            </dd>
+                          </div>
+                          <div className="v2-kv-row">
+                            <dt>Python</dt>
+                            <dd>{check.lastRun.pythonVersion}</dd>
+                          </div>
+                          <div className="v2-kv-row">
+                            <dt>Duration</dt>
+                            <dd>{check.lastRun.durationMs} ms</dd>
+                          </div>
+                          <div className="v2-kv-row">
+                            <dt>Exit code</dt>
+                            <dd>{check.lastRun.exitCode}</dd>
+                          </div>
+                          <div className="v2-kv-row">
+                            <dt>Ran at</dt>
+                            <dd>{new Date(check.lastRun.ranAt).toLocaleString()}</dd>
+                          </div>
+                        </dl>
+                      </div>
+                    )}
+
+                    {check.lastRun !== undefined && (
+                      <div className="v2-detail-repro-block">
+                        <h4 className="v2-drawer-block-title">Cryptographic hashes (SHA-256)</h4>
+                        <dl className="v2-kv-list">
+                          <div className="v2-kv-row">
+                            <dt>scriptHash</dt>
+                            <dd title={check.lastRun.scriptHash}>
+                              <code>{shortHash(check.lastRun.scriptHash)}</code>
+                            </dd>
+                          </div>
+                          <div className="v2-kv-row">
+                            <dt>paramsHash</dt>
+                            <dd title={check.lastRun.paramsHash}>
+                              <code>{shortHash(check.lastRun.paramsHash)}</code>
+                            </dd>
+                          </div>
+                          <div className="v2-kv-row">
+                            <dt>resultHash</dt>
+                            <dd title={check.lastRun.resultHash}>
+                              <code>{shortHash(check.lastRun.resultHash)}</code>
+                            </dd>
+                          </div>
+                          {Object.entries(check.lastRun.inputHashes).map(([fileName, hash]) => (
+                            <div key={fileName} className="v2-kv-row">
+                              <dt title={fileName}>input: {fileName}</dt>
+                              <dd title={hash}>
+                                <code>{shortHash(hash)}</code>
+                              </dd>
                             </div>
                           ))}
-                          {rerunFeedback.metricChanges.length > 0 ? (
-                            <div className="v2-rerun-metric-diffs">
-                              {rerunFeedback.metricChanges.map((change) => (
-                                <div key={change.key} className="v2-rerun-metric-line">
-                                  <code>{change.key}</code>
-                                  <span className="v2-diff-old">{change.before}</span>
-                                  <ArrowRight size={11} aria-hidden="true" />
-                                  <span className="v2-diff-new">{change.after}</span>
-                                </div>
-                              ))}
-                            </div>
-                          ) : (
-                            <p className="v2-drawer-block-hint">All scalar metrics remained unchanged.</p>
-                          )}
-                        </div>
-                      )}
-                    </section>
-                  )}
-
-                  {activeResult !== undefined && Object.keys(activeResult.metrics).length > 0 && (
-                    <section className="v2-drawer-block">
-                      <h3 className="v2-drawer-block-title">Metrics</h3>
-                      <dl className="v2-metrics-grid">
-                        {Object.entries(activeResult.metrics).map(([metricKey, val]) => (
-                          <div key={metricKey} className="v2-metric-item">
-                            <dt>{metricKey}</dt>
-                            <dd>{String(val)}</dd>
-                          </div>
-                        ))}
-                      </dl>
-                    </section>
-                  )}
-
-                  {activeResult?.table !== undefined && (
-                    <section className="v2-drawer-block">
-                      <div className="v2-drawer-block-head">
-                        <h3 className="v2-drawer-block-title">
-                          <Database size={13} strokeWidth={2} aria-hidden="true" />
-                          Result table
-                        </h3>
-                        <span className="v2-drawer-block-hint">
-                          key: <code>{activeResult.table.keyColumn}</code> · {activeResult.table.rows.length} rows
-                        </span>
+                        </dl>
                       </div>
-                      <div className="v2-table-scroll">
-                        <table className="v2-data-table">
-                          <thead>
-                            <tr>
-                              {activeResult.table.columns.map((col) => (
-                                <th key={col}>{col}</th>
-                              ))}
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {activeResult.table.rows.map((row, rowIdx) => (
-                              <tr key={rowIdx}>
-                                {activeResult.table!.columns.map((col) => {
-                                  const cell = row[col];
-                                  return <td key={col}>{cell === null || cell === undefined ? "—" : String(cell)}</td>;
-                                })}
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    </section>
-                  )}
+                    )}
 
-                  {activeDetail?.script !== undefined && (
-                    <section className="v2-drawer-block">
-                      <div className="v2-drawer-block-head">
-                        <h3 className="v2-drawer-block-title">{selectedCheck.scriptPath ?? "script.py"}</h3>
-                        <button
-                          type="button"
-                          className="v2-btn v2-btn--ghost v2-btn--xs"
-                          onClick={() => void handleCopyScript()}
-                        >
-                          {copiedScript ? (
-                            <CheckIcon size={12} strokeWidth={2.2} aria-hidden="true" />
-                          ) : (
-                            <Copy size={12} strokeWidth={2} aria-hidden="true" />
-                          )}
-                          {copiedScript ? "Copied" : "Copy"}
-                        </button>
-                      </div>
-                      <pre className="v2-code-block">
-                        <code>{activeDetail.script}</code>
-                      </pre>
-                    </section>
-                  )}
-
-                  {selectedCheck.lastRun !== undefined && (
-                    <section className="v2-drawer-block">
-                      <h3 className="v2-drawer-block-title">Execution record</h3>
+                    <div className="v2-detail-repro-block">
+                      <h4 className="v2-drawer-block-title">Input files &amp; sampling provenance</h4>
                       <dl className="v2-kv-list">
                         <div className="v2-kv-row">
-                          <dt>Check ID</dt>
-                          <dd><code>{selectedCheck.id}</code></dd>
+                          <dt>Inputs</dt>
+                          <dd>{check.declaredInputs.join(", ") || "—"}</dd>
                         </div>
-                        {evaluatedClaim !== undefined && (
+                        <div className="v2-kv-row">
+                          <dt>Unit kind</dt>
+                          <dd>{check.dataUnit.unitKind ?? "unspecified"}</dd>
+                        </div>
+                        {check.dataUnit.unitColumn !== undefined && (
                           <div className="v2-kv-row">
-                            <dt>Finding ID</dt>
-                            <dd><code>{evaluatedClaim.claim.id}</code></dd>
+                            <dt>Unit column</dt>
+                            <dd><code>{check.dataUnit.unitColumn}</code></dd>
+                          </div>
+                        )}
+                        {check.dataUnit.studyId !== undefined && (
+                          <div className="v2-kv-row">
+                            <dt>Study ID</dt>
+                            <dd>{check.dataUnit.studyId}</dd>
                           </div>
                         )}
                         <div className="v2-kv-row">
-                          <dt>Command</dt>
-                          <dd>
-                            <code>{[selectedCheck.lastRun.command, ...selectedCheck.lastRun.args].join(" ")}</code>
-                          </dd>
+                          <dt>Observed units</dt>
+                          <dd>{check.dataUnit.unitIds.length}</dd>
                         </div>
-                        <div className="v2-kv-row">
-                          <dt>Python</dt>
-                          <dd>{selectedCheck.lastRun.pythonVersion}</dd>
-                        </div>
-                        <div className="v2-kv-row">
-                          <dt>Duration</dt>
-                          <dd>{selectedCheck.lastRun.durationMs} ms</dd>
-                        </div>
-                        <div className="v2-kv-row">
-                          <dt>Exit code</dt>
-                          <dd>{selectedCheck.lastRun.exitCode}</dd>
-                        </div>
-                        <div className="v2-kv-row">
-                          <dt>Ran at</dt>
-                          <dd>{new Date(selectedCheck.lastRun.ranAt).toLocaleString()}</dd>
-                        </div>
-                      </dl>
-                    </section>
-                  )}
-
-                  {selectedCheck.lastRun !== undefined && (
-                    <section className="v2-drawer-block">
-                      <h3 className="v2-drawer-block-title">Cryptographic hashes (SHA-256)</h3>
-                      <dl className="v2-kv-list">
-                        <div className="v2-kv-row">
-                          <dt>scriptHash</dt>
-                          <dd title={selectedCheck.lastRun.scriptHash}>
-                            <code>{shortHash(selectedCheck.lastRun.scriptHash)}</code>
-                          </dd>
-                        </div>
-                        <div className="v2-kv-row">
-                          <dt>paramsHash</dt>
-                          <dd title={selectedCheck.lastRun.paramsHash}>
-                            <code>{shortHash(selectedCheck.lastRun.paramsHash)}</code>
-                          </dd>
-                        </div>
-                        <div className="v2-kv-row">
-                          <dt>resultHash</dt>
-                          <dd title={selectedCheck.lastRun.resultHash}>
-                            <code>{shortHash(selectedCheck.lastRun.resultHash)}</code>
-                          </dd>
-                        </div>
-                        {Object.entries(selectedCheck.lastRun.inputHashes).map(([fileName, hash]) => (
-                          <div key={fileName} className="v2-kv-row">
-                            <dt title={fileName}>input: {fileName}</dt>
-                            <dd title={hash}>
-                              <code>{shortHash(hash)}</code>
-                            </dd>
+                        {check.dataUnit.cohortIds.length > 0 && (
+                          <div className="v2-kv-row">
+                            <dt>Cohorts</dt>
+                            <dd>{check.dataUnit.cohortIds.join(", ")}</dd>
                           </div>
-                        ))}
+                        )}
                       </dl>
-                    </section>
-                  )}
-
-                  <section className="v2-drawer-block">
-                    <h3 className="v2-drawer-block-title">Sampling provenance</h3>
-                    <dl className="v2-kv-list">
-                      <div className="v2-kv-row">
-                        <dt>Inputs</dt>
-                        <dd>{selectedCheck.declaredInputs.join(", ") || "—"}</dd>
-                      </div>
-                      <div className="v2-kv-row">
-                        <dt>Unit kind</dt>
-                        <dd>{selectedCheck.dataUnit.unitKind ?? "unspecified"}</dd>
-                      </div>
-                      {selectedCheck.dataUnit.unitColumn !== undefined && (
-                        <div className="v2-kv-row">
-                          <dt>Unit column</dt>
-                          <dd>
-                            <code>{selectedCheck.dataUnit.unitColumn}</code>
-                          </dd>
-                        </div>
-                      )}
-                      {selectedCheck.dataUnit.studyId !== undefined && (
-                        <div className="v2-kv-row">
-                          <dt>Study ID</dt>
-                          <dd>{selectedCheck.dataUnit.studyId}</dd>
-                        </div>
-                      )}
-                      <div className="v2-kv-row">
-                        <dt>Observed units</dt>
-                        <dd>{selectedCheck.dataUnit.unitIds.length}</dd>
-                      </div>
-                      {selectedCheck.dataUnit.cohortIds.length > 0 && (
-                        <div className="v2-kv-row">
-                          <dt>Cohorts</dt>
-                          <dd>{selectedCheck.dataUnit.cohortIds.join(", ")}</dd>
-                        </div>
-                      )}
-                    </dl>
-                  </section>
-
-                  {evaluatedClaim !== undefined && evaluatedClaim.pairwiseRelations.length > 0 && (
-                    <section className="v2-drawer-block" aria-label="Sampling independence matrix">
-                      <h3 className="v2-drawer-block-title">Sampling independence</h3>
-                      <p className="v2-drawer-block-hint">
-                        Pairwise dataset overlap between checks backing this finding (K = {evaluatedClaim.predicates.K} independent).
-                      </p>
-                      <div className="v2-matrix-list">
-                        {evaluatedClaim.pairwiseRelations.map((pair, idx) => (
-                          <div key={`${pair.a}-${pair.b}-${idx}`} className="v2-matrix-row">
-                            <div className="v2-matrix-pair-head">
-                              <span className="v2-matrix-pair-ids">
-                                <code>{pair.a}</code>
-                                <span className="v2-muted-sep">vs</span>
-                                <code>{pair.b}</code>
-                              </span>
-                              <span className={`v2-relation-badge v2-relation-badge--${pair.relation.relation}`}>
-                                {RELATION_LABEL[pair.relation.relation]}
-                              </span>
-                            </div>
-                            <p className="v2-matrix-reason">{pair.relation.reason}</p>
-                          </div>
-                        ))}
-                      </div>
-                    </section>
-                  )}
-                </div>
-              </details>
-            </>
-          )}
+                    </div>
+                  </div>
+                </details>
+              </article>
+            );
+          })}
         </div>
-      </div>
-    </aside>
+      )}
+
+      {evaluatedClaim !== undefined && evaluatedClaim.pairwiseRelations.length > 0 && (
+        <details className="v2-repro-details">
+          <summary className="v2-repro-summary">
+            Sampling independence ({evaluatedClaim.predicates.K} independent{" "}
+            {evaluatedClaim.predicates.K === 1 ? "dataset" : "datasets"})
+          </summary>
+          <div className="v2-repro-body">
+            <div className="v2-matrix-list">
+              {evaluatedClaim.pairwiseRelations.map((pair, idx) => (
+                <div key={`${pair.a}-${pair.b}-${idx}`} className="v2-matrix-row">
+                  <div className="v2-matrix-pair-head">
+                    <span className="v2-matrix-pair-ids">
+                      <code>{pair.a}</code>
+                      <span className="v2-muted-sep">vs</span>
+                      <code>{pair.b}</code>
+                    </span>
+                    <span className={`v2-relation-badge v2-relation-badge--${pair.relation.relation}`}>
+                      {RELATION_LABEL[pair.relation.relation]}
+                    </span>
+                  </div>
+                  <p className="v2-matrix-reason">{pair.relation.reason}</p>
+                </div>
+              ))}
+            </div>
+          </div>
+        </details>
+      )}
+    </section>
   );
 }

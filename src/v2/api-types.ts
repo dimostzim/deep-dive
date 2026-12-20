@@ -66,7 +66,19 @@ export interface V2FigureItem {
   page?: number;
 }
 
-export type V2RunKind = "direction" | "intake" | "ask" | "break-it" | "literature" | "rivals" | "search";
+export type V2RunKind = "direction" | "orchestrate" | "intake" | "ask" | "break-it" | "literature" | "rivals" | "search";
+
+export type V2WorkerStatus = "queued" | "running" | "done" | "failed" | "stopped";
+
+export interface V2WorkerProgressItem {
+  id: string;
+  title: string;
+  status: V2WorkerStatus;
+  progress?: string;
+  findingsAdded?: number;
+  checksAdded?: number;
+  error?: string;
+}
 
 export interface V2ActiveRunReport {
   id: string;
@@ -77,6 +89,7 @@ export interface V2ActiveRunReport {
   claimId?: string;
   startedAt: string;
   progress: string;
+  workers?: V2WorkerProgressItem[];
 }
 
 export type V2AutopilotScope = "all" | "break-it" | "literature" | `claim:${string}`;

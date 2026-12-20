@@ -19,11 +19,14 @@ import {
   createDirectionPrompt,
   createHypothesisPrompt,
   createIntakePrompt,
+  createOrchestratorPlanPrompt,
   createPapersComparisonPrompt,
   createReadNewSourcesPrompt,
   createRivalsPrompt,
   createSearchAnalysisPrompt,
   createSearchDiscoveryPrompt,
+  createWaveSynthesisPrompt,
+  createWorkerTaskPrompt,
   extractRejectedChangeNotes,
   selectAdversarialProvider,
   type SearchDiscoveryBrief,
@@ -35,6 +38,7 @@ import type {
   V2DeterministicBreakItKind,
   V2RunKind,
   V2SourceInfo,
+  V2WorkerProgressItem,
 } from "./api-types.ts";
 import {
   buildCutoffSweepParams,
@@ -64,6 +68,11 @@ import { renderDraftMarkdown } from "./draft-renderer.ts";
 import { evaluateProject, predictionsOverlap } from "./evaluator.ts";
 import { parseValueRefs } from "./live-values.ts";
 import {
+  MAX_CONCURRENT_WORKERS,
+  parseOrchestratorPlan,
+  runWithConcurrency,
+} from "./orchestrator.ts";
+import {
   executeSandboxedStagedDataCheck,
   type RunSandboxedDataCheckOptions,
   type V2SandboxMode,
@@ -91,6 +100,7 @@ import {
   assertValidId,
   extractCsvDataUnit,
   hashSourceFile,
+  isValidId,
   ProjectNotFoundError,
   readOnDiskCheckHashes,
   readProject,
@@ -389,6 +399,10 @@ export interface V2LaunchedRun {
 
 export interface StartDirectionRunOptions extends V2RunControlOptions {
   choice?: AgentProgramChoice;
+}
+
+export interface StartOrchestratedIntakeRunOptions extends V2RunControlOptions {
+  onWorkerIngested?: (ingestion: IngestAgentProposalResult) => Promise<void> | void;
 }
 
 export interface StartAskRunOptions extends V2RunControlOptions {
@@ -765,6 +779,211 @@ function buildDirectionProtocolInstructions(stagingRelDir: string, taskPrompt: s
     "proposal.json schema:",
     JSON.stringify(schemaExample, null, 2),
   ].join("\n");
+}
+
+function buildOrchestratorPlanProtocolInstructions(stagingRelDir: string, taskPrompt: string): string {
+  return [
+    "You are planning the initial scientific intake wave as a Research Orchestrator.",
+    taskPrompt.trim(),
+    "",
+    "Workspace and staging rules (strictly enforced):",
+    "- Read sources/ and DRAFT.md as read-only inputs. Never modify project.json, claims.json, DRAFT.md, checks/, or sources/.",
+    "- Do NOT write Python scripts, do NOT execute analyses, and do NOT propose `checks` or `changes` (omit `checks` and `changes` or set them to `[]`).",
+    `- Write ONLY ${stagingRelDir}/${PROPOSAL_FILE} as a single UTF-8 JSON object with \`workstreams\` (2 to 4 entries).`,
+  ].join("\n");
+}
+
+function buildWaveSynthesisProtocolInstructions(stagingRelDir: string, taskPrompt: string): string {
+  return [
+    taskPrompt.trim(),
+    "",
+    "Workspace and staging rules (strictly enforced):",
+    "- Read sources/ and DRAFT.md as read-only inputs. Never modify project.json, claims.json, DRAFT.md, checks/, or sources/.",
+    "- Do NOT write Python scripts, do NOT execute analyses, and do NOT propose `checks` or `changes`.",
+    `- Write ONLY ${stagingRelDir}/${PROPOSAL_FILE} as a single UTF-8 JSON object containing ONLY \`{ "answerSummary": "..." }\`.`,
+  ].join("\n");
+}
+
+function cloneActiveRunReport(report: V2ActiveRunReport): V2ActiveRunReport {
+  return {
+    ...report,
+    ...(report.workers !== undefined ? { workers: report.workers.map((w) => ({ ...w })) } : {}),
+  };
+}
+
+function cleanWorkerProgress(raw: string): string {
+  const collapsed = raw.trim().replace(/\s+/g, " ");
+  if (collapsed.length <= 96) return collapsed;
+  return `${collapsed.slice(0, 93).trimEnd()}…`;
+}
+
+function allocateUniqueRemappedId(originalId: string, workstreamSlug: string, reserved: Set<string>): string {
+  if (!reserved.has(originalId) && isValidId(originalId)) {
+    reserved.add(originalId);
+    return originalId;
+  }
+  const cleanSlug = workstreamSlug
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 18);
+  const cleanBase = originalId
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 38);
+  const stem = cleanSlug.length > 0 ? `${cleanBase || "item"}-${cleanSlug}` : cleanBase || "item";
+  const first = stem.slice(0, 64).replace(/-+$/g, "");
+  if (!reserved.has(first) && isValidId(first)) {
+    reserved.add(first);
+    return first;
+  }
+  for (let suffix = 2; suffix < 1000; suffix += 1) {
+    const candidate = `${stem.slice(0, 58).replace(/-+$/g, "")}-${suffix}`;
+    if (!reserved.has(candidate) && isValidId(candidate)) {
+      reserved.add(candidate);
+      return candidate;
+    }
+  }
+  const fallback = generateValidId(cleanBase || "item");
+  reserved.add(fallback);
+  return fallback;
+}
+
+function remapValueRefsInString(text: string, checkIdMap: ReadonlyMap<string, string>): string {
+  if (checkIdMap.size === 0) return text;
+  return text.replace(/\{\{\s*([a-z0-9][a-z0-9-]{0,63})\s*:/g, (full, oldId: string) => {
+    const nextId = checkIdMap.get(oldId);
+    return nextId !== undefined ? full.replace(oldId, nextId) : full;
+  });
+}
+
+/**
+ * Prevents parallel workers from colliding on check IDs or newly proposed add-claim IDs.
+ * Mutates `reservedCheckIds` and `reservedClaimIds` synchronously after reading `proposal.json`
+ * so concurrent sibling workers never claim the same IDs.
+ */
+async function deduplicateWorkerStagedProposal(
+  stagingDir: string,
+  workstreamId: string,
+  reservedCheckIds: Set<string>,
+  reservedClaimIds: Set<string>,
+): Promise<void> {
+  let proposalPath: string;
+  try {
+    proposalPath = await resolveNonSymlinkFileInside(stagingDir, PROPOSAL_FILE, PROPOSAL_FILE);
+  } catch {
+    return;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(await readFile(proposalPath, "utf8"));
+  } catch {
+    return;
+  }
+  if (!isPlainObject(parsed)) return;
+
+  const checkIdMap = new Map<string, string>();
+  const claimIdMap = new Map<string, string>();
+
+  if (Array.isArray(parsed.checks)) {
+    for (const rawCheck of parsed.checks) {
+      if (!isPlainObject(rawCheck) || typeof rawCheck.id !== "string" || rawCheck.id.trim() === "") continue;
+      const origId = rawCheck.id.trim();
+      const nextId = allocateUniqueRemappedId(origId, workstreamId, reservedCheckIds);
+      if (nextId !== origId) {
+        checkIdMap.set(origId, nextId);
+      }
+    }
+  }
+
+  if (Array.isArray(parsed.changes)) {
+    for (const rawChange of parsed.changes) {
+      if (
+        !isPlainObject(rawChange) ||
+        rawChange.kind !== "add-claim" ||
+        typeof rawChange.claimId !== "string" ||
+        rawChange.claimId.trim() === ""
+      ) {
+        continue;
+      }
+      const origClaimId = rawChange.claimId.trim();
+      const nextClaimId = allocateUniqueRemappedId(origClaimId, workstreamId, reservedClaimIds);
+      if (nextClaimId !== origClaimId) {
+        claimIdMap.set(origClaimId, nextClaimId);
+      }
+    }
+  }
+
+  if (checkIdMap.size === 0 && claimIdMap.size === 0) return;
+
+  if (Array.isArray(parsed.checks)) {
+    for (const rawCheck of parsed.checks) {
+      if (!isPlainObject(rawCheck)) continue;
+      if (typeof rawCheck.id === "string") {
+        const remapped = checkIdMap.get(rawCheck.id.trim());
+        if (remapped !== undefined) rawCheck.id = remapped;
+      }
+      if (Array.isArray(rawCheck.targetClaimIds)) {
+        rawCheck.targetClaimIds = rawCheck.targetClaimIds.map((cid) =>
+          typeof cid === "string" ? (claimIdMap.get(cid.trim()) ?? cid) : cid,
+        );
+      }
+      if (Array.isArray(rawCheck.targetLinks)) {
+        for (const link of rawCheck.targetLinks) {
+          if (isPlainObject(link) && typeof link.claimId === "string") {
+            const remapped = claimIdMap.get(link.claimId.trim());
+            if (remapped !== undefined) link.claimId = remapped;
+          }
+        }
+      }
+      if (typeof rawCheck.summary === "string") {
+        rawCheck.summary = remapValueRefsInString(rawCheck.summary, checkIdMap);
+      }
+    }
+  }
+
+  if (Array.isArray(parsed.changes)) {
+    for (const rawChange of parsed.changes) {
+      if (!isPlainObject(rawChange)) continue;
+      if (typeof rawChange.claimId === "string") {
+        const remapped = claimIdMap.get(rawChange.claimId.trim());
+        if (remapped !== undefined) rawChange.claimId = remapped;
+      }
+      if (typeof rawChange.proposedExplainsClaimId === "string") {
+        const remapped = claimIdMap.get(rawChange.proposedExplainsClaimId.trim());
+        if (remapped !== undefined) rawChange.proposedExplainsClaimId = remapped;
+      }
+      if (typeof rawChange.proposedRefinedFrom === "string") {
+        const remapped = claimIdMap.get(rawChange.proposedRefinedFrom.trim());
+        if (remapped !== undefined) rawChange.proposedRefinedFrom = remapped;
+      }
+      if (typeof rawChange.targetCheckId === "string") {
+        const remapped = checkIdMap.get(rawChange.targetCheckId.trim());
+        if (remapped !== undefined) rawChange.targetCheckId = remapped;
+      }
+      if (Array.isArray(rawChange.proposedEvidence)) {
+        for (const ev of rawChange.proposedEvidence) {
+          if (isPlainObject(ev) && typeof ev.checkId === "string") {
+            const remapped = checkIdMap.get(ev.checkId.trim());
+            if (remapped !== undefined) ev.checkId = remapped;
+          }
+        }
+      }
+      if (typeof rawChange.proposedText === "string") {
+        rawChange.proposedText = remapValueRefsInString(rawChange.proposedText, checkIdMap);
+      }
+    }
+  }
+
+  if (typeof parsed.overviewSummary === "string") {
+    parsed.overviewSummary = remapValueRefsInString(parsed.overviewSummary, checkIdMap);
+  }
+  if (typeof parsed.answerSummary === "string") {
+    parsed.answerSummary = remapValueRefsInString(parsed.answerSummary, checkIdMap);
+  }
+
+  await writeFile(proposalPath, `${JSON.stringify(parsed, null, 2)}\n`, "utf8");
 }
 
 function buildDirectionRepairPrompt(
@@ -5193,6 +5412,844 @@ export class V2AgentRunner extends EventEmitter {
     });
   }
 
+  async startOrchestratedIntakeRun(
+    projectId: string,
+    projectDir: string,
+    requestedChoice?: AgentProgramChoice,
+    options?: StartOrchestratedIntakeRunOptions,
+  ): Promise<V2LaunchedRun> {
+    if (this.isClosed) {
+      throw new Error("V2AgentRunner is closed and cannot launch new runs");
+    }
+    if (options?.signal?.aborted) {
+      throw new CheckAbortedError("Orchestrated intake run aborted before launch");
+    }
+    if (options?.deadlineMs !== undefined && Date.now() >= options.deadlineMs) {
+      throw new CheckAbortedError("Orchestrated intake run deadline reached before launch");
+    }
+
+    const project = await readProject(projectDir);
+    const [sources, { profiles: csvProfiles }] = await Promise.all([
+      inspectSourcesQuick(projectDir),
+      profileProjectCsvSources(projectDir),
+    ]);
+
+    if (options?.signal?.aborted || (options?.deadlineMs !== undefined && Date.now() >= options.deadlineMs)) {
+      throw new CheckAbortedError("Orchestrated intake run aborted before launch");
+    }
+
+    if (sources.length === 0 || project.question.trim().length === 0) {
+      return this.startIntakeRun(projectId, projectDir, requestedChoice, options);
+    }
+
+    const sourceNames = sources.map((s) => s.name);
+    const guidance = project.guidance ?? [];
+    const rejectedNotes = extractRejectedChangeNotes(project.trackedChanges);
+    const rejectedNoteStrings = rejectedNotes.map((n) => `${n.kind} on ${n.claimId}: ${n.resolutionNote}`);
+    const { program, choice } = this.resolveProgramChoice(requestedChoice);
+    const questionAtLaunch = project.question;
+    const beforeHashes = await readOnDiskCheckHashes(projectDir, project);
+    const beforeEval = evaluateProject(project, beforeHashes);
+    const requireFigureForRun = csvProfiles.length > 0 ? this.requireFigure : false;
+    const sourcesSummaryText = sources.length > 0 ? `Source summaries (JSON):\n${JSON.stringify(sources, null, 2)}` : undefined;
+
+    const runId = generateValidId("orchestrate");
+    const scratchParent = this.scratchRootFolder ?? tmpdir();
+    if (this.scratchRootFolder !== undefined) {
+      await mkdir(scratchParent, { recursive: true });
+    }
+    await mkdir(this.packageCacheFolder, { recursive: true });
+    await mkdir(this.pythonsFolder, { recursive: true });
+
+    const disposableDirs = new Set<string>();
+    const liveAgentRuns = new Set<AgentRun>();
+    const waveAbortController = new AbortController();
+
+    const createSubWorkspace = async (prefix: string, subRunId: string): Promise<{
+      workDir: string;
+      stagingDir: string;
+      stagingRelDir: string;
+      runLogFile: string;
+    }> => {
+      const workDir = await realpath(await mkdtemp(path.join(scratchParent, prefix)));
+      disposableDirs.add(workDir);
+      const stagingRelDir = `${WORK_RUNS_REL_DIR}/${subRunId}`;
+      const stagingDir = path.join(workDir, WORK_RUNS_REL_DIR, subRunId);
+      const runLogFile = path.join(stagingDir, RUN_LOG_FILE);
+      await populateDisposableWorkspace(projectDir, workDir);
+      await mkdir(path.join(stagingDir, SCRIPTS_SUBDIR), { recursive: true });
+      await initVerifiedRunLogFile(stagingDir, runLogFile);
+      return { workDir, stagingDir, stagingRelDir, runLogFile };
+    };
+
+    const report: V2ActiveRunReport = {
+      id: runId,
+      kind: "orchestrate",
+      label: "Investigating in parallel",
+      agentProgram: choice.agentProgram,
+      model: choice.model,
+      startedAt: new Date().toISOString(),
+      progress: "Planning parallel workstreams…",
+      workers: [],
+    };
+
+    const author: AuthorStamp = {
+      actor: "agent",
+      agentProgram: choice.agentProgram,
+      model: choice.model,
+    };
+
+    let plannerWs: { workDir: string; stagingDir: string; stagingRelDir: string; runLogFile: string };
+    let plannerAgentRun: AgentRun;
+    try {
+      plannerWs = await createSubWorkspace("deep-dive-v2-orchestrate-", runId);
+      if (options?.signal?.aborted || (options?.deadlineMs !== undefined && Date.now() >= options.deadlineMs)) {
+        throw new CheckAbortedError("Orchestrated intake run aborted during workspace setup");
+      }
+
+      const planPrompt = createOrchestratorPlanPrompt(project, sources, csvProfiles, rejectedNoteStrings);
+      const plannerInstruction = buildOrchestratorPlanProtocolInstructions(plannerWs.stagingRelDir, planPrompt);
+      const plannerRequest: RunRequest = {
+        boardFolder: plannerWs.workDir,
+        instruction: plannerInstruction,
+        model: choice.model,
+        ...(choice.effort !== undefined ? { effort: choice.effort } : {}),
+        runLogFile: plannerWs.runLogFile,
+        packageCacheFolder: this.packageCacheFolder,
+        pythonsFolder: this.pythonsFolder,
+        uvPath: this.uvPath,
+        ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
+        extraWritableFolders: [plannerWs.stagingDir],
+        webAccess: false,
+      };
+
+      plannerAgentRun = program.startRun(plannerRequest, (message: string) => {
+        const cleaned = cleanWorkerProgress(message);
+        if (cleaned.length === 0) return;
+        report.progress = cleaned;
+        this.emit("changed", projectId);
+      });
+      liveAgentRuns.add(plannerAgentRun);
+    } catch (err) {
+      await Promise.allSettled([...disposableDirs].map((dir) => rm(dir, { recursive: true, force: true })));
+      throw err;
+    }
+
+    let donePromise: Promise<V2RunOutcome> = Promise.resolve({
+      runId,
+      kind: "orchestrate",
+      agentProgram: choice.agentProgram,
+      model: choice.model,
+      stopped: true,
+      executedCheckCount: 0,
+    });
+
+    const stopAllLiveRuns = async (): Promise<void> => {
+      const snapshot = Array.from(liveAgentRuns);
+      await Promise.allSettled(snapshot.map((r) => r.stop()));
+    };
+
+    const stop = async (): Promise<void> => {
+      tracked.stopped = true;
+      if (!waveAbortController.signal.aborted) {
+        waveAbortController.abort("run-stopped");
+      }
+      await stopAllLiveRuns();
+      await donePromise.catch(() => {});
+    };
+
+    const tracked: TrackedActiveRun = {
+      projectId,
+      runId,
+      report,
+      agentRun: plannerAgentRun,
+      stopped: false,
+      done: donePromise,
+      stop,
+    };
+
+    const onExternalAbort = () => {
+      tracked.stopped = true;
+      if (!waveAbortController.signal.aborted) {
+        waveAbortController.abort(options?.signal?.reason ?? "aborted");
+      }
+      void stopAllLiveRuns();
+    };
+    if (options?.signal) {
+      if (options.signal.aborted) {
+        onExternalAbort();
+      } else {
+        options.signal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
+
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+    if (options?.deadlineMs !== undefined) {
+      const remainingMs = Math.max(1, options.deadlineMs - Date.now());
+      deadlineTimer = setTimeout(() => {
+        tracked.stopped = true;
+        if (!waveAbortController.signal.aborted) {
+          waveAbortController.abort("deadline-reached");
+        }
+        void stopAllLiveRuns();
+      }, remainingMs);
+      deadlineTimer.unref?.();
+    }
+
+    const runIngestOptionsBase = {
+      pythonsFolder: this.pythonsFolder,
+      uvPath: this.uvPath,
+      sandboxMode: this.sandboxMode,
+      ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
+      ...(this.pythonCommand !== undefined ? { pythonCommand: this.pythonCommand } : {}),
+      ...(this.resolvePythonEnv !== undefined ? { resolvePythonEnv: this.resolvePythonEnv } : {}),
+      signal: waveAbortController.signal,
+      expectedQuestion: questionAtLaunch,
+      ...(options?.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
+      ...(options?.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
+    };
+
+    const runSingleFallbackIntake = async (): Promise<V2RunOutcome> => {
+      report.progress = "Running standard intake analysis…";
+      this.emit("changed", projectId);
+
+      const fallbackRunId = generateValidId("intake");
+      const fallbackWs = await createSubWorkspace("deep-dive-v2-agent-", fallbackRunId);
+      if (tracked.stopped || waveAbortController.signal.aborted) {
+        return {
+          runId,
+          kind: "orchestrate",
+          agentProgram: choice.agentProgram,
+          model: choice.model,
+          stopped: true,
+          executedCheckCount: 0,
+        };
+      }
+
+      const basePrompt = createIntakePrompt(project.question, project.scopeNotes, sourceNames, {
+        csvProfiles,
+        guidance,
+        rejectedNotes,
+      });
+      const fallbackInstruction = buildStagingProtocolInstructions(
+        fallbackWs.stagingRelDir,
+        basePrompt,
+        sourcesSummaryText,
+        {
+          ...(this.pythonCommand !== undefined ? { pythonPath: this.pythonCommand } : {}),
+          requireFigure: requireFigureForRun,
+        },
+      );
+      const fallbackRequest: RunRequest = {
+        boardFolder: fallbackWs.workDir,
+        instruction: fallbackInstruction,
+        model: choice.model,
+        ...(choice.effort !== undefined ? { effort: choice.effort } : {}),
+        runLogFile: fallbackWs.runLogFile,
+        packageCacheFolder: this.packageCacheFolder,
+        pythonsFolder: this.pythonsFolder,
+        uvPath: this.uvPath,
+        ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
+        extraWritableFolders: [fallbackWs.stagingDir],
+        webAccess: false,
+      };
+
+      const fallbackRun = program.startRun(fallbackRequest, (message: string) => {
+        const cleaned = cleanWorkerProgress(message);
+        if (cleaned.length === 0) return;
+        report.progress = cleaned;
+        this.emit("changed", projectId);
+      });
+      liveAgentRuns.add(fallbackRun);
+      tracked.agentRun = fallbackRun;
+
+      let fallbackRunError: string | undefined;
+      let fallbackCutShort = false;
+      try {
+        await fallbackRun.done;
+      } catch (err) {
+        if (err instanceof RunCutShort) {
+          fallbackCutShort = true;
+          fallbackRunError = err.message;
+        } else {
+          fallbackRunError = err instanceof Error ? err.message : String(err);
+        }
+      } finally {
+        liveAgentRuns.delete(fallbackRun);
+      }
+
+      if (tracked.stopped || waveAbortController.signal.aborted) {
+        return {
+          runId,
+          kind: "orchestrate",
+          agentProgram: choice.agentProgram,
+          model: choice.model,
+          stopped: true,
+          executedCheckCount: 0,
+        };
+      }
+      if (fallbackRunError !== undefined && !fallbackCutShort) {
+        return {
+          runId,
+          kind: "orchestrate",
+          agentProgram: choice.agentProgram,
+          model: choice.model,
+          stopped: false,
+          executedCheckCount: 0,
+          error: fallbackRunError,
+        };
+      }
+
+      try {
+        report.progress = "Validating and executing proposed checks";
+        this.emit("changed", projectId);
+        const ingestion = await ingestAgentProposal(projectDir, fallbackRunId, author, {
+          ...runIngestOptionsBase,
+          stagingDir: fallbackWs.stagingDir,
+          requireFigure: requireFigureForRun,
+          ...(options?.maxCheckExecutions !== undefined ? { maxCheckExecutions: options.maxCheckExecutions } : {}),
+        });
+        if (!tracked.stopped && !waveAbortController.signal.aborted) {
+          await options?.onWorkerIngested?.(ingestion);
+        }
+        return {
+          runId,
+          kind: "orchestrate",
+          agentProgram: choice.agentProgram,
+          model: choice.model,
+          stopped: false,
+          ingestion,
+          executedCheckCount: ingestion.executedCheckCount,
+          ...(fallbackRunError !== undefined ? { error: fallbackRunError } : {}),
+        };
+      } catch (err) {
+        if (err instanceof CheckAbortedError || tracked.stopped || waveAbortController.signal.aborted) {
+          return {
+            runId,
+            kind: "orchestrate",
+            agentProgram: choice.agentProgram,
+            model: choice.model,
+            stopped: true,
+            executedCheckCount: err instanceof CheckAbortedError ? (err.executedCheckCount ?? 0) : 0,
+          };
+        }
+        return {
+          runId,
+          kind: "orchestrate",
+          agentProgram: choice.agentProgram,
+          model: choice.model,
+          stopped: false,
+          executedCheckCount: 0,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    };
+
+    const done: Promise<V2RunOutcome> = (async (): Promise<V2RunOutcome> => {
+      // Stage 1: Wait for Orchestrator planning turn.
+      let plannerError: string | undefined;
+      let plannerCutShort = false;
+      try {
+        await plannerAgentRun.done;
+      } catch (err) {
+        if (err instanceof RunCutShort) {
+          plannerCutShort = true;
+          plannerError = err.message;
+        } else {
+          plannerError = err instanceof Error ? err.message : String(err);
+        }
+      } finally {
+        liveAgentRuns.delete(plannerAgentRun);
+      }
+
+      if (tracked.stopped || waveAbortController.signal.aborted) {
+        return {
+          runId,
+          kind: "orchestrate",
+          agentProgram: choice.agentProgram,
+          model: choice.model,
+          stopped: true,
+          executedCheckCount: 0,
+        };
+      }
+
+      let parsedPlanRaw: unknown;
+      let hasReadableProposal = false;
+      if (plannerError === undefined || plannerCutShort) {
+        try {
+          const proposalPath = await resolveNonSymlinkFileInside(plannerWs.stagingDir, PROPOSAL_FILE, PROPOSAL_FILE);
+          parsedPlanRaw = JSON.parse(await readFile(proposalPath, "utf8"));
+          hasReadableProposal = true;
+        } catch {
+          hasReadableProposal = false;
+        }
+      }
+
+      const planResult = hasReadableProposal
+        ? parseOrchestratorPlan(parsedPlanRaw, { hasTabularSources: csvProfiles.length > 0 })
+        : ({ kind: "fallback", reason: plannerError ?? "Planner produced no readable proposal.json" } as const);
+
+      // Case A: Agent returned direct checks/changes (e.g. FakeAgentProgram tests or direct single-turn reply).
+      if (planResult.kind === "direct-proposal") {
+        try {
+          report.progress = "Validating and executing proposed checks";
+          this.emit("changed", projectId);
+          const ingestion = await ingestAgentProposal(projectDir, runId, author, {
+            ...runIngestOptionsBase,
+            stagingDir: plannerWs.stagingDir,
+            requireFigure: requireFigureForRun,
+            ...(options?.maxCheckExecutions !== undefined ? { maxCheckExecutions: options.maxCheckExecutions } : {}),
+          });
+          if (!tracked.stopped && !waveAbortController.signal.aborted) {
+            await options?.onWorkerIngested?.(ingestion);
+          }
+          return {
+            runId,
+            kind: "orchestrate",
+            agentProgram: choice.agentProgram,
+            model: choice.model,
+            stopped: false,
+            ingestion,
+            executedCheckCount: ingestion.executedCheckCount,
+            ...(plannerError !== undefined ? { error: plannerError } : {}),
+          };
+        } catch (err) {
+          if (err instanceof CheckAbortedError || tracked.stopped || waveAbortController.signal.aborted) {
+            return {
+              runId,
+              kind: "orchestrate",
+              agentProgram: choice.agentProgram,
+              model: choice.model,
+              stopped: true,
+              executedCheckCount: err instanceof CheckAbortedError ? (err.executedCheckCount ?? 0) : 0,
+            };
+          }
+          return {
+            runId,
+            kind: "orchestrate",
+            agentProgram: choice.agentProgram,
+            model: choice.model,
+            stopped: false,
+            executedCheckCount: 0,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      }
+
+      // Case B: Planner failed or did not return 2–4 valid workstreams -> seamless single-agent intake fallback.
+      if (planResult.kind === "fallback") {
+        return runSingleFallbackIntake();
+      }
+
+      // Case C: Parallel wave execution across 2–4 workstreams.
+      const workstreams = planResult.workstreams;
+      const workerItems: V2WorkerProgressItem[] = workstreams.map((ws) => ({
+        id: ws.id,
+        title: ws.title,
+        status: "queued",
+      }));
+      report.workers = workerItems;
+      report.progress = `Running ${workstreams.length} parallel workers…`;
+      this.emit("changed", projectId);
+
+      // Seed reserved check/claim IDs from current project state to prevent sibling collisions.
+      const latestAtWaveStart = await readProject(projectDir);
+      const reservedCheckIds = new Set<string>(Object.keys(latestAtWaveStart.checks));
+      const reservedClaimIds = new Set<string>(latestAtWaveStart.claims.map((c) => c.id));
+      for (const chg of latestAtWaveStart.trackedChanges) {
+        if (chg.kind === "add-claim" && chg.status === "pending") {
+          reservedClaimIds.add(chg.claimId);
+        }
+      }
+
+      interface WorkerOutcome {
+        ingestion?: IngestAgentProposalResult;
+        error?: string;
+        stopped?: boolean;
+        executedCheckCount: number;
+      }
+
+      let completedWorkers = 0;
+      let totalExecutedChecks = 0;
+
+      const settledWorkers = await runWithConcurrency(
+        workstreams,
+        MAX_CONCURRENT_WORKERS,
+        async (ws, idx): Promise<WorkerOutcome> => {
+          workerItems[idx] = {
+            id: ws.id,
+            title: ws.title,
+            status: "running",
+            progress: "Starting…",
+          };
+          this.emit("changed", projectId);
+
+          try {
+            const workerRunId = generateValidId(`worker-${ws.id}`);
+            const workerWs = await createSubWorkspace("deep-dive-v2-worker-", workerRunId);
+
+            if (tracked.stopped || waveAbortController.signal.aborted) {
+              workerItems[idx] = { id: ws.id, title: ws.title, status: "stopped" };
+              this.emit("changed", projectId);
+              return { stopped: true, executedCheckCount: 0 };
+            }
+
+            const workerRequireFigure = ws.kind !== "papers" && csvProfiles.length > 0 ? this.requireFigure : false;
+            const workerPrompt = createWorkerTaskPrompt(project, ws, workstreams, sourceNames, {
+              csvProfiles,
+              guidance,
+              rejectedNotes,
+            });
+            const workerInstruction = buildStagingProtocolInstructions(
+              workerWs.stagingRelDir,
+              workerPrompt,
+              sourcesSummaryText,
+              {
+                ...(this.pythonCommand !== undefined ? { pythonPath: this.pythonCommand } : {}),
+                requireFigure: workerRequireFigure,
+              },
+            );
+            const workerRequest: RunRequest = {
+              boardFolder: workerWs.workDir,
+              instruction: workerInstruction,
+              model: choice.model,
+              ...(choice.effort !== undefined ? { effort: choice.effort } : {}),
+              runLogFile: workerWs.runLogFile,
+              packageCacheFolder: this.packageCacheFolder,
+              pythonsFolder: this.pythonsFolder,
+              uvPath: this.uvPath,
+              ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
+              extraWritableFolders: [workerWs.stagingDir],
+              webAccess: false,
+            };
+
+            let lastProgressEmitAt = 0;
+            const workerRun = program.startRun(workerRequest, (message: string) => {
+              const cleaned = cleanWorkerProgress(message);
+              if (cleaned.length === 0) return;
+              const current = workerItems[idx];
+              if (!current || current.status !== "running") return;
+              current.progress = cleaned;
+              const nowMs = Date.now();
+              if (nowMs - lastProgressEmitAt >= 250) {
+                lastProgressEmitAt = nowMs;
+                this.emit("changed", projectId);
+              }
+            });
+            liveAgentRuns.add(workerRun);
+
+            let workerError: string | undefined;
+            let workerCutShort = false;
+            try {
+              await workerRun.done;
+            } catch (err) {
+              if (err instanceof RunCutShort) {
+                workerCutShort = true;
+                workerError = err.message;
+              } else {
+                workerError = err instanceof Error ? err.message : String(err);
+              }
+            } finally {
+              liveAgentRuns.delete(workerRun);
+            }
+
+            if (tracked.stopped || waveAbortController.signal.aborted) {
+              workerItems[idx] = { id: ws.id, title: ws.title, status: "stopped" };
+              this.emit("changed", projectId);
+              return { stopped: true, executedCheckCount: 0 };
+            }
+
+            if (workerError !== undefined && !workerCutShort) {
+              workerItems[idx] = { id: ws.id, title: ws.title, status: "failed", error: workerError };
+              this.emit("changed", projectId);
+              return { error: workerError, executedCheckCount: 0 };
+            }
+
+            // Remap any colliding check/claim IDs synchronously before ingestion.
+            await deduplicateWorkerStagedProposal(workerWs.stagingDir, ws.id, reservedCheckIds, reservedClaimIds);
+
+            const currentItem = workerItems[idx];
+            if (currentItem && currentItem.status === "running") {
+              currentItem.progress = "Validating and executing checks…";
+              this.emit("changed", projectId);
+            }
+
+            const remainingChecks =
+              options?.maxCheckExecutions !== undefined
+                ? Math.max(0, options.maxCheckExecutions - totalExecutedChecks)
+                : undefined;
+
+            const workerIngestion = await ingestAgentProposal(projectDir, workerRunId, author, {
+              ...runIngestOptionsBase,
+              stagingDir: workerWs.stagingDir,
+              requireFigure: workerRequireFigure,
+              ...(remainingChecks !== undefined ? { maxCheckExecutions: remainingChecks } : {}),
+            });
+            totalExecutedChecks += workerIngestion.executedCheckCount;
+
+            if (!tracked.stopped && !waveAbortController.signal.aborted) {
+              await options?.onWorkerIngested?.(workerIngestion);
+            }
+
+            completedWorkers += 1;
+            workerItems[idx] = {
+              id: ws.id,
+              title: ws.title,
+              status: "done",
+              findingsAdded: workerIngestion.addedChangeIds.length,
+              checksAdded: workerIngestion.addedCheckIds.length,
+            };
+            report.progress = `${completedWorkers} of ${workstreams.length} complete`;
+            this.emit("changed", projectId);
+
+            return {
+              ingestion: workerIngestion,
+              executedCheckCount: workerIngestion.executedCheckCount,
+            };
+          } catch (err) {
+            if (err instanceof CheckAbortedError || tracked.stopped || waveAbortController.signal.aborted) {
+              const execCount = err instanceof CheckAbortedError ? (err.executedCheckCount ?? 0) : 0;
+              totalExecutedChecks += execCount;
+              workerItems[idx] = { id: ws.id, title: ws.title, status: "stopped" };
+              this.emit("changed", projectId);
+              return { stopped: true, executedCheckCount: execCount };
+            }
+            const errMsg = err instanceof Error ? err.message : String(err);
+            workerItems[idx] = { id: ws.id, title: ws.title, status: "failed", error: errMsg };
+            this.emit("changed", projectId);
+            return { error: errMsg, executedCheckCount: 0 };
+          }
+        },
+        {
+          signal: waveAbortController.signal,
+          onSkipped: (ws, idx): WorkerOutcome => {
+            workerItems[idx] = { id: ws.id, title: ws.title, status: "stopped" };
+            this.emit("changed", projectId);
+            return { stopped: true, executedCheckCount: 0 };
+          },
+        },
+      );
+
+      if (tracked.stopped || waveAbortController.signal.aborted) {
+        for (let i = 0; i < workerItems.length; i += 1) {
+          const item = workerItems[i]!;
+          if (item.status === "queued" || item.status === "running") {
+            workerItems[i] = { id: item.id, title: item.title, status: "stopped" };
+          }
+        }
+        this.emit("changed", projectId);
+        return {
+          runId,
+          kind: "orchestrate",
+          agentProgram: choice.agentProgram,
+          model: choice.model,
+          stopped: true,
+          executedCheckCount: totalExecutedChecks,
+        };
+      }
+
+      const allAddedCheckIds: string[] = [];
+      const allAddedChangeIds: string[] = [];
+      const allRejectedItems: ProposalItemError[] = [];
+      let mergedOverviewSummary: string | undefined;
+      let mergedAnswerSummary: string | undefined;
+      let mergedSuggestedQuestions: string[] | undefined;
+      let succeededWorkers = 0;
+      const workerSummaries: Array<{ title: string; findingsAdded: number; checksAdded: number }> = [];
+      const workerErrors: string[] = [];
+
+      for (let i = 0; i < settledWorkers.length; i += 1) {
+        const ws = workstreams[i]!;
+        const settled = settledWorkers[i]!;
+        if (settled.status === "rejected") {
+          const msg = settled.reason instanceof Error ? settled.reason.message : String(settled.reason);
+          workerErrors.push(`${ws.title}: ${msg}`);
+          continue;
+        }
+        const outcome = settled.value;
+        if (outcome.ingestion !== undefined) {
+          succeededWorkers += 1;
+          allAddedCheckIds.push(...outcome.ingestion.addedCheckIds);
+          allAddedChangeIds.push(...outcome.ingestion.addedChangeIds);
+          allRejectedItems.push(...outcome.ingestion.rejectedItems);
+          if (mergedOverviewSummary === undefined && outcome.ingestion.overviewSummary !== undefined) {
+            mergedOverviewSummary = outcome.ingestion.overviewSummary;
+          }
+          if (outcome.ingestion.answerSummary !== undefined) {
+            mergedAnswerSummary = outcome.ingestion.answerSummary;
+          }
+          if (mergedSuggestedQuestions === undefined && outcome.ingestion.suggestedQuestions !== undefined) {
+            mergedSuggestedQuestions = outcome.ingestion.suggestedQuestions;
+          }
+          workerSummaries.push({
+            title: ws.title,
+            findingsAdded: outcome.ingestion.addedChangeIds.length,
+            checksAdded: outcome.ingestion.addedCheckIds.length,
+          });
+        } else if (outcome.error !== undefined) {
+          workerErrors.push(`${ws.title}: ${outcome.error}`);
+        }
+      }
+
+      if (succeededWorkers === 0) {
+        return {
+          runId,
+          kind: "orchestrate",
+          agentProgram: choice.agentProgram,
+          model: choice.model,
+          stopped: false,
+          executedCheckCount: totalExecutedChecks,
+          error: workerErrors.join("; ") || "All parallel workers failed.",
+        };
+      }
+
+      // Stage 3: Lightweight Synthesis Pass (no Python/checks) when >= 2 workers landed claims.
+      const canRunSynthesis =
+        !tracked.stopped &&
+        !waveAbortController.signal.aborted &&
+        succeededWorkers >= 2 &&
+        allAddedChangeIds.length >= 2 &&
+        (options?.deadlineMs === undefined || Date.now() < options.deadlineMs);
+
+      if (canRunSynthesis) {
+        report.progress = "Synthesizing findings across workers…";
+        this.emit("changed", projectId);
+        try {
+          const latestProject = await readProject(projectDir);
+          const latestHashes = await readOnDiskCheckHashes(projectDir, latestProject);
+          const latestEval = evaluateProject(latestProject, latestHashes);
+          const synthRunId = generateValidId("synth");
+          const synthWs = await createSubWorkspace("deep-dive-v2-synth-", synthRunId);
+
+          if (!tracked.stopped && !waveAbortController.signal.aborted) {
+            const synthPrompt = createWaveSynthesisPrompt(latestProject, latestEval, workerSummaries);
+            const synthInstruction = buildWaveSynthesisProtocolInstructions(synthWs.stagingRelDir, synthPrompt);
+            const synthRequest: RunRequest = {
+              boardFolder: synthWs.workDir,
+              instruction: synthInstruction,
+              model: choice.model,
+              ...(choice.effort !== undefined ? { effort: choice.effort } : {}),
+              runLogFile: synthWs.runLogFile,
+              packageCacheFolder: this.packageCacheFolder,
+              pythonsFolder: this.pythonsFolder,
+              uvPath: this.uvPath,
+              ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
+              extraWritableFolders: [synthWs.stagingDir],
+              webAccess: false,
+            };
+            const synthRun = program.startRun(synthRequest, () => {});
+            liveAgentRuns.add(synthRun);
+            try {
+              await synthRun.done;
+            } finally {
+              liveAgentRuns.delete(synthRun);
+            }
+
+            if (!tracked.stopped && !waveAbortController.signal.aborted) {
+              const synthProposalPath = await resolveNonSymlinkFileInside(
+                synthWs.stagingDir,
+                PROPOSAL_FILE,
+                PROPOSAL_FILE,
+              );
+              const synthParsed: unknown = JSON.parse(await readFile(synthProposalPath, "utf8"));
+              if (isPlainObject(synthParsed) && typeof synthParsed.answerSummary === "string") {
+                const candidateSummary = synthParsed.answerSummary.trim();
+                const parsedRefs = parseValueRefs(candidateSummary);
+                const refsValid =
+                  parsedRefs.malformedRefs.length === 0 &&
+                  parsedRefs.refs.every((r) => Object.hasOwn(latestProject.checks, r.checkId));
+                if (candidateSummary.length > 0 && refsValid) {
+                  await withProjectLock(projectDir, async () => {
+                    const current = await readProject(projectDir);
+                    if (current.question.trim() !== questionAtLaunch.trim()) return;
+                    const now = new Date().toISOString();
+                    const updated = updateProjectMeta(current, { answerSummary: candidateSummary }, now);
+                    await writeProject(projectDir, updated);
+                    await regenerateDraftMarkdown(projectDir, updated, now);
+                    mergedAnswerSummary = candidateSummary;
+                  });
+                }
+              }
+            }
+          }
+        } catch {
+          // Swallow synthesis errors gracefully so all landed worker findings remain intact.
+        }
+      }
+
+      if (tracked.stopped || waveAbortController.signal.aborted) {
+        return {
+          runId,
+          kind: "orchestrate",
+          agentProgram: choice.agentProgram,
+          model: choice.model,
+          stopped: true,
+          executedCheckCount: totalExecutedChecks,
+        };
+      }
+
+      const afterProject = await readProject(projectDir);
+      const afterHashes = await readOnDiskCheckHashes(projectDir, afterProject);
+      const afterEval = evaluateProject(afterProject, afterHashes);
+      const mergedIngestion: IngestAgentProposalResult = {
+        before: beforeEval,
+        after: afterEval,
+        diff: computeBriefingDiff(beforeEval, afterEval),
+        addedCheckIds: allAddedCheckIds,
+        addedChangeIds: allAddedChangeIds,
+        executedCheckCount: totalExecutedChecks,
+        rejectedItems: allRejectedItems,
+        ...(mergedOverviewSummary !== undefined ? { overviewSummary: mergedOverviewSummary } : {}),
+        ...(mergedSuggestedQuestions !== undefined ? { suggestedQuestions: mergedSuggestedQuestions } : {}),
+        ...(mergedAnswerSummary !== undefined ? { answerSummary: mergedAnswerSummary } : {}),
+      };
+
+      return {
+        runId,
+        kind: "orchestrate",
+        agentProgram: choice.agentProgram,
+        model: choice.model,
+        stopped: false,
+        ingestion: mergedIngestion,
+        executedCheckCount: totalExecutedChecks,
+      };
+    })().finally(async () => {
+      if (deadlineTimer !== undefined) {
+        clearTimeout(deadlineTimer);
+      }
+      if (options?.signal) {
+        options.signal.removeEventListener("abort", onExternalAbort);
+      }
+      await Promise.allSettled([...disposableDirs].map((dir) => rm(dir, { recursive: true, force: true })));
+      const projectRuns = this.activeRuns.get(projectId);
+      if (projectRuns?.has(runId)) {
+        projectRuns.delete(runId);
+        if (projectRuns.size === 0) {
+          this.activeRuns.delete(projectId);
+        }
+        this.emit("changed", projectId);
+      }
+    });
+
+    donePromise = done;
+    tracked.done = done;
+
+    let projectMap = this.activeRuns.get(projectId);
+    if (!projectMap) {
+      projectMap = new Map();
+      this.activeRuns.set(projectId, projectMap);
+    }
+    projectMap.set(runId, tracked);
+    this.emit("changed", projectId);
+
+    return {
+      runId,
+      report: cloneActiveRunReport(report),
+      done,
+      stop,
+    };
+  }
+
   async startAskRun(
     projectId: string,
     projectDir: string,
@@ -6538,12 +7595,12 @@ export class V2AgentRunner extends EventEmitter {
     if (projectId !== undefined) {
       const runs = this.activeRuns.get(projectId);
       if (!runs) return [];
-      return Array.from(runs.values()).map((r) => ({ ...r.report }));
+      return Array.from(runs.values()).map((r) => cloneActiveRunReport(r.report));
     }
     const all: V2ActiveRunReport[] = [];
     for (const runs of this.activeRuns.values()) {
       for (const run of runs.values()) {
-        all.push({ ...run.report });
+        all.push(cloneActiveRunReport(run.report));
       }
     }
     return all;

@@ -33,9 +33,9 @@ function summarizeProjectStatuses(statusCounts: V2ProjectSummary["statusCounts"]
   const ruledOut = statusCounts.contradicted ?? 0;
   const stale = statusCounts.stale ?? 0;
   const items: Array<{ tone: string; count: number; label: string }> = [];
-  if (held > 0) items.push({ tone: "held", count: held, label: "held" });
+  if (held > 0) items.push({ tone: "held", count: held, label: "supported" });
   if (fragile > 0) items.push({ tone: "fragile", count: fragile, label: "fragile" });
-  if (ruledOut > 0) items.push({ tone: "ruled-out", count: ruledOut, label: "ruled out" });
+  if (ruledOut > 0) items.push({ tone: "ruled-out", count: ruledOut, label: "rejected" });
   if (stale > 0) items.push({ tone: "stale", count: stale, label: "needs rerun" });
   return items;
 }

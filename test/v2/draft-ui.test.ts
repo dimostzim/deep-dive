@@ -260,8 +260,7 @@ with sync_playwright() as p:
     assert "Pick how Deep Dive should focus on your files" in card.inner_text()
     assert "12 samples across SiteA, SiteB, and SiteC" in card.inner_text()
     assert "[value unavailable]" in card.inner_text(), "Unresolved placeholder must be scrubbed cleanly"
-    assert page.locator(".v2-direction-grounding-pill", has_text="lab2_sites.csv").first.is_visible()
-    assert page.locator(".v2-direction-grounding-pill", has_text="site").first.is_visible()
+    assert page.locator(".v2-direction-grounding-pill").count() == 0, "No raw file/column tags should be shown in UI"
     assert page.locator(".v2-direction-recommended-pill").count() == 2
 
     # Verify recommended options are pre-selected on mount.
@@ -335,12 +334,19 @@ with sync_playwright() as p:
     card.get_by_role("button", name="Start investigation").click()
     card.wait_for(state="detached", timeout=10000)
     assert len(resolve_requests) == 1, f"Expected 1 /direction/resolve POST, saw {resolve_requests}"
-    page.locator(".v2-focus-chip", has_text="Pool all sites with site covariate").wait_for(timeout=10000)
-    page.locator(".v2-focus-chip", has_text="Analyze SiteA and SiteB separately from SiteC").wait_for(timeout=10000)
+    assert page.locator(".v2-focus-chip").count() == 0, "Focus rules belong in the top-bar Focus popover, not small chips"
+    page.locator(".v2-topbar-btn", has_text="Focus").click()
+    focus_dialog = page.get_by_role("dialog", name="Focus rules")
+    focus_dialog.wait_for(timeout=10000)
+    focus_dialog.locator(".v2-focus-rule-text", has_text="Pool all sites with site covariate").wait_for(timeout=10000)
+    focus_dialog.locator(".v2-focus-rule-text", has_text="Analyze SiteA and SiteB separately from SiteC").wait_for(timeout=10000)
+    focus_dialog.get_by_role("button", name="Close Focus rules").click()
+    focus_dialog.wait_for(state="detached")
     assert_clean_ui(page, "typed-direction-post-apply")
 
     # 2. Open blank-question project with awaiting direction brief (sets-question + focus).
-    page.get_by_role("button", name="Projects", exact=True).click()
+    assert page.locator(".v2-topbar-btn--back").count() == 0, "Redundant Projects back button must be removed"
+    page.get_by_role("button", name="Back to projects").click()
     page.get_by_role("heading", name="Projects", exact=True).wait_for()
     page.locator(".v2-project-row-main", has_text=blank_title).click()
     blank_card = page.locator(".v2-direction-card")
@@ -356,11 +362,16 @@ with sync_playwright() as p:
     blank_card.get_by_role("button", name="Start investigation").click()
     blank_card.wait_for(state="detached", timeout=10000)
     page.locator(".v2-doc-question", has_text="Does baseline value differ across sites?").wait_for(timeout=10000)
-    page.locator(".v2-focus-chip", has_text="Check leave-one-site-out sensitivity").wait_for(timeout=10000)
+    page.locator(".v2-topbar-btn", has_text="Focus").click()
+    focus_dialog2 = page.get_by_role("dialog", name="Focus rules")
+    focus_dialog2.wait_for(timeout=10000)
+    focus_dialog2.locator(".v2-focus-rule-text", has_text="Check leave-one-site-out sensitivity").wait_for(timeout=10000)
+    focus_dialog2.get_by_role("button", name="Close Focus rules").click()
+    focus_dialog2.wait_for(state="detached")
     assert_clean_ui(page, "blank-direction-post-apply")
 
     # 3. Open empty project with sources (no brief yet) -> verify Align direction button alongside Analyze files.
-    page.get_by_role("button", name="Projects", exact=True).click()
+    page.get_by_role("button", name="Back to projects").click()
     page.get_by_role("heading", name="Projects", exact=True).wait_for()
     page.locator(".v2-project-row-main", has_text=reopen_title).click()
     empty_box = page.locator(".v2-empty-box")
@@ -379,7 +390,7 @@ with sync_playwright() as p:
     assert_clean_ui(page, "direction-progress-card")
 
     # 4. Open blank-question project whose directionBrief was auto-skipped -> legacy suggestedQuestions picker MUST render!
-    page.get_by_role("button", name="Projects", exact=True).click()
+    page.get_by_role("button", name="Back to projects").click()
     page.get_by_role("heading", name="Projects", exact=True).wait_for()
     page.locator(".v2-project-row-main", has_text=skipped_blank_title).click()
     page.locator(".v2-suggested-questions-block").wait_for(timeout=10000)
@@ -433,7 +444,7 @@ with sync_playwright() as p:
     assert page.locator(".v2-suggested-card").count() == 3, "Expected 3 clickable suggested question cards"
     assert "+42.5" in page.locator(".v2-suggested-card").first.inner_text()
     assert page.get_by_placeholder("Or type your own question…").is_visible()
-    page.get_by_role("button", name="Projects", exact=True).click()
+    page.get_by_role("button", name="Back to projects").click()
     page.get_by_role("heading", name="Projects", exact=True).wait_for()
 
     # 2. Open the main investigation workspace.
@@ -481,17 +492,22 @@ with sync_playwright() as p:
     assert "[needs rerun]" in answer_text, f"Expected [needs rerun] for stale check in Answer block: {answer_text!r}"
     assert "99.9" not in answer_text, f"Stale metric number leaked into Answer block: {answer_text!r}"
 
-    # 2d. Finding cards: Held + Pinned on claim-1, inline Keep mine / Use this update banner,
-    #     Fragile + Robustness strip on claim-2 (NO Unreviewed badge!).
+    # 2d. Finding cards: Supported + Pinned on claim-1, inline Keep mine / Use this update banner,
+    #     Fragile + Robustness strip on claim-2 (NO Unreviewed badge, NO hidden overflow menu!).
     claim1 = page.locator("#v2-claim-claim-1")
     claim1_text = claim1.inner_text()
-    assert "Held" in claim1_text
+    assert "Supported" in claim1_text
     assert "Pinned" in claim1_text
     assert "42.5" in claim1_text
     assert "Suggested update to your pinned finding:" in claim1_text
-    assert claim1.get_by_role("button", name="Challenge").is_visible()
+    assert claim1.get_by_role("button", name="Stress-test").is_visible()
+    assert claim1.get_by_role("button", name="Unpin").is_visible()
+    assert claim1.get_by_role("button", name="Edit").is_visible()
+    assert claim1.get_by_role("button", name="Dismiss").is_visible()
+    assert claim1.get_by_role("button", name="More actions").count() == 0, "Overflow (...) menu must be replaced by visible actions"
     assert claim1.get_by_role("button", name="Keep mine").is_visible()
     assert claim1.get_by_role("button", name="Use this").is_visible()
+    assert claim1.locator(".v2-relevance-note").count() == 0, "Meta relevanceNote subtext must be removed from main findings"
 
     # Click Keep mine to reject the suggested edit to the pinned finding.
     claim1.get_by_role("button", name="Keep mine").click()
@@ -505,22 +521,10 @@ with sync_playwright() as p:
     assert "Robustness: 0/1 passed" in claim2_text
     assert "SiteC" in claim2_text
 
-    # 2d-ii. Overflow menu (...) opens via fixed portal and stays unclipped inside viewport.
-    untested_row_pre = page.locator("#v2-claim-claim-untested")
-    untested_row_pre.get_by_role("button", name="More actions").click()
-    overflow_menu = page.get_by_role("menu")
-    overflow_menu.wait_for()
-    menu_box = overflow_menu.bounding_box()
-    assert menu_box is not None and menu_box["y"] >= 0 and (menu_box["y"] + menu_box["height"]) <= 800, f"Overflow menu clipped: {menu_box}"
-    assert page.get_by_role("menuitem", name="Pin").is_visible()
-    assert page.get_by_role("menuitem", name="Dismiss").is_visible()
-    page.keyboard.press("Escape")
-    overflow_menu.wait_for(state="detached")
-
-    # 2e. Competing hypotheses table with columns Hypothesis | Predicts | Result / Data needed | Outcome.
-    hyp_section = page.locator(".v2-hypotheses-section").first
-    hyp_headers = hyp_section.locator("thead th").all_inner_texts()
-    assert [h.upper() for h in hyp_headers] == ["HYPOTHESIS", "PREDICTS", "RESULT / DATA NEEDED", "OUTCOME"], f"Unexpected headers: {hyp_headers}"
+    # 2e. Top-level Hypotheses section with + Add hypothesis, Needs data (Find data), and Untested (Test).
+    hyp_section = page.locator(".v2-hypotheses-top-section")
+    assert hyp_section.is_visible()
+    assert hyp_section.get_by_role("button", name="Add hypothesis").first.is_visible()
     needs_row = page.locator("#v2-claim-claim-needs")
     assert "Needs data" in needs_row.inner_text()
     assert "24h and 48h time-course" in needs_row.inner_text()
@@ -530,41 +534,49 @@ with sync_playwright() as p:
     page.keyboard.press("Escape")
 
     untested_row = page.locator("#v2-claim-claim-untested")
-    assert "Not tested" in untested_row.inner_text()
+    assert "Untested" in untested_row.inner_text()
     assert untested_row.get_by_role("button", name="Test").is_visible()
+    assert untested_row.get_by_role("button", name="Pin").is_visible()
+    assert untested_row.get_by_role("button", name="Dismiss").is_visible()
 
-    # 2f. Background & context (1), Ruled out (1), and Dismissed & removed (1) are separate and collapsed by default.
+    # 2f. Background & context (1) and Rejected & dismissed (2) are collapsed by default.
     bg_section = page.locator("details.v2-background-section")
     assert bg_section.is_visible()
     assert "Background & context (1)" in bg_section.inner_text()
     assert bg_section.get_attribute("open") is None, "Background & context must be collapsed by default"
 
-    ruled_out = page.locator("details[data-section='ruled-out']")
-    assert ruled_out.is_visible()
-    assert "Ruled out (1)" in ruled_out.inner_text()
-    assert ruled_out.get_attribute("open") is None, "Ruled out must be collapsed by default"
-
-    dismissed_section = page.locator("details[data-section='dismissed']")
-    assert dismissed_section.is_visible()
-    assert "Dismissed & removed (1)" in dismissed_section.inner_text()
-    assert dismissed_section.get_attribute("open") is None, "Dismissed & removed must be collapsed by default"
-    dismissed_section.locator("summary").click()
-    dismissed_text = dismissed_section.inner_text()
+    retired_section = page.locator("details[data-section='rejected-dismissed']")
+    assert retired_section.is_visible()
+    assert "Rejected & dismissed (2)" in retired_section.inner_text()
+    assert retired_section.get_attribute("open") is None, "Rejected & dismissed must be collapsed by default"
+    retired_section.locator("summary").click()
+    dismissed_card = retired_section.locator("#v2-claim-claim-dismissed")
+    dismissed_text = dismissed_card.inner_text()
     assert "Dismissed: Outside the scope." in dismissed_text, f"Expected custom dismissed reason: {dismissed_text!r}"
-    assert "Ruled out" not in dismissed_text, f"Dismissed claim must never be labeled Ruled out: {dismissed_text!r}"
-    dismissed_section.locator("summary").click()
+    assert "Rejected" not in dismissed_text, f"Dismissed claim must never be labeled Rejected: {dismissed_text!r}"
+    retired_section.locator("summary").click()
 
     # 2g. Legacy add-claim compatibility renders with resolved live value (42.5) and Accept button.
     legacy_section = page.locator(".v2-legacy-proposals")
     assert legacy_section.is_visible()
     assert "42.5%" in legacy_section.inner_text(), "Legacy add-claim must resolve {{...}} live values"
 
-    # Wait for inline SVG figure inside draft to finish loading and capture 1280px light screenshot.
+    # Wait for inline SVG figure inside draft to finish loading, test full-screen Figure Lightbox, and capture 1280px light screenshot.
     page.wait_for_function(
         "() => Array.from(document.querySelectorAll('.v2-claim-figure img')).every((img) => img.complete && img.naturalWidth > 0)"
     )
     page.locator(".v2-workspace-main").evaluate("el => { el.scrollTop = 0; }")
     page.screenshot(path=os.path.join(screenshots_dir, "draft-light-1280.png"), full_page=False)
+
+    # 2h. Clicking inline figure opens full-screen Figure Lightbox with Fit/100% zoom & Esc close.
+    claim1.locator(".v2-claim-figure img").first.click()
+    lightbox = page.get_by_role("dialog", name="Figure viewer")
+    lightbox.wait_for()
+    assert lightbox.get_by_role("button", name="100%").is_visible()
+    page.wait_for_timeout(250)
+    page.screenshot(path=os.path.join(screenshots_dir, "figure-lightbox-1280.png"), full_page=False)
+    page.keyboard.press("Escape")
+    lightbox.wait_for(state="detached")
 
     # 3. Collapsible Sources drawer (Your files + Found online + Find papers + Add files + two-click Remove).
     page.get_by_role("button", name="Sources").click()
@@ -596,22 +608,33 @@ with sync_playwright() as p:
     status_text = status_bar.inner_text()
     assert "held" in status_text.lower() or "TR9 raised fluorescence in Assay 1" in status_text, f"Unexpected status bar text: {status_text!r}"
     status_bar.get_by_role("button", name="What changed").click()
-    page.locator(".v2-status-bar-details").wait_for()
+    page.locator(".v2-what-changed-list").wait_for()
+    assert "New → Observed" not in page.locator(".v2-what-changed-list").inner_text()
     status_bar.get_by_role("button", name="What changed").click()
 
-    # 5. Single bottom steering bar + Always toggle adds & deletes a Focus chip.
+    # 5. Clean bottom steering bar (no Always toggle) + Top-bar Focus popover adds & deletes a rule.
     ask_bar = page.locator(".v2-ask-bar")
     assert ask_bar.get_by_role("button", name="Find literature").count() == 0, "No Ask/Literature tabs in bottom bar"
     assert ask_bar.get_by_role("button", name="Add manual finding").count() == 0, "No Add manual finding button"
-    ask_bar.get_by_role("button", name="Always").click()
-    ask_bar.get_by_label("Ask or steer project").fill("Ignore mouse replicates")
-    ask_bar.get_by_role("button", name="Save focus").click()
-    page.locator(".v2-focus-chip", has_text="Ignore mouse replicates").wait_for(timeout=10000)
-    page.get_by_role("button", name="Remove focus: Ignore mouse replicates").click()
-    page.locator(".v2-focus-chip", has_text="Ignore mouse replicates").wait_for(state="detached", timeout=10000)
+    assert ask_bar.get_by_role("button", name="Always").count() == 0, "Always toggle must be removed from bottom bar"
+    page.locator(".v2-topbar-btn", has_text="Focus").click()
+    focus_dialog = page.get_by_role("dialog", name="Focus rules")
+    focus_dialog.wait_for()
+    focus_dialog.get_by_label("Add focus rule").fill("Ignore mouse replicates")
+    focus_dialog.get_by_role("button", name="Add", exact=True).click()
+    focus_dialog.locator(".v2-focus-rule-text", has_text="Ignore mouse replicates").wait_for(timeout=10000)
+    focus_dialog.get_by_role("button", name="Remove focus: Ignore mouse replicates").click()
+    focus_dialog.locator(".v2-focus-rule-text", has_text="Ignore mouse replicates").wait_for(state="detached", timeout=10000)
+    focus_dialog.get_by_role("button", name="Close Focus rules").click()
+    focus_dialog.wait_for(state="detached")
 
-    # 6. Simplified Full Auto popover: time limits 5/15/30/60 min + Allow web search, NO Guided, NO Advanced.
-    page.get_by_role("button", name="Full Auto").click()
+    # 6. Hover explainability window on Full Auto + Simplified Full Auto popover.
+    full_auto_btn = page.get_by_role("button", name="Full Auto")
+    full_auto_btn.hover()
+    full_auto_tip = page.locator(".v2-autopilot-anchor .v2-hover-explain")
+    full_auto_tip.wait_for(state="visible", timeout=5000)
+    assert "Runs autonomously up to your time limit" in full_auto_tip.inner_text()
+    full_auto_btn.click()
     full_auto_dialog = page.get_by_role("dialog", name="Full Auto")
     full_auto_dialog.wait_for()
     assert full_auto_dialog.get_by_role("button", name="Guided").count() == 0, "Guided toggle must be removed"
@@ -623,41 +646,44 @@ with sync_playwright() as p:
     page.get_by_role("button", name="Close Full Auto menu").click()
     full_auto_dialog.wait_for(state="detached")
 
-    # 7. Click claim-1 card -> EvidenceDrawer leads with figure + collapsed Reproducibility details.
+    # 7. Click claim-1 -> opens Full-Page Finding Detail View (not a narrow side drawer!) with stacked checks + collapsed Code & provenance.
     claim1.locator(".v2-claim-prose").click()
-    drawer = page.get_by_role("complementary", name="Evidence inspector")
-    drawer.wait_for()
-    assert "Your file" in drawer.inner_text()
-    repro = drawer.locator("details.v2-repro-details")
+    detail_page = page.locator("section.v2-detail-page[aria-label='Evidence inspector']")
+    detail_page.wait_for()
+    assert "Your file" not in detail_page.inner_text(), "Redundant 'Your file' badge must be removed"
+    assert "Supports" in detail_page.inner_text()
+    repro = detail_page.locator("details.v2-repro-details").first
     assert repro.is_visible()
-    assert repro.get_attribute("open") is None, "Reproducibility details must be collapsed by default"
+    assert repro.get_attribute("open") is None, "Code & provenance must be collapsed by default"
     assert "Focused on:" in page.locator(".v2-ask-context-chip").inner_text()
-    page.get_by_role("button", name="Close inspector").click()
-    drawer.wait_for(state="detached")
+    detail_page.get_by_role("button", name="Back to findings").click()
+    detail_page.wait_for(state="detached")
+    page.locator("#v2-claim-claim-1").wait_for()
 
-    # 8. Click live-bound value 42.5 in claim-1 -> opens EvidenceDrawer with Reproducibility details expanded & param editor live!
+    # 8. Click live-bound value 42.5 in claim-1 -> opens Full-Page Detail View with param editor live!
     claim1.locator("button.v2-live-val", has_text="42.5").first.click()
-    drawer.wait_for()
-    page.locator("#v2-param-scale").wait_for()
+    detail_page.wait_for()
+    scale_input = detail_page.locator("input[id$='-scale']").first
+    scale_input.wait_for()
     page.screenshot(path=os.path.join(screenshots_dir, "draft-drawer-1280.png"), full_page=False)
 
-    # 8b. Unsubmitted param edit survives SSE revision update (accept legacy add-claim while drawer is open).
-    page.locator("#v2-param-scale").fill("3.75")
-    legacy_section.get_by_role("button", name="Accept").click()
-    page.locator("#v2-claim-claim-3").wait_for(timeout=10000)
-    page.wait_for_timeout(200)
-    assert page.locator("#v2-param-scale").input_value() == "3.75"
-
-    # 8c. Edit scale to 2 and Re-run now (no AI); verify live value updates to 85.0 without reload.
-    page.locator("#v2-param-scale").fill("2")
-    page.get_by_role("button", name="Re-run now (no AI)").click()
-    page.get_by_text("Re-run complete — updated live").wait_for(timeout=15000)
+    # 8b. Edit scale to 2 and Rerun; verify live value updates to 85.0 without reload.
+    scale_input.fill("2")
+    detail_page.get_by_role("button", name="Rerun", exact=True).first.click()
+    detail_page.get_by_text("Rerun complete — updated live").wait_for(timeout=15000)
+    page.wait_for_function(
+        "() => document.querySelector('.v2-detail-statement')?.textContent?.includes('85.0') === true",
+        timeout=15000,
+    )
+    detail_page.get_by_role("button", name="Back to findings").click()
+    detail_page.wait_for(state="detached")
     page.wait_for_function(
         "() => document.querySelector('#v2-claim-claim-1')?.textContent?.includes('85.0') === true",
         timeout=15000,
     )
-    page.get_by_role("button", name="Close inspector").click()
-    drawer.wait_for(state="detached")
+    # Accept legacy add-claim back on main page.
+    page.locator(".v2-legacy-proposals").get_by_role("button", name="Accept").click()
+    page.locator("#v2-claim-claim-3").wait_for(timeout=10000)
 
     # 9. Figures tab toggle (shown because figures.length > 0).
     page.get_by_role("button", name="Figures").click()
@@ -727,25 +753,25 @@ function makeUnitEvaluatedClaim(
 describe("Deep Dive v1.3.1 plain-outcome, robustness-strip & live-value helpers", () => {
   test("formatPlainOutcomeLabel maps all v1.3.1 outcomes cleanly", () => {
     const heldObserved = makeUnitEvaluatedClaim({ primaryStatus: "observed" });
-    assert.equal(formatPlainOutcomeLabel(heldObserved), "Held");
+    assert.equal(formatPlainOutcomeLabel(heldObserved), "Supported");
     assert.equal(resolvePlainOutcomeTone(heldObserved), "held");
 
     const heldReplicated = makeUnitEvaluatedClaim({ primaryStatus: "replicated" });
-    assert.equal(formatPlainOutcomeLabel(heldReplicated), "Held");
+    assert.equal(formatPlainOutcomeLabel(heldReplicated), "Replicated");
 
     const fragile = makeUnitEvaluatedClaim({ primaryStatus: "fragile" });
     assert.equal(formatPlainOutcomeLabel(fragile), "Fragile");
     assert.equal(resolvePlainOutcomeTone(fragile), "fragile");
 
     const ruledOut = makeUnitEvaluatedClaim({ primaryStatus: "contradicted" });
-    assert.equal(formatPlainOutcomeLabel(ruledOut), "Ruled out");
+    assert.equal(formatPlainOutcomeLabel(ruledOut), "Rejected");
     assert.equal(resolvePlainOutcomeTone(ruledOut), "ruled-out");
 
     const retired = makeUnitEvaluatedClaim({
       primaryStatus: "observed",
       claim: { retiredAt: "2026-12-19T00:00:00Z" },
     });
-    assert.equal(formatPlainOutcomeLabel(retired), "Ruled out");
+    assert.equal(formatPlainOutcomeLabel(retired), "Rejected");
 
     const needsData = makeUnitEvaluatedClaim({
       primaryStatus: "untested",
@@ -769,7 +795,7 @@ describe("Deep Dive v1.3.1 plain-outcome, robustness-strip & live-value helpers"
     assert.equal(resolvePlainOutcomeTone(reported), "reported");
 
     const notTested = makeUnitEvaluatedClaim({ primaryStatus: "untested" });
-    assert.equal(formatPlainOutcomeLabel(notTested), "Not tested");
+    assert.equal(formatPlainOutcomeLabel(notTested), "Untested");
     assert.equal(resolvePlainOutcomeTone(notTested), "not-tested");
   });
 
@@ -1100,7 +1126,7 @@ describe("Deep Dive v1.3.1 plain-outcome, robustness-strip & live-value helpers"
         ],
       },
     });
-    assert.equal(formatPlainOutcomeLabel(papersPlusDataCon, checks), "Ruled out");
+    assert.equal(formatPlainOutcomeLabel(papersPlusDataCon, checks), "Rejected");
     assert.equal(resolvePlainOutcomeTone(papersPlusDataCon, checks), "ruled-out");
 
     // 6. Administrative retirement vs scientific refutation.
@@ -1134,7 +1160,7 @@ describe("Deep Dive v1.3.1 plain-outcome, robustness-strip & live-value helpers"
         retiredReason: "Dismissed after negative control failed",
       },
     });
-    assert.equal(formatPlainOutcomeLabel(refutedClaim, checks), "Ruled out");
+    assert.equal(formatPlainOutcomeLabel(refutedClaim, checks), "Rejected");
     assert.equal(resolvePlainOutcomeTone(refutedClaim, checks), "ruled-out");
   });
 
