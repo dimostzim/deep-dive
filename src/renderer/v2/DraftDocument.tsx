@@ -44,12 +44,14 @@ import {
 import type {
   Check,
   CheckFreshness,
+  Claim,
   ClaimRelevanceRole,
   DirectionAnswer,
   DirectionQuestion,
   EvaluatedClaim,
   EvaluatedProject,
   ProjectDirectionBrief,
+  ProjectQuestion,
   QuestionSuggestion,
   RecommendedSourceRecord,
   TrackedChange,
@@ -65,12 +67,18 @@ export interface DraftDocumentProps {
   directionBrief?: ProjectDirectionBrief;
   allowWebSearch: boolean;
   answerSummary?: string;
+  questions?: ProjectQuestion[];
+  staleQuestionAnswerIds?: string[];
+  selectedQuestionId?: string | "all";
   questionSuggestion?: QuestionSuggestion;
   previousQuestion?: string;
   recommendedSources?: RecommendedSourceRecord[];
   selectedClaimId?: string;
   onUpdateMeta: (patch: { title?: string; question?: string; scopeNotes?: string }) => Promise<void>;
   onSelectQuestion: (question: string) => Promise<void>;
+  onSelectQuestionTab?: (questionId: string | "all") => void;
+  onAddQuestion?: (text: string, startRun: boolean) => Promise<void>;
+  onEditQuestion?: (questionId: string, text: string) => Promise<void>;
   onResolveQuestionSuggestion?: (action: V2QuestionSuggestionRequest["action"]) => Promise<void>;
   onToggleAllowWebSearch: (allowWebSearch: boolean) => Promise<void>;
   onStartDirectionGrill: () => Promise<void>;
@@ -325,6 +333,174 @@ interface PartitionedClaims {
   backgroundFindings: EvaluatedClaim[];
   hypothesisClaims: EvaluatedClaim[];
   retiredOtherClaims: EvaluatedClaim[];
+}
+
+export function getClaimQuestionIds(
+  claim: Pick<Claim, "questionIds">,
+  primaryQuestionId: string,
+): string[] {
+  if (claim.questionIds !== undefined && claim.questionIds.length > 0) {
+    return claim.questionIds;
+  }
+  return [primaryQuestionId];
+}
+
+function renderOverviewInline(text: string): ReactNode {
+  const trimmed = text.trim();
+  const boldPrefixMatch = /^\*\*([^*\n]{1,36}?):?\*\*:?\s+(.+)$/.exec(trimmed);
+  if (boldPrefixMatch !== null) {
+    const label = boldPrefixMatch[1]!.replace(/:$/, "").trim();
+    const rest = boldPrefixMatch[2]!.trim();
+    return (
+      <>
+        <strong className="v2-source-overview-label">{label}:</strong> {rest}
+      </>
+    );
+  }
+  const plainPrefixMatch = /^([A-Z][A-Za-z0-9 /&()-]{1,28}):\s+(.+)$/.exec(trimmed);
+  if (plainPrefixMatch !== null) {
+    const label = plainPrefixMatch[1]!.trim();
+    const rest = plainPrefixMatch[2]!.trim();
+    if (!label.includes("http") && label.split(/\s+/).length <= 3) {
+      return (
+        <>
+          <strong className="v2-source-overview-label">{label}:</strong> {rest}
+        </>
+      );
+    }
+  }
+  return trimmed;
+}
+
+function splitOverviewSentences(text: string): string[] {
+  const ABBREV_RE = /(?:^|[\s(])(?:et al|e\.g|i\.e|vs|fig|figs|dr|mr|mrs|ms|prof|st|no|vol|ref|refs|approx|est|inc|ltd)\.?$/i;
+  const sentences: string[] = [];
+  let start = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch !== "." && ch !== "!" && ch !== "?") continue;
+    const next = text[i + 1];
+    if (next === undefined || !/\s/.test(next)) continue;
+    let j = i + 1;
+    while (j < text.length && /\s/.test(text[j]!)) j += 1;
+    if (j >= text.length) continue;
+    const lookahead = text[j]!;
+    if (!/[A-Z0-9"'(]/.test(lookahead)) continue;
+    const candidate = text.slice(start, i + 1).trim();
+    if (ch === "." && ABBREV_RE.test(candidate.slice(0, -1))) continue;
+    if (ch === "." && /(?:^|\s)[A-Z]$/.test(candidate.slice(0, -1))) continue;
+    if (candidate.length > 0) {
+      sentences.push(candidate);
+      start = j;
+      i = j - 1;
+    }
+  }
+  const tail = text.slice(start).trim();
+  if (tail.length > 0) sentences.push(tail);
+  return sentences;
+}
+
+const OVERVIEW_BULLET_RE = /^(?:[-*•]|\d+[.)])\s+(.+)$/;
+const OVERVIEW_LABEL_LINE_RE = /^(?:\*\*[^*\n]{1,36}?:?\*\*:?|[A-Z][A-Za-z0-9 /&()-]{1,28}:)\s+.+$/;
+
+export function renderStructuredOverview(text: string): ReactNode {
+  const normalized = text.replace(/\r\n?/g, "\n").trim();
+  if (normalized === "") return null;
+
+  const lines = normalized
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line !== "");
+
+  const hasBulletLines = lines.some((line) => OVERVIEW_BULLET_RE.test(line));
+  if (hasBulletLines) {
+    const leadLines: string[] = [];
+    const bulletItems: string[] = [];
+    const trailingLines: string[] = [];
+    let seenBullet = false;
+
+    for (const line of lines) {
+      const bulletMatch = OVERVIEW_BULLET_RE.exec(line);
+      if (bulletMatch !== null) {
+        seenBullet = true;
+        bulletItems.push(bulletMatch[1]!.trim());
+      } else if (!seenBullet) {
+        leadLines.push(line);
+      } else {
+        trailingLines.push(line);
+      }
+    }
+
+    return (
+      <div className="v2-source-overview-body">
+        {leadLines.length > 0 && (
+          <p className="v2-source-overview-text">{renderOverviewInline(leadLines.join(" "))}</p>
+        )}
+        {bulletItems.length > 0 && (
+          <ul className="v2-source-overview-list">
+            {bulletItems.map((item, idx) => (
+              <li key={idx} className="v2-source-overview-item">
+                {renderOverviewInline(item)}
+              </li>
+            ))}
+          </ul>
+        )}
+        {trailingLines.map((line, idx) => (
+          <p key={`tail-${idx}`} className="v2-source-overview-text">
+            {renderOverviewInline(line)}
+          </p>
+        ))}
+      </div>
+    );
+  }
+
+  if (lines.length >= 2) {
+    const restLines = lines.slice(1);
+    const useListForRest =
+      restLines.length >= 2 || restLines.some((line) => OVERVIEW_LABEL_LINE_RE.test(line));
+    if (useListForRest) {
+      return (
+        <div className="v2-source-overview-body">
+          <p className="v2-source-overview-text">{renderOverviewInline(lines[0]!)}</p>
+          <ul className="v2-source-overview-list">
+            {restLines.map((item, idx) => (
+              <li key={idx} className="v2-source-overview-item">
+                {renderOverviewInline(item)}
+              </li>
+            ))}
+          </ul>
+        </div>
+      );
+    }
+    return (
+      <div className="v2-source-overview-body">
+        {lines.map((line, idx) => (
+          <p key={idx} className="v2-source-overview-text">
+            {renderOverviewInline(line)}
+          </p>
+        ))}
+      </div>
+    );
+  }
+
+  // Legacy single-paragraph overview: split 3+ sentences into a 1-sentence lead + scannable bullets.
+  const sentences = splitOverviewSentences(normalized);
+  if (sentences.length >= 3) {
+    return (
+      <div className="v2-source-overview-body">
+        <p className="v2-source-overview-text">{renderOverviewInline(sentences[0]!)}</p>
+        <ul className="v2-source-overview-list">
+          {sentences.slice(1).map((sentence, idx) => (
+            <li key={idx} className="v2-source-overview-item">
+              {renderOverviewInline(sentence)}
+            </li>
+          ))}
+        </ul>
+      </div>
+    );
+  }
+
+  return <p className="v2-source-overview-text">{renderOverviewInline(normalized)}</p>;
 }
 
 export function isUntestedHypothesisTone(tone: PlainOutcomeTone): boolean {
@@ -1005,12 +1181,20 @@ function HypothesisRow({
   );
 }
 
+interface OtherQuestionLink {
+  id: string;
+  label: string;
+  text: string;
+}
+
 interface FindingCardProps {
   evaluatedClaim: EvaluatedClaim;
   checks: Record<string, Check>;
   checkFreshness: Readonly<Record<string, CheckFreshness>>;
   figureByCheckId: ReadonlyMap<string, V2FigureItem>;
   pendingUpdates: TrackedChange[];
+  otherQuestionLinks?: OtherQuestionLink[];
+  onSelectQuestionTab?: (questionId: string | "all") => void;
   selectedClaimId?: string;
   busyClaimIds: ReadonlySet<string>;
   pinBusyClaimIds: ReadonlySet<string>;
@@ -1034,6 +1218,8 @@ function FindingCard({
   checkFreshness,
   figureByCheckId,
   pendingUpdates,
+  otherQuestionLinks,
+  onSelectQuestionTab,
   selectedClaimId,
   busyClaimIds,
   pinBusyClaimIds,
@@ -1127,6 +1313,42 @@ function FindingCard({
         <div className="v2-finding-badges">
           <StatusDot tone={outcomeTone} label={outcomeLabel} suffix={statusSuffix} />
           {isPinned && <PinnedIndicator />}
+          {otherQuestionLinks !== undefined &&
+            otherQuestionLinks.length > 0 &&
+            onSelectQuestionTab !== undefined &&
+            (otherQuestionLinks.length === 1 ? (
+              <button
+                type="button"
+                className="v2-also-answers-link"
+                title={otherQuestionLinks[0]!.text}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onSelectQuestionTab(otherQuestionLinks[0]!.id);
+                }}
+              >
+                Also answers {otherQuestionLinks[0]!.label}
+              </button>
+            ) : (
+              <span
+                className="v2-also-answers-group"
+                onClick={(event) => event.stopPropagation()}
+              >
+                <span>Also answers</span>
+                {otherQuestionLinks.map((other, idx) => (
+                  <Fragment key={other.id}>
+                    {idx > 0 && <span aria-hidden="true">·</span>}
+                    <button
+                      type="button"
+                      className="v2-also-answers-link"
+                      title={other.text}
+                      onClick={() => onSelectQuestionTab(other.id)}
+                    >
+                      {other.label}
+                    </button>
+                  </Fragment>
+                ))}
+              </span>
+            ))}
         </div>
 
         <ClaimRowActions
@@ -1432,7 +1654,7 @@ function DirectionGrillCard({
         {resolvedOverview !== undefined && (
           <div className="v2-source-overview v2-direction-overview">
             <span className="v2-doc-kicker">Source overview</span>
-            <p className="v2-source-overview-text">{resolvedOverview}</p>
+            {renderStructuredOverview(resolvedOverview)}
           </div>
         )}
 
@@ -1511,7 +1733,7 @@ function DirectionGrillCard({
       {resolvedOverview !== undefined && (
         <div className="v2-source-overview v2-direction-overview">
           <span className="v2-doc-kicker">Source overview</span>
-          <p className="v2-source-overview-text">{resolvedOverview}</p>
+          {renderStructuredOverview(resolvedOverview)}
         </div>
       )}
 
@@ -1752,12 +1974,18 @@ export function DraftDocument({
   directionBrief,
   allowWebSearch,
   answerSummary,
+  questions,
+  staleQuestionAnswerIds = [],
+  selectedQuestionId,
   questionSuggestion,
   previousQuestion,
   recommendedSources = [],
   selectedClaimId,
   onUpdateMeta,
   onSelectQuestion,
+  onSelectQuestionTab,
+  onAddQuestion,
+  onEditQuestion,
   onResolveQuestionSuggestion,
   onToggleAllowWebSearch,
   onStartDirectionGrill,
@@ -1789,6 +2017,9 @@ export function DraftDocument({
   const [selectingQuestion, setSelectingQuestion] = useState<string>();
   const [savingMeta, setSavingMeta] = useState(false);
   const [metaError, setMetaError] = useState<string>();
+  const [isAddingQuestion, setIsAddingQuestion] = useState(false);
+  const [newQuestionDraft, setNewQuestionDraft] = useState("");
+  const [addingQuestionMode, setAddingQuestionMode] = useState<"add" | "run">();
 
   const [resolvingChangeIds, setResolvingChangeIds] = useState<ReadonlySet<string>>(() => new Set());
   const [busyClaimIds, setBusyClaimIds] = useState<ReadonlySet<string>>(() => new Set());
@@ -1803,6 +2034,74 @@ export function DraftDocument({
   const [showAllRecommendations, setShowAllRecommendations] = useState(false);
   const [isResolvingQuestionSuggestion, setIsResolvingQuestionSuggestion] = useState(false);
   const [narrowTab, setNarrowTab] = useState<NarrowWorkspaceTab>("findings");
+
+  const projectQuestions = useMemo((): ProjectQuestion[] => {
+    const raw =
+      questions !== undefined && questions.length > 0
+        ? questions
+        : project.questions !== undefined && project.questions.length > 0
+          ? project.questions
+          : undefined;
+    if (raw !== undefined) return raw;
+    if (project.question.trim() !== "" || (answerSummary !== undefined && answerSummary.trim() !== "")) {
+      return [
+        {
+          id: "q-1",
+          text: project.question,
+          ...(answerSummary !== undefined ? { answerSummary } : {}),
+          ...(previousQuestion !== undefined ? { previousQuestion } : {}),
+          createdAt: project.createdAt,
+          updatedAt: project.updatedAt,
+        },
+      ];
+    }
+    return [];
+  }, [questions, project.questions, project.question, project.createdAt, project.updatedAt, answerSummary, previousQuestion]);
+
+  const primaryQuestionId = projectQuestions[0]?.id ?? "q-1";
+  const hasMultipleQuestions = projectQuestions.length >= 2;
+  const effectiveSelectedQuestionId: string | "all" =
+    hasMultipleQuestions && selectedQuestionId === "all"
+      ? "all"
+      : selectedQuestionId !== undefined &&
+          selectedQuestionId !== "all" &&
+          projectQuestions.some((q) => q.id === selectedQuestionId)
+        ? selectedQuestionId
+        : primaryQuestionId;
+
+  const activeQuestion = useMemo(
+    () =>
+      effectiveSelectedQuestionId === "all"
+        ? undefined
+        : (projectQuestions.find((q) => q.id === effectiveSelectedQuestionId) ?? projectQuestions[0]),
+    [effectiveSelectedQuestionId, projectQuestions],
+  );
+
+  const activeQuestionText = activeQuestion?.text ?? project.question;
+  const activeQuestionIndex = useMemo(
+    () => (activeQuestion !== undefined ? projectQuestions.findIndex((q) => q.id === activeQuestion.id) : -1),
+    [activeQuestion, projectQuestions],
+  );
+  const activeQuestionLabel = activeQuestionIndex >= 0 ? `Q${activeQuestionIndex + 1}` : undefined;
+
+  const questionInfoById = useMemo(() => {
+    const map = new Map<string, { id: string; label: string; text: string }>();
+    projectQuestions.forEach((q, idx) => {
+      map.set(q.id, {
+        id: q.id,
+        label: `Q${idx + 1}`,
+        text: resolveTextWithLiveValues(q.text, project.checks, {
+          checkFreshness: evaluated.checkFreshness,
+        }),
+      });
+    });
+    return map;
+  }, [projectQuestions, project.checks, evaluated.checkFreshness]);
+
+  const staleAnswerIdSet = useMemo(
+    () => new Set(staleQuestionAnswerIds),
+    [staleQuestionAnswerIds],
+  );
 
   const figureByCheckId = useMemo(() => {
     const map = new Map<string, V2FigureItem>();
@@ -1822,15 +2121,38 @@ export function DraftDocument({
     [activeClaims],
   );
 
+  const visibleEvaluatedClaims = useMemo(() => {
+    if (!hasMultipleQuestions || effectiveSelectedQuestionId === "all") {
+      return evaluated.claims;
+    }
+    return evaluated.claims.filter((item) =>
+      getClaimQuestionIds(item.claim, primaryQuestionId).includes(effectiveSelectedQuestionId),
+    );
+  }, [evaluated.claims, hasMultipleQuestions, effectiveSelectedQuestionId, primaryQuestionId]);
+
   const {
     mainFindings,
     backgroundFindings,
     hypothesisClaims,
     retiredOtherClaims,
   } = useMemo(
-    () => partitionDocumentClaims(evaluated.claims, project.checks, evaluated.checkFreshness),
-    [evaluated.claims, project.checks, evaluated.checkFreshness],
+    () => partitionDocumentClaims(visibleEvaluatedClaims, project.checks, evaluated.checkFreshness),
+    [visibleEvaluatedClaims, project.checks, evaluated.checkFreshness],
   );
+
+  const getOtherQuestionLinks = (claim: Claim): OtherQuestionLink[] => {
+    if (!hasMultipleQuestions || effectiveSelectedQuestionId === "all") return [];
+    const linkedIds = getClaimQuestionIds(claim, primaryQuestionId);
+    const links: OtherQuestionLink[] = [];
+    for (const qid of linkedIds) {
+      if (qid === effectiveSelectedQuestionId) continue;
+      const info = questionInfoById.get(qid);
+      if (info !== undefined) {
+        links.push(info);
+      }
+    }
+    return links;
+  };
 
   // Split pending changes into inline updates on active findings vs legacy add-claim proposals.
   const { pendingByClaimId, legacyAddClaimChanges } = useMemo(() => {
@@ -1858,19 +2180,50 @@ export function DraftDocument({
     });
   }, [overviewSummary, project.checks, evaluated.checkFreshness]);
 
+  const activeAnswerRaw = useMemo(() => {
+    if (effectiveSelectedQuestionId === "all") return undefined;
+    const raw =
+      activeQuestion?.answerSummary ??
+      (activeQuestion === undefined || activeQuestion.id === primaryQuestionId
+        ? answerSummary
+        : undefined);
+    return raw !== undefined && raw.trim() !== "" ? raw.trim() : undefined;
+  }, [effectiveSelectedQuestionId, activeQuestion, primaryQuestionId, answerSummary]);
+
   const resolvedAnswer = useMemo(() => {
-    if (answerSummary === undefined || answerSummary.trim() === "") return undefined;
-    return resolveTextWithLiveValues(answerSummary.trim(), project.checks, {
+    if (activeAnswerRaw === undefined) return undefined;
+    return resolveTextWithLiveValues(activeAnswerRaw, project.checks, {
       checkFreshness: evaluated.checkFreshness,
     });
-  }, [answerSummary, project.checks, evaluated.checkFreshness]);
+  }, [activeAnswerRaw, project.checks, evaluated.checkFreshness]);
+
+  const isActiveAnswerStale =
+    activeQuestion !== undefined && staleAnswerIdSet.has(activeQuestion.id);
+
+  const allAnsweredQuestions = useMemo(() => {
+    if (effectiveSelectedQuestionId !== "all") return [];
+    const results: Array<{ question: ProjectQuestion; index: number; resolved: string }> = [];
+    projectQuestions.forEach((q, index) => {
+      const raw = q.answerSummary ?? (index === 0 ? answerSummary : undefined);
+      if (raw !== undefined && raw.trim() !== "") {
+        results.push({
+          question: q,
+          index,
+          resolved: resolveTextWithLiveValues(raw.trim(), project.checks, {
+            checkFreshness: evaluated.checkFreshness,
+          }),
+        });
+      }
+    });
+    return results;
+  }, [effectiveSelectedQuestionId, projectQuestions, answerSummary, project.checks, evaluated.checkFreshness]);
 
   const resolvedQuestion = useMemo(
     () =>
-      resolveTextWithLiveValues(project.question, project.checks, {
+      resolveTextWithLiveValues(activeQuestionText, project.checks, {
         checkFreshness: evaluated.checkFreshness,
       }),
-    [project.question, project.checks, evaluated.checkFreshness],
+    [activeQuestionText, project.checks, evaluated.checkFreshness],
   );
 
   const resolvedQuestionSuggestionText = useMemo(() => {
@@ -1889,13 +2242,24 @@ export function DraftDocument({
     }).trim();
   }, [questionSuggestion?.rationale, project.checks, evaluated.checkFreshness]);
 
+  const activePreviousQuestionRaw =
+    effectiveSelectedQuestionId === "all"
+      ? undefined
+      : (activeQuestion?.previousQuestion ??
+          (activeQuestion === undefined || activeQuestion.id === primaryQuestionId
+            ? previousQuestion
+            : undefined));
+
   const resolvedPreviousQuestion = useMemo(() => {
-    const raw = previousQuestion?.trim();
+    const raw = activePreviousQuestionRaw?.trim();
     if (raw === undefined || raw === "") return undefined;
     return resolveTextWithLiveValues(raw, project.checks, {
       checkFreshness: evaluated.checkFreshness,
     }).trim();
-  }, [previousQuestion, project.checks, evaluated.checkFreshness]);
+  }, [activePreviousQuestionRaw, project.checks, evaluated.checkFreshness]);
+
+  const suggestionKind = questionSuggestion?.kind ?? "refine";
+  const suggestionTargetQuestionId = questionSuggestion?.forQuestionId ?? primaryQuestionId;
 
   const clickableSuggestedQuestions = useMemo(
     () =>
@@ -1953,20 +2317,46 @@ export function DraftDocument({
   useEffect(() => {
     if (isRunning && editingQuestion) {
       setEditingQuestion(false);
-      setQuestionDraft(project.question);
+      setQuestionDraft(activeQuestionText);
     }
-  }, [isRunning, editingQuestion, project.question]);
+  }, [isRunning, editingQuestion, activeQuestionText]);
+
+  useEffect(() => {
+    setEditingQuestion(false);
+    setQuestionDraft(activeQuestionText);
+  }, [effectiveSelectedQuestionId, activeQuestionText]);
 
   async function commitQuestion() {
+    const trimmed = questionDraft.trim();
     setSavingMeta(true);
     setMetaError(undefined);
     try {
-      await onUpdateMeta({ question: questionDraft.trim() });
+      if (activeQuestion !== undefined && onEditQuestion !== undefined) {
+        await onEditQuestion(activeQuestion.id, trimmed);
+      } else {
+        await onUpdateMeta({ question: trimmed });
+      }
       setEditingQuestion(false);
     } catch (err) {
       setMetaError((err as Error).message);
     } finally {
       setSavingMeta(false);
+    }
+  }
+
+  async function submitNewQuestion(startRun: boolean) {
+    const trimmed = newQuestionDraft.trim();
+    if (trimmed === "" || onAddQuestion === undefined || addingQuestionMode !== undefined) return;
+    setAddingQuestionMode(startRun ? "run" : "add");
+    setMetaError(undefined);
+    try {
+      await onAddQuestion(trimmed, startRun);
+      setNewQuestionDraft("");
+      setIsAddingQuestion(false);
+    } catch (err) {
+      setMetaError((err as Error).message);
+    } finally {
+      setAddingQuestionMode(undefined);
     }
   }
 
@@ -2064,11 +2454,16 @@ export function DraftDocument({
   }, [activeRuns]);
 
   const hasAnyContent =
-    mainFindings.length > 0 ||
-    hypothesisClaims.length > 0 ||
-    backgroundFindings.length > 0 ||
-    retiredOtherClaims.length > 0 ||
-    legacyAddClaimChanges.length > 0;
+    evaluated.claims.length > 0 || legacyAddClaimChanges.length > 0;
+
+  const showQuestionSuggestion =
+    resolvedQuestionSuggestionText !== undefined &&
+    !editingQuestion &&
+    directionRun === undefined &&
+    onResolveQuestionSuggestion !== undefined &&
+    (suggestionKind === "new-question" ||
+      (effectiveSelectedQuestionId !== "all" &&
+        (activeQuestion === undefined || activeQuestion.id === suggestionTargetQuestionId)));
 
   function markRecBusy(recId: string, busy: boolean) {
     setBusyRecIds((prev) => {
@@ -2153,7 +2548,7 @@ export function DraftDocument({
             {resolvedOverview !== undefined && (
               <div className="v2-source-overview">
                 <span className="v2-doc-kicker">Source overview</span>
-                <p className="v2-source-overview-text">{resolvedOverview}</p>
+                {renderStructuredOverview(resolvedOverview)}
               </div>
             )}
             <span className="v2-doc-kicker">Pick a question to investigate</span>
@@ -2202,22 +2597,175 @@ export function DraftDocument({
         ) : (showDirectionCard || showDirectionProgress) && project.question.trim() === "" ? null : (
           <div className="v2-doc-question-block">
             <div className="v2-doc-question-kicker-row">
-              <span className="v2-doc-kicker">Question</span>
-              {resolvedQuestionSuggestionText === undefined &&
-                resolvedPreviousQuestion !== undefined &&
-                onResolveQuestionSuggestion !== undefined && (
+              {hasMultipleQuestions ? (
+                <div className="v2-question-tabs" role="tablist" aria-label="Research questions">
+                  {projectQuestions.map((q, idx) => {
+                    const label = `Q${idx + 1}`;
+                    const isTabActive = effectiveSelectedQuestionId === q.id;
+                    const resolvedTabTitle = resolveTextWithLiveValues(q.text, project.checks, {
+                      checkFreshness: evaluated.checkFreshness,
+                    });
+                    return (
+                      <Fragment key={q.id}>
+                        {idx > 0 && (
+                          <span className="v2-question-tab-sep" aria-hidden="true">
+                            ·
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={isTabActive}
+                          title={resolvedTabTitle}
+                          className={
+                            isTabActive
+                              ? "v2-question-tab v2-question-tab--active"
+                              : "v2-question-tab"
+                          }
+                          onClick={() => onSelectQuestionTab?.(q.id)}
+                        >
+                          {label}
+                        </button>
+                      </Fragment>
+                    );
+                  })}
+                  <span className="v2-question-tab-sep" aria-hidden="true">
+                    ·
+                  </span>
                   <button
                     type="button"
-                    className="v2-question-revert-btn"
-                    disabled={isRunning || isResolvingQuestionSuggestion}
-                    title={`Revert to: ${resolvedPreviousQuestion}`}
-                    onClick={() => void handleQuestionSuggestionAction("revert")}
+                    role="tab"
+                    aria-selected={effectiveSelectedQuestionId === "all"}
+                    className={
+                      effectiveSelectedQuestionId === "all"
+                        ? "v2-question-tab v2-question-tab--active"
+                        : "v2-question-tab"
+                    }
+                    onClick={() => onSelectQuestionTab?.("all")}
                   >
-                    Revert question
+                    All
                   </button>
-                )}
+                </div>
+              ) : (
+                <span className="v2-doc-kicker">Question</span>
+              )}
+
+              <div className="v2-doc-question-kicker-actions">
+                {!showQuestionSuggestion &&
+                  resolvedPreviousQuestion !== undefined &&
+                  effectiveSelectedQuestionId !== "all" &&
+                  onResolveQuestionSuggestion !== undefined && (
+                    <button
+                      type="button"
+                      className="v2-question-revert-btn"
+                      disabled={isRunning || isResolvingQuestionSuggestion}
+                      title={`Revert to: ${resolvedPreviousQuestion}`}
+                      onClick={() => void handleQuestionSuggestionAction("revert")}
+                    >
+                      Revert question
+                    </button>
+                  )}
+                {onAddQuestion !== undefined &&
+                  project.question.trim() !== "" &&
+                  !showDirectionCard &&
+                  !showDirectionProgress && (
+                    <button
+                      type="button"
+                      className="v2-add-question-btn"
+                      aria-expanded={isAddingQuestion}
+                      onClick={() => {
+                        setIsAddingQuestion((open) => !open);
+                        setMetaError(undefined);
+                      }}
+                    >
+                      + Add question
+                    </button>
+                  )}
+              </div>
             </div>
-            {editingQuestion && !isRunning ? (
+
+            {isAddingQuestion && onAddQuestion !== undefined && (
+              <form
+                className="v2-add-question-form"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void submitNewQuestion(false);
+                }}
+              >
+                <input
+                  type="text"
+                  className="v2-input v2-add-question-input"
+                  value={newQuestionDraft}
+                  disabled={addingQuestionMode !== undefined}
+                  onChange={(event) => setNewQuestionDraft(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape") {
+                      setIsAddingQuestion(false);
+                      setNewQuestionDraft("");
+                    }
+                  }}
+                  placeholder="Enter a new research question…"
+                  aria-label="New research question"
+                  autoFocus
+                />
+                <button
+                  type="button"
+                  className="v2-btn v2-btn--primary v2-btn--xs"
+                  disabled={
+                    isRunning || addingQuestionMode !== undefined || newQuestionDraft.trim() === ""
+                  }
+                  onClick={() => void submitNewQuestion(true)}
+                >
+                  {addingQuestionMode === "run" && (
+                    <Loader2 size={11} className="v2-spin" aria-hidden="true" />
+                  )}
+                  Add &amp; run
+                </button>
+                <button
+                  type="submit"
+                  className="v2-btn v2-btn--secondary v2-btn--xs"
+                  disabled={addingQuestionMode !== undefined || newQuestionDraft.trim() === ""}
+                >
+                  {addingQuestionMode === "add" && (
+                    <Loader2 size={11} className="v2-spin" aria-hidden="true" />
+                  )}
+                  Add
+                </button>
+                <button
+                  type="button"
+                  className="v2-btn v2-btn--ghost v2-btn--xs"
+                  disabled={addingQuestionMode !== undefined}
+                  onClick={() => {
+                    setIsAddingQuestion(false);
+                    setNewQuestionDraft("");
+                  }}
+                >
+                  Cancel
+                </button>
+              </form>
+            )}
+
+            {effectiveSelectedQuestionId === "all" && hasMultipleQuestions ? (
+              <ul className="v2-all-questions-list" aria-label="All research questions">
+                {projectQuestions.map((q, idx) => {
+                  const resolvedQText = resolveTextWithLiveValues(q.text, project.checks, {
+                    checkFreshness: evaluated.checkFreshness,
+                  });
+                  return (
+                    <li key={q.id} className="v2-all-question-item">
+                      <button
+                        type="button"
+                        className="v2-all-question-row"
+                        onClick={() => onSelectQuestionTab?.(q.id)}
+                      >
+                        <span className="v2-all-question-tag">Q{idx + 1}</span>
+                        <span className="v2-all-question-text">{resolvedQText}</span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            ) : editingQuestion && !isRunning ? (
               <form
                 className="v2-inline-edit-form"
                 onSubmit={(event) => {
@@ -2233,7 +2781,7 @@ export function DraftDocument({
                   onKeyDown={(event) => {
                     if (event.key === "Escape") {
                       setEditingQuestion(false);
-                      setQuestionDraft(project.question);
+                      setQuestionDraft(activeQuestionText);
                     }
                   }}
                   placeholder="What question are you investigating?"
@@ -2247,7 +2795,7 @@ export function DraftDocument({
                   className="v2-btn v2-btn--ghost v2-btn--sm"
                   onClick={() => {
                     setEditingQuestion(false);
-                    setQuestionDraft(project.question);
+                    setQuestionDraft(activeQuestionText);
                   }}
                 >
                   Cancel
@@ -2256,7 +2804,7 @@ export function DraftDocument({
             ) : isRunning ? (
               <div className="v2-doc-question-readonly">
                 <h1 className="v2-doc-question">
-                  {project.question.trim() !== "" ? resolvedQuestion : "Add a question to focus this project…"}
+                  {activeQuestionText.trim() !== "" ? resolvedQuestion : "Add a question to focus this project…"}
                 </h1>
               </div>
             ) : (
@@ -2264,61 +2812,105 @@ export function DraftDocument({
                 type="button"
                 className="v2-doc-question-btn"
                 onClick={() => {
-                  setQuestionDraft(project.question);
+                  setQuestionDraft(activeQuestionText);
                   setEditingQuestion(true);
                 }}
                 title="Click to edit question"
               >
-                <h1 className={project.question.trim() === "" ? "v2-doc-question v2-doc-question--placeholder" : "v2-doc-question"}>
-                  {project.question.trim() !== "" ? resolvedQuestion : "Add a question to focus this project…"}
+                <h1
+                  className={
+                    activeQuestionText.trim() === ""
+                      ? "v2-doc-question v2-doc-question--placeholder"
+                      : "v2-doc-question"
+                  }
+                >
+                  {activeQuestionText.trim() !== "" ? resolvedQuestion : "Add a question to focus this project…"}
                 </h1>
                 <Pencil size={14} strokeWidth={1.9} className="v2-edit-hint-icon" aria-hidden="true" />
               </button>
             )}
-            {resolvedQuestionSuggestionText !== undefined &&
-              !editingQuestion &&
-              directionRun === undefined &&
-              onResolveQuestionSuggestion !== undefined && (
-                <div className="v2-question-suggestion-line" role="note">
-                  <span
-                    className="v2-question-suggestion-text"
-                    title={resolvedQuestionSuggestionRationale}
-                  >
-                    <span className="v2-question-suggestion-label">Suggested:</span>{" "}
-                    {resolvedQuestionSuggestionText}
-                  </span>
-                  <span className="v2-question-suggestion-actions">
+            {showQuestionSuggestion && (
+              <div className="v2-question-suggestion-line" role="note">
+                <span
+                  className="v2-question-suggestion-text"
+                  title={resolvedQuestionSuggestionRationale}
+                >
+                  <span className="v2-question-suggestion-label">
+                    {suggestionKind === "new-question" ? "Suggested next question:" : "Suggested:"}
+                  </span>{" "}
+                  {resolvedQuestionSuggestionText}
+                </span>
+                <span className="v2-question-suggestion-actions">
+                  {suggestionKind === "new-question" ? (
+                    <button
+                      type="button"
+                      className="v2-question-suggestion-action v2-question-suggestion-action--apply"
+                      disabled={isRunning || isResolvingQuestionSuggestion}
+                      onClick={() => void handleQuestionSuggestionAction("add-and-run")}
+                    >
+                      Add &amp; run
+                    </button>
+                  ) : (
                     <button
                       type="button"
                       className="v2-question-suggestion-action v2-question-suggestion-action--apply"
                       disabled={isRunning || isResolvingQuestionSuggestion}
                       onClick={() => void handleQuestionSuggestionAction("apply")}
                     >
-                      Apply
+                      Replace
                     </button>
-                    <button
-                      type="button"
-                      className="v2-question-suggestion-action"
-                      disabled={isResolvingQuestionSuggestion}
-                      onClick={() => void handleQuestionSuggestionAction("dismiss")}
-                    >
-                      Dismiss
-                    </button>
-                  </span>
-                </div>
-              )}
+                  )}
+                  <button
+                    type="button"
+                    className="v2-question-suggestion-action"
+                    disabled={isResolvingQuestionSuggestion}
+                    onClick={() => void handleQuestionSuggestionAction("dismiss")}
+                  >
+                    Dismiss
+                  </button>
+                </span>
+              </div>
+            )}
           </div>
         )}
 
         {metaError !== undefined && <p className="v2-inline-error">{metaError}</p>}
       </header>
 
-      {resolvedAnswer !== undefined && (
+      {effectiveSelectedQuestionId === "all" && allAnsweredQuestions.length > 0 ? (
+        <section className="v2-answer-card" aria-label="Answers">
+          <span className="v2-doc-kicker">Answers</span>
+          <div className="v2-all-answers-list">
+            {allAnsweredQuestions.map(({ question, index, resolved }) => (
+              <div key={question.id} className="v2-all-answer-item">
+                <div className="v2-answer-kicker-row">
+                  <button
+                    type="button"
+                    className="v2-all-answer-tag"
+                    onClick={() => onSelectQuestionTab?.(question.id)}
+                  >
+                    Q{index + 1}
+                  </button>
+                  {staleAnswerIdSet.has(question.id) && (
+                    <span className="v2-answer-stale-note">Answer may be out of date</span>
+                  )}
+                </div>
+                <p className="v2-answer-text">{resolved}</p>
+              </div>
+            ))}
+          </div>
+        </section>
+      ) : resolvedAnswer !== undefined ? (
         <section className="v2-answer-card" aria-label="Answer">
-          <span className="v2-doc-kicker">Answer</span>
+          <div className="v2-answer-kicker-row">
+            <span className="v2-doc-kicker">Answer</span>
+            {isActiveAnswerStale && (
+              <span className="v2-answer-stale-note">Answer may be out of date</span>
+            )}
+          </div>
           <p className="v2-answer-text">{resolvedAnswer}</p>
         </section>
-      )}
+      ) : null}
 
       {showDirectionProgress && (
         <section className="v2-draft-empty" aria-label="Aligning direction">
@@ -2520,7 +3112,7 @@ export function DraftDocument({
 
         const findingsColumn = (
           <div className="v2-findings-main-col">
-            {mainFindings.length > 0 && (
+            {mainFindings.length > 0 ? (
               <section className="v2-findings-section v2-findings-stream" aria-label="Findings">
                 <div className="v2-section-heading-row">
                   <h2 className="v2-section-title">Findings</h2>
@@ -2533,6 +3125,8 @@ export function DraftDocument({
                     checkFreshness={evaluated.checkFreshness}
                     figureByCheckId={figureByCheckId}
                     pendingUpdates={pendingByClaimId.get(claim.claim.id) ?? []}
+                    otherQuestionLinks={getOtherQuestionLinks(claim.claim)}
+                    onSelectQuestionTab={onSelectQuestionTab}
                     selectedClaimId={selectedClaimId}
                     busyClaimIds={busyClaimIds}
                     pinBusyClaimIds={pinBusyClaimIds}
@@ -2551,6 +3145,20 @@ export function DraftDocument({
                   />
                 ))}
               </section>
+            ) : (
+              hasMultipleQuestions &&
+              effectiveSelectedQuestionId !== "all" &&
+              backgroundFindings.length === 0 &&
+              retiredOtherClaims.length === 0 && (
+                <section className="v2-findings-section" aria-label="Findings">
+                  <div className="v2-section-heading-row">
+                    <h2 className="v2-section-title">Findings</h2>
+                  </div>
+                  <p className="v2-rail-empty-note">
+                    No findings for {activeQuestionLabel ?? "this question"} yet.
+                  </p>
+                </section>
+              )
             )}
 
             {backgroundFindings.length > 0 && (
@@ -2567,6 +3175,8 @@ export function DraftDocument({
                       checkFreshness={evaluated.checkFreshness}
                       figureByCheckId={figureByCheckId}
                       pendingUpdates={pendingByClaimId.get(claim.claim.id) ?? []}
+                      otherQuestionLinks={getOtherQuestionLinks(claim.claim)}
+                      onSelectQuestionTab={onSelectQuestionTab}
                       selectedClaimId={selectedClaimId}
                       busyClaimIds={busyClaimIds}
                       pinBusyClaimIds={pinBusyClaimIds}

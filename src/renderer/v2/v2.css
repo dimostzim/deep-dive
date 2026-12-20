@@ -4378,11 +4378,42 @@
   border-left: 2px solid var(--border-strong);
 }
 
+.v2-source-overview-body {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 4px;
+}
+
 .v2-source-overview-text {
   margin: 4px 0 0;
   font-size: var(--text-ui);
   line-height: 1.5;
   color: var(--text-secondary);
+}
+
+.v2-source-overview-body > .v2-source-overview-text {
+  margin: 0;
+}
+
+.v2-source-overview-list {
+  margin: 2px 0 0;
+  padding-left: 17px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  list-style: disc;
+}
+
+.v2-source-overview-item {
+  font-size: var(--text-ui);
+  line-height: 1.48;
+  color: var(--text-secondary);
+}
+
+.v2-source-overview-label {
+  font-weight: 600;
+  color: var(--text);
 }
 
 .v2-suggested-cards {
@@ -6530,7 +6561,204 @@
 .v2-doc-question-kicker-row {
   display: flex;
   align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+
+.v2-doc-question-kicker-actions {
+  display: inline-flex;
+  align-items: center;
   gap: 10px;
+  margin-left: auto;
+}
+
+.v2-question-tabs {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.v2-question-tab {
+  border: none;
+  background: transparent;
+  padding: 2px 6px;
+  border-radius: var(--radius-xs);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.v2-question-tab:hover {
+  color: var(--text);
+}
+
+.v2-question-tab--active {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
+
+.v2-question-tab-sep {
+  color: var(--border-strong);
+  font-size: 11px;
+  user-select: none;
+}
+
+.v2-add-question-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--muted);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.v2-add-question-btn:hover:not(:disabled) {
+  color: var(--accent-text);
+  text-decoration: underline;
+}
+
+.v2-add-question-form {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0 4px;
+}
+
+.v2-add-question-input {
+  flex: 1;
+  min-width: 200px;
+  padding: 6px 10px;
+  font-size: var(--text-ui);
+}
+
+.v2-all-questions-list {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.v2-all-question-item {
+  margin: 0;
+}
+
+.v2-all-question-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 4px 6px;
+  margin: 0 -6px;
+  border-radius: var(--radius-sm);
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+}
+
+.v2-all-question-row:hover {
+  background: var(--surface-hover);
+}
+
+.v2-all-question-tag {
+  flex-shrink: 0;
+  font-size: 11.5px;
+  font-weight: 650;
+  letter-spacing: 0.03em;
+  color: var(--accent-text);
+}
+
+.v2-all-question-text {
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.38;
+  color: var(--text);
+}
+
+.v2-answer-kicker-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.v2-answer-stale-note {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.v2-all-answers-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 2px;
+}
+
+.v2-all-answer-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.v2-all-answer-tag {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 650;
+  color: var(--accent-text);
+  cursor: pointer;
+}
+
+.v2-all-answer-tag:hover {
+  text-decoration: underline;
+}
+
+.v2-also-answers-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-left: 7px;
+  border-left: 1px solid var(--border);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.v2-also-answers-link {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.v2-finding-badges > .v2-also-answers-link {
+  padding-left: 7px;
+  border-left: 1px solid var(--border);
+}
+
+.v2-also-answers-link:hover {
+  color: var(--accent-text);
+  text-decoration: underline;
 }
 
 .v2-question-revert-btn {

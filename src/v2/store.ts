@@ -22,6 +22,7 @@ import type {
   DirectionBriefStatus,
   DirectionQuestionEffect,
   DraftProject,
+  EvaluatedProject,
   EvidenceDirection,
   FetchedSourceRecord,
   KeyedTable,
@@ -31,7 +32,9 @@ import type {
   PlannedTestRole,
   ProjectDirectionBrief,
   ProjectGuidanceItem,
+  ProjectQuestion,
   QuestionSuggestion,
+  QuestionSuggestionKind,
   TrackedChange,
   TrackedChangeKind,
   TrackedChangeStatus,
@@ -39,6 +42,12 @@ import type {
 import { V2_SCHEMA_VERSION } from "./types.ts";
 
 export const ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
+export const DEFAULT_QUESTION_ID = "q-1";
+
+const VALID_QUESTION_SUGGESTION_KINDS: ReadonlySet<string> = new Set<QuestionSuggestionKind>([
+  "refine",
+  "new-question",
+]);
 
 const VALID_ACTORS: ReadonlySet<string> = new Set<ActorKind>(["scientist", "agent"]);
 const VALID_CHECK_KINDS: ReadonlySet<string> = new Set<CheckKind>(["data", "passage"]);
@@ -156,6 +165,7 @@ export interface CreateProjectInit {
   id: string;
   title: string;
   question?: string;
+  questions?: ProjectQuestion[];
   previousQuestion?: string;
   questionSuggestion?: QuestionSuggestion;
   dismissedQuestionSuggestions?: string[];
@@ -177,6 +187,7 @@ export interface CreateProjectInit {
 export interface UpdateProjectMetaPatch {
   title?: string;
   question?: string;
+  questions?: ProjectQuestion[] | null;
   previousQuestion?: string | null;
   questionSuggestion?: QuestionSuggestion | null;
   dismissedQuestionSuggestions?: string[] | null;
@@ -199,6 +210,7 @@ interface StoredProjectMetadata {
   id: string;
   title: string;
   question: string;
+  questions?: ProjectQuestion[];
   previousQuestion?: string;
   questionSuggestion?: QuestionSuggestion;
   dismissedQuestionSuggestions?: string[];
@@ -1076,9 +1088,235 @@ function validateQuestionSuggestion(suggestion: unknown, label: string): void {
   if (!isPlainObject(suggestion)) {
     throw new Error(`${label} must be an object`);
   }
+  if (suggestion.id !== undefined) {
+    assertValidId(suggestion.id, `${label}.id`);
+  }
+  if (
+    suggestion.kind !== undefined &&
+    (typeof suggestion.kind !== "string" || !VALID_QUESTION_SUGGESTION_KINDS.has(suggestion.kind))
+  ) {
+    throw new Error(`Invalid ${label}.kind: "${String(suggestion.kind)}"`);
+  }
   assertNonEmptyString(suggestion.text, `${label}.text`);
   assertNonEmptyString(suggestion.rationale, `${label}.rationale`);
+  if (suggestion.forQuestionId !== undefined) {
+    assertValidId(suggestion.forQuestionId, `${label}.forQuestionId`);
+  }
   assertNonEmptyString(suggestion.createdAt, `${label}.createdAt`);
+}
+
+function validateProjectQuestions(questions: unknown, label: string): void {
+  if (!Array.isArray(questions)) {
+    throw new Error(`${label} must be an array`);
+  }
+  const seenIds = new Set<string>();
+  for (let i = 0; i < questions.length; i += 1) {
+    const item = questions[i];
+    if (!isPlainObject(item)) {
+      throw new Error(`${label}[${i}] must be an object`);
+    }
+    const id = assertValidId(item.id, `${label}[${i}].id`);
+    if (seenIds.has(id)) {
+      throw new Error(`Duplicate question ID "${id}" in ${label}`);
+    }
+    seenIds.add(id);
+    assertNonEmptyString(item.text, `${label}[${i}].text`);
+    if (item.answerSummary !== undefined && typeof item.answerSummary !== "string") {
+      throw new Error(`${label}[${i}].answerSummary must be a string`);
+    }
+    if (item.answerBasis !== undefined && typeof item.answerBasis !== "string") {
+      throw new Error(`${label}[${i}].answerBasis must be a string`);
+    }
+    if (item.previousQuestion !== undefined && typeof item.previousQuestion !== "string") {
+      throw new Error(`${label}[${i}].previousQuestion must be a string`);
+    }
+    assertNonEmptyString(item.createdAt, `${label}[${i}].createdAt`);
+    assertNonEmptyString(item.updatedAt, `${label}[${i}].updatedAt`);
+  }
+}
+
+export function getNormalizedProjectQuestions(project: DraftProject): ProjectQuestion[] {
+  if (project.questions !== undefined && project.questions.length > 0) {
+    return project.questions.map((q, idx) => {
+      if (idx !== 0) return { ...q };
+      const mirroredText = project.question.trim().length > 0 ? project.question.trim() : q.text.trim();
+      const { answerSummary: _oldAns, previousQuestion: _oldPrev, ...rest } = q;
+      return {
+        ...rest,
+        text: mirroredText,
+        ...(project.answerSummary !== undefined ? { answerSummary: project.answerSummary } : {}),
+        ...(project.previousQuestion !== undefined ? { previousQuestion: project.previousQuestion } : {}),
+      };
+    });
+  }
+  const trimmed = project.question.trim();
+  if (trimmed.length === 0) {
+    return [];
+  }
+  return [
+    {
+      id: DEFAULT_QUESTION_ID,
+      text: trimmed,
+      ...(project.answerSummary !== undefined ? { answerSummary: project.answerSummary } : {}),
+      ...(project.previousQuestion !== undefined ? { previousQuestion: project.previousQuestion } : {}),
+      createdAt: project.createdAt,
+      updatedAt: project.updatedAt,
+    },
+  ];
+}
+
+export function getClaimQuestionIds(claim: Claim, primaryQuestionId = DEFAULT_QUESTION_ID): string[] {
+  if (claim.questionIds !== undefined && claim.questionIds.length > 0) {
+    const cleaned = dedupeNonEmptyStrings(claim.questionIds);
+    if (cleaned.length > 0) return cleaned;
+  }
+  return [primaryQuestionId];
+}
+
+export function computeQuestionAnswerBasis(evaluated: EvaluatedProject, questionId: string): string {
+  const questions = getNormalizedProjectQuestions(evaluated.project);
+  const primaryQuestionId = questions[0]?.id ?? DEFAULT_QUESTION_ID;
+  const entries: string[] = [];
+  for (const ev of evaluated.claims) {
+    if (ev.claim.retiredAt !== undefined) continue;
+    const qIds = getClaimQuestionIds(ev.claim, primaryQuestionId);
+    if (!qIds.includes(questionId)) continue;
+    entries.push(`${ev.claim.id}:${ev.primaryStatus}:${ev.claim.evidence.length}`);
+  }
+  entries.sort();
+  return sha256Text(entries.join("\n")).slice(0, 16);
+}
+
+export function syncPrimaryQuestionMirrors(project: DraftProject): DraftProject {
+  if (!project.questions || project.questions.length === 0) {
+    return project;
+  }
+  const q1 = project.questions[0]!;
+  const { answerSummary: _oldAnswer, previousQuestion: _oldPrev, ...rest } = project;
+  return {
+    ...rest,
+    question: q1.text.trim(),
+    ...(q1.answerSummary !== undefined && q1.answerSummary.trim().length > 0
+      ? { answerSummary: q1.answerSummary.trim() }
+      : {}),
+    ...(q1.previousQuestion !== undefined && q1.previousQuestion.trim().length > 0
+      ? { previousQuestion: q1.previousQuestion.trim() }
+      : {}),
+  };
+}
+
+export function generateNextQuestionId(project: DraftProject): string {
+  const questions = getNormalizedProjectQuestions(project);
+  let maxNum = 0;
+  for (const q of questions) {
+    const match = /^q-(\d+)$/.exec(q.id);
+    if (match) {
+      const n = Number(match[1]);
+      if (Number.isInteger(n) && n > maxNum) maxNum = n;
+    }
+  }
+  return `q-${maxNum + 1}`;
+}
+
+export function addProjectQuestionToProject(
+  project: DraftProject,
+  text: string,
+  nowIso?: string,
+): { project: DraftProject; question: ProjectQuestion } {
+  const trimmed = assertNonEmptyString(text, "question text").trim();
+  const now = nowIso ?? new Date().toISOString();
+  const existing = getNormalizedProjectQuestions(project);
+  const nextId = existing.length === 0 ? DEFAULT_QUESTION_ID : generateNextQuestionId(project);
+  const newQuestion: ProjectQuestion = {
+    id: nextId,
+    text: trimmed,
+    createdAt: now,
+    updatedAt: now,
+  };
+  const nextQuestions = [...existing, newQuestion];
+  const updated = syncPrimaryQuestionMirrors({
+    ...project,
+    questions: nextQuestions,
+    updatedAt: now,
+  });
+  validateProject(updated);
+  return { project: updated, question: newQuestion };
+}
+
+export function editProjectQuestionInProject(
+  project: DraftProject,
+  questionId: string,
+  text: string,
+  nowIso?: string,
+): { project: DraftProject; question: ProjectQuestion; changed: boolean } {
+  const safeQuestionId = assertValidId(questionId, "questionId");
+  const trimmed = assertNonEmptyString(text, "question text").trim();
+  const now = nowIso ?? new Date().toISOString();
+  const existing = getNormalizedProjectQuestions(project);
+  const idx = existing.findIndex((q) => q.id === safeQuestionId);
+  if (idx === -1) {
+    throw new Error(`Question "${safeQuestionId}" not found in project "${project.id}"`);
+  }
+  const target = existing[idx]!;
+  const changed = target.text.trim() !== trimmed;
+  const {
+    previousQuestion: _clearedPrev,
+    answerSummary: oldAnswer,
+    answerBasis: oldBasis,
+    ...targetBase
+  } = target;
+  const editedQuestion: ProjectQuestion = {
+    ...targetBase,
+    text: trimmed,
+    ...(!changed && oldAnswer !== undefined ? { answerSummary: oldAnswer } : {}),
+    ...(!changed && oldBasis !== undefined ? { answerBasis: oldBasis } : {}),
+    updatedAt: now,
+  };
+  const nextQuestions = existing.map((q, i) => (i === idx ? editedQuestion : q));
+
+  const primaryId = nextQuestions[0]?.id ?? DEFAULT_QUESTION_ID;
+  const currentSuggestion = project.questionSuggestion;
+  const suggestionTargetsEdited =
+    currentSuggestion !== undefined &&
+    (currentSuggestion.forQuestionId === safeQuestionId ||
+      (currentSuggestion.forQuestionId === undefined && safeQuestionId === primaryId));
+
+  const { questionSuggestion: _oldSuggestion, ...projectBase } = project;
+  const updated = syncPrimaryQuestionMirrors({
+    ...projectBase,
+    ...(currentSuggestion !== undefined && !(changed && suggestionTargetsEdited)
+      ? { questionSuggestion: currentSuggestion }
+      : {}),
+    questions: nextQuestions,
+    updatedAt: now,
+  });
+  validateProject(updated);
+  return { project: updated, question: editedQuestion, changed };
+}
+
+export async function addProjectQuestion(
+  projectDir: string,
+  text: string,
+): Promise<{ project: DraftProject; question: ProjectQuestion }> {
+  return withProjectLock(projectDir, async () => {
+    const project = await readProject(projectDir);
+    const result = addProjectQuestionToProject(project, text);
+    await writeProject(projectDir, result.project);
+    return result;
+  });
+}
+
+export async function editProjectQuestion(
+  projectDir: string,
+  questionId: string,
+  text: string,
+): Promise<{ project: DraftProject; question: ProjectQuestion; changed: boolean }> {
+  return withProjectLock(projectDir, async () => {
+    const project = await readProject(projectDir);
+    const result = editProjectQuestionInProject(project, questionId, text);
+    await writeProject(projectDir, result.project);
+    return result;
+  });
 }
 
 export function validateClaim(claim: Claim): void {
@@ -1090,6 +1328,12 @@ export function validateClaim(claim: Claim): void {
   validateEvidenceLinks(claim.evidence, `claim("${claim.id}").evidence`);
   if (claim.plannedTests !== undefined) {
     validatePlannedTests(claim.plannedTests, `claim("${claim.id}").plannedTests`);
+  }
+  if (claim.questionIds !== undefined) {
+    const qIds = assertStringArray(claim.questionIds, `claim("${claim.id}").questionIds`);
+    for (const qId of qIds) {
+      assertValidId(qId, `claim("${claim.id}").questionIds entry`);
+    }
   }
   if (claim.competingGroupId !== undefined) {
     assertValidId(claim.competingGroupId, `claim("${claim.id}").competingGroupId`);
@@ -1490,6 +1734,9 @@ export function validateProject(project: DraftProject): void {
   if (typeof project.question !== "string") {
     throw new Error("project.question must be a string");
   }
+  if (project.questions !== undefined) {
+    validateProjectQuestions(project.questions, "project.questions");
+  }
   if (project.previousQuestion !== undefined && typeof project.previousQuestion !== "string") {
     throw new Error("project.previousQuestion must be a string");
   }
@@ -1626,6 +1873,7 @@ async function writeProjectFiles(projectDir: string, project: DraftProject): Pro
     id: project.id,
     title: project.title,
     question: project.question.trim(),
+    ...(project.questions !== undefined && project.questions.length > 0 ? { questions: project.questions } : {}),
     ...(project.previousQuestion !== undefined ? { previousQuestion: project.previousQuestion } : {}),
     ...(project.questionSuggestion !== undefined ? { questionSuggestion: project.questionSuggestion } : {}),
     ...(project.dismissedQuestionSuggestions !== undefined && project.dismissedQuestionSuggestions.length > 0
@@ -1674,6 +1922,9 @@ export async function createProjectFolder(projectDir: string, init: CreateProjec
     id: init.id,
     title: init.title,
     question: (init.question ?? "").trim(),
+    ...(init.questions !== undefined && init.questions.length > 0
+      ? { questions: structuredClone(init.questions) }
+      : {}),
     ...(init.previousQuestion !== undefined ? { previousQuestion: init.previousQuestion } : {}),
     ...(init.questionSuggestion !== undefined
       ? { questionSuggestion: structuredClone(init.questionSuggestion) }
@@ -1708,6 +1959,7 @@ export function updateProjectMeta(
   nowIso?: string,
 ): DraftProject {
   const {
+    questions: currentQuestions,
     previousQuestion: currentPreviousQuestion,
     questionSuggestion: currentQuestionSuggestion,
     dismissedQuestionSuggestions: currentDismissedSuggestions,
@@ -1733,7 +1985,7 @@ export function updateProjectMeta(
   }
   const questionChanged = patch.question !== undefined && question !== project.question;
 
-  let previousQuestion = currentPreviousQuestion;
+  let previousQuestion = questionChanged ? undefined : currentPreviousQuestion;
   if (patch.previousQuestion !== undefined) {
     if (patch.previousQuestion === null) {
       previousQuestion = undefined;
@@ -1752,8 +2004,13 @@ export function updateProjectMeta(
     } else {
       validateQuestionSuggestion(patch.questionSuggestion, "project.questionSuggestion");
       questionSuggestion = {
+        ...(patch.questionSuggestion.id !== undefined ? { id: patch.questionSuggestion.id.trim() } : {}),
+        ...(patch.questionSuggestion.kind !== undefined ? { kind: patch.questionSuggestion.kind } : {}),
         text: patch.questionSuggestion.text.trim(),
         rationale: patch.questionSuggestion.rationale.trim(),
+        ...(patch.questionSuggestion.forQuestionId !== undefined
+          ? { forQuestionId: patch.questionSuggestion.forQuestionId.trim() }
+          : {}),
         createdAt: patch.questionSuggestion.createdAt,
       };
     }
@@ -1839,10 +2096,36 @@ export function updateProjectMeta(
     fetchedSources = structuredClone(patch.fetchedSources);
   }
 
-  const next: DraftProject = {
+  let questions = currentQuestions;
+  if (patch.questions !== undefined) {
+    if (patch.questions === null) {
+      questions = undefined;
+    } else {
+      validateProjectQuestions(patch.questions, "project.questions");
+      questions = patch.questions.length > 0 ? structuredClone(patch.questions) : undefined;
+    }
+  } else if (questions !== undefined && questions.length > 0) {
+    const q1 = questions[0]!;
+    const { answerSummary: _oldAns, previousQuestion: _oldPrev, answerBasis: oldBasis, ...q1Base } = q1;
+    const answerChanged = patch.answerSummary !== undefined;
+    const updatedQ1: ProjectQuestion = {
+      ...q1Base,
+      text: question.length > 0 ? question : q1.text,
+      ...(answerSummary !== undefined ? { answerSummary } : {}),
+      ...(!answerChanged && !questionChanged && oldBasis !== undefined ? { answerBasis: oldBasis } : {}),
+      ...(previousQuestion !== undefined ? { previousQuestion } : {}),
+      ...(questionChanged || answerChanged || patch.previousQuestion !== undefined
+        ? { updatedAt: nowIso ?? new Date().toISOString() }
+        : {}),
+    };
+    questions = [updatedQ1, ...questions.slice(1)];
+  }
+
+  let next: DraftProject = {
     ...base,
     title,
     question,
+    ...(questions !== undefined && questions.length > 0 ? { questions } : {}),
     ...(previousQuestion !== undefined ? { previousQuestion } : {}),
     ...(questionSuggestion !== undefined ? { questionSuggestion } : {}),
     ...(dismissedQuestionSuggestions !== undefined && dismissedQuestionSuggestions.length > 0
@@ -1857,6 +2140,9 @@ export function updateProjectMeta(
     ...(fetchedSources !== undefined ? { fetchedSources } : {}),
     updatedAt: nowIso ?? new Date().toISOString(),
   };
+  if (patch.questions !== undefined && next.questions !== undefined && next.questions.length > 0) {
+    next = syncPrimaryQuestionMirrors(next);
+  }
   validateProject(next);
   return next;
 }
@@ -1947,6 +2233,7 @@ export async function readProject(projectDir: string): Promise<DraftProject> {
     id: meta.id,
     title: meta.title,
     question: typeof meta.question === "string" ? meta.question.trim() : meta.question,
+    ...(meta.questions !== undefined && meta.questions.length > 0 ? { questions: meta.questions } : {}),
     ...(meta.previousQuestion !== undefined ? { previousQuestion: meta.previousQuestion } : {}),
     ...(meta.questionSuggestion !== undefined ? { questionSuggestion: meta.questionSuggestion } : {}),
     ...(meta.dismissedQuestionSuggestions !== undefined && meta.dismissedQuestionSuggestions.length > 0

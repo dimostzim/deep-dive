@@ -32,8 +32,12 @@ import {
   createWorkerTaskPrompt,
   extractRejectedChangeNotes,
   scrubFocusNotesForWebSearch,
+  scrubTextForWebSearch,
   selectAdversarialProvider,
   type PdfPreviewSummary,
+  type PromptExistingFindingSummary,
+  type PromptQuestionSummary,
+  type PromptReusableCheckSummary,
   type SearchDiscoveryBrief,
   type SearchDownloadedSourceInfo,
 } from "./agent-prompts.ts";
@@ -108,7 +112,11 @@ import {
 import {
   assertSafeRelativePath,
   assertValidId,
+  computeQuestionAnswerBasis,
+  DEFAULT_QUESTION_ID,
   extractCsvDataUnit,
+  getClaimQuestionIds,
+  getNormalizedProjectQuestions,
   hashSourceFile,
   isValidId,
   normalizeQuestionSuggestionKey,
@@ -117,6 +125,7 @@ import {
   readProject,
   resolveSafeProjectPath,
   sanitizePlannedTests,
+  syncPrimaryQuestionMirrors,
   updateProjectMeta,
   validateCheck,
   validateMetricPrediction,
@@ -158,7 +167,9 @@ import type {
   PlannedTest,
   PlannedTestRole,
   ProjectDirectionBrief,
+  ProjectQuestion,
   QuestionSuggestion,
+  QuestionSuggestionKind,
   TrackedChangeKind,
 } from "./types.ts";
 
@@ -357,6 +368,8 @@ export interface IngestAgentProposalOptions {
   allowPublishedValueDataChecks?: boolean;
   /** Project question captured when the run launched; skips persisting a stale answerSummary if project.question changed concurrently. */
   expectedQuestion?: string;
+  /** Active question ID when running in a multi-question project (defaults to Q1). */
+  questionId?: string;
 }
 
 export interface IngestAgentProposalResult {
@@ -447,6 +460,7 @@ export interface StartDirectionRunOptions extends V2RunControlOptions {
 }
 
 export interface StartOrchestratedIntakeRunOptions extends V2RunControlOptions {
+  questionId?: string;
   onWorkerIngested?: (ingestion: IngestAgentProposalResult) => Promise<void> | void;
 }
 
@@ -455,10 +469,16 @@ export interface StartAskRunOptions extends V2RunControlOptions {
   kind?: "ask" | "literature";
   choice?: AgentProgramChoice;
   isHypothesis?: boolean;
+  /** Active question ID when running in a multi-question project (defaults to Q1). */
+  questionId?: string;
   /** Permits Python data checks on papers-only projects when published-value comparison is explicitly requested. */
   allowPublishedValueDataChecks?: boolean;
-  /** Permits live web access for this ask run (default false). */
-  webAccess?: boolean;
+  onWorkerIngested?: (ingestion: IngestAgentProposalResult) => Promise<void> | void;
+}
+
+export interface StartParallelNextTestsRunOptions extends V2RunControlOptions {
+  choice?: AgentProgramChoice;
+  questionId?: string;
   onWorkerIngested?: (ingestion: IngestAgentProposalResult) => Promise<void> | void;
 }
 
@@ -861,14 +881,245 @@ function isProviderAuthOrQuotaError(message: string): boolean {
   );
 }
 
+const UNFETCHABLE_ARCHIVE_OR_SPREADSHEET_EXT =
+  /\.(?:zip|gz|tgz|tar|bz2|xz|rar|7z|xlsx|xls|ods|rds|h5ad|h5|bam|fastq|fq|parquet|feather)$/i;
+
+/**
+ * Heuristic check for whether a recommended URL can likely be downloaded directly by the backend
+ * (PDF / open-access preprint / DOI for papers, or raw .csv/.tsv for tables) versus an opaque
+ * repository landing page, paywalled journal page, or archive.
+ */
+export function isLikelyDirectFetchableUrl(url: string, kind: "paper" | "table"): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(url.trim());
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return false;
+  }
+  const host = parsed.hostname.toLowerCase();
+  const pathname = parsed.pathname.toLowerCase();
+
+  if (UNFETCHABLE_ARCHIVE_OR_SPREADSHEET_EXT.test(pathname)) {
+    return false;
+  }
+
+  if (kind === "table") {
+    if (host === "www.ncbi.nlm.nih.gov" || host === "ncbi.nlm.nih.gov") {
+      if (pathname.startsWith("/geo/")) return false;
+    }
+    if (host === "github.com" && !pathname.includes("/raw/")) {
+      return false;
+    }
+    if (
+      (host === "zenodo.org" || host.endsWith(".zenodo.org")) &&
+      !pathname.includes("/files/")
+    ) {
+      return false;
+    }
+    if (
+      host === "figshare.com" ||
+      host.endsWith(".figshare.com") ||
+      host === "kaggle.com" ||
+      host.endsWith(".kaggle.com") ||
+      host === "datadryad.org" ||
+      host.endsWith(".datadryad.org") ||
+      host === "osf.io"
+    ) {
+      return pathname.endsWith(".csv") || pathname.endsWith(".tsv");
+    }
+    return pathname.endsWith(".csv") || pathname.endsWith(".tsv");
+  }
+
+  // kind === "paper"
+  if (pathname.endsWith(".csv") || pathname.endsWith(".tsv")) {
+    return false;
+  }
+  if (pathname.endsWith(".pdf")) {
+    return true;
+  }
+  if ((host === "arxiv.org" || host.endsWith(".arxiv.org")) && /^\/(?:pdf|abs)\//.test(pathname)) {
+    return true;
+  }
+  if (
+    (host === "biorxiv.org" ||
+      host.endsWith(".biorxiv.org") ||
+      host === "medrxiv.org" ||
+      host.endsWith(".medrxiv.org")) &&
+    pathname.startsWith("/content/")
+  ) {
+    return true;
+  }
+  if ((host === "pmc.ncbi.nlm.nih.gov" || host === "www.ncbi.nlm.nih.gov") && pathname.includes("/articles/")) {
+    return true;
+  }
+  if (host === "europepmc.org" || host.endsWith(".europepmc.org")) {
+    return true;
+  }
+  if (host === "doi.org" || host === "dx.doi.org") {
+    return true;
+  }
+  return false;
+}
+
+interface ResolvedRunQuestionContext {
+  activeQuestionId: string;
+  activeQuestionText: string;
+  activeQuestion?: PromptQuestionSummary;
+  otherQuestions: PromptQuestionSummary[];
+  existingFindings: PromptExistingFindingSummary[];
+  reusableChecks: PromptReusableCheckSummary[];
+}
+
+function resolveRunQuestionContext(
+  project: DraftProject,
+  evaluated: EvaluatedProject,
+  requestedQuestionId?: string,
+): ResolvedRunQuestionContext {
+  const normalized = getNormalizedProjectQuestions(project);
+  const primaryQuestionId = normalized[0]?.id ?? DEFAULT_QUESTION_ID;
+
+  let activeQ: ProjectQuestion | undefined;
+  if (requestedQuestionId !== undefined) {
+    const safeId = assertValidId(requestedQuestionId, "questionId");
+    activeQ = normalized.find((q) => q.id === safeId);
+    if (!activeQ) {
+      throw new Error(`Question "${safeId}" not found in project "${project.id}"`);
+    }
+  } else {
+    activeQ = normalized[0];
+  }
+
+  const activeQuestionId = activeQ?.id ?? primaryQuestionId;
+  const activeQuestionText = (activeQ?.text ?? project.question).trim();
+  const otherQuestions: PromptQuestionSummary[] = normalized
+    .filter((q) => q.id !== activeQuestionId)
+    .map((q) => ({
+      id: q.id,
+      text: q.text,
+      ...(q.answerSummary !== undefined && q.answerSummary.trim().length > 0
+        ? { answerSummary: q.answerSummary.trim() }
+        : {}),
+    }));
+
+  const existingFindings: PromptExistingFindingSummary[] = evaluated.claims
+    .filter((c) => c.claim.retiredAt === undefined)
+    .map((c) => ({
+      id: c.claim.id,
+      text: c.renderedText,
+      status: c.primaryStatus,
+      questionIds: getClaimQuestionIds(c.claim, primaryQuestionId),
+      checkIds: c.claim.evidence.map((e) => e.checkId),
+    }));
+
+  const reusableChecks: PromptReusableCheckSummary[] = Object.values(project.checks)
+    .filter((chk) => chk.verdict !== "failed" && chk.verdict !== "stale")
+    .map((chk) => ({
+      id: chk.id,
+      title: chk.title,
+      kind: chk.kind,
+      verdict: chk.verdict,
+    }));
+
+  return {
+    activeQuestionId,
+    activeQuestionText,
+    ...(activeQ !== undefined
+      ? {
+          activeQuestion: {
+            id: activeQ.id,
+            text: activeQ.text,
+            ...(activeQ.answerSummary !== undefined ? { answerSummary: activeQ.answerSummary } : {}),
+          },
+        }
+      : {}),
+    otherQuestions,
+    existingFindings,
+    reusableChecks,
+  };
+}
+
+function didWorkerLandVerifiedCheckOnClaim(
+  ingestion: IngestAgentProposalResult,
+  targetClaimId: string,
+): boolean {
+  if (ingestion.addedCheckIds.length === 0) return false;
+  const addedCheckSet = new Set(ingestion.addedCheckIds);
+  const targetClaim = ingestion.after.project.claims.find(
+    (c) => c.id === targetClaimId && c.retiredAt === undefined,
+  );
+  if (!targetClaim) return false;
+  return targetClaim.evidence.some((e) => {
+    if (!addedCheckSet.has(e.checkId)) return false;
+    const chk = ingestion.after.project.checks[e.checkId];
+    return chk !== undefined && chk.verdict !== "failed";
+  });
+}
+
+function didWorkerLandDecisiveCheckOnClaim(
+  ingestion: IngestAgentProposalResult,
+  targetClaimId: string,
+): boolean {
+  if (ingestion.addedCheckIds.length === 0) return false;
+  const addedCheckSet = new Set(ingestion.addedCheckIds);
+  const targetClaim = ingestion.after.project.claims.find(
+    (c) => c.id === targetClaimId && c.retiredAt === undefined,
+  );
+  if (!targetClaim) return false;
+  return targetClaim.evidence.some((e) => {
+    if (!addedCheckSet.has(e.checkId)) return false;
+    const chk = ingestion.after.project.checks[e.checkId];
+    return chk !== undefined && (chk.verdict === "supports" || chk.verdict === "contradicts");
+  });
+}
+
+async function persistTargetNeedsDataIfUnverified(
+  projectDir: string,
+  targetClaimId: string,
+  reportedNeedsData: string | undefined,
+  ingestion: IngestAgentProposalResult,
+): Promise<void> {
+  if (reportedNeedsData === undefined) return;
+  const trimmed = reportedNeedsData.trim();
+  if (trimmed.length < 10 || trimmed.length > 300) return;
+  if (didWorkerLandDecisiveCheckOnClaim(ingestion, targetClaimId)) return;
+
+  await withProjectLock(projectDir, async () => {
+    const latest = await readProject(projectDir);
+    const idx = latest.claims.findIndex((c) => c.id === targetClaimId && c.retiredAt === undefined);
+    if (idx === -1) return;
+    const current = latest.claims[idx]!;
+    if (current.mechanismColumn !== undefined) return;
+    if (current.needsData?.trim() === trimmed) return;
+    const now = new Date().toISOString();
+    const nextClaim: Claim = {
+      ...current,
+      needsData: trimmed,
+      updatedAt: now,
+    };
+    const nextProject: DraftProject = {
+      ...latest,
+      claims: latest.claims.map((c, i) => (i === idx ? nextClaim : c)),
+      updatedAt: now,
+    };
+    await writeProject(projectDir, nextProject);
+    await regenerateDraftMarkdown(projectDir, nextProject, now);
+  });
+}
+
 function buildWaveSynthesisProtocolInstructions(
   stagingRelDir: string,
   taskPrompt: string,
   allowTargetReword = false,
+  hasOtherQuestions = false,
 ): string {
-  const schemaLine = allowTargetReword
-    ? `\`{ "answerSummary": "...", "hypotheses": [...], "questionSuggestion"?: { "text": "...", "rationale": "..." }, "refinedTargetClaimText"?: "..." }\``
-    : `\`{ "answerSummary": "...", "hypotheses": [...], "questionSuggestion"?: { "text": "...", "rationale": "..." } }\``;
+  const crossFields = hasOtherQuestions
+    ? ', "crossLinks"?: [{ "claimId": "...", "questionId": "..." }], "updatedOtherAnswers"?: { "<questionId>": "..." }'
+    : "";
+  const refinedField = allowTargetReword ? ', "refinedTargetClaimText"?: "..."' : "";
+  const schemaLine = `\`{ "answerSummary": "...", "hypotheses": [...], "questionSuggestion"?: { "kind": "refine" | "new-question", "text": "...", "rationale": "..." }${crossFields}${refinedField} }\``;
   return [
     taskPrompt.trim(),
     "",
@@ -1071,24 +1322,36 @@ async function prepareTargetModeWorkerProposal(
   stagingDir: string,
   targetClaimId: string,
   plannedRole: PlannedTestRole = "primary",
-): Promise<void> {
+): Promise<{ reportedNeedsData?: string }> {
   let proposalPath: string;
   try {
     proposalPath = await resolveNonSymlinkFileInside(stagingDir, PROPOSAL_FILE, PROPOSAL_FILE);
   } catch {
-    return;
+    return {};
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(await readFile(proposalPath, "utf8"));
   } catch {
-    return;
+    return {};
   }
-  if (!isPlainObject(parsed)) return;
+  if (!isPlainObject(parsed)) return {};
 
   let modified = false;
+  let reportedNeedsData: string | undefined;
   const keptSideClaimIds = new Set<string>();
   const droppedAddClaimIds = new Set<string>();
+
+  const captureNeedsData = (rawChange: Record<string, unknown>): void => {
+    if (reportedNeedsData !== undefined) return;
+    if (typeof rawChange.proposedNeedsData !== "string") return;
+    const trimmed = rawChange.proposedNeedsData.trim();
+    if (trimmed.length < 10 || trimmed.length > 300) return;
+    const refs = parseValueRefs(trimmed);
+    if (refs.malformedRefs.length === 0 && refs.refs.length === 0) {
+      reportedNeedsData = trimmed;
+    }
+  };
 
   if (Array.isArray(parsed.changes)) {
     const nextChanges: unknown[] = [];
@@ -1098,7 +1361,9 @@ async function prepareTargetModeWorkerProposal(
       const claimId = typeof rawChange.claimId === "string" ? rawChange.claimId.trim() : "";
 
       if (claimId === targetClaimId && kind !== "add-claim") {
-        // Workers in target mode cannot reword, retire, or alter targetClaimId directly.
+        // Workers in target mode cannot reword, retire, or alter targetClaimId directly,
+        // but preserve any reported proposedNeedsData so missing-data outcomes are never dropped.
+        captureNeedsData(rawChange);
         modified = true;
         continue;
       }
@@ -1112,6 +1377,7 @@ async function prepareTargetModeWorkerProposal(
           keptSideClaimIds.add(claimId);
           nextChanges.push(rawChange);
         } else {
+          captureNeedsData(rawChange);
           if (claimId.length > 0) {
             droppedAddClaimIds.add(claimId);
           }
@@ -1203,6 +1469,7 @@ async function prepareTargetModeWorkerProposal(
   if (modified) {
     await writeFile(proposalPath, `${JSON.stringify(parsed, null, 2)}\n`, "utf8");
   }
+  return reportedNeedsData !== undefined ? { reportedNeedsData } : {};
 }
 
 function buildDirectionRepairPrompt(
@@ -3990,9 +4257,16 @@ export async function ingestAgentProposal(
     },
   );
   const rejectedItems: ProposalItemError[] = [...itemErrors];
+  const resolveExpectedTargetQuestionText = (proj: DraftProject): string => {
+    if (options.questionId !== undefined) {
+      const q = getNormalizedProjectQuestions(proj).find((item) => item.id === options.questionId);
+      if (q !== undefined) return q.text.trim();
+    }
+    return proj.question.trim();
+  };
   const questionMatchesBefore =
     options.expectedQuestion === undefined ||
-    projectBefore.question.trim() === options.expectedQuestion.trim();
+    resolveExpectedTargetQuestionText(projectBefore) === options.expectedQuestion.trim();
   const hasEarlyMetaUpdates =
     overviewSummary !== undefined ||
     (suggestedQuestions !== undefined && suggestedQuestions.length > 0) ||
@@ -4508,7 +4782,7 @@ export async function ingestAgentProposal(
       let nextProject = await readProject(projectDir);
       const questionMatches =
         options.expectedQuestion === undefined ||
-        nextProject.question.trim() === options.expectedQuestion.trim();
+        resolveExpectedTargetQuestionText(nextProject) === options.expectedQuestion.trim();
       const answerSummaryToPersist = questionMatches ? effectiveAnswerSummary : undefined;
       persistedAnswerSummary = answerSummaryToPersist;
       const hasLockedMetaUpdates =
@@ -4525,6 +4799,17 @@ export async function ingestAgentProposal(
         return await regenerateDraftMarkdown(projectDir, nextProject, now);
       }
 
+      const normalizedQuestions = getNormalizedProjectQuestions(nextProject);
+      const targetQuestionId =
+        options.questionId !== undefined && normalizedQuestions.some((q) => q.id === options.questionId)
+          ? options.questionId
+          : normalizedQuestions[0]?.id;
+      const isNonPrimaryQuestionAnswer =
+        answerSummaryToPersist !== undefined &&
+        targetQuestionId !== undefined &&
+        normalizedQuestions.length > 0 &&
+        targetQuestionId !== normalizedQuestions[0]!.id;
+
       if (newlyPromoted.length > 0 || hasLockedMetaUpdates) {
         nextProject = updateProjectMeta(
           nextProject,
@@ -4533,7 +4818,9 @@ export async function ingestAgentProposal(
             ...(finalSuggestedQuestions !== undefined && finalSuggestedQuestions.length > 0
               ? { suggestedQuestions: finalSuggestedQuestions }
               : {}),
-            ...(answerSummaryToPersist !== undefined ? { answerSummary: answerSummaryToPersist } : {}),
+            ...(answerSummaryToPersist !== undefined && !isNonPrimaryQuestionAnswer
+              ? { answerSummary: answerSummaryToPersist }
+              : {}),
             ...(newlyPromoted.length > 0
               ? { fetchedSources: mergeFetchedRecords(nextProject.fetchedSources, newlyPromoted) }
               : {}),
@@ -4554,6 +4841,24 @@ export async function ingestAgentProposal(
         const input = buildProposeChangeInput(changeId, entry, agentStamp, unsucceededCheckIds);
         nextProject = proposeChange(nextProject, input, "agent", now);
         addedChangeIds.push(changeId);
+      }
+      if (answerSummaryToPersist !== undefined && targetQuestionId !== undefined) {
+        const postHashes = await readOnDiskCheckHashes(projectDir, nextProject);
+        const postEval = evaluateProject(nextProject, postHashes);
+        const basis = computeQuestionAnswerBasis(postEval, targetQuestionId);
+        const currentQs = getNormalizedProjectQuestions(nextProject);
+        if (currentQs.some((q) => q.id === targetQuestionId)) {
+          const nextQuestions = currentQs.map((q) =>
+            q.id === targetQuestionId
+              ? { ...q, answerSummary: answerSummaryToPersist, answerBasis: basis, updatedAt: now }
+              : q,
+          );
+          nextProject = syncPrimaryQuestionMirrors({
+            ...nextProject,
+            questions: nextQuestions,
+            updatedAt: now,
+          });
+        }
       }
       await writeProject(projectDir, nextProject);
       return await regenerateDraftMarkdown(projectDir, nextProject, now);
@@ -5789,9 +6094,12 @@ export class V2AgentRunner extends EventEmitter {
     projectId: string,
     projectDir: string,
     requestedChoice?: AgentProgramChoice,
-    options?: V2RunControlOptions,
+    options?: V2RunControlOptions & { questionId?: string },
   ): Promise<V2LaunchedRun> {
     const project = await readProject(projectDir);
+    const beforeHashes = await readOnDiskCheckHashes(projectDir, project);
+    const beforeEval = evaluateProject(project, beforeHashes);
+    const qCtx = resolveRunQuestionContext(project, beforeEval, options?.questionId);
     const [sources, { profiles: csvProfiles }] = await Promise.all([
       inspectSourcesQuick(projectDir),
       profileProjectCsvSources(projectDir),
@@ -5800,25 +6108,34 @@ export class V2AgentRunner extends EventEmitter {
     const guidance = project.guidance ?? [];
     const rejectedNotes = extractRejectedChangeNotes(project.trackedChanges);
     const { program, choice } = this.resolveProgramChoice(requestedChoice);
-    const basePrompt = createIntakePrompt(project.question, project.scopeNotes, sourceNames, {
+    const basePrompt = createIntakePrompt(qCtx.activeQuestionText, project.scopeNotes, sourceNames, {
       csvProfiles,
       guidance,
       rejectedNotes,
+      ...(qCtx.activeQuestion !== undefined ? { activeQuestion: qCtx.activeQuestion } : {}),
+      ...(qCtx.otherQuestions.length > 0 ? { otherQuestions: qCtx.otherQuestions } : {}),
+      ...(qCtx.otherQuestions.length > 0 && qCtx.existingFindings.length > 0
+        ? { existingFindings: qCtx.existingFindings }
+        : {}),
+      ...(qCtx.otherQuestions.length > 0 && qCtx.reusableChecks.length > 0
+        ? { reusableChecks: qCtx.reusableChecks }
+        : {}),
     });
     const hasLocalDataSources = csvProfiles.length > 0 || sources.some((s) => s.kind !== "pdf");
     const requireFigureForRun = hasLocalDataSources ? this.requireFigure : false;
-    const isBlankQuestionIntake = sources.length > 0 && project.question.trim().length === 0;
+    const isBlankQuestionIntake = sources.length > 0 && qCtx.activeQuestionText.length === 0;
 
     return this.launchRun({
       projectId,
       projectDir,
       kind: "intake",
-      label: project.question.trim().length === 0 ? "Inspect sources" : "Initial source intake",
+      label: qCtx.activeQuestionText.length === 0 ? "Inspect sources" : "Initial source intake",
       program,
       choice,
       webAccess: false,
       isBlankQuestionIntake,
-      expectedQuestion: project.question,
+      expectedQuestion: qCtx.activeQuestionText,
+      ...(options?.questionId !== undefined ? { questionId: qCtx.activeQuestionId } : {}),
       ...(options?.signal !== undefined ? { signal: options.signal } : {}),
       ...(options?.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
       ...(options?.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
@@ -5862,7 +6179,11 @@ export class V2AgentRunner extends EventEmitter {
       throw new CheckAbortedError("Orchestrated intake run aborted before launch");
     }
 
-    if (sources.length === 0 || project.question.trim().length === 0) {
+    const beforeHashes = await readOnDiskCheckHashes(projectDir, project);
+    const beforeEval = evaluateProject(project, beforeHashes);
+    const qCtx = resolveRunQuestionContext(project, beforeEval, options?.questionId);
+
+    if (sources.length === 0 || qCtx.activeQuestionText.length === 0) {
       return this.startIntakeRun(projectId, projectDir, requestedChoice, options);
     }
 
@@ -5871,9 +6192,7 @@ export class V2AgentRunner extends EventEmitter {
     const rejectedNotes = extractRejectedChangeNotes(project.trackedChanges);
     const rejectedNoteStrings = rejectedNotes.map((n) => `${n.kind} on ${n.claimId}: ${n.resolutionNote}`);
     const { program, choice } = this.resolveProgramChoice(requestedChoice);
-    const questionAtLaunch = project.question;
-    const beforeHashes = await readOnDiskCheckHashes(projectDir, project);
-    const beforeEval = evaluateProject(project, beforeHashes);
+    const questionAtLaunch = qCtx.activeQuestionText;
     const hasLocalDataSources = csvProfiles.length > 0 || sources.some((s) => s.kind !== "pdf");
     const requireFigureForRun = hasLocalDataSources ? this.requireFigure : false;
     const sourcesSummaryText = sources.length > 0 ? `Source summaries (JSON):\n${JSON.stringify(sources, null, 2)}` : undefined;
@@ -5932,7 +6251,16 @@ export class V2AgentRunner extends EventEmitter {
         throw new CheckAbortedError("Orchestrated intake run aborted during workspace setup");
       }
 
-      const planPrompt = createOrchestratorPlanPrompt(project, sources, csvProfiles, rejectedNoteStrings);
+      const planPrompt = createOrchestratorPlanPrompt(project, sources, csvProfiles, rejectedNoteStrings, {
+        ...(qCtx.activeQuestion !== undefined ? { activeQuestion: qCtx.activeQuestion } : {}),
+        ...(qCtx.otherQuestions.length > 0 ? { otherQuestions: qCtx.otherQuestions } : {}),
+        ...(qCtx.otherQuestions.length > 0 && qCtx.existingFindings.length > 0
+          ? { existingFindings: qCtx.existingFindings }
+          : {}),
+        ...(qCtx.otherQuestions.length > 0 && qCtx.reusableChecks.length > 0
+          ? { reusableChecks: qCtx.reusableChecks }
+          : {}),
+      });
       const plannerInstruction = buildOrchestratorPlanProtocolInstructions(plannerWs.stagingRelDir, planPrompt);
       const plannerRequest: RunRequest = {
         boardFolder: plannerWs.workDir,
@@ -6030,6 +6358,7 @@ export class V2AgentRunner extends EventEmitter {
       ...(this.resolvePythonEnv !== undefined ? { resolvePythonEnv: this.resolvePythonEnv } : {}),
       signal: waveAbortController.signal,
       expectedQuestion: questionAtLaunch,
+      questionId: qCtx.activeQuestionId,
       ...(options?.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
       ...(options?.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
     };
@@ -6051,10 +6380,18 @@ export class V2AgentRunner extends EventEmitter {
         };
       }
 
-      const basePrompt = createIntakePrompt(project.question, project.scopeNotes, sourceNames, {
+      const basePrompt = createIntakePrompt(qCtx.activeQuestionText, project.scopeNotes, sourceNames, {
         csvProfiles,
         guidance,
         rejectedNotes,
+        ...(qCtx.activeQuestion !== undefined ? { activeQuestion: qCtx.activeQuestion } : {}),
+        ...(qCtx.otherQuestions.length > 0 ? { otherQuestions: qCtx.otherQuestions } : {}),
+        ...(qCtx.otherQuestions.length > 0 && qCtx.existingFindings.length > 0
+          ? { existingFindings: qCtx.existingFindings }
+          : {}),
+        ...(qCtx.otherQuestions.length > 0 && qCtx.reusableChecks.length > 0
+          ? { reusableChecks: qCtx.reusableChecks }
+          : {}),
       });
       const fallbackInstruction = buildStagingProtocolInstructions(
         fallbackWs.stagingRelDir,
@@ -6325,6 +6662,14 @@ export class V2AgentRunner extends EventEmitter {
               csvProfiles,
               guidance,
               rejectedNotes,
+              ...(qCtx.activeQuestion !== undefined ? { activeQuestion: qCtx.activeQuestion } : {}),
+              ...(qCtx.otherQuestions.length > 0 ? { otherQuestions: qCtx.otherQuestions } : {}),
+              ...(qCtx.otherQuestions.length > 0 && qCtx.existingFindings.length > 0
+                ? { existingFindings: qCtx.existingFindings }
+                : {}),
+              ...(qCtx.otherQuestions.length > 0 && qCtx.reusableChecks.length > 0
+                ? { reusableChecks: qCtx.reusableChecks }
+                : {}),
             });
             const workerInstruction = buildStagingProtocolInstructions(
               workerWs.stagingRelDir,
@@ -6539,6 +6884,7 @@ export class V2AgentRunner extends EventEmitter {
         const synthResult = await this.runWaveSynthesisPass({
           projectDir,
           questionAtLaunch,
+          activeQuestionId: qCtx.activeQuestionId,
           program,
           choice,
           workerSummaries,
@@ -6636,6 +6982,7 @@ export class V2AgentRunner extends EventEmitter {
     const project = await readProject(projectDir);
     const onDiskHashes = await readOnDiskCheckHashes(projectDir, project);
     const evaluated = evaluateProject(project, onDiskHashes);
+    const qCtx = resolveRunQuestionContext(project, evaluated, options.questionId);
     const [sources, { profiles: csvProfiles }] = await Promise.all([
       inspectSourcesQuick(projectDir),
       profileProjectCsvSources(projectDir),
@@ -6661,6 +7008,11 @@ export class V2AgentRunner extends EventEmitter {
       csvProfiles,
       guidance,
       rejectedNotes,
+      ...(qCtx.activeQuestion !== undefined ? { activeQuestion: qCtx.activeQuestion } : {}),
+      ...(qCtx.otherQuestions.length > 0 ? { otherQuestions: qCtx.otherQuestions } : {}),
+      ...(qCtx.otherQuestions.length > 0 && qCtx.reusableChecks.length > 0
+        ? { reusableChecks: qCtx.reusableChecks }
+        : {}),
       ...(targetClaim !== undefined ? { targetClaim } : {}),
     };
     const taskPrompt =
@@ -6678,8 +7030,9 @@ export class V2AgentRunner extends EventEmitter {
       ...(options.claimId !== undefined ? { claimId: options.claimId } : {}),
       program,
       choice,
-      webAccess: options.webAccess === true,
-      expectedQuestion: project.question,
+      webAccess: false,
+      expectedQuestion: qCtx.activeQuestionText,
+      questionId: qCtx.activeQuestionId,
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
       ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
       ...(options.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
@@ -6704,6 +7057,7 @@ export class V2AgentRunner extends EventEmitter {
   private async runWaveSynthesisPass(params: {
     projectDir: string;
     questionAtLaunch: string;
+    activeQuestionId?: string;
     program: AgentProgram;
     choice: AgentProgramChoice;
     workerSummaries: ReadonlyArray<{ title: string; findingsAdded: number; checksAdded: number }>;
@@ -6722,6 +7076,22 @@ export class V2AgentRunner extends EventEmitter {
       const latestProject = await readProject(params.projectDir);
       const latestHashes = await readOnDiskCheckHashes(params.projectDir, latestProject);
       const latestEval = evaluateProject(latestProject, latestHashes);
+      const normalizedAtStart = getNormalizedProjectQuestions(latestProject);
+      const activeQuestionAtStart =
+        (params.activeQuestionId !== undefined
+          ? normalizedAtStart.find((q) => q.id === params.activeQuestionId)
+          : undefined) ?? normalizedAtStart[0];
+      const activeQuestionId = activeQuestionAtStart?.id ?? params.activeQuestionId ?? DEFAULT_QUESTION_ID;
+      const activeQuestionText = (activeQuestionAtStart?.text ?? latestProject.question).trim();
+      const otherQuestionsAtStart = normalizedAtStart
+        .filter((q) => q.id !== activeQuestionId)
+        .map((q) => ({
+          id: q.id,
+          text: q.text,
+          ...(q.answerSummary !== undefined && q.answerSummary.trim().length > 0
+            ? { answerSummary: q.answerSummary.trim() }
+            : {}),
+        }));
       const targetClaimEval =
         params.targetClaimId !== undefined
           ? latestEval.claims.find((c) => c.claim.id === params.targetClaimId && c.claim.retiredAt === undefined)
@@ -6735,11 +7105,15 @@ export class V2AgentRunner extends EventEmitter {
       const synthPrompt = createWaveSynthesisPrompt(latestProject, latestEval, params.workerSummaries, {
         ...(targetClaimEval !== undefined ? { targetClaim: targetClaimEval } : {}),
         allowTargetReword,
+        activeQuestionId,
+        activeQuestionText,
+        ...(otherQuestionsAtStart.length > 0 ? { otherQuestions: otherQuestionsAtStart } : {}),
       });
       const synthInstruction = buildWaveSynthesisProtocolInstructions(
         synthWs.stagingRelDir,
         synthPrompt,
         allowTargetReword,
+        otherQuestionsAtStart.length > 0,
       );
       const synthRequest: RunRequest = {
         boardFolder: synthWs.workDir,
@@ -6768,17 +7142,18 @@ export class V2AgentRunner extends EventEmitter {
       const synthParsed: unknown = JSON.parse(await readFile(synthProposalPath, "utf8"));
       if (!isPlainObject(synthParsed)) return { addedChangeIds };
 
-      let validSummary: string | undefined;
-      if (typeof synthParsed.answerSummary === "string") {
-        const candidateSummary = synthParsed.answerSummary.trim();
-        const parsedRefs = parseValueRefs(candidateSummary);
+      const isValidSummaryString = (raw: unknown): string | undefined => {
+        if (typeof raw !== "string") return undefined;
+        const candidate = raw.trim();
+        if (candidate.length === 0) return undefined;
+        const parsedRefs = parseValueRefs(candidate);
         const refsValid =
           parsedRefs.malformedRefs.length === 0 &&
           parsedRefs.refs.every((r) => Object.hasOwn(latestProject.checks, r.checkId));
-        if (candidateSummary.length > 0 && refsValid) {
-          validSummary = candidateSummary;
-        }
-      }
+        return refsValid ? candidate : undefined;
+      };
+
+      const validSummary = isValidSummaryString(synthParsed.answerSummary);
 
       interface SynthHypothesis {
         text: string;
@@ -6837,7 +7212,9 @@ export class V2AgentRunner extends EventEmitter {
         }
       }
 
-      let candidateQuestionSuggestion: { text: string; rationale: string } | undefined;
+      let candidateQuestionSuggestion:
+        | { kind: QuestionSuggestionKind; text: string; rationale: string }
+        | undefined;
       if (isPlainObject(synthParsed.questionSuggestion)) {
         const rawQText =
           typeof synthParsed.questionSuggestion.text === "string" ? synthParsed.questionSuggestion.text.trim() : "";
@@ -6845,6 +7222,8 @@ export class V2AgentRunner extends EventEmitter {
           typeof synthParsed.questionSuggestion.rationale === "string"
             ? synthParsed.questionSuggestion.rationale.trim()
             : "";
+        const rawKind = synthParsed.questionSuggestion.kind;
+        const kind: QuestionSuggestionKind = rawKind === "new-question" ? "new-question" : "refine";
         if (rawQText.length >= 8 && rawQText.length <= 240 && rawQRationale.length >= 6 && rawQRationale.length <= 360) {
           const textRefs = parseValueRefs(rawQText);
           const ratRefs = parseValueRefs(rawQRationale);
@@ -6854,7 +7233,34 @@ export class V2AgentRunner extends EventEmitter {
             ratRefs.malformedRefs.length === 0 &&
             ratRefs.refs.length === 0
           ) {
-            candidateQuestionSuggestion = { text: rawQText, rationale: rawQRationale };
+            candidateQuestionSuggestion = { kind, text: rawQText, rationale: rawQRationale };
+          }
+        }
+      }
+
+      const candidateCrossLinks: Array<{ claimId: string; questionId: string }> = [];
+      if (Array.isArray(synthParsed.crossLinks)) {
+        const seenLinkKeys = new Set<string>();
+        for (const rawLink of synthParsed.crossLinks) {
+          if (!isPlainObject(rawLink)) continue;
+          const claimId = typeof rawLink.claimId === "string" ? rawLink.claimId.trim() : "";
+          const questionId = typeof rawLink.questionId === "string" ? rawLink.questionId.trim() : "";
+          if (!isValidId(claimId) || !isValidId(questionId)) continue;
+          const key = `${claimId}::${questionId}`;
+          if (seenLinkKeys.has(key)) continue;
+          seenLinkKeys.add(key);
+          candidateCrossLinks.push({ claimId, questionId });
+        }
+      }
+
+      const candidateOtherAnswers = new Map<string, string>();
+      if (isPlainObject(synthParsed.updatedOtherAnswers)) {
+        for (const [qId, rawAns] of Object.entries(synthParsed.updatedOtherAnswers)) {
+          const trimmedId = qId.trim();
+          if (!isValidId(trimmedId) || trimmedId === activeQuestionId) continue;
+          const validOtherSummary = isValidSummaryString(rawAns);
+          if (validOtherSummary !== undefined) {
+            candidateOtherAnswers.set(trimmedId, validOtherSummary);
           }
         }
       }
@@ -6875,39 +7281,43 @@ export class V2AgentRunner extends EventEmitter {
         validSummary !== undefined ||
         validHypotheses.length > 0 ||
         candidateQuestionSuggestion !== undefined ||
+        candidateCrossLinks.length > 0 ||
         validRefinedTargetText !== undefined
       ) {
         await withProjectLock(params.projectDir, async () => {
           const current = await readProject(params.projectDir);
-          if (current.question.trim() !== params.questionAtLaunch.trim()) return;
+          const currentQuestions = getNormalizedProjectQuestions(current);
+          const primaryQuestionId = currentQuestions[0]?.id ?? DEFAULT_QUESTION_ID;
+          const currentActiveQ = currentQuestions.find((q) => q.id === activeQuestionId);
+          const currentActiveText = (currentActiveQ?.text ?? current.question).trim();
+          if (currentActiveText !== params.questionAtLaunch.trim()) return;
           const now = new Date().toISOString();
 
           let validQuestionSuggestion: QuestionSuggestion | undefined;
           if (candidateQuestionSuggestion !== undefined) {
             const normKey = normalizeQuestionSuggestionKey(candidateQuestionSuggestion.text);
-            const currentKey = normalizeQuestionSuggestionKey(current.question);
+            const existingQuestionKeys = new Set(
+              currentQuestions.map((q) => normalizeQuestionSuggestionKey(q.text)),
+            );
+            existingQuestionKeys.add(normalizeQuestionSuggestionKey(current.question));
             const dismissedKeys = new Set(
               (current.dismissedQuestionSuggestions ?? []).map(normalizeQuestionSuggestionKey),
             );
-            if (normKey !== "" && normKey !== currentKey && !dismissedKeys.has(normKey)) {
+            if (normKey !== "" && !existingQuestionKeys.has(normKey) && !dismissedKeys.has(normKey)) {
               validQuestionSuggestion = {
+                id: generateValidId("qs"),
+                kind: candidateQuestionSuggestion.kind,
                 text: candidateQuestionSuggestion.text,
                 rationale: candidateQuestionSuggestion.rationale,
+                forQuestionId: activeQuestionId,
                 createdAt: now,
               };
             }
           }
 
-          let updated =
-            validSummary !== undefined || validQuestionSuggestion !== undefined
-              ? updateProjectMeta(
-                  current,
-                  {
-                    ...(validSummary !== undefined ? { answerSummary: validSummary } : {}),
-                    ...(validQuestionSuggestion !== undefined ? { questionSuggestion: validQuestionSuggestion } : {}),
-                  },
-                  now,
-                )
+          let updated: DraftProject =
+            validQuestionSuggestion !== undefined
+              ? updateProjectMeta(current, { questionSuggestion: validQuestionSuggestion }, now)
               : current;
 
           const synthAuthor = {
@@ -6915,6 +7325,45 @@ export class V2AgentRunner extends EventEmitter {
             agentProgram: params.choice.agentProgram,
             model: params.choice.model,
           };
+
+          // Apply valid cross-question links onto live Findings (deduplicated).
+          const otherQuestionIdSet = new Set(
+            currentQuestions.filter((q) => q.id !== activeQuestionId).map((q) => q.id),
+          );
+          const crossLinkedQuestionIds = new Set<string>();
+          if (candidateCrossLinks.length > 0 && otherQuestionIdSet.size > 0) {
+            const additionsByClaim = new Map<string, string[]>();
+            const liveClaimIdSet = new Set(updated.claims.filter((c) => c.retiredAt === undefined).map((c) => c.id));
+            for (const link of candidateCrossLinks) {
+              if (!liveClaimIdSet.has(link.claimId) || !otherQuestionIdSet.has(link.questionId)) continue;
+              const arr = additionsByClaim.get(link.claimId) ?? [];
+              if (!arr.includes(link.questionId)) {
+                arr.push(link.questionId);
+                additionsByClaim.set(link.claimId, arr);
+                crossLinkedQuestionIds.add(link.questionId);
+              }
+            }
+            if (additionsByClaim.size > 0) {
+              updated = {
+                ...updated,
+                claims: updated.claims.map((claim) => {
+                  const extra = additionsByClaim.get(claim.id);
+                  if (!extra || extra.length === 0) return claim;
+                  const existingIds = getClaimQuestionIds(claim, primaryQuestionId);
+                  const merged = Array.from(new Set([...existingIds, ...extra]));
+                  if (
+                    claim.questionIds !== undefined &&
+                    merged.length === claim.questionIds.length &&
+                    merged.every((id, i) => claim.questionIds![i] === id)
+                  ) {
+                    return claim;
+                  }
+                  return { ...claim, questionIds: merged, updatedAt: now };
+                }),
+                updatedAt: now,
+              };
+            }
+          }
 
           if (validRefinedTargetText !== undefined && params.targetClaimId !== undefined) {
             const targetIdx = updated.claims.findIndex(
@@ -6924,7 +7373,8 @@ export class V2AgentRunner extends EventEmitter {
               const target = updated.claims[targetIdx]!;
               if (target.text.trim() !== validRefinedTargetText) {
                 const changeId = generateValidId("chg");
-                if (target.reviewState === "unreviewed" || target.authoredBy.actor === "agent") {
+                // Only auto-reword unreviewed claims; never overwrite a Pinned or scientist-reviewed Finding.
+                if (target.reviewState === "unreviewed") {
                   const nextClaims = updated.claims.map((c, idx) =>
                     idx === targetIdx ? { ...c, text: validRefinedTargetText, updatedAt: now } : c,
                   );
@@ -6990,6 +7440,7 @@ export class V2AgentRunner extends EventEmitter {
                 id: hypClaimId,
                 text: hyp.text,
                 evidence: [],
+                questionIds: [activeQuestionId],
                 ...(hyp.plannedTests !== undefined && hyp.plannedTests.length > 0
                   ? { plannedTests: hyp.plannedTests }
                   : {}),
@@ -7028,6 +7479,42 @@ export class V2AgentRunner extends EventEmitter {
               trackedChanges: nextChanges,
               updatedAt: now,
             };
+          }
+
+          // Update answerSummary + answerBasis for the active Question and any other Question that gained a cross-linked Finding.
+          const answersToUpdate = new Map<string, string>();
+          if (validSummary !== undefined) {
+            answersToUpdate.set(activeQuestionId, validSummary);
+          }
+          for (const [otherQId, otherSummary] of candidateOtherAnswers) {
+            if (crossLinkedQuestionIds.has(otherQId)) {
+              answersToUpdate.set(otherQId, otherSummary);
+            }
+          }
+
+          if (answersToUpdate.size > 0) {
+            const evalHashes = await readOnDiskCheckHashes(params.projectDir, updated);
+            const postEval = evaluateProject(updated, evalHashes);
+            const baseQuestions = getNormalizedProjectQuestions(updated);
+            if (baseQuestions.length > 0) {
+              const nextQuestions = baseQuestions.map((q) => {
+                const nextAns = answersToUpdate.get(q.id);
+                if (nextAns === undefined) return q;
+                return {
+                  ...q,
+                  answerSummary: nextAns,
+                  answerBasis: computeQuestionAnswerBasis(postEval, q.id),
+                  updatedAt: now,
+                };
+              });
+              updated = syncPrimaryQuestionMirrors({
+                ...updated,
+                questions: nextQuestions,
+                updatedAt: now,
+              });
+            } else if (validSummary !== undefined) {
+              updated = updateProjectMeta(updated, { answerSummary: validSummary }, now);
+            }
           }
 
           await writeProject(params.projectDir, updated);
@@ -7084,13 +7571,14 @@ export class V2AgentRunner extends EventEmitter {
 
     const beforeHashes = await readOnDiskCheckHashes(projectDir, project);
     const beforeEval = evaluateProject(project, beforeHashes);
+    const qCtx = resolveRunQuestionContext(project, beforeEval, options.questionId);
     const guidance = project.guidance ?? [];
     const rejectedNotes = extractRejectedChangeNotes(project.trackedChanges);
     const { program, choice } = this.resolveProgramChoice(options.choice);
     const hasLocalDataSources = csvProfiles.length > 0 || sources.some((s) => s.kind !== "pdf");
     const requireFigureForRun = hasLocalDataSources ? this.requireFigure : false;
     const sourcesSummaryText = `Source summaries (JSON):\n${JSON.stringify(sources, null, 2)}`;
-    const questionAtLaunch = project.question;
+    const questionAtLaunch = qCtx.activeQuestionText;
 
     let targetClaim: EvaluatedClaim | undefined;
     if (options.claimId !== undefined) {
@@ -7189,6 +7677,11 @@ export class V2AgentRunner extends EventEmitter {
           csvProfiles,
           guidance,
           rejectedNotes,
+          ...(qCtx.activeQuestion !== undefined ? { activeQuestion: qCtx.activeQuestion } : {}),
+          ...(qCtx.otherQuestions.length > 0 ? { otherQuestions: qCtx.otherQuestions } : {}),
+          ...(qCtx.otherQuestions.length > 0 && qCtx.reusableChecks.length > 0
+            ? { reusableChecks: qCtx.reusableChecks }
+            : {}),
           ...(targetClaim !== undefined ? { targetClaim } : {}),
           ...(options.isHypothesis === true ? { isHypothesis: true } : {}),
         });
@@ -7308,6 +7801,11 @@ export class V2AgentRunner extends EventEmitter {
         csvProfiles,
         guidance,
         rejectedNotes,
+        ...(qCtx.activeQuestion !== undefined ? { activeQuestion: qCtx.activeQuestion } : {}),
+        ...(qCtx.otherQuestions.length > 0 ? { otherQuestions: qCtx.otherQuestions } : {}),
+        ...(qCtx.otherQuestions.length > 0 && qCtx.reusableChecks.length > 0
+          ? { reusableChecks: qCtx.reusableChecks }
+          : {}),
         ...(targetClaim !== undefined ? { targetClaim } : {}),
       };
       const singlePrompt =
@@ -7343,7 +7841,7 @@ export class V2AgentRunner extends EventEmitter {
           uvPath: this.uvPath,
           ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
           extraWritableFolders: [ws.stagingDir],
-          webAccess: options.webAccess === true,
+          webAccess: false,
         },
         (message: string) => {
           const cleaned = cleanWorkerProgress(message);
@@ -7369,9 +7867,10 @@ export class V2AgentRunner extends EventEmitter {
           executedCheckCount: 0,
         };
       }
-      if (targetClaim !== undefined) {
-        await prepareTargetModeWorkerProposal(ws.stagingDir, targetClaim.claim.id, "primary");
-      }
+      const targetPrep =
+        targetClaim !== undefined
+          ? await prepareTargetModeWorkerProposal(ws.stagingDir, targetClaim.claim.id, "primary")
+          : {};
       const ingestion = await ingestAgentProposal(projectDir, runId, author, {
         stagingDir: ws.stagingDir,
         pythonsFolder: this.pythonsFolder,
@@ -7387,8 +7886,17 @@ export class V2AgentRunner extends EventEmitter {
         ...(options.allowPublishedValueDataChecks !== undefined
           ? { allowPublishedValueDataChecks: options.allowPublishedValueDataChecks }
           : {}),
-        expectedQuestion: project.question,
+        expectedQuestion: questionAtLaunch,
+        questionId: qCtx.activeQuestionId,
       });
+      if (targetClaim !== undefined && targetPrep.reportedNeedsData !== undefined) {
+        await persistTargetNeedsDataIfUnverified(
+          projectDir,
+          targetClaim.claim.id,
+          targetPrep.reportedNeedsData,
+          ingestion,
+        );
+      }
       await options.onWorkerIngested?.(ingestion);
       this.emit("changed", projectId);
       return {
@@ -7453,9 +7961,10 @@ export class V2AgentRunner extends EventEmitter {
 
         // Direct proposal (including single-turn agents or no-op `{ checks: [], changes: [] }` responses).
         if ((planResult.kind === "direct-proposal" || isDirectProposalObject) && plannerWs !== undefined) {
-          if (targetClaim !== undefined) {
-            await prepareTargetModeWorkerProposal(plannerWs.stagingDir, targetClaim.claim.id, "primary");
-          }
+          const directTargetPrep =
+            targetClaim !== undefined
+              ? await prepareTargetModeWorkerProposal(plannerWs.stagingDir, targetClaim.claim.id, "primary")
+              : {};
           const ingestion = await ingestAgentProposal(projectDir, runId, author, {
             stagingDir: plannerWs.stagingDir,
             pythonsFolder: this.pythonsFolder,
@@ -7468,8 +7977,17 @@ export class V2AgentRunner extends EventEmitter {
             ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
             ...(options.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
             ...(options.maxCheckExecutions !== undefined ? { maxCheckExecutions: options.maxCheckExecutions } : {}),
-            expectedQuestion: project.question,
+            expectedQuestion: questionAtLaunch,
+            questionId: qCtx.activeQuestionId,
           });
+          if (targetClaim !== undefined && directTargetPrep.reportedNeedsData !== undefined) {
+            await persistTargetNeedsDataIfUnverified(
+              projectDir,
+              targetClaim.claim.id,
+              directTargetPrep.reportedNeedsData,
+              ingestion,
+            );
+          }
           await options.onWorkerIngested?.(ingestion);
           this.emit("changed", projectId);
           return {
@@ -7576,6 +8094,14 @@ export class V2AgentRunner extends EventEmitter {
                 csvProfiles,
                 guidance,
                 rejectedNotes,
+                ...(qCtx.activeQuestion !== undefined ? { activeQuestion: qCtx.activeQuestion } : {}),
+                ...(qCtx.otherQuestions.length > 0 ? { otherQuestions: qCtx.otherQuestions } : {}),
+                ...(qCtx.otherQuestions.length > 0 && qCtx.existingFindings.length > 0
+                  ? { existingFindings: qCtx.existingFindings }
+                  : {}),
+                ...(qCtx.otherQuestions.length > 0 && qCtx.reusableChecks.length > 0
+                  ? { reusableChecks: qCtx.reusableChecks }
+                  : {}),
                 ...(targetClaim !== undefined
                   ? {
                       targetClaimId: targetClaim.claim.id,
@@ -7606,7 +8132,7 @@ export class V2AgentRunner extends EventEmitter {
                 uvPath: this.uvPath,
                 ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
                 extraWritableFolders: [workerWs.stagingDir],
-                webAccess: options.webAccess === true,
+                webAccess: false,
               },
               (message: string) => {
                 const cleaned = cleanWorkerProgress(message);
@@ -7627,9 +8153,10 @@ export class V2AgentRunner extends EventEmitter {
             }
 
             await deduplicateWorkerStagedProposal(workerWs.stagingDir, ws.id, reservedCheckIds, reservedClaimIds);
-            if (targetClaim !== undefined) {
-              await prepareTargetModeWorkerProposal(workerWs.stagingDir, targetClaim.claim.id, plannedRole);
-            }
+            const targetPrep =
+              targetClaim !== undefined
+                ? await prepareTargetModeWorkerProposal(workerWs.stagingDir, targetClaim.claim.id, plannedRole)
+                : {};
 
             updateWorkerState(ws.id, { progress: "Validating and running checks…" });
             const ingestion = await ingestAgentProposal(projectDir, workerRunId, author, {
@@ -7644,13 +8171,23 @@ export class V2AgentRunner extends EventEmitter {
               ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
               ...(options.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
               sharedCheckBudget,
-              expectedQuestion: project.question,
+              expectedQuestion: questionAtLaunch,
+              questionId: qCtx.activeQuestionId,
             });
+
+            if (targetClaim !== undefined && targetPrep.reportedNeedsData !== undefined) {
+              await persistTargetNeedsDataIfUnverified(
+                projectDir,
+                targetClaim.claim.id,
+                targetPrep.reportedNeedsData,
+                ingestion,
+              );
+            }
 
             if (
               targetClaim !== undefined &&
               ws.plannedTestId !== undefined &&
-              ingestion.addedCheckIds.length > 0
+              didWorkerLandVerifiedCheckOnClaim(ingestion, targetClaim.claim.id)
             ) {
               await removeCompletedPlannedTest(targetClaim.claim.id, ws.plannedTestId);
             }
@@ -7740,6 +8277,7 @@ export class V2AgentRunner extends EventEmitter {
         const synthResult = await this.runWaveSynthesisPass({
           projectDir,
           questionAtLaunch,
+          activeQuestionId: qCtx.activeQuestionId,
           program,
           choice,
           workerSummaries,
@@ -7815,10 +8353,7 @@ export class V2AgentRunner extends EventEmitter {
     projectId: string,
     projectDir: string,
     claimIds: readonly string[],
-    options: V2RunControlOptions & {
-      choice?: AgentProgramChoice;
-      onWorkerIngested?: (ingestion: IngestAgentProposalResult) => Promise<void> | void;
-    } = {},
+    options: StartParallelNextTestsRunOptions = {},
   ): Promise<V2LaunchedRun> {
     if (this.isClosed) {
       throw new Error("V2AgentRunner is closed and cannot launch new runs");
@@ -7826,6 +8361,7 @@ export class V2AgentRunner extends EventEmitter {
     const project = await readProject(projectDir);
     const beforeHashes = await readOnDiskCheckHashes(projectDir, project);
     const beforeEval = evaluateProject(project, beforeHashes);
+    const qCtx = resolveRunQuestionContext(project, beforeEval, options.questionId);
     const [sources, { profiles: csvProfiles }] = await Promise.all([
       inspectSourcesQuick(projectDir),
       profileProjectCsvSources(projectDir),
@@ -7853,6 +8389,56 @@ export class V2AgentRunner extends EventEmitter {
       throw new Error("No testable next tests found to run.");
     }
 
+    interface ParallelNextTestWorkItem {
+      workerId: string;
+      claim: EvaluatedClaim;
+      plannedTestId?: string;
+      role: PlannedTestRole;
+      ws: V2WorkstreamSpec;
+    }
+
+    const workItems: ParallelNextTestWorkItem[] = [];
+    for (const target of targetClaims) {
+      const cid = target.claim.id;
+      const planned = target.claim.plannedTests ?? [];
+      if (planned.length > 0) {
+        for (let ptIdx = 0; ptIdx < planned.length; ptIdx += 1) {
+          const pt = planned[ptIdx]!;
+          const role: PlannedTestRole = pt.role ?? "primary";
+          const workerId = `${cid}-${isValidId(pt.id) ? pt.id : `pt-${ptIdx + 1}`}`.slice(0, 64);
+          workItems.push({
+            workerId,
+            claim: target,
+            plannedTestId: pt.id,
+            role,
+            ws: {
+              id: workerId,
+              title: pt.text.slice(0, 78),
+              goal: `Execute this planned ${role} test for hypothesis "${cid}" (${target.renderedText}): ${pt.text} (or report proposedNeedsData if the current files lack the measurement).`,
+              kind: hasLocalDataSources ? "mixed" : "papers",
+              estimatedSpeed: ptIdx === 0 ? "fast" : "medium",
+              role,
+            },
+          });
+        }
+      } else {
+        workItems.push({
+          workerId: cid,
+          claim: target,
+          role: "primary",
+          ws: {
+            id: cid,
+            title: target.renderedText.slice(0, 78),
+            goal: `Test this hypothesis directly against the project sources using reproducible check(s) attached to "${cid}" (or report proposedNeedsData if the current files lack the measurement): ${target.renderedText}`,
+            kind: hasLocalDataSources ? "mixed" : "papers",
+            estimatedSpeed: "medium",
+            role: "primary",
+          },
+        });
+      }
+    }
+    const workstreamSpecs = workItems.map((item) => item.ws);
+
     const runId = generateValidId("orchestrate");
     const scratchParent = this.scratchRootFolder ?? tmpdir();
     if (this.scratchRootFolder !== undefined) {
@@ -7868,14 +8454,14 @@ export class V2AgentRunner extends EventEmitter {
     const report: V2ActiveRunReport = {
       id: runId,
       kind: "orchestrate",
-      label: `Running ${targetClaims.length} tests in parallel`,
+      label: `Running ${workItems.length} tests in parallel`,
       agentProgram: choice.agentProgram,
       model: choice.model,
       startedAt: new Date().toISOString(),
-      progress: `0 of ${targetClaims.length} complete`,
-      workers: targetClaims.map((c) => ({
-        id: c.claim.id,
-        title: c.renderedText.slice(0, 78),
+      progress: `0 of ${workItems.length} complete`,
+      workers: workItems.map((item) => ({
+        id: item.workerId,
+        title: item.ws.title,
         status: "queued" as const,
       })),
     };
@@ -7929,24 +8515,9 @@ export class V2AgentRunner extends EventEmitter {
       if (!entry) return;
       Object.assign(entry, patch);
       const doneCount = report.workers?.filter((w) => w.status === "done").length ?? 0;
-      report.progress = `${doneCount} of ${targetClaims.length} complete`;
+      report.progress = `${doneCount} of ${workItems.length} complete`;
       this.emit("changed", projectId);
     };
-
-    const workstreamSpecs: V2WorkstreamSpec[] = targetClaims.map((target) => {
-      const plannedSummary =
-        target.claim.plannedTests && target.claim.plannedTests.length > 0
-          ? ` Planned tests: ${target.claim.plannedTests.map((pt) => `[${pt.role ?? "primary"}] ${pt.text}`).join("; ")}`
-          : "";
-      return {
-        id: target.claim.id,
-        title: target.renderedText.slice(0, 78),
-        goal: `Test this hypothesis directly against the project sources using reproducible check(s) attached to "${target.claim.id}" (or report proposedNeedsData if the current files lack the measurement): ${target.renderedText}${plannedSummary}`,
-        kind: hasLocalDataSources ? "mixed" : "papers",
-        estimatedSpeed: "medium",
-        role: "primary",
-      };
-    });
 
     const reservedCheckIds = new Set<string>(Object.keys(project.checks));
     const reservedClaimIds = new Set<string>(project.claims.map((c) => c.id));
@@ -7959,14 +8530,14 @@ export class V2AgentRunner extends EventEmitter {
 
     const done: Promise<V2RunOutcome> = (async (): Promise<V2RunOutcome> => {
       const workerOutcomes = await runWithConcurrency(
-        targetClaims,
+        workItems,
         MAX_CONCURRENT_WORKERS,
-        async (target, idx) => {
-          const cid = target.claim.id;
-          const ws = workstreamSpecs[idx]!;
-          updateWorkerState(cid, { status: "running", progress: "Starting test…" });
+        async (item) => {
+          const cid = item.claim.claim.id;
+          const wid = item.workerId;
+          updateWorkerState(wid, { status: "running", progress: "Starting test…" });
           try {
-            const workDir = await realpath(await mkdtemp(path.join(scratchParent, `deep-dive-v2-test-${cid}-`)));
+            const workDir = await realpath(await mkdtemp(path.join(scratchParent, `deep-dive-v2-test-${wid}-`)));
             disposableDirs.add(workDir);
             const subRunId = generateValidId(`test-${cid}`);
             const stagingRelDir = `${WORK_RUNS_REL_DIR}/${subRunId}`;
@@ -7977,17 +8548,22 @@ export class V2AgentRunner extends EventEmitter {
             await initVerifiedRunLogFile(stagingDir, runLogFile);
 
             if (tracked.stopped || waveAbortController.signal.aborted) {
-              updateWorkerState(cid, { status: "stopped" });
+              updateWorkerState(wid, { status: "stopped" });
               return { cid, stopped: true as const };
             }
 
-            const taskPrompt = createWorkerTaskPrompt(project, ws, workstreamSpecs, sourceNames, {
+            const taskPrompt = createWorkerTaskPrompt(project, item.ws, workstreamSpecs, sourceNames, {
               csvProfiles,
               guidance,
               rejectedNotes,
+              ...(qCtx.activeQuestion !== undefined ? { activeQuestion: qCtx.activeQuestion } : {}),
+              ...(qCtx.otherQuestions.length > 0 ? { otherQuestions: qCtx.otherQuestions } : {}),
+              ...(qCtx.otherQuestions.length > 0 && qCtx.reusableChecks.length > 0
+                ? { reusableChecks: qCtx.reusableChecks }
+                : {}),
               targetClaimId: cid,
-              targetClaimText: target.renderedText,
-              targetTestRole: "primary",
+              targetClaimText: item.claim.renderedText,
+              targetTestRole: item.role,
             });
             const workerAgentRun = program.startRun(
               {
@@ -8008,7 +8584,7 @@ export class V2AgentRunner extends EventEmitter {
               },
               (message: string) => {
                 const cleaned = cleanWorkerProgress(message);
-                if (cleaned.length > 0) updateWorkerState(cid, { progress: cleaned });
+                if (cleaned.length > 0) updateWorkerState(wid, { progress: cleaned });
               },
             );
             liveAgentRuns.add(workerAgentRun);
@@ -8018,14 +8594,14 @@ export class V2AgentRunner extends EventEmitter {
               liveAgentRuns.delete(workerAgentRun);
             }
             if (tracked.stopped || waveAbortController.signal.aborted) {
-              updateWorkerState(cid, { status: "stopped" });
+              updateWorkerState(wid, { status: "stopped" });
               return { cid, stopped: true as const };
             }
 
-            await deduplicateWorkerStagedProposal(stagingDir, cid, reservedCheckIds, reservedClaimIds);
-            await prepareTargetModeWorkerProposal(stagingDir, cid, "primary");
+            await deduplicateWorkerStagedProposal(stagingDir, wid, reservedCheckIds, reservedClaimIds);
+            const targetPrep = await prepareTargetModeWorkerProposal(stagingDir, cid, item.role);
 
-            updateWorkerState(cid, { progress: "Validating check…" });
+            updateWorkerState(wid, { progress: "Validating check…" });
             const ingestion = await ingestAgentProposal(projectDir, subRunId, author, {
               stagingDir,
               pythonsFolder: this.pythonsFolder,
@@ -8038,21 +8614,34 @@ export class V2AgentRunner extends EventEmitter {
               ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
               ...(options.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
               sharedCheckBudget,
-              expectedQuestion: project.question,
+              expectedQuestion: qCtx.activeQuestionText,
+              questionId: qCtx.activeQuestionId,
             });
 
-            if (ingestion.addedCheckIds.length > 0 && target.claim.plannedTests && target.claim.plannedTests.length > 0) {
+            if (targetPrep.reportedNeedsData !== undefined) {
+              await persistTargetNeedsDataIfUnverified(projectDir, cid, targetPrep.reportedNeedsData, ingestion);
+            }
+
+            // Only remove THIS specific planned test when THIS worker landed a verified check linked to `cid`.
+            if (item.plannedTestId !== undefined && didWorkerLandVerifiedCheckOnClaim(ingestion, cid)) {
               await withProjectLock(projectDir, async () => {
                 const latest = await readProject(projectDir);
                 const cIdx = latest.claims.findIndex((c) => c.id === cid && c.retiredAt === undefined);
                 if (cIdx === -1) return;
                 const currentClaim = latest.claims[cIdx]!;
                 if (!currentClaim.plannedTests || currentClaim.plannedTests.length === 0) return;
+                const remaining = currentClaim.plannedTests.filter((pt) => pt.id !== item.plannedTestId);
+                if (remaining.length === currentClaim.plannedTests.length) return;
                 const now = new Date().toISOString();
                 const { plannedTests: _cleared, ...rest } = currentClaim;
+                const nextClaim: Claim = {
+                  ...rest,
+                  ...(remaining.length > 0 ? { plannedTests: remaining } : {}),
+                  updatedAt: now,
+                };
                 const nextProject: DraftProject = {
                   ...latest,
-                  claims: latest.claims.map((c, i) => (i === cIdx ? { ...rest, updatedAt: now } : c)),
+                  claims: latest.claims.map((c, i) => (i === cIdx ? nextClaim : c)),
                   updatedAt: now,
                 };
                 await writeProject(projectDir, nextProject);
@@ -8064,7 +8653,7 @@ export class V2AgentRunner extends EventEmitter {
               await options.onWorkerIngested?.(ingestion);
             }
 
-            updateWorkerState(cid, {
+            updateWorkerState(wid, {
               status: "done",
               progress: "Done",
               findingsAdded: ingestion.addedChangeIds.length,
@@ -8074,7 +8663,7 @@ export class V2AgentRunner extends EventEmitter {
             return { cid, ingestion };
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
-            updateWorkerState(cid, {
+            updateWorkerState(wid, {
               status: tracked.stopped || waveAbortController.signal.aborted ? "stopped" : "failed",
               error: msg,
             });
@@ -8084,9 +8673,9 @@ export class V2AgentRunner extends EventEmitter {
         {
           signal: waveAbortController.signal,
           isRateLimitResult: (out) => "error" in out && typeof out.error === "string" && isRateLimitError(out.error),
-          onSkipped: (target) => {
-            updateWorkerState(target.claim.id, { status: "stopped" });
-            return { cid: target.claim.id, stopped: true as const };
+          onSkipped: (item) => {
+            updateWorkerState(item.workerId, { status: "stopped" });
+            return { cid: item.claim.claim.id, stopped: true as const };
           },
         },
       );
@@ -9660,9 +10249,10 @@ export class V2AgentRunner extends EventEmitter {
           : evaluated.claims
               .filter((c) => c.claim.retiredAt === undefined)
               .map((c) => {
-                const needsData = c.claim.needsData?.trim();
-                const nextTest =
+                const needsData = scrubTextForWebSearch(c.claim.needsData, existingSources);
+                const rawNextTest =
                   c.primaryStatus === "untested" ? sanitizeNextTestDescription(c.claim.text) : "";
+                const nextTest = scrubTextForWebSearch(rawNextTest, existingSources);
                 if (!needsData && !nextTest) return undefined;
                 return {
                   claimId: c.claim.id,
@@ -9676,11 +10266,12 @@ export class V2AgentRunner extends EventEmitter {
       const targetClaimBrief =
         targetClaimEval !== undefined
           ? (() => {
-              const needsData = targetClaimEval.claim.needsData?.trim();
-              const nextTest =
+              const needsData = scrubTextForWebSearch(targetClaimEval.claim.needsData, existingSources);
+              const rawNextTest =
                 targetClaimEval.primaryStatus === "untested"
                   ? sanitizeNextTestDescription(targetClaimEval.claim.text)
                   : "";
+              const nextTest = scrubTextForWebSearch(rawNextTest, existingSources);
               return {
                 id: targetClaimEval.claim.id,
                 ...(needsData ? { needsData } : {}),
@@ -9917,7 +10508,7 @@ export class V2AgentRunner extends EventEmitter {
               ...(cand.doi !== undefined ? { doi: cand.doi } : {}),
               ...(target.targetClaimId !== undefined ? { targetClaimId: target.targetClaimId } : {}),
               forLabel: target.forLabel,
-              directFetchable: true,
+              directFetchable: isLikelyDirectFetchableUrl(cand.url, cand.kind),
             };
           });
         if (freshRecs.length > 0) {
@@ -10770,6 +11361,7 @@ export class V2AgentRunner extends EventEmitter {
     isBlankQuestionIntake?: boolean;
     allowPublishedValueDataChecks?: boolean;
     expectedQuestion?: string;
+    questionId?: string;
     buildPrompt: (stagingRelDir: string) => string;
   }): Promise<V2LaunchedRun> {
     if (this.isClosed) {
@@ -10812,7 +11404,8 @@ export class V2AgentRunner extends EventEmitter {
       progress: "Starting agent run",
     };
 
-    const effectiveWebAccess = params.webAccess ?? false;
+    // Never allow webAccess in any workspace holding user sources.
+    const effectiveWebAccess = false;
     const initVerifiedLogFile = (logFilePath: string): Promise<void> =>
       initVerifiedRunLogFile(disposableStagingDir, logFilePath);
 
@@ -11086,6 +11679,7 @@ export class V2AgentRunner extends EventEmitter {
           ...(this.resolvePythonEnv !== undefined ? { resolvePythonEnv: this.resolvePythonEnv } : {}),
           signal: runAbortController.signal,
           expectedQuestion: questionAtLaunch,
+          ...(params.questionId !== undefined ? { questionId: params.questionId } : {}),
           ...(params.deadlineMs !== undefined ? { deadlineMs: params.deadlineMs } : {}),
           ...(params.authorizedClaimIds !== undefined ? { authorizedClaimIds: params.authorizedClaimIds } : {}),
           ...(params.maxCheckExecutions !== undefined ? { maxCheckExecutions: params.maxCheckExecutions } : {}),

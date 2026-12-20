@@ -30,10 +30,98 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function isTechnicalColumnNameForScrub(col: string): boolean {
+  return col.includes("_") || col.length >= 8 || /[a-z][A-Z]/.test(col);
+}
+
+interface WebSearchScrubMatcher {
+  isSensitive(text: string): boolean;
+}
+
+function buildWebSearchScrubMatcher(
+  sources: readonly V2SourceInfo[] = [],
+  csvProfiles: readonly CsvProfile[] = [],
+): WebSearchScrubMatcher {
+  const fileSubstringTokens = new Set<string>();
+  const stemPatterns: RegExp[] = [];
+  const seenStems = new Set<string>();
+  const columnNames = new Set<string>();
+
+  const collectFile = (rawName: string): void => {
+    const trimmed = rawName.trim();
+    if (trimmed.length === 0) return;
+    fileSubstringTokens.add(trimmed.toLowerCase());
+    const base = trimmed.split("/").pop() ?? trimmed;
+    if (base.length > 0) {
+      fileSubstringTokens.add(base.toLowerCase());
+      const dotIdx = base.lastIndexOf(".");
+      if (dotIdx > 0) {
+        const stem = base.slice(0, dotIdx);
+        const lowerStem = stem.toLowerCase();
+        if (stem.length >= 4 && !seenStems.has(lowerStem)) {
+          seenStems.add(lowerStem);
+          stemPatterns.push(new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(stem)}(?![A-Za-z0-9_])`, "i"));
+        }
+      }
+    }
+  };
+
+  for (const source of sources) {
+    collectFile(source.name);
+    for (const col of source.columns ?? []) {
+      const trimmedCol = col.trim();
+      if (trimmedCol.length > 0 && isTechnicalColumnNameForScrub(trimmedCol)) {
+        columnNames.add(trimmedCol);
+      }
+    }
+  }
+  for (const profile of csvProfiles) {
+    collectFile(profile.fileName);
+    for (const col of profile.columns) {
+      const trimmedCol = col.name.trim();
+      if (trimmedCol.length > 0 && isTechnicalColumnNameForScrub(trimmedCol)) {
+        columnNames.add(trimmedCol);
+      }
+    }
+  }
+
+  const uniqueFileSubstrings = Array.from(fileSubstringTokens);
+  const columnPatterns = Array.from(columnNames).map(
+    (col) => new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(col)}(?![A-Za-z0-9_])`, "i"),
+  );
+
+  return {
+    isSensitive(text: string): boolean {
+      const lower = text.toLowerCase();
+      if (uniqueFileSubstrings.some((tok) => lower.includes(tok))) return true;
+      if (stemPatterns.some((re) => re.test(text))) return true;
+      if (columnPatterns.some((re) => re.test(text))) return true;
+      return false;
+    },
+  };
+}
+
+/**
+ * Returns `text` trimmed if it does not leak uploaded filenames (or stems >= 4 chars)
+ * or technical snake_case/camelCase/long column names; otherwise returns `undefined`.
+ */
+export function scrubTextForWebSearch(
+  text: string | undefined,
+  sources: readonly V2SourceInfo[] = [],
+  csvProfiles: readonly CsvProfile[] = [],
+): string | undefined {
+  if (typeof text !== "string") return undefined;
+  const trimmed = text.trim();
+  if (trimmed.length === 0) return undefined;
+  const matcher = buildWebSearchScrubMatcher(sources, csvProfiles);
+  return matcher.isSensitive(trimmed) ? undefined : trimmed;
+}
+
 /**
  * Keeps only project-level Focus guidance items (`claimId === undefined`) that do NOT mention
- * any uploaded source filename or CSV/TSV column name, so web search receives user-level
- * scientific steering without leaking private local filenames or schemas.
+ * any uploaded source filename (full name or stem >= 4 chars) or technical snake_case/camelCase
+ * column name (containing `_`, camelCase, or length >= 8), without dropping notes over short
+ * common English column names like `age`, `sex`, `id`, `site`, `type`, or `value`.
  */
 export function scrubFocusNotesForWebSearch(
   guidance: readonly ProjectGuidanceItem[] | undefined,
@@ -41,48 +129,7 @@ export function scrubFocusNotesForWebSearch(
   csvProfiles: readonly CsvProfile[] = [],
 ): string[] {
   if (!guidance || guidance.length === 0) return [];
-
-  const fileTokens: string[] = [];
-  const columnNames = new Set<string>();
-
-  for (const source of sources) {
-    const rawName = source.name.trim();
-    if (rawName.length > 0) {
-      fileTokens.push(rawName.toLowerCase());
-      const base = rawName.split("/").pop() ?? rawName;
-      if (base.length > 0 && base.toLowerCase() !== rawName.toLowerCase()) {
-        fileTokens.push(base.toLowerCase());
-      }
-      const dotIdx = base.lastIndexOf(".");
-      if (dotIdx > 0) {
-        const stem = base.slice(0, dotIdx);
-        if (stem.length >= 4 && /[_\-\d]/.test(stem)) {
-          fileTokens.push(stem.toLowerCase());
-        }
-      }
-    }
-    for (const col of source.columns ?? []) {
-      const trimmedCol = col.trim();
-      if (trimmedCol.length > 0) columnNames.add(trimmedCol);
-    }
-  }
-  for (const profile of csvProfiles) {
-    const rawName = profile.fileName.trim();
-    if (rawName.length > 0) {
-      fileTokens.push(rawName.toLowerCase());
-      const base = rawName.split("/").pop() ?? rawName;
-      if (base.length > 0) fileTokens.push(base.toLowerCase());
-    }
-    for (const col of profile.columns) {
-      const trimmedCol = col.name.trim();
-      if (trimmedCol.length > 0) columnNames.add(trimmedCol);
-    }
-  }
-
-  const uniqueFileTokens = Array.from(new Set(fileTokens));
-  const columnPatterns = Array.from(columnNames).map(
-    (col) => new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(col)}(?![A-Za-z0-9_])`, "i"),
-  );
+  const matcher = buildWebSearchScrubMatcher(sources, csvProfiles);
 
   const out: string[] = [];
   const seen = new Set<string>();
@@ -90,9 +137,8 @@ export function scrubFocusNotesForWebSearch(
     if (item.claimId !== undefined) continue;
     const trimmed = item.text.trim();
     if (trimmed.length === 0) continue;
+    if (matcher.isSensitive(trimmed)) continue;
     const lower = trimmed.toLowerCase();
-    if (uniqueFileTokens.some((tok) => lower.includes(tok))) continue;
-    if (columnPatterns.some((re) => re.test(trimmed))) continue;
     if (seen.has(lower)) continue;
     seen.add(lower);
     out.push(trimmed);
@@ -115,10 +161,35 @@ export interface PromptRejectedChangeNote {
   resolutionNote: string;
 }
 
+export interface PromptQuestionSummary {
+  id: string;
+  text: string;
+  answerSummary?: string;
+}
+
+export interface PromptExistingFindingSummary {
+  id: string;
+  text: string;
+  status: string;
+  questionIds?: string[];
+  checkIds?: string[];
+}
+
+export interface PromptReusableCheckSummary {
+  id: string;
+  title: string;
+  kind: string;
+  verdict: string;
+}
+
 export interface PromptContextOptions {
   csvProfiles?: readonly CsvProfile[];
   guidance?: readonly ProjectGuidanceItem[];
   rejectedNotes?: readonly PromptRejectedChangeNote[];
+  activeQuestion?: PromptQuestionSummary;
+  otherQuestions?: readonly PromptQuestionSummary[];
+  existingFindings?: readonly PromptExistingFindingSummary[];
+  reusableChecks?: readonly PromptReusableCheckSummary[];
 }
 
 /**
@@ -327,7 +398,7 @@ export function createDirectionPrompt(
     JSON.stringify(payload, null, 2),
     "",
     "Tasks:",
-    "1. Set `overviewSummary` in `proposal.json` to a clear, high-level plain-English overview for a scientist describing what the dropped files cover and what kinds of questions they can address. Scale length naturally to the number of files, but keep the tone strictly high-level and readable: NO exact row/sample/parameter counts, NO parenthetical metric dumps, and NO raw column names, snake_case identifiers, or file paths.",
+    "1. Set `overviewSummary` in `proposal.json` to a structured, high-level plain-English overview for a scientist: write ONE crisp lead sentence followed by 2–4 short plain-English bullet lines separated by newlines (for example, `- Data: ...`, `- Papers: ...`, `- Possible angles: ...`). Keep it strictly high-level and easy to scan: ZERO exact row/sample/parameter counts, ZERO parenthetical metric dumps, and ZERO raw column names, snake_case identifiers, or file paths.",
     questionTaskLine,
     "",
     "Question rules:",
@@ -374,9 +445,24 @@ export function createIntakePrompt(
 
   const payload: Record<string, unknown> = {
     question: trimmedQuestion,
+    ...(context.activeQuestion !== undefined ? { activeQuestionId: context.activeQuestion.id } : {}),
+    ...(context.otherQuestions && context.otherQuestions.length > 0
+      ? {
+          otherQuestions: context.otherQuestions.map((q) => ({
+            id: q.id,
+            text: q.text,
+          })),
+        }
+      : {}),
     scopeNotes: scopeNotes.trim(),
     sourceFiles: [...sourceFiles],
   };
+  if (context.existingFindings && context.existingFindings.length > 0) {
+    payload.existingFindings = context.existingFindings;
+  }
+  if (context.reusableChecks && context.reusableChecks.length > 0) {
+    payload.reusableChecks = context.reusableChecks;
+  }
   if (csvProfiles.length > 0) {
     payload.csvProfiles = summarizeCsvProfilesForPrompt(csvProfiles);
   }
@@ -400,7 +486,7 @@ export function createIntakePrompt(
       JSON.stringify(payload, null, 2),
       "",
       "Tasks:",
-      "1. Set `overviewSummary` in `proposal.json` to a clear, high-level plain-English overview for a scientist describing what the source files cover and what kinds of questions they can address. Scale length naturally to the number of files, keeping the tone strictly high-level: NO exact row/sample/parameter counts, NO parenthetical metric dumps, and NO raw column names, snake_case identifiers, or file paths.",
+      "1. Set `overviewSummary` in `proposal.json` to a structured, high-level plain-English overview for a scientist: write ONE crisp lead sentence followed by 2–4 short plain-English bullet lines separated by newlines (for example, `- Data: ...`, `- Papers: ...`, `- Possible angles: ...`). Keep it strictly high-level and easy to scan: ZERO exact row/sample/parameter counts, ZERO parenthetical metric dumps, and ZERO raw column names, snake_case identifiers, or file paths.",
       "2. Set `suggestedQuestions` in `proposal.json` to an array of exactly 3 distinct, overarching high-level research directions (~8–15 plain words each, no leading numbering) spanning the project as a whole rather than narrow technical sub-questions.",
       "3. Only propose high-signal findings (`checks` and `changes`) or open hypotheses if clearly warranted directly by the files; leaving `checks: []` and `changes: []` is completely valid for blank-question intake.",
       ...(isPapersOnly
@@ -692,8 +778,18 @@ function buildCompactProjectContextPayload(
   const guidance = context.guidance ?? project.guidance ?? [];
   const rejectedNotes = context.rejectedNotes ?? extractRejectedChangeNotes(project.trackedChanges);
 
+  const activeQuestionText = (context.activeQuestion?.text ?? project.question).trim();
   const payload: Record<string, unknown> = {
-    question: project.question,
+    question: activeQuestionText,
+    ...(context.activeQuestion !== undefined ? { activeQuestionId: context.activeQuestion.id } : {}),
+    ...(context.otherQuestions && context.otherQuestions.length > 0
+      ? {
+          otherQuestions: context.otherQuestions.map((q) => ({
+            id: q.id,
+            text: q.text,
+          })),
+        }
+      : {}),
     scopeNotes: project.scopeNotes,
     sources: sources.map((s) => ({
       name: s.name,
@@ -710,6 +806,9 @@ function buildCompactProjectContextPayload(
         id: c.claim.id,
         text: c.renderedText,
         primaryStatus: c.primaryStatus,
+        ...(c.claim.questionIds !== undefined && c.claim.questionIds.length > 0
+          ? { questionIds: c.claim.questionIds }
+          : {}),
         ...(c.claim.competingGroupId !== undefined ? { competingGroupId: c.claim.competingGroupId } : {}),
         ...(c.claim.explainsClaimId !== undefined ? { explainsClaimId: c.claim.explainsClaimId } : {}),
         ...(c.claim.needsData !== undefined ? { needsData: c.claim.needsData } : {}),
@@ -717,6 +816,9 @@ function buildCompactProjectContextPayload(
         ...(c.hasPassageDisagreement ? { hasPassageDisagreement: true } : {}),
       })),
   };
+  if (context.reusableChecks && context.reusableChecks.length > 0) {
+    payload.reusableChecks = context.reusableChecks;
+  }
 
   if (targetClaim !== undefined) {
     payload.targetClaim = {
@@ -1119,10 +1221,26 @@ export function createOrchestratorPlanPrompt(
   sources: readonly V2SourceInfo[],
   csvProfiles: readonly CsvProfile[],
   rejectedNotes: readonly string[] = [],
+  options: {
+    activeQuestion?: PromptQuestionSummary;
+    otherQuestions?: readonly PromptQuestionSummary[];
+    existingFindings?: readonly PromptExistingFindingSummary[];
+    reusableChecks?: readonly PromptReusableCheckSummary[];
+  } = {},
 ): string {
   const hasDataSources = csvProfiles.length > 0 || sources.some((s) => s.kind !== "pdf");
+  const activeQuestionText = (options.activeQuestion?.text ?? project.question).trim();
   const payload: Record<string, unknown> = {
-    question: project.question.trim(),
+    question: activeQuestionText,
+    ...(options.activeQuestion !== undefined ? { activeQuestionId: options.activeQuestion.id } : {}),
+    ...(options.otherQuestions && options.otherQuestions.length > 0
+      ? {
+          otherQuestions: options.otherQuestions.map((q) => ({
+            id: q.id,
+            text: q.text,
+          })),
+        }
+      : {}),
     scopeNotes: project.scopeNotes.trim(),
     sources: sources.map((s) => ({
       name: s.name,
@@ -1132,6 +1250,12 @@ export function createOrchestratorPlanPrompt(
       ...(s.columns !== undefined ? { columns: s.columns } : {}),
     })),
   };
+  if (options.existingFindings && options.existingFindings.length > 0) {
+    payload.existingFindings = options.existingFindings;
+  }
+  if (options.reusableChecks && options.reusableChecks.length > 0) {
+    payload.reusableChecks = options.reusableChecks;
+  }
   if (csvProfiles.length > 0) {
     payload.csvProfiles = summarizeCsvProfilesForPrompt(csvProfiles);
   }
@@ -1186,6 +1310,11 @@ export function createOrchestratorPlanPrompt(
           "- Because there are no local data files, EVERY workstream MUST have `kind: \"papers\"` (verbatim verified PDF passages and cross-paper synthesis; no Python data scripts).",
         ]),
     "- Write every `title` (max 80 chars) and `goal` (max 320 chars) in plain scientific English without raw snake_case column dumps or `{{...}}` placeholders.",
+    ...(options.existingFindings && options.existingFindings.length > 0
+      ? [
+          "- Build on `existingFindings` and `reusableChecks` from earlier questions instead of duplicating work that has already been verified.",
+        ]
+      : []),
     "- Respect all scientist `guidance` notes and avoid repeating proposals already rejected in `rejectedChangeNotes`.",
     "- Leave `checks` and `changes` omitted or empty (`[]`).",
   ].join("\n");
@@ -1214,8 +1343,18 @@ export function createWorkerTaskPrompt(
   const targetClaimId = context.targetClaimId;
   const targetTestRole: PlannedTestRole = context.targetTestRole ?? workstream.role ?? "primary";
 
+  const activeQuestionText = (context.activeQuestion?.text ?? project.question).trim();
   const payload: Record<string, unknown> = {
-    question: project.question.trim(),
+    question: activeQuestionText,
+    ...(context.activeQuestion !== undefined ? { activeQuestionId: context.activeQuestion.id } : {}),
+    ...(context.otherQuestions && context.otherQuestions.length > 0
+      ? {
+          otherQuestions: context.otherQuestions.map((q) => ({
+            id: q.id,
+            text: q.text,
+          })),
+        }
+      : {}),
     scopeNotes: project.scopeNotes.trim(),
     assignedWorkstream: workstream,
     ...(targetClaimId !== undefined
@@ -1232,6 +1371,12 @@ export function createWorkerTaskPrompt(
       .map((s) => s.title),
     sourceFiles: [...sourceFiles],
   };
+  if (context.existingFindings && context.existingFindings.length > 0) {
+    payload.existingFindings = context.existingFindings;
+  }
+  if (context.reusableChecks && context.reusableChecks.length > 0) {
+    payload.reusableChecks = context.reusableChecks;
+  }
   if (!isPapersOnlyWorker && csvProfiles.length > 0) {
     payload.csvProfiles = summarizeCsvProfilesForPrompt(csvProfiles);
   }
@@ -1294,6 +1439,11 @@ export function createWorkerTaskPrompt(
               ]),
         ]),
     `- Use unique check IDs prefixed with your workstream slug (for example, \`chk-${workstream.id}-...\`) so they never collide with sibling workers.`,
+    ...(context.reusableChecks && context.reusableChecks.length > 0
+      ? [
+          "- Reuse already-verified checks in `reusableChecks` via `proposedEvidence` / `{{checkId:metric}}` whenever they already supply a needed metric, instead of re-running duplicate scripts.",
+        ]
+      : []),
     "- Write claim prose and titles in plain scientific English without raw snake_case column dumps.",
     "- Respect all scientist `guidance` notes and avoid repeating proposals already rejected in `rejectedChangeNotes`.",
   ].join("\n");
@@ -1308,21 +1458,46 @@ export function createWaveSynthesisPrompt(
   project: DraftProject,
   evaluated: EvaluatedProject,
   workerSummaries: ReadonlyArray<{ title: string; findingsAdded: number; checksAdded: number }>,
-  options: { targetClaim?: EvaluatedClaim; allowTargetReword?: boolean } = {},
+  options: {
+    targetClaim?: EvaluatedClaim;
+    allowTargetReword?: boolean;
+    activeQuestionId?: string;
+    activeQuestionText?: string;
+    otherQuestions?: ReadonlyArray<{ id: string; text: string; answerSummary?: string }>;
+  } = {},
 ): string {
+  const activeQuestionText = (options.activeQuestionText ?? project.question).trim();
+  const otherQuestions = options.otherQuestions ?? [];
+  const hasOtherQuestions = otherQuestions.length > 0;
+  const primaryQuestionId = project.questions?.[0]?.id ?? "q-1";
+
   const liveClaims = evaluated.claims
     .filter((c) => c.claim.retiredAt === undefined)
     .map((c) => ({
       id: c.claim.id,
       status: c.primaryStatus,
       role: c.claim.relevanceRole ?? "direct",
+      questionIds:
+        c.claim.questionIds && c.claim.questionIds.length > 0 ? c.claim.questionIds : [primaryQuestionId],
       text: c.claim.text,
       evidenceCheckIds: c.claim.evidence.map((e) => e.checkId),
     }));
 
   const dismissedSuggestions = project.dismissedQuestionSuggestions ?? [];
   const synthPayload: Record<string, unknown> = {
-    question: project.question.trim(),
+    question: activeQuestionText,
+    ...(options.activeQuestionId !== undefined ? { activeQuestionId: options.activeQuestionId } : {}),
+    ...(hasOtherQuestions
+      ? {
+          otherQuestions: otherQuestions.map((q) => ({
+            id: q.id,
+            text: q.text,
+            ...(q.answerSummary !== undefined && q.answerSummary.trim().length > 0
+              ? { answerSummary: q.answerSummary.trim() }
+              : {}),
+          })),
+        }
+      : {}),
     completedWorkers: workerSummaries,
     liveFindings: liveClaims,
     ...(dismissedSuggestions.length > 0 ? { dismissedQuestionSuggestions: dismissedSuggestions } : {}),
@@ -1339,6 +1514,28 @@ export function createWaveSynthesisPrompt(
       : {}),
   };
 
+  const crossQuestionSchemaFields = hasOtherQuestions
+    ? ', "crossLinks"?: [{ "claimId": "...", "questionId": "..." }], "updatedOtherAnswers"?: { "<questionId>": "..." }'
+    : "";
+  const refinedField =
+    options.targetClaim !== undefined && options.allowTargetReword !== false
+      ? ', "refinedTargetClaimText"?: "..."'
+      : "";
+  let stepNum = 3;
+  const extraSteps: string[] = [];
+  if (hasOtherQuestions) {
+    stepNum += 1;
+    extraSteps.push(
+      `${stepNum}. OPTIONAL \`crossLinks\` and \`updatedOtherAnswers\`: whenever a verified finding in \`liveFindings\` ALSO directly bears on another question in \`otherQuestions\`, emit \`{ "claimId": "<id from liveFindings>", "questionId": "<id from otherQuestions>" }\` in \`crossLinks\`. ONLY for those other questions that gained a cross-linked finding, provide an updated plain-English answer (following the same 2-sentence style) in \`updatedOtherAnswers["<questionId>"]\`. Omit both if no finding crosses over.`,
+    );
+  }
+  if (options.targetClaim !== undefined && options.allowTargetReword !== false) {
+    stepNum += 1;
+    extraSteps.push(
+      `${stepNum}. OPTIONAL \`refinedTargetClaimText\`: if target claim \`"${options.targetClaim.claim.id}"\` was phrased as a rough hypothesis and should be tightened once into a crisp 1-sentence finding grounded in its landed checks, provide \`refinedTargetClaimText\`; otherwise omit it.`,
+    );
+  }
+
   return [
     "You are synthesizing the results of a completed parallel investigation wave into a concise answer.",
     "Do NOT write Python scripts, do NOT run checks, do NOT propose `checks` or `changes`, and do NOT search the web.",
@@ -1347,19 +1544,18 @@ export function createWaveSynthesisPrompt(
     JSON.stringify(synthPayload, null, 2),
     "",
     "Task:",
-    `Write \`proposal.json\` with \`{ "answerSummary": "...", "hypotheses": [...], "questionSuggestion"?: { "text": "...", "rationale": "..." }${options.targetClaim !== undefined && options.allowTargetReword !== false ? ', "refinedTargetClaimText"?: "..."' : ""} }\`:`,
-    `1. Set \`answerSummary\` to ${ANSWER_SUMMARY_STYLE_RULE}, combining the verified findings above.`,
+    `Write \`proposal.json\` with \`{ "answerSummary": "...", "hypotheses": [...], "questionSuggestion"?: { "kind": "refine" | "new-question", "text": "...", "rationale": "..." }${crossQuestionSchemaFields}${refinedField} }\`:`,
+    `1. Set \`answerSummary\` to ${ANSWER_SUMMARY_STYLE_RULE}, combining the verified findings above for the active \`question\`.`,
     "   - Do NOT invent facts not present in `liveFindings`, and do NOT include raw `{{...}}` placeholders, parenthetical metric dumps, confidence intervals, p-values, or raw column names—leave exact metrics and figures to the Findings below.",
     "2. Set `hypotheses` to 2 to 4 **overarching scientific or mechanistic hypotheses** to investigate next (NOT tiny routine metric tweaks or narrow parameter nudges). Each item: `{ \"text\": \"1 plain overarching scientific sentence\", \"explainsClaimId\"?: \"<id from liveFindings>\", \"competingGroupId\"?: \"short-slug\", \"needsData\"?: \"exact missing measurement if files cannot test it\", \"plannedTests\"?: [{ \"text\": \"Concrete test step\", \"role\": \"primary\" | \"control\" | \"break-it\" }] }`.",
     "   - Whenever a hypothesis can be tested on the current files (`needsData` omitted), attach as many concrete `plannedTests` as genuinely needed: use `role: \"primary\"` for the main test and `role: \"break-it\"` or `role: \"control\"` for subgroup, ablation, sensitivity, or negative-control angles (so subgroup fragility downgrades a Finding to Fragile rather than falsely marking it Rejected).",
     "   - Include `needsData` ONLY when the current files genuinely lack the measurement needed (omit `plannedTests` when `needsData` is set).",
     "   - Write each `text` and `plannedTests[].text` in plain scientific English with NO `{{...}}` placeholders, NO raw column names, and NO dense parenthetical stats.",
-    "3. OPTIONAL `questionSuggestion`: emit `{ \"text\": \"...\", \"rationale\": \"1 concise sentence\" }` ONLY when the landed findings genuinely point to a sharper, more accurate, or shifted overarching research question. Omit `questionSuggestion` whenever the current `question` already fits well, and NEVER repeat anything in `dismissedQuestionSuggestions` or equivalent to the current `question`.",
-    ...(options.targetClaim !== undefined && options.allowTargetReword !== false
-      ? [
-          `4. OPTIONAL \`refinedTargetClaimText\`: if target claim \`"${options.targetClaim.claim.id}"\` was phrased as a rough hypothesis and should be tightened once into a crisp 1-sentence finding grounded in its landed checks, provide \`refinedTargetClaimText\`; otherwise omit it.`,
-        ]
-      : []),
+    "3. OPTIONAL `questionSuggestion`: emit `{ \"kind\": \"refine\" | \"new-question\", \"text\": \"...\", \"rationale\": \"1 concise sentence\" }` ONLY when genuinely warranted:",
+    "   - Use `\"kind\": \"new-question\"` ONLY when the landed findings uncover a genuinely separate overarching research question that deserves its own Answer (NEVER for a single testable Hypothesis — those belong in `hypotheses`).",
+    "   - Use `\"kind\": \"refine\"` ONLY for sharper, more accurate wording of the current `question`.",
+    "   - Omit `questionSuggestion` whenever the current `question` already fits well, and NEVER repeat anything in `dismissedQuestionSuggestions`, the current `question`, or any question in `otherQuestions`.",
+    ...extraSteps,
     "- Leave `checks` and `changes` omitted or empty (`[]`).",
   ].join("\n");
 }

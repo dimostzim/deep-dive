@@ -17,6 +17,7 @@ import type {
   EvaluatedProject,
   MetricInterval,
   MetricPrediction,
+  ProjectQuestion,
   TrackedChange,
 } from "./types.ts";
 
@@ -1325,6 +1326,82 @@ export function escapeHtml(value: string): string {
     .replaceAll("'", "&#39;");
 }
 
+function getRenderQuestions(project: DraftProject): ProjectQuestion[] {
+  if (project.questions !== undefined && project.questions.length > 0) {
+    return project.questions.map((q, idx) => {
+      if (idx !== 0) return q;
+      const text = project.question.trim().length > 0 ? project.question.trim() : q.text.trim();
+      return {
+        ...q,
+        text,
+        ...(project.answerSummary !== undefined ? { answerSummary: project.answerSummary } : {}),
+      };
+    });
+  }
+  const trimmed = project.question.trim();
+  if (trimmed.length === 0) return [];
+  return [
+    {
+      id: "q-1",
+      text: trimmed,
+      ...(project.answerSummary !== undefined ? { answerSummary: project.answerSummary } : {}),
+      createdAt: project.createdAt,
+      updatedAt: project.updatedAt,
+    },
+  ];
+}
+
+function getRenderClaimQuestionIds(claim: Claim, primaryQuestionId: string): string[] {
+  if (claim.questionIds !== undefined && claim.questionIds.length > 0) {
+    const out: string[] = [];
+    for (const raw of claim.questionIds) {
+      const t = raw.trim();
+      if (t.length > 0 && !out.includes(t)) out.push(t);
+    }
+    if (out.length > 0) return out;
+  }
+  return [primaryQuestionId];
+}
+
+function renderOverviewMarkdownLines(resolvedOverview: string): string[] {
+  const rawLines = resolvedOverview
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (rawLines.length <= 1) {
+    return [sanitizeMarkdownInline(resolvedOverview)];
+  }
+  return rawLines.map((line) => {
+    const bulletMatch = /^[-*•]\s+(.+)$/.exec(line);
+    if (bulletMatch) {
+      return `- ${sanitizeMarkdownInline(bulletMatch[1]!)}`;
+    }
+    return sanitizeMarkdownInline(line);
+  });
+}
+
+function renderOverviewHtmlBody(resolvedOverview: string): string {
+  const rawLines = resolvedOverview
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  const bullets: string[] = [];
+  const leads: string[] = [];
+  for (const line of rawLines) {
+    const bulletMatch = /^[-*•]\s+(.+)$/.exec(line);
+    if (bulletMatch) {
+      bullets.push(bulletMatch[1]!);
+    } else {
+      leads.push(line);
+    }
+  }
+  if (bullets.length === 0) {
+    return ` ${escapeHtml(resolvedOverview)}`;
+  }
+  const leadHtml = leads.length > 0 ? ` ${escapeHtml(leads.join(" "))}` : "";
+  const listHtml = `<ul class="guidance-list">${bullets.map((b) => `<li>${escapeHtml(b)}</li>`).join("")}</ul>`;
+  return `${leadHtml}${listHtml}`;
+}
 function escapeMarkdownHtml(value: string): string {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
@@ -1640,23 +1717,42 @@ export function renderDraftMarkdown(evaluated: EvaluatedProject): string {
   );
   lines.push("");
 
-  lines.push("## Question");
-  lines.push("");
-  lines.push(sanitizeMarkdownInline(resolvedQuestion));
-  lines.push("");
+  const renderQuestions = getRenderQuestions(project);
+  const isMultiQuestion = renderQuestions.length >= 2;
+  const primaryQuestionId = renderQuestions[0]?.id ?? "q-1";
 
-  if (project.answerSummary !== undefined && project.answerSummary.trim().length > 0) {
-    const resolvedAnswer = resolveInline(project.answerSummary);
-    lines.push("## Answer");
+  if (isMultiQuestion) {
+    lines.push("## Questions");
     lines.push("");
-    lines.push(sanitizeMarkdownInline(resolvedAnswer));
+    for (let qi = 0; qi < renderQuestions.length; qi += 1) {
+      const q = renderQuestions[qi]!;
+      const label = `Q${qi + 1}`;
+      lines.push(`### ${label}: ${sanitizeMarkdownInline(resolveInline(q.text))}`);
+      lines.push("");
+      if (q.answerSummary !== undefined && q.answerSummary.trim().length > 0) {
+        lines.push(`**Answer:** ${sanitizeMarkdownInline(resolveInline(q.answerSummary.trim()))}`);
+        lines.push("");
+      }
+    }
+  } else {
+    lines.push("## Question");
     lines.push("");
+    lines.push(sanitizeMarkdownInline(resolvedQuestion));
+    lines.push("");
+
+    if (project.answerSummary !== undefined && project.answerSummary.trim().length > 0) {
+      const resolvedAnswer = resolveInline(project.answerSummary);
+      lines.push("## Answer");
+      lines.push("");
+      lines.push(sanitizeMarkdownInline(resolvedAnswer));
+      lines.push("");
+    }
   }
 
   if (resolvedOverview !== undefined) {
     lines.push("## Source Overview");
     lines.push("");
-    lines.push(sanitizeMarkdownInline(resolvedOverview));
+    lines.push(...renderOverviewMarkdownLines(resolvedOverview));
     lines.push("");
   }
 
@@ -1712,6 +1808,61 @@ export function renderDraftMarkdown(evaluated: EvaluatedProject): string {
   if (activeClaims.length === 0) {
     lines.push("_No claims recorded yet._");
     lines.push("");
+  } else if (isMultiQuestion) {
+    const questionIndexById = new Map(renderQuestions.map((q, idx) => [q.id, idx]));
+    const primaryByQ = new Map<string, EvaluatedClaim[]>();
+    const crossRefsByQ = new Map<string, Array<{ claim: EvaluatedClaim; fromLabel: string }>>();
+    for (const q of renderQuestions) {
+      primaryByQ.set(q.id, []);
+      crossRefsByQ.set(q.id, []);
+    }
+    for (const item of activeClaims) {
+      const qIds = getRenderClaimQuestionIds(item.claim, primaryQuestionId).filter((id) =>
+        questionIndexById.has(id),
+      );
+      const effectiveIds = qIds.length > 0 ? qIds : [primaryQuestionId];
+      const primaryId = effectiveIds[0]!;
+      const primaryIdx = questionIndexById.get(primaryId) ?? 0;
+      primaryByQ.get(primaryId)!.push(item);
+      for (const secondaryId of effectiveIds.slice(1)) {
+        crossRefsByQ.get(secondaryId)!.push({ claim: item, fromLabel: `Q${primaryIdx + 1}` });
+      }
+    }
+    for (let qi = 0; qi < renderQuestions.length; qi += 1) {
+      const q = renderQuestions[qi]!;
+      const qPrimary = primaryByQ.get(q.id) ?? [];
+      const qCross = crossRefsByQ.get(q.id) ?? [];
+      lines.push(`### Q${qi + 1}: ${sanitizeMarkdownInline(resolveInline(q.text))}`);
+      lines.push("");
+      if (qPrimary.length === 0 && qCross.length === 0) {
+        lines.push("_No claims linked to this question yet._");
+        lines.push("");
+        continue;
+      }
+      const sections = groupClaimsForDisplay(qPrimary);
+      for (const section of sections) {
+        if (section.kind === "competing-group") {
+          lines.push(`#### Competing Claims (${formatMarkdownCodeSpan(section.groupId)})`);
+          lines.push("");
+          for (const member of section.claims) {
+            lines.push(...renderClaimMarkdownBlock(member, project.checks, checkFreshness, "#####"));
+          }
+        } else {
+          lines.push(...renderClaimMarkdownBlock(section.claim, project.checks, checkFreshness, "####"));
+        }
+      }
+      if (qCross.length > 0) {
+        lines.push("#### Cross-linked findings");
+        lines.push("");
+        for (const ref of qCross) {
+          const prose = truncatePlainText(formatClaimProsePlain(ref.claim, project.checks, checkFreshness), 120);
+          lines.push(
+            `- ${formatMarkdownCodeSpan(ref.claim.claim.id)} (primary in ${ref.fromLabel}): ${sanitizeMarkdownInline(prose)}`,
+          );
+        }
+        lines.push("");
+      }
+    }
   } else {
     const sections = groupClaimsForDisplay(activeClaims);
     for (const section of sections) {
@@ -2169,25 +2320,85 @@ export function renderDraftHtml(
 
   const allChecks = Object.values(project.checks).sort((a, b) => a.id.localeCompare(b.id));
   const claimsById = new Map(claims.map((c) => [c.claim.id, c]));
-  const sections = groupClaimsForDisplay(activeClaims);
+  const renderQuestions = getRenderQuestions(project);
+  const isMultiQuestion = renderQuestions.length >= 2;
+  const primaryQuestionId = renderQuestions[0]?.id ?? "q-1";
 
-  const claimsHtml =
-    sections.length === 0
-      ? `<p class="empty-state">No active claims recorded yet.</p>`
-      : sections
-          .map((section) => {
-            if (section.kind === "competing-group") {
-              const membersHtml = section.claims
-                .map((member) => renderClaimCardHtml(member, project.checks, checkFreshness, figureUris))
-                .join("");
-              return `<section class="competing-group" data-competing-group="${escapeHtml(section.groupId)}">
-                <div class="competing-header">Competing Explanations</div>
-                <div class="competing-grid">${membersHtml}</div>
-              </section>`;
-            }
-            return renderClaimCardHtml(section.claim, project.checks, checkFreshness, figureUris);
-          })
-          .join("");
+  const renderSectionsHtml = (list: readonly EvaluatedClaim[]): string => {
+    const listSections = groupClaimsForDisplay(list);
+    return listSections
+      .map((section) => {
+        if (section.kind === "competing-group") {
+          const membersHtml = section.claims
+            .map((member) => renderClaimCardHtml(member, project.checks, checkFreshness, figureUris))
+            .join("");
+          return `<section class="competing-group" data-competing-group="${escapeHtml(section.groupId)}">
+            <div class="competing-header">Competing Explanations</div>
+            <div class="competing-grid">${membersHtml}</div>
+          </section>`;
+        }
+        return renderClaimCardHtml(section.claim, project.checks, checkFreshness, figureUris);
+      })
+      .join("");
+  };
+
+  let claimsHtml: string;
+  if (activeClaims.length === 0) {
+    claimsHtml = `<p class="empty-state">No active claims recorded yet.</p>`;
+  } else if (isMultiQuestion) {
+    const questionIndexById = new Map(renderQuestions.map((q, idx) => [q.id, idx]));
+    const primaryByQ = new Map<string, EvaluatedClaim[]>();
+    const crossRefsByQ = new Map<string, Array<{ claim: EvaluatedClaim; fromLabel: string }>>();
+    for (const q of renderQuestions) {
+      primaryByQ.set(q.id, []);
+      crossRefsByQ.set(q.id, []);
+    }
+    for (const item of activeClaims) {
+      const qIds = getRenderClaimQuestionIds(item.claim, primaryQuestionId).filter((id) =>
+        questionIndexById.has(id),
+      );
+      const effectiveIds = qIds.length > 0 ? qIds : [primaryQuestionId];
+      const primaryId = effectiveIds[0]!;
+      const primaryIdx = questionIndexById.get(primaryId) ?? 0;
+      primaryByQ.get(primaryId)!.push(item);
+      for (const secondaryId of effectiveIds.slice(1)) {
+        crossRefsByQ.get(secondaryId)!.push({ claim: item, fromLabel: `Q${primaryIdx + 1}` });
+      }
+    }
+    claimsHtml = renderQuestions
+      .map((q, qi) => {
+        const qPrimary = primaryByQ.get(q.id) ?? [];
+        const qCross = crossRefsByQ.get(q.id) ?? [];
+        const qAnswer =
+          q.answerSummary !== undefined && q.answerSummary.trim().length > 0
+            ? `<div class="answer-box"><strong>Answer:</strong> ${escapeHtml(resolveInline(q.answerSummary.trim()))}</div>`
+            : "";
+        const bodyHtml =
+          qPrimary.length > 0
+            ? renderSectionsHtml(qPrimary)
+            : qCross.length === 0
+              ? `<p class="empty-state">No active claims linked to this question yet.</p>`
+              : "";
+        const crossHtml =
+          qCross.length > 0
+            ? `<div class="guidance-box"><strong>Cross-linked findings:</strong><ul class="guidance-list">${qCross
+                .map((ref) => {
+                  const prose = truncatePlainText(formatClaimProsePlain(ref.claim, project.checks, checkFreshness), 120);
+                  return `<li><code>${escapeHtml(ref.claim.claim.id)}</code> (from ${escapeHtml(ref.fromLabel)}): ${escapeHtml(prose)}</li>`;
+                })
+                .join("")}</ul></div>`
+            : "";
+        return `<section class="question-section" data-question-id="${escapeHtml(q.id)}">
+          <div class="question-box"><strong>Q${qi + 1}:</strong> ${escapeHtml(resolveInline(q.text))}</div>
+          ${qAnswer}
+          ${bodyHtml}
+          ${crossHtml}
+        </section>`;
+      })
+      .join("");
+  } else {
+    claimsHtml = renderSectionsHtml(activeClaims);
+  }
 
   const ruledOutHtml =
     ruledOutClaims.length > 0
@@ -2235,13 +2446,24 @@ export function renderDraftHtml(
     .map((q) => resolveInline(q.trim()).trim())
     .filter((q) => q.length > 0);
 
-  const answerHtml =
-    resolvedAnswer !== undefined
-      ? `<div class="answer-box"><strong>Answer:</strong> ${escapeHtml(resolvedAnswer)}</div>`
-      : "";
+  const headerQuestionsHtml = isMultiQuestion
+    ? renderQuestions
+        .map((q, qi) => {
+          const qAns =
+            q.answerSummary !== undefined && q.answerSummary.trim().length > 0
+              ? `<div class="answer-box"><strong>A${qi + 1}:</strong> ${escapeHtml(resolveInline(q.answerSummary.trim()))}</div>`
+              : "";
+          return `<div class="question-box"><strong>Q${qi + 1}:</strong> ${escapeHtml(resolveInline(q.text))}</div>${qAns}`;
+        })
+        .join("\n      ")
+    : `<div class="question-box"><strong>Question:</strong> ${escapeHtml(resolvedQuestion)}</div>${
+        resolvedAnswer !== undefined
+          ? `\n      <div class="answer-box"><strong>Answer:</strong> ${escapeHtml(resolvedAnswer)}</div>`
+          : ""
+      }`;
   const overviewHtml =
     resolvedOverview !== undefined
-      ? `<div class="scope-box"><strong>Source overview:</strong> ${escapeHtml(resolvedOverview)}</div>`
+      ? `<div class="scope-box"><strong>Source overview:</strong>${renderOverviewHtmlBody(resolvedOverview)}</div>`
       : "";
   const openDirectionBrief = hasOpenDirectionBrief(project) ? project.directionBrief : undefined;
   const suggestedHtml =
@@ -2681,8 +2903,7 @@ export function renderDraftHtml(
     <header class="doc-head">
       <h1>${escapeHtml(resolvedTitle)}</h1>
       <div class="doc-meta">Evaluated ${escapeHtml(evaluatedAt)} &middot; ${activeClaims.length} claim${activeClaims.length === 1 ? "" : "s"}${ruledOutClaims.length > 0 ? ` &middot; ${ruledOutClaims.length} rejected` : ""}${dismissedClaims.length > 0 ? ` &middot; ${dismissedClaims.length} dismissed` : ""} &middot; ${allChecks.length} check${allChecks.length === 1 ? "" : "s"} &middot; ${pendingChanges.length} pending change${pendingChanges.length === 1 ? "" : "s"}</div>
-      <div class="question-box"><strong>Question:</strong> ${escapeHtml(resolvedQuestion)}</div>
-      ${answerHtml}
+      ${headerQuestionsHtml}
       ${overviewHtml}
       ${suggestedHtml}
       ${guidanceHtml}

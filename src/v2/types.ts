@@ -252,6 +252,8 @@ export interface Claim {
   evidence: ClaimEvidenceLink[];
   /** Optional editable list of planned tests under this hypothesis or finding. */
   plannedTests?: PlannedTest[];
+  /** Question IDs this claim addresses (absent/empty defaults to Q1 for backward compatibility). */
+  questionIds?: string[];
   /** Optional shared identifier grouping rival explanations during early exploration. */
   competingGroupId?: string;
   /** Optional parent claim ID when this claim narrows/refines an earlier claim; support requires disjoint data. */
@@ -354,10 +356,30 @@ export interface ProjectDirectionBrief {
   resolvedAt?: string;
 }
 
+export type QuestionSuggestionKind = "refine" | "new-question";
+
 export interface QuestionSuggestion {
+  /** Stable identifier used to reject stale Apply/Dismiss clicks with 409. */
+  id?: string;
+  /** "refine" updates the current question in place; "new-question" opens an additional overarching Question. */
+  kind?: QuestionSuggestionKind;
   text: string;
   rationale: string;
+  /** Target question ID when kind === "refine" (defaults to Q1). */
+  forQuestionId?: string;
   createdAt: string;
+}
+
+export interface ProjectQuestion {
+  id: string;
+  text: string;
+  answerSummary?: string;
+  /** Hash of linked live Claim IDs + statuses when answerSummary was last written. */
+  answerBasis?: string;
+  /** Previous wording saved on wording replacement, enabling 1-click revert (cleared on manual edit). */
+  previousQuestion?: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface DraftProject {
@@ -365,9 +387,11 @@ export interface DraftProject {
   id: string;
   title: string;
   question: string;
+  /** Optional list of interconnected research questions sharing this project's evidence base. Q1 mirrors `question` & `answerSummary`. */
+  questions?: ProjectQuestion[];
   /** Previous question saved when applying a question refinement suggestion, enabling 1-click revert. */
   previousQuestion?: string;
-  /** Optional quiet question refinement suggested by synthesis (never auto-applied). */
+  /** Optional quiet question refinement or new-question suggestion emitted by synthesis (never auto-applied). */
   questionSuggestion?: QuestionSuggestion;
   /** Normalized question suggestion texts previously dismissed by the scientist. */
   dismissedQuestionSuggestions?: string[];

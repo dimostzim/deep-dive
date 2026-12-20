@@ -3,6 +3,7 @@
 import type { AgentProgramChoice } from "../../shared/api.ts";
 import type {
   V2AddClaimRequest,
+  V2AddQuestionRequest,
   V2AskRequest,
   V2AutopilotConfig,
   V2BreakItRequest,
@@ -10,6 +11,7 @@ import type {
   V2CreateProjectRequest,
   V2DismissClaimRequest,
   V2EditClaimRequest,
+  V2EditQuestionRequest,
   V2ExportRequest,
   V2ExportResponse,
   V2GuidanceRequest,
@@ -27,6 +29,7 @@ import type {
   V2SearchSettingsRequest,
   V2SelectQuestionRequest,
   V2StartDirectionRequest,
+  V2TestAllRequest,
   V2UndoFullAutoResponse,
   V2UpdateMetaRequest,
   V2UpdateParamsRequest,
@@ -286,7 +289,7 @@ export const searchV2Sources = async (
 
 export const testAllV2NextTests = async (
   id: string,
-  req?: { claimIds?: string[]; choice?: AgentProgramChoice },
+  req?: V2TestAllRequest,
 ): Promise<V2ProjectStateResponse> => {
   const payload = await requestV2Json<V2ProjectStateResponse | { state: V2ProjectStateResponse }>(
     `${v2ProjectPath(id)}/test-all`,
@@ -369,6 +372,35 @@ export const resolveV2DirectionGrill = async (
     {
       method: "POST",
       body: JSON.stringify(req),
+    },
+  );
+  return unwrapProjectState(payload);
+};
+
+export const addV2ProjectQuestion = async (
+  projectId: string,
+  body: V2AddQuestionRequest,
+): Promise<V2ProjectStateResponse> => {
+  const payload = await requestV2Json<V2ProjectStateResponse | { state: V2ProjectStateResponse }>(
+    `${v2ProjectPath(projectId)}/questions`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
+  return unwrapProjectState(payload);
+};
+
+export const editV2ProjectQuestion = async (
+  projectId: string,
+  questionId: string,
+  body: V2EditQuestionRequest,
+): Promise<V2ProjectStateResponse> => {
+  const payload = await requestV2Json<V2ProjectStateResponse | { state: V2ProjectStateResponse }>(
+    `${v2ProjectPath(projectId)}/questions/${encodeURIComponent(questionId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(body),
     },
   );
   return unwrapProjectState(payload);

@@ -19,7 +19,9 @@ import type {
   PlannedTestRole,
   ProjectDirectionBrief,
   ProjectGuidanceItem,
+  ProjectQuestion,
   QuestionSuggestion,
+  QuestionSuggestionKind,
   RecommendedSourceRecord,
   SearchAttemptRecord,
 } from "./types.ts";
@@ -35,7 +37,9 @@ export type {
   PlannedTest,
   PlannedTestRole,
   ProjectDirectionBrief,
+  ProjectQuestion,
   QuestionSuggestion,
+  QuestionSuggestionKind,
   RecommendedSourceRecord,
   SearchAttemptRecord,
 };
@@ -112,6 +116,7 @@ export interface V2AutopilotConfig {
   choice?: AgentProgramChoice;
   crossProviderBreakIt?: boolean;
   allowWebSearch?: boolean;
+  questionId?: string;
 }
 
 export interface V2AutopilotStatus {
@@ -147,6 +152,9 @@ export interface V2ProjectStateResponse {
   suggestedQuestions?: string[];
   directionBrief?: ProjectDirectionBrief;
   answerSummary?: string;
+  questions?: ProjectQuestion[];
+  /** Question IDs whose stored answerSummary has drifted from their current linked Findings. */
+  staleQuestionAnswerIds?: string[];
   questionSuggestion?: QuestionSuggestion;
   previousQuestion?: string;
   lastRunSummary?: string;
@@ -180,6 +188,7 @@ export interface V2AddClaimRequest {
   text: string;
   competingGroupId?: string;
   plannedTests?: Array<{ id?: string; text: string; role?: PlannedTestRole }>;
+  questionId?: string;
 }
 
 export interface V2EditClaimRequest {
@@ -188,8 +197,23 @@ export interface V2EditClaimRequest {
   plannedTests?: Array<{ id?: string; text: string; role?: PlannedTestRole }> | null;
 }
 
+export interface V2AddQuestionRequest {
+  text: string;
+  startRun?: boolean;
+  choice?: AgentProgramChoice;
+}
+
+export interface V2EditQuestionRequest {
+  text: string;
+}
+
 export interface V2QuestionSuggestionRequest {
-  action: "apply" | "dismiss" | "revert";
+  action: "apply" | "add-and-run" | "dismiss" | "revert";
+  /** Required on apply/add-and-run/dismiss when suggestion carries an id; rejects stale clicks with 409. */
+  suggestionId?: string;
+  /** Target question ID for apply/revert (defaults to Q1). */
+  questionId?: string;
+  choice?: AgentProgramChoice;
 }
 
 export interface V2UpdateParamsRequest {
@@ -217,6 +241,8 @@ export interface V2AskRequest {
   choice?: AgentProgramChoice;
   saveAsFocus?: boolean;
   isHypothesis?: boolean;
+  /** Active question ID when running in a multi-question project (defaults to Q1). */
+  questionId?: string;
   /** Explicit per-prompt web search setting from the bottom composer's Web toggle. */
   allowWebSearch?: boolean;
 }
@@ -320,6 +346,7 @@ export interface V2SearchRequest {
 
 export interface V2TestAllRequest {
   claimIds?: string[];
+  questionId?: string;
   choice?: AgentProgramChoice;
 }
 

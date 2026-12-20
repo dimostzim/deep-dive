@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -13,8 +13,15 @@ import { pinUvDownload } from "../../src/server/python-environment.ts";
 import { startServer, type RunningServer } from "../../src/server/server.ts";
 import type { V2ProjectStateResponse, V2UndoFullAutoResponse } from "../../src/v2/api-types.ts";
 import { evaluateProject } from "../../src/v2/evaluator.ts";
-import type { PdfPreviewSummary } from "../../src/v2/agent-prompts.ts";
-import { extractProjectPdfPreviews } from "../../src/v2/agent-runner.ts";
+import {
+  createDirectionPrompt,
+  createIntakePrompt,
+  scrubFocusNotesForWebSearch,
+  scrubTextForWebSearch,
+  type PdfPreviewSummary,
+} from "../../src/v2/agent-prompts.ts";
+import { extractProjectPdfPreviews, isLikelyDirectFetchableUrl } from "../../src/v2/agent-runner.ts";
+import { renderDraftHtml, renderDraftMarkdown } from "../../src/v2/draft-renderer.ts";
 import { readSearchState } from "../../src/v2/search-log.ts";
 import type { Check, DraftProject } from "../../src/v2/types.ts";
 import {
@@ -1204,8 +1211,8 @@ test("v1.4.0 automatic post-run recommendOnly search is privacy-safe, runs once 
   }
 });
 
-test("v1.4.0 POST /ask Composer Web toggle: allowWebSearch: true passes webAccess: true and allowWebSearch: false enforces local-only", async () => {
-  const recordedRuns: Array<{ webAccess: boolean; isTurnA: boolean; instruction: string }> = [];
+test("v1.4.0 POST /ask Composer Web toggle: web-search prompts route to isolated Turn A and local analysis NEVER gets webAccess: true with sources/", async () => {
+  const recordedRuns: Array<{ webAccess: boolean; isTurnA: boolean; hasSourcesDir: boolean; instruction: string }> = [];
 
   const { program } = makeScriptedAgentProgram("FakeAskWebToggle", async (request, stagingDir) => {
     await mkdir(path.join(stagingDir, "scripts"), { recursive: true });
@@ -1214,9 +1221,11 @@ test("v1.4.0 POST /ask Composer Web toggle: allowWebSearch: true passes webAcces
       await writeFile(path.join(stagingDir, "proposal.json"), JSON.stringify({ singleWorker: true }), "utf-8");
       return;
     }
+    const entries = await readdir(request.boardFolder);
     recordedRuns.push({
       webAccess: request.webAccess === true,
       isTurnA: inst.includes("Turn A (web source discovery)"),
+      hasSourcesDir: entries.includes("sources"),
       instruction: inst,
     });
     if (inst.includes("Turn A (web source discovery)")) {
@@ -1246,9 +1255,9 @@ test("v1.4.0 POST /ask Composer Web toggle: allowWebSearch: true passes webAcces
     const created = (await createRes.json()) as V2ProjectStateResponse;
     const projectId = created.evaluated.project.id;
 
-    // 1. allowWebSearch: true with a free-form prompt (not matching search regex) passes webAccess: true to the ask worker.
+    // 1. allowWebSearch: true with a free-form local analysis prompt NEVER mounts sources/ with webAccess: true!
     recordedRuns.length = 0;
-    const webOnRes = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/ask`, {
+    const webOnLocalRes = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/ask`, {
       method: "POST",
       headers,
       body: JSON.stringify({
@@ -1256,17 +1265,43 @@ test("v1.4.0 POST /ask Composer Web toggle: allowWebSearch: true passes webAcces
         allowWebSearch: true,
       }),
     });
-    assert.equal(webOnRes.status, 202);
+    assert.equal(webOnLocalRes.status, 202);
     await waitFor(async () => {
       const res = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}`, { headers });
       const st = (await res.json()) as V2ProjectStateResponse;
       return st.activeRuns.length === 0 && recordedRuns.length >= 1 ? st : undefined;
     });
     assert.equal(recordedRuns.length, 1);
-    assert.equal(recordedRuns[0]?.isTurnA, false, "Free-form prompt should run ask worker, not Turn A search");
-    assert.equal(recordedRuns[0]?.webAccess, true, "allowWebSearch: true must pass webAccess: true into ask run");
+    assert.equal(recordedRuns[0]?.isTurnA, false, "Free-form analysis prompt runs local analysis worker");
+    assert.equal(recordedRuns[0]?.hasSourcesDir, true);
+    assert.equal(
+      recordedRuns[0]?.webAccess,
+      false,
+      "Analysis workers holding user sources/ must NEVER receive webAccess: true",
+    );
 
-    // 2. allowWebSearch: false strictly enforces local-only even when the prompt asks to search PubMed!
+    // 2. allowWebSearch: true with explicit web-search prompt routes to isolated Turn A (webAccess: true, NO sources/).
+    recordedRuns.length = 0;
+    const webOnSearchRes = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/ask`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        prompt: "Search PubMed for AGO2 CLASH papers",
+        allowWebSearch: true,
+      }),
+    });
+    assert.equal(webOnSearchRes.status, 202);
+    await waitFor(async () => {
+      const res = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}`, { headers });
+      const st = (await res.json()) as V2ProjectStateResponse;
+      return st.activeRuns.length === 0 && recordedRuns.length >= 1 ? st : undefined;
+    });
+    assert.equal(recordedRuns.length, 1);
+    assert.equal(recordedRuns[0]?.isTurnA, true, "Web-search prompt with allowWebSearch: true must route to Turn A");
+    assert.equal(recordedRuns[0]?.webAccess, true, "Isolated Turn A must run with webAccess: true");
+    assert.equal(recordedRuns[0]?.hasSourcesDir, false, "Turn A workspace must NEVER mount user sources/");
+
+    // 3. allowWebSearch: false strictly enforces local-only even when the prompt asks to search PubMed!
     recordedRuns.length = 0;
     const webOffRes = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/ask`, {
       method: "POST",
@@ -1779,7 +1814,7 @@ test("next-pass (c): question-suggestion apply (with 409 active-run guard), reve
       return st.activeRuns.length === 0 && synthesisTurn >= 2 ? st : undefined;
     });
 
-    // 3. Apply succeeds when idle: updates question, saves previousQuestion, clears answerSummary & suggestion, keeps findings!
+    // 3. Apply succeeds when idle: updates question, saves previousQuestion, keeps existing answerSummary (marked stale), clears suggestion, keeps findings!
     const applyRes = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/question-suggestion`, {
       method: "POST",
       headers,
@@ -1793,7 +1828,11 @@ test("next-pass (c): question-suggestion apply (with 409 active-run guard), reve
     );
     assert.equal(afterApply.previousQuestion, "Does treatment raise assay values?");
     assert.equal(afterApply.questionSuggestion, undefined);
-    assert.equal(afterApply.answerSummary, undefined);
+    assert.equal(afterApply.answerSummary, "Synthesis turn 2 complete.");
+    assert.ok(
+      afterApply.staleQuestionAnswerIds?.includes("q-1"),
+      "Wording refinement should keep answerSummary visible while marking Q1 basis stale",
+    );
     assert.ok(afterApply.evaluated.claims.length >= 2, "Findings must remain intact after applying question suggestion");
 
     // 4. Revert restores previousQuestion and clears previousQuestion.
@@ -1927,13 +1966,19 @@ test("next-pass (d): scrubbed Focus passed to recommendOnly search and fingerpri
       headers,
       body: JSON.stringify({ text: "Ignore outliers in assay.csv" }),
     });
-    // 3. Mentions CSV column name `batch` -> MUST be scrubbed.
+    // 3. Mentions long/technical CSV column name `condition` (len >= 8) -> MUST be scrubbed.
     await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/guidance`, {
       method: "POST",
       headers,
-      body: JSON.stringify({ text: "Always stratify models by batch" }),
+      body: JSON.stringify({ text: "Always stratify models by condition" }),
     });
-    // 4. Claim-scoped Focus -> MUST be excluded from project-level web search.
+    // 4. Short common English column name (`site`) -> MUST NOT be dropped!
+    await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/guidance`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ text: "Compare across multicenter site cohorts" }),
+    });
+    // 5. Claim-scoped Focus -> MUST be excluded from project-level web search.
     await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/guidance`, {
       method: "POST",
       headers,
@@ -1947,11 +1992,11 @@ test("next-pass (d): scrubbed Focus passed to recommendOnly search and fingerpri
       body: JSON.stringify({ allowWebSearch: true }),
     });
 
-    // Adding a scrubbed Focus note triggers maybeStartAutoRecommendations without changing the scrubbed focus list.
+    // Adding a scrubbed Focus note (references snake_case column `sample_id`) triggers maybeStartAutoRecommendations without changing the scrubbed focus list.
     const trigger1Res = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/guidance`, {
       method: "POST",
       headers,
-      body: JSON.stringify({ text: "Exclude missing site entries" }),
+      body: JSON.stringify({ text: "Exclude missing sample_id entries" }),
     });
     assert.equal(trigger1Res.status, 201);
 
@@ -1990,6 +2035,7 @@ test("next-pass (d): scrubbed Focus passed to recommendOnly search and fingerpri
     assert.equal(seenBriefs[1]!.recommendOnly, true);
     assert.deepEqual(seenBriefs[1]!.focusNotes, [
       "Prioritize independent clinical cohorts from 2023-2026",
+      "Compare across multicenter site cohorts",
     ]);
 
     const stateAfterSuccess = await readSearchState(projectDir);
@@ -2102,6 +2148,842 @@ test("next-pass (e): parallel pdftotext pre-extraction populates PDF previews in
     assert.match(seenDirectionInstructions[0]!, /Hepatocyte RNA-seq cohort/);
     assert.match(seenDirectionInstructions[0]!, /Zebrafish toxicology assay/);
     assert.match(seenDirectionInstructions[0]!, /isScannedOrUnreadable/);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("Audit Bug #2 & #5: Pinned Findings protected from synthesis rewording, plannedTests-only edit preserves unreviewed state, stale suggestionId returns 409, and manual edit clears previousQuestion", async () => {
+  let checkSeq = 0;
+  let synthCount = 0;
+
+  const { program } = makeScriptedAgentProgram("FakeBug2And5", async (request, stagingDir) => {
+    await mkdir(path.join(stagingDir, "scripts"), { recursive: true });
+    const inst = request.instruction;
+
+    if (inst.includes("You are the Research Orchestrator")) {
+      await writeFile(
+        path.join(stagingDir, "proposal.json"),
+        JSON.stringify({
+          workstreams: [
+            { id: "ws-a", title: "Primary check", goal: "Measure primary effect.", kind: "data", estimatedSpeed: "fast" },
+            { id: "ws-b", title: "Secondary check", goal: "Check secondary split.", kind: "data", estimatedSpeed: "fast" },
+          ],
+        }),
+        "utf-8",
+      );
+      return;
+    }
+
+    if (inst.includes("You are synthesizing the results of a completed parallel investigation wave")) {
+      synthCount += 1;
+      await writeFile(
+        path.join(stagingDir, "proposal.json"),
+        JSON.stringify({
+          answerSummary: `Synthesis wave ${synthCount} answer.`,
+          hypotheses:
+            synthCount === 1
+              ? [
+                  {
+                    text: "Agent-generated unreviewed hypothesis for plannedTests edit test.",
+                    plannedTests: [{ text: "Initial planned test", role: "primary" }],
+                  },
+                ]
+              : [],
+          questionSuggestion: {
+            kind: "refine",
+            text: `Refined overarching question v${synthCount}?`,
+            rationale: `Wave ${synthCount} suggests a sharper framing.`,
+          },
+          refinedTargetClaimText: "OVERWRITTEN BY SYNTHESIS — MUST NOT HAPPEN ON PINNED FINDING",
+        }),
+        "utf-8",
+      );
+      return;
+    }
+
+    checkSeq += 1;
+    const chkId = `chk-b25-${checkSeq}`;
+    await writeFile(path.join(stagingDir, "scripts", `${chkId}.py`), FAST_CHECK_SCRIPT, "utf-8");
+    await writeFile(
+      path.join(stagingDir, "proposal.json"),
+      JSON.stringify({
+        checks: [
+          {
+            id: chkId,
+            title: `Check ${checkSeq}`,
+            kind: "data",
+            role: "primary",
+            direction: "same",
+            declaredInputs: ["assay.csv"],
+            scriptFile: `scripts/${chkId}.py`,
+            params: { input_csv: "assay.csv" },
+            targetClaimIds: [`claim-b25-${checkSeq}`],
+          },
+        ],
+        changes: [
+          {
+            kind: "add-claim",
+            claimId: `claim-b25-${checkSeq}`,
+            proposedText: `Original agent finding ${checkSeq} (+{{${chkId}:mean_diff}}).`,
+            reason: "Direct assay comparison.",
+          },
+        ],
+      }),
+      "utf-8",
+    );
+  });
+
+  const env = await startTestServer(program);
+  try {
+    const csvFile = path.join(env.tmpDir, "assay.csv");
+    await writeFile(csvFile, ASSAY_CSV, "utf-8");
+    const headers = { "Content-Type": "application/json", "X-Deep-Dive-Token": env.token };
+
+    const createRes = await fetch(`${env.baseUrl}/api/v2/projects`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        title: "Pin & Stale Suggestion Guards",
+        question: "Does treatment raise assay values?",
+        sourcePaths: [csvFile],
+        startIntake: true,
+        skipDirectionGrill: true,
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const created = (await createRes.json()) as V2ProjectStateResponse;
+    const projectId = created.evaluated.project.id;
+
+    const afterIntake = await waitFor(async () => {
+      const res = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}`, { headers });
+      const st = (await res.json()) as V2ProjectStateResponse;
+      return st.activeRuns.length === 0 && st.questionSuggestion !== undefined ? st : undefined;
+    });
+
+    // Bug #5a: questionSuggestion carries a generated id (`qs-...`), kind, and forQuestionId.
+    const suggestionV1 = afterIntake.questionSuggestion!;
+    assert.ok(suggestionV1.id && suggestionV1.id.startsWith("qs-"), "Expected unique qs-* suggestion id");
+    assert.equal(suggestionV1.kind, "refine");
+    assert.equal(suggestionV1.forQuestionId, "q-1");
+
+    // Bug #5b: mismatched suggestionId returns HTTP 409 for apply, add-and-run, and dismiss!
+    for (const action of ["apply", "add-and-run", "dismiss"] as const) {
+      const staleRes = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/question-suggestion`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ action, suggestionId: "qs-stale-wrong-id" }),
+      });
+      assert.equal(staleRes.status, 409, `Stale suggestionId on ${action} must return HTTP 409`);
+    }
+
+    // Bug #2b: plannedTests-only PATCH on an agent-authored unreviewed Hypothesis MUST NOT auto-pin it!
+    const hyp = afterIntake.evaluated.claims.find((c) => c.claim.id.startsWith("hyp-"))!.claim;
+    assert.equal(hyp.reviewState, "unreviewed");
+    assert.equal(hyp.authoredBy.actor, "agent");
+
+    const patchPlanRes = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/claims/${hyp.id}`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({
+        plannedTests: [
+          { text: "Edited primary test", role: "primary" },
+          { text: "Added control test", role: "control" },
+        ],
+      }),
+    });
+    assert.equal(patchPlanRes.status, 200);
+    const afterPlanPatch = (await patchPlanRes.json()) as V2ProjectStateResponse;
+    const patchedHyp = afterPlanPatch.evaluated.claims.find((c) => c.claim.id === hyp.id)!.claim;
+    assert.equal(patchedHyp.authoredBy.actor, "agent", "plannedTests-only edit must preserve agent authoredBy");
+    assert.equal(patchedHyp.reviewState, "unreviewed", "plannedTests-only edit must NOT pin (clear reviewState)");
+    assert.equal(patchedHyp.plannedTests?.length, 2);
+
+    // Bug #2a: Pin an agent-authored Finding -> run targeted test -> synthesis MUST NOT overwrite pinned Finding text!
+    const agentFinding = afterIntake.evaluated.claims.find((c) => c.claim.id.startsWith("claim-b25-"))!.claim;
+    const originalFindingText = agentFinding.text;
+    const pinRes = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/pin`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ claimId: agentFinding.id, pinned: true }),
+    });
+    assert.equal(pinRes.status, 200);
+    const afterPin = (await pinRes.json()) as V2ProjectStateResponse;
+    const pinnedClaim = afterPin.evaluated.claims.find((c) => c.claim.id === agentFinding.id)!.claim;
+    assert.equal(pinnedClaim.reviewState, undefined, "Pinned claim has reviewState cleared");
+
+    const askPinnedRes = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/ask`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ prompt: "Verify pinned finding further", claimId: agentFinding.id }),
+    });
+    assert.equal(askPinnedRes.status, 202);
+    const afterTargeted = await waitFor(async () => {
+      const res = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}`, { headers });
+      const st = (await res.json()) as V2ProjectStateResponse;
+      return st.activeRuns.length === 0 && synthCount >= 2 ? st : undefined;
+    });
+    const pinnedAfterSynth = afterTargeted.evaluated.claims.find((c) => c.claim.id === agentFinding.id)!.claim;
+    assert.equal(
+      pinnedAfterSynth.text,
+      originalFindingText,
+      "Synthesis MUST NEVER auto-overwrite a Pinned Finding's text",
+    );
+
+    // Bug #5c: Apply with exact current suggestionId succeeds, then manual edit via PATCH /meta clears previousQuestion!
+    const currentSuggestion = afterTargeted.questionSuggestion!;
+    const applyOkRes = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/question-suggestion`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ action: "apply", suggestionId: currentSuggestion.id }),
+    });
+    assert.equal(applyOkRes.status, 200);
+    const afterApply = (await applyOkRes.json()) as V2ProjectStateResponse;
+    assert.equal(afterApply.previousQuestion, "Does treatment raise assay values?");
+
+    const manualMetaRes = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/meta`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ question: "Manually edited question via PATCH /meta?" }),
+    });
+    assert.equal(manualMetaRes.status, 200);
+    const afterManualMeta = (await manualMetaRes.json()) as V2ProjectStateResponse;
+    assert.equal(afterManualMeta.previousQuestion, undefined, "Manual PATCH /meta question edit must clear previousQuestion");
+    assert.equal(afterManualMeta.questions?.[0]?.previousQuestion, undefined);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("Audit Bug #3: unfinished plannedTests stay intact on partial completion/side-discovery in Run & Run all, and proposedNeedsData is preserved", async () => {
+  let checkSeq = 0;
+
+  const { program } = makeScriptedAgentProgram("FakeBug3PlannedTests", async (request, stagingDir) => {
+    await mkdir(path.join(stagingDir, "scripts"), { recursive: true });
+    const inst = request.instruction;
+
+    if (inst.includes("You are synthesizing the results of a completed parallel investigation wave")) {
+      await writeFile(
+        path.join(stagingDir, "proposal.json"),
+        JSON.stringify({ answerSummary: "Partial test wave completed.", hypotheses: [] }),
+        "utf-8",
+      );
+      return;
+    }
+
+    // Worker 1 (primary): lands a real verified check on target claim.
+    if (inst.includes('assigned strictly to: "PASS_PRIMARY_TEST')) {
+      checkSeq += 1;
+      const chkId = `chk-pass-${checkSeq}`;
+      await writeFile(path.join(stagingDir, "scripts", `${chkId}.py`), FAST_CHECK_SCRIPT, "utf-8");
+      await writeFile(
+        path.join(stagingDir, "proposal.json"),
+        JSON.stringify({
+          checks: [
+            {
+              id: chkId,
+              title: "Passing primary test",
+              kind: "data",
+              role: "primary",
+              direction: "same",
+              declaredInputs: ["assay.csv"],
+              scriptFile: `scripts/${chkId}.py`,
+              params: { input_csv: "assay.csv" },
+            },
+          ],
+          changes: [],
+        }),
+        "utf-8",
+      );
+      return;
+    }
+
+    // Worker 2 (side-discovery only): produces a check linked ONLY to a side discovery, NOT targetClaim!
+    if (inst.includes('assigned strictly to: "SIDE_ONLY_TEST')) {
+      checkSeq += 1;
+      const chkId = `chk-side-${checkSeq}`;
+      const matchTarget = /"targetClaim":\s*\{\s*"id":\s*"([^"]+)"/.exec(inst);
+      const targetId = matchTarget?.[1] ?? "claim-1";
+      await writeFile(path.join(stagingDir, "scripts", `${chkId}.py`), FAST_CHECK_SCRIPT, "utf-8");
+      await writeFile(
+        path.join(stagingDir, "proposal.json"),
+        JSON.stringify({
+          checks: [
+            {
+              id: chkId,
+              title: "Side discovery check",
+              kind: "data",
+              role: "primary",
+              direction: "same",
+              declaredInputs: ["assay.csv"],
+              scriptFile: `scripts/${chkId}.py`,
+              params: { input_csv: "assay.csv" },
+              targetLinks: [{ claimId: `side-${checkSeq}`, role: "primary" }],
+            },
+          ],
+          changes: [
+            {
+              kind: "add-claim",
+              claimId: `side-${checkSeq}`,
+              proposedText: `Side finding (+{{${chkId}:mean_diff}}).`,
+              proposedExplainsClaimId: targetId,
+              reason: "Genuine side discovery.",
+            },
+          ],
+        }),
+        "utf-8",
+      );
+      return;
+    }
+
+    // Worker 3 (failing control): crashes so control plannedTest must remain unfinished!
+    if (inst.includes('assigned strictly to: "FAIL_CONTROL_TEST')) {
+      throw new Error("Simulated control worker timeout");
+    }
+
+    // Worker 4 (needs data): reports proposedNeedsData because files lack required measurement.
+    if (inst.includes('assigned strictly to: "MISSING_DATA_HYP')) {
+      const matchTarget = /"targetClaim":\s*\{\s*"id":\s*"([^"]+)"/.exec(inst);
+      const targetId = matchTarget?.[1] ?? "claim-2";
+      await writeFile(
+        path.join(stagingDir, "proposal.json"),
+        JSON.stringify({
+          checks: [],
+          changes: [
+            {
+              kind: "reword-claim",
+              claimId: targetId,
+              proposedText: "Hypothesis requires 72h proteomics.",
+              proposedNeedsData: "72h post-treatment proteomics measurements across sites",
+              reason: "Current assay CSV lacks proteomics columns.",
+            },
+          ],
+        }),
+        "utf-8",
+      );
+      return;
+    }
+
+    await writeFile(path.join(stagingDir, "proposal.json"), JSON.stringify({ checks: [], changes: [] }), "utf-8");
+  });
+
+  const env = await startTestServer(program);
+  try {
+    const csvFile = path.join(env.tmpDir, "assay.csv");
+    await writeFile(csvFile, ASSAY_CSV, "utf-8");
+    const headers = { "Content-Type": "application/json", "X-Deep-Dive-Token": env.token };
+
+    const createRes = await fetch(`${env.baseUrl}/api/v2/projects`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        title: "Planned Tests Retention Study",
+        question: "Does treatment raise assay values?",
+        sourcePaths: [csvFile],
+        startIntake: false,
+      }),
+    });
+    const projectId = ((await createRes.json()) as V2ProjectStateResponse).evaluated.project.id;
+
+    // 1. Single-hypothesis Run (startOrchestratedAskRun): 1 primary passes, 1 side-only does NOT attach to target -> side-only plannedTest MUST stay!
+    const addHyp1 = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/claims`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        text: "Hypothesis 1 for single Run partial completion",
+        plannedTests: [
+          { text: "PASS_PRIMARY_TEST on assay data", role: "primary" },
+          { text: "SIDE_ONLY_TEST check", role: "break-it" },
+        ],
+      }),
+    });
+    const hyp1Id = ((await addHyp1.json()) as V2ProjectStateResponse).evaluated.claims[0]!.claim.id;
+
+    const run1Res = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/ask`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ prompt: "Run planned tests on hyp1", claimId: hyp1Id }),
+    });
+    assert.equal(run1Res.status, 202);
+    const afterRun1 = await waitFor(async () => {
+      const res = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}`, { headers });
+      const st = (await res.json()) as V2ProjectStateResponse;
+      return st.activeRuns.length === 0 ? st : undefined;
+    });
+    const hyp1After = afterRun1.evaluated.claims.find((c) => c.claim.id === hyp1Id)!.claim;
+    assert.equal(hyp1After.plannedTests?.length, 1, "Only completed plannedTest linked to targetClaimId should be removed");
+    assert.match(hyp1After.plannedTests![0]!.text, /SIDE_ONLY_TEST/);
+
+    // 2. Run all (POST /test-all):
+    //    - Hyp2 has 2 plannedTests: primary passes, control fails -> control plannedTest MUST remain intact!
+    //    - Hyp3 has 0 plannedTests and reports proposedNeedsData -> needsData MUST be preserved on Hyp3!
+    const addHyp2 = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/claims`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        text: "Hypothesis 2 for Run all partial completion",
+        plannedTests: [
+          { text: "PASS_PRIMARY_TEST in Run all", role: "primary" },
+          { text: "FAIL_CONTROL_TEST in Run all", role: "control" },
+        ],
+      }),
+    });
+    const hyp2Id = ((await addHyp2.json()) as V2ProjectStateResponse).evaluated.claims.find((c) =>
+      c.claim.text.includes("Hypothesis 2"),
+    )!.claim.id;
+
+    const addHyp3 = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/claims`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        text: "MISSING_DATA_HYP cannot be tested on current CSV",
+      }),
+    });
+    const hyp3Id = ((await addHyp3.json()) as V2ProjectStateResponse).evaluated.claims.find((c) =>
+      c.claim.text.includes("MISSING_DATA_HYP"),
+    )!.claim.id;
+
+    const testAllRes = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/test-all`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ claimIds: [hyp2Id, hyp3Id] }),
+    });
+    assert.equal(testAllRes.status, 202);
+    const afterTestAll = await waitFor(async () => {
+      const res = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}`, { headers });
+      const st = (await res.json()) as V2ProjectStateResponse;
+      return st.activeRuns.length === 0 ? st : undefined;
+    });
+
+    const hyp2After = afterTestAll.evaluated.claims.find((c) => c.claim.id === hyp2Id)!.claim;
+    assert.equal(hyp2After.plannedTests?.length, 1, "Run all must keep unexecuted/failed plannedTests intact");
+    assert.equal(hyp2After.plannedTests![0]!.role, "control");
+    assert.match(hyp2After.plannedTests![0]!.text, /FAIL_CONTROL_TEST/);
+
+    const hyp3After = afterTestAll.evaluated.claims.find((c) => c.claim.id === hyp3Id)!.claim;
+    assert.equal(
+      hyp3After.needsData,
+      "72h post-treatment proteomics measurements across sites",
+      "Run all must preserve proposedNeedsData when worker reports files cannot test the hypothesis",
+    );
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("Audit Bug #4 & #6: accurate directFetchable heuristics, recommendations/:id/add 409 lock, and improved Focus/needsData scrubbing", async () => {
+  // 1. Unit checks for isLikelyDirectFetchableUrl (Bug #4).
+  assert.equal(isLikelyDirectFetchableUrl("https://arxiv.org/pdf/2501.01234.pdf", "paper"), true);
+  assert.equal(isLikelyDirectFetchableUrl("https://arxiv.org/abs/2501.01234", "paper"), true);
+  assert.equal(isLikelyDirectFetchableUrl("https://www.biorxiv.org/content/10.1101/2025.01.01.123456v1", "paper"), true);
+  assert.equal(isLikelyDirectFetchableUrl("https://pmc.ncbi.nlm.nih.gov/articles/PMC1234567/", "paper"), true);
+  assert.equal(isLikelyDirectFetchableUrl("https://doi.org/10.1038/s41586-025-00001-x", "paper"), true);
+  assert.equal(isLikelyDirectFetchableUrl("https://www.nature.com/articles/s41586-025-00001-x", "paper"), false);
+  assert.equal(isLikelyDirectFetchableUrl("https://example.org/supplement.xlsx", "paper"), false);
+  assert.equal(isLikelyDirectFetchableUrl("https://example.org/archive.zip", "paper"), false);
+
+  assert.equal(isLikelyDirectFetchableUrl("https://raw.githubusercontent.com/org/repo/main/data.csv", "table"), true);
+  assert.equal(isLikelyDirectFetchableUrl("https://zenodo.org/records/12345/files/cohort.tsv?download=1", "table"), true);
+  assert.equal(isLikelyDirectFetchableUrl("https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE99999", "table"), false);
+  assert.equal(isLikelyDirectFetchableUrl("https://zenodo.org/records/12345", "table"), false);
+  assert.equal(isLikelyDirectFetchableUrl("https://figshare.com/articles/dataset/12345", "table"), false);
+  assert.equal(isLikelyDirectFetchableUrl("https://github.com/org/repo", "table"), false);
+  assert.equal(isLikelyDirectFetchableUrl("https://example.org/data.csv.gz", "table"), false);
+  assert.equal(isLikelyDirectFetchableUrl("https://example.org/table.xlsx", "table"), false);
+
+  // 2. Unit checks for improved scrubbing (Bug #6): short English columns allowed, filenames/stems & technical columns scrubbed!
+  const mockSources = [
+    {
+      name: "cohort_alpha.csv",
+      sizeBytes: 100,
+      kind: "csv" as const,
+      columns: ["id", "age", "sex", "site", "type", "value", "sample_id", "patientAge", "expressionScore"],
+    },
+  ];
+  const scrubbed = scrubFocusNotesForWebSearch(
+    [
+      { id: "g-1", text: "Stratify by age, sex, and site across clinical cohorts", createdAt: "2026-01-01T00:00:00Z" },
+      { id: "g-2", text: "Check outliers in cohort_alpha.csv", createdAt: "2026-01-01T00:00:00Z" },
+      { id: "g-3", text: "Drop cohort_alpha duplicates", createdAt: "2026-01-01T00:00:00Z" },
+      { id: "g-4", text: "Deduplicate by sample_id", createdAt: "2026-01-01T00:00:00Z" },
+      { id: "g-5", text: "Adjust for patientAge covariate", createdAt: "2026-01-01T00:00:00Z" },
+      { id: "g-6", text: "Filter on expressionScore > 5", createdAt: "2026-01-01T00:00:00Z" },
+    ],
+    mockSources,
+  );
+  assert.deepEqual(scrubbed, ["Stratify by age, sex, and site across clinical cohorts"]);
+  assert.equal(scrubTextForWebSearch("Need longitudinal age and sex matched controls", mockSources), "Need longitudinal age and sex matched controls");
+  assert.equal(scrubTextForWebSearch("Check missing sample_id records", mockSources), undefined);
+  assert.equal(scrubTextForWebSearch("Compare against cohort_alpha baseline", mockSources), undefined);
+
+  // 3. End-to-end: recommendOnly persists accurate directFetchable AND POST /recommendations/:id/add returns 409 during active run!
+  let gateAsk = false;
+  let releaseAsk: (() => void) | undefined;
+  let markAskEntered: (() => void) | undefined;
+
+  const { program } = makeScriptedAgentProgram("FakeBug4And6", async (request, stagingDir) => {
+    await mkdir(path.join(stagingDir, "scripts"), { recursive: true });
+    if (request.instruction.includes("You are the Research Orchestrator")) {
+      await writeFile(path.join(stagingDir, "proposal.json"), JSON.stringify({ singleWorker: true }), "utf-8");
+      return;
+    }
+    if (request.webAccess === true) {
+      await writeFile(
+        path.join(stagingDir, "proposal.json"),
+        JSON.stringify({
+          fetch: [
+            {
+              id: "cand-pdf",
+              kind: "paper",
+              url: "https://arxiv.org/pdf/2501.00001.pdf",
+              title: "Direct arXiv PDF",
+              reason: "Open-access preprint.",
+            },
+            {
+              id: "cand-geo",
+              kind: "table",
+              url: "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE12345",
+              title: "GEO Repository Page",
+              reason: "Repository landing page.",
+            },
+          ],
+        }),
+        "utf-8",
+      );
+      return;
+    }
+    if (gateAsk) {
+      gateAsk = false;
+      markAskEntered?.();
+      await new Promise<void>((resolve) => {
+        releaseAsk = resolve;
+      });
+    }
+    await writeFile(path.join(stagingDir, "proposal.json"), JSON.stringify({ checks: [], changes: [] }), "utf-8");
+  });
+
+  const env = await startTestServer(program);
+  try {
+    const csvFile = path.join(env.tmpDir, "assay.csv");
+    await writeFile(csvFile, ASSAY_CSV, "utf-8");
+    const headers = { "Content-Type": "application/json", "X-Deep-Dive-Token": env.token };
+
+    const createRes = await fetch(`${env.baseUrl}/api/v2/projects`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        title: "Recommendations Fetchable & Lock",
+        question: "Does treatment raise assay values?",
+        sourcePaths: [csvFile],
+        startIntake: false,
+      }),
+    });
+    const projectId = ((await createRes.json()) as V2ProjectStateResponse).evaluated.project.id;
+
+    const searchRes = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/search`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ recommendOnly: true, kind: "any" }),
+    });
+    assert.equal(searchRes.status, 202);
+    const afterSearch = await waitFor(async () => {
+      const res = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}`, { headers });
+      const st = (await res.json()) as V2ProjectStateResponse;
+      return st.activeRuns.length === 0 && (st.recommendedSources?.length ?? 0) === 2 ? st : undefined;
+    });
+
+    const pdfRec = afterSearch.recommendedSources!.find((r) => r.title === "Direct arXiv PDF");
+    const geoRec = afterSearch.recommendedSources!.find((r) => r.title === "GEO Repository Page");
+    assert.equal(pdfRec?.directFetchable, true, "Direct arXiv PDF must be directFetchable: true");
+    assert.equal(geoRec?.directFetchable, false, "GEO landing page must be directFetchable: false");
+
+    // Start a gated ask run and verify POST /recommendations/:recId/add returns 409 BEFORE touching sources!
+    gateAsk = true;
+    const entered = new Promise<void>((resolve) => {
+      markAskEntered = resolve;
+    });
+    const askRes = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/ask`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ prompt: "Hold run lock" }),
+    });
+    assert.equal(askRes.status, 202);
+    await entered;
+
+    const recAddBlocked = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/recommendations/${pdfRec!.id}/add`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ analyze: true }),
+    });
+    assert.equal(recAddBlocked.status, 409, "POST /recommendations/:id/add with analyze=true during active run must return 409");
+  } finally {
+    releaseAsk?.();
+    await env.cleanup();
+  }
+});
+
+test("Part 2 Multi-Question E2E: POST /questions Q2, cross-question synthesis updating Q1+Q2, staleQuestionAnswerIds, multi-Q export, add-and-run Q3, and structured overview prompt", async () => {
+  // 1. Verify structured Source overview instructions in createDirectionPrompt & createIntakePrompt.
+  const dummyProject: DraftProject = {
+    schemaVersion: 1,
+    id: "overview-prompt-check",
+    title: "Overview Check",
+    question: "",
+    scopeNotes: "",
+    requireBreakItForReplication: true,
+    claims: [],
+    checks: {},
+    trackedChanges: [],
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z",
+  };
+  const dirPrompt = createDirectionPrompt(dummyProject, [{ name: "assay.csv", sizeBytes: 100, kind: "csv" }], []);
+  assert.match(dirPrompt, /ONE crisp lead sentence followed by 2–4 short plain-English bullet lines/);
+  const blankIntakePrompt = createIntakePrompt("", "", ["assay.csv"]);
+  assert.match(blankIntakePrompt, /ONE crisp lead sentence followed by 2–4 short plain-English bullet lines/);
+
+  // 2. Full Multi-Question E2E across Q1 -> Q2 (with crossLinks + updatedOtherAnswers) -> staleQuestionAnswerIds -> add-and-run Q3!
+  let waveNumber = 0;
+  let checkSeq = 0;
+  const seenWorkerInstructions: string[] = [];
+
+  const { program } = makeScriptedAgentProgram("FakeMultiQuestion", async (request, stagingDir) => {
+    await mkdir(path.join(stagingDir, "scripts"), { recursive: true });
+    const inst = request.instruction;
+
+    if (inst.includes("You are the Research Orchestrator")) {
+      waveNumber += 1;
+      await writeFile(
+        path.join(stagingDir, "proposal.json"),
+        JSON.stringify({
+          workstreams: [
+            { id: `ws-w${waveNumber}-a`, title: `Wave ${waveNumber} primary`, goal: "Primary test.", kind: "data", estimatedSpeed: "fast" },
+            { id: `ws-w${waveNumber}-b`, title: `Wave ${waveNumber} site`, goal: "Site test.", kind: "data", estimatedSpeed: "fast" },
+          ],
+        }),
+        "utf-8",
+      );
+      return;
+    }
+
+    if (inst.includes("You are synthesizing the results of a completed parallel investigation wave")) {
+      if (inst.includes('"activeQuestionId": "q-1"')) {
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            answerSummary: "Q1 initial answer: treatment strongly increases assay values.",
+            hypotheses: [],
+          }),
+          "utf-8",
+        );
+        return;
+      }
+      if (inst.includes('"activeQuestionId": "q-2"')) {
+        // Cross-link the first Q2 claim back to Q1 AND update Q1's answerSummary in the SAME synthesis pass!
+        const q2ClaimMatch = /"id":\s*"(claim-mq-3)"/.exec(inst);
+        const crossClaimId = q2ClaimMatch?.[1] ?? "claim-mq-3";
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            answerSummary: "Q2 answer: the treatment effect is consistent across SiteA and SiteB.",
+            hypotheses: [],
+            crossLinks: [{ claimId: crossClaimId, questionId: "q-1" }],
+            updatedOtherAnswers: {
+              "q-1": "Q1 updated answer: treatment strongly increases assay values consistently across both sites.",
+            },
+            questionSuggestion: {
+              kind: "new-question",
+              text: "Does batch order introduce systematic drift in baseline readings?",
+              rationale: "Site replication revealed a distinct overarching batch-drift question.",
+            },
+          }),
+          "utf-8",
+        );
+        return;
+      }
+      await writeFile(
+        path.join(stagingDir, "proposal.json"),
+        JSON.stringify({
+          answerSummary: "Q3 answer: baseline readings remain stable across batches.",
+          hypotheses: [],
+        }),
+        "utf-8",
+      );
+      return;
+    }
+
+    seenWorkerInstructions.push(inst);
+    checkSeq += 1;
+    const chkId = `chk-mq-${checkSeq}`;
+    const claimId = `claim-mq-${checkSeq}`;
+    await writeFile(path.join(stagingDir, "scripts", `${chkId}.py`), FAST_CHECK_SCRIPT, "utf-8");
+    await writeFile(
+      path.join(stagingDir, "proposal.json"),
+      JSON.stringify({
+        checks: [
+          {
+            id: chkId,
+            title: `Check ${checkSeq}`,
+            kind: "data",
+            role: "primary",
+            direction: "same",
+            declaredInputs: ["assay.csv"],
+            scriptFile: `scripts/${chkId}.py`,
+            params: { input_csv: "assay.csv" },
+            targetClaimIds: [claimId],
+          },
+        ],
+        changes: [
+          {
+            kind: "add-claim",
+            claimId,
+            proposedText: `Finding ${checkSeq}: treated exceeds vehicle by {{${chkId}:mean_diff}}.`,
+            reason: "Assay analysis.",
+          },
+        ],
+      }),
+      "utf-8",
+    );
+  });
+
+  const env = await startTestServer(program);
+  try {
+    const csvFile = path.join(env.tmpDir, "assay.csv");
+    await writeFile(csvFile, ASSAY_CSV, "utf-8");
+    const headers = { "Content-Type": "application/json", "X-Deep-Dive-Token": env.token };
+
+    // Wave 1: Create project with Q1 and run intake.
+    const createRes = await fetch(`${env.baseUrl}/api/v2/projects`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        title: "Multi-Question Interconnected Study",
+        question: "Does treatment raise assay values?",
+        sourcePaths: [csvFile],
+        startIntake: true,
+        skipDirectionGrill: true,
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const projectId = ((await createRes.json()) as V2ProjectStateResponse).evaluated.project.id;
+
+    const afterQ1 = await waitFor(async () => {
+      const res = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}`, { headers });
+      const st = (await res.json()) as V2ProjectStateResponse;
+      return st.activeRuns.length === 0 && st.answerSummary?.includes("Q1 initial answer") ? st : undefined;
+    });
+    assert.equal(afterQ1.questions?.length, 1);
+    assert.equal(afterQ1.questions![0]!.id, "q-1");
+    assert.deepEqual(afterQ1.staleQuestionAnswerIds, []);
+
+    // Wave 2: POST /questions adds Q2 and runs intake scoped to Q2 (taking Undo snapshot before adding Q2).
+    const addQ2Res = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/questions`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ text: "Does the treatment effect generalize across sites?" }),
+    });
+    assert.equal(addQ2Res.status, 202);
+
+    const afterQ2 = await waitFor(async () => {
+      const res = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}`, { headers });
+      const st = (await res.json()) as V2ProjectStateResponse;
+      return st.activeRuns.length === 0 && (st.questions?.find((q) => q.id === "q-2")?.answerSummary?.length ?? 0) > 0
+        ? st
+        : undefined;
+    });
+
+    // Q2 workers saw Q1 in otherQuestions and already-verified findings/checks!
+    const q2WorkerInst = seenWorkerInstructions.find((s) => s.includes('"activeQuestionId": "q-2"'));
+    assert.ok(q2WorkerInst, "Expected Q2 workers to receive activeQuestionId q-2");
+    assert.match(q2WorkerInst, /"otherQuestions"/);
+    assert.match(q2WorkerInst, /"existingFindings"/);
+    assert.match(q2WorkerInst, /"reusableChecks"/);
+
+    // Synthesis cross-linked claim-mq-3 to BOTH q-2 AND q-1, and updated BOTH answers in one pass!
+    const q1AfterQ2 = afterQ2.questions!.find((q) => q.id === "q-1")!;
+    const q2AfterQ2 = afterQ2.questions!.find((q) => q.id === "q-2")!;
+    assert.equal(
+      q1AfterQ2.answerSummary,
+      "Q1 updated answer: treatment strongly increases assay values consistently across both sites.",
+    );
+    assert.equal(afterQ2.answerSummary, q1AfterQ2.answerSummary, "Top-level answerSummary mirrors Q1");
+    assert.equal(
+      q2AfterQ2.answerSummary,
+      "Q2 answer: the treatment effect is consistent across SiteA and SiteB.",
+    );
+    assert.deepEqual(afterQ2.staleQuestionAnswerIds, [], "Freshly updated Q1 & Q2 answers should not be stale");
+
+    const sharedClaim = afterQ2.evaluated.claims.find((c) => c.claim.id === "claim-mq-3")!.claim;
+    assert.deepEqual(
+      [...(sharedClaim.questionIds ?? [])].sort(),
+      ["q-1", "q-2"],
+      "Cross-linked finding must belong to both q-1 and q-2",
+    );
+
+    // Multi-question Markdown & HTML export renders both Questions, prints shared Finding once under primary Q2, and cross-references under Q1!
+    const md = renderDraftMarkdown(afterQ2.evaluated);
+    assert.match(md, /## Questions/);
+    assert.match(md, /### Q1: Does treatment raise assay values\?/);
+    assert.match(md, /### Q2: Does the treatment effect generalize across sites\?/);
+    assert.match(md, /Cross-linked findings/);
+    const fullHeadingMatches = md.match(/#### claim-mq-3 —/g) ?? [];
+    assert.equal(fullHeadingMatches.length, 1, "Shared finding full block must be printed only once");
+    const html = renderDraftHtml(afterQ2.evaluated);
+    assert.match(html, /data-question-id="q-1"/);
+    assert.match(html, /data-question-id="q-2"/);
+    assert.match(html, /Cross-linked findings:/);
+
+    // Adding a new Finding linked to Q1 shifts Q1's answerBasis -> staleQuestionAnswerIds flags "q-1" (and NOT "q-2")!
+    const addQ1ClaimRes = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/claims`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ text: "Additional Q1 observation", questionId: "q-1" }),
+    });
+    assert.equal(addQ1ClaimRes.status, 201);
+    const afterStaleTrigger = (await addQ1ClaimRes.json()) as V2ProjectStateResponse;
+    assert.deepEqual(
+      afterStaleTrigger.staleQuestionAnswerIds,
+      ["q-1"],
+      "Adding a claim under Q1 must mark Q1 answerSummary stale while leaving Q2 fresh",
+    );
+
+    // Wave 3: questionSuggestion (kind: "new-question") -> POST /question-suggestion { action: "add-and-run", suggestionId } creates Q3 & launches intake!
+    assert.equal(afterStaleTrigger.questionSuggestion?.kind, "new-question");
+    const addAndRunRes = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/question-suggestion`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        action: "add-and-run",
+        suggestionId: afterStaleTrigger.questionSuggestion!.id,
+      }),
+    });
+    assert.equal(addAndRunRes.status, 202);
+
+    const afterQ3 = await waitFor(async () => {
+      const res = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}`, { headers });
+      const st = (await res.json()) as V2ProjectStateResponse;
+      return st.activeRuns.length === 0 && (st.questions?.find((q) => q.id === "q-3")?.answerSummary?.length ?? 0) > 0
+        ? st
+        : undefined;
+    });
+    assert.equal(afterQ3.questions?.length, 3);
+    assert.equal(afterQ3.questions![2]!.id, "q-3");
+    assert.equal(afterQ3.questions![2]!.text, "Does batch order introduce systematic drift in baseline readings?");
+    assert.equal(afterQ3.questionSuggestion, undefined);
+
+    // PATCH /questions/q-2 edits Q2 text cleanly without touching Q1!
+    const editQ2Res = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/questions/q-2`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ text: "Does the treatment effect hold consistently across clinical sites?" }),
+    });
+    assert.equal(editQ2Res.status, 200);
+    const afterEditQ2 = (await editQ2Res.json()) as V2ProjectStateResponse;
+    assert.equal(
+      afterEditQ2.questions?.find((q) => q.id === "q-2")?.text,
+      "Does the treatment effect hold consistently across clinical sites?",
+    );
+    assert.equal(afterEditQ2.questions?.find((q) => q.id === "q-1")?.text, "Does treatment raise assay values?");
   } finally {
     await env.cleanup();
   }

@@ -50,19 +50,20 @@ import {
   stripClaimProsePrefix,
   type PlainOutcomeTone,
 } from "../../v2/draft-renderer.ts";
-import type { ClaimPrimaryStatus, PlannedTestRole } from "../../v2/types.ts";
+import type { ClaimPrimaryStatus, PlannedTestRole, ProjectQuestion } from "../../v2/types.ts";
 import { AgentProgramPicker } from "../AgentProgramPicker.tsx";
 import { readDroppedFiles } from "../dropped-files.ts";
 import { resolveInitialHomeChoice } from "../picker-state.ts";
 import { useAgentProgramSetup } from "../useAgentProgramSetup.ts";
 import { AutopilotPopover } from "./AutopilotPopover.tsx";
-import { DraftDocument, isUntestedHypothesisTone } from "./DraftDocument.tsx";
+import { DraftDocument, getClaimQuestionIds, isUntestedHypothesisTone } from "./DraftDocument.tsx";
 import { EvidenceDrawer, type EvidenceDrawerTab } from "./EvidenceDrawer.tsx";
 import { FiguresGallery } from "./FiguresGallery.tsx";
 import {
   acceptV2Change,
   addV2Claim,
   addV2Guidance,
+  addV2ProjectQuestion,
   addV2Recommendation,
   addV2Sources,
   askV2Project,
@@ -70,6 +71,7 @@ import {
   dismissV2Claim,
   dismissV2Recommendation,
   editV2Claim,
+  editV2ProjectQuestion,
   exportV2Project,
   openV2SourcePage,
   pinV2Claim,
@@ -247,6 +249,7 @@ export function DraftWorkspace({
   const [statusToast, setStatusToast] = useState<string>();
   const [isReconnecting, setIsReconnecting] = useState(false);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("draft");
+  const [selectedQuestionId, setSelectedQuestionId] = useState<string | "all">("q-1");
   const [isSourcesOpen, setIsSourcesOpen] = useState(false);
   const [isFocusOpen, setIsFocusOpen] = useState(false);
   const [focusInput, setFocusInput] = useState("");
@@ -339,6 +342,7 @@ export function DraftWorkspace({
     setIsSourcesOpen(false);
     setIsWhatChangedOpen(false);
     setActiveTab("draft");
+    setSelectedQuestionId("q-1");
 
     let isActive = true;
     let unsubscribe: (() => void) | undefined;
@@ -551,6 +555,50 @@ export function DraftWorkspace({
     });
   }, [drawerTarget?.claimId]);
 
+  const projectQuestions = useMemo((): ProjectQuestion[] => {
+    if (state === undefined) return [];
+    const fromResp = state.questions;
+    if (fromResp !== undefined && fromResp.length > 0) return fromResp;
+    const fromProject = state.evaluated.project.questions;
+    if (fromProject !== undefined && fromProject.length > 0) return fromProject;
+    const rawAnswer = state.answerSummary ?? state.evaluated.project.answerSummary;
+    const rawPrevious = state.previousQuestion ?? state.evaluated.project.previousQuestion;
+    if (
+      state.evaluated.project.question.trim() !== "" ||
+      (rawAnswer !== undefined && rawAnswer.trim() !== "")
+    ) {
+      return [
+        {
+          id: "q-1",
+          text: state.evaluated.project.question,
+          ...(rawAnswer !== undefined ? { answerSummary: rawAnswer } : {}),
+          ...(rawPrevious !== undefined ? { previousQuestion: rawPrevious } : {}),
+          createdAt: state.evaluated.project.createdAt,
+          updatedAt: state.evaluated.project.updatedAt,
+        },
+      ];
+    }
+    return [];
+  }, [state]);
+
+  const primaryQuestionId = projectQuestions[0]?.id ?? "q-1";
+  const effectiveSelectedQuestionId: string | "all" =
+    projectQuestions.length >= 2 && selectedQuestionId === "all"
+      ? "all"
+      : selectedQuestionId !== "all" && projectQuestions.some((q) => q.id === selectedQuestionId)
+        ? selectedQuestionId
+        : primaryQuestionId;
+
+  const activeQuestion = useMemo(
+    () =>
+      effectiveSelectedQuestionId === "all"
+        ? undefined
+        : (projectQuestions.find((q) => q.id === effectiveSelectedQuestionId) ?? projectQuestions[0]),
+    [effectiveSelectedQuestionId, projectQuestions],
+  );
+
+  const activeQuestionId = effectiveSelectedQuestionId === "all" ? undefined : activeQuestion?.id;
+
   const { mainFindingIds, backgroundFindingIds, hypothesisIds } = useMemo(() => {
     if (state === undefined) {
       return {
@@ -565,11 +613,18 @@ export function DraftWorkspace({
       alternative: 2,
       background: 3,
     };
+    const filterByQuestion = projectQuestions.length >= 2 && effectiveSelectedQuestionId !== "all";
     const main: typeof state.evaluated.claims = [];
     const bg: string[] = [];
     const hypotheses: string[] = [];
     for (const item of state.evaluated.claims) {
       if (item.claim.retiredAt !== undefined) continue;
+      if (
+        filterByQuestion &&
+        !getClaimQuestionIds(item.claim, primaryQuestionId).includes(effectiveSelectedQuestionId)
+      ) {
+        continue;
+      }
       const tone = resolvePlainOutcomeTone(
         item,
         state.evaluated.project.checks,
@@ -593,7 +648,7 @@ export function DraftWorkspace({
       backgroundFindingIds: bg,
       hypothesisIds: hypotheses,
     };
-  }, [state]);
+  }, [state, projectQuestions.length, effectiveSelectedQuestionId, primaryQuestionId]);
 
   const navigableClaimIds = useMemo(() => {
     const currentId = drawerTarget?.claimId;
@@ -931,8 +986,49 @@ export function DraftWorkspace({
     setActionError(undefined);
     try {
       const updated = await testAllV2NextTests(projectId, {
+        ...(activeQuestionId !== undefined ? { questionId: activeQuestionId } : {}),
         ...(effectiveChoice !== undefined ? { choice: effectiveChoice } : {}),
       });
+      adoptState(updated);
+    } catch (err) {
+      setActionError((err as Error).message);
+      throw err;
+    }
+  }
+
+  async function handleAddQuestion(text: string, startRun: boolean) {
+    const trimmed = text.trim();
+    if (trimmed === "") return;
+    setActionError(undefined);
+    const beforeIds = new Set(projectQuestions.map((q) => q.id));
+    try {
+      const updated = await addV2ProjectQuestion(projectId, {
+        text: trimmed,
+        startRun,
+        ...(effectiveChoice !== undefined ? { choice: effectiveChoice } : {}),
+      });
+      adoptState(updated);
+      const nextQuestions = updated.questions ?? updated.evaluated.project.questions ?? [];
+      const created =
+        nextQuestions.find((q) => !beforeIds.has(q.id)) ??
+        nextQuestions[nextQuestions.length - 1];
+      if (created !== undefined) {
+        setSelectedQuestionId(created.id);
+      }
+    } catch (err) {
+      setActionError((err as Error).message);
+      throw err;
+    }
+  }
+
+  async function handleEditQuestion(questionId: string, text: string) {
+    setActionError(undefined);
+    const persistedQuestions = state?.questions ?? state?.evaluated.project.questions ?? [];
+    const hasPersisted = persistedQuestions.some((q) => q.id === questionId);
+    try {
+      const updated = hasPersisted
+        ? await editV2ProjectQuestion(projectId, questionId, { text })
+        : await updateV2Meta(projectId, { question: text });
       adoptState(updated);
     } catch (err) {
       setActionError((err as Error).message);
@@ -986,9 +1082,27 @@ export function DraftWorkspace({
 
   async function handleResolveQuestionSuggestion(action: V2QuestionSuggestionRequest["action"]) {
     setActionError(undefined);
+    const currentSuggestion = state?.questionSuggestion ?? state?.evaluated.project.questionSuggestion;
+    const beforeIds = new Set(projectQuestions.map((q) => q.id));
     try {
-      const updated = await resolveV2QuestionSuggestion(projectId, { action });
+      const updated = await resolveV2QuestionSuggestion(projectId, {
+        action,
+        ...(action !== "revert" && currentSuggestion?.id !== undefined
+          ? { suggestionId: currentSuggestion.id }
+          : {}),
+        ...(activeQuestionId !== undefined ? { questionId: activeQuestionId } : {}),
+        ...(action === "add-and-run" && effectiveChoice !== undefined ? { choice: effectiveChoice } : {}),
+      });
       adoptState(updated);
+      if (action === "add-and-run") {
+        const nextQuestions = updated.questions ?? updated.evaluated.project.questions ?? [];
+        const created =
+          nextQuestions.find((q) => !beforeIds.has(q.id)) ??
+          nextQuestions[nextQuestions.length - 1];
+        if (created !== undefined) {
+          setSelectedQuestionId(created.id);
+        }
+      }
     } catch (err) {
       setActionError((err as Error).message);
       throw err;
@@ -1022,6 +1136,7 @@ export function DraftWorkspace({
         claimId,
         isHypothesis: true,
         allowWebSearch: false,
+        ...(activeQuestionId !== undefined ? { questionId: activeQuestionId } : {}),
         ...(effectiveChoice !== undefined ? { choice: effectiveChoice } : {}),
       });
       adoptState(updated);
@@ -1121,6 +1236,7 @@ export function DraftWorkspace({
         claimId,
         isHypothesis: true,
         allowWebSearch: false,
+        ...(activeQuestionId !== undefined ? { questionId: activeQuestionId } : {}),
         ...(effectiveChoice !== undefined ? { choice: effectiveChoice } : {}),
       });
       adoptState(updated);
@@ -1143,14 +1259,18 @@ export function DraftWorkspace({
             prompt: trimmed,
             claimId: options.explainsClaimId,
             isHypothesis: true,
-            allowWebSearch,
+            allowWebSearch: false,
+            ...(activeQuestionId !== undefined ? { questionId: activeQuestionId } : {}),
             ...(effectiveChoice !== undefined ? { choice: effectiveChoice } : {}),
           });
           adoptState(updated);
           return;
         }
         const beforeIds = new Set((state?.evaluated.claims ?? []).map((item) => item.claim.id));
-        const addedState = await addV2Claim(projectId, { text: trimmed });
+        const addedState = await addV2Claim(projectId, {
+          text: trimmed,
+          ...(activeQuestionId !== undefined ? { questionId: activeQuestionId } : {}),
+        });
         adoptState(addedState);
         const created = addedState.evaluated.claims.find((item) => !beforeIds.has(item.claim.id));
         if (created !== undefined) {
@@ -1159,14 +1279,18 @@ export function DraftWorkspace({
           const tested = await askV2Project(projectId, {
             prompt: trimmed,
             isHypothesis: true,
-            allowWebSearch,
+            allowWebSearch: false,
+            ...(activeQuestionId !== undefined ? { questionId: activeQuestionId } : {}),
             ...(effectiveChoice !== undefined ? { choice: effectiveChoice } : {}),
           });
           adoptState(tested);
         }
         return;
       }
-      const updated = await addV2Claim(projectId, { text: trimmed });
+      const updated = await addV2Claim(projectId, {
+        text: trimmed,
+        ...(activeQuestionId !== undefined ? { questionId: activeQuestionId } : {}),
+      });
       adoptState(updated);
       setStatusToast("Added hypothesis.");
     } catch (err) {
@@ -1238,7 +1362,10 @@ export function DraftWorkspace({
   async function handleStartAutopilot(config: V2AutopilotConfig) {
     setIsAutopilotBusy(true);
     try {
-      const updated = await startV2Autopilot(projectId, config);
+      const updated = await startV2Autopilot(projectId, {
+        ...config,
+        ...(activeQuestionId !== undefined ? { questionId: activeQuestionId } : {}),
+      });
       adoptState(updated);
       setIsAutopilotOpen(false);
     } finally {
@@ -1301,6 +1428,7 @@ export function DraftWorkspace({
       const updated = await askV2Project(projectId, {
         prompt,
         allowWebSearch,
+        ...(activeQuestionId !== undefined ? { questionId: activeQuestionId } : {}),
         ...(activeAskClaim !== undefined ? { claimId: activeAskClaim.claim.id } : {}),
         ...(effectiveChoice !== undefined ? { choice: effectiveChoice } : {}),
       });
@@ -1771,7 +1899,7 @@ export function DraftWorkspace({
                 <AutopilotPopover
                   autopilot={state.autopilot}
                   question={resolveTextWithLiveValues(
-                    state.evaluated.project.question,
+                    activeQuestion?.text ?? state.evaluated.project.question,
                     state.evaluated.project.checks,
                     { checkFreshness: state.evaluated.checkFreshness },
                   )}
@@ -2142,7 +2270,6 @@ export function DraftWorkspace({
                   <ul className="v2-rec-list">
                     {(state.recommendedSources ?? []).map((rec) => {
                       const canDirectAdd = rec.directFetchable !== false;
-                      const hasFindingsNow = state.evaluated.claims.some((c) => c.claim.retiredAt === undefined);
                       return (
                         <li key={rec.id} className="v2-rec-row">
                           <div className="v2-rec-main">
@@ -2159,14 +2286,23 @@ export function DraftWorkspace({
                           </div>
                           <div className="v2-rec-actions">
                             {canDirectAdd && (
-                              <button
-                                type="button"
-                                className="v2-btn v2-btn--secondary v2-btn--xs"
-                                onClick={() => void handleAddRecommendation(rec.id, hasFindingsNow)}
-                              >
-                                <Plus size={11} aria-hidden="true" />
-                                {hasFindingsNow ? "Add & analyze" : "Add"}
-                              </button>
+                              <>
+                                <button
+                                  type="button"
+                                  className="v2-btn v2-btn--secondary v2-btn--xs"
+                                  onClick={() => void handleAddRecommendation(rec.id, false)}
+                                >
+                                  <Plus size={11} aria-hidden="true" />
+                                  Add
+                                </button>
+                                <button
+                                  type="button"
+                                  className="v2-btn v2-btn--secondary v2-btn--xs"
+                                  onClick={() => void handleAddRecommendation(rec.id, true)}
+                                >
+                                  Add &amp; analyze
+                                </button>
+                              </>
                             )}
                             {isSafeHttpUrl(rec.url) && (
                               <a
@@ -2442,12 +2578,18 @@ export function DraftWorkspace({
                 directionBrief={directionBrief}
                 allowWebSearch={allowWebSearch}
                 answerSummary={answerSummary}
+                questions={projectQuestions}
+                staleQuestionAnswerIds={state.staleQuestionAnswerIds}
+                selectedQuestionId={effectiveSelectedQuestionId}
                 questionSuggestion={questionSuggestion}
                 previousQuestion={previousQuestion}
                 recommendedSources={state.recommendedSources ?? []}
                 selectedClaimId={focusedAskClaimId}
                 onUpdateMeta={handleUpdateMeta}
                 onSelectQuestion={handleSelectQuestion}
+                onSelectQuestionTab={setSelectedQuestionId}
+                onAddQuestion={handleAddQuestion}
+                onEditQuestion={handleEditQuestion}
                 onResolveQuestionSuggestion={handleResolveQuestionSuggestion}
                 onToggleAllowWebSearch={handleToggleAllowWebSearch}
                 onStartDirectionGrill={handleStartDirectionGrill}

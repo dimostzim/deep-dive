@@ -31,6 +31,7 @@ import {
 import { addV2Sources } from "../../src/renderer/v2/v2-api.ts";
 import { resolveRequirementsLockPath } from "../../src/v2/python-env.ts";
 import { runSandboxedDataCheck } from "../../src/v2/sandbox-runner.ts";
+import { upsertRecommendedSources } from "../../src/v2/search-log.ts";
 import {
   createProjectFolder,
   extractCsvDataUnit,
@@ -263,6 +264,7 @@ with sync_playwright() as p:
     assert page.locator(".v2-hypotheses-top-section").count() == 0, "Hypotheses section must stay hidden while aligning direction"
     assert "12 samples across SiteA, SiteB, and SiteC" in card.inner_text()
     assert "[value unavailable]" in card.inner_text(), "Unresolved placeholder must be scrubbed cleanly"
+    assert card.locator(".v2-source-overview .v2-source-overview-list li").count() == 2, "Legacy 3-sentence overview must split into lead + 2 scannable bullets"
     assert page.locator(".v2-direction-grounding-pill").count() == 0, "No raw file/column tags should be shown in UI"
     assert page.locator(".v2-direction-recommended-pill").count() == 2
 
@@ -443,13 +445,16 @@ with sync_playwright() as p:
     assert "TR9 Fluorescence Study (n=6)" in home_text, f"Expected resolved project title on Home: {home_text!r}"
     assert "+42.5%" in home_text, f"Expected resolved project question on Home: {home_text!r}"
 
-    # 1b. Open blank-question project and verify Source overview + 3 clickable suggested question cards (0 raw {{ and stale -> [needs rerun]).
+    # 1b. Open blank-question project and verify structured Source overview + 3 clickable suggested question cards (0 raw {{ and stale -> [needs rerun]).
     page.locator(".v2-project-row-main", has_text=blank_project_title).click()
     page.locator(".v2-suggested-questions-block").wait_for()
-    overview_text = page.locator(".v2-source-overview").inner_text()
+    overview_el = page.locator(".v2-source-overview")
+    overview_text = overview_el.inner_text()
     assert "Two assay tables measuring TR9 fluorescence" in overview_text
     assert "[needs rerun]" in overview_text, f"Stale ref in overview must render [needs rerun]: {overview_text!r}"
     assert "99.9" not in overview_text, f"Stale value leaked into overview: {overview_text!r}"
+    assert overview_el.locator(".v2-source-overview-list li").count() == 2, "Structured overview must render scannable bullet items"
+    assert overview_el.locator(".v2-source-overview-label", has_text="Data:").is_visible(), "Expected bold prefix label in structured overview"
     assert "{{" not in page.locator(".v2-suggested-questions-block").inner_text(), "Raw {{ leaked into suggested questions block"
     assert page.locator(".v2-suggested-card").count() == 3, "Expected 3 clickable suggested question cards"
     assert "+42.5" in page.locator(".v2-suggested-card").first.inner_text()
@@ -507,7 +512,8 @@ with sync_playwright() as p:
     assert "driven by Site C" in suggestion_line.inner_text()
     suggestion_title = suggestion_line.locator(".v2-question-suggestion-text").get_attribute("title") or ""
     assert "Site C" in suggestion_title, f"Expected rationale tooltip on suggestion line: {suggestion_title!r}"
-    assert suggestion_line.get_by_role("button", name="Apply", exact=True).is_visible()
+    assert suggestion_line.locator(".v2-question-suggestion-actions button").count() == 2, "Refine suggestion must have exactly 2 buttons"
+    assert suggestion_line.get_by_role("button", name="Replace", exact=True).is_visible()
     assert suggestion_line.get_by_role("button", name="Dismiss", exact=True).is_visible()
 
     # 2c. Answer callout renders resolved live values (no raw {{...}}) and [needs rerun] for stale checks.
@@ -666,8 +672,8 @@ with sync_playwright() as p:
     page.locator(".v2-workspace-main").evaluate("el => { el.scrollTop = 0; }")
     page.screenshot(path=os.path.join(screenshots_dir, "draft-light-1280.png"), full_page=False)
 
-    # 2g-ii. Apply Suggested question refinement -> Revert question cleanly restores original question.
-    suggestion_line.get_by_role("button", name="Apply", exact=True).click()
+    # 2g-ii. Replace Suggested question refinement -> Revert question cleanly restores original question.
+    suggestion_line.get_by_role("button", name="Replace", exact=True).click()
     suggestion_line.wait_for(state="detached", timeout=10000)
     page.locator(".v2-doc-question", has_text="driven by Site C").wait_for(timeout=10000)
     revert_btn = page.get_by_role("button", name="Revert question", exact=True)
@@ -871,6 +877,141 @@ with sync_playwright() as p:
 assert len(page_errors) == 0, f"Uncaught page errors: {page_errors}"
 assert len(console_errors) == 0, f"Console errors: {console_errors}"
 print("UI_TEST_OK")
+`;
+
+const PLAYWRIGHT_MULTI_QUESTION_SCRIPT = `
+import os, sys
+from playwright.sync_api import sync_playwright
+
+launch_url, screenshots_dir, project_title = sys.argv[1:4]
+os.makedirs(screenshots_dir, exist_ok=True)
+
+console_errors = []
+page_errors = []
+
+def assert_no_overflow(page, label):
+    overflow = page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")
+    assert overflow <= 2, f"Horizontal overflow in {label}: {overflow}px"
+
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True)
+    page = browser.new_page(viewport={"width": 1280, "height": 800})
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+    page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+
+    page.goto(launch_url, wait_until="networkidle")
+    page.locator(".v2-project-row-main", has_text=project_title).click()
+    page.locator("#v2-claim-claim-q1").wait_for()
+    page.locator("#v2-claim-claim-shared").wait_for()
+
+    # 1. With 1 Question: standard QUESTION kicker + quiet "+ Add question" button, NO Q1/Q2 tabs, NO "Also answers" clutter.
+    assert page.locator(".v2-question-tabs").count() == 0, "Tabs must not appear when only 1 Question exists"
+    assert page.locator(".v2-doc-question-kicker-row .v2-doc-kicker", has_text="Question").is_visible()
+    assert page.get_by_role("button", name="+ Add question", exact=True).is_visible()
+    assert page.locator(".v2-also-answers-link").count() == 0, "Zero cross-link clutter with 1 Question"
+
+    # 2. new-question suggestion renders "Suggested next question:" with ONLY 2 buttons: Add & run and Dismiss.
+    suggestion_line = page.locator(".v2-question-suggestion-line")
+    suggestion_line.wait_for()
+    assert "Suggested next question:" in suggestion_line.inner_text()
+    assert "Does baseline fluorescence vary across sites?" in suggestion_line.inner_text()
+    assert suggestion_line.locator(".v2-question-suggestion-actions button").count() == 2
+    assert suggestion_line.get_by_role("button", name="Add & run", exact=True).is_visible()
+    assert suggestion_line.get_by_role("button", name="Dismiss", exact=True).is_visible()
+    assert suggestion_line.get_by_role("button", name="Replace").count() == 0
+    assert suggestion_line.get_by_role("button", name="Apply").count() == 0
+
+    # 3. Recommendations: directFetchable=false shows ONLY Open + Dismiss (no Add / Add & analyze); directFetchable=true keeps Add + Add & analyze + Open + Dismiss.
+    rec_rows = page.locator(".v2-recommendations-section .v2-rec-row")
+    assert rec_rows.count() == 2
+    repo_row = page.locator(".v2-recommendations-section .v2-rec-row", has_text="GEO Multi-Site Repository")
+    assert repo_row.is_visible()
+    assert repo_row.get_by_role("link", name="Open", exact=True).is_visible()
+    assert repo_row.get_by_role("button", name="Dismiss", exact=True).is_visible()
+    assert repo_row.get_by_role("button", name="Add", exact=True).count() == 0, "directFetchable=false must never show Add"
+    assert repo_row.get_by_role("button", name="Add & analyze", exact=True).count() == 0, "directFetchable=false must never show Add & analyze"
+
+    pdf_row = page.locator(".v2-recommendations-section .v2-rec-row", has_text="Direct TR9 Follow-Up PDF")
+    assert pdf_row.is_visible()
+    assert pdf_row.get_by_role("button", name="Add", exact=True).is_visible()
+    assert pdf_row.get_by_role("button", name="Add & analyze", exact=True).is_visible()
+    assert pdf_row.get_by_role("link", name="Open", exact=True).is_visible()
+    assert pdf_row.get_by_role("button", name="Dismiss", exact=True).is_visible()
+
+    # Verify the same directFetchable=false rule in Sources drawer!
+    page.get_by_role("button", name="Sources").click()
+    sources_panel = page.locator(".v2-sources-panel")
+    sources_panel.wait_for()
+    drawer_repo_row = sources_panel.locator(".v2-rec-row", has_text="GEO Multi-Site Repository")
+    assert drawer_repo_row.is_visible()
+    assert drawer_repo_row.get_by_role("link", name="Open", exact=True).is_visible()
+    assert drawer_repo_row.get_by_role("button", name="Dismiss", exact=True).is_visible()
+    assert drawer_repo_row.get_by_role("button", name="Add").count() == 0, "Sources drawer must hide Add for directFetchable=false"
+    page.get_by_role("button", name="Close Sources panel").click()
+    sources_panel.wait_for(state="detached")
+
+    # 4. Click "+ Add question" -> add Q2 -> kicker becomes compact Q1 · Q2 · All tabs, auto-selects Q2, filters Findings/Hypotheses, and shows clickable "Also answers Q1"!
+    page.get_by_role("button", name="+ Add question", exact=True).click()
+    add_q_form = page.locator(".v2-add-question-form")
+    add_q_form.wait_for()
+    add_q_form.get_by_placeholder("Enter a new research question…").fill("Does TR9 depend on Site C alone?")
+    add_q_form.get_by_role("button", name="Add", exact=True).click()
+    add_q_form.wait_for(state="detached", timeout=10000)
+
+    q_tabs = page.locator(".v2-question-tabs")
+    q_tabs.wait_for(timeout=10000)
+    assert q_tabs.get_by_role("tab", name="Q1", exact=True).is_visible()
+    assert q_tabs.get_by_role("tab", name="Q2", exact=True).is_visible()
+    assert q_tabs.get_by_role("tab", name="All", exact=True).is_visible()
+    assert q_tabs.get_by_role("tab", name="Q2", exact=True).get_attribute("aria-selected") == "true"
+    assert "Does TR9 depend on Site C alone?" in page.locator(".v2-doc-question").inner_text()
+
+    # On Q2: claim-shared is visible, claim-q1 and claim-hyp-q1 are filtered out!
+    assert page.locator("#v2-claim-claim-shared").is_visible()
+    assert page.locator("#v2-claim-claim-q1").count() == 0, "Q1-only finding must be filtered out on Q2"
+    assert page.locator("#v2-claim-claim-hyp-q1").count() == 0, "Q1-only hypothesis must be filtered out on Q2"
+
+    # Cross-linked Finding on Q2 renders clickable "Also answers Q1"!
+    also_q1_btn = page.locator("#v2-claim-claim-shared").get_by_role("button", name="Also answers Q1", exact=True)
+    assert also_q1_btn.is_visible()
+    assert_no_overflow(page, "multi-q-q2-1280")
+    page.screenshot(path=os.path.join(screenshots_dir, "multi-question-1280.png"), full_page=False)
+
+    # Clicking "Also answers Q1" switches straight to Q1!
+    also_q1_btn.click()
+    assert q_tabs.get_by_role("tab", name="Q1", exact=True).get_attribute("aria-selected") == "true"
+    page.locator("#v2-claim-claim-q1").wait_for()
+    assert page.locator("#v2-claim-claim-hyp-q1").is_visible()
+    assert page.locator("#v2-claim-claim-q1 .v2-also-answers-link").count() == 0, "Single-question Finding must show zero Also answers clutter"
+    assert page.locator("#v2-claim-claim-shared").get_by_role("button", name="Also answers Q2", exact=True).is_visible()
+
+    # Clicking "All" shows all Questions stacked and all Findings + Hypotheses.
+    q_tabs.get_by_role("tab", name="All", exact=True).click()
+    assert q_tabs.get_by_role("tab", name="All", exact=True).get_attribute("aria-selected") == "true"
+    assert page.locator(".v2-all-questions-list .v2-all-question-item").count() == 2
+    assert page.locator("#v2-claim-claim-q1").is_visible()
+    assert page.locator("#v2-claim-claim-shared").is_visible()
+    assert page.locator("#v2-claim-claim-hyp-q1").is_visible()
+    assert_no_overflow(page, "multi-q-all-1280")
+
+    # Click "Add & run" on the new-question suggestion -> adds Q3 and switches to Q3!
+    suggestion_line.get_by_role("button", name="Add & run", exact=True).click()
+    suggestion_line.wait_for(state="detached", timeout=10000)
+    q_tabs.get_by_role("tab", name="Q3", exact=True).wait_for(timeout=10000)
+    assert q_tabs.get_by_role("tab", name="Q3", exact=True).get_attribute("aria-selected") == "true"
+    assert "Does baseline fluorescence vary across sites?" in page.locator(".v2-doc-question").inner_text()
+
+    # Check 800px narrow viewport -> zero horizontal overflow!
+    page.set_viewport_size({"width": 800, "height": 700})
+    page.wait_for_timeout(150)
+    assert_no_overflow(page, "multi-q-800")
+    page.screenshot(path=os.path.join(screenshots_dir, "multi-question-800.png"), full_page=False)
+
+    browser.close()
+
+assert len(page_errors) == 0, f"Uncaught page errors: {page_errors}"
+assert len(console_errors) == 0, f"Console errors: {console_errors}"
+print("MULTI_Q_UI_TEST_OK")
 `;
 
 function makeUnitEvaluatedClaim(
@@ -1603,7 +1744,7 @@ describe("Deep Dive v1.3.1 Workspace UI (headless Chromium)", () => {
         "chk-blank-stale": blankStaleCheck,
       },
       overviewSummary:
-        "Two assay tables measuring TR9 fluorescence and multi-site viability (prior check: {{chk-blank-stale:stale_val:.1f}}%).",
+        "Two assay tables measuring TR9 fluorescence and multi-site viability (prior check: {{chk-blank-stale:stale_val:.1f}}%).\n- Data: lab1_assay.csv compares vehicle vs treated fluorescence across 6 samples.\n- Angles: Multi-site replication tests whether effects hold across sites.",
       suggestedQuestions: [
         "Does TR9 consistently elevate fluorescence by {{chk-blank-ok:wt_rise_pct:+.1f}}% across sites?",
         "Is the pooled viability effect driven by a single outlier site?",
@@ -2095,7 +2236,7 @@ describe("Deep Dive v1.3.1 Workspace UI (headless Chromium)", () => {
       title: typedTitle,
       question: "Does TR9 raise fluorescence across sites?",
       overviewSummary:
-        "lab2_sites.csv contains 12 samples across SiteA, SiteB, and SiteC comparing vehicle and treated values (prior check: {{chk-missing:x}}).",
+        "lab2_sites.csv contains 12 samples across SiteA, SiteB, and SiteC comparing vehicle and treated values (prior check: {{chk-missing:x}}). SiteC shows a large treated jump while SiteA and SiteB remain near baseline. Stratifying by site separates consistent effects from single-site spikes.",
       directionBrief: typedBrief,
       createdAt: now,
       updatedAt: now,
@@ -2208,6 +2349,189 @@ describe("Deep Dive v1.3.1 Workspace UI (headless Chromium)", () => {
       "direction-grill-dark-1280.png",
       "direction-grill-800.png",
     ]) {
+      const info = await stat(path.join(SCREENSHOTS_DIR, fileName));
+      assert.ok(info.isFile() && info.size > 1_000, `Expected non-empty screenshot ${fileName}`);
+    }
+  });
+
+  test("supports interconnected multiple questions, cross-linked Findings, new-question suggestion, and non-direct-fetchable recommendations across 1280px & 800px", async (t: TestContext) => {
+    const hasDistRenderer = await stat(path.join(DIST_RENDERER_FOLDER, "index.html")).then(
+      (info) => info.isFile(),
+      () => false,
+    );
+    if (!hasDistRenderer) {
+      t.skip("dist/renderer is not built yet; run npm run build first");
+      return;
+    }
+
+    const hasPlaywright = await execFileAsync("python3", ["-c", "import playwright.sync_api"], {
+      timeout: 10_000,
+    }).then(
+      () => true,
+      () => false,
+    );
+    if (!hasPlaywright) {
+      t.skip("Python Playwright is not installed on this host");
+      return;
+    }
+
+    const boardsFolder = path.join(root, "boards");
+    const dataFolder = path.join(root, "data");
+    await Promise.all([mkdir(boardsFolder), mkdir(dataFolder)]);
+    await writeFile(path.join(dataFolder, "settings.json"), JSON.stringify({ theme: "light" }, null, 2), "utf8");
+
+    const now = "2026-12-20T12:00:00.000Z";
+    const multiId = "multi-q-study";
+    const multiTitle = "TR9 Multi-Question Study";
+    const multiDir = path.join(boardsFolder, multiId);
+
+    await createProjectFolder(multiDir, {
+      id: multiId,
+      title: multiTitle,
+      question: "Does TR9 raise WT fluorescence in Assay 1?",
+      scopeNotes: "",
+      createdAt: now,
+      updatedAt: now,
+    });
+    await writeFile(path.join(multiDir, "sources", "lab1_assay.csv"), LAB1_ASSAY_CSV, "utf8");
+    const lab1Unit = await extractCsvDataUnit(path.join(multiDir, "sources", "lab1_assay.csv"), {
+      unitColumn: "sample_id",
+      unitKind: "global",
+      cohortIds: ["multi-lab1"],
+    });
+
+    const chk1: Check = {
+      id: "chk-mq-1",
+      kind: "data",
+      title: "Assay 1 WT fluorescence",
+      role: "primary",
+      verdict: "supports",
+      summary: "Fluorescence rose +42.5% in Assay 1.",
+      dataUnit: lab1Unit,
+      declaredInputs: ["lab1_assay.csv"],
+      result: { verdict: "supports", summary: "Fluorescence rose +42.5%.", metrics: { rise_pct: 42.5 } },
+      authoredBy: { actor: "agent", agentProgram: "Claude" },
+      createdAt: now,
+    };
+
+    const chk2: Check = {
+      id: "chk-mq-2",
+      kind: "data",
+      title: "Cross-site stratification check",
+      role: "primary",
+      verdict: "supports",
+      summary: "Site C drives most of the pooled viability jump.",
+      dataUnit: lab1Unit,
+      declaredInputs: ["lab1_assay.csv"],
+      result: { verdict: "supports", summary: "Site C drives pooled shift.", metrics: { sitec_share: 0.88 } },
+      authoredBy: { actor: "agent", agentProgram: "Claude" },
+      createdAt: now,
+    };
+
+    let multiProject = await readProject(multiDir);
+    multiProject = {
+      ...multiProject,
+      questions: [
+        {
+          id: "q-1",
+          text: "Does TR9 raise WT fluorescence in Assay 1?",
+          answerSummary: "TR9 raised WT fluorescence by +42.5% in Assay 1.",
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      answerSummary: "TR9 raised WT fluorescence by +42.5% in Assay 1.",
+      questionSuggestion: {
+        id: "sug-next-q",
+        kind: "new-question",
+        text: "Does baseline fluorescence vary across sites?",
+        rationale: "Site-level baseline differences warrant a separate question.",
+        createdAt: now,
+      },
+      checks: {
+        "chk-mq-1": chk1,
+        "chk-mq-2": chk2,
+      },
+      claims: [
+        {
+          id: "claim-q1",
+          text: "TR9 raises WT fluorescence by +42.5% in Assay 1.",
+          evidence: [{ checkId: "chk-mq-1", role: "primary" }],
+          questionIds: ["q-1"],
+          relevanceRole: "direct",
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "claim-shared",
+          text: "Site C accounts for most of the multi-site TR9 viability shift.",
+          evidence: [{ checkId: "chk-mq-2", role: "primary" }],
+          questionIds: ["q-1", "q-2"],
+          relevanceRole: "direct",
+          authoredBy: { actor: "agent", agentProgram: "Claude" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "claim-hyp-q1",
+          text: "Plate order explains Assay 1 fluorescence spread.",
+          evidence: [],
+          questionIds: ["q-1"],
+          relevanceRole: "alternative",
+          authoredBy: { actor: "agent", agentProgram: "Codex" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    };
+    await writeProject(multiDir, multiProject);
+
+    await upsertRecommendedSources(multiDir, [
+      {
+        id: "rec-repo",
+        url: "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE99999",
+        kind: "table",
+        title: "GEO Multi-Site Repository",
+        reason: "External repository landing page for replication cohorts.",
+        host: "ncbi.nlm.nih.gov",
+        accession: "GSE99999",
+        directFetchable: false,
+      },
+      {
+        id: "rec-pdf",
+        url: "https://example.org/tr9_followup.pdf",
+        kind: "paper",
+        title: "Direct TR9 Follow-Up PDF",
+        reason: "Open-access PDF measuring multi-site TR9 fluorescence.",
+        host: "example.org",
+        directFetchable: true,
+      },
+    ]);
+
+    server = await startServer({
+      boardsFolder,
+      settingsFile: path.join(dataFolder, "settings.json"),
+      rendererFolder: DIST_RENDERER_FOLDER,
+      agentPrograms: [createIdleAgent("Claude", "claude-sonnet-4-6"), createIdleAgent("Codex", "gpt-5.4")],
+      cardCheckIntervalMs: 50,
+      openSourcePage: async () => {},
+      openExternalLink: async () => {},
+      openSignInLink: async () => {},
+      uvSetup: { uvFolders: [STAND_IN_UV_FOLDER], dataFolder, uvDownload: pinUvDownload() },
+    });
+
+    const result = await execFileAsync(
+      "python3",
+      ["-c", PLAYWRIGHT_MULTI_QUESTION_SCRIPT, server.launchUrl, SCREENSHOTS_DIR, multiTitle],
+      { timeout: 60_000 },
+    );
+    assert.ok(
+      result.stdout.includes("MULTI_Q_UI_TEST_OK"),
+      `Unexpected Playwright output:\n${result.stdout}\n${result.stderr}`,
+    );
+
+    for (const fileName of ["multi-question-1280.png", "multi-question-800.png"]) {
       const info = await stat(path.join(SCREENSHOTS_DIR, fileName));
       assert.ok(info.isFile() && info.size > 1_000, `Expected non-empty screenshot ${fileName}`);
     }
